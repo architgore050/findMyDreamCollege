@@ -48,6 +48,29 @@ from fmd.store import SnapshotStore
 logger = logging.getLogger(__name__)
 
 
+def acquire_child_base_argv(
+    *, database_url: str | None = None, config_dir: str | None = None
+) -> list[str]:
+    """Base argv for the no-phased acquisition child (one shared mechanism).
+
+    The child re-enters ``fmd acquire`` with ``--no-phased`` so it never opens
+    a server window of its own: the parent owns the stop/start lifecycle and
+    the child only converts. It rebuilds its own repositories from config/DB
+    (no DB connection is pickled) and dies before the parent restarts the LLM,
+    which is how its CUDA context is released. Global flags are forwarded only
+    when supplied; otherwise the child inherits them from the parent's env.
+    """
+    import sys
+
+    argv = [sys.executable, "-m", "fmd.cli"]
+    if database_url:
+        argv.extend(["--database-url", str(database_url)])
+    if config_dir:
+        argv.extend(["--config-dir", str(config_dir)])
+    argv.extend(["acquire", "--no-phased"])
+    return argv
+
+
 class OrchestrationError(RuntimeError):
     """The orchestrator cannot start with the given inputs."""
 
@@ -495,6 +518,7 @@ class Orchestrator:
         child_base_argv: list[str] | None = None,
         child_runner: Callable[..., Any] | None = None,
         record: bool = True,
+        snapshot_ids: str | None = None,
     ) -> RunSummary:
         """The acquisition stage (W10): convert and cache, zero LLM calls.
 
@@ -522,11 +546,21 @@ class Orchestrator:
         owns the window (stop → child → restart) and adopts the child's summary.
         CPU/degraded windows and ``--no-phased`` keep the in-process path.
         ``child_runner`` is the test seam (defaults to ``subprocess.run``).
+        ``snapshot_ids`` (comma-separated) scopes a batch-cycle child to the
+        exact snapshots the parent decided to convert; it is resolved back to
+        snapshot rows here so no objects are pickled across the boundary.
         """
         summary = self._summary("acquire", dry_run=dry_run)
         from fmd.acquire.tiers import AcquirePolicy
         from fmd.orchestrate.acquire import AcquisitionStage
         from fmd.orchestrate.gpu_phases import ResourcePhaseManager
+
+        selected: list[Any] | None = None
+        if snapshot_ids:
+            ids = [int(part) for part in str(snapshot_ids).split(",") if part.strip()]
+            selected = [
+                row for snapshot_id in ids if (row := self.snapshots.get(snapshot_id)) is not None
+            ]
 
         manager = (
             ResourcePhaseManager(
@@ -565,14 +599,26 @@ class Orchestrator:
                         line_sink=line_sink,
                     )
                 else:
-                    stage.run(summary=summary, limit=limit, pages_budget=pages, dry_run=dry_run)
+                    stage.run(
+                        summary=summary,
+                        limit=limit,
+                        pages_budget=pages,
+                        dry_run=dry_run,
+                        selected=selected,
+                    )
             summary.metadata["phased"] = True
             summary.metadata["phase_control"] = window.control
             summary.metadata["device"] = window.device
             if window.reason:
                 summary.metadata["phase_reason"] = window.reason
         else:
-            stage.run(summary=summary, limit=limit, pages_budget=pages, dry_run=dry_run)
+            stage.run(
+                summary=summary,
+                limit=limit,
+                pages_budget=pages,
+                dry_run=dry_run,
+                selected=selected,
+            )
             if phased:
                 # A dry run (or an explicitly requested phase with no window)
                 # records why no server lifecycle ran.
@@ -617,16 +663,17 @@ class Orchestrator:
         child_base_argv: list[str],
         child_runner: Callable[..., Any] | None,
         line_sink: Callable[[str], None] | None,
-    ) -> None:
+        extra_args: list[str] | None = None,
+    ) -> dict[str, Any] | None:
         """Launch one ``acquire --no-phased`` child inside the parent's window.
 
         The child gets the resolved device explicitly (``auto`` was already
-        resolved by the window) and a temp summary path. Its stderr is inherited
-        so per-document progress streams into the parent's log in real time;
-        stdout is discarded (the child writes its summary to ``--summary-json``
-        instead of printing it) so the parent's stdout stays one JSON line and
-        an unread pipe can never stall the child. A failure is recorded with the
-        child's exit code — never as success.
+        resolved by the window), any batch-scope flags (``--snapshot-ids``,
+        ``--pages``) in ``extra_args``, and a temp summary path. Its stderr is
+        inherited so per-document progress streams into the parent's log in real
+        time; stdout is discarded (the child writes its summary to
+        ``--summary-json`` instead of printing it) so the parent's stdout stays
+        one JSON line. Returns the child's summary dict, or ``None`` on failure.
         """
         import json
         import subprocess
@@ -640,6 +687,7 @@ class Orchestrator:
                 *child_base_argv,
                 "--device",
                 window_device,
+                *(extra_args or []),
                 "--summary-json",
                 str(summary_path),
             ]
@@ -650,7 +698,7 @@ class Orchestrator:
                 completed = runner(argv, stdout=subprocess.DEVNULL, text=True)
             except Exception as exc:  # spawn/OS failure is a real failure
                 summary.fail("acquire", "child_spawn_failed", detail=f"{type(exc).__name__}: {exc}")
-                return
+                return None
 
             returncode = getattr(completed, "returncode", None)
             summary.metadata["child_returncode"] = returncode
@@ -660,7 +708,7 @@ class Orchestrator:
                 summary.fail("acquire", "child_nonzero_exit", returncode=returncode)
             if not summary_path.is_file():
                 summary.fail("acquire", "child_summary_missing", returncode=returncode)
-                return
+                return None
             try:
                 payload = json.loads(summary_path.read_text(encoding="utf-8"))
             except Exception as exc:
@@ -669,14 +717,15 @@ class Orchestrator:
                     "child_summary_unreadable",
                     detail=f"{type(exc).__name__}: {exc}",
                 )
-                return
+                return None
             if not isinstance(payload, dict):
                 summary.fail("acquire", "child_summary_invalid", detail="not a JSON object")
-                return
+                return None
             Orchestrator._adopt_child_summary(summary, payload)
             # A zero exit with a failed child summary is still a failed run.
             if payload.get("ok") is False:
                 summary.fail("acquire", "child_summary_reports_failure", returncode=returncode)
+            return payload
 
     # --------------------------------------------------------------------- score
     def score(
@@ -796,6 +845,9 @@ class Orchestrator:
             keep_server=bool(getattr(batch, "keep_server", False)),
             poll_timeout_s=int(getattr(batch, "poll_timeout_s", 600)),
             prefetch_depth=int(getattr(batch, "prefetch_documents", 4)),
+            # Same child isolation as `acquire --phased`: env is inherited, so
+            # no global flags are needed for the worker's child conversion.
+            child_base_argv=acquire_child_base_argv(),
         )
         summary = runner.run(limit=limit)
         summary.metadata["route"] = "phased_batched"

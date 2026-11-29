@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import os
 import signal
+import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -166,6 +168,60 @@ def _ample_gpu_probe():
     return {"vram_used_mib": 0.0, "vram_free_mib": 16303.0, "vram_total_mib": 16303.0}
 
 
+class HarnessChildRunner:
+    """In-process stand-in for the ``fmd acquire --no-phased`` child.
+
+    Runs the real AcquisitionStage with the harness's fake T0/T1 and caches, so
+    parses, outcomes and ``convert:`` events are exactly what a real child would
+    produce — but with no subprocess, GPU or Docling import. The child process
+    boundary itself is asserted separately in ``test_acquire_subprocess.py``.
+    """
+
+    def __init__(self, harness: BatchedHarness) -> None:
+        self.harness = harness
+        self.calls: list[list[str]] = []
+
+    def __call__(self, argv: list[str], **kwargs: Any) -> Any:
+        self.calls.append(list(argv))
+        self.harness.events.append("child")
+        summary_path = Path(argv[argv.index("--summary-json") + 1])
+        snapshot_ids = [
+            int(part) for part in argv[argv.index("--snapshot-ids") + 1].split(",") if part.strip()
+        ]
+        budget = int(argv[argv.index("--pages") + 1]) if "--pages" in argv else None
+
+        from fmd.orchestrate.acquire import AcquisitionStage
+
+        child = RunSummary(run_id="child", stage="acquire", started_at=utcnow())
+        stage = AcquisitionStage(
+            snapshots=self.harness.snapshots,
+            documents=self.harness.documents,
+            store=self.harness.store,
+            parse_cache=self.harness.parse_cache,
+            policy=AcquirePolicy.load(acquire=self.harness.registry.acquire),
+            t0=self.harness.runner.t0,
+            t1=self.harness.runner.t1,
+            device="cuda",
+        )
+        total_pages = 0
+        stop = getattr(self.harness.runner, "_stop", None)
+        for snapshot_id in snapshot_ids:
+            if stop is not None and stop.is_set():
+                break
+            if budget is not None and total_pages >= budget:
+                break
+            snapshot = self.harness.snapshots.get(snapshot_id)
+            if snapshot is None:
+                continue
+            stage.run(summary=child, selected=[snapshot], dry_run=False)
+            last = child.outcomes[-1] if child.outcomes else {}
+            if last.get("outcome") in {"converted", "cache_hit"}:
+                total_pages += int(last.get("pages") or 0)
+        child.finish()
+        summary_path.write_text(child.as_json(), encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+
 class BatchedHarness:
     """Full orchestrator + runner with recorded events and per-doc pages."""
 
@@ -205,6 +261,7 @@ class BatchedHarness:
         # Tests must not depend on host GPU state: inject a fake probe so
         # control stays SCRIPTED even on a machine with a starved real card.
         self.gpu_memory_probe = _ample_gpu_probe
+        self.child_runner = HarnessChildRunner(self)
         self.runner = BatchedRunner(
             orchestrator=self.orchestrator,
             controller=self.controller,
@@ -215,6 +272,10 @@ class BatchedHarness:
             line_sink=self.lines.append,
             gpu_memory_probe=self.gpu_memory_probe,
             restart_sleep=lambda _: None,  # bounded retry delays stay offline-fast
+            # The CUDA conversion is delegated to a child (simulated in-process
+            # by HarnessChildRunner with the same fake tiers and caches).
+            child_base_argv=[sys.executable, "-m", "fmd.cli", "acquire", "--no-phased"],
+            child_runner=self.child_runner,
         )
 
     def add_document(self, url: str, marker: str, pages: int, *, store_bytes: bytes | None = None):
@@ -273,6 +334,7 @@ def test_controller_call_order_stop_acquire_start_wait_extract_then_stop(tmp_pat
     assert summary.failed is False
     assert harness.events == [
         "stop",
+        "child",  # CUDA conversion now runs in a child inside the window
         "convert:r",
         "start",
         "wait_ready",

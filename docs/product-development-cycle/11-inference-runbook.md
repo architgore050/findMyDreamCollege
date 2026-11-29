@@ -1289,20 +1289,27 @@ lifecycle is now a reusable phase manager, and the phases are **automatic**:
   cache_hit=…`) flushes to stderr, so logs say what happened, not only
   "still running".
   **CUDA subprocess isolation (2026-11-29):** the actual `AcquisitionStage.run()`
-  conversion is not performed in the phase-owning process. When a phased window
-  resolves to CUDA, the parent spawns a child `fmd acquire --no-phased --device
-  <resolved> --summary-json <tmp>` from the same interpreter and waits for it;
-  the child rebuilds its own repositories from config/DB (no DB connection is
-  pickled), converts, writes its summary, and exits. That is why phased CUDA
-  acquisition and the LLM can share the one GPU **autonomously**: the child's
-  CUDA context dies with the child *before* the parent closes the window and
-  restarts the 26B + 64k KV server. `torch.cuda.empty_cache()` plus a grace wait
-  could not do this — a live context kept ~2.2 GiB and the restart OOM-ed with
-  `insufficient free VRAM: 13.62/15.50 GiB` even once `nvidia-smi` looked free.
-  The parent owns the whole stop → child → restart ordering, adopts the child's
-  counts, and surfaces a nonzero exit / missing or failed child summary as a
-  failed run (never success). CPU, degraded and `--no-phased` runs keep the
-  original in-process path, so manual/CPU runs and tests are unchanged.
+  conversion is never performed in the phase-owning process — by **both** `fmd
+  acquire --phased` and `fmd extract --batched` (and the worker's phased tick).
+  When a window resolves to CUDA, the parent spawns one child `fmd acquire
+  --no-phased --device <resolved> --summary-json <tmp>` from the same interpreter
+  and waits for it; the batched runner additionally scopes it with
+  `--snapshot-ids <cycle's uncached snapshots> --pages <batch_pages>` so the
+  child converts exactly that cycle's batch and enforces the same document-
+  boundary page budget. The child rebuilds its own repositories from config/DB
+  (no DB connection is pickled), converts, writes its summary, and exits. That
+  is why phased acquisition, batched extraction and the LLM can share the one
+  GPU **autonomously end-to-end**: the child's CUDA context dies with the child
+  *before* the parent closes the window and restarts the 26B + 64k KV server.
+  `torch.cuda.empty_cache()` plus a grace wait could not do this — a live
+  context kept ~2.2 GiB for phased acquire and left only 14.71 GiB free in the
+  batched runner, and the restart OOM-ed (`insufficient free VRAM: 13.62/15.50
+  GiB`, then `14.71/15.50 GiB against the 15.0 GiB floor`) even once
+  `nvidia-smi` looked free. The parent owns the whole stop → child → restart
+  ordering, adopts the child's counts/outcomes, and surfaces a nonzero exit /
+  missing or failed child summary as a failed cycle/run (never success).
+  Prefetch, cycle accounting and SIGINT handling are unchanged; CPU, degraded
+  and `--no-phased` runs keep the original in-process path.
 * **The worker phases itself** — `acquire.yaml:batch.phased_extract` (default
   on): when a server controller exists and the router is a real provider (not
   replay fixtures), the worker's extract tick runs the batched phased route

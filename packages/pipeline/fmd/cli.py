@@ -191,6 +191,14 @@ def _build_parser() -> argparse.ArgumentParser:
         "convert nothing, write nothing",
     )
     acquire_parser.add_argument(
+        "--snapshot-ids",
+        default=None,
+        metavar="CSV",
+        help="internal: comma-separated snapshot ids to convert (batch-cycle "
+        "child scope); the selected snapshots are converted in order under "
+        "--pages, instead of taking the whole extractable queue",
+    )
+    acquire_parser.add_argument(
         "--summary-json",
         default=None,
         metavar="PATH",
@@ -989,6 +997,7 @@ def _batch_settings(args: argparse.Namespace) -> dict[str, Any]:
 def _cmd_extract_batched(args: argparse.Namespace) -> int:
     from fmd.obs.metrics import metrics_scope
     from fmd.orchestrate.batched import BatchedRunner
+    from fmd.orchestrate.orchestrator import acquire_child_base_argv
 
     settings = _batch_settings(args)
     orchestrator, database = _orchestrator(args)
@@ -1002,6 +1011,12 @@ def _cmd_extract_batched(args: argparse.Namespace) -> int:
                 poll_timeout_s=settings["poll_timeout_s"],
                 prefetch_depth=settings["prefetch_documents"],
                 server_script=settings["server_script"],
+                # Each cycle's CUDA conversion runs in a child that exits before
+                # the model server restart — same mechanism as `acquire --phased`.
+                child_base_argv=acquire_child_base_argv(
+                    database_url=getattr(args, "database_url", None),
+                    config_dir=getattr(args, "config_dir", None),
+                ),
             )
             summary = runner.run(limit=args.limit, dry_run=args.dry_run)
     finally:
@@ -1021,20 +1036,13 @@ def _acquire_phased_flag(args: argparse.Namespace) -> bool:
 
 
 def _acquire_child_argv(args: argparse.Namespace) -> list[str]:
-    """Base argv for the phased parent's CUDA conversion child.
+    """Base argv for a phased parent's conversion child (shared mechanism)."""
+    from fmd.orchestrate.orchestrator import acquire_child_base_argv
 
-    The child re-enters ``fmd acquire`` with ``--no-phased`` so it never opens a
-    server window of its own: the parent owns the stop/start lifecycle and the
-    child only converts. It reconstructs its own repositories from config/DB
-    (nothing DB-related is pickled), and dies before the parent restarts the
-    LLM — which is exactly how this process's CUDA context is released.
-    """
-    argv = [sys.executable, "-m", "fmd.cli"]
-    if getattr(args, "database_url", None):
-        argv.extend(["--database-url", str(args.database_url)])
-    if getattr(args, "config_dir", None):
-        argv.extend(["--config-dir", str(args.config_dir)])
-    argv.extend(["acquire", "--no-phased"])
+    argv = acquire_child_base_argv(
+        database_url=getattr(args, "database_url", None),
+        config_dir=getattr(args, "config_dir", None),
+    )
     if args.limit is not None:
         argv.extend(["--limit", str(args.limit)])
     if args.pages is not None:
@@ -1057,6 +1065,7 @@ def _cmd_acquire(args: argparse.Namespace) -> int:
                 dry_run=args.dry_run,
                 phased=phased,
                 line_sink=_stderr_line,
+                snapshot_ids=getattr(args, "snapshot_ids", None),
                 child_base_argv=_acquire_child_argv(args) if phased else None,
                 # The child writes a summary file instead: one ledger row for
                 # the phased run, with the child's counts adopted by the parent.

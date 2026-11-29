@@ -44,6 +44,7 @@ import signal
 import sys
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -234,6 +235,8 @@ class BatchedRunner:
         prefetch_depth: int = 4,
         gpu_memory_probe: Any | None = None,
         restart_sleep: Any | None = None,
+        child_base_argv: list[str] | None = None,
+        child_runner: Callable[..., Any] | None = None,
     ) -> None:
         self.orchestrator = orchestrator
         #: Double buffering (wave v1-w4): while one cycle's extraction phase
@@ -257,6 +260,12 @@ class BatchedRunner:
         # Test seam for the phase manager's bounded VRAM/retry waits: real
         # runs keep its time.sleep, offline tests inject a no-op recorder.
         self._restart_sleep = restart_sleep
+        # CUDA isolation: when supplied, each cycle's conversion runs in a
+        # `fmd acquire --no-phased` child whose CUDA context dies before the
+        # restart. None keeps the original in-process path (manual/CPU runs).
+        self.child_base_argv = child_base_argv
+        self.child_runner = child_runner
+        self._stop: threading.Event | None = None
         self._sizing_policy_instance: Any = None
         self.line_sink = line_sink or _stderr_line
         self.controller = (
@@ -518,6 +527,7 @@ class BatchedRunner:
         # the run between documents and cycles; the finally below still stops
         # the server, so an interrupt never leaves one running.
         stop = stop_event if stop_event is not None else threading.Event()
+        self._stop = stop  # visible to the child-runner seam for interrupt checks
         restore_signal = _install_sigint(stop)
         controller = self.controller
         assert controller is not None
@@ -658,54 +668,136 @@ class BatchedRunner:
                 device=self.device, stage="extract_batched", stop_event=stop
             ) as window:
                 window_device = window.device
-                while remaining and not stop.is_set():
-                    item = remaining[0]
+                use_child = window.device.startswith("cuda") and self.child_base_argv
+                # Plan the batch from the front of the queue with the same
+                # boundary rule: known/cache-hit documents consume pages in the
+                # parent; uncached ones are the child's conversion scope. The
+                # child enforces the page budget itself (a document that crosses
+                # is finished in full), so an uncached document is never split.
+                planned: list[tuple[WorkItem, int | None]] = []
+                to_convert: list[Any] = []
+                planned_pages = 0
+                for item in remaining:
+                    if planned_pages >= self.batch_pages:
+                        break
                     known = self._pages_for(item.snapshot.sha256)
+                    if known is not None:
+                        if planned_pages > 0 and planned_pages + int(known) > self.batch_pages:
+                            break
+                        planned.append((item, int(known)))
+                        planned_pages += int(known)
+                    else:
+                        planned.append((item, None))
+                        to_convert.append(item.snapshot)
+
+                child_outcomes: dict[int, dict[str, Any]] = {}
+                child_attempted: set[int] = set()
+                if use_child and to_convert and not stop.is_set():
+                    from fmd.orchestrate.orchestrator import Orchestrator
+
+                    # ONE child for the whole window: its CUDA context dies on
+                    # exit, before the manager restarts the 26B + 64k server.
+                    extra = [
+                        "--snapshot-ids",
+                        ",".join(str(snapshot.id) for snapshot in to_convert),
+                        "--pages",
+                        str(self.batch_pages),
+                    ]
+                    payload = Orchestrator._acquire_via_child(
+                        summary=cycle,
+                        window_device=window.device,
+                        child_base_argv=self.child_base_argv or [],
+                        child_runner=self.child_runner,
+                        # The cycle's own `[batch] cycle=` line is the one that
+                        # matters; the child streams progress to stderr.
+                        line_sink=None,
+                        extra_args=extra,
+                    )
+                    if payload is None or payload.get("ok") is False or cycle.failed:
+                        # Never continue as if the batch converted: a failed
+                        # child is an honest cycle failure (abort below).
+                        abort = "child_conversion_failed"
+                        cycle.fail("acquire", abort, cycle=cycle_index)
+                        cycle.metadata["abort"] = True
+                        cycle.metadata["abort_reason"] = abort
+                    for outcome in (payload or {}).get("outcomes", []):
+                        snapshot_id = outcome.get("snapshot_id")
+                        if snapshot_id is None:
+                            continue
+                        child_attempted.add(int(snapshot_id))
+                        if outcome.get("outcome") in {"converted", "cache_hit"} and outcome.get(
+                            "pages"
+                        ):
+                            child_outcomes[int(snapshot_id)] = outcome
+
+                # Resolve in priority order. An outcome of "abstained" or
+                # "acquisition_failed" was attempted and failed ⇒ pop but do not
+                # acquire; no outcome at all means the child's page budget left
+                # that document for the next cycle ⇒ keep it at the queue head.
+                for item, known in planned:
                     if total_pages >= self.batch_pages:
                         break
-                    if (
-                        known is not None
-                        and total_pages > 0
-                        and total_pages + known > self.batch_pages
-                    ):
-                        # A known-size document that would cross the limit is
-                        # never started: deferred to the next cycle, whole.
-                        break
                     if known is not None:
-                        # The parse already exists (converted on an earlier
-                        # cycle or run): nothing to acquire, the document goes
-                        # straight to the extract phase — no second cache hit
-                        # counted.
                         remaining.pop(0)
-                        total_pages += int(known)
-                        line_pages += int(known)
+                        total_pages += known
+                        line_pages += known
                         acquired.append(item)
                         continue
-                    buffer = self._prefetch_buffer
-                    data_for = (lambda sha, b=buffer: b.take(sha)) if buffer is not None else None
-                    stage.run(
-                        summary=cycle,
-                        selected=[item.snapshot],
-                        dry_run=False,
-                        data_for=data_for,
-                    )
-                    pages_after = self._pages_for(item.snapshot.sha256)
-                    remaining.pop(0)
-                    if pages_after is None:
-                        # Conversion failed for this document: nothing cached,
-                        # the batch continues with the next one. The stage
-                        # recorded the reason; extraction simply does not see
-                        # this document.
+                    outcome = child_outcomes.get(int(item.snapshot.id))
+                    if outcome is None:
+                        if int(item.snapshot.id) not in child_attempted:
+                            # The child's page budget deferred this document:
+                            # leave it at the queue head for the next cycle.
+                            break
+                        # Attempted but failed (abstained / acquisition_failed):
+                        # pop it, exactly as the in-process path did, and carry
+                        # on with the next document in the batch.
+                        remaining.pop(0)
                         continue
-                    total_pages += int(pages_after)
-                    line_pages += int(pages_after)
+                    remaining.pop(0)
+                    pages_after = int(outcome["pages"])
+                    total_pages += pages_after
+                    line_pages += pages_after
                     acquired.append(item)
+
+                if not use_child:
+                    # CPU/degraded fallback: the original in-process conversion
+                    # path (no CUDA context to release). Kept for manually
+                    # driven windows that did not opt into a child.
+                    while remaining and not stop.is_set():
+                        if total_pages >= self.batch_pages:
+                            break
+                        item = remaining[0]
+                        known = self._pages_for(item.snapshot.sha256)
+                        if known is not None:
+                            remaining.pop(0)
+                            total_pages += int(known)
+                            line_pages += int(known)
+                            acquired.append(item)
+                            continue
+                        buffer = self._prefetch_buffer
+                        data_for = (
+                            (lambda sha, b=buffer: b.take(sha)) if buffer is not None else None
+                        )
+                        stage.run(
+                            summary=cycle,
+                            selected=[item.snapshot],
+                            dry_run=False,
+                            data_for=data_for,
+                        )
+                        pages_after = self._pages_for(item.snapshot.sha256)
+                        remaining.pop(0)
+                        if pages_after is None:
+                            continue
+                        total_pages += int(pages_after)
+                        line_pages += int(pages_after)
+                        acquired.append(item)
             # The window exited: the manager has restarted the server (or
             # skipped it for an interrupt) and the prefetch hook already ran.
             # 4) extract exactly the documents that acquired a parse this cycle
             #    (allow_convert=True: a payload that failed verification falls
             #    back to inline CPU conversion rather than losing the doc).
-            if acquired and not stop.is_set():
+            if acquired and not stop.is_set() and abort is None:
                 extractor = self._extractor(allow_convert=True)
                 selected = [item.snapshot for item in acquired]
                 extractor.run(summary=cycle, selected=selected)
