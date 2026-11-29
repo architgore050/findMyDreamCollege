@@ -5,9 +5,9 @@ Escalation happens **only** on a block signal (403/429/503 or a
 the first tier. Every result carries the tier, elapsed time, final URL and the
 robots decision so the snapshot layer can record how a page was obtained.
 
-The stealth tiers are external processes, not in-process engines: the MCP
-browser tier (:mod:`fmd.fetch.mcp_browser`) drives ``invisible-playwright-mcp``
-over stdio, and the Firecrawl Local tier (:mod:`fmd.fetch.firecrawl_local`)
+The external tiers are not in-process engines: the MCP browser tier
+(:mod:`fmd.fetch.mcp_browser`) drives vanilla ``@playwright/mcp`` over stdio,
+and the Firecrawl Local tier (:mod:`fmd.fetch.firecrawl_local`)
 talks to a locally served ``firecrawl-local`` with ``FIRECRAWL_CLOUD=off``.
 """
 
@@ -59,7 +59,7 @@ logger = logging.getLogger(__name__)
 
 TIER_HTTPX = "httpx"
 TIER_CURL_CFFI = "curl_cffi"
-TIER_MCP_BROWSER = "invisible_playwright_mcp"
+TIER_MCP_BROWSER = "playwright_mcp"
 TIER_FIRECRAWL_LOCAL = "firecrawl_local"
 TIER_QUARANTINE = "quarantine"
 TIER_ROBOTS = "robots"
@@ -308,12 +308,12 @@ def default_fetchers() -> list[TierFetcher]:
     """The tier order. The stealth tiers are lazy: importing and spawning both
     happen on first use, so the base install still works without them."""
     from fmd.fetch.firecrawl_local import FirecrawlLocalFetcher
-    from fmd.fetch.mcp_browser import InvisiblePlaywrightMCPFetcher
+    from fmd.fetch.mcp_browser import PlaywrightMCPFetcher
 
     return [
         HttpxFetcher(),
         CurlCffiFetcher(),
-        InvisiblePlaywrightMCPFetcher(),
+        PlaywrightMCPFetcher(),
         FirecrawlLocalFetcher(),
     ]
 

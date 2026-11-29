@@ -7,8 +7,8 @@ Public surface:
 * :class:`~fmd.fetch.politeness.PolitenessManager` — per-domain rate limiting.
 * :class:`~fmd.fetch.failure_log.FetchFailure` — append-only scrape-failure log
   (``record_failure`` / ``read_failures`` / ``aggregate``, ``fmd failures``).
-* :class:`~fmd.fetch.mcp_browser.InvisiblePlaywrightMCPFetcher` — stealth browser
-  tier over the invisible-playwright-mcp server (stdio, official ``mcp`` SDK).
+* :class:`~fmd.fetch.mcp_browser.PlaywrightMCPFetcher` — vanilla Playwright MCP
+  browser tier over stdio (official ``mcp`` SDK, no stealth).
 * :class:`~fmd.fetch.firecrawl_local.FirecrawlLocalFetcher` — free, local-only
   Firecrawl tier (``FIRECRAWL_CLOUD=off``; cloud answers fail closed).
 * :func:`~fmd.fetch.dedupe.sha256_hex` / ``simhash64`` — snapshot dedupe.

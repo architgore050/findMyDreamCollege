@@ -1,57 +1,50 @@
-"""MCP browser tier: ``invisible-playwright-mcp`` over stdio (v1/free-web-stack).
+"""MCP browser tier: vanilla ``@playwright/mcp`` over stdio (v1/free-web-stack).
 
-The third rung of the fetch ladder. Replaces the in-process PatchrightFetcher:
-instead of driving a local Chromium from this process, the tier talks to the
-`invisible-playwright-mcp <https://github.com/oss-invisible/playwright_mcp>`_
-server (MIT, Python >= 3.11) over stdio with the official ``mcp`` SDK. The
-server owns the browser (one page, stateful); we only navigate and read.
+The third rung of the fetch ladder. Replaces the withdrawn
+invisible-playwright-mcp (stealth Firefox) tier: this process drives Microsoft's
+own `Playwright MCP <https://github.com/microsoft/playwright-mcp>`_ server over
+stdio with the official ``mcp`` SDK. The server owns the browser; we only
+navigate and read.
 
-Contract highlights (docs/mcp-server.md of the pinned upstream):
+Tool contract (verified against the upstream README and the published
+``@playwright/mcp@0.0.86`` bundle, which delegates to playwright-core
+1.66.0-alpha-2026-11-18 -- see docs 19 for the source links):
 
-* ``browser_open`` is the only opener; other tools refuse while closed. It
-  returns ``{opened: bool, cause?: str}`` — ``cause`` is one of
-  ``profile_locked | no_display | missing_libraries | sandbox_blocked |
-  launch_failed | downloading | download_failed``. Every ``opened=false`` is
-  reported honestly (``mcp_browser_<cause>``); nothing is retried in silence.
-* ``browser_navigate(url, wait_until)`` answers with one sentence —
-  ``navigated to <final-url> (HTTP <status>)`` — in the text blocks and in
-  ``structuredContent.result`` (the 0.74.0 wire shape; an explicit
-  ``status``/``url`` field answer is still parsed for older shapes), so
-  redirects and 404s are visible. ``wait_until`` defaults to
-  ``networkidle`` (``FMD_BROWSER_MCP_WAIT_UNTIL``:
-  ``domcontentloaded|load|networkidle``) so a JS-rendered page is read
-  after the network settles, not as its static shell; a networkidle
-  timeout or navigation error falls back ONCE to ``domcontentloaded``
-  (logged, never silent).
-* ``browser_read_html(mode="full")`` returns the page HTML (structure, noise
-  removed, uncapped).
+* There is **no** ``browser_open``. The first ``browser_navigate(url)`` starts
+  the browser; ``browser_navigate`` takes only ``url`` (no ``wait_until``).
+* ``browser_evaluate(function="() => document.documentElement.outerHTML")``
+  returns the page HTML in a ``### Result`` section. The result is JSON-encoded
+  when the function returns a string, so the quoted form is decoded here. A
+  failed/empty evaluation falls back ONCE to ``browser_snapshot`` (accessibility
+  tree text) -- never to a fabricated page.
+* ``browser_navigate`` reports the landed page as ``### Page`` lines:
+  ``- Page URL: <final-url>`` and, **only for non-2xx responses**,
+  ``- HTTP status: <code> <reason>``. A successful 2xx navigation carries no
+  status line. Because upstream does not publish the 200 here, this tier
+  NEVER claims 200: when no status is parseable it returns an honest status-0
+  result with the reason ``mcp_browser_no_http_status``. 404/5xx and redirects
+  are visible and keep their real status/final URL.
+* Tool results carry text blocks only (no ``structuredContent``); explicit
+  ``status``/``url`` fields are still accepted for forward compatibility.
 
-Politeness is unchanged: the robots decision and the per-domain rate limit
-happen *before* this tier is called (the ladder's job), no auth/CAPTCHA bypass,
-and the browser presents its own truthful identity. All MCP calls are
-serialized with one lock: the server is stateful with a single page, so two
-concurrent fetches would race each other's navigation.
+This is NOT a stealth tier. Robots.txt is enforced by the ladder BEFORE this
+tier is called, no auth/CAPTCHA/WAF bypass is attempted, and without stealth
+403/WAF blocks are *more* likely, not fewer. All MCP calls are serialized with
+one lock: the server is stateful, so concurrent calls would race navigation.
 
 Config (env, no secrets): ``FMD_BROWSER_MCP_ENABLED`` (default ``1``),
-``FMD_BROWSER_MCP_COMMAND`` (default ``uvx``), ``FMD_BROWSER_MCP_ARGS``
-(default ``invisible-playwright-mcp==0.74.0`` — the version the
-2026-11-27 real-server matrix validated; upgrade deliberately).
-``STEALTHFOX_*`` and ``INVISIBLE_MCP_HOME`` env vars are passed through to
-the spawned server unchanged, plus the display/session vars a headed
-browser needs (``DISPLAY``, ``XAUTHORITY``, ``WAYLAND_DISPLAY``,
-``XDG_RUNTIME_DIR``, ``DBUS_SESSION_BUS_ADDRESS``). The default is headed
-everywhere: ``STEALTHFOX_HEADLESS=0`` in ``.env.example`` AND a spawn-time
-``setdefault("STEALTHFOX_HEADLESS", "0")`` so an unset variable cannot
-fall back to upstream's own headless=1; an explicit headless=1 without
-Xvfb fails a preflight naming the fix.
+``FMD_BROWSER_MCP_COMMAND`` (default ``npx``), ``FMD_BROWSER_MCP_ARGS``
+(default ``-y @playwright/mcp@latest``). ``PLAYWRIGHT_MCP_*`` variables and the
+display vars are passed through unchanged; ``STEALTHFOX_*`` /
+``INVISIBLE_MCP_*`` are ignored. Node.js 20+ is required by upstream.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
-import shutil
 import threading
 from dataclasses import dataclass
 from typing import Any
@@ -68,32 +61,17 @@ from fmd.net.policy import BrowserPolicy, NetworkGuard, classify_browser_error
 logger = logging.getLogger(__name__)
 
 #: Ladder tier name (recorded on every snapshot and failure entry).
-TIER_MCP_BROWSER = "invisible_playwright_mcp"
+TIER_MCP_BROWSER = "playwright_mcp"
 
-#: Causes the upstream contract expects for ``browser_open`` failures; used
-#: verbatim in the honest error string so the failure log stays scannable.
-_OPEN_FAILURE_PREFIX = "mcp_browser_"
+#: Defaults for the vanilla server over stdio. Env overrides win.
+_DEFAULT_COMMAND = "npx"
+_DEFAULT_ARGS = "-y @playwright/mcp@latest"
 
-#: The enumerated causes upstream documents for ``opened=false`` (0.74.0:
-#: profile_locked | no_display | missing_libraries | sandbox_blocked |
-#: launch_failed | downloading | download_failed). The text fallback scans
-#: for exactly these tokens; anything structured passes through verbatim.
-_OPEN_CAUSES = (
-    "profile_locked",
-    "no_display",
-    "missing_libraries",
-    "sandbox_blocked",
-    "launch_failed",
-    "downloading",
-    "download_failed",
-)
+#: Env var names passed through to the spawned server, unchanged. The stealth
+#: prefixes are deliberately gone: this tier has no stealth behaviour.
+_PASSTHROUGH_ENV_PREFIXES = ("PLAYWRIGHT_MCP_",)
 
-#: Env var names passed through to the spawned MCP server, unchanged.
-_PASSTHROUGH_ENV_PREFIXES = ("STEALTHFOX_", "INVISIBLE_MCP_")
-
-#: Display/session env vars a headed browser needs on top of the prefixes
-#: above. Without them a headed server loses DISPLAY and Firefox reports
-#: "no display" (2026-11-27 real-host finding #3).
+#: Display/session env vars a headed browser needs; passed when set.
 _DISPLAY_ENV_VARS = (
     "DISPLAY",
     "XAUTHORITY",
@@ -102,28 +80,27 @@ _DISPLAY_ENV_VARS = (
     "DBUS_SESSION_BUS_ADDRESS",
 )
 
-#: Upstream 0.74.0 answers ``browser_navigate`` with one sentence in the text
-#: blocks and in ``structuredContent.result``: "navigated to <url> (HTTP <n>)".
-#: Strict on purpose: the final URL (no spaces) and exactly a three-digit
-#: status; anything else falls through to the explicit-field shape below.
-_NAVIGATION_SENTENCE = re.compile(r"navigated to (?P<url>\S+) \(HTTP (?P<status>\d{3})\)")
+#: ``browser_navigate`` response lines (upstream response.ts renderTabMarkdown).
+_STATUS_LINE = re.compile(r"^-\s+HTTP status:\s*(\d{3})(?:\s+.*)?$", re.MULTILINE)
+_PAGE_URL_LINE = re.compile(r"^-\s+Page URL:\s*(\S+)\s*$", re.MULTILINE)
 
-#: Navigate wait strategies upstream accepts. The default waits for the
-#: network to settle before reading, so a JS-rendered page is not read as
-#: its static shell (2026-11-27 real-host finding: domcontentloaded returned
-#: the stale shell in 1 of 10 JS fetches).
-_WAIT_UNTIL_CHOICES = ("domcontentloaded", "load", "networkidle")
-_WAIT_UNTIL_DEFAULT = "networkidle"
+#: ``browser_evaluate`` puts its answer in a ``### Result`` section; later
+#: sections (Playwright code, Page, Snapshot) are not page content.
+_RESULT_SECTION = re.compile(r"^###\s+Result\s*\n(.*?)(?=^###\s|\Z)", re.MULTILINE | re.DOTALL)
+_SNAPSHOT_SECTION = re.compile(r"^###\s+Snapshot\s*\n(.*?)(?=^###\s|\Z)", re.MULTILINE | re.DOTALL)
+
+#: The whole-document HTML expression handed to ``browser_evaluate``.
+_HTML_EXPRESSION = "() => document.documentElement.outerHTML"
 
 
 @dataclass(frozen=True)
 class ToolAnswer:
     """The one shape of a tool call this module reasons about.
 
-    ``structured`` is the server's ``structuredContent`` (may be ``None``);
-    ``text`` is the concatenated text blocks (the fallback every tool provides).
-    Both the real SDK session and the test fakes produce this, so the parsing
-    below is exercised identically offline.
+    ``structured`` is the server's ``structuredContent`` (``None`` for the
+    vanilla server); ``text`` is the concatenated text blocks. Both the real
+    SDK session and the test fakes produce this, so parsing is exercised
+    identically offline.
     """
 
     structured: dict[str, Any] | None
@@ -151,34 +128,7 @@ def _passthrough_env() -> dict[str, str]:
         value = os.environ.get(key)
         if value:
             env[key] = value
-    # Runtime default for the spawned server (2026-11-27 real-host finding):
-    # upstream itself defaults to headless=1 when the variable is unset, and
-    # that needs Xvfb — it failed with mcp_browser_no_display on a headed
-    # host whose .env was simply absent. Make the documented default real:
-    # explicit host values win, unset means headed (STEALTHFOX_HEADLESS=0).
-    env.setdefault("STEALTHFOX_HEADLESS", "0")
     return env
-
-
-def _preflight_display() -> None:
-    """STEALTHFOX_HEADLESS=1 runs the browser under a virtual display.
-
-    Upstream headless still needs Xvfb; without it the server dies with a
-    bare browser error. Fail *before* spawning, with the actual fix. Only an
-    explicitly requested headless mode triggers this — the committed default
-    is headed (``STEALTHFOX_HEADLESS=0``), so tests and display-less hosts
-    that never opted in are unaffected.
-    """
-    raw = os.environ.get("STEALTHFOX_HEADLESS", "").strip().lower()
-    if raw not in {"1", "true", "yes", "on"}:
-        return
-    if shutil.which("Xvfb") is not None or shutil.which("xvfb-run") is not None:
-        return
-    raise TierUnavailable(
-        "browser MCP tier preflight: STEALTHFOX_HEADLESS=1 requires Xvfb and none "
-        "is installed. Install xvfb (e.g. `apt install xvfb`) or set "
-        "STEALTHFOX_HEADLESS=0 to run headed on the operator's display."
-    )
 
 
 def _structured_field(structured: dict[str, Any] | None, names: tuple[str, ...]) -> Any:
@@ -202,6 +152,24 @@ def _answer_field(answer: ToolAnswer, names: tuple[str, ...]) -> Any:
         if marker in lowered:
             return answer.text.split(marker, 1)[1].split("\n", 1)[0].strip()
     return None
+
+
+def _section(pattern: re.Pattern[str], text: str) -> str:
+    match = pattern.search(text)
+    return match.group(1).strip() if match else ""
+
+
+def _decode_result(raw: str) -> str:
+    """A string return from ``browser_evaluate`` is JSON-quoted upstream."""
+    stripped = raw.strip()
+    if stripped.startswith('"'):
+        try:
+            decoded = json.loads(stripped)
+        except (ValueError, TypeError):
+            return raw
+        if isinstance(decoded, str):
+            return decoded
+    return raw
 
 
 class RealMcpSession:
@@ -330,12 +298,13 @@ class RealMcpSession:
         )
 
 
-class InvisiblePlaywrightMCPFetcher:
-    """Third tier: the invisible-playwright-mcp server (stealth Firefox).
+class PlaywrightMCPFetcher:
+    """Third tier: Microsoft's vanilla Playwright MCP server (stdio).
 
     One server process per fetcher, one page, one navigation at a time (the
-    lock). ``fetch`` walks the contract: ``browser_open`` once, then
-    ``browser_navigate`` + ``browser_read_html(mode="full")`` for every GET.
+    lock). ``fetch`` walks the contract: ``browser_navigate`` starts the
+    browser lazily, then ``browser_evaluate`` reads the HTML (with a
+    ``browser_snapshot`` fallback). There is no ``browser_open``.
     """
 
     name = TIER_MCP_BROWSER
@@ -348,33 +317,24 @@ class InvisiblePlaywrightMCPFetcher:
         enabled: bool | None = None,
         session_factory: Any | None = None,
         call_timeout_s: float = 60.0,
-        wait_until: str | None = None,
         policy: BrowserPolicy | None = None,
         guard: NetworkGuard | None = None,
     ) -> None:
         self._enabled_override = enabled
-        self._command = command or os.environ.get("FMD_BROWSER_MCP_COMMAND", "uvx").strip() or "uvx"
+        self._command = (
+            command or os.environ.get("FMD_BROWSER_MCP_COMMAND", _DEFAULT_COMMAND).strip()
+        ) or _DEFAULT_COMMAND
         if args is not None:
             self._args = [str(part) for part in args]
         else:
-            raw_args = os.environ.get("FMD_BROWSER_MCP_ARGS", "invisible-playwright-mcp==0.74.0")
+            raw_args = os.environ.get("FMD_BROWSER_MCP_ARGS", _DEFAULT_ARGS)
             self._args = [part for part in str(raw_args).split() if part]
-        if wait_until is None:
-            wait_until = os.environ.get("FMD_BROWSER_MCP_WAIT_UNTIL", _WAIT_UNTIL_DEFAULT)
-        wait_until = str(wait_until).strip().lower()
-        if wait_until not in _WAIT_UNTIL_CHOICES:
-            raise TierUnavailable(
-                "browser MCP tier preflight: FMD_BROWSER_MCP_WAIT_UNTIL="
-                f"{wait_until!r} is not one of {'|'.join(_WAIT_UNTIL_CHOICES)}."
-            )
-        self._wait_until = wait_until
         self._session_factory = session_factory
         self._call_timeout_s = call_timeout_s
         self.policy = policy or BrowserPolicy.from_env()
         self.guard = guard
         self._lock = threading.Lock()
         self._session: Any | None = None
-        self._opened = False
 
     # ------------------------------------------------------------------ internals
     def _is_enabled(self) -> bool:
@@ -388,7 +348,6 @@ class InvisiblePlaywrightMCPFetcher:
         if self._session_factory is not None:
             self._session = self._session_factory()
             return self._session
-        _preflight_display()
         session = RealMcpSession(
             command=self._command, args=self._args, call_timeout_s=self._call_timeout_s
         )
@@ -397,8 +356,8 @@ class InvisiblePlaywrightMCPFetcher:
         except (FileNotFoundError, PermissionError) as exc:
             raise TierUnavailable(
                 f"browser MCP command not found: {self._command!r} "
-                f"({' '.join(self._args)}). Install invisible-playwright-mcp or set "
-                "FMD_BROWSER_MCP_COMMAND."
+                f"({' '.join(self._args)}). Install Node.js 20+ / set "
+                "FMD_BROWSER_MCP_COMMAND and FMD_BROWSER_MCP_ARGS."
             ) from exc
         self._session = session
         return session
@@ -406,11 +365,9 @@ class InvisiblePlaywrightMCPFetcher:
     def _call(self, name: str, arguments: dict[str, Any]) -> ToolAnswer:
         """One MCP tool call.
 
-        Transport failures raise (nothing usable came back). A *tool-level*
-        error (``isError=true``) is returned as-is so the caller can read its
-        ``structuredContent``: upstream reports ``browser_open`` refusals
-        exactly that way (``{opened: false, cause: no_display}``), and raising
-        here would throw the cause away before ``_ensure_browser_open`` sees it.
+        Transport failures raise (nothing usable came back). A tool-level
+        error (``isError=true``) is returned so the caller can decide how to
+        report it, instead of losing upstream's reason text.
         """
         try:
             answer = self._session.call_tool(name, arguments)
@@ -426,54 +383,11 @@ class InvisiblePlaywrightMCPFetcher:
 
     @staticmethod
     def _raise_tool_error(answer: ToolAnswer, name: str) -> None:
-        """Raise on a tool-level error for calls whose answers carry no
-        structured refusal worth preserving (navigate / read_html)."""
         if not answer.is_error:
             return
         raise BrowserNavigationError(
             classify_browser_error(answer.text), f"{name} refused: {answer.text[:200]}"
         )
-
-    @staticmethod
-    def _open_cause(answer: ToolAnswer) -> str:
-        """The upstream contract names a cause for every ``opened=false``.
-
-        Take it from ``structuredContent`` first (the real 0.74.0 error shape),
-        fall back to a known-cause scan of the text for older servers, and
-        keep the result a safe token — it becomes part of the failure-log
-        error string.
-        """
-        raw = _answer_field(answer, ("cause",))
-        cause = str(raw).strip() if raw is not None else ""
-        if not cause:
-            lowered = answer.text.lower()
-            cause = next((c for c in _OPEN_CAUSES if c in lowered), "unknown_cause")
-        safe = "".join(ch if (ch.isalnum() or ch == "_") else "_" for ch in cause)
-        return safe[:64] or "unknown_cause"
-
-    def _ensure_browser_open(self, url: str) -> FetchResult | None:
-        """Open the server's browser once; None means ready to navigate.
-
-        An ``opened=false`` answer — structured or ``isError`` — is never
-        retried silently: the caller gets an honest status-0 result naming the
-        cause, and the next fetch will attempt a fresh ``browser_open``.
-        """
-        if self._opened:
-            return None
-        answer = self._call("browser_open", {})
-        opened = _answer_field(answer, ("opened",))
-        if opened is False or (answer.is_error and opened is None):
-            # The real refusal shape (0.74.0) is isError=true with
-            # structuredContent {opened: false, cause: ...}: report the cause
-            # verbatim (mcp_browser_no_display etc.), never a generic error.
-            self._opened = False
-            return self._honest(url, 0, f"{_OPEN_FAILURE_PREFIX}{self._open_cause(answer)}")
-        if opened is not True:
-            # A malformed open answer is a server-side problem, not a page.
-            self._opened = False
-            return self._honest(url, 0, f"{_OPEN_FAILURE_PREFIX}bad_open_answer")
-        self._opened = True
-        return None
 
     def _honest(self, url: str, status: int, error: str, method: str = "GET") -> FetchResult:
         return FetchResult(
@@ -486,40 +400,54 @@ class InvisiblePlaywrightMCPFetcher:
         )
 
     @staticmethod
-    def _parse_navigation(answer: ToolAnswer, url: str) -> tuple[int, str]:
-        """Extract ``(status, final_url)`` from a ``browser_navigate`` answer.
+    def _parse_navigation(answer: ToolAnswer, url: str) -> tuple[int | None, str | None]:
+        """Return ``(status, final_url)`` from a vanilla navigate answer.
 
-        The pinned upstream (0.74.0) speaks a sentence — "navigated to <url>
-        (HTTP <status>)" — in the text blocks and under
-        ``structuredContent.result``; it carries no explicit status/url
-        fields. That sentence is parsed first. The older explicit-field shape
-        (``status:``/``url:`` keys) stays supported for backward
-        compatibility, and an answer that carries neither is the honest
-        browser error it always was.
+        Upstream publishes ``- Page URL:`` always and ``- HTTP status:`` only
+        for non-2xx responses. Neither is invented: a missing value comes back
+        as ``None`` and ``fetch`` reports an honest status-0 error. Explicit
+        fields (if a future server adds structuredContent) are accepted too.
         """
-        match = _NAVIGATION_SENTENCE.search(answer.text)
-        if match is None:
-            result_field = _structured_field(answer.structured, ("result",))
-            if isinstance(result_field, str):
-                match = _NAVIGATION_SENTENCE.search(result_field)
-        if match is not None and match.group("url").startswith(("http://", "https://")):
-            return int(match.group("status")), match.group("url")
-        status_raw = _answer_field(
-            answer, ("status", "http_status", "status_code", "httpstatuscode")
+        status_raw = _structured_field(answer.structured, ("status", "http_status", "status_code"))
+        if status_raw is None:
+            match = _STATUS_LINE.search(answer.text)
+            if match:
+                status_raw = match.group(1)
+        status: int | None = None
+        if status_raw is not None:
+            try:
+                status = int(str(status_raw).strip())
+            except (TypeError, ValueError):
+                status = None
+
+        final_raw = _structured_field(answer.structured, ("url", "final_url", "landed_url"))
+        if final_raw is None:
+            match = _PAGE_URL_LINE.search(answer.text)
+            if match:
+                final_raw = match.group(1)
+        final_url = (
+            final_raw
+            if isinstance(final_raw, str) and final_raw.startswith(("http://", "https://"))
+            else None
         )
-        final_url = _answer_field(answer, ("url", "final_url", "landed_url", "finalurl"))
-        if isinstance(final_url, str) and final_url.startswith(("http://", "https://")):
-            landed = final_url
+        return status, final_url
+
+    def _read_body(self) -> bytes:
+        """HTML via ``browser_evaluate``; accessibility text via snapshot."""
+        page = self._call("browser_evaluate", {"function": _HTML_EXPRESSION})
+        if not page.is_error:
+            html = _decode_result(_section(_RESULT_SECTION, page.text))
+            if html:
+                return html.encode("utf-8")
+            logger.warning("browser_evaluate returned no HTML; using browser_snapshot text")
         else:
-            landed = url
-        try:
-            status = int(str(status_raw).strip())
-        except (TypeError, ValueError):
-            raise BrowserNavigationError(
-                classify_browser_error(answer.text),
-                "navigate answer carries no parseable HTTP status",
-            ) from None
-        return status, landed
+            logger.warning(
+                "browser_evaluate failed; using browser_snapshot text: %s", page.text[:200]
+            )
+        snapshot = self._call("browser_snapshot", {})
+        self._raise_tool_error(snapshot, "browser_snapshot")
+        text = _section(_SNAPSHOT_SECTION, snapshot.text) or snapshot.text.strip()
+        return text.encode("utf-8")
 
     # ------------------------------------------------------------------ TierFetcher
     def fetch(self, request: FetchRequest) -> FetchResult:
@@ -536,45 +464,29 @@ class InvisiblePlaywrightMCPFetcher:
             raise TierUnavailable("browser MCP tier is disabled (FMD_BROWSER_MCP_ENABLED=0).")
         if self.guard is not None:
             self.guard.check()
-        # The server is stateful with exactly one page: serialize every call.
+        # The server is stateful: serialize every call. The session starts on
+        # first use (no browser_open exists in the vanilla contract).
         with self._lock:
-            try:
-                self._get_session()
-            except (ModuleNotFoundError, FileNotFoundError, PermissionError):
-                raise
-            except TierUnavailable:
-                raise
-            not_ready = self._ensure_browser_open(request.url)
-            if not_ready is not None:
-                return not_ready
-            try:
-                navigate = self._call(
-                    "browser_navigate",
-                    {"url": request.url, "wait_until": self._wait_until},
-                )
-                self._raise_tool_error(navigate, "browser_navigate")
-            except BrowserNavigationError:
-                if self._wait_until != "networkidle":
-                    raise
-                # One bounded fallback: networkidle can time out on a page
-                # with a live beacon (or the navigation can error while
-                # waiting). Retry ONCE with domcontentloaded and read what
-                # rendered — an explicit, logged degradation, never a
-                # silently swallowed error over a known-stale shell.
-                logger.warning(
-                    "browser_navigate wait_until=networkidle failed for %s; "
-                    "falling back once to domcontentloaded",
-                    request.url,
-                )
-                navigate = self._call(
-                    "browser_navigate",
-                    {"url": request.url, "wait_until": "domcontentloaded"},
-                )
-                self._raise_tool_error(navigate, "browser_navigate")
+            self._get_session()
+            navigate = self._call("browser_navigate", {"url": request.url})
+            self._raise_tool_error(navigate, "browser_navigate")
             status, final_url = self._parse_navigation(navigate, request.url)
-            page = self._call("browser_read_html", {"mode": "full"})
-            self._raise_tool_error(page, "browser_read_html")
-            body = page.text.encode("utf-8")
+            if status is None:
+                return self._honest(
+                    request.url,
+                    0,
+                    "mcp_browser_no_http_status: browser_navigate published no "
+                    "HTTP status (vanilla Playwright MCP reports only non-2xx)",
+                    method,
+                )
+            if final_url is None:
+                return self._honest(
+                    request.url,
+                    0,
+                    "mcp_browser_no_final_url: browser_navigate published no Page URL",
+                    method,
+                )
+            body = self._read_body()
         if self.policy.max_page_bytes and len(body) > self.policy.max_page_bytes:
             raise BrowserNavigationError(
                 classify_browser_error("page too large"),
@@ -597,7 +509,6 @@ class InvisiblePlaywrightMCPFetcher:
         with self._lock:
             session = self._session
             self._session = None
-            self._opened = False
         if session is None:
             return
         closer = getattr(session, "close", None)

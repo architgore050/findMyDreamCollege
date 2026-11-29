@@ -17,9 +17,9 @@ dependencies = [
 
 [project.optional-dependencies]
 # Heavy, workstream-owned dependencies. Never installed in the base image (brief §21).
-# The stealth browser tier is the external invisible-playwright-mcp server
-# (spawned over stdio), driven by the official `mcp` SDK below — no in-process
-# browser engine is a Python dependency anymore.
+# The browser tier is the external vanilla @playwright/mcp server (spawned
+# over stdio), driven by the official `mcp` SDK below — no in-process browser
+# engine is a Python dependency anymore.
 crawl = [
     "scrapy>=2.11,<3",
     "curl_cffi>=0.7,<1",
