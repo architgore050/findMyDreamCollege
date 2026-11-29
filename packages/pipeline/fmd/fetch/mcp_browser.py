@@ -20,10 +20,14 @@ Tool contract (verified against the upstream README and the published
 * ``browser_navigate`` reports the landed page as ``### Page`` lines:
   ``- Page URL: <final-url>`` and, **only for non-2xx responses**,
   ``- HTTP status: <code> <reason>``. A successful 2xx navigation carries no
-  status line. Because upstream does not publish the 200 here, this tier
-  NEVER claims 200: when no status is parseable it returns an honest status-0
-  result with the reason ``mcp_browser_no_http_status``. 404/5xx and redirects
-  are visible and keep their real status/final URL.
+  status line there. The REAL status is therefore read from the upstream
+  network ledger: ``browser_network_requests({"static": true})`` (``static``
+  defaults to false, which hides a successful document request) answers a
+  ``### Result`` list of ``N. [GET] <url> => [<status>] <reason>`` lines. The
+  document entry matching the requested or final URL supplies the status and
+  final URL, including a 2xx status — never an invented 200. If no matching
+  entry exists (empty/failed ledger), 2xx is NOT assumed: the tier returns an
+  honest status-0 result with reason ``mcp_browser_no_http_status``.
 * Tool results carry text blocks only (no ``structuredContent``); explicit
   ``status``/``url`` fields are still accepted for forward compatibility.
 
@@ -88,6 +92,19 @@ _PAGE_URL_LINE = re.compile(r"^-\s+Page URL:\s*(\S+)\s*$", re.MULTILINE)
 #: sections (Playwright code, Page, Snapshot) are not page content.
 _RESULT_SECTION = re.compile(r"^###\s+Result\s*\n(.*?)(?=^###\s|\Z)", re.MULTILINE | re.DOTALL)
 _SNAPSHOT_SECTION = re.compile(r"^###\s+Snapshot\s*\n(.*?)(?=^###\s|\Z)", re.MULTILINE | re.DOTALL)
+
+#: ``browser_network_requests`` (upstream network.ts renderRequestLine) prints
+#: ``N. [METHOD] <url> => [<status>] <reason>`` in a ``### Result`` section.
+#: ``[FAILED]`` entries carry no usable status and are ignored.
+_NETWORK_LINE = re.compile(
+    r"^\d+\.\s+\[(?P<method>[A-Z]+)\]\s+(?P<url>\S+)\s+=>\s+"
+    r"\[(?P<status>\d{3}|FAILED)\](?:\s+.*)?$",
+    re.MULTILINE,
+)
+
+#: Upstream hides successful non-fetch resources (the document!) unless
+#: ``static`` is true, so the ledger call must opt in explicitly.
+_NETWORK_REQUESTS_ARGS = {"static": True}
 
 #: The whole-document HTML expression handed to ``browser_evaluate``.
 _HTML_EXPRESSION = "() => document.documentElement.outerHTML"
@@ -170,6 +187,43 @@ def _decode_result(raw: str) -> str:
         if isinstance(decoded, str):
             return decoded
     return raw
+
+
+def _url_key(url: str) -> str:
+    """Comparison key: ignore fragment/query punctuation and trailing slash."""
+    return url.split("#", 1)[0].split("?", 1)[0].rstrip("/")
+
+
+def _parse_network_ledger(answer: ToolAnswer) -> list[tuple[str, int]]:
+    """``(url, real status)`` pairs from a ``browser_network_requests`` answer."""
+    if answer.is_error:
+        return []
+    entries: list[tuple[str, int]] = []
+    for match in _NETWORK_LINE.finditer(_section(_RESULT_SECTION, answer.text)):
+        raw_status = match.group("status")
+        if not raw_status.isdigit():
+            continue  # [FAILED] carries no status; never invent one
+        entries.append((match.group("url"), int(raw_status)))
+    return entries
+
+
+def _document_in_ledger(
+    entries: list[tuple[str, int]], requested_url: str, final_url: str | None
+) -> tuple[str, int] | None:
+    """Find the document/main-frame request, preferring the landed page.
+
+    Redirect chains list a 3xx for the requested URL and a final entry for the
+    landing URL; preferring the latter keeps final_url honest. The last match
+    wins because repeated navigations can list the same URL more than once.
+    """
+    for target in (final_url, requested_url):
+        if not target:
+            continue
+        key = _url_key(target)
+        matches = [entry for entry in entries if _url_key(entry[0]) == key]
+        if matches:
+            return matches[-1]
+    return None
 
 
 class RealMcpSession:
@@ -471,19 +525,33 @@ class PlaywrightMCPFetcher:
             navigate = self._call("browser_navigate", {"url": request.url})
             self._raise_tool_error(navigate, "browser_navigate")
             status, final_url = self._parse_navigation(navigate, request.url)
+            # Vanilla omits the HTTP status for 2xx in the navigate text. The
+            # upstream network ledger is the authoritative source for the
+            # document response; static=true is required to see it.
+            ledger = self._call("browser_network_requests", dict(_NETWORK_REQUESTS_ARGS))
+            if ledger.is_error:
+                logger.warning(
+                    "browser_network_requests failed for %s: %s", request.url, ledger.text[:200]
+                )
+            document = _document_in_ledger(_parse_network_ledger(ledger), request.url, final_url)
+            if document is not None:
+                ledger_url, ledger_status = document
+                status = ledger_status
+                final_url = final_url or ledger_url
             if status is None:
                 return self._honest(
                     request.url,
                     0,
-                    "mcp_browser_no_http_status: browser_navigate published no "
-                    "HTTP status (vanilla Playwright MCP reports only non-2xx)",
+                    "mcp_browser_no_http_status: neither browser_navigate nor "
+                    "browser_network_requests published a status for the document",
                     method,
                 )
             if final_url is None:
                 return self._honest(
                     request.url,
                     0,
-                    "mcp_browser_no_final_url: browser_navigate published no Page URL",
+                    "mcp_browser_no_final_url: neither navigate nor the network "
+                    "ledger published the document URL",
                     method,
                 )
             body = self._read_body()

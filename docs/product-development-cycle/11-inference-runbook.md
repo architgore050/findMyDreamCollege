@@ -1593,9 +1593,11 @@ still enforced by our ladder before this tier runs, and no auth/CAPTCHA/WAF
 bypass is attempted. The response to a block is the registry knobs
 `config/acquire.yaml` → `web_politeness` (`FMD_DEFAULT_RPS` /
 `FMD_MAX_PAGES_PER_DOMAIN_PER_DAY`, both env-overridable): lower the rate/cap
-or drop the domain. Vanilla publishes no HTTP status for 2xx navigations, so
-those fetches are recorded as an honest status-0 (`mcp_browser_no_http_status`)
-instead of a fabricated 200.
+or drop the domain. Vanilla navigate text omits the HTTP status for 2xx, so
+the tier reads it from `browser_network_requests({"static": true})` (the
+document request matching the URL); only when that ledger has no entry is the
+fetch recorded as an honest status-0 (`mcp_browser_no_http_status`) instead of
+a fabricated 200.
 
 ### Order of operations (host venv)
 

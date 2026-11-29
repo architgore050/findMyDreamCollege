@@ -58,12 +58,20 @@ before the tier is called, and no auth/CAPTCHA/WAF bypass is attempted.
   `wait_until` in vanilla); `browser_read_html(mode="full")` →
   `browser_evaluate(function="() => document.documentElement.outerHTML")`,
   with `browser_snapshot` as the text fallback; `browser_close` is owned by
-  the session shutdown. The tier name is `playwright_mcp`.
+  the session shutdown. `browser_network_requests({"static": true})` supplies
+  the REAL document HTTP status (vanilla navigate text omits it for 2xx;
+  `static` defaults to false and hides a successful document). The tier name
+  is `playwright_mcp`.
 - Navigate response (verified in upstream `response.ts`): a `### Page` section
   with `- Page URL: <final-url>` and **`- HTTP status: <code> ...` only for
-  non-2xx responses**. A 2xx navigate therefore publishes no status: the tier
-  returns an **honest status-0 result** (`mcp_browser_no_http_status`) instead
-  of claiming 200. Non-2xx statuses and final URLs (redirects, login walls)
+  non-2xx responses**. For every navigation the tier reads the upstream
+  network ledger (`network.ts` `renderRequestLine`): `### Result` lines shaped
+  `N. [GET] <url> => [<status>] <reason>`. The document entry matching the
+  requested or final URL supplies the REAL status (including 200) and final
+  URL, preferring the landed entry in a redirect chain. Only when no matching
+  entry exists (empty, `[FAILED]`, or tool error) does the tier return an
+  **honest status-0 result** (`mcp_browser_no_http_status`) instead of
+  inventing 200. Non-2xx statuses and final URLs (redirects, login walls)
   are parsed and kept. Tool results carry text blocks only (no
   `structuredContent`); explicit `status`/`url` fields are accepted if a
   future server adds them.
@@ -88,7 +96,8 @@ before the tier is called, and no auth/CAPTCHA/WAF bypass is attempted.
   (tools/options), the published npm tarball
   <https://registry.npmjs.org/@playwright/mcp/-/mcp-0.0.86.tgz> and its
   `playwright-core` bundle (`response.ts` / `navigate.ts` / `evaluate.ts`
-  sections) for the response shapes. Opt-in real-server contract tests
+  sections; `network.ts` for the ledger line shape) for the response shapes.
+  Opt-in real-server contract tests
   (`FMD_MCP_INTEGRATION=1`, `FMD_FIRECRAWL_INTEGRATION=1`; skipped offline)
   replay a localhost-only origin so upgrades fail loudly on wire drift.
   Committed wire fixtures live in `packages/pipeline/tests/fixtures/mcp/`.

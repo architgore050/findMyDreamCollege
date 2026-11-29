@@ -108,19 +108,20 @@ def _real_fetcher() -> PlaywrightMCPFetcher:
 
 @pytest.mark.skipif(not _flag("FMD_MCP_INTEGRATION"), reason="opt-in: set FMD_MCP_INTEGRATION=1")
 def test_real_mcp_server_navigate_contract() -> None:
-    """Upstream publishes no HTTP status for 2xx: the tier must report that
-    honestly, while a real 404 keeps its status and body."""
+    """Upstream publishes no HTTP status for 2xx in navigate text; the real
+    status comes from browser_network_requests. A real 404 keeps its status
+    and body."""
     pytest.importorskip("mcp", reason="the official mcp SDK (crawl extra) is not installed")
     with _Origin() as origin:
         fetcher = _real_fetcher()
         try:
             healthy = fetcher.fetch(FetchRequest(url=origin.url("/ok")))
-            assert healthy.status == 0
-            assert healthy.error is not None and "mcp_browser_no_http_status" in healthy.error
+            assert healthy.status == 200 and healthy.ok
+            assert b"ok page" in healthy.body
 
             redirected = fetcher.fetch(FetchRequest(url=origin.url("/redirect")))
-            assert redirected.status == 0
-            assert redirected.error is not None and "mcp_browser_no_http_status" in redirected.error
+            assert redirected.status == 200
+            assert redirected.final_url == origin.url("/ok")
 
             missing = fetcher.fetch(FetchRequest(url=origin.url("/missing")))
             assert missing.status == 404 and missing.terminal

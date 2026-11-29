@@ -38,9 +38,11 @@ enforced in code, and `allow_fallback: false` for `verdict_live`.
     `browser_navigate` (there is no `browser_open`). It is **not stealth**:
     expect *more* 403/WAF blocks, and never evade one. `PLAYWRIGHT_MCP_*`
     variables (e.g. `HEADLESS=1`) and the display vars are passed through;
-    `STEALTHFOX_*` / `INVISIBLE_MCP_*` are ignored. Vanilla publishes no HTTP
-    status for 2xx, so those fetches return an honest status-0
-    (`mcp_browser_no_http_status`); a real 404/5xx keeps its status.
+    `STEALTHFOX_*` / `INVISIBLE_MCP_*` are ignored. Vanilla navigate text omits
+    the status for 2xx; the tier reads the real document status from
+    `browser_network_requests({"static": true})`. Only an empty/failed ledger
+    yields an honest status-0 (`mcp_browser_no_http_status`); a real 404/5xx
+    keeps its status.
 - `.env`: keep `FMD_BROWSER_MCP_ENABLED=1`, set `FIRECRAWL_LOCAL_ENABLED=1`
   once the local server is up, `SEARXNG_URL=http://127.0.0.1:8888`
   (see `.env.example`). No API keys — none of these services take one.
@@ -146,7 +148,7 @@ run is fewer guessed-URL 404s (leads replace guesses) and fewer
 | `MAP UNAVAILABLE` | `FIRECRAWL_LOCAL_ENABLED=0` or server down; `scripts/firecrawl_local.sh start` |
 | `SEARCH FAILED (SearxngUnavailable)` | upstream engines rate-limited; retry later or add engines in `infra/searxng/settings.yml` |
 | `MAP FAILED (… cloud_handoff_forbidden)` | server started without `FIRECRAWL_CLOUD=off`; restart via the script |
-| `FETCH FAILED … mcp_browser_no_http_status` | vanilla navigate published no HTTP status (normal for 2xx); honest status-0, never a fabricated 200 — use another tier for that page |
+| `FETCH FAILED … mcp_browser_no_http_status` | neither navigate nor the network ledger published a document status; honest status-0, never a fabricated 200 — use another tier for that page |
 | `FETCH FAILED … playwright_mcp` / `TierUnavailable` | `npx`/Node.js 20+ or the `mcp` SDK missing; check `FMD_BROWSER_MCP_COMMAND` / `FMD_BROWSER_MCP_ARGS` and `uv sync --all-extras` |
 | `FETCH FAILED … target_blocked` | likely WAF/IP block (more likely without stealth); lower `FMD_DEFAULT_RPS` / `FMD_MAX_PAGES_PER_DOMAIN_PER_DAY` or drop the domain — never evade; the ladder escalates or quarantines |
 | `MAP FAILED (target_blocked)` | the site blocked the mapping request; retry later or map a narrower domain |

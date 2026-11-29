@@ -104,6 +104,34 @@ def navigate_error(text: str) -> ToolAnswer:
     return ToolAnswer(structured=None, text=f"### Error\n{text}", is_error=True)
 
 
+def network_ok(url: str, status: int = 200, *, method: str = "GET") -> ToolAnswer:
+    """Real ``browser_network_requests`` shape (network.ts renderRequestLine)."""
+    reason = {
+        200: "OK",
+        302: "Found",
+        401: "Unauthorized",
+        404: "Not Found",
+        503: "Service Unavailable",
+    }.get(status, "Status")
+    return ToolAnswer(
+        structured=None, text=f"### Result\n1. [{method}] {url} => [{status}] {reason}"
+    )
+
+
+def network_entries(*lines: str) -> ToolAnswer:
+    """A multi-line network ledger (e.g. a redirect chain)."""
+    return ToolAnswer(structured=None, text="### Result\n" + "\n".join(lines))
+
+
+def network_empty() -> ToolAnswer:
+    """An empty ledger: no document status is available."""
+    return ToolAnswer(structured=None, text="### Result\n\n### Page\n- Page URL: unknown")
+
+
+def network_error() -> ToolAnswer:
+    return ToolAnswer(structured=None, text="### Error\nnetwork ledger unavailable", is_error=True)
+
+
 def evaluate_html(html: str) -> ToolAnswer:
     """Vanilla evaluate shape: a JSON-quoted string in the Result section."""
     return ToolAnswer(
@@ -155,16 +183,28 @@ def test_command_and_args_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None
 # ------------------------------------------------------------------- call order + shape
 
 
-def test_fetch_call_order_is_navigate_then_evaluate() -> None:
+def test_fetch_call_order_is_navigate_ledger_then_evaluate() -> None:
     url = "https://college.ac.in/page"
-    session = FakeSession([navigate_ok(url, 404), evaluate_html("<html><body>hello</body></html>")])
+    session = FakeSession(
+        [
+            navigate_ok(url, 404),
+            network_ok(url, 404),
+            evaluate_html("<html><body>hello</body></html>"),
+        ]
+    )
     fetcher = make_fetcher(session)
 
     result = fetcher.fetch(FetchRequest(url=url))
 
-    assert [name for name, _ in session.calls] == ["browser_navigate", "browser_evaluate"]
+    assert [name for name, _ in session.calls] == [
+        "browser_navigate",
+        "browser_network_requests",
+        "browser_evaluate",
+    ]
     assert session.calls[0] == ("browser_navigate", {"url": url})
-    assert session.calls[1] == (
+    # static=true is required: upstream hides a successful document otherwise.
+    assert session.calls[1] == ("browser_network_requests", {"static": True})
+    assert session.calls[2] == (
         "browser_evaluate",
         {"function": "() => document.documentElement.outerHTML"},
     )
@@ -174,14 +214,20 @@ def test_fetch_call_order_is_navigate_then_evaluate() -> None:
     assert result.fetcher_tier == TIER_MCP_BROWSER
     assert result.method == "GET"
     # No browser_open in the vanilla contract; every fetch navigates.
-    session.script = [navigate_ok(url, 404), evaluate_html("<html>2</html>")]
+    session.script = [navigate_ok(url, 404), network_ok(url, 404), evaluate_html("<html>2</html>")]
     fetcher.fetch(FetchRequest(url=url))
-    assert [name for name, _ in session.calls][2:] == ["browser_navigate", "browser_evaluate"]
+    assert [name for name, _ in session.calls][3:] == [
+        "browser_navigate",
+        "browser_network_requests",
+        "browser_evaluate",
+    ]
 
 
 def test_non_2xx_status_and_final_url_are_parsed_from_page_lines() -> None:
     url = "https://college.ac.in/missing"
-    session = FakeSession([navigate_ok(url, 404), evaluate_html("<html></html>")])
+    session = FakeSession(
+        [navigate_ok(url, 404), network_ok(url, 404), evaluate_html("<html></html>")]
+    )
     fetcher = make_fetcher(session)
 
     result = fetcher.fetch(FetchRequest(url=url))
@@ -195,7 +241,14 @@ def test_login_wall_redirect_keeps_the_final_url() -> None:
     requested = "https://college.ac.in/private"
     landed = "https://college.ac.in/login"
     session = FakeSession(
-        [navigate_ok(requested, 401, landed), evaluate_html("<html>login</html>")]
+        [
+            navigate_ok(requested, 401, landed),
+            network_entries(
+                f"1. [GET] {requested} => [302] Found",
+                f"2. [GET] {landed} => [401] Unauthorized",
+            ),
+            evaluate_html("<html>login</html>"),
+        ]
     )
     fetcher = make_fetcher(session)
 
@@ -214,7 +267,13 @@ def test_explicit_structured_fields_are_accepted_for_forward_compatibility() -> 
         structured={"status": 503, "final_url": "https://college.ac.in/maintenance"},
         text="unstructured noise",
     )
-    session = FakeSession([answer, evaluate_html("<html>down</html>")])
+    session = FakeSession(
+        [
+            answer,
+            network_ok("https://college.ac.in/maintenance", 503),
+            evaluate_html("<html>down</html>"),
+        ]
+    )
     fetcher = make_fetcher(session)
 
     result = fetcher.fetch(FetchRequest(url=url))
@@ -226,12 +285,12 @@ def test_explicit_structured_fields_are_accepted_for_forward_compatibility() -> 
 # ------------------------------------------------------------------- honesty: no invented 200
 
 
-def test_2xx_navigate_fixture_has_no_status_and_is_an_honest_status_zero() -> None:
-    """The real vanilla 2xx shape: Page URL but NO HTTP status line. The tier
-    must not claim 200; it returns a status-0 result naming the reason."""
+def test_2xx_fixture_with_empty_ledger_is_an_honest_status_zero() -> None:
+    """The real vanilla 2xx navigate shape has no status line; when the
+    network ledger has no matching entry, 200 must NOT be invented."""
     fixture = mcp_fixture("navigate_real_answer_200.json")
     url = str(fixture["requested_url"])
-    session = FakeSession([answer_from_fixture(fixture)])
+    session = FakeSession([answer_from_fixture(fixture), network_empty()])
     fetcher = make_fetcher(session)
 
     result = fetcher.fetch(FetchRequest(url=url))
@@ -240,12 +299,42 @@ def test_2xx_navigate_fixture_has_no_status_and_is_an_honest_status_zero() -> No
     assert not result.ok
     assert result.error is not None and "mcp_browser_no_http_status" in result.error
     assert result.body == b""
-    assert [name for name, _ in session.calls] == ["browser_navigate"]
+    assert [name for name, _ in session.calls] == ["browser_navigate", "browser_network_requests"]
+
+
+def test_2xx_fixture_with_failed_ledger_entry_is_honest_too() -> None:
+    url = "https://college.ac.in/page"
+    session = FakeSession(
+        [
+            navigate_ok(url),
+            network_entries(f"1. [GET] {url} => [FAILED] net::ERR_CONNECTION_RESET"),
+        ]
+    )
+    fetcher = make_fetcher(session)
+
+    result = fetcher.fetch(FetchRequest(url=url))
+
+    assert result.status == 0
+    assert result.error is not None and "mcp_browser_no_http_status" in result.error
+
+
+def test_network_tool_error_is_not_turned_into_200() -> None:
+    url = "https://college.ac.in/page"
+    session = FakeSession([navigate_ok(url), network_error()])
+    fetcher = make_fetcher(session)
+
+    result = fetcher.fetch(FetchRequest(url=url))
+
+    assert result.status == 0
+    assert result.error is not None and "mcp_browser_no_http_status" in result.error
 
 
 def test_missing_page_url_is_honest_too() -> None:
     session = FakeSession(
-        [ToolAnswer(structured=None, text="### Page\n- HTTP status: 404 Not Found")]
+        [
+            ToolAnswer(structured=None, text="### Page\n- HTTP status: 404 Not Found"),
+            network_empty(),
+        ]
     )
     fetcher = make_fetcher(session)
 
@@ -258,7 +347,13 @@ def test_missing_page_url_is_honest_too() -> None:
 def test_non_2xx_fixture_keeps_404_terminal() -> None:
     fixture = mcp_fixture("navigate_real_answer_404.json")
     url = str(fixture["requested_url"])
-    session = FakeSession([answer_from_fixture(fixture), evaluate_html("<html>gone</html>")])
+    session = FakeSession(
+        [
+            answer_from_fixture(fixture),
+            network_ok(url, 404),
+            evaluate_html("<html>gone</html>"),
+        ]
+    )
     fetcher = make_fetcher(session)
 
     result = fetcher.fetch(FetchRequest(url=url))
@@ -271,13 +366,86 @@ def test_non_2xx_fixture_keeps_404_terminal() -> None:
 def test_login_wall_fixture_reports_the_landing_url() -> None:
     fixture = mcp_fixture("navigate_real_answer_login_wall.json")
     requested = str(fixture["requested_url"])
-    session = FakeSession([answer_from_fixture(fixture), evaluate_html("<html>login</html>")])
+    session = FakeSession(
+        [
+            answer_from_fixture(fixture),
+            network_ok("http://127.0.0.1:18765/login", 401),
+            evaluate_html("<html>login</html>"),
+        ]
+    )
     fetcher = make_fetcher(session)
 
     result = fetcher.fetch(FetchRequest(url=requested))
 
     assert result.status == 401
     assert result.final_url == "http://127.0.0.1:18765/login"
+
+
+# ------------------------------------------------------------------- network ledger status
+
+
+def test_2xx_status_is_derived_from_network_ledger() -> None:
+    """A 2xx navigate publishes no status, but the document ledger does."""
+    url = "https://college.ac.in/ok"
+    session = FakeSession(
+        [navigate_ok(url), network_ok(url, 200), evaluate_html("<html>ok page</html>")]
+    )
+    fetcher = make_fetcher(session)
+
+    result = fetcher.fetch(FetchRequest(url=url))
+
+    assert result.status == 200
+    assert result.ok
+    assert result.final_url == url
+    assert result.body == b"<html>ok page</html>"
+
+
+def test_redirect_chain_uses_the_final_document_entry() -> None:
+    requested = "https://college.ac.in/redirect"
+    landed = "https://college.ac.in/ok"
+    session = FakeSession(
+        [
+            navigate_ok(requested, final_url=landed),
+            network_entries(
+                f"1. [GET] {requested} => [302] Found",
+                f"2. [GET] {landed} => [200] OK",
+            ),
+            evaluate_html("<html>landed</html>"),
+        ]
+    )
+    fetcher = make_fetcher(session)
+
+    result = fetcher.fetch(FetchRequest(url=requested))
+
+    assert result.status == 200
+    assert result.final_url == landed
+    assert result.body == b"<html>landed</html>"
+
+
+def test_ledger_url_supplies_final_url_when_navigate_has_no_page_url() -> None:
+    url = "https://college.ac.in/ok"
+    navigate = ToolAnswer(structured=None, text="### Page\n- Page Title: ok")
+    session = FakeSession([navigate, network_ok(url, 200), evaluate_html("<html>ok</html>")])
+    fetcher = make_fetcher(session)
+
+    result = fetcher.fetch(FetchRequest(url=url))
+
+    assert result.status == 200
+    assert result.final_url == url
+
+
+def test_ledger_status_wins_over_the_navigate_status_line() -> None:
+    """The ledger is the authoritative document response, not the text line."""
+    url = "https://college.ac.in/gone"
+    session = FakeSession(
+        [navigate_ok(url, 404), network_ok(url, 410), evaluate_html("<html>x</html>")]
+    )
+    fetcher = make_fetcher(session)
+
+    result = fetcher.fetch(FetchRequest(url=url))
+
+    assert result.status == 410
+    assert result.terminal
 
 
 # ------------------------------------------------------------------- HTML / snapshot fallback
@@ -288,7 +456,9 @@ def test_evaluate_fixture_extracts_only_the_result_section() -> None:
     never leak into the published body."""
     fixture = mcp_fixture("evaluate_real_answer.json")
     url = "http://127.0.0.1:18765/ok"
-    session = FakeSession([navigate_ok(url, 404), answer_from_fixture(fixture)])
+    session = FakeSession(
+        [navigate_ok(url, 404), network_ok(url, 404), answer_from_fixture(fixture)]
+    )
     fetcher = make_fetcher(session)
 
     result = fetcher.fetch(FetchRequest(url=url))
@@ -303,6 +473,7 @@ def test_evaluate_error_falls_back_once_to_snapshot() -> None:
     session = FakeSession(
         [
             navigate_ok(url, 404),
+            network_ok(url, 404),
             ToolAnswer(structured=None, text="### Error\nrefused", is_error=True),
             snapshot_text("- generic [ref=e1]: accessibility text"),
         ]
@@ -313,6 +484,7 @@ def test_evaluate_error_falls_back_once_to_snapshot() -> None:
 
     assert [name for name, _ in session.calls] == [
         "browser_navigate",
+        "browser_network_requests",
         "browser_evaluate",
         "browser_snapshot",
     ]
@@ -324,6 +496,7 @@ def test_evaluate_empty_result_falls_back_to_snapshot() -> None:
     session = FakeSession(
         [
             navigate_ok(url, 404),
+            network_ok(url, 404),
             ToolAnswer(structured=None, text="### Result\n\n### Page\n- Page URL: x"),
             snapshot_text("- text: fallback"),
         ]
@@ -340,6 +513,7 @@ def test_snapshot_error_raises_browser_navigation_error() -> None:
     session = FakeSession(
         [
             navigate_ok(url, 404),
+            network_ok(url, 404),
             ToolAnswer(structured=None, text="### Error\nrefused", is_error=True),
             navigate_error("snapshot unavailable"),
         ]
@@ -403,21 +577,25 @@ def test_missing_command_raises_tier_unavailable() -> None:
 
 def test_close_terminates_the_session_and_next_fetch_reopens() -> None:
     url = "https://college.ac.in/page"
-    session = FakeSession([navigate_ok(url, 404), evaluate_html("<html>a</html>")])
+    session = FakeSession(
+        [navigate_ok(url, 404), network_ok(url, 404), evaluate_html("<html>a</html>")]
+    )
     fetcher = make_fetcher(session)
     fetcher.fetch(FetchRequest(url=url))
 
     fetcher.close()
     assert session.closed
 
-    session.script = [navigate_ok(url, 404), evaluate_html("<html>b</html>")]
+    session.script = [navigate_ok(url, 404), network_ok(url, 404), evaluate_html("<html>b</html>")]
     result = fetcher.fetch(FetchRequest(url=url))
     assert result.status == 404
     assert result.body == b"<html>b</html>"
     assert [name for name, _ in session.calls] == [
         "browser_navigate",
+        "browser_network_requests",
         "browser_evaluate",
         "browser_navigate",
+        "browser_network_requests",
         "browser_evaluate",
     ]
 
@@ -431,8 +609,10 @@ def test_lock_serializes_concurrent_fetches() -> None:
     fetcher = make_fetcher(session)
     session.script = [
         navigate_ok(url, 404),
+        network_ok(url, 404),
         evaluate_html("<html>1</html>"),
         navigate_ok(url, 404),
+        network_ok(url, 404),
         evaluate_html("<html>2</html>"),
     ]
 
@@ -448,8 +628,10 @@ def test_lock_serializes_concurrent_fetches() -> None:
     assert session.max_active == 1, "the stateful one-page server must never see concurrent calls"
     assert [name for name, _ in session.calls] == [
         "browser_navigate",
+        "browser_network_requests",
         "browser_evaluate",
         "browser_navigate",
+        "browser_network_requests",
         "browser_evaluate",
     ]
 
@@ -466,11 +648,13 @@ def test_stdio_fake_server_roundtrip_proves_the_spawn_wire_path() -> None:
         call_timeout_s=30.0,
     )
     try:
-        # The fake's 2xx has no HTTP status line, exactly like upstream:
-        # the honest status-0 result must survive the SDK/wire roundtrip.
+        # The fake's 2xx navigate has no status line, exactly like upstream;
+        # the ledger's document 200 must survive the real SDK/wire roundtrip.
         healthy = fetcher.fetch(FetchRequest(url=url))
-        assert healthy.status == 0
-        assert healthy.error is not None and "mcp_browser_no_http_status" in healthy.error
+        assert healthy.status == 200
+        assert healthy.ok
+        assert healthy.error is None
+        assert f"fake page for {url}".encode() in healthy.body
 
         missing = fetcher.fetch(FetchRequest(url=url + "/missing"))
         assert missing.status == 404

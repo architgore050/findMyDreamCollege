@@ -8,6 +8,8 @@ content driven by the URL, in the REAL upstream text shapes:
 
 * ``browser_navigate`` — ``### Page`` + ``- Page URL:`` and an ``- HTTP status:``
   line ONLY for non-2xx (vanilla reports no status for 2xx).
+* ``browser_network_requests`` — ``### Result`` with
+  ``1. [GET] <url> => [<status>] <reason>`` (the document status source).
 * ``browser_evaluate`` — a JSON-quoted HTML string under ``### Result``.
 * ``browser_snapshot`` — an accessibility tree under ``### Snapshot``.
 """
@@ -24,6 +26,18 @@ TOOLS = [
     {
         "name": "browser_navigate",
         "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}}},
+    },
+    {
+        "name": "browser_network_requests",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "static": {"type": "boolean", "default": False},
+                "filter": {"type": "string"},
+                "all": {"type": "boolean"},
+                "filename": {"type": "string"},
+            },
+        },
     },
     {
         "name": "browser_evaluate",
@@ -68,6 +82,13 @@ def handle_call(name: str, arguments: dict) -> dict:
             lines.append(f"- HTTP status: {status} Not Found")
         lines += ["", "### Snapshot", "- generic [ref=e1]: fake"]
         return {"text": "\n".join(lines)}
+    if name == "browser_network_requests":
+        url = LAST_URL["value"]
+        status = 404 if url.rstrip("/").endswith("/missing") else 200
+        reason = "Not Found" if status == 404 else "OK"
+        # Upstream network.ts renderRequestLine, in the ### Result section.
+        # static=true is required for a successful document to be listed.
+        return {"text": f"### Result\n1. [GET] {url} => [{status}] {reason}"}
     if name == "browser_evaluate":
         function = str(arguments.get("function") or "")
         if "outerHTML" not in function:
