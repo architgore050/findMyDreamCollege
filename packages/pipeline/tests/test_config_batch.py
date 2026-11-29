@@ -43,6 +43,12 @@ def test_batch_and_cache_blocks_are_loaded(config_dir: Path) -> None:
     assert registry.acquire.batch.pages == 100
     assert registry.acquire.batch.device == "cuda"
     assert registry.acquire.batch.keep_server is False
+    # Post-CUDA restart grace: server VRAM floor + bounded retry policy.
+    assert registry.acquire.batch.server_min_free_vram_gib == 13.0
+    assert registry.acquire.batch.restart_attempts == 3
+    assert registry.acquire.batch.restart_grace_s == 60.0
+    assert registry.acquire.batch.restart_probe_interval_s == 5.0
+    assert registry.acquire.batch.restart_retry_delay_s == 5.0
     assert registry.acquire.cache is not None
     assert registry.acquire.cache.schema_version == PARSE_SCHEMA_VERSION
 
@@ -74,6 +80,31 @@ def test_batch_poll_timeout_must_be_positive(config_dir: Path) -> None:
     _write(config_dir, payload)
 
     assert "batch.poll_timeout_s must be > 0" in _load_error(config_dir)
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "fragment"),
+    [
+        ("server_min_free_vram_gib", 0, "server_min_free_vram_gib must be > 0"),
+        ("restart_attempts", 0, "restart_attempts must be >= 1"),
+        ("restart_grace_s", -1, "restart_grace_s must be >= 0"),
+        ("restart_probe_interval_s", 0, "restart_probe_interval_s must be > 0"),
+        ("restart_retry_delay_s", -1, "restart_retry_delay_s must be >= 0"),
+    ],
+)
+def test_batch_restart_policy_is_validated(
+    config_dir: Path, key: str, value: int, fragment: str
+) -> None:
+    payload = _acquire(config_dir)
+    payload["batch"][key] = value
+    _write(config_dir, payload)
+    assert fragment in _load_error(config_dir)
+
+
+def test_batch_restart_policy_can_be_env_overridden(config_dir: Path) -> None:
+    registry = load_registry(config_dir, env={"FMD_SERVER_MIN_FREE_VRAM_GIB": "12.5"})
+    assert registry.acquire.batch is not None
+    assert registry.acquire.batch.server_min_free_vram_gib == 12.5
 
 
 def test_batch_server_script_rejects_empty_string(config_dir: Path) -> None:

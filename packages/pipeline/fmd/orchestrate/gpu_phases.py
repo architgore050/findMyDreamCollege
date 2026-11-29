@@ -21,6 +21,16 @@ historical degraded mode. The VRAM verdict is taken **after** the stop: with a
 resident 26B the card always looks starved, and the stop is exactly what frees
 it.
 
+Restart contract (2026-11-29): Docling's CUDA context can keep holding VRAM for
+a few seconds after the window closes. llama-server's 26B at 64k needs ~13 GiB
+for its CUDA buffer and exits with ``cudaMalloc failed: out of memory`` if
+started inside that grace, even though nvidia-smi reports it free moments
+later. Every restart therefore waits (bounded) for enough free VRAM before
+``start()``, polls readiness after it, and on a failed readiness check stops
+the half-started server and retries — autonomously, with the attempts and
+delays recorded as compute metrics. A final failure is still an honest
+``ServerControlError`` with no server left running.
+
 Server control stays injected: any object with ``stop()``/``start()``
 /``wait_ready(timeout_s)`` works; :class:`ScriptServerController` shells out to
 ``scripts/serve_local.sh``. This module reuses those controllers — there is no
@@ -30,6 +40,7 @@ second lifecycle implementation.
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import subprocess
 import sys
@@ -60,6 +71,18 @@ OCR_DEVICE_ENV = "FMD_OCR_DEVICE"
 #: ``min_free_vram_gib``: Docling needs ~1.0–1.3 GiB (runbook §6); 1.5 leaves
 #: margin without demanding the whole card.
 DEFAULT_MIN_FREE_VRAM_GIB = 1.5
+
+#: The text model's own restart requirement. Measured on the operator host:
+#: llama-server asks for 12952.27 MiB to load the 26B's CUDA buffer at 64k and
+#: dies with ``cudaMalloc failed: out of memory`` when Docling's context has
+#: not released yet. 13 GiB leaves ~1 GiB of headroom over that allocation.
+#: Registry-driven via ``acquire.yaml:batch.server_min_free_vram_gib``; this
+#: constant is only the fallback when no registry is supplied. No paid service.
+DEFAULT_SERVER_MIN_FREE_VRAM_GIB = 13.0
+DEFAULT_RESTART_ATTEMPTS = 3
+DEFAULT_RESTART_GRACE_S = 60.0
+DEFAULT_RESTART_PROBE_INTERVAL_S = 5.0
+DEFAULT_RESTART_RETRY_DELAY_S = 5.0
 
 
 class ServerControlError(RuntimeError):
@@ -251,6 +274,12 @@ class PhaseWindow:
     start_s: float | None = None
     wait_ready_s: float | None = None
     error: str | None = None
+    # Post-CUDA restart telemetry: attempts used, VRAM grace waited, retry
+    # delays waited, and the last reason (no document text ever goes here).
+    restart_attempts: int = 0
+    restart_wait_s: float = 0.0
+    restart_delay_s: float = 0.0
+    restart_reason: str | None = None
     notes: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
@@ -267,6 +296,10 @@ class PhaseWindow:
             "start_s": self.start_s,
             "wait_ready_s": self.wait_ready_s,
             "error": self.error,
+            "restart_attempts": self.restart_attempts,
+            "restart_wait_s": self.restart_wait_s,
+            "restart_delay_s": self.restart_delay_s,
+            "restart_reason": self.restart_reason,
         }
 
 
@@ -325,6 +358,12 @@ class ResourcePhaseManager:
         gpu_memory_probe: Any | None = None,
         min_free_vram_gib: float | None = None,
         on_restarted: Any | None = None,
+        server_min_free_vram_gib: float | None = None,
+        restart_attempts: int | None = None,
+        restart_grace_s: float | None = None,
+        restart_probe_interval_s: float | None = None,
+        restart_retry_delay_s: float | None = None,
+        sleep_fn: Any | None = None,
     ) -> None:
         self.controller = resolve_controller(
             controller=controller, server_script=server_script, registry=registry
@@ -339,9 +378,63 @@ class ResourcePhaseManager:
             if min_free_vram_gib is not None
             else self._configured_min_vram(registry)
         )
+        # Restart policy is registry-driven (acquire.yaml:batch) with safe
+        # constants when no registry is supplied; ``sleep_fn`` is the test seam
+        # that makes the bounded waits deterministic (no real sleeping).
+        batch = self._configured_batch(registry)
+        self.server_min_free_vram_gib = self._positive(
+            server_min_free_vram_gib,
+            batch,
+            "server_min_free_vram_gib",
+            DEFAULT_SERVER_MIN_FREE_VRAM_GIB,
+        )
+        self.restart_attempts = max(
+            1,
+            int(
+                self._positive(
+                    restart_attempts, batch, "restart_attempts", DEFAULT_RESTART_ATTEMPTS
+                )
+            ),
+        )
+        self.restart_grace_s = self._nonnegative(
+            restart_grace_s, batch, "restart_grace_s", DEFAULT_RESTART_GRACE_S
+        )
+        self.restart_probe_interval_s = self._positive(
+            restart_probe_interval_s,
+            batch,
+            "restart_probe_interval_s",
+            DEFAULT_RESTART_PROBE_INTERVAL_S,
+        )
+        self.restart_retry_delay_s = self._nonnegative(
+            restart_retry_delay_s, batch, "restart_retry_delay_s", DEFAULT_RESTART_RETRY_DELAY_S
+        )
+        self._sleep = sleep_fn or time.sleep
         self.on_restarted = on_restarted
 
     # ------------------------------------------------------------------ probes
+    @staticmethod
+    def _configured_batch(registry: Any) -> Any | None:
+        """The batch config block, when a registry is available."""
+        return getattr(getattr(registry, "acquire", None), "batch", None)
+
+    @staticmethod
+    def _positive(explicit: Any, batch: Any, key: str, default: float) -> float:
+        raw = explicit if explicit is not None else getattr(batch, key, None)
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return default
+        return value if value > 0 else default
+
+    @staticmethod
+    def _nonnegative(explicit: Any, batch: Any, key: str, default: float) -> float:
+        raw = explicit if explicit is not None else getattr(batch, key, None)
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return default
+        return value if value >= 0 else default
+
     @staticmethod
     def _configured_min_vram(registry: Any) -> float:
         """T1's own CUDA floor from the registry, when one is configured."""
@@ -364,6 +457,39 @@ class ResourcePhaseManager:
             return None
         free = memory.get("vram_free_mib")
         return float(free) / 1024.0 if free is not None else None
+
+    def _await_server_vram(self) -> tuple[float, str | None]:
+        """Bounded grace wait for the text model's own VRAM requirement.
+
+        Docling's CUDA context may still own VRAM a few seconds after the
+        window closes; starting llama-server then fails with cudaMalloc OOM.
+        Poll the injected probe (nvidia-smi in production) at most
+        ``restart_grace_s / restart_probe_interval_s`` times. An unprobeable
+        card is advisory — it never blocks the start; the readiness poll still
+        decides the outcome. Returns ``(seconds_waited, reason)``.
+        """
+        required = max(self.min_free_vram_gib, self.server_min_free_vram_gib)
+        free = self._free_vram_gib()
+        if free is None or free >= required:
+            return 0.0, None
+        interval = self.restart_probe_interval_s
+        polls = max(1, math.ceil(self.restart_grace_s / interval)) if interval > 0 else 1
+        waited = 0.0
+        for _ in range(polls):
+            step = min(interval, self.restart_grace_s - waited) if interval > 0 else 0.0
+            if step <= 0:
+                break
+            self._sleep(step)
+            waited += step
+            free = self._free_vram_gib()
+            if free is None or free >= required:
+                break
+        detail = (
+            f"{free:.2f}/{required:.2f}GiB after {waited:g}s"
+            if free is not None
+            else f"unprobeable after {waited:g}s"
+        )
+        return waited, f"post_cuda_vram_grace({detail})"
 
     # ------------------------------------------------------------------ public
     @property
@@ -484,7 +610,7 @@ class ResourcePhaseManager:
             window.stopped_server and window.restart and not interrupted and body_error is None
         )
         if restart:
-            self._restart(window, body_error)
+            self._restart(window, body_error, rec=rec)
         elif window.stopped_server and (interrupted or body_error is None):
             # Interrupted, or a caller-set restart=False: leave it stopped, but
             # make "stopped" explicit (the controller ops are idempotent).
@@ -492,31 +618,92 @@ class ResourcePhaseManager:
                 self.controller.stop()  # type: ignore[union-attr]
         rec.update(window.as_dict())
 
-    def _restart(self, window: PhaseWindow, body_error: BaseException | None) -> None:
-        """Restart the server and poll readiness (the window's exit ramp)."""
+    def _restart(
+        self,
+        window: PhaseWindow,
+        body_error: BaseException | None,
+        *,
+        rec: dict[str, Any] | None = None,
+    ) -> None:
+        """Restart the server with a bounded post-CUDA VRAM grace + retry.
+
+        One attempt = wait (bounded) for the text model's VRAM → ``start()`` →
+        ``wait_ready(timeout)``. A failed attempt stops the half-started server
+        (the controller ops are idempotent), waits a short bounded delay and
+        retries, up to ``restart_attempts``. The final failure still raises
+        ``ServerControlError`` and leaves no server running. Attempts, waits
+        and delays land on the window and on the compute-metrics sink.
+        """
         controller = self.controller
         assert controller is not None
-        try:
-            started = time.perf_counter()
-            controller.start()
-            window.start_s = time.perf_counter() - started
-            if self.on_restarted is not None:
-                self.on_restarted(window)
-            started = time.perf_counter()
-            controller.wait_ready(self.poll_timeout_s)
-            window.wait_ready_s = time.perf_counter() - started
-            window.ready = True
-        except Exception as exc:
-            window.ready = False
-            window.error = str(exc)
-            # Leave the box safe even when the error propagates below.
-            with contextlib.suppress(Exception):
-                controller.stop()
-            if body_error is None:
-                if isinstance(exc, ServerControlError):
-                    raise
-                raise ServerControlError(f"server restart failed: {exc}") from exc
-            self._announce(window, stage=f"restart failed after {type(body_error).__name__}")
+        attempts = max(1, int(self.restart_attempts))
+        last_exc: Exception | None = None
+        stage = str((rec or {}).get("stage") or "acquire")
+        for attempt in range(1, attempts + 1):
+            try:
+                grace, vram_reason = self._await_server_vram()
+                window.restart_wait_s += grace
+                if vram_reason:
+                    window.restart_reason = vram_reason
+                started = time.perf_counter()
+                controller.start()
+                window.start_s = time.perf_counter() - started
+                if self.on_restarted is not None:
+                    self.on_restarted(window)
+                started = time.perf_counter()
+                controller.wait_ready(self.poll_timeout_s)
+                window.wait_ready_s = time.perf_counter() - started
+                window.ready = True
+                window.restart_attempts = attempt
+                self._emit_restart_metric(window, stage=stage, ok=True)
+                return
+            except Exception as exc:
+                last_exc = exc
+                window.ready = False
+                window.error = str(exc)
+                window.restart_attempts = attempt
+                window.restart_reason = f"attempt {attempt}/{attempts}: {type(exc).__name__}: {exc}"
+                # Leave the box safe: a half-started server must not survive a
+                # failed attempt (or the final, propagated failure).
+                with contextlib.suppress(Exception):
+                    controller.stop()
+                if attempt < attempts:
+                    self._sleep(self.restart_retry_delay_s)
+                    window.restart_delay_s += self.restart_retry_delay_s
+        self._emit_restart_metric(window, stage=stage, ok=False)
+        if body_error is None:
+            if isinstance(last_exc, ServerControlError):
+                raise last_exc
+            raise ServerControlError(
+                f"server restart failed after {attempts} attempts: {last_exc}"
+            ) from last_exc
+        self._announce(window, stage=f"restart failed after {type(body_error).__name__}")
+
+    @staticmethod
+    def _emit_restart_metric(window: PhaseWindow, *, stage: str, ok: bool) -> None:
+        """Record retry attempts/delays on the active metrics sink, if any.
+
+        Only counts, seconds and a failure reason — never a URL or document
+        content. A steady single-attempt restart emits nothing.
+        """
+        if (
+            window.restart_attempts <= 1
+            and not window.restart_wait_s
+            and not window.restart_delay_s
+        ):
+            return
+        from fmd.obs.metrics import emit
+
+        emit(
+            stage=stage,
+            phase="gpu_restart_retry",
+            device=window.device,
+            status="ok" if ok else "error",
+            reason=window.restart_reason,
+            restart_attempts=window.restart_attempts,
+            restart_wait_s=round(window.restart_wait_s, 3),
+            restart_delay_s=round(window.restart_delay_s, 3),
+        )
 
     def _announce(self, window: PhaseWindow, *, stage: str | None = None) -> None:
         """One flushed stderr line per degraded decision (logs that say why)."""
@@ -542,6 +729,11 @@ def _stderr_line(text: str) -> None:
 
 __all__ = [
     "DEFAULT_MIN_FREE_VRAM_GIB",
+    "DEFAULT_RESTART_ATTEMPTS",
+    "DEFAULT_RESTART_GRACE_S",
+    "DEFAULT_RESTART_PROBE_INTERVAL_S",
+    "DEFAULT_RESTART_RETRY_DELAY_S",
+    "DEFAULT_SERVER_MIN_FREE_VRAM_GIB",
     "DEGRADED",
     "DEVICE_ENV",
     "OCR_DEVICE_ENV",

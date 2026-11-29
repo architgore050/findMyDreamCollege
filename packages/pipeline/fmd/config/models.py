@@ -637,6 +637,18 @@ class AcquireBatchConfig(ConfigModel):
     keep_server: bool = False
     #: /health readiness poll ceiling for `wait_ready` after a server start.
     poll_timeout_s: int = 600
+    #: Post-CUDA restart grace: free VRAM (GiB) required before re-starting the
+    #: text model (26B @ 64k needs ~13 GiB). Bounded polling and retries below
+    #: keep an autonomous run from dying when Docling's CUDA context releases
+    #: its VRAM a few seconds late.
+    server_min_free_vram_gib: float = 13.0
+    #: Bounded restart attempts; the final failure is still an honest error.
+    restart_attempts: int = 3
+    #: Max total VRAM grace wait per attempt, and the poll spacing within it.
+    restart_grace_s: float = 60.0
+    restart_probe_interval_s: float = 5.0
+    #: Delay after a failed attempt before the next start (seconds).
+    restart_retry_delay_s: float = 5.0
     #: Double buffering (wave v1-w4): while a cycle's extraction phase keeps
     #: the GPU busy, this many next-batch documents' bytes are read off-thread
     #: (object store only — never a converter or the model server). 0 disables

@@ -233,6 +233,7 @@ class BatchedRunner:
         t1: Any = None,
         prefetch_depth: int = 4,
         gpu_memory_probe: Any | None = None,
+        restart_sleep: Any | None = None,
     ) -> None:
         self.orchestrator = orchestrator
         #: Double buffering (wave v1-w4): while one cycle's extraction phase
@@ -253,6 +254,9 @@ class BatchedRunner:
         # Injected VRAM probe for the shared phase manager (test seam; the
         # default in production stays the manager's own nvidia-smi probe).
         self._gpu_memory_probe = gpu_memory_probe
+        # Test seam for the phase manager's bounded VRAM/retry waits: real
+        # runs keep its time.sleep, offline tests inject a no-op recorder.
+        self._restart_sleep = restart_sleep
         self._sizing_policy_instance: Any = None
         self.line_sink = line_sink or _stderr_line
         self.controller = (
@@ -532,11 +536,16 @@ class BatchedRunner:
             remaining = list(work)
             self._phases = ResourcePhaseManager(
                 controller=controller,
+                # Registry supplies the batch restart policy (server VRAM
+                # floor, grace, attempts, delays) so the CLI and worker paths
+                # share one config-driven source of truth.
+                registry=getattr(self.orchestrator, "registry", None),
                 device=self.device,
                 poll_timeout_s=self.poll_timeout_s,
                 keep_server=self.keep_server,
                 line_sink=self.line_sink,
                 gpu_memory_probe=self._gpu_memory_probe,
+                sleep_fn=self._restart_sleep,
                 on_restarted=lambda window: self._submit_prefetch(remaining, self._prefetch_buffer),
             )
             while remaining and not stop.is_set():

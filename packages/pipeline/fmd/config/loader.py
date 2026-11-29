@@ -497,6 +497,29 @@ def _validate_cross_references(registry: Registry, errors: list[str]) -> None:
                 f"acquire.yaml: batch.prefetch_documents must be >= 0, "
                 f"got {batch.prefetch_documents}"
             )
+        if batch.server_min_free_vram_gib <= 0:
+            errors.append(
+                "acquire.yaml: batch.server_min_free_vram_gib must be > 0, "
+                f"got {batch.server_min_free_vram_gib}"
+            )
+        if batch.restart_attempts < 1:
+            errors.append(
+                f"acquire.yaml: batch.restart_attempts must be >= 1, got {batch.restart_attempts}"
+            )
+        if batch.restart_grace_s < 0:
+            errors.append(
+                f"acquire.yaml: batch.restart_grace_s must be >= 0, got {batch.restart_grace_s}"
+            )
+        if batch.restart_probe_interval_s <= 0:
+            errors.append(
+                "acquire.yaml: batch.restart_probe_interval_s must be > 0, "
+                f"got {batch.restart_probe_interval_s}"
+            )
+        if batch.restart_retry_delay_s < 0:
+            errors.append(
+                "acquire.yaml: batch.restart_retry_delay_s must be >= 0, "
+                f"got {batch.restart_retry_delay_s}"
+            )
         if batch.server_script is not None and not str(batch.server_script).strip():
             errors.append(
                 "acquire.yaml: batch.server_script must be a path or unset (null); "

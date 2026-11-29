@@ -1261,6 +1261,19 @@ lifecycle is now a reusable phase manager, and the phases are **automatic**:
   **after** the stop (with a resident 26B the card always looks starved);
   a card still below `min_free_vram_gib` after the stop degrades that window
   to CPU with the reason recorded instead of OOM-ing Docling.
+  **Post-CUDA restart grace (2026-11-29):** Docling's CUDA context can hold
+  VRAM for a few seconds after the window closes. The 26B at 64k asks for
+  12,952 MiB and exits with `cudaMalloc failed: out of memory` if restarted
+  inside that grace, even though `nvidia-smi` shows the card free moments
+  later. Before every restart the manager polls free VRAM (bound by
+  `batch.server_min_free_vram_gib` = 13 GiB, `restart_probe_interval_s` = 5 s,
+  `restart_grace_s` = 60 s) before `start()`; if `wait_ready` still fails it
+  stops the half-started server, waits `restart_retry_delay_s` (5 s) and
+  retries up to `restart_attempts` (3). The final failure still raises
+  `ServerControlError` and leaves no server running. Attempts, waits, delays
+  and the reason are recorded on the phase record and as a
+  `gpu_restart_retry` compute-metric record (counts/seconds only — no user
+  data). Runs stay autonomous: no manual stop/start when a restart is late.
 * **`fmd acquire --phased`** — default on (`acquire.yaml:batch.phased_acquire`):
   the conversion pass runs inside an automatic stop-convert-restart window
   (still **zero LLM calls**), and the summary records

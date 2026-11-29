@@ -214,6 +214,7 @@ class BatchedHarness:
             t1=self.t1,
             line_sink=self.lines.append,
             gpu_memory_probe=self.gpu_memory_probe,
+            restart_sleep=lambda _: None,  # bounded retry delays stay offline-fast
         )
 
     def add_document(self, url: str, marker: str, pages: int, *, store_bytes: bytes | None = None):

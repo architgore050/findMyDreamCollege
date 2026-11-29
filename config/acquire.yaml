@@ -331,6 +331,19 @@ batch:
   # ready within this budget aborts the cycle with a clear error and leaves
   # the server stopped.
   poll_timeout_s: 600
+  # Post-CUDA restart grace (measured 2026-11-29). Docling's CUDA context can
+  # hold VRAM for a few seconds after the acquisition window closes;
+  # llama-server's 26B at 64k asks for 12952.27 MiB and exits with
+  # `cudaMalloc failed: out of memory` if started inside that grace, though
+  # nvidia-smi reports the card free moments later. Before every restart
+  # attempt, wait (bounded) until at least this much VRAM is free, then start
+  # and poll /health. The floor is the max of this value and T1's
+  # `min_free_vram_gib`. No paid service, no external dependency.
+  server_min_free_vram_gib: ${FMD_SERVER_MIN_FREE_VRAM_GIB:-13.0}
+  restart_attempts: 3                  # bounded; final failure raises honestly
+  restart_grace_s: 60                  # max total VRAM wait per attempt
+  restart_probe_interval_s: 5          # nvidia-smi poll spacing within the grace
+  restart_retry_delay_s: 5             # pause after a failed readiness attempt
   # Double buffering (wave v1-w4): while a cycle's extraction phase keeps the
   # server (and the GPU) up, this many next-batch documents' bytes are read
   # off-thread so the next server-stopped window converts instead of doing

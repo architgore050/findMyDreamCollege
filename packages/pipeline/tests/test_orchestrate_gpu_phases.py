@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 from test_orchestrate_batched import BatchedHarness, _registry
 
+from fmd.obs.metrics import metrics_scope
 from fmd.orchestrate.gpu_phases import (
     DEGRADED,
     SCRIPTED,
@@ -136,6 +137,7 @@ def test_insufficient_vram_after_stop_degrades_to_cpu() -> None:
         device="cuda",
         gpu_memory_probe=_memory_probe(500.0),  # 0.5 GiB free < 1.0 floor
         min_free_vram_gib=1.0,
+        sleep_fn=lambda _: None,  # bounded 60 s VRAM grace is not slept offline
     )
     with manager.acquire_phase(device="cuda") as window:
         assert window.device == "cpu"
@@ -151,6 +153,7 @@ def test_sufficient_vram_keeps_cuda() -> None:
         device="cuda",
         gpu_memory_probe=_memory_probe(4000.0),
         min_free_vram_gib=1.0,
+        sleep_fn=lambda _: None,  # bounded 60 s VRAM grace is not slept offline
     )
     with manager.acquire_phase(device="cuda") as window:
         assert window.device == "cuda" and window.degraded is False
@@ -197,6 +200,7 @@ def test_start_failure_aborts_window_and_leaves_server_stopped() -> None:
         controller=FakeController(events=events, fail_start=True),
         device="cuda",
         gpu_memory_probe=_memory_probe(None),
+        sleep_fn=lambda _: None,  # bounded retry delays are deterministic offline
     )
     with (
         pytest.raises(ServerControlError),
@@ -207,6 +211,133 @@ def test_start_failure_aborts_window_and_leaves_server_stopped() -> None:
     assert events.count("stop") >= 2
     controller = manager.controller
     assert controller is not None and controller.stopped is True
+
+
+def test_wait_ready_failure_retries_bounded_with_reason_and_metric(tmp_path) -> None:
+    """The 2026-11-29 host bug: a half-started server is stopped and retried.
+
+    First ``wait_ready`` raises (llama died on cudaMalloc OOM), the second
+    succeeds. The retry is bounded, the reason is recorded on the window, and
+    the attempt/delay counters reach the compute-metrics sink — no user data.
+    """
+    events: list[str] = []
+    sleeps: list[float] = []
+
+    class FlakyController(FakeController):
+        def wait_ready(self, timeout_s: float) -> None:
+            events.append("wait_ready")
+            if len([event for event in events if event == "wait_ready"]) == 1:
+                raise ServerControlError("server not ready (first attempt: cudaMalloc OOM)")
+            self.stopped = False
+
+    manager = ResourcePhaseManager(
+        controller=FlakyController(events=events),
+        device="cuda",
+        gpu_memory_probe=_memory_probe(16000.0),  # ample: no VRAM grace wait
+        restart_attempts=3,
+        restart_retry_delay_s=5.0,
+        sleep_fn=sleeps.append,
+    )
+    with metrics_scope(root=tmp_path, enabled=True) as sink:
+        with manager.acquire_phase(device="cuda", stage="acquire") as window:
+            pass
+        records = sink.read()
+
+    # stop → convert → start → wait_ready (fails) → stop → start → wait_ready.
+    assert events == ["stop", "start", "wait_ready", "stop", "start", "wait_ready"]
+    assert sleeps == [5.0]  # one bounded retry delay, no more
+    assert window.ready is True
+    assert window.restart_attempts == 2
+    assert window.restart_delay_s == 5.0
+    assert window.restart_reason is not None and "attempt 1/3" in window.restart_reason
+    retries = [row for row in records if row.get("phase") == "gpu_restart_retry"]
+    assert len(retries) == 1
+    assert retries[0]["status"] == "ok"
+    assert retries[0]["extra"]["restart_attempts"] == 2
+    assert retries[0]["extra"]["restart_delay_s"] == 5.0
+    assert "cudaMalloc OOM" in (retries[0].get("reason") or "")
+
+
+def test_post_cuda_vram_grace_waits_before_start(tmp_path) -> None:
+    """A just-closed Docling context keeps VRAM; the start waits it out."""
+    events: list[str] = []
+    sleeps: list[float] = []
+
+    def probe():
+        # First probe (after the stop) sees a card that fits Docling but not
+        # llama; the poll after the grace delay sees the released VRAM.
+        free = 3000.0 if not sleeps else 16000.0
+        return {"vram_used_mib": 0.0, "vram_free_mib": free, "vram_total_mib": 16303.0}
+
+    manager = ResourcePhaseManager(
+        controller=FakeController(events=events),
+        device="cuda",
+        gpu_memory_probe=probe,
+        server_min_free_vram_gib=13.0,
+        restart_probe_interval_s=5.0,
+        restart_grace_s=60.0,
+        sleep_fn=sleeps.append,
+    )
+    with manager.acquire_phase(device="cuda") as window:
+        pass
+
+    assert events == ["stop", "start", "wait_ready"]  # start happens only once
+    assert sleeps == [5.0]
+    assert window.restart_attempts == 1
+    assert window.restart_wait_s == 5.0
+    assert window.restart_reason is not None and "post_cuda_vram_grace" in window.restart_reason
+    assert window.ready is True
+
+
+def test_vram_grace_is_bounded_when_the_card_never_frees() -> None:
+    """A permanently starved card cannot turn the grace into an unbounded wait."""
+    events: list[str] = []
+    sleeps: list[float] = []
+    manager = ResourcePhaseManager(
+        controller=FakeController(events=events),
+        device="cuda",
+        gpu_memory_probe=_memory_probe(3000.0),  # fits Docling, never fits llama
+        server_min_free_vram_gib=13.0,
+        restart_grace_s=10.0,
+        restart_probe_interval_s=5.0,
+        sleep_fn=sleeps.append,
+    )
+    with manager.acquire_phase(device="cuda") as window:
+        pass
+
+    assert sleeps == [5.0, 5.0]  # 10 s grace cap, two 5 s polls, then start
+    assert window.restart_wait_s == 10.0
+    assert window.restart_attempts == 1  # start still proceeds (probe is advisory)
+    assert events == ["stop", "start", "wait_ready"]
+    assert window.ready is True
+
+
+def test_exhausted_restart_attempts_raise_and_leave_server_stopped(tmp_path) -> None:
+    """A permanently failing restart still fails honestly after N attempts."""
+    events: list[str] = []
+    sleeps: list[float] = []
+    manager = ResourcePhaseManager(
+        controller=FakeController(events=events, fail_start=True),
+        device="cuda",
+        gpu_memory_probe=_memory_probe(None),
+        restart_attempts=3,
+        restart_retry_delay_s=2.0,
+        sleep_fn=sleeps.append,
+    )
+    with metrics_scope(root=tmp_path, enabled=True) as sink:
+        with pytest.raises(ServerControlError), manager.acquire_phase(device="cuda"):
+            pass
+        records = sink.read()
+
+    assert events.count("start") == 3
+    assert sleeps == [2.0, 2.0]  # no delay after the final attempt
+    controller = manager.controller
+    assert controller is not None and controller.stopped is True
+    retries = [row for row in records if row.get("phase") == "gpu_restart_retry"]
+    assert len(retries) == 1
+    assert retries[0]["status"] == "error"
+    assert retries[0]["extra"]["restart_attempts"] == 3
+    assert retries[0]["extra"]["restart_delay_s"] == 4.0
 
 
 def test_body_error_propagates_unchanged_and_skips_restart() -> None:
