@@ -1,0 +1,343 @@
+"""Registry loader for ``config/pipeline.yaml`` (docs 21).
+
+Everything the subprocess orchestrator needs is data: stage ids, argv templates,
+timeouts, item-count keys, chain names and the child environment policy. This
+module never executes a subprocess and never reads an API key value — it only
+copies names from the parent environment and removes secrets by name/pattern.
+
+No applicant data and no user-specific defaults live here.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from fmd.paths import resolve_config_dir
+
+PLACEHOLDERS = ("limit", "run_dir", "repo_dir")
+
+
+class PipelineConfigError(ValueError):
+    """Raised for a missing, malformed or internally inconsistent registry."""
+
+
+@dataclass(frozen=True)
+class StageSpec:
+    """One stage of the pipeline as declared in the registry."""
+
+    id: str
+    argv_template: tuple[str, ...]
+    supports_limit: bool
+    timeout_s: float
+    categories: tuple[str, ...]
+    count_key: str | None = None
+
+    def summary(self) -> str:
+        """Short human-readable description used in plans and manifests."""
+        parts: list[str] = []
+        for token in self.argv_template:
+            if token.startswith("-") or token not in PLACEHOLDERS:
+                parts.append(token)
+        return " ".join(parts[-4:])
+
+
+@dataclass(frozen=True)
+class PipelineConfig:
+    """Validated registry plus a hash of its exact bytes (manifest provenance)."""
+
+    version: str
+    defaults: dict[str, Any]
+    env: dict[str, Any]
+    stages: dict[str, StageSpec]
+    chains: dict[str, tuple[str, ...]]
+    source_path: Path
+    sha256: str
+
+    def stage(self, stage_id: str) -> StageSpec:
+        try:
+            return self.stages[stage_id]
+        except KeyError as exc:
+            raise PipelineConfigError(
+                f"unknown stage {stage_id!r}; known stages: {', '.join(sorted(self.stages))}"
+            ) from exc
+
+    def chain(self, value: str | Mapping[str, Any] | None) -> tuple[str, ...]:
+        """Resolve a named chain or a comma-separated list of stage ids.
+
+        Repetition is preserved: an arbitrary order (including the same stage
+        twice) is a legitimate restart and is reported as such by insights.
+        """
+        if value is None:
+            raise PipelineConfigError("a chain or a stage is required")
+        if isinstance(value, Mapping):
+            raw = value.get("chain")
+            stage = value.get("stage")
+            value = raw if stage is None else stage
+        if value is None:
+            raise PipelineConfigError("a chain or a stage is required")
+        text = str(value).strip()
+        if not text:
+            raise PipelineConfigError("empty chain")
+        if text in self.chains:
+            return self.chains[text]
+        ids = tuple(part.strip() for part in text.split(",") if part.strip())
+        if not ids:
+            raise PipelineConfigError(f"invalid chain {value!r}")
+        for stage_id in ids:
+            self.stage(stage_id)
+        return ids
+
+
+def _require_mapping(value: Any, label: str) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        raise PipelineConfigError(f"{label} must be a mapping")
+    return dict(value)
+
+
+def _positive_number(value: Any, label: str) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise PipelineConfigError(f"{label} must be a number") from exc
+    if number <= 0:
+        raise PipelineConfigError(f"{label} must be positive")
+    return number
+
+
+def _nonnegative_number(value: Any, label: str) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise PipelineConfigError(f"{label} must be a number") from exc
+    if number < 0:
+        raise PipelineConfigError(f"{label} must not be negative")
+    return number
+
+
+def load_pipeline_config(config_dir: str | Path | None = None) -> PipelineConfig:
+    """Load and validate ``pipeline.yaml`` from the resolved config registry."""
+    try:
+        root = resolve_config_dir(config_dir)
+    except Exception as exc:  # PathResolutionError is intentionally generic
+        raise PipelineConfigError(str(exc)) from exc
+    path = root / "pipeline.yaml"
+    if not path.is_file():
+        raise PipelineConfigError(
+            f"missing {path}. Pipeline orchestration is registry-driven; "
+            "add pipeline.yaml to the config directory."
+        )
+    raw = path.read_bytes()
+    try:
+        doc = yaml.safe_load(raw.decode("utf-8"))
+    except (UnicodeDecodeError, yaml.YAMLError) as exc:
+        raise PipelineConfigError(f"could not parse {path}: {exc}") from exc
+    doc = _require_mapping(doc, "pipeline.yaml")
+
+    version = str(doc.get("version", ""))
+    if version != "1":
+        raise PipelineConfigError(f"unsupported pipeline.yaml version {version!r} (expected '1')")
+
+    defaults = _require_mapping(doc.get("defaults", {}), "defaults")
+    defaults["timeout_s"] = _positive_number(defaults.get("timeout_s", 2400), "defaults.timeout_s")
+    defaults["kill_grace_s"] = _positive_number(
+        defaults.get("kill_grace_s", 10), "defaults.kill_grace_s"
+    )
+    defaults["progress_throttle_s"] = _nonnegative_number(
+        defaults.get("progress_throttle_s", 0), "defaults.progress_throttle_s"
+    )
+    defaults["resource_interval_s"] = _positive_number(
+        defaults.get("resource_interval_s", 15), "defaults.resource_interval_s"
+    )
+    defaults["idle_threshold_s"] = _nonnegative_number(
+        defaults.get("idle_threshold_s", 60), "defaults.idle_threshold_s"
+    )
+    defaults.setdefault("log_root", "reports/pipeline-runs")
+    defaults.setdefault("live", True)
+
+    env = _require_mapping(doc.get("env", {}), "env")
+    env.setdefault("policy", "allowlist")
+    if env["policy"] != "allowlist":
+        raise PipelineConfigError(f"unsupported env.policy {env['policy']!r}")
+    for key in ("inherit", "allowlist", "sanitize_names", "sanitize_patterns"):
+        values = env.get(key, [])
+        if not isinstance(values, (list, tuple)) or not all(isinstance(v, str) for v in values):
+            raise PipelineConfigError(f"env.{key} must be a list of strings")
+        env[key] = tuple(values)
+    env["set"] = _require_mapping(env.get("set", {}), "env.set")
+    if not all(isinstance(k, str) and isinstance(v, str) for k, v in env["set"].items()):
+        raise PipelineConfigError("env.set keys and values must be strings")
+    for pattern in env["sanitize_patterns"]:
+        try:
+            re.compile(pattern)
+        except re.error as exc:
+            raise PipelineConfigError(f"invalid env.sanitize_pattern {pattern!r}: {exc}") from exc
+
+    raw_stages = _require_mapping(doc.get("stages", {}), "stages")
+    if not raw_stages:
+        raise PipelineConfigError("stages must not be empty")
+    stages: dict[str, StageSpec] = {}
+    for stage_id, entry in raw_stages.items():
+        entry = _require_mapping(entry, f"stages.{stage_id}")
+        argv = entry.get("argv")
+        if not isinstance(argv, (list, tuple)) or not argv or not all(
+            isinstance(token, str) for token in argv
+        ):
+            raise PipelineConfigError(f"stages.{stage_id}.argv must be a non-empty list of strings")
+        unknown = {tok for tok in argv if tok.startswith("{") and tok.endswith("}")} - {
+            f"{{{p}}}" for p in PLACEHOLDERS
+        }
+        if unknown:
+            raise PipelineConfigError(
+                f"stages.{stage_id}.argv has unknown placeholders: {', '.join(sorted(unknown))}"
+            )
+        supports_limit = bool(entry.get("supports_limit", False))
+        has_limit = "{limit}" in argv
+        if has_limit != supports_limit:
+            raise PipelineConfigError(
+                f"stages.{stage_id}: supports_limit={supports_limit} but argv "
+                f"{'has' if has_limit else 'has no'} {{limit}} token"
+            )
+        categories = entry.get("categories", [])
+        if not isinstance(categories, (list, tuple)) or not all(
+            isinstance(c, str) for c in categories
+        ):
+            raise PipelineConfigError(f"stages.{stage_id}.categories must be a list of strings")
+        count_key = entry.get("count_key")
+        if count_key is not None and not isinstance(count_key, str):
+            raise PipelineConfigError(f"stages.{stage_id}.count_key must be a string or null")
+        stages[str(stage_id)] = StageSpec(
+            id=str(stage_id),
+            argv_template=tuple(argv),
+            supports_limit=supports_limit,
+            timeout_s=_positive_number(
+                entry.get("timeout_s", defaults["timeout_s"]), f"stages.{stage_id}.timeout_s"
+            ),
+            categories=tuple(categories),
+            count_key=count_key,
+        )
+
+    raw_chains = _require_mapping(doc.get("chains", {}), "chains")
+    chains: dict[str, tuple[str, ...]] = {}
+    for name, ids in raw_chains.items():
+        if not isinstance(ids, (list, tuple)) or not ids:
+            raise PipelineConfigError(f"chains.{name} must be a non-empty list of stage ids")
+        for stage_id in ids:
+            if stage_id not in stages:
+                raise PipelineConfigError(f"chains.{name} references unknown stage {stage_id!r}")
+        chains[str(name)] = tuple(ids)
+
+    return PipelineConfig(
+        version=version,
+        defaults=defaults,
+        env=env,
+        stages=stages,
+        chains=chains,
+        source_path=path,
+        sha256=hashlib.sha256(raw).hexdigest(),
+    )
+
+
+def render_argv(
+    stage: StageSpec,
+    *,
+    limit: int | None = None,
+    run_dir: str | Path | None = None,
+    repo_dir: str | Path | None = None,
+) -> list[str]:
+    """Materialise a stage's argv template with runtime-only values.
+
+    A ``{limit}`` token with no applicable limit is dropped together with the
+    immediately preceding ``--limit`` flag, so we never emit a dangling flag.
+    A limit for a stage that does not support it is an error, never silently
+    ignored.
+    """
+    if limit is not None and not stage.supports_limit:
+        raise PipelineConfigError(f"stage {stage.id!r} does not support --limit")
+    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0):
+        raise PipelineConfigError(f"--limit must be a positive integer, got {limit!r}")
+    values = {
+        "limit": str(limit) if limit is not None else None,
+        "run_dir": str(run_dir) if run_dir is not None else None,
+        "repo_dir": str(repo_dir) if repo_dir is not None else None,
+    }
+    rendered: list[str] = []
+    for token in stage.argv_template:
+        if token == "{limit}":
+            if limit is None:
+                if rendered and rendered[-1] == "--limit":
+                    rendered.pop()
+                continue
+            rendered.append(str(limit))
+            continue
+        resolved = token
+        for name in PLACEHOLDERS:
+            marker = "{" + name + "}"
+            if marker not in resolved:
+                continue
+            value = values.get(name)
+            if value is None:
+                raise PipelineConfigError(
+                    f"stage {stage.id!r}: placeholder {{{name}}} has no runtime value"
+                )
+            resolved = resolved.replace(marker, value)
+        rendered.append(resolved)
+    return rendered
+
+
+def build_child_env(
+    parent: Mapping[str, str], config: PipelineConfig
+) -> tuple[dict[str, str], dict[str, Any]]:
+    """Return the sanitized child environment and a loggable policy summary.
+
+    Only names are ever returned in the summary. Values of allowlisted settings
+    (e.g. DATABASE_URL) are passed to the child but never written to a log, a
+    manifest or an event — secrets must not leak through observability.
+    """
+    inherit = list(config.env["inherit"]) + list(config.env["allowlist"])
+    child: dict[str, str] = {}
+    for name in inherit:
+        if name in parent:
+            child[name] = parent[name]
+    for name, value in config.env["set"].items():
+        child[name] = value
+
+    patterns = [re.compile(p) for p in config.env["sanitize_patterns"]]
+    forbidden = set(config.env["sanitize_names"])
+
+    def is_sanitized(name: str) -> bool:
+        return name in forbidden or any(pattern.match(name) for pattern in patterns)
+
+    # Report every secret name we refused to forward, even when it was not in
+    # the allowlist in the first place — that is the audit trail an operator
+    # needs. Values are never included.
+    removed = sorted({name for name in parent if is_sanitized(name)})
+    for name in removed:
+        child.pop(name, None)
+    summary = {
+        "policy": config.env["policy"],
+        "inherit": sorted(set(config.env["inherit"])),
+        "allowlist": sorted(config.env["allowlist"]),
+        "set_names": sorted(config.env["set"]),
+        "sanitize_names": sorted(forbidden),
+        "sanitize_patterns": list(config.env["sanitize_patterns"]),
+        "removed_from_child": removed,
+    }
+    return child, summary
+
+
+__all__ = [
+    "PLACEHOLDERS",
+    "PipelineConfig",
+    "PipelineConfigError",
+    "StageSpec",
+    "build_child_env",
+    "load_pipeline_config",
+    "render_argv",
+]

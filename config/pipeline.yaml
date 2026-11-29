@@ -1,0 +1,158 @@
+# Pipeline orchestration registry (docs/product-development-cycle/21-*.md).
+#
+# Data only: stage ids, argv templates, timeouts and env policy. No applicant
+# data, no institution/user values, no API keys, no paid services. Stage argv
+# templates are passed to subprocess.Popen with shell=False. The only
+# placeholders are {limit}, {run_dir} and {repo_dir}; all are substituted from
+# runtime values, never from config literals.
+#
+# {limit} is a standalone token. When no limit applies, the token AND its
+# preceding `--limit` flag are removed, so a stage is either given an explicit
+# integer or given no --limit at all (never `--limit` with a missing value).
+
+version: "1"
+
+defaults:
+  # Per-stage timeout. A stage is TERM'd, then KILL'd after this grace period.
+  timeout_s: 2400
+  kill_grace_s: 10
+  # Emit a stage.progress event for every parsed progress line. 0 = no throttle.
+  progress_throttle_s: 0
+  # fmd.obs.metrics ResourceSampler cadence for resource.sample events.
+  resource_interval_s: 15
+  idle_threshold_s: 60
+  log_root: reports/pipeline-runs
+  live: true
+
+# Child environment policy. `inherit` names are always copied from the parent
+# when present; `allowlist` names are operational settings the operator exports
+# at runtime (we store NAMES in the manifest, never values). `set` values are
+# generic, non-user-specific process settings. `sanitize` always wins, even for
+# a name that also appears in inherit/allowlist/set.
+env:
+  policy: allowlist
+  inherit:
+    - PATH
+    - HOME
+    - LANG
+    - LC_ALL
+    - TMPDIR
+    - PYTHONPATH
+    - UV_PROJECT_ENVIRONMENT
+  allowlist:
+    - DATABASE_URL
+    - FMD_CONFIG_DIR
+    - FMD_METRICS_DIR
+    - FMD_SNAPSHOT_DIR
+    - FMD_SCRAPE_FAILURES_DIR
+    - FMD_CONTACT_EMAIL
+    - FMD_EXTRACT_PROVIDER
+    - FMD_VERIFY_PROVIDER
+    - FMD_ADJUDICATE_PROVIDER
+    - FMD_ENTITY_ADJUDICATE_PROVIDER
+    - FMD_NLP_PROVIDER
+    - FMD_EMBED_PROVIDER
+    - FMD_DEFAULT_RPS
+    - FMD_SERVER_CONTROL
+    - FMD_RAPIDOCR_MODELS
+    - FMD_COMPUTE_METRICS
+    - PLAYWRIGHT_MCP_HEADLESS
+  set:
+    PYTHONUNBUFFERED: "1"
+  sanitize_names:
+    - OPENAI_API_KEY
+    - ANTHROPIC_API_KEY
+    - GEMINI_API_KEY
+    - GOOGLE_API_KEY
+    - GROQ_API_KEY
+    - DEEPSEEK_API_KEY
+    - MISTRAL_API_KEY
+    - COHERE_API_KEY
+    - TOGETHER_API_KEY
+    - FIREWORKS_API_KEY
+    - XAI_API_KEY
+    - AZURE_OPENAI_API_KEY
+    - AWS_ACCESS_KEY_ID
+    - AWS_SECRET_ACCESS_KEY
+    - AWS_SESSION_TOKEN
+    - GOOGLE_APPLICATION_CREDENTIALS
+    - FMD_API_LLM_KEY
+    - FMD_API_LLM_URL
+    - FMD_API_MODEL
+    - FMD_ANTHROPIC_KEY
+    - FMD_GEMINI_KEY
+    - STEALTHFOX_PROXY
+    - STEALTHFOX_PROFILE_DIR
+  sanitize_patterns:
+    - "^.*_KEY$"
+    - "^.*(TOKEN|SECRET|PASSWORD|CREDENTIALS)$"
+    - "^AWS_"
+    - "^.*_PROXY$"
+
+# Stage registry. `count_key` names the integer in the stage's final counts
+# that is treated as items-out; a missing key stays UNKNOWN (never 0).
+stages:
+  crawl:
+    argv: [uv, run, --all-extras, python, -m, fmd.cli, crawl, --limit, "{limit}"]
+    supports_limit: true
+    timeout_s: 2400
+    categories: [network, frontier]
+    count_key: planned
+  acquire:
+    argv: [uv, run, --all-extras, python, -m, fmd.cli, acquire, --phased, --device, auto, --limit, "{limit}"]
+    supports_limit: true
+    timeout_s: 3600
+    categories: [gpu, ocr]
+    count_key: parsed
+  extract:
+    argv: [uv, run, --all-extras, python, -m, fmd.cli, extract, --batched, --batch-pages, "100", --limit, "{limit}", --keep-server]
+    supports_limit: true
+    timeout_s: 3600
+    categories: [gpu, llm]
+    count_key: extracted
+  verify:
+    argv: [uv, run, --all-extras, python, -m, fmd.cli, verify, --limit, "{limit}"]
+    supports_limit: true
+    timeout_s: 1800
+    categories: [llm]
+    count_key: verified
+  programmes:
+    argv: [uv, run, --all-extras, python, -m, fmd.cli, programmes, materialise, --force, --json]
+    supports_limit: false
+    timeout_s: 900
+    categories: [db]
+    count_key: programmes
+  score:
+    argv: [uv, run, --all-extras, python, -m, fmd.cli, score, --force, --limit, "{limit}"]
+    supports_limit: true
+    timeout_s: 1800
+    categories: [db]
+    count_key: written
+  coverage:
+    argv: [uv, run, --all-extras, python, -m, fmd.cli, coverage-report, --limit, "{limit}", --json-out, "{run_dir}/coverage.json"]
+    supports_limit: true
+    timeout_s: 900
+    categories: [report]
+    count_key: covered
+  golden:
+    argv: [uv, run, --all-extras, python, -m, fmd.cli, eval, --golden, "{repo_dir}/data/golden", --fail-under, "1.0"]
+    supports_limit: false
+    timeout_s: 900
+    categories: [gate]
+    count_key: pass
+  failures:
+    argv: [uv, run, --all-extras, python, -m, fmd.cli, failures, --json]
+    supports_limit: false
+    timeout_s: 600
+    categories: [report]
+    count_key: total
+  metrics:
+    argv: [uv, run, --all-extras, python, -m, fmd.cli, metrics, summary, --json]
+    supports_limit: false
+    timeout_s: 600
+    categories: [report]
+    count_key: stages
+
+chains:
+  e2e: [crawl, acquire, extract, verify, score]
+  e2e-full: [crawl, acquire, extract, verify, programmes, score, coverage, golden, failures, metrics]

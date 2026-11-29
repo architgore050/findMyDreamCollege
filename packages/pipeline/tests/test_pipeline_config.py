@@ -1,0 +1,127 @@
+"""Registry and environment policy tests for the pipeline platform (offline)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from fmd.orchestrate.pipeline_config import (
+    PipelineConfigError,
+    build_child_env,
+    load_pipeline_config,
+    render_argv,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+@pytest.fixture
+def pipeline_config(config_dir: Path):
+    return load_pipeline_config(config_dir)
+
+
+def test_registry_loads_and_hashes(pipeline_config):
+    assert pipeline_config.version == "1"
+    assert pipeline_config.stages["crawl"].supports_limit is True
+    assert pipeline_config.stages["golden"].supports_limit is False
+    assert pipeline_config.chain("e2e") == ("crawl", "acquire", "extract", "verify", "score")
+    assert pipeline_config.chain("crawl") == ("crawl",)
+    assert pipeline_config.chain("score,crawl,score") == ("score", "crawl", "score")
+    assert len(pipeline_config.sha256) == 64
+    assert pipeline_config.source_path.name == "pipeline.yaml"
+
+
+def test_registry_rejects_unknown_stage_and_missing_file(config_dir: Path):
+    config = load_pipeline_config(config_dir)
+    with pytest.raises(PipelineConfigError, match="unknown stage"):
+        config.chain("nope")
+    (config_dir / "pipeline.yaml").unlink()
+    with pytest.raises(PipelineConfigError, match="missing"):
+        load_pipeline_config(config_dir)
+
+
+def test_registry_rejects_limit_mismatch(config_dir: Path):
+    path = config_dir / "pipeline.yaml"
+    text = path.read_text(encoding="utf-8")
+    path.write_text(
+        text.replace('crawl, --limit, "{limit}"', 'crawl, --limit, "7"', 1), encoding="utf-8"
+    )
+    with pytest.raises(PipelineConfigError, match="supports_limit"):
+        load_pipeline_config(config_dir)
+
+
+def test_render_argv_limit_override_and_placeholders(pipeline_config):
+    crawl = pipeline_config.stage("crawl")
+    assert render_argv(crawl, limit=140)[-2:] == ["--limit", "140"]
+    assert "--limit" not in render_argv(crawl)
+    golden = pipeline_config.stage("golden")
+    argv = render_argv(golden, repo_dir="/repo")
+    assert "{repo_dir}" not in argv and "/repo/data/golden" in argv
+    with pytest.raises(PipelineConfigError, match="does not support"):
+        render_argv(golden, limit=5)
+    with pytest.raises(PipelineConfigError, match="no runtime value"):
+        render_argv(pipeline_config.stage("coverage"), limit=5)
+
+
+def test_env_sanitization_keeps_operational_names_only(pipeline_config):
+    parent = {
+        "PATH": "/usr/bin",
+        "HOME": "/home/analyst",
+        "PYTHONPATH": "/work/packages/pipeline",
+        "UV_PROJECT_ENVIRONMENT": "/work/.venv",
+        "DATABASE_URL": "postgresql://fmd:fmd@localhost:5433/fmd",
+        "FMD_EXTRACT_PROVIDER": "local",
+        "FMD_CONTACT_EMAIL": "analyst@example.invalid",
+        "OPENAI_API_KEY": "sk-secret",
+        "ANTHROPIC_API_KEY": "sk-secret",
+        "GEMINI_API_KEY": "secret",
+        "GOOGLE_API_KEY": "secret",
+        "GROQ_API_KEY": "secret",
+        "DEEPSEEK_API_KEY": "secret",
+        "MISTRAL_API_KEY": "secret",
+        "COHERE_API_KEY": "secret",
+        "TOGETHER_API_KEY": "secret",
+        "FIREWORKS_API_KEY": "secret",
+        "XAI_API_KEY": "secret",
+        "AZURE_OPENAI_API_KEY": "secret",
+        "AWS_ACCESS_KEY_ID": "AKIA",
+        "AWS_SECRET_ACCESS_KEY": "secret",
+        "GOOGLE_APPLICATION_CREDENTIALS": "/tmp/sa.json",
+        "FMD_API_LLM_KEY": "secret",
+        "FMD_API_LLM_URL": "http://paid.invalid",
+        "FMD_API_MODEL": "paid-model",
+        "FMD_ANTHROPIC_KEY": "secret",
+        "FMD_GEMINI_KEY": "secret",
+        "STEALTHFOX_PROXY": "http://proxy.invalid",
+        "STEALTHFOX_PROFILE_DIR": "/tmp/profile",
+        "RANDOM_UNALLOWED": "drop-me",
+    }
+    child, summary = build_child_env(parent, pipeline_config)
+    assert child["PATH"] == "/usr/bin"
+    assert child["PYTHONPATH"] == "/work/packages/pipeline"
+    assert child["UV_PROJECT_ENVIRONMENT"] == "/work/.venv"
+    assert child["DATABASE_URL"] == parent["DATABASE_URL"]
+    assert child["FMD_EXTRACT_PROVIDER"] == "local"
+    assert child["PYTHONUNBUFFERED"] == "1"
+    for secret_name in (
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "AWS_SECRET_ACCESS_KEY",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "FMD_API_LLM_KEY",
+        "FMD_API_LLM_URL",
+        "FMD_API_MODEL",
+        "STEALTHFOX_PROXY",
+    ):
+        assert secret_name not in child
+        assert secret_name in summary["removed_from_child"]
+    assert "RANDOM_UNALLOWED" not in child
+    # The policy summary contains names only — never a value.
+    assert not any(value in str(summary) for value in ("sk-secret", "postgresql://", "AKIA"))
+
+
+def test_committed_registry_loads_without_editing():
+    config = load_pipeline_config(REPO_ROOT / "config")
+    assert set(config.chain("e2e-full")) >= {"crawl", "score", "golden"}
