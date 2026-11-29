@@ -20,6 +20,7 @@ from fmd.orchestrate.gpu_phases import (
     DEGRADED,
     SCRIPTED,
     ResourcePhaseManager,
+    ScriptServerController,
     ServerControlError,
     control_off,
     pin_device_env,
@@ -565,3 +566,18 @@ def test_worker_phased_route_uses_batched_runner(tmp_path, monkeypatch) -> None:
     assert summary.metadata["route"] == "phased_batched"
     assert constructed and constructed[0]["device"] == "cuda"  # config device
     assert constructed[0]["pages"] == 100  # acquire.yaml batch.pages
+
+
+def test_wait_ready_fails_fast_when_server_process_dies(tmp_path) -> None:
+    """A dead server can never become healthy: fail immediately, not after 600 s."""
+    pid_file = tmp_path / "llama-server.pid"
+    pid_file.write_text("99999999\n")  # no such process
+    (tmp_path / "llama-server.log").write_text("exiting due to model loading error\n")
+    controller = ScriptServerController(
+        script="scripts/serve_local.sh",
+        base_url="http://127.0.0.1:8010/v1",
+        poll_interval_s=0.01,
+        pid_file=pid_file,
+    )
+    with pytest.raises(ServerControlError, match="died while waiting"):
+        controller.wait_ready(60.0)

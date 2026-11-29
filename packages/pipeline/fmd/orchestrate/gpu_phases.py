@@ -146,11 +146,17 @@ class ScriptServerController:
         base_url: str | None = None,
         poll_interval_s: float = 2.0,
         timeout_s: float = 60.0,
+        pid_file: str | Path | None = None,
     ) -> None:
         self.script = resolve_script(script)
         self.base_url = (base_url or "").rstrip("/")
         self.poll_interval_s = poll_interval_s
         self.timeout_s = timeout_s
+        self.pid_file = (
+            Path(pid_file)
+            if pid_file is not None
+            else Path(os.environ.get("FMD_RUN_DIR", "/tmp/opencode/fmd-serve")) / "llama-server.pid"
+        )
 
     # ------------------------------------------------------------------ helpers
     def _run(self, action: str) -> None:
@@ -206,6 +212,25 @@ class ScriptServerController:
                 last_error = f"/health answered {response.status_code}"
             except httpx.HTTPError as exc:
                 last_error = str(exc)
+            # Fail fast when the server process is gone: a dead process can
+            # never become healthy, and a 600 s poll would idle the host.
+            if self.pid_file.is_file():
+                try:
+                    pid = int(self.pid_file.read_text().strip())
+                    if pid > 0 and not Path(f"/proc/{pid}").exists():
+                        detail = ""
+                        log_file = self.pid_file.with_name("llama-server.log")
+                        if log_file.is_file():
+                            detail = " | log: " + " ".join(
+                                log_file.read_text(errors="replace").splitlines()[-3:]
+                            )[-400:]
+                        raise ServerControlError(
+                            f"server process {pid} died while waiting for readiness"
+                            + (f" ({last_error})" if last_error else "")
+                            + detail
+                        )
+                except ValueError:
+                    pass
             time.sleep(self.poll_interval_s)
         raise ServerControlError(
             f"server not ready after {timeout_s:g}s at {self.health_url}"
@@ -352,7 +377,7 @@ class ResourcePhaseManager:
         server_script: str | Path | None = None,
         registry: Any | None = None,
         device: str = "cuda",
-        poll_timeout_s: float = 600.0,
+        poll_timeout_s: float = 180.0,
         keep_server: bool = False,
         line_sink: Any | None = None,
         gpu_memory_probe: Any | None = None,
