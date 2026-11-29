@@ -447,6 +447,29 @@ class ResourcePhaseManager:
             return DEFAULT_MIN_FREE_VRAM_GIB
         return value if value > 0 else DEFAULT_MIN_FREE_VRAM_GIB
 
+    @staticmethod
+    def _release_gpu_cache() -> None:
+        """Drop Docling/PyTorch's cached CUDA blocks held in THIS process.
+
+        Conversion runs in-process; its CUDA context survives the window and
+        still owns ~3 GiB when the server restart is due. Emptying the allocator
+        returns those blocks before the restart probe. Best-effort only.
+        """
+        try:
+            import gc
+
+            gc.collect()
+        except Exception:
+            pass
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+                torch.cuda.synchronize()
+        except Exception:
+            pass
+
     def _free_vram_gib(self) -> float | None:
         """Free VRAM (GiB) via the injected probe; None when unprobeable."""
         try:
@@ -563,6 +586,9 @@ class ResourcePhaseManager:
                 body_error = exc
                 raise
             finally:
+                # Release this process's cached CUDA blocks before the restart
+                # probe; otherwise Docling's ~3 GiB makes the LLM allocation OOM.
+                self._release_gpu_cache()
                 self._exit_window(window, restore, stop_event, body_error, rec)
 
     # ----------------------------------------------------------------- windows
@@ -645,6 +671,17 @@ class ResourcePhaseManager:
                 window.restart_wait_s += grace
                 if vram_reason:
                     window.restart_reason = vram_reason
+                free = self._free_vram_gib()
+                # Only the text-model floor matters here: a CPU-degraded Docling
+                # window still has its own (lower) converter floor.
+                required = self.server_min_free_vram_gib
+                if free is not None and free < required:
+                    # Never start into a known OOM: fail fast with the measured
+                    # number instead of burning a 600s readiness timeout.
+                    raise ServerControlError(
+                        f"insufficient free VRAM for the text model: "
+                        f"{free:.2f}/{required:.2f} GiB after the post-CUDA grace"
+                    )
                 started = time.perf_counter()
                 controller.start()
                 window.start_s = time.perf_counter() - started

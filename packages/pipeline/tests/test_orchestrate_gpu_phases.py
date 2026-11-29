@@ -137,6 +137,7 @@ def test_insufficient_vram_after_stop_degrades_to_cpu() -> None:
         device="cuda",
         gpu_memory_probe=_memory_probe(500.0),  # 0.5 GiB free < 1.0 floor
         min_free_vram_gib=1.0,
+        server_min_free_vram_gib=0.4,  # free 0.49 GiB suffices for the fake server
         sleep_fn=lambda _: None,  # bounded 60 s VRAM grace is not slept offline
     )
     with manager.acquire_phase(device="cuda") as window:
@@ -153,6 +154,7 @@ def test_sufficient_vram_keeps_cuda() -> None:
         device="cuda",
         gpu_memory_probe=_memory_probe(4000.0),
         min_free_vram_gib=1.0,
+        server_min_free_vram_gib=1.0,
         sleep_fn=lambda _: None,  # bounded 60 s VRAM grace is not slept offline
     )
     with manager.acquire_phase(device="cuda") as window:
@@ -296,20 +298,23 @@ def test_vram_grace_is_bounded_when_the_card_never_frees() -> None:
     manager = ResourcePhaseManager(
         controller=FakeController(events=events),
         device="cuda",
-        gpu_memory_probe=_memory_probe(3000.0),  # fits Docling, never fits llama
+        gpu_memory_probe=_memory_probe(3000.0),  # fits Docling floor, never fits llama
+        min_free_vram_gib=13.0,  # trigger the bounded grace before the fail-fast
         server_min_free_vram_gib=13.0,
         restart_grace_s=10.0,
         restart_probe_interval_s=5.0,
         sleep_fn=sleeps.append,
     )
-    with manager.acquire_phase(device="cuda") as window:
+    # A permanently starved card cannot turn the grace into an unbounded wait,
+    # and must never be started into a known cudaMalloc OOM.
+    with pytest.raises(ServerControlError, match="insufficient free VRAM"), \
+            manager.acquire_phase(device="cuda") as window:
         pass
 
-    assert sleeps == [5.0, 5.0]  # 10 s grace cap, two 5 s polls, then start
-    assert window.restart_wait_s == 10.0
-    assert window.restart_attempts == 1  # start still proceeds (probe is advisory)
-    assert events == ["stop", "start", "wait_ready"]
-    assert window.ready is True
+    assert len(sleeps) == 8  # 2 grace polls × 3 attempts + 2 retry delays
+    assert window.restart_wait_s == 30.0
+    assert window.restart_attempts == 3
+    assert "start" not in events and "wait_ready" not in events  # never start into OOM
 
 
 def test_exhausted_restart_attempts_raise_and_leave_server_stopped(tmp_path) -> None:
