@@ -43,7 +43,7 @@ from fmd.fetch.ladder import (
     HttpxFetcher,
     fetch,
 )
-from fmd.fetch.mcp_browser import InvisiblePlaywrightMCPFetcher, RealMcpSession
+from fmd.fetch.mcp_browser import PlaywrightMCPFetcher, RealMcpSession
 from fmd.fetch.politeness import (
     PolitenessManager,
     registrable_domain,
@@ -72,7 +72,7 @@ __all__ = [
     "FirecrawlLocalClient",
     "FirecrawlLocalFetcher",
     "HttpxFetcher",
-    "InvisiblePlaywrightMCPFetcher",
+    "PlaywrightMCPFetcher",
     "MapLink",
     "PolitenessManager",
     "RealMcpSession",

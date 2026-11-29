@@ -1,12 +1,10 @@
 {
-  "comment": "Real wire shape, invisible-playwright-mcp 0.74.0 browser_navigate (local real-server matrix, 2026-11-27): the answer is one sentence in the text block, mirrored under structuredContent.result; there are no explicit status/url fields.",
+  "comment": "Real wire shape, vanilla @playwright/mcp 0.0.86 browser_navigate on a 2xx page (upstream response.ts: renderTabMarkdown). The text has a Page URL line but NO HTTP status line for 2xx; this tier must report an honest status-0 error instead of inventing 200.",
   "tool": "browser_navigate",
   "requested_url": "http://127.0.0.1:18765/ok",
   "content": [
-    {"type": "text", "text": "navigated to http://127.0.0.1:18765/ok (HTTP 200)"}
+    {"type": "text", "text": "### Ran Playwright code\n```js\nawait page.goto('http://127.0.0.1:18765/ok');\n```\n\n### Page\n- Page URL: http://127.0.0.1:18765/ok\n- Page Title: ok page\n\n### Snapshot\n- generic [ref=e1]: ok page"}
   ],
-  "structuredContent": {
-    "result": "navigated to http://127.0.0.1:18765/ok (HTTP 200)"
-  },
+  "structuredContent": null,
   "isError": false
 }

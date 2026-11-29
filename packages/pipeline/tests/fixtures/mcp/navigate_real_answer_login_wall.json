@@ -1,0 +1,10 @@
+{
+  "comment": "Real wire shape, vanilla @playwright/mcp 0.0.86 browser_navigate after a redirect to a login wall: the Page URL is the FINAL url, so final_url must follow the landing page while the non-2xx HTTP status line is kept.",
+  "tool": "browser_navigate",
+  "requested_url": "http://127.0.0.1:18765/private",
+  "content": [
+    {"type": "text", "text": "### Ran Playwright code\n```js\nawait page.goto('http://127.0.0.1:18765/private');\n```\n\n### Page\n- Page URL: http://127.0.0.1:18765/login\n- HTTP status: 401 Unauthorized\n- Page Title: sign in\n\n### Snapshot\n- generic [ref=e1]: sign in"}
+  ],
+  "structuredContent": null,
+  "isError": false
+}

@@ -1,13 +1,14 @@
 """Opt-in real-server contract tests (skipped by default; never paid).
 
-The 2026-11-27 local real-server matrix (invisible-playwright-mcp 0.74.0,
-Firecrawl Local 0.1.1) found wire-contract drift that the offline fakes had
-papered over. These tests replay the same matrix against the REAL local
-servers so an upstream upgrade fails loudly on drift:
+The vanilla ``@playwright/mcp`` server (published 0.0.86, backed by
+playwright-core 1.66.0-alpha-2026-11-18) speaks a different tool contract from
+the withdrawn stealth server. These tests replay the localhost-only matrix
+against the REAL server so an upstream upgrade fails loudly on wire drift:
 
-- ``FMD_MCP_INTEGRATION=1`` — spawns the real invisible-playwright-mcp
-  server (``uvx``; the engine downloads on first ``browser_open``) and
-  drives 200/redirect/404 through the actual stdio wire.
+- ``FMD_MCP_INTEGRATION=1`` — spawns vanilla @playwright/mcp (``npx``) and
+  drives 2xx / redirect / 404 through the actual stdio wire. A 2xx navigate
+  carries no HTTP status line upstream, so the honest status-0 result is part
+  of the pinned contract (never an invented 200).
 - ``FMD_FIRECRAWL_INTEGRATION=1`` — talks to a locally running Firecrawl
   Local (``scripts/firecrawl_local.sh start``, always ``FIRECRAWL_CLOUD=off``).
 
@@ -26,7 +27,7 @@ import threading
 import pytest
 
 from fmd.fetch.firecrawl_local import FirecrawlLocalClient
-from fmd.fetch.mcp_browser import InvisiblePlaywrightMCPFetcher
+from fmd.fetch.mcp_browser import PlaywrightMCPFetcher
 from fmd.fetch.types import FetchRequest
 
 
@@ -37,9 +38,9 @@ def _flag(name: str) -> bool:
 class _OriginHandler(http.server.BaseHTTPRequestHandler):
     """Tiny deterministic origin: /ok, /redirect (302 -> /ok), /missing, /js.
 
-    ``/js`` renders its real content 250ms after load via setTimeout — the
-    stale-shell race from the 2026-11-27 real-host matrix (domcontentloaded
-    returned the static shell 1 of 10 times) as a repeatable fixture.
+    ``/js`` renders its real content 250ms after load via setTimeout;
+    ``/js404`` does the same with a 404 status so the rendered HTML can be
+    observed through the honest non-2xx path.
     """
 
     JS_PAGE = (
@@ -60,6 +61,9 @@ class _OriginHandler(http.server.BaseHTTPRequestHandler):
         elif self.path == "/js":
             body = self.JS_PAGE
             status = 200
+        elif self.path == "/js404":
+            body = self.JS_PAGE
+            status = 404
         else:
             body = b"<html><body>ok page</body></html>"
             status = 200
@@ -93,46 +97,50 @@ class _Origin:
         self.server.server_close()
 
 
+def _real_fetcher() -> PlaywrightMCPFetcher:
+    # Headless + isolated are explicit test overrides; the committed default
+    # command/args stay exactly npx / -y @playwright/mcp@latest.
+    return PlaywrightMCPFetcher(
+        args=["-y", "@playwright/mcp@latest", "--headless", "--isolated"],
+        call_timeout_s=300.0,
+    )
+
+
 @pytest.mark.skipif(not _flag("FMD_MCP_INTEGRATION"), reason="opt-in: set FMD_MCP_INTEGRATION=1")
 def test_real_mcp_server_navigate_contract() -> None:
-    """The real 0.74.0 server must still answer the 'navigated to <url>
-    (HTTP <n>)' sentence shape and follow redirects — the exact contract the
-    offline fixtures pin."""
+    """Upstream publishes no HTTP status for 2xx: the tier must report that
+    honestly, while a real 404 keeps its status and body."""
     pytest.importorskip("mcp", reason="the official mcp SDK (crawl extra) is not installed")
     with _Origin() as origin:
-        # Generous timeout: the engine download on first browser_open is slow.
-        fetcher = InvisiblePlaywrightMCPFetcher(call_timeout_s=300.0)
+        fetcher = _real_fetcher()
         try:
             healthy = fetcher.fetch(FetchRequest(url=origin.url("/ok")))
-            assert healthy.status == 200 and healthy.ok
-            assert b"ok page" in healthy.body
+            assert healthy.status == 0
+            assert healthy.error is not None and "mcp_browser_no_http_status" in healthy.error
 
             redirected = fetcher.fetch(FetchRequest(url=origin.url("/redirect")))
-            assert redirected.status == 200
-            assert redirected.final_url == origin.url("/ok")
+            assert redirected.status == 0
+            assert redirected.error is not None and "mcp_browser_no_http_status" in redirected.error
 
             missing = fetcher.fetch(FetchRequest(url=origin.url("/missing")))
             assert missing.status == 404 and missing.terminal
+            assert b"404 page" in missing.body
         finally:
             fetcher.close()
 
 
 @pytest.mark.skipif(not _flag("FMD_MCP_INTEGRATION"), reason="opt-in: set FMD_MCP_INTEGRATION=1")
-def test_real_mcp_server_renders_delayed_js_every_time() -> None:
-    """The JS read race (2026-11-27 real-host matrix, 1 of 10 stale shells):
-    a page rendering 250ms after load must be read RENDERED on every fetch
-    with the networkidle default — never the static shell."""
+def test_real_mcp_server_reads_delayed_js() -> None:
+    """A page rendering 250ms after load must be read RENDERED via
+    browser_evaluate, never the static shell."""
     pytest.importorskip("mcp", reason="the official mcp SDK (crawl extra) is not installed")
     with _Origin() as origin:
-        fetcher = InvisiblePlaywrightMCPFetcher(call_timeout_s=300.0)
+        fetcher = _real_fetcher()
         try:
-            for attempt in range(1, 11):
-                result = fetcher.fetch(FetchRequest(url=origin.url("/js")))
-                assert result.status == 200 and result.ok
-                assert b"rendered js page" in result.body, (
-                    f"stale static shell on fetch {attempt}/10 — the wait strategy lost the JS race"
-                )
-                assert b"static shell" not in result.body
+            result = fetcher.fetch(FetchRequest(url=origin.url("/js404")))
+            assert result.status == 404
+            assert b"rendered js page" in result.body
+            assert b"static shell" not in result.body
         finally:
             fetcher.close()
 

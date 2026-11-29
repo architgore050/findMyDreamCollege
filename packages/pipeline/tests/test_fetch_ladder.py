@@ -140,13 +140,13 @@ def test_cf_mitigated_header_escalates() -> None:
 def test_unavailable_tier_is_skipped() -> None:
     clock = FakeClock()
     httpx_tier = FakeTier("httpx", [403])
-    browser = FakeTier("invisible_playwright_mcp", [200])
+    browser = FakeTier("playwright_mcp", [200])
     ladder = make_ladder([httpx_tier, UnavailableTier(), browser], clock)
 
     result = ladder.fetch("https://college.ac.in/page")
 
     assert result.status == 200
-    assert result.fetcher_tier == "invisible_playwright_mcp"
+    assert result.fetcher_tier == "playwright_mcp"
 
 
 def test_all_tiers_unavailable_raises_clear_error() -> None:
@@ -189,6 +189,27 @@ def test_robots_disallow_never_calls_a_tier() -> None:
     assert result.error == "robots_disallowed"
     assert result.robots is not None and result.robots.allowed is False
     assert tier.calls == 0
+
+
+def test_robots_disallowed_url_never_reaches_the_mcp_tier() -> None:
+    """Robots refusal happens in the ladder BEFORE any browser tool call,
+    including the vanilla Playwright MCP tier. No block evasion."""
+    clock = FakeClock()
+    robots = RobotsCache(
+        fetch=lambda url: (200, "User-agent: *\nDisallow: /private\n"), clock=clock
+    )
+    browser_tier = FakeTier("playwright_mcp", [200])
+    ladder = FetchLadder(
+        fetchers=[browser_tier], robots=robots, clock=clock, sleeper=lambda s: None
+    )
+
+    result = ladder.fetch("https://college.ac.in/private/admission")
+
+    assert result.fetcher_tier == "robots"
+    assert result.error == "robots_disallowed"
+    assert result.robots is not None and result.robots.allowed is False
+    assert browser_tier.calls == 0
+    assert browser_tier.requests == []
 
 
 def test_robots_allows_public_path_and_caches() -> None:

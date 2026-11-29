@@ -1,0 +1,9 @@
+{
+  "comment": "Real wire shape, vanilla @playwright/mcp 0.0.86 browser_evaluate returning a string: the Result section holds the JSON-quoted HTML; Playwright code, Page and Snapshot sections follow and are NOT page content.",
+  "tool": "browser_evaluate",
+  "content": [
+    {"type": "text", "text": "### Result\n\"<html><body>hello from evaluate</body></html>\"\n\n### Ran Playwright code\n```js\nawait page.evaluate(() => document.documentElement.outerHTML);\n```\n\n### Page\n- Page URL: http://127.0.0.1:18765/ok\n\n### Snapshot\n- generic [ref=e1]: hello from evaluate"}
+  ],
+  "structuredContent": null,
+  "isError": false
+}

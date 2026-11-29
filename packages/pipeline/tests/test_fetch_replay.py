@@ -18,7 +18,7 @@ import httpx
 import pytest
 
 from fmd.fetch.ladder import CurlCffiFetcher, FetchLadder, HttpxFetcher
-from fmd.fetch.mcp_browser import InvisiblePlaywrightMCPFetcher
+from fmd.fetch.mcp_browser import PlaywrightMCPFetcher
 from fmd.fetch.politeness import PolitenessManager
 from fmd.fetch.robots import RobotsCache
 from fmd.fetch.types import FetchRequest, FetchResult, UnsupportedReplay
@@ -232,7 +232,7 @@ def test_curl_cffi_tier_replays_post(monkeypatch: pytest.MonkeyPatch) -> None:
 
 # ----------------------------------------------------------------- mcp browser tier
 def test_mcp_browser_refuses_post_instead_of_downgrading() -> None:
-    tier = InvisiblePlaywrightMCPFetcher(enabled=True, session_factory=_no_session)
+    tier = PlaywrightMCPFetcher(enabled=True, session_factory=_no_session)
     with pytest.raises(UnsupportedReplay, match="cannot faithfully replay POST"):
         tier.fetch(FetchRequest(url=URL, method="POST", body=b"action=x&page=2"))
 
@@ -243,7 +243,7 @@ def _no_session() -> None:
 
 def test_ladder_records_unsupported_replay_instead_of_serving_page_one() -> None:
     clock = FakeClock()
-    tier = InvisiblePlaywrightMCPFetcher(enabled=True, session_factory=_no_session)
+    tier = PlaywrightMCPFetcher(enabled=True, session_factory=_no_session)
     ladder = make_ladder([tier], clock)
 
     result = ladder.fetch(FetchRequest(url=URL, method="POST", body=b"action=x&page=2"))
@@ -251,7 +251,7 @@ def test_ladder_records_unsupported_replay_instead_of_serving_page_one() -> None
     assert result.status == 0
     assert result.method == "POST"
     assert result.error is not None and result.error.startswith("unsupported_replay:")
-    assert "invisible_playwright_mcp" in (result.error or "")
+    assert "playwright_mcp" in (result.error or "")
 
 
 def test_result_method_is_exposed_for_orchestration() -> None:

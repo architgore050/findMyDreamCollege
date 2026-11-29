@@ -450,12 +450,12 @@ def test_browser_policy_is_env_driven() -> None:
 
 
 def test_mcp_browser_refuses_post_before_any_server_call() -> None:
-    from fmd.fetch.mcp_browser import InvisiblePlaywrightMCPFetcher
+    from fmd.fetch.mcp_browser import PlaywrightMCPFetcher
 
     def _no_session() -> None:
         raise AssertionError("no session may be created for a non-GET request")
 
-    tier = InvisiblePlaywrightMCPFetcher(session_factory=_no_session)
+    tier = PlaywrightMCPFetcher(session_factory=_no_session)
     with pytest.raises(Exception) as excinfo:
         tier.fetch(FetchRequest(url="https://x.example/", method="POST", body=b"x"))
     assert "cannot faithfully replay" in str(excinfo.value)

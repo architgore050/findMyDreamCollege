@@ -1,10 +1,15 @@
-"""A tiny stdio JSON-RPC fake of the invisible-playwright-mcp server (offline).
+"""A tiny stdio JSON-RPC fake of vanilla @playwright/mcp (offline).
 
 Speaks just enough of the MCP wire protocol (newline-delimited JSON-RPC 2.0)
-to prove the fetcher's spawn/wire path without downloading a browser engine or
-touching the network: ``initialize`` -> ``notifications/initialized`` ->
-``tools/list`` -> ``tools/call``. It answers the four tools the fetcher uses
-with deterministic content driven by the URL.
+to prove the fetcher's spawn/wire path without Node.js, a browser engine or the
+network: ``initialize`` -> ``notifications/initialized`` -> ``tools/list`` ->
+``tools/call``. It answers the three tools the fetcher uses with deterministic
+content driven by the URL, in the REAL upstream text shapes:
+
+* ``browser_navigate`` — ``### Page`` + ``- Page URL:`` and an ``- HTTP status:``
+  line ONLY for non-2xx (vanilla reports no status for 2xx).
+* ``browser_evaluate`` — a JSON-quoted HTML string under ``### Result``.
+* ``browser_snapshot`` — an accessibility tree under ``### Snapshot``.
 """
 
 from __future__ import annotations
@@ -16,19 +21,19 @@ import sys
 PROTOCOL_VERSION = "2025-06-18"
 
 TOOLS = [
-    {"name": "browser_open", "inputSchema": {"type": "object", "properties": {}}},
     {
         "name": "browser_navigate",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"url": {"type": "string"}, "wait_until": {"type": "string"}},
-        },
+        "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}}},
     },
     {
-        "name": "browser_read_html",
-        "inputSchema": {"type": "object", "properties": {"mode": {"type": "string"}}},
+        "name": "browser_evaluate",
+        "inputSchema": {"type": "object", "properties": {"function": {"type": "string"}}},
     },
-    {"name": "browser_status", "inputSchema": {"type": "object", "properties": {}}},
+    {
+        "name": "browser_snapshot",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {"name": "browser_close", "inputSchema": {"type": "object", "properties": {}}},
 ]
 
 
@@ -37,38 +42,49 @@ def page_for(url: str) -> str:
 
 
 def handle_call(name: str, arguments: dict) -> dict:
-    if name == "browser_open":
-        # STEALTHFOX_-prefixed so the fetcher's env passthrough forwards it:
-        # set STEALTHFOX_FAKE_MCP_OPEN_ERROR=<cause> to make the first open
-        # fail with the REAL upstream error shape (isError + structured
-        # opened/cause) over the actual stdio wire.
-        cause = os.environ.get("STEALTHFOX_FAKE_MCP_OPEN_ERROR", "").strip()
-        if cause:
-            return {
-                "isError": True,
-                "text": f"Error: browser could not be opened ({cause})",
-                "structuredContent": {"opened": False, "cause": cause},
-            }
-        return {"structuredContent": {"opened": True, "browser": "main"}, "text": "opened"}
     if name == "browser_navigate":
         url = str(arguments.get("url") or "")
-        # A 404 path is visible through the structured answer, like upstream.
+        # PLAYWRIGHT_MCP_-prefixed so the fetcher's passthrough forwards it:
+        # set PLAYWRIGHT_MCP_FAKE_NAV_ERROR to make navigation fail over the
+        # actual stdio wire with the vanilla ### Error shape.
+        error = os.environ.get("PLAYWRIGHT_MCP_FAKE_NAV_ERROR", "").strip()
+        if error:
+            return {
+                "isError": True,
+                "text": f"### Error\n{error}",
+            }
         status = 404 if url.rstrip("/").endswith("/missing") else 200
         LAST_URL["value"] = url
-        # The real 0.74.0 wire shape: one sentence, no explicit status/url
-        # fields. The fixture-backed parser tests cover that shape; this fake
-        # proves the same sentence survives the actual stdio wire.
-        sentence = f"navigated to {url} (HTTP {status})"
-        return {"structuredContent": {"result": sentence}, "text": sentence}
-    if name == "browser_read_html":
-        mode = str(arguments.get("mode") or "form")
-        if mode != "full":
-            return {"isError": True, "text": "only mode=full is supported by the fake"}
-        # The fetcher cannot know the URL here; the fake keeps a last URL.
-        return {"text": LAST_URL["value"] and page_for(LAST_URL["value"])}
-    if name == "browser_status":
-        return {"structuredContent": {"open": True, "url": LAST_URL["value"]}, "text": "ok"}
-    return {"isError": True, "text": f"unknown tool {name}"}
+        lines = [
+            "### Ran Playwright code",
+            "```js",
+            f"await page.goto('{url}');",
+            "```",
+            "",
+            "### Page",
+            f"- Page URL: {url}",
+        ]
+        if status < 200 or status >= 300:
+            lines.append(f"- HTTP status: {status} Not Found")
+        lines += ["", "### Snapshot", "- generic [ref=e1]: fake"]
+        return {"text": "\n".join(lines)}
+    if name == "browser_evaluate":
+        function = str(arguments.get("function") or "")
+        if "outerHTML" not in function:
+            return {"isError": True, "text": "### Error\nunsupported evaluate function"}
+        html = page_for(LAST_URL["value"])
+        return {
+            "text": (
+                f"### Result\n{json.dumps(html)}\n\n"
+                "### Ran Playwright code\n```js\n"
+                "await page.evaluate(() => document.documentElement.outerHTML);\n```"
+            )
+        }
+    if name == "browser_snapshot":
+        return {"text": "### Snapshot\n- generic [ref=e1]: fake page"}
+    if name == "browser_close":
+        return {"text": ""}
+    return {"isError": True, "text": f"### Error\nunknown tool {name}"}
 
 
 LAST_URL = {"value": ""}
@@ -106,7 +122,7 @@ def serve() -> None:
                         {
                             "protocolVersion": params.get("protocolVersion", PROTOCOL_VERSION),
                             "capabilities": {"tools": {}},
-                            "serverInfo": {"name": "fake-invisible-playwright-mcp", "version": "0"},
+                            "serverInfo": {"name": "fake-playwright-mcp", "version": "0"},
                         },
                     )
                 )
@@ -117,9 +133,8 @@ def serve() -> None:
         elif method == "tools/call":
             params = message.get("params") or {}
             answer = handle_call(str(params.get("name")), dict(params.get("arguments") or {}))
-            text = str(answer.get("text", ""))
             result = {
-                "content": [{"type": "text", "text": text}],
+                "content": [{"type": "text", "text": str(answer.get("text", ""))}],
                 "isError": bool(answer.get("isError", False)),
             }
             if "structuredContent" in answer:
