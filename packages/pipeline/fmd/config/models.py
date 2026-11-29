@@ -641,7 +641,7 @@ class AcquireBatchConfig(ConfigModel):
     #: text model (26B @ 64k needs ~13 GiB). Bounded polling and retries below
     #: keep an autonomous run from dying when Docling's CUDA context releases
     #: its VRAM a few seconds late.
-    server_min_free_vram_gib: float = 15.5
+    server_min_free_vram_gib: float = 15.0
     #: Bounded restart attempts; the final failure is still an honest error.
     restart_attempts: int = 3
     #: Max total VRAM grace wait per attempt, and the poll spacing within it.

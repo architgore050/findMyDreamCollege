@@ -339,9 +339,9 @@ batch:
   # attempt, wait (bounded) until at least this much VRAM is free, then start
   # and poll /health. The floor is the max of this value and T1's
   # `min_free_vram_gib`. No paid service, no external dependency.
-  # 26B + 64k KV occupies ~15.2 GiB (runbook §6); 13.0 let the weight buffer load
-  # but OOMed on the KV allocation. Wait for essentially the whole card.
-  server_min_free_vram_gib: ${FMD_SERVER_MIN_FREE_VRAM_GIB:-15.5}
+  # 26B + 64k KV occupies ~14.8 GiB (runbook §6). 13.0 let the weights load
+  # but OOMed on KV; 15.5 blocked at a real 15.26 GiB free. 15.0 has margin.
+  server_min_free_vram_gib: ${FMD_SERVER_MIN_FREE_VRAM_GIB:-15.0}
   restart_attempts: 3                  # bounded; final failure raises honestly
   restart_grace_s: 60                  # max total VRAM wait per attempt
   restart_probe_interval_s: 5          # nvidia-smi poll spacing within the grace
