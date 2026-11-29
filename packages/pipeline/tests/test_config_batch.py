@@ -44,7 +44,7 @@ def test_batch_and_cache_blocks_are_loaded(config_dir: Path) -> None:
     assert registry.acquire.batch.device == "cuda"
     assert registry.acquire.batch.keep_server is False
     # Post-CUDA restart grace: server VRAM floor + bounded retry policy.
-    assert registry.acquire.batch.server_min_free_vram_gib == 13.0
+    assert registry.acquire.batch.server_min_free_vram_gib == 15.5
     assert registry.acquire.batch.restart_attempts == 3
     assert registry.acquire.batch.restart_grace_s == 60.0
     assert registry.acquire.batch.restart_probe_interval_s == 5.0

@@ -78,7 +78,7 @@ DEFAULT_MIN_FREE_VRAM_GIB = 1.5
 #: not released yet. 13 GiB leaves ~1 GiB of headroom over that allocation.
 #: Registry-driven via ``acquire.yaml:batch.server_min_free_vram_gib``; this
 #: constant is only the fallback when no registry is supplied. No paid service.
-DEFAULT_SERVER_MIN_FREE_VRAM_GIB = 13.0
+DEFAULT_SERVER_MIN_FREE_VRAM_GIB = 15.5
 DEFAULT_RESTART_ATTEMPTS = 3
 DEFAULT_RESTART_GRACE_S = 60.0
 DEFAULT_RESTART_PROBE_INTERVAL_S = 5.0
