@@ -1,0 +1,302 @@
+"""Phased CUDA acquisition runs conversion in a child process, offline.
+
+The parent owns the ``ResourcePhaseManager`` window (stop → child → restart);
+the child is a fake runner here that writes a summary JSON exactly like
+``fmd acquire --no-phased`` would. No Docling, no GPU, no real subprocess, no
+LLM — the tests prove the ordering/propagation contract only.
+"""
+
+from __future__ import annotations
+
+import builtins
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from test_orchestrate_batched import BatchedHarness, _registry
+
+from fmd.cli import _acquire_child_argv
+from fmd.orchestrate.acquire import AcquisitionStage
+from fmd.orchestrate.gpu_phases import DEGRADED, SCRIPTED
+
+CHILD_BASE_ARGV = [sys.executable, "-m", "fmd.cli", "acquire", "--no-phased"]
+
+
+def _child_summary(*, ok: bool = True, **overrides: Any) -> dict[str, Any]:
+    """A child summary shaped like ``RunSummary.as_dict()``."""
+    payload: dict[str, Any] = {
+        "run_id": "child-run",
+        "stage": "acquire",
+        "ok": ok,
+        "counts": {"selected": 1, "parsed": 1, "pages": 3},
+        "failures": [] if ok else [{"stage": "acquire", "reason": "docling_cuda_oom"}],
+        "metadata": {"device": "cuda", "zero_llm_calls": True},
+    }
+    payload.update(overrides)
+    return payload
+
+
+class FakeChildRunner:
+    """Records its argv, appends a shared event and writes a child summary."""
+
+    def __init__(
+        self,
+        events: list[str],
+        *,
+        returncode: int = 0,
+        payload: dict[str, Any] | None = None,
+        stderr: str = "",
+    ) -> None:
+        self.events = events
+        self.returncode = returncode
+        self.payload = payload if payload is not None else _child_summary(ok=returncode == 0)
+        self.stderr = stderr
+        self.calls: list[tuple[list[str], dict[str, Any]]] = []
+
+    def __call__(self, argv: list[str], **kwargs: Any) -> Any:
+        self.calls.append((list(argv), kwargs))
+        self.events.append("child")
+        summary_path = Path(argv[argv.index("--summary-json") + 1])
+        summary_path.write_text(json.dumps(self.payload), encoding="utf-8")
+        return SimpleNamespace(returncode=self.returncode, stdout="", stderr=self.stderr)
+
+
+def _cuda_harness(tmp_path: Path) -> BatchedHarness:
+    harness = BatchedHarness(tmp_path, _registry(), batch_pages=100)
+    harness.add_document("https://college.ac.in/r.pdf", "r", 3)
+    return harness
+
+
+def _run(harness: BatchedHarness, runner: FakeChildRunner, **kwargs: Any) -> Any:
+    return harness.orchestrator.acquire(
+        limit=5,
+        phased=True,
+        line_sink=harness.lines.append,
+        controller=harness.controller,
+        gpu_memory_probe=harness.gpu_memory_probe,
+        child_base_argv=CHILD_BASE_ARGV,
+        child_runner=runner,
+        **kwargs,
+    )
+
+
+# ---------------------------------------------------------------------- ordering
+
+
+def test_parent_window_order_stop_child_then_restart(tmp_path: Path) -> None:
+    harness = _cuda_harness(tmp_path)
+    runner = FakeChildRunner(harness.events)
+
+    summary = _run(harness, runner)
+
+    # The child runs strictly inside the window: server stopped first, then the
+    # conversion child, then the LLM restart (which now sees a free card).
+    assert harness.events == ["stop", "child", "start", "wait_ready"]
+    assert harness.controller.stopped is False  # left running / health-ready
+    assert summary.failed is False
+    assert summary.counts == {"selected": 1, "parsed": 1, "pages": 3}
+    assert summary.metadata["phased"] is True
+    assert summary.metadata["phase_control"] == SCRIPTED
+    assert summary.metadata["device"] == "cuda"
+    assert summary.metadata["child_returncode"] == 0
+    assert summary.metadata["zero_llm_calls"] is True
+    # No in-process conversion event (the fake T1 would have appended "convert:r").
+    assert "convert:r" not in harness.events
+
+
+def test_child_argv_is_unphased_pinned_to_resolved_device(tmp_path: Path) -> None:
+    harness = _cuda_harness(tmp_path)
+    runner = FakeChildRunner(harness.events)
+
+    _run(harness, runner)
+
+    assert len(runner.calls) == 1
+    argv, kwargs = runner.calls[0]
+    assert "--no-phased" in argv
+    assert argv[argv.index("--device") + 1] == "cuda"
+    assert "--summary-json" in argv
+    assert kwargs.get("stdout") is not None  # discarded: parent stdout stays one JSON line
+    assert kwargs.get("text") is True
+
+
+# ------------------------------------------------------------------- child errors
+
+
+def test_child_nonzero_exit_propagates_without_claiming_success(tmp_path: Path) -> None:
+    harness = _cuda_harness(tmp_path)
+    runner = FakeChildRunner(
+        harness.events,
+        returncode=2,
+        stderr="RuntimeError: docling CUDA context exploded\n",
+    )
+
+    summary = _run(harness, runner)
+
+    assert summary.failed is True
+    assert any(f.get("reason") == "child_nonzero_exit" for f in summary.failures)
+    assert summary.metadata["child_returncode"] == 2
+    # The window still restarts the server so the box is left usable; the
+    # failure is in the summary/ledger, not hidden by skipping the restart.
+    assert harness.events == ["stop", "child", "start", "wait_ready"]
+    assert harness.controller.stopped is False
+
+
+def test_child_zero_exit_but_failed_summary_is_still_a_failure(tmp_path: Path) -> None:
+    harness = _cuda_harness(tmp_path)
+    runner = FakeChildRunner(
+        harness.events,
+        returncode=0,
+        payload=_child_summary(ok=False),
+    )
+
+    summary = _run(harness, runner)
+
+    assert summary.failed is True
+    assert any(f.get("reason") == "child_summary_reports_failure" for f in summary.failures)
+
+
+def test_missing_child_summary_is_a_failure(tmp_path: Path) -> None:
+    class NoFileRunner(FakeChildRunner):
+        def __call__(self, argv: list[str], **kwargs: Any) -> Any:
+            self.calls.append((list(argv), kwargs))
+            self.events.append("child")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    harness = _cuda_harness(tmp_path)
+    runner = NoFileRunner(harness.events)
+
+    summary = _run(harness, runner)
+
+    assert summary.failed is True
+    assert any(f.get("reason") == "child_summary_missing" for f in summary.failures)
+
+
+def test_child_spawn_failure_is_recorded(tmp_path: Path) -> None:
+    def boom(argv: list[str], **kwargs: Any) -> Any:
+        raise OSError("No such file or directory: 'python'")
+
+    harness = _cuda_harness(tmp_path)
+    summary = harness.orchestrator.acquire(
+        limit=5,
+        phased=True,
+        controller=harness.controller,
+        gpu_memory_probe=harness.gpu_memory_probe,
+        child_base_argv=CHILD_BASE_ARGV,
+        child_runner=boom,
+    )
+
+    assert summary.failed is True
+    assert any(f.get("reason") == "child_spawn_failed" for f in summary.failures)
+    assert harness.events == ["stop", "start", "wait_ready"]  # window still restarts
+
+
+# ------------------------------------------------------------------- no-child paths
+
+
+def test_no_child_for_unphased_run(tmp_path: Path) -> None:
+    harness = _cuda_harness(tmp_path)
+    runner = FakeChildRunner(harness.events)
+
+    summary = harness.orchestrator.acquire(
+        limit=5,
+        phased=False,
+        line_sink=harness.lines.append,
+        controller=harness.controller,
+        gpu_memory_probe=harness.gpu_memory_probe,
+        child_base_argv=CHILD_BASE_ARGV,
+        child_runner=runner,
+    )
+
+    assert runner.calls == []
+    assert "child" not in harness.events
+    assert summary.counts["parsed"] == 1  # in-process conversion still happened
+    assert "convert:r" in harness.events
+
+
+def test_no_child_for_degraded_cpu_window(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = _cuda_harness(tmp_path)
+    monkeypatch.setenv("FMD_SERVER_CONTROL", "off")
+    runner = FakeChildRunner(harness.events)
+
+    summary = _run(harness, runner)
+
+    assert runner.calls == []
+    assert summary.metadata["phase_control"] == DEGRADED
+    assert summary.metadata["device"] == "cpu"
+    assert summary.counts["parsed"] == 1  # in-process CPU conversion
+    assert not {"stop", "start", "wait_ready"} & set(harness.events)
+
+
+def test_no_child_for_explicit_cpu_device(tmp_path: Path) -> None:
+    harness = _cuda_harness(tmp_path)
+    runner = FakeChildRunner(harness.events)
+
+    summary = _run(harness, runner, device="cpu")
+
+    assert runner.calls == []
+    assert summary.metadata["device"] == "cpu"
+    assert summary.counts["parsed"] == 1
+
+
+def test_no_child_for_dry_run(tmp_path: Path) -> None:
+    harness = _cuda_harness(tmp_path)
+    runner = FakeChildRunner(harness.events)
+
+    summary = _run(harness, runner, dry_run=True)
+
+    assert runner.calls == []
+    assert summary.metadata["phase_reason"] == "dry_run"
+    assert harness.controller.events == []
+
+
+# --------------------------------------------------------------- no Docling import
+
+
+def test_parent_never_imports_docling_or_converts_in_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness = _cuda_harness(tmp_path)
+    runner = FakeChildRunner(harness.events)
+    real_import = builtins.__import__
+
+    def guarded_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "docling" or name.startswith("docling."):
+            raise AssertionError("phased parent imported Docling in-process")
+        return real_import(name, *args, **kwargs)
+
+    def forbidden_run(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("phased parent ran AcquisitionStage in-process")
+
+    monkeypatch.setattr(builtins, "__import__", guarded_import)
+    monkeypatch.setattr(AcquisitionStage, "run", forbidden_run)
+
+    summary = _run(harness, runner)
+
+    assert summary.failed is False
+    assert summary.counts["parsed"] == 1  # came from the child summary
+    assert len(runner.calls) == 1
+
+
+# ----------------------------------------------------------------- CLI argv helper
+
+
+def test_cli_child_argv_forwards_global_flags_and_unphased() -> None:
+    args = SimpleNamespace(
+        database_url="postgresql://fmd:fmd@127.0.0.1:5433/fmd",
+        config_dir="/tmp/config",
+        limit=120,
+        pages=50,
+    )
+    argv = _acquire_child_argv(args)
+
+    assert argv[:2] == [sys.executable, "-m"]
+    assert argv[2] == "fmd.cli"
+    assert "--database-url" in argv and argv[argv.index("--database-url") + 1] == args.database_url
+    assert "--config-dir" in argv and argv[argv.index("--config-dir") + 1] == "/tmp/config"
+    assert "acquire" in argv and "--no-phased" in argv
+    assert argv[argv.index("--limit") + 1] == "120"
+    assert argv[argv.index("--pages") + 1] == "50"
+    assert "--summary-json" not in argv  # the parent appends it with the temp path

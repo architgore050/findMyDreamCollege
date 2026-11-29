@@ -190,6 +190,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="print the plan (documents, known pages, expected cache hits), "
         "convert nothing, write nothing",
     )
+    acquire_parser.add_argument(
+        "--summary-json",
+        default=None,
+        metavar="PATH",
+        help="internal: write this run's summary JSON to PATH instead of stdout; "
+        "used by the phased parent to collect its CUDA conversion child, "
+        "which is also why it does not record a second ledger row",
+    )
 
     metrics_parser = subparsers.add_parser(
         "metrics",
@@ -1012,11 +1020,34 @@ def _acquire_phased_flag(args: argparse.Namespace) -> bool:
     return bool(getattr(batch, "phased_acquire", True))
 
 
+def _acquire_child_argv(args: argparse.Namespace) -> list[str]:
+    """Base argv for the phased parent's CUDA conversion child.
+
+    The child re-enters ``fmd acquire`` with ``--no-phased`` so it never opens a
+    server window of its own: the parent owns the stop/start lifecycle and the
+    child only converts. It reconstructs its own repositories from config/DB
+    (nothing DB-related is pickled), and dies before the parent restarts the
+    LLM — which is exactly how this process's CUDA context is released.
+    """
+    argv = [sys.executable, "-m", "fmd.cli"]
+    if getattr(args, "database_url", None):
+        argv.extend(["--database-url", str(args.database_url)])
+    if getattr(args, "config_dir", None):
+        argv.extend(["--config-dir", str(args.config_dir)])
+    argv.extend(["acquire", "--no-phased"])
+    if args.limit is not None:
+        argv.extend(["--limit", str(args.limit)])
+    if args.pages is not None:
+        argv.extend(["--pages", str(args.pages)])
+    return argv
+
+
 def _cmd_acquire(args: argparse.Namespace) -> int:
     from fmd.obs.metrics import metrics_scope
 
     orchestrator, database = _orchestrator(args)
     phased = _acquire_phased_flag(args)
+    summary_json = getattr(args, "summary_json", None)
     try:
         with metrics_scope():
             summary = orchestrator.acquire(
@@ -1026,10 +1057,17 @@ def _cmd_acquire(args: argparse.Namespace) -> int:
                 dry_run=args.dry_run,
                 phased=phased,
                 line_sink=_stderr_line,
+                child_base_argv=_acquire_child_argv(args) if phased else None,
+                # The child writes a summary file instead: one ledger row for
+                # the phased run, with the child's counts adopted by the parent.
+                record=summary_json is None,
             )
     finally:
         database.close()
-    print(summary.as_json())
+    if summary_json:
+        Path(summary_json).write_text(summary.as_json(), encoding="utf-8")
+    else:
+        print(summary.as_json())
     return 1 if summary.failed else 0
 
 

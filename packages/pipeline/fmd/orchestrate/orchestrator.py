@@ -492,6 +492,9 @@ class Orchestrator:
         line_sink: Callable[[str], None] | None = None,
         controller: Any | None = None,
         gpu_memory_probe: Any | None = None,
+        child_base_argv: list[str] | None = None,
+        child_runner: Callable[..., Any] | None = None,
+        record: bool = True,
     ) -> RunSummary:
         """The acquisition stage (W10): convert and cache, zero LLM calls.
 
@@ -510,6 +513,15 @@ class Orchestrator:
         registry's own server script. ``gpu_memory_probe`` is the optional VRAM
         probe seam for the window; production keeps the manager's nvidia-smi
         default.
+
+        ``child_base_argv`` (FMD-CLOUD-030 subprocess isolation): when a phased
+        window actually resolves to CUDA, the conversion runs in a *child*
+        process started from this argv instead of in this process. Docling's
+        CUDA context then dies with the child before the manager restarts the
+        LLM; waiting or ``empty_cache`` cannot release that context. The parent
+        owns the window (stop → child → restart) and adopts the child's summary.
+        CPU/degraded windows and ``--no-phased`` keep the in-process path.
+        ``child_runner`` is the test seam (defaults to ``subprocess.run``).
         """
         summary = self._summary("acquire", dry_run=dry_run)
         from fmd.acquire.tiers import AcquirePolicy
@@ -542,7 +554,18 @@ class Orchestrator:
         )
         if manager is not None:
             with manager.acquire_phase(stage="acquire") as window:
-                stage.run(summary=summary, limit=limit, pages_budget=pages, dry_run=dry_run)
+                if window.device.startswith("cuda") and child_base_argv:
+                    # Child runs the conversion; its CUDA context is gone by the
+                    # time the `with` block exits and the LLM is restarted.
+                    self._acquire_via_child(
+                        summary=summary,
+                        window_device=window.device,
+                        child_base_argv=child_base_argv,
+                        child_runner=child_runner,
+                        line_sink=line_sink,
+                    )
+                else:
+                    stage.run(summary=summary, limit=limit, pages_budget=pages, dry_run=dry_run)
             summary.metadata["phased"] = True
             summary.metadata["phase_control"] = window.control
             summary.metadata["device"] = window.device
@@ -559,7 +582,101 @@ class Orchestrator:
         summary.failed = summary.failed or (
             summary.counts.get("selected", 0) > 0 and summary.counts.get("parsed", 0) == 0
         )
-        return self._record(summary, dry_run=dry_run)
+        return self._record(summary, dry_run=dry_run) if record else summary.finish()
+
+    # ------------------------------------------------- phased CUDA child runner
+
+    @staticmethod
+    def _adopt_child_summary(summary: RunSummary, payload: dict[str, Any]) -> None:
+        """Merge a child's honest result into the parent summary.
+
+        Counts/results come from the child (the parent did not convert); the
+        parent keeps its own run id/timing/phase metadata. A child that reported
+        failure stays a failure — success is never inferred from an exit code.
+        """
+        for key in ("counts", "sources", "planned_urls", "outcomes"):
+            value = payload.get(key)
+            if value:
+                setattr(summary, key, value)
+        # Keep failures the parent already recorded (e.g. a nonzero child exit)
+        # and append the child's own ones — never silently drop either.
+        child_failures = payload.get("failures")
+        if child_failures:
+            summary.failures.extend(child_failures)
+        metadata = payload.get("metadata")
+        if isinstance(metadata, dict):
+            summary.metadata.update(metadata)
+        if payload.get("ok") is False:
+            summary.failed = True
+
+    @staticmethod
+    def _acquire_via_child(
+        *,
+        summary: RunSummary,
+        window_device: str,
+        child_base_argv: list[str],
+        child_runner: Callable[..., Any] | None,
+        line_sink: Callable[[str], None] | None,
+    ) -> None:
+        """Launch one ``acquire --no-phased`` child inside the parent's window.
+
+        The child gets the resolved device explicitly (``auto`` was already
+        resolved by the window) and a temp summary path. Its stderr is inherited
+        so per-document progress streams into the parent's log in real time;
+        stdout is discarded (the child writes its summary to ``--summary-json``
+        instead of printing it) so the parent's stdout stays one JSON line and
+        an unread pipe can never stall the child. A failure is recorded with the
+        child's exit code — never as success.
+        """
+        import json
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        runner = child_runner or subprocess.run
+        with tempfile.TemporaryDirectory(prefix="fmd-acquire-") as tmp_dir:
+            summary_path = Path(tmp_dir) / "child-summary.json"
+            argv = [
+                *child_base_argv,
+                "--device",
+                window_device,
+                "--summary-json",
+                str(summary_path),
+            ]
+            if line_sink is not None:
+                line_sink(f"[acquire] conversion child: {' '.join(argv)}")
+            summary.metadata["child_argv"] = argv
+            try:
+                completed = runner(argv, stdout=subprocess.DEVNULL, text=True)
+            except Exception as exc:  # spawn/OS failure is a real failure
+                summary.fail("acquire", "child_spawn_failed", detail=f"{type(exc).__name__}: {exc}")
+                return
+
+            returncode = getattr(completed, "returncode", None)
+            summary.metadata["child_returncode"] = returncode
+            if returncode != 0:
+                # The child's stderr (traceback included) already streamed to
+                # the parent's log; record the honest exit code in the summary.
+                summary.fail("acquire", "child_nonzero_exit", returncode=returncode)
+            if not summary_path.is_file():
+                summary.fail("acquire", "child_summary_missing", returncode=returncode)
+                return
+            try:
+                payload = json.loads(summary_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                summary.fail(
+                    "acquire",
+                    "child_summary_unreadable",
+                    detail=f"{type(exc).__name__}: {exc}",
+                )
+                return
+            if not isinstance(payload, dict):
+                summary.fail("acquire", "child_summary_invalid", detail="not a JSON object")
+                return
+            Orchestrator._adopt_child_summary(summary, payload)
+            # A zero exit with a failed child summary is still a failed run.
+            if payload.get("ok") is False:
+                summary.fail("acquire", "child_summary_reports_failure", returncode=returncode)
 
     # --------------------------------------------------------------------- score
     def score(
