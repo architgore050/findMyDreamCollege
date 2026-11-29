@@ -1585,6 +1585,18 @@ Politeness stays at the registry/env defaults (`FMD_DEFAULT_RPS=1` per
 registrable domain, robots honoured). Raising any cap requires a fresh review of
 the previous run's `deduped`/`failed`/`abstained` counts.
 
+The third ladder tier is vanilla `@playwright/mcp` (`playwright_mcp`, stdio;
+defaults `npx` / `-y @playwright/mcp@latest`) since FMD-CLOUD-031 — see doc 19
+for the exact tool contract. It has **no stealth behaviour**: a vanilla browser
+sees *more* 403/WAF blocks, not fewer, and cannot fix an IP block. Robots.txt is
+still enforced by our ladder before this tier runs, and no auth/CAPTCHA/WAF
+bypass is attempted. The response to a block is the registry knobs
+`config/acquire.yaml` → `web_politeness` (`FMD_DEFAULT_RPS` /
+`FMD_MAX_PAGES_PER_DOMAIN_PER_DAY`, both env-overridable): lower the rate/cap
+or drop the domain. Vanilla publishes no HTTP status for 2xx navigations, so
+those fetches are recorded as an honest status-0 (`mcp_browser_no_http_status`)
+instead of a fabricated 200.
+
 ### Order of operations (host venv)
 
 ```bash

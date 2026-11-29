@@ -359,3 +359,24 @@ batch:
   # FMD_PHASED_EXTRACT=off overrides the worker route per shell.
   phased_acquire: true
   phased_extract: true
+
+# ---------------------------------------------------------------------------
+# Web acquisition politeness (FMD-CLOUD-031). Registry note + knobs for the
+# fetch ladder, including the vanilla @playwright/mcp browser tier. The browser
+# tier has NO stealth behaviour: 403/WAF blocks are MORE likely, not fewer, and
+# a browser MCP server cannot fix an IP block. Robots.txt decisions and the
+# per-domain rate limit are enforced by fmd/fetch/{robots,ladder,politeness}.py
+# BEFORE any tier (browser included) is called. The ONLY response to a block is
+# to back off via these knobs or drop the domain — never evasion, auth or
+# CAPTCHA bypass. Values are env-overridable; Python reads them from
+# fmd.settings (never hardcoded in a fetcher).
+web_politeness:
+  browser_tier: playwright_mcp
+  robots_enforced_before_tiers: true
+  block_evasion: false
+  note: >-
+    Without stealth, 403/WAF blocks are more likely. On a block signal, lower
+    default_rps and/or max_pages_per_domain_per_day, or drop the domain; do not
+    rotate fingerprints, solve CAPTCHAs or bypass authentication.
+  default_rps: ${FMD_DEFAULT_RPS:-1}
+  max_pages_per_domain_per_day: ${FMD_MAX_PAGES_PER_DOMAIN_PER_DAY:-200}

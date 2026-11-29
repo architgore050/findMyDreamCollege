@@ -1,13 +1,14 @@
-# 19 — Free web data stack (invisible MCP browser + Firecrawl Local + SearXNG)
+# 19 — Free web data stack (vanilla Playwright MCP browser + Firecrawl Local + SearXNG)
 
 Status: implemented 2026-11-27 (FMD-CLOUD-027, branch `v1/free-web-stack`).
-Scope: the fetch ladder's stealth tiers, the verdict-live discovery actions,
+Scope: the fetch ladder's browser/stealth tiers, the verdict-live discovery actions,
 and the lifecycle tooling around them.
 
 The diagnosis in `reports/eval-verdict-live-20261126T150000Z.json` was clear:
 the live verdict agent guessed course URLs (404s), tried Google (robots), and
 ran out of turns — every verdict came back `unknown`. The fix is a **free,
-self-hosted web stack**: a stealth browser tier over an MCP server, a local
+self-hosted web stack**: a browser MCP tier (vanilla Playwright MCP since
+FMD-CLOUD-031), a local
 Firecrawl scrape/map tier, and SearXNG search for discovery. No paid API, no
 cloud hand-off, ever (invariant 10).
 
@@ -17,7 +18,7 @@ cloud hand-off, ever (invariant 10).
 fetch ladder (fmd/fetch/ladder.py)
   1. HttpxFetcher            pooled httpx, HTTP/2, conditional GETs
   2. CurlCffiFetcher         browser TLS fingerprint impersonation
-  3. InvisiblePlaywrightMCPFetcher   fmd/fetch/mcp_browser.py (stdio MCP)
+  3. PlaywrightMCPFetcher           fmd/fetch/mcp_browser.py (stdio MCP, vanilla)
   4. FirecrawlLocalFetcher   fmd/fetch/firecrawl_local.py (v2 API, local only)
   -> quarantine              every tier blocked; politeness wins (invariant 9)
 ```
@@ -37,55 +38,60 @@ acquire` stops the server, converts on CUDA, restarts it ready; `fmd extract
 the `run_logged.sh` GPU heartbeat are the observability that keeps the free
 stack auditable — see the inference runbook §6.2.
 
-## 2. Invisible Playwright MCP browser tier
+## 2. Vanilla Playwright MCP browser tier (FMD-CLOUD-031)
 
-The in-process PatchrightFetcher is gone. The third tier now drives the
-external `invisible-playwright-mcp` server (MIT, Python >= 3.11) over stdio
-with the official `mcp` SDK — this process never launches a browser.
+The stealth server is withdrawn. The third tier now drives Microsoft's own
+`@playwright/mcp` over stdio with the official `mcp` SDK — this process never
+launches a browser itself. **This tier has no stealth behaviour.** It does not
+fix an IP block; without stealth, 403/WAF blocks are *more* likely, not fewer.
+Robots.txt and the per-domain rate limit are still enforced by our ladder
+before the tier is called, and no auth/CAPTCHA/WAF bypass is attempted.
 
-- Server: <https://github.com/oss-invisible/playwright_mcp> (PyPI:
-  `invisible-playwright-mcp`, pinned to **0.74.0** — the version the
-  2026-11-27 real-server matrix validated across all 20 tools). Tools used:
-  `browser_open`, `browser_navigate(url, wait_until)`,
-  `browser_read_html(mode="full")`. `browser_navigate` answers with one
-  sentence — `navigated to <final-url> (HTTP <status>)` — in the text
-  blocks and `structuredContent.result`, so 404s and login-wall redirects
-  are visible to the ladder (explicit `status:`/`url:` field answers are
-  still parsed for older shapes). The navigation waits for `networkidle`
-  by default (`FMD_BROWSER_MCP_WAIT_UNTIL`:
-  `domcontentloaded|load|networkidle`) so a JS-rendered page is read after
-  the network settles, never as its static shell; a networkidle timeout
-  falls back ONCE to `domcontentloaded` (logged, never silent).
-- The server is stateful with one page, so every MCP call is serialized with a
-  lock. `FetchLadder.close()` (and the orchestrator/CLI shutdown paths)
-  terminates it.
-- First run downloads the engine; `browser_open` answers
-  `opened=false, cause=downloading`. The tier reports **honest failures**
-  (`mcp_browser_downloading`, `mcp_browser_launch_failed`,
-  `mcp_browser_missing_libraries`, …) instead of pretending the page was
-  fetched. A missing command or SDK is a `TierUnavailable`, and the ladder
-  escalates past the tier.
-- Config: `FMD_BROWSER_MCP_ENABLED` (default 1), `FMD_BROWSER_MCP_COMMAND`
-  (default `uvx`), `FMD_BROWSER_MCP_ARGS` (default
-  `invisible-playwright-mcp`); `STEALTHFOX_*` and `INVISIBLE_MCP_HOME` are
-  passed through to the server unchanged (see `.env.example`).
-- Install: `uv sync --extra crawl` (brings the `mcp` SDK); the server itself
-  is fetched by `uvx` on first use. No `patchright install` step anymore.
-- Display (2026-11-27 real-host finding #3): the server is **headed by
-  default** (`STEALTHFOX_HEADLESS=0` in `.env.example`); `DISPLAY`,
-  `XAUTHORITY`, `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR` and
-  `DBUS_SESSION_BUS_ADDRESS` are passed through to the spawned server when
-  set. `STEALTHFOX_HEADLESS=1` needs Xvfb — without it the tier fails a
-  preflight naming the fix (install `xvfb` or set `STEALTHFOX_HEADLESS=0`)
-  instead of a bare browser error. `browser_open` refusals arrive as
-  `isError=true` with `structuredContent {opened: false, cause: ...}` and
-  are reported verbatim (`mcp_browser_no_display`, …).
-- Opt-in real-server contract tests (`FMD_MCP_INTEGRATION=1`,
-  `FMD_FIRECRAWL_INTEGRATION=1`; skipped offline) replay the 2026-11-27
-  matrix against a localhost-only origin so upgrades fail loudly on wire
-  drift. The captured real wire shapes live in
-  `packages/pipeline/tests/fixtures/mcp/` and
-  `packages/pipeline/tests/fixtures/firecrawl_local/`.
+- Server: <https://github.com/microsoft/playwright-mcp> (npm
+  `@playwright/mcp`; latest published at research time **0.0.86**, backed by
+  `playwright-core@1.66.0-alpha-2026-11-18`). Default command, exact:
+  `FMD_BROWSER_MCP_COMMAND=npx`,
+  `FMD_BROWSER_MCP_ARGS=-y @playwright/mcp@latest` (Node.js 20+ required).
+- Tool contract, old → new:
+  `browser_open` → **none** (the first `browser_navigate` starts the browser);
+  `browser_navigate(url, wait_until)` → `browser_navigate(url)` (no
+  `wait_until` in vanilla); `browser_read_html(mode="full")` →
+  `browser_evaluate(function="() => document.documentElement.outerHTML")`,
+  with `browser_snapshot` as the text fallback; `browser_close` is owned by
+  the session shutdown. The tier name is `playwright_mcp`.
+- Navigate response (verified in upstream `response.ts`): a `### Page` section
+  with `- Page URL: <final-url>` and **`- HTTP status: <code> ...` only for
+  non-2xx responses**. A 2xx navigate therefore publishes no status: the tier
+  returns an **honest status-0 result** (`mcp_browser_no_http_status`) instead
+  of claiming 200. Non-2xx statuses and final URLs (redirects, login walls)
+  are parsed and kept. Tool results carry text blocks only (no
+  `structuredContent`); explicit `status`/`url` fields are accepted if a
+  future server adds them.
+- The evaluate result is JSON-quoted HTML in a `### Result` section; only that
+  section is decoded into the body (Playwright code / Page / Snapshot sections
+  never leak into page bytes). A failed or empty evaluate falls back once to
+  the snapshot accessibility text.
+- The server is stateful: one lock serializes every call; the session is lazy
+  and `FetchLadder.close()` terminates it. A missing command/SDK is a
+  `TierUnavailable` and the ladder escalates past the tier.
+- Config: `FMD_BROWSER_MCP_ENABLED` (default 1), the two command/args vars
+  above, and `PLAYWRIGHT_MCP_*` passthrough (e.g. `HEADLESS=1`, `USER_AGENT`).
+  `STEALTHFOX_*` / `INVISIBLE_MCP_*` are ignored and removed from
+  `.env.example`. Display vars are forwarded when set; there is no Xvfb
+  preflight. Install: `uv sync --extra crawl` (brings the `mcp` SDK) plus
+  Node.js 20+; `npx` downloads the server on first use.
+- Politeness response to a block is registry-driven (`config/acquire.yaml`
+  `web_politeness`): keep `FMD_DEFAULT_RPS` /
+  `FMD_MAX_PAGES_PER_DOMAIN_PER_DAY` low or drop the domain — never evade.
+- Contract sources: upstream README
+  <https://raw.githubusercontent.com/microsoft/playwright-mcp/main/README.md>
+  (tools/options), the published npm tarball
+  <https://registry.npmjs.org/@playwright/mcp/-/mcp-0.0.86.tgz> and its
+  `playwright-core` bundle (`response.ts` / `navigate.ts` / `evaluate.ts`
+  sections) for the response shapes. Opt-in real-server contract tests
+  (`FMD_MCP_INTEGRATION=1`, `FMD_FIRECRAWL_INTEGRATION=1`; skipped offline)
+  replay a localhost-only origin so upgrades fail loudly on wire drift.
+  Committed wire fixtures live in `packages/pipeline/tests/fixtures/mcp/`.
 
 ## 3. Firecrawl Local (free, local-only)
 
