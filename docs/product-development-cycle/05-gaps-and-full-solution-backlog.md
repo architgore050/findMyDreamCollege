@@ -110,6 +110,22 @@ Everything v1 deliberately does **not** do, ordered by how much it blocks the or
 - Treating internships as placements.
 - Hardcoding any applicant's country, budget, intake year, or exam list.
 
+## 10. Pipeline orchestration platform (v1/pipeline-platform, 2026-11-30)
+
+Implemented: `fmd pipeline run|insights`, `config/pipeline.yaml`, NDJSON event
+log + manifest + raw child logs, stdlib live view, offline insights and a thin
+`scripts/pipeline_insights.py` wrapper. Full design in doc 21. These are the
+deliberate deviations/limits, recorded here per AGENTS.md:
+
+| ID | Deviation / limit | Why | Notes |
+|---|---|---|---|
+| D21.1 | Named `e2e` chain is `crawl,acquire,extract,verify,score`; the old driver's `programmes`, `coverage`, `golden`, `failures`, `metrics` stages are in `e2e-full` | Keeps the short chain honest about what produces a shortlist; gates remain separately runnable | Both chains are registry data, not code |
+| D21.2 | Only `acquire` emits per-document progress lines today | Our other stage CLIs print a single summary JSON at completion | Their live view legitimately shows `awaiting first progress event`; counts are still real, never fabricated |
+| D21.3 | Restart count comes from repeated stage ids in the run chain, not a dedicated `stage.restart` event | A repeat is unambiguous in the plan and needs no extra event | `LiveView` accepts `stage.restart` if a future emitter adds it |
+| D21.4 | Resource idle is defined as utilisation < 5 % over samples that carry a value | Keeps UNKNOWN out of the fraction; absent GPU tools record null | Uses `fmd.obs.metrics` probes, no nvidia-smi code in the orchestrator |
+| D21.5 | The old driver's `queue-targets` step (an external `/tmp` script) is not registered | It was a user-machine path, not a repo stage | Add a registry stage only if a committed equivalent exists |
+| D21.6 | No Makefile target was added for the new commands | The platform is opt-in and its commands are documented in doc 21; `make test`/`make lint` already cover code | AGENTS.md common commands updated with the two `fmd pipeline` forms only |
+
 ## 8. Parse-cache scope (wave v1-w3, 2026-11-21)
 
 | ID | Gap | Why | Pri | Notes |

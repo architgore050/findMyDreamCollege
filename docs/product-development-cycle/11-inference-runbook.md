@@ -1340,6 +1340,32 @@ Still true: `FMD_SERVER_CONTROL=off` is the operator's switch for a strictly
 CPU run, `keep_server` is the only exit path that leaves the server up during
 a batched run, and the GPU path is validated only through fakes in CI — the
 operator runs the real pass (LQ-4).
+
+### 6.3 Whole-run orchestration and observability (doc 21, 2026-11-30)
+
+`scripts/run_logged.sh` and the ad-hoc `/tmp/opencode/e2e-autonomous/driver.sh`
+are superseded for whole runs by the in-repo platform:
+
+```bash
+uv run fmd pipeline run --chain e2e --limit 100          # named chain from config/pipeline.yaml
+uv run fmd pipeline run --chain crawl,acquire,extract,verify,score --limit 100
+uv run fmd pipeline run --stage crawl --limit 140 --stage-limit crawl=7
+uv run fmd pipeline run --dry-run --chain e2e --limit 5   # exact plan, executes nothing
+uv run fmd pipeline insights --run <run_id|log-dir> --json
+```
+
+Each stage is a child of our own CLI with a registry timeout (TERM, then KILL
+after 10 s) and fail-fast on child failure. Progress in the live view comes
+from the child's `{"counts":...}` JSON lines and `[acquire] doc=...` lines —
+not from a heartbeat. A run writes `reports/pipeline-runs/<run_id>/{manifest.json,
+events.ndjson,raw/*.log}`; `fmd pipeline insights` reports per-stage duration
+and throughput, the bottleneck, idle gaps over 60 s (the 43-minute `uv sync`
+stall is now a P1 finding), failure taxonomy, GPU/CPU idle fraction and
+restart count. `--fail-on failure` makes it exit non-zero for CI. See
+`21-pipeline-orchestration-logging.md` for the event schema and migration
+table. `fmd metrics summary` remains the in-process compute-metrics view and
+is unchanged; the platform reuses its resource probes but does not replace it.
+
 ## 7. Offline mode (no outbound network)
 
 Set three variables in the shell (or `.env`); `.env.example` carries the same

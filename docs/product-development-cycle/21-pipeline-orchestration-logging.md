@@ -1,0 +1,179 @@
+# 21 — Pipeline orchestration and observability
+
+**Status:** implemented on `v1/pipeline-platform` (2026-11-30). **Owner:** WS-O / platform.
+**Companions:** `04-phase-3-implementation-brief.md` (build contract),
+`11-inference-runbook.md` §6 (GPU phases and compute metrics),
+`config/pipeline.yaml` (stage/chain registry), `fmd/obs/metrics.py` (resource probes).
+
+## 1. Why
+
+The ad-hoc `/tmp/opencode/e2e-autonomous/driver.sh` wrapped every stage in
+`run_logged.sh`, but its log showed only 30-second heartbeats while the job sat
+idle for **43 minutes in `uv sync`**. Users could not see real progress, the
+stage list was a shell literal, and a child failure was reported by a shell
+variable rather than a durable record. This document defines the in-repo
+replacement: one command, a structured event log, a live view with real
+numbers, and an offline analyser that names the failure mode explicitly.
+
+No LLM is called by the orchestrator. It only starts our own CLI as a child,
+reads that child's structured output, and samples resources using the
+existing `fmd.obs.metrics` probes.
+
+## 2. Commands
+
+All commands run from `packages/pipeline` (or via `uv run fmd ...`).
+
+```bash
+# one stage
+fmd pipeline run --stage crawl --limit 140
+
+# arbitrary chain, any length and order (repeats are allowed and reported)
+fmd pipeline run --chain crawl,acquire,extract,verify,score --limit 100
+
+# named chain from config/pipeline.yaml
+fmd pipeline run --chain e2e --limit 100
+
+# per-stage override (global 100, crawl only 7)
+fmd pipeline run --chain e2e --limit 100 --stage-limit crawl=7
+
+# exact plan, no subprocess, no writes
+fmd pipeline run --dry-run --chain e2e --limit 5
+
+# explicit run directory; CI/non-TTY (no ANSI live view)
+fmd pipeline run --chain e2e --limit 5 --log-dir /tmp/my-run --no-live
+
+# offline analysis
+fmd pipeline insights --run <run_id|log_dir> [--json] [--md] \
+    [--idle-threshold 60] [--fail-on failure] [--fail-on idle]
+python ../../scripts/pipeline_insights.py <run_id|log_dir> --json
+```
+
+`--stage` and `--chain` are mutually exclusive. `--limit N` applies to every
+stage with `supports_limit: true`; `--stage-limit stage=N` (repeatable)
+overrides it for that stage. A limit on a stage that does not support it is an
+error, never a silently dropped flag. The default run directory is
+`reports/pipeline-runs/<run_id>`; the live view is on when stderr is a TTY and
+off with `--no-live`.
+
+A stage is terminated with `SIGTERM`, then `SIGKILL` after `kill_grace_s`
+(registry default 10 s), including its whole process group so an `uv`-spawned
+server cannot be orphaned. The run fails fast: the first child failure stops
+the chain, records the reason, and no stage is ever reported as successful
+when its child exited nonzero or timed out.
+
+## 3. Registry and environment policy
+
+`config/pipeline.yaml` is data, not code. It defines stage id, argv template
+(the `{limit}`, `{run_dir}` and `{repo_dir}` placeholders), `supports_limit`,
+`timeout_s`, `categories`, the `count_key` naming the stage's items-out count,
+named chains, and the child-environment policy. Stages are invoked with
+`shell=False`, so no config string can inject a command.
+
+The child environment is an allowlist. Operational names (`DATABASE_URL`,
+provider selection flags, contact e-mail, RPS settings) are forwarded by name
+only; their values are never written to an event, a manifest or a dry-run
+plan. Every provider key and secret name is removed by explicit name
+(`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `AWS_*`, `FMD_API_LLM_*`, …) and by
+pattern (`*_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`, `*_CREDENTIALS`, `AWS_*`,
+`*_PROXY`). No paid API or key is required anywhere.
+
+## 4. Event schema (NDJSON, append-only)
+
+Layout of one run directory:
+
+```
+reports/pipeline-runs/<run_id>/
+  manifest.json              # git SHA, config hash, argv, env allowlist, exit codes, failure reason
+  events.ndjson              # one JSON object per line, flushed on every event
+  raw/
+    01-crawl.stdout.log      # verbatim child stdout
+    01-crawl.stderr.log      # verbatim child stderr
+    02-acquire.stdout.log
+    ...
+```
+
+Every event carries `ts` (ISO-8601 UTC), `seq` (monotonic), `run_id` and
+`event`. Stage events also carry `stage` and `index`.
+
+| `event` | Additional fields |
+|---|---|
+| `run.start` | `git_sha`, `git_dirty`, `config_sha256`, `cli_argv`, `chain`, `limit`, `stage_limits`, `log_dir`, `env_allowlist`, `started_at`, `dry_run` |
+| `stage.start` | `stage`, `index`, `total`, `argv`, `timeout_s`, `categories`, `limit`, `count_key`, `items_in`, `started_at` |
+| `stage.progress` | `stage`, `source` (`json_counts` or `acquire_doc`), `counts`, `items_done`, `rate_per_s`, `elapsed_s`, `raw` |
+| `resource.sample` | `stage`, `elapsed_s`, `gpu_util_pct`, `vram_used_mib`, `power_draw_w`, `cpu_percent`, `rss_mib` |
+| `stage.end` | `stage`, `index`, `duration_s`, `counts`, `items_in`, `items_out`, `throughput_per_s`, `progress_events`, `returncode` |
+| `stage.failed` | as `stage.end`, plus `reason`, `detail`, `tail`, `signal` |
+| `run.end` | `status`, `exit_code`, `duration_s`, `failure_reason` |
+
+Progress is **parsed from our own CLI**, never fabricated: a sorted JSON
+summary line (`{"counts":...}`, as printed by `RunSummary.as_json()`) supplies
+absolute counts; each `[acquire] doc=...` line is one real document observed.
+A value that never appeared is `null` (UNKNOWN), never zero. Failure taxonomy:
+`child_nonzero`, `timeout`, `vram_oom`, `validation`, `network`.
+
+## 5. Live view
+
+`LiveView` tails `events.ndjson` from the last byte and renders on every real
+event. Each snapshot shows run id/status/elapsed/chain, current stage with its
+index/total, elapsed, **real** items-done and rate, the last progress line,
+failure count, idle threshold, and the latest CPU/GPU/VRAM sample, followed by
+a one-line result for each completed stage. It uses only the standard library;
+ANSI clear-screen is used only when the output stream is a TTY, otherwise the
+lines are plain and greppable. A resource heartbeat is never shown as the only
+information — if no progress has arrived the view says
+`awaiting first progress event`.
+
+## 6. Insights algorithm
+
+`fmd pipeline insights` reads the recorded events and computes all numbers;
+the prose is templated from those numbers. No network, GPU or model access.
+
+* **Stages** — one record per `stage.start`, folded with its `stage.end` /
+  `stage.failed`: duration, exit code, items in/out, counts, progress-event
+  count, and `throughput = items_out / duration` (UNKNOWN if either is absent).
+* **Bottleneck** — the stage with the largest recorded duration, with its
+  share of total run duration and its throughput.
+* **Idle gaps** — for each stage, activity points are
+  `[0, elapsed_s of each progress event, duration_s]`; any consecutive gap
+  greater than `--idle-threshold` (default 60 s) is reported with stage,
+  from/to time and gap seconds. This is the exact `uv sync` failure mode.
+  `idle.fraction_of_run` is total gap seconds divided by run duration.
+* **Resources** — from `resource.sample`: GPU/CPU idle fraction is the share
+  of samples below 5 % utilisation, computed only over samples that carry a
+  value (UNKNOWN when none do).
+* **Restarts** — repeated stage ids in the run's chain (`len - len(set)`).
+* **Failures** — count, by reason, and the failed stages.
+* **Findings** — `failure`, `idle`, `timeout`, `bottleneck` (share ≥ 50 %).
+  The command exits 0 unless a requested `--fail-on` name is present.
+* **Recommendations** — prioritised P1 (child failure, idle gaps), P2
+  (bottleneck, GPU idle), P3 (restarts), or a single OK line when there is
+  nothing actionable.
+
+The golden fixture `tests/fixtures/pipeline_run/events.ndjson` asserts exact
+computed values: 2 idle gaps totalling 387 s (worst 298 s in `acquire`),
+bottleneck `acquire` at 300 s / 75 % of a 400 s run, GPU idle 0.5, one
+restart, one `vram_oom` failure.
+
+## 7. Migration from the `/tmp` driver
+
+| Old (`/tmp/opencode/e2e-autonomous/driver.sh`) | New |
+|---|---|
+| Stage list as shell lines | `config/pipeline.yaml` registry, any chain/order |
+| `run_logged.sh` 30 s heartbeats only | NDJSON events + real progress counts + live view |
+| `uv sync` stall invisible for 43 min | `idle` gap finding and P1 recommendation |
+| `BLOCKED_STAGE` shell variable | durable `stage.failed` + manifest `failure_reason` |
+| Secrets `unset` in a shell here-doc | allowlisted child env, sanitized by name and pattern |
+| Ad-hoc summary `grep` | `fmd pipeline insights [--json] [--md] [--fail-on …]` |
+| Logs under `/tmp`, lost on reboot | `reports/pipeline-runs/<run_id>/` in the checkout |
+
+The old driver is **not** invoked or required. This platform starts the same
+stage argv from config and needs no external script, no GPU job of its own and
+no model server of its own. A real end-to-end run remains an operator action;
+CI and gates only exercise the fake subprocess runner and the golden fixture.
+
+## 8. Invariants
+
+No user-specific values in config or code; numbers computed from recorded
+events; UNKNOWN propagates as `null`; no paid APIs or keys; append-only event
+log and immutable manifest per run; no LLM call and no score emitted by the
+orchestrator. A deviation from the brief is recorded in doc 05.

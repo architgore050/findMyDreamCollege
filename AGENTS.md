@@ -82,6 +82,8 @@ make crawl       # run the frontier (respects budgets)
 make extract     # snapshots -> extractions -> claims
 make score       # claims -> scores + insights
 make eval        # golden set, provenance coverage, drift
+fmd pipeline run --dry-run --chain e2e --limit 5   # exact stage plan, executes nothing
+fmd pipeline insights --run <run_id|log-dir> --json  # offline run analysis (doc 21)
 make dev         # web app against local API
 make test        # pytest + vitest, mock model provider, no network
 ```
