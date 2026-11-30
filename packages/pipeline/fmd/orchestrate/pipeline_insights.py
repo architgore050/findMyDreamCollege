@@ -1,0 +1,421 @@
+"""Actionable analysis of a recorded pipeline run (docs 21).
+
+Every number in the report is computed from the recorded NDJSON events. There
+are no LLM calls and no estimates: a value that never appeared in the log is
+``null`` (UNKNOWN), never zero. Prose is templated from the computed numbers so
+a recommendation can always be traced back to a figure in the same report.
+
+The headline check is the idle gap: the old /tmp driver showed 30-second
+heartbeats while the job sat idle for 43 minutes in ``uv sync``. We measure the
+elapsed distance between consecutive real progress events (including stage
+start and stage end) and surface any gap above the configured threshold.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Iterable
+from pathlib import Path
+from typing import Any
+
+from fmd.orchestrate.pipeline_events import read_events
+
+IDLE_UTIL_THRESHOLD_PCT = 5.0
+BOTTLENECK_SHARE = 0.5
+
+
+class PipelineInsightsError(ValueError):
+    """Raised when a run cannot be located or its events cannot be analysed."""
+
+
+def resolve_run_dir(value: str | Path) -> Path:
+    """Resolve a run directory, an events.ndjson file, or a run id.
+
+    A bare run id is looked up under ``$FMD_PIPELINE_RUNS_DIR`` or the
+    repository's ``reports/pipeline-runs/<run_id>``. This is read-only; no run
+    is ever started here.
+    """
+    candidate = Path(value).expanduser()
+    if candidate.is_dir() and (candidate / "events.ndjson").is_file():
+        return candidate
+    if candidate.is_file() and candidate.name == "events.ndjson":
+        return candidate.parent
+    if candidate.exists():
+        raise PipelineInsightsError(
+            f"{candidate} exists but has no events.ndjson; pass a run directory or run id"
+        )
+    roots: list[Path] = []
+    env = os.environ.get("FMD_PIPELINE_RUNS_DIR")
+    if env:
+        roots.append(Path(env).expanduser())
+    here = Path(__file__).resolve()
+    for parent in (here, *here.parents):
+        if (parent / "config" / "countries.yaml").is_file():
+            roots.append(parent / "reports" / "pipeline-runs")
+            break
+    for root in roots:
+        target = root / str(value)
+        if (target / "events.ndjson").is_file():
+            return target
+    raise PipelineInsightsError(
+        f"no run events found for {value!r}; pass a run directory, an events.ndjson "
+        "path, or a run id under reports/pipeline-runs"
+    )
+
+
+def _r(value: Any, digits: int = 3) -> float | None:
+    if value is None:
+        return None
+    return round(float(value), digits)
+
+
+def _stage_records(events: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Fold stage events into one record per stage occurrence (index keyed)."""
+    records: dict[int, dict[str, Any]] = {}
+    for event in events:
+        kind = event.get("event")
+        if kind == "stage.start":
+            index = int(event.get("index", len(records) + 1))
+            records[index] = {
+                "stage": event.get("stage"),
+                "index": index,
+                "started_at": event.get("started_at") or event.get("ts"),
+                "duration_s": None,
+                "exit_code": None,
+                "items_in": event.get("items_in"),
+                "items_out": None,
+                "throughput_per_s": None,
+                "progress_events": 0,
+                "counts": {},
+                "reason": None,
+                "ok": None,
+                "progress_elapsed_s": [],
+            }
+        elif kind == "stage.progress":
+            record = records.get(int(event.get("index", 0)))
+            if record is None:
+                record = next(
+                    (r for r in records.values() if r["stage"] == event.get("stage")), None
+                )
+            if record is not None:
+                record["progress_events"] += 1
+                elapsed = event.get("elapsed_s")
+                if elapsed is not None:
+                    record["progress_elapsed_s"].append(float(elapsed))
+                if event.get("counts"):
+                    record["counts"] = dict(event["counts"])
+        elif kind in {"stage.end", "stage.failed"}:
+            record = records.get(int(event.get("index", 0)))
+            if record is None:
+                record = next(
+                    (r for r in records.values() if r["stage"] == event.get("stage")), None
+                )
+            if record is None:
+                continue
+            record["duration_s"] = _r(event.get("duration_s"))
+            record["exit_code"] = event.get("returncode")
+            record["items_out"] = event.get("items_out")
+            record["throughput_per_s"] = _r(event.get("throughput_per_s"))
+            if event.get("counts"):
+                record["counts"] = dict(event["counts"])
+            record["ok"] = kind == "stage.end"
+            record["reason"] = event.get("reason") if kind == "stage.failed" else None
+            record["ended_at"] = event.get("ts")
+
+    result: list[dict[str, Any]] = []
+    for index in sorted(records):
+        record = records[index]
+        if record["duration_s"] is None and record["started_at"]:
+            from datetime import datetime
+
+            try:
+                start = datetime.fromisoformat(str(record["started_at"]))
+                end = datetime.fromisoformat(str(record.get("ended_at") or ""))
+                record["duration_s"] = _r(max((end - start).total_seconds(), 0.0))
+            except ValueError:
+                pass
+        if record["throughput_per_s"] is None and record["items_out"] is not None:
+            duration = record["duration_s"]
+            if duration:
+                record["throughput_per_s"] = _r(record["items_out"] / duration)
+        record.pop("progress_elapsed_s", None)
+        result.append(record)
+    return result
+
+
+def _idle_gaps(
+    stages: Iterable[dict[str, Any]], *, events: Iterable[dict[str, Any]], threshold_s: float
+) -> list[dict[str, Any]]:
+    """Gaps between real activity points, threshold inclusive-only above."""
+    elapsed_by_stage: dict[str, list[float]] = {}
+    for event in events:
+        if event.get("event") == "stage.progress" and event.get("elapsed_s") is not None:
+            elapsed_by_stage.setdefault(str(event.get("stage")), []).append(
+                float(event["elapsed_s"])
+            )
+    gaps: list[dict[str, Any]] = []
+    for stage in stages:
+        points = [0.0] + sorted(elapsed_by_stage.get(str(stage["stage"]), []))
+        duration = stage.get("duration_s")
+        if duration is not None:
+            points.append(float(duration))
+        for start, end in zip(points, points[1:], strict=False):
+            gap = round(end - start, 3)
+            if gap > threshold_s:
+                gaps.append(
+                    {
+                        "stage": stage["stage"],
+                        "from_s": round(start, 3),
+                        "to_s": round(end, 3),
+                        "gap_s": gap,
+                    }
+                )
+    return gaps
+
+
+def _resources(events: Iterable[dict[str, Any]]) -> dict[str, Any]:
+    gpu: list[float] = []
+    cpu: list[float] = []
+    samples = 0
+    for event in events:
+        if event.get("event") != "resource.sample":
+            continue
+        samples += 1
+        for key, bucket in (("gpu_util_pct", gpu), ("cpu_percent", cpu)):
+            value = event.get(key)
+            if value is not None:
+                bucket.append(float(value))
+
+    def idle_fraction(values: list[float]) -> float | None:
+        if not values:
+            return None
+        return round(sum(1 for v in values if v < IDLE_UTIL_THRESHOLD_PCT) / len(values), 3)
+
+    return {
+        "sample_count": samples,
+        "gpu_samples": len(gpu),
+        "cpu_samples": len(cpu),
+        "gpu_idle_fraction": idle_fraction(gpu),
+        "cpu_idle_fraction": idle_fraction(cpu),
+        "idle_util_threshold_pct": IDLE_UTIL_THRESHOLD_PCT,
+    }
+
+
+def _recommendations(
+    *,
+    stages: list[dict[str, Any]],
+    bottleneck: dict[str, Any] | None,
+    gaps: list[dict[str, Any]],
+    failures: dict[str, Any],
+    resources: dict[str, Any],
+    restarts: dict[str, Any],
+) -> list[str]:
+    out: list[str] = []
+    if failures["count"]:
+        first = failures["stages"][0]
+        out.append(
+            f"P1: stage '{first['stage']}' failed ({first['reason']}); fix the child "
+            "exit before rerunning the chain — a failed stage never counts as success."
+        )
+    if gaps:
+        worst = max(gaps, key=lambda g: g["gap_s"])
+        out.append(
+            f"P1: {len(gaps)} idle gap(s) over {sum(g['gap_s'] for g in gaps):.1f}s; "
+            f"worst is {worst['gap_s']:.1f}s in stage '{worst['stage']}' "
+            f"({worst['from_s']:.1f}s→{worst['to_s']:.1f}s) — inspect setup/uv sync "
+            "and model readiness, not throughput."
+        )
+    if bottleneck and bottleneck["share"] and bottleneck["share"] >= BOTTLENECK_SHARE:
+        rate = bottleneck["throughput_per_s"]
+        rate_text = f"{rate} items/s" if rate is not None else "UNKNOWN items/s"
+        out.append(
+            f"P2: bottleneck is '{bottleneck['stage']}' at {bottleneck['duration_s']:.1f}s "
+            f"({bottleneck['share']:.0%} of run, {rate_text}) — tune this stage first."
+        )
+    gpu_idle = resources["gpu_idle_fraction"]
+    if gpu_idle is not None and gpu_idle >= 0.5 and resources["gpu_samples"]:
+        out.append(
+            f"P2: GPU idle in {gpu_idle:.0%} of {resources['gpu_samples']} samples "
+            "— check CPU-bound preprocessing or server readiness around the GPU stage."
+        )
+    if restarts["count"]:
+        out.append(
+            f"P3: {restarts['count']} repeated stage occurrence(s) "
+            f"({', '.join(restarts['stages'])}) — confirm these were intended retries."
+        )
+    if not out:
+        out.append("OK: no idle gaps, child failures or dominant bottleneck detected.")
+    return out
+
+
+def analyse_run(path: str | Path, *, idle_threshold_s: float = 60.0) -> dict[str, Any]:
+    """Compute the complete insights report for one run directory."""
+    if idle_threshold_s < 0:
+        raise PipelineInsightsError("idle threshold must not be negative")
+    run_dir = resolve_run_dir(path)
+    events = read_events(run_dir)
+    if not events:
+        raise PipelineInsightsError(f"no events in {run_dir}")
+
+    run_start = next((e for e in events if e.get("event") == "run.start"), {})
+    run_end = next((e for e in reversed(events) if e.get("event") == "run.end"), {})
+    chain = [str(s) for s in (run_start.get("chain") or [])]
+    restarts = {
+        "count": len(chain) - len(set(chain)),
+        "stages": sorted({s for s in chain if chain.count(s) > 1}),
+    }
+
+    stages = _stage_records(events)
+    gaps = _idle_gaps(stages, events=events, threshold_s=idle_threshold_s)
+    total_duration = _r(run_end.get("duration_s")) or sum(
+        s["duration_s"] or 0.0 for s in stages
+    )
+    idle_total = _r(sum(g["gap_s"] for g in gaps))
+
+    failed_stages = [
+        {"stage": s["stage"], "reason": s["reason"], "index": s["index"]}
+        for s in stages
+        if s["ok"] is False
+    ]
+    by_reason: dict[str, int] = {}
+    for entry in failed_stages:
+        reason = str(entry["reason"] or "child_nonzero")
+        by_reason[reason] = by_reason.get(reason, 0) + 1
+    failures = {
+        "count": len(failed_stages),
+        "by_reason": dict(sorted(by_reason.items())),
+        "stages": failed_stages,
+    }
+
+    bottleneck: dict[str, Any] | None = None
+    with_duration = [s for s in stages if s["duration_s"] is not None]
+    if with_duration and total_duration:
+        worst = max(with_duration, key=lambda s: s["duration_s"] or 0.0)
+        share = _r((worst["duration_s"] or 0.0) / total_duration)
+        bottleneck = {
+            "stage": worst["stage"],
+            "duration_s": worst["duration_s"],
+            "share": share,
+            "throughput_per_s": worst["throughput_per_s"],
+        }
+
+    resources = _resources(events)
+    recommendations = _recommendations(
+        stages=stages,
+        bottleneck=bottleneck,
+        gaps=gaps,
+        failures=failures,
+        resources=resources,
+        restarts=restarts,
+    )
+
+    findings = {
+        "failure": failures["count"] > 0,
+        "idle": bool(gaps),
+        "timeout": "timeout" in by_reason,
+        "bottleneck": bool(
+            bottleneck and bottleneck["share"] and bottleneck["share"] >= BOTTLENECK_SHARE
+        ),
+    }
+
+    return {
+        "schema_version": 1,
+        "run_id": run_start.get("run_id") or (events[0].get("run_id") if events else None),
+        "status": run_end.get("status", "unknown"),
+        "exit_code": run_end.get("exit_code"),
+        "started_at": run_start.get("started_at") or run_start.get("ts"),
+        "ended_at": run_end.get("ts"),
+        "duration_s": _r(run_end.get("duration_s")),
+        "git_sha": run_start.get("git_sha"),
+        "config_sha256": run_start.get("config_sha256"),
+        "chain": chain,
+        "idle_threshold_s": idle_threshold_s,
+        "stages": stages,
+        "bottleneck": bottleneck,
+        "idle": {
+            "gap_count": len(gaps),
+            "total_idle_s": idle_total,
+            "max_gap_s": _r(max((g["gap_s"] for g in gaps), default=None)),
+            "max_gap_stage": max(gaps, key=lambda g: g["gap_s"])["stage"] if gaps else None,
+            "fraction_of_run": _r(idle_total / total_duration) if total_duration else None,
+            "threshold_s": idle_threshold_s,
+        },
+        "idle_gaps": gaps,
+        "resources": resources,
+        "restarts": restarts,
+        "failures": failures,
+        "findings": findings,
+        "recommendations": recommendations,
+        "source": {
+            "events_path": str(run_dir / "events.ndjson"),
+            "event_count": len(events),
+        },
+    }
+
+
+def render_insights(report: dict[str, Any], *, markdown: bool = False) -> str:
+    """Render a report as clean plain text or Markdown. Numbers are unchanged."""
+    h1 = "# " if markdown else ""
+    h2 = "## " if markdown else ""
+    lines = [
+        f"{h1}Pipeline insights — run {report['run_id']}",
+        f"status={report['status']} exit={report['exit_code']} "
+        f"duration={report['duration_s']}s git={report['git_sha']}",
+        "",
+        f"{h2}Stages",
+    ]
+    if markdown:
+        lines.append("| stage | dur_s | exit | items_out | items/s | progress | result |")
+        lines.append("|---|---:|---:|---:|---:|---:|---|")
+        for stage in report["stages"]:
+            lines.append(
+                f"| {stage['stage']} | {stage['duration_s']} | {stage['exit_code']} | "
+                f"{stage['items_out']} | {stage['throughput_per_s']} | "
+                f"{stage['progress_events']} | {stage['reason'] or 'ok'} |"
+            )
+    else:
+        for stage in report["stages"]:
+            lines.append(
+                f"  {stage['stage']}: dur={stage['duration_s']}s exit={stage['exit_code']} "
+                f"in={stage['items_in']} out={stage['items_out']} "
+                f"rate={stage['throughput_per_s']}/s progress={stage['progress_events']} "
+                f"result={stage['reason'] or 'ok'}"
+            )
+    bottleneck = report["bottleneck"]
+    idle = report["idle"]
+    resources = report["resources"]
+    lines += [
+        "",
+        f"{h2}Bottleneck",
+        (
+            f"  {bottleneck['stage']}: {bottleneck['duration_s']}s "
+            f"({bottleneck['share']:.0%} of run)"
+            if bottleneck
+            else "  UNKNOWN (no stage durations recorded)"
+        ),
+        "",
+        f"{h2}Idle gaps (threshold {idle['threshold_s']}s)",
+        f"  count={idle['gap_count']} total={idle['total_idle_s']}s "
+        f"max={idle['max_gap_s']}s in {idle['max_gap_stage']} "
+        f"fraction_of_run={idle['fraction_of_run']}",
+        "",
+        f"{h2}Resources",
+        f"  samples={resources['sample_count']} gpu_idle={resources['gpu_idle_fraction']} "
+        f"cpu_idle={resources['cpu_idle_fraction']}",
+        "",
+        f"{h2}Failures and restarts",
+        f"  failures={report['failures']['count']} by_reason={report['failures']['by_reason']} "
+        f"restarts={report['restarts']['count']}",
+        "",
+        f"{h2}Recommendations",
+    ]
+    lines += [f"  {index}. {text}" for index, text in enumerate(report["recommendations"], 1)]
+    return "\n".join(lines)
+
+
+__all__ = [
+    "PipelineInsightsError",
+    "analyse_run",
+    "render_insights",
+    "resolve_run_dir",
+]

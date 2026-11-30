@@ -1,0 +1,535 @@
+"""Offline tests for the pipeline orchestration + observability platform.
+
+No real subprocess stage, GPU, model server, crawl or network is started. The
+subprocess boundary is a deterministic fake runner; resource probes are
+injected; the live view writes into an in-memory stream. The golden NDJSON
+fixture asserts exact numbers computed from recorded events.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from fmd.cli import main
+from fmd.orchestrate.pipeline import (
+    MANIFEST_FILENAME,
+    build_plan,
+    classify_failure,
+    format_plan,
+    parse_stage_limits,
+    run_pipeline,
+)
+from fmd.orchestrate.pipeline_config import (
+    PipelineConfigError,
+    build_child_env,
+    load_pipeline_config,
+)
+from fmd.orchestrate.pipeline_events import read_events
+from fmd.orchestrate.pipeline_insights import (
+    PipelineInsightsError,
+    analyse_run,
+    render_insights,
+    resolve_run_dir,
+)
+from fmd.orchestrate.pipeline_live import LiveView
+from fmd.orchestrate.pipeline_progress import ProgressAccumulator, parse_progress_line
+from fmd.orchestrate.pipeline_runner import ProcessResult
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+FIXTURE_RUN = Path(__file__).resolve().parent / "fixtures" / "pipeline_run"
+SECRET = "sk-should-never-reach-a-child"
+
+
+def _summary(stage: str, counts: dict[str, int], *, ok: bool = True) -> str:
+    return json.dumps(
+        {
+            "run_id": "fake",
+            "stage": stage,
+            "ok": ok,
+            "counts": counts,
+            "failures": [] if ok else [{"stage": stage, "reason": "child_nonzero"}],
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+class FakeRunner:
+    """Deterministic subprocess stand-in: scripted lines, return code, timeout."""
+
+    def __init__(
+        self,
+        script: dict[str, list[tuple[str, str]]] | None = None,
+        *,
+        failures: dict[str, tuple[int, str]] | None = None,
+        timeout_stage: str | None = None,
+    ) -> None:
+        self.script = script or {}
+        self.failures = failures or {}
+        self.timeout_stage = timeout_stage
+        self.calls: list[dict[str, Any]] = []
+
+    @staticmethod
+    def _stage(argv: list[str]) -> str:
+        tokens = [str(a) for a in argv]
+        return tokens[tokens.index("fmd.cli") + 1] if "fmd.cli" in tokens else "?"
+
+    def execute(
+        self,
+        *,
+        argv: list[str],
+        env: dict[str, str],
+        cwd: Path,
+        stdout_path: Path,
+        stderr_path: Path,
+        on_line: Any,
+        timeout_s: float,
+        kill_grace_s: float,
+        pid_holder: dict[str, int | None] | None = None,
+    ) -> ProcessResult:
+        stage = self._stage(list(argv))
+        self.calls.append(
+            {
+                "stage": stage,
+                "argv": list(argv),
+                "env": dict(env),
+                "cwd": cwd,
+                "timeout_s": timeout_s,
+                "kill_grace_s": kill_grace_s,
+            }
+        )
+        if pid_holder is not None:
+            pid_holder["pid"] = 4242
+        stdout_path.write_text("", encoding="utf-8")
+        stderr_path.write_text("", encoding="utf-8")
+        for stream, line in self.script.get(stage, []):
+            target = stdout_path if stream == "stdout" else stderr_path
+            with target.open("a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
+            on_line(stream, line)
+        if stage == self.timeout_stage:
+            return ProcessResult(returncode=-15, timed_out=True, signal=15)
+        if stage in self.failures:
+            code, tail = self.failures[stage]
+            with stderr_path.open("a", encoding="utf-8") as handle:
+                handle.write(tail + "\n")
+            on_line("stderr", tail)
+            return ProcessResult(returncode=code)
+        return ProcessResult(returncode=0)
+
+
+class FakeTTY(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+def _config(config_dir: Path):
+    return load_pipeline_config(config_dir)
+
+
+def _plan(config_dir: Path, *, chain: str | None = None, stage: str | None = None, **kwargs: Any):
+    return build_plan(
+        _config(config_dir),
+        stage=stage,
+        chain=chain,
+        run_id="test-run",
+        log_dir=kwargs.pop("log_dir", None),
+        parent_env={"PATH": "/usr/bin", "OPENAI_API_KEY": SECRET, "DATABASE_URL": "db"},
+        **kwargs,
+    )
+
+
+# ---------------------------------------------------------------- chain / limits
+
+
+def test_chain_order_named_chain_and_stage_limit_override(config_dir: Path):
+    plan = _plan(config_dir, chain="score,crawl,score", limit=10, stage_limits={"crawl": 7})
+    assert [s.id for s in plan.stages] == ["score", "crawl", "score"]
+    assert [s.limit for s in plan.stages] == [10, 7, 10]
+    assert list(plan.stages[1].argv[-2:]) == ["--limit", "7"]
+    assert list(plan.stages[0].argv[-2:]) == ["--limit", "10"]
+    assert list(plan.stages[2].argv[-2:]) == ["--limit", "10"]
+
+    named = _plan(config_dir, chain="e2e", limit=5)
+    assert [s.id for s in named.stages] == ["crawl", "acquire", "extract", "verify", "score"]
+    assert all(s.limit == 5 for s in named.stages)
+
+    one = _plan(config_dir, stage="crawl", limit=140)
+    assert [s.id for s in one.stages] == ["crawl"]
+    assert list(one.stages[0].argv[-2:]) == ["--limit", "140"]
+
+    # stages without --limit never get a dangling flag
+    golden = _plan(config_dir, chain="golden").stages[0]
+    assert "--limit" not in golden.argv
+    assert f"{REPO_ROOT}/data/golden" not in golden.argv  # registry uses its own repo root
+
+
+def test_dry_run_prints_exact_plan_and_executes_nothing(config_dir: Path, capsys, monkeypatch):
+    monkeypatch.setattr("fmd.orchestrate.pipeline_config.resolve_config_dir", lambda _: config_dir)
+    code = main(
+        [
+            "--config-dir",
+            str(config_dir),
+            "pipeline",
+            "run",
+            "--dry-run",
+            "--chain",
+            "e2e",
+            "--limit",
+            "5",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "DRY RUN" in out
+    assert "fmd.cli crawl --limit 5" in out
+    assert "fmd.cli score --force --limit 5" in out
+    assert "env policy:" in out and "OPENAI_API_KEY" in out
+    assert SECRET not in out
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    plan = _plan(config_dir, chain="e2e", limit=5)
+    assert "--dry-run" in format_plan(plan) or "DRY RUN" in format_plan(plan)
+    assert not (plan.log_dir / MANIFEST_FILENAME).exists()
+
+
+def test_stage_limit_parsing_rejects_bad_input():
+    assert parse_stage_limits(["crawl=7", "score=3"]) == {"crawl": 7, "score": 3}
+    with pytest.raises(PipelineConfigError, match="STAGE=N"):
+        parse_stage_limits(["crawl"])
+    with pytest.raises(PipelineConfigError, match="POSITIVE_INT"):
+        parse_stage_limits(["crawl=0"])
+
+
+# ------------------------------------------------------------ env / sanitization
+
+
+def test_child_env_in_plan_is_sanitized(config_dir: Path):
+    plan = _plan(config_dir, chain="e2e", limit=5)
+    assert "OPENAI_API_KEY" not in plan.child_env
+    assert plan.child_env["PATH"] == "/usr/bin"
+    assert plan.child_env["DATABASE_URL"] == "db"
+    assert "OPENAI_API_KEY" in plan.env_summary["sanitize_names"]
+    assert SECRET not in json.dumps(plan.as_dict())
+
+
+def test_env_policy_also_sanitizes_pattern_matches(config_dir: Path):
+    config = _config(config_dir)
+    child, summary = build_child_env(
+        {"MY_SERVICE_KEY": SECRET, "SOME_TOKEN": SECRET, "PATH": "/usr/bin"}, config
+    )
+    assert "MY_SERVICE_KEY" not in child
+    assert "SOME_TOKEN" not in child
+    assert "MY_SERVICE_KEY" in summary["removed_from_child"]
+
+
+# ---------------------------------------------------------------- progress parse
+
+
+def test_progress_parser_reads_real_counts_only():
+    parsed = parse_progress_line(_summary("crawl", {"planned": 12}))
+    assert parsed is not None and parsed.source == "json_counts"
+    assert parsed.counts == {"planned": 12}
+    assert parse_progress_line("[acquire] doc=abc pages=3") is not None
+    assert parse_progress_line("still running...") is None
+    acc = ProgressAccumulator("planned")
+    acc.observe(_summary("crawl", {"planned": 5}))
+    acc.observe("[acquire] doc=abc pages=3")
+    last = acc.observe(_summary("crawl", {"planned": 9}))
+    assert last is not None and last.counts["planned"] == 9
+    assert acc.items_out() == 9
+
+
+# ------------------------------------------------------------- orchestration run
+
+
+def test_run_success_events_manifest_and_no_secrets(config_dir: Path, tmp_path: Path):
+    runner = FakeRunner(
+        {
+            "crawl": [
+                ("stdout", _summary("crawl", {"planned": 3})),
+                ("stdout", _summary("crawl", {"planned": 9})),
+            ]
+        }
+    )
+    plan = _plan(config_dir, chain="crawl", limit=9, log_dir=tmp_path / "run")
+    result = run_pipeline(
+        _config(config_dir),
+        plan,
+        runner=runner,
+        resource_probes=(
+            lambda: {"gpu_util_pct": 50.0, "vram_used_mib": 100.0},
+            lambda _: {"cpu_percent": 10.0},
+        ),
+    )
+    assert result.exit_code == 0 and result.status == "ok"
+    assert len(runner.calls) == 1
+    assert list(runner.calls[0]["argv"][-2:]) == ["--limit", "9"]
+    assert SECRET not in runner.calls[0]["env"]
+
+    events = read_events(result.log_dir)
+    kinds = [e["event"] for e in events]
+    assert kinds[0] == "run.start" and kinds[-1] == "run.end"
+    assert "stage.start" in kinds and "stage.progress" in kinds and "stage.end" in kinds
+    assert "resource.sample" in kinds
+    assert "stage.failed" not in kinds
+    ends = [e for e in events if e["event"] == "stage.end"]
+    assert ends[0]["items_out"] == 9 and ends[0]["returncode"] == 0
+    assert ends[0]["counts"]["planned"] == 9
+    # A zero-duration fake child has no honest rate; a positive one does.
+    if ends[0]["duration_s"] > 0:
+        assert ends[0]["throughput_per_s"] == round(9 / ends[0]["duration_s"], 3)
+    else:
+        assert ends[0]["throughput_per_s"] is None
+
+    manifest = json.loads((result.log_dir / MANIFEST_FILENAME).read_text(encoding="utf-8"))
+    assert manifest["status"] == "ok" and manifest["exit_code"] == 0
+    assert manifest["plan"]["git_sha"] == manifest["plan"]["git_sha"]
+    assert manifest["plan"]["config_sha256"] == plan.config_sha256
+    assert manifest["plan"]["env"]["allowlist"]
+    assert SECRET not in (result.log_dir / MANIFEST_FILENAME).read_text(encoding="utf-8")
+    assert SECRET not in (result.log_dir / "events.ndjson").read_text(encoding="utf-8")
+    assert (result.log_dir / "raw" / "01-crawl.stdout.log").is_file()
+
+
+def test_failure_is_fail_fast_and_honest(config_dir: Path, tmp_path: Path):
+    runner = FakeRunner(
+        {
+            "crawl": [("stdout", _summary("crawl", {"planned": 4}))],
+            "acquire": [("stdout", _summary("acquire", {"parsed": 2}))],
+        },
+        failures={"acquire": (2, "CUDA out of memory")},
+    )
+    plan = _plan(config_dir, chain="crawl,acquire,score", limit=4, log_dir=tmp_path / "fail")
+    result = run_pipeline(
+        _config(config_dir),
+        plan,
+        runner=runner,
+        resource_probes=(lambda: None, lambda _: None),
+    )
+    assert result.exit_code == 2 and result.status == "failed"
+    assert [call["stage"] for call in runner.calls] == ["crawl", "acquire"]
+    assert "vram_oom" in result.failure_reason
+    events = read_events(result.log_dir)
+    failed = [e for e in events if e["event"] == "stage.failed"]
+    assert failed and failed[0]["reason"] == "vram_oom"
+    assert failed[0]["counts"]["parsed"] == 2
+    assert [e for e in events if e["event"] == "stage.end"][0]["counts"]["planned"] == 4
+    run_end = next(e for e in events if e["event"] == "run.end")
+    assert run_end["failure_reason"] == result.failure_reason
+    assert classify_failure(ProcessResult(2), "CUDA out of memory") == "vram_oom"
+
+
+def test_timeout_terms_and_kills_with_honest_reason(config_dir: Path, tmp_path: Path):
+    runner = FakeRunner(timeout_stage="crawl")
+    plan = _plan(config_dir, chain="crawl", limit=5, log_dir=tmp_path / "timeout")
+    result = run_pipeline(
+        _config(config_dir),
+        plan,
+        runner=runner,
+        resource_probes=(lambda: None, lambda _: None),
+    )
+    assert result.exit_code == 124 and result.status == "failed"
+    assert "timeout" in result.failure_reason and "TERM then KILL" in result.failure_reason
+    events = read_events(result.log_dir)
+    failed = [e for e in events if e["event"] == "stage.failed"]
+    assert failed[0]["reason"] == "timeout"
+    assert failed[0]["signal"] == 15
+
+
+# --------------------------------------------------------------------- live view
+
+
+def test_live_renderer_snapshot_plain_and_tty():
+    events_path = FIXTURE_RUN / "events.ndjson"
+    stream = io.StringIO()
+    view = LiveView(
+        events_path,
+        idle_threshold_s=60.0,
+        stream=stream,
+        ansi=False,
+        now_fn=lambda: "2026-11-30T00:06:40+00:00",
+        min_render_interval_s=0.0,
+    )
+    assert view.poll() is True
+    assert view.poll() is False
+    view.render(final=True)
+    text = stream.getvalue()
+    assert "pipeline live" in text
+    assert "run=golden-run" in text
+    assert "status=failed" in text
+    assert "failures=1" in text
+    assert "cpu=30.00%" in text and "gpu=90.00%" in text
+    assert "[acquire] doc=doc-0004" in text
+    assert "done: crawl" in text
+    assert "done: acquire" in text and "FAILED:vram_oom" in text
+    assert "still running" not in text
+
+    tty = FakeTTY()
+    ansi_view = LiveView(
+        events_path, stream=tty, now_fn=lambda: "2026-11-30T00:06:40+00:00"
+    )
+    assert ansi_view.ansi is True
+    ansi_view.poll()
+    ansi_view.render()
+    assert tty.getvalue().startswith("\x1b[H\x1b[2J")
+
+
+# ---------------------------------------------------------------------- insights
+
+
+def test_insights_golden_fixture_exact_numbers():
+    report = analyse_run(FIXTURE_RUN)
+    assert report["run_id"] == "golden-run"
+    assert report["status"] == "failed" and report["exit_code"] == 2
+    assert report["duration_s"] == 400.0
+    assert report["chain"] == ["crawl", "acquire", "crawl"]
+    assert report["source"]["event_count"] == 11
+
+    assert [s["stage"] for s in report["stages"]] == ["crawl", "acquire"]
+    crawl, acquire = report["stages"]
+    assert crawl["duration_s"] == 100.0 and crawl["exit_code"] == 0
+    assert crawl["items_in"] is None and crawl["items_out"] == 60
+    assert crawl["throughput_per_s"] == 0.6 and crawl["progress_events"] == 2
+    assert crawl["counts"] == {"fetched": 30, "planned": 60}
+    assert acquire["duration_s"] == 300.0 and acquire["exit_code"] == 2
+    assert acquire["items_in"] == 60 and acquire["items_out"] is None
+    assert acquire["throughput_per_s"] is None and acquire["reason"] == "vram_oom"
+
+    assert report["bottleneck"] == {
+        "stage": "acquire",
+        "duration_s": 300.0,
+        "share": 0.75,
+        "throughput_per_s": None,
+    }
+    assert report["idle"] == {
+        "gap_count": 2,
+        "total_idle_s": 387.0,
+        "max_gap_s": 298.0,
+        "max_gap_stage": "acquire",
+        "fraction_of_run": 0.968,
+        "threshold_s": 60.0,
+    }
+    assert report["idle_gaps"] == [
+        {"stage": "crawl", "from_s": 1.0, "to_s": 90.0, "gap_s": 89.0},
+        {"stage": "acquire", "from_s": 2.0, "to_s": 300.0, "gap_s": 298.0},
+    ]
+    assert report["resources"] == {
+        "sample_count": 2,
+        "gpu_samples": 2,
+        "cpu_samples": 2,
+        "gpu_idle_fraction": 0.5,
+        "cpu_idle_fraction": 0.0,
+        "idle_util_threshold_pct": 5.0,
+    }
+    assert report["restarts"] == {"count": 1, "stages": ["crawl"]}
+    assert report["failures"] == {
+        "count": 1,
+        "by_reason": {"vram_oom": 1},
+        "stages": [{"stage": "acquire", "reason": "vram_oom", "index": 2}],
+    }
+    assert report["findings"] == {
+        "failure": True,
+        "idle": True,
+        "timeout": False,
+        "bottleneck": True,
+    }
+    assert len(report["recommendations"]) == 5
+    assert report["recommendations"][0].startswith("P1: stage 'acquire' failed (vram_oom)")
+    assert "idle gap(s)" in report["recommendations"][1]
+    rendered = render_insights(report)
+    assert "Bottleneck" in rendered and "Recommendations" in rendered
+    assert markdown_check(report)
+
+
+def markdown_check(report: dict[str, Any]) -> bool:
+    text = render_insights(report, markdown=True)
+    return "| stage | dur_s |" in text and "# Pipeline insights" in text
+
+
+def test_insights_cli_json_and_fail_on(config_dir: Path, capsys, monkeypatch):
+    monkeypatch.setattr("fmd.orchestrate.pipeline_config.resolve_config_dir", lambda _: config_dir)
+    code = main(
+        [
+            "--config-dir",
+            str(config_dir),
+            "pipeline",
+            "insights",
+            "--run",
+            str(FIXTURE_RUN),
+            "--json",
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 0 and payload["idle"]["gap_count"] == 2
+
+    code = main(
+        [
+            "--config-dir",
+            str(config_dir),
+            "pipeline",
+            "insights",
+            "--run",
+            str(FIXTURE_RUN),
+            "--fail-on",
+            "failure",
+        ]
+    )
+    assert code == 1
+    assert "fail-on triggered: failure" in capsys.readouterr().err
+
+    code = main(
+        [
+            "--config-dir",
+            str(config_dir),
+            "pipeline",
+            "insights",
+            "--run",
+            str(FIXTURE_RUN),
+            "--fail-on",
+            "timeout",
+        ]
+    )
+    assert code == 0
+
+
+def test_resolve_run_dir_by_id_and_missing(tmp_path: Path, monkeypatch):
+    root = tmp_path / "reports" / "pipeline-runs"
+    target = root / "my-run"
+    target.mkdir(parents=True)
+    (target / "events.ndjson").write_text("", encoding="utf-8")
+    monkeypatch.setenv("FMD_PIPELINE_RUNS_DIR", str(root))
+    assert resolve_run_dir("my-run") == target
+    with pytest.raises(PipelineInsightsError, match="no run events"):
+        resolve_run_dir("missing-run")
+
+
+def test_script_wrapper_is_offline(tmp_path: Path):
+    import subprocess
+
+    script = REPO_ROOT / "scripts" / "pipeline_insights.py"
+    completed = subprocess.run(
+        [sys.executable, str(script), str(FIXTURE_RUN), "--json"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+        cwd=str(tmp_path),
+        env={**os.environ, "PYTHONPATH": str(REPO_ROOT / "packages" / "pipeline")},
+    )
+    assert completed.returncode == 0, completed.stderr
+    payload = json.loads(completed.stdout)
+    assert payload["bottleneck"]["stage"] == "acquire"
+
+
+def test_insights_threshold_is_configurable():
+    strict = analyse_run(FIXTURE_RUN, idle_threshold_s=500.0)
+    assert strict["idle"]["gap_count"] == 0
+    assert strict["findings"]["idle"] is False

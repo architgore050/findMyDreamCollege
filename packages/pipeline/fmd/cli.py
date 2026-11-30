@@ -798,6 +798,66 @@ def _build_parser() -> argparse.ArgumentParser:
     decide.add_argument(
         "--json", action="store_true", help="machine-readable output (default: table)"
     )
+
+    # ---- pipeline platform: subprocess orchestration + observability (doc 21) ----
+    pipeline_parser = subparsers.add_parser(
+        "pipeline", help="orchestrate stage chains and analyse their recorded runs"
+    )
+    pipeline_sub = pipeline_parser.add_subparsers(dest="pipeline_command", required=True)
+
+    run_parser = pipeline_sub.add_parser(
+        "run", help="run one stage or an arbitrary/named chain with structured logging"
+    )
+    selector = run_parser.add_mutually_exclusive_group(required=True)
+    selector.add_argument("--stage", metavar="ID", help="run exactly one registry stage")
+    selector.add_argument(
+        "--chain", metavar="IDS", help="comma-separated stage ids in any order, or a named chain"
+    )
+    run_parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="global item count applied to every stage that supports it",
+    )
+    run_parser.add_argument(
+        "--stage-limit",
+        action="append",
+        default=[],
+        metavar="STAGE=N",
+        help="override --limit for one stage (repeatable)",
+    )
+    run_parser.add_argument(
+        "--dry-run", action="store_true", help="print the exact plan and execute nothing"
+    )
+    run_parser.add_argument(
+        "--log-dir", default=None, help="run directory (default: reports/pipeline-runs/<run_id>)"
+    )
+    run_parser.add_argument(
+        "--no-live", action="store_true", help="disable the live view (for CI/non-TTY)"
+    )
+
+    insights_parser = pipeline_sub.add_parser(
+        "insights", help="actionable analysis of a recorded run (computed from events)"
+    )
+    insights_parser.add_argument(
+        "--run", required=True, metavar="RUN_ID_OR_DIR", help="run id or log directory"
+    )
+    insights_parser.add_argument("--json", action="store_true", help="machine-readable report")
+    insights_parser.add_argument("--md", action="store_true", help="Markdown report")
+    insights_parser.add_argument(
+        "--idle-threshold",
+        type=float,
+        default=60.0,
+        metavar="SECONDS",
+        help="idle gap threshold (default 60s)",
+    )
+    insights_parser.add_argument(
+        "--fail-on",
+        action="append",
+        default=[],
+        choices=["failure", "idle", "timeout", "bottleneck"],
+        help="exit non-zero only when this finding is present (repeatable)",
+    )
     return parser
 
 
@@ -2877,8 +2937,84 @@ def _cmd_programmes(args: argparse.Namespace) -> int:
     return 2
 
 
+def _cmd_pipeline_run(args: argparse.Namespace, cli_argv: list[str] | None) -> int:
+    from fmd.orchestrate.pipeline import (
+        build_plan,
+        format_plan,
+        parse_stage_limits,
+        run_pipeline,
+    )
+    from fmd.orchestrate.pipeline_config import load_pipeline_config
+    from fmd.orchestrate.pipeline_live import LiveView
+
+    config = load_pipeline_config(args.config_dir)
+    plan = build_plan(
+        config,
+        stage=args.stage,
+        chain=args.chain,
+        limit=args.limit,
+        stage_limits=parse_stage_limits(args.stage_limit),
+        log_dir=args.log_dir,
+        cli_argv=cli_argv or ["fmd", "pipeline", "run"],
+    )
+    if args.dry_run:
+        print(format_plan(plan))
+        return 0
+
+    live = None
+    if not args.no_live and sys.stderr.isatty():
+        live = LiveView(
+            plan.log_dir / "events.ndjson",
+            idle_threshold_s=float(config.defaults["idle_threshold_s"]),
+        )
+        live.tick()
+    result = run_pipeline(config, plan, tick=live.tick if live is not None else None)
+    if live is not None:
+        live.render(final=True)
+    else:
+        print(
+            f"pipeline {result.status}: run_id={result.run_id} "
+            f"stages={len(result.stage_results)} exit={result.exit_code} "
+            f"log_dir={result.log_dir}"
+            + (f" reason={result.failure_reason}" if result.failure_reason else ""),
+            file=sys.stderr,
+            flush=True,
+        )
+    return result.exit_code
+
+
+def _cmd_pipeline_insights(args: argparse.Namespace) -> int:
+    from fmd.orchestrate.pipeline_insights import (
+        analyse_run,
+        render_insights,
+        resolve_run_dir,
+    )
+
+    run_dir = resolve_run_dir(args.run)
+    report = analyse_run(run_dir, idle_threshold_s=args.idle_threshold)
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True, default=str))
+    else:
+        print(render_insights(report, markdown=args.md))
+    triggered = [name for name in args.fail_on if report["findings"].get(name)]
+    if triggered:
+        print("fail-on triggered: " + ", ".join(triggered), file=sys.stderr)
+        return 1
+    return 0
+
+
+def _cmd_pipeline(args: argparse.Namespace, cli_argv: list[str] | None) -> int:
+    command = getattr(args, "pipeline_command", None)
+    if command == "run":
+        return _cmd_pipeline_run(args, cli_argv)
+    if command == "insights":
+        return _cmd_pipeline_insights(args)
+    return 2
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
+    cli_argv = list(sys.argv) if argv is None else list(argv)
     args = parser.parse_args(argv)
 
     if args.command in UNIMPLEMENTED:
@@ -2944,13 +3080,19 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_programmes(args)
         if args.command == "llm-ping":
             return _cmd_llm_ping(args)
+        if args.command == "pipeline":
+            return _cmd_pipeline(args, cli_argv)
     except (ConfigError, DatabaseError, MigrationError, SeedError) as exc:
         print(f"fmd {args.command}: {exc}", file=sys.stderr)
         return 1
     except Exception as exc:
         from fmd.orchestrate import OrchestrationError
+        from fmd.orchestrate.pipeline_config import PipelineConfigError
+        from fmd.orchestrate.pipeline_events import EventLogError
+        from fmd.orchestrate.pipeline_insights import PipelineInsightsError
 
-        if isinstance(exc, OrchestrationError):
+        expected = (OrchestrationError, PipelineConfigError, EventLogError, PipelineInsightsError)
+        if isinstance(exc, expected):
             print(f"fmd {args.command}: {exc}", file=sys.stderr)
             return 1
         raise

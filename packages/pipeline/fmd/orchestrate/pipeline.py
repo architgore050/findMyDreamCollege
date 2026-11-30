@@ -1,0 +1,621 @@
+"""Stage-chain orchestration with structured events, raw logs and a manifest.
+
+This layer sits *above* the in-process stage orchestrators. It runs our own
+CLI as a child process, one stage at a time, so a chain is exactly the sequence
+a human would type. :func:`run_pipeline` is pure with respect to side effects
+except for the run directory: the subprocess boundary is injectable, resource
+probes are injected from :mod:`fmd.obs.metrics`, and nothing here calls a model.
+
+Invariants enforced here:
+  * child env is allowlisted and sanitized (no provider keys are forwarded);
+  * fail-fast on any child failure — a failed child is never reported as ok;
+  * a timeout TERMs then KILLs the whole process group and says so;
+  * counts come only from parsed child output; absent counts stay UNKNOWN.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from fmd.obs.metrics import ResourceSampler, query_gpu_telemetry, query_process_usage, utcnow_iso
+from fmd.orchestrate.pipeline_config import (
+    PipelineConfig,
+    PipelineConfigError,
+    build_child_env,
+    render_argv,
+)
+from fmd.orchestrate.pipeline_events import EVENTS_FILENAME, EventLog
+from fmd.orchestrate.pipeline_progress import ProgressAccumulator, parse_progress_line
+from fmd.orchestrate.pipeline_runner import (
+    ProcessResult,
+    ProcessRunner,
+    SubprocessRunner,
+)
+
+MANIFEST_FILENAME = "manifest.json"
+TAIL_CHARS = 2000
+
+GpuProbe = Callable[[], dict[str, float] | None]
+ProcProbe = Callable[[int], dict[str, float] | None]
+
+_OOM = re.compile(r"out of memory|\boom\b|vram|cuda error", re.IGNORECASE)
+_VALIDATION = re.compile(r"validat|provenance|span|schema|assertion", re.IGNORECASE)
+_NETWORK = re.compile(
+    r"connection|dns|tls|ssl|proxy|timeout|timed out|http 4\d\d|429|403", re.IGNORECASE
+)
+
+
+@dataclass(frozen=True)
+class PlannedStage:
+    """One resolved stage in a run plan."""
+
+    index: int
+    id: str
+    argv: tuple[str, ...]
+    timeout_s: float
+    categories: tuple[str, ...]
+    count_key: str | None
+    limit: int | None
+    supports_limit: bool
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "index": self.index,
+            "stage": self.id,
+            "argv": list(self.argv),
+            "timeout_s": self.timeout_s,
+            "categories": list(self.categories),
+            "count_key": self.count_key,
+            "limit": self.limit,
+            "supports_limit": self.supports_limit,
+        }
+
+
+@dataclass(frozen=True)
+class RunPlan:
+    """The complete, executable description of one run."""
+
+    run_id: str
+    stages: tuple[PlannedStage, ...]
+    limit: int | None
+    stage_limits: dict[str, int]
+    log_dir: Path
+    repo_dir: Path
+    child_env: dict[str, str]
+    env_summary: dict[str, Any]
+    config_sha256: str
+    config_path: str
+    git_sha: str
+    git_dirty: bool | None
+    started_at: str
+    dry_run: bool
+    cli_argv: tuple[str, ...]
+    kill_grace_s: float
+
+    def as_dict(self) -> dict[str, Any]:
+        """Plan for ``--dry-run`` and the manifest. Never contains env values."""
+        return {
+            "run_id": self.run_id,
+            "started_at": self.started_at,
+            "git_sha": self.git_sha,
+            "git_dirty": self.git_dirty,
+            "config_sha256": self.config_sha256,
+            "config_path": self.config_path,
+            "cli_argv": list(self.cli_argv),
+            "dry_run": self.dry_run,
+            "limit": self.limit,
+            "stage_limits": dict(sorted(self.stage_limits.items())),
+            "kill_grace_s": self.kill_grace_s,
+            "log_dir": str(self.log_dir),
+            "repo_dir": str(self.repo_dir),
+            "env": self.env_summary,
+            "stages": [stage.as_dict() for stage in self.stages],
+        }
+
+
+@dataclass
+class RunResult:
+    """Final outcome returned to the CLI."""
+
+    run_id: str
+    log_dir: Path
+    exit_code: int
+    status: str
+    failure_reason: str | None
+    stage_results: list[dict[str, Any]] = field(default_factory=list)
+
+
+def parse_stage_limits(values: Sequence[str] | None) -> dict[str, int]:
+    """Parse repeated ``--stage-limit stage=N`` values into a mapping."""
+    parsed: dict[str, int] = {}
+    for value in values or ():
+        if "=" not in value:
+            raise PipelineConfigError(f"--stage-limit must be STAGE=N, got {value!r}")
+        stage, raw = value.split("=", 1)
+        stage = stage.strip()
+        try:
+            number = int(raw)
+        except ValueError as exc:
+            raise PipelineConfigError(f"--stage-limit value must be an integer: {value!r}") from exc
+        if not stage or number <= 0:
+            raise PipelineConfigError(f"--stage-limit must be STAGE=POSITIVE_INT, got {value!r}")
+        parsed[stage] = number
+    return parsed
+
+
+def _new_run_id() -> str:
+    from uuid import uuid4
+
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    return f"{stamp}-{uuid4().hex[:8]}"
+
+
+def _git_info(repo_dir: Path) -> tuple[str, bool | None]:
+    """Record the exact checkout a run used; failures stay UNKNOWN, never a lie."""
+    try:
+        sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(repo_dir),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        dirty = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=str(repo_dir),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "unknown", None
+    return (
+        sha.stdout.strip() if sha.returncode == 0 else "unknown",
+        None if dirty.returncode != 0 else bool(dirty.stdout.strip()),
+    )
+
+
+def build_plan(
+    config: PipelineConfig,
+    *,
+    stage: str | None = None,
+    chain: str | None = None,
+    limit: int | None = None,
+    stage_limits: Mapping[str, int] | None = None,
+    log_dir: str | Path | None = None,
+    run_id: str | None = None,
+    parent_env: Mapping[str, str] | None = None,
+    cli_argv: Sequence[str] | None = None,
+    started_at: str | None = None,
+) -> RunPlan:
+    """Resolve a stage or chain into a fully materialised, executable plan."""
+    if stage and chain:
+        raise PipelineConfigError("use either --stage or --chain, not both")
+    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0):
+        raise PipelineConfigError(f"--limit must be a positive integer, got {limit!r}")
+    stage_limits = dict(stage_limits or {})
+    for stage_id in stage_limits:
+        config.stage(stage_id)  # fail early on a typo
+
+    ids = config.chain({"stage": stage, "chain": chain})
+    repo_dir = config.source_path.parent.parent
+    resolved_run_id = run_id or _new_run_id()
+    resolved_log_dir = (
+        Path(log_dir).expanduser().resolve()
+        if log_dir is not None
+        else repo_dir / str(config.defaults["log_root"]) / resolved_run_id
+    )
+    child_env, env_summary = build_child_env(
+        parent_env if parent_env is not None else os.environ, config
+    )
+    git_sha, git_dirty = _git_info(repo_dir)
+
+    planned: list[PlannedStage] = []
+    for index, stage_id in enumerate(ids, 1):
+        spec = config.stage(stage_id)
+        effective_limit = stage_limits.get(stage_id, limit)
+        argv = render_argv(
+            spec, limit=effective_limit, run_dir=resolved_log_dir, repo_dir=repo_dir
+        )
+        planned.append(
+            PlannedStage(
+                index=index,
+                id=stage_id,
+                argv=tuple(argv),
+                timeout_s=spec.timeout_s,
+                categories=spec.categories,
+                count_key=spec.count_key,
+                limit=effective_limit,
+                supports_limit=spec.supports_limit,
+            )
+        )
+
+    return RunPlan(
+        run_id=resolved_run_id,
+        stages=tuple(planned),
+        limit=limit,
+        stage_limits=stage_limits,
+        log_dir=resolved_log_dir,
+        repo_dir=repo_dir,
+        child_env=child_env,
+        env_summary=env_summary,
+        config_sha256=config.sha256,
+        config_path=str(config.source_path),
+        git_sha=git_sha,
+        git_dirty=git_dirty,
+        started_at=started_at or utcnow_iso(),
+        dry_run=False,
+        cli_argv=tuple(cli_argv or ()),
+        kill_grace_s=float(config.defaults["kill_grace_s"]),
+    )
+
+
+def format_plan(plan: RunPlan) -> str:
+    """Human-readable exact plan for ``--dry-run`` (no subprocess is started)."""
+    lines = [
+        "DRY RUN — no subprocesses will be executed",
+        f"run_id:       {plan.run_id}",
+        f"git_sha:      {plan.git_sha} (dirty={plan.git_dirty})",
+        f"config:       {plan.config_path} sha256={plan.config_sha256}",
+        f"log_dir:      {plan.log_dir}",
+        f"global limit: {plan.limit if plan.limit is not None else 'UNKNOWN'}",
+        f"stage limits: {plan.stage_limits or '{}'}",
+        f"kill grace:   {plan.kill_grace_s}s (TERM then KILL)",
+        "env policy:   "
+        f"{plan.env_summary['policy']}; inherit={plan.env_summary['inherit']}; "
+        f"allowlist={plan.env_summary['allowlist']}",
+        "env sanitize: "
+        f"names={plan.env_summary['sanitize_names']}; "
+        f"patterns={plan.env_summary['sanitize_patterns']}",
+        f"env set:      {plan.env_summary['set_names']}",
+        f"stages ({len(plan.stages)}):",
+    ]
+    for stage in plan.stages:
+        lines.append(
+            f"  {stage.index}/{len(plan.stages)} {stage.id} "
+            f"timeout={stage.timeout_s:g}s limit={stage.limit} "
+            f"categories={list(stage.categories)} count_key={stage.count_key}"
+        )
+        lines.append(f"    argv: {' '.join(stage.argv)}")
+    return "\n".join(lines)
+
+
+def _write_manifest(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json_dumps(payload), encoding="utf-8")
+    tmp.replace(path)
+
+
+def json_dumps(payload: dict[str, Any]) -> str:
+    return json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n"
+
+
+def _tail(path: Path, chars: int = TAIL_CHARS) -> str:
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    return text[-chars:]
+
+
+def _final_counts(
+    accumulator: ProgressAccumulator, stdout_path: Path, stderr_path: Path
+) -> dict[str, int]:
+    """Last real counts seen, preferring a final summary over streamed updates."""
+    counts = dict(accumulator.counts)
+    for path in (stdout_path, stderr_path):
+        if not path.is_file():
+            continue
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in reversed(lines):
+            update = parse_progress_line(line)
+            if update is not None and update.source == "json_counts":
+                counts.update(update.counts)
+                break
+    return dict(sorted(counts.items()))
+
+
+def _items_out(stage: PlannedStage, counts: dict[str, int]) -> int | None:
+    if stage.count_key and stage.count_key in counts:
+        return counts[stage.count_key]
+    if stage.count_key is None and "documents" in counts:
+        return counts["documents"]
+    return None
+
+
+def classify_failure(result: ProcessResult, tail: str) -> str:
+    """Map a child failure onto the taxonomy consumed by insights."""
+    if result.timed_out:
+        return "timeout"
+    text = f"{tail} {result.signal or ''}"
+    if _OOM.search(text):
+        return "vram_oom"
+    if _VALIDATION.search(text):
+        return "validation"
+    if _NETWORK.search(text):
+        return "network"
+    return "child_nonzero"
+
+
+def run_pipeline(
+    config: PipelineConfig,
+    plan: RunPlan,
+    *,
+    runner: ProcessRunner | None = None,
+    tick: Callable[[], None] | None = None,
+    resource_probes: tuple[GpuProbe, ProcProbe] | None = None,
+) -> RunResult:
+    """Execute a plan, recording every transition. No LLM calls happen here."""
+    plan.log_dir.mkdir(parents=True, exist_ok=True)
+    raw_dir = plan.log_dir / "raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = plan.log_dir / MANIFEST_FILENAME
+    manifest: dict[str, Any] = {
+        "schema_version": 1,
+        "run_id": plan.run_id,
+        "status": "running",
+        "started_at": plan.started_at,
+        "ended_at": None,
+        "exit_code": None,
+        "failure_reason": None,
+        "events_file": EVENTS_FILENAME,
+        "plan": plan.as_dict(),
+        "stages": [],
+    }
+    _write_manifest(manifest_path, manifest)
+    events = EventLog(plan.log_dir / EVENTS_FILENAME, plan.run_id)
+    started = time.monotonic()
+    failure_reason: str | None = None
+    exit_code = 0
+    status = "ok"
+    stage_results: list[dict[str, Any]] = []
+
+    events.emit(
+        "run.start",
+        git_sha=plan.git_sha,
+        git_dirty=plan.git_dirty,
+        config_sha256=plan.config_sha256,
+        cli_argv=list(plan.cli_argv),
+        chain=[stage.id for stage in plan.stages],
+        limit=plan.limit,
+        stage_limits=dict(sorted(plan.stage_limits.items())),
+        log_dir=str(plan.log_dir),
+        env_allowlist=plan.env_summary["allowlist"],
+        started_at=plan.started_at,
+        dry_run=plan.dry_run,
+    )
+
+    try:
+        if plan.dry_run:
+            status = "dry_run"
+            events.emit(
+                "run.end",
+                status=status,
+                exit_code=0,
+                duration_s=0.0,
+                failure_reason=None,
+            )
+            return RunResult(plan.run_id, plan.log_dir, 0, status, None, [])
+
+        actual_runner = runner or SubprocessRunner()
+        interval = float(config.defaults["resource_interval_s"])
+        previous_out: int | None = None
+
+        for planned in plan.stages:
+            stage_started = time.monotonic()
+            stdout_path = raw_dir / f"{planned.index:02d}-{planned.id}.stdout.log"
+            stderr_path = raw_dir / f"{planned.index:02d}-{planned.id}.stderr.log"
+            events.emit(
+                "stage.start",
+                stage=planned.id,
+                index=planned.index,
+                total=len(plan.stages),
+                argv=list(planned.argv),
+                timeout_s=planned.timeout_s,
+                categories=list(planned.categories),
+                limit=planned.limit,
+                count_key=planned.count_key,
+                items_in=previous_out,
+                started_at=utcnow_iso(),
+            )
+            accumulator = ProgressAccumulator(planned.count_key)
+            pid_holder: dict[str, int | None] = {"pid": None}
+            latest: dict[str, dict[str, float]] = {}
+
+            def gpu_probe(_latest: dict[str, dict[str, float]] = latest) -> dict[str, float] | None:
+                sample = (resource_probes[0]() if resource_probes else query_gpu_telemetry())
+                if sample:
+                    _latest["gpu"] = sample
+                return sample
+
+            def proc_probe(
+                pid: int | None = None,
+                *,
+                _latest: dict[str, dict[str, float]] = latest,
+                _stage: str = planned.id,
+                _started: float = stage_started,
+            ) -> dict[str, float] | None:
+                sample = (
+                    resource_probes[1](pid) if resource_probes else query_process_usage(pid)
+                )
+                if sample:
+                    _latest["proc"] = sample
+                fields: dict[str, Any] = {
+                    "stage": _stage,
+                    "elapsed_s": round(time.monotonic() - _started, 3),
+                }
+                for key in ("gpu_util_pct", "vram_used_mib", "power_draw_w"):
+                    fields[key] = _latest.get("gpu", {}).get(key)
+                for key in ("cpu_percent", "rss_mib"):
+                    fields[key] = _latest.get("proc", {}).get(key)
+                observed = ("gpu_util_pct", "vram_used_mib", "cpu_percent", "rss_mib")
+                if any(fields[key] is not None for key in observed):
+                    events.emit("resource.sample", **fields)
+                return sample
+
+            sampler = ResourceSampler(
+                interval_s=interval,
+                pid=os.getpid(),
+                probe_gpu=gpu_probe,
+                probe_proc=proc_probe,
+            )
+            sampler.start()
+
+            def on_line(
+                stream: str,
+                line: str,
+                *,
+                _acc: ProgressAccumulator = accumulator,
+                _stage: str = planned.id,
+                _started: float = stage_started,
+                _count_key: str | None = planned.count_key,
+            ) -> None:
+                del stream  # both streams feed the same progress parser
+                update = _acc.observe(line)
+                if update is not None:
+                    events.emit(
+                        "stage.progress",
+                        stage=_stage,
+                        **update.as_event_fields(
+                            elapsed_s=max(time.monotonic() - _started, 0.001),
+                            count_key=_count_key,
+                        ),
+                    )
+                    if tick is not None:
+                        tick()
+
+            spawn_error: str | None = None
+            try:
+                result = actual_runner.execute(
+                    argv=list(planned.argv),
+                    env=plan.child_env,
+                    cwd=plan.repo_dir,
+                    stdout_path=stdout_path,
+                    stderr_path=stderr_path,
+                    on_line=on_line,
+                    timeout_s=planned.timeout_s,
+                    kill_grace_s=plan.kill_grace_s,
+                    pid_holder=pid_holder,
+                )
+            except OSError as exc:
+                result = ProcessResult(returncode=127)
+                spawn_error = f"spawn failed: {exc}"
+            finally:
+                sampler.stop()
+
+            duration = round(max(time.monotonic() - stage_started, 0.0), 3)
+            counts = _final_counts(accumulator, stdout_path, stderr_path)
+            items_out = _items_out(planned, counts)
+            base = {
+                "stage": planned.id,
+                "index": planned.index,
+                "duration_s": duration,
+                "counts": counts,
+                "items_in": previous_out,
+                "items_out": items_out,
+                "throughput_per_s": (
+                    round(items_out / duration, 3)
+                    if items_out is not None and duration > 0
+                    else None
+                ),
+                "progress_events": accumulator.updates,
+                "returncode": result.returncode,
+            }
+
+            if result.timed_out:
+                reason = "timeout"
+                failure_reason = (
+                    f"timeout at stage '{planned.id}' after {planned.timeout_s:g}s "
+                    f"(TERM then KILL after {plan.kill_grace_s:g}s)"
+                )
+                events.emit(
+                    "stage.failed",
+                    **base,
+                    reason=reason,
+                    detail=failure_reason,
+                    signal=result.signal,
+                )
+                stage_results.append({**base, "reason": reason, "ok": False})
+                exit_code = 124
+                break
+
+            if not result.ok:
+                tail = spawn_error or _tail(stderr_path)
+                reason = classify_failure(result, tail)
+                failure_reason = (
+                    f"{reason} at stage '{planned.id}' (exit {result.returncode})"
+                )
+                events.emit(
+                    "stage.failed",
+                    **base,
+                    reason=reason,
+                    detail=failure_reason,
+                    tail=tail[:TAIL_CHARS],
+                    signal=result.signal,
+                )
+                stage_results.append({**base, "reason": reason, "ok": False})
+                exit_code = result.returncode if result.returncode != 0 else 1
+                break
+
+            events.emit("stage.end", **base)
+            stage_results.append({**base, "reason": None, "ok": True})
+            previous_out = items_out
+            if tick is not None:
+                tick()
+
+        status = "ok" if exit_code == 0 else "failed"
+    except Exception as exc:  # still write an honest manifest before re-raising
+        failure_reason = f"orchestrator_error: {exc}"
+        status = "failed"
+        exit_code = 1
+        events.emit("stage.failed", stage=None, reason="orchestrator_error", detail=str(exc))
+        raise
+    finally:
+        events.emit(
+            "run.end",
+            status=status,
+            exit_code=exit_code,
+            duration_s=round(max(time.monotonic() - started, 0.0), 3),
+            failure_reason=failure_reason,
+        )
+        manifest.update(
+            status=status,
+            ended_at=utcnow_iso(),
+            exit_code=exit_code,
+            failure_reason=failure_reason,
+            stages=stage_results,
+        )
+        _write_manifest(manifest_path, manifest)
+        events.close()
+
+    if tick is not None:
+        tick()
+    return RunResult(plan.run_id, plan.log_dir, exit_code, status, failure_reason, stage_results)
+
+
+__all__ = [
+    "MANIFEST_FILENAME",
+    "PlannedStage",
+    "RunPlan",
+    "RunResult",
+    "build_plan",
+    "classify_failure",
+    "format_plan",
+    "parse_stage_limits",
+    "run_pipeline",
+]
