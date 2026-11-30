@@ -106,6 +106,104 @@ def _ref(url: str, *, source_id: str = "fixture", **metadata: Any) -> DocumentRe
     return DocumentRef(url=url, source_id=source_id, metadata=dict(metadata))
 
 
+class FakeInstitutionDomains:
+    """Queued-domain queue stand-in: list_by_state + mark, no database."""
+
+    def __init__(self, rows: list[Any]) -> None:
+        self.rows = list(rows)
+        self.states = {row.domain: "queued" for row in rows}
+        self.reasons: list[str] = []
+
+    def list_by_state(self, state: str, limit: int = 500) -> list[Any]:
+        return [row for row in self.rows if self.states[row.domain] == state][:limit]
+
+    def mark(self, domains: list[str], state: str, *, reason: str | None = None) -> None:
+        self.reasons.append(reason or "")
+        for domain in domains:
+            self.states[domain] = state
+
+
+def _domain_row(domain: str, entity_id: int) -> Any:
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        domain=domain, seed_url=f"https://{domain}/", entity_id=entity_id
+    )
+
+
+def test_crawl_plans_queued_domain_source_before_limit_is_consumed(tmp_path, registry) -> None:
+    """A late institution source must not lose the budget to earlier sources."""
+    domains = FakeInstitutionDomains([_domain_row("alpha.ac.in", 1)])
+    registry_source = FakeSource(id="ugc_registry", adapter="ugc", kind="inventory")
+    institution = FakeSource(id="institution_sites")
+    early_url = "https://ugc.ac.in/list.json"
+    queued_url = "https://www.alpha.ac.in/files/aqar.pdf"
+    harness = Harness(
+        tmp_path,
+        registry,
+        sources=[registry_source, institution],
+        adapters={
+            registry_source.id: FakeAdapter([_ref(early_url)]),
+            institution.id: FakeAdapter([_ref(queued_url, source_id=institution.id)]),
+        },
+        fetcher=FakeFetcher(
+            {
+                queued_url: response(
+                    queued_url, body="text", headers={"content-type": "text/plain"}
+                ),
+                early_url: response(
+                    early_url, body="{}", headers={"content-type": "application/json"}
+                ),
+            }
+        ),
+    )
+    harness.orchestrator.institution_domains = domains
+
+    summary = harness.orchestrator.crawl(limit=1)
+
+    assert summary.metadata["source_order"] == [institution.id, registry_source.id]
+    assert summary.counts["enqueued"] == 1
+    assert [row.url for row in frontier_rows(harness.frontier)] == [queued_url]
+    assert domains.states == {"alpha.ac.in": "planned"}
+    assert domains.reasons == ["adapter_planned"]
+
+
+def test_crawl_marks_only_the_queued_domains_that_were_planned(tmp_path, registry) -> None:
+    """A partial budget leaves the unplanned domains queued for the next run."""
+    domains = FakeInstitutionDomains([_domain_row("alpha.ac.in", 1), _domain_row("beta.ac.in", 2)])
+    institution = FakeSource(id="institution_sites")
+    first = "https://www.alpha.ac.in/files/one.txt"
+    second = "https://beta.ac.in/files/two.txt"
+    harness = Harness(
+        tmp_path,
+        registry,
+        sources=[institution],
+        adapters={
+            institution.id: FakeAdapter(
+                [
+                    _ref(first, source_id=institution.id),
+                    _ref(second, source_id=institution.id),
+                ]
+            )
+        },
+        fetcher=FakeFetcher(
+            {
+                first: response(first, body="one", headers={"content-type": "text/plain"}),
+                second: response(second, body="two", headers={"content-type": "text/plain"}),
+            }
+        ),
+    )
+    harness.orchestrator.institution_domains = domains
+
+    summary = harness.orchestrator.crawl(limit=1)
+
+    assert summary.counts["enqueued"] == 1
+    assert [outcome.get("domains") for outcome in summary.sources] == [
+        ["https://alpha.ac.in/"]
+    ]
+    assert domains.states == {"alpha.ac.in": "planned", "beta.ac.in": "queued"}
+
+
 def test_crawl_happy_path_stores_snapshot_and_document(tmp_path, registry) -> None:
     url = "https://college.ac.in/placement.txt"
     source = FakeSource(id="fixture")

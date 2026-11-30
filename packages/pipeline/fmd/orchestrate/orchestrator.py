@@ -301,8 +301,18 @@ class Orchestrator:
     ) -> RunSummary:
         summary = self._summary("crawl", dry_run=dry_run)
         selected = self._selected_sources(sources)
-        summary.metadata["sources"] = [str(getattr(source, "id", "")) for source in selected]
         queued = {} if dry_run else self._queued_domains(selected)
+        # A source with queued runtime domains must be planned before sources
+        # that only carry registry seeds: a small --limit otherwise consumes
+        # the whole budget on earlier sources and the queued domains are never
+        # fetched. The priority set is derived from the queue (registry data),
+        # not from a hardcoded source name. Relative order is preserved.
+        priority = set(queued)
+        selected = [source for source in selected if str(getattr(source, "id", "")) in priority] + [
+            source for source in selected if str(getattr(source, "id", "")) not in priority
+        ]
+        summary.metadata["sources"] = [str(getattr(source, "id", "")) for source in selected]
+        summary.metadata["source_order"] = list(summary.metadata["sources"])
         crawler = Crawler(
             frontier=self.frontier,
             fetcher=self.fetcher,
@@ -332,7 +342,7 @@ class Orchestrator:
         )
         if not dry_run:
             crawler.drain(summary=summary, limit=limit)
-            self._mark_domains_planned(queued)
+            self._mark_domains_planned(queued, summary)
 
         if dry_run:
             summary.failed = bool(summary.failures) and summary.counts.get("planned", 0) == 0
@@ -367,8 +377,25 @@ class Orchestrator:
             return {}
         return {source_id: list(rows) for source_id in source_ids} if rows else {}
 
-    def _mark_domains_planned(self, queued: dict[str, list[Any]]) -> None:
-        domains = [row.domain for rows in queued.values() for row in rows]
+    def _mark_domains_planned(self, queued: dict[str, list[Any]], summary: RunSummary) -> None:
+        """Mark only the queued domains whose refs were actually enqueued.
+
+        ``Crawler.plan`` reports the discovered domains that produced a ref
+        after budget truncation. Domains that were skipped stay queued so the
+        next run can still pick them up; marking all of them would silently
+        lose the tail of the queue.
+        """
+        enqueued_seeds = {
+            str(seed) for outcome in summary.sources for seed in outcome.get("domains", [])
+        }
+        domains = list(
+            dict.fromkeys(
+                row.domain
+                for rows in queued.values()
+                for row in rows
+                if str(row.seed_url) in enqueued_seeds
+            )
+        )
         if not domains or self.institution_domains is None:
             return
         try:

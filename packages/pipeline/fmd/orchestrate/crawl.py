@@ -135,6 +135,20 @@ def _match_host(host: str, by_host: dict[str, int]) -> int | None:
     return None
 
 
+def _ref_belongs_to_domain(url: str, seed: str) -> bool:
+    """Whether a planned ref came from a discovered runtime domain.
+
+    Runtime domains are seed URLs from the institution-domain queue; a ref is
+    attributed when its host equals the seed host or is a subdomain of it. This
+    is the same conservative host rule the entity hints use, so a mirrored
+    page on an unrelated host can never mark somebody else's domain planned.
+    """
+    host, seed_host = _hostname(url), _hostname(seed)
+    if not host or not seed_host:
+        return False
+    return host == seed_host or host.endswith("." + seed_host)
+
+
 def _header(result: FetchResult, name: str) -> str | None:
     value = result.headers.get(name)
     return str(value) if value else None
@@ -220,8 +234,6 @@ class Crawler:
                 # Discovered domains are appended after registry seeds; both are
                 # bounded by the adapter's own page budget.
                 refs = call_fetch(adapter, domains=[*seeds, *discovered])
-                if discovered:
-                    outcome["domains"] = discovered
             except Exception as exc:  # one bad source never aborts the run
                 reason = getattr(exc, "reason", None) or type(exc).__name__
                 detail = str(exc)
@@ -238,13 +250,27 @@ class Crawler:
                 unique = unique[:remaining]
             outcome["planned"] = len(unique)
             summary.bump("planned", len(unique))
+            enqueued_refs: list[Any] = []
             for ref in unique:
                 if dry_run:
                     summary.planned_urls.append(ref.url)
                     continue
                 self.frontier.repo.enqueue(frontier_upsert(ref, source_id=source_id))
+                enqueued_refs.append(ref)
                 outcome["enqueued"] += 1
                 summary.bump("enqueued")
+            # Only domains that actually produced an enqueued ref are reported.
+            # A domain whose refs were truncated by the budget must stay queued
+            # for the next run, not be silently marked planned.
+            if discovered:
+                outcome["domains"] = [
+                    domain
+                    for domain in discovered
+                    if any(
+                        _ref_belongs_to_domain(str(getattr(ref, "url", "")), domain)
+                        for ref in enqueued_refs
+                    )
+                ]
             summary.sources.append(outcome)
             if remaining is not None:
                 remaining -= len(unique)
