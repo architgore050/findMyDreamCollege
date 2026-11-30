@@ -39,7 +39,7 @@ def main(argv: list[str] | None = None) -> int:
         "--fail-on",
         action="append",
         default=[],
-        choices=["failure", "idle", "timeout", "bottleneck"],
+        choices=["failure", "idle", "timeout", "bottleneck", "zero-work"],
         help="exit non-zero only when this finding is present (repeatable)",
     )
     args = parser.parse_args(argv)
@@ -52,7 +52,9 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, indent=2, sort_keys=True, default=str))
     else:
         print(render_insights(report, markdown=args.md))
-    triggered = [name for name in args.fail_on if report["findings"].get(name)]
+    triggered = [
+        name for name in args.fail_on if report["findings"].get(name.replace("-", "_"))
+    ]
     if triggered:
         print("fail-on triggered: " + ", ".join(triggered), file=sys.stderr)
         return 1

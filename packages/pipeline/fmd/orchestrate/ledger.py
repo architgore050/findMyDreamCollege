@@ -27,6 +27,10 @@ from typing import Any, Protocol
 
 from fmd.db.repositories import PipelineRunCreate, PipelineRunsRepo
 
+#: Counts that represent a real fetch outcome. Anything else (planning, queue
+#: bookkeeping, warnings) is not effective work and must never make a run green.
+EFFECTIVE_COUNT_KEYS = ("fetched", "stored", "deduped", "not_modified", "rejected")
+
 
 def utcnow() -> datetime:
     return datetime.now(UTC)
@@ -62,6 +66,16 @@ class RunSummary:
     def bump(self, key: str, amount: int = 1) -> None:
         self.counts[key] = self.counts.get(key, 0) + amount
 
+    @property
+    def effective(self) -> int:
+        """Real outcomes only; derived from recorded counts, never estimated."""
+        return sum(self.counts.get(key, 0) for key in EFFECTIVE_COUNT_KEYS)
+
+    @property
+    def zero_effective_work(self) -> bool:
+        """True when a completed run produced no real crawl outcome at all."""
+        return self.effective == 0
+
     def fail(self, stage: str, reason: str, **detail: Any) -> None:
         """Record an isolated failure; never raises by itself."""
         entry: dict[str, Any] = {"stage": stage, "reason": reason}
@@ -79,6 +93,8 @@ class RunSummary:
             "dry_run": self.dry_run,
             "ok": not self.failed,
             "counts": dict(sorted(self.counts.items())),
+            "effective": self.effective,
+            "zero_effective_work": self.zero_effective_work,
             "failures": self.failures,
         }
         if self.sources:

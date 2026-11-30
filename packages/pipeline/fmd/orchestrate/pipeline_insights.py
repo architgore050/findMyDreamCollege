@@ -22,6 +22,8 @@ from fmd.orchestrate.pipeline_events import read_events
 
 IDLE_UTIL_THRESHOLD_PCT = 5.0
 BOTTLENECK_SHARE = 0.5
+#: Same definition as ``RunSummary.effective``: queue bookkeeping is not work.
+EFFECTIVE_COUNT_KEYS = ("fetched", "stored", "deduped", "not_modified", "rejected")
 
 
 class PipelineInsightsError(ValueError):
@@ -143,6 +145,26 @@ def _stage_records(events: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
     return result
 
 
+def _effective_count(counts: dict[str, Any]) -> int | None:
+    """Real outcomes from a stage's counts; UNKNOWN when none were recorded."""
+    if "effective" in counts:
+        value = counts["effective"]
+        return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+    present = [key for key in EFFECTIVE_COUNT_KEYS if key in counts]
+    if not present:
+        return None
+    return sum(int(counts[key]) for key in present)
+
+
+def _zero_work_stages(stages: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Stages that completed with zero real outcomes (a green no-op run)."""
+    return [
+        stage
+        for stage in stages
+        if _effective_count(stage.get("counts") or {}) == 0
+    ]
+
+
 def _idle_gaps(
     stages: Iterable[dict[str, Any]], *, events: Iterable[dict[str, Any]], threshold_s: float
 ) -> list[dict[str, Any]]:
@@ -209,8 +231,16 @@ def _recommendations(
     failures: dict[str, Any],
     resources: dict[str, Any],
     restarts: dict[str, Any],
+    zero_work: list[dict[str, Any]],
 ) -> list[str]:
     out: list[str] = []
+    if zero_work:
+        names = ", ".join(f"'{stage['stage']}'" for stage in zero_work)
+        out.append(
+            f"P1: zero effective work in {names} — every ref was already done "
+            "or no URL was due; a green exit is not progress. Discover new "
+            "sources before rerunning."
+        )
     if failures["count"]:
         first = failures["stages"][0]
         out.append(
@@ -300,6 +330,7 @@ def analyse_run(path: str | Path, *, idle_threshold_s: float = 60.0) -> dict[str
         }
 
     resources = _resources(events)
+    zero_work = _zero_work_stages(stages)
     recommendations = _recommendations(
         stages=stages,
         bottleneck=bottleneck,
@@ -307,6 +338,7 @@ def analyse_run(path: str | Path, *, idle_threshold_s: float = 60.0) -> dict[str
         failures=failures,
         resources=resources,
         restarts=restarts,
+        zero_work=zero_work,
     )
 
     findings = {
@@ -316,6 +348,7 @@ def analyse_run(path: str | Path, *, idle_threshold_s: float = 60.0) -> dict[str
         "bottleneck": bool(
             bottleneck and bottleneck["share"] and bottleneck["share"] >= BOTTLENECK_SHARE
         ),
+        "zero_work": bool(zero_work),
     }
 
     return {
@@ -405,7 +438,8 @@ def render_insights(report: dict[str, Any], *, markdown: bool = False) -> str:
         "",
         f"{h2}Failures and restarts",
         f"  failures={report['failures']['count']} by_reason={report['failures']['by_reason']} "
-        f"restarts={report['restarts']['count']}",
+        f"restarts={report['restarts']['count']} "
+        f"zero_work={report['findings'].get('zero_work', False)}",
         "",
         f"{h2}Recommendations",
     ]

@@ -255,6 +255,12 @@ class Crawler:
                 if dry_run:
                     summary.planned_urls.append(ref.url)
                     continue
+                existing = self.frontier.repo.get(ref.url)
+                if existing is not None and getattr(existing, "state", None) == "done":
+                    summary.bump("already_done")
+                # Enqueue is idempotent: a done row stays done. Counting it
+                # before the upsert makes a no-op re-crawl visible instead of
+                # letting it masquerade as fresh work.
                 self.frontier.repo.enqueue(frontier_upsert(ref, source_id=source_id))
                 enqueued_refs.append(ref)
                 outcome["enqueued"] += 1
@@ -332,6 +338,7 @@ class Crawler:
         while limit is None or processed < limit:
             due = self.frontier.repo.list_due(utc(), 25)
             if not due:
+                summary.bump("no_due")
                 break
             progressed = False
             for record in due:

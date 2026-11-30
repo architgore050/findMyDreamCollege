@@ -44,6 +44,7 @@ from fmd.orchestrate.pipeline_runner import ProcessResult
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 FIXTURE_RUN = Path(__file__).resolve().parent / "fixtures" / "pipeline_run"
+FIXTURE_ZERO_WORK = Path(__file__).resolve().parent / "fixtures" / "pipeline_run_zero_work"
 SECRET = "sk-should-never-reach-a-child"
 
 
@@ -238,6 +239,13 @@ def test_progress_parser_reads_real_counts_only():
     parsed = parse_progress_line(_summary("crawl", {"planned": 12}))
     assert parsed is not None and parsed.source == "json_counts"
     assert parsed.counts == {"planned": 12}
+    zero_work_line = json.dumps(
+        {"counts": {"planned": 10, "already_done": 10}, "effective": 0, "zero_effective_work": True},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    zero_work = parse_progress_line(zero_work_line)
+    assert zero_work is not None and zero_work.counts["effective"] == 0
     assert parse_progress_line("[acquire] doc=abc pages=3") is not None
     assert parse_progress_line("still running...") is None
     acc = ProgressAccumulator("planned")
@@ -443,6 +451,7 @@ def test_insights_golden_fixture_exact_numbers():
         "idle": True,
         "timeout": False,
         "bottleneck": True,
+        "zero_work": False,
     }
     assert len(report["recommendations"]) == 5
     assert report["recommendations"][0].startswith("P1: stage 'acquire' failed (vram_oom)")
@@ -450,6 +459,37 @@ def test_insights_golden_fixture_exact_numbers():
     rendered = render_insights(report)
     assert "Bottleneck" in rendered and "Recommendations" in rendered
     assert markdown_check(report)
+
+
+def test_insights_zero_work_finding_and_p1_recommendation():
+    """A green crawl that fetched nothing is a finding, not progress."""
+    report = analyse_run(FIXTURE_ZERO_WORK)
+    assert report["status"] == "ok" and report["exit_code"] == 0
+    assert report["findings"]["zero_work"] is True
+    assert report["findings"]["failure"] is False
+    p1 = [text for text in report["recommendations"] if text.startswith("P1:")]
+    assert len(p1) == 1
+    assert "zero effective work" in p1[0] and "'crawl'" in p1[0]
+
+
+def test_insights_cli_fail_on_zero_work(config_dir: Path, capsys, monkeypatch):
+    monkeypatch.setattr("fmd.orchestrate.pipeline_config.resolve_config_dir", lambda _: config_dir)
+    code = main(
+        [
+            "--config-dir",
+            str(config_dir),
+            "pipeline",
+            "insights",
+            "--run",
+            str(FIXTURE_ZERO_WORK),
+            "--json",
+            "--fail-on",
+            "zero-work",
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["findings"]["zero_work"] is True
+    assert code == 1
 
 
 def markdown_check(report: dict[str, Any]) -> bool:

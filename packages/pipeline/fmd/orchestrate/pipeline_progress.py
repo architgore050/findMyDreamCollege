@@ -67,9 +67,16 @@ def parse_progress_line(line: str) -> ProgressUpdate | None:
                 and not isinstance(value, bool)
                 for key, value in counts.items()
             ):
+                values = dict(counts)
+                # RunSummary derives `effective` at the top level; fold it into
+                # the count stream so the final summary can confirm a zero-work
+                # run instead of leaving the earlier real counts in place.
+                effective = payload.get("effective")
+                if isinstance(effective, int) and not isinstance(effective, bool):
+                    values["effective"] = effective
                 return ProgressUpdate(
                     source="json_counts",
-                    counts=dict(counts),
+                    counts=values,
                     raw=stripped[:_MAX_RAW_CHARS],
                 )
         return None

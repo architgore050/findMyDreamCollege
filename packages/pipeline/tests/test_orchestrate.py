@@ -252,6 +252,39 @@ def test_crawl_happy_path_stores_snapshot_and_document(tmp_path, registry) -> No
     assert json.loads(summary.as_json())["run_id"] == summary.run_id
 
 
+def test_recrawl_already_done_is_reported_as_zero_effective_work(tmp_path, registry) -> None:
+    """A second identical crawl must not be a green run that did nothing."""
+    url = "https://college.ac.in/placement.txt"
+    source = FakeSource(id="fixture")
+    harness = Harness(
+        tmp_path,
+        registry,
+        sources=[source],
+        adapters={source.id: FakeAdapter([_ref(url, family="placement_report", entity_id=1)])},
+        fetcher=FakeFetcher(
+            {url: response(url, body="text", headers={"content-type": "text/plain"})}
+        ),
+    )
+
+    first = harness.orchestrator.crawl(limit=5)
+    assert first.counts["enqueued"] == 1
+    assert first.counts["fetched"] == 1
+    assert first.zero_effective_work is False
+
+    second = harness.orchestrator.crawl(limit=5)
+
+    assert second.counts["enqueued"] == 1  # idempotent enqueue; done is never reset
+    assert second.counts["already_done"] == 1
+    assert second.counts["no_due"] == 1
+    assert second.counts.get("fetched", 0) == 0
+    assert second.effective == 0 and second.zero_effective_work is True
+    assert second.failed is True
+    assert any(failure["stage"] == "crawl.zero_work" for failure in second.failures)
+    payload = json.loads(second.as_json())
+    assert payload["effective"] == 0 and payload["zero_effective_work"] is True
+    assert frontier_rows(harness.frontier)[0].state == "done"
+
+
 def test_crawl_304_bumps_last_seen_without_snapshot(tmp_path, registry) -> None:
     url = "https://college.ac.in/placement.txt"
     source = FakeSource(id="fixture")

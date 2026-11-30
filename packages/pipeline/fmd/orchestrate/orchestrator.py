@@ -347,13 +347,19 @@ class Orchestrator:
         if dry_run:
             summary.failed = bool(summary.failures) and summary.counts.get("planned", 0) == 0
         else:
-            effective = sum(
-                summary.counts.get(key, 0)
-                for key in ("fetched", "stored", "deduped", "not_modified", "rejected")
-            )
-            # A single unimplemented or unreachable source is not a failed run,
-            # but a run where nothing at all could be fetched is.
-            summary.failed = bool(summary.failures) and effective == 0
+            if summary.zero_effective_work:
+                # A green run with nothing fetched is not success: every ref
+                # was already done or no URL was due. Record it as a finding
+                # so the run can never be read as progress.
+                summary.fail(
+                    "crawl.zero_work",
+                    "no effective crawl work",
+                    already_done=summary.counts.get("already_done", 0),
+                    no_due=summary.counts.get("no_due", 0),
+                )
+            # A single unimplemented or unreachable source is not a failed run
+            # when real outcomes exist; a run with zero outcomes is.
+            summary.failed = bool(summary.failures) and summary.effective == 0
         if not dry_run:
             summary.metadata["frontier"] = self._frontier_counts()
             summary.metadata["roles"] = self._document_roles()
