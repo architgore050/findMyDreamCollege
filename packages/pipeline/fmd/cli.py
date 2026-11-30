@@ -858,6 +858,26 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=["failure", "idle", "timeout", "bottleneck", "zero-work"],
         help="exit non-zero only when this finding is present (repeatable)",
     )
+
+    gates_parser = pipeline_sub.add_parser(
+        "gates", help="assert the registry gate matrix for stages (no stage is executed)"
+    )
+    gate_selector = gates_parser.add_mutually_exclusive_group(required=True)
+    gate_selector.add_argument("--stage", metavar="ID", help="assert gates for one stage")
+    gate_selector.add_argument(
+        "--chain", metavar="IDS", help="assert gates for a named chain or comma-separated ids"
+    )
+    gates_parser.add_argument(
+        "--dry-run", action="store_true", help="assert exact dry-run plans (default; no subprocess)"
+    )
+    gates_parser.add_argument(
+        "--pytest", action="store_true", help="run the configured offline pytest node ids"
+    )
+    gates_parser.add_argument(
+        "--real-work",
+        metavar="RUN_DIR",
+        help="assert bounded effective work in a recorded run directory",
+    )
     return parser
 
 
@@ -3008,12 +3028,30 @@ def _cmd_pipeline_insights(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_pipeline_gates(args: argparse.Namespace) -> int:
+    from fmd.orchestrate.pipeline_config import load_pipeline_config
+    from fmd.orchestrate.pipeline_gates import run_gates
+
+    config = load_pipeline_config(args.config_dir)
+    stages = config.chain({"stage": args.stage, "chain": args.chain})
+    mode = "dry-run"
+    if args.pytest:
+        mode = "pytest"
+    elif args.real_work:
+        mode = "real-work"
+    report = run_gates(config, stages, mode=mode, events_path=args.real_work)
+    print(json.dumps(report.as_dict(), indent=2, sort_keys=True))
+    return 0 if report.ok else 1
+
+
 def _cmd_pipeline(args: argparse.Namespace, cli_argv: list[str] | None) -> int:
     command = getattr(args, "pipeline_command", None)
     if command == "run":
         return _cmd_pipeline_run(args, cli_argv)
     if command == "insights":
         return _cmd_pipeline_insights(args)
+    if command == "gates":
+        return _cmd_pipeline_gates(args)
     return 2
 
 

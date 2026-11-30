@@ -32,6 +32,7 @@ from fmd.orchestrate.pipeline_config import (
     load_pipeline_config,
 )
 from fmd.orchestrate.pipeline_events import read_events
+from fmd.orchestrate.pipeline_gates import run_gates
 from fmd.orchestrate.pipeline_insights import (
     PipelineInsightsError,
     analyse_run,
@@ -666,6 +667,60 @@ def test_resolve_run_dir_by_id_and_missing(tmp_path: Path, monkeypatch):
     assert resolve_run_dir("my-run") == target
     with pytest.raises(PipelineInsightsError, match="no run events"):
         resolve_run_dir("missing-run")
+
+
+# --------------------------------------------------------------------- gates
+
+
+def test_gate_matrix_covers_every_stage(config_dir: Path):
+    config = _config(config_dir)
+    assert set(config.gates) == set(config.stages)
+    for stage_id, gate in config.gates.items():
+        assert gate.pytest, f"{stage_id} has no pytest node ids"
+        assert all("::" in node for node in gate.pytest)
+        assert gate.real_count_key, f"{stage_id} has no real-work count key"
+        assert gate.real_min_count >= 0
+        assert gate.real_limit is None or gate.real_limit > 0
+    assert config.gates["crawl"].dry_run_limit == 5
+    for gate in config.gates.values():
+        for node in gate.pytest:
+            assert (REPO_ROOT / node.split("::", 1)[0]).is_file()
+
+
+def test_gates_dry_run_executes_no_subprocess(config_dir: Path, capsys, monkeypatch):
+    def boom(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("a subprocess or stage was executed by a dry-run gate")
+
+    monkeypatch.setattr("fmd.orchestrate.pipeline_gates.subprocess.run", boom)
+    monkeypatch.setattr("fmd.orchestrate.pipeline._git_info", lambda _: ("abc123", False))
+    code = main(
+        [
+            "--config-dir",
+            str(config_dir),
+            "pipeline",
+            "gates",
+            "--dry-run",
+            "--chain",
+            "e2e",
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert payload["ok"] is True and payload["total"] == 5
+    assert all(result["check"] == "dry_run" for result in payload["results"])
+
+
+def test_gates_real_work_fails_on_zero_effective_work(config_dir: Path):
+    config = _config(config_dir)
+    failed = run_gates(config, ["crawl"], mode="real-work", events_path=FIXTURE_ZERO_WORK)
+    assert failed.ok is False
+    assert failed.results[0].check == "real_work"
+    assert "zero effective work" in failed.results[0].detail
+    assert "UNKNOWN" in failed.results[0].detail  # a missing count is not zero
+
+    passed = run_gates(config, ["crawl"], mode="real-work", events_path=FIXTURE_RUN)
+    assert passed.ok is True
+    assert "fetched=30" in passed.results[0].detail
 
 
 def test_script_wrapper_is_offline(tmp_path: Path):

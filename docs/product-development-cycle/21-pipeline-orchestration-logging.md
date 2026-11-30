@@ -44,8 +44,17 @@ fmd pipeline run --chain e2e --limit 5 --log-dir /tmp/my-run --no-live
 
 # offline analysis
 fmd pipeline insights --run <run_id|log_dir> [--json] [--md] \
-    [--idle-threshold 60] [--fail-on failure] [--fail-on idle]
+    [--idle-threshold 60] [--fail-on failure] [--fail-on zero-work]
 python ../../scripts/pipeline_insights.py <run_id|log_dir> --json
+
+# gate matrix: exact dry-run plan assertions (offline, no stage is executed)
+fmd pipeline gates --dry-run --chain e2e
+fmd pipeline gates --dry-run --stage crawl
+# targeted offline pytest node ids for a stage
+fmd pipeline gates --pytest --chain e2e
+# bounded real-work assertion over a run that was recorded by an operator
+fmd pipeline gates --real-work <run_dir> --chain e2e
+scripts/pipeline_gates.sh --chain e2e [--real-work <run_dir>]
 ```
 
 `--stage` and `--chain` are mutually exclusive. `--limit N` applies to every
@@ -70,6 +79,15 @@ named chains, the child `work_dir` (default `packages/pipeline`, so `uv run`
 resolves the project's `pyproject.toml`), and the child-environment policy.
 Stages are invoked with `shell=False`, so no config string can inject a
 command.
+
+The `gates:` block is the per-stage gate matrix: a dry-run limit, targeted
+offline pytest node ids, and `real_work` (`count_key`, `min_count`, `limit`).
+Every stage has a complete gate entry; all numbers and test ids live in the
+registry. `fmd pipeline gates` is a pure runner: `--dry-run` asserts plans
+without starting a stage, `--pytest` runs only the configured node ids, and
+`--real-work` reads `events.ndjson` through `analyse_run` and fails on UNKNOWN
+counts, out-of-bounds counts, failed stages and `zero_effective_work`. A real
+run is an operator action, never part of `make test`.
 
 The child environment is an allowlist. Operational names (`DATABASE_URL`,
 provider selection flags, contact e-mail, RPS settings) are forwarded by name
@@ -152,8 +170,10 @@ the prose is templated from those numbers. No network, GPU or model access.
   are reported as UNKNOWN (`gpu_unknown_category_samples`), never as 0 %.
 * **Restarts** — repeated stage ids in the run's chain (`len - len(set)`).
 * **Failures** — count, by reason, and the failed stages.
-* **Findings** — `failure`, `idle`, `timeout`, `bottleneck` (share ≥ 50 %).
-  The command exits 0 unless a requested `--fail-on` name is present.
+* **Findings** — `failure`, `idle`, `timeout`, `bottleneck` (share ≥ 50 %) and
+  `zero_work` (a stage whose recorded effective count is zero: every ref was
+  already done or no URL was due). The command exits 0 unless a requested
+  `--fail-on` name is present; `--fail-on zero-work` catches a green no-op run.
 * **Recommendations** — prioritised P1 (child failure, idle gaps), P2
   (bottleneck, GPU idle), P3 (restarts), or a single OK line when there is
   nothing actionable.
@@ -185,4 +205,7 @@ CI and gates only exercise the fake subprocess runner and the golden fixture.
 No user-specific values in config or code; numbers computed from recorded
 events; UNKNOWN propagates as `null`; no paid APIs or keys; append-only event
 log and immutable manifest per run; no LLM call and no score emitted by the
-orchestrator. A deviation from the brief is recorded in doc 05.
+orchestrator. Queue bookkeeping (`already_done`, `no_due`) is never counted as
+work; a zero-effective-work run is a finding, not success. Gate thresholds are
+registry data, gate checks execute no stage in dry-run mode, and `make test`
+stays offline. A deviation from the brief is recorded in doc 05.

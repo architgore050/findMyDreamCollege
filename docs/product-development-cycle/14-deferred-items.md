@@ -76,6 +76,7 @@ D18 quality gates — the engine preference is provisional until that run (runbo
 | D5 | **Container repair** — `api` image crashes on `ModuleNotFoundError: yaml`; we run from the host venv | Rebuild pulls packages; needs a stable link | 1–2 h |
 | D6 | **Crawl scale-up** — 50 domains → 300–500, deeper per domain | Sustained bandwidth over hours | 1–3 days |
 | D7 | **Deployment** — VM, object storage for snapshots, read-only public DB/API, methodology page | Not a v1 blocker; needs hosted infra | 2–3 days |
+| D8 | **Real-work gate run** — one bounded `--real-work` assertion over a genuinely recorded `e2e` run (`scripts/pipeline_gates.sh --chain e2e --real-work <run_dir>`) | Code and gate matrix are implemented and tested offline; the actual run needs live network/DB/GPU and is an operator action (doc 21 §3/§8) | 1 operator run |
 
 ## B2. Post-v1: cross-country credential equivalence (not in v1)
 

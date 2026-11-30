@@ -159,3 +159,66 @@ stages:
 chains:
   e2e: [crawl, acquire, extract, verify, score]
   e2e-full: [crawl, acquire, extract, verify, programmes, score, coverage, golden, failures, metrics]
+
+# Stage gate matrix. All numbers live here (registry data), never in code.
+# `dry_run.limit` builds an exact plan without executing a stage; `pytest` are
+# offline node ids; `real_work` asserts a bounded, non-zero count in a recorded
+# run's events.ndjson (via analyse_run + the derived effective count).
+gates:
+  crawl:
+    dry_run: {limit: 5}
+    pytest:
+      - packages/pipeline/tests/test_orchestrate.py::test_crawl_happy_path_stores_snapshot_and_document
+      - packages/pipeline/tests/test_orchestrate.py::test_recrawl_already_done_is_reported_as_zero_effective_work
+      - packages/pipeline/tests/test_orchestrate.py::test_crawl_plans_queued_domain_source_before_limit_is_consumed
+      - packages/pipeline/tests/test_orchestrate.py::test_crawl_marks_only_the_queued_domains_that_were_planned
+      - packages/pipeline/tests/test_orchestrate.py::test_crawl_emits_cumulative_progress_for_planned_and_drained_refs
+    real_work: {count_key: fetched, min_count: 1, limit: 140}
+  acquire:
+    dry_run: {limit: 1}
+    pytest:
+      - packages/pipeline/tests/test_acquire_stage.py::test_acquire_makes_zero_llm_calls
+      - packages/pipeline/tests/test_acquire_stage.py::test_page_budget_crosses_at_document_boundaries
+    real_work: {count_key: parsed, min_count: 1, limit: 140}
+  extract:
+    dry_run: {limit: 5}
+    pytest:
+      - packages/pipeline/tests/test_extract_pipeline.py::test_mock_pipeline_persists_validated_claims_from_recorded_fixture
+      - packages/pipeline/tests/test_orchestrate.py::test_extract_resumes_and_is_idempotent
+    real_work: {count_key: extracted, min_count: 1, limit: 140}
+  verify:
+    dry_run: {limit: 5}
+    pytest:
+      - packages/pipeline/tests/test_verify.py::test_verdict_schema_has_no_value_field
+    real_work: {count_key: verified, min_count: 1, limit: 140}
+  programmes:
+    dry_run: null
+    pytest:
+      - packages/pipeline/tests/test_programmes_stage.py::test_stage_writes_programme_and_reports_counts
+      - packages/pipeline/tests/test_programmes_stage.py::test_reingest_is_idempotent_and_does_not_duplicate
+    real_work: {count_key: programmes, min_count: 1, limit: 1000}
+  score:
+    dry_run: {limit: 5}
+    pytest:
+      - packages/pipeline/tests/test_orchestrate.py::test_score_is_idempotent_and_never_persists_profile
+    real_work: {count_key: written, min_count: 1, limit: 140}
+  coverage:
+    dry_run: {limit: 5}
+    pytest:
+      - packages/pipeline/tests/test_score_coverage.py::test_coverage_report_aggregates_histogram_and_missing_ranking
+    real_work: {count_key: covered, min_count: 1, limit: 140}
+  golden:
+    dry_run: null
+    pytest:
+      - packages/pipeline/tests/test_eval_golden.py::test_every_verified_quote_resolves_in_its_committed_fixture
+    real_work: {count_key: pass, min_count: 1, limit: 1000}
+  failures:
+    dry_run: null
+    pytest:
+      - packages/pipeline/tests/test_fetch_failure_log.py::test_aggregate_grouping
+    real_work: {count_key: total, min_count: 0, limit: 1000}
+  metrics:
+    dry_run: null
+    pytest:
+      - packages/pipeline/tests/test_obs_metrics.py::test_sampler_with_fake_probes
+    real_work: {count_key: stages, min_count: 1, limit: 100}

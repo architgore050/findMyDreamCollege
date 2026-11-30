@@ -49,6 +49,18 @@ class StageSpec:
 
 
 @dataclass(frozen=True)
+class GateSpec:
+    """Per-stage gate matrix: dry-run plan, offline pytest ids, bounded work."""
+
+    stage_id: str
+    dry_run_limit: int | None
+    pytest: tuple[str, ...]
+    real_count_key: str | None
+    real_min_count: int
+    real_limit: int | None
+
+
+@dataclass(frozen=True)
 class PipelineConfig:
     """Validated registry plus a hash of its exact bytes (manifest provenance)."""
 
@@ -57,6 +69,7 @@ class PipelineConfig:
     env: dict[str, Any]
     stages: dict[str, StageSpec]
     chains: dict[str, tuple[str, ...]]
+    gates: dict[str, GateSpec]
     source_path: Path
     sha256: str
 
@@ -109,6 +122,20 @@ def _positive_number(value: Any, label: str) -> float:
     if number <= 0:
         raise PipelineConfigError(f"{label} must be positive")
     return number
+
+
+def _optional_positive_int(value: Any, label: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise PipelineConfigError(f"{label} must be a positive integer or null")
+    return value
+
+
+def _nonnegative_int(value: Any, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise PipelineConfigError(f"{label} must be a non-negative integer")
+    return value
 
 
 def _nonnegative_number(value: Any, label: str) -> float:
@@ -237,12 +264,55 @@ def load_pipeline_config(config_dir: str | Path | None = None) -> PipelineConfig
                 raise PipelineConfigError(f"chains.{name} references unknown stage {stage_id!r}")
         chains[str(name)] = tuple(ids)
 
+    raw_gates = _require_mapping(doc.get("gates", {}), "gates")
+    gates: dict[str, GateSpec] = {}
+    for stage_id, entry in raw_gates.items():
+        if stage_id not in stages:
+            raise PipelineConfigError(f"gates.{stage_id} references unknown stage {stage_id!r}")
+        entry = _require_mapping(entry, f"gates.{stage_id}")
+        dry = entry.get("dry_run")
+        dry_limit = None
+        if dry is not None:
+            dry = _require_mapping(dry, f"gates.{stage_id}.dry_run")
+            dry_limit = _optional_positive_int(
+                dry.get("limit"), f"gates.{stage_id}.dry_run.limit"
+            )
+        node_ids = entry.get("pytest", [])
+        if not isinstance(node_ids, (list, tuple)) or not node_ids or not all(
+            isinstance(node_id, str) and "::" in node_id for node_id in node_ids
+        ):
+            raise PipelineConfigError(
+                f"gates.{stage_id}.pytest must be a non-empty list of NODE_ID strings"
+            )
+        real = _require_mapping(entry.get("real_work", {}), f"gates.{stage_id}.real_work")
+        count_key = real.get("count_key")
+        if count_key is not None and not isinstance(count_key, str):
+            raise PipelineConfigError(f"gates.{stage_id}.real_work.count_key must be a string")
+        gates[str(stage_id)] = GateSpec(
+            stage_id=str(stage_id),
+            dry_run_limit=dry_limit,
+            pytest=tuple(node_ids),
+            real_count_key=count_key,
+            real_min_count=_nonnegative_int(
+                real.get("min_count", 0), f"gates.{stage_id}.real_work.min_count"
+            ),
+            real_limit=_optional_positive_int(
+                real.get("limit"), f"gates.{stage_id}.real_work.limit"
+            ),
+        )
+    missing_gates = sorted(set(stages) - set(gates))
+    if missing_gates:
+        raise PipelineConfigError(
+            "gates must cover every stage; missing: " + ", ".join(missing_gates)
+        )
+
     return PipelineConfig(
         version=version,
         defaults=defaults,
         env=env,
         stages=stages,
         chains=chains,
+        gates=gates,
         source_path=path,
         sha256=hashlib.sha256(raw).hexdigest(),
     )
@@ -338,6 +408,7 @@ def build_child_env(
 
 __all__ = [
     "PLACEHOLDERS",
+    "GateSpec",
     "PipelineConfig",
     "PipelineConfigError",
     "StageSpec",
