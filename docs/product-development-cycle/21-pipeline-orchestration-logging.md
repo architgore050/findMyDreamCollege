@@ -145,7 +145,11 @@ the prose is templated from those numbers. No network, GPU or model access.
   `idle.fraction_of_run` is total gap seconds divided by run duration.
 * **Resources** — from `resource.sample`: GPU/CPU idle fraction is the share
   of samples below 5 % utilisation, computed only over samples that carry a
-  value (UNKNOWN when none do).
+  value (UNKNOWN when none do). GPU samples are bucketed by the stage recorded
+  at `stage.start` (`categories` from `config/pipeline.yaml`) and counted only
+  for stages declared `gpu`. A network/DB stage's zero GPU counter cannot
+  create a false GPU-idle recommendation; samples with no recorded category
+  are reported as UNKNOWN (`gpu_unknown_category_samples`), never as 0 %.
 * **Restarts** — repeated stage ids in the run's chain (`len - len(set)`).
 * **Failures** — count, by reason, and the failed stages.
 * **Findings** — `failure`, `idle`, `timeout`, `bottleneck` (share ≥ 50 %).

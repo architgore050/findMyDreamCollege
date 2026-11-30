@@ -45,6 +45,7 @@ from fmd.orchestrate.pipeline_runner import ProcessResult
 REPO_ROOT = Path(__file__).resolve().parents[3]
 FIXTURE_RUN = Path(__file__).resolve().parent / "fixtures" / "pipeline_run"
 FIXTURE_ZERO_WORK = Path(__file__).resolve().parent / "fixtures" / "pipeline_run_zero_work"
+FIXTURE_NETWORK = Path(__file__).resolve().parent / "fixtures" / "pipeline_run_network"
 SECRET = "sk-should-never-reach-a-child"
 
 
@@ -528,12 +529,16 @@ def test_insights_golden_fixture_exact_numbers():
         {"stage": "crawl", "from_s": 1.0, "to_s": 90.0, "gap_s": 89.0},
         {"stage": "acquire", "from_s": 2.0, "to_s": 300.0, "gap_s": 298.0},
     ]
+    assert crawl["categories"] == ("network", "frontier")
+    assert acquire["categories"] == ("gpu", "ocr")
     assert report["resources"] == {
         "sample_count": 2,
         "gpu_samples": 2,
         "cpu_samples": 2,
         "gpu_idle_fraction": 0.5,
         "cpu_idle_fraction": 0.0,
+        "gpu_stages": ["acquire"],
+        "gpu_unknown_category_samples": 0,
         "idle_util_threshold_pct": 5.0,
     }
     assert report["restarts"] == {"count": 1, "stages": ["crawl"]}
@@ -555,6 +560,19 @@ def test_insights_golden_fixture_exact_numbers():
     rendered = render_insights(report)
     assert "Bottleneck" in rendered and "Recommendations" in rendered
     assert markdown_check(report)
+
+
+def test_insights_gpu_idle_is_scoped_to_gpu_stages():
+    """A network stage's zero GPU counter is not a GPU-idle recommendation."""
+    report = analyse_run(FIXTURE_NETWORK)
+    resources = report["resources"]
+    assert resources["sample_count"] == 2
+    assert resources["gpu_samples"] == 0
+    assert resources["gpu_idle_fraction"] is None
+    assert resources["gpu_stages"] == []
+    # The unknown-category sample is UNKNOWN, never counted as 0 % utilisation.
+    assert resources["gpu_unknown_category_samples"] == 1
+    assert not any("GPU idle" in text for text in report["recommendations"])
 
 
 def test_insights_zero_work_finding_and_p1_recommendation():

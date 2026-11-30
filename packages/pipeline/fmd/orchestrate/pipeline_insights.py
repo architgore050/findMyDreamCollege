@@ -81,6 +81,7 @@ def _stage_records(events: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
             records[index] = {
                 "stage": event.get("stage"),
                 "index": index,
+                "categories": tuple(str(c) for c in (event.get("categories") or ())),
                 "started_at": event.get("started_at") or event.get("ts"),
                 "duration_s": None,
                 "exit_code": None,
@@ -197,18 +198,42 @@ def _idle_gaps(
     return gaps
 
 
-def _resources(events: Iterable[dict[str, Any]]) -> dict[str, Any]:
-    gpu: list[float] = []
+def _resources(
+    events: Iterable[dict[str, Any]], stages: Iterable[dict[str, Any]]
+) -> dict[str, Any]:
+    """Bucket resource samples by stage category (doc 21 §6).
+
+    GPU idleness is only meaningful on stages declared ``gpu`` in the registry.
+    A network/DB stage that happens to expose a GPU counter must not create a
+    false GPU-idle recommendation. Samples whose stage category was never
+    recorded are UNKNOWN (counted separately), never silently treated as 0 %.
+    """
+    categories = {
+        str(stage["stage"]): frozenset(str(c) for c in (stage.get("categories") or ()))
+        for stage in stages
+    }
+    gpu_by_stage: dict[str, list[float]] = {}
     cpu: list[float] = []
     samples = 0
+    unknown_gpu = 0
     for event in events:
         if event.get("event") != "resource.sample":
             continue
         samples += 1
-        for key, bucket in (("gpu_util_pct", gpu), ("cpu_percent", cpu)):
-            value = event.get(key)
-            if value is not None:
-                bucket.append(float(value))
+        stage_name = str(event.get("stage") or "")
+        value = event.get("gpu_util_pct")
+        if value is not None:
+            declared = categories.get(stage_name)
+            if not declared:
+                # Missing/empty category: UNKNOWN, never a measured 0 %.
+                unknown_gpu += 1
+            elif "gpu" in declared:
+                gpu_by_stage.setdefault(stage_name, []).append(float(value))
+        value = event.get("cpu_percent")
+        if value is not None:
+            cpu.append(float(value))
+
+    gpu = [sample for values in gpu_by_stage.values() for sample in values]
 
     def idle_fraction(values: list[float]) -> float | None:
         if not values:
@@ -221,6 +246,8 @@ def _resources(events: Iterable[dict[str, Any]]) -> dict[str, Any]:
         "cpu_samples": len(cpu),
         "gpu_idle_fraction": idle_fraction(gpu),
         "cpu_idle_fraction": idle_fraction(cpu),
+        "gpu_stages": sorted(gpu_by_stage),
+        "gpu_unknown_category_samples": unknown_gpu,
         "idle_util_threshold_pct": IDLE_UTIL_THRESHOLD_PCT,
     }
 
@@ -331,7 +358,7 @@ def analyse_run(path: str | Path, *, idle_threshold_s: float = 60.0) -> dict[str
             "throughput_per_s": worst["throughput_per_s"],
         }
 
-    resources = _resources(events)
+    resources = _resources(events, stages)
     zero_work = _zero_work_stages(stages)
     recommendations = _recommendations(
         stages=stages,
