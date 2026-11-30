@@ -235,12 +235,59 @@ def test_env_policy_also_sanitizes_pattern_matches(config_dir: Path):
 # ---------------------------------------------------------------- progress parse
 
 
+def test_progress_parser_reads_crawl_ref_counts():
+    """Crawl ref lines are cumulative real counts, not per-ref guesses."""
+    first = json.dumps(
+        {
+            "counts": {"enqueued": 1, "effective": 0, "planned": 1},
+            "event": "planned",
+            "source": "crawl_ref",
+            "stage": "crawl",
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    parsed = parse_progress_line(first)
+    assert parsed is not None and parsed.source == "crawl_ref"
+    assert parsed.counts == {"enqueued": 1, "effective": 0, "planned": 1}
+    assert len(parsed.raw) <= 240
+
+    acc = ProgressAccumulator("planned")
+    acc.observe(first)
+    second = json.dumps(
+        {
+            "counts": {
+                "enqueued": 2,
+                "effective": 2,
+                "fetched": 2,
+                "planned": 2,
+                "stored": 2,
+            },
+            "event": "drained",
+            "source": "crawl_ref",
+            "stage": "crawl",
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    last = acc.observe(second)
+    assert last is not None and last.counts["stored"] == 2
+    assert acc.items_out() == 2
+    # A final summary line still wins over streamed ref counts.
+    final = acc.observe(json.dumps({"counts": {"planned": 9}}, sort_keys=True))
+    assert final is not None and final.counts["planned"] == 9
+
+
 def test_progress_parser_reads_real_counts_only():
     parsed = parse_progress_line(_summary("crawl", {"planned": 12}))
     assert parsed is not None and parsed.source == "json_counts"
     assert parsed.counts == {"planned": 12}
     zero_work_line = json.dumps(
-        {"counts": {"planned": 10, "already_done": 10}, "effective": 0, "zero_effective_work": True},
+        {
+            "counts": {"planned": 10, "already_done": 10},
+            "effective": 0,
+            "zero_effective_work": True,
+        },
         sort_keys=True,
         separators=(",", ":"),
     )
@@ -308,6 +355,55 @@ def test_run_success_events_manifest_and_no_secrets(config_dir: Path, tmp_path: 
     assert SECRET not in (result.log_dir / MANIFEST_FILENAME).read_text(encoding="utf-8")
     assert SECRET not in (result.log_dir / "events.ndjson").read_text(encoding="utf-8")
     assert (result.log_dir / "raw" / "01-crawl.stdout.log").is_file()
+
+
+def test_crawl_ref_progress_lines_emit_multiple_stage_progress_events(
+    config_dir: Path, tmp_path: Path
+):
+    def line(counts: dict[str, int], event: str) -> str:
+        return json.dumps(
+            {"counts": counts, "event": event, "source": "crawl_ref", "stage": "crawl"},
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+
+    runner = FakeRunner(
+        {
+            "crawl": [
+                ("stdout", line({"enqueued": 1, "effective": 0, "planned": 1}, "planned")),
+                ("stdout", line({"enqueued": 2, "effective": 0, "planned": 2}, "planned")),
+                (
+                    "stdout",
+                    line(
+                        {
+                            "enqueued": 2,
+                            "effective": 2,
+                            "fetched": 2,
+                            "planned": 2,
+                            "stored": 2,
+                        },
+                        "drained",
+                    ),
+                ),
+                ("stdout", _summary("crawl", {"planned": 2, "stored": 2})),
+            ]
+        }
+    )
+    plan = _plan(config_dir, chain="crawl", limit=2, log_dir=tmp_path / "progress")
+    result = run_pipeline(
+        _config(config_dir),
+        plan,
+        runner=runner,
+        resource_probes=(lambda: None, lambda _: None),
+    )
+
+    events = read_events(result.log_dir)
+    progress = [event for event in events if event["event"] == "stage.progress"]
+    assert len(progress) > 1
+    assert progress[0]["source"] == "crawl_ref"
+    assert progress[-1]["source"] == "json_counts"
+    end = next(event for event in events if event["event"] == "stage.end")
+    assert end["counts"]["planned"] == 2 and end["counts"]["stored"] == 2
 
 
 def test_failure_is_fail_fast_and_honest(config_dir: Path, tmp_path: Path):

@@ -5,7 +5,9 @@ Two sources are understood, both emitted by the pipeline itself:
 * a compact JSON summary line (``RunSummary.as_json()`` sorts keys, so it
   starts with ``{\"counts\":...}``) — the counts are taken verbatim;
 * ``[acquire] doc=...`` lines from the acquisition stage — each line is one
-  real document observed, so the cumulative document count is a real count.
+  real document observed, so the cumulative document count is a real count;
+* crawl ref lines (``{"counts":...,"source":"crawl_ref"}``) emitted once per
+  planned and once per drained ref, with cumulative verbatim counts.
 
 Nothing here invents or estimates a number. A stage with no parseable progress
 stays UNKNOWN (``None``) rather than being reported as zero.
@@ -74,8 +76,9 @@ def parse_progress_line(line: str) -> ProgressUpdate | None:
                 effective = payload.get("effective")
                 if isinstance(effective, int) and not isinstance(effective, bool):
                     values["effective"] = effective
+                source = "crawl_ref" if payload.get("source") == "crawl_ref" else "json_counts"
                 return ProgressUpdate(
-                    source="json_counts",
+                    source=source,
                     counts=values,
                     raw=stripped[:_MAX_RAW_CHARS],
                 )
@@ -90,7 +93,13 @@ def parse_progress_line(line: str) -> ProgressUpdate | None:
 
 
 class ProgressAccumulator:
-    """Folds absolute counts and per-document increments into a running total."""
+    """Folds cumulative counts (final summary or crawl refs) and doc increments.
+
+    Crawl ref lines already carry cumulative ledger counts — including
+    ``fetched``, ``stored``, ``deduped`` and ``not_modified`` — so they replace
+    rather than add to the current totals. Only the per-document ``acquire``
+    lines are increments.
+    """
 
     def __init__(self, count_key: str | None = None) -> None:
         self.count_key = count_key
@@ -102,8 +111,8 @@ class ProgressAccumulator:
         if update is None:
             return None
         self.updates += 1
-        if update.source == "json_counts":
-            self.counts.update(update.counts)  # later summaries supersede earlier ones
+        if update.source in {"json_counts", "crawl_ref"}:
+            self.counts.update(update.counts)  # real cumulative numbers, final wins
             cumulative = dict(self.counts)
         else:
             self.counts["documents"] = self.counts.get("documents", 0) + 1

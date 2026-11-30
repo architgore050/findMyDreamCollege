@@ -298,6 +298,7 @@ class Orchestrator:
         sources: Iterable[str] | None = None,
         limit: int | None = None,
         dry_run: bool = False,
+        progress_sink: Callable[[str], None] | None = None,
     ) -> RunSummary:
         summary = self._summary("crawl", dry_run=dry_run)
         selected = self._selected_sources(sources)
@@ -324,6 +325,7 @@ class Orchestrator:
             max_source_failures=self.max_source_failures,
             planner=None if dry_run else self.planner,
             sources=selected,
+            progress_sink=progress_sink,
         )
         crawler.plan(
             selected,

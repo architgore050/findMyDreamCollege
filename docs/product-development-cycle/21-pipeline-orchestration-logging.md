@@ -101,7 +101,7 @@ Every event carries `ts` (ISO-8601 UTC), `seq` (monotonic), `run_id` and
 |---|---|
 | `run.start` | `git_sha`, `git_dirty`, `config_sha256`, `cli_argv`, `chain`, `limit`, `stage_limits`, `log_dir`, `env_allowlist`, `started_at`, `dry_run` |
 | `stage.start` | `stage`, `index`, `total`, `argv`, `timeout_s`, `categories`, `limit`, `count_key`, `items_in`, `started_at` |
-| `stage.progress` | `stage`, `source` (`json_counts` or `acquire_doc`), `counts`, `items_done`, `rate_per_s`, `elapsed_s`, `raw` |
+| `stage.progress` | `stage`, `source` (`json_counts`, `crawl_ref` or `acquire_doc`), `counts`, `items_done`, `rate_per_s`, `elapsed_s`, `raw` |
 | `resource.sample` | `stage`, `elapsed_s`, `gpu_util_pct`, `vram_used_mib`, `power_draw_w`, `cpu_percent`, `rss_mib` |
 | `stage.end` | `stage`, `index`, `duration_s`, `counts`, `items_in`, `items_out`, `throughput_per_s`, `progress_events`, `returncode` |
 | `stage.failed` | as `stage.end`, plus `reason`, `detail`, `tail`, `signal` |
@@ -109,8 +109,11 @@ Every event carries `ts` (ISO-8601 UTC), `seq` (monotonic), `run_id` and
 
 Progress is **parsed from our own CLI**, never fabricated: a sorted JSON
 summary line (`{"counts":...}`, as printed by `RunSummary.as_json()`) supplies
-absolute counts; each `[acquire] doc=...` line is one real document observed.
-A value that never appeared is `null` (UNKNOWN), never zero. Failure taxonomy:
+absolute counts; each `[acquire] doc=...` line is one real document observed;
+the crawl emits one cumulative `{"counts":...,"source":"crawl_ref"}` line per
+planned and per drained ref (including the derived `effective` count). The
+final summary line always takes precedence over streamed ref lines. A value
+that never appeared is `null` (UNKNOWN), never zero. Failure taxonomy:
 `child_nonzero`, `timeout`, `vram_oom`, `validation`, `network`.
 
 ## 5. Live view

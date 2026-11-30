@@ -654,6 +654,49 @@ def test_crawl_dry_run_plans_urls_and_writes_nothing(tmp_path, registry) -> None
     assert list(harness.store.objects.glob("*")) == []
 
 
+def test_crawl_emits_cumulative_progress_for_planned_and_drained_refs(
+    tmp_path, registry
+) -> None:
+    from fmd.orchestrate.pipeline_progress import parse_progress_line
+
+    urls = [f"https://college.ac.in/{index}.txt" for index in range(2)]
+    source = FakeSource(id="fixture")
+    harness = Harness(
+        tmp_path,
+        registry,
+        sources=[source],
+        adapters={
+            source.id: FakeAdapter(
+                [_ref(url, family="placement_report", entity_id=1) for url in urls]
+            )
+        },
+        fetcher=FakeFetcher(
+            {
+                url: response(url, body=f"body {url}", headers={"content-type": "text/plain"})
+                for url in urls
+            }
+        ),
+        frontend_limit=100,
+    )
+    lines: list[str] = []
+
+    summary = harness.orchestrator.crawl(limit=5, progress_sink=lines.append)
+
+    assert len(lines) >= 4  # one planned + one drained line per ref
+    parsed = [json.loads(line) for line in lines]
+    assert [entry["source"] for entry in parsed] == ["crawl_ref"] * len(parsed)
+    assert [entry["event"] for entry in parsed[:2]] == ["planned", "planned"]
+    assert "drained" in {entry["event"] for entry in parsed}
+    last = parsed[-1]["counts"]
+    assert last["planned"] == 2 and last["enqueued"] == 2
+    assert last["fetched"] == 2 and last["stored"] == 2
+    # Effective follows the existing ledger definition (fetched + stored +
+    # deduped + not_modified + rejected), so it is a real derived integer.
+    assert last["effective"] == 4 == summary.effective
+    assert max(len(parse_progress_line(line).raw) for line in lines) <= 240
+    assert summary.counts["stored"] == 2  # the final summary is authoritative
+
+
 def test_crawl_limit_caps_documents(tmp_path, registry) -> None:
     urls = [f"https://college.ac.in/{index}.txt" for index in range(3)]
     source = FakeSource(id="fixture")

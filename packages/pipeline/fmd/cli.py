@@ -995,6 +995,9 @@ def _cmd_crawl(args: argparse.Namespace) -> int:
             sources=args.source,
             limit=args.limit,
             dry_run=args.dry_run,
+            # The pipeline runner parses these cumulative lines into real
+            # stage.progress events; the final JSON summary stays authoritative.
+            progress_sink=lambda line: print(line, flush=True),
         )
     finally:
         database.close()

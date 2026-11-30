@@ -149,7 +149,9 @@ def _effective_count(counts: dict[str, Any]) -> int | None:
     """Real outcomes from a stage's counts; UNKNOWN when none were recorded."""
     if "effective" in counts:
         value = counts["effective"]
-        return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return int(value)
+        return None
     present = [key for key in EFFECTIVE_COUNT_KEYS if key in counts]
     if not present:
         return None

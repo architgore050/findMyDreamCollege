@@ -16,8 +16,9 @@ fetched text.
 
 from __future__ import annotations
 
+import json
 import logging
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -178,6 +179,7 @@ class Crawler:
         max_source_failures: int = DEFAULT_SOURCE_FAILURE_BUDGET,
         planner: Any | None = None,
         sources: Iterable[Any] | None = None,
+        progress_sink: Callable[[str], None] | None = None,
     ) -> None:
         self.frontier = frontier
         self.fetcher = fetcher
@@ -189,6 +191,7 @@ class Crawler:
         self.planner = planner
         self.sources_by_id = {str(getattr(source, "id", "")): source for source in sources or ()}
         self.max_source_failures = max_source_failures
+        self.progress_sink = progress_sink
         # sha256 -> (url, document_id); identities are scoped per source so a
         # mirrored listing on another host cannot suppress a real page.
         self._seen_sha: dict[str, tuple[str, int]] = {}
@@ -203,6 +206,26 @@ class Crawler:
         # Consecutive successful pages per source, for pagination diagnostics.
         self._last_ok_sha: dict[str, str] = {}
         self._last_ok_url: dict[str, str] = {}
+
+    def _emit_progress(self, summary: RunSummary, *, event: str) -> None:
+        """One cumulative line per real ref, for the pipeline's progress parser.
+
+        Counts are taken verbatim from the ledger (plus its derived effective
+        count): nothing is estimated and no raw document text is included. A
+        consumer may ignore these lines; the final ``RunSummary.as_json()`` is
+        still the authoritative record.
+        """
+        if self.progress_sink is None:
+            return
+        counts = dict(sorted(summary.counts.items()))
+        counts["effective"] = summary.effective
+        payload = {
+            "counts": counts,
+            "event": event,
+            "source": "crawl_ref",
+            "stage": "crawl",
+        }
+        self.progress_sink(json.dumps(payload, sort_keys=True, separators=(",", ":")))
 
     # ------------------------------------------------------------------- planning
     def plan(
@@ -254,6 +277,7 @@ class Crawler:
             for ref in unique:
                 if dry_run:
                     summary.planned_urls.append(ref.url)
+                    self._emit_progress(summary, event="planned")
                     continue
                 existing = self.frontier.repo.get(ref.url)
                 if existing is not None and getattr(existing, "state", None) == "done":
@@ -265,6 +289,7 @@ class Crawler:
                 enqueued_refs.append(ref)
                 outcome["enqueued"] += 1
                 summary.bump("enqueued")
+                self._emit_progress(summary, event="planned")
             # Only domains that actually produced an enqueued ref are reported.
             # A domain whose refs were truncated by the budget must stay queued
             # for the next run, not be silently marked planned.
@@ -358,6 +383,7 @@ class Crawler:
                     continue
                 progressed = True
                 self._process(record, summary=summary, source_id=source_id)
+                self._emit_progress(summary, event="drained")
                 processed += 1
             if not progressed:
                 break
