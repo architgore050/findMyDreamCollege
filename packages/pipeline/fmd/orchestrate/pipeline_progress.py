@@ -7,10 +7,14 @@ Two sources are understood, both emitted by the pipeline itself:
 * ``[acquire] doc=...`` lines from the acquisition stage — each line is one
   real document observed, so the cumulative document count is a real count;
 * crawl ref lines (``{"counts":...,"source":"crawl_ref"}``) emitted once per
-  planned and once per drained ref, with cumulative verbatim counts.
+  planned and once per drained ref, with cumulative verbatim counts;
+* adapter progress lines (``{"counts":...,"source":"adapter_progress"}``) emitted
+  from inside a long adapter fetch, with cumulative integer-only counters.
 
-Nothing here invents or estimates a number. A stage with no parseable progress
-stays UNKNOWN (``None``) rather than being reported as zero.
+Adapter counters are a live view of work inside a network call; the crawl ledger
+(``crawl_ref``) and the final summary remain authoritative. Nothing here invents
+or estimates a number. A stage with no parseable progress stays UNKNOWN
+(``None``) rather than being reported as zero.
 """
 
 from __future__ import annotations
@@ -76,7 +80,13 @@ def parse_progress_line(line: str) -> ProgressUpdate | None:
                 effective = payload.get("effective")
                 if isinstance(effective, int) and not isinstance(effective, bool):
                     values["effective"] = effective
-                source = "crawl_ref" if payload.get("source") == "crawl_ref" else "json_counts"
+                payload_source = payload.get("source")
+                if payload_source == "crawl_ref":
+                    source = "crawl_ref"
+                elif payload_source == "adapter_progress":
+                    source = "adapter_progress"
+                else:
+                    source = "json_counts"
                 return ProgressUpdate(
                     source=source,
                     counts=values,
@@ -93,12 +103,12 @@ def parse_progress_line(line: str) -> ProgressUpdate | None:
 
 
 class ProgressAccumulator:
-    """Folds cumulative counts (final summary or crawl refs) and doc increments.
+    """Folds cumulative counts (final summary, crawl refs, adapter) and doc increments.
 
     Crawl ref lines already carry cumulative ledger counts — including
-    ``fetched``, ``stored``, ``deduped`` and ``not_modified`` — so they replace
-    rather than add to the current totals. Only the per-document ``acquire``
-    lines are increments.
+    ``fetched``, ``stored``, ``deduped`` and ``not_modified`` — and adapter lines
+    carry cumulative integer counters, so both replace rather than add to the
+    current totals. Only the per-document ``acquire`` lines are increments.
     """
 
     def __init__(self, count_key: str | None = None) -> None:
@@ -111,7 +121,7 @@ class ProgressAccumulator:
         if update is None:
             return None
         self.updates += 1
-        if update.source in {"json_counts", "crawl_ref"}:
+        if update.source in {"json_counts", "crawl_ref", "adapter_progress"}:
             self.counts.update(update.counts)  # real cumulative numbers, final wins
             cumulative = dict(self.counts)
         else:

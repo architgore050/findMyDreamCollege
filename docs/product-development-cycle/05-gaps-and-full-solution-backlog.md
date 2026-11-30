@@ -125,6 +125,7 @@ deliberate deviations/limits, recorded here per AGENTS.md:
 | D21.4 | Resource idle is defined as utilisation < 5 % over samples that carry a value | Keeps UNKNOWN out of the fraction; absent GPU tools record null | Uses `fmd.obs.metrics` probes, no nvidia-smi code in the orchestrator |
 | D21.5 | The old driver's `queue-targets` step (an external `/tmp` script) is not registered | It was a user-machine path, not a repo stage | Add a registry stage only if a committed equivalent exists |
 | D21.6 | No Makefile target was added for the new commands | The platform is opt-in and its commands are documented in doc 21; `make test`/`make lint` already cover code | AGENTS.md common commands updated with the two `fmd pipeline` forms only |
+| D21.7 | Adapter progress is opt-in and counters-only: only adapters declaring `progress_sink` emit it (first: `institution_site`) | Streaming raw page content would leak untrusted URLs, anchor text, headers or ladder errors into the event log; every request still goes through the same polite ladder | Emits integer `adapter.*` counters as `adapter_progress`; `crawl_ref` stays the ledger stream and the final summary still wins (doc 21 §4) |
 
 ## 8. Parse-cache scope (wave v1-w3, 2026-11-21)
 

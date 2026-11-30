@@ -34,10 +34,11 @@ fix the ordering and the budget:
 from __future__ import annotations
 
 import heapq
+import json
 import logging
 import math
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -52,6 +53,28 @@ from fmd.adapters.links import (
 from fmd.discover.base import DocumentRef
 
 logger = logging.getLogger(__name__)
+
+#: The only counters a long adapter crawl is allowed to publish. They are plain
+#: integers with no URLs, anchor text, headers or ladder error strings, so a
+#: progress line can never leak untrusted page content into the event log.
+_ADAPTER_PROGRESS_KEYS = (
+    "adapter.domains",
+    "adapter.pages",
+    "adapter.refs",
+    "adapter.failures",
+)
+
+
+def _adapter_progress_line(counts: dict[str, int]) -> str:
+    """One cumulative, integer-only line for the live pipeline progress parser."""
+    payload = {
+        "counts": {key: counts.get(key, 0) for key in _ADAPTER_PROGRESS_KEYS},
+        "event": "adapter",
+        "source": "adapter_progress",
+        "stage": "crawl",
+    }
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
 
 #: Default ordering weights. They exist only to order a crawl queue, and every
 #: one of them is overridable from ``params.link_weights`` (invariant 7).
@@ -450,7 +473,18 @@ class InstitutionSiteAdapter(BaseAdapter):
         ]
 
     # ------------------------------------------------------------------ crawl
-    def _crawl(self, seed: str) -> tuple[list[DocumentRef], str | None]:
+    def _crawl(
+        self,
+        seed: str,
+        *,
+        progress_sink: Callable[[str], None] | None = None,
+    ) -> tuple[list[DocumentRef], str | None]:
+        """Crawl one seed, reporting counter keys (never fetched content).
+
+        ``progress_sink`` receives a counter key from
+        :data:`_ADAPTER_PROGRESS_KEYS` at each hook; the caller owns the
+        cumulative counters and the actual line emission.
+        """
         max_depth = self._bounded_int("max_depth", 2)
         max_pages = self._bounded_int("max_pages_per_domain", 200)
         max_documents = self._bounded_int("max_documents_per_domain", 0)
@@ -472,9 +506,15 @@ class InstitutionSiteAdapter(BaseAdapter):
 
         while queue and pages < max_pages:
             _score, depth, url = heapq.heappop(queue)
+            # Report the attempt *before* the network call so a long fetch is
+            # visible in the live view while it is still in flight.
+            if progress_sink is not None:
+                progress_sink("adapter.pages")
             try:
                 text = self.fetch_text(url)
             except SourceUnavailable as exc:
+                if progress_sink is not None:
+                    progress_sink("adapter.failures")
                 if not fetched_any and first_error is None:
                     first_error = exc.reason
                 continue
@@ -488,6 +528,8 @@ class InstitutionSiteAdapter(BaseAdapter):
                 if ref.url in docs:
                     continue
                 docs[ref.url] = ref
+                if progress_sink is not None:
+                    progress_sink("adapter.refs")
 
             if depth < max_depth:
                 for decision in self._navigation_decisions(text, base_url=url):
@@ -538,7 +580,12 @@ class InstitutionSiteAdapter(BaseAdapter):
                 others_admitted += 1
         return kept
 
-    def fetch(self, *, domains: Iterable[str] | None = None) -> Iterable[DocumentRef]:
+    def fetch(
+        self,
+        *,
+        domains: Iterable[str] | None = None,
+        progress_sink: Callable[[str], None] | None = None,
+    ) -> Iterable[DocumentRef]:
         if getattr(self.source, "abstain", False):
             raise SourceUnavailable("abstained", detail="source is marked abstain in the registry")
         seeds = self._seeds(domains)
@@ -553,11 +600,28 @@ class InstitutionSiteAdapter(BaseAdapter):
         for key in ("max_depth", "max_pages_per_domain"):
             require_param(self.param(key), name=key, source_id=self.source_id)
 
+        # One cumulative counter set for the whole fetch, shared across seeds.
+        # Only integers travel to the sink; the sink owns the destination, so no
+        # URL, anchor text, header or ladder error string can reach the log.
+        counts = dict.fromkeys(_ADAPTER_PROGRESS_KEYS, 0)
+        emitted: dict[str, int] = {}
+
+        def bump(key: str) -> None:
+            """Advance one counter and emit a line only when a counter changed."""
+            if progress_sink is None:
+                return
+            counts[key] += 1
+            if emitted == counts:
+                return
+            progress_sink(_adapter_progress_line(counts))
+            emitted.update(counts)
+
         refs: list[DocumentRef] = []
         seen: set[str] = set()
         first_reason: str | None = None
         for seed in seeds:
-            found, reason = self._crawl(seed)
+            bump("adapter.domains")  # domain attempted
+            found, reason = self._crawl(seed, progress_sink=bump)
             if reason is not None and first_reason is None:
                 first_reason = reason
             for ref in found:

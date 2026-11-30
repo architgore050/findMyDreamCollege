@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 
 import pytest
@@ -379,3 +380,79 @@ def test_navigation_prefers_evidence_sections(adapter) -> None:
     assert not any("gallery" in url for url in nav)
     assert nav[0].endswith("/admissions/fee-structure")
     assert any(url.endswith("/admissions/seat-matrix") for url in nav[:2])
+
+
+# -------------------------------------------------------------- live progress
+
+
+def test_fetch_emits_live_adapter_progress_during_the_crawl(registry) -> None:
+    """Lines reach the sink from inside the loop, before each fetch returns."""
+    source = with_params(
+        registry.sources.by_id("institution_sites"),
+        max_depth=2,
+        max_pages_per_domain=3,
+    )
+    seed = "https://mtct.ac.in/nirf/"
+    second = "https://mtct.ac.in/iqac/"
+    pdf = "https://mtct.ac.in/files/nirf-2026.pdf"
+    seed_html = f'<a href="{pdf}">NIRF 2026</a><a href="{second}">IQAC</a>'
+    lines: list[str] = []
+    seen_at_fetch: list[int] = []
+
+    class SlowLadder(FakeLadder):
+        def fetch(self, url, **kwargs):
+            # The page-attempt line is already in the sink while this call runs.
+            seen_at_fetch.append(len(lines))
+            return super().fetch(url, **kwargs)
+
+    ladder = SlowLadder(
+        {
+            seed: ok_result(seed, seed_html),
+            second: failed_result(second, status=404, error="http_404"),
+        }
+    )
+    refs = list(
+        InstitutionSiteAdapter(source, ladder=ladder).fetch(
+            domains=[seed], progress_sink=lines.append
+        )
+    )
+
+    assert refs and all(ref.url == pdf for ref in refs)
+    # Domain line + first page line are present when fetch 1 runs; the refs and
+    # second page lines are present when fetch 2 runs (i.e. emitted mid-crawl).
+    assert seen_at_fetch == [2, 4]
+    assert len(lines) == 5
+    parsed = [json.loads(line) for line in lines]
+    assert all(
+        entry["source"] == "adapter_progress"
+        and entry["stage"] == "crawl"
+        and entry["event"] == "adapter"
+        for entry in parsed
+    )
+    keys = {
+        "adapter.domains",
+        "adapter.pages",
+        "adapter.refs",
+        "adapter.failures",
+    }
+    assert all(set(entry["counts"]) == keys for entry in parsed)
+    assert all(
+        isinstance(value, int) and not isinstance(value, bool)
+        for entry in parsed
+        for value in entry["counts"].values()
+    )
+    for key in keys:
+        values = [entry["counts"][key] for entry in parsed]
+        assert values == sorted(values), key  # monotonic across the whole fetch
+    assert parsed[-1]["counts"] == {
+        "adapter.domains": 1,
+        "adapter.pages": 2,
+        "adapter.refs": 1,
+        "adapter.failures": 1,
+    }
+    # No URL, anchor text, header or ladder error string reaches the sink.
+    joined = "\n".join(lines)
+    assert not any(
+        token in joined
+        for token in (seed, second, pdf, "mtct", "NIRF", "IQAC", "href", "404", "http_404")
+    )

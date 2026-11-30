@@ -280,6 +280,78 @@ def test_progress_parser_reads_crawl_ref_counts():
     assert final is not None and final.counts["planned"] == 9
 
 
+def test_progress_parser_reads_adapter_progress_counts():
+    """Adapter lines are cumulative integer counters folded as real progress."""
+    line = json.dumps(
+        {
+            "counts": {
+                "adapter.domains": 1,
+                "adapter.failures": 0,
+                "adapter.pages": 4,
+                "adapter.refs": 7,
+            },
+            "event": "adapter",
+            "source": "adapter_progress",
+            "stage": "crawl",
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    parsed = parse_progress_line(line)
+    assert parsed is not None and parsed.source == "adapter_progress"
+    assert parsed.counts == {
+        "adapter.domains": 1,
+        "adapter.failures": 0,
+        "adapter.pages": 4,
+        "adapter.refs": 7,
+    }
+    assert len(parsed.raw) <= 240
+    # No planned count yet: items_done falls back to the largest real counter.
+    assert parsed.as_event_fields(elapsed_s=2.0, count_key="planned")["items_done"] == 7
+
+    acc = ProgressAccumulator("planned")
+    first = acc.observe(line)
+    assert first is not None and first.source == "adapter_progress"
+    later = json.dumps(
+        {
+            "counts": {
+                "adapter.domains": 2,
+                "adapter.failures": 1,
+                "adapter.pages": 6,
+                "adapter.refs": 9,
+            },
+            "event": "adapter",
+            "source": "adapter_progress",
+            "stage": "crawl",
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    last = acc.observe(later)
+    assert last is not None and last.counts["adapter.pages"] == 6
+    assert last.counts["adapter.refs"] == 9  # cumulative replace, never summed
+    assert last.as_event_fields(elapsed_s=2.0, count_key="planned")["items_done"] == 9
+
+    # The crawl ledger and the final summary still win for items-out.
+    crawl = acc.observe(
+        json.dumps(
+            {
+                "counts": {"planned": 3, "fetched": 3},
+                "event": "drained",
+                "source": "crawl_ref",
+                "stage": "crawl",
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    )
+    assert crawl is not None
+    assert crawl.as_event_fields(elapsed_s=2.0, count_key="planned")["items_done"] == 3
+    final = acc.observe(json.dumps({"counts": {"planned": 9}}, sort_keys=True))
+    assert final is not None and final.counts["planned"] == 9
+    assert acc.items_out() == 9
+
+
 def test_progress_parser_reads_real_counts_only():
     parsed = parse_progress_line(_summary("crawl", {"planned": 12}))
     assert parsed is not None and parsed.source == "json_counts"

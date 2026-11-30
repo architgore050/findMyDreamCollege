@@ -697,6 +697,63 @@ def test_crawl_emits_cumulative_progress_for_planned_and_drained_refs(
     assert summary.counts["stored"] == 2  # the final summary is authoritative
 
 
+def test_crawl_adapter_progress_precedes_crawl_ref_lines(tmp_path, registry) -> None:
+    """An adapter declaring progress_sink streams before the ref ledger."""
+    url = "https://college.ac.in/placement.txt"
+    source = FakeSource(id="fixture")
+
+    class ProgressAdapter:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def fetch(self, *, domains=None, progress_sink=None):
+            self.calls += 1
+            if progress_sink is not None:
+                progress_sink(
+                    json.dumps(
+                        {
+                            "counts": {
+                                "adapter.domains": 1,
+                                "adapter.pages": 1,
+                                "adapter.refs": 1,
+                                "adapter.failures": 0,
+                            },
+                            "event": "adapter",
+                            "source": "adapter_progress",
+                            "stage": "crawl",
+                        },
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    )
+                )
+            return [_ref(url, family="placement_report", entity_id=1)]
+
+    adapter = ProgressAdapter()
+    harness = Harness(
+        tmp_path,
+        registry,
+        sources=[source],
+        adapters={source.id: adapter},
+        fetcher=FakeFetcher(
+            {url: response(url, body="body", headers={"content-type": "text/plain"})}
+        ),
+    )
+    lines: list[str] = []
+    summary = harness.orchestrator.crawl(limit=5, progress_sink=lines.append)
+
+    parsed = [json.loads(line) for line in lines]
+    assert adapter.calls == 1
+    assert [entry["source"] for entry in parsed][0] == "adapter_progress"
+    assert {entry["source"] for entry in parsed[1:]} == {"crawl_ref"}
+    # The existing crawl summary assertions still hold with adapter lines mixed in.
+    assert summary.failed is False
+    assert summary.counts["enqueued"] == 1
+    assert summary.counts["fetched"] == 1
+    assert summary.counts["stored"] == 1
+    assert parsed[-1]["counts"]["planned"] == 1
+    assert parsed[-1]["counts"]["stored"] == 1
+
+
 def test_crawl_limit_caps_documents(tmp_path, registry) -> None:
     urls = [f"https://college.ac.in/{index}.txt" for index in range(3)]
     source = FakeSource(id="fixture")

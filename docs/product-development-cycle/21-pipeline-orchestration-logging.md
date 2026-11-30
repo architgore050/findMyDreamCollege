@@ -119,7 +119,7 @@ Every event carries `ts` (ISO-8601 UTC), `seq` (monotonic), `run_id` and
 |---|---|
 | `run.start` | `git_sha`, `git_dirty`, `config_sha256`, `cli_argv`, `chain`, `limit`, `stage_limits`, `log_dir`, `env_allowlist`, `started_at`, `dry_run` |
 | `stage.start` | `stage`, `index`, `total`, `argv`, `timeout_s`, `categories`, `limit`, `count_key`, `items_in`, `started_at` |
-| `stage.progress` | `stage`, `source` (`json_counts`, `crawl_ref` or `acquire_doc`), `counts`, `items_done`, `rate_per_s`, `elapsed_s`, `raw` |
+| `stage.progress` | `stage`, `source` (`json_counts`, `crawl_ref`, `adapter_progress` or `acquire_doc`), `counts`, `items_done`, `rate_per_s`, `elapsed_s`, `raw` |
 | `resource.sample` | `stage`, `elapsed_s`, `gpu_util_pct`, `vram_used_mib`, `power_draw_w`, `cpu_percent`, `rss_mib` |
 | `stage.end` | `stage`, `index`, `duration_s`, `counts`, `items_in`, `items_out`, `throughput_per_s`, `progress_events`, `returncode` |
 | `stage.failed` | as `stage.end`, plus `reason`, `detail`, `tail`, `signal` |
@@ -133,6 +133,19 @@ planned and per drained ref (including the derived `effective` count). The
 final summary line always takes precedence over streamed ref lines. A value
 that never appeared is `null` (UNKNOWN), never zero. Failure taxonomy:
 `child_nonzero`, `timeout`, `vram_oom`, `validation`, `network`.
+
+Long network fetches are not a black box: an adapter that declares a
+`progress_sink` (currently `institution_site`) emits cumulative integer-only
+`{"counts":...,"source":"adapter_progress","event":"adapter","stage":"crawl"}`
+lines from inside its crawl loop — one domain attempted, one page before each
+network call, one per discovered ref and one per failure. The live view therefore
+shows real work *inside* a network call rather than waiting for the stage's
+first ref line. The counters are plain integers (`adapter.domains`,
+`adapter.pages`, `adapter.refs`, `adapter.failures`); URLs, anchor text, headers
+and ladder error strings are never emitted. Adapter lines are folded as
+cumulative progress and `items_done` falls back to the largest counter when the
+stage's `planned` count is absent; the `crawl_ref` ledger and the final summary
+still win. Adapters that do not declare `progress_sink` are unchanged.
 
 ## 5. Live view
 

@@ -109,17 +109,29 @@ def build_adapter(
     )
 
 
-def call_fetch(adapter: Any, *, domains: Iterable[str] | None = None) -> list[Any]:
-    """Call ``adapter.fetch()``, supplying ``domains`` only when declared.
+def call_fetch(
+    adapter: Any,
+    *,
+    domains: Iterable[str] | None = None,
+    progress_sink: Callable[[str], None] | None = None,
+) -> list[Any]:
+    """Call ``adapter.fetch()``, supplying optional keywords only when declared.
 
-    ``InstitutionSiteAdapter.fetch(domains=...)`` is the one adapter that needs a
-    target list; every other adapter reads its targets from the registry.
+    ``InstitutionSiteAdapter.fetch(domains=..., progress_sink=...)`` is the one
+    adapter that needs a target list and can stream live counters from inside a
+    long crawl; every other adapter reads its targets from the registry and
+    ignores both keywords. Mirrors the signature introspection used by
+    :func:`_construct` so an adapter that does not declare a keyword is never
+    handed it.
     """
     fetch = adapter.fetch
     try:
         parameters = inspect.signature(fetch).parameters
     except (TypeError, ValueError):  # pragma: no cover - builtins only
         parameters = {}
+    kwargs: dict[str, Any] = {}
     if "domains" in parameters:
-        return list(fetch(domains=domains))
-    return list(fetch())
+        kwargs["domains"] = domains
+    if "progress_sink" in parameters:
+        kwargs["progress_sink"] = progress_sink
+    return list(fetch(**kwargs))

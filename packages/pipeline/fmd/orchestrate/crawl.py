@@ -256,7 +256,11 @@ class Crawler:
                 discovered = list((domains or {}).get(source_id) or ())
                 # Discovered domains are appended after registry seeds; both are
                 # bounded by the adapter's own page budget.
-                refs = call_fetch(adapter, domains=[*seeds, *discovered])
+                refs = call_fetch(
+                    adapter,
+                    domains=[*seeds, *discovered],
+                    progress_sink=self.progress_sink,
+                )
             except Exception as exc:  # one bad source never aborts the run
                 reason = getattr(exc, "reason", None) or type(exc).__name__
                 detail = str(exc)
