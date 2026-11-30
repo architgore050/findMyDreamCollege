@@ -222,3 +222,22 @@ orchestrator. Queue bookkeeping (`already_done`, `no_due`) is never counted as
 work; a zero-effective-work run is a finding, not success. Gate thresholds are
 registry data, gate checks execute no stage in dry-run mode, and `make test`
 stays offline. A deviation from the brief is recorded in doc 05.
+
+## 9. Scrape-yield counters in a run summary
+
+`config/acquire.yaml:web_politeness.fetch` is the single source of fetch
+timeouts, retry budgets and frontier cooldowns after the 2026-11-30 yield
+fixes. The crawl stage publishes two extra integer counters (still counted as
+planning bookkeeping, **not** effective work):
+
+* `stale_skipped` — adapter refs dropped by
+  `config/sources.yaml:url_reject_patterns` before a frontier row exists;
+* `timeout_deferred` — timed-out refs given the registry `timeout_requeue_s`
+  cooldown instead of the default 60 s exponential retry.
+
+A 404/410 is now a terminal `expire()` outcome: the frontier row becomes
+`done` with a future `next_allowed_at` and no yield credit, so a later plan
+reports it as `already_done` rather than fresh work. These counters are
+inspectable in the stage summary JSON / `fmd pipeline insights`; no raw URL or
+page content enters the event stream. See doc 18 for the failure taxonomy and
+the documented limitations.

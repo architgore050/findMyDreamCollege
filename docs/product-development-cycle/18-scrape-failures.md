@@ -128,3 +128,26 @@ GROUP BY e.canonical_name;
 An institution with zero programme rows **and** a wall of failures is the
 highest-value next target: it is exactly the university our shortlist is
 missing. An institution with rich rows and one stale 404 can wait.
+
+## 7. Yield fixes (2026-11-30, `v1/scrape-yield-fixes`)
+
+The 2026-11 log (96 records / 59 URLs) traced the losses to three causes. The
+fixes change *planning and waiting*, never the failure taxonomy above.
+
+| cause | fix | registry key |
+|---|---|---|
+| 38 `http_404` records (placeholders such as `naac-stations/xxxxxxxxx`, stale AIIMS `/en/*` paths) | `config/sources.yaml:url_reject_patterns` filters every adapter ref in `Crawler.plan()` (`stale_skipped` count) and every institution-site link before a hop is spent. A 404/410 row is `expire()`d: state `done`, future `next_allowed_at`, **no yield credit**; an idempotent re-discovery keeps the later stamp (`GREATEST`) instead of pulling it into the past. | `url_reject_patterns`, `not_found_recheck_days: 90` |
+| 34 `unreachable_disallow` records (TLS×5, timeout×3, DNS×2 while fetching robots.txt) | robots origin is canonicalised (lowercase host, no userinfo/trailing dot, http→https per registry); robots uses a short 8 s read timeout instead of the 20 s page budget; a TLS/timeout fault may retry once on the next **HTTP-like** tier (same robots file, truthful UA). If all tiers still fail, the conservative `unreachable_disallow` is unchanged. | `web_politeness.fetch.robots`, `canonicalise_https`, `robots_escalate_transport`, `ca_bundle` |
+| ~15 % of run-02 wall time on read timeouts | per-tier and per-host timeouts, bounded retries and a registry-sized cooldown for timed-out refs (`timeout_deferred` count) so a long run cannot re-queue the same ref every 60 s. Frontier exponential backoff is capped. | `web_politeness.fetch.tiers/hosts/retry`, `timeout_requeue_s: 1800`, `max_frontier_backoff_s: 1800` |
+
+`ca_bundle` is **additive** to the system trust roots via an SSLContext; a bad
+path degrades to system roots. TLS verification is never disabled, robots is
+never bypassed, no auth/CAPTCHA workaround or paid fallback exists, and no
+concurrency/rps knob was raised (invariant 9).
+
+**Limitations, honestly:** placeholder/stale patterns are dated registry data
+and must be maintained as sites republish paths; a `done` row (including an
+expired 404) is not revalidated automatically in this patch — clearing it is a
+manual frontier action; a timed-out ref becomes eligible again on a *later*
+run, not never; the extra CA bundle must be supplied by the operator and no
+bundle is shipped in the repo.
