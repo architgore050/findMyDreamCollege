@@ -43,14 +43,13 @@ from fmd.fetch.types import (
     UnsupportedReplay,
 )
 from fmd.net.policy import (
-    DEFAULT_RETRY,
-    DEFAULT_TIMEOUTS,
     NetworkFault,
     NetworkGuard,
     NetworkUnavailable,
     RetryPolicy,
     Timeouts,
     classify_exception,
+    get_fetch_policy,
     make_client,
     request_with_retries,
 )
@@ -158,18 +157,20 @@ class HttpxFetcher:
     ) -> None:
         self._client = client
         self._owns_client = client is None
+        policy = get_fetch_policy()
         if timeout is None:
-            self.timeouts = DEFAULT_TIMEOUTS
+            self.timeouts = policy.timeouts
         elif isinstance(timeout, Timeouts):
             self.timeouts = timeout
         else:
             # Backwards-compatible scalar: it is the read timeout.
-            self.timeouts = replace(DEFAULT_TIMEOUTS, read=float(timeout))
+            self.timeouts = replace(policy.timeouts, read=float(timeout))
         self.timeout = self.timeouts.read
         self.transport = transport
         # Two attempts total: the ladder already has three tiers, so a long
-        # internal retry budget would multiply into a hammer.
-        self.retry = retry or replace(DEFAULT_RETRY, max_attempts=2)
+        # internal retry budget would multiply into a hammer. The budget itself
+        # is registry data (config/acquire.yaml web_politeness.fetch.retry).
+        self.retry = retry or policy.retry
         self.guard = guard
         self._sleeper = sleeper or time.sleep
 
@@ -181,11 +182,14 @@ class HttpxFetcher:
                 timeouts=self.timeouts,
                 transport=self.transport,
                 headers={"User-Agent": get_settings().user_agent},
+                verify=get_fetch_policy().verify,
             )
         return self._client
 
     def fetch(self, request: FetchRequest) -> FetchResult:
         method, headers, payload = _prepared(request)
+        policy = get_fetch_policy()
+        timeouts = request.timeouts or policy.for_host(request.url)
         response = request_with_retries(
             self._get_client(),
             method,
@@ -196,6 +200,7 @@ class HttpxFetcher:
             content=payload,
             guard=self.guard,
             sleep=self._sleeper,
+            timeouts=timeouts,
         )
         return FetchResult(
             url=request.url,
@@ -222,11 +227,11 @@ class CurlCffiFetcher:
         self,
         *,
         impersonate: str = "chrome",
-        timeout: float = 25.0,
+        timeout: float | None = None,
         guard: NetworkGuard | None = None,
     ) -> None:
         self.impersonate = impersonate
-        self.timeout = timeout
+        self.timeout = get_fetch_policy().curl_timeout if timeout is None else timeout
         self.guard = guard
 
     def _guard_failure(self, exc: BaseException) -> None:
@@ -263,6 +268,7 @@ class CurlCffiFetcher:
         method, headers, payload = _prepared(request)
         if not any(key.lower() == "user-agent" for key in headers):
             headers["User-Agent"] = get_settings().user_agent
+        timeout = request.timeouts.read if request.timeouts is not None else self.timeout
         try:
             response = curl_requests.request(
                 method,
@@ -270,7 +276,7 @@ class CurlCffiFetcher:
                 data=payload,
                 headers=headers,
                 impersonate=self.impersonate,
-                timeout=self.timeout,
+                timeout=timeout,
                 allow_redirects=True,
             )
         except Exception as exc:

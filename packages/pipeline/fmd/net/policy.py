@@ -25,16 +25,18 @@ attempts without sleeping and without touching the network.
 
 from __future__ import annotations
 
+import logging
 import random
 import socket
 import ssl
 import time
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from functools import lru_cache
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -53,6 +55,13 @@ RETRYABLE_STATUSES: frozenset[int] = frozenset({408, 425, 429, 500, 502, 503, 50
 OUTAGE_KINDS: frozenset[str] = frozenset(
     {"dns_failure", "connect_timeout", "connection_error", "network_unreachable"}
 )
+
+#: Transport faults whose retry belongs on a *later* run, not inside a long one.
+TIMEOUT_FAULT_KINDS: frozenset[str] = frozenset(
+    {"connect_timeout", "read_timeout", "write_timeout", "pool_timeout", "request_timeout"}
+)
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -93,6 +102,174 @@ class RetryPolicy:
 
 DEFAULT_TIMEOUTS = Timeouts()
 DEFAULT_RETRY = RetryPolicy()
+
+
+# ---------------------------------------------------------------------------
+# Registry-driven fetch policy (config/acquire.yaml `web_politeness.fetch`)
+# ---------------------------------------------------------------------------
+
+
+def canonical_url(url: str, *, prefer_https: bool = True) -> str:
+    """Lowercase host, drop userinfo/trailing dot, optionally upgrade http→https.
+
+    Used for robots.txt origins and for seed normalisation. It never changes a
+    path or a port and never contacts the network. ``prefer_https`` follows the
+    registry's ``canonicalise_https`` switch; a non-HTTP scheme is left alone.
+    """
+    raw = (url or "").strip()
+    if not raw:
+        return raw
+    parts = urlsplit(raw)
+    try:
+        port = parts.port
+    except ValueError:
+        return raw
+    scheme = (parts.scheme or "https").lower()
+    if prefer_https and scheme == "http":
+        scheme = "https"
+    host = (parts.hostname or "").lower().rstrip(".")
+    if not host:
+        return raw
+    netloc = f"{host}:{port}" if port is not None else host
+    return urlunsplit((scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
+def ca_context(path: str | None) -> ssl.SSLContext | bool:
+    """Add an operator-supplied CA bundle *on top of* the system trust roots.
+
+    Verification stays on: this is the "trust the missing intermediate" path,
+    never ``verify=False``. An unreadable bundle degrades to the system roots
+    with a warning instead of disabling TLS verification.
+    """
+    if not path:
+        return True
+    context = ssl.create_default_context()
+    try:
+        context.load_verify_locations(cafile=path)
+    except (OSError, ssl.SSLError) as exc:
+        logger.warning("CA bundle %s could not be loaded: %s", path, exc)
+        return True
+    return context
+
+
+@dataclass(frozen=True)
+class FetchPolicy:
+    """All network numbers the fetch path uses, from the registry.
+
+    Defaults mirror the historical in-code constants so a deployment that does
+    not declare the block behaves exactly as before. Nothing here raises
+    concurrency or relaxes robots/TLS.
+    """
+
+    timeouts: Timeouts = DEFAULT_TIMEOUTS
+    robots_timeouts: Timeouts = Timeouts(connect=3.0, read=8.0, write=5.0, pool=3.0)
+    curl_timeout: float = 25.0
+    host_timeouts: Mapping[str, Timeouts] = field(default_factory=dict)
+    retry: RetryPolicy = field(default_factory=lambda: replace(DEFAULT_RETRY, max_attempts=2))
+    robots_retry: RetryPolicy | None = None
+    ca_bundle: str = ""
+    robots_escalate_transport: bool = True
+    canonicalise_https: bool = True
+    timeout_requeue_s: float = 1800.0
+    not_found_recheck_s: float = 90 * 86400.0
+    max_frontier_backoff_s: float = 1800.0
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "host_timeouts", dict(self.host_timeouts or {}))
+        if self.robots_retry is None:
+            object.__setattr__(self, "robots_retry", self.retry)
+
+    def for_host(self, url: str) -> Timeouts:
+        """Host-specific timeouts, else the tier default (exact host first)."""
+        host = (urlsplit(url).hostname or "").lower().rstrip(".")
+        if host in self.host_timeouts:
+            return self.host_timeouts[host]
+        for suffix, value in self.host_timeouts.items():
+            if host.endswith("." + suffix):
+                return value
+        return self.timeouts
+
+    @property
+    def verify(self) -> ssl.SSLContext | bool:
+        return ca_context(self.ca_bundle)
+
+
+def _positive(value: Any, default: float) -> float:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if parsed > 0 else default
+
+
+def _timeouts(value: Any, base: Timeouts) -> Timeouts:
+    if not isinstance(value, Mapping):
+        return base
+    return replace(
+        base,
+        connect=_positive(value.get("connect"), base.connect),
+        read=_positive(value.get("read"), base.read),
+        write=_positive(value.get("write"), base.write),
+        pool=_positive(value.get("pool"), base.pool),
+    )
+
+
+def _policy_retry(value: Any) -> RetryPolicy:
+    if not isinstance(value, Mapping):
+        return replace(DEFAULT_RETRY, max_attempts=2)
+    try:
+        attempts = max(1, int(value.get("max_attempts", 2)))
+    except (TypeError, ValueError):
+        attempts = 2
+    return RetryPolicy(
+        max_attempts=attempts,
+        base_delay=_positive(value.get("base_delay_s"), 0.5),
+        max_delay=_positive(value.get("max_delay_s"), 30.0),
+        max_retry_after=_positive(value.get("max_retry_after_s"), 300.0),
+    )
+
+
+def fetch_policy_from_mapping(value: Any) -> FetchPolicy:
+    """Parse ``web_politeness.fetch`` from a plain mapping (offline-testable)."""
+    raw: Mapping[str, Any] = value if isinstance(value, Mapping) else {}
+    tiers = raw.get("tiers") if isinstance(raw.get("tiers"), Mapping) else {}
+    default = _timeouts(tiers.get("httpx"), DEFAULT_TIMEOUTS)
+    robots = _timeouts(raw.get("robots"), Timeouts(connect=3.0, read=8.0, write=5.0, pool=3.0))
+    hosts_raw = raw.get("hosts") if isinstance(raw.get("hosts"), Mapping) else {}
+    hosts = {
+        str(host).lower().lstrip("."): _timeouts(spec, default)
+        for host, spec in hosts_raw.items()
+    }
+    curl = tiers.get("curl_cffi")
+    curl_read = curl.get("read") if isinstance(curl, Mapping) else raw.get("curl_timeout_s")
+    return FetchPolicy(
+        timeouts=default,
+        robots_timeouts=robots,
+        curl_timeout=_positive(curl_read, 25.0),
+        host_timeouts=hosts,
+        retry=_policy_retry(raw.get("retry")),
+        robots_retry=_policy_retry(raw.get("robots_retry") or raw.get("retry")),
+        ca_bundle=str(raw.get("ca_bundle") or ""),
+        robots_escalate_transport=bool(raw.get("robots_escalate_transport", True)),
+        canonicalise_https=bool(raw.get("canonicalise_https", True)),
+        timeout_requeue_s=_positive(raw.get("timeout_requeue_s"), 1800.0),
+        not_found_recheck_s=_positive(raw.get("not_found_recheck_days"), 90) * 86400.0,
+        max_frontier_backoff_s=_positive(raw.get("max_frontier_backoff_s"), 1800.0),
+    )
+
+
+@lru_cache(maxsize=1)
+def get_fetch_policy() -> FetchPolicy:
+    """Registry singleton for fetch timeouts/backoff; no code constants to edit."""
+    try:
+        from fmd.config import get_registry
+
+        web = getattr(get_registry().acquire, "web_politeness", None)
+        raw = web.get("fetch") if isinstance(web, Mapping) else None
+        return fetch_policy_from_mapping(raw)
+    except Exception as exc:  # noqa: BLE001 - a bad registry must not abort a fetch
+        logger.warning("fetch registry unavailable (%s); using documented defaults", exc)
+        return fetch_policy_from_mapping({})
 
 
 class NetworkUnavailable(RuntimeError):
@@ -184,6 +361,11 @@ def classify_exception(exc: BaseException) -> NetworkFault:
     if isinstance(exc, httpx.TransportError):
         return NetworkFault("connection_error", "connection_error", True, text)
     return NetworkFault("unexpected_error", "unexpected_error", False, text)
+
+
+def error_fault_kind(error: str | None) -> str | None:
+    """The ``<kind>:`` token a tier writes into ``FetchResult.error``."""
+    return (error or "").split(":", 1)[0].strip() or None
 
 
 def classify_status(status: int, headers: dict[str, str] | None = None) -> NetworkFault:
@@ -312,12 +494,15 @@ def make_client(
     follow_redirects: bool = True,
     http2: bool = True,
     limits: httpx.Limits | None = None,
+    verify: ssl.SSLContext | bool = True,
 ) -> httpx.Client:
     """Build a pooled, timeout-bound client.
 
     This is the *only* place a real ``httpx.Client`` is constructed. Call sites
     must not pass their own limits: a bare client defaults to five keep-alive
     connections per host, which on a choppy link turns into reconnect storms.
+    ``verify`` may carry an extra-CA SSLContext (never ``False`` — TLS checks
+    stay on, invariant 9).
     """
     if headers is None:
         from fmd.settings import get_settings
@@ -330,6 +515,7 @@ def make_client(
         "limits": limits
         or httpx.Limits(max_connections=16, max_keepalive_connections=8, keepalive_expiry=30.0),
         "transport": transport,
+        "verify": verify,
     }
     if base_url:
         options["base_url"] = base_url
@@ -356,15 +542,19 @@ def request_with_retries(
     sleep: Callable[[float], None] = time.sleep,
     rng: Callable[[], float] = random.random,
     clock: Callable[[], float] = time.monotonic,
+    timeouts: Timeouts | None = None,
 ) -> httpx.Response:
     """Issue one request, retrying only transient faults.
 
     Raises the original ``httpx`` exception when retries are exhausted and
     :class:`NetworkUnavailable` when the outage breaker trips. ``MockTransport``
-    tests inject ``sleep`` so elapsed time stays bounded.
+    tests inject ``sleep`` so elapsed time stays bounded. A per-request
+    ``timeouts`` override is how robots.txt and per-host tiers bound the wait
+    without rebuilding the pooled client.
     """
     if guard is not None:
         guard.check()
+    per_request = timeouts.as_httpx() if timeouts is not None else None
     statuses = frozenset(retry_statuses)
     target = urlsplit(url).hostname or url
     attempts = max(1, retry.max_attempts)
@@ -378,6 +568,7 @@ def request_with_retries(
                 content=content,
                 json=json,
                 params=params,
+                **({"timeout": per_request} if per_request is not None else {}),
             )
         except httpx.HTTPError as exc:
             last_exc = exc

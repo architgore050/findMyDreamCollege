@@ -195,6 +195,19 @@ class SourcesConfig(ConfigModel):
     sources: list[Source] = Field(default_factory=list)
     exclusions: list[SourceExclusion] = Field(default_factory=list)
     denylisted_domains: list[DenylistedDomain] = Field(default_factory=list)
+    #: Regexes for discovered URLs that must never be planned (placeholders and
+    #: dated stale paths). Registry data, not code (invariant 7).
+    url_reject_patterns: list[str] = Field(default_factory=list)
+
+    @field_validator("url_reject_patterns")
+    @classmethod
+    def _valid_reject_patterns(cls, values: list[str]) -> list[str]:
+        for value in values:
+            try:
+                re.compile(value)
+            except re.error as exc:
+                raise ValueError(f"invalid url_reject_pattern {value!r}: {exc}") from exc
+        return values
 
     @property
     def enabled(self) -> list[Source]:

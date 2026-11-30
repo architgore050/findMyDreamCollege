@@ -9,7 +9,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import format_datetime
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from fmd.net.policy import Timeouts
 
 # Statuses that indicate an anti-bot / rate-limit block. These are the *only*
 # signals that may escalate to a stealth tier (brief §7).
@@ -85,6 +88,9 @@ class FetchRequest:
     body: bytes | str | dict[str, Any] | None = None
     headers: dict[str, str] = field(default_factory=dict)
     json_body: Any | None = None
+    #: Per-request timeout override (robots.txt / per-host tiers). ``None``
+    #: keeps the client's pooled defaults.
+    timeouts: Timeouts | None = None
 
     @classmethod
     def revalidate(

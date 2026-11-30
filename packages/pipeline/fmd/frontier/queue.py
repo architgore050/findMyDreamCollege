@@ -21,6 +21,7 @@ from fmd.frontier.state import (
     InMemoryDomainStateStore,
     PostgresDomainStateStore,
 )
+from fmd.net.policy import get_fetch_policy
 
 logger = logging.getLogger(__name__)
 
@@ -99,11 +100,18 @@ class InMemoryFrontierRepo:
                 and item.http_body is None
             ):
                 method = "POST"
+            # A terminal row's expiry stamp must survive a re-discovery:
+            # GREATEST for done, LEAST for live rows (earliest discovery wins).
+            schedule = (
+                max(existing.next_allowed_at, next_allowed)
+                if existing.state == "done"
+                else min(existing.next_allowed_at, next_allowed)
+            )
             record = existing.model_copy(
                 update={
                     "domain": item.domain,
                     "priority": item.priority,
-                    "next_allowed_at": min(existing.next_allowed_at, next_allowed),
+                    "next_allowed_at": schedule,
                     "state": "done" if existing.state == "done" else item.state,
                     "http_method": method,
                     "http_body": item.http_body
@@ -367,6 +375,31 @@ class Frontier:
         attempts = record.attempts + 1
         return self.repo.set_state(url, "done", tier_used=tier, attempts=attempts)
 
+    def expire(
+        self,
+        url: str,
+        *,
+        recheck_at: datetime | None = None,
+        tier: str | None = None,
+    ) -> FrontierRecord | None:
+        """Terminal 404/410 outcome: stop planning this dead URL.
+
+        The row is ``done`` (like a completed fetch) but also stamped with a
+        registry-declared future re-check time. ``Crawler.plan`` never upserts a
+        ``done`` row, so a rediscovery cannot pull the dead URL back into the
+        queue with a stale, already-passed ``next_allowed_at``.
+        """
+        record = self.repo.get(url)
+        if record is None:
+            return None
+        when = recheck_at or self.clock.now() + timedelta(
+            seconds=get_fetch_policy().not_found_recheck_s
+        )
+        self.repo.set_next_allowed_at(url, when)
+        return self.repo.set_state(
+            url, "done", tier_used=tier, attempts=record.attempts + 1
+        )
+
     def fail(
         self,
         url: str,
@@ -382,9 +415,16 @@ class Frontier:
             return self.repo.set_state(url, "quarantined", attempts=attempts)
         if attempts >= self.max_attempts:
             return self.repo.set_state(url, "failed", attempts=attempts)
-        backoff = (
-            retry_after if retry_after is not None else BACKOFF_BASE_SECONDS * (2 ** (attempts - 1))
-        )
+        if retry_after is not None:
+            # A caller-supplied wait (server Retry-After or a timeout cooldown)
+            # wins; a computed exponential is capped so one bad host cannot
+            # push a row absurdly far into the future (registry-driven ceiling).
+            backoff = retry_after
+        else:
+            backoff = min(
+                get_fetch_policy().max_frontier_backoff_s,
+                BACKOFF_BASE_SECONDS * (2 ** (attempts - 1)),
+            )
         retry_at = self.clock.now() + timedelta(seconds=backoff)
         # Backoff must move the URL later, so it bypasses `enqueue` (whose
         # conflict clause keeps the earlier of two discovery times).

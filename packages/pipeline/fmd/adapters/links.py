@@ -21,6 +21,8 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
+from typing import Any
 from urllib.parse import urlsplit
 
 from fmd.adapters.base import SourceUnavailable
@@ -64,6 +66,47 @@ def _matches_any(patterns: Sequence[re.Pattern[str]], value: str) -> bool:
     return any(pattern.search(value) for pattern in patterns)
 
 
+@lru_cache(maxsize=8)
+def _compiled(patterns: tuple[str, ...]) -> tuple[re.Pattern[str], ...]:
+    return tuple(re.compile(pattern) for pattern in patterns if pattern)
+
+
+@lru_cache(maxsize=1)
+def registry_reject_patterns() -> tuple[str, ...]:
+    """``config/sources.yaml:url_reject_patterns`` (best-effort, process-cached).
+
+    A missing/invalid registry yields no filters rather than aborting discovery:
+    the fetch path must not break on config, and the raw ref is still subject to
+    every other gate. Patterns are data; see the config file for dated reasons.
+    """
+    try:
+        from fmd.config import get_registry
+
+        return tuple(get_registry().sources.url_reject_patterns or ())
+    except Exception:  # noqa: BLE001 - discovery must not break on config
+        return ()
+
+
+def is_rejected_url(url: str, patterns: Iterable[str] = ()) -> bool:
+    """True when a discovered URL is an obvious placeholder or dated stale path."""
+    target = (url or "").strip()
+    if not target:
+        return True
+    return _matches_any(_compiled(tuple(patterns)), target)
+
+
+def filter_stale_refs(
+    refs: Iterable[Any], patterns: Iterable[str] = ()
+) -> tuple[list[Any], list[Any]]:
+    """Partition refs into ``(keep, rejected)`` using registry patterns only."""
+    kept: list[Any] = []
+    rejected: list[Any] = []
+    for ref in refs:
+        url = str(getattr(ref, "url", "") or "")
+        (rejected if is_rejected_url(url, patterns) else kept).append(ref)
+    return kept, rejected
+
+
 def classify_link(
     href: str,
     text: str,
@@ -74,16 +117,18 @@ def classify_link(
     anchor_patterns: Sequence[str] = (),
     navigate_patterns: Sequence[str] = (),
     skip_patterns: Sequence[str] = (),
+    reject_patterns: Sequence[str] = (),
 ) -> LinkDecision | None:
     """Classify one resolved-or-relative anchor.
 
     Returns ``None`` for a hard skip (empty href, non-HTTP scheme, login wall,
-    archive/image/executable, or a link with no document and no navigation
-    signal). The adapter never fetches a skipped URL.
+    archive/image/executable, a registry-rejected placeholder/stale path, or a
+    link with no document and no navigation signal). The adapter never fetches
+    a skipped URL.
     """
     href = (href or "").strip()
     text = (text or "").strip()
-    if not href:
+    if not href or is_rejected_url(href, reject_patterns):
         return None
 
     parts = urlsplit(href)

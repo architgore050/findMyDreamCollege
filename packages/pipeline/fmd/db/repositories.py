@@ -3831,8 +3831,13 @@ class CrawlFrontierRepo:
                 ON CONFLICT (url) DO UPDATE SET
                     domain = EXCLUDED.domain,
                     priority = EXCLUDED.priority,
-                    next_allowed_at = LEAST(crawl_frontier.next_allowed_at,
-                                            EXCLUDED.next_allowed_at),
+                    -- A terminal row keeps its later re-check stamp; live rows
+                    -- keep the earliest discovery schedule as before.
+                    next_allowed_at = CASE WHEN crawl_frontier.state = 'done'
+                        THEN GREATEST(crawl_frontier.next_allowed_at,
+                                      EXCLUDED.next_allowed_at)
+                        ELSE LEAST(crawl_frontier.next_allowed_at,
+                                   EXCLUDED.next_allowed_at) END,
                     state = CASE WHEN crawl_frontier.state = 'done'
                                  THEN crawl_frontier.state ELSE EXCLUDED.state END,
                     http_method = CASE

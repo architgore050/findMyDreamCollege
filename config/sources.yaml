@@ -5,6 +5,22 @@
 # format:   html | html_paginated | pdf | pdf_scan | excel | js_dashboard | api
 # trust:    high (primary/official) | medium (aggregator) | low (self-reported promotional)
 
+# Discovered URLs that are never planned. These are *data*, never Python
+# branches: a pattern is added only with a dated reason (scrape-failure log) and
+# removed when the site republishes the path. Applied to every adapter ref in
+# Crawler.plan() and to institution-site link classification, so a dead anchor
+# cannot consume a navigation hop on the next run either.
+url_reject_patterns:
+  # Un-substituted template segment published by a site itself
+  # (svvu.edu.in/naac-stations/xxxxxxxxx/ on 2026-11-30).
+  - '(?i)(?:^|[/_-])x{5,}(?:$|[/_-])'
+  # Generic documentation/site templates that are never evidence.
+  - '(?i)/(?:your[-_]?site|example\.com|placeholder|lorem[-_]?ipsum|sample[-_]?page)(?:/|$|\.)'
+  # AIIMS /en/ course pages returned HTTP 404 on every fetch 2026-11-25/27.
+  - '(?i)^https?://(?:www\.)?aiims\.edu/en/.*(?:courses|academic[-_]?programs)(?:-offered)?\.html(?:[?#]|$)'
+  - '(?i)^https?://(?:www\.)?aiims\.edu/en/index\.html(?:[?#]|$)'
+
+
 sources:
   # ---------- inventory ----------
   # Spec §4.1.1: the payload is a JSON XHR, not paginated HTML. The 200-status

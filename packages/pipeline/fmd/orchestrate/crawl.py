@@ -24,6 +24,7 @@ from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
 
+from fmd.adapters.links import filter_stale_refs, registry_reject_patterns
 from fmd.db.repositories import (
     DocumentRecord,
     DocumentsRepo,
@@ -50,6 +51,7 @@ from fmd.fetch.dedupe import (
 from fmd.fetch.politeness import registrable_domain
 from fmd.fetch.types import FetchRequest, FetchResult, TierUnavailable, http_date
 from fmd.frontier.queue import Frontier
+from fmd.net.policy import TIMEOUT_FAULT_KINDS, error_fault_kind, get_fetch_policy
 from fmd.orchestrate.adapters import call_fetch
 from fmd.orchestrate.ledger import RunSummary
 from fmd.plan import persist_plan
@@ -180,6 +182,7 @@ class Crawler:
         planner: Any | None = None,
         sources: Iterable[Any] | None = None,
         progress_sink: Callable[[str], None] | None = None,
+        url_reject_patterns: Iterable[str] | None = None,
     ) -> None:
         self.frontier = frontier
         self.fetcher = fetcher
@@ -192,6 +195,9 @@ class Crawler:
         self.sources_by_id = {str(getattr(source, "id", "")): source for source in sources or ()}
         self.max_source_failures = max_source_failures
         self.progress_sink = progress_sink
+        self._reject_patterns = (
+            None if url_reject_patterns is None else tuple(url_reject_patterns)
+        )
         # sha256 -> (url, document_id); identities are scoped per source so a
         # mirrored listing on another host cannot suppress a real page.
         self._seen_sha: dict[str, tuple[str, int]] = {}
@@ -228,6 +234,12 @@ class Crawler:
         self.progress_sink(json.dumps(payload, sort_keys=True, separators=(",", ":")))
 
     # ------------------------------------------------------------------- planning
+    def _url_reject_patterns(self) -> tuple[str, ...]:
+        """Registry-declared stale/placeholder URL patterns (lazy, cached)."""
+        if self._reject_patterns is None:
+            self._reject_patterns = registry_reject_patterns()
+        return self._reject_patterns
+
     def plan(
         self,
         sources: Iterable[Any],
@@ -271,6 +283,11 @@ class Crawler:
                 continue
 
             unique = dedupe_refs(list(refs))
+            # Registry-driven stale/placeholder gate: dead anchors do not
+            # consume a ref slot, a fetch, or a frontier row (invariant 7).
+            unique, stale = filter_stale_refs(unique, self._url_reject_patterns())
+            if stale:
+                summary.bump("stale_skipped", len(stale))
             unique = self._with_family_hints(unique)
             unique = self._with_entity_hints(unique, entity_hints or {})
             if remaining is not None:
@@ -285,10 +302,11 @@ class Crawler:
                     continue
                 existing = self.frontier.repo.get(ref.url)
                 if existing is not None and getattr(existing, "state", None) == "done":
+                    # Idempotent upsert: a terminal row (including a 404
+                    # expired below) keeps its state AND its future re-check
+                    # stamp, so re-discovery cannot revive the dead URL. The
+                    # count makes the no-op re-crawl visible, not fresh work.
                     summary.bump("already_done")
-                # Enqueue is idempotent: a done row stays done. Counting it
-                # before the upsert makes a no-op re-crawl visible instead of
-                # letting it masquerade as fresh work.
                 self.frontier.repo.enqueue(frontier_upsert(ref, source_id=source_id))
                 enqueued_refs.append(ref)
                 outcome["enqueued"] += 1
@@ -426,7 +444,9 @@ class Crawler:
                 source_id=source_id,
                 role=role,
             )
-            self.frontier.complete(record.url, valuable_pages=0, pages=1, tier=result.fetcher_tier)
+            # A 404/410 is terminal: expire the row with a future re-check
+            # stamp and no yield credit. ``plan()`` will not re-enqueue it.
+            self.frontier.expire(record.url, tier=result.fetcher_tier)
             summary.bump("rejected")
             summary.outcomes.append(
                 {"url": record.url, "outcome": "rejected", "reason": f"http_{result.status}"}
@@ -439,7 +459,17 @@ class Crawler:
             summary.outcomes.append({"url": record.url, "outcome": "abstained", "reason": reason})
             self.frontier.fail(record.url)
             return
-        self.frontier.fail(record.url, blocked=result.blocked or result.quarantined)
+        # A timed-out ref gets a registry-sized cooldown so a single long run
+        # cannot re-queue it every 60 s and spend ~40 s on each retry.
+        retry_after = None
+        if error_fault_kind(result.error) in TIMEOUT_FAULT_KINDS:
+            retry_after = get_fetch_policy().timeout_requeue_s
+            summary.bump("timeout_deferred")
+        self.frontier.fail(
+            record.url,
+            blocked=result.blocked or result.quarantined,
+            retry_after=retry_after,
+        )
         summary.bump("failed")
         summary.outcomes.append({"url": record.url, "outcome": "failed", "reason": reason})
         summary.fail("crawl.fetch", reason, url=record.url, source_id=source_id or None)

@@ -46,11 +46,14 @@ from fmd.adapters.base import BaseAdapter, SourceUnavailable, anchors, resolve
 from fmd.adapters.links import (
     LinkDecision,
     classify_link,
+    is_rejected_url,
     rank_decisions,
+    registry_reject_patterns,
     require_param,
     same_site,
 )
 from fmd.discover.base import DocumentRef
+from fmd.net.policy import canonical_url, get_fetch_policy
 
 logger = logging.getLogger(__name__)
 
@@ -303,6 +306,13 @@ class InstitutionSiteAdapter(BaseAdapter):
             values = (values,)
         return [re.compile(value) for value in values if value]
 
+    def _reject_patterns(self) -> tuple[str, ...]:
+        """Registry reject patterns: per-source first, global registry second."""
+        raw = self.param("url_reject_patterns") or ()
+        if isinstance(raw, str):
+            raw = (raw,)
+        return tuple(str(value) for value in raw if value) + registry_reject_patterns()
+
     @staticmethod
     def _matches(patterns: Iterable[re.Pattern[str]], value: str) -> bool:
         return any(pattern.search(value) for pattern in patterns)
@@ -340,6 +350,7 @@ class InstitutionSiteAdapter(BaseAdapter):
     def _decisions(self, text: str, *, base_url: str) -> list[LinkDecision]:
         decisions: list[LinkDecision] = []
         seen: set[str] = set()
+        reject = self._reject_patterns()
         for href, label in anchors(text):
             try:
                 # urllib raises on malformed authorities (for example an
@@ -355,6 +366,10 @@ class InstitutionSiteAdapter(BaseAdapter):
                 if decision is None:
                     continue
                 url = resolve(base_url, decision.url)
+                if is_rejected_url(url, reject):
+                    # The resolved form can expose a placeholder that a
+                    # relative href hid; never spend a hop on it.
+                    continue
                 parts = urlsplit(url)
                 if parts.scheme not in ("http", "https") or not parts.hostname:
                     logger.debug("Skipping institution link without an HTTP host: %r", href)
@@ -391,13 +406,16 @@ class InstitutionSiteAdapter(BaseAdapter):
         if not candidates and base:
             candidates = [str(base)]
         seeds: list[str] = []
+        prefer_https = get_fetch_policy().canonicalise_https
         for candidate in candidates:
             value = str(candidate).strip()
             if not value:
                 continue
             if not value.startswith(("http://", "https://")):
                 value = f"https://{value.lstrip('/')}"
-            seeds.append(value)
+            # Lowercase host, strip userinfo/trailing dot, upgrade http→https
+            # per registry. This is what the robots origin is derived from.
+            seeds.append(canonical_url(value, prefer_https=prefer_https))
         return seeds
 
     def _classify(self, href: str, text: str) -> LinkDecision | None:
@@ -420,6 +438,7 @@ class InstitutionSiteAdapter(BaseAdapter):
             anchor_patterns=anchor_patterns,
             navigate_patterns=tuple(self.param("navigate_patterns") or ()),
             skip_patterns=tuple(self.param("skip_patterns") or ()),
+            reject_patterns=self._reject_patterns(),
         )
 
     def _bounded_int(self, key: str, default: int) -> int:

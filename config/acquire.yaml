@@ -382,3 +382,40 @@ web_politeness:
     rotate fingerprints, solve CAPTCHAs or bypass authentication.
   default_rps: ${FMD_DEFAULT_RPS:-1}
   max_pages_per_domain_per_day: ${FMD_MAX_PAGES_PER_DOMAIN_PER_DAY:-200}
+
+  # Fetch timeouts, retry budgets and frontier backoff (scrape-yield fixes,
+  # 2026-11-30). All numbers live here; Python holds no second copy. Only waits
+  # and scheduling change — robots is ALWAYS honoured and TLS verification is
+  # NEVER disabled. Raising concurrency/rps is not a knob on this block.
+  fetch:
+    # Per-tier page timeouts (seconds). The httpx values match the historical
+    # in-code defaults; edit here, not in fmd/net/policy.py.
+    tiers:
+      httpx: {connect: 4, read: 20, write: 20, pool: 4}
+      # curl_cffi takes a single scalar timeout; only the read budget applies.
+      curl_cffi: {read: 25}
+    # robots.txt is a tiny file: a 20 s read timeout turned one flaky host into
+    # a conservative abstain. Short, bounded waits reduce false disallows; if
+    # every tier still fails the existing unreachable_disallow stays in force.
+    robots: {connect: 3, read: 8, write: 5, pool: 3}
+    # On a TLS/timeout fault fetching robots.txt, try the next HTTP-like tier
+    # once (same truthful UA, same robots file). Browser tiers are never used.
+    robots_escalate_transport: true
+    # Canonicalise http:// seeds and robots origins to https:// (and lowercase
+    # hosts, strip trailing dots/userinfo) before any fetch.
+    canonicalise_https: true
+    # Extra intermediate CA bundle, additive to system roots (verification
+    # stays ON). Empty means system roots only. Env-overridable per deployment.
+    ca_bundle: ${FMD_CA_BUNDLE:-}
+    # Bounded retries; full jitter is applied by fmd.net.policy.backoff_delay.
+    retry: {max_attempts: 2, base_delay_s: 0.5, max_delay_s: 8, max_retry_after_s: 300}
+    # A timed-out ref is scheduled this far out so a long run cannot re-queue
+    # it repeatedly within the same run. It remains eligible on the next run.
+    timeout_requeue_s: 1800
+    # A 404/410 row is terminal; this cooldown is the stamped re-check time.
+    not_found_recheck_days: 90
+    # Ceiling on frontier exponential backoff (was unbounded 60·2^n).
+    max_frontier_backoff_s: 1800
+    # Optional per-host overrides (hostname or eTLD+1 suffix). Verified slow
+    # hosts only; add with a dated reason, never to raise concurrency.
+    hosts: {}

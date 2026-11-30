@@ -58,7 +58,12 @@ from fmd.fetch.types import (
     TierUnavailable,
 )
 from fmd.frontier.state import DomainStateStore, InMemoryDomainStateStore
-from fmd.net.policy import NetworkUnavailable
+from fmd.net.policy import (
+    NetworkUnavailable,
+    Timeouts,
+    canonical_url,
+    get_fetch_policy,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +83,11 @@ CASE_UNREACHABLE_DISALLOW = "unreachable_disallow"
 
 RobotsFetcher = Callable[[str], tuple[int, str]]
 
+#: Only these tiers may be tried after a robots transport fault. A browser is
+#: never a robots fallback (it would invite an appearance-based block, not fix
+#: a broken robots.txt), and invariant 9 still abstains if both fail.
+HTTP_ROBOTS_TIERS: frozenset[str] = frozenset({"httpx", "curl_cffi"})
+
 
 class Clock(Protocol):
     def now(self) -> datetime:  # pragma: no cover - protocol
@@ -96,10 +106,15 @@ class _CachedPolicy:
     transient: bool = False
 
 
-def _robots_url(url: str) -> str:
-    parts = urlsplit(url)
-    netloc = parts.netloc
-    return urlunsplit((parts.scheme or "https", netloc, "/robots.txt", "", ""))
+def _robots_url(url: str, *, prefer_https: bool | None = None) -> str:
+    """Canonical origin + ``/robots.txt`` (never the raw seed netloc)."""
+    if prefer_https is None:
+        prefer_https = get_fetch_policy().canonicalise_https
+    canonical = canonical_url(url, prefer_https=prefer_https)
+    parts = urlsplit(canonical)
+    if parts.scheme not in ("http", "https"):
+        return canonical
+    return urlunsplit((parts.scheme, parts.netloc, "/robots.txt", "", ""))
 
 
 def _parse(
@@ -149,6 +164,7 @@ class RobotsCache:
         clock: Clock | None = None,
         store: DomainStateStore | None = None,
         conservative_delay: float = DEFAULT_CRAWL_DELAY_WHEN_NO_ROBOTS,
+        timeouts: Timeouts | None = None,
     ) -> None:
         # `fetch` is the single-shot seam used by tests and simple callers.
         # When it is absent, robots.txt goes through the tier ladder so a 403
@@ -165,6 +181,9 @@ class RobotsCache:
         self.clock = clock or SystemClock()
         self.store = store or InMemoryDomainStateStore()
         self.conservative_delay = conservative_delay
+        policy = get_fetch_policy()
+        self.timeouts = timeouts or policy.robots_timeouts
+        self.escalate_transport = policy.robots_escalate_transport
         self._policies: dict[str, _CachedPolicy] = {}
         self._raw: dict[str, str] = {}
         self._cases: dict[str, str] = {}
@@ -190,18 +209,21 @@ class RobotsCache:
 
         A block (403/429/503/``cf-mitigated``) is a UA/appearance signal, not a
         robots ``Disallow``, so it advances one rung. 401/403 that survive every
-        available tier are returned as-is and the caller abstains. 5xx and
-        transport failures are terminal for this run: never escalate a broken
-        origin into a browser, and never treat its silence as permission.
+        available tier are returned as-is and the caller abstains. A *transport*
+        fault (TLS/timeout) on an HTTP-like tier may try the next HTTP-like tier
+        once — the same robots file, same truthful UA — because a single flaky
+        handshake is not a policy answer. Browser tiers are never a fallback,
+        and when every tier fails the caller still abstains (invariant 9).
         """
         if self._fetch is not None:
             return self._fetch(url)
 
         fetchers = self._ladder_fetchers()
+        request = FetchRequest(url=url, timeouts=self.timeouts)
         last: tuple[int, str] = (0, "")
         for index, fetcher in enumerate(fetchers):
             try:
-                result = fetcher.fetch(FetchRequest(url=url))
+                result = fetcher.fetch(request)
             except TierUnavailable as exc:
                 logger.info("robots tier %s unavailable for %s: %s", fetcher.name, url, exc)
                 continue
@@ -209,8 +231,19 @@ class RobotsCache:
                 # A total outage is not "this robots.txt is unreachable":
                 # abstaining per domain would mark every domain blocked.
                 raise
-            except Exception as exc:  # transport failure -> abstain, no escalate
+            except Exception as exc:  # transport failure: bounded HTTP retry only
                 logger.warning("robots fetch failed for %s via %s: %s", url, fetcher.name, exc)
+                following = fetchers[index + 1] if index + 1 < len(fetchers) else None
+                if (
+                    self.escalate_transport
+                    and getattr(fetcher, "name", "") in HTTP_ROBOTS_TIERS
+                    and following is not None
+                    and getattr(following, "name", "") in HTTP_ROBOTS_TIERS
+                ):
+                    logger.info(
+                        "robots transport fault on %s; trying %s", fetcher.name, following.name
+                    )
+                    continue
                 return 0, ""
             last = (result.status, result.text)
             if result.blocked and index < len(fetchers) - 1:
