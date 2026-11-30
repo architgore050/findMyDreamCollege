@@ -90,6 +90,7 @@ class RunPlan:
     stage_limits: dict[str, int]
     log_dir: Path
     repo_dir: Path
+    work_dir: Path
     child_env: dict[str, str]
     env_summary: dict[str, Any]
     config_sha256: str
@@ -117,6 +118,7 @@ class RunPlan:
             "kill_grace_s": self.kill_grace_s,
             "log_dir": str(self.log_dir),
             "repo_dir": str(self.repo_dir),
+            "work_dir": str(self.work_dir),
             "env": self.env_summary,
             "stages": [stage.as_dict() for stage in self.stages],
         }
@@ -248,6 +250,7 @@ def build_plan(
         stage_limits=stage_limits,
         log_dir=resolved_log_dir,
         repo_dir=repo_dir,
+        work_dir=(repo_dir / str(config.defaults["work_dir"])).resolve(),
         child_env=child_env,
         env_summary=env_summary,
         config_sha256=config.sha256,
@@ -269,6 +272,7 @@ def format_plan(plan: RunPlan) -> str:
         f"git_sha:      {plan.git_sha} (dirty={plan.git_dirty})",
         f"config:       {plan.config_path} sha256={plan.config_sha256}",
         f"log_dir:      {plan.log_dir}",
+        f"work_dir:     {plan.work_dir}",
         f"global limit: {plan.limit if plan.limit is not None else 'UNKNOWN'}",
         f"stage limits: {plan.stage_limits or '{}'}",
         f"kill grace:   {plan.kill_grace_s}s (TERM then KILL)",
@@ -504,7 +508,7 @@ def run_pipeline(
                 result = actual_runner.execute(
                     argv=list(planned.argv),
                     env=plan.child_env,
-                    cwd=plan.repo_dir,
+                    cwd=plan.work_dir,
                     stdout_path=stdout_path,
                     stderr_path=stderr_path,
                     on_line=on_line,

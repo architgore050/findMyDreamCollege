@@ -189,6 +189,7 @@ def test_dry_run_prints_exact_plan_and_executes_nothing(config_dir: Path, capsys
     out = capsys.readouterr().out
     assert code == 0
     assert "DRY RUN" in out
+    assert "work_dir:" in out
     assert "fmd.cli crawl --limit 5" in out
     assert "fmd.cli score --force --limit 5" in out
     assert "env policy:" in out and "OPENAI_API_KEY" in out
@@ -272,6 +273,8 @@ def test_run_success_events_manifest_and_no_secrets(config_dir: Path, tmp_path: 
     assert result.exit_code == 0 and result.status == "ok"
     assert len(runner.calls) == 1
     assert list(runner.calls[0]["argv"][-2:]) == ["--limit", "9"]
+    assert runner.calls[0]["cwd"] == plan.work_dir
+    assert runner.calls[0]["cwd"] == plan.repo_dir / "packages" / "pipeline"
     assert SECRET not in runner.calls[0]["env"]
 
     events = read_events(result.log_dir)

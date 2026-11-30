@@ -160,6 +160,10 @@ def load_pipeline_config(config_dir: str | Path | None = None) -> PipelineConfig
     )
     defaults.setdefault("log_root", "reports/pipeline-runs")
     defaults.setdefault("live", True)
+    work_dir = str(defaults.get("work_dir", "packages/pipeline"))
+    if not work_dir or Path(work_dir).is_absolute() or ".." in Path(work_dir).parts:
+        raise PipelineConfigError("defaults.work_dir must be a relative path inside the repo")
+    defaults["work_dir"] = work_dir
 
     env = _require_mapping(doc.get("env", {}), "env")
     env.setdefault("policy", "allowlist")

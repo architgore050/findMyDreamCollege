@@ -66,8 +66,10 @@ when its child exited nonzero or timed out.
 `config/pipeline.yaml` is data, not code. It defines stage id, argv template
 (the `{limit}`, `{run_dir}` and `{repo_dir}` placeholders), `supports_limit`,
 `timeout_s`, `categories`, the `count_key` naming the stage's items-out count,
-named chains, and the child-environment policy. Stages are invoked with
-`shell=False`, so no config string can inject a command.
+named chains, the child `work_dir` (default `packages/pipeline`, so `uv run`
+resolves the project's `pyproject.toml`), and the child-environment policy.
+Stages are invoked with `shell=False`, so no config string can inject a
+command.
 
 The child environment is an allowlist. Operational names (`DATABASE_URL`,
 provider selection flags, contact e-mail, RPS settings) are forwarded by name

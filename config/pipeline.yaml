@@ -23,6 +23,9 @@ defaults:
   idle_threshold_s: 60
   log_root: reports/pipeline-runs
   live: true
+  # Child working directory, relative to the repository root. Must contain
+  # pyproject.toml so `uv run --all-extras` resolves the project environment.
+  work_dir: packages/pipeline
 
 # Child environment policy. `inherit` names are always copied from the parent
 # when present; `allowlist` names are operational settings the operator exports
