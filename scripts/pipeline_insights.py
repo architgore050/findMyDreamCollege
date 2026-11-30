@@ -21,7 +21,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packages" / "pipeline"))
 
-from fmd.orchestrate.pipeline_insights import (  # noqa: E402
+from fmd.orchestrate.pipeline_insights import (
     PipelineInsightsError,
     analyse_run,
     render_insights,
