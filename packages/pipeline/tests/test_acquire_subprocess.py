@@ -122,6 +122,18 @@ def test_child_argv_is_unphased_pinned_to_resolved_device(tmp_path: Path) -> Non
     assert kwargs.get("text") is True
 
 
+def test_child_argv_forwards_snapshot_scope_and_page_budget(tmp_path: Path) -> None:
+    harness = _cuda_harness(tmp_path)
+    runner = FakeChildRunner(harness.events)
+
+    _run(harness, runner, snapshot_ids="400", pages=7)
+
+    assert len(runner.calls) == 1
+    argv, _ = runner.calls[0]
+    assert argv[argv.index("--snapshot-ids") + 1] == "400"
+    assert argv[argv.index("--pages") + 1] == "7"
+
+
 # ------------------------------------------------------------------- child errors
 
 

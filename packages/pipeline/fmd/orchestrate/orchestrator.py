@@ -36,6 +36,7 @@ from fmd.frontier.queue import Frontier
 from fmd.orchestrate.acquire import AcquisitionStage
 from fmd.orchestrate.adapters import build_adapter
 from fmd.orchestrate.crawl import DEFAULT_SOURCE_FAILURE_BUDGET, Crawler
+from fmd.orchestrate.cuda_env import with_cuda_library_path
 from fmd.orchestrate.extract import DEFAULT_TOOL_VERSION, Extractor, build_extract_router
 from fmd.orchestrate.ingest import INSTITUTION_ADAPTER, InventoryStage
 from fmd.orchestrate.ledger import JsonFileLedger, RunLedger, RunSummary, SqlLedger, utcnow
@@ -632,6 +633,7 @@ class Orchestrator:
                         child_base_argv=child_base_argv,
                         child_runner=child_runner,
                         line_sink=line_sink,
+                        extra_args=self._child_scope_args(pages=pages, snapshot_ids=snapshot_ids),
                     )
                 else:
                     stage.run(
@@ -691,6 +693,23 @@ class Orchestrator:
             summary.failed = True
 
     @staticmethod
+    def _child_scope_args(*, pages: int | None, snapshot_ids: str | None) -> list[str] | None:
+        """Forward the parent's acquire scope to the subprocess.
+
+        The phased parent selects/plans with ``--pages`` and ``--snapshot-ids``,
+        but the conversion happens in a child that re-enters ``fmd acquire
+        --no-phased``. Without forwarding, the child re-queries its own queue and
+        silently ignores the scope the parent reported (e.g. a batch cycle's
+        exact snapshot set). Returns ``None`` when unscoped.
+        """
+        args: list[str] = []
+        if pages is not None:
+            args.extend(["--pages", str(pages)])
+        if snapshot_ids:
+            args.extend(["--snapshot-ids", str(snapshot_ids)])
+        return args or None
+
+    @staticmethod
     def _acquire_via_child(
         *,
         summary: RunSummary,
@@ -730,7 +749,12 @@ class Orchestrator:
                 line_sink(f"[acquire] conversion child: {' '.join(argv)}")
             summary.metadata["child_argv"] = argv
             try:
-                completed = runner(argv, stdout=subprocess.DEVNULL, text=True)
+                completed = runner(
+                    argv,
+                    stdout=subprocess.DEVNULL,
+                    text=True,
+                    env=with_cuda_library_path(os.environ),
+                )
             except Exception as exc:  # spawn/OS failure is a real failure
                 summary.fail("acquire", "child_spawn_failed", detail=f"{type(exc).__name__}: {exc}")
                 return None
