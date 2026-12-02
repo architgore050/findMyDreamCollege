@@ -56,6 +56,7 @@ A data-mining + scoring tool that inventories bachelor's-level Medical Laborator
 8. **Append-only evidence, versioned scores.** Never mutate a claim; supersede it.
 9. **Politeness beats throughput.** robots.txt is honoured, no auth/CAPTCHA bypass, per-registrable-domain rate limits, truthful UA with contact.
 10. **No paid APIs in v1.** Open-source crawling only; model access goes through the provider-agnostic router.
+11. **No silent fallbacks — fail fast.** Any deviation from the configured ideal behaviour (e.g. CUDA OCR requested but no CUDA provider, a degraded device, a missing model, a skipped step) is a **visible failure that halts the entire pipeline**, never a silent downgrade or "make it work" fallback. `UNKNOWN`/degraded states must be explicit, recorded, and halting — not papered over. This is the project's iterative-improvement philosophy: surface the real defect immediately so it gets fixed, rather than shipping a run that quietly did the wrong thing.
 
 ## Layout
 
