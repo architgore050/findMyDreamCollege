@@ -132,7 +132,12 @@ the crawl emits one cumulative `{"counts":...,"source":"crawl_ref"}` line per
 planned and per drained ref (including the derived `effective` count). The
 final summary line always takes precedence over streamed ref lines. A value
 that never appeared is `null` (UNKNOWN), never zero. Failure taxonomy:
-`child_nonzero`, `timeout`, `vram_oom`, `validation`, `network`.
+`child_nonzero`, `timeout`, `vram_oom`, `validation`, `network`. `network` is
+reserved for a genuine multi-host outage: the crawl's outage breaker only raises
+`network_unavailable` when transport failures span ≥2 distinct registrable
+domains (`config/acquire.yaml` `web_politeness.fetch.outage`), so a single slow
+host no longer surfaces as a `network` stage failure (see
+`13-network-robustness.md` §1).
 
 Long network fetches are not a black box: an adapter that declares a
 `progress_sink` (currently `institution_site`) emits cumulative integer-only

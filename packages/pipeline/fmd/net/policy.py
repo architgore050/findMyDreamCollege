@@ -16,7 +16,9 @@ pool timeout            4 s
 retries                 2 extra attempts (3 total) for transient faults
 backoff                 full-jitter exponential, 0.5 s → 30 s
 ``Retry-After``         numeric seconds *and* HTTP-date, capped at 300 s
-outage breaker          3 consecutive transport failures → ``network_unavailable``
+outage breaker          3 consecutive transport failures across ≥2 distinct
+                        domains → ``network_unavailable`` (one slow host is
+                        per-host backoff, not a global abort)
 ======================  =====================================================
 
 Every class here is injectable (clock, sleeper, RNG), so tests assert bounded
@@ -173,6 +175,16 @@ class FetchPolicy:
     timeout_requeue_s: float = 1800.0
     not_found_recheck_s: float = 90 * 86400.0
     max_frontier_backoff_s: float = 1800.0
+    #: Outage breaker. A *global* "the network is down" abort must require
+    #: failures across at least ``outage_min_hosts`` distinct registrable
+    #: domains within ``outage_window_s`` seconds, not one slow/unreachable
+    #: host. A single host's connect_timeouts are handled by per-host
+    #: backoff/quarantine (fmd.fetch.politeness), never by aborting the stage.
+    #: ``outage_min_hosts=1`` restores the historical single-host behaviour
+    #: (used by the LLM router, where one dead endpoint *is* the outage).
+    outage_threshold: int = 3
+    outage_min_hosts: int = 2
+    outage_window_s: float = 120.0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "host_timeouts", dict(self.host_timeouts or {}))
@@ -242,6 +254,15 @@ def fetch_policy_from_mapping(value: Any) -> FetchPolicy:
     }
     curl = tiers.get("curl_cffi")
     curl_read = curl.get("read") if isinstance(curl, Mapping) else raw.get("curl_timeout_s")
+    outage = raw.get("outage") if isinstance(raw.get("outage"), Mapping) else {}
+    try:
+        outage_threshold = max(1, int(outage.get("threshold", 3)))
+    except (TypeError, ValueError):
+        outage_threshold = 3
+    try:
+        outage_min_hosts = max(1, int(outage.get("min_hosts", 2)))
+    except (TypeError, ValueError):
+        outage_min_hosts = 2
     return FetchPolicy(
         timeouts=default,
         robots_timeouts=robots,
@@ -255,6 +276,9 @@ def fetch_policy_from_mapping(value: Any) -> FetchPolicy:
         timeout_requeue_s=_positive(raw.get("timeout_requeue_s"), 1800.0),
         not_found_recheck_s=_positive(raw.get("not_found_recheck_days"), 90) * 86400.0,
         max_frontier_backoff_s=_positive(raw.get("max_frontier_backoff_s"), 1800.0),
+        outage_threshold=outage_threshold,
+        outage_min_hosts=outage_min_hosts,
+        outage_window_s=_positive(outage.get("window_s"), 120.0),
     )
 
 
@@ -429,20 +453,28 @@ class NetworkGuard:
     """Run-level outage breaker.
 
     Counts consecutive *network* faults (DNS, connect timeout, unreachable).
-    Three in a row within the window means the link is gone: every subsequent
-    call raises :class:`NetworkUnavailable` until an explicit ``reset()``.
+    The breaker only trips when failures span at least ``min_hosts`` distinct
+    targets (registrable domains, when the caller groups them that way) within
+    the window: a single slow or unreachable host is a *host* problem, handled
+    by per-host backoff/quarantine, not a global outage. Requiring several
+    distinct hosts keeps a genuine link-down (which fails on every host) a fast
+    stage abort while one dead host no longer aborts the whole run.
+
     A successful response clears the streak, so one flaky host cannot abort a
-    run while other hosts still answer.
+    run while other hosts still answer. ``min_hosts=1`` restores the historical
+    single-host behaviour (the LLM router's one-endpoint case).
     """
 
     def __init__(
         self,
         *,
         threshold: int = 3,
+        min_hosts: int = 1,
         window_s: float = 120.0,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.threshold = max(1, threshold)
+        self.min_hosts = max(1, min_hosts)
         self.window_s = window_s
         self._clock = clock
         self._events: list[tuple[float, str, str]] = []
@@ -467,12 +499,17 @@ class NetworkGuard:
         self._events.append((now, target, fault.kind))
         if len(self._events) < self.threshold:
             return
-        self.tripped = True
-        hosts = sorted({target for _, target, _ in self._events})
+        hosts = sorted({event_target for _, event_target, _ in self._events})
+        # A single host (or fewer than ``min_hosts`` distinct hosts) is a host
+        # problem, not a global outage: leave it to per-host backoff/quarantine.
+        if len(hosts) < self.min_hosts:
+            return
         kinds = sorted({kind for _, _, kind in self._events})
+        self.tripped = True
         self.reason = (
             f"{self.threshold} consecutive transport failures ({', '.join(kinds)}) "
-            f"across {', '.join(hosts[:5])}. The network is down; aborting this stage "
+            f"across {len(hosts)} distinct domains ({', '.join(hosts[:5])}). "
+            "The network is down; aborting this stage "
             "instead of failing every remaining item. Retry the run when the link is back."
         )
 
@@ -482,7 +519,27 @@ class NetworkGuard:
         self.reason = None
 
     def state(self) -> dict[str, Any]:
-        return {"tripped": self.tripped, "failures": len(self._events), "reason": self.reason}
+        return {
+            "tripped": self.tripped,
+            "failures": len(self._events),
+            "distinct_hosts": len({target for _, target, _ in self._events}),
+            "reason": self.reason,
+        }
+
+
+def build_guard(policy: FetchPolicy | None = None) -> NetworkGuard:
+    """Build the run-level outage breaker from the registry fetch policy.
+
+    The fetch ladder shares one guard across every tier; the LLM router keeps
+    its own single-endpoint guard (``min_hosts=1``). All thresholds are
+    registry data (``config/acquire.yaml`` ``web_politeness.fetch.outage``).
+    """
+    resolved = policy or get_fetch_policy()
+    return NetworkGuard(
+        threshold=resolved.outage_threshold,
+        min_hosts=resolved.outage_min_hosts,
+        window_s=resolved.outage_window_s,
+    )
 
 
 def make_client(
@@ -543,6 +600,7 @@ def request_with_retries(
     rng: Callable[[], float] = random.random,
     clock: Callable[[], float] = time.monotonic,
     timeouts: Timeouts | None = None,
+    target: str | None = None,
 ) -> httpx.Response:
     """Issue one request, retrying only transient faults.
 
@@ -550,13 +608,15 @@ def request_with_retries(
     :class:`NetworkUnavailable` when the outage breaker trips. ``MockTransport``
     tests inject ``sleep`` so elapsed time stays bounded. A per-request
     ``timeouts`` override is how robots.txt and per-host tiers bound the wait
-    without rebuilding the pooled client.
+    without rebuilding the pooled client. ``target`` is the host identity the
+    breaker groups failures by (the registrable domain, when known); it defaults
+    to the URL hostname.
     """
     if guard is not None:
         guard.check()
     per_request = timeouts.as_httpx() if timeouts is not None else None
     statuses = frozenset(retry_statuses)
-    target = urlsplit(url).hostname or url
+    target = target or urlsplit(url).hostname or url
     attempts = max(1, retry.max_attempts)
     last_exc: BaseException | None = None
     for attempt in range(1, attempts + 1):

@@ -27,12 +27,15 @@ from fmd.fetch.robots import RobotsCache
 from fmd.fetch.types import FetchRequest
 from fmd.net.policy import (
     BrowserPolicy,
+    NetworkFault,
     NetworkGuard,
     NetworkUnavailable,
     RetryPolicy,
     Timeouts,
+    build_guard,
     classify_browser_error,
     classify_exception,
+    fetch_policy_from_mapping,
     make_client,
     parse_retry_after,
     request_with_retries,
@@ -393,6 +396,109 @@ def test_ladder_aborts_on_outage_instead_of_per_item_failures() -> None:
     with pytest.raises(NetworkUnavailable):
         ladder.fetch("https://c.example/page")
     assert calls["n"] == 2
+
+
+def test_single_host_timeouts_do_not_trip_the_breaker() -> None:
+    """A single slow/unreachable host must never look like a global outage."""
+
+    guard = NetworkGuard(threshold=3, min_hosts=2)
+    fault = NetworkFault("connect_timeout", "connect_timeout", True, "connect timed out")
+    for _ in range(6):
+        guard.record_failure("du.ac.in", fault)
+
+    assert guard.state()["tripped"] is False
+    assert guard.state()["distinct_hosts"] == 1
+    # The breaker is still armed, not silently disabled.
+    guard.check()
+
+
+def test_multi_host_timeouts_trip_the_breaker() -> None:
+    """Failures across >= min_hosts distinct domains still fast-abort."""
+
+    guard = NetworkGuard(threshold=3, min_hosts=2)
+    fault = NetworkFault("connect_timeout", "connect_timeout", True, "connect timed out")
+    guard.record_failure("a.example", fault)
+    guard.record_failure("a.example", fault)
+    assert guard.state()["tripped"] is False  # only one host so far
+    guard.record_failure("b.example", fault)  # 3 events, 2 distinct hosts
+
+    assert guard.state()["tripped"] is True
+    with pytest.raises(NetworkUnavailable) as excinfo:
+        guard.check()
+    assert "network_unavailable" in str(excinfo.value)
+    assert "2 distinct domains" in (guard.reason or "")
+
+
+def test_success_resets_the_outage_streak() -> None:
+    """Any successful fetch clears the streak before it can trip."""
+
+    guard = NetworkGuard(threshold=3, min_hosts=2)
+    fault = NetworkFault("connect_timeout", "connect_timeout", True, "connect timed out")
+    guard.record_failure("a.example", fault)
+    guard.record_failure("b.example", fault)
+    guard.record_success()  # a 2xx on any host proves the link is up
+    assert guard.state()["failures"] == 0
+
+    guard.record_failure("a.example", fault)
+    guard.record_failure("b.example", fault)
+    assert guard.state()["tripped"] is False  # only 2 events since the reset
+
+
+def test_single_slow_host_does_not_abort_the_ladder() -> None:
+    """One dead host gets per-host backoff; other hosts still fetch normally."""
+
+    clock = Clock()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "naac.du.ac.in" in str(request.url):
+            return _connect_timeout_handler(request)
+        return httpx.Response(200, text="ok")
+
+    tier = HttpxFetcher(
+        transport=httpx.MockTransport(handler),
+        retry=RetryPolicy(max_attempts=1),
+        sleeper=RecordingSleeper(),
+    )
+    ladder = FetchLadder(
+        fetchers=[tier],
+        robots=RobotsCache(fetch=lambda url: (404, ""), clock=clock),
+        politeness=PolitenessManager(clock=clock, jitter=0.0),
+        clock=clock,
+        sleeper=lambda seconds: clock.advance(seconds),
+        guard=NetworkGuard(threshold=3, min_hosts=2),
+    )
+
+    # Repeated connect_timeouts to one host never abort the stage.
+    for _ in range(4):
+        result = ladder.fetch("https://naac.du.ac.in/page")
+        assert result.status == 0
+        assert result.error is not None and result.error.startswith("connect_timeout")
+
+    # A different host is still fetched successfully afterwards.
+    other = ladder.fetch("https://ncahp.example.org/page")
+    assert other.ok
+    assert other.status == 200
+
+    # The dead host was backed off (per-host mechanism), not globally aborted.
+    assert ladder.politeness._backoff_remaining("du.ac.in") > 0
+    assert ladder.guard.state()["tripped"] is False
+
+
+def test_build_guard_reads_registry_outage_block() -> None:
+    """Thresholds come from config, not code (invariant 7)."""
+
+    policy = fetch_policy_from_mapping(
+        {"outage": {"threshold": 4, "min_hosts": 3, "window_s": 90}}
+    )
+    guard = build_guard(policy)
+    assert guard.threshold == 4
+    assert guard.min_hosts == 3
+    assert guard.window_s == 90
+
+    # Sensible defaults when the block is absent.
+    default_guard = build_guard(fetch_policy_from_mapping({}))
+    assert default_guard.threshold == 3
+    assert default_guard.min_hosts == 2
 
 
 def test_adaptive_backoff_is_per_host_and_capped() -> None:

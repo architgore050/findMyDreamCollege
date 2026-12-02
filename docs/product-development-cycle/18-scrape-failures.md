@@ -57,7 +57,7 @@ gap stays visible instead of inventing an attribution.
 | `dns_failure`, `connect_timeout`, `connection_error`, `tls_error`, … | transport faults (full table: `13-network-robustness.md`) | flaky link or dead host; retry on a better connection |
 | `all_tiers_blocked` | 403/429/503 from every tier | the site is fighting us; do not hammer it |
 | `domain_quarantined` | politeness quarantine after timeouts | we caused the outage window; wait |
-| `status_0`, `NetworkUnavailable`, `TierUnavailable` | no HTTP answer / stage abort | run-level problems, not site-level ones |
+| `status_0`, `NetworkUnavailable`, `TierUnavailable` | no HTTP answer / stage abort | run-level problems, not site-level ones. `NetworkUnavailable` now fires only when transport failures span ≥2 distinct registrable domains (single-host timeouts are per-host backoff, see `13-network-robustness.md` §1) |
 
 ## 4. Reading the log
 

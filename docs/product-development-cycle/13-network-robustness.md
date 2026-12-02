@@ -24,7 +24,7 @@ HTTP/1.1 when the optional `h2` package is absent).
 | attempts | **3 total** (2 retries) | transient-only; the fetch ladder adds its own 3 tiers |
 | backoff | full jitter, 0.5 s → 30 s | decorrelates parallel retries after an outage |
 | `Retry-After` | honoured, numeric **and** HTTP-date, capped 300 s | a wrong header cannot park a run |
-| outage breaker | **3 consecutive** DNS/connect failures → `network_unavailable` | abort the stage, never fail item-by-item for minutes |
+| outage breaker | **3 consecutive** DNS/connect failures across **≥2 distinct registrable domains** → `network_unavailable` | abort the stage only on a multi-host outage; one slow host is per-host backoff, never a global abort |
 | HTTP/2 | enabled when `h2` is installed | fewer connections on a lossy link |
 
 `request_with_retries()` is the only retry loop. It retries
@@ -52,9 +52,21 @@ Reason strings are what stages record and what users see.
 
 **DNS fail-fast fix.** `dns_failure` is non-retryable and counts toward the
 breaker. A host that cannot resolve costs one connect timeout (≤4 s) once, and
-three such failures abort the stage with `network_unavailable`. Previously each
-host paid a fresh 8 s connect budget and every URL retried the same dead
-lookup.
+three such failures *across at least two distinct registrable domains* abort the
+stage with `network_unavailable`. Previously each host paid a fresh 8 s connect
+budget and every URL retried the same dead lookup.
+
+**Single-host isolation (2026-12-02).** The breaker is scoped to *distinct
+registrable domains*, not raw event count: `threshold` (default 3) consecutive
+transport failures within `window_s` (default 120 s) trip it only when they span
+at least `min_hosts` (default 2) distinct domains. A single slow/unreachable host
+(e.g. one institution whose server just woke from sleep) produces repeated
+`connect_timeout`s that are handled by the existing per-host backoff/quarantine
+(`fmd.fetch.politeness`), so the stage keeps planning and fetching other sources.
+A genuine link-down fails on *every* host and still fast-aborts. All three numbers
+live in `config/acquire.yaml` `web_politeness.fetch.outage`; `min_hosts: 1`
+restores the historical single-host behaviour (the LLM router keeps its own
+single-endpoint guard). Any successful fetch clears the streak.
 
 ## 3. Inventory (16 outbound paths)
 

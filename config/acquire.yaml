@@ -416,6 +416,15 @@ web_politeness:
     not_found_recheck_days: 90
     # Ceiling on frontier exponential backoff (was unbounded 60·2^n).
     max_frontier_backoff_s: 1800
+    # Outage breaker. A *global* "the network is down" abort must span several
+    # distinct registrable domains, not one slow/unreachable host: a single
+    # host's connect_timeouts are handled by per-host backoff/quarantine
+    # (web_politeness + fmd.fetch.politeness), never by aborting the stage.
+    # `threshold` consecutive transport failures within `window_s` trip it only
+    # when they cover at least `min_hosts` distinct domains. A genuine link-down
+    # fails on every host and still fast-aborts. Set min_hosts: 1 to restore the
+    # historical single-host behaviour.
+    outage: {threshold: 3, min_hosts: 2, window_s: 120}
     # Optional per-host overrides (hostname or eTLD+1 suffix). Verified slow
     # hosts only; add with a dated reason, never to raise concurrency.
     hosts: {}

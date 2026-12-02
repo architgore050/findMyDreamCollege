@@ -32,6 +32,7 @@ from fmd.fetch.politeness import (
     PolitenessManager,
     SystemClock,
     parse_retry_after,
+    registrable_domain,
 )
 from fmd.fetch.robots import RobotsCache
 from fmd.fetch.types import (
@@ -48,6 +49,7 @@ from fmd.net.policy import (
     NetworkUnavailable,
     RetryPolicy,
     Timeouts,
+    build_guard,
     classify_exception,
     get_fetch_policy,
     make_client,
@@ -62,6 +64,24 @@ TIER_MCP_BROWSER = "playwright_mcp"
 TIER_FIRECRAWL_LOCAL = "firecrawl_local"
 TIER_QUARANTINE = "quarantine"
 TIER_ROBOTS = "robots"
+
+
+def _guard_target(url: str) -> str:
+    """The host identity the outage breaker groups failures by.
+
+    The registrable domain (eTLD+1) so two subdomains of one institution count
+    as a single host; the bare hostname when the crawl extra (tldextract) is
+    absent. Never raises: a bad URL degrades to its hostname.
+    """
+    try:
+        domain = registrable_domain(url)
+        if domain:
+            return domain
+    except Exception:  # noqa: BLE001 - tldextract missing or a malformed URL
+        pass
+    from urllib.parse import urlsplit
+
+    return (urlsplit(url).hostname or url).lower()
 
 
 def _lower_headers(headers) -> dict[str, str]:
@@ -201,6 +221,7 @@ class HttpxFetcher:
             guard=self.guard,
             sleep=self._sleeper,
             timeouts=timeouts,
+            target=_guard_target(request.url),
         )
         return FetchResult(
             url=request.url,
@@ -234,22 +255,27 @@ class CurlCffiFetcher:
         self.timeout = get_fetch_policy().curl_timeout if timeout is None else timeout
         self.guard = guard
 
-    def _guard_failure(self, exc: BaseException) -> None:
-        """Map a curl_cffi transport error onto the shared outage taxonomy."""
+    def _guard_failure(self, url: str, exc: BaseException) -> None:
+        """Map a curl_cffi transport error onto the shared outage taxonomy.
+
+        Failures are attributed to the request's registrable domain (not the
+        tier name), so the breaker's distinct-host rule counts real hosts.
+        """
         if self.guard is None:
             return
+        target = _guard_target(url)
         text = str(exc).lower()
         if "name or service not known" in text or "could not resolve" in text:
             self.guard.record_failure(
-                "curl_cffi", NetworkFault("dns_failure", "dns_failure", False, str(exc))
+                target, NetworkFault("dns_failure", "dns_failure", False, str(exc))
             )
         elif "timed out" in text or "timeout" in text:
             self.guard.record_failure(
-                "curl_cffi", NetworkFault("connect_timeout", "connect_timeout", True, str(exc))
+                target, NetworkFault("connect_timeout", "connect_timeout", True, str(exc))
             )
         elif "network is unreachable" in text:
             self.guard.record_failure(
-                "curl_cffi",
+                target,
                 NetworkFault("network_unreachable", "network_unavailable", True, str(exc)),
             )
 
@@ -280,7 +306,7 @@ class CurlCffiFetcher:
                 allow_redirects=True,
             )
         except Exception as exc:
-            self._guard_failure(exc)
+            self._guard_failure(request.url, exc)
             raise
         if self.guard is not None:
             self.guard.record_success()
@@ -341,9 +367,11 @@ class FetchLadder:
         self.fetchers = list(fetchers) if fetchers is not None else default_fetchers()
         self.clock = clock or SystemClock()
         self.politeness = politeness or PolitenessManager(clock=self.clock)
-        # One breaker for the whole ladder: three DNS/connect failures in a row
-        # abort the stage instead of grinding through every URL and tier.
-        self.guard = guard or NetworkGuard()
+        # One breaker for the whole ladder. A *global* outage abort requires
+        # failures across several distinct registrable domains (registry:
+        # web_politeness.fetch.outage); one slow host is left to per-host
+        # backoff/quarantine instead of aborting the stage.
+        self.guard = guard or build_guard()
         _attach_guard(self.fetchers, self.guard)
         # robots.txt uses the same truthful UA and the same tier ladder, so a
         # 403 (UA/appearance block) escalates instead of being read as a
