@@ -23,7 +23,7 @@ from typing import Any
 
 from fmd.orchestrate.pipeline import build_plan
 from fmd.orchestrate.pipeline_config import PipelineConfig
-from fmd.orchestrate.pipeline_insights import EFFECTIVE_COUNT_KEYS, analyse_run
+from fmd.orchestrate.pipeline_insights import CRAWL_STAGE, EFFECTIVE_COUNT_KEYS, analyse_run
 
 DEFAULT_PYTEST_TIMEOUT_S = 300
 _TAIL_CHARS = 2000
@@ -178,8 +178,15 @@ def check_real_work(
             effective = (
                 sum(int(counts[name]) for name in effective_keys) if effective_keys else None
             )
-        if effective == 0:
-            problems.append("zero effective work (already_done/no_due only)")
+        if stage_id == CRAWL_STAGE:
+            # Crawl has a real double-fetch case: effective work is the signal.
+            if effective == 0:
+                problems.append("zero effective work (already_done/no_due only)")
+        else:
+            # Non-crawl stages record no crawl counters, so `effective` is always
+            # 0 for them; judge zero work on the stage's own count_key value.
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and value == 0:
+                problems.append(f"zero work ({key}={value})")
         if record.get("ok") is False:
             problems.append(f"stage failed: {record.get('reason') or 'child_nonzero'}")
         ok = not problems

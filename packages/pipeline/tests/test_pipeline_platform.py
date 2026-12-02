@@ -47,6 +47,10 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 FIXTURE_RUN = Path(__file__).resolve().parent / "fixtures" / "pipeline_run"
 FIXTURE_ZERO_WORK = Path(__file__).resolve().parent / "fixtures" / "pipeline_run_zero_work"
 FIXTURE_NETWORK = Path(__file__).resolve().parent / "fixtures" / "pipeline_run_network"
+FIXTURE_ACQUIRE_OK = Path(__file__).resolve().parent / "fixtures" / "pipeline_run_acquire_ok"
+FIXTURE_ACQUIRE_ZERO = (
+    Path(__file__).resolve().parent / "fixtures" / "pipeline_run_acquire_zero"
+)
 SECRET = "sk-should-never-reach-a-child"
 
 
@@ -659,6 +663,24 @@ def test_insights_zero_work_finding_and_p1_recommendation():
     assert "zero effective work" in p1[0] and "'crawl'" in p1[0]
 
 
+def test_insights_non_crawl_stage_with_items_out_is_not_zero_work():
+    """acquire parsed=10/converted=6/selected=10 is real work, not a no-op."""
+    report = analyse_run(FIXTURE_ACQUIRE_OK)
+    assert report["findings"]["zero_work"] is False
+    assert not any(text.startswith("P1: zero") for text in report["recommendations"])
+
+
+def test_insights_non_crawl_zero_items_out_is_zero_work():
+    """A non-crawl stage whose count_key items_out is 0 is a no-op finding."""
+    report = analyse_run(FIXTURE_ACQUIRE_ZERO)
+    assert report["findings"]["zero_work"] is True
+    p1 = [text for text in report["recommendations"] if text.startswith("P1: zero")]
+    assert len(p1) == 1
+    # The crawl stage did real work; only acquire is the no-op.
+    assert "'acquire'" in p1[0] and "count_key" in p1[0]
+    assert "'crawl'" not in p1[0]
+
+
 def test_insights_cli_fail_on_zero_work(config_dir: Path, capsys, monkeypatch):
     monkeypatch.setattr("fmd.orchestrate.pipeline_config.resolve_config_dir", lambda _: config_dir)
     code = main(
@@ -793,6 +815,22 @@ def test_gates_real_work_fails_on_zero_effective_work(config_dir: Path):
     passed = run_gates(config, ["crawl"], mode="real-work", events_path=FIXTURE_RUN)
     assert passed.ok is True
     assert "fetched=30" in passed.results[0].detail
+
+
+def test_gates_real_work_accepts_non_crawl_stage_with_items_out(config_dir: Path):
+    """acquire parsed=10 passes real-work even though it has no crawl counters."""
+    config = _config(config_dir)
+    passed = run_gates(config, ["acquire"], mode="real-work", events_path=FIXTURE_ACQUIRE_OK)
+    assert passed.ok is True
+    assert "parsed=10" in passed.results[0].detail
+
+
+def test_gates_real_work_fails_on_non_crawl_zero_items_out(config_dir: Path):
+    """acquire parsed=0 fails real-work on its own count_key, not `effective`."""
+    config = _config(config_dir)
+    failed = run_gates(config, ["acquire"], mode="real-work", events_path=FIXTURE_ACQUIRE_ZERO)
+    assert failed.ok is False
+    assert "zero work (parsed=0)" in failed.results[0].detail
 
 
 def test_script_wrapper_is_offline(tmp_path: Path):

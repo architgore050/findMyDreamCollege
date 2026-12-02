@@ -86,7 +86,9 @@ Every stage has a complete gate entry; all numbers and test ids live in the
 registry. `fmd pipeline gates` is a pure runner: `--dry-run` asserts plans
 without starting a stage, `--pytest` runs only the configured node ids, and
 `--real-work` reads `events.ndjson` through `analyse_run` and fails on UNKNOWN
-counts, out-of-bounds counts, failed stages and `zero_effective_work`. A real
+counts, out-of-bounds counts, failed stages and zero work. Zero work is
+stage-aware: `crawl` fails on `zero_effective_work` (its double-fetch case),
+every other stage fails when its own `count_key` value is 0. A real
 run is an operator action, never part of `make test`.
 
 The child environment is an allowlist. Operational names (`DATABASE_URL`,
@@ -189,9 +191,13 @@ the prose is templated from those numbers. No network, GPU or model access.
 * **Restarts** — repeated stage ids in the run's chain (`len - len(set)`).
 * **Failures** — count, by reason, and the failed stages.
 * **Findings** — `failure`, `idle`, `timeout`, `bottleneck` (share ≥ 50 %) and
-  `zero_work` (a stage whose recorded effective count is zero: every ref was
-  already done or no URL was due). The command exits 0 unless a requested
-  `--fail-on` name is present; `--fail-on zero-work` catches a green no-op run.
+  `zero_work`. `zero_work` is stage-aware: `crawl` is a no-op when its recorded
+  effective count is zero (every ref was already done or no URL was due); every
+  other stage is a no-op when its own `count_key` items-out is 0 (a missing
+  items-out is UNKNOWN, never zero). This keeps a non-crawl stage that recorded
+  `parsed`/`extracted`/… > 0 from being reported as a false zero. The command
+  exits 0 unless a requested `--fail-on` name is present; `--fail-on zero-work`
+  catches a green no-op run.
 * **Recommendations** — prioritised P1 (child failure, idle gaps), P2
   (bottleneck, GPU idle), P3 (restarts), or a single OK line when there is
   nothing actionable.
@@ -224,8 +230,9 @@ No user-specific values in config or code; numbers computed from recorded
 events; UNKNOWN propagates as `null`; no paid APIs or keys; append-only event
 log and immutable manifest per run; no LLM call and no score emitted by the
 orchestrator. Queue bookkeeping (`already_done`, `no_due`) is never counted as
-work; a zero-effective-work run is a finding, not success. Gate thresholds are
-registry data, gate checks execute no stage in dry-run mode, and `make test`
+work; a zero-work run is a finding, not success (judged on `effective` for
+`crawl`, on the stage's own `count_key` items-out for every other stage). Gate
+thresholds are registry data, gate checks execute no stage in dry-run mode, and `make test`
 stays offline. A deviation from the brief is recorded in doc 05.
 
 ## 9. Scrape-yield counters in a run summary

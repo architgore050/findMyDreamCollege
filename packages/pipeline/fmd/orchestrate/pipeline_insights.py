@@ -24,6 +24,12 @@ IDLE_UTIL_THRESHOLD_PCT = 5.0
 BOTTLENECK_SHARE = 0.5
 #: Same definition as ``RunSummary.effective``: queue bookkeeping is not work.
 EFFECTIVE_COUNT_KEYS = ("fetched", "stored", "deduped", "not_modified", "rejected")
+#: The crawl stage has a real double-fetch case (every ref already done or no
+#: URL due still yields ``planned > 0``), so its "did real work" signal stays
+#: the effective-outcome count. Every other stage is judged on its own
+#: ``count_key`` items-out (parsed / extracted / …): a crawl-only definition
+#: would report a false zero for them because they record no crawl counters.
+CRAWL_STAGE = "crawl"
 
 
 class PipelineInsightsError(ValueError):
@@ -159,13 +165,25 @@ def _effective_count(counts: dict[str, Any]) -> int | None:
     return sum(int(counts[key]) for key in present)
 
 
+def _stage_zero_work(stage: dict[str, Any]) -> bool:
+    """True when a completed stage produced no real outcome (a green no-op).
+
+    Crawl keeps the effective-work definition (``_effective_count`` == 0). Every
+    other stage is judged on its own ``count_key`` items-out: ``items_out == 0``
+    is zero work. A missing ``items_out`` is UNKNOWN, never zero, so it is never
+    reported as a no-op.
+    """
+    if str(stage.get("stage") or "") == CRAWL_STAGE:
+        return _effective_count(stage.get("counts") or {}) == 0
+    items_out = stage.get("items_out")
+    if isinstance(items_out, (int, float)) and not isinstance(items_out, bool):
+        return int(items_out) == 0
+    return False
+
+
 def _zero_work_stages(stages: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
     """Stages that completed with zero real outcomes (a green no-op run)."""
-    return [
-        stage
-        for stage in stages
-        if _effective_count(stage.get("counts") or {}) == 0
-    ]
+    return [stage for stage in stages if _stage_zero_work(stage)]
 
 
 def _idle_gaps(
@@ -264,12 +282,25 @@ def _recommendations(
 ) -> list[str]:
     out: list[str] = []
     if zero_work:
-        names = ", ".join(f"'{stage['stage']}'" for stage in zero_work)
-        out.append(
-            f"P1: zero effective work in {names} — every ref was already done "
-            "or no URL was due; a green exit is not progress. Discover new "
-            "sources before rerunning."
-        )
+        crawl_names = [
+            f"'{stage['stage']}'"
+            for stage in zero_work
+            if str(stage.get("stage") or "") == CRAWL_STAGE
+        ]
+        other = [stage for stage in zero_work if str(stage.get("stage") or "") != CRAWL_STAGE]
+        if crawl_names:
+            out.append(
+                f"P1: zero effective work in {', '.join(crawl_names)} — every ref "
+                "was already done or no URL was due; a green exit is not progress. "
+                "Discover new sources before rerunning."
+            )
+        if other:
+            names = ", ".join(f"'{stage['stage']}'" for stage in other)
+            out.append(
+                f"P1: zero work in {names} — the stage's own count_key items_out "
+                "was 0; inspect the empty input rather than reading the green exit "
+                "as progress."
+            )
     if failures["count"]:
         first = failures["stages"][0]
         out.append(
