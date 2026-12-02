@@ -481,11 +481,16 @@ def test_acquire_emits_per_document_progress_lines(tmp_path) -> None:
     )
 
     assert lines, "progress lines must be emitted per document"
-    line = lines[0]
-    assert line.startswith("[acquire] doc=")
+    started = [line for line in lines if "status=started" in line]
+    done = [line for line in lines if "status=started" not in line]
+    assert started, "a started line must be emitted before conversion"
+    assert done, "a completion line must be emitted after conversion"
+    assert all(line.startswith("[acquire] doc=") for line in lines)
+    line = done[0]
     assert "pages=3" in line
     assert "cache_hit=False" in line
     assert "seconds=" in line
+    assert "status=started" in started[0]
     assert not {"stop", "start", "wait_ready"} & set(stage_events)  # unphased: no server
 
 

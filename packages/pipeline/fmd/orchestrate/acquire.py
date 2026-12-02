@@ -208,6 +208,7 @@ class AcquisitionStage:
             if dry_run:
                 self._record_plan(summary, item)
                 continue
+            self._progress_started(item)
             started = time.perf_counter()
             outcome = self._acquire_one(item, summary, data_for=data_for)
             seconds = time.perf_counter() - started
@@ -225,6 +226,23 @@ class AcquisitionStage:
         summary.metadata["device"] = self.device or _current_device()
         summary.metadata["pages_budget"] = pages_budget
         summary.metadata["zero_llm_calls"] = True
+
+    def _progress_started(self, item: AcquisitionItem) -> None:
+        """One flushed line before a document converts, so long work is visible.
+
+        The line carries ``status=started`` and no output count — it signals
+        activity, not completion. Without it a single slow PDF (e.g. a 182-page
+        scan at 4.4 s/page) looks like an idle gap in the run log and insights.
+        """
+        if self.progress_sink is None:
+            return
+        with contextlib.suppress(Exception):  # progress must never fail the doc
+            self.progress_sink(
+                f"[acquire] doc={item.document_id} "
+                f"pages={item.pages if item.pages is not None else '-'} "
+                f"device={self.device or _current_device() or 'cpu'} seconds=0.0 "
+                f"cache_hit={item.cache_hit} status=started"
+            )
 
     def _progress(
         self,

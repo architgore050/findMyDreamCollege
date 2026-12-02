@@ -162,24 +162,24 @@ def test_device_defaults_to_cpu_from_the_registry() -> None:
     assert settings.min_free_vram_gib >= 1.5  # onnxruntime CUDA needs ~1.5–2 GiB
 
 
-def test_cuda_without_provider_falls_back_to_cpu_with_reason(
-    monkeypatch, tmp_path
-) -> None:
+def test_cuda_without_provider_is_a_hard_failure(monkeypatch, tmp_path) -> None:
+    """Invariant 11: no silent CUDA→CPU downgrade — the stage halts visibly."""
     monkeypatch.setattr(
         "fmd.acquire.rapidocr_backend._onnx_providers", lambda: ["CPUExecutionProvider"]
     )
     backend = RapidOCRBackend(_settings(tmp_path, models_root=None, device="cuda"))
-    device, reason = backend.resolve_device()
-    assert (device, reason) == ("cpu", CUDA_UNAVAILABLE_NO_PROVIDER)
+    with pytest.raises(AcquisitionFailed) as excinfo:
+        backend.resolve_device()
+    assert CUDA_UNAVAILABLE_NO_PROVIDER in str(excinfo.value)
+    assert "no silent CPU fallback" in str(excinfo.value)
 
 
-def test_cuda_below_vram_floor_falls_back_to_cpu_with_recorded_reason(
-    monkeypatch, tmp_path
-) -> None:
-    """cuda is opt-in and never crashes a run: below the floor it records why.
+def test_cuda_below_vram_floor_is_a_hard_failure(monkeypatch, tmp_path) -> None:
+    """cuda is opt-in and must run: a starved card fails, it does not fall back.
 
     Measured host fact: with llama-server resident only ~688 MiB is free, far
-    under the 2.0 GiB floor — the CUDA path fails by name and CPU answers.
+    under the 2.0 GiB floor — the request is refused by name, not quietly
+    answered on CPU.
     """
     monkeypatch.setattr(
         "fmd.acquire.rapidocr_backend._onnx_providers",
@@ -191,13 +191,11 @@ def test_cuda_below_vram_floor_falls_back_to_cpu_with_recorded_reason(
         vram_probe=lambda: 0.67,  # measured free VRAM with the LLM server resident
     )
     _render(monkeypatch, _image())
-    payload = backend.extract(b"pdf")
-
-    assert backend.device == "cpu"
-    assert backend.device_reason == CUDA_UNAVAILABLE_VRAM
-    assert payload["device"] == "cpu"
-    assert payload["device_reason"] == CUDA_UNAVAILABLE_VRAM
-    assert payload["engine_meta"]["device_reason"] == CUDA_UNAVAILABLE_VRAM
+    with pytest.raises(AcquisitionFailed) as excinfo:
+        backend.extract(b"pdf")
+    assert CUDA_UNAVAILABLE_VRAM in str(excinfo.value)
+    assert backend.device == "cuda"  # never downgraded
+    assert backend.device_reason is None
 
 
 def test_cuda_with_free_vram_is_honoured(monkeypatch, tmp_path) -> None:
@@ -221,6 +219,15 @@ def test_cuda_with_free_vram_is_honoured(monkeypatch, tmp_path) -> None:
     assert backend.device_reason is None
     assert seen["device"] == "cuda"
     assert payload["engine_meta"]["device"] == "cuda"
+
+
+def test_explicit_cpu_is_legitimate_even_without_a_cuda_provider(monkeypatch, tmp_path) -> None:
+    """An explicitly configured CPU device is the ideal, not a fallback."""
+    monkeypatch.setattr(
+        "fmd.acquire.rapidocr_backend._onnx_providers", lambda: ["CPUExecutionProvider"]
+    )
+    backend = RapidOCRBackend(_settings(tmp_path, models_root=None, device="cpu"))
+    assert backend.resolve_device() == ("cpu", None)
 
 
 def test_invalid_device_is_a_named_failure(tmp_path) -> None:

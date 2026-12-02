@@ -381,6 +381,56 @@ def test_progress_parser_reads_real_counts_only():
     assert acc.items_out() == 9
 
 
+def test_started_acquire_line_is_activity_not_output():
+    started = parse_progress_line(
+        "[acquire] doc=1147 pages=182 device=cpu seconds=0.0 "
+        "cache_hit=False status=started"
+    )
+    assert started is not None and started.source == "acquire_started"
+    assert started.counts == {}
+    done = parse_progress_line(
+        "[acquire] doc=1147 pages=182 device=cpu seconds=798.4 "
+        "cache_hit=False status=converted_or_cached"
+    )
+    assert done is not None and done.counts == {"documents": 1}
+
+    acc = ProgressAccumulator("parsed")
+    first = acc.observe(
+        "[acquire] doc=1147 pages=182 device=cpu seconds=0.0 "
+        "cache_hit=False status=started"
+    )
+    assert first is not None and first.counts == {}
+    assert acc.counts == {}  # a started doc is not a completed output
+    assert acc.items_out() is None
+    acc.observe(
+        "[acquire] doc=1147 pages=182 device=cpu seconds=798.4 "
+        "cache_hit=False status=converted_or_cached"
+    )
+    assert acc.counts["documents"] == 1
+
+
+def test_in_flight_started_line_suppresses_false_idle_gap():
+    from fmd.orchestrate.pipeline_insights import _idle_gaps
+
+    stages = [{"stage": "acquire", "duration_s": 800.0}]
+    in_flight = [
+        {"event": "stage.progress", "stage": "acquire", "elapsed_s": 3.0,
+         "raw": "[acquire] doc=1 status=started"},
+        {"event": "stage.progress", "stage": "acquire", "elapsed_s": 798.0,
+         "raw": "[acquire] doc=1 status=converted_or_cached"},
+    ]
+    assert _idle_gaps(stages, events=in_flight, threshold_s=60.0) == []
+
+    idle = [
+        {"event": "stage.progress", "stage": "acquire", "elapsed_s": 3.0,
+         "raw": "[acquire] doc=1 status=converted_or_cached"},
+        {"event": "stage.progress", "stage": "acquire", "elapsed_s": 798.0,
+         "raw": "[acquire] doc=2 status=converted_or_cached"},
+    ]
+    gaps = _idle_gaps(stages, events=idle, threshold_s=60.0)
+    assert gaps and gaps[0]["gap_s"] == 795.0
+
+
 # ------------------------------------------------------------- orchestration run
 
 
@@ -831,6 +881,26 @@ def test_gates_real_work_fails_on_non_crawl_zero_items_out(config_dir: Path):
     failed = run_gates(config, ["acquire"], mode="real-work", events_path=FIXTURE_ACQUIRE_ZERO)
     assert failed.ok is False
     assert "zero work (parsed=0)" in failed.results[0].detail
+
+
+def test_resource_sampler_follows_stage_child_pid(config_dir: Path, tmp_path: Path):
+    """The CPU probe must read the child doing the work, not the parked parent."""
+    seen: list[int | None] = []
+
+    def proc(pid: int | None) -> dict[str, float]:
+        seen.append(pid)
+        return {"cpu_percent": 5.0}
+
+    runner = FakeRunner({"crawl": [("stdout", _summary("crawl", {"planned": 1}))]})
+    plan = _plan(config_dir, chain="crawl", limit=1, log_dir=tmp_path / "run")
+    result = run_pipeline(
+        _config(config_dir),
+        plan,
+        runner=runner,
+        resource_probes=(lambda: None, proc),
+    )
+    assert result.exit_code == 0
+    assert 4242 in seen  # FakeRunner's child pid, captured in pid_holder
 
 
 def test_script_wrapper_is_offline(tmp_path: Path):

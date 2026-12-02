@@ -121,7 +121,7 @@ Every event carries `ts` (ISO-8601 UTC), `seq` (monotonic), `run_id` and
 |---|---|
 | `run.start` | `git_sha`, `git_dirty`, `config_sha256`, `cli_argv`, `chain`, `limit`, `stage_limits`, `log_dir`, `env_allowlist`, `started_at`, `dry_run` |
 | `stage.start` | `stage`, `index`, `total`, `argv`, `timeout_s`, `categories`, `limit`, `count_key`, `items_in`, `started_at` |
-| `stage.progress` | `stage`, `source` (`json_counts`, `crawl_ref`, `adapter_progress` or `acquire_doc`), `counts`, `items_done`, `rate_per_s`, `elapsed_s`, `raw` |
+| `stage.progress` | `stage`, `source` (`json_counts`, `crawl_ref`, `adapter_progress`, `acquire_doc` or `acquire_started`), `counts`, `items_done`, `rate_per_s`, `elapsed_s`, `raw` |
 | `resource.sample` | `stage`, `elapsed_s`, `gpu_util_pct`, `vram_used_mib`, `power_draw_w`, `cpu_percent`, `rss_mib` |
 | `stage.end` | `stage`, `index`, `duration_s`, `counts`, `items_in`, `items_out`, `throughput_per_s`, `progress_events`, `returncode` |
 | `stage.failed` | as `stage.end`, plus `reason`, `detail`, `tail`, `signal` |
@@ -140,6 +140,16 @@ reserved for a genuine multi-host outage: the crawl's outage breaker only raises
 domains (`config/acquire.yaml` `web_politeness.fetch.outage`), so a single slow
 host no longer surfaces as a `network` stage failure (see
 `13-network-robustness.md` §1).
+
+Acquisition never silently downgrades a device (AGENTS.md invariant 11). When
+the T2 OCR device is requested as `cuda` but onnxruntime has no
+`CUDAExecutionProvider` (or the card is unmeasurably/insufficiently free), the
+backend raises `acquisition_failed:cuda_unavailable_*` instead of converting on
+CPU; the acquire child exits non-zero and the run halts. An explicitly
+configured `cpu` device remains the legitimate default. The acquire stage also
+emits a `[acquire] doc=... status=started` line before conversion; it signals
+activity only (never an output count) so a single slow PDF is visible as work,
+not an idle gap.
 
 Long network fetches are not a black box: an adapter that declares a
 `progress_sink` (currently `institution_site`) emits cumulative integer-only
@@ -179,7 +189,9 @@ the prose is templated from those numbers. No network, GPU or model access.
 * **Idle gaps** — for each stage, activity points are
   `[0, elapsed_s of each progress event, duration_s]`; any consecutive gap
   greater than `--idle-threshold` (default 60 s) is reported with stage,
-  from/to time and gap seconds. This is the exact `uv sync` failure mode.
+  from/to time and gap seconds. A gap that begins at an in-flight
+  `status=started` acquire line is a document still converting, not an idle
+  host, so it is not reported. This is the exact `uv sync` failure mode.
   `idle.fraction_of_run` is total gap seconds divided by run duration.
 * **Resources** — from `resource.sample`: GPU/CPU idle fraction is the share
   of samples below 5 % utilisation, computed only over samples that carry a

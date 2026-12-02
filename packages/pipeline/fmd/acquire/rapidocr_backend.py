@@ -23,9 +23,10 @@ Measured on the reference host (RTX 5080 Laptop, 16 GB):
   only ~688 MiB VRAM is free; onnxruntime CUDA needs ~1.5–2 GiB and OOMs.
   CPU measures 2.33 s/page (25.8 pages/min) — 200 pp ≈ 8 min.
 * ``device: cuda`` is opt-in for batch runs with the LLM server stopped. If
-  configured and the free VRAM is below the configured floor, the CUDA path
-  fails with a recorded ``cuda_unavailable_vram`` reason and the backend
-  falls back to CPU — the run is never crashed by a device preference.
+  configured and the CUDA provider is missing or the free VRAM is below the
+  configured floor, the run **fails hard** with ``acquisition_failed:<reason>``
+  — never a silent CPU downgrade (AGENTS.md invariant 11). An explicitly
+  configured CPU device is still the legitimate default.
 
 Defects are handled, not hidden (all recorded per page in ``engine_meta``):
 
@@ -279,24 +280,45 @@ class RapidOCRBackend:
     # ------------------------------------------------------------- device
 
     def resolve_device(self) -> tuple[str, str | None]:
-        """``(device, reason)`` with CPU fallback that never crashes a run.
+        """``(device, reason)``; a cuda request that cannot be honoured fails hard.
 
         ``cpu`` is the default (measured: 2.33 s/page; a resident LLM server
-        leaves ~688 MiB — onnxruntime CUDA OOMs there). ``cuda`` is opt-in:
-        when the CUDA execution provider is missing, or free VRAM is below the
-        configured floor, the reason is recorded and CPU answers instead.
+        leaves ~688 MiB — onnxruntime CUDA OOMs there). ``cuda`` is opt-in, and
+        when it is requested it must actually run: a missing CUDA provider, an
+        unmeasurable card, or free VRAM below the configured floor raises
+        ``acquisition_failed:<reason>``. There is no silent CPU downgrade
+        (AGENTS.md invariant 11) — surface the defect so it gets fixed. An
+        explicitly configured CPU device remains legitimate and returns
+        ``("cpu", None)``.
         """
         device = self.settings.device
         if device == "cpu" or device.startswith("cpu"):
             return "cpu", None
         providers = _onnx_providers()
         if "CUDAExecutionProvider" not in providers:
-            return "cpu", CUDA_UNAVAILABLE_NO_PROVIDER
+            raise AcquisitionFailed(
+                f"{ACQUISITION_FAILED_PREFIX}{CUDA_UNAVAILABLE_NO_PROVIDER}",
+                f"device {device!r} requested but onnxruntime reports no "
+                "CUDAExecutionProvider; install the CUDA onnxruntime build "
+                '(uv pip install "onnxruntime-gpu>=1.32") or set FMD_OCR_DEVICE=cpu '
+                "explicitly — no silent CPU fallback (invariant 11)",
+            )
         free = self._vram_probe()
         if free is None:
-            return "cpu", CUDA_PROBE_FAILED
+            raise AcquisitionFailed(
+                f"{ACQUISITION_FAILED_PREFIX}{CUDA_PROBE_FAILED}",
+                f"device {device!r} requested but free VRAM could not be measured "
+                "(nvidia-smi); fix the probe or set FMD_OCR_DEVICE=cpu explicitly "
+                "— no silent CPU fallback (invariant 11)",
+            )
         if free < self.settings.min_free_vram_gib:
-            return "cpu", CUDA_UNAVAILABLE_VRAM
+            raise AcquisitionFailed(
+                f"{ACQUISITION_FAILED_PREFIX}{CUDA_UNAVAILABLE_VRAM}",
+                f"device {device!r} requested but {free:.2f} GiB free < "
+                f"min_free_vram_gib {self.settings.min_free_vram_gib:g}; free the GPU "
+                "or set FMD_OCR_DEVICE=cpu explicitly — no silent CPU fallback "
+                "(invariant 11)",
+            )
         return device, None
 
     # ------------------------------------------------------------- models
@@ -356,13 +378,9 @@ class RapidOCRBackend:
 
     def extract(self, data: bytes) -> dict[str, Any]:
         """PDF bytes → the shared OCR payload with engine metadata."""
+        # Raises ``acquisition_failed:<reason>`` when a cuda request cannot be
+        # honoured — never a silent CPU downgrade (invariant 11).
         self.device, self.device_reason = self.resolve_device()
-        if self.device_reason:
-            logger.warning(
-                "rapidocr device=%s requested but %s — continuing on cpu (recorded)",
-                self.settings.device,
-                self.device_reason,
-            )
         models = self.resolve_models()
         runner = self._runner(models)
         pages = _render_pdf(data, dpi=self.settings.dpi, max_side_px=self.settings.max_side_px)

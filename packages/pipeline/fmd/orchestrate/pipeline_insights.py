@@ -189,22 +189,30 @@ def _zero_work_stages(stages: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
 def _idle_gaps(
     stages: Iterable[dict[str, Any]], *, events: Iterable[dict[str, Any]], threshold_s: float
 ) -> list[dict[str, Any]]:
-    """Gaps between real activity points, threshold inclusive-only above."""
-    elapsed_by_stage: dict[str, list[float]] = {}
+    """Gaps between real activity points, threshold inclusive-only above.
+
+    A gap that begins at an in-flight ``status=started`` progress line is a
+    document still being worked on, not an idle host, so it is not reported.
+    """
+    points_by_stage: dict[str, list[tuple[float, bool]]] = {}
     for event in events:
         if event.get("event") == "stage.progress" and event.get("elapsed_s") is not None:
-            elapsed_by_stage.setdefault(str(event.get("stage")), []).append(
-                float(event["elapsed_s"])
+            in_flight = "status=started" in str(event.get("raw") or "")
+            points_by_stage.setdefault(str(event.get("stage")), []).append(
+                (float(event["elapsed_s"]), in_flight)
             )
     gaps: list[dict[str, Any]] = []
     for stage in stages:
-        points = [0.0] + sorted(elapsed_by_stage.get(str(stage["stage"]), []))
+        points = [(0.0, False)]
+        points.extend(sorted(points_by_stage.get(str(stage["stage"]), [])))
         duration = stage.get("duration_s")
         if duration is not None:
-            points.append(float(duration))
-        for start, end in zip(points, points[1:], strict=False):
+            points.append((float(duration), False))
+        for (start, start_in_flight), (end, _end_in_flight) in zip(
+            points, points[1:], strict=False
+        ):
             gap = round(end - start, 3)
-            if gap > threshold_s:
+            if gap > threshold_s and not start_in_flight:
                 gaps.append(
                     {
                         "stage": stage["stage"],

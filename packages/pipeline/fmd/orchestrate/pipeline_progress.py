@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from typing import Any
 
 _DOC_LINE = re.compile(r"\[acquire\]\s+doc=(\S+)")
+_STARTED_MARKER = "status=started"
 _MAX_RAW_CHARS = 240
 
 
@@ -94,6 +95,12 @@ def parse_progress_line(line: str) -> ProgressUpdate | None:
                 )
         return None
     if _DOC_LINE.search(stripped):
+        if _STARTED_MARKER in stripped:
+            # Activity only: a document is being worked on, but nothing has
+            # completed. Counting it as output would fake progress.
+            return ProgressUpdate(
+                source="acquire_started", counts={}, raw=stripped[:_MAX_RAW_CHARS]
+            )
         return ProgressUpdate(
             source="acquire_doc",
             counts={"documents": 1},
@@ -121,6 +128,10 @@ class ProgressAccumulator:
         if update is None:
             return None
         self.updates += 1
+        if update.source == "acquire_started":
+            # In-flight activity: visible in the event stream, but it must not
+            # add to any output count.
+            return ProgressUpdate(source=update.source, counts=dict(self.counts), raw=update.raw)
         if update.source in {"json_counts", "crawl_ref", "adapter_progress"}:
             self.counts.update(update.counts)  # real cumulative numbers, final wins
             cumulative = dict(self.counts)

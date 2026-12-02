@@ -450,12 +450,20 @@ def run_pipeline(
             def proc_probe(
                 pid: int | None = None,
                 *,
+                _holder: dict[str, int | None] = pid_holder,
                 _latest: dict[str, dict[str, float]] = latest,
                 _stage: str = planned.id,
                 _started: float = stage_started,
             ) -> dict[str, float] | None:
+                # A subprocess stage parks *this* process in ``wait`` while the
+                # child burns CPU. Sample the child when ``pid_holder`` has it,
+                # else fall back to the current process (query_process_usage
+                # defaults to os.getpid()).
+                effective_pid = pid if pid is not None else _holder.get("pid")
                 sample = (
-                    resource_probes[1](pid) if resource_probes else query_process_usage(pid)
+                    resource_probes[1](effective_pid)
+                    if resource_probes
+                    else query_process_usage(effective_pid)
                 )
                 if sample:
                     _latest["proc"] = sample
