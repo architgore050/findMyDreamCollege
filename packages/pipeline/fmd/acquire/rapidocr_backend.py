@@ -76,7 +76,7 @@ CUDA_PROBE_FAILED = "cuda_probe_failed"
 ACQUISITION_BUDGET_EXCEEDED = "acquisition_budget_exceeded"
 #: Runner install pinned here and in infra/ocr/requirements.txt; the message
 #: below is what a missing install names, so the fix is copy-pasteable.
-INSTALL_COMMAND = 'uv pip install "rapidocr>=3.10" "onnxruntime>=1.32"'
+INSTALL_COMMAND = 'uv pip install "rapidocr>=3.10" "onnxruntime-gpu>=1.32"'
 #: One-time model prefetch (ModelScope RapidAI/RapidOCR@v3.10.0, sha256-checked).
 PREFETCH_COMMAND = "uv run python scripts/ocr_validate.py --prefetch"
 

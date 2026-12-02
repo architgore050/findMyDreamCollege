@@ -16,7 +16,11 @@ paddleocr==3.7.0
 # --prefetch`. The offline test install never downloads anything: tests mock
 # the runner session, and the base image does not install this file.
 rapidocr>=3.10,<4
-onnxruntime>=1.32,<2
+# GPU build: `onnxruntime-gpu` provides the `onnxruntime` module *and* the
+# CUDAExecutionProvider. INVARIANT 11: a cuda OCR request with no CUDA provider
+# is a hard failure, never a silent CPU fallback (infra/ocr is the HTTP OCR
+# service; the pipeline's in-process T2 uses the `ocr` extra in pyproject).
+onnxruntime-gpu>=1.32,<2
 # pdfium (BSD-3) renders PDF pages to images in-process; no AGPL PyMuPDF here.
 pypdfium2==5.15.2
 pillow==13.0.0

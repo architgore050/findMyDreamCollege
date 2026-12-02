@@ -176,10 +176,10 @@ def test_ocr_extra_is_declared_and_base_install_stays_light() -> None:
     extras = project["project"]["optional-dependencies"]
     ocr = extras["ocr"]
     assert "rapidocr>=3.10,<4" in ocr
-    assert "onnxruntime>=1.32,<2" in ocr
+    assert "onnxruntime-gpu>=1.32,<2" in ocr
     assert "pypdfium2>=5,<6" in ocr
     assert not any(
-        dep.split(">")[0].split("=")[0].strip().lower() in {"rapidocr", "onnxruntime"}
+        dep.split(">")[0].split("=")[0].strip().lower() in {"rapidocr", "onnxruntime-gpu"}
         for dep in base
     )
     for dep in ocr:

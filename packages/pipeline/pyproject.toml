@@ -41,12 +41,14 @@ er = [
 # The in-process T2 runner (`fmd.acquire.rapidocr_backend`). These are the
 # imports the backend actually makes: `from rapidocr import RapidOCR`,
 # `import onnxruntime`, `import pypdfium2 as pdfium`. Pins mirror
-# infra/ocr/requirements.txt; onnxruntime is the CPU wheel unless a CUDA build
-# is supplied separately. Absent => T2 `TierUnavailable`; `fmd llm doctor`
-# reports it as `unavailable:<reason>` instead of pretending OCR works.
+# infra/ocr/requirements.txt; `onnxruntime-gpu` provides the `onnxruntime`
+# module with the CUDA execution provider (a cuda OCR request now fails hard
+# if that provider is absent — AGENTS.md invariant 11). Absent => T2
+# `TierUnavailable`; `fmd llm doctor` reports it as `unavailable:<reason>`
+# instead of pretending OCR works.
 ocr = [
     "rapidocr>=3.10,<4",
-    "onnxruntime>=1.32,<2",
+    "onnxruntime-gpu>=1.32,<2",
     "pypdfium2>=5,<6",
 ]
 # `uv sync --extra X` REPLACES the environment, so a crawl-only sync uninstalls
@@ -66,7 +68,7 @@ all = [
     "splink>=4.0,<5",
     "sentence-transformers>=3.0,<4",
     "rapidocr>=3.10,<4",
-    "onnxruntime>=1.32,<2",
+    "onnxruntime-gpu>=1.32,<2",
 ]
 
 [dependency-groups]

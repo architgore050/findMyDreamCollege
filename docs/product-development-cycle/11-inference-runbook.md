@@ -796,7 +796,7 @@ One-time prefetch (sha256-verified by the runner's manifest, re-verified by us):
 
 ```bash
 # Runner from the package extra (don't install into a hand-made env):
-uv sync --extra ocr                                    # rapidocr, onnxruntime, pypdfium2
+uv sync --extra ocr                                    # rapidocr, onnxruntime-gpu, pypdfium2
 # Development/CI installs every workstream extra, OCR included:
 uv sync --all-extras
 uv run python scripts/ocr_validate.py --prefetch      # → $FMD_RAPIDOCR_MODELS (default data/rapidocr-models)
@@ -833,8 +833,9 @@ empty text escalates to T2, and a T2 failure on a sparse scan parks it in T3
 Missing artifacts are a named failure (`models_missing: … prefetch with uv run
 python scripts/ocr_validate.py --prefetch`), never a download at serve time.
 A missing runner is `engine_not_installed: … uv pip install "rapidocr>=3.10"
-"onnxruntime>=1.32"` at the backend (the package equivalent is
-`uv sync --extra ocr`).
+"onnxruntime-gpu>=1.32"` at the backend (the package equivalent is
+`uv sync --extra ocr`). A cuda request with no CUDA provider now fails hard
+instead of falling back to CPU (invariant 11).
 
 ### 3.1c Devanagari capability — proven, not assumed
 

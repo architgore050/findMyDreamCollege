@@ -632,7 +632,7 @@ def test_devanagari_rec_model_id_is_in_the_runner_manifest() -> None:
 
     Skipped where the runner wheel is not installed (CI runs offline); the
     real check is `uv run pytest tests/test_acquire_rapidocr.py -q` on the GPU
-    host after `uv pip install "rapidocr>=3.10" "onnxruntime>=1.32"`.
+    host after `uv pip install "rapidocr>=3.10" "onnxruntime-gpu>=1.32"`.
     """
     try:
         import rapidocr
