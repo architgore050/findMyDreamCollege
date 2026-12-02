@@ -129,6 +129,36 @@ def test_api_host_gateway_and_dns_wiring_is_preserved() -> None:
     )
 
 
+def test_api_and_worker_reserve_the_gpu() -> None:
+    services = load_compose()["services"]
+    for name in ("api", "worker"):
+        devices = (
+            services[name]
+            .get("deploy", {})
+            .get("resources", {})
+            .get("reservations", {})
+            .get("devices", [])
+        )
+        assert any(
+            entry.get("driver") == "nvidia" and "gpu" in (entry.get("capabilities") or [])
+            for entry in devices
+        ), (
+            f"{name} must reserve the NVIDIA GPU — without "
+            "deploy.resources.reservations.devices the container cannot see the "
+            "card and invariant 11 (no silent CPU OCR) would halt acquisition"
+        )
+
+
+def test_pipeline_dockerfile_is_cuda_capable() -> None:
+    text = (REPO_ROOT / "infra" / "Dockerfile.pipeline").read_text(encoding="utf-8")
+    assert "nvidia/cuda:" in text, "pipeline image must build on a CUDA runtime base"
+    assert "cudnn-runtime" in text, "onnxruntime-gpu needs the cuDNN runtime libraries"
+    assert "whl/cpu" not in text, "torch must be the CUDA build, not the CPU index"
+    assert "grep -vE '^(torch==|triton==|nvidia-|cuda-)'" not in text, (
+        "CUDA/nvidia wheels must not be filtered out of the lockfile export"
+    )
+
+
 def test_acceptance_script_registers_the_compose_smoke_check() -> None:
     script = ACCEPTANCE_PATH.read_text(encoding="utf-8")
     assert "compose/smoke" in script, (

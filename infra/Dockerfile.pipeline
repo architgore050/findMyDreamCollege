@@ -1,13 +1,22 @@
 # Pipeline / API / worker image.
 #
-# Installs the `all` extra (crawl + extract + er) so `fmd crawl` can actually
-# fetch, parse PDFs and run entity resolution inside the container. The dev
-# group (pytest, ruff) is deliberately excluded from the runtime image.
+# Installs the `all` extra (crawl + extract + er + ocr) so `fmd crawl` /
+# `fmd acquire` can actually fetch, parse PDFs, run OCR and entity resolution
+# inside the container.
 #
-# Serialisation theory is CPU-only: torch/torchvision are pulled from the
-# PyTorch CPU index and the CUDA/nvidia/triton wheels are filtered out of the
-# lockfile export. No CUDA, no vLLM (brief §15, §21). The model router talks to
-# an external OpenAI-compatible endpoint instead.
+# GPU: the image is built on an NVIDIA CUDA runtime base so the in-process
+# converters can use the card.
+#   * onnxruntime-gpu (RapidOCR T2) links `libcudart.so.13`, `libcublas.so.13`,
+#     `libcurand.so.10`; the host build is CUDA 13.2, so the base is pinned to
+#     the matching 13.2 cudnn-runtime image. Without these user-space libs the
+#     provider is listed but a CUDA session cannot be created — and invariant 11
+#     refuses to silently OCR on CPU.
+#   * torch comes from PyPI as its CUDA build (`nvidia-*` wheels are NOT
+#     filtered out anymore) so Docling's `torch.cuda.is_available()` is true and
+#     the acquire phase's `--device auto` resolves to cuda.
+# Compose passes the device through with `deploy.resources.reservations.devices`
+# on api/worker. The host still needs the NVIDIA container toolkit installed
+# once (`nvidia-container-toolkit` + `nvidia-ctk runtime configure --runtime=docker`).
 #
 # Build context is the repository root:
 #   docker compose -f infra/docker-compose.yml build api
@@ -18,8 +27,17 @@
 # syntax=docker/dockerfile:1.7
 
 ARG PYTHON_VERSION=3.12
+ARG CUDA_VERSION=13.2.1
 
-FROM python:${PYTHON_VERSION}-slim AS builder
+FROM nvidia/cuda:${CUDA_VERSION}-cudnn-runtime-ubuntu24.04 AS builder
+
+# Ubuntu 24.04 ships Python 3.12; a compiler is only needed if a dependency has
+# no manylinux wheel for the architecture.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        python3 python3-venv python3-pip \
+        build-essential ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
 
 COPY --from=ghcr.io/astral-sh/uv:0.12.22 /uv /usr/local/bin/uv
 
@@ -28,31 +46,18 @@ ENV UV_LINK_MODE=copy \
     UV_PYTHON_DOWNLOADS=never \
     UV_NO_PROGRESS=1
 
-# A compiler is only needed if a dependency has no manylinux wheel for the
-# architecture. Wheels cover the full `all` extra on x86_64 today.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends build-essential \
-    && rm -rf /var/lib/apt/lists/*
-
 WORKDIR /build
 
 # Dependency graph only: this layer survives every source change.
 COPY packages/pipeline/pyproject.toml packages/pipeline/uv.lock packages/pipeline/README.md ./
 
-# Export the frozen lockfile once, minus the dev group. CUDA wheels are dropped
-# because torch comes from the CPU index below; keeping them would add several
-# GB of nvidia-* packages that this image can never use.
+# Export the frozen lockfile once, minus the dev group. CUDA/nvidia wheels are
+# kept: onnxruntime-gpu needs the CUDA runtime, and torch must be the CUDA build
+# for Docling. `--extra all` includes the `ocr` extra (onnxruntime-gpu).
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv export --frozen --no-dev --extra all --no-emit-project --no-hashes \
-      | grep -vE '^(torch==|triton==|nvidia-|cuda-)' > /tmp/requirements.txt \
-    && uv venv /opt/venv --python 3.12
-
-# CPU-only torch first, so torchvision/sentence-transformers/docling see an
-# installed torch==2.15.0 and do not pull the default CUDA wheel from PyPI.
-RUN --mount=type=cache,target=/root/.cache/uv \
-    uv pip install --python /opt/venv/bin/python \
-        --index-url https://download.pytorch.org/whl/cpu \
-        "torch==2.15.0"
+      > /tmp/requirements.txt \
+    && uv venv /opt/venv --python python3.12
 
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --python /opt/venv/bin/python -r /tmp/requirements.txt
@@ -63,16 +68,18 @@ COPY packages/pipeline /build
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --python /opt/venv/bin/python --no-deps .
 
-FROM python:${PYTHON_VERSION}-slim AS runtime
+FROM nvidia/cuda:${CUDA_VERSION}-cudnn-runtime-ubuntu24.04 AS runtime
 
 ARG VCS_REF=unknown
 LABEL org.opencontainers.image.revision="${VCS_REF}" \
       org.opencontainers.image.title="findMyDreamCollege pipeline"
 
-# Only runtime shared libraries: libgomp1 for torch, glib for opencv-headless,
-# tini for correct signal handling of uvicorn/worker children.
+# Python runtime + only the shared libraries the wheels need: libgomp1 for
+# torch, glib for opencv-headless, tini for correct signal handling. CUDA and
+# cuDNN come from the base image.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
+        python3 \
         ca-certificates \
         libgomp1 \
         libglib2.0-0 \

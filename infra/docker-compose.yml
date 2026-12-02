@@ -191,6 +191,17 @@ services:
       # extra_hosts below; on the host itself use http://localhost:8010/v1.
       FMD_LOCAL_LLM_URL: ${FMD_LOCAL_LLM_URL:-http://host.docker.internal:8010/v1}
     ports: ["${API_PORT:-8000}:8000"]
+    # GPU for in-process Docling (torch CUDA) and RapidOCR (onnxruntime-gpu).
+    # The host must have the NVIDIA container toolkit; otherwise compose fails
+    # with `could not select device driver ""` — install it once with
+    # `nvidia-container-toolkit` + `nvidia-ctk runtime configure --runtime=docker`.
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
     # Linux has no built-in host.docker.internal. This alias (Docker >= 20.10)
     # is what makes the host vLLM reachable from any container without an IP.
     extra_hosts: ["host.docker.internal:host-gateway"]
@@ -254,6 +265,15 @@ services:
       - ../config:/config:ro
       - ../db:/db:ro
       - snapshots:/data/snapshots
+    # GPU for acquisition (Docling CUDA + RapidOCR CUDA). Same host prerequisite
+    # as `api`: the NVIDIA container toolkit must be configured.
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
     depends_on:
       # Migrations + seed are done by api's entrypoint before it reports healthy.
       api: {condition: service_healthy}

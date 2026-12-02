@@ -132,3 +132,16 @@ deliberate deviations/limits, recorded here per AGENTS.md:
 | ID | Gap | Why | Pri | Notes |
 |---|---|---|---|---|
 | G8.1 | T2 parse cache covers in-process RapidOCR only | qwen3vl/paddleocr engine versions are only knowable by asking the service; caching under an unpinned identity would alias a service-side model swap | P1 | Cache key pins {engine, engine_version, model_ids}; device excluded. To cache HTTP engines, `/extract` must report model identity first (backend change). Refusals recorded as `t2_engine_fingerprint_unavailable`. |
+
+## 9. Container GPU access (2026-12-02)
+
+Deviation from the pipeline image's earlier CPU-only design (brief §15): the
+`fmd` CLI runs acquisition in-process, so `acquire --device auto` needs the card
+inside the container, not just on the host.
+
+| ID | Gap | Why | Pri | Notes |
+|---|---|---|---|---|
+| G9.1 | Pipeline image is now CUDA-based | Docling (`torch`) and RapidOCR (`onnxruntime-gpu`) both need a GPU; invariant 11 forbids a silent CPU downgrade, so a host-only GPU would make in-container acquire fail hard | P0 | `infra/Dockerfile.pipeline` builds on `nvidia/cuda:13.2.1-cudnn-runtime-ubuntu24.04`; `uv export` no longer filters `nvidia-*`/CUDA wheels and torch is the CUDA build. `api` and `worker` reserve the GPU via `deploy.resources.reservations.devices`. |
+| G9.2 | Host prerequisite is out of repo | The NVIDIA container toolkit cannot be installed by the repo build | P0 | One-time host step: install `nvidia-container-toolkit`, run `nvidia-ctk runtime configure --runtime=docker`, restart Docker. Until then compose fails with `could not select device driver ""`. |
+| G9.3 | In-container phased server control is not wired | The stop/start controller calls `scripts/serve_local.sh` for the host LLM server | P2 | Run in-container acquisition with the LLM server already stopped and `FMD_SERVER_CONTROL` unset/off, or delegate phased runs to the host CLI. Not changed here. |
+
