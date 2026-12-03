@@ -48,6 +48,15 @@ stop/start, batch sizing, cache reuse and fail-fast — and leave the machine cl
   path. The acceptance test for any orchestration change is: **one command runs the
   chain end-to-end, autonomously, and cleans up.**
 
+## Per-phase quality signals (check ALL every phase)
+
+When validating a phase (crawl, acquire, extract, verify, score), check all four:
+
+1. **Accuracy** — correct values; spans resolve (`claim → extraction → snapshot → URL + fetched_at + sha256`); `provenance_coverage == 1.0`; `UNKNOWN` is a value, never 0/50; no silent wrong claim.
+2. **Coverage** — selection/planned vs done; `not_applicable`/`unplanned`/`abstained`/`needs_review`/T3; what is intentionally not covered and why.
+3. **Scalability** — pages/s; wall vs conversion time; VRAM peak (conversion vs LLM phase) + util; concurrency=1; did anything lower work due to VRAM; OOM; behavior as batch grows.
+4. **Logging quality** — logs/heartbeats show real progress (counts, per-doc started/converted, 30 s HEARTBEAT with ps + GPU line, START/END rc); no idle gaps; actionable insights extractable (failures, reasons, tiers, VRAM, timing); `fmd pipeline insights` works; no noise that hides signal.
+
 ## What this is
 
 A data-mining + scoring tool that inventories bachelor's-level Medical Laboratory Technology / Medical Laboratory Science programmes, mines public evidence, and produces a sourced, filterable shortlist for a user-supplied profile.
