@@ -30,11 +30,31 @@ class SnapshotCorrupt(SnapshotStoreError):
     pass
 
 
+class SnapshotDirNotWritable(SnapshotStoreError):
+    """The snapshot root is absent or cannot be written.
+
+    A visible, legible config failure (invariant 11): the operator sees the
+    exact path and the ``snapshot_dir_not_writable`` reason instead of a raw
+    ``PermissionError`` from a deep ``mkdir``. Never a silent fallback to a
+    different directory.
+    """
+
+    def __init__(self, root: Path, cause: OSError) -> None:
+        self.root = root
+        self.cause = cause
+        super().__init__(f"snapshot_dir_not_writable: {root} ({cause})")
+
+
 class SnapshotStore:
     def __init__(self, root: str | Path) -> None:
         self.root = Path(root).expanduser().resolve()
         self.objects = self.root / "objects"
-        self.objects.mkdir(parents=True, exist_ok=True)
+        try:
+            self.objects.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            # Fail fast with a legible config error rather than leaking a raw
+            # PermissionError/FileNotFoundError from mkdir (invariant 11).
+            raise SnapshotDirNotWritable(self.root, exc) from exc
 
     @staticmethod
     def sha256(data: bytes) -> str:

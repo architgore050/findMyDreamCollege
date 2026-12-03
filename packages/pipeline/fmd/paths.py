@@ -82,6 +82,8 @@ def resolve_snapshot_dir(explicit: str | Path | None = None) -> Path:
     """Locate the content-addressed snapshot root.
 
     Unlike config/migrations this directory may not exist yet; callers create it.
+    The last-resort default is derived from ``HOME`` (an environment fact, never
+    a hardcoded user path); containers set ``FMD_SNAPSHOT_DIR`` explicitly.
     """
     if explicit is not None:
         return Path(explicit).expanduser().resolve()
@@ -91,4 +93,4 @@ def resolve_snapshot_dir(explicit: str | Path | None = None) -> Path:
     found = _walk_up(Path(__file__).resolve(), "snapshots")
     if found is not None:
         return found.resolve()
-    return Path("/data/snapshots")
+    return Path.home() / "fmd-snap2"

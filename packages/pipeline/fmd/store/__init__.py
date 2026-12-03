@@ -2,6 +2,7 @@
 
 from fmd.store.snapshot_store import (
     SnapshotCorrupt,
+    SnapshotDirNotWritable,
     SnapshotNotFound,
     SnapshotStore,
     SnapshotStoreError,
@@ -9,6 +10,7 @@ from fmd.store.snapshot_store import (
 
 __all__ = [
     "SnapshotCorrupt",
+    "SnapshotDirNotWritable",
     "SnapshotNotFound",
     "SnapshotStore",
     "SnapshotStoreError",

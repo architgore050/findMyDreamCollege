@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 
 import pytest
 
-from fmd.store import SnapshotCorrupt, SnapshotNotFound, SnapshotStore
+from fmd.store import (
+    SnapshotCorrupt,
+    SnapshotDirNotWritable,
+    SnapshotNotFound,
+    SnapshotStore,
+)
 
 
 def test_put_get_roundtrip_and_layout(tmp_path: Path) -> None:
@@ -58,3 +64,40 @@ def test_path_for_rejects_non_sha256(tmp_path: Path) -> None:
     store = SnapshotStore(tmp_path)
     with pytest.raises(ValueError):
         store.path_for("../../etc/passwd")
+
+
+def test_unwritable_root_fails_fast_with_legible_error(tmp_path: Path) -> None:
+    # A regular file where the snapshot root should be makes mkdir fail with
+    # NotADirectoryError regardless of the user (works even as root in CI).
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_bytes(b"x")
+    root = blocker / "snapshots"
+
+    with pytest.raises(SnapshotDirNotWritable) as excinfo:
+        SnapshotStore(root)
+
+    message = str(excinfo.value)
+    assert "snapshot_dir_not_writable" in message
+    assert str(root.resolve()) in message
+    # The original OSError is chained, not swallowed.
+    assert isinstance(excinfo.value.__cause__, OSError)
+
+
+def test_writable_nested_root_is_created(tmp_path: Path) -> None:
+    root = tmp_path / "deeply" / "nested" / "snapshots"
+    store = SnapshotStore(root)
+    assert store.objects.is_dir()
+    assert store.put(b"evidence") == hashlib.sha256(b"evidence").hexdigest()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses directory permissions")
+def test_permission_denied_root_is_reported(tmp_path: Path) -> None:
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    os.chmod(locked, 0o500)
+    try:
+        with pytest.raises(SnapshotDirNotWritable) as excinfo:
+            SnapshotStore(locked / "snapshots")
+        assert "snapshot_dir_not_writable" in str(excinfo.value)
+    finally:
+        os.chmod(locked, 0o700)
