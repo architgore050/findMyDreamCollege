@@ -709,6 +709,25 @@ class PipelineRunRecord(PipelineRunCreate):
     pass
 
 
+class PipelineRunQualityCreate(RowModel):
+    """One run's logs-manager quality-stats row (migration 0014).
+
+    ``stats`` is the full report; ``insights`` and ``incidents`` are the
+    phase-1 crawl insights and the incident-artifact index, mirrored as
+    separate JSONB columns so a SQL client can query them without the run dir.
+    """
+
+    run_id: str
+    schema_version: int = 1
+    stats: dict[str, Any] = Field(default_factory=dict)
+    insights: list[dict[str, Any]] = Field(default_factory=list)
+    incidents: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class PipelineRunQualityRecord(PipelineRunQualityCreate):
+    computed_at: datetime | None = None
+
+
 class FrontierUpsert(RowModel):
     url: str
     domain: str
@@ -959,9 +978,7 @@ class SourceExclusionsRepo:
                 "SELECT name, reason FROM source_exclusions WHERE id = %s", (seed.id,)
             ).fetchone()
         if row is None:  # pragma: no cover - conflict without a row is impossible
-            raise AppendOnlyViolation(
-                f"source exclusion {seed.id!r} conflicted but is missing"
-            )
+            raise AppendOnlyViolation(f"source exclusion {seed.id!r} conflicted but is missing")
         if row["name"] != seed.name or row["reason"] != seed.reason:
             raise AppendOnlyViolation(
                 f"source exclusion {seed.id!r} already exists with a different "
@@ -3772,6 +3789,66 @@ class PipelineRunsRepo:
         return [_pipeline_run(row) for row in rows]
 
 
+class PipelineRunQualityRepo:
+    """The logs-manager quality-stats store (migration 0014).
+
+    One row per run_id, idempotent upsert: recomputing a run replaces the row
+    instead of duplicating it. Readable without the run directory on disk.
+    """
+
+    def __init__(self, database: Database) -> None:
+        self.db = database
+
+    def record(
+        self,
+        *,
+        run_id: str,
+        stats: dict[str, Any],
+        insights: list[dict[str, Any]] | None = None,
+        incidents: list[dict[str, Any]] | None = None,
+        schema_version: int = 1,
+    ) -> PipelineRunQualityRecord:
+        with self.db.connection() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO pipeline_run_quality
+                    (run_id, schema_version, stats_json, insights_json, incidents_json)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (run_id) DO UPDATE SET
+                    schema_version = EXCLUDED.schema_version,
+                    stats_json = EXCLUDED.stats_json,
+                    insights_json = EXCLUDED.insights_json,
+                    incidents_json = EXCLUDED.incidents_json,
+                    computed_at = now()
+                RETURNING *
+                """,
+                (
+                    run_id,
+                    schema_version,
+                    _json(stats),
+                    _json(insights or []),
+                    _json(incidents or []),
+                ),
+            ).fetchone()
+        assert row is not None
+        return _pipeline_run_quality(row)
+
+    def get(self, run_id: str) -> PipelineRunQualityRecord | None:
+        with self.db.connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM pipeline_run_quality WHERE run_id = %s", (run_id,)
+            ).fetchone()
+        return _pipeline_run_quality(row) if row else None
+
+    def list(self, *, limit: int = 50) -> list[PipelineRunQualityRecord]:
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM pipeline_run_quality ORDER BY computed_at DESC, run_id LIMIT %s",
+                (limit,),
+            ).fetchall()
+        return [_pipeline_run_quality(row) for row in rows]
+
+
 class DocumentParsesRepo:
     """The parse-cache lookup table (migration 0011, W10 batched acquire).
 
@@ -4252,6 +4329,17 @@ def _pipeline_run(row: dict[str, Any]) -> PipelineRunRecord:
         counts=row["counts_json"] or {},
         errors=row["errors_json"] or [],
         status=row["status"],
+    )
+
+
+def _pipeline_run_quality(row: dict[str, Any]) -> PipelineRunQualityRecord:
+    return PipelineRunQualityRecord(
+        run_id=row["run_id"],
+        schema_version=row["schema_version"],
+        stats=row["stats_json"] or {},
+        insights=row["insights_json"] or [],
+        incidents=row["incidents_json"] or [],
+        computed_at=row["computed_at"],
     )
 
 

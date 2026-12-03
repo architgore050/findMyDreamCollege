@@ -173,9 +173,7 @@ class Extractor:
             )
         # One counter for every routed call of this run (extraction, chunk
         # windows, verification): the summary's ``llm_calls``.
-        self._counting_router = (
-            CountingRouter(self.router) if self.router is not None else None
-        )
+        self._counting_router = CountingRouter(self.router) if self.router is not None else None
         pipeline = self._pipeline(force=force)
         verifier = self._get_verifier()
         if verifier is not None:
@@ -223,9 +221,7 @@ class Extractor:
                             "detail": str(exc),
                         }
                     )
-                    logger.error(
-                        "acquisition failed for snapshot %s: %s", snapshot.id, exc
-                    )
+                    logger.error("acquisition failed for snapshot %s: %s", snapshot.id, exc)
                     continue
                 logger.warning("extraction abstained for snapshot %s: %s", snapshot.id, exc)
                 summary.bump("abstained")
@@ -262,6 +258,27 @@ class Extractor:
                         }
                     )
                     continue
+                if getattr(result, "needs_review", False):
+                    # T3 (human queue): a decoder loop or a failed script
+                    # self-check is not evidence. Record the T3 count + anomaly
+                    # reasons (no claims) — never mislabel it as already-done.
+                    review = getattr(result, "review", None) or {}
+                    reasons = list(review.get("reasons") or ["tier_escalation"])
+                    summary.bump("t3")
+                    for anomaly in reasons:
+                        summary.bump(f"t3_reason:{anomaly}")
+                    summary.outcomes.append(
+                        {
+                            "snapshot_id": snapshot.id,
+                            "document_id": snapshot.document_id,
+                            "url": getattr(document, "url", None),
+                            "outcome": "t3",
+                            "tier": "T3",
+                            "reasons": reasons,
+                            "review": review,
+                        }
+                    )
+                    continue
                 summary.bump("skipped")
                 summary.outcomes.append(
                     {
@@ -278,6 +295,9 @@ class Extractor:
             summary.bump("extracted")
             summary.bump("claims", len(result.claims))
             summary.bump("rejected_claims", rejected)
+            unknown = _unknown_count(result)
+            if unknown is not None:
+                summary.bump("unknown", unknown)
             acquire = self._record_acquire(summary, result)
             entry: dict[str, Any] = {
                 "snapshot_id": snapshot.id,
@@ -290,6 +310,8 @@ class Extractor:
                 "claims": len(result.claims),
                 "rejected": rejected,
             }
+            if unknown is not None:
+                entry["unknown"] = unknown
             if isinstance(acquire, dict):
                 entry["acquire"] = acquire
             chunking = getattr(result, "chunking", None)
@@ -324,9 +346,7 @@ class Extractor:
                 summary.bump("verifier_calls", verification.calls)
                 summary.bump("verifier_repairs", verification.repairs)
                 self._verifier_cost += verification.estimated_cost_usd
-                self._verifier_exhausted = (
-                    self._verifier_exhausted or verification.budget_exhausted
-                )
+                self._verifier_exhausted = self._verifier_exhausted or verification.budget_exhausted
                 self._verifier_error = self._verifier_error or verification.error
                 entry["verified"] = counts["supported"]
                 entry["verification_rejected"] = counts["rejected"]
@@ -492,6 +512,22 @@ def build_extract_router(
 
 def summarise_rejections(items: Iterable[Rejection]) -> list[str]:
     return [_rejection_reason(item) for item in items]
+
+
+#: FieldOutcome.outcome values that mean "the value is UNKNOWN" (never 0/50).
+_UNKNOWN_OUTCOMES = frozenset({"unresolved", "ambiguous", "abstained"})
+
+
+def _unknown_count(result: Any) -> int | None:
+    """Value-level UNKNOWN count for one extraction (None when no outcomes).
+
+    A field whose value could not be resolved to a printed number is UNKNOWN —
+    a first-class value the logs manager aggregates, never a silent 0 or 50.
+    """
+    outcomes = getattr(result, "outcomes", None)
+    if not outcomes:
+        return None
+    return sum(1 for item in outcomes if getattr(item, "outcome", None) in _UNKNOWN_OUTCOMES)
 
 
 def _rejection_reason(item: Any) -> str:

@@ -347,7 +347,14 @@ def _recommendations(
 
 
 def analyse_run(path: str | Path, *, idle_threshold_s: float = 60.0) -> dict[str, Any]:
-    """Compute the complete insights report for one run directory."""
+    """Compute the complete insights report for one run directory.
+
+    The report combines the event-derived analysis (stages, idle, resources)
+    with the logs manager's stored quality stats (not-cached reasons, T3,
+    UNKNOWN, per-tier, VRAM peak, pages/s, phase-1 insights, incidents). The
+    quality block is computed on demand when it was never stored, so an old run
+    directory still renders the full picture.
+    """
     if idle_threshold_s < 0:
         raise PipelineInsightsError("idle threshold must not be negative")
     run_dir = resolve_run_dir(path)
@@ -365,9 +372,7 @@ def analyse_run(path: str | Path, *, idle_threshold_s: float = 60.0) -> dict[str
 
     stages = _stage_records(events)
     gaps = _idle_gaps(stages, events=events, threshold_s=idle_threshold_s)
-    total_duration = _r(run_end.get("duration_s")) or sum(
-        s["duration_s"] or 0.0 for s in stages
-    )
+    total_duration = _r(run_end.get("duration_s")) or sum(s["duration_s"] or 0.0 for s in stages)
     idle_total = _r(sum(g["gap_s"] for g in gaps))
 
     failed_stages = [
@@ -419,6 +424,8 @@ def analyse_run(path: str | Path, *, idle_threshold_s: float = 60.0) -> dict[str
         "zero_work": bool(zero_work),
     }
 
+    quality = _quality_block(run_dir)
+
     return {
         "schema_version": 1,
         "run_id": run_start.get("run_id") or (events[0].get("run_id") if events else None),
@@ -445,6 +452,7 @@ def analyse_run(path: str | Path, *, idle_threshold_s: float = 60.0) -> dict[str
         "resources": resources,
         "restarts": restarts,
         "failures": failures,
+        "quality": quality,
         "findings": findings,
         "recommendations": recommendations,
         "source": {
@@ -452,6 +460,34 @@ def analyse_run(path: str | Path, *, idle_threshold_s: float = 60.0) -> dict[str
             "event_count": len(events),
         },
     }
+
+
+def _quality_block(run_dir: Path) -> dict[str, Any]:
+    """The logs-manager quality stats for a run (stored, else computed on demand).
+
+    Never raises: a run without the durable stores the logs manager needs still
+    renders the event-derived report. ``available`` is False only when even the
+    on-demand computation failed, and the reason is recorded (never a silent
+    zero).
+    """
+    from fmd.orchestrate.logs_manager import (
+        LogsManagerError,
+        compute_run_stats,
+        load_run_stats,
+    )
+
+    stored = None
+    try:
+        stored = load_run_stats(run_dir)
+    except LogsManagerError:
+        stored = None
+    if stored is not None:
+        return {**stored, "available": True, "stored": True}
+    try:
+        computed = compute_run_stats(run_dir)
+    except LogsManagerError as exc:
+        return {"available": False, "stored": False, "reason": str(exc), "incidents": []}
+    return {**computed, "available": True, "stored": False}
 
 
 def render_insights(report: dict[str, Any], *, markdown: bool = False) -> str:
@@ -508,11 +544,47 @@ def render_insights(report: dict[str, Any], *, markdown: bool = False) -> str:
         f"  failures={report['failures']['count']} by_reason={report['failures']['by_reason']} "
         f"restarts={report['restarts']['count']} "
         f"zero_work={report['findings'].get('zero_work', False)}",
+    ]
+    lines += _render_quality(report.get("quality") or {}, h2)
+    lines += [
         "",
         f"{h2}Recommendations",
     ]
     lines += [f"  {index}. {text}" for index, text in enumerate(report["recommendations"], 1)]
     return "\n".join(lines)
+
+
+def _render_quality(quality: dict[str, Any], h2: str) -> list[str]:
+    """Render the logs-manager quality block (not-cached, T3, UNKNOWN, tiers, VRAM)."""
+    if not quality.get("available"):
+        return [
+            "",
+            f"{h2}Quality stats",
+            f"  UNAVAILABLE: {quality.get('reason') or 'not computed'}",
+        ]
+    not_cached = quality.get("not_cached") or {}
+    t3 = quality.get("t3") or {}
+    unknown = quality.get("unknown") or {}
+    pages = quality.get("pages") or {}
+    tiers = quality.get("tiers") or {}
+    stored = "stored" if quality.get("stored") else "computed"
+    lines = [
+        "",
+        f"{h2}Quality stats ({stored})",
+        f"  not_cached={not_cached.get('count')} by_reason={not_cached.get('by_reason')}",
+        f"  t3={t3.get('count')} by_reason={t3.get('by_reason')}",
+        f"  unknown={unknown.get('count')} tiers={tiers}",
+        f"  pages={pages.get('pages')} pages_per_s={pages.get('pages_per_s')} "
+        f"vram_peak_mib={quality.get('vram_peak_mib')}",
+    ]
+    crawl = quality.get("crawl_insights") or []
+    if crawl:
+        lines.append(f"  crawl_insights={len(crawl)}")
+        for insight in crawl:
+            lines.append(f"    - {insight.get('kind')}: {insight}")
+    incidents = quality.get("incidents") or []
+    lines.append(f"  incidents={len(incidents)}")
+    return lines
 
 
 __all__ = [

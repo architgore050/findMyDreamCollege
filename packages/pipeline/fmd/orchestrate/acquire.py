@@ -28,7 +28,12 @@ from dataclasses import dataclass
 from typing import Any
 
 from fmd.acquire.errors import ACQUISITION_FAILED_PREFIX, AcquisitionFailed
-from fmd.acquire.parse_cache import ParseCache, acquire_document, guard_conversion_error
+from fmd.acquire.parse_cache import (
+    CACHED_TIERS,
+    ParseCache,
+    acquire_document,
+    guard_conversion_error,
+)
 from fmd.acquire.tiers import AcquirePolicy
 from fmd.extract.pipeline import target_for_document
 from fmd.obs.metrics import emit as metrics_emit
@@ -443,6 +448,7 @@ class AcquisitionStage:
             return None
         info = provenance.as_dict()
         pages = int((getattr(provenance, "info", None) or {}).get("pages") or 0)
+        not_cached: dict[str, Any] | None = None
         if info.get("mode") == "cache":
             # A document that converted on a previous run of this same stage.
             summary.bump("cache_hits")
@@ -452,6 +458,13 @@ class AcquisitionStage:
                 summary.bump("cache_stores")
             else:
                 summary.bump("cache_store_skipped")
+                # Not-caching is a QUALITY SIGNAL FAILURE, never a benign skip:
+                # preserve the exact reason (tier, needs_review, ocr_anomaly,
+                # fallback_from, is_empty, not_pdf, store_refusal,
+                # engine_unpinned) instead of discarding it. The logs manager
+                # aggregates these into the run's quality stats.
+                not_cached = _not_cached_record(doc, info)
+                summary.bump(f"not_cached:{not_cached['reason']}")
         metrics_emit(
             "acquire",
             "convert",
@@ -463,16 +476,17 @@ class AcquisitionStage:
             ocr_engine=f"{getattr(doc, 'tool', '') or ''}/{getattr(doc, 'tier', '') or ''}",
             status="cache_hit" if info.get("mode") == "cache" else "ok",
         )
-        summary.outcomes.append(
-            {
-                **item.as_dict(),
-                "outcome": "cache_hit" if info.get("mode") == "cache" else "converted",
-                "pages": pages,
-                "tier": getattr(doc, "tier", None),
-                "reason": force_reason or info.get("reason"),
-                "stored": bool(info.get("stored")) or info.get("mode") == "cache",
-            }
-        )
+        outcome: dict[str, Any] = {
+            **item.as_dict(),
+            "outcome": "cache_hit" if info.get("mode") == "cache" else "converted",
+            "pages": pages,
+            "tier": getattr(doc, "tier", None),
+            "reason": force_reason or info.get("reason"),
+            "stored": bool(info.get("stored")) or info.get("mode") == "cache",
+        }
+        if not_cached is not None:
+            outcome["not_cached"] = not_cached
+        summary.outcomes.append(outcome)
         return {"pages": pages}
 
     def _target(self, snapshot: Any, document: Any) -> tuple[Any | None, str | None]:
@@ -495,6 +509,53 @@ class AcquisitionStage:
             )
         except Exception as exc:  # observability must not mask the failure
             logger.warning("could not persist acquisition failure on document: %s", exc)
+
+
+def _not_cached_record(doc: Any, info: dict[str, Any]) -> dict[str, Any]:
+    """Structured not-cached reason for one converted-but-uncached document.
+
+    Not-caching is a quality-signal failure, never a benign skip: the exact
+    reason is preserved (tier, ``needs_review``, ``ocr_anomaly``,
+    ``fallback_from``, ``is_empty``, ``not_pdf``, ``store_refusal``,
+    ``engine_unpinned``) so the logs manager can aggregate + query it.
+    """
+    tier = getattr(doc, "tier", None)
+    fallback_from = getattr(doc, "fallback_from", None)
+    needs_review = bool(getattr(doc, "needs_review", False))
+    ocr_anomaly = bool(getattr(doc, "ocr_anomaly", False))
+    is_empty = bool(getattr(doc, "is_empty", False))
+    store_refusal = info.get("store_refusal")
+    not_pdf = (tier not in CACHED_TIERS) or fallback_from is not None
+    engine_unpinned = store_refusal == "t2_engine_fingerprint_unavailable"
+
+    if engine_unpinned:
+        reason = "engine_unpinned"
+    elif store_refusal:
+        reason = "store_refusal"
+    elif needs_review:
+        reason = "needs_review"
+    elif ocr_anomaly:
+        reason = "ocr_anomaly"
+    elif is_empty:
+        reason = "is_empty"
+    elif fallback_from is not None:
+        reason = "fallback_from"
+    elif tier not in CACHED_TIERS:
+        reason = "not_pdf"
+    else:
+        reason = "tier"
+
+    return {
+        "reason": reason,
+        "tier": tier,
+        "needs_review": needs_review,
+        "ocr_anomaly": ocr_anomaly,
+        "fallback_from": fallback_from,
+        "is_empty": is_empty,
+        "not_pdf": not_pdf,
+        "store_refusal": store_refusal,
+        "engine_unpinned": engine_unpinned,
+    }
 
 
 def _set_device_env(device: str | None):

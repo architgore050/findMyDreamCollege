@@ -1,0 +1,56 @@
+"""DB test for the logs-manager quality-stats store (migration 0014).
+
+Skipped cleanly without ``DATABASE_URL`` (see ``conftest.pg_database``). Uses a
+throwaway schema so it never touches real data.
+"""
+
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+
+from fmd.db.repositories import PipelineRunQualityRepo
+from fmd.orchestrate.logs_manager import compute_run_stats, store_run_stats
+
+FIXTURE_QUALITY = Path(__file__).resolve().parent / "fixtures" / "pipeline_run_quality"
+
+
+def test_store_run_stats_persists_quality_row(pg_database, tmp_path: Path) -> None:
+    run_dir = tmp_path / "run"
+    shutil.copytree(FIXTURE_QUALITY, run_dir)
+
+    report = store_run_stats(run_dir, database=pg_database)
+
+    repo = PipelineRunQualityRepo(pg_database)
+    row = repo.get("quality-run")
+    assert row is not None
+    assert row.schema_version == report["schema_version"]
+    assert row.stats["not_cached"]["count"] == 3
+    assert row.stats["t3"]["count"] == 2
+    assert row.stats["unknown"]["count"] == 7
+    assert len(row.insights) == len(report["crawl_insights"])
+    assert len(row.incidents) == len(report["incidents"])
+    assert row.computed_at is not None
+
+
+def test_quality_row_is_idempotent_upsert(pg_database, tmp_path: Path) -> None:
+    run_dir = tmp_path / "run"
+    shutil.copytree(FIXTURE_QUALITY, run_dir)
+    store_run_stats(run_dir, database=pg_database)
+    # Recompute: the same run_id replaces the row, never duplicates it.
+    store_run_stats(run_dir, database=pg_database)
+
+    repo = PipelineRunQualityRepo(pg_database)
+    rows = [row for row in repo.list(limit=100) if row.run_id == "quality-run"]
+    assert len(rows) == 1
+
+
+def test_quality_stats_computed_without_db_matches_stored(pg_database, tmp_path: Path) -> None:
+    run_dir = tmp_path / "run"
+    shutil.copytree(FIXTURE_QUALITY, run_dir)
+    computed = compute_run_stats(run_dir)
+    store_run_stats(run_dir, database=pg_database)
+    row = PipelineRunQualityRepo(pg_database).get("quality-run")
+    assert row is not None
+    assert row.stats["pages"]["pages"] == computed["pages"]["pages"]
+    assert row.stats["vram_peak_mib"] == computed["vram_peak_mib"]

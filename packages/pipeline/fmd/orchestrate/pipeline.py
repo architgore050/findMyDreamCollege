@@ -15,6 +15,7 @@ Invariants enforced here:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -239,9 +240,7 @@ def build_plan(
         spec = config.stage(stage_id)
         specs.append(spec)
         effective_limit = stage_limits.get(stage_id, limit)
-        argv = render_argv(
-            spec, limit=effective_limit, run_dir=resolved_log_dir, repo_dir=repo_dir
-        )
+        argv = render_argv(spec, limit=effective_limit, run_dir=resolved_log_dir, repo_dir=repo_dir)
         planned.append(
             PlannedStage(
                 index=index,
@@ -447,9 +446,7 @@ def _teardown_server(plan: RunPlan, events: EventLog) -> dict[str, Any]:
                     record["status"] = "ok"
                 else:
                     record["status"] = "error"
-                    record["reason"] = (
-                        completed.stderr or completed.stdout or ""
-                    ).strip()[:500]
+                    record["reason"] = (completed.stderr or completed.stdout or "").strip()[:500]
     except Exception as exc:  # teardown must never mask the run result
         record["status"] = "error"
         record["reason"] = f"{type(exc).__name__}: {exc}"
@@ -544,7 +541,7 @@ def run_pipeline(
             latest: dict[str, dict[str, float]] = {}
 
             def gpu_probe(_latest: dict[str, dict[str, float]] = latest) -> dict[str, float] | None:
-                sample = (resource_probes[0]() if resource_probes else query_gpu_telemetry())
+                sample = resource_probes[0]() if resource_probes else query_gpu_telemetry()
                 if sample:
                     _latest["gpu"] = sample
                 return sample
@@ -671,9 +668,7 @@ def run_pipeline(
             if not result.ok:
                 tail = spawn_error or _tail(stderr_path)
                 reason = classify_failure(result, tail)
-                failure_reason = (
-                    f"{reason} at stage '{planned.id}' (exit {result.returncode})"
-                )
+                failure_reason = f"{reason} at stage '{planned.id}' (exit {result.returncode})"
                 events.emit(
                     "stage.failed",
                     **base,
@@ -701,6 +696,10 @@ def run_pipeline(
         raise
     finally:
         teardown = _teardown_server(plan, events)
+        # Compute + persist the logs-manager quality stats before run.end so the
+        # run.end event stays the final record in events.ndjson (the quality
+        # event, when emitted, precedes it).
+        _store_quality_stats(plan, events)
         events.emit(
             "run.end",
             status=status,
@@ -722,6 +721,52 @@ def run_pipeline(
     if tick is not None:
         tick()
     return RunResult(plan.run_id, plan.log_dir, exit_code, status, failure_reason, stage_results)
+
+
+def _store_quality_stats(plan: RunPlan, events: EventLog) -> None:
+    """Compute + persist the run's logs-manager quality stats (best-effort).
+
+    Writes ``<run_dir>/logs/quality-stats.json`` + ``incidents/*.json`` and, when
+    a database is reachable, a ``pipeline_run_quality`` row. Runs just before the
+    ``run.end`` event so every durable store is complete and ``run.end`` stays the
+    final record. Never raises: an observability failure must not mask the run
+    verdict (invariant: cleanup and metrics are best-effort, the run result is not).
+    """
+    try:
+        from fmd.orchestrate.logs_manager import store_run_stats
+
+        database = None
+        url = plan.child_env.get("DATABASE_URL")
+        if url:
+            try:
+                from fmd.db import Database
+
+                database = Database(url, min_size=1, max_size=2)
+            except Exception as exc:  # DB mirror is optional; JSONL is durable
+                events.emit(
+                    "quality.stats",
+                    status="db_unavailable",
+                    reason=f"{type(exc).__name__}: {exc}",
+                )
+                database = None
+        try:
+            report = store_run_stats(plan.log_dir, database=database)
+            events.emit(
+                "quality.stats",
+                status="ok",
+                run_id=report.get("run_id"),
+                not_cached=(report.get("not_cached") or {}).get("count"),
+                t3=(report.get("t3") or {}).get("count"),
+                unknown=(report.get("unknown") or {}).get("count"),
+                incidents=len(report.get("incidents") or []),
+                db=database is not None,
+            )
+        finally:
+            if database is not None:
+                database.close()
+    except Exception as exc:  # never mask the run result
+        with contextlib.suppress(Exception):
+            events.emit("quality.stats", status="error", reason=f"{type(exc).__name__}: {exc}")
 
 
 __all__ = [

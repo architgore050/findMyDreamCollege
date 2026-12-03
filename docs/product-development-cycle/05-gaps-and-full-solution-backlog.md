@@ -127,6 +127,26 @@ deliberate deviations/limits, recorded here per AGENTS.md:
 | D21.6 | No Makefile target was added for the new commands | The platform is opt-in and its commands are documented in doc 21; `make test`/`make lint` already cover code | AGENTS.md common commands updated with the two `fmd pipeline` forms only |
 | D21.7 | Adapter progress is opt-in and counters-only: only adapters declaring `progress_sink` emit it (first: `institution_site`) | Streaming raw page content would leak untrusted URLs, anchor text, headers or ladder errors into the event log; every request still goes through the same polite ladder | Emits integer `adapter.*` counters as `adapter_progress`; `crawl_ref` stays the ledger stream and the final summary still wins (doc 21 §4) |
 
+## 11. Logs manager quality stats (2026-12-03)
+
+Implemented: `fmd.orchestrate.logs_manager` computes + persists per-run aggregate
+quality stats (not-cached count + exact reason, T3 count + anomaly reasons,
+value-level UNKNOWN count, per-tier counts, pages, pages/s, VRAM peak, phase-1
+crawl insights, and an incident-artifact index). Durable stores: a JSONL report
+under `<run_dir>/logs/quality-stats.json` + `incidents/<incident_id>.json` (always)
+and an optional `pipeline_run_quality` row (migration 0014) when a database is
+reachable. `fmd pipeline insights` reads and renders the block (and `--fail-on`
+accepts `not-cached`/`t3`/`unknown`). The pipeline writes it best-effort just
+before `run.end`. These are the deliberate limits, recorded per AGENTS.md:
+
+| ID | Deviation / limit | Why | Notes |
+|---|---|---|---|
+| D22.1 | Not-caching is recorded + counted as a quality-signal failure, not a hard run-fail | A T0/T2b/empty parse legitimately does not cache; failing the whole run would be wrong, but silently dropping the reason is the defect this fixes | `acquire` copies `store_refusal`/`not_cacheable_tier`/`tier`/`fallback_from`/`ocr_anomaly`/`needs_review`/`is_empty` into the outcome + a `not_cached:<reason>` counter |
+| D22.2 | VRAM peak comes from `resource.sample` events, not compute-metrics JSONL | The run dir's own event log is the durable, self-contained source; compute-metrics is keyed by a separate per-process run_id | Peak `vram_used_mib` across samples; UNKNOWN (null) when no sample carried a value |
+| D22.3 | Incident snapshot bytes are referenced, not copied | The store may be offline/elsewhere at analysis time; copying bytes would duplicate the object store | `artifact_refs.snapshot_bytes_path` resolved from `FMD_SNAPSHOT_DIR` when present, else an explicit `snapshot_bytes_reason` (never a silent null) |
+| D22.4 | T3 was previously mislabeled `skipped`/`already_extracted` | The skipped branch predated the T3 review path; `result.needs_review`/`result.review` were unread | `extract` now records `outcome: t3` + `t3_reason:<anomaly>` and emits no claims |
+| D22.5 | Quality stats are written best-effort and never mask the run verdict | Observability must not fail a healthy run (cleanup/metrics are best-effort) | A store failure emits a `quality.stats status=error` event; the run result is unchanged |
+
 ## 8. Parse-cache scope (wave v1-w3, 2026-11-21)
 
 | ID | Gap | Why | Pri | Notes |

@@ -114,6 +114,7 @@ def test_0003_applies_over_0001_and_0002_and_is_idempotent(schema_database, tmp_
         "0011_document_parses",
         "0012_extract_batched_stage",
         "0013_pipeline_runs_full_stage_set",
+        "0014_pipeline_run_quality",
     ]
     assert run_migrations(schema_database) == []
     assert applied_migrations(schema_database) == {

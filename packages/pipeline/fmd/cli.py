@@ -867,7 +867,16 @@ def _build_parser() -> argparse.ArgumentParser:
         "--fail-on",
         action="append",
         default=[],
-        choices=["failure", "idle", "timeout", "bottleneck", "zero-work"],
+        choices=[
+            "failure",
+            "idle",
+            "timeout",
+            "bottleneck",
+            "zero-work",
+            "not-cached",
+            "t3",
+            "unknown",
+        ],
         help="exit non-zero only when this finding is present (repeatable)",
     )
 
@@ -3092,7 +3101,10 @@ def _cmd_pipeline_insights(args: argparse.Namespace) -> int:
         print(json.dumps(report, indent=2, sort_keys=True, default=str))
     else:
         print(render_insights(report, markdown=args.md))
-    triggered = [name for name in args.fail_on if report["findings"].get(name.replace("-", "_"))]
+    # Top-level event findings plus the logs-manager quality findings.
+    findings = dict(report["findings"])
+    findings.update(report.get("quality", {}).get("findings") or {})
+    triggered = [name for name in args.fail_on if findings.get(name.replace("-", "_"))]
     if triggered:
         print("fail-on triggered: " + ", ".join(triggered), file=sys.stderr)
         return 1

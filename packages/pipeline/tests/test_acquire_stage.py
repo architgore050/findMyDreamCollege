@@ -358,3 +358,33 @@ def test_parse_cache_is_never_a_run_failure(tmp_path) -> None:
     assert summary.counts["parsed"] == 1
     assert summary.counts["cache_store_skipped"] == 1
     assert summary.failed is False
+    # Not-caching is a quality-signal failure: the exact reason is preserved on
+    # the outcome and counted, never discarded as a benign skip.
+    outcome = summary.outcomes[-1]
+    assert outcome["outcome"] == "converted" and outcome["stored"] is False
+    record = outcome["not_cached"]
+    assert record["reason"] == "store_refusal"
+    assert record["tier"] == "T1"
+    assert record["store_refusal"]
+    assert summary.counts["not_cached:store_refusal"] == 1
+
+
+def test_not_cached_reason_not_pdf_for_non_pdf(tmp_path) -> None:
+    """A non-PDF document yields a not-cached reason of ``not_pdf`` (T0 path)."""
+    registry = _registry()
+    harness = _harness(tmp_path, registry, RaisingRouter())
+    harness.add_pdf_document(
+        "https://college.ac.in/c.txt",
+        content=b"plain text fee table",
+        content_type="text/plain",
+    )
+    stage = _stage(harness, registry, t1=CountingT1())
+
+    summary = _summary()
+    stage.run(summary=summary, limit=5)
+
+    assert summary.counts["cache_store_skipped"] == 1
+    record = summary.outcomes[-1]["not_cached"]
+    assert record["reason"] == "not_pdf"
+    assert record["not_pdf"] is True
+    assert summary.counts["not_cached:not_pdf"] == 1

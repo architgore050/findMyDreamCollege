@@ -346,9 +346,7 @@ def test_empty_tier_output_raises_before_any_claim_is_published(
     # W10: the conversion seam now lives behind the parse cache
     # (fmd.acquire.parse_cache.acquire_document), which dispatches through
     # fmd.extract.pdf.extract_document — patch that seam.
-    monkeypatch.setattr(
-        "fmd.extract.pdf.extract_document", lambda *a, **k: empty
-    )
+    monkeypatch.setattr("fmd.extract.pdf.extract_document", lambda *a, **k: empty)
     text = "ignored"
     store = SnapshotStore(tmp_path)
     digest = store.put(text.encode("utf-8"))
@@ -573,9 +571,7 @@ def test_overlap_windows_agree_on_one_claim(tmp_path, registry) -> None:
     text = _text_with_note_in_overlap(whole, note)
     router = ChunkedScriptedRouter(
         _chunk_models(registry),
-        payload_for=lambda user, index: (
-            {"eligible_count": _field(note)} if note in user else {}
-        ),
+        payload_for=lambda user, index: {"eligible_count": _field(note)} if note in user else {},
     )
     pipeline, _snapshots, extractions, claims, _store = _chunk_pipeline(tmp_path, text, router)
     target = ExtractTarget(snapshot_id=1, entity_id=42, family="placement_report")
@@ -652,9 +648,7 @@ def test_window_failure_is_isolated_and_a_rerun_retries_only_that_window(
     statuses = {row["index"]: row["status"] for row in second.chunking["windows"]}
     assert statuses[failing] == "ok"
     assert all(
-        status == "completed_prior_run"
-        for index, status in statuses.items()
-        if index != failing
+        status == "completed_prior_run" for index, status in statuses.items() if index != failing
     )
     # Both facts now exist exactly once across both runs — the retried window's
     # overlap cannot double-emit what a completed window already stored.
@@ -668,13 +662,9 @@ def test_window_failure_is_isolated_and_a_rerun_retries_only_that_window(
     assert second.claims and second.claims[0].extraction_id == extractions.rows[1].id
 
 
-def test_all_windows_failing_persists_nothing_and_raises_chunk_failed(
-    tmp_path, registry
-) -> None:
+def test_all_windows_failing_persists_nothing_and_raises_chunk_failed(tmp_path, registry) -> None:
     text = _report_text(60)
-    fail = {
-        index: ProviderError("http_error", MEASURED_OVERFLOW) for index in range(1, 40)
-    }
+    fail = {index: ProviderError("http_error", MEASURED_OVERFLOW) for index in range(1, 40)}
     router = ChunkedScriptedRouter(_chunk_models(registry), payload_for=_marker_payload, fail=fail)
     pipeline, _snapshots, extractions, claims, _store = _chunk_pipeline(tmp_path, text, router)
     target = ExtractTarget(snapshot_id=1, entity_id=42, family="placement_report")
@@ -737,9 +727,7 @@ def test_provider_overflow_answer_is_reclassified_not_http_error(tmp_path, regis
     models = _chunk_models(
         registry, enabled=False, context_tokens=1000000, prompt_headroom_tokens=100
     )
-    router = ChunkedScriptedRouter(
-        models, fail={0: ProviderError("http_error", MEASURED_OVERFLOW)}
-    )
+    router = ChunkedScriptedRouter(models, fail={0: ProviderError("http_error", MEASURED_OVERFLOW)})
     pipeline, _snapshots, extractions, _claims, _store = _chunk_pipeline(tmp_path, text, router)
     target = ExtractTarget(snapshot_id=1, entity_id=42, family="placement_report")
 
@@ -884,9 +872,7 @@ def test_orchestrator_reports_chunk_failures_and_budget_exhaustion(tmp_path, reg
     assert summary.counts["chunk_budget_exhausted"] == 1
 
 
-def test_orchestrator_records_context_exceeded_as_a_sizing_fault(
-    tmp_path, registry
-) -> None:
+def test_orchestrator_records_context_exceeded_as_a_sizing_fault(tmp_path, registry) -> None:
     extractor = _orchestrator(
         tmp_path, registry, StubChunkPipeline(error=ContextExceeded("snapshot 1: over budget"))
     )
@@ -897,3 +883,57 @@ def test_orchestrator_records_context_exceeded_as_a_sizing_fault(
     entry = summary.outcomes[0]
     assert entry["outcome"] == "abstained"
     assert entry["reason"] == "context_exceeded"  # never http_error, never network-shaped
+
+
+def test_orchestrator_records_t3_with_anomaly_reasons(tmp_path, registry) -> None:
+    """A T3 (needs_review) result is recorded as ``t3`` + reasons, not skipped."""
+    from fmd.extract.validate import FieldOutcome
+
+    target = ExtractTarget(snapshot_id=1, entity_id=7, family="placement_report")
+    result = ExtractResult(
+        target=target,
+        doc=None,
+        skipped=True,
+        needs_review=True,
+        review={"tier": "T3", "reasons": ["decoder_loop"]},
+        outcomes=[FieldOutcome(field="x", predicate="p", outcome="unresolved")],
+    )
+    extractor = _orchestrator(tmp_path, registry, StubChunkPipeline(result=result))
+
+    summary = _run_summary()
+    extractor.run(summary=summary)
+
+    entry = summary.outcomes[0]
+    assert entry["outcome"] == "t3"
+    assert entry["tier"] == "T3"
+    assert entry["reasons"] == ["decoder_loop"]
+    assert summary.counts["t3"] == 1
+    assert summary.counts["t3_reason:decoder_loop"] == 1
+    # No claims are emitted from a T3 document.
+    assert summary.counts.get("claims", 0) == 0
+
+
+def test_orchestrator_counts_value_level_unknown(tmp_path, registry) -> None:
+    """UNKNOWN field outcomes are counted per document (never 0/50)."""
+    from fmd.extract.validate import FieldOutcome
+
+    target = ExtractTarget(snapshot_id=1, entity_id=7, family="placement_report")
+    result = ExtractResult(
+        target=target,
+        extraction_id=5,
+        claims=[object()],
+        outcomes=[
+            FieldOutcome(field="a", predicate="p", outcome="resolved"),
+            FieldOutcome(field="b", predicate="p", outcome="unresolved"),
+            FieldOutcome(field="c", predicate="p", outcome="ambiguous"),
+        ],
+    )
+    extractor = _orchestrator(tmp_path, registry, StubChunkPipeline(result=result))
+
+    summary = _run_summary()
+    extractor.run(summary=summary)
+
+    entry = summary.outcomes[0]
+    assert entry["outcome"] == "extracted"
+    assert entry["unknown"] == 2
+    assert summary.counts["unknown"] == 2
