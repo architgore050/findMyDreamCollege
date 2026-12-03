@@ -355,3 +355,56 @@ def test_cli_child_argv_forwards_global_flags_and_unphased() -> None:
     assert argv[argv.index("--limit") + 1] == "120"
     assert argv[argv.index("--pages") + 1] == "50"
     assert "--summary-json" not in argv  # the parent appends it with the temp path
+
+
+# ---------------------------------------------- standalone run-dir raw capture
+
+
+def test_child_captures_stdout_stderr_to_run_dir_raw(tmp_path: Path) -> None:
+    """When a run_dir is given, the child's stdout/stderr land under raw/ and the
+    child env is marked FMD_ACQUIRE_CHILD=1 (so the child never captures itself)."""
+    harness = _cuda_harness(tmp_path)
+    run_dir = tmp_path / "run"
+
+    class HandleWritingRunner(FakeChildRunner):
+        def __call__(self, argv: list[str], **kwargs: Any) -> Any:
+            self.calls.append((list(argv), kwargs))
+            self.events.append("child")
+            summary_path = Path(argv[argv.index("--summary-json") + 1])
+            summary_path.write_text(json.dumps(self.payload), encoding="utf-8")
+            out = kwargs.get("stdout")
+            err = kwargs.get("stderr")
+            if hasattr(out, "write"):
+                out.write("child-stdout-line\n")
+            if hasattr(err, "write"):
+                err.write("[acquire] doc=1 status=converted\n")
+            return SimpleNamespace(returncode=self.returncode, stdout="", stderr=self.stderr)
+
+    runner = HandleWritingRunner(harness.events)
+
+    summary = _run(harness, runner, run_dir=run_dir)
+
+    assert summary.failed is False
+    _, kwargs = runner.calls[0]
+    assert kwargs["env"]["FMD_ACQUIRE_CHILD"] == "1"
+    # stdout was redirected to a real file (not DEVNULL) and stderr captured.
+    assert kwargs.get("stdout") is not None
+    assert (run_dir / "raw").is_dir()
+    assert "child-stdout-line" in (run_dir / "raw" / "child.stdout.log").read_text()
+    assert "status=converted" in (run_dir / "raw" / "child.stderr.log").read_text()
+    # The captured stderr is replayed to the parent log (line_sink).
+    assert any("status=converted" in line for line in harness.lines)
+
+
+def test_no_raw_capture_without_run_dir(tmp_path: Path) -> None:
+    harness = _cuda_harness(tmp_path)
+    runner = FakeChildRunner(harness.events)
+
+    _run(harness, runner)  # no run_dir
+
+    _, kwargs = runner.calls[0]
+    # No run dir: stdout discarded (DEVNULL), child still marked internal.
+    import subprocess
+
+    assert kwargs.get("stdout") is subprocess.DEVNULL
+    assert kwargs["env"]["FMD_ACQUIRE_CHILD"] == "1"

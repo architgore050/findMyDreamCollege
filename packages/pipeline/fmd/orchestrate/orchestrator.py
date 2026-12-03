@@ -555,6 +555,7 @@ class Orchestrator:
         child_runner: Callable[..., Any] | None = None,
         record: bool = True,
         snapshot_ids: str | None = None,
+        run_dir: Any = None,
     ) -> RunSummary:
         """The acquisition stage (W10): convert and cache, zero LLM calls.
 
@@ -642,6 +643,7 @@ class Orchestrator:
                         child_runner=child_runner,
                         line_sink=line_sink,
                         extra_args=self._child_scope_args(pages=pages, snapshot_ids=snapshot_ids),
+                        run_dir=run_dir,
                     )
                 else:
                     stage.run(
@@ -726,6 +728,7 @@ class Orchestrator:
         child_runner: Callable[..., Any] | None,
         line_sink: Callable[[str], None] | None,
         extra_args: list[str] | None = None,
+        run_dir: Any = None,
     ) -> dict[str, Any] | None:
         """Launch one ``acquire --no-phased`` child inside the parent's window.
 
@@ -735,7 +738,11 @@ class Orchestrator:
         inherited so per-document progress streams into the parent's log in real
         time; stdout is discarded (the child writes its summary to
         ``--summary-json`` instead of printing it) so the parent's stdout stays
-        one JSON line. Returns the child's summary dict, or ``None`` on failure.
+        one JSON line. When ``run_dir`` is given, the child's stdout/stderr are
+        also captured verbatim under ``<run_dir>/raw/`` (the logs manager's raw
+        child-log store) and the child is marked ``FMD_ACQUIRE_CHILD=1`` so it
+        never tries to capture a run directory of its own. Returns the child's
+        summary dict, or ``None`` on failure.
         """
         import json
         import subprocess
@@ -743,6 +750,18 @@ class Orchestrator:
         from pathlib import Path
 
         runner = child_runner or subprocess.run
+        child_env = with_cuda_library_path(os.environ)
+        child_env["FMD_ACQUIRE_CHILD"] = "1"
+        raw_dir: Path | None = None
+        out_path: Path | None = None
+        err_path: Path | None = None
+        if run_dir is not None:
+            raw_dir = Path(run_dir) / "raw"
+            raw_dir.mkdir(parents=True, exist_ok=True)
+            out_path = raw_dir / "child.stdout.log"
+            err_path = raw_dir / "child.stderr.log"
+        out_handle = out_path.open("w", encoding="utf-8") if out_path is not None else None
+        err_handle = err_path.open("w", encoding="utf-8") if err_path is not None else None
         with tempfile.TemporaryDirectory(prefix="fmd-acquire-") as tmp_dir:
             summary_path = Path(tmp_dir) / "child-summary.json"
             argv = [
@@ -759,13 +778,26 @@ class Orchestrator:
             try:
                 completed = runner(
                     argv,
-                    stdout=subprocess.DEVNULL,
+                    stdout=out_handle or subprocess.DEVNULL,
+                    stderr=err_handle,
                     text=True,
-                    env=with_cuda_library_path(os.environ),
+                    env=child_env,
                 )
             except Exception as exc:  # spawn/OS failure is a real failure
                 summary.fail("acquire", "child_spawn_failed", detail=f"{type(exc).__name__}: {exc}")
                 return None
+            finally:
+                if out_handle is not None:
+                    out_handle.close()
+                if err_handle is not None:
+                    err_handle.close()
+
+            # Real-time streaming is preserved by the child inheriting the
+            # parent's stderr; when we captured it to raw/ instead, replay it to
+            # the parent log so per-document progress is not lost from run.log.
+            if err_path is not None and line_sink is not None and err_path.is_file():
+                for line in err_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    line_sink(line)
 
             returncode = getattr(completed, "returncode", None)
             summary.metadata["child_returncode"] = returncode

@@ -46,6 +46,8 @@ from fmd.orchestrate.pipeline_events import read_events
 SCHEMA_VERSION = 1
 LOGS_DIRNAME = "logs"
 INCIDENTS_DIRNAME = "incidents"
+RAW_DIRNAME = "raw"
+SUMMARY_FILENAME = "summary.json"
 QUALITY_STATS_FILENAME = "quality-stats.json"
 
 #: FieldOutcome.outcome values that mean "the value is UNKNOWN" (a first-class
@@ -90,22 +92,35 @@ def _read_json_lines(path: Path) -> list[dict[str, Any]]:
 
 
 def _stage_summaries(run_dir: Path) -> dict[str, dict[str, Any]]:
-    """Map stage id -> its summary (the last JSON line of ``raw/NN-<stage>.stdout.log``)."""
+    """Map stage id -> its summary (the last JSON line of ``raw/NN-<stage>.stdout.log``).
+
+    A standalone ``fmd <phase>`` run that was never captured has no ``raw/`` but
+    does have a ``summary.json`` — which is exactly that stage's summary. It is
+    used as a fallback so quality stats are correct even without capture.
+    """
     raw_dir = run_dir / "raw"
     summaries: dict[str, dict[str, Any]] = {}
-    if not raw_dir.is_dir():
-        return summaries
-    for path in sorted(raw_dir.iterdir()):
-        match = _STAGE_LOG.match(path.name)
-        if match is None:
-            continue
-        records = _read_json_lines(path)
-        summary = next(
-            (r for r in reversed(records) if r.get("stage") and "counts" in r),
-            None,
-        )
-        if summary is not None:
-            summaries[match.group("stage")] = summary
+    if raw_dir.is_dir():
+        for path in sorted(raw_dir.iterdir()):
+            match = _STAGE_LOG.match(path.name)
+            if match is None:
+                continue
+            records = _read_json_lines(path)
+            summary = next(
+                (r for r in reversed(records) if r.get("stage") and "counts" in r),
+                None,
+            )
+            if summary is not None:
+                summaries[match.group("stage")] = summary
+    if not summaries:
+        summary_path = run_dir / SUMMARY_FILENAME
+        if summary_path.is_file():
+            try:
+                payload = json.loads(summary_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                payload = None
+            if isinstance(payload, dict) and payload.get("stage") and "counts" in payload:
+                summaries[str(payload["stage"])] = payload
     return summaries
 
 
@@ -223,10 +238,18 @@ class _DocView:
 
 
 def _aggregate_t3(summaries: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    """Count T3 (human-queue) documents + anomaly reasons from the extract stage."""
+    """Count T3 (human-queue) documents + anomaly reasons across stages.
+
+    The extract stage records an explicit ``outcome == "t3"`` with escalation
+    reasons. A standalone ``fmd acquire`` never runs extract, but it still
+    converts T3-tier documents (``tier == "T3"``, parked ``needs_review``): those
+    are counted here too so a standalone phase run reports its human-queue load
+    instead of a false zero. The document is counted once per stage that saw it.
+    """
     by_reason: dict[str, int] = {}
     total = 0
     records: list[dict[str, Any]] = []
+
     extract = summaries.get("extract")
     for outcome in (extract or {}).get("outcomes") or []:
         if not isinstance(outcome, dict) or outcome.get("outcome") != "t3":
@@ -235,7 +258,18 @@ def _aggregate_t3(summaries: dict[str, dict[str, Any]]) -> dict[str, Any]:
         reasons = outcome.get("reasons") or ["tier_escalation"]
         for reason in reasons:
             by_reason[str(reason)] = by_reason.get(str(reason), 0) + 1
-        records.append({"reasons": list(reasons), "outcome": outcome})
+        records.append({"stage": "extract", "reasons": list(reasons), "outcome": outcome})
+
+    acquire = summaries.get("acquire")
+    for outcome in (acquire or {}).get("outcomes") or []:
+        if not isinstance(outcome, dict) or outcome.get("tier") != "T3":
+            continue
+        total += 1
+        not_cached = outcome.get("not_cached") or {}
+        reason = str(not_cached.get("reason") or "needs_review")
+        by_reason[reason] = by_reason.get(reason, 0) + 1
+        records.append({"stage": "acquire", "reasons": [reason], "outcome": outcome})
+
     return {
         "count": total,
         "by_reason": dict(sorted(by_reason.items())),
@@ -486,6 +520,26 @@ def _build_incidents(
 # ----------------------------------------------------------------- compute all
 
 
+def _read_events_or_synthesise(root: Path) -> list[dict[str, Any]]:
+    """Read ``events.ndjson``, or synthesise it from ``summary.json`` when absent.
+
+    A standalone ``fmd <phase>`` run writes only ``summary.json``; synthesising
+    the same minimal stream the capture path writes lets the logs manager compute
+    quality stats for an uncaptured standalone run directory too. A real
+    ``events.ndjson`` is always preferred.
+    """
+    if (root / "events.ndjson").is_file():
+        return read_events(root)
+    summary_path = root / SUMMARY_FILENAME
+    if summary_path.is_file():
+        try:
+            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise LogsManagerError(f"{summary_path}: invalid JSON: {exc}") from exc
+        return events_from_summary(summary, run_dir=root)
+    return []
+
+
 def compute_run_stats(run_dir: str | Path) -> dict[str, Any]:
     """Compute the complete per-run quality-stats report from durable stores.
 
@@ -495,7 +549,7 @@ def compute_run_stats(run_dir: str | Path) -> dict[str, Any]:
     root = Path(run_dir)
     if not root.is_dir():
         raise LogsManagerError(f"no run directory at {root}")
-    events = read_events(root)
+    events = _read_events_or_synthesise(root)
     summaries = _stage_summaries(root)
     run_start = next((e for e in events if e.get("event") == "run.start"), {})
     run_id = run_start.get("run_id") or (events[0].get("run_id") if events else None)
@@ -547,6 +601,199 @@ def _atomic_write_json(path: Path, payload: Any) -> None:
     body = json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n"
     tmp.write_text(body, encoding="utf-8")
     tmp.replace(path)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+
+
+# ------------------------------------------------------- standalone phase runs
+
+#: Per-stage event categories, so a synthesised ``stage.start`` carries the same
+#: ``categories`` a real ``fmd pipeline run`` would (GPU-idle analysis keys off
+#: these). Unknown stages get an empty tuple (UNKNOWN, never a false "gpu").
+_STAGE_CATEGORIES: dict[str, tuple[str, ...]] = {
+    "crawl": ("network", "frontier"),
+    "acquire": ("gpu", "ocr"),
+    "extract": ("gpu", "llm"),
+    "verify": ("gpu", "llm"),
+    "score": ("cpu",),
+    "plan": ("cpu",),
+    "ingest": ("network",),
+}
+
+#: The items-out counter a stage reports (mirrors ``pipeline.py`` count_key).
+_STAGE_COUNT_KEY: dict[str, str] = {
+    "crawl": "planned",
+    "acquire": "parsed",
+    "extract": "extracted",
+    "verify": "verified",
+    "score": "programmes",
+    "plan": "planned",
+    "ingest": "inserted",
+}
+
+#: ``RunSummary.effective`` keys — a crawl's real-work signal.
+_EFFECTIVE_COUNT_KEYS = ("fetched", "stored", "deduped", "not_modified", "rejected")
+
+
+def _summary_items_out(stage: str, counts: dict[str, Any]) -> int | None:
+    """The stage's items-out from a summary's counts (UNKNOWN when absent)."""
+    key = _STAGE_COUNT_KEY.get(stage)
+    if (
+        key is not None
+        and isinstance(counts.get(key), (int, float))
+        and not isinstance(counts.get(key), bool)
+    ):
+        return int(counts[key])
+    if stage == "crawl":
+        present = [k for k in _EFFECTIVE_COUNT_KEYS if k in counts]
+        if present:
+            return sum(int(counts[k]) for k in present)
+    return None
+
+
+def events_from_summary(
+    summary: dict[str, Any], *, run_dir: str | Path | None = None
+) -> list[dict[str, Any]]:
+    """Synthesise a minimal ``events.ndjson`` stream from a standalone summary.
+
+    A standalone ``fmd acquire --phased`` (and any standalone phase command)
+    writes only ``summary.json`` — no ``events.ndjson`` — so ``fmd pipeline
+    insights`` (which is event-derived) cannot read it. This builds the smallest
+    honest event stream (``run.start`` → ``stage.start`` → ``stage.end`` →
+    ``run.end``) from the summary the stage already produced, so the existing
+    insights + logs-manager machinery works unchanged. No value is invented: a
+    counter absent from the summary stays ``None`` (UNKNOWN).
+
+    ``stage.end``/``run.end`` use ``status=ok`` iff ``summary['ok']`` is truthy;
+    a failed standalone run is recorded as failed, never green.
+    """
+    stage = str(summary.get("stage") or "acquire")
+    run_id = summary.get("run_id")
+    started_at = summary.get("started_at")
+    finished_at = summary.get("finished_at") or started_at
+    duration_ms = summary.get("duration_ms")
+    duration_s = (
+        round(float(duration_ms) / 1000.0, 3)
+        if isinstance(duration_ms, (int, float)) and not isinstance(duration_ms, bool)
+        else None
+    )
+    counts = summary.get("counts") or {}
+    ok = bool(summary.get("ok", not summary.get("failures")))
+    categories = list(_STAGE_CATEGORIES.get(stage, ()))
+    items_in = counts.get("selected", counts.get("planned"))
+    items_out = _summary_items_out(stage, counts)
+    throughput = round(items_out / duration_s, 3) if items_out is not None and duration_s else None
+    base = {"run_id": run_id, "ts": started_at}
+    events: list[dict[str, Any]] = [
+        {
+            **base,
+            "event": "run.start",
+            "chain": [stage],
+            "started_at": started_at,
+            "dry_run": bool(summary.get("dry_run")),
+            "log_dir": str(run_dir) if run_dir is not None else None,
+            "git_sha": (summary.get("metadata") or {}).get("git_sha"),
+            "config_sha256": (summary.get("metadata") or {}).get("config_sha256"),
+        },
+        {
+            **base,
+            "event": "stage.start",
+            "index": 1,
+            "stage": stage,
+            "categories": categories,
+            "count_key": _STAGE_COUNT_KEY.get(stage),
+            "items_in": items_in,
+            "started_at": started_at,
+        },
+        {
+            "run_id": run_id,
+            "ts": finished_at,
+            "event": "stage.end",
+            "index": 1,
+            "stage": stage,
+            "counts": dict(counts),
+            "duration_s": duration_s,
+            "items_in": items_in,
+            "items_out": items_out,
+            "throughput_per_s": throughput,
+            "progress_events": 0,
+            "returncode": 0 if ok else 1,
+        },
+        {
+            "run_id": run_id,
+            "ts": finished_at,
+            "event": "run.end",
+            "status": "ok" if ok else "failed",
+            "exit_code": 0 if ok else 1,
+            "duration_s": duration_s,
+            "failure_reason": None if ok else "standalone_stage_failed",
+        },
+    ]
+    return events
+
+
+def _write_events(run_dir: Path, events: list[dict[str, Any]]) -> None:
+    """Write ``events.ndjson`` (one JSON object per line, ``seq`` assigned)."""
+    body = "".join(
+        json.dumps({**event, "seq": index}, sort_keys=True, separators=(",", ":")) + "\n"
+        for index, event in enumerate(events, 1)
+    )
+    _atomic_write_text(run_dir / "events.ndjson", body)
+
+
+def capture_standalone_run(
+    run_dir: str | Path,
+    summary: dict[str, Any],
+    *,
+    raw_logs: dict[str, str] | None = None,
+    database: Any = None,
+) -> dict[str, Any]:
+    """Persist the full logs-manager artifacts for a standalone phase run.
+
+    A standalone ``fmd <phase>`` writes only ``summary.json``; this makes its run
+    directory a first-class run the logs manager and ``fmd pipeline insights``
+    can read:
+
+    * always creates ``incidents/`` and ``raw/`` under the run dir;
+    * writes the summary as ``raw/01-<stage>.stdout.log`` (the authoritative
+      stage summary the logs manager aggregates not-cached/T3/tiers/pages from);
+    * writes any captured child ``stdout``/``stderr`` to ``raw/`` (best-effort);
+    * synthesises a minimal ``events.ndjson`` (only when none exists) so insights
+      works unchanged;
+    * computes + persists quality stats + incidents (and a DB row when given).
+
+    Best-effort and never raises: an observability failure must not mask the run
+    verdict. Returns the computed stats report (or ``{}`` on failure).
+    """
+    root = Path(run_dir)
+    try:
+        (root / RAW_DIRNAME).mkdir(parents=True, exist_ok=True)
+        (root / INCIDENTS_DIRNAME).mkdir(parents=True, exist_ok=True)
+        (root / LOGS_DIRNAME).mkdir(parents=True, exist_ok=True)
+
+        stage = str(summary.get("stage") or "acquire")
+        # The authoritative stage summary (last JSON line = the summary itself).
+        _atomic_write_text(
+            root / RAW_DIRNAME / f"01-{stage}.stdout.log",
+            json.dumps(summary, sort_keys=True, default=str) + "\n",
+        )
+        # Captured child output, if any (names avoid the NN-<stage> pattern so
+        # they are never mistaken for a stage summary).
+        for name, text in (raw_logs or {}).items():
+            if text:
+                _atomic_write_text(root / RAW_DIRNAME / name, text)
+
+        if not (root / "events.ndjson").is_file():
+            _write_events(root, events_from_summary(summary, run_dir=root))
+
+        return store_run_stats(root, database=database)
+    except Exception:  # never mask the run verdict
+        return {}
 
 
 def store_run_stats(
@@ -615,11 +862,15 @@ __all__ = [
     "INCIDENTS_DIRNAME",
     "LOGS_DIRNAME",
     "QUALITY_STATS_FILENAME",
+    "RAW_DIRNAME",
     "SCHEMA_VERSION",
+    "SUMMARY_FILENAME",
     "TIER_ORDER",
     "UNKNOWN_OUTCOMES",
     "LogsManagerError",
+    "capture_standalone_run",
     "compute_run_stats",
+    "events_from_summary",
     "load_incidents",
     "load_run_stats",
     "store_run_stats",

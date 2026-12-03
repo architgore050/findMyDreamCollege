@@ -13,6 +13,7 @@ start and stage end) and surface any gap above the configured threshold.
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Iterable
 from pathlib import Path
@@ -39,18 +40,23 @@ class PipelineInsightsError(ValueError):
 def resolve_run_dir(value: str | Path) -> Path:
     """Resolve a run directory, an events.ndjson file, or a run id.
 
-    A bare run id is looked up under ``$FMD_PIPELINE_RUNS_DIR`` or the
-    repository's ``reports/pipeline-runs/<run_id>``. This is read-only; no run
-    is ever started here.
+    A run directory is accepted when it has an ``events.ndjson`` *or* a
+    ``summary.json`` (a standalone ``fmd <phase>`` run): the latter is read by
+    synthesising a minimal event stream, so a standalone phase run is a
+    first-class insights target. A bare run id is looked up under
+    ``$FMD_PIPELINE_RUNS_DIR`` or the repository's
+    ``reports/pipeline-runs/<run_id>``. This is read-only; no run is ever
+    started here.
     """
     candidate = Path(value).expanduser()
-    if candidate.is_dir() and (candidate / "events.ndjson").is_file():
+    if candidate.is_dir() and _is_run_dir(candidate):
         return candidate
     if candidate.is_file() and candidate.name == "events.ndjson":
         return candidate.parent
     if candidate.exists():
         raise PipelineInsightsError(
-            f"{candidate} exists but has no events.ndjson; pass a run directory or run id"
+            f"{candidate} exists but has no events.ndjson or summary.json; "
+            "pass a run directory or run id"
         )
     roots: list[Path] = []
     env = os.environ.get("FMD_PIPELINE_RUNS_DIR")
@@ -63,12 +69,34 @@ def resolve_run_dir(value: str | Path) -> Path:
             break
     for root in roots:
         target = root / str(value)
-        if (target / "events.ndjson").is_file():
+        if target.is_dir() and _is_run_dir(target):
             return target
     raise PipelineInsightsError(
         f"no run events found for {value!r}; pass a run directory, an events.ndjson "
         "path, or a run id under reports/pipeline-runs"
     )
+
+
+def _is_run_dir(path: Path) -> bool:
+    """A directory is a run dir when it has events.ndjson or a summary.json."""
+    return (path / "events.ndjson").is_file() or (path / "summary.json").is_file()
+
+
+def _load_events(run_dir: Path) -> list[dict[str, Any]]:
+    """Read a run's events, synthesising them from summary.json when absent.
+
+    A standalone ``fmd <phase>`` run writes only ``summary.json``; the logs
+    manager normally synthesises ``events.ndjson`` at capture time, but an
+    uncaptured run directory still renders by building the same minimal stream
+    on the fly. A real ``events.ndjson`` is always preferred and never rewritten.
+    """
+    if (run_dir / "events.ndjson").is_file():
+        return read_events(run_dir)
+    from fmd.orchestrate.logs_manager import events_from_summary
+
+    summary_path = run_dir / "summary.json"
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    return events_from_summary(summary, run_dir=run_dir)
 
 
 def _r(value: Any, digits: int = 3) -> float | None:
@@ -358,7 +386,7 @@ def analyse_run(path: str | Path, *, idle_threshold_s: float = 60.0) -> dict[str
     if idle_threshold_s < 0:
         raise PipelineInsightsError("idle threshold must not be negative")
     run_dir = resolve_run_dir(path)
-    events = read_events(run_dir)
+    events = _load_events(run_dir)
     if not events:
         raise PipelineInsightsError(f"no events in {run_dir}")
 
@@ -457,6 +485,7 @@ def analyse_run(path: str | Path, *, idle_threshold_s: float = 60.0) -> dict[str
         "recommendations": recommendations,
         "source": {
             "events_path": str(run_dir / "events.ndjson"),
+            "events_synthesised": not (run_dir / "events.ndjson").is_file(),
             "event_count": len(events),
         },
     }

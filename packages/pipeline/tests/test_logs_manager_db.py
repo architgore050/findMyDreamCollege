@@ -54,3 +54,42 @@ def test_quality_stats_computed_without_db_matches_stored(pg_database, tmp_path:
     assert row is not None
     assert row.stats["pages"]["pages"] == computed["pages"]["pages"]
     assert row.stats["vram_peak_mib"] == computed["vram_peak_mib"]
+
+
+def test_capture_standalone_run_persists_quality_row(pg_database, tmp_path: Path) -> None:
+    from fmd.orchestrate.logs_manager import capture_standalone_run
+
+    summary = {
+        "run_id": "standalone-db-run",
+        "stage": "acquire",
+        "started_at": "2026-12-03T15:30:20.165119+00:00",
+        "finished_at": "2026-12-03T15:37:54.524993+00:00",
+        "duration_ms": 1000,
+        "dry_run": False,
+        "ok": True,
+        "counts": {"selected": 1, "parsed": 1, "pages": 5},
+        "failures": [],
+        "outcomes": [
+            {
+                "snapshot_id": 1,
+                "document_id": 10,
+                "outcome": "converted",
+                "pages": 5,
+                "tier": "T0",
+                "stored": False,
+                "sha256": "aa" * 32,
+                "not_cached": {"reason": "not_pdf", "tier": "T0"},
+            }
+        ],
+        "metadata": {"device": "cpu"},
+    }
+
+    report = capture_standalone_run(tmp_path, summary, database=pg_database)
+
+    repo = PipelineRunQualityRepo(pg_database)
+    row = repo.get("standalone-db-run")
+    assert row is not None
+    assert row.stats["not_cached"]["count"] == 1
+    assert row.stats["tiers"] == {"T0": 1}
+    assert len(row.incidents) == len(report["incidents"])
+    assert row.computed_at is not None

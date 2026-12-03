@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -187,3 +188,150 @@ def test_render_insights_shows_quality_section():
     assert "incidents=6" in text
     markdown = render_insights(report, markdown=True)
     assert "## Quality stats" in markdown
+
+
+# ------------------------------------------------- standalone phase run capture
+
+
+def _standalone_summary(*, ok: bool = True, **overrides: Any) -> dict[str, Any]:
+    """A summary shaped like ``RunSummary.as_dict()`` for a standalone acquire."""
+    payload: dict[str, Any] = {
+        "run_id": "standalone-run",
+        "stage": "acquire",
+        "started_at": "2026-12-03T15:30:20.165119+00:00",
+        "finished_at": "2026-12-03T15:37:54.524993+00:00",
+        "duration_ms": 454359,
+        "dry_run": False,
+        "ok": ok,
+        "counts": {"selected": 2, "parsed": 2, "pages": 120, "cache_store_skipped": 2},
+        "effective": 0,
+        "zero_effective_work": True,
+        "failures": [] if ok else [{"stage": "acquire", "reason": "docling_cuda_oom"}],
+        "outcomes": [
+            {
+                "snapshot_id": 1,
+                "document_id": 10,
+                "outcome": "converted",
+                "pages": 3,
+                "tier": "T0",
+                "stored": False,
+                "sha256": "aa" * 32,
+                "not_cached": {"reason": "not_pdf", "tier": "T0"},
+            },
+            {
+                "snapshot_id": 2,
+                "document_id": 11,
+                "outcome": "converted",
+                "pages": 117,
+                "tier": "T3",
+                "stored": False,
+                "needs_review": True,
+                "sha256": "bb" * 32,
+                "not_cached": {"reason": "needs_review", "tier": "T3", "needs_review": True},
+            },
+        ],
+        "metadata": {"device": "cuda", "zero_llm_calls": True, "phased": True},
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_capture_standalone_run_creates_all_artifacts(tmp_path: Path):
+    from fmd.orchestrate.logs_manager import capture_standalone_run
+
+    report = capture_standalone_run(tmp_path, _standalone_summary())
+
+    # events.ndjson synthesised; raw/ + incidents/ + logs/ always created.
+    assert (tmp_path / "events.ndjson").is_file()
+    assert (tmp_path / "raw").is_dir()
+    assert (tmp_path / "incidents").is_dir()
+    assert (tmp_path / "logs" / "quality-stats.json").is_file()
+    # The summary is the authoritative stage summary the logs manager reads.
+    assert (tmp_path / "raw" / "01-acquire.stdout.log").is_file()
+    # T3 from the acquire stage is counted (no extract stage in a standalone run).
+    assert report["t3"]["count"] == 1
+    assert report["not_cached"]["count"] == 2
+    assert report["tiers"] == {"T0": 1, "T3": 1}
+    assert report["pages"]["pages"] == 120
+    # 120 pages / 454.359 s.
+    assert report["pages"]["pages_per_s"] == 0.264
+    # One incident per negative outcome: 2 not-cached + 1 T3.
+    kinds = {incident["kind"] for incident in report["incidents"]}
+    assert kinds == {"not_cached", "t3"}
+    assert len(report["incidents"]) == 3
+    # Every incident carries resolvable artifact refs (offline: explicit reason).
+    for incident in report["incidents"]:
+        assert incident["artifact_refs"]["snapshot_bytes_reason"] in {
+            "snapshot_store_unavailable_offline",
+            "snapshot_bytes_not_found",
+            "no_snapshot_sha256",
+        }
+
+
+def test_capture_standalone_run_writes_raw_child_logs(tmp_path: Path):
+    from fmd.orchestrate.logs_manager import capture_standalone_run
+
+    capture_standalone_run(
+        tmp_path,
+        _standalone_summary(),
+        raw_logs={"child.stderr.log": "[acquire] doc=10 status=converted\n"},
+    )
+    assert (tmp_path / "raw" / "child.stderr.log").is_file()
+    assert "status=converted" in (tmp_path / "raw" / "child.stderr.log").read_text()
+
+
+def test_events_from_summary_synthesises_minimal_stream():
+    from fmd.orchestrate.logs_manager import events_from_summary
+
+    events = events_from_summary(_standalone_summary(), run_dir="/tmp/run")
+    kinds = [event["event"] for event in events]
+    assert kinds == ["run.start", "stage.start", "stage.end", "run.end"]
+    # seq is assigned 1..N by the writer; here we assert the run.end is honest.
+    run_end = events[-1]
+    assert run_end["status"] == "ok"
+    assert run_end["exit_code"] == 0
+    stage_end = events[2]
+    assert stage_end["stage"] == "acquire"
+    assert stage_end["items_out"] == 2  # parsed
+    assert stage_end["counts"]["pages"] == 120
+
+
+def test_events_from_summary_failed_run_is_not_green():
+    from fmd.orchestrate.logs_manager import events_from_summary
+
+    events = events_from_summary(_standalone_summary(ok=False))
+    run_end = events[-1]
+    assert run_end["status"] == "failed"
+    assert run_end["exit_code"] == 1
+    assert events[2]["returncode"] == 1
+
+
+def test_insights_reads_summary_only_standalone_dir(tmp_path: Path):
+    # A standalone run dir with only summary.json (never captured) still renders.
+    import json as _json
+
+    (tmp_path / "summary.json").write_text(_json.dumps(_standalone_summary()), encoding="utf-8")
+    report = analyse_run(tmp_path)
+    assert report["source"]["events_synthesised"] is True
+    quality = report["quality"]
+    assert quality["available"] is True
+    assert quality["stored"] is False  # computed on demand
+    assert quality["not_cached"]["count"] == 2
+    assert quality["t3"]["count"] == 1
+    assert quality["pages"]["pages"] == 120
+    text = render_insights(report)
+    assert "Quality stats (computed)" in text
+    assert "not_cached=2" in text
+    assert "t3=1" in text
+
+
+def test_insights_reads_captured_standalone_dir(tmp_path: Path):
+    from fmd.orchestrate.logs_manager import capture_standalone_run
+
+    capture_standalone_run(tmp_path, _standalone_summary())
+    report = analyse_run(tmp_path)
+    assert report["source"]["events_synthesised"] is False  # events.ndjson written
+    quality = report["quality"]
+    assert quality["stored"] is True
+    assert quality["not_cached"]["count"] == 2
+    assert quality["t3"]["count"] == 1

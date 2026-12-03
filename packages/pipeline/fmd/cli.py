@@ -206,6 +206,15 @@ def _build_parser() -> argparse.ArgumentParser:
         "used by the phased parent to collect its CUDA conversion child, "
         "which is also why it does not record a second ledger row",
     )
+    acquire_parser.add_argument(
+        "--run-dir",
+        default=None,
+        metavar="DIR",
+        help="standalone run directory: persist logs-manager artifacts "
+        "(events.ndjson, incidents/, raw/, logs/quality-stats.json) here so "
+        "`fmd pipeline insights --run DIR` works; defaults to the parent of "
+        "--summary-json when given",
+    )
 
     metrics_parser = subparsers.add_parser(
         "metrics",
@@ -1160,12 +1169,35 @@ def _acquire_child_argv(args: argparse.Namespace) -> list[str]:
     return argv
 
 
+def _standalone_run_dir(args: argparse.Namespace) -> Path | None:
+    """The run directory for a standalone ``fmd acquire`` (None for the child).
+
+    An explicit ``--run-dir`` wins; otherwise the parent directory of
+    ``--summary-json`` is used (that is where ``scripts/run_logged.sh`` and the
+    phase-improvement loop put ``summary.json``). The internal CUDA conversion
+    child (``FMD_ACQUIRE_CHILD=1``) never captures: its summary is adopted by
+    the parent, which owns the run directory.
+    """
+    import os
+
+    if os.environ.get("FMD_ACQUIRE_CHILD") == "1":
+        return None
+    explicit = getattr(args, "run_dir", None)
+    if explicit:
+        return Path(explicit).expanduser()
+    summary_json = getattr(args, "summary_json", None)
+    if summary_json:
+        return Path(summary_json).expanduser().parent
+    return None
+
+
 def _cmd_acquire(args: argparse.Namespace) -> int:
     from fmd.obs.metrics import metrics_scope
 
     orchestrator, database = _orchestrator(args)
     phased = _acquire_phased_flag(args)
     summary_json = getattr(args, "summary_json", None)
+    run_dir = _standalone_run_dir(args)
     try:
         with metrics_scope():
             summary = orchestrator.acquire(
@@ -1180,7 +1212,15 @@ def _cmd_acquire(args: argparse.Namespace) -> int:
                 # The child writes a summary file instead: one ledger row for
                 # the phased run, with the child's counts adopted by the parent.
                 record=summary_json is None,
+                run_dir=run_dir,
             )
+        # Persist the logs-manager artifacts (events/incidents/raw/quality) for a
+        # standalone phase run, best-effort and before the DB is closed so the
+        # quality row lands in the same database. Never masks the run verdict.
+        if run_dir is not None and not args.dry_run:
+            from fmd.orchestrate.logs_manager import capture_standalone_run
+
+            capture_standalone_run(run_dir, summary.as_dict(), database=database)
     finally:
         database.close()
     if summary_json:
