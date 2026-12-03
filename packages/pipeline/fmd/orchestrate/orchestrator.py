@@ -624,6 +624,14 @@ class Orchestrator:
         )
         if manager is not None:
             with manager.acquire_phase(stage="acquire") as window:
+                # The converter must follow the window-resolved device, not the
+                # requested ``auto``. Pinning ``auto`` here would let Docling
+                # pick CUDA even after the window degraded to CPU (the OOM this
+                # fixes) and would skip the CUDA VRAM preflight entirely. The
+                # resolved device is cuda ⇒ preflighted by t1_extract; cpu ⇒ no
+                # CUDA is ever attempted. The child path already receives
+                # ``window.device`` explicitly.
+                stage.device = window.device
                 if window.device.startswith("cuda") and child_base_argv:
                     # Child runs the conversion; its CUDA context is gone by the
                     # time the `with` block exits and the LLM is restarted.

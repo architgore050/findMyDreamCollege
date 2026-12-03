@@ -221,9 +221,12 @@ class ScriptServerController:
                         detail = ""
                         log_file = self.pid_file.with_name("llama-server.log")
                         if log_file.is_file():
-                            detail = " | log: " + " ".join(
-                                log_file.read_text(errors="replace").splitlines()[-3:]
-                            )[-400:]
+                            detail = (
+                                " | log: "
+                                + " ".join(log_file.read_text(errors="replace").splitlines()[-3:])[
+                                    -400:
+                                ]
+                            )
                         raise ServerControlError(
                             f"server process {pid} died while waiting for readiness"
                             + (f" ({last_error})" if last_error else "")
@@ -624,9 +627,13 @@ class ResourcePhaseManager:
         resolved, reason = self.resolve_device(requested)
         window = PhaseWindow(requested=requested, device=resolved, reason=reason)
         if not resolved.startswith("cuda"):
-            # cpu (explicit or degraded): no server interaction needed.
+            # cpu: an explicit ``cpu`` request is legitimate (nothing asked for
+            # GPU). A ``cuda`` or ``auto`` request that resolved to cpu is an
+            # explicit, recorded degradation (invariant 11) — announced with its
+            # reason, never a silent downgrade that a summary could misread as a
+            # requested CPU run.
             window.control = DEGRADED if requested.startswith("cuda") else "none"
-            window.degraded = requested.startswith("cuda")
+            window.degraded = requested != "cpu"
             self._announce(window)
             rec.update(window.as_dict())
             return window

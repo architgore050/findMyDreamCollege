@@ -264,6 +264,49 @@ def test_no_child_for_dry_run(tmp_path: Path) -> None:
     assert harness.controller.events == []
 
 
+# ------------------------------------------------- P0a: resolved device, not auto
+
+
+def _starved_probe(free_mib: float):
+    def probe():
+        return {"vram_used_mib": 0.0, "vram_free_mib": free_mib, "vram_total_mib": 16303.0}
+
+    return probe
+
+
+def test_auto_starved_converts_on_resolved_cpu_not_auto(tmp_path: Path) -> None:
+    """P0a regression: ``--phased --device auto`` on a starved card must convert
+    on the window-resolved ``cpu`` — never re-pin ``auto`` (which would let
+    Docling pick CUDA and OOM). The summary must agree with the converter."""
+    import os
+
+    harness = _cuda_harness(tmp_path)
+    # Starve the card below the T1 floor so the window resolves auto -> cpu.
+    harness.gpu_memory_probe = _starved_probe(500.0)  # 0.49 GiB free < 1.0 floor
+    seen: dict[str, str] = {}
+    inner = harness.t1
+
+    def recording_t1(data: bytes) -> Any:
+        seen["device"] = os.environ.get("FMD_DOCLING_DEVICE", "")
+        return inner(data)
+
+    harness.t1 = recording_t1
+    harness.orchestrator.t1 = recording_t1
+    runner = FakeChildRunner(harness.events)
+
+    summary = _run(harness, runner, device="auto")
+
+    # The converter saw the resolved cpu, not the requested auto.
+    assert seen["device"] == "cpu"
+    assert runner.calls == []  # cpu window: in-process, no child
+    assert summary.metadata["device"] == "cpu"
+    assert summary.metadata["phase_control"] == "none"
+    assert "insufficient_gpu_memory" in (summary.metadata.get("phase_reason") or "")
+    assert summary.counts["parsed"] == 1
+    assert "convert:r" in harness.events
+    assert not {"stop", "start", "wait_ready"} & set(harness.events)
+
+
 # --------------------------------------------------------------- no Docling import
 
 

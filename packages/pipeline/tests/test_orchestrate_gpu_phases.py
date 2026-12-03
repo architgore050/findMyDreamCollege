@@ -183,6 +183,24 @@ def test_auto_resolves_by_probe(monkeypatch) -> None:
     assert device == "cpu" and "unprobeable" in (reason or "")
 
 
+def test_auto_degrading_to_cpu_is_flagged_degraded(monkeypatch) -> None:
+    """invariant 11: an ``auto`` request that resolves to cpu (starved or
+    unprobeable card) is an explicit, recorded degradation — announced with its
+    reason, not a silent cpu fallback a summary could misread."""
+    monkeypatch.delenv("FMD_SERVER_CONTROL", raising=False)
+    manager = ResourcePhaseManager(
+        controller=None,
+        device="auto",
+        gpu_memory_probe=_memory_probe(500.0),  # 0.5 GiB free < 1.0 floor
+        min_free_vram_gib=1.0,
+    )
+    with manager.acquire_phase(device="auto") as window:
+        assert window.device == "cpu"
+        assert window.degraded is True
+        assert window.control == "none"  # no server control was attempted
+        assert window.reason is not None and "insufficient_gpu_memory" in window.reason
+
+
 def test_explicit_cpu_never_touches_the_server() -> None:
     events: list[str] = []
     manager = ResourcePhaseManager(
@@ -308,8 +326,10 @@ def test_vram_grace_is_bounded_when_the_card_never_frees() -> None:
     )
     # A permanently starved card cannot turn the grace into an unbounded wait,
     # and must never be started into a known cudaMalloc OOM.
-    with pytest.raises(ServerControlError, match="insufficient free VRAM"), \
-            manager.acquire_phase(device="cuda") as window:
+    with (
+        pytest.raises(ServerControlError, match="insufficient free VRAM"),
+        manager.acquire_phase(device="cuda") as window,
+    ):
         pass
 
     assert len(sleeps) == 8  # 2 grace polls × 3 attempts + 2 retry delays
