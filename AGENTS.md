@@ -28,6 +28,26 @@ Any command that can exceed ~2 minutes (crawls, acquisition, model runs, full su
 4. Persist progress per item where the pipeline supports it, so a kill loses only in-flight work.
 5. Never run the same long task twice in parallel.
 
+## The pipeline runs itself (autonomy, not manual orchestration)
+
+This is a **pipeline**, not a toolkit. Do not hand-sequence stages ("run acquire, then
+extract, then score") or make the operator turn knobs between stages. A single
+invocation (`fmd pipeline run --chain e2e`, the worker loop, or one autonomous
+driver) must execute the whole chain by itself — including the GPU phase
+stop/start, batch sizing, cache reuse and fail-fast — and leave the machine clean.
+
+- If a stage cannot run autonomously (needs a manual server stop, a hand-set device,
+  a manual batch size, an out-of-band cache warm), that is a **defect to fix in the
+  pipeline**, not a step for a human or agent to perform. Record it in
+  `05-gaps-…` and fix it; never paper over it by orchestrating by hand.
+- Agents and operators start **one** autonomous run and let it drive; they do not
+  interleave manual stage calls. GPU work is serialized *by the pipeline* (one
+  consumer, server stopped around CUDA windows), not by an external "sequential"
+  script.
+- Manual stage invocations are for debugging a single stage only, never the normal
+  path. The acceptance test for any orchestration change is: **one command runs the
+  chain end-to-end, autonomously, and cleans up.**
+
 ## What this is
 
 A data-mining + scoring tool that inventories bachelor's-level Medical Laboratory Technology / Medical Laboratory Science programmes, mines public evidence, and produces a sourced, filterable shortlist for a user-supplied profile.
