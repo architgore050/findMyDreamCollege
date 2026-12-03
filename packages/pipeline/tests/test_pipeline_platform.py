@@ -12,6 +12,7 @@ import io
 import json
 import os
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,7 @@ import pytest
 from fmd.cli import main
 from fmd.orchestrate.pipeline import (
     MANIFEST_FILENAME,
+    RunResult,
     build_plan,
     classify_failure,
     format_plan,
@@ -577,6 +579,171 @@ def test_timeout_terms_and_kills_with_honest_reason(config_dir: Path, tmp_path: 
     failed = [e for e in events if e["event"] == "stage.failed"]
     assert failed[0]["reason"] == "timeout"
     assert failed[0]["signal"] == 15
+
+
+# --------------------------------------------------------------- chain teardown
+
+
+def _write_stop_script(tmp_path: Path, *, exit_code: int = 0) -> Path:
+    """A fake `serve_local.sh stop` that records it ran and exits as told."""
+    marker = tmp_path / "server-stopped"
+    script = tmp_path / "serve_local.sh"
+    script.write_text(
+        "#!/usr/bin/env bash\n"
+        f'touch "{marker}"\n'
+        f"exit {exit_code}\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    return marker
+
+
+def _plan_with_server_script(config_dir: Path, script: str, **kwargs: Any):
+    """A plan whose server teardown points at an explicit stop script."""
+    config = _config(config_dir)
+    config = replace(config, server_control={**config.server_control, "script": script})
+    return build_plan(
+        config,
+        chain=kwargs.pop("chain", "crawl,extract,score"),
+        run_id="teardown-run",
+        log_dir=kwargs.pop("log_dir"),
+        parent_env={"PATH": "/usr/bin", "DATABASE_URL": "db"},
+        **kwargs,
+    )
+
+
+def test_e2e_plan_stops_server_by_default(config_dir: Path):
+    """e2e includes the server-managed extract stage; keep_server=false ⇒ stop."""
+    plan = _plan(config_dir, chain="e2e", limit=5)
+    extract = next(s for s in plan.stages if s.id == "extract")
+    assert "--keep-server" not in extract.argv  # dropped by default
+    assert plan.stop_server is True
+    assert plan.server_script == "scripts/serve_local.sh"
+
+
+def test_keep_server_true_plan_does_not_stop_server(config_dir: Path):
+    """A stage with keep_server=true keeps the token and skips teardown."""
+    path = config_dir / "pipeline.yaml"
+    text = path.read_text(encoding="utf-8")
+    text = text.replace("    keep_server: false", "    keep_server: true", 1)
+    path.write_text(text, encoding="utf-8")
+    plan = _plan(config_dir, chain="e2e", limit=5)
+    extract = next(s for s in plan.stages if s.id == "extract")
+    assert "--keep-server" in extract.argv
+    assert plan.stop_server is False
+
+
+def test_chain_teardown_stops_server_and_records_event(config_dir: Path, tmp_path: Path):
+    marker = _write_stop_script(tmp_path)
+    runner = FakeRunner({"crawl": [("stdout", _summary("crawl", {"planned": 1}))]})
+    plan = _plan_with_server_script(
+        config_dir, str(tmp_path / "serve_local.sh"), log_dir=tmp_path / "run"
+    )
+    result = run_pipeline(
+        _config(config_dir), plan, runner=runner, resource_probes=(lambda: None, lambda _: None)
+    )
+    assert result.exit_code == 0 and result.status == "ok"
+    assert marker.is_file()  # the stop script actually ran
+    events = read_events(result.log_dir)
+    stops = [e for e in events if e["event"] == "server.stop"]
+    assert stops and stops[0]["status"] == "ok"
+    # server.stop precedes run.end (cleanup recorded before the verdict).
+    kinds = [e["event"] for e in events]
+    assert kinds.index("server.stop") < kinds.index("run.end")
+    manifest = json.loads((result.log_dir / MANIFEST_FILENAME).read_text(encoding="utf-8"))
+    assert manifest["server_teardown"]["status"] == "ok"
+
+
+def test_chain_teardown_failure_never_masks_run_result(config_dir: Path, tmp_path: Path):
+    """A failing stop script is recorded but the run stays ok (best-effort)."""
+    _write_stop_script(tmp_path, exit_code=7)
+    runner = FakeRunner({"crawl": [("stdout", _summary("crawl", {"planned": 1}))]})
+    plan = _plan_with_server_script(
+        config_dir, str(tmp_path / "serve_local.sh"), log_dir=tmp_path / "run"
+    )
+    result = run_pipeline(
+        _config(config_dir), plan, runner=runner, resource_probes=(lambda: None, lambda _: None)
+    )
+    assert result.exit_code == 0 and result.status == "ok"
+    events = read_events(result.log_dir)
+    stops = [e for e in events if e["event"] == "server.stop"]
+    assert stops and stops[0]["status"] == "error"
+
+
+def test_chain_teardown_skipped_when_not_server_managed(config_dir: Path, tmp_path: Path):
+    """A chain with no server-managed stage never calls the stop script."""
+    marker = _write_stop_script(tmp_path)
+    runner = FakeRunner({"crawl": [("stdout", _summary("crawl", {"planned": 1}))]})
+    plan = _plan_with_server_script(
+        config_dir, str(tmp_path / "serve_local.sh"), chain="crawl,score", log_dir=tmp_path / "run"
+    )
+    assert plan.stop_server is False
+    result = run_pipeline(
+        _config(config_dir), plan, runner=runner, resource_probes=(lambda: None, lambda _: None)
+    )
+    assert result.exit_code == 0
+    assert not marker.is_file()
+    events = read_events(result.log_dir)
+    stops = [e for e in events if e["event"] == "server.stop"]
+    assert stops and stops[0]["status"] == "skipped"
+
+
+# ------------------------------------------------------------------ drain loop
+
+
+def test_should_continue_cycle_single_shot_never_continues():
+    from fmd.orchestrate.pipeline import should_continue_cycle
+
+    ok = RunResult("r", Path("/tmp"), 0, "ok", None)
+    assert should_continue_cycle(1, ok, drain=False, max_cycles=None, has_pending=True) is False
+
+
+def test_should_continue_cycle_drains_while_pending():
+    from fmd.orchestrate.pipeline import should_continue_cycle
+
+    ok = RunResult("r", Path("/tmp"), 0, "ok", None)
+    assert should_continue_cycle(1, ok, drain=True, max_cycles=None, has_pending=True) is True
+    assert should_continue_cycle(1, ok, drain=True, max_cycles=None, has_pending=False) is False
+
+
+def test_should_continue_cycle_respects_max_cycles_and_failure():
+    from fmd.orchestrate.pipeline import should_continue_cycle
+
+    ok = RunResult("r", Path("/tmp"), 0, "ok", None)
+    failed = RunResult("r", Path("/tmp"), 1, "failed", "boom")
+    assert should_continue_cycle(2, ok, drain=True, max_cycles=2, has_pending=True) is False
+    assert should_continue_cycle(1, ok, drain=True, max_cycles=2, has_pending=True) is True
+    assert should_continue_cycle(1, failed, drain=True, max_cycles=None, has_pending=True) is False
+
+
+def test_cli_until_drained_repeats_while_pending(config_dir: Path, capsys, monkeypatch):
+    """`--until-drained` runs the chain again while the queue has work, then
+    stops; the default single-shot is unchanged (covered elsewhere)."""
+    monkeypatch.setattr("fmd.orchestrate.pipeline_config.resolve_config_dir", lambda _: config_dir)
+    seen: list[str] = []
+
+    def fake_run(config, plan, *, runner=None, tick=None, resource_probes=None):
+        seen.append(plan.run_id)
+        return RunResult(plan.run_id, plan.log_dir, 0, "ok", None)
+
+    monkeypatch.setattr("fmd.orchestrate.pipeline.run_pipeline", fake_run)
+    pending = iter([True, False])
+    monkeypatch.setattr("fmd.cli._pending_extractable", lambda *a, **k: next(pending))
+    code = main(
+        [
+            "--config-dir",
+            str(config_dir),
+            "pipeline",
+            "run",
+            "--chain",
+            "e2e",
+            "--until-drained",
+            "--no-live",
+        ]
+    )
+    assert code == 0
+    assert len(seen) == 2  # one run while pending, one more, then drained
+    assert seen[0] != seen[1]  # each cycle is its own recorded run
 
 
 # --------------------------------------------------------------------- live view

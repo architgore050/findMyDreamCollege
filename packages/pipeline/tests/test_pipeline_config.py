@@ -8,6 +8,7 @@ import pytest
 
 from fmd.orchestrate.pipeline_config import (
     PipelineConfigError,
+    StageSpec,
     build_child_env,
     load_pipeline_config,
     render_argv,
@@ -62,6 +63,49 @@ def test_render_argv_limit_override_and_placeholders(pipeline_config):
         render_argv(golden, limit=5)
     with pytest.raises(PipelineConfigError, match="no runtime value"):
         render_argv(pipeline_config.stage("coverage"), limit=5)
+
+
+def test_extract_keep_server_defaults_false_and_drops_token(pipeline_config):
+    """Default keep_server=false drops the template's --keep-server token."""
+    extract = pipeline_config.stage("extract")
+    assert extract.keep_server is False
+    argv = render_argv(extract, limit=5)
+    assert "--keep-server" not in argv
+    # ...and no dangling --limit when no limit applies.
+    assert "--limit" not in render_argv(extract)
+    # The token is still in the template, so keep_server=true re-emits it.
+    kept = pipeline_config.stage("extract")
+    assert "--keep-server" in kept.argv_template
+
+
+def test_render_argv_keeps_server_when_stage_keep_server_true(pipeline_config):
+    """A stage with keep_server=true keeps the --keep-server token."""
+    extract = pipeline_config.stage("extract")
+    kept = StageSpec(
+        id=extract.id,
+        argv_template=extract.argv_template,
+        supports_limit=extract.supports_limit,
+        timeout_s=extract.timeout_s,
+        categories=extract.categories,
+        count_key=extract.count_key,
+        keep_server=True,
+    )
+    assert "--keep-server" in render_argv(kept, limit=5)
+
+
+def test_server_control_block_is_parsed(pipeline_config):
+    assert pipeline_config.server_control["script"] == "scripts/serve_local.sh"
+    assert pipeline_config.server_control["stop_timeout_s"] == 60
+
+
+def test_server_control_script_null_is_allowed(config_dir: Path):
+    path = config_dir / "pipeline.yaml"
+    text = path.read_text(encoding="utf-8")
+    path.write_text(
+        text.replace("  script: scripts/serve_local.sh", "  script: null", 1), encoding="utf-8"
+    )
+    config = load_pipeline_config(config_dir)
+    assert config.server_control["script"] is None
 
 
 def test_env_sanitization_keeps_operational_names_only(pipeline_config):

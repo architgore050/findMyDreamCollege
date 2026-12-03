@@ -30,6 +30,7 @@ from fmd.obs.metrics import ResourceSampler, query_gpu_telemetry, query_process_
 from fmd.orchestrate.pipeline_config import (
     PipelineConfig,
     PipelineConfigError,
+    StageSpec,
     build_child_env,
     render_argv,
 )
@@ -101,6 +102,12 @@ class RunPlan:
     dry_run: bool
     cli_argv: tuple[str, ...]
     kill_grace_s: float
+    #: Chain-level server teardown (set when a server-managed stage runs and
+    #: keep_server is false). ``server_script`` is the stop script; teardown is
+    #: best-effort and never masks the run result.
+    stop_server: bool
+    server_script: str | None
+    server_stop_timeout_s: float
 
     def as_dict(self) -> dict[str, Any]:
         """Plan for ``--dry-run`` and the manifest. Never contains env values."""
@@ -116,6 +123,9 @@ class RunPlan:
             "limit": self.limit,
             "stage_limits": dict(sorted(self.stage_limits.items())),
             "kill_grace_s": self.kill_grace_s,
+            "stop_server": self.stop_server,
+            "server_script": self.server_script,
+            "server_stop_timeout_s": self.server_stop_timeout_s,
             "log_dir": str(self.log_dir),
             "repo_dir": str(self.repo_dir),
             "work_dir": str(self.work_dir),
@@ -224,8 +234,10 @@ def build_plan(
     git_sha, git_dirty = _git_info(repo_dir)
 
     planned: list[PlannedStage] = []
+    specs: list[StageSpec] = []
     for index, stage_id in enumerate(ids, 1):
         spec = config.stage(stage_id)
+        specs.append(spec)
         effective_limit = stage_limits.get(stage_id, limit)
         argv = render_argv(
             spec, limit=effective_limit, run_dir=resolved_log_dir, repo_dir=repo_dir
@@ -242,6 +254,15 @@ def build_plan(
                 supports_limit=spec.supports_limit,
             )
         )
+
+    # A server-managed stage is one whose argv template carries --keep-server
+    # (extract --batched). The chain stops the server after the last stage when
+    # such a stage runs and none of them asked to keep it (keep_server=true).
+    server_stages = [spec for spec in specs if "--keep-server" in spec.argv_template]
+    keep_server = any(spec.keep_server for spec in server_stages)
+    stop_server = bool(server_stages) and not keep_server
+    server_script = config.server_control.get("script") if server_stages else None
+    server_stop_timeout_s = float(config.server_control.get("stop_timeout_s", 60))
 
     return RunPlan(
         run_id=resolved_run_id,
@@ -261,6 +282,9 @@ def build_plan(
         dry_run=False,
         cli_argv=tuple(cli_argv or ()),
         kill_grace_s=float(config.defaults["kill_grace_s"]),
+        stop_server=stop_server,
+        server_script=server_script,
+        server_stop_timeout_s=server_stop_timeout_s,
     )
 
 
@@ -276,6 +300,12 @@ def format_plan(plan: RunPlan) -> str:
         f"global limit: {plan.limit if plan.limit is not None else 'UNKNOWN'}",
         f"stage limits: {plan.stage_limits or '{}'}",
         f"kill grace:   {plan.kill_grace_s}s (TERM then KILL)",
+        "server:       "
+        + (
+            f"stop after chain via {plan.server_script} (timeout {plan.server_stop_timeout_s:g}s)"
+            if plan.stop_server
+            else "kept running (keep_server) or not server-managed"
+        ),
         "env policy:   "
         f"{plan.env_summary['policy']}; inherit={plan.env_summary['inherit']}; "
         f"allowlist={plan.env_summary['allowlist']}",
@@ -356,6 +386,77 @@ def classify_failure(result: ProcessResult, tail: str) -> str:
     return "child_nonzero"
 
 
+def should_continue_cycle(
+    cycle: int,
+    result: RunResult,
+    *,
+    drain: bool,
+    max_cycles: int | None,
+    has_pending: bool,
+) -> bool:
+    """Decide whether an ``--until-drained`` loop runs another cycle.
+
+    A failed cycle stops the loop (fail fast). ``max_cycles`` is a hard cap.
+    Single-shot (``drain=False``) never continues. Otherwise continue only while
+    the queue still has pending work.
+    """
+    if result.exit_code != 0:
+        return False
+    if max_cycles is not None and cycle >= max_cycles:
+        return False
+    if not drain:
+        return False
+    return bool(has_pending)
+
+
+def _teardown_server(plan: RunPlan, events: EventLog) -> dict[str, Any]:
+    """Best-effort chain teardown: stop the local model server. Never raises.
+
+    Runs only when the plan asked for it (``stop_server``) and this is not a dry
+    run. The outcome is always recorded as a ``server.stop`` event so an operator
+    can see whether the machine was left clean; a failure here never masks the
+    run result (invariant: cleanup is best-effort, the run verdict is not).
+    """
+    record: dict[str, Any] = {"script": plan.server_script, "status": "skipped", "reason": None}
+    if plan.dry_run or not plan.stop_server:
+        record["reason"] = "dry_run" if plan.dry_run else "not_requested"
+        events.emit("server.stop", **record)
+        return record
+    try:
+        from fmd.orchestrate.gpu_phases import control_off, resolve_script
+
+        script = plan.server_script
+        if control_off():
+            record["reason"] = "server_control_off"
+        elif not script:
+            record["reason"] = "no_server_script"
+        else:
+            resolved = resolve_script(script)
+            if not resolved.is_file():
+                record["reason"] = "script_missing"
+            else:
+                completed = subprocess.run(
+                    [str(resolved), "stop"],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=plan.server_stop_timeout_s,
+                )
+                record["returncode"] = completed.returncode
+                if completed.returncode == 0:
+                    record["status"] = "ok"
+                else:
+                    record["status"] = "error"
+                    record["reason"] = (
+                        completed.stderr or completed.stdout or ""
+                    ).strip()[:500]
+    except Exception as exc:  # teardown must never mask the run result
+        record["status"] = "error"
+        record["reason"] = f"{type(exc).__name__}: {exc}"
+    events.emit("server.stop", **record)
+    return record
+
+
 def run_pipeline(
     config: PipelineConfig,
     plan: RunPlan,
@@ -380,6 +481,7 @@ def run_pipeline(
         "events_file": EVENTS_FILENAME,
         "plan": plan.as_dict(),
         "stages": [],
+        "server_teardown": None,
     }
     _write_manifest(manifest_path, manifest)
     events = EventLog(plan.log_dir / EVENTS_FILENAME, plan.run_id)
@@ -598,6 +700,7 @@ def run_pipeline(
         events.emit("stage.failed", stage=None, reason="orchestrator_error", detail=str(exc))
         raise
     finally:
+        teardown = _teardown_server(plan, events)
         events.emit(
             "run.end",
             status=status,
@@ -611,6 +714,7 @@ def run_pipeline(
             exit_code=exit_code,
             failure_reason=failure_reason,
             stages=stage_results,
+            server_teardown=teardown,
         )
         _write_manifest(manifest_path, manifest)
         events.close()
@@ -630,4 +734,5 @@ __all__ = [
     "format_plan",
     "parse_stage_limits",
     "run_pipeline",
+    "should_continue_cycle",
 ]

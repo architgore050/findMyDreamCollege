@@ -319,10 +319,12 @@ batch:
   device: cuda
   # Server-control script with the start|stop|status|probe contract
   # (scripts/serve_local.sh). Relative paths resolve against the repository
-  # root. Unset, empty, or missing on the host ⇒ degraded mode: CPU
-  # acquisition + inline extraction, recorded in the run summary as
-  # server_control=degraded — the run still happens, honestly labelled.
-  # FMD_SERVER_CONTROL=off forces degraded mode for one run.
+  # root. A configured script that is missing/unresolvable on the host is a
+  # visible failure that halts the GPU path (invariant 11) — never a silent
+  # CPU degrade. FMD_SERVER_CONTROL=off is the only legitimate opt-in to
+  # degraded mode: CPU acquisition + inline extraction, recorded in the run
+  # summary as server_control=degraded — the run still happens, honestly
+  # labelled.
   server_script: scripts/serve_local.sh
   # Never leave the model server running on any exit path unless this is
   # true: conversion failure, LLM failure and Ctrl-C all stop it (try/finally).

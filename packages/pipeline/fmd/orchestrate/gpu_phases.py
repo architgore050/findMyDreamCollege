@@ -346,8 +346,12 @@ def resolve_controller(
     """The effective controller: injected wins, then the registry's script.
 
     ``FMD_SERVER_CONTROL=off`` (the operator's switch) wins over everything and
-    yields ``None`` — degraded mode. A script that cannot be resolved also
-    yields ``None`` rather than a controller that would fail at every stop.
+    yields ``None`` — degraded mode, the one legitimate CPU opt-in. A *configured*
+    script that cannot be resolved to a file is a visible failure
+    (``ServerControlError``, invariant 11): the GPU path must never silently
+    degrade to CPU because a script went missing. No script configured at all
+    (unset/empty, and no registry value) yields ``None`` — a legitimate
+    CPU-only configuration with nothing to drive.
     """
     if control_off():
         return None
@@ -359,8 +363,13 @@ def resolve_controller(
         script = getattr(batch, "server_script", None)
     if not script:
         return None
-    if not resolve_script(script).is_file():
-        return None
+    resolved = resolve_script(script)
+    if not resolved.is_file():
+        raise ServerControlError(
+            f"server script {str(resolved)!r} does not exist; set "
+            "acquire.yaml:batch.server_script or run with FMD_SERVER_CONTROL=off "
+            "for degraded CPU mode"
+        )
     return ScriptServerController(script, base_url=local_base_url(registry))
 
 

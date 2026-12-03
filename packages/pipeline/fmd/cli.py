@@ -835,6 +835,18 @@ def _build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument(
         "--no-live", action="store_true", help="disable the live view (for CI/non-TTY)"
     )
+    run_parser.add_argument(
+        "--until-drained",
+        action="store_true",
+        help="repeat the chain until the extract queue is drained (default: one run)",
+    )
+    run_parser.add_argument(
+        "--max-cycles",
+        type=int,
+        default=None,
+        metavar="N",
+        help="with --until-drained, stop after at most N cycles (safety cap)",
+    )
 
     insights_parser = pipeline_sub.add_parser(
         "insights", help="actionable analysis of a recorded run (computed from events)"
@@ -2966,50 +2978,105 @@ def _cmd_programmes(args: argparse.Namespace) -> int:
     return 2
 
 
+def _pending_extractable(database_url: str | None, config_dir: str | None) -> bool:
+    """True when the extract queue still has work (reuse the existing check).
+
+    Uses ``SnapshotsRepo.list_extractable`` — the same extract-queue query the
+    extract stage selects from — so ``--until-drained`` stops exactly when the
+    queue the chain drains is empty. Raises (never silently degrades) when no
+    database is reachable, matching the fail-fast invariant.
+    """
+    from fmd.db import Database
+    from fmd.db.repositories import SnapshotsRepo
+    from fmd.orchestrate.extract import DEFAULT_TOOL_VERSION
+    from fmd.orchestrate.pipeline_config import PipelineConfigError
+
+    url = database_url or os.environ.get("DATABASE_URL")
+    if not url:
+        raise PipelineConfigError(
+            "--until-drained requires a database (set DATABASE_URL or --database-url)"
+        )
+    database = Database(url)
+    try:
+        return bool(SnapshotsRepo(database).list_extractable(DEFAULT_TOOL_VERSION, 1))
+    finally:
+        database.close()
+
+
 def _cmd_pipeline_run(args: argparse.Namespace, cli_argv: list[str] | None) -> int:
     from fmd.orchestrate.pipeline import (
         build_plan,
         format_plan,
         parse_stage_limits,
         run_pipeline,
+        should_continue_cycle,
     )
     from fmd.orchestrate.pipeline_config import load_pipeline_config
     from fmd.orchestrate.pipeline_live import LiveView
 
     config = load_pipeline_config(args.config_dir)
-    plan = build_plan(
-        config,
-        stage=args.stage,
-        chain=args.chain,
-        limit=args.limit,
-        stage_limits=parse_stage_limits(args.stage_limit),
-        log_dir=args.log_dir,
-        cli_argv=cli_argv or ["fmd", "pipeline", "run"],
-    )
+    stage_limits = parse_stage_limits(args.stage_limit)
+    max_cycles = getattr(args, "max_cycles", None)
+    if max_cycles is not None and max_cycles <= 0:
+        print("fmd pipeline run: --max-cycles must be a positive integer", file=sys.stderr)
+        return 2
+    drain = bool(getattr(args, "until_drained", False)) or max_cycles is not None
+
+    def _build() -> Any:
+        return build_plan(
+            config,
+            stage=args.stage,
+            chain=args.chain,
+            limit=args.limit,
+            stage_limits=stage_limits,
+            log_dir=args.log_dir,
+            cli_argv=cli_argv or ["fmd", "pipeline", "run"],
+        )
+
     if args.dry_run:
-        print(format_plan(plan))
+        print(format_plan(_build()))
         return 0
 
-    live = None
-    if not args.no_live and sys.stderr.isatty():
-        live = LiveView(
-            plan.log_dir / "events.ndjson",
-            idle_threshold_s=float(config.defaults["idle_threshold_s"]),
+    exit_code = 0
+    cycle = 0
+    while True:
+        cycle += 1
+        plan = _build()
+        live = None
+        if not args.no_live and sys.stderr.isatty():
+            live = LiveView(
+                plan.log_dir / "events.ndjson",
+                idle_threshold_s=float(config.defaults["idle_threshold_s"]),
+            )
+            live.tick()
+        result = run_pipeline(config, plan, tick=live.tick if live is not None else None)
+        if live is not None:
+            live.render(final=True)
+        else:
+            print(
+                f"pipeline {result.status}: run_id={result.run_id} "
+                f"stages={len(result.stage_results)} exit={result.exit_code} "
+                f"log_dir={result.log_dir}"
+                + (f" reason={result.failure_reason}" if result.failure_reason else ""),
+                file=sys.stderr,
+                flush=True,
+            )
+        exit_code = result.exit_code
+        has_pending = (
+            _pending_extractable(getattr(args, "database_url", None), args.config_dir)
+            if drain
+            else False
         )
-        live.tick()
-    result = run_pipeline(config, plan, tick=live.tick if live is not None else None)
-    if live is not None:
-        live.render(final=True)
-    else:
+        if not should_continue_cycle(
+            cycle, result, drain=drain, max_cycles=max_cycles, has_pending=has_pending
+        ):
+            break
         print(
-            f"pipeline {result.status}: run_id={result.run_id} "
-            f"stages={len(result.stage_results)} exit={result.exit_code} "
-            f"log_dir={result.log_dir}"
-            + (f" reason={result.failure_reason}" if result.failure_reason else ""),
+            f"pipeline: queue not drained after cycle {cycle}; starting cycle {cycle + 1}",
             file=sys.stderr,
             flush=True,
         )
-    return result.exit_code
+    return exit_code
 
 
 def _cmd_pipeline_insights(args: argparse.Namespace) -> int:

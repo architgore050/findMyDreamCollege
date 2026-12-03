@@ -92,6 +92,18 @@ env:
     - "^AWS_"
     - "^.*_PROXY$"
 
+# Chain-level server teardown. When a chain runs a server-managed stage
+# (extract --batched, the only stage whose argv carries `--keep-server`) and
+# that stage's `keep_server` is false, the orchestrator stops the local model
+# server after the last stage via this script, so `fmd pipeline run --chain
+# e2e` ends with the server stopped and the machine clean. Best-effort: a
+# teardown failure is recorded (a `server.stop` event) and never masks the run
+# result. `script` must match acquire.yaml:batch.server_script. No paid
+# service, no external dependency.
+server_control:
+  script: scripts/serve_local.sh
+  stop_timeout_s: 60
+
 # Stage registry. `count_key` names the integer in the stage's final counts
 # that is treated as items-out; a missing key stays UNKNOWN (never 0).
 stages:
@@ -113,6 +125,12 @@ stages:
     timeout_s: 3600
     categories: [gpu, llm]
     count_key: extracted
+    # keep_server: false (the default) drops the template's trailing
+    # `--keep-server` token, so the extract stage stops the model server on
+    # exit and the chain teardown (server_control below) leaves the machine
+    # clean. Set true to leave the server running (operator/debugging);
+    # `fmd extract --keep-server` still works standalone.
+    keep_server: false
   verify:
     argv: [uv, run, --all-extras, python, -m, fmd.cli, verify, --limit, "{limit}"]
     supports_limit: true

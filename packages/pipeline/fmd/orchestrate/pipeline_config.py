@@ -38,6 +38,11 @@ class StageSpec:
     timeout_s: float
     categories: tuple[str, ...]
     count_key: str | None = None
+    #: Whether a server-managed stage (argv carries ``--keep-server``) leaves
+    #: the model server running. ``False`` (default) drops the token so the
+    #: stage stops the server on exit and the chain teardown leaves the machine
+    #: clean; ``True`` keeps it for operator/debugging runs.
+    keep_server: bool = False
 
     def summary(self) -> str:
         """Short human-readable description used in plans and manifests."""
@@ -70,6 +75,9 @@ class PipelineConfig:
     stages: dict[str, StageSpec]
     chains: dict[str, tuple[str, ...]]
     gates: dict[str, GateSpec]
+    #: Chain-level server teardown: ``script`` (start|stop|status|probe) and
+    #: ``stop_timeout_s``. Empty script ⇒ no teardown is attempted.
+    server_control: dict[str, Any]
     source_path: Path
     sha256: str
 
@@ -243,6 +251,7 @@ def load_pipeline_config(config_dir: str | Path | None = None) -> PipelineConfig
         count_key = entry.get("count_key")
         if count_key is not None and not isinstance(count_key, str):
             raise PipelineConfigError(f"stages.{stage_id}.count_key must be a string or null")
+        keep_server = bool(entry.get("keep_server", False))
         stages[str(stage_id)] = StageSpec(
             id=str(stage_id),
             argv_template=tuple(argv),
@@ -252,6 +261,7 @@ def load_pipeline_config(config_dir: str | Path | None = None) -> PipelineConfig
             ),
             categories=tuple(categories),
             count_key=count_key,
+            keep_server=keep_server,
         )
 
     raw_chains = _require_mapping(doc.get("chains", {}), "chains")
@@ -306,6 +316,17 @@ def load_pipeline_config(config_dir: str | Path | None = None) -> PipelineConfig
             "gates must cover every stage; missing: " + ", ".join(missing_gates)
         )
 
+    raw_server = _require_mapping(doc.get("server_control", {}), "server_control")
+    server_script = raw_server.get("script")
+    if server_script is not None and not isinstance(server_script, str):
+        raise PipelineConfigError("server_control.script must be a string or null")
+    server_control = {
+        "script": server_script,
+        "stop_timeout_s": _positive_number(
+            raw_server.get("stop_timeout_s", 60), "server_control.stop_timeout_s"
+        ),
+    }
+
     return PipelineConfig(
         version=version,
         defaults=defaults,
@@ -313,6 +334,7 @@ def load_pipeline_config(config_dir: str | Path | None = None) -> PipelineConfig
         stages=stages,
         chains=chains,
         gates=gates,
+        server_control=server_control,
         source_path=path,
         sha256=hashlib.sha256(raw).hexdigest(),
     )
@@ -329,6 +351,8 @@ def render_argv(
 
     A ``{limit}`` token with no applicable limit is dropped together with the
     immediately preceding ``--limit`` flag, so we never emit a dangling flag.
+    A ``--keep-server`` token is dropped unless the stage's ``keep_server`` is
+    true, so a server-managed stage stops the server on exit by default.
     A limit for a stage that does not support it is an error, never silently
     ignored.
     """
@@ -343,6 +367,10 @@ def render_argv(
     }
     rendered: list[str] = []
     for token in stage.argv_template:
+        if token == "--keep-server" and not stage.keep_server:
+            # keep_server=false (default): the stage must stop the server on
+            # exit, so the token is dropped. keep_server=true keeps it.
+            continue
         if token == "{limit}":
             if limit is None:
                 if rendered and rendered[-1] == "--limit":

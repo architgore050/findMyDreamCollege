@@ -129,6 +129,28 @@ def test_fmd_server_control_off_disables_everything(monkeypatch) -> None:
     assert device == "cpu" and reason == "no_server_control"
 
 
+def test_missing_server_script_hard_fails_by_default(monkeypatch, tmp_path) -> None:
+    """invariant 11: a *configured* server script that is missing/unresolvable
+    is a visible failure, never a silent CPU degrade. Only FMD_SERVER_CONTROL=off
+    opts into degraded mode."""
+    monkeypatch.delenv("FMD_SERVER_CONTROL", raising=False)
+    missing = tmp_path / "does-not-exist" / "serve_local.sh"
+    with pytest.raises(ServerControlError, match="does not exist"):
+        resolve_controller(server_script=str(missing))
+    # The manager surfaces the same hard failure at construction (GPU path).
+    with pytest.raises(ServerControlError, match="does not exist"):
+        ResourcePhaseManager(server_script=str(missing), device="cuda")
+
+
+def test_no_script_configured_still_degrades(monkeypatch) -> None:
+    """No script configured at all (not merely missing) is a legitimate CPU-only
+    configuration: the manager has no control and degrades explicitly."""
+    monkeypatch.delenv("FMD_SERVER_CONTROL", raising=False)
+    assert resolve_controller(server_script=None) is None
+    manager = ResourcePhaseManager(controller=None, device="cuda")
+    assert manager.has_control is False
+
+
 def test_insufficient_vram_after_stop_degrades_to_cpu() -> None:
     """The VRAM verdict is taken after the stop: a card still starved (some
     other consumer) degrades the window to CPU instead of OOM-ing Docling."""

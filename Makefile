@@ -37,6 +37,12 @@ extract: ## snapshots -> extractions -> claims (ARGS=--limit 5)
 score: ## claims -> scores + insight sets (ARGS=--dry-run)
 	$(COMPOSE) run --rm api python -m fmd.cli score $(ARGS)
 
+pipeline: ## run the e2e pipeline chain end-to-end, server cleaned up (ARGS/LIMIT forwarded)
+	cd packages/pipeline && uv run python -m fmd.cli pipeline run --chain e2e $(if $(LIMIT),--limit $(LIMIT),) $(ARGS)
+
+worker: ## run the long-running crawl -> extract -> score worker loop (ARGS/LIMIT forwarded)
+	cd packages/pipeline && uv run python -m fmd.cli worker $(if $(LIMIT),--limit $(LIMIT),) $(ARGS)
+
 eval: ## golden set, provenance gate, drift (offline; no DB, no network)
 	cd packages/pipeline && uv run python -m fmd.cli eval --golden ../../data/golden --report-out ../../reports/eval.json
 
@@ -56,4 +62,4 @@ fmt: ## auto-format
 	cd packages/pipeline && uv sync --all-extras --quiet && uv run ruff format . && uv run ruff check --fix .
 	cd apps/web && pnpm format
 
-.PHONY: help build up down reset discovery migrate seed crawl extract score eval dev test lint fmt
+.PHONY: help build up down reset discovery migrate seed crawl extract score pipeline worker eval dev test lint fmt
