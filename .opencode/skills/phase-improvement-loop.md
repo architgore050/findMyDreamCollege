@@ -30,6 +30,23 @@ not "hand-sequence the stages".
    gaps; actionable insights extractable (failures, reasons, tiers, VRAM, timing);
    `fmd pipeline insights` works; no noise that hides signal.
 
+## Aggregate stats the logs manager MUST compute + store (every phase)
+The logs manager (not the agent) computes and persists these, per run:
+- **not-cached count + exact reason** for every `cache_store_skipped` (tier,
+  `needs_review`, `ocr_anomaly`, `fallback_from`, `is_empty`, `not_pdf`,
+  `store_refusal`, `engine_unpinned`). Not-caching is a QUALITY SIGNAL FAILURE to
+  investigate, never a benign skip.
+- **T3 count** (human-queue) + anomaly reasons.
+- **UNKNOWN count** (value is a first-class stat; never 0/50).
+- Per-tier counts (T0/T1/T2/T2b/T3), pages, failures, VRAM peak, pages/s.
+- **Actionable insights** for phase 1 (crawl) too — the logs manager must store
+  them, not just the agent.
+- **Exact artifacts on EVERY negative incident** logged anywhere (failed doc,
+  not-cached, T3, UNKNOWN, OOM, adapter failure): store the artifact path/bytes
+  (snapshot, parse payload, log slice, summary) so it can be analyzed later.
+Persist to a durable store (DB table / JSONL under the run dir), queryable via
+`fmd pipeline insights`.
+
 ## Loop (repeat per phase)
 1. **Pick the phase.** State the phase and the 4 signals.
 2. **Preflight (read-only).** `nvidia-smi` free; no llama-server/fmd GPU job;
