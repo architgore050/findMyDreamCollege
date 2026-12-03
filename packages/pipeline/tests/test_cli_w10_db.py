@@ -88,9 +88,7 @@ def _snapshot_with_document(database, snapshot_root) -> str:
     return digest
 
 
-def test_cli_acquire_dry_run_on_empty_schema(
-    cli_empty_database, capsys, snapshot_root
-) -> None:
+def test_cli_acquire_dry_run_on_empty_schema(cli_empty_database, capsys, snapshot_root) -> None:
     argv = [
         "--database-url",
         _dsn_with_schema(cli_empty_database),
@@ -176,3 +174,31 @@ def test_cli_extract_from_cache_with_no_cache_is_non_zero(
     assert main(argv) == 1
     summary = json.loads(capsys.readouterr().out)
     assert summary["metadata"]["mode"] == "from_cache"
+
+
+def test_cli_extract_batched_from_cache_with_no_cache_is_non_zero(
+    cli_empty_database, capsys, monkeypatch, snapshot_root
+) -> None:
+    """``--batched --from-cache`` with a queued but uncached snapshot: the
+    flags are honoured (no Docling) — exit 1, missing_parse_cache, mode
+    from_cache — never a silent clean pass (P0b G-BATCH regression)."""
+    monkeypatch.setenv("FMD_SERVER_CONTROL", "off")  # no server control in CI
+    _snapshot_with_document(cli_empty_database, snapshot_root)
+    argv = [
+        "--database-url",
+        _dsn_with_schema(cli_empty_database),
+        "--config-dir",
+        str(CONFIG_DIR),
+        "extract",
+        "--batched",
+        "--from-cache",
+        "--limit",
+        "5",
+        "--batch-pages",
+        "100",
+    ]
+    assert main(argv) == 1
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["metadata"]["mode"] == "from_cache"
+    assert summary["counts"]["missing_parse_cache"] == 1
+    assert summary["counts"].get("converted", 0) == 0

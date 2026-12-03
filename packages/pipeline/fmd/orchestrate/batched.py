@@ -229,6 +229,9 @@ class BatchedRunner:
         poll_timeout_s: float = 600,
         server_script: str | Path | None = None,
         tool_version: str = DEFAULT_TOOL_VERSION,
+        from_cache: bool = False,
+        no_acquire: bool = False,
+        force: bool = False,
         line_sink: Any | None = None,
         t0: Any = None,
         t1: Any = None,
@@ -250,6 +253,14 @@ class BatchedRunner:
         self.keep_server = bool(keep_server)
         self.poll_timeout_s = float(poll_timeout_s)
         self.tool_version = tool_version
+        #: ``--from-cache`` / ``--no-acquire``: a missing cached parse is
+        #: recorded (``missing_parse_cache`` + ``abstained``), never converted
+        #: inline — the batched extractor runs with ``allow_convert=False`` so
+        #: the "guaranteed to invoke no Docling" promise holds here too.
+        self.from_cache = bool(from_cache)
+        self.no_acquire = bool(no_acquire)
+        #: ``--force``: re-extract snapshots already processed at this version.
+        self.force = bool(force)
         # Injected tier callables (test seams and the native text-only probe);
         # passed straight through to the acquisition stage and the extractor.
         self.t0 = t0
@@ -333,6 +344,15 @@ class BatchedRunner:
                 continue
         return None
 
+    @property
+    def _allow_convert(self) -> bool:
+        """Inline conversion is disabled for ``--from-cache`` / ``--no-acquire``.
+
+        Mirrors the non-batched ``orchestrator.extract`` rule exactly:
+        ``allow_convert = not (from_cache or no_acquire)``.
+        """
+        return not (self.from_cache or self.no_acquire)
+
     def _extractor(self, *, allow_convert: bool) -> Extractor:
         orchestrator = self.orchestrator
         return Extractor(
@@ -386,6 +406,12 @@ class BatchedRunner:
             started_at=utcnow(),
             dry_run=dry_run,
         )
+        # Mirror the non-batched ``orchestrator.extract`` mode label so a
+        # ``--batched --from-cache`` / ``--no-acquire`` run reports the same
+        # ``metadata.mode`` the operator expects (dry runs override to dry_run).
+        summary.metadata["mode"] = (
+            "from_cache" if self.from_cache else ("no_acquire" if self.no_acquire else "live")
+        )
         if control_off():
             # The operator's switch wins, even over an injected controller.
             return self._run_degraded(summary, limit=limit, dry_run=dry_run)
@@ -394,7 +420,65 @@ class BatchedRunner:
         work = self._resolve_queue(limit=limit, summary=summary)
         if dry_run:
             return self._run_dry(summary, work)
+        if not self._allow_convert:
+            # --from-cache / --no-acquire: never convert (no Docling/OCR). The
+            # acquire phase is skipped entirely — cached parses are extracted,
+            # uncached documents are recorded missing_parse_cache + abstained.
+            return self._run_cache_only(summary, work, stop_event=stop_event)
         return self._run_cycles(summary, work, stop_event=stop_event)
+
+    # ------------------------------------------------------------------ cache only
+    def _run_cache_only(
+        self,
+        summary: RunSummary,
+        work: list[WorkItem],
+        *,
+        stop_event: threading.Event | None = None,
+    ) -> RunSummary:
+        """Extract from cached parses only — zero conversion, zero Docling.
+
+        The batched ``--from-cache`` / ``--no-acquire`` path: there is no GPU
+        window to manage (nothing converts), so the server is left as the
+        operator left it — exactly like the non-batched ``extract`` — and the
+        run is labelled ``server_control: cache_only`` so it is never mistaken
+        for a server-managed batch. A document without a cached parse is
+        recorded ``missing_parse_cache`` + ``abstained`` (never converted).
+        """
+        stop = stop_event if stop_event is not None else threading.Event()
+        self._stop = stop
+        cached = [item for item in work if item.cache_hit]
+        uncached = [item for item in work if not item.cache_hit]
+        for item in uncached:
+            summary.bump("missing_parse_cache")
+            summary.bump("abstained")
+            summary.outcomes.append(
+                {
+                    "snapshot_id": item.snapshot.id,
+                    "document_id": item.snapshot.document_id,
+                    "url": item.url,
+                    "outcome": "abstained",
+                    "reason": "missing_parse_cache",
+                }
+            )
+        if cached and not stop.is_set():
+            extractor = self._extractor(allow_convert=False)
+            extractor.run(
+                summary=summary,
+                selected=[item.snapshot for item in cached],
+                force=self.force,
+            )
+        summary.bump("cycles", 1 if cached else 0)
+        summary.metadata["batch_pages"] = self.batch_pages
+        summary.metadata["device"] = self.device
+        summary.metadata["keep_server"] = self.keep_server
+        summary.metadata["server_control"] = "cache_only"
+        attempted = summary.counts.get("extracted", 0) + summary.counts.get("abstained", 0)
+        summary.failed = summary.failed or (
+            attempted > 0
+            and summary.counts.get("extracted", 0) == 0
+            and summary.counts.get("skipped", 0) == 0
+        )
+        return self._finish(summary, dry_run=False)
 
     # ------------------------------------------------------------------ degraded
     def _run_degraded(self, summary: RunSummary, *, limit: int | None, dry_run: bool) -> RunSummary:
@@ -412,7 +496,13 @@ class BatchedRunner:
             return self._run_dry(summary, work, degraded=True)
         restore_device = pin_device_env("cpu")
         try:
-            inner = self.orchestrator.extract(limit=limit, record=False)
+            inner = self.orchestrator.extract(
+                limit=limit,
+                force=self.force,
+                from_cache=self.from_cache,
+                no_acquire=self.no_acquire,
+                record=False,
+            )
         finally:
             restore_device()
         _merge(summary, inner)
@@ -512,6 +602,7 @@ class BatchedRunner:
         summary.bump("cycles", len(cycles))
         summary.metadata["cycles"] = cycles
         summary.metadata["batch_pages"] = self.batch_pages
+        summary.metadata["mode"] = "dry_run"
         summary.metadata["server_control"] = summary.metadata.get("server_control") or SCRIPTED
         return self._finish(summary, dry_run=True)
 
@@ -795,12 +886,14 @@ class BatchedRunner:
             # The window exited: the manager has restarted the server (or
             # skipped it for an interrupt) and the prefetch hook already ran.
             # 4) extract exactly the documents that acquired a parse this cycle
-            #    (allow_convert=True: a payload that failed verification falls
-            #    back to inline CPU conversion rather than losing the doc).
+            #    (allow_convert follows --from-cache/--no-acquire: when set, a
+            #    payload that failed verification is recorded missing_parse_cache
+            #    rather than silently re-converted inline; default True keeps the
+            #    inline CPU fallback that never loses a doc).
             if acquired and not stop.is_set() and abort is None:
-                extractor = self._extractor(allow_convert=True)
+                extractor = self._extractor(allow_convert=self._allow_convert)
                 selected = [item.snapshot for item in acquired]
-                extractor.run(summary=cycle, selected=selected)
+                extractor.run(summary=cycle, selected=selected, force=self.force)
         except ServerControlError as exc:
             abort = f"server_control_failed: {exc}"
             cycle.fail("server_control", str(exc), cycle=cycle_index)

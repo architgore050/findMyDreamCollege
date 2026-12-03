@@ -926,3 +926,130 @@ def test_prefetch_buffer_take_and_close(tmp_path) -> None:
         time.sleep(0.01)  # the worker may not have landed yet
     buffer.close()
     assert buffer.take("e" * 64) is None
+
+
+# --------------------------------------------------------------------- cache flags
+# P0b G-BATCH: --batched must honour --from-cache / --no-acquire (no Docling),
+# not silently fall back to inline conversion.
+
+
+def test_allow_convert_property_follows_flags(tmp_path) -> None:
+    """``_allow_convert`` mirrors the non-batched rule: not (from_cache or
+    no_acquire). Default (no flags) stays True so behaviour is unchanged."""
+    registry = _registry()
+    harness = BatchedHarness(tmp_path, registry, batch_pages=100)
+
+    assert harness.runner._allow_convert is True  # default: unchanged
+    harness.runner.from_cache = True
+    assert harness.runner._allow_convert is False
+    harness.runner.from_cache = False
+    harness.runner.no_acquire = True
+    assert harness.runner._allow_convert is False
+
+
+def test_default_run_is_live_and_converts(tmp_path) -> None:
+    """No flags ⇒ allow_convert=True and mode=live: the default path is
+    byte-for-byte the pre-fix behaviour (inline conversion allowed)."""
+    registry = _registry()
+    harness = BatchedHarness(tmp_path, registry, batch_pages=100)
+    harness.add_document("https://college.ac.in/a.pdf", "a", 3)
+
+    summary = harness.runner.run(limit=5)
+
+    assert summary.metadata["mode"] == "live"
+    assert summary.counts["extracted"] == 1
+    assert summary.counts["converted"] == 1
+    assert harness.controller.stopped is True
+
+
+def test_from_cache_uncached_records_missing_parse_no_docling(tmp_path) -> None:
+    """``--batched --from-cache`` on an uncached document: recorded
+    missing_parse_cache + abstained, zero conversion (no Docling/OCR), no
+    server control, non-zero exit (nothing extractable)."""
+    registry = _registry()
+    harness = BatchedHarness(tmp_path, registry, batch_pages=100)
+    harness.add_document("https://college.ac.in/a.pdf", "a", 3)
+    harness.runner.from_cache = True
+
+    summary = harness.runner.run(limit=5)
+
+    assert summary.counts["missing_parse_cache"] == 1
+    assert summary.counts["abstained"] == 1
+    assert summary.counts.get("extracted", 0) == 0
+    assert harness.t1.calls == [], "extract --from-cache must invoke no Docling"
+    assert not {"stop", "start", "wait_ready"} & set(harness.controller.events), (
+        "cache-only run manages no server"
+    )
+    assert summary.metadata["mode"] == "from_cache"
+    assert summary.metadata["server_control"] == "cache_only"
+    assert summary.failed is True  # nothing was extractable
+    abstained = [row for row in summary.outcomes if row.get("outcome") == "abstained"]
+    assert abstained and abstained[0]["reason"] == "missing_parse_cache"
+
+
+def test_no_acquire_uncached_records_missing_parse_no_docling(tmp_path) -> None:
+    """``--batched --no-acquire`` behaves like --from-cache for the no-Docling
+    guarantee, and labels mode=no_acquire."""
+    registry = _registry()
+    harness = BatchedHarness(tmp_path, registry, batch_pages=100)
+    harness.add_document("https://college.ac.in/a.pdf", "a", 3)
+    harness.runner.no_acquire = True
+
+    summary = harness.runner.run(limit=5)
+
+    assert summary.counts["missing_parse_cache"] == 1
+    assert harness.t1.calls == []
+    assert not {"stop", "start", "wait_ready"} & set(harness.controller.events)
+    assert summary.metadata["mode"] == "no_acquire"
+    assert summary.metadata["server_control"] == "cache_only"
+
+
+def test_from_cache_extracts_cached_doc_without_conversion(tmp_path) -> None:
+    """``--batched --from-cache`` with a cached parse: extracted with zero
+    conversion in the extract phase (the converter is never re-invoked)."""
+    registry = _registry()
+    harness = BatchedHarness(tmp_path, registry, batch_pages=100)
+    harness.add_document("https://college.ac.in/a.pdf", "a", 3)
+
+    # Pre-acquire only (populate the cache) without extracting.
+    from fmd.orchestrate.acquire import AcquisitionStage
+
+    stage = AcquisitionStage(
+        snapshots=harness.snapshots,
+        documents=harness.documents,
+        store=harness.store,
+        parse_cache=harness.parse_cache,
+        policy=AcquirePolicy.load(acquire=registry.acquire),
+        t0=CountingT0(),
+        t1=harness.t1,
+    )
+    stage.run(
+        summary=RunSummary(run_id="s", stage="acquire", started_at=utcnow()),
+        limit=10,
+    )
+    assert harness.parse_repo.count() == 1
+    converts_before = len(harness.t1.calls)
+
+    harness.events.clear()
+    harness.lines.clear()
+    harness.runner.from_cache = True
+    summary = harness.runner.run(limit=5)
+
+    assert summary.counts["extracted"] == 1
+    assert len(harness.t1.calls) == converts_before  # no conversion in extract
+    assert not {"stop", "start", "wait_ready"} & set(harness.controller.events)  # no server
+    assert summary.metadata["mode"] == "from_cache"
+    assert summary.metadata["server_control"] == "cache_only"
+
+
+def test_dry_run_mode_label_overrides_flags(tmp_path) -> None:
+    """A dry run reports mode=dry_run (consistent with non-batched), whatever
+    the cache flags say."""
+    registry = _registry()
+    harness = BatchedHarness(tmp_path, registry, batch_pages=100)
+    harness.add_document("https://college.ac.in/a.pdf", "a", 3)
+    harness.runner.from_cache = True
+
+    summary = harness.runner.run(limit=5, dry_run=True)
+
+    assert summary.metadata["mode"] == "dry_run"

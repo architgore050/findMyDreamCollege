@@ -1094,6 +1094,12 @@ def _cmd_extract_batched(args: argparse.Namespace) -> int:
                 poll_timeout_s=settings["poll_timeout_s"],
                 prefetch_depth=settings["prefetch_documents"],
                 server_script=settings["server_script"],
+                # --from-cache / --no-acquire: never convert inline (a missing
+                # cached parse is recorded missing_parse_cache, no Docling);
+                # --force re-extracts snapshots already processed.
+                from_cache=getattr(args, "from_cache", False),
+                no_acquire=getattr(args, "no_acquire", False),
+                force=getattr(args, "force", False),
                 # Each cycle's CUDA conversion runs in a child that exits before
                 # the model server restart — same mechanism as `acquire --phased`.
                 child_base_argv=acquire_child_base_argv(
@@ -3019,9 +3025,7 @@ def _cmd_pipeline_insights(args: argparse.Namespace) -> int:
         print(json.dumps(report, indent=2, sort_keys=True, default=str))
     else:
         print(render_insights(report, markdown=args.md))
-    triggered = [
-        name for name in args.fail_on if report["findings"].get(name.replace("-", "_"))
-    ]
+    triggered = [name for name in args.fail_on if report["findings"].get(name.replace("-", "_"))]
     if triggered:
         print("fail-on triggered: " + ", ".join(triggered), file=sys.stderr)
         return 1
