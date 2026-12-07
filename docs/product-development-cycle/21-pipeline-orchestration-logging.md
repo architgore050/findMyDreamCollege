@@ -133,7 +133,12 @@ absolute counts; each `[acquire] doc=...` line is one real document observed;
 the crawl emits one cumulative `{"counts":...,"source":"crawl_ref"}` line per
 planned and per drained ref (including the derived `effective` count). The
 final summary line always takes precedence over streamed ref lines. A value
-that never appeared is `null` (UNKNOWN), never zero. Failure taxonomy:
+that never appeared is `null` (UNKNOWN), never zero. `RunSummary.effective` is
+stage-aware: `crawl` sums its fetch outcomes (`fetched`, `stored`, `deduped`,
+`not_modified`, `rejected`), every other stage sums its own work counter
+(`extracted`, `verified`, `written`, …), and a stage with no definition is
+UNKNOWN (`null`), never a fabricated 0; `zero_effective_work` is true only when
+that stage's counters prove it produced nothing. Failure taxonomy:
 `child_nonzero`, `timeout`, `vram_oom`, `validation`, `network`. `network` is
 reserved for a genuine multi-host outage: the crawl's outage breaker only raises
 `network_unavailable` when transport failures span ≥2 distinct registrable

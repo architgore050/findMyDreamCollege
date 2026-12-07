@@ -27,9 +27,31 @@ from typing import Any, Protocol
 
 from fmd.db.repositories import PipelineRunCreate, PipelineRunsRepo
 
-#: Counts that represent a real fetch outcome. Anything else (planning, queue
+#: Crawl's real fetch outcomes. Anything else it records (planning, queue
 #: bookkeeping, warnings) is not effective work and must never make a run green.
-EFFECTIVE_COUNT_KEYS = ("fetched", "stored", "deduped", "not_modified", "rejected")
+CRAWL_EFFECTIVE_COUNT_KEYS = ("fetched", "stored", "deduped", "not_modified", "rejected")
+
+#: Per-stage work counters: the stage's own items-out (the ``count_key`` in
+#: ``config/pipeline.yaml:stages``) plus committed outcomes. ``effective`` sums
+#: only the counters of the summary's own stage, so an extract is never judged
+#: by a crawl's fetch keys. A stage absent here has no definition: UNKNOWN
+#: (``None``), never a fabricated 0.
+EFFECTIVE_COUNT_KEYS_BY_STAGE: dict[str, tuple[str, ...]] = {
+    "crawl": CRAWL_EFFECTIVE_COUNT_KEYS,
+    "acquire": ("parsed",),
+    "extract": ("extracted",),
+    "extract_batched": ("extracted",),
+    "verify": ("verified",),
+    "score": ("written",),
+    "ingest": ("records",),
+}
+
+#: The planning pass records under ``stage='crawl'`` (``pipeline_runs.stage`` is
+#: a closed set); its work is a plan decision, not a fetch.
+PLANNING_PASS_EFFECTIVE_COUNT_KEYS = ("planned",)
+
+#: Backwards-compatible crawl definition (the original single-stage name).
+EFFECTIVE_COUNT_KEYS = CRAWL_EFFECTIVE_COUNT_KEYS
 
 
 def utcnow() -> datetime:
@@ -66,14 +88,34 @@ class RunSummary:
     def bump(self, key: str, amount: int = 1) -> None:
         self.counts[key] = self.counts.get(key, 0) + amount
 
+    def _effective_keys(self) -> tuple[str, ...] | None:
+        """The work counters that define this run's effective work (None: UNKNOWN)."""
+        if self.stage == "crawl" and (self.metadata or {}).get("stage_detail") == "planning_pass":
+            return PLANNING_PASS_EFFECTIVE_COUNT_KEYS
+        return EFFECTIVE_COUNT_KEYS_BY_STAGE.get(self.stage)
+
     @property
-    def effective(self) -> int:
-        """Real outcomes only; derived from recorded counts, never estimated."""
-        return sum(self.counts.get(key, 0) for key in EFFECTIVE_COUNT_KEYS)
+    def effective(self) -> int | None:
+        """Real outcomes for this stage, derived from its recorded counts.
+
+        Each stage is judged on its own counters (documents extracted, claims
+        verified, programmes written, …). A stage with no definition is
+        UNKNOWN (``None``): the value is never estimated and never defaulted to
+        0. A defined counter that was not recorded is a measured zero (the
+        stages only bump their work keys when the work happens).
+        """
+        keys = self._effective_keys()
+        if keys is None:
+            return None
+        return sum(self.counts.get(key, 0) for key in keys)
 
     @property
     def zero_effective_work(self) -> bool:
-        """True when a completed run produced no real crawl outcome at all."""
+        """True only when the stage's own counters prove it produced nothing.
+
+        UNKNOWN effective work (``None``) is not zero: an undefined stage never
+        gets a no-op finding fabricated for it.
+        """
         return self.effective == 0
 
     def fail(self, stage: str, reason: str, **detail: Any) -> None:

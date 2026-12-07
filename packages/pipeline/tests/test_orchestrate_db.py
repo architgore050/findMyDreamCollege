@@ -182,6 +182,11 @@ def test_crawl_extract_end_to_end_without_ref_metadata(fresh_database, tmp_path)
     extracted = orchestrator.extract(limit=5)
     assert extracted.counts["extracted"] == 1
     assert extracted.counts["claims"] >= 1
+    # Phase-3 regression: a successful extraction is real work, never a
+    # zero-effective-work no-op (run 48a23a0ae7894a1fa1cbe02fde3d67f1).
+    assert extracted.effective == extracted.counts["extracted"] == 1
+    assert extracted.zero_effective_work is False
+    assert json.loads(extracted.as_json())["zero_effective_work"] is False
 
     page = ClaimsRepo(fresh_database).evidence_page(entity.id)
     assert page.total >= 1

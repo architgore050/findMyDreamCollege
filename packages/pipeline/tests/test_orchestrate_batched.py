@@ -346,6 +346,10 @@ def test_controller_call_order_stop_acquire_start_wait_extract_then_stop(tmp_pat
     assert harness.controller.stopped is True
     assert summary.counts["cycles"] == 1
     assert summary.counts["extracted"] == 1
+    # An extract that produced documents and claims is real work, never a
+    # zero-effective-work no-op (the phase-3 regression).
+    assert summary.effective == 1
+    assert summary.zero_effective_work is False
     assert summary.counts["converted"] == 1
     # line_pages counts known pages too, even when no conversion ran
     assert "pages=3" in harness.lines[0]

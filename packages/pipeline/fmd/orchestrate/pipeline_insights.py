@@ -23,7 +23,8 @@ from fmd.orchestrate.pipeline_events import read_events
 
 IDLE_UTIL_THRESHOLD_PCT = 5.0
 BOTTLENECK_SHARE = 0.5
-#: Same definition as ``RunSummary.effective``: queue bookkeeping is not work.
+#: Crawl's effective-work keys (``RunSummary.effective`` for the crawl stage):
+#: queue bookkeeping is not work.
 EFFECTIVE_COUNT_KEYS = ("fetched", "stored", "deduped", "not_modified", "rejected")
 #: The crawl stage has a real double-fetch case (every ref already done or no
 #: URL due still yields ``planned > 0``), so its "did real work" signal stays
