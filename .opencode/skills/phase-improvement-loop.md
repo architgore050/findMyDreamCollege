@@ -67,9 +67,21 @@ Persist to a durable store (DB table / JSONL under the run dir), queryable via
 7. **Re-run the same single phase command**; confirm the fix; repeat until the 4
    signals are clean.
 
+## The goal and the right question
+The goal of every phase is **as much good data as possible, as little bad data as
+possible**. Filtering out a bad claim only proves the guard worked. Always ask the
+next question: **why was that data bad in the first place?**
+- **Source fault** (wrong/stale/ambiguous document, garbage OCR, wrong entity) →
+  find better source data.
+- **Pipeline fault** (bad parse, wrong page, mis-anchored span, over-strict unit
+  parser, loose prompt) → fix the stage that produced it.
+Never close a phase on "rejected, so fine". Trace every rejection reason.
+
 ## Rules
 - Orchestrator by default; subagents do the work; never investigate/code directly
   unless asked.
+- Every subagent that FIXES anything must also `git commit` + `git push` its
+  branch (the cloud remote is the backup; uncommitted work can be lost).
 - Single GPU: never run two GPU phases in parallel.
 - Invariant 11: no silent fallback; fail fast; degraded states explicit + halting.
 - Config-driven; no user-specific logic.

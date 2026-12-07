@@ -63,6 +63,29 @@ A data-mining + scoring tool that inventories bachelor's-level Medical Laborator
 
 **v1 scope: India only, maximum depth.** Global coverage is tracked in `docs/product-development-cycle/05-gaps-and-full-solution-backlog.md`. Do not expand scope silently.
 
+## The goal (every decision serves it)
+
+Produce **as much good data as possible and as little bad data as possible**.
+Every phase, filter, guard and score exists to raise the ratio of good to bad
+output. A filtered-out claim is not a success by itself: it is a question.
+
+**Ask the right question.** "The system filtered out bad claims" only says the
+guard worked. The next question is always: *why was that data bad in the first
+place?* Trace it to one of two roots:
+
+- **The source is bad** (wrong document, stale, ambiguous, garbage OCR, wrong
+  entity) → find better source data: better domains, document kinds, inventory
+  and admission sources.
+- **The pipeline is bad** (bad parse, wrong page, mis-anchored span, unit parser
+  too strict, prompt too loose) → fix the pipeline at the stage that produced it.
+
+Never stop at "rejected, so it's fine". A rising rejection count is a signal to
+investigate, and every rejection reason gets traced to source-or-pipeline.
+
+**Commit and push as you go.** Every subagent that fixes anything must also
+`git commit` and `git push` its branch. The cloud remote is the backup:
+uncommitted work is work we can lose.
+
 ## Read in this order
 
 1. `docs/product-development-cycle/04-phase-3-implementation-brief.md` — the build contract. Authoritative.
