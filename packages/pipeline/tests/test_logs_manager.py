@@ -335,3 +335,102 @@ def test_insights_reads_captured_standalone_dir(tmp_path: Path):
     assert quality["stored"] is True
     assert quality["not_cached"]["count"] == 2
     assert quality["t3"]["count"] == 1
+
+
+# ------------------------------------------- extract_batched standalone capture
+# A batched extract owns its acquisition window, so its summary carries the
+# acquire outcomes (not-cached by reason, tiers) and its own run-local pages.
+# Capturing it must make `fmd pipeline insights --run <id|dir>` work and the
+# quality row must read the same numbers the summary reports.
+
+
+def _batched_summary() -> dict[str, Any]:
+    return {
+        "run_id": "batched-run",
+        "stage": "extract_batched",
+        "started_at": "2026-12-04T10:00:00+00:00",
+        "finished_at": "2026-12-04T10:01:00+00:00",
+        "duration_ms": 60000,
+        "dry_run": False,
+        "ok": True,
+        "counts": {
+            "selected": 2,
+            "parsed": 2,
+            "cache_hits": 1,
+            "converted": 1,
+            "pages": 7,
+            "pages_converted": 3,
+            "extracted": 2,
+            "llm_calls": 4,
+            "unknown": 2,
+        },
+        "failures": [],
+        "outcomes": [
+            {
+                "snapshot_id": 1,
+                "document_id": 10,
+                "outcome": "converted",
+                "pages": 3,
+                "tier": "T0",
+                "device": "cpu",
+                "stored": False,
+                "sha256": "aa" * 32,
+                "not_cached": {
+                    "reason": "tier_uncached",
+                    "tier": "T0",
+                    "tier_uncached": True,
+                },
+            },
+            {"snapshot_id": 2, "document_id": 11, "outcome": "extracted", "unknown": 2},
+        ],
+        "metadata": {
+            "device": "cuda",
+            "device_requested": "cuda",
+            "converter_devices": {"cpu": 1},
+            "conversion_seconds": 30.0,
+        },
+    }
+
+
+def test_capture_extract_batched_run_creates_all_artifacts(tmp_path: Path):
+    from fmd.orchestrate.logs_manager import capture_standalone_run
+
+    report = capture_standalone_run(tmp_path, _batched_summary())
+
+    # The run dir is a first-class run: summary at the root, events, raw stage
+    # summary, incidents/ and the persisted quality report.
+    assert (tmp_path / "summary.json").is_file()
+    assert (tmp_path / "events.ndjson").is_file()
+    assert (tmp_path / "raw" / "01-extract_batched.stdout.log").is_file()
+    assert (tmp_path / "incidents").is_dir()
+    assert (tmp_path / "logs" / "quality-stats.json").is_file()
+    # The acquire outcomes embedded in the batched run are aggregated too.
+    assert report["not_cached"]["count"] == 1
+    assert report["not_cached"]["by_reason"] == {"tier_uncached": 1}
+    assert report["not_cached"]["by_tier"] == {"T0": 1}
+    assert report["tiers"] == {"T0": 1}
+    assert report["unknown"]["count"] == 2
+    # Run-local pages vs conversion-only throughput (3 pages / 30 s).
+    assert report["pages"]["pages"] == 7
+    assert report["pages"]["pages_converted"] == 3
+    assert report["pages"]["pages_converted_per_s"] == 0.1
+
+
+def test_insights_reads_captured_extract_batched_dir(tmp_path: Path):
+    from fmd.orchestrate.logs_manager import capture_standalone_run
+
+    capture_standalone_run(tmp_path, _batched_summary())
+
+    report = analyse_run(tmp_path)
+
+    assert report["run_id"] == "batched-run"
+    assert report["chain"] == ["extract_batched"]
+    assert report["source"]["events_synthesised"] is False
+    assert report["stages"][0]["stage"] == "extract_batched"
+    assert report["stages"][0]["items_out"] == 2  # extracted
+    quality = report["quality"]
+    assert quality["available"] is True
+    assert quality["stored"] is True
+    assert quality["not_cached"]["by_reason"] == {"tier_uncached": 1}
+    text = render_insights(report)
+    assert "not_cached=1" in text

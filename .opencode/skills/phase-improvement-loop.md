@@ -33,7 +33,7 @@ not "hand-sequence the stages".
 ## Aggregate stats the logs manager MUST compute + store (every phase)
 The logs manager (not the agent) computes and persists these, per run:
 - **not-cached count + exact reason** for every `cache_store_skipped` (tier,
-  `needs_review`, `ocr_anomaly`, `fallback_from`, `is_empty`, `not_pdf`,
+  `needs_review`, `ocr_anomaly`, `fallback_from`, `is_empty`, `tier_uncached`,
   `store_refusal`, `engine_unpinned`). Not-caching is a QUALITY SIGNAL FAILURE to
   investigate, never a benign skip.
 - **T3 count** (human-queue) + anomaly reasons.

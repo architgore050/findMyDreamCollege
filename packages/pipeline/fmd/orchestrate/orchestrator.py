@@ -159,7 +159,17 @@ class Orchestrator:
             )
         )
         self.ledger: RunLedger = ledger if ledger is not None else self._default_ledger()
-        self.router = router or build_extract_router(registry)
+        if router is not None:
+            self.router = router
+        elif database is not None:
+            # Every routed call of a DB-backed run is audited into llm_calls
+            # (the sink the router already knows); without it the table stayed
+            # empty and llm_calls telemetry existed only in the summary.
+            from fmd.db.repositories import LLMCallsRepo
+
+            self.router = build_extract_router(registry, sink=LLMCallsRepo(database))
+        else:
+            self.router = build_extract_router(registry)
         self.planner = (
             planner
             if planner is not None
@@ -729,6 +739,7 @@ class Orchestrator:
         line_sink: Callable[[str], None] | None,
         extra_args: list[str] | None = None,
         run_dir: Any = None,
+        raw_prefix: str = "",
     ) -> dict[str, Any] | None:
         """Launch one ``acquire --no-phased`` child inside the parent's window.
 
@@ -758,8 +769,8 @@ class Orchestrator:
         if run_dir is not None:
             raw_dir = Path(run_dir) / "raw"
             raw_dir.mkdir(parents=True, exist_ok=True)
-            out_path = raw_dir / "child.stdout.log"
-            err_path = raw_dir / "child.stderr.log"
+            out_path = raw_dir / f"{raw_prefix}child.stdout.log"
+            err_path = raw_dir / f"{raw_prefix}child.stderr.log"
         out_handle = out_path.open("w", encoding="utf-8") if out_path is not None else None
         err_handle = err_path.open("w", encoding="utf-8") if err_path is not None else None
         with tempfile.TemporaryDirectory(prefix="fmd-acquire-") as tmp_dir:

@@ -18,6 +18,7 @@ from fmd.db.repositories import (
     DocumentsRepo,
     EntitiesRepo,
     EntityCreate,
+    LLMCallsRepo,
     PipelineRunsRepo,
     SnapshotsRepo,
     SourcesRepo,
@@ -94,7 +95,14 @@ def test_seed_crawl_extract_score_on_empty_database(fresh_database, tmp_path) ->
     text = (EXTRACT_FIXTURES / "placement_report.txt").read_text(encoding="utf-8")
     url = "https://fixture.ac.in/placement-report.txt"
     source = FakeSource(id="fixture_source", adapter="institution_site", kind="institution")
-    router = build_router(registry.models, mock=True, fixtures_dir=LLM_FIXTURES)
+    router = build_router(
+        registry.models,
+        mock=True,
+        fixtures_dir=LLM_FIXTURES,
+        # Audit every routed call into llm_calls, exactly like the default
+        # DB-backed orchestrator router does.
+        sink=LLMCallsRepo(fresh_database),
+    )
     orchestrator = Orchestrator(
         registry=registry,
         database=fresh_database,
@@ -119,6 +127,13 @@ def test_seed_crawl_extract_score_on_empty_database(fresh_database, tmp_path) ->
     assert extracted.counts["claims"] > 0
     assert extracted.failed is False
 
+    # llm_calls telemetry is persisted in the database, not only summed in the
+    # summary: the router's sink audited every routed call.
+    assert extracted.counts["llm_calls"] >= 1
+    with fresh_database.connection() as conn:
+        llm_rows = conn.execute("SELECT count(*) AS total FROM llm_calls").fetchone()
+    assert int(llm_rows["total"]) > 0
+
     page = ClaimsRepo(fresh_database).evidence_page(entity.id)
     assert page.total > 0
     assert page.items[0].url == url
@@ -131,6 +146,26 @@ def test_seed_crawl_extract_score_on_empty_database(fresh_database, tmp_path) ->
 
     # Every stage wrote a run record.
     assert len(list((tmp_path / "ledger" / "runs").glob("*.json"))) == 3
+
+
+def test_default_router_audits_to_llm_calls_when_database_is_present(
+    fresh_database, tmp_path
+) -> None:
+    """A DB-backed Orchestrator's default router carries the llm_calls sink.
+
+    Without it the table stayed at 0 rows for every standalone extract run and
+    the only telemetry was the summary counter.
+    """
+    registry = load_registry(CONFIG_DIR, env={})
+    orchestrator = Orchestrator(
+        registry=registry,
+        database=fresh_database,
+        store=SnapshotStore(tmp_path / "snapshots"),
+        frontier=Frontier.from_database(fresh_database),
+        fetcher=FakeFetcher({}),
+    )
+
+    assert isinstance(orchestrator.router.sink, LLMCallsRepo)
 
 
 def test_crawl_extract_end_to_end_without_ref_metadata(fresh_database, tmp_path) -> None:

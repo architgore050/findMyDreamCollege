@@ -1018,13 +1018,14 @@ def build_router(
     *,
     mock: bool = False,
     fixtures_dir: str | Path | None = None,
+    sink: Any | None = None,
 ) -> ModelRouter:
     """Router factory. ``mock=True`` is the offline/CI path (recorded fixtures)."""
     if models is None:
         models = get_registry().models
     if not mock:
-        return ModelRouter(models)
-    return ModelRouter(mock_models(models, fixtures_dir=fixtures_dir))
+        return ModelRouter(models, sink=sink)
+    return ModelRouter(mock_models(models, fixtures_dir=fixtures_dir), sink=sink)
 
 
 def mock_models(models: ModelsConfig, *, fixtures_dir: str | Path | None = None) -> ModelsConfig:
