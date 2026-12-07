@@ -538,9 +538,7 @@ def test_claims_record_the_page_their_span_sits_on() -> None:
     )
 
     assert result.rejections == []
-    by_page = {
-        claim.predicate: claim.qualifier["scope_page_no"] for claim in result.claims
-    }
+    by_page = {claim.predicate: claim.qualifier["scope_page_no"] for claim in result.claims}
     assert by_page["placement.eligible_count"] == 1
     assert by_page["salary.highest_package"] == 2
 
@@ -749,3 +747,197 @@ def test_heuristic_sections_report_their_source_when_no_tree_exists() -> None:
     assert claim.qualifier["resolution_scope"] == "section"
     assert claim.qualifier["section_source"] == "heuristic"
     assert "section_path" not in claim.qualifier
+
+
+# ------------------------------------------------------------------ money unit defects
+# Every case is offline. A currency is only ever read from something the
+# document prints (span, column header, caption, sibling) and a magnitude is
+# only applied when it is unambiguous, with the multiplier recorded.
+
+
+def test_rupee_word_is_a_currency_token() -> None:
+    text = "Tuition fee: 85000 rupees per year\n"
+    document = FeeStructure(tuition_amount=field("Tuition fee: 85000 rupees per year"))
+
+    result = validate_document(document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED)
+
+    assert result.rejections == []
+    claim = result.claims[0]
+    assert claim.value == 85000
+    assert claim.unit == "INR"
+    assert claim.qualifier["period"] == "per_year"
+
+
+def test_rupee_word_sibling_supplies_the_currency_with_provenance() -> None:
+    text = "Tuition fee: 85000 per year\nAll fees are in Indian rupees.\n"
+    document = FeeStructure(
+        currency=field("All fees are in Indian rupees"),
+        tuition_amount=field("Tuition fee: 85000 per year"),
+    )
+
+    result = validate_document(document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED)
+
+    assert result.rejections == []
+    claim = next(item for item in result.claims if item.predicate == "fee.tuition")
+    assert claim.unit == "INR"
+    assert claim.qualifier["currency_source"] == "sibling:fee.currency"
+
+
+def test_currency_is_borrowed_from_the_table_column_header() -> None:
+    tables = [
+        {
+            "rows": [["Fee Head", "Amount (INR)"], ["Tuition fee", "85000"]],
+            "page": 1,
+            "cells": [
+                {"row": 1, "text": "85000", "header_text": "Amount (INR)", "ambiguous": False}
+            ],
+            "column_header_uncertain": False,
+        }
+    ]
+    text = "Fee Head\nAmount (INR)\nTuition fee\n85000\nAll fees are charged per year.\n"
+    document = FeeStructure(
+        fee_period=field("All fees are charged per year"),
+        tuition_amount=field("85000"),
+    )
+
+    result = validate_document(
+        document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED, tables=tables
+    )
+
+    assert result.rejections == []
+    claim = next(item for item in result.claims if item.predicate == "fee.tuition")
+    assert claim.value == 85000
+    assert claim.unit == "INR"
+    assert claim.qualifier["currency_source"] == "column_header"
+    assert claim.qualifier["row"]["column_header"] == "Amount (INR)"
+
+
+def test_currency_is_borrowed_from_a_same_page_caption() -> None:
+    text = "FEE STRUCTURE\nAmount in Rs.\nTuition: 85000 per year\n"
+    document = FeeStructure(tuition_amount=field("Tuition: 85000 per year"))
+
+    result = validate_document(
+        document,
+        text,
+        extraction_id=1,
+        entity_id=2,
+        observed_at=OBSERVED,
+        pages=[PageSpan(page=1, char_start=0, char_end=len(text))],
+    )
+
+    assert result.rejections == []
+    claim = result.claims[0]
+    assert claim.unit == "INR"
+    assert claim.qualifier["currency_source"] == "caption"
+
+
+def test_caption_currency_on_another_page_is_not_borrowed() -> None:
+    first = "Fee schedule\nAmount in USD.\n"
+    second = "Tuition: 85000 per year\n"
+    text = first + second
+    document = FeeStructure(tuition_amount=field("Tuition: 85000 per year"))
+
+    result = validate_document(
+        document,
+        text,
+        extraction_id=1,
+        entity_id=2,
+        observed_at=OBSERVED,
+        pages=[
+            PageSpan(page=1, char_start=0, char_end=len(first)),
+            PageSpan(page=2, char_start=len(first), char_end=len(text)),
+        ],
+    )
+
+    assert result.claims == []
+    rejection = next(item for item in result.rejections if item.field == "tuition_amount")
+    assert rejection.reason == "unparseable_unit"
+
+
+def test_multiple_distinct_money_amounts_are_rejected_not_first() -> None:
+    text = "Tuition fee: INR 30,000 and hostel INR 50,000 per year\n"
+    document = FeeStructure(
+        tuition_amount=field("Tuition fee: INR 30,000 and hostel INR 50,000 per year")
+    )
+
+    result = validate_document(document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED)
+
+    assert result.claims == []
+    rejection = next(item for item in result.rejections if item.field == "tuition_amount")
+    assert rejection.reason == "ambiguous_money"
+    assert "30000" in rejection.detail and "50000" in rejection.detail
+
+
+def test_lpa_is_lakhs_per_annum_not_six_rupees() -> None:
+    text = "Median package: 6 LPA\n"
+    document = PlacementReport(median_salary=field("Median package: 6 LPA"))
+
+    result = validate_document(document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED)
+
+    assert result.rejections == []
+    claim = result.claims[0]
+    assert claim.value == 600000
+    assert claim.unit == "INR"
+    assert claim.qualifier["period"] == "per_year"
+    assert claim.qualifier["magnitude"] == 100000
+    assert claim.qualifier["magnitude_text"] == "LPA"
+    assert claim.qualifier["currency_source"] == "lpa"
+
+
+def test_number_words_with_a_magnitude_are_scaled_and_recorded() -> None:
+    text = "Median salary: INR thirty thousand per annum\n"
+    document = PlacementReport(median_salary=field("Median salary: INR thirty thousand per annum"))
+
+    result = validate_document(document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED)
+
+    assert result.rejections == []
+    claim = result.claims[0]
+    assert claim.value == 30000
+    assert claim.unit == "INR"
+    assert claim.qualifier["magnitude"] == 1000
+    assert claim.qualifier["magnitude_text"] == "thousand"
+
+
+def test_a_currency_anchored_four_digit_year_is_a_fee_not_a_year() -> None:
+    text = "Tuition fee: INR 2024 per year\n"
+    document = FeeStructure(tuition_amount=field("Tuition fee: INR 2024 per year"))
+
+    result = validate_document(document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED)
+
+    assert result.rejections == []
+    assert result.claims[0].value == 2024
+
+
+def test_a_row_serial_number_is_not_a_second_money_amount() -> None:
+    text = "1. Tuition fee INR 85000 per year\n"
+    document = FeeStructure(tuition_amount=field("1. Tuition fee INR 85000 per year"))
+
+    result = validate_document(document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED)
+
+    assert result.rejections == []
+    assert result.claims[0].value == 85000
+
+
+def test_a_money_range_is_rejected_as_two_amounts() -> None:
+    text = "Median package: 3-5 LPA\n"
+    document = PlacementReport(median_salary=field("Median package: 3-5 LPA"))
+
+    result = validate_document(document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED)
+
+    assert result.claims == []
+    rejection = next(item for item in result.rejections if item.field == "median_salary")
+    assert rejection.reason == "ambiguous_money"
+
+
+def test_multiple_magnitude_words_are_rejected_not_combined() -> None:
+    text = "Median salary: INR one lac fifty thousand per annum\n"
+    document = PlacementReport(
+        median_salary=field("Median salary: INR one lac fifty thousand per annum")
+    )
+
+    result = validate_document(document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED)
+
+    assert result.claims == []
+    rejection = next(item for item in result.rejections if item.field == "median_salary")
+    assert rejection.reason == "unparseable_value"
+    assert "magnitude" in rejection.detail
