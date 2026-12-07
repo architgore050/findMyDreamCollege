@@ -58,14 +58,51 @@ Persist to a durable store (DB table / JSONL under the run dir), queryable via
    wait for real completion.
 4. **Tell the user the exact files to tail** (log, `.status`, `raw/`, summary,
    gpu csv) so they can monitor.
-5. **Report against the 4 signals** with numbers, not prose. Include failures
-   (invariant-11 hard-fail), tiers, VRAM peak, pages/s, logging quality.
+5. **Dispatch a DEEP-ANALYSIS subagent** (mandatory, one per iteration) that
+   reads every INPUT and OUTPUT artifact in depth and reports the 4 signals with
+   numbers. See "Deep analysis per iteration" below. The orchestrator does not
+   skim logs itself and does not accept a summary-only report.
 6. **Fix defects in the pipeline** (not by hand-orchestrating). Dispatch a
    subagent with exact scope + gates; verify `ruff` + offline + DB tests; merge to
-   `main` only when green. Record deviations in
+   `main` only when green. Every fixing subagent must commit and push its branch.
+   Record deviations in
    `docs/product-development-cycle/05-gaps-and-full-solution-backlog.md`.
 7. **Re-run the same single phase command**; confirm the fix; repeat until the 4
    signals are clean.
+
+## Deep analysis per iteration (mandatory, exact)
+
+Every iteration ends with a dedicated deep-analysis subagent. The orchestrator
+never skims the logs itself and never accepts a summary-only report.
+
+**Artifacts = the phase's INPUT + the phase's OUTPUT.** Both are in scope:
+
+- **INPUT:** selected snapshot ids with sizes and `bytes_path`, queue state
+  before, parse-cache state before, DB rows before (extractions/claims/parses),
+  config/policy values used (`acquire.yaml`, `pipeline.yaml`), device/env
+  (`FMD_DOCLING_DEVICE`, `FMD_OCR_DEVICE`, server control), model/engine
+  versions.
+- **OUTPUT:** `summary.json`/emitted summary, `run.log`
+  (START/HEARTBEAT/END), `raw/` child stdout+stderr, `incidents/*.json`,
+  `logs/quality-stats.json`, `pipeline_run_quality` row, DB deltas
+  (extractions, claims, superseded, `document_parses`, `documents.plan_state`),
+  scrape-failures, compute-metrics / `nvidia-smi` VRAM samples.
+
+The analysis must:
+1. Read **all** of them in depth (not a tail).
+2. Compute and cross-check aggregate stats: per-tier counts, pages, pages/s,
+   wall vs conversion time, cache hits/stores/skips **by reason**, T3 **by
+   anomaly reason**, UNKNOWN, failures **by reason**, rejected claims **by
+   reason**, verified/unverified/verification_rejected, VRAM peak per phase,
+   util.
+3. Report the 4 quality signals (accuracy, coverage, scalability, logging
+   quality) with numbers, quoting the artifact each number came from.
+4. Trace **every** rejection / filter / not-cached / T3 / UNKNOWN to
+   **source-or-pipeline** (the goal question) with evidence.
+5. List logic mistakes, gaps and concrete next actions, ranked.
+
+Read-only: the analyst never edits code. A fix goes to a separate fix subagent
+that commits and pushes.
 
 ## The goal and the right question
 The goal of every phase is **as much good data as possible, as little bad data as
