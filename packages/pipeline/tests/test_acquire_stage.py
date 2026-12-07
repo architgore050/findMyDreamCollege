@@ -369,8 +369,10 @@ def test_parse_cache_is_never_a_run_failure(tmp_path) -> None:
     assert summary.counts["not_cached:store_refusal"] == 1
 
 
-def test_not_cached_reason_not_pdf_for_non_pdf(tmp_path) -> None:
-    """A non-PDF document yields a not-cached reason of ``not_pdf`` (T0 path)."""
+def test_not_cached_reason_tier_uncached_for_non_pdf(tmp_path) -> None:
+    """A T0 document (real PDF or plain text) is simply not a cached tier: the
+    reason is ``tier_uncached`` with the tier attached, never ``not_pdf``, and
+    the converter device is the CPU the T0 parser actually used."""
     registry = _registry()
     harness = _harness(tmp_path, registry, RaisingRouter())
     harness.add_pdf_document(
@@ -378,13 +380,18 @@ def test_not_cached_reason_not_pdf_for_non_pdf(tmp_path) -> None:
         content=b"plain text fee table",
         content_type="text/plain",
     )
-    stage = _stage(harness, registry, t1=CountingT1())
+    stage = _stage(harness, registry, t1=CountingT1(), device="cuda")
 
     summary = _summary()
     stage.run(summary=summary, limit=5)
 
     assert summary.counts["cache_store_skipped"] == 1
-    record = summary.outcomes[-1]["not_cached"]
-    assert record["reason"] == "not_pdf"
-    assert record["not_pdf"] is True
-    assert summary.counts["not_cached:not_pdf"] == 1
+    outcome = summary.outcomes[-1]
+    record = outcome["not_cached"]
+    assert record["reason"] == "tier_uncached"
+    assert record["tier"] == "T0"
+    assert record["tier_uncached"] is True
+    assert summary.counts["not_cached:tier_uncached"] == 1
+    # The window requested CUDA, but a T0 parse is pure-Python CPU work.
+    assert outcome["device"] == "cpu"
+    assert summary.metadata["converter_devices"] == {"cpu": 1}

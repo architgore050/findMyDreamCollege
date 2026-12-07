@@ -48,6 +48,25 @@ logger = logging.getLogger(__name__)
 #: without editing config. The previous value is always restored.
 DEVICE_ENV = "FMD_DOCLING_DEVICE"
 
+#: Tiers whose parser is pure Python and never touches the GPU (the native
+#: text/PDF parser). A T0 conversion is a CPU conversion even when the phase
+#: window pinned CUDA for the Docling tiers.
+CPU_ONLY_TIERS = frozenset({"T0"})
+
+
+def converter_device(tier: str | None, requested: str | None) -> str:
+    """The device the *converter* actually used for one document.
+
+    ``requested`` is the window-resolved device (``cuda``/``cpu``); it is only
+    meaningful for tiers that can use it. T0 is CPU-only by construction, so
+    reporting the env pin for it (the old ``_current_device``) claimed CUDA
+    work that never happened.
+    """
+    if tier in CPU_ONLY_TIERS:
+        return "cpu"
+    return requested or _current_device() or "cpu"
+
+
 #: Stable reason recorded when the stored snapshot bytes are unreadable.
 SNAPSHOT_MISSING = "snapshot_bytes_missing"
 
@@ -203,6 +222,7 @@ class AcquisitionStage:
         summary.bump("selected", len(items))
         converted_pages = 0
         parsed = 0
+        converter_devices: dict[str, int] = {}
         for item in items:
             # Page budgets are evaluated only at document boundaries: a budget
             # already reached stops *taking new documents*; the document that
@@ -226,9 +246,21 @@ class AcquisitionStage:
                 summary.bump("pages", pages)
             if not item.cache_hit:
                 converted_pages += pages
-            self._progress(item, pages=pages, seconds=seconds, outcome="converted_or_cached")
+            device = str(
+                outcome.get("device") or converter_device(outcome.get("tier"), self.device)
+            )
+            converter_devices[device] = converter_devices.get(device, 0) + 1
+            self._progress(
+                item,
+                pages=pages,
+                seconds=seconds,
+                outcome="converted_or_cached",
+                tier=outcome.get("tier"),
+                device=device,
+            )
         summary.bump("parsed", parsed)
         summary.metadata["device"] = self.device or _current_device()
+        summary.metadata["converter_devices"] = dict(sorted(converter_devices.items()))
         summary.metadata["pages_budget"] = pages_budget
         summary.metadata["zero_llm_calls"] = True
 
@@ -256,14 +288,18 @@ class AcquisitionStage:
         pages: int | None,
         seconds: float,
         outcome: str,
+        tier: str | None = None,
+        device: str | None = None,
     ) -> None:
-        """One flushed per-document line: id, pages, device, seconds, cache hit."""
+        """One flushed per-document line: id, tier, pages, device, seconds, cache hit."""
         if self.progress_sink is None:
             return
+        actual_device = device or converter_device(tier, self.device)
         with contextlib.suppress(Exception):  # progress must never fail the doc
             self.progress_sink(
-                f"[acquire] doc={item.document_id} pages={pages if pages is not None else '-'} "
-                f"device={self.device or _current_device() or 'cpu'} seconds={seconds:.1f} "
+                f"[acquire] doc={item.document_id} tier={tier or '-'} "
+                f"pages={pages if pages is not None else '-'} "
+                f"device={actual_device} seconds={seconds:.1f} "
                 f"cache_hit={item.cache_hit} status={outcome}"
             )
 
@@ -305,10 +341,11 @@ class AcquisitionStage:
                 if doc is not None:
                     hit_info = provenance.as_dict()
                     summary.bump("cache_hits")
+                    device = converter_device(cache.tier, self.device)
                     metrics_emit(
                         "acquire",
                         "cache_hit",
-                        device=_current_device(),
+                        device=device,
                         documents=1,
                         pages=hit_info.get("pages"),
                         duration_ms=int((time.perf_counter() - started) * 1000),
@@ -323,9 +360,14 @@ class AcquisitionStage:
                             "pages": hit_info.get("pages"),
                             "key_digest": hit_info.get("key_digest"),
                             "tier": cache.tier,
+                            "device": device,
                         }
                     )
-                    return {"pages": hit_info.get("pages") or 0}
+                    return {
+                        "pages": hit_info.get("pages") or 0,
+                        "tier": cache.tier,
+                        "device": device,
+                    }
                 if first_miss is None:
                     first_miss = provenance.as_dict()
             # The rows said hit but the payloads failed verification
@@ -448,6 +490,8 @@ class AcquisitionStage:
             return None
         info = provenance.as_dict()
         pages = int((getattr(provenance, "info", None) or {}).get("pages") or 0)
+        tier = getattr(doc, "tier", None)
+        device = converter_device(tier, self.device)
         not_cached: dict[str, Any] | None = None
         if info.get("mode") == "cache":
             # A document that converted on a previous run of this same stage.
@@ -460,7 +504,7 @@ class AcquisitionStage:
                 summary.bump("cache_store_skipped")
                 # Not-caching is a QUALITY SIGNAL FAILURE, never a benign skip:
                 # preserve the exact reason (tier, needs_review, ocr_anomaly,
-                # fallback_from, is_empty, not_pdf, store_refusal,
+                # fallback_from, is_empty, tier_uncached, store_refusal,
                 # engine_unpinned) instead of discarding it. The logs manager
                 # aggregates these into the run's quality stats.
                 not_cached = _not_cached_record(doc, info)
@@ -468,26 +512,27 @@ class AcquisitionStage:
         metrics_emit(
             "acquire",
             "convert",
-            device=_current_device(),
+            device=device,
             documents=1,
             pages=pages,
             duration_ms=int((time.perf_counter() - started) * 1000),
             cache_hit=info.get("mode") == "cache",
-            ocr_engine=f"{getattr(doc, 'tool', '') or ''}/{getattr(doc, 'tier', '') or ''}",
+            ocr_engine=f"{getattr(doc, 'tool', '') or ''}/{tier or ''}",
             status="cache_hit" if info.get("mode") == "cache" else "ok",
         )
         outcome: dict[str, Any] = {
             **item.as_dict(),
             "outcome": "cache_hit" if info.get("mode") == "cache" else "converted",
             "pages": pages,
-            "tier": getattr(doc, "tier", None),
+            "tier": tier,
+            "device": device,
             "reason": force_reason or info.get("reason"),
             "stored": bool(info.get("stored")) or info.get("mode") == "cache",
         }
         if not_cached is not None:
             outcome["not_cached"] = not_cached
         summary.outcomes.append(outcome)
-        return {"pages": pages}
+        return {"pages": pages, "tier": tier, "device": device}
 
     def _target(self, snapshot: Any, document: Any) -> tuple[Any | None, str | None]:
         if document is None:
@@ -516,8 +561,10 @@ def _not_cached_record(doc: Any, info: dict[str, Any]) -> dict[str, Any]:
 
     Not-caching is a quality-signal failure, never a benign skip: the exact
     reason is preserved (tier, ``needs_review``, ``ocr_anomaly``,
-    ``fallback_from``, ``is_empty``, ``not_pdf``, ``store_refusal``,
-    ``engine_unpinned``) so the logs manager can aggregate + query it.
+    ``fallback_from``, ``is_empty``, ``tier_uncached``, ``store_refusal``,
+    ``engine_unpinned``) so the logs manager can aggregate + query it. A real
+    PDF whose tier is simply not cacheable (T0 native parser) is
+    ``tier_uncached`` with its tier attached — never ``not_pdf``.
     """
     tier = getattr(doc, "tier", None)
     fallback_from = getattr(doc, "fallback_from", None)
@@ -525,7 +572,7 @@ def _not_cached_record(doc: Any, info: dict[str, Any]) -> dict[str, Any]:
     ocr_anomaly = bool(getattr(doc, "ocr_anomaly", False))
     is_empty = bool(getattr(doc, "is_empty", False))
     store_refusal = info.get("store_refusal")
-    not_pdf = (tier not in CACHED_TIERS) or fallback_from is not None
+    tier_uncached = (tier not in CACHED_TIERS) or fallback_from is not None
     engine_unpinned = store_refusal == "t2_engine_fingerprint_unavailable"
 
     if engine_unpinned:
@@ -541,7 +588,7 @@ def _not_cached_record(doc: Any, info: dict[str, Any]) -> dict[str, Any]:
     elif fallback_from is not None:
         reason = "fallback_from"
     elif tier not in CACHED_TIERS:
-        reason = "not_pdf"
+        reason = "tier_uncached"
     else:
         reason = "tier"
 
@@ -552,7 +599,7 @@ def _not_cached_record(doc: Any, info: dict[str, Any]) -> dict[str, Any]:
         "ocr_anomaly": ocr_anomaly,
         "fallback_from": fallback_from,
         "is_empty": is_empty,
-        "not_pdf": not_pdf,
+        "tier_uncached": tier_uncached,
         "store_refusal": store_refusal,
         "engine_unpinned": engine_unpinned,
     }

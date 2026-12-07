@@ -285,8 +285,8 @@ def test_not_applicable_is_never_counted_as_an_extraction_failure() -> None:
     extractor._count_unplanned(summary)
     summary.failed = False
 
-    assert summary.counts["not_applicable"] == 2
-    assert summary.counts.get("unplanned", 0) == 1
-    assert summary.metadata["unplanned"] == {"missing_family": 1}
+    assert summary.counts["corpus_not_applicable"] == 2
+    assert summary.counts.get("corpus_unplanned", 0) == 1
+    assert summary.metadata["corpus_unplanned"] == {"missing_family": 1}
     assert summary.counts.get("plan.reason.family_undetected", 0) == 0
     assert summary.failed is False

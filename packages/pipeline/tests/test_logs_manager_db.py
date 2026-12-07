@@ -56,6 +56,61 @@ def test_quality_stats_computed_without_db_matches_stored(pg_database, tmp_path:
     assert row.stats["vram_peak_mib"] == computed["vram_peak_mib"]
 
 
+def test_capture_extract_batched_persists_quality_row(pg_database, tmp_path: Path) -> None:
+    """A standalone `extract --batched` run is captured like `acquire`: the
+    quality row mirrors the embedded acquire outcomes and run-local pages."""
+    from fmd.orchestrate.logs_manager import capture_standalone_run
+
+    summary = {
+        "run_id": "batched-db-run",
+        "stage": "extract_batched",
+        "started_at": "2026-12-04T10:00:00+00:00",
+        "finished_at": "2026-12-04T10:01:00+00:00",
+        "duration_ms": 60000,
+        "dry_run": False,
+        "ok": True,
+        "counts": {
+            "selected": 2,
+            "parsed": 2,
+            "cache_hits": 1,
+            "converted": 1,
+            "pages": 7,
+            "pages_converted": 3,
+            "extracted": 2,
+            "llm_calls": 4,
+        },
+        "failures": [],
+        "outcomes": [
+            {
+                "snapshot_id": 1,
+                "document_id": 10,
+                "outcome": "converted",
+                "pages": 3,
+                "tier": "T0",
+                "device": "cpu",
+                "stored": False,
+                "sha256": "aa" * 32,
+                "not_cached": {
+                    "reason": "tier_uncached",
+                    "tier": "T0",
+                    "tier_uncached": True,
+                },
+            }
+        ],
+        "metadata": {"device": "cuda", "conversion_seconds": 30.0},
+    }
+
+    report = capture_standalone_run(tmp_path, summary, database=pg_database)
+
+    row = PipelineRunQualityRepo(pg_database).get("batched-db-run")
+    assert row is not None
+    assert row.stats["not_cached"]["by_reason"] == {"tier_uncached": 1}
+    assert row.stats["tiers"] == {"T0": 1}
+    assert row.stats["pages"]["pages"] == 7
+    assert row.stats["pages"]["pages_converted_per_s"] == report["pages"]["pages_converted_per_s"]
+    assert row.computed_at is not None
+
+
 def test_capture_standalone_run_persists_quality_row(pg_database, tmp_path: Path) -> None:
     from fmd.orchestrate.logs_manager import capture_standalone_run
 

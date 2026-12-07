@@ -240,6 +240,7 @@ class BatchedRunner:
         restart_sleep: Any | None = None,
         child_base_argv: list[str] | None = None,
         child_runner: Callable[..., Any] | None = None,
+        run_dir: str | Path | None = None,
     ) -> None:
         self.orchestrator = orchestrator
         #: Double buffering (wave v1-w4): while one cycle's extraction phase
@@ -276,8 +277,13 @@ class BatchedRunner:
         # restart. None keeps the original in-process path (manual/CPU runs).
         self.child_base_argv = child_base_argv
         self.child_runner = child_runner
+        #: Standalone run directory (logs manager): when set, each cycle's
+        #: conversion child stdout/stderr are captured under ``raw/``. ``None``
+        #: keeps the old behaviour (child output discarded / inherited).
+        self.run_dir = Path(run_dir) if run_dir is not None else None
         self._stop: threading.Event | None = None
         self._sizing_policy_instance: Any = None
+        self._corpus_counted = False
         self.line_sink = line_sink or _stderr_line
         self.controller = (
             controller
@@ -400,6 +406,7 @@ class BatchedRunner:
         stop_event: threading.Event | None = None,
     ) -> RunSummary:
         orchestrator = self.orchestrator
+        self._corpus_counted = False
         summary = RunSummary(
             run_id=orchestrator.run_id_factory(),
             stage="extract_batched",
@@ -446,6 +453,7 @@ class BatchedRunner:
         """
         stop = stop_event if stop_event is not None else threading.Event()
         self._stop = stop
+        summary.bump("selected", len(work))
         cached = [item for item in work if item.cache_hit]
         uncached = [item for item in work if not item.cache_hit]
         for item in uncached:
@@ -638,6 +646,8 @@ class BatchedRunner:
         # GPU window is open and the poll loop leaves the CPU idle — exactly
         # where the inline version used to submit it.
         cycle_index = 0
+        converter_devices: dict[str, int] = {}
+        conversion_seconds = 0.0
         try:
             remaining = list(work)
             self._phases = ResourcePhaseManager(
@@ -660,6 +670,13 @@ class BatchedRunner:
                     cycle_index, remaining, stage, stop, summary=summary
                 )
                 _merge(summary, cycle_summary)
+                for device, count in (
+                    cycle_summary.metadata.get("converter_devices") or {}
+                ).items():
+                    converter_devices[str(device)] = converter_devices.get(str(device), 0) + int(
+                        count
+                    )
+                conversion_seconds += float(cycle_summary.metadata.get("conversion_seconds") or 0.0)
                 if cycle_summary.metadata.get("abort"):
                     summary.fail(
                         "extract_batched",
@@ -679,7 +696,14 @@ class BatchedRunner:
                     summary.fail("server_control", f"final stop failed: {exc}")
         summary.bump("cycles", cycle_index)
         summary.metadata["batch_pages"] = self.batch_pages
-        summary.metadata["device"] = self.device
+        # What the converters ACTUALLY used this run (T0 is CPU-only), next to
+        # what the operator asked for. Never one presented as the other.
+        summary.metadata["device_requested"] = self.device
+        summary.metadata["converter_devices"] = dict(sorted(converter_devices.items()))
+        summary.metadata["device"] = (
+            "+".join(sorted(converter_devices)) if converter_devices else "cache"
+        )
+        summary.metadata["conversion_seconds"] = round(conversion_seconds, 3)
         summary.metadata["keep_server"] = self.keep_server
         summary.metadata["server_control"] = SCRIPTED
         attempted = summary.counts.get("extracted", 0) + summary.counts.get("abstained", 0)
@@ -749,11 +773,21 @@ class BatchedRunner:
             started_at=utcnow(),
         )
         started = time.perf_counter()
+        remaining_before = len(remaining)
         abort: str | None = None
         acquired: list[WorkItem] = []
         total_pages = 0
         line_pages = 0
-        window_device = self.device
+        #: Conversion-only wall time (the acquire window body, excluding the
+        #: server stop/restart around it): the honest denominator for pages/min.
+        conversion_seconds = 0.0
+        #: Run-local facts for this cycle, one entry per acquired document:
+        #: the page count, whether it came from cache or live conversion, and
+        #: the device its converter actually used (never the env pin).
+        acquired_pages: dict[int, int] = {}
+        cache_hit_ids: set[int] = set()
+        converted_ids: set[int] = set()
+        converter_devices: dict[str, int] = {}
         try:
             # 1-2) one automatic acquire window from the shared phase manager:
             #      ensure stopped → pin the device env → acquire the batch on
@@ -763,7 +797,7 @@ class BatchedRunner:
             with manager.acquire_phase(
                 device=self.device, stage="extract_batched", stop_event=stop
             ) as window:
-                window_device = window.device
+                conversion_started = time.perf_counter()
                 use_child = window.device.startswith("cuda") and self.child_base_argv
                 # Plan the batch from the front of the queue with the same
                 # boundary rule: known/cache-hit documents consume pages in the
@@ -808,6 +842,10 @@ class BatchedRunner:
                         # matters; the child streams progress to stderr.
                         line_sink=None,
                         extra_args=extra,
+                        run_dir=self.run_dir,
+                        # One file pair per cycle: a later cycle never
+                        # overwrites an earlier cycle's captured child logs.
+                        raw_prefix=f"cycle-{cycle_index}-",
                     )
                     if payload is None or payload.get("ok") is False or cycle.failed:
                         # Never continue as if the batch converted: a failed
@@ -838,6 +876,8 @@ class BatchedRunner:
                         total_pages += known
                         line_pages += known
                         acquired.append(item)
+                        acquired_pages[int(item.snapshot.id)] = known
+                        cache_hit_ids.add(int(item.snapshot.id))
                         continue
                     outcome = child_outcomes.get(int(item.snapshot.id))
                     if outcome is None:
@@ -855,6 +895,14 @@ class BatchedRunner:
                     total_pages += pages_after
                     line_pages += pages_after
                     acquired.append(item)
+                    acquired_pages[int(item.snapshot.id)] = pages_after
+                    if outcome.get("outcome") == "cache_hit":
+                        cache_hit_ids.add(int(item.snapshot.id))
+                    else:
+                        converted_ids.add(int(item.snapshot.id))
+                    device = outcome.get("device")
+                    if device:
+                        converter_devices[str(device)] = converter_devices.get(str(device), 0) + 1
 
                 if not use_child:
                     # CPU/degraded fallback: the original in-process conversion
@@ -881,13 +929,27 @@ class BatchedRunner:
                             dry_run=False,
                             data_for=data_for,
                         )
-                        pages_after = self._pages_for(item.snapshot.sha256)
+                        row = cycle.outcomes[-1] if cycle.outcomes else {}
+                        pages_after = row.get("pages")
+                        if pages_after is None:
+                            pages_after = self._pages_for(item.snapshot.sha256)
                         remaining.pop(0)
                         if pages_after is None:
                             continue
                         total_pages += int(pages_after)
                         line_pages += int(pages_after)
                         acquired.append(item)
+                        acquired_pages[int(item.snapshot.id)] = int(pages_after)
+                        if row.get("outcome") == "cache_hit":
+                            cache_hit_ids.add(int(item.snapshot.id))
+                        elif row.get("outcome") == "converted":
+                            converted_ids.add(int(item.snapshot.id))
+                        device = row.get("device")
+                        if device:
+                            converter_devices[str(device)] = (
+                                converter_devices.get(str(device), 0) + 1
+                            )
+                conversion_seconds = time.perf_counter() - conversion_started
             # The window exited: the manager has restarted the server (or
             # skipped it for an interrupt) and the prefetch hook already ran.
             # 4) extract exactly the documents that acquired a parse this cycle
@@ -897,8 +959,21 @@ class BatchedRunner:
             #    inline CPU fallback that never loses a doc).
             if acquired and not stop.is_set() and abort is None:
                 extractor = self._extractor(allow_convert=self._allow_convert)
-                selected = [item.snapshot for item in acquired]
-                extractor.run(summary=cycle, selected=selected, force=self.force)
+                snapshots = [item.snapshot for item in acquired]
+                # The acquire counters were already recorded by the window (or
+                # are normalised below): the extractor must not count the same
+                # parse again. The whole-corpus unplanned tally is counted once
+                # per run, never once per cycle.
+                count_unplanned = not self._corpus_counted
+                extractor.run(
+                    summary=cycle,
+                    selected=snapshots,
+                    force=self.force,
+                    count_acquire=False,
+                    count_unplanned=count_unplanned,
+                )
+                if count_unplanned:
+                    self._corpus_counted = True
         except ServerControlError as exc:
             abort = f"server_control_failed: {exc}"
             cycle.fail("server_control", str(exc), cycle=cycle_index)
@@ -918,21 +993,38 @@ class BatchedRunner:
                 except Exception as exc:
                     cycle.fail("server_control", f"stop after cycle failed: {exc}")
         seconds = time.perf_counter() - started
+        selected_count = remaining_before - len(remaining)
+        converted_pages = sum(acquired_pages.get(sid, 0) for sid in converted_ids)
+        # One authoritative, run-local value per acquire-owned counter. The
+        # stage/child and the extractor both wrote into these keys; the cycle's
+        # own bookkeeping is the only source that is disjoint by construction
+        # (selected ≥ parsed = cache_hits + converted, pages = processed).
+        cycle.counts["selected"] = selected_count
+        cycle.counts["parsed"] = len(acquired)
+        cycle.counts["cache_hits"] = len(cache_hit_ids)
+        cycle.counts["converted"] = len(converted_ids)
+        cycle.counts["pages"] = line_pages
+        cycle.counts["pages_converted"] = converted_pages
+        cycle.metadata["converter_devices"] = dict(sorted(converter_devices.items()))
+        cycle.metadata["conversion_seconds"] = round(conversion_seconds, 3)
+        device_label = "+".join(sorted(converter_devices)) if converter_devices else "cache"
         self._emit_line(
             cycle_index,
             documents=len(acquired),
             pages=line_pages,
-            cache_hits=cycle.counts.get("cache_hits", 0),
+            pages_converted=converted_pages,
+            cache_hits=len(cache_hit_ids),
             seconds=seconds,
-            device=window_device,
+            conversion_seconds=conversion_seconds,
+            device=device_label,
         )
         metrics_emit(
             "extract_batched",
             f"cycle:{cycle_index}",
-            device=window_device,
+            device=device_label,
             documents=len(acquired),
             pages=line_pages,
-            cache_hits=cycle.counts.get("cache_hits", 0),
+            cache_hits=len(cache_hit_ids),
             duration_ms=int(seconds * 1000),
             status="interrupted" if stop.is_set() else ("aborted" if abort else "ok"),
         )
@@ -948,14 +1040,24 @@ class BatchedRunner:
         *,
         documents: int,
         pages: int,
+        pages_converted: int,
         cache_hits: int,
         seconds: float,
+        conversion_seconds: float,
         device: str,
     ) -> None:
-        per_min = (pages / (seconds / 60.0)) if seconds > 0 and pages else 0.0
+        # Throughput is converted pages over conversion time: cached pages cost
+        # no conversion, and the LLM extraction after the window is not
+        # conversion work. The old line divided all pages by the whole cycle.
+        per_min = (
+            (pages_converted / (conversion_seconds / 60.0))
+            if conversion_seconds > 0 and pages_converted
+            else 0.0
+        )
         self.line_sink(
             f"[batch] cycle={cycle} documents={documents} pages={pages} "
-            f"cache_hits={cache_hits} seconds={seconds:.1f} "
+            f"pages_converted={pages_converted} cache_hits={cache_hits} "
+            f"seconds={seconds:.1f} conversion_seconds={conversion_seconds:.1f} "
             f"pages_per_min={per_min:.1f} device={device}"
         )
 
@@ -974,6 +1076,10 @@ def _merge(master: RunSummary, cycle: RunSummary) -> None:
         master.counts[key] = master.counts.get(key, 0) + value
     master.outcomes.extend(cycle.outcomes)
     master.failures.extend(cycle.failures)
+    # Whole-corpus tallies are computed once per run; keep the by-reason detail
+    # on the outer summary (metadata is not merged wholesale).
+    if "corpus_unplanned" in cycle.metadata:
+        master.metadata["corpus_unplanned"] = cycle.metadata["corpus_unplanned"]
     if cycle.failed:
         master.failed = True
 

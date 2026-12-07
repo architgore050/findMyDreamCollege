@@ -1146,3 +1146,123 @@ def test_force_from_cache_reextracts_without_conversion(tmp_path) -> None:
     assert forced.counts["extracted"] == 1
     assert len(harness.t1.calls) == converts_after_first
     assert len(harness.extractions.rows) == rows_after_first + 1
+
+
+# ------------------------------------------------- run-local reporting counts
+# The summary of one batched run must describe that run: selected = documents
+# taken, parsed = documents with a usable parse (cache + converted), pages =
+# pages processed vs pages_converted = pages converted live. The old summary
+# double-counted parsed (acquire + extractor re-read) and reported the child's
+# selected (to-convert only) as the run's selection.
+
+
+def test_cycle_counts_are_disjoint_and_run_local(tmp_path) -> None:
+    registry = _registry()
+    harness = BatchedHarness(tmp_path, registry, batch_pages=100)
+    _doc_a, _snap_a = harness.add_document("https://college.ac.in/a.pdf", "a", 3)
+    doc_b, _snap_b = harness.add_document("https://college.ac.in/b.pdf", "b", 4)
+
+    # Pre-acquire b only: its parse is cached, so the cycle serves it from cache
+    # (no converter call) while a still needs a live conversion.
+    from fmd.orchestrate.acquire import AcquisitionStage
+
+    stage = AcquisitionStage(
+        snapshots=harness.snapshots,
+        documents=harness.documents,
+        store=harness.store,
+        parse_cache=harness.parse_cache,
+        policy=AcquirePolicy.load(acquire=registry.acquire),
+        t0=CountingT0(),
+        t1=harness.t1,
+    )
+    selected_b = [
+        snapshot
+        for snapshot in harness.snapshots.list_extractable(None, 5)
+        if snapshot.document_id == doc_b.id
+    ]
+    stage.run(
+        summary=RunSummary(run_id="pre", stage="acquire", started_at=utcnow()),
+        selected=selected_b,
+    )
+    harness.lines.clear()
+
+    summary = harness.runner.run(limit=5)
+    counts = summary.counts
+
+    # Both documents were taken into the cycle, not just the one converted.
+    assert counts["selected"] == 2
+    assert counts["parsed"] == 2
+    # Disjoint by construction: every parsed document is exactly one of these.
+    assert counts["cache_hits"] + counts["converted"] == counts["parsed"]
+    assert counts["cache_hits"] == 1
+    assert counts["converted"] == 1
+    # Pages processed (cached + converted) vs pages actually converted.
+    assert counts["pages"] == 3 + 4
+    assert counts["pages_converted"] == 3
+    # The actual converter device, per document then aggregated.
+    assert summary.metadata["converter_devices"] == {"cuda": 1}
+    assert summary.metadata["device_requested"] == "cuda"
+    line = harness.lines[0]
+    assert "documents=2" in line
+    assert "pages=7" in line
+    assert "pages_converted=3" in line
+
+
+def test_batch_line_throughput_is_converted_pages_over_conversion_time(tmp_path) -> None:
+    registry = _registry()
+    harness = BatchedHarness(tmp_path, registry)
+    lines: list[str] = []
+    harness.runner.line_sink = lines.append
+
+    harness.runner._emit_line(
+        1,
+        documents=3,
+        pages=30,
+        pages_converted=10,
+        cache_hits=2,
+        seconds=60.0,
+        conversion_seconds=30.0,
+        device="cpu",
+    )
+
+    line = lines[0]
+    assert line.startswith("[batch] cycle=1")
+    assert "pages=30" in line
+    assert "pages_converted=10" in line
+    assert "pages_per_min=20.0" in line  # 10 converted pages / 0.5 conversion min
+    assert "device=cpu" in line
+
+
+def test_child_raw_logs_are_captured_per_cycle(tmp_path) -> None:
+    registry = _registry()
+    harness = BatchedHarness(tmp_path, registry, batch_pages=100)
+    harness.add_document("https://college.ac.in/big.pdf", "big", 140)
+    harness.add_document("https://college.ac.in/next.pdf", "next", 40)
+    run_dir = tmp_path / "run"
+
+    class WritingChild(HarnessChildRunner):
+        def __init__(self, harness: BatchedHarness) -> None:
+            super().__init__(harness)
+            self.kwargs: list[dict[str, Any]] = []
+
+        def __call__(self, argv: list[str], **kwargs: Any) -> Any:
+            self.kwargs.append(kwargs)
+            out, err = kwargs.get("stdout"), kwargs.get("stderr")
+            if hasattr(out, "write"):
+                out.write("child-stdout\n")
+            if hasattr(err, "write"):
+                err.write("[acquire] doc=1 tier=T1 status=converted\n")
+            return super().__call__(argv, **kwargs)
+
+    child = WritingChild(harness)
+    harness.runner.child_runner = child
+    harness.runner.run_dir = run_dir
+
+    summary = harness.runner.run(limit=5)
+
+    assert summary.counts["cycles"] == 2
+    # One file pair per cycle: cycle 2 never overwrites cycle 1's logs.
+    assert (run_dir / "raw" / "cycle-1-child.stdout.log").read_text() == "child-stdout\n"
+    assert "status=converted" in (run_dir / "raw" / "cycle-1-child.stderr.log").read_text()
+    assert (run_dir / "raw" / "cycle-2-child.stdout.log").is_file()
+    assert child.kwargs and all(k["env"]["FMD_ACQUIRE_CHILD"] == "1" for k in child.kwargs)

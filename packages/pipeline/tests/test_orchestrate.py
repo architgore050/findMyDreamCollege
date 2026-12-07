@@ -951,8 +951,8 @@ def test_extract_leaves_unplanned_documents_visible_with_a_reason(tmp_path, regi
     # A document with no entity is not selected (never extracted against a
     # guessed institution) and is surfaced as an unplanned bucket instead.
     assert summary.counts.get("extracted", 0) == 0
-    assert summary.counts["unplanned"] == 1
-    assert summary.metadata["unplanned"] == {"needs_review": 1}
+    assert summary.counts["corpus_unplanned"] == 1
+    assert summary.metadata["corpus_unplanned"] == {"needs_review": 1}
     assert summary.outcomes == []
     assert harness.extractions.rows == []
     assert summary.failed is False

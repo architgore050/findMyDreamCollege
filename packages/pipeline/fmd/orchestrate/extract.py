@@ -160,8 +160,11 @@ class Extractor:
         limit: int | None = None,
         force: bool = False,
         selected: list[Any] | None = None,
+        count_acquire: bool = True,
+        count_unplanned: bool = True,
     ) -> None:
-        self._count_unplanned(summary)
+        if count_unplanned:
+            self._count_unplanned(summary)
         if selected is not None:
             # Batched mode (W10): the runner hands over exactly the snapshots
             # of one page-batch; the queue is not re-read here.
@@ -298,7 +301,7 @@ class Extractor:
             unknown = _unknown_count(result)
             if unknown is not None:
                 summary.bump("unknown", unknown)
-            acquire = self._record_acquire(summary, result)
+            acquire = self._record_acquire(summary, result, count=count_acquire)
             entry: dict[str, Any] = {
                 "snapshot_id": snapshot.id,
                 "document_id": snapshot.document_id,
@@ -376,7 +379,9 @@ class Extractor:
 
     # ------------------------------------------------------------------ provenance
     @staticmethod
-    def _record_acquire(summary: RunSummary, result: Any) -> dict[str, Any] | None:
+    def _record_acquire(
+        summary: RunSummary, result: Any, *, count: bool = True
+    ) -> dict[str, Any] | None:
         """Fold one document's parse provenance into the run summary (W10).
 
         ``parsed`` counts every document that produced a usable parse this run
@@ -384,11 +389,19 @@ class Extractor:
         cache satisfied — zero converter invocations; ``pages_converted`` counts
         pages actually converted live this run. Cached pages were counted when
         their cycle converted them and never again.
+
+        ``count=False`` (batched extract) returns the provenance for the outcome
+        record but bumps nothing: the acquisition phase of the same cycle owns
+        those counters, and counting the extractor's re-read of the just-written
+        cache a second time is what made ``parsed`` exceed the documents
+        processed.
         """
         info = getattr(result, "acquire", None)
         if not isinstance(info, dict):
             return None
         if info.get("reason") == "missing_parse_cache":
+            return info
+        if not count:
             return info
         if info.get("cache_hit"):
             summary.bump("cache_hits")
@@ -479,6 +492,9 @@ class Extractor:
     def _count_unplanned(self, summary: RunSummary) -> None:
         """Surface documents extraction will skip, with an honest reason per bucket.
 
+        These are **whole-corpus** counts (the entire documents table), not
+        run-local work: they are recorded under ``corpus_*`` keys so a 5-document
+        run never reads as if it processed 246 unplanned documents.
         ``not_applicable`` (inventory / navigation, migration 0004) is counted
         separately and never as an extraction failure: those documents were
         never candidates. Only the remaining buckets are extraction debt.
@@ -493,11 +509,11 @@ class Extractor:
             return
         not_applicable = int(reasons.pop("not_applicable", 0) or 0)
         if not_applicable:
-            summary.bump("not_applicable", not_applicable)
+            summary.bump("corpus_not_applicable", not_applicable)
         total = sum(reasons.values())
         if total:
-            summary.bump("unplanned", total)
-            summary.metadata["unplanned"] = dict(sorted(reasons.items()))
+            summary.bump("corpus_unplanned", total)
+            summary.metadata["corpus_unplanned"] = dict(sorted(reasons.items()))
 
 
 def build_extract_router(
@@ -505,9 +521,14 @@ def build_extract_router(
     *,
     mock: bool = False,
     fixtures_dir: str | None = None,
+    sink: Any | None = None,
 ) -> Any:
-    """Router factory used by the orchestrator (offline replay when ``mock``)."""
-    return build_router(registry.models, mock=mock, fixtures_dir=fixtures_dir)
+    """Router factory used by the orchestrator (offline replay when ``mock``).
+
+    ``sink`` (an ``LLMCallSink``, normally ``LLMCallsRepo``) audits every routed
+    call; it is optional so offline/test routers stay sink-free.
+    """
+    return build_router(registry.models, mock=mock, fixtures_dir=fixtures_dir, sink=sink)
 
 
 def summarise_rejections(items: Iterable[Rejection]) -> list[str]:

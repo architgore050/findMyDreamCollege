@@ -143,6 +143,21 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Docling device for acquisition (default: acquire.yaml batch.device "
         "for --batched, else FMD_DOCLING_DEVICE/config)",
     )
+    extract_parser.add_argument(
+        "--summary-json",
+        default=None,
+        metavar="PATH",
+        help="write this run's summary JSON to PATH instead of stdout",
+    )
+    extract_parser.add_argument(
+        "--run-dir",
+        default=None,
+        metavar="DIR",
+        help="standalone run directory: persist logs-manager artifacts "
+        "(summary.json, events.ndjson, incidents/, raw/, logs/quality-stats.json) "
+        "here so `fmd pipeline insights --run DIR` works; defaults to the parent "
+        "of --summary-json when given",
+    )
 
     acquire_parser = subparsers.add_parser(
         "acquire",
@@ -1059,6 +1074,8 @@ def _cmd_extract(args: argparse.Namespace) -> int:
     if args.batched:
         return _cmd_extract_batched(args)
     orchestrator, database = _orchestrator(args)
+    run_dir = _standalone_run_dir(args)
+    summary_json = getattr(args, "summary_json", None)
     try:
         summary = orchestrator.extract(
             limit=args.limit,
@@ -1067,9 +1084,19 @@ def _cmd_extract(args: argparse.Namespace) -> int:
             no_acquire=args.no_acquire,
             dry_run=args.dry_run,
         )
+        # Standalone capture: summary.json + raw/ + incidents/ + quality stats +
+        # the pipeline_run_quality row, best-effort before the DB closes. It
+        # never masks the run verdict (capture swallows its own failures).
+        if run_dir is not None and not args.dry_run:
+            from fmd.orchestrate.logs_manager import capture_standalone_run
+
+            capture_standalone_run(run_dir, summary.as_dict(), database=database)
     finally:
         database.close()
-    print(summary.as_json())
+    if summary_json:
+        Path(summary_json).write_text(summary.as_json(), encoding="utf-8")
+    else:
+        print(summary.as_json())
     return 1 if summary.failed else 0
 
 
@@ -1114,6 +1141,8 @@ def _cmd_extract_batched(args: argparse.Namespace) -> int:
 
     settings = _batch_settings(args)
     orchestrator, database = _orchestrator(args)
+    run_dir = _standalone_run_dir(args)
+    summary_json = getattr(args, "summary_json", None)
     try:
         with metrics_scope():
             runner = BatchedRunner(
@@ -1136,11 +1165,23 @@ def _cmd_extract_batched(args: argparse.Namespace) -> int:
                     database_url=getattr(args, "database_url", None),
                     config_dir=getattr(args, "config_dir", None),
                 ),
+                # The run directory receives each cycle's captured child logs.
+                run_dir=run_dir,
             )
             summary = runner.run(limit=args.limit, dry_run=args.dry_run)
+        # Standalone capture (same contract as `fmd acquire`): a batched extract
+        # is a first-class run for insights + pipeline_run_quality, not just a
+        # JSON line on stdout. Best-effort; the verdict is never masked.
+        if run_dir is not None and not args.dry_run:
+            from fmd.orchestrate.logs_manager import capture_standalone_run
+
+            capture_standalone_run(run_dir, summary.as_dict(), database=database)
     finally:
         database.close()
-    print(summary.as_json())
+    if summary_json:
+        Path(summary_json).write_text(summary.as_json(), encoding="utf-8")
+    else:
+        print(summary.as_json())
     return 1 if summary.failed else 0
 
 

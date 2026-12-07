@@ -6,8 +6,8 @@ queryable later instead of living only in an agent's head:
 
 * **not-cached count + exact reason** for every ``cache_store_skipped`` (tier,
   ``needs_review``, ``ocr_anomaly``, ``fallback_from``, ``is_empty``,
-  ``not_pdf``, ``store_refusal``, ``engine_unpinned``). Not-caching is a QUALITY
-  SIGNAL FAILURE to investigate, never a benign skip.
+  ``tier_uncached``, ``store_refusal``, ``engine_unpinned``). Not-caching is a
+  QUALITY SIGNAL FAILURE to investigate, never a benign skip.
 * **T3 count** (human queue) + anomaly reasons.
 * **UNKNOWN count** (value is a first-class stat; never 0/50).
 * Per-tier counts (T0/T1/T2/T2b/T3), pages, failures, VRAM peak, pages/s.
@@ -151,7 +151,9 @@ def _not_cached_record(doc: Any, info: dict[str, Any]) -> dict[str, Any]:
 
     ``doc`` is the ``ExtractedDoc`` (may carry ``None`` fields); ``info`` is the
     ``CacheMiss.as_dict()`` payload (``store_refusal`` / ``reason``). The exact
-    reason is preserved — never collapsed to a bare "skipped".
+    reason is preserved — never collapsed to a bare "skipped". A real PDF whose
+    tier is simply not cacheable (T0 native parser) is ``tier_uncached`` with
+    its tier attached, never ``not_pdf``.
     """
     tier = getattr(doc, "tier", None)
     fallback_from = getattr(doc, "fallback_from", None)
@@ -159,7 +161,7 @@ def _not_cached_record(doc: Any, info: dict[str, Any]) -> dict[str, Any]:
     ocr_anomaly = bool(getattr(doc, "ocr_anomaly", False))
     is_empty = bool(getattr(doc, "is_empty", False))
     store_refusal = info.get("store_refusal")
-    not_pdf = (tier not in CACHED_TIERS) or fallback_from is not None
+    tier_uncached = (tier not in CACHED_TIERS) or fallback_from is not None
     engine_unpinned = store_refusal == "t2_engine_fingerprint_unavailable"
 
     # Primary reason: the most specific failure first, in a fixed order.
@@ -176,7 +178,7 @@ def _not_cached_record(doc: Any, info: dict[str, Any]) -> dict[str, Any]:
     elif fallback_from is not None:
         reason = "fallback_from"
     elif tier not in CACHED_TIERS:
-        reason = "not_pdf"
+        reason = "tier_uncached"
     else:
         reason = "tier"
 
@@ -187,35 +189,40 @@ def _not_cached_record(doc: Any, info: dict[str, Any]) -> dict[str, Any]:
         "ocr_anomaly": ocr_anomaly,
         "fallback_from": fallback_from,
         "is_empty": is_empty,
-        "not_pdf": not_pdf,
+        "tier_uncached": tier_uncached,
         "store_refusal": store_refusal,
         "engine_unpinned": engine_unpinned,
     }
 
 
 def _aggregate_not_cached(summaries: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    """Count not-cached documents by exact reason across the acquire stage."""
+    """Count not-cached documents by exact reason across conversion stages.
+
+    ``extract_batched`` runs its own acquisition window, so its outcomes carry
+    the same ``converted`` + ``not_cached`` records as a standalone acquire.
+    """
     by_reason: dict[str, int] = {}
     by_tier: dict[str, int] = {}
     total = 0
     records: list[dict[str, Any]] = []
-    acquire = summaries.get("acquire")
-    for outcome in (acquire or {}).get("outcomes") or []:
-        if not isinstance(outcome, dict):
-            continue
-        if outcome.get("outcome") != "converted" or outcome.get("stored"):
-            continue
-        record = outcome.get("not_cached")
-        if not isinstance(record, dict):
-            # Older summaries without the structured record: derive from fields.
-            record = _not_cached_record(_DocView(outcome), outcome)
-        reason = str(record.get("reason") or "unknown")
-        tier = record.get("tier")
-        by_reason[reason] = by_reason.get(reason, 0) + 1
-        if tier is not None:
-            by_tier[str(tier)] = by_tier.get(str(tier), 0) + 1
-        total += 1
-        records.append({"reason": reason, "tier": tier, "outcome": outcome})
+    for stage_name in ("acquire", "extract_batched"):
+        acquire = summaries.get(stage_name)
+        for outcome in (acquire or {}).get("outcomes") or []:
+            if not isinstance(outcome, dict):
+                continue
+            if outcome.get("outcome") != "converted" or outcome.get("stored"):
+                continue
+            record = outcome.get("not_cached")
+            if not isinstance(record, dict):
+                # Older summaries without the structured record: derive from fields.
+                record = _not_cached_record(_DocView(outcome), outcome)
+            reason = str(record.get("reason") or "unknown")
+            tier = record.get("tier")
+            by_reason[reason] = by_reason.get(reason, 0) + 1
+            if tier is not None:
+                by_tier[str(tier)] = by_tier.get(str(tier), 0) + 1
+            total += 1
+            records.append({"reason": reason, "tier": tier, "outcome": outcome})
     return {
         "count": total,
         "by_reason": dict(sorted(by_reason.items())),
@@ -244,31 +251,39 @@ def _aggregate_t3(summaries: dict[str, dict[str, Any]]) -> dict[str, Any]:
     reasons. A standalone ``fmd acquire`` never runs extract, but it still
     converts T3-tier documents (``tier == "T3"``, parked ``needs_review``): those
     are counted here too so a standalone phase run reports its human-queue load
-    instead of a false zero. The document is counted once per stage that saw it.
+    instead of a false zero. ``extract_batched`` does both halves in one run, so
+    a document is counted **once** (by snapshot id) even when the acquire and
+    extract halves both saw it.
     """
     by_reason: dict[str, int] = {}
     total = 0
     records: list[dict[str, Any]] = []
+    seen: set[Any] = set()
 
-    extract = summaries.get("extract")
-    for outcome in (extract or {}).get("outcomes") or []:
-        if not isinstance(outcome, dict) or outcome.get("outcome") != "t3":
-            continue
+    def add(stage: str, outcome: dict[str, Any], reasons: list[str]) -> None:
+        nonlocal total
+        snapshot_id = outcome.get("snapshot_id")
+        key: Any = ("snapshot", snapshot_id) if snapshot_id is not None else id(outcome)
+        if key in seen:
+            return
+        seen.add(key)
         total += 1
-        reasons = outcome.get("reasons") or ["tier_escalation"]
         for reason in reasons:
             by_reason[str(reason)] = by_reason.get(str(reason), 0) + 1
-        records.append({"stage": "extract", "reasons": list(reasons), "outcome": outcome})
+        records.append({"stage": stage, "reasons": list(reasons), "outcome": outcome})
 
-    acquire = summaries.get("acquire")
-    for outcome in (acquire or {}).get("outcomes") or []:
-        if not isinstance(outcome, dict) or outcome.get("tier") != "T3":
-            continue
-        total += 1
-        not_cached = outcome.get("not_cached") or {}
-        reason = str(not_cached.get("reason") or "needs_review")
-        by_reason[reason] = by_reason.get(reason, 0) + 1
-        records.append({"stage": "acquire", "reasons": [reason], "outcome": outcome})
+    for stage_name in ("extract", "extract_batched"):
+        for outcome in (summaries.get(stage_name) or {}).get("outcomes") or []:
+            if not isinstance(outcome, dict) or outcome.get("outcome") != "t3":
+                continue
+            add(stage_name, outcome, list(outcome.get("reasons") or ["tier_escalation"]))
+
+    for stage_name in ("acquire", "extract_batched"):
+        for outcome in (summaries.get(stage_name) or {}).get("outcomes") or []:
+            if not isinstance(outcome, dict) or outcome.get("tier") != "T3":
+                continue
+            not_cached = outcome.get("not_cached") or {}
+            add(stage_name, outcome, [str(not_cached.get("reason") or "needs_review")])
 
     return {
         "count": total,
@@ -282,22 +297,25 @@ def _aggregate_t3(summaries: dict[str, dict[str, Any]]) -> dict[str, Any]:
 
 def _aggregate_unknown(summaries: dict[str, dict[str, Any]]) -> dict[str, Any]:
     """Value-level UNKNOWN count recorded by the extract stage (never 0/50)."""
-    extract = summaries.get("extract") or {}
-    counts = extract.get("counts") or {}
-    value = counts.get("unknown")
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return {"count": int(value), "source": "extract.counts.unknown"}
-    # Fall back to summing per-document outcome records when present.
-    total = 0
-    seen = False
-    for outcome in extract.get("outcomes") or []:
-        if not isinstance(outcome, dict):
-            continue
-        unknown = outcome.get("unknown")
-        if isinstance(unknown, (int, float)) and not isinstance(unknown, bool):
-            total += int(unknown)
-            seen = True
-    return {"count": total if seen else None, "source": "extract.outcomes" if seen else None}
+    for stage_name in ("extract", "extract_batched"):
+        extract = summaries.get(stage_name) or {}
+        counts = extract.get("counts") or {}
+        value = counts.get("unknown")
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return {"count": int(value), "source": f"{stage_name}.counts.unknown"}
+        # Fall back to summing per-document outcome records when present.
+        total = 0
+        seen = False
+        for outcome in extract.get("outcomes") or []:
+            if not isinstance(outcome, dict):
+                continue
+            unknown = outcome.get("unknown")
+            if isinstance(unknown, (int, float)) and not isinstance(unknown, bool):
+                total += int(unknown)
+                seen = True
+        if seen:
+            return {"count": total, "source": f"{stage_name}.outcomes"}
+    return {"count": None, "source": None}
 
 
 # ----------------------------------------------------------------- per-tier etc.
@@ -306,15 +324,22 @@ def _aggregate_unknown(summaries: dict[str, dict[str, Any]]) -> dict[str, Any]:
 def _aggregate_tiers(summaries: dict[str, dict[str, Any]]) -> dict[str, int]:
     """Per-tier document counts (T0/T1/T2/T2b/T3) from acquire + extract outcomes."""
     tiers: dict[str, int] = {}
-    for stage in ("acquire", "extract"):
+    seen: set[Any] = set()
+    for stage in ("acquire", "extract", "extract_batched"):
         for outcome in (summaries.get(stage) or {}).get("outcomes") or []:
             if not isinstance(outcome, dict):
                 continue
             tier = outcome.get("tier")
             if tier is None and outcome.get("outcome") == "t3":
                 tier = "T3"
-            if tier is not None:
-                tiers[str(tier)] = tiers.get(str(tier), 0) + 1
+            if tier is None:
+                continue
+            snapshot_id = outcome.get("snapshot_id")
+            key: Any = ("snapshot", snapshot_id) if snapshot_id is not None else id(outcome)
+            if key in seen:
+                continue
+            seen.add(key)
+            tiers[str(tier)] = tiers.get(str(tier), 0) + 1
     return {tier: tiers[tier] for tier in TIER_ORDER if tier in tiers}
 
 
@@ -328,16 +353,44 @@ def _stage_duration_s(summary: dict[str, Any] | None) -> float | None:
 
 
 def _aggregate_pages(summaries: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    acquire = summaries.get("acquire") or {}
-    counts = acquire.get("counts") or {}
+    """Pages processed + conversion throughput from the stage that converted.
+
+    A standalone acquire records ``pages``; an ``extract_batched`` run records
+    ``pages`` (processed), ``pages_converted`` (live conversion only) and, in
+    metadata, the conversion-only seconds. ``pages_per_s`` keeps its historical
+    definition (pages over the stage duration); ``pages_converted_per_s`` is the
+    honest converter throughput (converted pages over conversion time).
+    """
+    summary: dict[str, Any] = {}
+    for stage_name in ("acquire", "extract_batched", "extract"):
+        candidate = summaries.get(stage_name) or {}
+        counts = candidate.get("counts") or {}
+        pages = counts.get("pages")
+        if isinstance(pages, (int, float)) and not isinstance(pages, bool):
+            summary = candidate
+            break
+    counts = summary.get("counts") or {}
+    metadata = summary.get("metadata") or {}
     pages = counts.get("pages")
     if not isinstance(pages, (int, float)) or isinstance(pages, bool):
         pages = None
-    duration_s = _stage_duration_s(acquire)
+    converted = counts.get("pages_converted")
+    if not isinstance(converted, (int, float)) or isinstance(converted, bool):
+        converted = None
+    conversion_s = metadata.get("conversion_seconds")
+    if not isinstance(conversion_s, (int, float)) or isinstance(conversion_s, bool):
+        conversion_s = None
+    duration_s = _stage_duration_s(summary)
     return {
         "pages": int(pages) if pages is not None else None,
+        "pages_converted": int(converted) if converted is not None else None,
         "pages_per_s": _pages_per_s(int(pages) if pages is not None else None, duration_s),
+        "pages_converted_per_s": _pages_per_s(
+            int(converted) if converted is not None else None,
+            float(conversion_s) if conversion_s is not None else None,
+        ),
         "acquire_duration_s": round(duration_s, 3) if duration_s is not None else None,
+        "conversion_s": round(float(conversion_s), 3) if conversion_s is not None else None,
     }
 
 
@@ -619,6 +672,7 @@ _STAGE_CATEGORIES: dict[str, tuple[str, ...]] = {
     "crawl": ("network", "frontier"),
     "acquire": ("gpu", "ocr"),
     "extract": ("gpu", "llm"),
+    "extract_batched": ("gpu", "llm", "ocr"),
     "verify": ("gpu", "llm"),
     "score": ("cpu",),
     "plan": ("cpu",),
@@ -630,6 +684,7 @@ _STAGE_COUNT_KEY: dict[str, str] = {
     "crawl": "planned",
     "acquire": "parsed",
     "extract": "extracted",
+    "extract_batched": "extracted",
     "verify": "verified",
     "score": "programmes",
     "plan": "planned",
@@ -777,6 +832,9 @@ def capture_standalone_run(
         (root / LOGS_DIRNAME).mkdir(parents=True, exist_ok=True)
 
         stage = str(summary.get("stage") or "acquire")
+        # The summary itself at the root: the canonical artifact a deep analysis
+        # reads, and the fallback event source when events.ndjson is absent.
+        _atomic_write_json(root / SUMMARY_FILENAME, summary)
         # The authoritative stage summary (last JSON line = the summary itself).
         _atomic_write_text(
             root / RAW_DIRNAME / f"01-{stage}.stdout.log",
@@ -817,7 +875,7 @@ def store_run_stats(
     for incident in report.get("incidents") or []:
         _atomic_write_json(incidents_dir / f"{incident['incident_id']}.json", incident)
 
-    if database is not None:
+    if database is not None and report.get("run_id"):
         from fmd.db.repositories import PipelineRunQualityRepo
 
         PipelineRunQualityRepo(database).record(

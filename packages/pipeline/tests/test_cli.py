@@ -131,3 +131,30 @@ def test_eval_with_verify_fixtures_surfaces_verification_metrics(capsys) -> None
     assert "correct_rejected 0" in out
     # The provenance gate is unchanged by the verification block.
     assert "gate provenance>=1.0: PASS" in out
+
+
+def test_extract_run_dir_defaults_to_the_summary_json_parent(tmp_path, monkeypatch) -> None:
+    """`extract` accepts the same standalone-capture flags as `acquire`."""
+    from fmd.cli import _build_parser, _standalone_run_dir
+
+    monkeypatch.delenv("FMD_ACQUIRE_CHILD", raising=False)
+    parser = _build_parser()
+
+    explicit = parser.parse_args(
+        ["--config-dir", str(CONFIG_DIR), "extract", "--batched", "--run-dir", str(tmp_path)]
+    )
+    assert _standalone_run_dir(explicit) == tmp_path
+
+    from_summary = parser.parse_args(
+        [
+            "--config-dir",
+            str(CONFIG_DIR),
+            "extract",
+            "--summary-json",
+            str(tmp_path / "summary.json"),
+        ]
+    )
+    assert _standalone_run_dir(from_summary) == tmp_path
+
+    neither = parser.parse_args(["--config-dir", str(CONFIG_DIR), "extract"])
+    assert _standalone_run_dir(neither) is None
