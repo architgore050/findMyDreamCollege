@@ -5,7 +5,7 @@ turns that quote into a claim deterministically:
 
 1. **Resolve the span.** Exact occurrence first; if absent, canonicalise both
    sides (NFKC, unified quotes/dashes, Devanagari digits to ASCII, ``₹``/``Rs.``/
-   ``Rs``/``INR`` to ``INR``, Indian digit grouping removed, whitespace
+   ``Rs``/``INR``/``rupees`` to ``INR``, Indian digit grouping removed, whitespace
    collapsed) and retry. Only a **unique** occurrence is accepted. Several
    matches are disambiguated deterministically, narrowest scope first, and the
    chosen scope is recorded on the claim (W7 span-scope):
@@ -40,7 +40,13 @@ turns that quote into a claim deterministically:
    pass (strip edge punctuation / take the longest line) and then abstain.
 2. **Derive the value.** The resolved span is parsed by a type-specific parser
    (count, money+period, percentage, integer, date, grade, boolean, text). No
-   model-supplied number, unit or conversion is ever trusted.
+   model-supplied number, unit or conversion is ever trusted. A money span is
+   parsed only when it prints exactly one amount: its currency may come from
+   the span, the table column header, a same-page caption, or the document-level
+   currency sibling (recorded as ``currency_source``); a printed magnitude
+   (``lakh``, ``LPA``) is applied only when unambiguous and recorded as
+   ``magnitude``; two distinct printed amounts reject as ``ambiguous_money``
+   instead of silently taking the first.
 3. **Apply semantic guards** that are independent of the model: a salary must
    carry a printed period, a rate's numerator cannot exceed its denominator, a
    placement rate cannot exceed 100%, placements cannot exceed eligible
@@ -89,6 +95,7 @@ RejectionReason = Literal[
     "uncertain_column_header",
     "unparseable_value",
     "unparseable_unit",
+    "ambiguous_money",
     "missing_denominator",
     "missing_period",
     "out_of_band",
@@ -271,7 +278,7 @@ _QUOTE_TABLE = str.maketrans(
     }
 )
 _CURRENCY_TOKEN = re.compile(
-    r"\u20b9|\brs\.?|\binr\b|\binr(?=\d)|\$|\u00a3|\u20ac|\b(?:usd|gbp|eur)\b",
+    r"\u20b9|\brs\.?|\binr\b|\binr(?=\d)|\$|\u00a3|\u20ac|\b(?:usd|gbp|eur)\b|\brupees?\b",
     re.I,
 )
 _CURRENCY_NAMES = {"\u20b9": "INR", "$": "USD", "\u00a3": "GBP", "\u20ac": "EUR"}
@@ -281,7 +288,75 @@ _WHITESPACE = re.compile(r"\s+")
 _MAGNITUDE = re.compile(
     r"\b(lakh|lakhs|lac|lacs|crore|crores|million|millions|billion|billions|thousand)\b", re.I
 )
+#: Multiplier each printed magnitude word stands for. Scaling is applied only
+#: when the span is unambiguous and the multiplier is recorded on the claim.
+_MAGNITUDE_FACTORS = {
+    "thousand": 1_000,
+    "lakh": 100_000,
+    "lakhs": 100_000,
+    "lac": 100_000,
+    "lacs": 100_000,
+    "million": 1_000_000,
+    "millions": 1_000_000,
+    "crore": 10_000_000,
+    "crores": 10_000_000,
+    "billion": 1_000_000_000,
+    "billions": 1_000_000_000,
+}
+#: ``LPA`` is lakhs per annum: an INR magnitude, handled before period words
+#: (``PA`` inside ``LPA`` is not "per annum" on its own).
+_LPA = re.compile(r"\bLPA\b|\blakhs?\s+per\s+annum\b|\blacs?\s+per\s+annum\b", re.I)
 _NUMBER = re.compile(r"\d+(?:\.\d+)?")
+_NUMBER_WORDS = {
+    "zero": 0,
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+    "eleven": 11,
+    "twelve": 12,
+    "thirteen": 13,
+    "fourteen": 14,
+    "fifteen": 15,
+    "sixteen": 16,
+    "seventeen": 17,
+    "eighteen": 18,
+    "nineteen": 19,
+    "twenty": 20,
+    "thirty": 30,
+    "forty": 40,
+    "fifty": 50,
+    "sixty": 60,
+    "seventy": 70,
+    "eighty": 80,
+    "ninety": 90,
+}
+_NUMBER_WORD = re.compile(
+    r"\b(?:" + "|".join(sorted({*_NUMBER_WORDS, "hundred"}, key=len, reverse=True)) + r")\b",
+    re.I,
+)
+#: A number followed by one of these is a duration/rate/count, not money.
+_NON_MONEY_UNIT_AFTER = re.compile(
+    r"\s*(?:%|percent\b|years?\b|months?\b|semesters?\b|hours?\b|seats?\b|students?\b|days?\b)",
+    re.I,
+)
+#: A printed numeric range ("3-5 LPA", "30,000 to 50,000") is two amounts.
+_RANGE_SEPARATOR = re.compile(r"\s*(?:-|to)\s*")
+#: A caption that names the currency of the money below it: "Amount in Rs.",
+#: "All amounts are in Indian rupees". Only an explicit ``in <currency>``
+#: declaration counts; a stray currency elsewhere on the page is not a caption.
+_CAPTION_CURRENCY = re.compile(
+    r"\b(?:amounts?|fees?|figures?|values?|prices?|charges?|salary|salaries|package|stipend|money)\b"
+    r"[^\n]{0,60}?\b(?:are\s+in|is\s+in|in)\b\s*(?:indian\s+)?"
+    r"(?P<token>\u20b9|rs\.?|inr|rupees?|\$|\u00a3|\u20ac|usd|gbp|eur)",
+    re.I,
+)
 _PERCENT_RATIO = re.compile(r"(\d+(?:\.\d+)?)\s*(?:/|out\s+of)\s*(\d+(?:\.\d+)?)", re.I)
 _PERCENT_MARK = re.compile(r"%|\bper\s*cent\b|\bpercent(?:age)?\b", re.I)
 _GRADE = re.compile(r"\b(O|A\+\+|A\+|A|B\+\+|B\+|B|C\+\+|C)\b")
@@ -291,16 +366,18 @@ _PERIOD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     # मासिक/माह = monthly, सेमेस्टर = semester (Hindi fee/salary pages).
     (
         "per_month",
-        re.compile(r"per\s*month|monthly|p\.?\s*m\.?|/\s*month\b|मासिक|माह", re.I),
+        re.compile(r"per\s*month|monthly|\bp\.?\s*m\.?\b|/\s*month\b|मासिक|माह", re.I),
     ),
     (
         "per_semester",
         re.compile(r"per\s*semester|semester|/\s*sem\b|सेमेस्टर", re.I),
     ),
     (
+        # ``\b`` around the abbreviation: "PA" is per annum, but the "PA" inside
+        # "LPA" (lakhs per annum) or "Package" is not a period word.
         "per_year",
         re.compile(
-            r"per\s*annum|per\s*year|annually|annual|p\.?\s*a\.?|/\s*year\b|\ba\s+year\b"
+            r"per\s*annum|per\s*year|annually|annual|\bp\.?\s*a\.?\b|/\s*year\b|\ba\s+year\b"
             r"|first[-\s]?year|वर्ष",
             re.I,
         ),
@@ -413,7 +490,7 @@ def _currency_code(token: str) -> str:
     if token in _CURRENCY_NAMES:
         return _CURRENCY_NAMES[token]
     lowered = token.lower().rstrip(".")
-    if lowered in {"rs", "inr"}:
+    if lowered in {"rs", "inr", "rupee", "rupees"}:
         return "INR"
     return token.upper()
 
@@ -1065,9 +1142,7 @@ def _section_bound(item: Any) -> _SectionBound | None:
             start=start,
             end=end,
             level=int(level) if isinstance(level, int) and not isinstance(level, bool) else 0,
-            path=tuple(str(title) for title in path)
-            if isinstance(path, (list, tuple))
-            else None,
+            path=tuple(str(title) for title in path) if isinstance(path, (list, tuple)) else None,
         )
     start = _attr(item, "char_start", None)
     end = _attr(item, "char_end", None)
@@ -1083,9 +1158,7 @@ def _section_bound(item: Any) -> _SectionBound | None:
         start=start,
         end=end,
         level=int(level) if isinstance(level, int) and not isinstance(level, bool) else 0,
-        path=tuple(str(title) for title in path)
-        if isinstance(path, (list, tuple))
-        else None,
+        path=tuple(str(title) for title in path) if isinstance(path, (list, tuple)) else None,
     )
 
 
@@ -1171,9 +1244,7 @@ def _section_containing(
     first containing bound is both narrowest and only.
     """
     bounds = (
-        sections
-        if isinstance(sections, _SectionBounds)
-        else _normalise_sections(list(sections))
+        sections if isinstance(sections, _SectionBounds) else _normalise_sections(list(sections))
     )
     return bounds.containing(start, end)
 
@@ -1508,6 +1579,86 @@ def _first_number(text: str) -> float | None:
     return float(match.group(0))
 
 
+def _looks_like_year(text: str, match: re.Match[str]) -> bool:
+    """A printed year (``2024``) or the short half of a year range (``2024-25``)."""
+    token = match.group(0)
+    if token.isdigit() and len(token) == 4 and 1900 <= int(token) <= 2100:
+        return True
+    if len(token) <= 2 and match.start() >= 5:
+        return bool(re.fullmatch(r"\d{4}-", text[match.start() - 5 : match.start()]))
+    return False
+
+
+def _adjacent_currency(text: str, match: re.Match[str]) -> bool:
+    """A currency code immediately before/after a token (``INR 2024`` is money)."""
+    before = text[: match.start()].rstrip()
+    after = text[match.end() :].lstrip()
+    return bool(_CURRENCY_CODE.search(before[-6:]) or _CURRENCY_CODE.search(after[:6]))
+
+
+def _money_amounts(clean: str) -> list[tuple[float, re.Match[str]]]:
+    """Distinct money amounts a canonicalised span prints.
+
+    A number is a money amount when it carries a currency or magnitude next to
+    it, has at least three digits, or is decimal. Years, year-range fragments
+    and numbers followed by a duration/rate/count unit (``2 years``, ``18%``)
+    are not amounts. Duplicates by value collapse: the same amount printed
+    twice is one amount, two different amounts are ambiguous.
+    """
+    amounts: list[tuple[float, re.Match[str]]] = []
+    seen: set[float] = set()
+    for match in _NUMBER.finditer(clean):
+        value = float(match.group(0))
+        if value in seen:
+            continue
+        if _looks_like_year(clean, match) and not _adjacent_currency(clean, match):
+            continue
+        if _NON_MONEY_UNIT_AFTER.match(clean, match.end()):
+            continue
+        before = clean[max(0, match.start() - 12) : match.start()]
+        after = clean[match.end() : match.end() + 12]
+        has_currency = bool(_CURRENCY_CODE.search(before) or _CURRENCY_CODE.search(after))
+        following = after.lstrip()
+        has_magnitude = _MAGNITUDE.match(following) is not None or _LPA.match(following) is not None
+        if not (has_currency or has_magnitude or sum(ch.isdigit() for ch in match.group(0)) >= 3):
+            continue
+        seen.add(value)
+        amounts.append((value, match))
+    # A range whose endpoint is a money amount is two amounts: "3-5 LPA" prints
+    # both bounds even though only "5" sits next to the magnitude word.
+    values = {value for value, _ in amounts}
+    for match in _NUMBER.finditer(clean):
+        separator = _RANGE_SEPARATOR.match(clean, match.end())
+        if separator is None:
+            continue
+        other = _NUMBER.match(clean, separator.end())
+        if other is None:
+            continue
+        endpoints = ((float(match.group(0)), match), (float(other.group(0)), other))
+        if values.isdisjoint(value for value, _ in endpoints):
+            continue
+        for value, endpoint in endpoints:
+            if value not in seen:
+                seen.add(value)
+                amounts.append((value, endpoint))
+    return amounts
+
+
+def _number_words_value(text: str) -> int | None:
+    """Value of the English number words in ``text`` (``thirty`` -> 30)."""
+    total = 0
+    current = 0
+    found = False
+    for match in _NUMBER_WORD.finditer(text):
+        word = match.group(0).lower()
+        if word == "hundred":
+            current = (current or 1) * 100
+        else:
+            current += _NUMBER_WORDS[word]
+        found = True
+    return total + current if found else None
+
+
 def _period_from_span(text: str) -> str | None:
     for period, pattern in _PERIOD_PATTERNS:
         if pattern.search(text):
@@ -1664,6 +1815,169 @@ class DerivedValue:
     #: The printed date token verbatim, kept beside the normalised value so a
     #: deadline never loses its original printed form.
     date_text: str | None = None
+    #: Where a money claim's currency came from: the span itself, the table
+    #: column header, a page/section caption, the document-level sibling, or
+    #: the ``LPA`` unit (which is INR by definition). Recorded on the qualifier
+    #: whenever it is not printed in the span.
+    currency_from: str | None = None
+    #: Multiplier applied to the printed number (``lakh`` -> 100000). Recorded
+    #: on the qualifier so a scaled value is never silently scaled.
+    magnitude: int | None = None
+    #: The printed magnitude token (``lakh``, ``LPA``) beside the multiplier.
+    magnitude_text: str | None = None
+
+
+def _currency_in(text: str | None) -> str | None:
+    """The currency code a printed fragment names, after canonicalisation."""
+    if not text:
+        return None
+    clean, _ = canonicalise(text)
+    match = _CURRENCY_CODE.search(clean)
+    return match.group(1) if match else None
+
+
+def _caption_currency(window: str) -> str | None:
+    """The currency a page/section caption declares, when exactly one is named.
+
+    Two different caption currencies on the same page cancel out: borrowing
+    either would be a guess.
+    """
+    codes = {_currency_code(match.group("token")) for match in _CAPTION_CURRENCY.finditer(window)}
+    if len(codes) == 1:
+        return next(iter(codes))
+    return None
+
+
+def _money_derived(
+    spec: FieldSpec,
+    clean: str,
+    *,
+    span_text: str,
+    column_header: str | None,
+    caption_currency: str | None,
+    default_currency: str | None,
+    default_currency_from: str | None,
+) -> DerivedValue:
+    """Parse a money span: currency, one unambiguous amount, magnitude, period."""
+    currency_match = _CURRENCY_CODE.search(clean)
+    if currency_match is not None:
+        currency, currency_from = currency_match.group(1), "span"
+    else:
+        currency, currency_from = _borrow_currency(
+            column_header=column_header,
+            caption_currency=caption_currency,
+            default_currency=default_currency,
+            default_currency_from=default_currency_from,
+        )
+    amounts = _money_amounts(clean)
+    if len(amounts) > 1:
+        printed = ", ".join(f"{value:g}" for value, _ in amounts)
+        return DerivedValue(
+            None,
+            reason="ambiguous_money",
+            detail=(
+                f"money span {span_text!r} prints {len(amounts)} distinct amounts "
+                f"({printed}); refusing to take the first"
+            ),
+        )
+    magnitudes = list(_MAGNITUDE.finditer(clean))
+    lpa = _LPA.search(clean)
+    if lpa is not None:
+        # LPA is lakhs per annum: an INR magnitude and a per-year period. It is
+        # handled before period words so the "PA" inside "LPA" is never read as
+        # "per annum" on a bare 6.
+        if currency is not None and currency != "INR":
+            return DerivedValue(
+                None,
+                reason="unparseable_unit",
+                detail=f"LPA is lakhs per annum in INR; span prints {currency}",
+            )
+        if not amounts:
+            return DerivedValue(
+                None,
+                reason="unparseable_value",
+                detail=f"LPA span {span_text!r} has no parseable number",
+            )
+        number, _ = amounts[0]
+        return DerivedValue(
+            _as_claim_value(number * 100_000),
+            unit="INR",
+            period="per_year",
+            currency_from="lpa" if currency is None else currency_from,
+            magnitude=100_000,
+            magnitude_text=lpa.group(0),
+        )
+    if currency is None:
+        return DerivedValue(
+            None,
+            reason="unparseable_unit",
+            detail="money span prints no currency; a currency cannot be inferred",
+        )
+    if len(magnitudes) > 1:
+        return DerivedValue(
+            None,
+            reason="unparseable_value",
+            detail="span prints more than one magnitude word; refusing to guess how they combine",
+        )
+    magnitude: int | None = None
+    magnitude_text: str | None = None
+    if amounts:
+        number, number_match = amounts[0]
+        if magnitudes:
+            magnitude_match = magnitudes[0]
+            if not clean[number_match.end() : magnitude_match.start()].strip():
+                magnitude = _MAGNITUDE_FACTORS[magnitude_match.group(0).lower()]
+                magnitude_text = magnitude_match.group(0)
+                number *= magnitude
+    elif magnitudes:
+        # No digits: "thirty thousand", "one lac" are parsed from words only
+        # when a magnitude word is printed, so a stray "one" is never a value.
+        magnitude_match = magnitudes[0]
+        words = _number_words_value(clean[: magnitude_match.start()])
+        if words is None:
+            return DerivedValue(
+                None,
+                reason="unparseable_value",
+                detail=f"money span {span_text!r} has a magnitude word but no number",
+            )
+        magnitude = _MAGNITUDE_FACTORS[magnitude_match.group(0).lower()]
+        magnitude_text = magnitude_match.group(0)
+        number = float(words * magnitude)
+    else:
+        return DerivedValue(
+            None,
+            reason="unparseable_value",
+            detail=f"money span {span_text!r} has no parseable number",
+        )
+    period = _period_from_span(clean)
+    if period is None and not spec.period_required:
+        period = spec.period
+    return DerivedValue(
+        _as_claim_value(number),
+        unit=currency,
+        period=period,
+        currency_from=currency_from,
+        magnitude=magnitude,
+        magnitude_text=magnitude_text,
+    )
+
+
+def _borrow_currency(
+    *,
+    column_header: str | None = None,
+    caption_currency: str | None = None,
+    default_currency: str | None = None,
+    default_currency_from: str | None = None,
+) -> tuple[str | None, str | None]:
+    """The nearest printed currency when the span itself prints none."""
+    header = _currency_in(column_header)
+    if header is not None:
+        return header, "column_header"
+    if caption_currency is not None:
+        return caption_currency, "caption"
+    if default_currency is not None:
+        return default_currency, default_currency_from or "sibling"
+    return None, None
 
 
 def _derive(
@@ -1671,36 +1985,23 @@ def _derive(
     span_text: str,
     *,
     default_currency: str | None = None,
+    default_currency_from: str | None = None,
+    column_header: str | None = None,
+    caption_currency: str | None = None,
 ) -> DerivedValue:
     """Derive ``value``/``unit`` from the resolved span with a typed parser."""
     kind = spec.unit_kind
     clean, _ = canonicalise(span_text)
     if kind == "money":
-        currency_match = _CURRENCY_CODE.search(clean)
-        currency = currency_match.group(1) if currency_match else default_currency
-        if currency is None:
-            return DerivedValue(
-                None,
-                reason="unparseable_unit",
-                detail="money span prints no currency; a currency cannot be inferred",
-            )
-        number = _first_number(clean)
-        if number is None:
-            return DerivedValue(
-                None,
-                reason="unparseable_value",
-                detail=f"money span {span_text!r} has no parseable number",
-            )
-        if _MAGNITUDE.search(clean):
-            return DerivedValue(
-                None,
-                reason="unparseable_value",
-                detail="magnitude words (lakh/crore) are not auto-scaled; quote the printed figure",
-            )
-        period = _period_from_span(clean)
-        if period is None and not spec.period_required:
-            period = spec.period
-        return DerivedValue(_as_claim_value(number), unit=currency, period=period)
+        return _money_derived(
+            spec,
+            clean,
+            span_text=span_text,
+            column_header=column_header,
+            caption_currency=caption_currency,
+            default_currency=default_currency,
+            default_currency_from=default_currency_from,
+        )
     if kind in {"count", "hours", "months", "years"}:
         number = _first_number(clean)
         if number is None:
@@ -1817,6 +2118,32 @@ def _value_span_text(entry: _ResolvedField) -> str:
     if row is not None and row.value_cell and entry.spec.unit_kind in _NUMERIC_UNIT_KINDS:
         return row.value_cell
     return match.quote
+
+
+def _caption_currency_for(
+    text: str,
+    entry: _ResolvedField,
+    page_bounds: Sequence[_PageBound],
+    sections: _SectionBounds | None,
+) -> str | None:
+    """The currency a same-page (or same-section) caption declares, if any.
+
+    Captions are searched only inside the claim's own page, or its own section
+    when no page geometry was supplied: a currency printed elsewhere in the
+    document is never borrowed.
+    """
+    match = entry.resolution.match
+    if match is None:
+        return None
+    located = _page_of_span(match.start, match.end, page_bounds)
+    if located is not None:
+        start, end = located[1]
+        return _caption_currency(text[start:end])
+    if sections is not None:
+        bound = _section_containing(match.start, match.end, sections)
+        if bound is not None:
+            return _caption_currency(text[bound.start : bound.end])
+    return None
 
 
 def validate_document(
@@ -1987,14 +2314,27 @@ def validate_document(
                 )
             )
 
-    default_currency = _context_currency(resolved)
+    sibling_currency = _context_currency(resolved)
+    default_currency = sibling_currency[0] if sibling_currency else None
+    default_currency_from = f"sibling:{sibling_currency[1]}" if sibling_currency else None
+    caption_sections = _normalise_sections(sections) if sections else None
     for entry in resolved:
         if entry.rejection is not None or entry.resolution.match is None:
             continue
+        caption_currency = (
+            _caption_currency_for(text, entry, page_bounds, caption_sections)
+            if entry.spec.unit_kind == "money"
+            else None
+        )
         entry.derived = _derive(
             entry.spec,
             _value_span_text(entry),
             default_currency=default_currency,
+            default_currency_from=default_currency_from,
+            column_header=entry.resolution.row.column_header
+            if entry.resolution.row is not None
+            else None,
+            caption_currency=caption_currency,
         )
         if entry.derived.reason is not None:
             entry.rejection = Rejection(
@@ -2084,13 +2424,15 @@ def _outcome(entry: _ResolvedField) -> FieldOutcome:
     )
 
 
-def _context_currency(resolved: list[_ResolvedField]) -> str | None:
+def _context_currency(resolved: list[_ResolvedField]) -> tuple[str, str] | None:
+    """The document-level currency sibling, canonicalised (``rupees`` -> INR)."""
     for entry in resolved:
         if entry.spec.predicate != "fee.currency" or entry.resolution.match is None:
             continue
-        match = _CURRENCY_CODE.search(entry.resolution.match.quote.upper())
+        clean, _ = canonicalise(entry.resolution.match.quote)
+        match = _CURRENCY_CODE.search(clean)
         if match is not None:
-            return match.group(1)
+            return match.group(1), entry.spec.predicate
     return None
 
 
@@ -2357,6 +2699,12 @@ def _build_claim(  # noqa: PLR0913 - explicit gates are clearer than a bag of st
         qualifier["period"] = entry.derived.period
         if entry.derived.period_from is not None:
             qualifier["period_source"] = entry.derived.period_from
+        if entry.derived.currency_from not in (None, "span"):
+            qualifier["currency_source"] = entry.derived.currency_from
+        if entry.derived.magnitude is not None:
+            qualifier["magnitude"] = entry.derived.magnitude
+            if entry.derived.magnitude_text:
+                qualifier["magnitude_text"] = entry.derived.magnitude_text
         qualifier["as_of"] = observed_at.date().isoformat() if observed_at is not None else None
     if spec.unit_kind == "date":
         # Precision and the printed token are claim metadata, never evidence
