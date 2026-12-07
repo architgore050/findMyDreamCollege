@@ -512,8 +512,13 @@ class BatchedRunner:
     # ------------------------------------------------------------------ dry run
     def _resolve_queue(self, *, limit: int | None, summary: RunSummary) -> list[WorkItem]:
         orchestrator = self.orchestrator
+        # --force widens the queue exactly like non-batched orchestrator.extract:
+        # no tool_version filter, so snapshots already extracted are selected
+        # again (the extractor then runs the ForcedExtractPipeline, which never
+        # skips via _already_extracted). Default runs keep the resumable filter.
         pending = orchestrator.snapshots.list_extractable(
-            self.tool_version, limit if limit is not None else 500
+            None if self.force else self.tool_version,
+            limit if limit is not None else 500,
         )
         cache = self._parse_cache()
         work: list[WorkItem] = []

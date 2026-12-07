@@ -1053,3 +1053,92 @@ def test_dry_run_mode_label_overrides_flags(tmp_path) -> None:
     summary = harness.runner.run(limit=5, dry_run=True)
 
     assert summary.metadata["mode"] == "dry_run"
+
+
+# --------------------------------------------------------------------- force
+# --force must re-select snapshots already extracted at this tool version
+# (the non-batched orchestrator.extract already widens the queue this way).
+
+
+def test_force_reselects_already_extracted_documents(tmp_path) -> None:
+    """After a completed run, --force yields cycles>0 and re-extracts the
+    document; a run without --force stays empty (default unchanged)."""
+    registry = _registry()
+    harness = BatchedHarness(tmp_path, registry, batch_pages=100)
+    harness.add_document("https://college.ac.in/a.pdf", "a", 3)
+
+    first = harness.runner.run(limit=5)
+    assert first.counts["cycles"] == 1
+    assert first.counts["extracted"] == 1
+    converts_after_first = len(harness.t1.calls)
+
+    # Default (no --force) is unchanged: nothing left in the queue.
+    resume = harness.runner.run(limit=5)
+    assert resume.counts["cycles"] == 0
+    assert resume.counts.get("extracted", 0) == 0
+
+    harness.events.clear()
+    harness.lines.clear()
+    harness.runner.force = True
+    forced = harness.runner.run(limit=5)
+
+    assert forced.counts["cycles"] == 1
+    assert forced.counts["extracted"] == 1
+    assert forced.failed is False
+    # The parse was cached: force re-extracts, it never re-converts.
+    assert forced.counts.get("converted", 0) == 0
+    assert len(harness.t1.calls) == converts_after_first
+
+
+def test_force_appends_new_evidence_without_mutating_old_rows(tmp_path) -> None:
+    """--force is append-only: a new extraction row and new claims, while the
+    first run's rows are byte-identical afterwards (never updated in place)."""
+    registry = _registry()
+    harness = BatchedHarness(tmp_path, registry, batch_pages=100)
+    _document, snapshot = harness.add_document("https://college.ac.in/a.pdf", "a", 3)
+
+    first = harness.runner.run(limit=5)
+    assert first.counts["extracted"] == 1
+    old_extractions = list(harness.extractions.rows)
+    old_claims = list(harness.claims.rows)
+    assert old_extractions and old_claims
+
+    harness.runner.force = True
+    forced = harness.runner.run(limit=5)
+    assert forced.counts["extracted"] == 1
+
+    # Old rows untouched; exactly one new extraction appended for the snapshot.
+    assert harness.extractions.rows[: len(old_extractions)] == old_extractions
+    assert len(harness.extractions.rows) == len(old_extractions) + 1
+    appended = harness.extractions.rows[-1]
+    assert appended.id not in {row.id for row in old_extractions}
+    assert appended.snapshot_id == snapshot.id
+    assert appended.tool_version == old_extractions[0].tool_version
+
+    # Claims are append-only too: the old claims survive verbatim, and every
+    # new claim belongs to the new extraction.
+    assert harness.claims.rows[: len(old_claims)] == old_claims
+    assert len(harness.claims.rows) > len(old_claims)
+    assert all(row.extraction_id == appended.id for row in harness.claims.rows[len(old_claims) :])
+
+
+def test_force_from_cache_reextracts_without_conversion(tmp_path) -> None:
+    """--force composes with --from-cache: the cached document is selected and
+    re-extracted from the cached parse, with zero conversion."""
+    registry = _registry()
+    harness = BatchedHarness(tmp_path, registry, batch_pages=100)
+    harness.add_document("https://college.ac.in/a.pdf", "a", 3)
+
+    first = harness.runner.run(limit=5)
+    assert first.counts["extracted"] == 1
+    converts_after_first = len(harness.t1.calls)
+    rows_after_first = len(harness.extractions.rows)
+
+    harness.runner.from_cache = True
+    harness.runner.force = True
+    forced = harness.runner.run(limit=5)
+
+    assert forced.counts["cycles"] == 1
+    assert forced.counts["extracted"] == 1
+    assert len(harness.t1.calls) == converts_after_first
+    assert len(harness.extractions.rows) == rows_after_first + 1
