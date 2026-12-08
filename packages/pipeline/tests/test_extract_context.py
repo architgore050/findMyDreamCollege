@@ -652,9 +652,62 @@ def test_a_failed_context_is_never_widened_past() -> None:
 
     assert resolution.status == "ambiguous"
     assert resolution.match is None
-    assert "no occurrence of the quote is next to exactly one occurrence of the context" in (
+    assert "no occurrence of the quote is next to an occurrence of the context" in (
         resolution.detail
     )
+    # The context does occur in the document: this is a contradiction, not an
+    # absent context, so the ladder must not widen past it.
+    assert resolution.context_unmatched is False
+
+
+def test_unmatched_context_is_treated_as_absent_and_recorded() -> None:
+    """A context that matches nothing cannot point anywhere: widen, but record.
+
+    The same quote resolves on page 6 without a context. A context that is not
+    printed anywhere in the document is not a contradiction - it is unusable -
+    so the ladder continues to the page rung and the claim records
+    ``context_unmatched``.
+    """
+    text, pages = _scope_report()
+
+    resolution = resolve_quote(
+        text,
+        "Library audit: 55 books listed.",
+        context="Not Printed Anywhere College",
+        pages=pages,
+    )
+
+    assert resolution.status == "resolved"
+    assert resolution.scope == "page"
+    assert resolution.disambiguation == "unique_page"
+    assert resolution.page_no == 6
+    assert resolution.context_unmatched is True
+
+
+def test_unmatched_context_is_recorded_on_the_claim_qualifier() -> None:
+    text, pages = _scope_report()
+    document = SeatMatrix(
+        programme_name=ExtractedField(
+            quote="Library audit: 55 books listed.",
+            context="Not Printed Anywhere College",
+            confidence=0.9,
+        )
+    )
+
+    result = validate_document(
+        document,
+        text,
+        extraction_id=1,
+        entity_id=2,
+        observed_at=OBSERVED,
+        pages=pages,
+    )
+
+    assert result.rejections == []
+    claim = next(claim for claim in result.claims if claim.predicate == "seats.programme_name")
+    assert claim.qualifier["disambiguation"] == "unique_page"
+    assert claim.qualifier["context_unmatched"] is True
+    assert text[claim.char_start : claim.char_end] == "Library audit: 55 books listed."
 
 
 def test_row_context_wins_even_when_a_page_would_resolve() -> None:
@@ -981,3 +1034,154 @@ def test_real_annual_report_repeated_phrase_stays_unknown_and_uniques_resolve() 
     assert unique.page_no == 12
     expected = "Eligible students: 120 as on 31 March 2026."
     assert text[unique.match.start : unique.match.end] == expected
+
+
+# ------------------------------------------------------------------ W9 resolver
+# Composite contexts, nearest-match windows, boilerplate suppression and the
+# context-free table-row rung. Every resolved span is still a verbatim
+# occurrence and every choice is recorded (disambiguation / tie_break).
+
+
+def test_composite_context_matches_anchor_and_column_header() -> None:
+    tables = [college_table(1), college_table(2)]
+    text = linearise(tables)
+    quote = "B.Sc. Medical Laboratory Technology 20"
+
+    resolution = resolve_quote(
+        text,
+        quote,
+        context="Institute 2 Medical College / Intake",
+        tables=tables,
+    )
+
+    assert resolution.status == "resolved"
+    assert resolution.disambiguation == "context_row"
+    assert resolution.row is not None
+    assert resolution.row.table_page == 2
+    assert resolution.match.start > text.index("Institute 2 Medical College")
+    assert text[resolution.match.start : resolution.match.end] == resolution.match.quote
+    assert resolution.match.quote.replace("\n", " ") == quote
+
+
+def test_composite_context_naming_two_blocks_stays_ambiguous() -> None:
+    tables = [college_table(1), college_table(2)]
+    text = linearise(tables)
+
+    resolution = resolve_quote(
+        text,
+        "B.Sc. Medical Laboratory Technology 20",
+        context="Institute 1 Medical College / Institute 2 Medical College",
+        tables=tables,
+    )
+
+    assert resolution.status == "ambiguous"
+    assert resolution.match is None
+
+
+def test_window_rung_prefers_the_nearest_occurrence_and_records_it() -> None:
+    text = (
+        "Fee structure 2025-26\n"
+        "Tuition: INR 50000 per year\n" + "x" * 120 + "\nTuition: INR 50000 per year\n"
+    )
+    quote = "Tuition: INR 50000 per year"
+
+    resolution = resolve_quote(text, quote, context="Fee structure 2025-26")
+
+    assert resolution.status == "resolved"
+    assert resolution.disambiguation == "context_window"
+    assert resolution.tie_break == "nearest"
+    assert resolution.match.start == text.index(quote)
+    assert text[resolution.match.start : resolution.match.end] == quote
+
+
+def test_running_header_is_not_a_page_rung_occurrence() -> None:
+    header = "XYZ Medical College - Annual Report\n"
+    page1 = header + "General notes.\n"
+    page2 = header + "XYZ Medical College\n"
+    page3 = header + "General notes.\n"
+    page4 = header + "General notes.\n"
+    text = page1 + page2 + page3 + page4
+    pages = [
+        PageSpan(page=1, char_start=0, char_end=len(page1)),
+        PageSpan(page=2, char_start=len(page1), char_end=len(page1) + len(page2)),
+        PageSpan(
+            page=3,
+            char_start=len(page1) + len(page2),
+            char_end=len(page1) + len(page2) + len(page3),
+        ),
+        PageSpan(
+            page=4,
+            char_start=len(page1) + len(page2) + len(page3),
+            char_end=len(text),
+        ),
+    ]
+
+    resolution = resolve_quote(text, "XYZ Medical College", pages=pages)
+
+    # The four running-header hits are boilerplate; the body line on page 2
+    # is the only real occurrence left, so the page rung resolves it.
+    assert resolution.status == "resolved"
+    assert resolution.scope == "page"
+    assert resolution.page_no == 2
+    assert text[resolution.match.start : resolution.match.end] == "XYZ Medical College"
+    assert resolution.match.start >= pages[1].char_start
+
+
+def test_unique_table_row_resolves_without_context() -> None:
+    tables = [college_table(1)]
+    # The prose prints the label and the number on separate lines, so the
+    # space-joined quote has no exact document-wide occurrence: both hits are
+    # canonical and the quote is ambiguous.
+    text = linearise(tables) + "Note: B.Sc. Medical Laboratory Technology\n20 is provisional.\n"
+    quote = "B.Sc. Medical Laboratory Technology 20"
+    pages = [PageSpan(page=1, char_start=0, char_end=len(text))]
+
+    # No context and one page holding both occurrences: the page rung fails.
+    without_row = resolve_quote(text, quote, pages=pages)
+    assert without_row.status == "ambiguous"
+
+    resolution = resolve_quote(text, quote, pages=pages, tables=tables)
+
+    assert resolution.status == "resolved"
+    assert resolution.disambiguation == "unique_row"
+    assert resolution.scope == "row"
+    assert resolution.row is not None
+    assert resolution.row.table_page == 1
+    assert resolution.match.start < text.index("Note:")
+    assert text[resolution.match.start : resolution.match.end] == resolution.match.quote
+    assert " ".join(resolution.match.quote.split()) == quote
+
+
+def test_two_table_rows_holding_the_quote_stay_ambiguous_without_context() -> None:
+    tables = [college_table(1), college_table(2)]
+    text = linearise(tables)
+
+    resolution = resolve_quote(text, "B.Sc. Medical Laboratory Technology 20", tables=tables)
+
+    assert resolution.status == "ambiguous"
+    assert resolution.match is None
+
+
+def test_composite_context_prefers_the_data_cell_block_over_the_header_block() -> None:
+    """A column header names the whole table; a data cell names one row group.
+
+    Both parts match, but the header alone would give a table-wide block. The
+    data-cell anchor must win so the resolution stays a row resolution.
+    """
+    tables = [college_table(1)]
+    # Both hits are line-broken (no exact document-wide match), so the
+    # quote is ambiguous before the context is applied.
+    text = "Provisional: B.Sc. Medical Laboratory Technology\n20\n" + linearise(tables)
+
+    resolution = resolve_quote(
+        text,
+        "B.Sc. Medical Laboratory Technology 20",
+        context="Institute 1 Medical College / Intake",
+        tables=tables,
+    )
+
+    assert resolution.status == "resolved"
+    assert resolution.disambiguation == "context_row"
+    assert resolution.row is not None
+    assert resolution.row.table_page == 1
+    assert resolution.match.start > text.index("Institute 1 Medical College")
