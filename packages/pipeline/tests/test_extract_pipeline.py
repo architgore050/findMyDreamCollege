@@ -34,6 +34,7 @@ from fmd.extract.prompts import load_prompt, user_message
 from fmd.extract.schemas import PlacementReport
 from fmd.llm import ModelRouter, prompt_hash
 from fmd.llm.providers import ProviderError
+from fmd.orchestrate.extract import ForcedExtractPipeline
 from fmd.orchestrate.ledger import RunSummary
 from fmd.store import SnapshotStore
 
@@ -75,6 +76,23 @@ class FakeClaims:
         self._next += 1
         self.rows.append(record)
         return record
+
+    def supersede_previous(self, snapshot_id: int, extraction_id: int) -> list[int]:
+        """Single-snapshot fake: link older active claims by (entity, predicate)."""
+        first: dict[tuple[int, str], int] = {}
+        for row in self.rows:
+            if row.extraction_id == extraction_id:
+                first.setdefault((row.entity_id, row.predicate), row.id)
+        superseded: list[int] = []
+        for index, row in enumerate(self.rows):
+            if row.superseded_by is not None or row.extraction_id == extraction_id:
+                continue
+            target = first.get((row.entity_id, row.predicate))
+            if target is None:
+                continue
+            self.rows[index] = row.model_copy(update={"superseded_by": target})
+            superseded.append(row.id)
+        return superseded
 
 
 class CollectingSink:
@@ -189,6 +207,88 @@ def test_rerun_skips_snapshots_already_extracted_at_that_tool_version(
     assert second.skipped is True
     assert len(extractions.rows) == 1
     assert len(claims.rows) == len(first.claims)
+
+
+def test_rerun_reextracts_when_the_recorded_model_changed(tmp_path: Path, registry) -> None:
+    """The resume key includes the model: a row from another model is not done."""
+    text = (FIXTURES / "placement_report.txt").read_text(encoding="utf-8")
+    store = SnapshotStore(tmp_path)
+    digest = store.put(text.encode("utf-8"))
+    router = ModelRouter(mock_models(registry.models, fixtures_dir=LLM_FIXTURES))
+    pipeline, extractions, claims = _pipeline(tmp_path, registry, router, digest)
+    target = ExtractTarget(snapshot_id=1, entity_id=42, family="placement_report")
+
+    first = pipeline.run(target)
+    assert first.skipped is False
+    old_claim_ids = {row.id for row in first.claims}
+    # The stored row was produced by a model that is no longer configured.
+    extractions.rows[0] = extractions.rows[0].model_copy(update={"model": "stale-model"})
+
+    second = pipeline.run(target)
+
+    assert second.skipped is False
+    assert len(extractions.rows) == 2
+    assert set(second.superseded) == old_claim_ids
+    by_id = {row.id: row for row in claims.rows}
+    assert all(
+        by_id[old].superseded_by in {row.id for row in second.claims} for old in old_claim_ids
+    )
+
+
+def test_rerun_reextracts_when_the_recorded_prompt_changed(tmp_path: Path, registry) -> None:
+    """The resume key includes the prompt version, exactly like SQL selection."""
+    text = (FIXTURES / "placement_report.txt").read_text(encoding="utf-8")
+    store = SnapshotStore(tmp_path)
+    digest = store.put(text.encode("utf-8"))
+    router = ModelRouter(mock_models(registry.models, fixtures_dir=LLM_FIXTURES))
+    pipeline, extractions, _claims = _pipeline(tmp_path, registry, router, digest)
+    target = ExtractTarget(snapshot_id=1, entity_id=42, family="placement_report")
+
+    assert pipeline.run(target).skipped is False
+    extractions.rows[0] = extractions.rows[0].model_copy(
+        update={"prompt_version": "placement_report@v2"}
+    )
+
+    second = pipeline.run(target)
+
+    assert second.skipped is False
+    assert len(extractions.rows) == 2
+
+
+def test_forced_rerun_supersedes_previous_claims_without_mutating_them(
+    tmp_path: Path, registry
+) -> None:
+    text = (FIXTURES / "placement_report.txt").read_text(encoding="utf-8")
+    store = SnapshotStore(tmp_path)
+    digest = store.put(text.encode("utf-8"))
+    router = ModelRouter(mock_models(registry.models, fixtures_dir=LLM_FIXTURES))
+    pipeline, extractions, claims = _pipeline(tmp_path, registry, router, digest)
+    target = ExtractTarget(snapshot_id=1, entity_id=42, family="placement_report")
+
+    first = pipeline.run(target)
+    assert first.skipped is False
+    old = {row.id: row for row in claims.rows}
+    forced = ForcedExtractPipeline(
+        router,
+        snapshots=pipeline.snapshots,
+        extractions=extractions,
+        claims=claims,
+        store=store,
+    )
+    second = forced.run(target)
+
+    assert second.skipped is False
+    assert second.superseded
+    current = {row.id: row for row in claims.rows}
+    for old_id in second.superseded:
+        assert current[old_id].value == old[old_id].value
+        assert current[old_id].quote == old[old_id].quote
+        assert current[old_id].superseded_by in {row.id for row in second.claims}
+    # Exactly one active claim per (entity, predicate) after the rerun.
+    active = [
+        (row.entity_id, row.predicate) for row in current.values() if row.superseded_by is None
+    ]
+    assert len(active) == len(set(active))
 
 
 def test_quote_not_in_source_drops_the_field_and_records_a_rejection(

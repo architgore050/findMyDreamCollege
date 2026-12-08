@@ -47,6 +47,23 @@ def prompt_versions(name: str) -> list[str]:
     return sorted(versions, key=lambda version: int(version[1:]))
 
 
+def current_prompt_refs() -> list[str]:
+    """Every family's latest prompt ref, the set a resume query filters on.
+
+    The prompt name is the extraction family, so an extraction row can only
+    carry ``<family>@<version>``; matching any current ref is therefore exact
+    per snapshot, and a bumped prompt is no longer treated as done.
+    """
+    refs: list[str] = []
+    for directory in sorted(PROMPTS_DIR.iterdir()):
+        if not directory.is_dir():
+            continue
+        versions = prompt_versions(directory.name)
+        if versions:
+            refs.append(f"{directory.name}@{versions[-1]}")
+    return refs
+
+
 def load_prompt(name: str, version: str | None = None) -> Prompt:
     versions = prompt_versions(name)
     if not versions:

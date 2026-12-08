@@ -34,6 +34,8 @@ from test_w10_support import (
     SnapshotHarness,
     StubRouter,
     stub_payload,
+    t0_clean_doc,
+    t0_table_doc,
 )
 
 from fmd.acquire.canonical import PageGeometry, build_canonical
@@ -230,7 +232,7 @@ class BatchedHarness:
         self.store = SnapshotStore(tmp_path / "snapshots")
         self.documents = MemoryDocuments()
         self.extractions = MemoryExtractions()
-        self.claims = MemoryClaims()
+        self.claims = MemoryClaims(self.extractions)
         self.entities = MemoryEntities()
         self.snapshots = MemorySnapshots(self.extractions, self.documents)
         self.parse_repo = FakeParsesRepo()
@@ -1094,9 +1096,11 @@ def test_force_reselects_already_extracted_documents(tmp_path) -> None:
     assert len(harness.t1.calls) == converts_after_first
 
 
-def test_force_appends_new_evidence_without_mutating_old_rows(tmp_path) -> None:
+def test_force_appends_new_evidence_and_supersedes_old_claims(tmp_path) -> None:
     """--force is append-only: a new extraction row and new claims, while the
-    first run's rows are byte-identical afterwards (never updated in place)."""
+    first run's rows keep their content (never updated in place). The old
+    claims are retired through ``superseded_by`` (invariant 8), not left as
+    duplicate active copies."""
     registry = _registry()
     harness = BatchedHarness(tmp_path, registry, batch_pages=100)
     _document, snapshot = harness.add_document("https://college.ac.in/a.pdf", "a", 3)
@@ -1119,11 +1123,21 @@ def test_force_appends_new_evidence_without_mutating_old_rows(tmp_path) -> None:
     assert appended.snapshot_id == snapshot.id
     assert appended.tool_version == old_extractions[0].tool_version
 
-    # Claims are append-only too: the old claims survive verbatim, and every
-    # new claim belongs to the new extraction.
-    assert harness.claims.rows[: len(old_claims)] == old_claims
-    assert len(harness.claims.rows) > len(old_claims)
-    assert all(row.extraction_id == appended.id for row in harness.claims.rows[len(old_claims) :])
+    # New claims belong to the new extraction; the old ones keep their content
+    # but are now superseded by the first new claim for the same predicate.
+    new_claims = harness.claims.rows[len(old_claims) :]
+    assert new_claims
+    assert all(row.extraction_id == appended.id for row in new_claims)
+    first_new = {}
+    for row in new_claims:
+        first_new.setdefault((row.entity_id, row.predicate), row.id)
+    for old, current in zip(old_claims, harness.claims.rows, strict=False):
+        assert current.value == old.value
+        assert current.quote == old.quote
+        target = first_new.get((old.entity_id, old.predicate))
+        if target is not None:
+            assert current.superseded_by == target
+    assert forced.counts.get("superseded", 0) > 0
 
 
 def test_force_from_cache_reextracts_without_conversion(tmp_path) -> None:
@@ -1146,6 +1160,98 @@ def test_force_from_cache_reextracts_without_conversion(tmp_path) -> None:
     assert forced.counts["extracted"] == 1
     assert len(harness.t1.calls) == converts_after_first
     assert len(harness.extractions.rows) == rows_after_first + 1
+
+
+def test_force_prefers_never_extracted_snapshots(tmp_path) -> None:
+    """--force must mine fresh documents before re-running the oldest ones:
+    the old id-ordered queue re-mined the same 5 snapshots 7-9 times."""
+    registry = _registry()
+    harness = BatchedHarness(tmp_path, registry, batch_pages=100)
+    _doc_a, first = harness.add_document("https://college.ac.in/a.pdf", "a", 3)
+    _doc_b, second = harness.add_document("https://college.ac.in/b.pdf", "b", 3)
+
+    assert harness.runner.run(limit=1).counts["extracted"] == 1
+    assert [row.snapshot_id for row in harness.extractions.rows] == [first.id]
+
+    harness.runner.force = True
+    forced = harness.runner.run(limit=1)
+
+    assert forced.counts["extracted"] == 1
+    # The never-extracted snapshot was mined before the already-done one.
+    assert [row.snapshot_id for row in harness.extractions.rows] == [first.id, second.id]
+
+
+# --------------------------------------------------- CUDA window gating
+# A window stops (and later restarts) the 26B text model. Only a conversion
+# that may need CUDA justifies that; a T0-only (or cache-only) batch does not.
+
+
+def test_t0_only_batch_skips_the_cuda_window_and_keeps_the_server(tmp_path) -> None:
+    registry = _registry()
+    harness = BatchedHarness(tmp_path, registry, batch_pages=100)
+    harness.runner.t0 = lambda data: t0_clean_doc()
+    harness.add_document("https://college.ac.in/text.pdf", "text", 3)
+
+    summary = harness.runner.run(limit=5)
+
+    assert summary.failed is False
+    assert summary.counts["extracted"] == 1
+    # The server is started once for extraction and never stopped mid-run.
+    assert harness.events.count("stop") == 1  # the run-final stop only
+    assert harness.events.index("start") < harness.events.index("llm_call")
+    assert "stop" not in harness.events[: harness.events.index("llm_call")]
+    # Honest summary: window skipped with its reason, real device recorded.
+    assert summary.counts["gpu_window_skipped"] == 1
+    assert summary.metadata["gpu_window_skipped_reasons"] == {"t0_only_batch": 1}
+    assert summary.metadata["converter_devices"] == {"cpu": 1}
+    assert harness.t1.calls == []
+
+
+def test_all_cache_hit_batch_skips_the_cuda_window(tmp_path) -> None:
+    registry = _registry()
+    harness = BatchedHarness(tmp_path, registry, batch_pages=100)
+    harness.add_document("https://college.ac.in/a.pdf", "a", 3)
+
+    from fmd.orchestrate.acquire import AcquisitionStage
+
+    AcquisitionStage(
+        snapshots=harness.snapshots,
+        documents=harness.documents,
+        store=harness.store,
+        parse_cache=harness.parse_cache,
+        policy=AcquirePolicy.load(acquire=registry.acquire),
+        t0=CountingT0(),
+        t1=harness.t1,
+    ).run(summary=RunSummary(run_id="pre", stage="acquire", started_at=utcnow()), limit=10)
+
+    harness.events.clear()
+    summary = harness.runner.run(limit=5)
+
+    assert summary.counts["extracted"] == 1
+    assert harness.events.count("stop") == 1
+    assert "stop" not in harness.events[: harness.events.index("llm_call")]
+    assert summary.metadata["gpu_window_skipped_reasons"] == {"all_cache_hits": 1}
+
+
+def test_kept_server_cycle_fails_when_conversion_escalates_to_a_cuda_tier(tmp_path) -> None:
+    """Invariant 11: if the T0 probe promised no CUDA tier but conversion
+    escalates, the deviation is recorded and the cycle stops, never silently
+    running a CUDA tier on CPU while the text model holds the card."""
+    registry = _registry()
+    harness = BatchedHarness(tmp_path, registry, batch_pages=100)
+    calls = {"n": 0}
+
+    def flaky_t0(data):
+        calls["n"] += 1
+        return t0_clean_doc() if calls["n"] == 1 else t0_table_doc()
+
+    harness.runner.t0 = flaky_t0
+    harness.add_document("https://college.ac.in/a.pdf", "a", 3)
+
+    summary = harness.runner.run(limit=5)
+
+    assert summary.failed is True
+    assert any(row.get("reason") == "cuda_tier_outside_window" for row in summary.failures)
 
 
 # ------------------------------------------------- run-local reporting counts

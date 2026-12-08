@@ -164,6 +164,86 @@ def test_evidence_and_claim_supersede_roundtrip(pg_database) -> None:
     assert page.items[0].snapshot_id == snapshot.id
 
 
+def test_supersede_previous_retires_only_matching_old_claims(pg_database) -> None:
+    """Re-extraction links old claims for the same (entity, predicate) to the
+    new extraction's claims; other predicates and other snapshots stay active,
+    and no value is ever mutated."""
+    _country(pg_database)
+    suffix = _suffix()
+    entity = EntitiesRepo(pg_database).create(
+        EntityCreate(
+            kind="institution", canonical_name=f"Supersede Institute {suffix}", country="IN"
+        )
+    )
+    documents = DocumentsRepo(pg_database)
+    snapshots = SnapshotsRepo(pg_database)
+    extractions = ExtractionsRepo(pg_database)
+    claims = ClaimsRepo(pg_database)
+
+    def snapshot(index: int):
+        document = documents.upsert(
+            DocumentUpsert(
+                url=f"https://example.ac.in/supersede/{suffix}-{index}.pdf",
+                domain="example.ac.in",
+                kind="fee_structure",
+            )
+        )
+        return snapshots.create(
+            SnapshotCreate(
+                document_id=document.id,
+                sha256=f"{index}{suffix}"[:64].ljust(64, "0"),
+                bytes_path=f"objects/{index}",
+                content_type="application/pdf",
+            )
+        )
+
+    first_snapshot = snapshot(1)
+    other_snapshot = snapshot(2)
+
+    def extraction(snap, prompt: str):
+        return extractions.create(
+            ExtractionCreate(
+                snapshot_id=snap.id,
+                tool="test",
+                tool_version="1.0.0",
+                model="m",
+                prompt_version=prompt,
+                text="Tuition 50000",
+            )
+        )
+
+    def claim(extraction_row, predicate: str, value: int):
+        return claims.create(
+            ClaimCreate(
+                extraction_id=extraction_row.id,
+                entity_id=entity.id,
+                predicate=predicate,
+                value=value,
+                quote="Tuition 50000",
+                char_start=0,
+                char_end=8,
+            )
+        )
+
+    old = extraction(first_snapshot, "fee_structure@v1")
+    old_fee = claim(old, "fee.tuition", 50000)
+    old_seats = claim(old, "seats.total", 60)
+    # A claim of the same entity+predicate on a DIFFERENT snapshot is not ours.
+    other = extraction(other_snapshot, "fee_structure@v1")
+    other_fee = claim(other, "fee.tuition", 70000)
+
+    new = extraction(first_snapshot, "fee_structure@v2")
+    new_fee = claim(new, "fee.tuition", 55000)
+
+    superseded = claims.supersede_previous(first_snapshot.id, new.id)
+
+    assert superseded == [old_fee.id]
+    assert claims.get(old_fee.id).superseded_by == new_fee.id
+    assert claims.get(old_fee.id).value == old_fee.value  # linked, never mutated
+    assert claims.get(old_seats.id).superseded_by is None
+    assert claims.get(other_fee.id).superseded_by is None
+
+
 def test_programme_scores_costs_financing_exams(pg_database) -> None:
     _country(pg_database)
     suffix = _suffix()
