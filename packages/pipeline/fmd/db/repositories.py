@@ -2016,7 +2016,8 @@ class DocumentsRepo:
                 "AND (plan_reason IS NULL OR plan_reason LIKE '%%|plan_v%%' "
                 "OR plan_reason LIKE 'plan_v%%' "
                 "OR plan_reason IN ('family_undetected', 'ambiguous_family', "
-                "'entity_undetected', 'entity_unresolved', 'entity_ambiguous') "
+                "'entity_undetected', 'entity_unresolved', 'entity_ambiguous', "
+                "'not_mlt_relevant') "
                 "OR plan_reason LIKE 'unsupported_family:%%')"
                 + stale_filter
                 + " ORDER BY id LIMIT %s",

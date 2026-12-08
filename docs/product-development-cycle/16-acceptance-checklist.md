@@ -152,6 +152,15 @@ nothing; `--force` replans stale planner versions only and never touches a
 human-review decision). `tests/test_plan_db.py` pins the candidate SQL against
 Postgres (SKIPs cleanly without `DATABASE_URL`).
 
+**Relevance gates (2026-12-08):** `tests/test_plan_gates.py` pins the three
+guards that keep an irrelevant document from spending extraction calls: a menu
+page read as text is persisted as role `navigation` / `not_applicable` even when
+a URL/anchor hint named a family; a family is declared from text only with at
+least two distinct matched tokens (`ambiguous_family` otherwise); and, when
+`phase_b.relevance.enabled` is set in `plan.yaml`, a document with no
+MLT/medical-laboratory vocabulary abstains with `not_mlt_relevant` (a stable
+planner reason, so `--force` may re-decide it).
+
 **Layer 2 — operator (live, with a populated corpus; not wired into
 `scripts/acceptance.sh` — that script is another workstream's, so this is the
 manual check it should grow):**

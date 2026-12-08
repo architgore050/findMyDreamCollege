@@ -17,6 +17,13 @@ thin persistence seam.
 
 from __future__ import annotations
 
+from fmd.plan.gates import (
+    DEFAULT_MLT_TOKENS,
+    NavigationThresholds,
+    RelevanceRules,
+    navigation_verdict,
+    relevance_verdict,
+)
 from fmd.plan.mentions import collect_mentions
 from fmd.plan.planner import (
     DEFER_CODE,
@@ -56,11 +63,13 @@ from fmd.plan.versioning import (
 
 __all__ = [
     "DEFAULT_RULES",
+    "DEFAULT_MLT_TOKENS",
     "DEFER_CODE",
     "DocumentPlan",
     "DocumentPlanner",
     "EntityCandidatePlan",
     "FamilyRule",
+    "NavigationThresholds",
     "PERSISTED_PLAN_STATES",
     "PhaseThresholds",
     "PlanRules",
@@ -68,6 +77,7 @@ __all__ = [
     "ROLE_INVENTORY",
     "ROLE_NAVIGATION",
     "ROLES",
+    "RelevanceRules",
     "RoleRules",
     "SignalWeights",
     "abstention_reason",
@@ -77,8 +87,10 @@ __all__ = [
     "family_hints_from_structure",
     "is_current_version",
     "is_replannable_reason",
+    "navigation_verdict",
     "persist_plan",
     "planner_version",
+    "relevance_verdict",
     "role_for",
     "stamp_reason",
     "stamped_version",

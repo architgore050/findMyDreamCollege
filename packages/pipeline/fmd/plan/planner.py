@@ -23,9 +23,16 @@ from fmd.er.config import ERConfig
 from fmd.er.service import resolve
 from fmd.er.types import Alias, EntityCandidate, Mention, Resolution
 from fmd.extract.schemas import FAMILIES
+from fmd.plan.gates import (
+    NavigationThresholds,
+    RelevanceRules,
+    navigation_verdict,
+    relevance_verdict,
+)
 from fmd.plan.mentions import collect_mentions
 from fmd.plan.roles import (
     ROLE_EVIDENCE,
+    ROLE_NAVIGATION,
     family_hints_from_structure,
     is_extractable_role,
     role_for,
@@ -53,6 +60,7 @@ ABSTAIN_CODES = (
     "entity_undetected",
     "entity_unresolved",
     "entity_ambiguous",
+    "not_mlt_relevant",
 )
 
 DEFER_CODE = "defer_for_text"
@@ -69,6 +77,12 @@ class PhaseThresholds:
     phase_b_margin: float
     text_sample_chars: int
     max_headings: int
+    #: Distinct matched tokens a family needs before it is declared (rules.py).
+    min_independent_signals: int
+    #: Text-shape cutoffs for navigation/menu pages (gates.py).
+    navigation: NavigationThresholds
+    #: Optional MLT-relevance gate (gates.py); disabled unless configured.
+    relevance: RelevanceRules
     #: Recurrence count before a recurring token counts (rules.py W5).
     recurring_min: int
     #: Table rows needed before a prospectus resolves to fee/seat (rules.py W5).
@@ -86,6 +100,9 @@ class PhaseThresholds:
                 phase_b_margin=weights.margin,
                 text_sample_chars=4000,
                 max_headings=8,
+                min_independent_signals=weights.min_independent_signals,
+                navigation=NavigationThresholds(),
+                relevance=RelevanceRules(),
                 recurring_min=weights.recurring_min,
                 table_min_rows=weights.table_min_rows,
             )
@@ -99,8 +116,13 @@ class PhaseThresholds:
             phase_b_margin=float(phase_b.margin),
             text_sample_chars=int(phase_b.text_sample_chars),
             max_headings=int(phase_b.max_headings),
-            # New W5 keys are optional in plan.yaml (the typed config allows
-            # extras); a missing key falls back to the rule weights.
+            # New keys are optional in plan.yaml (the typed config allows
+            # extras); a missing key falls back to the rule defaults.
+            min_independent_signals=int(
+                getattr(phase_b, "min_independent_signals", 0) or weights.min_independent_signals
+            ),
+            navigation=NavigationThresholds.from_mapping(getattr(phase_b, "navigation", None)),
+            relevance=RelevanceRules.from_mapping(getattr(phase_b, "relevance", None)),
             recurring_min=int(getattr(phase_b, "recurring_min", 0) or weights.recurring_min),
             table_min_rows=int(getattr(phase_b, "table_min_rows", 0) or weights.table_min_rows),
         )
@@ -257,6 +279,22 @@ class DocumentPlanner:
         if resolved_phase == "b":
             sample = (text_sample or "")[: self.thresholds.text_sample_chars]
 
+        if sample:
+            # A menu page read as text is navigation, whatever the URL or a
+            # discovery anchor suggested: it is a page to follow, not evidence.
+            navigation = navigation_verdict(sample, self.thresholds.navigation)
+            if navigation.is_navigation:
+                return DocumentPlan(
+                    role=ROLE_NAVIGATION,
+                    state="not_applicable",
+                    confidence=0.0,
+                    signals={
+                        "role": ROLE_NAVIGATION,
+                        "phase": resolved_phase,
+                        **navigation.signals,
+                    },
+                )
+
         family, family_source, family_conf, signals, family_reason = self._family(
             url=url,
             source=source,
@@ -267,6 +305,22 @@ class DocumentPlanner:
             content_type=getattr(document, "content_type", None),
         )
         signals["phase"] = resolved_phase
+
+        if sample and family is not None and self.thresholds.relevance.enabled:
+            # Optional MLT-relevance gate: a real document that is not about an
+            # MLT programme abstains here, before any model call is spent.
+            relevance = relevance_verdict(sample, self.thresholds.relevance)
+            signals.update(relevance.signals)
+            if not relevance.relevant:
+                return DocumentPlan(
+                    family=family,
+                    family_source=family_source,
+                    confidence=0.0,
+                    abstain_reason="not_mlt_relevant",
+                    state="abstained",
+                    role=resolved_role,
+                    signals=signals,
+                )
 
         candidates = self._candidate_universe()
         candidate_plans: list[EntityCandidatePlan] = []
@@ -300,9 +354,7 @@ class DocumentPlanner:
                     abstain_reason = defer_reason
                     confidence = round(best_score, 6)
                 else:
-                    state = (
-                        "needs_review" if family_reason == "ambiguous_family" else "abstained"
-                    )
+                    state = "needs_review" if family_reason == "ambiguous_family" else "abstained"
                     defer_reason = None
                     abstain_reason = family_reason
                     confidence = round(best_score, 6)
@@ -325,9 +377,7 @@ class DocumentPlanner:
                     family_source = "none"
         else:
             if family is None:
-                state = (
-                    "needs_review" if family_reason == "ambiguous_family" else "abstained"
-                )
+                state = "needs_review" if family_reason == "ambiguous_family" else "abstained"
                 defer_reason = None
                 abstain_reason = family_reason
                 confidence = round(best_score, 6)
@@ -365,9 +415,7 @@ class DocumentPlanner:
         self, *, url: str, content_type: str | None, source: Any | None
     ) -> tuple[str, ...]:
         """Filename-shape family hints (roles.py); document structure only."""
-        return family_hints_from_structure(
-            url=url, content_type=content_type, source=source
-        )
+        return family_hints_from_structure(url=url, content_type=content_type, source=source)
 
     def _family(
         self,
@@ -413,6 +461,7 @@ class DocumentPlanner:
                 rules=self.rules,
                 min_score=self.thresholds.phase_b_min_score,
                 margin=self.thresholds.phase_b_margin,
+                min_independent_signals=self.thresholds.min_independent_signals,
                 recurring_min=self.thresholds.recurring_min,
                 table_min_rows=self.thresholds.table_min_rows,
             )
@@ -427,6 +476,7 @@ class DocumentPlanner:
                 rules=self.rules,
                 min_score=self.thresholds.phase_a_min_score,
                 margin=self.thresholds.phase_a_margin,
+                min_independent_signals=self.thresholds.min_independent_signals,
             )
             signals.update({f"phase_a_{k}": v for k, v in url_signals.items()})
             if url_family is not None:
@@ -450,13 +500,12 @@ class DocumentPlanner:
             rules=self.rules,
             min_score=self.thresholds.phase_a_min_score,
             margin=self.thresholds.phase_a_margin,
+            min_independent_signals=self.thresholds.min_independent_signals,
         )
         signals.update(detected)
         # The raw score survives even when detection abstains, because the
         # acquisition floor is a different question from acceptance.
-        best = score_families(
-            url=url, anchor_text=anchor_text, rules=self.rules
-        )
+        best = score_families(url=url, anchor_text=anchor_text, rules=self.rules)
         best_score = best[0].score if best else 0.0
         # A single filename hint is worth acquiring text for: it lifts the
         # plausible-but-unconfident score above the acquire floor so Phase A

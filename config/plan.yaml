@@ -23,11 +23,14 @@
 # heading-shaped lines, the title line (cover identity — a cover that names
 # exactly one family decides the document), recurring tokens, and the
 # prospectus shape chain (cover says prospectus → fee table rows → fee_structure,
-# else intake table rows → seat_matrix, else curriculum). Negative-context
-# phrases ("Fee for recognition … Research Centre") veto the channels they
-# appear in; every decision records the channels that fired.
+# else intake table rows → seat_matrix; a prospectus whose tables say neither
+# gets no family from the chain). Negative-context phrases ("Fee for recognition
+# … Research Centre") veto the channels they appear in; every decision records
+# the channels that fired. A family is only declared with at least
+# `min_independent_signals` distinct matched tokens: one keyword is a
+# coincidence, the same word through two channels is still one signal.
 
-version: "2"
+version: "3"
 
 phase_a:
   # Minimum winning score for a family to be accepted from URL/anchor alone.
@@ -46,8 +49,28 @@ phase_b:
   # Same acceptance rule as Phase A, applied to the text signals.
   min_score: 0.45
   margin: 0.10
+  # Distinct matched tokens a family needs before it is declared. The same
+  # token seen through two channels (URL + cover) counts once.
+  min_independent_signals: 2
   # Occurrences before a recurring token counts (rules.SignalWeights).
   recurring_min: 3
   # Prospectus shape chain: fee/intake table rows needed to resolve the
   # document to fee_structure / seat_matrix.
   table_min_rows: 3
+  # A text that is a menu, not a document, is navigation: not_applicable.
+  # Thresholds are ratios over the bounded sample's non-empty lines.
+  navigation:
+    min_lines: 20
+    max_label_words: 6
+    max_label_chars: 60
+    min_label_ratio: 0.70
+    max_prose_ratio: 0.15
+    max_data_ratio: 0.30
+  # Optional MLT-relevance gate before extraction: when enabled, a detected
+  # family with no programme/medical-laboratory signal abstains with
+  # `not_mlt_relevant` instead of spending model calls on an unrelated
+  # document. Tokens default to fmd.plan.gates.DEFAULT_MLT_TOKENS; override
+  # them here (a deployment may widen the vocabulary).
+  relevance:
+    enabled: true
+    min_hits: 1

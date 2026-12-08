@@ -212,7 +212,7 @@ def test_crawl_happy_path_stores_snapshot_and_document(tmp_path, registry) -> No
         {
             url: response(
                 url,
-                body="Placement report 2024-25",
+                body="Placement report 2024-25\nB.Sc. Medical Laboratory Technology",
                 headers={"content-type": "text/plain", "etag": '"v1"'},
             )
         }

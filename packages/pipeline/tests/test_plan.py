@@ -159,14 +159,30 @@ def test_prospectus_with_intake_tables_resolves_seat_matrix() -> None:
     assert signals["prospectus_fee_table_rows"] == 0
 
 
-def test_prospectus_without_tables_resolves_curriculum() -> None:
+def test_prospectus_without_tables_falls_back_to_text_signals() -> None:
+    # A prospectus whose own tables name neither fees nor intake gets no family
+    # from the shape chain; the ordinary text rules still decide (this one has
+    # real curriculum vocabulary). Identity alone is never a default family.
     text = (FIXTURES / "prospectus_general.txt").read_text(encoding="utf-8")
 
-    family, _, signals, _ = detect_family(url=NEUTRAL_URL, text_sample=text)
+    family, _, signals, reason = detect_family(url=NEUTRAL_URL, text_sample=text)
 
     assert family == "curriculum"
-    assert signals["prospectus_fee_table_rows"] == 0
-    assert signals["prospectus_intake_table_rows"] == 0
+    assert reason is None
+    assert "prospectus_fee_table_rows" not in signals
+    assert "prospectus_intake_table_rows" not in signals
+    assert signals["text"] >= 1  # decided by its text, not by being a prospectus
+
+
+def test_prospectus_identity_alone_abstains() -> None:
+    # Cover says "Prospectus" but its tables say nothing: no default family.
+    text = "Demo Institute of Health Sciences\nProspectus 2025-26\nAdmission Brochure\n"
+
+    family, _, signals, reason = detect_family(url=NEUTRAL_URL, text_sample=text)
+
+    assert family is None
+    assert reason == "family_undetected"
+    assert "prospectus_fee_table_rows" not in signals
 
 
 def test_prospectus_pseudo_family_never_escapes_detection() -> None:
@@ -274,7 +290,7 @@ def test_rules_are_injectable_data() -> None:
         families=(
             type(DEFAULT_RULES.families[0])(family="custom_family", url_tokens=("annual-day",)),
         ),
-        weights=SignalWeights(url=0.9, min_score=0.5),
+        weights=SignalWeights(url=0.9, min_score=0.5, min_independent_signals=1),
     )
     family, confidence, _, reason = detect_family(
         url="https://example.ac.in/annual-day", rules=rules
