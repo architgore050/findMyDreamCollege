@@ -8,6 +8,10 @@ arithmetic is readable; the sizing rule itself is proven by
 
 from __future__ import annotations
 
+import math
+
+import pytest
+
 from fmd.acquire.types import PageSpan
 from fmd.db.repositories import ClaimCreate
 from fmd.extract.chunking import (
@@ -15,6 +19,7 @@ from fmd.extract.chunking import (
     ChunkedExtractError,
     ChunkingConfig,
     ContextExceeded,
+    TextWindow,
     chunk_failed_code,
     claim_dedupe_keys,
     classify_failure,
@@ -23,9 +28,13 @@ from fmd.extract.chunking import (
     filter_known_claims,
     is_context_overflow,
     known_claim_keys,
+    merge_ranges,
     plan_windows,
+    split_window,
     to_absolute_offsets,
+    uncovered_ranges,
 )
+from fmd.extract.tokens import TokenizerUnavailable, resolve_token_counter
 from fmd.llm.providers import ProviderError
 
 #: The measured llama.cpp answer that used to be recorded as ``http_error``.
@@ -100,9 +109,10 @@ def test_window_plan_covers_every_character_and_cuts_on_boundaries() -> None:
         # A cut never lands mid-line: the window body ends at a page or line
         # boundary (or at the raw budget cut when no boundary exists nearby).
         if window.char_end < len(text):
-            assert text[window.char_end - 2 : window.char_end] == "\n\n" or text[
-                window.char_end - 1
-            ] == "\n"
+            assert (
+                text[window.char_end - 2 : window.char_end] == "\n\n"
+                or text[window.char_end - 1] == "\n"
+            )
     assert previous_core == len(text)
 
 
@@ -190,7 +200,9 @@ def test_window_plan_pages_use_the_page_map() -> None:
 # --------------------------------------------------------------------------- sizing
 
 
-def test_chunking_config_sizing_rule() -> None:
+def test_chunking_config_sizing_rule(monkeypatch) -> None:
+    monkeypatch.delenv("FMD_MAX_MODEL_LEN", raising=False)
+
     class Profile:
         context_tokens = 65536
         max_tokens = 4096
@@ -230,7 +242,8 @@ def test_chunking_config_prefers_the_chunking_block_over_the_profile() -> None:
     assert config.usable_tokens == 32000 - 1024 - 2048
 
 
-def test_chunking_config_defaults_without_the_block() -> None:
+def test_chunking_config_defaults_without_the_block(monkeypatch) -> None:
+    monkeypatch.delenv("FMD_MAX_MODEL_LEN", raising=False)
     config = ChunkingConfig.from_models(object(), None)
     assert config.context_tokens == 65536
     assert config.output_tokens == 4096
@@ -297,11 +310,15 @@ def test_dedupe_merges_same_value_in_the_same_row_with_different_spans() -> None
 
 def test_dedupe_keeps_distinct_rows_and_predicates() -> None:
     first = _claim(
-        char_start=100, char_end=110, value=120,
+        char_start=100,
+        char_end=110,
+        value=120,
         qualifier={"row": {"table_index": 1, "row_index": 1}},
     )
     second = _claim(
-        char_start=400, char_end=410, value=120,
+        char_start=400,
+        char_end=410,
+        value=120,
         qualifier={"row": {"table_index": 1, "row_index": 2}},
     )
     other = _claim(
@@ -451,3 +468,191 @@ def test_plan_windows_split_inside_an_oversized_section() -> None:
     assert plan.windows[0].text.startswith("4. Fees")
     # Every window covering the section body is inside the same section.
     assert all(window.char_end <= len(text) for window in plan.windows)
+
+
+# --------------------------------------------------------------------------- token sizing
+# The served tokenizer measures median 3.175 chars/token (p10 2.0); the old
+# 4.0 assumption over-filled windows and the first window of most chunked
+# documents overflowed. These cases pin the token-accurate path.
+
+
+class _CharCounter:
+    """Deterministic fake tokenizer: one token per ``chars_per_token`` chars."""
+
+    def __init__(self, chars_per_token: float = 2.0, source: str = "measured") -> None:
+        self.chars_per_token = chars_per_token
+        self.source = source
+        self.detail = "fake"
+
+    def count(self, text: str) -> int:
+        return math.ceil(len(text) / self.chars_per_token) if text else 0
+
+
+def test_token_budget_bounds_every_window_and_keeps_full_coverage() -> None:
+    text = _report(pages=40)
+    counter = _CharCounter(2.0)
+    plan = plan_windows(
+        text,
+        window_chars=10_000,  # deliberately larger than the token budget allows
+        overlap_chars=200,
+        max_windows=100,
+        min_window_chars=100,
+        token_budget=300,
+        token_counter=counter,
+    )
+
+    assert plan.token_budget == 300
+    assert plan.token_source == "measured"
+    assert plan.max_window_tokens <= 300
+    assert all(window.tokens is not None and window.tokens <= 300 for window in plan.windows)
+    # Shrinking never drops text: the cores still tile the document exactly.
+    assert sum(w.core_end - w.core_start for w in plan.windows) == len(text)
+    assert plan.truncated is False
+
+
+def test_token_budget_is_a_hard_guard_with_large_overlap() -> None:
+    text = "x" * 5000
+    counter = _CharCounter(2.0)
+    plan = plan_windows(
+        text,
+        window_chars=5000,
+        overlap_chars=1000,
+        max_windows=20,
+        min_window_chars=10,
+        token_budget=250,
+        token_counter=counter,
+    )
+
+    assert plan.window_count >= 2
+    for window in plan.windows:
+        assert counter.count(window.text) <= 250, (window.index, window.length)
+
+
+def test_token_budget_boundary_is_inclusive() -> None:
+    counter = _CharCounter(2.0)
+    exact = plan_windows(
+        "x" * 200,
+        window_chars=500,
+        overlap_chars=0,
+        max_windows=1,
+        token_budget=100,
+        token_counter=counter,
+    )
+    assert exact.windows[0].tokens == 100  # exactly at the budget still fits
+
+    over = plan_windows(
+        "x" * 201,
+        window_chars=500,
+        overlap_chars=0,
+        max_windows=2,
+        token_budget=100,
+        token_counter=counter,
+    )
+    assert all(window.tokens <= 100 for window in over.windows)
+    # Nothing is dropped: the oversized body is cut, and the tail continues.
+    assert over.windows[-1].core_end == 201
+    assert sum(window.core_end - window.core_start for window in over.windows) == 201
+
+
+def test_conservative_fallback_defaults_to_two_chars_per_token(monkeypatch) -> None:
+    monkeypatch.delenv("FMD_MAX_MODEL_LEN", raising=False)
+    config = ChunkingConfig.from_models(object(), None)
+
+    assert config.chars_per_token == 2.0
+    assert config.window_chars == config.usable_tokens * 2
+    counter = resolve_token_counter("auto")
+    assert counter.source == "estimated"
+    assert counter.count("a" * 400) == 200
+
+
+def test_measured_policy_without_tokenizer_fails_loudly() -> None:
+    with pytest.raises(TokenizerUnavailable):
+        ChunkingConfig(tokenizer="measured").token_counter()
+
+
+def test_estimated_policy_honours_the_configured_ratio() -> None:
+    counter = resolve_token_counter("estimated", chars_per_token=3.0)
+    assert counter.source == "estimated"
+    assert counter.count("a" * 10) == 4  # ceil(10 / 3)
+
+
+def test_window_chars_for_uses_the_measured_document_ratio() -> None:
+    config = ChunkingConfig(context_tokens=1000, output_tokens=100, prompt_headroom_tokens=100)
+    counter = _CharCounter(3.0)
+    # usable = 800 tokens; 3000 chars measure 1000 tokens -> 3.0 chars/token.
+    assert config.window_chars_for("x" * 3000, counter) == 2400
+    # The estimated counter falls back to the configured ratio.
+    estimated = _CharCounter(2.0, source="estimated")
+    assert config.window_chars_for("x" * 3000, estimated) == 1600
+
+
+def test_chunking_context_prefers_the_served_max_model_len(monkeypatch) -> None:
+    monkeypatch.setenv("FMD_MAX_MODEL_LEN", "32768")
+    config = ChunkingConfig.from_models(object(), None)
+    assert config.context_tokens == 32768
+
+
+def test_plan_raises_when_even_one_char_exceeds_the_budget() -> None:
+    class HugeCounter:
+        source = "measured"
+        detail = "ten tokens per char"
+
+        def count(self, text: str) -> int:
+            return len(text) * 10
+
+    with pytest.raises(ContextExceeded):
+        plan_windows(
+            "text that cannot fit",
+            window_chars=1000,
+            overlap_chars=0,
+            max_windows=4,
+            token_budget=1,
+            token_counter=HugeCounter(),
+        )
+
+
+# --------------------------------------------------------------------------- recovery splitting
+
+
+def test_split_window_partitions_the_core_at_a_paragraph_boundary() -> None:
+    text = "first half line.\n\n" * 40 + "second half line.\n\n" * 40
+    parent = plan_windows(text, window_chars=len(text), overlap_chars=0, max_windows=1).windows[0]
+
+    pair = split_window(text, parent, first_index=2)
+
+    assert pair is not None
+    left, right = pair
+    assert (left.index, right.index) == (2, 3)
+    # Cores tile the parent exactly: no gap, no double-count.
+    assert left.core_start == parent.core_start
+    assert left.core_end == right.core_start
+    assert right.core_end == parent.core_end
+    # Both children are verbatim slices and the boundary is a paragraph edge.
+    assert left.text == text[left.char_start : left.char_end]
+    assert right.text == text[right.char_start : right.char_end]
+    assert text[left.core_end - 2 : left.core_end] == "\n\n"
+
+
+def test_split_window_refuses_a_one_char_window() -> None:
+    window = TextWindow(index=1, char_start=0, char_end=1, core_start=0, core_end=1, text="x")
+    assert split_window("x", window, first_index=2) is None
+
+
+def test_split_window_counts_tokens_when_a_counter_is_given() -> None:
+    text = "a" * 100 + "\n\n" + "b" * 100
+    parent = plan_windows(text, window_chars=len(text), overlap_chars=0, max_windows=1).windows[0]
+    pair = split_window(text, parent, first_index=2, token_counter=_CharCounter(2.0))
+    assert pair is not None
+    left, right = pair
+    assert left.tokens == math.ceil(len(left.text) / 2)
+    assert right.tokens == math.ceil(len(right.text) / 2)
+
+
+# --------------------------------------------------------------------------- coverage honesty
+
+
+def test_uncovered_ranges_reports_the_gaps() -> None:
+    covered = merge_ranges([(5, 10), (0, 3), (8, 12)])
+    assert covered == ((0, 3), (5, 12))
+    assert uncovered_ranges(covered, 0, 15) == ((3, 5), (12, 15))
+    assert uncovered_ranges(((0, 15),), 0, 15) == ()
