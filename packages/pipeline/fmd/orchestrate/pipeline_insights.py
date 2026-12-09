@@ -612,6 +612,28 @@ def _render_quality(quality: dict[str, Any], h2: str) -> list[str]:
         lines.append(f"  crawl_insights={len(crawl)}")
         for insight in crawl:
             lines.append(f"    - {insight.get('kind')}: {insight}")
+    context = quality.get("context_failures") or {}
+    if context:
+        token_source = context.get("token_source") or {}
+        lines.append(
+            f"  context_failures: documents={context.get('document_count')} "
+            f"measured={token_source.get('measured')} "
+            f"estimated={token_source.get('estimated')} "
+            f"unknown={token_source.get('unknown')}"
+        )
+        for label, bucket in (context.get("buckets") or {}).items():
+            if not bucket.get("documents"):
+                continue
+            lines.append(
+                f"    {label}: docs={bucket.get('documents')} "
+                f"with_extraction={bucket.get('documents_with_extraction')} "
+                f"mean_unknown={bucket.get('mean_unknown')} "
+                f"rejection_rate={bucket.get('rejection_rate')} "
+                f"claims/doc={bucket.get('claims_per_doc')} "
+                f"verified_rate={bucket.get('verified_rate')} "
+                f"failures={bucket.get('failure_count')} "
+                f"failures/1k_tok={bucket.get('failures_per_1k_tokens')}"
+            )
     incidents = quality.get("incidents") or []
     lines.append(f"  incidents={len(incidents)}")
     return lines

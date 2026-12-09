@@ -16,6 +16,13 @@ queryable later instead of living only in an agent's head:
 * **Exact artifacts on EVERY negative incident** (failed doc, not-cached, T3,
   UNKNOWN, OOM, adapter failure): an ``incidents/<incident_id>.json`` with the
   log slice + outcome + resolvable artifact refs, so it can be analyzed later.
+* **Context-vs-failure per document** (``context_failures``): each document's
+  context size (tokens, with explicit ``token_source: measured|estimated``),
+  windows, UNKNOWN values, rejected claims by reason, abstain/T3 flags,
+  verification outcomes and the derived failure/claims rates, plus a
+  context-size bucket aggregate. This is how the "large annual reports hold
+  the most value and fail the most" question is measured instead of guessed:
+  a document count is not a value count.
 
 Durable stores (all read-only here):
 
@@ -24,8 +31,11 @@ Durable stores (all read-only here):
   summary (counts + metadata + outcomes + failures) the child printed.
 * ``data/compute-metrics/<run_id>.jsonl`` — optional supplementary metrics.
 
-Persist: ``<run_dir>/logs/quality-stats.json`` + ``incidents/*.json`` (always),
-and a ``pipeline_run_quality`` row (migration 0014) when a database is supplied.
+Persist: ``<run_dir>/logs/quality-stats.json`` +
+``<run_dir>/logs/context-failures.jsonl`` + ``incidents/*.json`` (always), and a
+``pipeline_run_quality`` row (migration 0014) when a database is supplied.
+``schema_version`` 2 adds the ``context_failures`` block to the stats payload
+(additive JSONB; no migration).
 
 No LLM calls, no network, no estimates: a value that never appeared in a durable
 store is ``None`` (UNKNOWN), never zero.
@@ -35,20 +45,23 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Mapping
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from fmd.orchestrate.pipeline_events import read_events
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 LOGS_DIRNAME = "logs"
 INCIDENTS_DIRNAME = "incidents"
 RAW_DIRNAME = "raw"
 SUMMARY_FILENAME = "summary.json"
 QUALITY_STATS_FILENAME = "quality-stats.json"
+CONTEXT_FAILURES_FILENAME = "context-failures.jsonl"
 
 #: FieldOutcome.outcome values that mean "the value is UNKNOWN" (a first-class
 #: value, never 0/50). ``resolved``/``rejected`` are known outcomes.
@@ -60,6 +73,28 @@ CACHED_TIERS = frozenset({"T1", "T2"})
 
 #: Tiers counted per run (T2b is the OCR fallback tier; T3 is the human queue).
 TIER_ORDER = ("T0", "T1", "T2", "T2b", "T3")
+
+#: Context-size buckets for the per-document failure metrics, in tokens:
+#: ``(label, lower_inclusive, upper_exclusive)``. Intervals are half-open, so
+#: exactly 65536 tokens lands in ``64-128k``. A document whose context could
+#: not be determined is bucketed as ``unknown`` (never treated as 0 tokens).
+CONTEXT_BUCKETS: tuple[tuple[str, int | None, int | None], ...] = (
+    ("<8k", None, 8_192),
+    ("8-32k", 8_192, 32_768),
+    ("32-64k", 32_768, 65_536),
+    ("64-128k", 65_536, 131_072),
+    ("128k+", 131_072, None),
+)
+
+#: Bucket for documents whose input context could not be determined.
+UNKNOWN_CONTEXT_BUCKET = "unknown"
+
+#: Conservative text-to-token estimate when the served GGUF tokenizer is not
+#: available on this host (mirrors ``config/models.yaml:chunking``).
+DEFAULT_CHARS_PER_TOKEN = 4.0
+
+#: Outcome kinds that mean this document failed to produce an extraction.
+DOCUMENT_FAILURE_OUTCOMES = frozenset({"abstained", "t3", "acquisition_failed", "failed"})
 
 #: A stage summary is the last JSON object line of a ``raw/*.stdout.log``.
 _STAGE_LOG = re.compile(r"^\d+-(?P<stage>.+)\.stdout\.log$")
@@ -415,6 +450,482 @@ def _aggregate_failures(
     return {"count": total, "by_reason": dict(sorted(by_reason.items()))}
 
 
+# ------------------------------------------------- context size vs failures
+# One record per document: how large was its INPUT context, and how much did
+# extraction fail on it? A document count alone is misleading (94% of documents
+# may fit 64k while the largest, most valuable annual reports do not), so the
+# question is measured per document and then bucketed by context size.
+
+
+def _int_or_none(value: Any) -> int | None:
+    """An int for a real number, else None (UNKNOWN). Booleans are not numbers."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return int(value)
+
+
+def _bump(counter: dict[str, int], key: str, amount: int = 1) -> None:
+    if amount:
+        counter[key] = counter.get(key, 0) + amount
+
+
+def _context_bucket(context_tokens: int | None) -> str:
+    """Bucket label for a document's context size (``unknown`` when UNKNOWN)."""
+    if context_tokens is None:
+        return UNKNOWN_CONTEXT_BUCKET
+    for label, lower, upper in CONTEXT_BUCKETS:
+        if (lower is None or context_tokens >= lower) and (upper is None or context_tokens < upper):
+            return label
+    return UNKNOWN_CONTEXT_BUCKET
+
+
+def _gguf_model_path() -> Path | None:
+    """The served GGUF weights path from the environment, when configured.
+
+    Only explicit paths are consulted (``FMD_TOKENIZER_GGUF``, then
+    ``FMD_VLLM_MODEL``): guessing a model from a weights directory could load
+    an unrelated vocabulary and silently measure the wrong tokenizer.
+    """
+    for name in ("FMD_TOKENIZER_GGUF", "FMD_VLLM_MODEL"):
+        raw = os.environ.get(name)
+        if not raw:
+            continue
+        candidate = Path(raw).expanduser()
+        if candidate.is_file():
+            return candidate
+        if candidate.is_dir():
+            ggufs = sorted(
+                candidate.glob("*.gguf"), key=lambda path: path.stat().st_size, reverse=True
+            )
+            if ggufs:
+                return ggufs[0]
+    return None
+
+
+@lru_cache(maxsize=1)
+def _served_gguf_token_counter() -> Callable[[str], int] | None:
+    """Token counter over the served GGUF vocabulary on CPU, or None.
+
+    llama.cpp's Python bindings load the vocabulary only (``vocab_only``,
+    ``n_gpu_layers=0``): no GPU memory, no model compute. When the bindings or
+    the weights are absent this returns None and the caller estimates from
+    characters, recording ``token_source: estimated`` — the provenance is
+    explicit, never a silent wrong count.
+    """
+    model_path = _gguf_model_path()
+    if model_path is None:
+        return None
+    try:
+        from llama_cpp import Llama
+    except Exception:
+        return None
+    try:
+        llama = Llama(
+            model_path=str(model_path),
+            vocab_only=True,
+            n_ctx=512,
+            n_gpu_layers=0,
+            verbose=False,
+        )
+    except Exception:
+        return None
+    return lambda text: len(llama.tokenize(text.encode("utf-8"), add_bos=False, special=False))
+
+
+def _context_for(
+    document_context: Mapping[int, Mapping[str, Any]] | Callable[..., Mapping[str, Any]] | None,
+    snapshot_id: int | None,
+    document_id: int | None,
+) -> tuple[Mapping[str, Any] | None, str | None]:
+    """(INPUT context, unavailable reason) for one document.
+
+    A mapping is keyed by snapshot id first, then document id. A callable is the
+    lazy DB-backed lookup. A failing lookup is reported with its reason so the
+    degradation is visible in the record (never a silent 0).
+    """
+    if document_context is None:
+        return None, None
+    if callable(document_context):
+        try:
+            context = document_context(snapshot_id=snapshot_id, document_id=document_id)
+        except Exception as exc:
+            return None, f"{type(exc).__name__}: {exc}"
+        return (context, None) if isinstance(context, Mapping) else (None, None)
+    for key in (snapshot_id, document_id):
+        if key is not None and key in document_context:
+            value = document_context[key]
+            return (value, None) if isinstance(value, Mapping) else (None, None)
+    return None, None
+
+
+def _per_document_records(
+    summaries: dict[str, dict[str, Any]],
+    *,
+    document_context: Mapping[int, Mapping[str, Any]]
+    | Callable[..., Mapping[str, Any]]
+    | None = None,
+    token_counter: Callable[[str], int] | None = None,
+) -> list[dict[str, Any]]:
+    """One record per document: INPUT context size vs extraction failures.
+
+    Sources, in order of preference for ``context_tokens``:
+
+    1. an explicit token count recorded in a stage outcome;
+    2. a ``document_context`` entry (DB-backed in production): an explicit
+       count, else the document text counted with ``token_counter``
+       (``measured``) or the char/4 estimate (``estimated``);
+    3. ``input_chars`` recorded in the run dir (char/4, ``estimated``).
+
+    Anything unavailable is UNKNOWN (None) with an explicit reason in
+    ``context_source``; it is never zero. ``failures_per_1k_tokens`` counts
+    rejected claims + UNKNOWN values + failed windows + a document-level
+    failure flag, over the document's context tokens.
+    """
+    records: dict[Any, dict[str, Any]] = {}
+
+    def record_for(outcome: dict[str, Any]) -> dict[str, Any]:
+        snapshot_id = _int_or_none(outcome.get("snapshot_id"))
+        document_id = _int_or_none(outcome.get("document_id"))
+        if snapshot_id is not None:
+            key: Any = ("snapshot", snapshot_id)
+        elif document_id is not None:
+            key = ("document", document_id)
+        else:
+            key = ("outcome", id(outcome))
+        record = records.get(key)
+        if record is None:
+            record = {
+                "document_id": document_id,
+                "snapshot_id": snapshot_id,
+                "content_type": None,
+                "pages": None,
+                "input_chars": None,
+                "context_tokens": None,
+                "token_source": None,
+                "context_source": None,
+                "windows": None,
+                "outcomes": [],
+                "claims": None,
+                "unknown_count": None,
+                "rejected_claims_by_reason": {},
+                "abstain_flags_by_reason": {},
+                "t3_flags_by_reason": {},
+                "failed_windows": None,
+                "verified": None,
+                "unverified": None,
+                "verification_rejected": None,
+                "_rejected_total": None,
+            }
+            records[key] = record
+        if record["document_id"] is None and document_id is not None:
+            record["document_id"] = document_id
+        if record["snapshot_id"] is None and snapshot_id is not None:
+            record["snapshot_id"] = snapshot_id
+        return record
+
+    for stage_name in ("acquire", "extract", "extract_batched", "verify"):
+        summary = summaries.get(stage_name) or {}
+        for outcome in summary.get("outcomes") or []:
+            if not isinstance(outcome, dict):
+                continue
+            record = record_for(outcome)
+            chunking = outcome.get("chunking")
+            chunking = chunking if isinstance(chunking, dict) else {}
+            acquire = outcome.get("acquire")
+            acquire = acquire if isinstance(acquire, dict) else {}
+
+            if record["content_type"] is None and outcome.get("content_type"):
+                record["content_type"] = str(outcome["content_type"])
+            if record["pages"] is None:
+                for candidate in (
+                    outcome.get("pages"),
+                    acquire.get("pages"),
+                    chunking.get("pages_total"),
+                ):
+                    pages = _int_or_none(candidate)
+                    if pages is not None:
+                        record["pages"] = pages
+                        break
+            chars = _int_or_none(outcome.get("input_chars"))
+            if chars is None:
+                chars = _int_or_none(chunking.get("total_chars"))
+            if chars is not None:
+                record["input_chars"] = max(record["input_chars"] or 0, chars)
+            explicit_tokens = _int_or_none(outcome.get("context_tokens"))
+            if explicit_tokens is not None:
+                record["context_tokens"] = explicit_tokens
+                record["token_source"] = str(outcome.get("token_source") or "measured")
+                record["context_source"] = f"{stage_name}.context_tokens"
+            windows = _int_or_none(chunking.get("window_count"))
+            if windows is not None:
+                record["windows"] = max(record["windows"] or 0, windows)
+
+            kind = outcome.get("outcome")
+            if isinstance(kind, str):
+                record["outcomes"].append(kind)
+            if kind == "abstained":
+                _bump(record["abstain_flags_by_reason"], str(outcome.get("reason") or "abstained"))
+            if kind == "t3":
+                for reason in outcome.get("reasons") or ["tier_escalation"]:
+                    _bump(record["t3_flags_by_reason"], str(reason))
+
+            for field in ("claims", "unknown", "verified", "unverified", "verification_rejected"):
+                value = _int_or_none(outcome.get(field))
+                if value is not None:
+                    record["unknown_count" if field == "unknown" else field] = value
+            rejected = _int_or_none(outcome.get("rejected"))
+            if rejected is not None:
+                record["_rejected_total"] = rejected
+            # ``reasons`` on a T3 outcome are anomaly reasons (counted in
+            # t3_flags), not claim rejections; only an extracted outcome's
+            # reasons are one-per-rejected-claim.
+            if kind == "extracted":
+                for reason in [str(item) for item in outcome.get("reasons") or []]:
+                    _bump(record["rejected_claims_by_reason"], reason)
+            failed = outcome.get("chunk_failed_windows")
+            if isinstance(failed, list):
+                record["failed_windows"] = len(failed)
+            elif record["failed_windows"] is None and isinstance(
+                chunking.get("failed_windows"), list
+            ):
+                record["failed_windows"] = len(chunking["failed_windows"])
+
+    documents: list[dict[str, Any]] = []
+    for record in records.values():
+        context, context_reason = _context_for(
+            document_context, record["snapshot_id"], record["document_id"]
+        )
+        if context:
+            if record["content_type"] is None and context.get("content_type"):
+                record["content_type"] = str(context["content_type"])
+            if record["pages"] is None:
+                record["pages"] = _int_or_none(context.get("pages"))
+            if record["context_tokens"] is None:
+                explicit = _int_or_none(context.get("context_tokens"))
+                if explicit is not None:
+                    record["context_tokens"] = explicit
+                    record["token_source"] = str(context.get("token_source") or "measured")
+                    record["context_source"] = "document_context.context_tokens"
+                else:
+                    text = context.get("text")
+                    if isinstance(text, str) and text:
+                        if token_counter is not None:
+                            record["context_tokens"] = int(token_counter(text))
+                            record["token_source"] = "measured"
+                        else:
+                            record["context_tokens"] = math.ceil(
+                                len(text) / DEFAULT_CHARS_PER_TOKEN
+                            )
+                            record["token_source"] = "estimated"
+                        record["context_source"] = "document_context.text"
+        if record["context_tokens"] is None and record["input_chars"] is not None:
+            record["context_tokens"] = math.ceil(record["input_chars"] / DEFAULT_CHARS_PER_TOKEN)
+            record["token_source"] = "estimated"
+            record["context_source"] = "run_dir.input_chars"
+        if record["context_tokens"] is None and context_reason is not None:
+            record["context_source"] = f"unavailable:{context_reason}"
+        if record["windows"] is None and "extracted" in record["outcomes"]:
+            record["windows"] = 1
+
+        rejected_by_reason = record["rejected_claims_by_reason"]
+        rejected_total = sum(rejected_by_reason.values())
+        if record["_rejected_total"] is not None and rejected_total < record["_rejected_total"]:
+            _bump(rejected_by_reason, "unclassified", record["_rejected_total"] - rejected_total)
+            rejected_total = record["_rejected_total"]
+        rejected_known = bool(rejected_by_reason) or record["_rejected_total"] is not None
+        record.pop("_rejected_total", None)
+
+        unknown = record["unknown_count"]
+        failed_windows = record["failed_windows"]
+        document_failed = bool(set(record["outcomes"]) & DOCUMENT_FAILURE_OUTCOMES)
+        extracted = "extracted" in record["outcomes"]
+        components_known = (
+            rejected_known
+            or unknown is not None
+            or failed_windows is not None
+            or extracted
+            or document_failed
+        )
+        failure_count = (
+            rejected_total + (unknown or 0) + (failed_windows or 0) + (1 if document_failed else 0)
+            if components_known
+            else None
+        )
+        context_tokens = record["context_tokens"]
+        abstain_flags = record["abstain_flags_by_reason"]
+        t3_flags = record["t3_flags_by_reason"]
+        record.update(
+            extracted=extracted,
+            document_failed=document_failed,
+            context_bucket=_context_bucket(context_tokens),
+            rejected_claims={
+                "count": rejected_total,
+                "by_reason": dict(sorted(rejected_by_reason.items())),
+            },
+            abstain_flags={
+                "count": sum(abstain_flags.values()),
+                "by_reason": dict(sorted(abstain_flags.items())),
+            },
+            t3_flags={
+                "count": sum(t3_flags.values()),
+                "by_reason": dict(sorted(t3_flags.items())),
+            },
+            failure_count=failure_count,
+            failures_per_1k_tokens=(
+                round(failure_count / context_tokens * 1000, 3)
+                if failure_count is not None and context_tokens
+                else None
+            ),
+            claims_per_1k_tokens=(
+                round(record["claims"] / context_tokens * 1000, 3)
+                if record["claims"] is not None and context_tokens
+                else None
+            ),
+        )
+        # The merged counters are now exposed under their public keys.
+        for key in ("rejected_claims_by_reason", "abstain_flags_by_reason", "t3_flags_by_reason"):
+            record.pop(key, None)
+        documents.append(record)
+
+    documents.sort(
+        key=lambda item: (
+            item["snapshot_id"] if item["snapshot_id"] is not None else -1,
+            item["document_id"] if item["document_id"] is not None else -1,
+        )
+    )
+    return documents
+
+
+#: Raw bucket counters summed to build the ``all`` totals row.
+_CONTEXT_SUM_KEYS = (
+    "documents",
+    "documents_with_extraction",
+    "documents_measured_tokens",
+    "documents_estimated_tokens",
+    "context_tokens",
+    "context_tokens_documents",
+    "unknown_values",
+    "unknown_documents",
+    "claims",
+    "rejected_claims",
+    "verified",
+    "unverified",
+    "verification_rejected",
+    "failed_windows",
+    "failure_count",
+)
+
+
+def _empty_context_bucket(label: str) -> dict[str, Any]:
+    return {
+        "context": label,
+        "documents": 0,
+        "documents_with_extraction": 0,
+        "documents_measured_tokens": 0,
+        "documents_estimated_tokens": 0,
+        "context_tokens": 0,
+        "context_tokens_documents": 0,
+        "unknown_values": 0,
+        "unknown_documents": 0,
+        "mean_unknown": None,
+        "claims": 0,
+        "rejected_claims": 0,
+        "rejection_rate": None,
+        "claims_per_doc": None,
+        "verified": 0,
+        "unverified": 0,
+        "verification_rejected": 0,
+        "verified_rate": None,
+        "failed_windows": 0,
+        "failure_count": 0,
+        "failures_per_1k_tokens": None,
+    }
+
+
+def _finalise_context_bucket(bucket: dict[str, Any]) -> dict[str, Any]:
+    """Derived rates for one bucket; None when the denominator is absent."""
+    if bucket["unknown_documents"]:
+        bucket["mean_unknown"] = round(bucket["unknown_values"] / bucket["unknown_documents"], 3)
+    denominator = bucket["claims"] + bucket["rejected_claims"]
+    if denominator:
+        bucket["rejection_rate"] = round(bucket["rejected_claims"] / denominator, 3)
+    if bucket["documents_with_extraction"]:
+        bucket["claims_per_doc"] = round(bucket["claims"] / bucket["documents_with_extraction"], 3)
+    verified_denominator = (
+        bucket["verified"] + bucket["unverified"] + bucket["verification_rejected"]
+    )
+    if verified_denominator:
+        bucket["verified_rate"] = round(bucket["verified"] / verified_denominator, 3)
+    if bucket["context_tokens"]:
+        bucket["failures_per_1k_tokens"] = round(
+            bucket["failure_count"] / bucket["context_tokens"] * 1000, 3
+        )
+    return bucket
+
+
+def _aggregate_context_failures(documents: list[dict[str, Any]]) -> dict[str, Any]:
+    """Bucket the per-document records by context size and derive the rates.
+
+    Every bucket exists even when empty, and every rate is None (UNKNOWN) when
+    its denominator is absent: an empty bucket is not a 0 % rejection rate.
+    """
+    labels = [label for label, _, _ in CONTEXT_BUCKETS] + [UNKNOWN_CONTEXT_BUCKET]
+    buckets = {label: _empty_context_bucket(label) for label in labels}
+    token_source = {"measured": 0, "estimated": 0, "unknown": 0}
+    for record in documents:
+        bucket = buckets[record["context_bucket"]]
+        bucket["documents"] += 1
+        if record["extracted"]:
+            bucket["documents_with_extraction"] += 1
+        source = record.get("token_source")
+        if source in ("measured", "estimated"):
+            bucket[f"documents_{source}_tokens"] += 1
+            token_source[source] += 1
+        else:
+            token_source["unknown"] += 1
+        tokens = record.get("context_tokens")
+        if tokens is not None:
+            bucket["context_tokens"] += int(tokens)
+            bucket["context_tokens_documents"] += 1
+        unknown = record.get("unknown_count")
+        if unknown is not None:
+            bucket["unknown_values"] += int(unknown)
+            bucket["unknown_documents"] += 1
+        claims = record.get("claims")
+        if claims is not None:
+            bucket["claims"] += int(claims)
+        rejected = (record.get("rejected_claims") or {}).get("count")
+        if rejected is not None:
+            bucket["rejected_claims"] += int(rejected)
+        for field in ("verified", "unverified", "verification_rejected"):
+            value = record.get(field)
+            if value is not None:
+                bucket[field] += int(value)
+        failed = record.get("failed_windows")
+        if failed is not None:
+            bucket["failed_windows"] += int(failed)
+        failures = record.get("failure_count")
+        if failures is not None:
+            bucket["failure_count"] += int(failures)
+    for bucket in buckets.values():
+        _finalise_context_bucket(bucket)
+    totals = _empty_context_bucket("all")
+    for bucket in buckets.values():
+        for key in _CONTEXT_SUM_KEYS:
+            totals[key] += bucket[key]
+    _finalise_context_bucket(totals)
+    return {
+        "document_count": len(documents),
+        "token_source": token_source,
+        "bucket_edges_tokens": {
+            label: {"lower": lower, "upper": upper} for label, lower, upper in CONTEXT_BUCKETS
+        },
+        "buckets": buckets,
+        "totals": totals,
+        "documents": documents,
+    }
+
+
 # --------------------------------------------------------------- phase-1 (crawl)
 
 
@@ -593,11 +1104,24 @@ def _read_events_or_synthesise(root: Path) -> list[dict[str, Any]]:
     return []
 
 
-def compute_run_stats(run_dir: str | Path) -> dict[str, Any]:
+def compute_run_stats(
+    run_dir: str | Path,
+    *,
+    document_context: Mapping[int, Mapping[str, Any]]
+    | Callable[..., Mapping[str, Any]]
+    | None = None,
+    token_counter: Callable[[str], int] | None = None,
+) -> dict[str, Any]:
     """Compute the complete per-run quality-stats report from durable stores.
 
     Pure and offline: reads ``events.ndjson``, ``raw/*.stdout.log`` and (when
     present) compute-metrics. A value never recorded is ``None`` (UNKNOWN).
+
+    ``document_context`` optionally supplies each document's INPUT context
+    (``content_type``, ``text``/``context_tokens``, ``pages``): a mapping keyed
+    by snapshot id (then document id) or a lazy callable. ``token_counter``
+    turns text into tokens when available; without it the char/4 estimate is
+    used and labelled ``token_source: estimated``.
     """
     root = Path(run_dir)
     if not root.is_dir():
@@ -616,6 +1140,13 @@ def compute_run_stats(run_dir: str | Path) -> dict[str, Any]:
     vram_peak = _vram_peak(events)
     crawl_insights = _crawl_insights(summaries)
     incidents = _build_incidents(run_id, root, summaries, not_cached, t3, unknown, failures)
+    context_failures = _aggregate_context_failures(
+        _per_document_records(
+            summaries,
+            document_context=document_context,
+            token_counter=token_counter,
+        )
+    )
 
     findings = {
         "not_cached": not_cached["count"] > 0,
@@ -636,6 +1167,7 @@ def compute_run_stats(run_dir: str | Path) -> dict[str, Any]:
         "vram_peak_mib": vram_peak,
         "crawl_insights": crawl_insights,
         "incidents": incidents,
+        "context_failures": context_failures,
         "findings": findings,
         "source": {
             "run_dir": str(root),
@@ -854,6 +1386,39 @@ def capture_standalone_run(
         return {}
 
 
+def _db_document_context(
+    database: Any,
+) -> Callable[..., Mapping[str, Any]] | None:
+    """Lazy per-snapshot INPUT context from the DB, or None without a database.
+
+    For one snapshot this is its ``content_type`` plus the text of its latest
+    extraction (the token footprint the extractor actually read). Looked up on
+    demand so a run dir without a DB mirror still computes everything else. A
+    failing lookup is surfaced per document (``context_source:
+    unavailable:<reason>``), never as 0 tokens.
+    """
+    if database is None:
+        return None
+    from fmd.db.repositories import ExtractionsRepo, SnapshotsRepo
+
+    snapshots = SnapshotsRepo(database)
+    extractions = ExtractionsRepo(database)
+
+    def lookup(*, snapshot_id: int | None, document_id: int | None) -> Mapping[str, Any]:
+        if snapshot_id is None:
+            return {}
+        context: dict[str, Any] = {}
+        snapshot = snapshots.get(int(snapshot_id))
+        if snapshot is not None and snapshot.content_type:
+            context["content_type"] = snapshot.content_type
+        rows = extractions.list_for_snapshot(int(snapshot_id))
+        if rows:
+            context["text"] = rows[-1].text
+        return context
+
+    return lookup
+
+
 def store_run_stats(
     run_dir: str | Path,
     stats: dict[str, Any] | None = None,
@@ -862,14 +1427,32 @@ def store_run_stats(
 ) -> dict[str, Any]:
     """Persist quality stats + incident artifacts; mirror to DB when supplied.
 
-    Writes ``<run_dir>/logs/quality-stats.json`` and one
+    Writes ``<run_dir>/logs/quality-stats.json``, the per-document
+    ``<run_dir>/logs/context-failures.jsonl`` and one
     ``<run_dir>/incidents/<incident_id>.json`` per incident (always), then upserts
-    a ``pipeline_run_quality`` row when ``database`` is given. Returns the stats.
+    a ``pipeline_run_quality`` row when ``database`` is given. With a database the
+    per-document INPUT context (content type, extraction text for token counting)
+    is looked up on demand. Returns the stats.
     """
     root = Path(run_dir)
-    report = stats if stats is not None else compute_run_stats(root)
+    if stats is not None:
+        report = stats
+    else:
+        report = compute_run_stats(
+            root,
+            document_context=_db_document_context(database),
+            token_counter=_served_gguf_token_counter(),
+        )
 
     _atomic_write_json(root / LOGS_DIRNAME / QUALITY_STATS_FILENAME, report)
+
+    context_documents = (report.get("context_failures") or {}).get("documents") or []
+    _atomic_write_text(
+        root / LOGS_DIRNAME / CONTEXT_FAILURES_FILENAME,
+        "".join(
+            json.dumps(record, sort_keys=True, default=str) + "\n" for record in context_documents
+        ),
+    )
 
     incidents_dir = root / INCIDENTS_DIRNAME
     for incident in report.get("incidents") or []:
@@ -917,6 +1500,9 @@ def load_incidents(run_dir: str | Path) -> list[dict[str, Any]]:
 
 __all__ = [
     "CACHED_TIERS",
+    "CONTEXT_BUCKETS",
+    "CONTEXT_FAILURES_FILENAME",
+    "DEFAULT_CHARS_PER_TOKEN",
     "INCIDENTS_DIRNAME",
     "LOGS_DIRNAME",
     "QUALITY_STATS_FILENAME",
@@ -924,6 +1510,7 @@ __all__ = [
     "SCHEMA_VERSION",
     "SUMMARY_FILENAME",
     "TIER_ORDER",
+    "UNKNOWN_CONTEXT_BUCKET",
     "UNKNOWN_OUTCOMES",
     "LogsManagerError",
     "capture_standalone_run",

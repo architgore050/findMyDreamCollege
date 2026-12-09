@@ -306,6 +306,7 @@ class Extractor:
                 "snapshot_id": snapshot.id,
                 "document_id": snapshot.document_id,
                 "url": getattr(document, "url", None),
+                "content_type": getattr(snapshot, "content_type", None),
                 "outcome": "extracted",
                 "extraction_id": result.extraction_id,
                 "family": target.family,
@@ -313,6 +314,11 @@ class Extractor:
                 "claims": len(result.claims),
                 "rejected": rejected,
             }
+            if result.doc is not None:
+                # INPUT footprint the extractor actually read: the logs manager
+                # turns it into per-document context tokens (char/4 estimate
+                # unless a served tokenizer measures the stored text).
+                entry["input_chars"] = len(result.doc.text)
             if unknown is not None:
                 entry["unknown"] = unknown
             if isinstance(acquire, dict):

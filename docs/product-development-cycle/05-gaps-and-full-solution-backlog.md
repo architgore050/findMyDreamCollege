@@ -147,6 +147,24 @@ before `run.end`. These are the deliberate limits, recorded per AGENTS.md:
 | D22.4 | T3 was previously mislabeled `skipped`/`already_extracted` | The skipped branch predated the T3 review path; `result.needs_review`/`result.review` were unread | `extract` now records `outcome: t3` + `t3_reason:<anomaly>` and emits no claims |
 | D22.5 | Quality stats are written best-effort and never mask the run verdict | Observability must not fail a healthy run (cleanup/metrics are best-effort) | A store failure emits a `quality.stats status=error` event; the run result is unchanged |
 
+### Context size vs extraction failures (2026-12-09)
+
+`quality-stats.json` schema 2 adds a `context_failures` block: one record per
+document (document/snapshot id, content type, pages, context tokens with an
+explicit `token_source: measured|estimated`, windows, UNKNOWN values, rejected
+claims by reason, abstain and T3 flags by reason, verified/unverified/
+verification-rejected, and failures/claims per 1k tokens) plus an aggregate per
+context-size bucket (`<8k`, `8-32k`, `32-64k`, `64-128k`, `128k+`, `unknown`).
+It is written to `<run_dir>/logs/quality-stats.json` and
+`<run_dir>/logs/context-failures.jsonl`, mirrored in `pipeline_run_quality`, and
+rendered by `fmd pipeline insights`. Why: a document count ("94% of docs fit
+64k") is not a value count; annual-report-sized documents may hold most of the
+extraction value and most of the failures.
+
+| ID | Deviation / limit | Why | Notes |
+|---|---|---|---|
+| D22.6 | `token_source` is `measured` only when the served GGUF tokenizer is available on CPU (`FMD_TOKENIZER_GGUF`/`FMD_VLLM_MODEL` + `llama_cpp`); otherwise `estimated` (chars/4) or UNKNOWN | Token-accurate counting must not fabricate precision, and counting tokens must never start a GPU job | `context_source` records where the footprint came from (`run_dir.input_chars`, `document_context.text`, `document_context.context_tokens`, `unavailable:<reason>`) |
+
 ## 8. Parse-cache scope (wave v1-w3, 2026-11-21)
 
 | ID | Gap | Why | Pri | Notes |

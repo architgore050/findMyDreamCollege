@@ -92,6 +92,7 @@ class AcquisitionItem:
             "document_id": self.document_id,
             "url": self.url,
             "sha256": self.sha256,
+            "content_type": self.content_type,
             "cache_hit": self.cache_hit,
             "pages": self.pages,
         }

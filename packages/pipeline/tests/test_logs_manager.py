@@ -434,3 +434,275 @@ def test_insights_reads_captured_extract_batched_dir(tmp_path: Path):
     assert quality["not_cached"]["by_reason"] == {"tier_uncached": 1}
     text = render_insights(report)
     assert "not_cached=1" in text
+
+
+# ---------------------------------- context size vs extraction failures
+
+
+def _write_extract_run(run_dir: Path, outcomes: list[dict[str, Any]]) -> None:
+    """A minimal captured extract run dir with the given per-document outcomes."""
+    summary = {
+        "run_id": "context-run",
+        "stage": "extract",
+        "started_at": "2026-12-09T00:00:00+00:00",
+        "finished_at": "2026-12-09T00:01:00+00:00",
+        "duration_ms": 60000,
+        "dry_run": False,
+        "ok": True,
+        "counts": {"extracted": sum(1 for o in outcomes if o.get("outcome") == "extracted")},
+        "failures": [],
+        "outcomes": outcomes,
+        "metadata": {},
+    }
+    raw = run_dir / "raw"
+    raw.mkdir(parents=True, exist_ok=True)
+    (raw / "01-extract.stdout.log").write_text(json.dumps(summary), encoding="utf-8")
+
+
+def test_context_failures_per_document_record():
+    stats = compute_run_stats(FIXTURE_QUALITY)
+    context = stats["context_failures"]
+    # 4 acquire docs + 3 extract docs, one snapshot (101) seen by both stages.
+    assert context["document_count"] == 6
+    # None of the fixture outcomes records an input footprint: UNKNOWN, never 0.
+    assert context["token_source"] == {"measured": 0, "estimated": 0, "unknown": 6}
+    document = next(d for d in context["documents"] if d["snapshot_id"] == 101)
+    assert document["document_id"] == 1
+    assert document["pages"] == 3
+    assert document["claims"] == 3
+    assert document["unknown_count"] == 2
+    assert document["windows"] == 1  # single-pass extraction
+    assert document["extracted"] is True
+    assert document["context_tokens"] is None
+    assert document["token_source"] is None
+    assert document["context_bucket"] == "unknown"
+    assert document["failures_per_1k_tokens"] is None  # no denominator, not 0
+    t3 = next(d for d in context["documents"] if d["snapshot_id"] == 105)
+    assert t3["t3_flags"] == {"count": 1, "by_reason": {"decoder_loop": 1}}
+    # A T3 anomaly reason is not a rejected claim.
+    assert t3["rejected_claims"]["count"] == 0
+    assert t3["document_failed"] is True
+    # Every record is persisted inside the quality report (and the JSONL below).
+    assert len(context["documents"]) == context["document_count"]
+
+
+def test_context_token_source_estimated_from_run_dir_chars(tmp_path: Path):
+    _write_extract_run(
+        tmp_path,
+        [
+            {
+                "snapshot_id": 1,
+                "document_id": 10,
+                "outcome": "extracted",
+                "claims": 2,
+                "rejected": 0,
+                "unknown": 1,
+                "input_chars": 4000,
+            }
+        ],
+    )
+    document = compute_run_stats(tmp_path)["context_failures"]["documents"][0]
+    assert document["context_tokens"] == 1000  # 4000 chars / 4
+    assert document["token_source"] == "estimated"
+    assert document["context_source"] == "run_dir.input_chars"
+    assert document["context_bucket"] == "<8k"
+
+
+def test_context_token_source_measured_with_tokenizer(tmp_path: Path):
+    _write_extract_run(
+        tmp_path,
+        [{"snapshot_id": 1, "document_id": 10, "outcome": "extracted", "claims": 1}],
+    )
+    stats = compute_run_stats(
+        tmp_path,
+        document_context={1: {"text": "x" * 4000, "content_type": "application/pdf"}},
+        token_counter=lambda text: 7,
+    )
+    document = stats["context_failures"]["documents"][0]
+    assert document["context_tokens"] == 7
+    assert document["token_source"] == "measured"
+    assert document["context_source"] == "document_context.text"
+    assert document["content_type"] == "application/pdf"
+
+
+def test_context_unknown_is_none_never_zero(tmp_path: Path):
+    _write_extract_run(
+        tmp_path,
+        [{"snapshot_id": 1, "document_id": 10, "outcome": "extracted", "claims": 1}],
+    )
+    stats = compute_run_stats(tmp_path)
+    document = stats["context_failures"]["documents"][0]
+    assert document["context_tokens"] is None
+    assert document["token_source"] is None
+    assert document["failures_per_1k_tokens"] is None
+    assert document["claims_per_1k_tokens"] is None
+    bucket = stats["context_failures"]["buckets"]["unknown"]
+    assert bucket["documents"] == 1
+    assert bucket["failures_per_1k_tokens"] is None
+
+
+def test_context_buckets_aggregate_by_context_size(tmp_path: Path):
+    _write_extract_run(
+        tmp_path,
+        [
+            {
+                "snapshot_id": 1,
+                "document_id": 10,
+                "outcome": "extracted",
+                "claims": 10,
+                "rejected": 2,
+                "reasons": ["quote_not_found", "quote_not_found"],
+                "unknown": 1,
+                "verified": 5,
+                "unverified": 2,
+                "verification_rejected": 1,
+                "input_chars": 4_000,  # 1k tokens
+            },
+            {
+                "snapshot_id": 2,
+                "document_id": 11,
+                "outcome": "extracted",
+                "claims": 4,
+                "rejected": 0,
+                "unknown": 0,
+                "input_chars": 40_000,  # 10k
+            },
+            {
+                "snapshot_id": 3,
+                "document_id": 12,
+                "outcome": "extracted",
+                "claims": 2,
+                "rejected": 1,
+                "reasons": ["unit_mismatch"],
+                "unknown": 0,
+                "input_chars": 200_000,  # 50k
+            },
+            {
+                "snapshot_id": 4,
+                "document_id": 13,
+                "outcome": "extracted",
+                "claims": 8,
+                "rejected": 0,
+                "unknown": 3,
+                "input_chars": 400_000,  # 100k
+            },
+            {
+                "snapshot_id": 5,
+                "document_id": 14,
+                "outcome": "extracted",
+                "claims": 30,
+                "rejected": 6,
+                "reasons": ["quote_not_found"] * 6,
+                "unknown": 5,
+                "input_chars": 800_000,  # 200k
+            },
+            {
+                "snapshot_id": 6,
+                "document_id": 15,
+                "outcome": "abstained",
+                "reason": "context_exceeded",
+            },
+        ],
+    )
+    context = compute_run_stats(tmp_path)["context_failures"]
+    buckets = context["buckets"]
+    assert buckets["<8k"]["documents"] == 1
+    assert buckets["8-32k"]["documents"] == 1
+    assert buckets["32-64k"]["documents"] == 1
+    assert buckets["64-128k"]["documents"] == 1
+    assert buckets["128k+"]["documents"] == 1
+    assert buckets["unknown"]["documents"] == 1
+
+    small = buckets["<8k"]
+    assert small["context_tokens"] == 1_000
+    assert small["mean_unknown"] == 1.0
+    assert small["rejection_rate"] == round(2 / 12, 3)
+    assert small["claims_per_doc"] == 10.0
+    assert small["verified_rate"] == round(5 / 8, 3)
+    # 2 rejected + 1 UNKNOWN over 1k tokens.
+    assert small["failures_per_1k_tokens"] == 3.0
+
+    largest = buckets["128k+"]
+    assert largest["documents_with_extraction"] == 1
+    assert largest["rejection_rate"] == round(6 / 36, 3)
+
+    # The unknown bucket keeps the abstained doc out of every rate it cannot feed.
+    unknown = buckets["unknown"]
+    assert unknown["claims_per_doc"] is None
+    assert unknown["rejection_rate"] is None
+    assert unknown["documents_with_extraction"] == 0
+
+
+def test_context_bucket_boundaries_are_half_open(tmp_path: Path):
+    _write_extract_run(
+        tmp_path,
+        [
+            {"snapshot_id": 1, "document_id": 10, "outcome": "extracted", "input_chars": 8_191 * 4},
+            {"snapshot_id": 2, "document_id": 11, "outcome": "extracted", "input_chars": 8_192 * 4},
+            {
+                "snapshot_id": 3,
+                "document_id": 12,
+                "outcome": "extracted",
+                "input_chars": 65_536 * 4,
+            },
+        ],
+    )
+    documents = {
+        d["snapshot_id"]: d for d in compute_run_stats(tmp_path)["context_failures"]["documents"]
+    }
+    assert documents[1]["context_bucket"] == "<8k"
+    assert documents[2]["context_bucket"] == "8-32k"  # lower edge is inclusive
+    assert documents[3]["context_bucket"] == "64-128k"  # exact 64k is not 32-64k
+
+
+def test_context_failures_rendered_in_insights(tmp_path: Path):
+    from fmd.orchestrate.logs_manager import capture_standalone_run
+
+    summary = {
+        "run_id": "context-render-run",
+        "stage": "extract",
+        "started_at": "2026-12-09T00:00:00+00:00",
+        "finished_at": "2026-12-09T00:01:00+00:00",
+        "duration_ms": 60000,
+        "dry_run": False,
+        "ok": True,
+        "counts": {"extracted": 1},
+        "failures": [],
+        "outcomes": [
+            {
+                "snapshot_id": 1,
+                "document_id": 10,
+                "outcome": "extracted",
+                "claims": 10,
+                "rejected": 2,
+                "reasons": ["quote_not_found", "quote_not_found"],
+                "unknown": 1,
+                "input_chars": 4_000,
+            }
+        ],
+        "metadata": {},
+    }
+    capture_standalone_run(tmp_path, summary)
+    report = analyse_run(tmp_path)
+    text = render_insights(report)
+    assert "context_failures: documents=1" in text
+    assert "measured=0 estimated=1 unknown=0" in text
+    assert "<8k: docs=1" in text
+    assert "failures/1k_tok=3.0" in text
+    # The same block is in the machine-readable report's quality payload.
+    assert report["quality"]["context_failures"]["buckets"]["<8k"]["documents"] == 1
+
+
+def test_context_failures_jsonl_persisted(tmp_path: Path):
+    import shutil
+
+    from fmd.orchestrate.logs_manager import CONTEXT_FAILURES_FILENAME
+
+    run_dir = tmp_path / "run"
+    shutil.copytree(FIXTURE_QUALITY, run_dir)
+    report = store_run_stats(run_dir)
+    lines = (run_dir / "logs" / CONTEXT_FAILURES_FILENAME).read_text(encoding="utf-8").splitlines()
+    assert len(lines) == report["context_failures"]["document_count"] == 6
+    first = json.loads(lines[0])
+    assert first["snapshot_id"] == 101
+    assert first["context_tokens"] is None

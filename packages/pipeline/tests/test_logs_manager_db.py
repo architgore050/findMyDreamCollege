@@ -148,3 +148,92 @@ def test_capture_standalone_run_persists_quality_row(pg_database, tmp_path: Path
     assert row.stats["tiers"] == {"T0": 1}
     assert len(row.incidents) == len(report["incidents"])
     assert row.computed_at is not None
+
+
+def test_store_run_stats_enriches_context_from_db(pg_database, tmp_path: Path) -> None:
+    """The DB supplies the INPUT context: content type + latest extraction text.
+
+    Without the DB the run dir has no text, so context tokens stay UNKNOWN; with
+    it the text is counted (char/4 here, since no GGUF tokenizer is installed)
+    and labelled ``estimated``.
+    """
+    import json
+    import math
+
+    from fmd.db.repositories import (
+        DocumentsRepo,
+        DocumentUpsert,
+        EntitiesRepo,
+        EntityCreate,
+        ExtractionCreate,
+        ExtractionsRepo,
+        SnapshotCreate,
+        SnapshotsRepo,
+    )
+
+    entity = EntitiesRepo(pg_database).create(
+        EntityCreate(kind="institution", canonical_name="Context DB Institute", country="IN")
+    )
+    document = DocumentsRepo(pg_database).upsert(
+        DocumentUpsert(
+            url="https://college.ac.in/annual-report.pdf",
+            domain="college.ac.in",
+            kind="report",
+            extraction_family="placement_report",
+            entity_id=entity.id,
+            plan_state="linked",
+            role="evidence",
+        )
+    )
+    snapshot = SnapshotsRepo(pg_database).create(
+        SnapshotCreate(
+            document_id=document.id,
+            sha256="ab" * 32,
+            bytes_path="objects/ab/" + "ab" * 32,
+            content_type="application/pdf",
+        )
+    )
+    text = "annual report evidence " * 100
+    ExtractionsRepo(pg_database).create(
+        ExtractionCreate(snapshot_id=snapshot.id, tool="fmd.extract", text=text)
+    )
+
+    run_dir = tmp_path / "run"
+    (run_dir / "raw").mkdir(parents=True)
+    summary = {
+        "run_id": "context-db-run",
+        "stage": "extract",
+        "started_at": "2026-12-09T00:00:00+00:00",
+        "finished_at": "2026-12-09T00:01:00+00:00",
+        "duration_ms": 60000,
+        "dry_run": False,
+        "ok": True,
+        "counts": {"extracted": 1},
+        "failures": [],
+        "outcomes": [
+            {
+                "snapshot_id": snapshot.id,
+                "document_id": document.id,
+                "outcome": "extracted",
+                "claims": 1,
+                "rejected": 0,
+                "unknown": 0,
+            }
+        ],
+        "metadata": {},
+    }
+    (run_dir / "raw" / "01-extract.stdout.log").write_text(json.dumps(summary), encoding="utf-8")
+    (run_dir / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+
+    report = store_run_stats(run_dir, database=pg_database)
+
+    record = report["context_failures"]["documents"][0]
+    assert record["content_type"] == "application/pdf"
+    assert record["context_tokens"] == math.ceil(len(text) / 4)
+    assert record["token_source"] == "estimated"
+    assert record["context_source"] == "document_context.text"
+    row = PipelineRunQualityRepo(pg_database).get("context-db-run")
+    assert row is not None
+    assert row.stats["context_failures"]["documents"][0]["context_tokens"] == math.ceil(
+        len(text) / 4
+    )
