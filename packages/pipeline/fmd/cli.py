@@ -19,6 +19,7 @@ from typing import Any
 from fmd import __version__
 from fmd.config import ConfigError, load_registry
 from fmd.db import Database, DatabaseError, MigrationError, run_migrations
+from fmd.eval.ablation import ABLATION_ROLES
 from fmd.seed import SeedError, seed_database
 
 
@@ -513,6 +514,70 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=2,
         help="verdict-live: hard cap on free Firecrawl Local site maps per profile (default 2)",
+    )
+
+    ablation_parser = subparsers.add_parser(
+        "eval-ablation",
+        help="base-vs-candidate model ablation: resolve a profile swap, diff eval reports",
+    )
+    ablation_sub = ablation_parser.add_subparsers(dest="ablation_command", required=True)
+    ablation_resolve = ablation_sub.add_parser(
+        "resolve",
+        help="resolve exactly ONE ablated role and print the env swap it needs",
+    )
+    ablation_resolve.add_argument(
+        "--config",
+        default=None,
+        help="ablation config (default: <config-dir>/ablation.yaml)",
+    )
+    ablation_resolve.add_argument("--base", required=True, help="baseline profile name")
+    ablation_resolve.add_argument("--candidate", required=True, help="candidate profile name")
+    ablation_resolve.add_argument(
+        "--role",
+        default=None,
+        choices=list(ABLATION_ROLES),
+        help="role to ablate (default: infer; exactly one role must differ)",
+    )
+    ablation_resolve.add_argument(
+        "--allow-prompt-change",
+        action="store_true",
+        help="permit base/candidate prompt_version to differ (a deliberate confound)",
+    )
+    ablation_resolve.add_argument(
+        "--format",
+        choices=["shell", "json"],
+        default="shell",
+        help="shell = shlex-quoted assignments for the driver to eval; json = full record",
+    )
+    ablation_diff = ablation_sub.add_parser(
+        "diff",
+        help="per-metric diff of two fmd eval JSON reports (per field and per family)",
+    )
+    ablation_diff.add_argument("--base", required=True, help="baseline eval report JSON")
+    ablation_diff.add_argument("--candidate", required=True, help="candidate eval report JSON")
+    ablation_diff.add_argument(
+        "--config",
+        default=None,
+        help="ablation config, used with --base-profile/--candidate-profile for labels",
+    )
+    ablation_diff.add_argument("--base-profile", default=None)
+    ablation_diff.add_argument("--candidate-profile", default=None)
+    ablation_diff.add_argument(
+        "--role",
+        default=None,
+        choices=list(ABLATION_ROLES),
+        help="role under test (default: inferred from the profiles when both are given)",
+    )
+    ablation_diff.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="print the diff payload as JSON instead of the table",
+    )
+    ablation_diff.add_argument(
+        "--report-out",
+        default=None,
+        help="write the diff payload here (created if missing)",
     )
 
     score_parser = subparsers.add_parser(
@@ -1710,6 +1775,85 @@ def _cmd_eval_pipeline(args: argparse.Namespace) -> int:
     for failure in failures:
         print(f"fmd eval: FAIL {failure}", file=sys.stderr)
     return 1 if failures else 0
+
+
+def _cmd_eval_ablation(args: argparse.Namespace) -> int:
+    """Model-ablation helper: resolve one profile swap, or diff two eval reports."""
+
+    from fmd.eval.ablation import (
+        AblationError,
+        diff_reports,
+        load_ablation_config,
+        load_report,
+        render_diff,
+        render_shell,
+        resolve_ablation,
+    )
+
+    command = getattr(args, "ablation_command", None)
+    try:
+        registry = load_registry(args.config_dir)
+        config_path = (
+            Path(args.config) if args.config else Path(registry.config_dir) / "ablation.yaml"
+        )
+        if command == "resolve":
+            config = load_ablation_config(config_path, models=registry.models)
+            selection = resolve_ablation(
+                config,
+                registry.models,
+                base=args.base,
+                candidate=args.candidate,
+                role=args.role,
+                allow_prompt_change=args.allow_prompt_change,
+            )
+            if args.format == "json":
+                print(json.dumps(selection.as_dict(), indent=2, sort_keys=True))
+            else:
+                print(render_shell(selection))
+            return 0
+        if command == "diff":
+            base_report = load_report(args.base)
+            candidate_report = load_report(args.candidate)
+            selection = None
+            if args.base_profile or args.candidate_profile:
+                if not (args.base_profile and args.candidate_profile):
+                    print(
+                        "fmd eval-ablation: --base-profile and --candidate-profile "
+                        "must be given together",
+                        file=sys.stderr,
+                    )
+                    return 2
+                config = load_ablation_config(config_path, models=registry.models)
+                selection = resolve_ablation(
+                    config,
+                    registry.models,
+                    base=args.base_profile,
+                    candidate=args.candidate_profile,
+                    role=args.role,
+                    # The prompt check is a pre-run guard; the reports already exist.
+                    allow_prompt_change=True,
+                )
+            diff = diff_reports(base_report, candidate_report)
+            payload = diff.as_dict(selection=selection)
+            if args.report_out:
+                target = Path(args.report_out)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(
+                    json.dumps(payload, indent=2, sort_keys=True) + "\n",
+                    encoding="utf-8",
+                )
+            if args.as_json:
+                print(json.dumps(payload, indent=2, sort_keys=True))
+            else:
+                print(render_diff(diff, role=selection.role if selection else args.role))
+                if args.report_out:
+                    print(f"  report: {args.report_out}")
+            return 0
+    except (AblationError, ConfigError) as exc:
+        print(f"fmd eval-ablation: {exc}", file=sys.stderr)
+        return 1
+    print(f"fmd eval-ablation: unknown subcommand {command!r}", file=sys.stderr)
+    return 2
 
 
 def _eval_report_target(args: argparse.Namespace, stream: str) -> Path | None:
@@ -3276,6 +3420,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_failures(args)
         if args.command == "eval":
             return _cmd_eval(args)
+        if args.command == "eval-ablation":
+            return _cmd_eval_ablation(args)
         if args.command == "llm":
             command = getattr(args, "llm_command", None)
             if command in {"doctor", "ping"}:

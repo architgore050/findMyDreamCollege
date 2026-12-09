@@ -254,6 +254,65 @@ metric that moves while the hash is unchanged (and versions did not change) is
 flagged `unexplained`; a changed hash is labelled `claims_diff`. Reports are
 JSON so consecutive runs diff cleanly.
 
+## Model ablation harness
+
+Which model actually needs to be bigger is decided by **ablation**, not vibes:
+run the same golden set under two named profiles that differ in exactly ONE
+model role, then diff the reports metric by metric. The harness is offline (the
+mock/replay provider works); it never starts a model server or a GPU job. A real
+model run is a separate operator action.
+
+**Config.** `config/ablation.yaml` maps each role to the router profile it
+switches (`extract -> bulk_extract`, `verify -> verify`, `nlp -> nlp_rubric`,
+`embed -> embed`) and declares named profiles. A profile is an overlay: it pins
+provider/model/revision/prompt_version per role, and the two profiles of one
+ablation must pin the same role set so an unlisted role cannot leak in from the
+shell environment. `revision` is a free-form weights revision (quant tag, hub
+commit, served alias); `prompt_version` must match across the pair unless
+`--allow-prompt-change` is passed, because a prompt change confounds model
+quality.
+
+**Run.**
+
+```
+# what would run (no files written, no model touched)
+scripts/model_ablation.sh --base baseline --candidate mock --role extract --dry-run
+
+# offline harness check: both runs replay committed fixtures, so the diff must be flat
+scripts/model_ablation.sh --base baseline --candidate mock --role extract
+
+# a real operator run, with extra fmd eval flags after `--`
+scripts/model_ablation.sh --base baseline --candidate candidate-extract \
+  --role extract -- --verify-fixtures packages/pipeline/tests/fixtures/verify/<case>
+```
+
+`base-<role>.json`, `candidate-<role>.json` and `diff-<role>.json` land under
+`/tmp/opencode/model-ablation/<utc-stamp>/` (or `--out-dir`). The driver applies
+the profile's `provider_env`/`model_env` from `models.yaml` to each `fmd eval`
+invocation, then calls `fmd eval-ablation diff`. The diff table lists every
+overall metric (`precision`, `recall`, `f1`, `value_accuracy`,
+`unit_normalisation_accuracy`, `abstention_*`, provenance coverage, rejection,
+interval) with base/candidate/delta/status, plus moved per-field rows (aggregated
+from `extraction.per_field`) and per-family rows (aggregated from canaries that
+record a `family`). `--json` has every row.
+
+**Harness-limited vs model-limited.** A flat diff has two very different
+meanings:
+
+- **Harness-limited** -- the eval stream never consults the model for that role.
+  The golden extraction eval replays recorded guided JSON, and `nlp`/`embed` are
+  not on that path. Swapping the profile changes nothing, and that says nothing
+  about the model. The diff prints this explicitly.
+- **Model-limited** -- the stream does route through the model (the verifier via
+  `--verify-fixtures`, live extraction/verdict streams) and the field still does
+  not move. Then the case set is genuinely too easy to separate the profiles, or
+  the two models agree there. Check the routed call count (e.g.
+  `verification.calls`) before believing equivalence.
+
+A moving metric is candidate evidence that the model matters for that field, not
+proof: inspect the per-field rows and confirm prompt/fixtures were held equal. A
+flat diff is never "the model is good enough".
+
 ## What this proves
 
 - Every claim the harness publishes from the committed fixtures has a quote that

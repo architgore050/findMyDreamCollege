@@ -1,0 +1,128 @@
+{
+  "schema_version": 1,
+  "versions": {"scorer_version": "1.0.0", "weights_version": "1.0.0"},
+  "extraction": {
+    "evaluated": 4,
+    "true_positives": 3,
+    "false_positives": 1,
+    "false_negatives": 0,
+    "precision": 0.75,
+    "recall": 1.0,
+    "f1": 0.857143,
+    "value_accuracy": 1.0,
+    "unit_normalisation_accuracy": 1.0,
+    "unit_checks": 3,
+    "abstention_rate": 0.0,
+    "abstention_correctness": null,
+    "abstentions": 0,
+    "correct_abstentions": 0,
+    "row_context_rows": 1,
+    "row_attribution_checks": 0,
+    "row_attribution_correct": 0,
+    "row_attribution_accuracy": null,
+    "wrong_attributions": 0,
+    "per_field": [
+      {
+        "field": "placement.rate",
+        "status": "verified",
+        "expectation": "value",
+        "exact": true,
+        "value_ok": true,
+        "unit_ok": true,
+        "abstained": false,
+        "abstention_correct": false,
+        "wrong_attribution": false
+      },
+      {
+        "field": "placement.rate",
+        "status": "verified",
+        "expectation": "value",
+        "exact": true,
+        "value_ok": true,
+        "unit_ok": true,
+        "abstained": false,
+        "abstention_correct": false,
+        "wrong_attribution": false
+      },
+      {
+        "field": "salary.median",
+        "status": "verified",
+        "expectation": "value",
+        "exact": true,
+        "value_ok": true,
+        "unit_ok": true,
+        "abstained": false,
+        "abstention_correct": false,
+        "wrong_attribution": false
+      },
+      {
+        "field": "salary.highest_package",
+        "status": "verified",
+        "expectation": "abstain",
+        "exact": false,
+        "value_ok": false,
+        "unit_ok": true,
+        "abstained": true,
+        "abstention_correct": true,
+        "wrong_attribution": false
+      },
+      {
+        "field": "fee.tuition",
+        "status": "unverified",
+        "expectation": "value",
+        "exact": false,
+        "value_ok": false,
+        "unit_ok": false,
+        "abstained": true,
+        "abstention_correct": false,
+        "wrong_attribution": false
+      }
+    ]
+  },
+  "rejection": {
+    "expected_rejects": 0,
+    "true_positives": 0,
+    "false_positives": 0,
+    "false_negatives": 0,
+    "precision": null,
+    "recall": null,
+    "f1": null
+  },
+  "provenance": {
+    "coverage": 1.0,
+    "total": 4,
+    "resolved": 4,
+    "modelled_excluded": 0
+  },
+  "interval_coverage": {"n": 0, "inside": 0, "coverage": null},
+  "canaries": {
+    "entry-a": {
+      "measured": true,
+      "family": "placement_report",
+      "extraction": {
+        "evaluated": 3,
+        "true_positives": 2,
+        "false_positives": 1,
+        "false_negatives": 0,
+        "abstentions": 0,
+        "wrong_attributions": 0
+      }
+    },
+    "entry-b": {
+      "measured": true,
+      "family": "placement_report",
+      "extraction": {
+        "evaluated": 1,
+        "true_positives": 1,
+        "false_positives": 0,
+        "false_negatives": 0,
+        "abstentions": 0,
+        "wrong_attributions": 0
+      }
+    }
+  },
+  "gates": {
+    "provenance_coverage": {"threshold": 1.0, "value": 1.0, "passed": true}
+  },
+  "ok": true
+}

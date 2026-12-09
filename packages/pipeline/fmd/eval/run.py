@@ -211,6 +211,7 @@ def run_evaluation(
         if not entry.family:
             canaries[entry.id] = {
                 "measured": False,
+                "family": entry.family,
                 "reason": "not an extraction fixture",
             }
             continue
@@ -232,6 +233,7 @@ def run_evaluation(
         entry_metrics["claims_hash"] = claims_hash(claims)
         canaries[entry.id] = {
             "measured": True,
+            "family": entry.family,
             "claims": len(claims),
             "claims_hash": entry_metrics.pop("claims_hash"),
             "extraction": entry_metrics,
