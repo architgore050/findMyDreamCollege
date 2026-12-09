@@ -33,6 +33,28 @@ Contract with the pipeline
 * Window planning is pure and deterministic — no clock, no network, no model —
   because resume depends on reproducing the same windows across runs.
 
+Structural windowing (``extract.window.strategy: structural``)
+--------------------------------------------------------------
+The default ``fixed`` strategy steps a character budget with overlap, so a
+long document re-reads the same text at every cut and can cut a table between
+its header and its rows. ``structural`` instead packs whole structural units
+(sections from the outline, table blocks with their header and caption) into
+one window, cuts at section starts, and overlaps only when a single section is
+larger than the budget (the overlap stays inside that section). Every window
+is still a verbatim slice of the canonical text, so span resolution is
+unchanged. ``extract.window.max_window_chars`` is the hard guard: no window
+body exceeds it, and a protected table larger than the guard is split only at
+line boundaries with the split counted in the plan (never silent).
+
+Claim dedupe (``extract.dedupe.similarity``)
+-------------------------------------------
+Exact keys (span, then predicate+value+location) always merge. When the
+configured similarity is below 1.0, two claims with the same predicate and the
+same location (table row, row label, context quote or section identity) also
+merge when their normalised values are at least that similar. This only
+removes duplicate claims: span resolution and publication matching stay
+verbatim and are untouched by this setting.
+
 Failure codes owned here: ``context_exceeded`` (a sizing fault, before or at
 call time), ``chunk_failed:<n>`` (window ``n`` failed; ``n`` is the 1-based
 window ordinal) and ``chunk_budget_exhausted`` (the per-document window cap
@@ -44,6 +66,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from typing import Any
 
 from fmd.extract.validate import canonicalise
@@ -68,6 +91,18 @@ OVERFLOW_SIGNATURES = (
     "too many input tokens",
     "prompt is too long",
 )
+
+#: Closed set of window-planning strategies (``extract.window.strategy``).
+#: ``fixed`` is the W4 behaviour: a character budget stepped with overlap.
+#: ``structural`` packs whole sections/table blocks and only overlaps inside an
+#: oversized section.
+WINDOW_STRATEGIES = ("fixed", "structural")
+
+#: Default near-duplicate threshold for claim dedupe
+#: (``extract.dedupe.similarity``). 1.0 means exact keys only; 0.95 merges
+#: only values that differ by a character or two under the same predicate and
+#: the same row/section identity.
+DEFAULT_DEDUPE_SIMILARITY = 0.95
 
 
 class ContextExceeded(RuntimeError):
@@ -161,20 +196,59 @@ class ChunkingConfig:
     overlap_tokens: int = 1024
     min_window_chars: int = 2000
     max_windows_per_document: int = 24
+    #: ``fixed`` (W4 behaviour) or ``structural`` (pack whole sections/table
+    #: blocks). Default fixed: switching is an explicit operator choice.
+    window_strategy: str = "fixed"
+    #: Hard guard on one window body (including overlap). ``None`` = the
+    #: budget-derived ``window_chars``; a smaller value tightens every window.
+    max_window_chars: int | None = None
+    #: Near-duplicate threshold for claim dedupe. 1.0 = exact keys only;
+    #: below 1.0 claims with the same predicate and location merge when their
+    #: normalised values are at least this similar.
+    dedupe_similarity: float = DEFAULT_DEDUPE_SIMILARITY
+
+    def __post_init__(self) -> None:
+        strategy = str(self.window_strategy).strip().lower()
+        if strategy not in WINDOW_STRATEGIES:
+            raise ValueError(
+                f"unknown extract.window.strategy {self.window_strategy!r}; "
+                f"expected one of {', '.join(WINDOW_STRATEGIES)}"
+            )
+        object.__setattr__(self, "window_strategy", strategy)
+        if self.max_window_chars is not None and int(self.max_window_chars) < 1:
+            raise ValueError("extract.window.max_window_chars must be >= 1 when set")
+        similarity = float(self.dedupe_similarity)
+        if not 0.0 <= similarity <= 1.0:
+            raise ValueError("extract.dedupe.similarity must be between 0 and 1")
+        object.__setattr__(self, "dedupe_similarity", similarity)
 
     @classmethod
     def from_models(cls, models: Any, profile: Any = None) -> ChunkingConfig:
-        """Read ``models.chunking`` (registry extra) with profile-aware defaults.
+        """Read the extract-phase window/dedupe settings plus the chunk budget.
 
-        ``context_tokens`` prefers the chunking block (an operator may budget
-        below the served ceiling), falls back to the profile's declared
-        ceiling, then to 65536. ``output_tokens`` prefers the chunking block,
-        then the profile's ``max_tokens``.
+        Budgets live in ``models.chunking`` (``config/models.yaml:chunking``).
+        ``extract.window.*``/``extract.dedupe.*`` are read from a top-level
+        ``extract`` block when present, else from nested ``window``/``dedupe``
+        blocks under ``chunking``, else from flat ``window_strategy``/
+        ``dedupe_similarity`` keys. ``context_tokens`` prefers the chunking
+        block (an operator may budget below the served ceiling), falls back to
+        the profile's declared ceiling, then to 65536. ``output_tokens``
+        prefers the chunking block, then the profile's ``max_tokens``.
         """
         raw = getattr(models, "chunking", None)
         raw = dict(raw) if isinstance(raw, Mapping) else {}
+        extract = getattr(models, "extract", None)
+        if isinstance(extract, Mapping):
+            extract = dict(extract)
+        elif extract is not None and hasattr(extract, "model_dump"):
+            extract = dict(extract.model_dump())
+        else:
+            extract = {}
+        window = _setting_block(extract, raw, "window")
+        dedupe = _setting_block(extract, raw, "dedupe")
         context = raw.get("context_tokens") or getattr(profile, "context_tokens", None) or 65536
         output = raw.get("output_tokens") or getattr(profile, "max_tokens", None) or 4096
+        max_window = window.get("max_window_chars", raw.get("max_window_chars"))
         return cls(
             enabled=bool(raw.get("enabled", True)),
             context_tokens=int(context),
@@ -184,6 +258,14 @@ class ChunkingConfig:
             overlap_tokens=int(raw.get("overlap_tokens", 1024)),
             min_window_chars=int(raw.get("min_window_chars", 2000)),
             max_windows_per_document=int(raw.get("max_windows_per_document", 24)),
+            window_strategy=str(window.get("strategy", raw.get("window_strategy", "fixed"))),
+            max_window_chars=int(max_window) if max_window is not None else None,
+            dedupe_similarity=float(
+                dedupe.get(
+                    "similarity",
+                    raw.get("dedupe_similarity", DEFAULT_DEDUPE_SIMILARITY),
+                )
+            ),
         )
 
     @property
@@ -201,9 +283,27 @@ class ChunkingConfig:
         """Characters duplicated between consecutive windows (~1 page)."""
         return max(0, round(self.overlap_tokens * self.chars_per_token))
 
+    @property
+    def guarded_window_chars(self) -> int:
+        """The effective per-window hard guard (``max_window_chars`` or budget)."""
+        if self.max_window_chars is None:
+            return self.window_chars
+        return max(1, min(self.window_chars, int(self.max_window_chars)))
+
     def fits(self, text: str) -> bool:
         """Can this text be extracted in the existing single pass?"""
         return len(text) <= self.window_chars
+
+
+def _setting_block(
+    extract: Mapping[str, Any], raw: Mapping[str, Any], name: str
+) -> Mapping[str, Any]:
+    """Nested ``extract.<name>`` wins over ``chunking.<name>``; else empty."""
+    for owner in (extract, raw):
+        block = owner.get(name)
+        if isinstance(block, Mapping):
+            return block
+    return {}
 
 
 # --------------------------------------------------------------------------- windows
@@ -245,6 +345,14 @@ class WindowPlan:
     pages_total: int
     pages_covered: int
     truncated: bool
+    #: ``fixed`` or ``structural`` (recorded in the extraction structure).
+    strategy: str = "fixed"
+    #: Cuts that landed exactly on a section start or a table edge (structural).
+    structural_cuts: int = 0
+    #: Protected table spans the planner kept whole (structural).
+    protected_spans: int = 0
+    #: Protected spans larger than the guard that had to be split (structural).
+    split_structures: int = 0
 
     @property
     def window_count(self) -> int:
@@ -344,8 +452,11 @@ def plan_windows(
     min_window_chars: int = 1,
     page_map: Sequence[Any] = (),
     section_starts: Sequence[int] = (),
+    strategy: str = "fixed",
+    max_window_chars: int | None = None,
+    protected_spans: Sequence[tuple[int, int]] = (),
 ) -> WindowPlan:
-    """Split canonical text into overlapping, boundary-aligned windows.
+    """Split canonical text into verbatim, boundary-aligned windows.
 
     Deterministic: the same text and parameters produce the same plan, which is
     what resume (skipping windows a prior run completed) relies on. Windows are
@@ -354,18 +465,60 @@ def plan_windows(
     — the caller must report ``chunk_budget_exhausted`` rather than continue
     silently.
 
-    ``section_starts`` (W8) are the outline's heading offsets: cuts prefer a
-    heading boundary inside the look-back zone, so a window starts where a
-    section starts whenever the budget allows. A section larger than the
-    budget splits inside it and every window covering it carries that
-    section's breadcrumb. Short documents never reach this function (they stay
-    single-pass).
+    ``section_starts`` (W8) are the outline's heading offsets. With the default
+    ``fixed`` strategy a cut merely prefers a heading boundary inside the
+    look-back zone; with ``structural`` the planner packs whole sections and
+    cuts at section starts, overlapping only inside a section that is larger
+    than the budget. ``protected_spans`` (table blocks with header and caption)
+    are never split by the structural strategy unless they exceed
+    ``max_window_chars``, in which case the split is counted on the plan.
+    Every window remains ``text[start:end]`` verbatim: strategy changes the
+    slicing, never the text.
 
     A tail shorter than ``min_window_chars`` is merged into the previous window
     instead of becoming a stub call, and the overlap is clamped to half a
     window so a misconfigured overlap can never make a window larger than the
     budget it was sized from.
     """
+    name = str(strategy).strip().lower()
+    if name not in WINDOW_STRATEGIES:
+        raise ValueError(
+            f"unknown window strategy {strategy!r}; expected one of {', '.join(WINDOW_STRATEGIES)}"
+        )
+    if name == "structural":
+        return _plan_structural_windows(
+            text,
+            window_chars=window_chars,
+            overlap_chars=overlap_chars,
+            max_windows=max_windows,
+            min_window_chars=min_window_chars,
+            page_map=page_map,
+            section_starts=section_starts,
+            max_window_chars=max_window_chars,
+            protected_spans=protected_spans,
+        )
+    return _plan_fixed_windows(
+        text,
+        window_chars=window_chars,
+        overlap_chars=overlap_chars,
+        max_windows=max_windows,
+        min_window_chars=min_window_chars,
+        page_map=page_map,
+        section_starts=section_starts,
+    )
+
+
+def _plan_fixed_windows(
+    text: str,
+    *,
+    window_chars: int,
+    overlap_chars: int,
+    max_windows: int,
+    min_window_chars: int,
+    page_map: Sequence[Any],
+    section_starts: Sequence[int],
+) -> WindowPlan:
+    """The W4 strategy: a character budget stepped with overlap (unchanged)."""
     total = len(text)
     limit = max(1, max_windows)
     window_chars = max(1, window_chars)
@@ -381,7 +534,11 @@ def plan_windows(
             start = 0 if not windows else max(0, prev_cut - zone)
             windows.append(
                 _window(
-                    text, len(windows) + 1, start=start, end=total, core_start=prev_cut,
+                    text,
+                    len(windows) + 1,
+                    start=start,
+                    end=total,
+                    core_start=prev_cut,
                     page_map=page_map,
                 )
             )
@@ -397,15 +554,20 @@ def plan_windows(
             start = 0 if not windows else max(0, prev_cut - zone)
             windows.append(
                 _window(
-                    text, len(windows) + 1, start=start, end=total, core_start=prev_cut,
+                    text,
+                    len(windows) + 1,
+                    start=start,
+                    end=total,
+                    core_start=prev_cut,
                     page_map=page_map,
                 )
             )
             break
         start = 0 if not windows else _start_at_line(text, max(0, prev_cut - zone), prev_cut)
         windows.append(
-            _window(text, len(windows) + 1, start=start, end=cut, core_start=prev_cut,
-                    page_map=page_map)
+            _window(
+                text, len(windows) + 1, start=start, end=cut, core_start=prev_cut, page_map=page_map
+            )
         )
         prev_cut = cut
         if len(windows) >= limit:
@@ -422,7 +584,266 @@ def plan_windows(
         pages_total=len(_pages_for(page_map, 0, max(total, 1))),
         pages_covered=len(core_pages),
         truncated=truncated,
+        strategy="fixed",
     )
+
+
+def _plan_structural_windows(
+    text: str,
+    *,
+    window_chars: int,
+    overlap_chars: int,
+    max_windows: int,
+    min_window_chars: int,
+    page_map: Sequence[Any],
+    section_starts: Sequence[int],
+    max_window_chars: int | None,
+    protected_spans: Sequence[tuple[int, int]],
+) -> WindowPlan:
+    """Pack whole structural units; overlap only inside an oversized section.
+
+    A unit is a section (from the outline) or a protected table span. The
+    planner walks forward, taking every whole unit that fits the guard, and
+    cuts at the next structural boundary. When one section alone exceeds the
+    guard it is split at a page/line boundary with the usual overlap; a table
+    forced past the guard is split at a row boundary and counted
+    (``split_structures``) so the guard case is visible, never silent.
+    """
+    total = len(text)
+    limit = max(1, max_windows)
+    budget = max(1, window_chars)
+    guard = budget if max_window_chars is None else max(1, min(budget, int(max_window_chars)))
+    zone = min(max(0, overlap_chars), guard // 2)
+    line_zone = max(1, min(guard, 2000))
+    minimum = max(1, min_window_chars)
+    headings = tuple(sorted({int(start) for start in section_starts if 0 < int(start) < total}))
+    protections = _merge_ranges(
+        (max(0, int(start)), min(total, int(end))) for start, end in protected_spans
+    )
+    windows: list[TextWindow] = []
+    prev_cut = 0
+    start = 0
+    truncated = False
+    structural_cuts = 0
+    split_structures = 0
+    while prev_cut < total:
+        # The guard bounds the whole window body, so the furthest a call may
+        # reach is measured from the window start (which may sit in the
+        # overlap), not from the core start.
+        target = min(total, start + guard)
+        if target >= total:
+            cut = total
+        else:
+            cut, kind = _structural_cut(
+                text,
+                prev_cut,
+                target,
+                headings,
+                protections,
+                minimum=minimum,
+                zone=zone,
+                line_zone=line_zone,
+            )
+            if kind == "table_split":
+                split_structures += 1
+        # Hard guard on the whole window body, overlap included.
+        if cut - start > guard:
+            cut = _cut_before(text, start + guard, page_zone=max(1, zone), line_zone=line_zone)
+            if cut <= start:
+                cut = start + guard
+            cut = min(cut, total)
+        if total - cut < minimum and total - start <= guard:
+            cut = total
+        if cut <= prev_cut:
+            cut = min(total, prev_cut + guard)
+        boundary = _is_structural_boundary(prev_cut, headings, protections)
+        windows.append(
+            _window(
+                text,
+                len(windows) + 1,
+                start=start,
+                end=cut,
+                core_start=prev_cut,
+                page_map=page_map,
+            )
+        )
+        if prev_cut > 0 and boundary:
+            structural_cuts += 1
+        prev_cut = cut
+        if prev_cut >= total:
+            break
+        if len(windows) >= limit:
+            truncated = True
+            break
+        start = (
+            prev_cut
+            if _is_structural_boundary(prev_cut, headings, protections)
+            else _start_at_line(text, max(0, prev_cut - zone), prev_cut)
+        )
+    core_pages: set[int] = set()
+    for window in windows:
+        core_pages.update(window.core_pages)
+    return WindowPlan(
+        windows=tuple(windows),
+        window_chars=guard,
+        overlap_chars=zone,
+        total_chars=total,
+        pages_total=len(_pages_for(page_map, 0, max(total, 1))),
+        pages_covered=len(core_pages),
+        truncated=truncated,
+        strategy="structural",
+        structural_cuts=structural_cuts,
+        protected_spans=len(protections),
+        split_structures=split_structures,
+    )
+
+
+def _structural_cut(
+    text: str,
+    start: int,
+    target: int,
+    headings: Sequence[int],
+    protections: Sequence[tuple[int, int]],
+    *,
+    minimum: int,
+    zone: int,
+    line_zone: int,
+) -> tuple[int, str]:
+    """The best cut in ``(start, target]``: latest whole section, then lines.
+
+    Returns ``(cut, kind)`` where kind is ``section`` (cut at a heading),
+    ``table`` (backed off to a table start), ``table_split`` (the window began
+    inside a table that crosses the guard), ``overlap`` (line/page boundary
+    inside a section) or ``budget`` (raw budget).
+    """
+    heading: int | None = None
+    for value in headings:
+        if value > target:
+            break
+        if value >= start + minimum:
+            heading = value
+    if heading is not None:
+        cut, kind = heading, "section"
+    else:
+        cut = _cut_before(text, target, page_zone=max(1, zone), line_zone=line_zone)
+        kind = "overlap"
+        if cut <= start:
+            cut, kind = target, "budget"
+    for atom_start, atom_end in protections:
+        if atom_end <= cut:
+            continue
+        if atom_start >= cut:
+            break
+        # The cut is strictly inside this protected table block.
+        if atom_start > start:
+            cut, kind = atom_start, "table"
+        else:
+            cut = _cut_before(text, target, page_zone=max(1, zone), line_zone=line_zone)
+            if cut <= start:
+                cut = target
+            kind = "table_split"
+        break
+    return cut, kind
+
+
+def _is_structural_boundary(
+    offset: int, headings: Sequence[int], protections: Sequence[tuple[int, int]]
+) -> bool:
+    """Is ``offset`` a section start or a table edge (so no overlap is needed)?"""
+    if offset <= 0:
+        return True
+    if offset in headings:
+        return True
+    return any(offset in (start, end) for start, end in protections)
+
+
+def table_spans(
+    text: str,
+    tables: Iterable[Any],
+    page_map: Sequence[Any] = (),
+) -> tuple[tuple[int, int], ...]:
+    """Locate printed table blocks in the canonical text.
+
+    Walks each table's non-empty cells in row-major order with ``str.find`` from
+    the previous table's end (bounded to the table's page when the page map
+    knows it), so a repeated cell value cannot anchor a later table to an
+    earlier one. The span starts at the caption when it is printed just before
+    the cells, and always covers whole lines. When the cells cannot be located
+    in order the table's page (when known) is protected instead; when neither
+    is possible the table is skipped rather than guessed. Over-protecting only
+    costs packing efficiency; under-protecting could split a table from its
+    header, so every ambiguous case resolves to the wider span.
+    """
+    total = len(text)
+    pages: dict[int, tuple[int, int]] = {}
+    for span in page_map or ():
+        page = getattr(span, "page", None)
+        span_start = getattr(span, "char_start", None)
+        span_end = getattr(span, "char_end", None)
+        if page is not None and isinstance(span_start, int) and isinstance(span_end, int):
+            pages[int(page)] = (span_start, span_end)
+    spans: list[tuple[int, int]] = []
+    cursor = 0
+    for table in tables or ():
+        rows = getattr(table, "rows", None) or ()
+        cells = [str(cell) for row in rows for cell in row if str(cell).strip()]
+        if not cells:
+            continue
+        page = getattr(table, "page", None)
+        low, high = pages.get(page, (cursor, total)) if page is not None else (cursor, total)
+        low = max(cursor, low)
+        high = min(total, high)
+        located = _ordered_cell_span(text, cells, low, high) if high > low else None
+        if located is None:
+            if page is not None and page in pages and pages[page][1] > max(cursor, pages[page][0]):
+                start, end = max(cursor, pages[page][0]), pages[page][1]
+            else:
+                continue
+        else:
+            start, end = located
+            caption = getattr(table, "caption", None)
+            if caption:
+                position = text.rfind(str(caption), low, start)
+                if position != -1:
+                    start = position
+        start = text.rfind("\n", 0, start) + 1
+        newline = text.find("\n", end)
+        end = total if newline == -1 else newline
+        if end > start:
+            spans.append((start, end))
+            cursor = end
+    return _merge_ranges(spans)
+
+
+def _ordered_cell_span(
+    text: str, cells: Sequence[str], low: int, high: int
+) -> tuple[int, int] | None:
+    """Span from the first to the last cell when all appear in order in [low, high)."""
+    position = low
+    start = -1
+    end = -1
+    for cell in cells:
+        found = text.find(cell, position, high)
+        if found == -1:
+            return None
+        if start < 0:
+            start = found
+        end = found + len(cell)
+        position = end
+    if start < 0 or end <= start:
+        return None
+    return start, end
+
+
+def _merge_ranges(ranges: Iterable[tuple[int, int]]) -> tuple[tuple[int, int], ...]:
+    """Sorted, non-overlapping union of ``(start, end)`` ranges."""
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(item for item in ranges if item[1] > item[0]):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return tuple(merged)
 
 
 def _window(
@@ -578,23 +999,85 @@ def claim_keys_record(claim: Any) -> dict[str, Any]:
     }
 
 
-def dedupe_claims(claims: Sequence[Any]) -> tuple[list[Any], int]:
+def _claim_location(claim: Any) -> tuple[Any, ...] | None:
+    """Predicate + location, without the value, for near-duplicate comparison.
+
+    Same shape as the location part of the context key: a claim can only be a
+    near-duplicate when it was attributed to the same table row, row label,
+    context quote or section identity. No location ⇒ never fuzzy-merged.
+    """
+    context = _row_context(getattr(claim, "qualifier", None))
+    if context is None:
+        return None
+    return (str(claim.predicate), *context)
+
+
+def _claim_value_text(claim: Any) -> str:
+    return _normalised_value(getattr(claim, "value", None))
+
+
+def _value_similarity(left: str, right: str) -> float:
+    """Deterministic [0, 1] ratio between two normalised value strings."""
+    if left == right:
+        return 1.0
+    if not left or not right:
+        return 0.0
+    return SequenceMatcher(None, left, right, autojunk=False).ratio()
+
+
+def _checked_similarity(similarity: float) -> float:
+    value = float(similarity)
+    if not 0.0 <= value <= 1.0:
+        raise ValueError("dedupe similarity must be between 0 and 1")
+    return value
+
+
+def _prior_locations(contexts: Iterable[Any]) -> dict[tuple[Any, ...], list[str]]:
+    """Prior context keys grouped by predicate+location, keeping their values."""
+    by_location: dict[tuple[Any, ...], list[str]] = {}
+    for key in contexts:
+        if not isinstance(key, tuple) or len(key) < 2:
+            continue
+        by_location.setdefault((key[0], *key[2:]), []).append(str(key[1]))
+    return by_location
+
+
+def dedupe_claims(claims: Sequence[Any], *, similarity: float = 1.0) -> tuple[list[Any], int]:
     """Merge duplicate claims from overlapping windows; keep the strongest copy.
+
+    Exact keys always merge: the same span, or the same predicate + normalised
+    value + location. When ``similarity`` is below 1.0, a claim also merges with
+    one that shares its predicate and location but whose normalised value is at
+    least that similar (``extract.dedupe.similarity``). This is claim dedupe
+    only: the published claim keeps its own verbatim quote and span.
 
     A later duplicate never inserts a new row: it either replaces the incumbent
     (strictly higher confidence — a window with more context resolved the same
     fact better) or is dropped. Order is first appearance, so output is
     deterministic for the same input. Returns ``(claims, dropped_count)``.
     """
+    threshold = _checked_similarity(similarity)
     kept: list[Any] = []
     by_span: dict[tuple[Any, ...], int] = {}
     by_context: dict[tuple[Any, ...], int] = {}
+    by_location: dict[tuple[Any, ...], list[int]] = {}
     dropped = 0
     for claim in claims:
         span_key, context_key = claim_dedupe_keys(claim)
+        location = _claim_location(claim)
         match = by_span.get(span_key)
         if match is None and context_key is not None:
             match = by_context.get(context_key)
+        if match is None and threshold < 1.0 and location is not None:
+            value = _claim_value_text(claim)
+            match = next(
+                (
+                    index
+                    for index in by_location.get(location, ())
+                    if _value_similarity(value, _claim_value_text(kept[index])) >= threshold
+                ),
+                None,
+            )
         if match is not None:
             dropped += 1
             incumbent = kept[match]
@@ -604,9 +1087,12 @@ def dedupe_claims(claims: Sequence[Any]) -> tuple[list[Any], int]:
                 kept[match] = claim
             continue
         kept.append(claim)
-        by_span[span_key] = len(kept) - 1
+        index = len(kept) - 1
+        by_span[span_key] = index
         if context_key is not None:
-            by_context.setdefault(context_key, len(kept) - 1)
+            by_context.setdefault(context_key, index)
+        if location is not None:
+            by_location.setdefault(location, []).append(index)
     return kept, dropped
 
 
@@ -625,20 +1111,33 @@ def known_claim_keys(records: Iterable[Mapping[str, Any]]) -> tuple[set, set]:
 
 
 def filter_known_claims(
-    claims: Sequence[Any], known: tuple[set, set]
+    claims: Sequence[Any], known: tuple[set, set], *, similarity: float = 1.0
 ) -> tuple[list[Any], int]:
     """Drop claims a prior run already stored (resume must not double-emit).
 
     A retried window overlaps its completed neighbours, so the model may return
     the same fact again. Facts already recorded under a completed window's
-    extraction are excluded here instead of being written a second time.
+    extraction are excluded here instead of being written a second time. With
+    ``similarity`` below 1.0 a claim is also dropped when a stored claim shares
+    its predicate and location and carries a sufficiently similar value.
     """
+    threshold = _checked_similarity(similarity)
     spans, contexts = known
+    prior = _prior_locations(contexts) if threshold < 1.0 else {}
     kept: list[Any] = []
     dropped = 0
     for claim in claims:
         span_key, context_key = claim_dedupe_keys(claim)
-        if span_key in spans or (context_key is not None and context_key in contexts):
+        duplicate = span_key in spans or (context_key is not None and context_key in contexts)
+        if not duplicate and threshold < 1.0:
+            location = _claim_location(claim)
+            if location is not None:
+                value = _claim_value_text(claim)
+                duplicate = any(
+                    _value_similarity(value, prior_value) >= threshold
+                    for prior_value in prior.get(location, ())
+                )
+        if duplicate:
             dropped += 1
             continue
         kept.append(claim)
@@ -649,6 +1148,8 @@ __all__ = [
     "CHUNK_BUDGET_EXHAUSTED",
     "CHUNK_FAILED_PREFIX",
     "CONTEXT_EXCEEDED",
+    "DEFAULT_DEDUPE_SIMILARITY",
+    "WINDOW_STRATEGIES",
     "ChunkResume",
     "ChunkedExtractError",
     "ChunkingConfig",
@@ -667,5 +1168,6 @@ __all__ = [
     "known_claim_keys",
     "plan_windows",
     "shift_outcome",
+    "table_spans",
     "to_absolute_offsets",
 ]
