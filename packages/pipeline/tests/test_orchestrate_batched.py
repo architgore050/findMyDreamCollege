@@ -1,5 +1,5 @@
 """W10 batched orchestrator: page-based batch sizing, injected server control,
-failure isolation, resume and degraded mode — all offline.
+failure isolation, resume and hard server-control failures — all offline.
 
 The "model server" is a fake controller recording its call sequence; the "LLM"
 is a stub router; conversions run through injected fake T0/T1 callables whose
@@ -639,32 +639,55 @@ def test_resume_skips_completed_documents(tmp_path) -> None:
     assert second.counts["cycles"] == 0  # nothing left in the queue
 
 
-def test_degraded_mode_falls_back_to_cpu_inline(tmp_path, monkeypatch) -> None:
-    """``FMD_SERVER_CONTROL=off``: CPU acquisition + inline extraction, said
-    out loud in the summary — the run still happens."""
+def test_server_control_off_is_a_hard_error(tmp_path, monkeypatch) -> None:
+    """``FMD_SERVER_CONTROL=off`` was removed: the run fails, it never degrades."""
     registry = _registry()
     harness = BatchedHarness(tmp_path, registry, batch_pages=100)
     harness.add_document("https://college.ac.in/a.pdf", "a", 3)
     monkeypatch.setenv("FMD_SERVER_CONTROL", "off")
 
-    summary = harness.runner.run(limit=5)
+    with pytest.raises(ServerControlError, match="no longer supported"):
+        harness.runner.run(limit=5)
 
-    assert summary.metadata["server_control"] == "degraded"
-    assert summary.counts["extracted"] == 1
-    assert summary.failed is False
-    # No server control was attempted (the conversion ran inline on CPU).
+    # Nothing converted or extracted on the way to the failure.
+    assert harness.t1.calls == []
     assert not {"stop", "start", "wait_ready"} & set(harness.controller.events)
 
 
-def test_degraded_mode_dry_run_plans_without_server(tmp_path, monkeypatch) -> None:
+def test_server_control_off_is_a_hard_error_for_dry_run(tmp_path, monkeypatch) -> None:
     registry = _registry()
     harness = BatchedHarness(tmp_path, registry, batch_pages=100)
     harness.add_document("https://college.ac.in/a.pdf", "a", 3)
     monkeypatch.setenv("FMD_SERVER_CONTROL", "off")
 
+    with pytest.raises(ServerControlError, match="no longer supported"):
+        harness.runner.run(limit=5, dry_run=True)
+
+    assert harness.controller.events == []
+
+
+def test_missing_controller_is_a_hard_error(tmp_path) -> None:
+    registry = _registry()
+    harness = BatchedHarness(tmp_path, registry, batch_pages=100)
+    harness.add_document("https://college.ac.in/a.pdf", "a", 3)
+    harness.runner.controller = None
+
+    with pytest.raises(ServerControlError, match="server controller"):
+        harness.runner.run(limit=5)
+
+    assert harness.t1.calls == []
+
+
+def test_dry_run_without_controller_still_plans(tmp_path) -> None:
+    """A dry run never touches the server, so it needs no controller."""
+    registry = _registry()
+    harness = BatchedHarness(tmp_path, registry, batch_pages=100)
+    harness.add_document("https://college.ac.in/a.pdf", "a", 3)
+    harness.runner.controller = None
+
     summary = harness.runner.run(limit=5, dry_run=True)
 
-    assert summary.metadata["server_control"] == "degraded"
+    assert summary.metadata["server_control"] == "none"
     assert summary.counts["planned"] == 1
     assert harness.controller.events == []
 

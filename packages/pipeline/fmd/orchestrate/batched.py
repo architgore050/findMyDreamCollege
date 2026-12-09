@@ -30,9 +30,9 @@ automatic phased route drive the identical stop → acquire → restart window.
 Every exit path — conversion failure, LLM failure, SIGINT, a start failure —
 leaves the server **stopped** (try/finally) unless ``keep_server`` is set.
 
-Degraded mode: when server control is unavailable (``FMD_SERVER_CONTROL=off``
-or no script), the run falls back to CPU acquisition + inline extraction and
-says so in the summary (``server_control: degraded``) rather than failing.
+There is no degraded mode (invariant 11): a missing server controller is a hard
+``ServerControlError``, never a CPU/inline-extraction run. An explicit
+``--device cpu`` request is the only CPU path (nothing asked for the GPU).
 """
 
 from __future__ import annotations
@@ -55,16 +55,13 @@ from fmd.obs.metrics import emit as metrics_emit
 from fmd.orchestrate.acquire import AcquisitionStage
 from fmd.orchestrate.extract import DEFAULT_TOOL_VERSION, Extractor
 from fmd.orchestrate.gpu_phases import (  # noqa: F401 — re-exported (tests import from here)
-    DEGRADED,
     SCRIPTED,
-    SERVER_CONTROL_OFF,
-    NullServerController,
     ResourcePhaseManager,
     ScriptServerController,
     ServerControlError,
     ServerController,
-    control_off,
     pin_device_env,
+    reject_server_control_off,
     resolve_controller,
     resolve_script,
 )
@@ -419,11 +416,13 @@ class BatchedRunner:
         summary.metadata["mode"] = (
             "from_cache" if self.from_cache else ("no_acquire" if self.no_acquire else "live")
         )
-        if control_off():
-            # The operator's switch wins, even over an injected controller.
-            return self._run_degraded(summary, limit=limit, dry_run=dry_run)
-        if self.controller is None:
-            return self._run_degraded(summary, limit=limit, dry_run=dry_run)
+        reject_server_control_off()
+        if not dry_run and self._allow_convert and self.controller is None:
+            raise ServerControlError(
+                "the batched extractor needs a server controller: configure "
+                "acquire.yaml:batch.server_script (or pass a controller). The "
+                "CPU/degraded mode was removed (invariant 11)."
+            )
         work = self._resolve_queue(limit=limit, summary=summary)
         if dry_run:
             return self._run_dry(summary, work)
@@ -488,35 +487,6 @@ class BatchedRunner:
         )
         return self._finish(summary, dry_run=False)
 
-    # ------------------------------------------------------------------ degraded
-    def _run_degraded(self, summary: RunSummary, *, limit: int | None, dry_run: bool) -> RunSummary:
-        """No server control ⇒ CPU acquisition + inline extraction, said out loud.
-
-        The fallback is the fused path that existed before this patch — one
-        pass, conversions inline on CPU (``FMD_DOCLING_DEVICE=cpu``), extraction
-        immediately after each conversion. Nothing about the evidence changes;
-        the summary records the degraded control mode so the operator knows
-        this run gained nothing from the GPU.
-        """
-        summary.metadata["server_control"] = DEGRADED
-        if dry_run:
-            work = self._resolve_queue(limit=limit, summary=summary)
-            return self._run_dry(summary, work, degraded=True)
-        restore_device = pin_device_env("cpu")
-        try:
-            inner = self.orchestrator.extract(
-                limit=limit,
-                force=self.force,
-                from_cache=self.from_cache,
-                no_acquire=self.no_acquire,
-                record=False,
-            )
-        finally:
-            restore_device()
-        _merge(summary, inner)
-        summary.failed = summary.failed or inner.failed
-        return self._finish(summary, dry_run=False)
-
     # ------------------------------------------------------------------ dry run
     def _resolve_queue(self, *, limit: int | None, summary: RunSummary) -> list[WorkItem]:
         orchestrator = self.orchestrator
@@ -569,17 +539,13 @@ class BatchedRunner:
             )
         return work
 
-    def _run_dry(
-        self, summary: RunSummary, work: list[WorkItem], *, degraded: bool = False
-    ) -> RunSummary:
+    def _run_dry(self, summary: RunSummary, work: list[WorkItem]) -> RunSummary:
         """The cycle plan: documents, known pages, expected cache hits.
 
         Nothing is written and no model URL is contacted: dry-run reads the
         queue and the cache table only. Pages of uncached documents are
         reported as unknown (they become known exactly when conversion does).
         """
-        if degraded:
-            summary.metadata["server_control"] = DEGRADED
         cycles: list[dict[str, Any]] = []
         remaining = list(work)
         cycle_index = 0
@@ -616,7 +582,7 @@ class BatchedRunner:
         summary.metadata["cycles"] = cycles
         summary.metadata["batch_pages"] = self.batch_pages
         summary.metadata["mode"] = "dry_run"
-        summary.metadata["server_control"] = summary.metadata.get("server_control") or SCRIPTED
+        summary.metadata["server_control"] = SCRIPTED if self.controller is not None else "none"
         return self._finish(summary, dry_run=True)
 
     # ------------------------------------------------------------------ cycles
@@ -634,7 +600,10 @@ class BatchedRunner:
         self._stop = stop  # visible to the child-runner seam for interrupt checks
         restore_signal = _install_sigint(stop)
         controller = self.controller
-        assert controller is not None
+        if controller is None:
+            raise ServerControlError(
+                "the batched extractor needs a server controller (invariant 11)"
+            )
         stage = self._acquisition_stage()
         self._prefetch_buffer = (
             PrefetchBuffer(store=self._store_for_prefetch(), depth=self.prefetch_depth, stop=stop)
@@ -764,9 +733,15 @@ class BatchedRunner:
         the documents that acquired a parse this cycle.
         """
         controller = self.controller
-        assert controller is not None
+        if controller is None:
+            raise ServerControlError(
+                "the batched extractor needs a server controller (invariant 11)"
+            )
         manager = self._phases
-        assert manager is not None
+        if manager is None:
+            raise ServerControlError(
+                "the batched extractor has no phase manager: run() must build it first"
+            )
         cycle = RunSummary(
             run_id=self.orchestrator.run_id_factory(),
             stage="extract_batched",
@@ -798,6 +773,9 @@ class BatchedRunner:
                 device=self.device, stage="extract_batched", stop_event=stop
             ) as window:
                 conversion_started = time.perf_counter()
+                # The converter follows the window-resolved device, never the
+                # raw request (auto/cuda:N would otherwise bypass the preflight).
+                stage.device = window.device
                 use_child = window.device.startswith("cuda") and self.child_base_argv
                 # Plan the batch from the front of the queue with the same
                 # boundary rule: known/cache-hit documents consume pages in the
@@ -905,9 +883,9 @@ class BatchedRunner:
                         converter_devices[str(device)] = converter_devices.get(str(device), 0) + 1
 
                 if not use_child:
-                    # CPU/degraded fallback: the original in-process conversion
-                    # path (no CUDA context to release). Kept for manually
-                    # driven windows that did not opt into a child.
+                    # In-process conversion: an explicit CPU request, or a
+                    # caller that supplied no child argv. The stage already
+                    # follows the window's resolved device.
                     while remaining and not stop.is_set():
                         if total_pages >= self.batch_pages:
                             break
@@ -955,8 +933,8 @@ class BatchedRunner:
             # 4) extract exactly the documents that acquired a parse this cycle
             #    (allow_convert follows --from-cache/--no-acquire: when set, a
             #    payload that failed verification is recorded missing_parse_cache
-            #    rather than silently re-converted inline; default True keeps the
-            #    inline CPU fallback that never loses a doc).
+            #    rather than silently re-converted inline; default True lets a
+            #    missing parse convert inline).
             if acquired and not stop.is_set() and abort is None:
                 extractor = self._extractor(allow_convert=self._allow_convert)
                 snapshots = [item.snapshot for item in acquired]
@@ -1090,11 +1068,8 @@ def _stderr_line(text: str) -> None:
 
 __all__ = [
     "BatchedRunner",
-    "DEGRADED",
-    "NullServerController",
     "PrefetchBuffer",
     "SCRIPTED",
-    "SERVER_CONTROL_OFF",
     "ScriptServerController",
     "ServerControlError",
     "ServerController",
