@@ -121,6 +121,9 @@ Never close a phase on "rejected, so fine". Trace every rejection reason.
   a degraded mode. Force the GPU; if VRAM is short, batch smaller; if it still
   does not fit, FAIL. Any remaining CPU path must be an approved exception in the
   census, never an automatic degradation.
+- One best way, no alternatives (invariant 12): if one option is clearly better
+  for all cases, delete the others even if the code is not fallback-shaped.
+  Either do it right or stop and report it could not be done right.
 - Every subagent that FIXES anything must also `git commit` + `git push` its
   branch (the cloud remote is the backup; uncommitted work can be lost).
 - Single GPU: never run two GPU phases in parallel.
