@@ -1,0 +1,449 @@
+document_id,snapshot_id,content_type,pages,text_tokens,image_count,estimated_image_tokens,total_tokens,text_source,image_tokens_low,image_tokens_high,text_chars,parser,image_count_source,url
+1,1,application/json; charset=utf-8,1,452506,0,0,452506,snapshot_raw,0,0,1215165,,none,https://www.ugc.gov.in/universitydetails/Getuniversity_details?unitypeID=0
+4,2,text/html; charset=UTF-8,1,11449,0,0,11449,extraction_text,0,0,35884,,none,https://ruhsraj.org/affiliated-colleges/
+5,3,application/pdf,1,0,1,256,256,pdf_text_layer,256,4096,0,,pypdf,https://old.ruhsraj.org/cms/uploads/2025/08/Office_order_17119_7525.pdf
+6,4,application/pdf,1,0,1,256,256,pdf_text_layer,256,4096,0,,pypdf,https://old.ruhsraj.org/cms/uploads/2025/07/Notification_regarding_affiliation_of_Research_Centre_3633.pdf
+7,5,application/pdf,11,4687,1,256,4943,parse_cache:docling,256,4096,19036,docling,pypdf,https://old.ruhsraj.org/cms/uploads/2025/07/Guidelines_Application_form_Fee_for_recognition_of_Institution_as_Research_Centre_for_Ph.D._Course_2975.pdf
+8,6,text/html; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://www.tnmgrmu.ac.in/affiliation/
+9,7,application/json; charset=UTF-8,1,33862,0,0,33862,snapshot_raw,0,0,107350,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=1
+10,8,application/json; charset=UTF-8,1,29201,0,0,29201,snapshot_raw,0,0,98281,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=2
+13,9,text/html; charset=UTF-8,1,46449,0,0,46449,snapshot_raw,0,0,127228,,none,https://www.tnmgrmu.ac.in/affiliated-colleges-institutions/
+16,10,text/html; charset=UTF-8,1,61264,0,0,61264,snapshot_raw,0,0,213138,,none,https://www.tnmgrmu.ac.in/affiliation/inspection-format-for-affiliation/
+20,11,application/pdf,3,846,0,0,846,extraction_text,0,0,3123,,pypdf,https://www.tnmgrmu.ac.in/wp-content/uploads/2026/07/Arthroplastyfellowship.pdf
+21,12,application/pdf,3,1640,0,0,1640,pdf_text_layer,0,0,3961,,pypdf,https://www.tnmgrmu.ac.in/wp-content/uploads/2025/12/01.BOARDOFSTUDIESFORRESEARCH.pdf
+32,13,application/pdf,2,866,0,0,866,pdf_text_layer,0,0,2140,,pypdf,https://www.tnmgrmu.ac.in/wp-content/uploads/2025/12/15.FACULTYFORNATUROPATHYANDYOGICSCIENCES.pdf
+44,14,application/pdf,1,487,0,0,487,extraction_text,0,0,1189,,pypdf,https://www.tnmgrmu.ac.in/wp-content/uploads/2025/12/21.BOARDOFSTUDIESFORPGAHSCOURSES.pdf
+49,15,application/pdf,7,3425,0,0,3425,parse_cache:docling,0,0,9834,docling,pypdf,https://www.tnmgrmu.ac.in/wp-content/uploads/2025/12/AHS-UG-SeatMatrix-2024-2025-New.pdf
+50,16,application/pdf,1,581,0,0,581,pdf_text_layer,0,0,1463,,pypdf,https://www.tnmgrmu.ac.in/wp-content/uploads/2025/12/19.FACULTYOFOCCUPATIONALTHERAPY.pdf
+51,17,application/json; charset=utf-8,1,193902,0,0,193902,snapshot_raw,0,0,522112,,none,https://www.ugc.gov.in/universitydetails/Getuniversity_details?unitypeID=3
+52,18,application/json; charset=utf-8,1,57059,0,0,57059,snapshot_raw,0,0,156147,,none,https://www.ugc.gov.in/universitydetails/Getuniversity_details?unitypeID=4
+53,19,text/html; charset=UTF-8,1,2343,0,0,2343,extraction_text,0,0,9365,,none,https://allduniv.ac.in//pdf/annual_report_format_revised.pdf
+54,20,application/pdf,1,471,1,256,727,parse_cache:docling,256,4096,1938,docling,pypdf,https://allduniv.ac.in/public/upload/file_collection/Minutes%20for%20the%20IQAC%20meeting%20held%20on%2005.05.2020.pdf
+64,21,application/pdf,92,52214,12,3072,55286,parse_cache:rapidocr,3072,49152,185717,rapidocr,pypdf,https://manuu.edu.in/sites/default/files/2019-10/12th-Annual-Report.pdf
+66,22,application/pdf,1,329,0,0,329,extraction_text,0,0,871,,pypdf,https://www.aus.ac.in/ccpc/wp-content/uploads/sites/107/2026/05/Placement-Update-1-1.pdf
+68,23,application/pdf,17,8034,1,256,8290,parse_cache:docling,256,4096,34153,docling,pypdf,https://www.aus.ac.in/iqac/wp-content/uploads/sites/88/2019/11/AQAR-2009-10.pdf
+69,24,application/pdf,132,61994,1,256,62250,extraction_text,256,4096,259351,,pypdf,http://naac.cuh.ac.in/SSR DVV Final.pdf
+81,25,application/pdf,1,1025,1,256,1281,parse_cache:rapidocr,256,4096,3169,rapidocr,pypdf,https://annamacharyauniversity.edu.in/wp-content/uploads/2025/07/IQAC-Constitution.pdf
+82,26,application/pdf,13,14735,0,0,14735,parse_cache:rapidocr,0,0,31728,rapidocr,pypdf,https://annamacharyauniversity.edu.in/wp-content/uploads/2026/04/NIRF-ENGINEERING-University.pdf
+86,27,application/pdf,80,19145,80,20480,39625,extraction_text,20480,327680,89877,,pypdf,https://static.aurouniversity.edu.in/2025/12/Prospectus.pdf
+91,28,application/pdf,17,18036,0,0,18036,parse_cache:rapidocr,0,0,37616,rapidocr,pypdf,http://cau.ac.in/wp-content/uploads/2025/03/Central-Agricultural-University-Agriculture-and-Allied-NIRF-2024.pdf
+92,29,application/pdf,17,18514,0,0,18514,parse_cache:rapidocr,0,0,39392,rapidocr,pypdf,http://cau.ac.in/wp-content/uploads/2025/03/Central-Agricultural-University-Overall-NIRF-2024.pdf
+94,30,application/pdf,1,957,1,256,1213,extraction_text,256,4096,1676,,pypdf,https://hindivishwa.org/pdf/gen2026/1621_IQAC_2026.pdf
+102,31,text/html; charset=utf-8,1,5365,0,0,5365,extraction_text,0,0,19882,,none,http://www.bbau.ac.in/Office Notice/off note/nov26/Reminder Notice for all Students.pdf
+105,32,application/pdf,81,45808,21,5376,51184,extraction_text,5376,86016,177566,,pypdf,https://administration.adeshuniversity.ac.in/Assets/Notice/20260606053226.pdf
+114,33,application/pdf,1,358,1,256,614,pdf_text_layer,256,4096,1198,,pypdf,http://cuo.ac.in/admission/2026/Closure-Admissions-Postgraduate-Programmes-2026–2027.pdf
+120,34,application/pdf,1,340,1,256,596,pdf_text_layer,256,4096,1263,,pypdf,https://sau.int/pdf/FinancialNoDuesForm_MPhil_PhD.pdf
+125,35,application/pdf,1,691,1,256,947,parse_cache:docling,256,4096,1656,docling,pypdf,https://ssctu.ac.in/wp-content/uploads/2026/10/Academic-Calendar-2026-27.pdf
+129,36,application/pdf,1,573,1,256,829,pdf_text_layer,256,4096,2310,,pypdf,https://abvsu.ac.in/docs/Hon'Education Minister - RAJU BASNET Letter - ABVSU.pdf
+135,37,application/pdf,33,414,34,8704,9118,pdf_text_layer,8704,139264,951,,pypdf,https://aiu.edu.in/lib/image/pdf/AIU - Act 2021.pdf
+139,38,application/pdf,126,8837,126,32256,41093,pdf_text_layer,32256,516096,19294,,pypdf,https://aiuniversity.edu.in/pdf/A-Handbook-on-Basics-of-Cyber-Hygiene.pdf
+141,39,text/html; charset=UTF-8,1,4024,0,0,4024,extraction_text,0,0,17493,,none,https://anjaneyauniversity.ac.in/uploads/51ba570fe68fc088e0a942bdf8700cdce7eb8b1d/1732788403Untitled-spreadsheet---Sheet1-2.pdf
+103,40,text/html; charset=utf-8,1,5365,0,0,5365,extraction_text,0,0,19882,,none,http://www.bbau.ac.in/Office Notice/off note/oct26/Corrigendum.pdf
+104,41,text/html; charset=utf-8,1,5365,0,0,5365,extraction_text,0,0,19882,,none,http://www.bbau.ac.in/Office Notice/off note/oct26/Important Notice for all Students.pdf
+65,42,application/pdf,117,70831,36,9216,80047,extraction_text,9216,147456,251831,,pypdf,https://manuu.edu.in/sites/default/files/2019-10/13th-Annual-Report.pdf
+90,43,application/pdf,12,6131,4,1024,7155,extraction_text,1024,16384,24987,,pypdf,https://adamasuniversity.ac.in/wp-content/uploads/2024/09/PLACEMENT-INTERNSHIP-POLICY-2022-2023-1.pdf
+63,44,application/pdf,1,519,0,0,519,parse_cache:docling,0,0,2040,docling,pypdf,http://manuu.edu.in/sites/default/files/2020-01/iqac-ac.pdf
+71,45,application/pdf,2,394,13,3328,3722,extraction_text,3328,53248,1061,,pypdf,https://adtu.in/naac/cycle2/5.2.2/5_2_2_iv_Main.pdf
+83,46,application/pdf,47,17768,1,256,18024,parse_cache:rapidocr,256,4096,63802,rapidocr,pypdf,https://apollouniversity.edu.in/wp-content/uploads/2026/09/Annual-Report-2022-23.pdf
+88,47,application/pdf,40,3834,145,37120,40954,parse_cache:docling,37120,593920,17644,docling,pypdf,https://abvsu.ac.in/docs/ATAL%20BIHARI%20VAYPAYEE%20-%20prospectus.pdf
+57,48,application/pdf,8,4929,2,512,5441,parse_cache:rapidocr,512,8192,13267,rapidocr,pypdf,https://cus.ac.in/images/content/dynamic/noti/2016/NIRF_Reports/221216_ASHC_Full_Report_MHRD_National_Institutional_Ranking_Framework_NIRF_ARTS_SCIENCE_HUMANITIES.pdf
+78,49,application/pdf,18,9373,86,22016,31389,parse_cache:docling,22016,352256,33046,docling,pypdf,https://amity.edu/pdf/Admission-Prospectus-Ranchi2026.pdf
+56,50,application/pdf,2,1073,2,512,1585,parse_cache:docling,512,8192,3351,docling,pypdf,https://cau.ac.in/wp-content/uploads/2024/09/Placement-of-Technical-employees-in-grade-T-I-3.pdf
+59,51,application/pdf,6,2411,2,512,2923,parse_cache:docling,512,8192,7297,docling,pypdf,https://cus.ac.in/images/content/dynamic/noti/2016/NIRF_Reports/221216_MGMT_Full_Report_MHRD_National_Institutional_Ranking_Framework_NIRF_MGMT.pdf
+58,52,application/pdf,6,2757,2,512,3269,parse_cache:rapidocr,512,8192,7921,rapidocr,pypdf,https://cus.ac.in/images/content/dynamic/noti/2016/NIRF_Reports/221216_LAW_Full_Report_MHRD_National_Institutional_Ranking_Framework_NIRF_LAW.pdf
+61,53,application/pdf,52,14345,71,18176,32521,extraction_text,18176,290816,35295,,pypdf,https://gsv.ac.in/storage/app/media/Annual-Report-2022-23-GSV-HINDI-.pdf
+85,54,application/pdf,434,207312,432,110592,317904,pdf_text_layer,110592,1769472,724140,,pypdf,https://apollouniversity.edu.in/wp-content/uploads/2026/10/Annual_Report-2024_25.pdf
+60,55,application/pdf,52,10184,72,18432,28616,extraction_text,18432,294912,41309,,pypdf,https://gsv.ac.in/storage/app/media/Annual-Report-2022-23-ENG-GSV-01-.pdf
+73,56,application/pdf,67,21154,42,10752,31906,extraction_text,10752,172032,74192,,pypdf,http://agu.edu.in/assets/uploads/iqac/AR/Annual-report-2021-22.pdf
+72,57,application/pdf,54,23563,43,11008,34571,parse_cache:rapidocr,11008,176128,78726,rapidocr,pypdf,http://agu.edu.in/assets/uploads/iqac/AR/Annual-report-2020-21.pdf
+62,58,application/pdf,119,44852,893,228608,273460,extraction_text,228608,3657728,75074,,pypdf,https://gsv.ac.in/storage/app/media/Annual-Report-2023-24-HINDI-01-.pdf
+80,59,application/pdf,26,4892,72,18432,23324,extraction_text,18432,294912,17780,,pypdf,https://anjaneyauniversity.ac.in/uploads/51ba570fe68fc088e0a942bdf8700cdce7eb8b1d/17599175670-Annual-Report-F.pdf
+74,60,application/pdf,78,20796,109,27904,48700,parse_cache:rapidocr,27904,446464,69028,rapidocr,pypdf,http://agu.edu.in/assets/uploads/iqac/AR/Annual-report-2022-23.pdf
+77,61,application/pdf,92,52984,79,20224,73208,parse_cache:rapidocr,20224,323584,157868,rapidocr,pypdf,https://amity.edu/pdf/Admission-Prospectus-2026.pdf
+79,62,application/pdf,18,8500,81,20736,29236,parse_cache:docling,20736,331776,30051,docling,pypdf,https://amity.edu/pdf/admission_prospectus_bihar.pdf
+67,63,application/pdf,7,3008,0,0,3008,parse_cache:docling,0,0,7307,docling,pypdf,https://www.aus.ac.in/iqac/wp-content/uploads/sites/88/2019/05/PostNIRFReportForCirculation-2019.pdf
+76,64,application/pdf,94,11,117,29952,29963,extraction_text,29952,479232,202,,pypdf,https://alarduniversity.edu.in/wp-content/uploads/2026/02/Alard-University-Pune-Annual-Report-Marathi-2024-25.pdf
+87,65,application/pdf,1,347,3,768,1115,parse_cache:docling,768,12288,1091,docling,pypdf,https://azimpremjiuniversity.edu.in/media/resources/Placements/2027/Placements-at-a-glance.pdf
+75,66,application/pdf,94,9,107,27392,27401,extraction_text,27392,438272,201,,pypdf,https://alarduniversity.edu.in/wp-content/uploads/2026/02/Alard-University-Pune-Annual-Report-English-2024-25.pdf
+55,67,application/pdf,2,700,2,512,1212,parse_cache:docling,512,8192,2953,docling,pypdf,https://allduniv.ac.in/public/upload/file_collection/Minutes%20for%20the%20IQAC%20meeting%20held%20on%2010.10.2019.pdf
+84,68,application/pdf,161,75978,166,42496,118474,parse_cache:rapidocr,42496,679936,257834,rapidocr,pypdf,https://apollouniversity.edu.in/wp-content/uploads/2026/09/Annual_Report_-2023_24.pdf
+99,69,application/pdf,68,41403,38,9728,51131,parse_cache:docling,9728,155648,98080,docling,pypdf,https://rlbcau.ac.in/wp-content/uploads/2024/09/Annual-Report-2015-16.pdf
+97,70,application/pdf,55,40746,58,14848,55594,pdf_text_layer,14848,237568,74238,,pypdf,https://nalandauniv.edu.in/wp-content/uploads/2019/07/annual-report_hindi.pdf
+107,71,application/pdf,28,15606,1,256,15862,extraction_text,256,4096,65598,,pypdf,https://administration.adeshuniversity.ac.in/Assets/Notice/2026062305345626.pdf
+108,72,application/pdf,2,985,0,0,985,extraction_text,0,0,2797,,pypdf,https://adtu.in/iqac/academic-calendar/2018-19.pdf
+98,73,application/pdf,52,30449,26,6656,37105,parse_cache:docling,6656,106496,69999,docling,pypdf,https://rlbcau.ac.in/wp-content/uploads/2024/09/Annual-Report-2014-15_.pdf
+113,74,application/pdf,8,789,11,2816,3605,parse_cache:docling,2816,45056,3802,docling,pypdf,https://azimpremjiuniversity.edu.in/media/resources/Placements/2027/Placements-Brochure-2027.pdf
+96,75,application/pdf,56,18249,58,14848,33097,pdf_text_layer,14848,237568,75252,,pypdf,https://nalandauniv.edu.in/wp-content/uploads/2019/07/annual-report_eng.pdf
+109,76,application/pdf,5,2299,2,512,2811,pdf_text_layer,512,8192,6521,,pypdf,https://adtu.in/iqac/academic-calendar/2019-20.pdf
+110,77,application/pdf,11,1243,45,11520,12763,pdf_text_layer,11520,184320,4157,,pypdf,http://aiph.ac.in/assets/Files/AIPH Prospectus- 25-26..pdf
+101,78,application/pdf,130,71310,170,43520,114830,extraction_text,43520,696320,256848,,pypdf,https://sau.int/wp-content/uploads/2025/11/Annual-Report_Post-Update-on-Proctors-request-1.pdf
+95,79,application/pdf,56,29685,80,20480,50165,parse_cache:docling,20480,327680,54080,docling,pypdf,https://nalandauniv.edu.in/wp-content/uploads/2019/07/annual-report_13-14_hindi.pdf
+106,80,application/pdf,30,17160,1,256,17416,parse_cache:rapidocr,256,4096,69763,rapidocr,pypdf,https://administration.adeshuniversity.ac.in/Assets/Notice/20260623053226.pdf
+112,81,application/pdf,14,10922,28,7168,18090,parse_cache:rapidocr,7168,114688,21104,rapidocr,pypdf,https://alarduniversity.edu.in/wp-content/uploads/2025/09/Annual-Reports-2024-2025.pdf
+111,82,application/pdf,98,37020,92,23552,60572,extraction_text,23552,376832,160811,,pypdf,http://aiph.ac.in/assets/Files/Annual Report 2022-23.pdf
+100,83,application/pdf,116,24696,66,16896,41592,parse_cache:docling,16896,270336,90620,docling,pypdf,https://rlbcau.ac.in/wp-content/uploads/2024/09/Annual-Report-2016-17.pdf
+93,84,application/pdf,41,40293,730,186880,227173,extraction_text,186880,2990080,66568,,pypdf,https://hindivishwa.org/Pdf/gen2026/Prospectus_2026_27_30_06_2026.pdf
+134,85,application/pdf,3,552,5,1280,1832,pdf_text_layer,1280,20480,1841,,pypdf,http://aiph.ac.in/assets/Files/ABC_APPAR_ID_StudentManual.pdf
+128,86,application/pdf,2,1165,1,256,1421,pdf_text_layer,256,4096,3357,,pypdf,https://www.cug.ac.in/docs/student/No_Dues_Certificate.pdf
+23,87,application/pdf,2,718,0,0,718,parse_cache:rapidocr,0,0,1827,rapidocr,pypdf,https://www.tnmgrmu.ac.in/wp-content/uploads/2025/12/10.BOARDOFSTUDIESFORPGDENTALCOURSES.pdf
+122,88,application/pdf,1,228,4,1024,1252,pdf_text_layer,1024,16384,798,,pypdf,https://sindhucu.ac.in/Assets/Orientation Programme for Academic Year 2026-27.pdf
+115,89,application/pdf,1,386,1,256,642,pdf_text_layer,256,4096,1254,,pypdf,http://cuo.ac.in/admission/2026/Closure-admissions-UG-BSc-Hons-Agriculture.pdf
+22,90,application/pdf,1,601,0,0,601,pdf_text_layer,0,0,1597,,pypdf,https://www.tnmgrmu.ac.in/wp-content/uploads/2025/12/1.FACULTYOFMEDICALSUPERSPECIALITIES.pdf
+138,91,application/pdf,2,1068,4,1024,2092,pdf_text_layer,1024,16384,2935,,pypdf,https://aiuniversity.edu.in/pdf/7e641d62-e89a-46b4-b669-f62c5aed32ec.pdf
+28,92,application/pdf,1,539,0,0,539,pdf_text_layer,0,0,1718,,pypdf,https://www.tnmgrmu.ac.in/wp-content/uploads/2025/12/13.FACULTYOFAYURVEDA.pdf
+30,93,application/pdf,1,535,0,0,535,pdf_text_layer,0,0,1416,,pypdf,https://www.tnmgrmu.ac.in/wp-content/uploads/2025/12/14.FACULTYOFUNANI.pdf
+24,94,application/pdf,2,694,0,0,694,pdf_text_layer,0,0,1830,,pypdf,https://www.tnmgrmu.ac.in/wp-content/uploads/2025/12/11.BOARDOFSTUDIESFORUGDENTALCOURSES.pdf
+26,95,application/pdf,1,555,0,0,555,pdf_text_layer,0,0,1421,,pypdf,https://www.tnmgrmu.ac.in/wp-content/uploads/2025/12/12.BOARDOFSTUDIESFORSIDDHACOURSES.pdf
+31,96,application/pdf,1,547,0,0,547,pdf_text_layer,0,0,1589,,pypdf,https://www.tnmgrmu.ac.in/wp-content/uploads/2025/12/15.BOARDOFSTUDIESFORUNANICOURSES.pdf
+29,97,application/pdf,1,540,0,0,540,pdf_text_layer,0,0,1792,,pypdf,https://www.tnmgrmu.ac.in/wp-content/uploads/2025/12/14.BOARDOFSTUDIESFORAYURVEDACOURSES.pdf
+146,98,application/pdf,5,3358,1,256,3614,pdf_text_layer,256,4096,14683,,pypdf,http://aurouniversity.edu.in/wp-content/uploads/2023/11/Auro-University-PhD-Fellowship-Policy.pdf
+25,99,application/pdf,1,600,0,0,600,pdf_text_layer,0,0,1491,,pypdf,https://www.tnmgrmu.ac.in/wp-content/uploads/2025/12/11.FACULTYOFSIDDHA.pdf
+40,100,application/pdf,2,797,0,0,797,parse_cache:docling,0,0,2079,docling,pypdf,https://www.tnmgrmu.ac.in/wp-content/uploads/2025/12/2.BOARDOFSTUDIESFORSUPERSPECIALITYCOURSES.pdf
+41,101,application/pdf,1,567,0,0,567,pdf_text_layer,0,0,1531,,pypdf,https://www.tnmgrmu.ac.in/wp-content/uploads/2025/12/2.FACULTYOFSURGICALSUPERSPECIALITIES.pdf
+39,102,application/pdf,2,833,0,0,833,pdf_text_layer,0,0,2032,,pypdf,https://www.tnmgrmu.ac.in/wp-content/uploads/2025/12/19.BOARDOFSTUDIESFORPHYSIOTHERAPYCOURSES.pdf
+117,103,application/pdf,8,5615,1,256,5871,extraction_text,256,4096,12931,,pypdf,http://hindivishwa.org/pdf/public-self-disclosure.pdf
+116,104,application/pdf,1,382,1,256,638,pdf_text_layer,256,4096,1254,,pypdf,http://cuo.ac.in/admission/2026/Closure-admissions-UG-BTech-Dairy-Technology-2026-27.pdf
+34,105,application/pdf,1,524,0,0,524,extraction_text,0,0,1185,,pypdf,https://www.tnmgrmu.ac.in/wp-content/uploads/2025/12/16.FACULTYOFNURSING.pdf
+33,106,application/pdf,2,733,0,0,733,parse_cache:rapidocr,0,0,1753,rapidocr,pypdf,https://www.tnmgrmu.ac.in/wp-content/uploads/2025/12/16.BOARDOFSTUDIESFORNATUROPATHYANDYOGICSCIENCES.pdf
+118,107,application/pdf,140,77530,5,1280,78810,extraction_text,1280,20480,326109,,pypdf,https://nagalanduniversity.ac.in/assets/documents/NU-Ordinance.pdf
+123,108,application/pdf,1,235,4,1024,1259,pdf_text_layer,1024,16384,788,,pypdf,https://sindhucu.ac.in/uploads/downloads/bd6b4449-3e0f-4176-8d3c-22a102c74b10_Circular regarding Hostel and Mess Charges for Students Residing at the Transit Campus-1.pdf
+124,109,application/pdf,2,887,1,256,1143,pdf_text_layer,256,4096,2550,,pypdf,https://ssctu.ac.in/wp-content/uploads/2025/12/Cental-Universities-Act-2023.pdf
+46,110,application/pdf,2,554,0,0,554,parse_cache:rapidocr,0,0,1360,rapidocr,pypdf,https://www.tnmgrmu.ac.in/wp-content/uploads/2025/12/22.BOARDOFSTUDIESFORUGAHSCOURSES.pdf
+126,111,application/pdf,2,412,1,256,668,parse_cache:rapidocr,256,4096,1458,rapidocr,pypdf,https://www.cug.ac.in/docs/student/Bonafide_Certificate.pdf
+127,112,application/pdf,2,1095,1,256,1351,parse_cache:rapidocr,256,4096,4267,rapidocr,pypdf,https://www.cug.ac.in/docs/student/Migration_Certificate.pdf
+130,113,application/pdf,1,0,1,256,256,pdf_text_layer,256,4096,0,,pypdf,https://abvsu.ac.in/docs/Letter from Hon' ble CM of Haryana.pdf
+131,114,application/pdf,6,3601,4,1024,4625,pdf_text_layer,1024,16384,6365,,pypdf,https://www.adityauniversity.in/public/academic_calendar/1BBA__up_even_sem_26-27.pdf
+132,115,application/pdf,6,3297,4,1024,4321,pdf_text_layer,1024,16384,5824,,pypdf,https://www.adityauniversity.in/public/academic_calendar/1Bpharm_up_even_sem-26-27.pdf
+133,116,application/pdf,2,696,2,512,1208,parse_cache:rapidocr,512,8192,1336,rapidocr,pypdf,https://www.adityauniversity.in/public/academic_calendar/1MBAI_Summer_sem_26-27.pdf
+140,117,application/pdf,3,792,1,256,1048,parse_cache:docling,256,4096,3771,docling,pypdf,https://aiuniversity.edu.in/pdf/AIU GUIDE APPLICATION.pdf
+142,118,application/pdf,1,0,1,256,256,pdf_text_layer,256,4096,0,,pypdf,https://anjaneyauniversity.ac.in/uploads/51ba570fe68fc088e0a942bdf8700cdce7eb8b1d/1734671331WhatsApp-Image-2024-12-20-at-10-30-24-AM.pdf
+145,119,application/pdf,1,0,1,256,256,pdf_text_layer,256,4096,0,,pypdf,http://aurouniversity.edu.in/wp-content/uploads/2023/08/AU-CSR-policy-2023.pdf
+144,120,application/pdf,126,9,126,32256,32265,pdf_text_layer,32256,516096,250,,pypdf,https://atharvauniversity.org/wp-content/uploads/2026/01/UGC-Proforma.pdf
+27,121,application/pdf,1,457,0,0,457,parse_cache:docling,0,0,1192,docling,pypdf,https://www.tnmgrmu.ac.in/wp-content/uploads/2025/12/13.BOARDOFSTUDIESFORHOMEOPATHYCOURSES.pdf
+47,122,application/pdf,1,505,0,0,505,pdf_text_layer,0,0,1277,,pypdf,https://www.tnmgrmu.ac.in/wp-content/uploads/2025/12/22.FACULTYOFALLIEDHEALTHSCIENCES.pdf
+42,123,application/pdf,1,567,0,0,567,pdf_text_layer,0,0,1488,,pypdf,https://www.tnmgrmu.ac.in/wp-content/uploads/2025/12/20.BOARDOFSTUDIESFOROCCUPATIONALTHERAPYCOURSES.pdf
+43,124,application/pdf,1,600,0,0,600,pdf_text_layer,0,0,1641,,pypdf,https://www.tnmgrmu.ac.in/wp-content/uploads/2025/12/20.SOCIOMEDICALFACULTY.pdf
+45,125,application/pdf,1,543,0,0,543,pdf_text_layer,0,0,1455,,pypdf,https://www.tnmgrmu.ac.in/wp-content/uploads/2025/12/21.FACULTYOFBIO-MEDICALSCIENCES.pdf
+37,126,application/pdf,2,1080,0,0,1080,pdf_text_layer,0,0,2589,,pypdf,https://www.tnmgrmu.ac.in/wp-content/uploads/2025/12/18.BOARDOFSTUDIESFORPHARMACYCOURSES.pdf
+35,127,application/pdf,2,730,0,0,730,extraction_text,0,0,1672,,pypdf,https://www.tnmgrmu.ac.in/wp-content/uploads/2025/12/17.BOARDOFSTUDIESFORNURSINGCOURSES.pdf
+36,128,application/pdf,1,634,0,0,634,pdf_text_layer,0,0,1612,,pypdf,https://www.tnmgrmu.ac.in/wp-content/uploads/2025/12/17.FACULTYOFPHARMACY.pdf
+38,129,application/pdf,1,543,0,0,543,pdf_text_layer,0,0,1323,,pypdf,https://www.tnmgrmu.ac.in/wp-content/uploads/2025/12/18.FACULTYOFPHYSIOTHERAPY_1.pdf
+48,130,application/pdf,1,558,0,0,558,pdf_text_layer,0,0,1463,,pypdf,https://www.tnmgrmu.ac.in/wp-content/uploads/2025/12/3.BOARDOFSTUDIESFORPOSTDOCTORALFELLOWSHIPCOURSESIN.pdf
+136,131,application/pdf,3,671,52,13312,13983,parse_cache:docling,13312,212992,3019,docling,pypdf,https://aiu.edu.in/lib/pdf/AIU Internship form.pdf
+137,132,application/pdf,1,523,0,0,523,pdf_text_layer,0,0,1235,,pypdf,https://aiu.edu.in/lib/pdf/AIU_Anti_Ragging_Helpline_.pdf
+147,133,application/pdf,11,925,14,3584,4509,parse_cache:docling,3584,57344,3979,docling,pypdf,https://azimpremjiuniversity.edu.in/media/resources/Media-Kit-English-16-Oct-2025.pdf
+70,134,application/pdf,12,6131,4,1024,7155,extraction_text,1024,16384,24987,,pypdf,https://adamasuniversity.ac.in/wp-content/uploads/2024/09/PLACEMENT-INTERNSHIP-POLICY-2023-2024.pdf
+89,135,application/pdf,12,5076,1,256,5332,parse_cache:docling,256,4096,25770,docling,pypdf,https://adamasuniversity.ac.in/wp-content/uploads/2024/09/PLACEMENT-INTERNSHIP-POLICY-2021-20221.pdf
+143,136,application/pdf,2,1,2,512,513,pdf_text_layer,512,8192,2,,pypdf,https://annamacharyauniversity.edu.in/wp-content/uploads/2024/04/Andhra-Pradesh-State-ACT.pdf
+540,137,application/pdf,1,496,1,256,752,pdf_text_layer,256,4096,1728,,pypdf,https://ncahp.abdm.gov.in/statecouncil/AN.pdf
+542,138,application/pdf,15,8557,15,3840,12397,pdf_text_layer,3840,61440,34853,,pypdf,https://ncahp.abdm.gov.in/statecouncil/SAHC_Rules/AN_Rules08Oct2024.pdf
+544,139,application/pdf,4,2044,4,1024,3068,pdf_text_layer,1024,16384,6432,,pypdf,https://ncahp.abdm.gov.in/statecouncil/APSAHPC02Sep2026.pdf
+546,140,application/pdf,17,5441,9,2304,7745,pdf_text_layer,2304,36864,13888,,pypdf,https://ncahp.abdm.gov.in/statecouncil/Andhra Pradesh.pdf
+548,141,application/pdf,12,10439,12,3072,13511,pdf_text_layer,3072,49152,40277,,pypdf,https://ncahp.abdm.gov.in/statecouncil/SAHC_Rules/APAHCRules19-09-2024.pdf
+550,142,application/pdf,3,1,3,768,769,pdf_text_layer,768,12288,4,,pypdf,https://ncahp.abdm.gov.in/statecouncil/AssamNotification13Jan26.pdf
+552,143,application/pdf,2,654,2,512,1166,pdf_text_layer,512,8192,2110,,pypdf,https://ncahp.abdm.gov.in/statecouncil/Assam.pdf
+554,144,application/pdf,18,715,431,110336,111051,pdf_text_layer,110336,1765376,1702,,pypdf,https://ncahp.abdm.gov.in/statecouncil/SAHC_Rules/AssamRules05Sep2026.pdf
+556,145,application/pdf,3,1,3,768,769,pdf_text_layer,768,12288,4,,pypdf,https://ncahp.abdm.gov.in/statecouncil/BiharNotifcation20Sep2026.pdf
+558,146,application/pdf,8,1,8,2048,2049,pdf_text_layer,2048,32768,14,,pypdf,https://ncahp.abdm.gov.in/statecouncil/Bihar Notifications.pdf
+560,147,application/pdf,53,21440,53,13568,35008,pdf_text_layer,13568,217088,94532,,pypdf,https://ncahp.abdm.gov.in/statecouncil/SAHC_Rules/BiharSAHCRule2026.pdf
+562,148,application/pdf,2,1,2,512,513,pdf_text_layer,512,8192,2,,pypdf,https://ncahp.abdm.gov.in/statecouncil/ChhatisgarhNotification17Sep2026.pdf
+564,149,application/pdf,3,1,3,768,769,pdf_text_layer,768,12288,4,,pypdf,https://ncahp.abdm.gov.in/statecouncil/ChhatisgarhNotification24Aug2026.pdf
+566,150,application/pdf,2,1,2,512,513,pdf_text_layer,512,8192,2,,pypdf,https://ncahp.abdm.gov.in/statecouncil/ChhatisgarhNotification03Aug2026.pdf
+568,151,application/pdf,2,1,2,512,513,pdf_text_layer,512,8192,2,,pypdf,https://ncahp.abdm.gov.in/statecouncil/CGNotification3Aug2026.pdf
+578,152,application/pdf,53,34164,43,11008,45172,pdf_text_layer,11008,176128,83674,,pypdf,https://ncahp.abdm.gov.in/statecouncil/SAHC_Rules/Chhattisgarh17Dec2025.pdf
+580,153,application/pdf,1,104,1,256,360,pdf_text_layer,256,4096,179,,pypdf,https://ncahp.abdm.gov.in/statecouncil/Order_DNH and DD.pdf
+588,154,application/pdf,3,4572,3,768,5340,pdf_text_layer,768,12288,6178,,pypdf,https://ncahp.abdm.gov.in/statecouncil/Goa Notification16Jan2026.pdf
+592,155,application/pdf,13,1,14,3584,3585,pdf_text_layer,3584,57344,24,,pypdf,https://ncahp.abdm.gov.in/statecouncil/SAHC_Rules/Goa State 17Aug2023.pdf
+594,156,application/pdf,2,1083,3,768,1851,pdf_text_layer,768,12288,3442,,pypdf,https://ncahp.abdm.gov.in/statecouncil/Gujarat State Council Notification.pdf
+598,157,application/pdf,9,5198,3,768,5966,pdf_text_layer,768,12288,21768,,pypdf,https://ncahp.abdm.gov.in/statecouncil/SAHC_Rules/Gujarat26Nov2024.pdf
+602,158,application/pdf,3,1568,1,256,1824,pdf_text_layer,256,4096,4679,,pypdf,https://ncahp.abdm.gov.in/statecouncil/HaryanaNotification27July2026.pdf
+608,159,application/pdf,3,1,3,768,769,pdf_text_layer,768,12288,4,,pypdf,https://ncahp.abdm.gov.in/statecouncil/HP StateCouncil16Sep2025.pdf
+610,160,application/pdf,4,677,6,1536,2213,pdf_text_layer,1536,24576,2014,,pypdf,https://ncahp.abdm.gov.in/statecouncil/Himachal Pradesh Notification_merged.pdf
+612,161,application/pdf,58,54421,1,256,54677,pdf_text_layer,256,4096,130609,,pypdf,https://ncahp.abdm.gov.in/statecouncil/SAHC_Rules/HimachalPradeshRules15Oct2024.pdf
+614,162,application/pdf,2,1,2,512,513,pdf_text_layer,512,8192,2,,pypdf,https://ncahp.abdm.gov.in/statecouncil/J&K Notification.pdf
+616,163,application/pdf,2,1,2,512,513,pdf_text_layer,512,8192,2,,pypdf,https://ncahp.abdm.gov.in/statecouncil/Jharkhand_Notification08-05-2026.pdf
+618,164,application/pdf,24,2,24,6144,6146,pdf_text_layer,6144,98304,46,,pypdf,https://ncahp.abdm.gov.in/statecouncil/SAHC_Rules/Jharkhand13Nov2025.pdf
+620,165,application/pdf,2,1,2,512,513,pdf_text_layer,512,8192,2,,pypdf,https://ncahp.abdm.gov.in/statecouncil/KarnatakaNotificationCP24Jul2026.pdf
+622,166,application/pdf,11,2421,81,20736,23157,pdf_text_layer,20736,331776,4581,,pypdf,https://ncahp.abdm.gov.in/statecouncil/Karnataka.pdf
+626,167,application/pdf,46,19595,2,512,20107,pdf_text_layer,512,8192,82493,,pypdf,https://ncahp.abdm.gov.in/statecouncil/SAHC_Rules/Karnataka Rules5 Dec 2024.pdf
+628,168,application/pdf,4,1922,8,2048,3970,pdf_text_layer,2048,32768,4568,,pypdf,https://ncahp.abdm.gov.in/statecouncil/Kerala notification.pdf
+630,169,application/pdf,37,16296,8,2048,18344,pdf_text_layer,2048,32768,66989,,pypdf,https://ncahp.abdm.gov.in/statecouncil/SAHC_Rules/KERALA17Mar2023.pdf
+632,170,application/pdf,5,1,5,1280,1281,pdf_text_layer,1280,20480,8,,pypdf,https://ncahp.abdm.gov.in/statecouncil/MPAHC16Sep2026.pdf
+634,171,application/pdf,3,1020,3,768,1788,pdf_text_layer,768,12288,2845,,pypdf,https://ncahp.abdm.gov.in/statecouncil/Madhya Predesh A&HCP Council Board Latter May 2024.pdf
+636,172,application/pdf,7,5529,0,0,5529,pdf_text_layer,0,0,13043,,pypdf,https://ncahp.abdm.gov.in/statecouncil/MaharastraNotification15Oct2026.pdf
+652,173,application/pdf,40,13863,40,10240,24103,pdf_text_layer,10240,163840,58012,,pypdf,https://ncahp.abdm.gov.in/statecouncil/Maharastra Notification.pdf
+654,174,application/pdf,2,984,2,512,1496,pdf_text_layer,512,8192,3388,,pypdf,https://ncahp.abdm.gov.in/statecouncil/Manipur03Sep2026.pdf
+656,175,application/pdf,5,1908,5,1280,3188,pdf_text_layer,1280,20480,6431,,pypdf,https://ncahp.abdm.gov.in/statecouncil/Manipur Notification.pdf
+658,176,application/pdf,20,9368,4,1024,10392,pdf_text_layer,1024,16384,35437,,pypdf,https://ncahp.abdm.gov.in/statecouncil/SAHC_Rules/ManipurRules07May2026.pdf
+660,177,application/pdf,2,1619,6,1536,3155,pdf_text_layer,1536,24576,5864,,pypdf,https://ncahp.abdm.gov.in/statecouncil/meghalaya12Feb2026.pdf
+666,178,application/pdf,3,1,3,768,769,pdf_text_layer,768,12288,4,,pypdf,https://ncahp.abdm.gov.in/statecouncil/Meghalaya-State Allied and Healthcare Professional Council.pdf
+670,179,application/pdf,16,1,16,4096,4097,pdf_text_layer,4096,65536,30,,pypdf,https://ncahp.abdm.gov.in/statecouncil/SAHC_Rules/MeghalayaRules01Apr2026.pdf
+674,180,application/pdf,2,1107,2,512,1619,pdf_text_layer,512,8192,3513,,pypdf,https://ncahp.abdm.gov.in/statecouncil/Mizoram Notification-1.pdf
+676,181,application/pdf,1,0,1,256,256,pdf_text_layer,256,4096,0,,pypdf,https://ncahp.abdm.gov.in/statecouncil/Nagaland Notification.pdf
+680,182,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://ncahp.abdm.gov.in/Resources/ImpLetters/Letterdated09Nov2026.pdf
+682,183,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://ncahp.abdm.gov.in/DraftRegulations/Draft Provisional Registration Regulations 2026.pdf
+684,184,application/pdf,2,1,2,512,513,pdf_text_layer,512,8192,2,,pypdf,https://ncahp.abdm.gov.in/Resources/ImpLetters/PUBLIC NOTICE_Ext of last date of Admission.pdf
+686,185,application/pdf,2,1,2,512,513,pdf_text_layer,512,8192,2,,pypdf,https://ncahp.abdm.gov.in/Resources/ImpLetters/Dissolution of Tast Force Committees-reg.pdf
+688,186,application/pdf,167,67004,5,1280,68284,pdf_text_layer,1280,20480,294629,,pypdf,https://ncahp.abdm.gov.in/DraftCurriculum/BScPrTDraftCurriculum.pdf
+690,187,application/pdf,45,3427,40,10240,13667,pdf_text_layer,10240,163840,11397,,pypdf,https://ncahp.abdm.gov.in/statecouncil/LetterSAHC/LETTER21-10-26.pdf
+692,188,application/pdf,214,83829,7,1792,85621,pdf_text_layer,1792,28672,359486,,pypdf,https://ncahp.abdm.gov.in/DraftCurriculum/DraftCurriculumDEMTCT.pdf
+694,189,application/pdf,3,998,0,0,998,pdf_text_layer,0,0,3598,,pypdf,https://ncahp.abdm.gov.in/publicnotices/Adjudicating Authorities and Appellate Authorities 58A Act.pdf
+696,190,application/pdf,3,1072,0,0,1072,pdf_text_layer,0,0,5691,,pypdf,https://ncahp.abdm.gov.in/PressRelease/PressRelease06Oct2026.pdf
+698,191,application/pdf,15,11700,0,0,11700,pdf_text_layer,0,0,37239,,pypdf,https://ncahp.abdm.gov.in/Regulations/ABandCACRegulations2026.pdf
+700,192,application/pdf,3,602,8,2048,2650,pdf_text_layer,2048,32768,1983,,pypdf,https://ncahp.abdm.gov.in/Resources/ImpLetters/UGC NCAHP notification  offering programmes in ODL and Online mode12Aug2025.pdf
+702,193,application/pdf,3,1722,3,768,2490,pdf_text_layer,768,12288,4955,,pypdf,https://ncahp.abdm.gov.in/statecouncil/ODISA Govt.pdf
+704,194,application/pdf,17,7741,17,4352,12093,pdf_text_layer,4352,69632,33458,,pypdf,https://ncahp.abdm.gov.in/statecouncil/OdishaNotification_29-06-2026.pdf
+706,195,application/pdf,3,1,3,768,769,pdf_text_layer,768,12288,4,,pypdf,https://ncahp.abdm.gov.in/statecouncil/Puducherry16Sep2026.pdf
+708,196,application/pdf,56,18161,23,5888,24049,pdf_text_layer,5888,94208,76095,,pypdf,https://ncahp.abdm.gov.in/statecouncil/SAHC_Rules/PuducherryRules20Aug2026.pdf
+710,197,application/pdf,3,2065,3,768,2833,pdf_text_layer,768,12288,5333,,pypdf,https://ncahp.abdm.gov.in/statecouncil/Punjab.pdf
+712,198,application/pdf,5,1,10,2560,2561,pdf_text_layer,2560,40960,8,,pypdf,https://ncahp.abdm.gov.in/statecouncil/Rajasthan state allied notification all.pdf
+714,199,application/pdf,10,5541,1,256,5797,pdf_text_layer,256,4096,21821,,pypdf,https://ncahp.abdm.gov.in/statecouncil/SAHC_Rules/Rajasthan State Council Rules.pdf
+716,200,application/pdf,4,2097,4,1024,3121,pdf_text_layer,1024,16384,6504,,pypdf,https://ncahp.abdm.gov.in/statecouncil/Sikkim.pdf
+718,201,application/pdf,22,11468,22,5632,17100,pdf_text_layer,5632,90112,45651,,pypdf,https://ncahp.abdm.gov.in/statecouncil/SAHC_Rules/SSAHCRules.pdf
+720,202,application/pdf,2,1,2,512,513,pdf_text_layer,512,8192,2,,pypdf,https://ncahp.abdm.gov.in/statecouncil/Tamil Nadu State Council Notification.pdf
+722,203,application/pdf,31,30053,4,1024,31077,pdf_text_layer,1024,16384,84547,,pypdf,https://ncahp.abdm.gov.in/statecouncil/SAHC_Rules/Tamilnadu15Dec 2023.pdf
+724,204,application/pdf,1,20,1,256,276,pdf_text_layer,256,4096,21,,pypdf,https://ncahp.abdm.gov.in/statecouncil/Telangana notification.pdf
+726,205,application/pdf,2,203,2,512,715,pdf_text_layer,512,8192,460,,pypdf,https://ncahp.abdm.gov.in/statecouncil/Tripura08Jan2026.pdf
+728,206,application/pdf,1,1036,1,256,1292,pdf_text_layer,256,4096,3291,,pypdf,https://ncahp.abdm.gov.in/statecouncil/Tripura notification.pdf
+730,207,application/pdf,19,631,3160,808960,809591,pdf_text_layer,808960,12943360,1792,,pypdf,https://ncahp.abdm.gov.in/statecouncil/SAHC_Rules/TRIPURA RULES22-12-2023.pdf
+732,208,application/pdf,3,1733,0,0,1733,pdf_text_layer,0,0,5645,,pypdf,https://ncahp.abdm.gov.in/statecouncil/UPSAHC_NOMINATED_MEMBERS09Apr2026.pdf
+734,209,application/pdf,2,1375,0,0,1375,pdf_text_layer,0,0,2483,,pypdf,https://ncahp.abdm.gov.in/statecouncil/UP_CP_Notification.pdf
+736,210,application/pdf,1,894,1,256,1150,pdf_text_layer,256,4096,1508,,pypdf,https://ncahp.abdm.gov.in/statecouncil/UP07Nov2023.pdf
+738,211,application/pdf,32,2,64,16384,16386,pdf_text_layer,16384,262144,62,,pypdf,https://ncahp.abdm.gov.in/statecouncil/SAHC_Rules/UP17Feb2023.pdf
+740,212,application/pdf,1,729,1,256,985,pdf_text_layer,256,4096,1502,,pypdf,https://ncahp.abdm.gov.in/statecouncil/uttarakhand07Aug2026.pdf
+742,213,application/pdf,3,1,3,768,769,pdf_text_layer,768,12288,4,,pypdf,https://ncahp.abdm.gov.in/statecouncil/UttarkhandCouncilnotification.pdf
+744,214,application/pdf,58,4,58,14848,14852,pdf_text_layer,14848,237568,114,,pypdf,https://ncahp.abdm.gov.in/statecouncil/SAHC_Rules/UK 07Aug2025_compressed.pdf
+746,215,application/pdf,5,1,5,1280,1281,pdf_text_layer,1280,20480,8,,pypdf,https://ncahp.abdm.gov.in/statecouncil/West Bengal 17 March 23 Notification-.pdf
+748,216,text/html; charset=UTF-8,1,48139,0,0,48139,snapshot_raw,0,0,131610,,none,https://www.tnmgrmu.ac.in/services/fees/affiliation-fees/fees-ug-medical-2/
+756,217,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://dcsem.gov.in/resources/uploads/rti_links/l4Paymatrix.pdf
+758,218,text/html; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://www.tnmgrmu.ac.in/services/fees/affiliation-fees/fees-pg-im/
+780,219,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=4
+782,220,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=5
+784,221,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=6
+786,222,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=7
+788,223,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=8
+790,224,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=9
+792,225,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=10
+794,226,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=11
+796,227,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=12
+798,228,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=13
+800,229,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=14
+802,230,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=15
+804,231,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=16
+806,232,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=17
+808,233,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=18
+810,234,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=19
+812,235,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=20
+814,236,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=21
+816,237,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=22
+818,238,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=23
+820,239,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=24
+822,240,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=25
+824,241,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=26
+826,242,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=27
+828,243,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=28
+830,244,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=29
+832,245,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=30
+834,246,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=31
+836,247,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=32
+838,248,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=33
+840,249,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=34
+842,250,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=35
+844,251,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=36
+846,252,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=37
+848,253,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=38
+850,254,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=39
+852,255,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=40
+854,256,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=41
+856,257,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=42
+858,258,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=43
+860,259,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=44
+862,260,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=45
+864,261,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=46
+866,262,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=47
+868,263,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=48
+870,264,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=49
+872,265,application/json; charset=UTF-8,1,,0,0,,missing_bytes,0,0,0,,none,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=50
+874,266,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://cetonline.karnataka.gov.in/keawebentry456/vdptrecnhk2025/VER_REC_NOTE_31082026english.pdf
+876,267,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://cdnbbsr.s3waas.gov.in/s3d2a27e83d429f0dcae6b937cf440aeb1/uploads/2026/03/20260313216752680.pdf
+878,268,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://cdnbbsr.s3waas.gov.in/s3d2a27e83d429f0dcae6b937cf440aeb1/uploads/2026/08/2026080595615816.pdf
+880,269,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://cdnbbsr.s3waas.gov.in/s36832a7b24bc06775d02b7406880b93fc/uploads/2026/11/202611211159860133.pdf
+882,270,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://cdnbbsr.s3waas.gov.in/s36832a7b24bc06775d02b7406880b93fc/uploads/2026/11/20261120581292469.pdf
+884,271,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://cdnbbsr.s3waas.gov.in/s36832a7b24bc06775d02b7406880b93fc/uploads/2026/06/202606181156372451.pdf
+886,272,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://cdnbbsr.s3waas.gov.in/s36832a7b24bc06775d02b7406880b93fc/uploads/2026/01/202601281538483605.pdf
+888,273,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/05/DocScanner_25_May_2026_10_34_am_8775.pdf
+890,274,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/03/New_Doc_03_06_2026_17.00_5102.pdf
+892,275,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2025/02/Amendated_Notification_MO_1700_Post_17_2_2025_4308.pdf
+894,276,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/11/NOTIFICATION_Empanelment_of_Guest_Faculty_Assistant_Professor_under_Self_Financing_Scheme_SFS_for_RUHS_College_of_Physiotherapy_Jaipur_organized_1264.pdf
+896,277,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/11/DocScanner%204%20Nov%202026%2016-27.pdf
+898,278,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/10/BOM%20Member%20Election%202026_Notification%2002.11.2026.pdf
+900,279,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/10/Notification-02%20for%20Counselling%20BPT-2026%20dated%2030-10-2026.pdf
+902,280,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/10/Notification%20BPT%20Offline%20Counselling%202026.pdf
+904,281,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/10/Notification%20College%20Level%20Post%20Basic%20Nursing%20&%20Diploma-2026.pdf
+906,282,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/10/Notification%20College%20level%20M.%20Pharmacy%20Admission-2026.pdf
+908,283,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/10/Notification%20College%20Level%20B.%20&%20D.%20Phrama%20Admission-2026%2015-10-2026.pdf
+910,284,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/10/Notification%20and%20Application%20Form%20for%20Empanelment%20of%20Guest%20Faculty%20under%20SFS%20for%20RUHS%20College%20of%20Physiotherapy%20Jaipur.pdf
+912,285,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/10/Notification_for_Admission_in_BPT_2026_RUHS_BPT_college_dated_9_10_2026_1250.pdf
+914,286,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/10/Notification_M.Pharamcy_3rd_Round_Counselling_Shedule_website_2026_dated_30_9_2026_9180.pdf
+916,287,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/09/Notification_Food_Aanlysit_2025_dated_30_09_2026_9365.pdf
+918,288,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/09/Notification_Pharmacy_Counselling_2026_Website_23_09_2026_9547.pdf
+920,289,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/09/4437_Notification_to_fill_15_posts_of_Junior_Assistant_through_retired_employees_as_per_govt_DOP_6946.pdf
+922,290,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/09/3937_1396.pdf
+924,291,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/09/Notification%20AAA%202026%20(05-09-2026)N.pdf
+926,292,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/09/PGET_2026_Cousenlling_Notification_College_level_1__5866.pdf
+928,293,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/08/RUHS%20CUET-2026-%20Round-4%20College%20level.pdf
+930,294,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/08/1575%20Pay%20Minus%20Pension%20Notification.pdf
+932,295,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/08/Pharmacy%20Short%20Counselling%20Notification-01-2026-27%20dated%2017-08-2026.pdf
+934,296,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/08/Counseling%20and%20Allotment%20Schedule%20Date%2017-08-2026%20-%20Copy.pdf
+936,297,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/08/Notification_of_Ph.D._Result_Declaration_of_Divya_Harsh_Physiology_2020_2684.pdf
+938,298,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/08/Notification_of_Ph.D._Viva_Voce_Result_Declaration_of_Mr_Deep_Shikha_Acharya_2017_Microbiology_1647.pdf
+940,299,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/08/Notification%20for%20invite%20application%20foreign%20language%2001082026%20from%20faculty%20002%20date%2003-08-2026%20with%20previous%20notification%2015884%206-07-2026_0001.pdf
+942,300,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/07/Notification-CE-Recruitment-2026%20dated%2029-07-2026.pdf
+944,301,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/07/Notification%20for%20PGET-Counselling%202026%20Dated%2029-07-2026-website.pdf
+946,302,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/07/Notification-PBBSCN%20Admission-2026-27%20dated%2029-7-2026-website.pdf
+948,303,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/07/Notification_for_foreigen_language_06072026_6735.pdf
+950,304,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,"https://old.ruhsraj.org/cms/uploads/2026/07/Notification%20of%20Ph.D%20Viva%20Voce%20Result%20Declaration%20of%20Ms%20Divya%20Sharma%20(Pharmacology,%20Pharmacy)%202016.pdf"
+952,305,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/07/Notification_for_CUET_Counselling_Court_Stay_3_7_2026_1389.pdf
+954,306,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/06/Notification%20of%20Ph.D%20Viva%20voce%20result%20Declaration%20of%20Ms%20Kavita%20Kumari.pdf
+956,307,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/06/Notification%20Ph.D%20Viva%20Voce%20Result%20Declaration%20of%20Ms%20Mamta%20Gupta.pdf
+958,308,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/06/7412.pdf
+960,309,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/06/7398.pdf
+962,310,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/06/Notification-02%20for%20PG%20Admission-2026-27%20dated%2018-6-2026.pdf
+964,311,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/06/Counselling%20Schedule%20RUHS%20CUET-2026%20dated%2011-6-2026.pdf
+966,312,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/06/Counselling%20Notification-01%20RUHS%20CUET-2026-27%20with%20signature-.pdf
+968,313,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://admissions.ruhsraj.org/2025/public/downloads/NewsFiles/Notification_for_PhD-2026_Interview_dated_9-6-2026.pdf
+970,314,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/06/PGAdmissionNotification-01dated2-6-2026.pdf
+972,315,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/05/PNCPNDT_EXAM_2026_EXAM_0001_6855.pdf
+974,316,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/05/TWF_Regulations_2026_RUHS_Notification_5282_05.05.2026_compressed_4769.pdf
+976,317,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/05/Notification_4943_4193.pdf
+978,318,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/05/4967_1142.pdf
+980,319,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/04/Deen_Dayal_Upadhyaya_Gorakhpur_University_U.P._VC_Post_Notification_8769.pdf
+982,320,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/04/04_Affiliation%20Fee%20Calendar%20Session%202026-27_13.04.2026%20Partial%20Modification%20for%20Date%20Extension%20upto%2030.04.2026%20and%20after.pdf
+984,321,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/04/Notification_for_Website_Ph.D._2026_5276.pdf
+986,322,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/03/Notification_02_Revised_for_Admission_Process_2026_27_dated_30_3_2026_5241.pdf
+988,323,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/03/41460.pdf
+990,324,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/02/Notification_PET2026.pdf
+992,325,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/02/Scan_0227_2010.pdf
+994,326,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/01/Constition_for_adhoc_BOS_8638.pdf
+996,327,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/01/Brochure_Skill_development_certificate_course_5631.pdf
+998,328,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,"https://old.ruhsraj.org/cms/uploads/2026/01/Circular,%20revised%20circular,%20notification%20and%20application%20form%20format%20regarding%20the%20Superintendent%20post.pdf"
+1002,329,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/01/Notification_skill_development_certificate_courses_2174.pdf
+1004,330,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2026/01/Notification_COA_date_extension_2026_27_0001_9464.pdf
+1006,331,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2025/12/Document_224_6967.pdf
+1008,332,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2025/12/Notification_Lateral_Entry_2025_1359.pdf
+1010,333,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2025/12/Notification_6688.pdf
+1012,334,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2025/12/Document_76_1_2_7771.pdf
+1014,335,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2025/11/notification_inviting_application_for_sponsorship_of_medals_etc_0001_5554.pdf
+1016,336,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2025/11/Notification_07_Offline_Admission_Process_2025_26_Website_13_11_2025_1254.pdf
+1018,337,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2025/10/Notification_06_Final_Round_RUHS_CUET_Counselling_2025_26_Website_28_10_2025_1435.pdf
+1020,338,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2025/10/Notification_05_for_RUHS_CUET_Counselling_2025_26_Website_16_10_2025_2241.pdf
+1022,339,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2025/10/Notification%20Consent%20of%20Affiliation%202026_27%20Revised%2016.10.2025.pdf
+1024,340,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2025/10/Letter_Notification_regarding_invitation_for_online_applications_for_Ph.D._Thesis_Evaluators._4886.pdf
+1026,341,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2025/10/Notification_3rd_Round_for_UG_PG_Counselling_2025_5423.pdf
+1028,342,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2025/09/Ordinance%2080%20Notification%202025_27.09.2025.pdf
+1030,343,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2025/09/Notification_Counselling_2025_Round_02_8567.pdf
+1032,344,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2025/09/Revised_02_Notification_for_Pharmacy_Counselling_2025_26_Website_12_9_2025_8632.pdf
+1034,345,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2025/09/Notification_for_Website_M.Pharma._2025_6407.pdf
+1036,346,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2025/09/Revised_Notification_for_Pharmacy_Counselling_2025_dated_4_9_2025_7220.pdf
+1038,347,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2025/08/Notification_for_Pharmacy_Counselling_2025_26_Website_9161.pdf
+1040,348,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2025/08/Notification_for_PG_and_PBBSC_Nursing_Counselling_I_Round_2025_26_website_9311.pdf
+1042,349,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2025/07/Notification_MO_1700_Choice_Option_for_posting_dated_31_7_2025_4749.pdf
+1044,350,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2025/07/Notification_II_Round_for_UG_Counselling_2025_26_14441_dated_23_7_2025_3066.pdf
+1046,351,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2025/07/Document_9_6827.pdf
+1048,352,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2025/07/Notification_for_UG_Counselling.pdf
+1050,353,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2025/06/Notification_for_PG_Admission_2025_26_dated_30_06_2025_2995.pdf
+1052,354,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2025/06/Letter_Regarding_Upcoming_MBBS_Main_Examination_Schedule_6111.pdf
+1054,355,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://old.ruhsraj.org/cms/uploads/2025/06/Notification_for_Lateral_Entry_2024_25_dated_11_06_2025_final_1__3771.pdf
+1056,356,application/pdf,,,,,,missing_bytes,,,0,,bytes_missing,https://www.knruhs.telangana.gov.in/wp-content/uploads/2026/05/nmc-anti-ragging-gazette-notification.pdf
+1058,357,application/pdf,1,390,2,512,902,parse_cache:docling,512,8192,1090,docling,pypdf,http://cuj.cuj.ac.in/downloads/7_Academic Fee for PhD Programs-2021-030522.pdf
+1062,358,application/pdf,1,370,1,256,626,parse_cache:rapidocr,256,4096,669,rapidocr,pypdf,http://cuj.cuj.ac.in/downloads/FEE 5 YEARS I 10TH ENGG 2019-20.pdf
+1064,359,application/pdf,2,1858,1,256,2114,parse_cache:docling,256,4096,2607,docling,pypdf,http://www.hnbgu.ac.in/sites/default/files/2019-12/Fee%202019.pdf
+1066,360,application/pdf,1,652,1,256,908,parse_cache:rapidocr,256,4096,2459,rapidocr,pypdf,https://nehu.ac.in/public/assets/files/announcements/20260817110623_Notification-on-Fees-Payable-by-the-Students-14082026.pdf
+1068,361,application/pdf,6,3082,6,1536,4618,parse_cache:rapidocr,1536,24576,8634,rapidocr,pypdf,https://amruhp.ac.in/wp-content/uploads/2021/10/exam-fees-notification.pdf
+1070,362,application/pdf,1,420,1,256,676,parse_cache:docling,256,4096,1437,docling,pypdf,https://amruhp.ac.in/wp-content/uploads/2026/03/Extension-Affiliation-related-fees-for-Academic-Session-2026-2027.pdf
+1072,363,application/pdf,1,520,1,256,776,parse_cache:docling,256,4096,2073,docling,pypdf,https://amruhp.ac.in/wp-content/uploads/2026/07/Compliance-of-directions-regarding-charging-of-MBBS-course-fee-for-4-and-half-years-instead-of-5-years-signed-2.pdf
+1074,364,application/pdf,5,4560,5,1280,5840,parse_cache:rapidocr,1280,20480,12146,rapidocr,pypdf,https://www.knruhs.telangana.gov.in/wp-content/uploads/notifications/20260814120928_TAFRC-CLARIFICATION-OF-FEE-STRUCTURE-OF-MBBS-COURSE-IN-PRIVATE-MEDICAL-INSTITUTIONS-FOR-B.P-2021-2023-LETTER-DT-14.08.2026.pdf
+1076,365,application/pdf,1,230,2,512,742,extraction_text,512,8192,549,,pypdf,https://wbuhs.ac.in/wp-content/uploads/2024/08/Fees-updated.pdf
+1078,366,application/pdf,2,1101,0,0,1101,extraction_text,0,0,3180,,pypdf,https://www.kvasu.ac.in/files/1747286685_Refund+of+Fees.pdf
+1080,367,application/pdf,1,323,1,256,579,parse_cache:rapidocr,256,4096,583,rapidocr,pypdf,https://luvas.edu.in/downloads/files/n6a262aa55f955.pdf
+1082,368,application/pdf,4,1909,1,256,2165,parse_cache:docling,256,4096,5216,docling,pypdf,https://www.svvu.edu.in/documents/admissions/UG - Fee structure 202425.pdf
+1084,369,application/pdf,10,9115,10,2560,11675,parse_cache:rapidocr,2560,40960,15662,rapidocr,pypdf,https://www.svvu.edu.in/naac-stations/6.4.1 Other Resources other than Salary and Fees.pdf
+1086,370,application/octet-stream,4,2651,0,0,2651,parse_cache:rapidocr,0,0,5657,rapidocr,none,https://webassets.unigoa.ac.in/uploads/confg_docs/20260618.101612~Noti_Fee_Struct_26-27_Add.pdf
+1088,371,application/pdf,3,175,3,768,943,extraction_text,768,12288,660,,pypdf,https://iiphg.edu.in/images/pdfs/2026/Fee%20Refund%20Policy%202026.pdf?_t=1783399293
+1090,372,application/pdf,1,126,1,256,382,extraction_text,256,4096,364,,pypdf,http://www.saveetha.com/s/Saveetha-Group-of-Institution-Free-Seats-Committee-skfg.pdf
+1092,373,application/pdf,2,890,0,0,890,parse_cache:docling,0,0,2532,docling,pypdf,https://webassets.unigoa.ac.in/uploads/confg_docs/20180109.1311~NIRF-2018_Placement-and-higher-studies.pdf
+1094,374,application/pdf,4,1236,0,0,1236,parse_cache:rapidocr,0,0,1751,rapidocr,pypdf,https://webassets.unigoa.ac.in/uploads/confg_docs/20180109.1402~NIRF-2017_Placement_2yr_MBA.pdf
+1096,375,application/pdf,49,21560,49,12544,34104,extraction_text,12544,200704,76636,,pypdf,https://nehu.ac.in/public/uploads/Prospectus_2026-27.pdf
+1098,376,application/pdf,105,55483,254,65024,120507,parse_cache:rapidocr,65024,1040384,207849,rapidocr,pypdf,https://www.pravara.com/pdf/Prospectus_ASPG_2025.pdf
+1100,377,application/pdf,100,48667,246,62976,111643,extraction_text,62976,1007616,203602,,pypdf,https://www.pravara.com/pdf/Prospectus_ASUG_2025.pdf
+1102,378,application/pdf,139,94433,32,8192,102625,parse_cache:rapidocr,8192,131072,356882,rapidocr,pypdf,http://www.hnbgu.ac.in/sites/default/files/2025-08/FINAL%20Admission%20Prospectus%202025-26%20-%2029%20July%202025.pdf
+1104,379,application/pdf,118,84815,31,7936,92751,parse_cache:rapidocr,7936,126976,290162,rapidocr,pypdf,http://www.hnbgu.ac.in/sites/default/files/2026-06/Admission%20Prospectus%202026-27_0.pdf
+1106,380,application/pdf,21,6027,4,1024,7051,parse_cache:docling,1024,16384,26510,docling,pypdf,https://nehu.ac.in/public/uploads/Prospect_of_M.Tech_Medical_devices.pdf
+1108,381,application/pdf,3,1455,3,768,2223,parse_cache:rapidocr,768,12288,5565,rapidocr,pypdf,https://www.svvu.edu.in/documents/admissions/4.Mandatory publication of prospectus.pdf
+1110,382,application/pdf,2,971,2,512,1483,parse_cache:rapidocr,512,8192,3538,rapidocr,pypdf,https://rgu.ac.in/uploads/cells/block-files/PRE PLACEMENT TALK ICICI BANK RGU PC.pdf
+1112,383,application/pdf,12,4795,12,3072,7867,parse_cache:rapidocr,3072,49152,16614,rapidocr,pypdf,https://rgu.ac.in/uploads/cells/files/4Placement_Bulletin_2020.pdf
+1114,384,application/pdf,70,26026,106,27136,53162,parse_cache:docling,27136,434176,113612,docling,pypdf,https://rgu.ac.in/uploads/cells/files/PLACEMENT_BROCHURE-2021.pdf
+1116,385,application/pdf,85,74105,10,2560,76665,pdf_text_layer,2560,40960,211408,,pypdf,https://svimstpt.ap.nic.in/annualreport_files/AR2009.pdf
+1119,386,application/pdf,141,91323,16,4096,95419,extraction_text,4096,65536,272084,,pypdf,https://svimstpt.ap.nic.in/annualreport_files/AR2011.pdf
+1121,387,application/pdf,302,211745,2,512,212257,pdf_text_layer,512,8192,617720,,pypdf,https://www.kvafsu.edu.in/annual_report/Annual-Report-2016-17-English.pdf
+1123,388,application/pdf,247,638200,2,512,638712,pdf_text_layer,512,8192,732160,,pypdf,https://www.kvafsu.edu.in/annual_report/Annual-Report-2016-17-Kannada.pdf
+1125,389,application/pdf,333,270935,16,4096,275031,pdf_text_layer,4096,65536,807050,,pypdf,https://www.kvafsu.edu.in/annual_report/Annual-Report-2017-18-English.pdf
+1127,390,application/pdf,3,1463,0,0,1463,extraction_text,0,0,4210,,pypdf,https://www.kvasu.ac.in/files/1755673496_IQAC+ORDER.pdf
+1129,391,application/pdf,3,2203,3,768,2971,parse_cache:rapidocr,768,12288,9125,rapidocr,pypdf,https://www.kvasu.ac.in/files/1785566431_Minutes_IQAC_25+08+2025.pdf
+1131,392,application/pdf,3,1080,6,1536,2616,parse_cache:docling,1536,24576,4740,docling,pypdf,https://luvas.edu.in/downloads/nimages/dsw/Activity_Report_of_Counseling_and_Placement_Cell_for_the_years_2023-2024_and_2024-2025.pdf
+1133,393,application/pdf,154,69380,1,256,69636,extraction_text,256,4096,308344,,pypdf,https://www.upums.ac.in/assets/pdf/AdmissionMPHARM/NEW_SSR.pdf
+1135,394,application/pdf,2,938,0,0,938,extraction_text,0,0,4756,,pypdf,https://iiphg.edu.in/images/pdfs/2021/Placement%20Policy%20IIPHs.pdf
+1137,395,application/pdf,3,1308,0,0,1308,extraction_text,0,0,6435,,pypdf,https://iiphg.edu.in/images/pdfs/Placement/IIPHs_Placement_Policy_Jan_2023.pdf
+1139,396,application/pdf,4,2123,4,1024,3147,parse_cache:rapidocr,1024,16384,6225,rapidocr,pypdf,https://www.pravara.com/pdf/6.5.1_Composition_of_IQAC_PIMS_DU_2018.pdf
+1141,397,application/pdf,1,515,2,512,1027,extraction_text,512,8192,2108,,pypdf,http://www.saveetha.com/s/Alumni-network-placement.pdf
+1143,398,application/pdf,1,239,2,512,751,extraction_text,512,8192,1046,,pypdf,http://www.saveetha.com/s/PLACEMENT-TRAINING-GLOBAL-PLACEMENTS.pdf
+1145,399,application/pdf,81,32174,81,20736,52910,extraction_text,20736,331776,85793,,pypdf,https://wbuhs.ac.in/wp-content/uploads/2023/01/Annual-Report-of-WBUHS-for-the-year-2022-1.pdf
+1147,400,application/pdf,182,12,2449,626944,626956,pdf_text_layer,626944,10031104,362,,pypdf,https://luvas.edu.in/downloads/files/luvas-annual-report-2022-23.pdf
+1149,401,application/pdf,2,861,2,512,1373,parse_cache:rapidocr,512,8192,3035,rapidocr,pypdf,https://www.upums.ac.in/assets/pdf/Accreditation/IQAC23Fab.pdf
+1151,402,application/pdf,2,900,2,512,1412,parse_cache:rapidocr,512,8192,3925,rapidocr,pypdf,https://www.upums.ac.in/assets/pdf/Accreditation/IQAC_1DEC.pdf
+1153,403,application/pdf,12,11457,0,0,11457,parse_cache:rapidocr,0,0,26522,rapidocr,pypdf,https://www.gadvasu.in/assests/uploads/images/Guru Angad Dev Veterinary & Animal Sciences University20260402- Overall data1.pdf
+1155,404,application/pdf,10,10657,0,0,10657,parse_cache:docling,0,0,24244,docling,pypdf,https://www.gadvasu.in/assests/uploads/images/Guru Angad Dev Veterinary & Animal Sciences University20260402- agriculture and allied sector.pdf
+1157,405,application/pdf,1,449,7,1792,2241,parse_cache:rapidocr,1792,28672,1217,rapidocr,pypdf,https://abvmuup.edu.in/downloads/10371.pdf
+1160,406,application/pdf,22,15548,22,5632,21180,pdf_text_layer,5632,90112,68810,,pypdf,https://www.knruhs.telangana.gov.in/wp-content/uploads/2026/05/RTI-Act-2005-Amended-English-Version.pdf
+1162,407,application/pdf,2,1,2,512,513,pdf_text_layer,512,8192,2,,pypdf,https://wbuhs.ac.in/wp-content/uploads/2019/12/UGC_2f_12b.pdf
+1164,408,application/pdf,32,192,32,8192,8384,pdf_text_layer,8192,131072,766,,pypdf,https://www.drrmlims.ac.in/Assets/pages/about/act_rmlims/act_drrmlims.pdf
+1167,409,application/pdf,30,12865,1,256,13121,parse_cache:docling,256,4096,64710,docling,pypdf,https://smsu.edu.in/wp-content/uploads/2025/09/SMSU-Gaz.-No.-298.pdf
+1170,410,application/pdf,1,215,1,256,471,extraction_text,256,4096,419,,pypdf,https://www.knruhs.telangana.gov.in/wp-content/uploads/notifications/UG-CQ-SPOT-VACANT-SEATS.pdf
+1172,411,application/pdf,1,522,6,1536,2058,parse_cache:rapidocr,1536,24576,1716,rapidocr,pypdf,https://www.du.ac.in/uploads/finance/08082016_online-fees.pdf
+1174,412,application/pdf,1,0,2,512,512,pdf_text_layer,512,8192,0,,pypdf,https://www.du.ac.in/uploads/finance/30122016_online-fee.pdf
+1176,413,application/pdf,25,5373,0,0,5373,parse_cache:rapidocr,0,0,11018,rapidocr,pypdf,https://www.du.ac.in/uploads/nirf/IR17-I-2-18552_PlacementData_20161224070153.pdf
+1178,414,application/pdf,69,22691,57,14592,37283,pdf_text_layer,14592,233472,90335,,pypdf,https://www.tanuvas.ac.in/pdf/ssr/4_cfdt.pdf
+2,,,,,,,,no_snapshot,,,,,,https://www.ugc.gov.in/universitydetails/Getuniversity_details?unitypeID=1
+3,,,,,,,,no_snapshot,,,,,,https://www.ugc.gov.in/universitydetails/Getuniversity_details?unitypeID=2
+11,,,,,,,,no_snapshot,,,,,,https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=3
+12,,,,,,,,no_snapshot,,,,,,https://nabh.co/wp-admin/admin-ajax.php
+14,,,,,,,,no_snapshot,,,,,,https://www.tnmgrmu.ac.in/affiliation/affiliated-institutions/
+15,,,,,,,,no_snapshot,,,,,,https://www.tnmgrmu.ac.in/affiliation/seat-matrix/
+17,,,,,,,,no_snapshot,,,,,,https://www.tnmgrmu.ac.in/affiliation/apply-online-for-new-affiliation-to-start-a-new-institution-inspection-format/
+18,,,,,,,,no_snapshot,,,,,,https://www.tnmgrmu.ac.in/services/fees/affiliation-fees/
+19,,,,,,,,no_snapshot,,,,,,https://www.tnmgrmu.ac.in/services/fees/affiliation-fees/fees-ug-medical/
+119,,,,,,,,no_snapshot,,,,,,http://www.sau.int/downloads/ObitGKChassan.pdf
+121,,,,,,,,no_snapshot,,,,,,https://sindhucu.ac.in/Assets/Circular regarding Hostel and Mess Charges for Students Residing at the Transit Campus-1.pdf
+750,,,,,,,,no_snapshot,,,,,,https://www.tnmgrmu.ac.in/services/fees/affiliation-fees/fees-ug-dental/
+752,,,,,,,,no_snapshot,,,,,,https://www.tnmgrmu.ac.in/services/fees/affiliation-fees/fees-ug-dental-2/
+754,,,,,,,,no_snapshot,,,,,,https://www.tnmgrmu.ac.in/services/fees/affiliation-fees/4166-2/
+760,,,,,,,,no_snapshot,,,,,,https://www.tnmgrmu.ac.in/services/fees/affiliation-fees/fees-ug-ahs/
+762,,,,,,,,no_snapshot,,,,,,https://www.tnmgrmu.ac.in/services/fees/affiliation-fees/fees-pg-ahs/
+764,,,,,,,,no_snapshot,,,,,,https://www.tnmgrmu.ac.in/services/fees/affiliation-fees/fees-ug-ahss/
+766,,,,,,,,no_snapshot,,,,,,https://www.tnmgrmu.ac.in/services/fees/affiliation-fees/affiliation-fees-for-pdf-courses/
+768,,,,,,,,no_snapshot,,,,,,https://www.tnmgrmu.ac.in/services/fees/affiliation-fees/fees-pg-ahs-ncl/
+770,,,,,,,,no_snapshot,,,,,,https://www.tnmgrmu.ac.in/services/fees/affiliation-fees/affiliation-fees-ug-degree-diploma/
+772,,,,,,,,no_snapshot,,,,,,https://www.tnmgrmu.ac.in/academics/courses-offered/post-doctoral-fellowship-medical-dental-courses/affiliation-guidelines/
+774,,,,,,,,no_snapshot,,,,,,https://www.tnmgrmu.ac.in/affiliation/affiliated-institutions/seat-matrix-for-the-academic-year-2024-25/
+776,,,,,,,,no_snapshot,,,,,,https://www.tnmgrmu.ac.in/affiliation/affiliated-institutions/seat-matrix-for-the-academic-year-2025-26/
+778,,,,,,,,no_snapshot,,,,,,https://www.tnmgrmu.ac.in/affiliation/faculty-members-list/
+1000,,,,,,,,no_snapshot,,,,,,"https://old.ruhsraj.org/cms/uploads/2026/01/Circular,%20revised%20circular,%20notification%20and%20application%20form%20format%20regarding%20the%20Superintendent%20post..pdf"
+1060,,,,,,,,no_snapshot,,,,,,http://cuj.cuj.ac.in/downloads/7_Academic%20Fee%20for%20PhD%20Programs-2021-030522.pdf
+1118,,,,,,,,no_snapshot,,,,,,https://svimstpt.ap.nic.in/annualreport_files/AR2010.pdf
+1159,,,,,,,,no_snapshot,,,,,,http://buhs.ac.in/NoticePdf/03Nov202616050329.pdf
+1166,,,,,,,,no_snapshot,,,,,,http://rguhs.ac.in/aff/2016_17/admission/Attention to students_admission.pdf
+1169,,,,,,,,no_snapshot,,,,,,https://www.drrmlims.ac.in/Assets/pages/news/4.pdf
+1180,,,,,,,,no_snapshot,,,,,,http://www2.kuhs.ac.in/kuhs_new/images/uploads/pdf/academic/Synopsis/2024/Ratification-Order--Existing-fee-collected-by-the-University.pdf
+1181,,,,,,,,no_snapshot,,,,,,http://www2.kuhs.ac.in/kuhs_new/images/uploads/pdf/fees/2023/Phd_program_fee_proposal.pdf
+1182,,,,,,,,no_snapshot,,,,,,http://www2.kuhs.ac.in/kuhs_new/images/uploads/pdf/fees/2023/cml_ap.pdf
+1183,,,,,,,,no_snapshot,,,,,,https://www.nims.edu.in/img/NIMS_ACT_1989.pdf

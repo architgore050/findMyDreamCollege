@@ -1,0 +1,82 @@
+{
+  "documents_total": 448,
+  "snapshots": 414,
+  "orphan_documents_no_snapshot": 34,
+  "measured_text": 271,
+  "unmeasured": 177,
+  "text_source_counts": {
+    "extraction_text": 48,
+    "missing_bytes": 143,
+    "no_snapshot": 34,
+    "parse_cache:docling": 36,
+    "parse_cache:rapidocr": 42,
+    "pdf_text_layer": 137,
+    "snapshot_raw": 8
+  },
+  "content_type_counts": {
+    "": 34,
+    "application/json; charset=UTF-8": 49,
+    "application/json; charset=utf-8": 3,
+    "application/octet-stream": 1,
+    "application/pdf": 350,
+    "text/html; charset=UTF-8": 8,
+    "text/html; charset=utf-8": 3
+  },
+  "text_tokens": {
+    "min": 0,
+    "median": 1101,
+    "p90": 45808,
+    "p99": 211745,
+    "max": 638200,
+    "sum": 4677649
+  },
+  "total_tokens_with_image_estimate": {
+    "median": 2833,
+    "p90": 60572,
+    "p99": 452506,
+    "max": 809591
+  },
+  "chars_per_token": {
+    "median": 3.175,
+    "p10": 2.0,
+    "p90": 4.399
+  },
+  "fits": {
+    "32768": {
+      "text_only": 236,
+      "text_plus_image": 219,
+      "share_text_only": 0.8708
+    },
+    "65536": {
+      "text_only": 254,
+      "text_plus_image": 246,
+      "share_text_only": 0.9373
+    },
+    "131072": {
+      "text_only": 265,
+      "text_plus_image": 261,
+      "share_text_only": 0.9779
+    },
+    "262144": {
+      "text_only": 268,
+      "text_plus_image": 264,
+      "share_text_only": 0.9889
+    }
+  },
+  "pages": {
+    "median": 3,
+    "p90": 85,
+    "max": 434
+  },
+  "images": {
+    "snapshots_with_images": 202,
+    "total_images": 12315,
+    "estimated_image_tokens_central": 3152640
+  },
+  "image_token_model": {
+    "central": 256,
+    "low": 256,
+    "high": 4096,
+    "note": "no mmproj projector on host; estimate from documented Gemma-family vision config"
+  }
+}
