@@ -270,7 +270,16 @@ class ExtractPipeline:
                     "chunking in config/models.yaml:chunking"
                 )
             return self._run_chunked(
-                target, snapshot, doc, prompt, schema, purpose, model, observed_at, config, resume,
+                target,
+                snapshot,
+                doc,
+                prompt,
+                schema,
+                purpose,
+                model,
+                observed_at,
+                config,
+                resume,
                 acquire_info=acquire_info,
             )
 
@@ -334,6 +343,8 @@ class ExtractPipeline:
                     "rewrites": [item.as_dict() for item in validation.rewrites],
                     "outcomes": [item.as_dict() for item in validation.outcomes],
                     "outcome_counts": validation.outcome_counts(),
+                    "flags": validation.flags(),
+                    "flags_by_reason": validation.flags_by_reason(),
                     "adjudications": adjudications,
                     "sections": _outline_structure(doc),
                 },
@@ -408,9 +419,7 @@ class ExtractPipeline:
         is persisted and :class:`ChunkedExtractError` is raised so the run
         ledger records an abstention, not an empty success.
         """
-        outline_index = (
-            SectionIndex(doc.canonical.outline) if doc.canonical is not None else None
-        )
+        outline_index = SectionIndex(doc.canonical.outline) if doc.canonical is not None else None
         plan = plan_windows(
             doc.text,
             window_chars=config.window_chars,
@@ -434,6 +443,7 @@ class ExtractPipeline:
         structure_rejections: list[dict[str, Any]] = []
         structure_rewrites: list[dict[str, Any]] = []
         structure_outcomes: list[dict[str, Any]] = []
+        structure_flags: list[dict[str, Any]] = []
         adjudications: list[dict[str, Any]] = []
         window_rows: list[dict[str, Any]] = []
         collected: list[ClaimCreate] = []
@@ -526,16 +536,17 @@ class ExtractPipeline:
                 absolute = replace(
                     item,
                     char_start=(
-                        item.char_start + window.char_start
-                        if item.char_start is not None
-                        else None
+                        item.char_start + window.char_start if item.char_start is not None else None
                     ),
                     char_end=(
                         item.char_end + window.char_start if item.char_end is not None else None
                     ),
+                    window=window.index,
                 )
                 outcomes.append(absolute)
                 structure_outcomes.append({**absolute.as_dict(), "window": window.index})
+                if absolute.abstain is not None:
+                    structure_flags.append({**absolute.abstain, "window": window.index})
             row.update(
                 status="ok",
                 code=None,
@@ -609,6 +620,8 @@ class ExtractPipeline:
                     "rewrites": structure_rewrites,
                     "outcomes": structure_outcomes,
                     "outcome_counts": _outcome_counts(structure_outcomes),
+                    "flags": structure_flags,
+                    "flags_by_reason": _flags_by_reason(structure_flags),
                     "adjudications": adjudications,
                     "chunking": chunk_summary,
                     "sections": _outline_structure(doc),
@@ -951,9 +964,7 @@ def _attach_engine_provenance(claim: ClaimCreate, doc: ExtractedDoc) -> ClaimCre
         if isinstance(row, dict) and row.get("page") == page_no:
             qualifier["conjunct_risk"] = row.get("conjunct_risk")
             qualifier["ocr_dropped_low_confidence"] = row.get("dropped_low_confidence")
-            qualifier["devanagari_digits_normalized"] = row.get(
-                "devanagari_digits_normalized"
-            )
+            qualifier["devanagari_digits_normalized"] = row.get("devanagari_digits_normalized")
             break
     return claim.model_copy(update={"qualifier": qualifier})
 
@@ -1008,6 +1019,15 @@ def _outcome_counts(structure_outcomes: list[dict[str, Any]]) -> dict[str, int]:
         key = str(outcome.get("outcome"))
         counts[key] = counts.get(key, 0) + 1
     return counts
+
+
+def _flags_by_reason(flags: list[dict[str, Any]]) -> dict[str, int]:
+    """Count structured abstain flags by reason code across windows."""
+    counts: dict[str, int] = {}
+    for flag in flags:
+        reason = str(flag.get("reason_code") or "unclassified")
+        counts[reason] = counts.get(reason, 0) + 1
+    return dict(sorted(counts.items()))
 
 
 # --------------------------------------------------------------------------- router

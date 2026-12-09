@@ -148,3 +148,54 @@ def test_capture_standalone_run_persists_quality_row(pg_database, tmp_path: Path
     assert row.stats["tiers"] == {"T0": 1}
     assert len(row.incidents) == len(report["incidents"])
     assert row.computed_at is not None
+
+
+def test_capture_extract_flags_persists_quality_row(pg_database, tmp_path: Path) -> None:
+    """Structured abstain flags land in the durable quality row + incidents."""
+    from fmd.orchestrate.logs_manager import capture_standalone_run
+
+    summary = {
+        "run_id": "flags-db-run",
+        "stage": "extract",
+        "started_at": "2026-12-05T10:00:00+00:00",
+        "finished_at": "2026-12-05T10:01:00+00:00",
+        "duration_ms": 60000,
+        "dry_run": False,
+        "ok": True,
+        "counts": {"extracted": 1, "unknown": 2, "abstain_reason:not_in_source": 1},
+        "failures": [],
+        "outcomes": [
+            {
+                "snapshot_id": 1,
+                "document_id": 10,
+                "extraction_id": 7,
+                "outcome": "extracted",
+                "unknown": 2,
+                "abstain_unflagged": 1,
+                "flags_by_reason": {"not_in_source": 1},
+                "flags": [
+                    {
+                        "field": "hostel_amount",
+                        "predicate": "fee.hostel",
+                        "reason_code": "not_in_source",
+                        "reason_text": "no hostel row printed",
+                        "pages_examined": [1],
+                        "quote": None,
+                        "window": None,
+                    }
+                ],
+            }
+        ],
+        "metadata": {},
+    }
+
+    report = capture_standalone_run(tmp_path, summary, database=pg_database)
+
+    row = PipelineRunQualityRepo(pg_database).get("flags-db-run")
+    assert row is not None
+    assert row.stats["abstain_flags"]["by_reason"] == {"not_in_source": 1}
+    assert row.stats["abstain_flags"]["unflagged"] == 1
+    flag_incidents = [item for item in row.incidents if item["kind"] == "abstain_flag"]
+    assert len(flag_incidents) == 1
+    assert flag_incidents[0]["pages_examined"] == [1]
+    assert len(row.incidents) == len(report["incidents"])

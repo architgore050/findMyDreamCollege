@@ -595,6 +595,7 @@ def _render_quality(quality: dict[str, Any], h2: str) -> list[str]:
     not_cached = quality.get("not_cached") or {}
     t3 = quality.get("t3") or {}
     unknown = quality.get("unknown") or {}
+    flags = quality.get("abstain_flags") or {}
     pages = quality.get("pages") or {}
     tiers = quality.get("tiers") or {}
     stored = "stored" if quality.get("stored") else "computed"
@@ -604,6 +605,8 @@ def _render_quality(quality: dict[str, Any], h2: str) -> list[str]:
         f"  not_cached={not_cached.get('count')} by_reason={not_cached.get('by_reason')}",
         f"  t3={t3.get('count')} by_reason={t3.get('by_reason')}",
         f"  unknown={unknown.get('count')} tiers={tiers}",
+        f"  abstain_flags={flags.get('count')} by_reason={flags.get('by_reason')} "
+        f"unflagged={flags.get('unflagged')}",
         f"  pages={pages.get('pages')} pages_per_s={pages.get('pages_per_s')} "
         f"vram_peak_mib={quality.get('vram_peak_mib')}",
     ]

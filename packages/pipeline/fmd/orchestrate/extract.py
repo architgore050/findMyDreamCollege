@@ -301,6 +301,13 @@ class Extractor:
             unknown = _unknown_count(result)
             if unknown is not None:
                 summary.bump("unknown", unknown)
+            flags = _abstain_flags(result)
+            flags_by_reason = _flags_by_reason(flags)
+            for reason, count in flags_by_reason.items():
+                summary.bump(f"abstain_reason:{reason}", count)
+            unflagged = _unflagged_abstentions(result)
+            if unflagged:
+                summary.bump("abstain_unflagged", unflagged)
             acquire = self._record_acquire(summary, result, count=count_acquire)
             entry: dict[str, Any] = {
                 "snapshot_id": snapshot.id,
@@ -315,6 +322,11 @@ class Extractor:
             }
             if unknown is not None:
                 entry["unknown"] = unknown
+            if flags:
+                entry["flags"] = flags
+                entry["flags_by_reason"] = flags_by_reason
+            if unflagged:
+                entry["abstain_unflagged"] = unflagged
             if isinstance(acquire, dict):
                 entry["acquire"] = acquire
             chunking = getattr(result, "chunking", None)
@@ -549,6 +561,49 @@ def _unknown_count(result: Any) -> int | None:
     if not outcomes:
         return None
     return sum(1 for item in outcomes if getattr(item, "outcome", None) in _UNKNOWN_OUTCOMES)
+
+
+def _abstain_flags(result: Any) -> list[dict[str, Any]]:
+    """Structured abstain flags from one extraction, enriched for the ledger.
+
+    Each flag keeps the model's ``reason_code``/``reason_text``/
+    ``pages_examined`` and gains the predicate, the attempted quote and the
+    chunk window (when any): the logs manager routes exactly these into the
+    incident artifacts, so the source-vs-pipeline question is answerable from
+    the run directory alone.
+    """
+    flags: list[dict[str, Any]] = []
+    for item in getattr(result, "outcomes", None) or []:
+        payload = getattr(item, "abstain", None)
+        if not isinstance(payload, dict):
+            continue
+        flag = dict(payload)
+        flag["predicate"] = getattr(item, "predicate", None)
+        flag["quote"] = getattr(item, "quote", None)
+        flag["outcome_detail"] = getattr(item, "detail", None)
+        window = getattr(item, "window", None)
+        if window is not None:
+            flag["window"] = window
+        flags.append(flag)
+    return flags
+
+
+def _flags_by_reason(flags: Iterable[dict[str, Any]]) -> dict[str, int]:
+    """Count abstain flags by reason code (never a bare total)."""
+    counts: dict[str, int] = {}
+    for flag in flags:
+        reason = str(flag.get("reason_code") or "unclassified")
+        counts[reason] = counts.get(reason, 0) + 1
+    return dict(sorted(counts.items()))
+
+
+def _unflagged_abstentions(result: Any) -> int:
+    """Abstained fields with no structured flag: the remaining silent nulls."""
+    return sum(
+        1
+        for item in getattr(result, "outcomes", None) or []
+        if getattr(item, "outcome", None) == "abstained" and getattr(item, "abstain", None) is None
+    )
 
 
 def _rejection_reason(item: Any) -> str:

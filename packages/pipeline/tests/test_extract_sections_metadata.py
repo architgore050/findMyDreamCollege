@@ -121,9 +121,10 @@ def test_document_metadata_renders_levels_and_pages() -> None:
 
 
 def test_prompt_files_are_untouched_by_the_metadata_block() -> None:
-    # The breadcrumb rides in the user message, not the system prompt, so no
-    # prompt version bump is warranted (acceptance 5) and recorded replays
-    # stay valid.
+    # The breadcrumb rides in the user message, not the system prompt, so the
+    # metadata block itself never forces a prompt edit and recorded replays stay
+    # valid. (The latest version is the structured-abstain prompt; the assertion
+    # is about content, not about which version is current.)
     prompt = load_prompt("fee_structure")
     assert "DOCUMENT SECTIONS" not in prompt.text
-    assert prompt.version == "v4"
+    assert prompt.version == "v5"

@@ -222,6 +222,12 @@ class FieldOutcome:
     repaired: bool = False
     disambiguation: Disambiguation = "none"
     scope: ResolutionScope | None = None
+    #: Structured abstain flag (``field``/``reason_code``/``reason_text``/
+    #: ``pages_examined``) when the model explained an empty field. ``None`` is
+    #: the legacy silent abstain and stays countable as "unflagged".
+    abstain: dict[str, Any] | None = None
+    #: Chunk window index on the chunked path (``None`` on a single pass).
+    window: int | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -235,6 +241,8 @@ class FieldOutcome:
             "repaired": self.repaired,
             "disambiguation": self.disambiguation,
             "scope": self.scope,
+            "abstain": self.abstain,
+            "window": self.window,
         }
 
 
@@ -257,6 +265,18 @@ class ValidationResult:
             key = outcome.outcome
             counts[key] = counts.get(key, 0) + 1
         return counts
+
+    def flags(self) -> list[dict[str, Any]]:
+        """Every structured abstain flag, in field order (empty when none)."""
+        return [outcome.abstain for outcome in self.outcomes if outcome.abstain is not None]
+
+    def flags_by_reason(self) -> dict[str, int]:
+        """Count abstain flags by ``reason_code`` (the source-vs-pipeline split)."""
+        counts: dict[str, int] = {}
+        for flag in self.flags():
+            reason = str(flag.get("reason_code") or "unclassified")
+            counts[reason] = counts.get(reason, 0) + 1
+        return dict(sorted(counts.items()))
 
 
 # --------------------------------------------------------------------------- canonical text
@@ -2197,9 +2217,18 @@ def validate_document(
                     predicate=spec.predicate,
                     outcome="abstained",
                     detail=(extracted.reason_if_null if extracted is not None else "") or "",
+                    abstain=_abstain_payload(name, extracted),
                 )
             )
             continue
+        if extracted.abstain is not None:
+            # A quote is evidence and wins over metadata; the contradiction is
+            # recorded rather than silently dropping either half.
+            logger.warning(
+                "%s: model returned both a quote and an abstain flag (%s); the quote is used",
+                name,
+                extracted.abstain.reason_code,
+            )
         resolution = resolve_quote(
             text,
             str(extracted.quote),
@@ -2391,6 +2420,19 @@ def validate_document(
         result.claims.append(claim)
         result.outcomes.append(_outcome(entry))
     return result
+
+
+def _abstain_payload(field_name: str, extracted: ExtractedField | None) -> dict[str, Any] | None:
+    """Normalise one model abstain flag; ``field`` is filled here, never trusted.
+
+    The model may omit ``field`` (the prompt tells it to): the outer field key
+    is the only authoritative name, so it always overwrites whatever was sent.
+    """
+    if extracted is None or extracted.abstain is None:
+        return None
+    payload = extracted.abstain.model_dump()
+    payload["field"] = field_name
+    return payload
 
 
 def _outcome(entry: _ResolvedField) -> FieldOutcome:
