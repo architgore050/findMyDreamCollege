@@ -594,8 +594,12 @@ class AcquireTierThresholds(ConfigModel):
     table_min_rows: int
     table_min_numeric_columns: int
     devanagari_forces_t2: bool
+    devanagari_min_chars: int
+    devanagari_min_share: float
     t1_table_confidence_min: float
     t2_indic_self_check_min_ratio: float
+    t2_indic_self_check_min_chars: int
+    t2_indic_self_check_min_line_chars: int
     adjudication_sample_rate: float
 
 
@@ -607,6 +611,11 @@ class AcquireAnomalyThresholds(ConfigModel):
     min_block_chars: int
     min_page_chars: int
     repeated_block_min_occurrences: int
+    ocr_truncated_page_min_chars: int
+    ocr_truncated_page_min_pages: int
+    ocr_truncated_page_min_drop_ratio: float
+    ocr_truncated_tail_min_pages: int
+    ocr_truncated_page_max_share: float
 
 
 class AcquireBackend(ConfigModel):

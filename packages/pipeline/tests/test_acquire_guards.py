@@ -5,6 +5,7 @@ from dataclasses import replace
 
 from fmd.acquire.canonical import PageGeometry, TextBlock, build_canonical
 from fmd.acquire.guards import (
+    PageEvidence,
     detect_anomalies,
     entropy,
     guard_trip_summary,
@@ -34,6 +35,8 @@ def _thresholds(policy: AcquirePolicy, tier: str = OCR_TIER) -> dict[str, object
         "repeated_substring_ratio_floor": anomaly.ocr_repeated_substring_ratio,
         "truncated_page_min_chars": anomaly.ocr_truncated_page_min_chars,
         "truncated_page_min_pages": anomaly.ocr_truncated_page_min_pages,
+        "truncated_min_drop_ratio": anomaly.ocr_truncated_page_min_drop_ratio,
+        "truncated_tail_min_pages": anomaly.ocr_truncated_tail_min_pages,
     }
 
 
@@ -42,6 +45,7 @@ def _doc(
     *,
     tier: str = OCR_TIER,
     page_numbers: list[int] | None = None,
+    engine_meta: dict | None = None,
 ) -> ExtractedDoc:
     numbers = page_numbers or sorted({block.page_no for block in blocks})
     geoms = [
@@ -69,6 +73,7 @@ def _doc(
         pages=canonical.pages,
         blocks=tuple(blocks),
         bbox_granularity=canonical.granularity,
+        engine_meta=engine_meta,
     )
 
 
@@ -275,15 +280,25 @@ def test_entropy_collapse_flags_a_degenerate_ocr_block() -> None:
     assert "entropy_collapse" in {trip.guard for trip in report.trips}
 
 
-def test_genuinely_truncated_interior_page_is_flagged() -> None:
+def _page_meta(page_no: int, *, raw: int, kept: int, dropped: int, blank: bool = False) -> dict:
+    return {
+        "page": page_no,
+        "boxes": kept,
+        "boxes_raw": raw,
+        "dropped_low_confidence": dropped,
+        "blank": blank,
+    }
+
+
+def test_truncated_page_with_dropped_boxes_is_flagged() -> None:
     blocks = [
         TextBlock(page_no=1, text=_varied_text(400), bbox=(10, 10, 500, 20)),
         TextBlock(page_no=2, text="Fee", bbox=(10, 10, 500, 20)),
         TextBlock(page_no=3, text=_varied_text(400), bbox=(10, 10, 500, 20)),
     ]
+    evidence = {2: PageEvidence(page_no=2, boxes_raw=5, boxes_kept=1, dropped_low_confidence=4)}
 
-    report = detect_anomalies(blocks, **_thresholds(_policy()))
-    guarded = apply_anomaly_guard(_doc(blocks), _policy())
+    report = detect_anomalies(blocks, page_evidence=evidence, **_thresholds(_policy()))
 
     assert report.ocr_anomaly is True
     assert report.pages == (2,)
@@ -292,8 +307,131 @@ def test_genuinely_truncated_interior_page_is_flagged() -> None:
     assert trip.granularity == "page"
     assert trip.measured == len("Fee")
     assert trip.threshold == _policy().anomaly.ocr_truncated_page_min_chars
-    assert guarded.tier == "T3"
+
+
+def test_sparse_interior_page_without_engine_evidence_is_not_flagged() -> None:
+    """A photo page, caption or divider is sparse, not truncated: no box evidence."""
+    blocks = [
+        TextBlock(page_no=1, text=_varied_text(400), bbox=(10, 10, 500, 20)),
+        TextBlock(page_no=2, text="Fee", bbox=(10, 10, 500, 20)),
+        TextBlock(page_no=3, text=_varied_text(400), bbox=(10, 10, 500, 20)),
+    ]
+
+    report = detect_anomalies(blocks, **_thresholds(_policy()))
+
+    assert report.ocr_anomaly is False
+
+
+def test_zero_text_page_with_all_boxes_dropped_is_flagged() -> None:
+    """A page the engine saw ink on but kept nothing is evidence, not an empty page."""
+    blocks = [
+        TextBlock(page_no=1, text=_varied_text(400), bbox=(10, 10, 500, 20)),
+        TextBlock(page_no=3, text=_varied_text(400), bbox=(10, 10, 500, 20)),
+    ]
+    evidence = {2: PageEvidence(page_no=2, boxes_raw=4, boxes_kept=0, dropped_low_confidence=4)}
+
+    report = detect_anomalies(blocks, page_evidence=evidence, **_thresholds(_policy()))
+
+    assert report.ocr_anomaly is True
+    assert report.pages == (2,)
+
+
+def test_contiguous_tail_run_of_near_empty_pages_is_flagged() -> None:
+    blocks = [
+        TextBlock(page_no=n, text=_varied_text(400), bbox=(10, 10, 500, 20)) for n in (1, 2, 3)
+    ]
+    blocks += [TextBlock(page_no=n, text="Page", bbox=(10, 10, 500, 20)) for n in (4, 5, 6)]
+
+    report = detect_anomalies(blocks, **_thresholds(_policy()))
+
+    assert report.ocr_anomaly is True
+    assert report.pages == (4, 5, 6)
+
+
+def test_trailing_blank_pages_do_not_form_a_tail_run() -> None:
+    blocks = [
+        TextBlock(page_no=n, text=_varied_text(400), bbox=(10, 10, 500, 20)) for n in (1, 2, 3)
+    ]
+    evidence = {
+        4: PageEvidence(page_no=4, boxes_raw=0, blank=True),
+        5: PageEvidence(page_no=5, boxes_raw=0, blank=True),
+        6: PageEvidence(page_no=6, boxes_raw=0, blank=True),
+    }
+
+    report = detect_anomalies(blocks, page_evidence=evidence, **_thresholds(_policy()))
+
+    assert report.ocr_anomaly is False
+
+
+def test_blank_page_after_a_tail_run_is_not_itself_flagged() -> None:
+    blocks = [
+        TextBlock(page_no=n, text=_varied_text(400), bbox=(10, 10, 500, 20)) for n in (1, 2, 3)
+    ]
+    blocks += [TextBlock(page_no=n, text="Page", bbox=(10, 10, 500, 20)) for n in (4, 5, 6)]
+    evidence = {7: PageEvidence(page_no=7, boxes_raw=0, blank=True)}
+
+    report = detect_anomalies(blocks, page_evidence=evidence, **_thresholds(_policy()))
+
+    assert report.pages == (4, 5, 6)
+
+
+def test_page_truncated_is_page_scoped_and_the_document_continues() -> None:
+    """One sparse page in a long document is quarantined, not the whole document."""
+    blocks = [
+        TextBlock(page_no=n, text=_varied_text(400), bbox=(10, 10, 500, 20)) for n in range(1, 11)
+    ]
+    blocks[4] = TextBlock(page_no=5, text="Fee", bbox=(10, 10, 500, 20))
+    meta = {"pages": [_page_meta(5, raw=6, kept=1, dropped=5)]}
+
+    guarded = apply_anomaly_guard(
+        _doc(blocks, page_numbers=list(range(1, 11)), engine_meta=meta), _policy()
+    )
+
+    assert guarded.tier == OCR_TIER
+    assert guarded.ocr_anomaly is False
+    assert guarded.needs_review is False
+    assert guarded.anomalous_pages == (5,)
     assert guarded.guard_trips_by_name() == {"page_truncated": 1}
+    assert all(block.page_no != 5 for block in guarded.blocks)
+    assert len(guarded.blocks) == 9
+    assert "quarantined pages [5]" in guarded.notes[-1]
+    assert guarded.to_structure()["anomalous_pages"] == [5]
+
+
+def test_page_truncated_over_the_share_limit_routes_to_t3() -> None:
+    blocks = [
+        TextBlock(page_no=1, text=_varied_text(400), bbox=(10, 10, 500, 20)),
+        TextBlock(page_no=2, text="Fee", bbox=(10, 10, 500, 20)),
+        TextBlock(page_no=3, text=_varied_text(400), bbox=(10, 10, 500, 20)),
+    ]
+    meta = {"pages": [_page_meta(2, raw=6, kept=1, dropped=5)]}
+
+    guarded = apply_anomaly_guard(_doc(blocks, engine_meta=meta), _policy())
+
+    assert guarded.tier == "T3"
+    assert guarded.ocr_anomaly is True
+    assert guarded.needs_review is True
+    assert guarded.guard_trips_by_name() == {"page_truncated": 1}
+
+
+def test_block_loop_still_refuses_even_when_a_page_is_truncated() -> None:
+    blocks = [
+        TextBlock(page_no=1, text=_varied_text(400), bbox=(10, 10, 500, 20)),
+        TextBlock(page_no=2, text="Fee", bbox=(10, 10, 500, 20)),
+        TextBlock(page_no=3, text=_varied_text(400), bbox=(10, 10, 500, 20)),
+        TextBlock(page_no=4, text=_varied_text(400), bbox=(10, 10, 500, 20)),
+        TextBlock(page_no=5, text="Fee 50000 " * 71, bbox=(10, 10, 500, 20)),
+    ]
+    meta = {"pages": [_page_meta(2, raw=6, kept=1, dropped=5)]}
+
+    guarded = apply_anomaly_guard(
+        _doc(blocks, page_numbers=[1, 2, 3, 4, 5], engine_meta=meta), _policy()
+    )
+
+    assert guarded.tier == "T3"
+    assert guarded.ocr_anomaly is True
+    assert "repetition_loop" in guarded.guard_trips_by_name()
+    assert "page_truncated" in guarded.guard_trips_by_name()
 
 
 def test_short_cover_page_is_not_called_truncated() -> None:

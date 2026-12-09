@@ -89,7 +89,8 @@ def test_table_layout_routes_to_t1() -> None:
         page_count=1,
         char_count=400,
         chars_per_page=400.0,
-        devanagari=False,
+        devanagari_chars=0,
+        devanagari_share=0.0,
         tables_detected=True,
     )
     assert plan_tiers(profile).tier == "T1"
@@ -105,7 +106,8 @@ def test_image_only_page_routes_to_t2() -> None:
         page_count=2,
         char_count=0,
         chars_per_page=0.0,
-        devanagari=False,
+        devanagari_chars=0,
+        devanagari_share=0.0,
         tables_detected=False,
         image_only=True,
     )
@@ -178,12 +180,41 @@ def test_devanagari_routes_to_t2_even_with_a_text_layer() -> None:
     assert plan_tiers(probe(doc)).tier == "T2"
 
 
+def test_stray_devanagari_in_a_large_english_report_does_not_route_to_t2() -> None:
+    """39 Devanagari chars in a 42k-char English report are two prayer marks."""
+    profile = ScanProfile(
+        page_count=1,
+        char_count=41920,
+        chars_per_page=41920.0,
+        devanagari_chars=39,
+        devanagari_share=39 / (39 + 30000),
+        tables_detected=False,
+    )
+    decision = plan_tiers(profile)
+    assert decision.tier == "T0"
+    assert "devanagari" not in decision.reasons
+
+
+def test_sparse_text_layer_with_a_few_devanagari_chars_still_routes_to_t2() -> None:
+    """When the layer is page furniture, a few characters are the evidence."""
+    profile = ScanProfile(
+        page_count=1,
+        char_count=12,
+        chars_per_page=12.0,
+        devanagari_chars=7,
+        devanagari_share=0.7,
+        tables_detected=False,
+    )
+    assert plan_tiers(profile).tier == "T2"
+
+
 def test_low_table_confidence_escalates_to_t2() -> None:
     profile = ScanProfile(
         page_count=1,
         char_count=500,
         chars_per_page=500.0,
-        devanagari=False,
+        devanagari_chars=0,
+        devanagari_share=0.0,
         tables_detected=True,
         table_confidence=0.0,
     )
@@ -191,8 +222,14 @@ def test_low_table_confidence_escalates_to_t2() -> None:
 
 
 def test_indic_self_check_scores_mojibake_low_and_hindi_high() -> None:
-    assert indic_self_check("कुल शुल्क: ₹५०,००० प्रति वर्ष") > 0.5
-    assert indic_self_check("क broken latin mojibake à¤•à¥") < 0.5
+    assert indic_self_check("कुल शुल्क: ₹५०,००० प्रति वर्ष", min_line_chars=2) > 0.5
+    assert indic_self_check("कुल broken latin mojibake à¤•à¥ à¤¶à¥", min_line_chars=2) < 0.5
+
+
+def test_indic_self_check_ignores_lines_below_the_evidence_floor() -> None:
+    """One glyph on a long English line is a misread, not a mojibake signal."""
+    english = "Annual report total income 50000 expenditure 42000 क"
+    assert indic_self_check(english, min_line_chars=2) == 1.0
 
 
 def test_one_stray_devanagari_glyph_does_not_trigger_the_fallback() -> None:
@@ -202,13 +239,48 @@ def test_one_stray_devanagari_glyph_does_not_trigger_the_fallback() -> None:
         b"ignored",
         policy=_policy(),
         t0=lambda _: _doc(""),
-        t2=lambda _: _doc(
-            "Annual report total income 50000 expenditure 42000 क", tier="T2"
-        ),
+        t2=lambda _: _doc("Annual report total income 50000 expenditure 42000 क", tier="T2"),
         t2b=lambda _: calls.append("T2b") or _doc("", tier="T2b"),
     )
     assert calls == []
     assert result.tier == "T2"
+
+
+def test_stray_glyphs_in_a_large_english_transcript_do_not_run_the_fallback() -> None:
+    """Count alone is not evidence: the share gate keeps an English doc on T2."""
+    calls: list[str] = []
+    result = run_tiers(
+        b"ignored",
+        policy=_policy(),
+        t0=lambda _: _doc(""),
+        t2=lambda _: _doc(LONG_TEXT * 8 + " " + "क" * 10, tier="T2"),
+        t2b=lambda _: calls.append("T2b") or _doc("", tier="T2b"),
+    )
+    assert calls == []
+    assert result.tier == "T2"
+
+
+def test_configured_qwen3vl_fallback_unavailable_records_the_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No endpoint is not a silent T3: the stable reason and why are recorded."""
+    monkeypatch.delenv("FMD_T2_URL", raising=False)
+
+    result = run_tiers(
+        b"ignored",
+        policy=_policy(),
+        t0=lambda _: _doc(""),
+        t2=lambda _: _doc("शुल्क Total fees 50000 payable per year", tier="T2"),
+    )
+
+    assert result.tier == "T3"
+    assert result.needs_review is True
+    assert result.review_reason == "indic_fallback_unavailable"
+    assert result.review_detail is not None and "FMD_T2_URL" in result.review_detail
+    review = result.as_review_item()
+    assert review["reasons"] == ["indic_fallback_unavailable"]
+    assert "FMD_T2_URL" in review["review_detail"]
+    assert any("FMD_T2_URL" in note for note in review["notes"])
 
 
 def test_t2_escalates_to_t2b_when_indic_self_check_fails() -> None:
@@ -243,7 +315,9 @@ def test_t2b_unavailable_routes_to_human_review() -> None:
 
     assert result.tier == "T3"
     assert result.needs_review is True
+    assert result.review_reason == "indic_fallback_unavailable"
     assert "T2b unavailable" in result.notes[0]
+    assert result.review_detail is not None and "T2b unavailable" in result.review_detail
 
 
 def test_ocr_repetition_loop_routes_to_t3_before_claims() -> None:
