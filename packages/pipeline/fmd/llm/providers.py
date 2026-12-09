@@ -183,22 +183,27 @@ def _probe_get(
     return True, "ok"
 
 
-#: One in-flight request per local llama.cpp/vLLM endpoint. The host has one
-#: GPU; parallel completions do not go faster, they thrash the KV cache and make
-#: a flaky link look like a model failure.
-_ENDPOINT_SLOTS: dict[str, threading.Lock] = {}
+#: In-flight request limits per local endpoint. The host has one GPU, but
+#: llama.cpp serves several generations at once from one process: with
+#: ``-np N`` (``FMD_PARALLEL_SLOTS``, scripts/serve_local.sh) continuous
+#: batching interleaves N slots. The client limiter must match that slot count
+#: (``models.yaml providers.local.max_concurrency`), not serialize every call:
+#: a single lock made Extractor concurrency pointless. One semaphore per URL,
+#: created on first use; the first capacity seen for a URL wins.
+_ENDPOINT_SLOTS: dict[str, threading.BoundedSemaphore] = {}
 _ENDPOINT_SLOTS_GUARD = threading.Lock()
 
 
-def _endpoint_slot(url: str):
+def _endpoint_slot(url: str, slots: int = 1):
     if not is_local_endpoint(url):
         return nullcontext()
+    capacity = max(1, int(slots))
     with _ENDPOINT_SLOTS_GUARD:
-        lock = _ENDPOINT_SLOTS.get(url)
-        if lock is None:
-            lock = threading.Lock()
-            _ENDPOINT_SLOTS[url] = lock
-    return lock
+        semaphore = _ENDPOINT_SLOTS.get(url)
+        if semaphore is None:
+            semaphore = threading.BoundedSemaphore(capacity)
+            _ENDPOINT_SLOTS[url] = semaphore
+    return semaphore
 
 
 def json_instruction(schema: type) -> str:
@@ -312,7 +317,7 @@ class OpenAICompatibleProvider:
                     "strict": True,
                 },
             }
-        with _endpoint_slot(url):
+        with _endpoint_slot(url, self.config.max_concurrency):
             body = _post_json(
                 url=url,
                 headers=self._headers(),

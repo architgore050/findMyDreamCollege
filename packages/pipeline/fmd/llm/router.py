@@ -14,6 +14,7 @@ unless the configured provider is ``openai_compatible``.
 from __future__ import annotations
 
 import hashlib
+import threading
 import time
 from pathlib import Path
 from typing import Any, Protocol
@@ -100,6 +101,10 @@ class ModelRouter:
         self.models = models
         self.sink = sink
         self.budgets = models.budgets
+        #: One router is shared by every extraction worker thread (Extractor's
+        #: bounded pool); cost accounting, the response cache and provider
+        #: construction are the mutable state, so they are guarded.
+        self._lock = threading.Lock()
         self._run_cost = 0.0
         self._daily_cost = daily_spent_usd
         self._cache: dict[tuple[str, str, str, str], ProviderResult] = {}
@@ -121,23 +126,29 @@ class ModelRouter:
         }
 
     def _check_outage(self) -> None:
-        if self._outage is not None:
-            raise NetworkOutage(self._outage)
+        with self._lock:
+            outage = self._outage
+        if outage is not None:
+            raise NetworkOutage(outage)
 
     def _record_provider_failure(self, reason: str, exc: LLMError) -> None:
         if reason not in OUTAGE_REASONS:
             return
-        self._network_failures += 1
-        if self._network_failures < MAX_CONSECUTIVE_NETWORK_FAILURES:
+        with self._lock:
+            self._network_failures += 1
+            failures = self._network_failures
+        if failures < MAX_CONSECUTIVE_NETWORK_FAILURES:
             return
-        self._outage = (
-            f"endpoint stopped answering after {self._network_failures} consecutive "
+        outage = (
+            f"endpoint stopped answering after {failures} consecutive "
             f"transient failures (last: {reason}). Aborting the remaining batch; "
             "documents already persisted stay persisted and the rest are left "
             "unverified rather than reported as extracted."
         )
+        with self._lock:
+            self._outage = outage
         raise NetworkOutage(
-            self._outage,
+            outage,
         ) from exc
 
     # ------------------------------------------------------------------ public API
@@ -165,8 +176,8 @@ class ModelRouter:
         p_hash = prompt_hash(system, user)
         i_hash = input_hash(input_ref)
         cache_key = (purpose, p_hash, i_hash, profile.model or "")
-        if self.budgets.cache and cache_key in self._cache:
-            cached = self._cache[cache_key]
+        cached = self._cache.get(cache_key) if self.budgets.cache else None
+        if cached is not None:
             self._audit(
                 purpose=purpose,
                 prompt_sha256=p_hash,
@@ -232,9 +243,10 @@ class ModelRouter:
                     input_ref=input_ref,
                 )
                 cost = _pricing_cost(profile.pricing, result.tokens_in, result.tokens_out)
-                self._run_cost += cost
-                self._daily_cost += cost
-                self._cache[cache_key] = result
+                with self._lock:
+                    self._run_cost += cost
+                    self._daily_cost += cost
+                    self._cache[cache_key] = result
                 self._audit(
                     purpose=purpose,
                     prompt_sha256=p_hash,
@@ -328,16 +340,18 @@ class ModelRouter:
         return None
 
     def _get_provider(self, name: str) -> Provider:
-        if name in self._provider_instances:
-            return self._provider_instances[name]
-        config = self.models.providers.get(name)
-        if config is None:
-            raise ProviderError(
-                "unresolved_provider", f"provider {name!r} is not declared in models.yaml"
-            )
-        instance = build_provider(name, config, guard=self.guard)
-        self._provider_instances[name] = instance
-        return instance
+        with self._lock:
+            if name in self._provider_instances:
+                return self._provider_instances[name]
+            config = self.models.providers.get(name)
+            if config is None:
+                raise ProviderError(
+                    "unresolved_provider",
+                    f"provider {name!r} is not declared in models.yaml",
+                )
+            instance = build_provider(name, config, guard=self.guard)
+            self._provider_instances[name] = instance
+            return instance
 
     def _guided_profile(
         self,
@@ -373,15 +387,19 @@ class ModelRouter:
     def _budget_exhausted(self) -> bool:
         if not self.budgets.hard_stop:
             return False
-        if self.budgets.per_run_usd > 0 and self._run_cost >= self.budgets.per_run_usd:
+        with self._lock:
+            run_cost, daily_cost = self._run_cost, self._daily_cost
+        if self.budgets.per_run_usd > 0 and run_cost >= self.budgets.per_run_usd:
             return True
-        return self.budgets.daily_usd > 0 and self._daily_cost >= self.budgets.daily_usd
+        return self.budgets.daily_usd > 0 and daily_cost >= self.budgets.daily_usd
 
     def _budget_message(self, provider_name: str) -> str:
+        with self._lock:
+            run_cost, daily_cost = self._run_cost, self._daily_cost
         return (
             f"hard budget stop before provider {provider_name!r}: run "
-            f"${self._run_cost:.4f}/${self.budgets.per_run_usd:.2f}, day "
-            f"${self._daily_cost:.4f}/${self.budgets.daily_usd:.2f}. No further calls will "
+            f"${run_cost:.4f}/${self.budgets.per_run_usd:.2f}, day "
+            f"${daily_cost:.4f}/${self.budgets.daily_usd:.2f}. No further calls will "
             "be made (config/models.yaml:budgets.hard_stop)."
         )
 

@@ -18,6 +18,7 @@ from fmd.acquire.canonical import outline_to_sections
 from fmd.acquire.outline import OutlineNode, SectionIndex, outline_summary
 from fmd.acquire.parse_cache import acquire_document
 from fmd.acquire.types import PageSpan
+from fmd.concurrency import ordered_parallel_map
 from fmd.config import Registry, get_registry
 from fmd.config.models import ModelsConfig, ProviderConfig
 from fmd.db.repositories import (
@@ -147,6 +148,7 @@ class ExtractPipeline:
         t2: Any = None,
         t2b: Any = None,
         allow_convert: bool = True,
+        window_concurrency: int = 1,
     ) -> None:
         self.router = router
         self.snapshots = snapshots
@@ -168,6 +170,9 @@ class ExtractPipeline:
         #: ``False`` for ``extract --from-cache`` / ``--no-acquire``: a missing
         #: cached parse is reported (``missing_parse_cache``), never converted.
         self.allow_convert = allow_convert
+        #: Bounded chunk-window prefetch (models.yaml ``extract``); 1 keeps the
+        #: serial window loop unchanged.
+        self.window_concurrency = max(1, int(window_concurrency))
         #: The section-tree repo (W8). ``None`` keeps the outline audit-only:
         #: it still rides in ``structure_json`` but is not persisted as rows.
         self.sections = sections
@@ -437,6 +442,29 @@ class ExtractPipeline:
         adjudications: list[dict[str, Any]] = []
         window_rows: list[dict[str, Any]] = []
         collected: list[ClaimCreate] = []
+
+        def call_window(window: TextWindow) -> Any:
+            return self.router.call(
+                purpose,
+                schema,
+                prompt.text,
+                user_message(
+                    window.text,
+                    document_sections=_window_sections_metadata(outline_index, window),
+                ),
+                input_ref=f"{snapshot.sha256}:{target.family}:{prompt.version}:w{window.index}",
+            )
+
+        # Window calls are prefetched ahead, bounded by ``window_concurrency``,
+        # and consumed here in window order: validation, offsets and claim
+        # collection stay deterministic on this thread whatever completes first.
+        # Resumed windows are not calls (their rows replay from the prior run).
+        pending = [
+            window
+            for window in plan.windows
+            if resume is None or resume.completed_row(window) is None
+        ]
+        calls = ordered_parallel_map(call_window, pending, max_workers=self.window_concurrency)
         for window in plan.windows:
             prior = resume.completed_row(window) if resume is not None else None
             row = {
@@ -458,20 +486,9 @@ class ExtractPipeline:
                     prior_extraction_id=resume.prior_extraction_id,
                 )
                 continue
-            try:
-                payload = self.router.call(
-                    purpose,
-                    schema,
-                    prompt.text,
-                    user_message(
-                        window.text,
-                        document_sections=_window_sections_metadata(outline_index, window),
-                    ),
-                    input_ref=(
-                        f"{snapshot.sha256}:{target.family}:{prompt.version}:w{window.index}"
-                    ),
-                )
-            except Exception as exc:
+            _window, payload, call_error = next(calls)
+            if call_error is not None:
+                exc = call_error
                 reason = classify_failure(exc)
                 code = chunk_failed_code(window.index)
                 logger.warning(

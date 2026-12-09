@@ -363,6 +363,22 @@ batch:
   # FMD_PHASED_EXTRACT=off overrides the worker route per shell.
   phased_acquire: true
   phased_extract: true
+  # GPU residency across a batched extract cycle.
+  #   phased       (default) stop the text model for the CUDA conversion
+  #                window, restart it ready afterwards. Measured: ~20-25 s per
+  #                restart; the CUDA window is 2-6x faster than CPU conversion.
+  #   co_resident  keep the text model resident (no stop/start) and convert
+  #                beside it, batching several generations on one model.
+  #                A HARD VRAM preflight runs first: if free VRAM is
+  #                unprobeable or below the converter floor, the cycle FAILS
+  #                visibly (invariant 11) instead of silently degrading to CPU.
+  #                Residual risk, honestly: 64k q8 KV measured 15,052-15,150
+  #                MiB used of 16,303 MiB (runbook §2.7/§2.8) -> ~1.1-1.25 GiB
+  #                free; Docling needs ~1.0-1.3 GiB. Larger contexts (KV grows
+  #                with context) and more slots (more compute buffers) leave
+  #                less headroom. Not enabled by default until measured on the
+  #                GPU.
+  residency: phased
 
 # ---------------------------------------------------------------------------
 # Web acquisition politeness (FMD-CLOUD-031). Registry note + knobs for the

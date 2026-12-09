@@ -31,6 +31,7 @@ import logging
 import random
 import socket
 import ssl
+import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
@@ -477,6 +478,7 @@ class NetworkGuard:
         self.min_hosts = max(1, min_hosts)
         self.window_s = window_s
         self._clock = clock
+        self._lock = threading.Lock()
         self._events: list[tuple[float, str, str]] = []
         self.tripped = False
         self.reason: str | None = None
@@ -488,43 +490,47 @@ class NetworkGuard:
             )
 
     def record_success(self) -> None:
-        if not self.tripped:
-            self._events.clear()
+        with self._lock:
+            if not self.tripped:
+                self._events.clear()
 
     def record_failure(self, target: str, fault: NetworkFault) -> None:
         if fault.kind not in OUTAGE_KINDS:
             return
-        now = self._clock()
-        self._events = [event for event in self._events if now - event[0] <= self.window_s]
-        self._events.append((now, target, fault.kind))
-        if len(self._events) < self.threshold:
-            return
-        hosts = sorted({event_target for _, event_target, _ in self._events})
-        # A single host (or fewer than ``min_hosts`` distinct hosts) is a host
-        # problem, not a global outage: leave it to per-host backoff/quarantine.
-        if len(hosts) < self.min_hosts:
-            return
-        kinds = sorted({kind for _, _, kind in self._events})
-        self.tripped = True
-        self.reason = (
-            f"{self.threshold} consecutive transport failures ({', '.join(kinds)}) "
-            f"across {len(hosts)} distinct domains ({', '.join(hosts[:5])}). "
-            "The network is down; aborting this stage "
-            "instead of failing every remaining item. Retry the run when the link is back."
-        )
+        with self._lock:
+            now = self._clock()
+            self._events = [event for event in self._events if now - event[0] <= self.window_s]
+            self._events.append((now, target, fault.kind))
+            if len(self._events) < self.threshold:
+                return
+            hosts = sorted({event_target for _, event_target, _ in self._events})
+            # A single host (or fewer than ``min_hosts`` distinct hosts) is a host
+            # problem, not a global outage: leave it to per-host backoff/quarantine.
+            if len(hosts) < self.min_hosts:
+                return
+            kinds = sorted({kind for _, _, kind in self._events})
+            self.tripped = True
+            self.reason = (
+                f"{self.threshold} consecutive transport failures ({', '.join(kinds)}) "
+                f"across {len(hosts)} distinct domains ({', '.join(hosts[:5])}). "
+                "The network is down; aborting this stage "
+                "instead of failing every remaining item. Retry the run when the link is back."
+            )
 
     def reset(self) -> None:
-        self._events.clear()
-        self.tripped = False
-        self.reason = None
+        with self._lock:
+            self._events.clear()
+            self.tripped = False
+            self.reason = None
 
     def state(self) -> dict[str, Any]:
-        return {
-            "tripped": self.tripped,
-            "failures": len(self._events),
-            "distinct_hosts": len({target for _, target, _ in self._events}),
-            "reason": self.reason,
-        }
+        with self._lock:
+            return {
+                "tripped": self.tripped,
+                "failures": len(self._events),
+                "distinct_hosts": len({target for _, target, _ in self._events}),
+                "reason": self.reason,
+            }
 
 
 def build_guard(policy: FetchPolicy | None = None) -> NetworkGuard:

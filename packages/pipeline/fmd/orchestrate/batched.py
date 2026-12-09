@@ -55,6 +55,7 @@ from fmd.obs.metrics import emit as metrics_emit
 from fmd.orchestrate.acquire import AcquisitionStage
 from fmd.orchestrate.extract import DEFAULT_TOOL_VERSION, Extractor
 from fmd.orchestrate.gpu_phases import (  # noqa: F401 — re-exported (tests import from here)
+    CO_RESIDENT,
     DEGRADED,
     SCRIPTED,
     SERVER_CONTROL_OFF,
@@ -241,6 +242,7 @@ class BatchedRunner:
         child_base_argv: list[str] | None = None,
         child_runner: Callable[..., Any] | None = None,
         run_dir: str | Path | None = None,
+        residency: str = "phased",
     ) -> None:
         self.orchestrator = orchestrator
         #: Double buffering (wave v1-w4): while one cycle's extraction phase
@@ -252,6 +254,10 @@ class BatchedRunner:
         self.batch_pages = max(int(batch_pages), 1)
         self.device = device
         self.keep_server = bool(keep_server)
+        #: GPU residency: ``phased`` (stop the text model for the CUDA window)
+        #: or ``co_resident`` (keep it up, convert beside it). The phase manager
+        #: validates the value and records it per window.
+        self.residency = str(residency or "phased").strip().lower()
         self.poll_timeout_s = float(poll_timeout_s)
         self.tool_version = tool_version
         #: ``--from-cache`` / ``--no-acquire``: a missing cached parse is
@@ -361,6 +367,7 @@ class BatchedRunner:
 
     def _extractor(self, *, allow_convert: bool) -> Extractor:
         orchestrator = self.orchestrator
+        document_pool, window_pool = self._extract_pools()
         return Extractor(
             snapshots=orchestrator.snapshots,
             documents=orchestrator.documents,
@@ -377,7 +384,26 @@ class BatchedRunner:
             t0=self.t0,
             t1=self.t1,
             allow_convert=allow_convert,
+            concurrency=document_pool,
+            window_concurrency=window_pool,
         )
+
+    def _extract_pools(self) -> tuple[int, int]:
+        """``(document, window)`` extraction pools from models.yaml ``extract``.
+
+        Absent block => (1, 1): the serial path, unchanged.
+        """
+        pool = getattr(getattr(self.orchestrator, "registry", None), "models", None)
+        pool = getattr(pool, "extract", None)
+        return (
+            max(1, int(getattr(pool, "concurrency", 1) or 1)),
+            max(1, int(getattr(pool, "window_concurrency", 1) or 1)),
+        )
+
+    @property
+    def _co_resident(self) -> bool:
+        """True when this run keeps the text model resident across windows."""
+        return self.residency == CO_RESIDENT
 
     def _acquisition_stage(self) -> AcquisitionStage:
         orchestrator = self.orchestrator
@@ -419,6 +445,9 @@ class BatchedRunner:
         summary.metadata["mode"] = (
             "from_cache" if self.from_cache else ("no_acquire" if self.no_acquire else "live")
         )
+        # The GPU residency this run was configured for, on every path (dry,
+        # degraded, cache-only): a summary never has to guess it from events.
+        summary.metadata["residency"] = self.residency
         if control_off():
             # The operator's switch wins, even over an injected controller.
             return self._run_degraded(summary, limit=limit, dry_run=dry_run)
@@ -662,6 +691,7 @@ class BatchedRunner:
                 line_sink=self.line_sink,
                 gpu_memory_probe=self._gpu_memory_probe,
                 sleep_fn=self._restart_sleep,
+                residency=self.residency,
                 on_restarted=lambda window: self._submit_prefetch(remaining, self._prefetch_buffer),
             )
             while remaining and not stop.is_set():
@@ -987,7 +1017,9 @@ class BatchedRunner:
         finally:
             # Every exit path stops the server unless explicitly kept: a start
             # failure, a conversion abort, an LLM failure, Ctrl-C mid-cycle.
-            if not self.keep_server:
+            # co_resident keeps it up on purpose (it serves the extraction that
+            # follows and the next cycle); only the run-final stop applies.
+            if not self.keep_server and not self._co_resident:
                 try:
                     controller.stop()
                 except Exception as exc:

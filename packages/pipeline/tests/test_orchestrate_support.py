@@ -7,6 +7,7 @@ the real record models so a schema/type change breaks the fake too.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -274,12 +275,15 @@ class MemoryExtractions:
     def __init__(self) -> None:
         self.rows: list[ExtractionRecord] = []
         self._next = 1
+        #: Extraction runs in a bounded pool: id allocation must not race.
+        self._lock = threading.Lock()
 
     def create(self, extraction: ExtractionCreate) -> ExtractionRecord:
-        record = ExtractionRecord(**extraction.model_dump(), id=self._next)
-        self._next += 1
-        self.rows.append(record)
-        return record
+        with self._lock:
+            record = ExtractionRecord(**extraction.model_dump(), id=self._next)
+            self._next += 1
+            self.rows.append(record)
+            return record
 
     def get(self, extraction_id: int) -> ExtractionRecord | None:
         return next((row for row in self.rows if row.id == extraction_id), None)

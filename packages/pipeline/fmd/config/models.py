@@ -506,6 +506,11 @@ class ProviderConfig(ConfigModel):
     base_url: str | None = None
     api_key: str | None = None
     fixtures_dir: str | None = None
+    #: Concurrent in-flight requests this provider's endpoint accepts. The
+    #: local llama-server exposes ``FMD_PARALLEL_SLOTS`` slots (-np), so the
+    #: client limiter must allow the same number; 1 keeps the historical
+    #: one-request-at-a-time behaviour.
+    max_concurrency: int = 1
 
     # Self-documenting diagnostics. ``fmd llm doctor`` names these exact
     # variables instead of guessing which ``${...}`` produced a value.
@@ -574,12 +579,27 @@ class FallbackRule(ConfigModel):
     on: list[str] = Field(default_factory=list)
 
 
+class ExtractConcurrencyConfig(ConfigModel):
+    """Bounded extraction pools (models.yaml ``extract``).
+
+    ``concurrency`` is the document pool: how many documents are extracted at
+    once against the server's slot count. ``window_concurrency`` is the chunk
+    window prefetch inside one document. Both are deliberately bounded: the
+    server has a fixed number of slots and queueing past it buys nothing.
+    """
+
+    concurrency: int = 1
+    window_concurrency: int = 1
+
+
 class ModelsConfig(ConfigModel):
     providers: dict[str, ProviderConfig]
     profiles: dict[str, ProfileConfig]
     budgets: BudgetsConfig
     routing_rules: list[dict[str, Any]] = Field(default_factory=list)
     fallbacks: list[FallbackRule] = Field(default_factory=list)
+    #: Extraction pool sizes. Absent => serial (1), the pre-concurrency path.
+    extract: ExtractConcurrencyConfig | None = None
 
 
 # --------------------------------------------------------------------------- acquisition
@@ -678,6 +698,12 @@ class AcquireBatchConfig(ConfigModel):
     #: stop→acquire→start→extract cycles instead of the fused CPU loop — no
     #: manual server stop/start. ``FMD_PHASED_EXTRACT=off`` overrides per shell.
     phased_extract: bool = True
+    #: GPU residency across a batched extract cycle: ``phased`` (default) stops
+    #: the text model for the CUDA conversion window and restarts it after;
+    #: ``co_resident`` keeps it resident and converts beside it, with a HARD
+    #: VRAM preflight that fails the cycle visibly (invariant 11) when the card
+    #: cannot fit both. Kept ``phased`` until co-residency is measured on the GPU.
+    residency: str = "phased"
 
 
 class AcquireCacheConfig(ConfigModel):

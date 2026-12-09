@@ -22,10 +22,13 @@ instead of duplicating evidence.
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import Any
 
 from fmd.acquire.errors import ACQUISITION_FAILED_PREFIX
+from fmd.concurrency import ordered_parallel_map
 from fmd.db.repositories import ClaimsRepo, ExtractionsRepo, SectionsRepo, SnapshotsRepo
 from fmd.extract.chunking import CHUNK_BUDGET_EXHAUSTED, CHUNK_FAILED_PREFIX
 from fmd.extract.pipeline import (
@@ -40,6 +43,23 @@ from fmd.orchestrate.ledger import RunSummary
 logger = logging.getLogger(__name__)
 
 DEFAULT_TOOL_VERSION = "1.0.0"
+
+
+@dataclass
+class _DocumentWork:
+    """One document's resolved unit of work, handed from a worker to the ledger.
+
+    Built on a worker thread (target resolution + the pipeline call), consumed
+    on the main thread: ``result`` or ``error`` is set, never both, and a
+    document without a target carries its abstention ``reason``.
+    """
+
+    snapshot: Any
+    document: Any
+    target: ExtractTarget | None = None
+    reason: str | None = None
+    result: Any = None
+    error: BaseException | None = None
 
 
 class ForcedExtractPipeline(ExtractPipeline):
@@ -64,6 +84,8 @@ class CountingRouter:
 
     def __init__(self, inner: Any) -> None:
         self._inner = inner
+        #: Workers call concurrently; the counter is the summary's llm_calls.
+        self._lock = threading.Lock()
         self.calls = 0
 
     @property
@@ -71,7 +93,8 @@ class CountingRouter:
         return self._inner.models
 
     def call(self, *args: Any, **kwargs: Any) -> Any:
-        self.calls += 1
+        with self._lock:
+            self.calls += 1
         return self._inner.call(*args, **kwargs)
 
     def __getattr__(self, name: str) -> Any:
@@ -101,6 +124,8 @@ class Extractor:
         t0: Any = None,
         t1: Any | None = None,
         allow_convert: bool = True,
+        concurrency: int = 1,
+        window_concurrency: int = 1,
     ) -> None:
         self.snapshots = snapshots
         self.documents = documents
@@ -127,6 +152,11 @@ class Extractor:
         #: ``False`` for ``--from-cache`` / ``--no-acquire``: a missing cached
         #: parse is recorded (``missing_parse_cache``), never converted inline.
         self.allow_convert = allow_convert
+        #: Bounded pools (models.yaml ``extract``): documents in flight at once
+        #: and chunk windows prefetched inside one document. 1 is the serial
+        #: path, byte-for-byte the pre-concurrency behaviour.
+        self.concurrency = max(1, int(concurrency))
+        self.window_concurrency = max(1, int(window_concurrency))
         self._counting_router: CountingRouter | None = None
         self._verifier_ready = False
         self._verifier_cost = 0.0
@@ -151,6 +181,7 @@ class Extractor:
             t0=self.t0,
             t1=self.t1,
             allow_convert=self.allow_convert,
+            window_concurrency=self.window_concurrency,
         )
 
     def run(
@@ -181,189 +212,21 @@ class Extractor:
         verifier = self._get_verifier()
         if verifier is not None:
             verifier.start_run()
-        for snapshot in pending:
-            document = self.documents.get(snapshot.document_id)
-            target, reason = self._target(snapshot, document)
-            if target is None:
-                summary.bump("abstained")
-                summary.outcomes.append(
-                    {
-                        "snapshot_id": snapshot.id,
-                        "document_id": snapshot.document_id,
-                        "url": getattr(document, "url", None),
-                        "outcome": "abstained",
-                        "reason": reason,
-                    }
-                )
-                continue
-            try:
-                result = pipeline.run_batch([target])[0]
-            except Exception as exc:  # per-document isolation
-                reason = getattr(exc, "reason", None) or type(exc).__name__
-                if str(reason).startswith(ACQUISITION_FAILED_PREFIX):
-                    # A starved GPU is a failed run, not an empty success. The
-                    # document is parked for review with the stable reason and
-                    # the summary is marked failed so the CLI exits non-zero.
-                    self._mark_acquisition_failed(document, str(reason))
-                    summary.bump("acquisition_failed")
-                    summary.fail(
-                        "extract",
-                        str(reason),
-                        snapshot_id=snapshot.id,
-                        document_id=snapshot.document_id,
-                        url=getattr(document, "url", None),
-                        detail=str(exc),
-                    )
-                    summary.outcomes.append(
-                        {
-                            "snapshot_id": snapshot.id,
-                            "document_id": snapshot.document_id,
-                            "url": getattr(document, "url", None),
-                            "outcome": "acquisition_failed",
-                            "reason": str(reason),
-                            "detail": str(exc),
-                        }
-                    )
-                    logger.error("acquisition failed for snapshot %s: %s", snapshot.id, exc)
-                    continue
-                logger.warning("extraction abstained for snapshot %s: %s", snapshot.id, exc)
-                summary.bump("abstained")
-                summary.outcomes.append(
-                    {
-                        "snapshot_id": snapshot.id,
-                        "document_id": snapshot.document_id,
-                        "url": getattr(document, "url", None),
-                        "outcome": "abstained",
-                        "reason": str(reason),
-                        "detail": str(exc),
-                    }
-                )
-                continue
-
-            if result.skipped:
-                acquire = getattr(result, "acquire", None)
-                reason = acquire.get("reason") if isinstance(acquire, dict) else None
-                if reason == "missing_parse_cache":
-                    # --from-cache / --no-acquire with no cached parse: the
-                    # document is recorded and the run continues. The exit rule
-                    # is unchanged — non-zero only when nothing at all was
-                    # extractable (abstained feeds that rule; extracted or
-                    # already-extracted documents clear it).
-                    summary.bump("missing_parse_cache")
-                    summary.bump("abstained")
-                    summary.outcomes.append(
-                        {
-                            "snapshot_id": snapshot.id,
-                            "document_id": snapshot.document_id,
-                            "url": getattr(document, "url", None),
-                            "outcome": "abstained",
-                            "reason": "missing_parse_cache",
-                        }
-                    )
-                    continue
-                if getattr(result, "needs_review", False):
-                    # T3 (human queue): a decoder loop or a failed script
-                    # self-check is not evidence. Record the T3 count + anomaly
-                    # reasons (no claims) — never mislabel it as already-done.
-                    review = getattr(result, "review", None) or {}
-                    reasons = list(review.get("reasons") or ["tier_escalation"])
-                    summary.bump("t3")
-                    for anomaly in reasons:
-                        summary.bump(f"t3_reason:{anomaly}")
-                    summary.outcomes.append(
-                        {
-                            "snapshot_id": snapshot.id,
-                            "document_id": snapshot.document_id,
-                            "url": getattr(document, "url", None),
-                            "outcome": "t3",
-                            "tier": "T3",
-                            "reasons": reasons,
-                            "review": review,
-                        }
-                    )
-                    continue
-                summary.bump("skipped")
-                summary.outcomes.append(
-                    {
-                        "snapshot_id": snapshot.id,
-                        "document_id": snapshot.document_id,
-                        "outcome": "skipped",
-                        "reason": "already_extracted",
-                    }
-                )
-                continue
-
-            rejected = len(result.rejections)
-            verification = self._verify(result, verifier)
-            summary.bump("extracted")
-            summary.bump("claims", len(result.claims))
-            summary.bump("rejected_claims", rejected)
-            unknown = _unknown_count(result)
-            if unknown is not None:
-                summary.bump("unknown", unknown)
-            acquire = self._record_acquire(summary, result, count=count_acquire)
-            entry: dict[str, Any] = {
-                "snapshot_id": snapshot.id,
-                "document_id": snapshot.document_id,
-                "url": getattr(document, "url", None),
-                "outcome": "extracted",
-                "extraction_id": result.extraction_id,
-                "family": target.family,
-                "entity_id": target.entity_id,
-                "claims": len(result.claims),
-                "rejected": rejected,
-            }
-            if unknown is not None:
-                entry["unknown"] = unknown
-            if isinstance(acquire, dict):
-                entry["acquire"] = acquire
-            chunking = getattr(result, "chunking", None)
-            if isinstance(chunking, dict) and chunking.get("mode") == "chunked":
-                # W4: a long document was windowed. Surface the chunk outcome so
-                # a partial pass (some windows failed) or a capped pass (the
-                # window budget stopped early) never reads as a clean pass.
-                summary.bump("chunked_documents")
-                summary.bump("chunk_windows", int(chunking.get("window_count") or 0))
-                failed_windows = chunking.get("failed_windows") or []
-                if failed_windows:
-                    summary.bump("chunk_failed_windows", len(failed_windows))
-                    entry["chunk_failed_windows"] = list(failed_windows)
-                    entry["reason"] = f"{CHUNK_FAILED_PREFIX}{len(failed_windows)}"
-                if chunking.get("truncated"):
-                    summary.bump("chunk_budget_exhausted")
-                    entry["reason"] = entry.get("reason") or CHUNK_BUDGET_EXHAUSTED
-                entry["chunking"] = {
-                    "window_count": chunking.get("window_count"),
-                    "pages_covered": chunking.get("pages_covered"),
-                    "pages_total": chunking.get("pages_total"),
-                    "truncated": chunking.get("truncated"),
-                    "failed_windows": failed_windows,
-                    "deduped_claims": chunking.get("deduped_claims"),
-                    "resumed": chunking.get("resumed"),
-                }
-            if verification is not None:
-                counts = verification.counts()
-                summary.bump("verified", counts["supported"])
-                summary.bump("verification_rejected", counts["rejected"])
-                summary.bump("unverified", counts["unverified"])
-                summary.bump("verifier_calls", verification.calls)
-                summary.bump("verifier_repairs", verification.repairs)
-                self._verifier_cost += verification.estimated_cost_usd
-                self._verifier_exhausted = self._verifier_exhausted or verification.budget_exhausted
-                self._verifier_error = self._verifier_error or verification.error
-                entry["verified"] = counts["supported"]
-                entry["verification_rejected"] = counts["rejected"]
-                entry["unverified"] = counts["unverified"]
-                entry["verifier_calls"] = verification.calls
-            elif verifier is not None and result.claims:
-                # A verifier that raised leaves every claim unverified; say so
-                # rather than letting a missing count look like a clean pass.
-                summary.bump("unverified", len(result.claims))
-                self._verifier_error = self._verifier_error or "verification_failed"
-                entry["unverified"] = len(result.claims)
-            if rejected:
-                entry["reasons"] = [_rejection_reason(item) for item in result.rejections]
-            summary.outcomes.append(entry)
+        # Documents are independent units (own snapshot, own extraction row, own
+        # claims), so they run in a bounded pool of ``concurrency`` against the
+        # server's slots. Outcomes are consumed in queue order: counters and
+        # outcome records stay deterministic whatever finishes first, and every
+        # side effect (verification, summary, verifier budget) runs on this
+        # thread, never in a worker.
+        for _snapshot, work, error in ordered_parallel_map(
+            lambda snapshot: self._extract_one(pipeline, snapshot),
+            pending,
+            max_workers=self.concurrency,
+        ):
+            if error is not None:  # scheduler-level failure: never swallowed
+                raise error
+            assert work is not None
+            self._handle_outcome(summary, work, verifier, count_acquire=count_acquire)
 
         if verifier is not None:
             summary.metadata["verifier"] = {
@@ -376,6 +239,213 @@ class Extractor:
         if self._counting_router is not None:
             summary.bump("llm_calls", self._counting_router.calls)
             self._counting_router = None
+
+    # ------------------------------------------------------------------ one document
+    def _extract_one(self, pipeline: ExtractPipeline, snapshot: Any) -> _DocumentWork:
+        """Resolve and extract one snapshot (worker thread; never raises)."""
+        document = self.documents.get(snapshot.document_id)
+        target, reason = self._target(snapshot, document)
+        work = _DocumentWork(snapshot=snapshot, document=document, target=target, reason=reason)
+        if target is None:
+            return work
+        try:
+            work.result = pipeline.run_batch([target])[0]
+        except Exception as exc:  # per-document isolation; handled on the main thread
+            work.error = exc
+        return work
+
+    def _handle_outcome(
+        self,
+        summary: RunSummary,
+        work: _DocumentWork,
+        verifier: Any | None,
+        *,
+        count_acquire: bool = True,
+    ) -> None:
+        """Fold one document's outcome into the summary (main thread only)."""
+        snapshot = work.snapshot
+        document = work.document
+        target = work.target
+        if target is None:
+            summary.bump("abstained")
+            summary.outcomes.append(
+                {
+                    "snapshot_id": snapshot.id,
+                    "document_id": snapshot.document_id,
+                    "url": getattr(document, "url", None),
+                    "outcome": "abstained",
+                    "reason": work.reason,
+                }
+            )
+            return
+        if work.error is not None:
+            exc = work.error
+            reason = getattr(exc, "reason", None) or type(exc).__name__
+            if str(reason).startswith(ACQUISITION_FAILED_PREFIX):
+                # A starved GPU is a failed run, not an empty success. The
+                # document is parked for review with the stable reason and
+                # the summary is marked failed so the CLI exits non-zero.
+                self._mark_acquisition_failed(document, str(reason))
+                summary.bump("acquisition_failed")
+                summary.fail(
+                    "extract",
+                    str(reason),
+                    snapshot_id=snapshot.id,
+                    document_id=snapshot.document_id,
+                    url=getattr(document, "url", None),
+                    detail=str(exc),
+                )
+                summary.outcomes.append(
+                    {
+                        "snapshot_id": snapshot.id,
+                        "document_id": snapshot.document_id,
+                        "url": getattr(document, "url", None),
+                        "outcome": "acquisition_failed",
+                        "reason": str(reason),
+                        "detail": str(exc),
+                    }
+                )
+                logger.error("acquisition failed for snapshot %s: %s", snapshot.id, exc)
+                return
+            logger.warning("extraction abstained for snapshot %s: %s", snapshot.id, exc)
+            summary.bump("abstained")
+            summary.outcomes.append(
+                {
+                    "snapshot_id": snapshot.id,
+                    "document_id": snapshot.document_id,
+                    "url": getattr(document, "url", None),
+                    "outcome": "abstained",
+                    "reason": str(reason),
+                    "detail": str(exc),
+                }
+            )
+            return
+
+        result = work.result
+        if result.skipped:
+            acquire = getattr(result, "acquire", None)
+            reason = acquire.get("reason") if isinstance(acquire, dict) else None
+            if reason == "missing_parse_cache":
+                # --from-cache / --no-acquire with no cached parse: the
+                # document is recorded and the run continues. The exit rule
+                # is unchanged — non-zero only when nothing at all was
+                # extractable (abstained feeds that rule; extracted or
+                # already-extracted documents clear it).
+                summary.bump("missing_parse_cache")
+                summary.bump("abstained")
+                summary.outcomes.append(
+                    {
+                        "snapshot_id": snapshot.id,
+                        "document_id": snapshot.document_id,
+                        "url": getattr(document, "url", None),
+                        "outcome": "abstained",
+                        "reason": "missing_parse_cache",
+                    }
+                )
+                return
+            if getattr(result, "needs_review", False):
+                # T3 (human queue): a decoder loop or a failed script
+                # self-check is not evidence. Record the T3 count + anomaly
+                # reasons (no claims) — never mislabel it as already-done.
+                review = getattr(result, "review", None) or {}
+                reasons = list(review.get("reasons") or ["tier_escalation"])
+                summary.bump("t3")
+                for anomaly in reasons:
+                    summary.bump(f"t3_reason:{anomaly}")
+                summary.outcomes.append(
+                    {
+                        "snapshot_id": snapshot.id,
+                        "document_id": snapshot.document_id,
+                        "url": getattr(document, "url", None),
+                        "outcome": "t3",
+                        "tier": "T3",
+                        "reasons": reasons,
+                        "review": review,
+                    }
+                )
+                return
+            summary.bump("skipped")
+            summary.outcomes.append(
+                {
+                    "snapshot_id": snapshot.id,
+                    "document_id": snapshot.document_id,
+                    "outcome": "skipped",
+                    "reason": "already_extracted",
+                }
+            )
+            return
+
+        rejected = len(result.rejections)
+        verification = self._verify(result, verifier)
+        summary.bump("extracted")
+        summary.bump("claims", len(result.claims))
+        summary.bump("rejected_claims", rejected)
+        unknown = _unknown_count(result)
+        if unknown is not None:
+            summary.bump("unknown", unknown)
+        acquire = self._record_acquire(summary, result, count=count_acquire)
+        entry: dict[str, Any] = {
+            "snapshot_id": snapshot.id,
+            "document_id": snapshot.document_id,
+            "url": getattr(document, "url", None),
+            "outcome": "extracted",
+            "extraction_id": result.extraction_id,
+            "family": target.family,
+            "entity_id": target.entity_id,
+            "claims": len(result.claims),
+            "rejected": rejected,
+        }
+        if unknown is not None:
+            entry["unknown"] = unknown
+        if isinstance(acquire, dict):
+            entry["acquire"] = acquire
+        chunking = getattr(result, "chunking", None)
+        if isinstance(chunking, dict) and chunking.get("mode") == "chunked":
+            # W4: a long document was windowed. Surface the chunk outcome so
+            # a partial pass (some windows failed) or a capped pass (the
+            # window budget stopped early) never reads as a clean pass.
+            summary.bump("chunked_documents")
+            summary.bump("chunk_windows", int(chunking.get("window_count") or 0))
+            failed_windows = chunking.get("failed_windows") or []
+            if failed_windows:
+                summary.bump("chunk_failed_windows", len(failed_windows))
+                entry["chunk_failed_windows"] = list(failed_windows)
+                entry["reason"] = f"{CHUNK_FAILED_PREFIX}{len(failed_windows)}"
+            if chunking.get("truncated"):
+                summary.bump("chunk_budget_exhausted")
+                entry["reason"] = entry.get("reason") or CHUNK_BUDGET_EXHAUSTED
+            entry["chunking"] = {
+                "window_count": chunking.get("window_count"),
+                "pages_covered": chunking.get("pages_covered"),
+                "pages_total": chunking.get("pages_total"),
+                "truncated": chunking.get("truncated"),
+                "failed_windows": failed_windows,
+                "deduped_claims": chunking.get("deduped_claims"),
+                "resumed": chunking.get("resumed"),
+            }
+        if verification is not None:
+            counts = verification.counts()
+            summary.bump("verified", counts["supported"])
+            summary.bump("verification_rejected", counts["rejected"])
+            summary.bump("unverified", counts["unverified"])
+            summary.bump("verifier_calls", verification.calls)
+            summary.bump("verifier_repairs", verification.repairs)
+            self._verifier_cost += verification.estimated_cost_usd
+            self._verifier_exhausted = self._verifier_exhausted or verification.budget_exhausted
+            self._verifier_error = self._verifier_error or verification.error
+            entry["verified"] = counts["supported"]
+            entry["verification_rejected"] = counts["rejected"]
+            entry["unverified"] = counts["unverified"]
+            entry["verifier_calls"] = verification.calls
+        elif verifier is not None and result.claims:
+            # A verifier that raised leaves every claim unverified; say so
+            # rather than letting a missing count look like a clean pass.
+            summary.bump("unverified", len(result.claims))
+            self._verifier_error = self._verifier_error or "verification_failed"
+            entry["unverified"] = len(result.claims)
+        if rejected:
+            entry["reasons"] = [_rejection_reason(item) for item in result.rejections]
+        summary.outcomes.append(entry)
 
     # ------------------------------------------------------------------ provenance
     @staticmethod

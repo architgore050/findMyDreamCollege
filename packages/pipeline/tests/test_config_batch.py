@@ -185,3 +185,45 @@ def test_prefetch_documents_is_loaded_and_validated(config_dir: Path) -> None:
     payload["batch"]["prefetch_documents"] = -1
     (config_dir / "acquire.yaml").write_text(yaml.safe_dump(payload, sort_keys=False))
     assert "prefetch_documents" in _load_error(config_dir)
+
+
+# ------------------------------------------------- residency + concurrency pools
+
+
+def test_batch_residency_is_loaded_and_validated(config_dir: Path) -> None:
+    """phased is the committed default (co_resident awaits the GPU measurement)."""
+    registry = load_registry(config_dir, env={})
+    assert registry.acquire.batch.residency == "phased"
+
+    payload = _acquire(config_dir)
+    payload["batch"]["residency"] = "co_resident"
+    _write(config_dir, payload)
+    assert load_registry(config_dir, env={}).acquire.batch.residency == "co_resident"
+
+    payload["batch"]["residency"] = "both"
+    _write(config_dir, payload)
+    message = _load_error(config_dir)
+    assert "batch.residency" in message
+    assert "phased, co_resident" in message
+
+
+def test_extract_pools_are_loaded_and_validated(config_dir: Path) -> None:
+    registry = load_registry(config_dir, env={})
+    assert registry.models.extract is not None
+    assert registry.models.extract.concurrency == 4
+    assert registry.models.extract.window_concurrency == 2
+
+    models = yaml.safe_load((config_dir / "models.yaml").read_text(encoding="utf-8"))
+    models["extract"]["concurrency"] = 0
+    (config_dir / "models.yaml").write_text(
+        yaml.safe_dump(models, sort_keys=False), encoding="utf-8"
+    )
+    assert "extract.concurrency must be >= 1" in _load_error(config_dir)
+
+
+def test_local_provider_slot_limit_follows_parallel_slots_env(config_dir: Path) -> None:
+    """The client limiter and the server's -np read the SAME variable."""
+    registry = load_registry(config_dir, env={})
+    assert registry.models.providers["local"].max_concurrency == 4  # default
+    registry = load_registry(config_dir, env={"FMD_PARALLEL_SLOTS": "2"})
+    assert registry.models.providers["local"].max_concurrency == 2

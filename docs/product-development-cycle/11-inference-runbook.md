@@ -712,12 +712,17 @@ at the cost of halving each stream's decode. Per-slot context is *not* too small
 `--kv-unified-per-slot` exists in b12468 but is a no-op when `-c` already sizes
 the shared pool; it only matters if you want `-c` omitted.
 
-**Default stays `-np 1`**, because the router issues one request at a time
-(`fmd/llm` has no thread pool), two slots drop 64k → 32k per request, and
-`-np 2` at `-ub 2048` leaves 963 MiB, under the rule. If a batch driver ever
-exists, the recipe is `-np 2 -c 65536 -ub 1024` (1,465 MiB free, +25%).
-Two GPUs' worth of extraction can also be had the boring way: two servers, one
-document each — but that needs a second card, not a flag.
+**Decision update (2026-12-09): `-np` is config-driven.** The router now runs a
+bounded extraction pool (`config/models.yaml:extract.concurrency`) and the local
+endpoint limiter allows the same number of in-flight requests
+(`providers.local.max_concurrency`), so `scripts/serve_local.sh` serves
+`FMD_PARALLEL_SLOTS` slots (default 4) instead of hardcoding `-np 1`. The
+measurements above still bound what is known, and none of them is a guarantee:
+`-c` is the TOTAL context shared across slots (per-slot context is `-c / -np`),
+`-np 2` at `-ub 2048` left 963 MiB (under the 1 GiB rule; `-ub 1024` left
+1,465 MiB), and **`-np 4` has not been measured**. `FMD_MAX_MODEL_LEN` may be
+raised to 262144, but the KV cache for 256k is ~4x the 64k KV cache (on top of
+the same 12.66 GiB of weights) and has never been verified to fit this card.
 
 ### 2.8.4 Thermals — 10 continuous minutes at the winning config
 
