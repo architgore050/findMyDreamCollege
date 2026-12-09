@@ -357,7 +357,13 @@ chunking:
                               # only, CPU, zero GPU layers. Unset = unmeasured.
   tokenizer_lib: ${FMD_LLAMA_CPP_LIB:-}       # libllama.so of the installed
                               # llama.cpp build (ABI must match that build).
-  prompt_headroom_tokens: 2048  # system prompt + delimiters + guided-JSON text
+  prompt_headroom_tokens: 2048  # system prompt + delimiters + guided-JSON text.
+                              # With the served tokenizer loaded the real
+                              # system-prompt + user-envelope cost is measured
+                              # and used whenever it is larger; this value is
+                              # the floor and the only reserve when sizing is
+                              # estimated (the placement prompt alone is ~2.7k
+                              # tokens, so the floor is not the whole story).
   # output_tokens is unset: it defaults to the profile's max_tokens (4096 for
   # bulk_extract). Set it here to reserve a different amount per deployment.
   overlap_tokens: 1024        # ~1 page of annual-report text, duplicated between
@@ -378,11 +384,10 @@ chunking:
                               # most this many times per window lineage. Each
                               # split is recorded; an unrecovered failure stays
                               # visible as a failed window.
-  # context_tokens is unset: it resolves from the chunking block, then the
-  # served FMD_MAX_MODEL_LEN (the server's -c), then the routed profile's own
+  # context_tokens is unset: it resolves to the SMALLEST of the chunking block,
+  # the served FMD_MAX_MODEL_LEN (the server's -c) and the routed profile's own
   # context_tokens (bulk_extract: 65536). Set it here only to budget BELOW the
-  # served ceiling; setting it above is a misconfiguration that will surface
-  # as context_exceeded per window.
+  # served ceiling: a larger value can never win over what the server serves.
 
 
 routing_rules:

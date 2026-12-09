@@ -592,6 +592,24 @@ def test_chunking_context_prefers_the_served_max_model_len(monkeypatch) -> None:
     assert config.context_tokens == 32768
 
 
+def test_chunking_context_never_exceeds_the_served_max_model_len(monkeypatch) -> None:
+    # A configured budget above the served -c would silently defeat the hard
+    # token guard, so the served ceiling wins over both the block and the profile.
+    monkeypatch.setenv("FMD_MAX_MODEL_LEN", "32768")
+
+    class Profile:
+        context_tokens = 65536
+        max_tokens = 4096
+
+    class Models:
+        chunking = {"context_tokens": 65536}
+        profiles = {"bulk_extract": Profile()}
+
+    config = ChunkingConfig.from_models(Models(), Profile())
+    assert config.context_tokens == 32768
+    assert config.usable_tokens == 32768 - 4096 - 2048
+
+
 def test_plan_raises_when_even_one_char_exceeds_the_budget() -> None:
     class HugeCounter:
         source = "measured"
@@ -631,6 +649,23 @@ def test_split_window_partitions_the_core_at_a_paragraph_boundary() -> None:
     assert left.text == text[left.char_start : left.char_end]
     assert right.text == text[right.char_start : right.char_end]
     assert text[left.core_end - 2 : left.core_end] == "\n\n"
+
+
+def test_split_window_cuts_near_the_midpoint_not_the_band_edge() -> None:
+    # Dense paragraph boundaries: the last one in the search band is ~62% into
+    # the parent, the nearest one is the midpoint. The split must pick the
+    # nearest, or the larger child overflows again and burns a retry.
+    text = "line of text.\n\n" * 400
+    parent = plan_windows(text, window_chars=len(text), overlap_chars=0, max_windows=1).windows[0]
+
+    pair = split_window(text, parent, first_index=2)
+
+    assert pair is not None
+    left, right = pair
+    assert left.core_end == right.core_start
+    assert text[left.core_end - 2 : left.core_end] == "\n\n"
+    midpoint = (parent.core_start + parent.core_end) // 2
+    assert abs(left.core_end - midpoint) <= (parent.core_end - parent.core_start) // 10
 
 
 def test_split_window_refuses_a_one_char_window() -> None:

@@ -265,6 +265,18 @@ class ExtractPipeline:
             (getattr(self.router.models, "profiles", None) or {}).get(purpose),
         )
         counter = self._resolve_token_counter(config)
+        # The prompt (system text + user-turn envelope + outline metadata) is
+        # charged against the served context too. When the served tokenizer is
+        # loaded it is measured instead of trusted to the static headroom: the
+        # placement prompt alone is ~2.7k tokens, more than the 2048 default.
+        prompt_overhead = _prompt_overhead_tokens(
+            prompt.text, counter, document_sections=_document_sections_metadata(doc)
+        )
+        if prompt_overhead is not None:
+            config = replace(
+                config,
+                prompt_headroom_tokens=max(config.prompt_headroom_tokens, prompt_overhead),
+            )
         if not config.fits(doc.text, counter):
             # W4: the canonical text cannot fit one call. Chunk it when enabled;
             # otherwise fail with the honest sizing code before wasting a call.
@@ -298,6 +310,7 @@ class ExtractPipeline:
                 resume,
                 acquire_info=acquire_info,
                 token_counter=counter,
+                prompt_overhead=prompt_overhead,
             )
 
         try:
@@ -409,6 +422,7 @@ class ExtractPipeline:
         *,
         acquire_info: dict[str, Any] | None = None,
         token_counter: TokenCounter | None = None,
+        prompt_overhead: int | None = None,
     ) -> ExtractResult:
         """The W4 chunk loop: one call per window, one extraction row per run.
 
@@ -421,7 +435,11 @@ class ExtractPipeline:
         Sizing is token-accurate: the plan measures every window against
         ``usable_tokens`` (served context minus output and prompt reserve) with
         the served tokenizer when it is configured, else a conservative ratio,
-        and records ``token_source``. No window is emitted over the budget.
+        and records ``token_source``. The prompt reserve is the measured
+        system-prompt + user-envelope cost when the served tokenizer is loaded
+        (never below the configured headroom), so the whole rendered call fits,
+        not just the body. No window is emitted over the budget, and each call
+        is re-checked against the served context before it is sent.
 
         Failure isolation: a window that raises is recorded with
         ``chunk_failed:<n>`` (plus the classified provider reason). A
@@ -446,6 +464,13 @@ class ExtractPipeline:
         ledger records an abstention, not an empty success.
         """
         outline_index = SectionIndex(doc.canonical.outline) if doc.canonical is not None else None
+        if config.usable_tokens <= 1:
+            raise ContextExceeded(
+                f"snapshot {snapshot.id}: no window budget left "
+                f"({config.context_tokens} served context - {config.output_tokens} output - "
+                f"{config.prompt_headroom_tokens} prompt); lower the reserves or raise the "
+                "served context"
+            )
         window_chars = config.window_chars_for(doc.text, token_counter)
         plan = plan_windows(
             doc.text,
@@ -497,17 +522,39 @@ class ExtractPipeline:
         def attempt(
             window: TextWindow,
         ) -> tuple[dict[str, Any], list[ClaimCreate], str | None]:
-            """Call + validate one window; returns (row, claims, failure reason)."""
+            """Call + validate one window; returns (row, claims, failure reason).
+
+            Before the call, the whole rendered prompt (system prompt +
+            delimited body + section metadata) is measured when the served
+            tokenizer is loaded: ``prompt_tokens + output_tokens`` must fit the
+            served context, not just the body. A window that fails that check
+            raises :class:`ContextExceeded` without a call, so the bounded
+            split recovery below treats it exactly like a provider overflow.
+            """
             row = base_row(window)
+            body = user_message(
+                window.text,
+                document_sections=_window_sections_metadata(outline_index, window),
+            )
+            prompt_tokens: int | None = None
+            if token_counter is not None and token_counter.source == "measured":
+                prompt_tokens = token_counter.count(prompt.text) + token_counter.count(body)
+                row["prompt_tokens"] = prompt_tokens
             try:
+                if (
+                    prompt_tokens is not None
+                    and prompt_tokens + config.output_tokens > config.context_tokens
+                ):
+                    raise ContextExceeded(
+                        f"window {window.index}: prompt is {prompt_tokens} tokens plus "
+                        f"{config.output_tokens} reserved output, over the "
+                        f"{config.context_tokens}-token served context"
+                    )
                 payload = self.router.call(
                     purpose,
                     schema,
                     prompt.text,
-                    user_message(
-                        window.text,
-                        document_sections=_window_sections_metadata(outline_index, window),
-                    ),
+                    body,
                     input_ref=(
                         f"{snapshot.sha256}:{target.family}:{prompt.version}:w{window.index}"
                     ),
@@ -685,6 +732,10 @@ class ExtractPipeline:
                 "context_tokens": config.context_tokens,
                 "output_tokens": config.output_tokens,
                 "prompt_headroom_tokens": config.prompt_headroom_tokens,
+                "prompt_overhead_tokens": prompt_overhead,
+                "prompt_overhead_source": (
+                    "measured" if prompt_overhead is not None else "configured"
+                ),
                 "chars_per_token": config.chars_per_token,
                 "window_chars": plan.window_chars,
                 "overlap_chars": plan.overlap_chars,
@@ -970,6 +1021,27 @@ def _document_sections_metadata(doc: ExtractedDoc) -> str | None:
         return None
     lines = _render_outline_lines(canonical.outline)
     return "\n".join(lines)
+
+
+def _prompt_overhead_tokens(
+    prompt_text: str,
+    counter: TokenCounter | None,
+    *,
+    document_sections: str | None = None,
+) -> int | None:
+    """Tokens one call spends before its window body, or ``None`` if unmeasured.
+
+    The system prompt plus the user-turn envelope (delimiters + outline
+    metadata) with an empty body is the fixed per-call cost. Only the served
+    tokenizer can measure it: with the conservative estimate the configured
+    ``prompt_headroom_tokens`` stays the reserve, because an estimate cannot
+    tell the prompt apart from the body and the ratio already carries the
+    safety margin for both.
+    """
+    if counter is None or counter.source != "measured":
+        return None
+    envelope = user_message("", document_sections=document_sections)
+    return counter.count(prompt_text) + counter.count(envelope)
 
 
 def _window_sections_metadata(index: SectionIndex | None, window: TextWindow) -> str | None:

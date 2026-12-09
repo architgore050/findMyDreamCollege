@@ -174,8 +174,9 @@ class ChunkingConfig:
     :func:`plan_windows` re-measures every window against the token budget and
     shrinks it when needed, so the budget is a hard guard, not an estimate.
 
-    ``context_tokens`` resolves from the chunking block, then the served
-    ``FMD_MAX_MODEL_LEN`` (the server's ``-c``), then the routed profile.
+    ``context_tokens`` is the smallest of the chunking block, the served
+    ``FMD_MAX_MODEL_LEN`` (the server's ``-c``) and the routed profile ceiling,
+    so no budget can be larger than what is actually served.
     """
 
     enabled: bool = True
@@ -213,11 +214,14 @@ class ChunkingConfig:
     def from_models(cls, models: Any, profile: Any = None) -> ChunkingConfig:
         """Read ``models.chunking`` (registry extra) with profile-aware defaults.
 
-        ``context_tokens`` prefers the chunking block (an operator may budget
-        below the served ceiling), then ``FMD_MAX_MODEL_LEN`` (the server's
-        ``-c``, the only reliable statement of what is actually served), then
-        the profile's declared ceiling, then 65536. ``output_tokens`` prefers
-        the chunking block, then the profile's ``max_tokens``.
+        ``context_tokens`` is the SMALLEST of the chunking block (an operator
+        may budget below the served ceiling), ``FMD_MAX_MODEL_LEN`` (the
+        server's ``-c``, the only reliable statement of what is actually
+        served) and the profile's declared ceiling, defaulting to 65536. A
+        minimum, not a first match: a configured budget above what the server
+        serves would silently defeat the hard token guard, so the served
+        ceiling always wins. ``output_tokens`` prefers the chunking block, then
+        the profile's ``max_tokens``.
         """
         raw = getattr(models, "chunking", None)
         raw = dict(raw) if isinstance(raw, Mapping) else {}
@@ -228,12 +232,16 @@ class ChunkingConfig:
                 served_context = int(served)
             except ValueError as exc:
                 raise ValueError(f"FMD_MAX_MODEL_LEN must be an integer, got {served!r}") from exc
-        context = (
-            raw.get("context_tokens")
-            or served_context
-            or getattr(profile, "context_tokens", None)
-            or 65536
-        )
+        declared = [
+            int(value)
+            for value in (
+                raw.get("context_tokens"),
+                served_context,
+                getattr(profile, "context_tokens", None),
+            )
+            if value
+        ]
+        context = min(declared) if declared else 65536
         output = raw.get("output_tokens") or getattr(profile, "max_tokens", None) or 4096
         return cls(
             enabled=bool(raw.get("enabled", True)),
@@ -689,6 +697,23 @@ def uncovered_ranges(
     return tuple(gap for gap in gaps if gap[1] > gap[0])
 
 
+def _nearest_boundary(text: str, token: str, low: int, high: int, target: int) -> int:
+    """Offset just past the ``token`` boundary nearest ``target`` in ``[low, high)``.
+
+    Searching backwards from ``target`` for the start and forwards for the end
+    and keeping the closer of the two is what makes a split balanced: the
+    plain ``rfind`` over the whole band snaps to its upper edge and can leave
+    one child 60% of the parent, which then overflows again and burns a retry.
+    Returns ``-1`` when the band holds no boundary.
+    """
+    before = text.rfind(token, low, min(high, target))
+    after = text.find(token, max(low, target), high)
+    candidates = [position + len(token) for position in (before, after) if position != -1]
+    if not candidates:
+        return -1
+    return min(candidates, key=lambda position: abs(position - target))
+
+
 def split_window(
     text: str,
     window: TextWindow,
@@ -701,8 +726,10 @@ def split_window(
 
     The two children partition the parent's core range exactly (the left child
     keeps the parent's overlap prefix), so their cores tile what the parent
-    owned and page accounting never double-counts. Returns ``None`` when the
-    window cannot be halved into two non-empty cores.
+    owned and page accounting never double-counts. The cut is the paragraph
+    boundary nearest the core midpoint (a line boundary when no paragraph edge
+    is in the band), so both children are as close to half as the text allows.
+    Returns ``None`` when the window cannot be halved into two non-empty cores.
     """
     start, end = window.char_start, window.char_end
     core_start, core_end = window.core_start, window.core_end
@@ -714,12 +741,9 @@ def split_window(
     high = min(end - 1, midpoint + band)
     boundary = -1
     if high > low:
-        paragraph = text.rfind("\n\n", low, high)
-        if paragraph != -1:
-            boundary = paragraph + 2
-        else:
-            line = text.rfind("\n", low, high)
-            boundary = line + 1 if line != -1 else -1
+        boundary = _nearest_boundary(text, "\n\n", low, high, midpoint)
+        if boundary == -1:
+            boundary = _nearest_boundary(text, "\n", low, high, midpoint)
     middle = boundary if start < boundary < end else midpoint
     if not core_start < middle < core_end:
         if not core_start < midpoint < core_end:

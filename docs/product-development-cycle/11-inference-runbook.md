@@ -2788,6 +2788,12 @@ window_chars  = token_budget * chars_per_token          # planning target
 overlap_chars = overlap_tokens  * chars_per_token        # default ~1k tokens ~ 1 page
 ```
 
+`context_tokens` is the **smallest** of the chunking block, the served
+`FMD_MAX_MODEL_LEN` (the server's `-c`) and the routed profile's
+`context_tokens` (`bulk_extract`: 65536) — a configured budget can only go
+below what the server serves, never above it. `output_tokens` is the
+profile's `max_tokens` (4096) unless overridden.
+
 Sizing is in **tokens**, not chars. The served GGUF tokenizer measures median
 3.175 chars/token (p10 2.0) on the held corpus, so the old 4.0 assumption
 over-filled windows by ~25%: recorded runs overflowed the first window of 6 of
@@ -2803,12 +2809,17 @@ when it cannot load).
 
 Every window body (overlap included) is re-measured against `token_budget` and
 shrunk to the largest fitting prefix before it is emitted, so the budget is a
-hard guard, not an estimate. `context_tokens` resolves from the chunking block,
-then the served `FMD_MAX_MODEL_LEN` (the server's `-c`), then the routed
-profile's own `context_tokens` (`bulk_extract`: 65536), `output_tokens` to the
-profile's `max_tokens` (4096). A document whose canonical text fits the budget
-takes the single-pass path exactly as before; a longer one is split by
-`fmd/extract/chunking.plan_windows`:
+hard guard, not an estimate. With the served tokenizer loaded, the prompt
+itself is measured too: the system prompt plus the user-turn envelope (with
+the document's outline metadata) is charged against the context, and
+`prompt_headroom_tokens` becomes a floor rather than the whole reserve
+(`prompt_overhead_source: measured` in the chunk summary; the placement
+prompt alone is ~2.7k tokens). Before every window call the complete rendered
+prompt is counted again and `prompt_tokens + output_tokens` must fit the
+served context; a window that fails is treated exactly like a provider
+overflow (split and retried, bounded). A document whose canonical text fits
+the budget takes the single-pass path exactly as before; a longer one is split
+by `fmd/extract/chunking.plan_windows`:
 
 * windows are **verbatim slices** of the canonical text, never rewrites;
 * cuts snap back to page boundaries (`\n\n`), then line boundaries, then the
@@ -2855,18 +2866,19 @@ against everything a prior run already stored.
 
 | Code | Meaning | Where |
 |---|---|---|
-| `context_exceeded` | input cannot fit the served context: pre-flight (chunking disabled), or the provider 400 text matched an overflow signature | document outcome (abstention), or per-window `reason` on a failed/split window |
+| `context_exceeded` | input cannot fit the served context: pre-flight (chunking disabled), the call-time token guard (measured prompt + output over `context_tokens`), or the provider 400 text matched an overflow signature | document outcome (abstention), or per-window `reason` on a failed/split window |
 | `chunk_failed:<n>` | window *n* (1-based) failed; underlying provider reason is recorded beside it (`reason: timeout`, `reason: context_exceeded`, …) | per-window row in `structure.chunking.windows`, and aggregated on the run outcome (`reason: chunk_failed:<failed-count>`) |
 | `chunk_budget_exhausted` | the per-document window cap stopped the plan with text uncovered; `pages_covered` vs `pages_total` reported | run outcome when `chunking.truncated` |
 
 * One window failing never stops the others: the rest still run and the
   document records partial success with per-window outcomes.
-* A window that fails with `context_exceeded` is **split in half at a
-  paragraph boundary and retried**, at most `max_window_splits` times per
-  lineage (default 2: parent → 2 children → 4 grandchildren). Every split is
-  recorded (`chunking.splits`, parent/children/boundary/depth) and a parent row
-  gets `status: split`; a failure that survives the splits stays a `failed`
-  window (invariant 11: no silent loss).
+* A window that fails with `context_exceeded` is **split in half at the
+  paragraph boundary nearest the midpoint and retried**, at most
+  `max_window_splits` times per lineage (default 2: parent → 2 children → 4
+  grandchildren). Every split is recorded (`chunking.splits`,
+  parent/children/boundary/depth) and a parent row gets `status: split`; a
+  failure that survives the splits stays a `failed` window (invariant 11: no
+  silent loss).
 * Coverage is honest: `pages_covered` counts pages fully inside the ranges
   successful windows owned, `uncovered_ranges`/`pages_uncovered` list what was
   not read, and `truncated` is true whenever anything is uncovered. A failed

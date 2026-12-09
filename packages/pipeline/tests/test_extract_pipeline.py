@@ -18,6 +18,7 @@ from fmd.db.repositories import (
     SnapshotRecord,
     SnapshotsRepo,
 )
+from fmd.extract import pipeline as extract_pipeline
 from fmd.extract.chunking import (
     ChunkedExtractError,
     ChunkingConfig,
@@ -487,6 +488,16 @@ class ChunkedScriptedRouter:
         return schema.model_validate(payload)
 
 
+class MeasuredCharCounter:
+    """An exact-looking counter (2 chars/token) for the call-time guard tests."""
+
+    source = "measured"
+    detail = "test counter"
+
+    def count(self, text: str) -> int:
+        return (len(text) + 1) // 2 if text else 0
+
+
 def _windows_containing(text: str, marker: str) -> list[int]:
     position = text.find(marker)
     plan = plan_windows(text, **PLAN_PARAMS)
@@ -830,6 +841,97 @@ def test_unrecovered_overflow_is_reported_failed_and_truncated(tmp_path, registr
     # The other windows still produced their claims and the row persisted.
     assert {c.predicate for c in claims.rows} == {"placement.eligible_count"}
     assert len(extractions.rows) == 1
+
+
+def test_measured_prompt_overhead_shrinks_the_window_budget(
+    tmp_path, registry, monkeypatch
+) -> None:
+    text = _report_text(60)
+    counter = MeasuredCharCounter()
+    monkeypatch.setattr(ChunkingConfig, "token_counter", lambda self: counter)
+    models = _chunk_models(
+        registry, context_tokens=12000, output_tokens=200, prompt_headroom_tokens=100
+    )
+    router = ChunkedScriptedRouter(models, payload_for=_marker_payload)
+    pipeline, _snapshots, _extractions, _claims, _store = _chunk_pipeline(tmp_path, text, router)
+    target = ExtractTarget(snapshot_id=1, entity_id=42, family="placement_report")
+
+    result = pipeline.run(target)
+
+    prompt = load_prompt("placement_report")
+    overhead = counter.count(prompt.text) + counter.count(user_message(""))
+    assert overhead > 100  # the static default is provably too small for this prompt
+    chunking = result.chunking
+    assert chunking is not None
+    assert chunking["token_source"] == "measured"
+    assert chunking["config"]["prompt_overhead_source"] == "measured"
+    assert chunking["config"]["prompt_overhead_tokens"] == overhead
+    assert chunking["config"]["prompt_headroom_tokens"] == overhead
+    assert chunking["token_budget"] == 12000 - 200 - overhead
+    assert chunking["max_window_tokens"] <= chunking["token_budget"]
+    ok_rows = [row for row in chunking["windows"] if row["status"] == "ok"]
+    assert ok_rows and all(row["prompt_tokens"] for row in ok_rows)
+    assert chunking["truncated"] is False
+    assert chunking["uncovered_ranges"] == []
+
+
+def test_call_time_prompt_guard_splits_before_the_request_overflows(
+    tmp_path, registry, monkeypatch
+) -> None:
+    text = _report_text(60)
+    counter = MeasuredCharCounter()
+    monkeypatch.setattr(ChunkingConfig, "token_counter", lambda self: counter)
+    # Simulate prompt cost the plan could not see (router-added guided-JSON
+    # text): the call-time guard must still hold the served context, and the
+    # bounded split recovery must handle what it flags.
+    monkeypatch.setattr(extract_pipeline, "_prompt_overhead_tokens", lambda *args, **kwargs: None)
+    models = _chunk_models(
+        registry, context_tokens=9000, output_tokens=200, prompt_headroom_tokens=100
+    )
+    router = ChunkedScriptedRouter(models, payload_for=_marker_payload)
+    pipeline, _snapshots, _extractions, _claims, _store = _chunk_pipeline(tmp_path, text, router)
+    target = ExtractTarget(snapshot_id=1, entity_id=42, family="placement_report")
+
+    result = pipeline.run(target)
+
+    chunking = result.chunking
+    assert chunking is not None
+    parent = chunking["windows"][0]
+    assert parent["status"] == "split"
+    assert parent["reason"] == "context_exceeded"
+    assert parent["prompt_tokens"] + 200 > 9000  # the guard fired before the call
+    child_rows = [row for row in chunking["windows"] if row["index"] in parent["children"]]
+    assert len(child_rows) == 2
+    assert all(row["status"] == "ok" for row in child_rows)
+    for row in chunking["windows"]:
+        if row["status"] in {"ok", "completed_prior_run"}:
+            assert row["prompt_tokens"] + 200 <= 9000
+    assert chunking["truncated"] is False
+    assert chunking["uncovered_ranges"] == []
+
+
+def test_prompt_leaving_no_window_budget_fails_fast(tmp_path, registry, monkeypatch) -> None:
+    text = _report_text(60)
+    counter = MeasuredCharCounter()
+    monkeypatch.setattr(ChunkingConfig, "token_counter", lambda self: counter)
+    prompt = load_prompt("placement_report")
+    overhead = counter.count(prompt.text) + counter.count(user_message(""))
+    # context - output - overhead == 1: nothing useful can be planned.
+    models = _chunk_models(
+        registry,
+        context_tokens=200 + overhead + 1,
+        output_tokens=200,
+        prompt_headroom_tokens=100,
+    )
+    router = ChunkedScriptedRouter(models, payload_for=_marker_payload)
+    pipeline, _snapshots, extractions, _claims, _store = _chunk_pipeline(tmp_path, text, router)
+    target = ExtractTarget(snapshot_id=1, entity_id=42, family="placement_report")
+
+    with pytest.raises(ContextExceeded) as excinfo:
+        pipeline.run(target)
+
+    assert "no window budget" in str(excinfo.value)
+    assert extractions.rows == []
 
 
 # ------------------------------------------------------------------ W4 orchestrator
