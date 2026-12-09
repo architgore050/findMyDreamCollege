@@ -155,10 +155,10 @@ backends:
     # Default `cpu`: with llama-server resident (14.4 GiB) only ~688 MiB VRAM
     # is free; onnxruntime CUDA needs ~1.5–2 GiB and OOMs. Measured CPU rate
     # 2.33 s/page (25.8 pages/min) => 200 pp ≈ 8 min. `cuda` is opt-in for
-    # batch runs with the LLM server stopped; when free VRAM is below
-    # min_free_vram_gib the CUDA path fails with a recorded
-    # `cuda_unavailable_vram` reason and the run continues on CPU — a device
-    # preference never crashes a run. FMD_OCR_DEVICE overrides per shell.
+    # batch runs with the LLM server stopped; when the CUDA provider is
+    # missing, the probe fails or free VRAM is below min_free_vram_gib the
+    # CUDA path fails hard (invariant 11) - it never continues on CPU.
+    # FMD_OCR_DEVICE overrides per shell; cpu must be requested explicitly.
     device: ${FMD_OCR_DEVICE:-cpu}
     # CUDA floor (GiB): onnxruntime CUDA EP needs ~1.5–2 GiB for these graphs.
     min_free_vram_gib: 2.0
