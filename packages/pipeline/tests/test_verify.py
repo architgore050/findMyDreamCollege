@@ -559,6 +559,59 @@ def test_seat_semantics_fixture_quotes_and_contexts_resolve() -> None:
     assert manifest["claims"][2]["quote"].startswith("Total")
 
 
+# ------------------------------------------------------- aggregate scope guard
+
+
+def _supported_router() -> ScriptedRouter:
+    return ScriptedRouter(lambda keys, _repair, _call: dict.fromkeys(keys, "supported"))
+
+
+def test_aggregate_scope_is_guarded_even_when_the_model_says_supported(registry) -> None:
+    """A row value labelled as the aggregate is rejected deterministically."""
+    verifier = Verifier(_supported_router(), policy=_policy(), predicates=registry.predicates)
+    row = ClaimView(
+        "k1",
+        "seats.total",
+        MLT_QUOTE,
+        0,
+        len(MLT_QUOTE),
+        value=20,
+        row_label=MLT_LABEL,
+        column_header="Intake",
+    )
+    run = verifier.verify_claims([row], text=MLT_QUOTE)
+
+    decision = run.decisions[0]
+    assert decision.status == "rejected"
+    assert decision.verdict == "wrong_field"
+    assert decision.reason.startswith("aggregate_scope_unstated:")
+
+
+def test_aggregate_scope_accepts_the_documents_total_row(registry) -> None:
+    """The genuine aggregate keeps its own scope and stays supported."""
+    text = "Total\n195"
+    verifier = Verifier(_supported_router(), policy=_policy(), predicates=registry.predicates)
+    total = ClaimView("k1", "seats.total", text, 0, len(text), value=195, row_label="Total")
+    run = verifier.verify_claims([total], text=text)
+
+    decision = run.decisions[0]
+    assert decision.status == "supported"
+    assert decision.verdict == "supported"
+
+
+def test_batch_strength_is_not_an_eligible_count(registry) -> None:
+    """The registry's reject pattern pins the batch-strength confusion."""
+    text = "Batch strength: 538"
+    verifier = Verifier(_supported_router(), policy=_policy(), predicates=registry.predicates)
+    claim = ClaimView("k1", "placement.eligible_count", text, 0, len(text), value=538)
+    run = verifier.verify_claims([claim], text=text)
+
+    decision = run.decisions[0]
+    assert decision.status == "rejected"
+    assert decision.verdict == "wrong_field"
+    assert decision.reason == "rejected_by_predicate_scope:placement.eligible_count"
+
+
 def test_row_context_fixture_quotes_and_contexts_resolve() -> None:
     manifest = json.loads((ROW_CASE_DIR / "case.json").read_text(encoding="utf-8"))
     text = (ROW_CASE_DIR / manifest["text_file"]).read_text(encoding="utf-8")
@@ -642,7 +695,9 @@ def _row_claim(key: str, context: str) -> ClaimView:
     start = ROW_PAGE.index(MLT_QUOTE)
     return ClaimView(
         key=key,
-        predicate="seats.total",
+        # A row-scoped intake: the counterfactual is about the row, not the
+        # aggregate (an aggregate with no aggregate wording is guarded apart).
+        predicate="seats.intake",
         quote=MLT_QUOTE,
         char_start=start,
         char_end=start + len(MLT_QUOTE),

@@ -70,6 +70,13 @@ EXPECTED_KINDS = {
 }
 COUNT_KINDS = frozenset({"count", "hours"})
 
+#: Wording a document uses when it states an aggregate rather than one row.
+#: The registry's description is the general authority; this is the
+#: deterministic backstop for an aggregate-marked predicate.
+AGGREGATE_SCOPE = re.compile(
+    r"(?i)\b(total|grand\s+total|all\s+programmes?|all\s+institutions?|institution[-\s]wide)\b"
+)
+
 
 class VerifierUnavailable(RuntimeError):
     """The verifier profile is missing, so claims must stay unverified."""
@@ -469,6 +476,15 @@ class Verifier:
             return self._decision(view, status="unverified", reason="no_verdict")
         verdict = judgement.verdict
         if verdict == "supported":
+            guard = self._scope_guard(view)
+            if guard is not None:
+                return self._decision(
+                    view,
+                    status="rejected",
+                    verdict="wrong_field",
+                    reason=guard,
+                    corrected_quote=judgement.corrected_quote,
+                )
             return self._decision(
                 view,
                 status="supported",
@@ -486,6 +502,16 @@ class Verifier:
         # contradicted / wrong_field: exactly one single-field repair attempt.
         repair = self._ask_repair(view, window, verdict, run)
         if repair is not None and repair.verdict == "supported":
+            guard = self._scope_guard(view)
+            if guard is not None:
+                return self._decision(
+                    view,
+                    status="rejected",
+                    verdict="wrong_field",
+                    reason=guard,
+                    repair_attempted=True,
+                    corrected_quote=repair.corrected_quote or judgement.corrected_quote,
+                )
             return self._decision(
                 view,
                 status="supported",
@@ -513,6 +539,34 @@ class Verifier:
             repair_attempted=True,
             corrected_quote=repair.corrected_quote or judgement.corrected_quote,
         )
+
+    def _scope_guard(self, view: ClaimView) -> str | None:
+        """Deterministic scope backstop for a model verdict of ``supported``.
+
+        The registry description is the general authority the model judges
+        against; this guard pins the two failure shapes a verdict can still get
+        wrong, both declared in ``config/predicates.yaml``:
+
+        * ``reject_patterns`` — the quote is a known scope confusion for this
+          field (a batch strength in an eligible-count slot);
+        * ``aggregate`` — an aggregate field whose quote, row label and context
+          never say it is a total: a single row's number cannot be published as
+          an aggregate (or vice versa).
+
+        Returns a stable reason code, or ``None`` when the claim passes.
+        """
+        rule = self._rule_for(view.predicate)
+        if rule is None:
+            return None
+        quote = view.quote or ""
+        for pattern in rule.reject_patterns:
+            if re.search(pattern, quote):
+                return f"rejected_by_predicate_scope:{rule.predicate}"
+        if rule.aggregate:
+            scope_text = " ".join(part for part in (quote, view.row_label, view.context) if part)
+            if not AGGREGATE_SCOPE.search(scope_text):
+                return f"aggregate_scope_unstated:{rule.predicate}"
+        return None
 
     def _decision(
         self,
@@ -611,6 +665,7 @@ def _error_reason(exc: Exception) -> str:
 
 
 __all__ = [
+    "AGGREGATE_SCOPE",
     "EXPECTED_KINDS",
     "VERDICTS",
     "Bundle",

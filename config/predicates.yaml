@@ -32,7 +32,7 @@
 # unflagged derived vocabulary). A predicate not in `predicates` or `aliases`
 # is reported as unknown, never silently ignored.
 
-version: "2026-11-18.3"
+version: "2026-12-09.1"
 
 predicates:
   # ---------------------------------------------------------------- accreditation
@@ -57,23 +57,38 @@ predicates:
       the document names.
   accreditation.recognition_status:
     component: academic_quality
-    label: "Recognition status"
+    label: "Programme recognition status"
     unit_kind: text
     scoring: {kind: transform, transform: recognition_status}
     description: >-
       The regulator's recognition wording for THIS programme at THIS
       institution (recognised / conditional / not recognised), as the document
-      prints it; never inferred from an institution-level statement.
+      prints it, only when the quoted wording itself ties the recognition to a
+      named programme; never an institution-level statement (that is
+      accreditation.institution_recognition_status).
+  accreditation.institution_recognition_status:
+    component: academic_quality
+    label: "Institution recognition status"
+    unit_kind: text
+    scoring: {kind: transform, transform: recognition_status}
+    description: >-
+      The recognition or accreditation wording the document prints for THIS
+      institution as a whole (NAAC accreditation, UGC/PCI/state-council
+      recognition of the institution), quoted verbatim; institution-scoped,
+      never one programme's approval (that is accreditation.recognition_status).
   accreditation.body:
     unit_kind: text
     description: >-
-      The name of the accreditation or regulatory body whose approval or grade
-      the document records.
+      The name of the accreditation or regulatory body that issued the grade,
+      status or validity the document records, quoted with the wording that
+      shows whether the record is institution-level or programme-level; the
+      scope is the scope of the status field it accompanies, never widened.
   accreditation.valid_until:
     unit_kind: date
     description: >-
-      The date through which the recorded accreditation or approval remains
-      valid, as printed on the document.
+      The date through which the recorded grade or recognition remains valid,
+      as printed on the document; the scope (institution or programme) is the
+      scope of the record it accompanies, never extended from one to the other.
 
   # ---------------------------------------------------------------- curriculum
   curriculum.programme_name:
@@ -132,27 +147,32 @@ predicates:
     description: >-
       The sanctioned intake capacity printed for THIS programme at THIS
       institution — one row of a seat matrix under its intake/sanctioned
-      column; per-row, per admission cycle. Never an aggregate and never a
-      filled/admitted count.
+      column; per-row, per admission cycle. Never an aggregate, never an
+      institution-wide figure and never a filled/admitted count.
   seats.total:
-    component: admission_realism
+    # An aggregate is evidence, never a programme's admission signal: the same
+    # column is summed across programmes/institutions, so scoring it as
+    # admission_realism publishes an institution-wide total as a programme
+    # value. Materialisation already refuses it; scoring must too.
+    component: null
     label: "Aggregate seats (document-stated total)"
     unit_kind: count
-    scoring: {kind: transform, transform: seats}
+    aggregate: true
     description: >-
       An aggregate seat total that the document itself states as a total (a
       printed "Total" row summing programmes at an institution, or an
-      institution-wide/all-institutions figure); aggregate scope only. A value
-      quoted from a single programme row must never be emitted here — that is
-      seats.intake.
+      institution-wide/all-institutions figure); aggregate scope only, with the
+      scope it totals quoted alongside. A value quoted from a single programme
+      row must never be emitted here — that is seats.intake.
   seats.admitted:
     unit_kind: count
     label: "Admitted (filled) seats"
     description: >-
       The number of seats actually filled or admitted for THIS programme row at
       THIS institution, printed in an admitted/filled column; per-row, per
-      admission cycle. A demand signal, never scored directly, and guarded
-      against exceeding the sanctioned intake at extraction.
+      admission cycle. A demand signal, never scored directly, never an
+      institution-wide aggregate, and guarded against exceeding the sanctioned
+      intake at extraction.
     notes: >-
       Evidence/filter input: the filled count is a demand signal, never scored
       directly. Guarded against exceeding the sanctioned intake at extraction.
@@ -190,16 +210,24 @@ predicates:
       cohort, not a multi-year figure.
   placement.eligible_count:
     unit_kind: count
+    # A batch/total strength is the whole class, not the placement-eligible
+    # cohort: accepting it inflates the rate's denominator.
+    reject_patterns:
+      - '(?i)\b(?:batch|students?|total)\s+strength\b'
+      - '(?i)\btotal\s+(?:admitted|students|enrol+ment|on rolls)\b'
+      - '(?i)\bsanctioned\s+intake\b'
     description: >-
-      The number of students eligible for placement in the report's cohort,
-      for THIS programme (or the stated branch scope); the denominator of the
-      placement rate.
+      The number of students the report says were ELIGIBLE for placement in its
+      cohort, for THIS programme (or the stated branch scope); the denominator
+      of the placement rate. Never the batch strength, total admitted, total
+      enrolment or graduating-class size.
   placement.placed_count:
     unit_kind: count
     description: >-
       The number of students of the cohort reported placed, for THIS programme
       (or the stated branch scope); the numerator of the placement rate.
-      Internships never count as placements.
+      Internships never count as placements, and a batch strength is never a
+      placed count.
   placement.rate:
     component: outcomes
     label: "Placement rate"

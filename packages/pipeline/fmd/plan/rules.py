@@ -54,6 +54,7 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from typing import Literal
 from urllib.parse import urlsplit
 
 
@@ -109,11 +110,59 @@ class FamilyRule:
 
 
 @dataclass(frozen=True)
+class ScopeRules:
+    """Document-kind scope gate: what a document *is*, not where it came from.
+
+    A one-family-per-document plan is only honest when the document can satisfy
+    that family's scope. An institution-level report (NIRF, IQAC, annual
+    report, AQAR, SSR) cannot satisfy a programme-scoped family, and a
+    multi-programme prospectus cannot attribute a per-programme number to one
+    programme when the family has no programme-identifying field. Both are
+    decided from cover identity + table shape (content), never from a URL token
+    or a source declaration; a registry-declared family is never reconsidered.
+
+    ``institution_families`` names the families that are institution-scoped
+    (their predicates describe the institution as a whole).
+    ``programme_attributable`` names the families whose schema can tie a value
+    to one programme row (a programme-name or programme-row context field).
+    ``multi_programme_min_rows`` is how many programme-labelled numeric rows a
+    document must print before it counts as a multi-programme table.
+    """
+
+    institution_identity: tuple[str, ...] = (
+        "annual report",
+        "annual quality assurance",
+        "aqar",
+        "ssr",
+        "self study report",
+        "self study",
+        "self appraisal",
+        "iqac",
+        "nirf",
+        "national institutional ranking framework",
+        "peer team",
+    )
+    multi_programme_identity: tuple[str, ...] = (
+        "prospectus",
+        "admission brochure",
+        "admissions brochure",
+    )
+    institution_families: tuple[str, ...] = ("accreditation",)
+    programme_attributable: tuple[str, ...] = (
+        "accreditation",
+        "curriculum",
+        "seat_matrix",
+    )
+    multi_programme_min_rows: int = 2
+
+
+@dataclass(frozen=True)
 class PlanRules:
     """A complete rule set; ``min_mentions`` keeps entity mining bounded."""
 
     families: tuple[FamilyRule, ...] = ()
     weights: SignalWeights = field(default_factory=SignalWeights)
+    scope: ScopeRules = field(default_factory=ScopeRules)
 
 
 DEFAULT_RULES = PlanRules(
@@ -499,6 +548,65 @@ def cover_title(
             ):
                 return line
     return title_line(sample, rules)
+
+
+# ------------------------------------------------------------- document scope
+#: Credential-shaped programme labels ("B.Sc. MLT", "Bachelor of ...",
+#: "Diploma in ..."). Generic education vocabulary, used only to tell a
+#: per-programme table from an institution-wide one; it is never a programme
+#: name list and never an institution name.
+PROGRAMME_LABEL = re.compile(
+    r"(?i)\b(?:b|m)\.?\s?(?:sc|a|com|tech|pharm|pt|ot|mlt|mls|ds|nursing|ed|ba|bds|mbbs|arch)\b"
+    r"|\b(?:bachelor|master|diploma|post[ -]?graduate|under[ -]?graduate|ph\.?\s?d)\b"
+)
+_NUMERIC_TOKEN = re.compile(r"\d")
+
+DocumentScope = Literal["institution", "multi_programme", "programme"]
+
+
+def programme_table_rows(sample: str | None) -> int:
+    """Distinct lines pairing a programme label with a printed number.
+
+    One such line is a programme row of a table (a fee, a seat count, a
+    placement figure). Several of them mean the document is a multi-programme
+    table, so a family that cannot attribute a value to one programme cannot
+    honestly extract it from this document.
+    """
+    rows: set[str] = set()
+    for line in (sample or "").splitlines():
+        if PROGRAMME_LABEL.search(line) and _NUMERIC_TOKEN.search(line):
+            key = normalise(line)
+            if key:
+                rows.add(key)
+    return len(rows)
+
+
+def document_scope(
+    text_sample: str | None,
+    *,
+    rules: PlanRules = DEFAULT_RULES,
+    outline_headings: Sequence[str] | None = None,
+) -> DocumentScope:
+    """Classify a document's own scope from its cover identity (content only).
+
+    ``institution`` when the cover/title area names an institution-level report
+    (NIRF, IQAC, annual report, AQAR, SSR, self-study); ``multi_programme``
+    when it announces a prospectus/admission brochure; ``programme``
+    otherwise. The cover is the authority: a body mention of "annual report"
+    inside a placement report must not re-scope it.
+    """
+    sample = text_sample or ""
+    if not sample.strip():
+        return "programme"
+    candidates = title_candidates(sample)
+    if outline_headings:
+        candidates = [str(title) for title in outline_headings if str(title).strip()] + candidates
+    cover = normalise(" ".join(candidates))
+    if any(normalise(token) in cover for token in rules.scope.institution_identity if token):
+        return "institution"
+    if any(normalise(token) in cover for token in rules.scope.multi_programme_identity if token):
+        return "multi_programme"
+    return "programme"
 
 
 # ------------------------------------------------------------- prospectus shape

@@ -32,7 +32,10 @@ def predicate_registry(registry) -> PredicateRegistry:
 
 def test_namespaced_predicates_map_to_components_and_units(registry) -> None:
     rules = registry.predicates.predicates
-    assert rules["seats.total"].component == "admission_realism"
+    # An aggregate seat total is evidence only: scoring it would publish an
+    # institution-wide number as a programme's admission signal.
+    assert rules["seats.total"].component is None
+    assert rules["seats.total"].aggregate is True
     assert rules["seats.total"].unit_kind == "count"
     assert rules["curriculum.internship_months"].component == "clinical_training"
     assert rules["curriculum.internship_months"].unit_kind == "months"
@@ -117,7 +120,7 @@ def test_unknown_predicates_are_reported(predicate_registry) -> None:
 def test_single_component_composite_is_partial_and_wide(scoring) -> None:
     claims = [
         {
-            "predicate": "seats.total",
+            "predicate": "seats.intake",
             "value": 100,
             "unit": "count",
             "claim_id": 1,

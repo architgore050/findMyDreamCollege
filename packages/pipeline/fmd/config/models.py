@@ -346,6 +346,13 @@ class PredicateRule(ConfigModel):
     scoring: PredicateScoring | None = None
     notes: str | None = None
     description: str | None = None
+    #: True when the predicate carries an aggregate/document-stated total: the
+    #: verifier then requires aggregate wording in the quote or its context.
+    aggregate: bool = False
+    #: Regexes that disqualify a quote for this predicate regardless of the
+    #: model's verdict (a known scope confusion such as batch strength in an
+    #: eligible-count slot). Data, not a Python branch per predicate.
+    reject_patterns: list[str] = Field(default_factory=list)
 
     @field_validator("unit_kind")
     @classmethod

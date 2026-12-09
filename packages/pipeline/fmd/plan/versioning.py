@@ -40,6 +40,8 @@ PLANNER_REASON_CODES = frozenset(
     {
         "family_undetected",
         "ambiguous_family",
+        "institution_scope_document",
+        "multi_programme_document",
         "entity_undetected",
         "entity_unresolved",
         "entity_ambiguous",

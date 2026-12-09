@@ -27,7 +27,7 @@
 # phrases ("Fee for recognition … Research Centre") veto the channels they
 # appear in; every decision records the channels that fired.
 
-version: "2"
+version: "3"
 
 phase_a:
   # Minimum winning score for a family to be accepted from URL/anchor alone.
