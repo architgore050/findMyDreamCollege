@@ -112,9 +112,10 @@ services:
       start_period: 30s
     restart: unless-stopped
 
-  # T2b: PaddleOCR-VL, the alternative engine. GPU wheels stop at sm_90, so this
-  # runs on CPU on an sm_120 host: correct, slow, and never faked. Port 8111,
-  # FMD_T2B_URL. Enable only when you actually need the second opinion.
+  # T2b: PaddleOCR-VL-1.8, the alternate engine. The VLM is served by vLLM on
+  # the host (port 8118) and the local Paddle pipeline runs layout detection on
+  # the GPU: there is no CPU path (invariant 11). Port 8111, FMD_T2B_URL.
+  # Enable only when you actually need the second opinion.
   ocr-paddle:
     profiles: ["ocr-paddle"]
     build:
@@ -131,7 +132,10 @@ services:
     environment:
       FMD_OCR_CONFIG: /config/acquire.yaml
       FMD_OCR_TIER: T2b
-      FMD_OCR_DEVICE: cpu
+      FMD_OCR_DEVICE: ${FMD_OCR_DEVICE:-cuda}
+      # vLLM serving the PaddleOCR-VL-1.8 VLM on the host. The container only
+      # calls it; the GPU work stays in vLLM (and in the local layout model).
+      FMD_OCR_VLLM_URL: ${FMD_OCR_VLLM_URL:-http://host.docker.internal:8118/v1}
       FMD_OCR_DPI: ${FMD_OCR_DPI:-200}
       FMD_OCR_MAX_PAGES: ${FMD_OCR_MAX_PAGES:-40}
       # Weights live on the host, not in a docker volume: a rebuild or a volume
@@ -145,6 +149,15 @@ services:
       - ${MODEL_DIR:-/home/archit-gore/models}:/models:ro
       # Paddle writes a cache on first start; only this subdirectory is writable.
       - ${MODEL_DIR:-/home/archit-gore/models}/paddlex:/models/paddlex
+    # GPU for the local Paddle layout model. The VLM itself runs in vLLM on the
+    # host; same NVIDIA container toolkit prerequisite as `api`/`worker`.
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
     healthcheck:
       test:
         [

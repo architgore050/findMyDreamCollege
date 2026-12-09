@@ -13,11 +13,16 @@
 #   scripts/serve_ocr.sh logs
 #   scripts/serve_ocr.sh stop            # stop + remove the adapter
 #
-#   scripts/serve_ocr.sh paddle-start    # T2b alternative engine (CPU on sm_120)
+#   scripts/serve_ocr.sh paddle-start    # T2b adapter (vLLM VLM + Paddle layout)
+#   scripts/serve_ocr.sh paddle-vision-start   # serve PaddleOCR-VL-1.8 on :8118
+#   scripts/serve_ocr.sh paddle-vision-status
+#   scripts/serve_ocr.sh paddle-vision-stop
 #
 # Two processes on purpose. The weights live in vLLM on the host (CUDA wheels
 # with sm_120 kernels); the container is a thin HTTP adapter plus pdfium. Neither
-# is a systemd unit: both are developer processes.
+# is a systemd unit: both are developer processes. Both OCR engines (Qwen3-VL
+# for T2, PaddleOCR-VL-1.8 for T2b) are served by vLLM on the GPU; there is no
+# CPU engine path.
 #
 # The service is optional by design. When it is down or unhealthy, /health says
 # `unavailable` with a reason and /extract answers 503, so T2 raises
@@ -50,10 +55,7 @@ SERVICE=ocr
 PADDLE_SERVICE=ocr-paddle
 URL="${FMD_T2_URL:-http://localhost:${FMD_T2_PORT:-8110}}"
 VENV="${FMD_VLLM_VENV:-$HOME/.venvs/fmd-vllm}"
-PORT="${FMD_OCR_VLLM_PORT:-8001}"
 RUN_DIR="${FMD_RUN_DIR:-/tmp/opencode/fmd-serve}"
-PID_FILE="$RUN_DIR/vllm-ocr.pid"
-LOG_FILE="$RUN_DIR/vllm-ocr.log"
 
 mkdir -p "$RUN_DIR"
 
@@ -66,19 +68,31 @@ config_value() {
 }
 
 MODEL_DIR="${FMD_MODEL_DIR:-/home/archit-gore/models}"
-HUB_DIR="$(config_value T2 hub_id)"
-if [ -z "${FMD_VLLM_OCR_MODEL:-}" ]; then
-  case "$HUB_DIR" in
-    /*) MODEL="$HUB_DIR" ;;                 # explicit absolute path in config
-    "") MODEL="" ;;
-    *)  MODEL="$MODEL_DIR/$HUB_DIR" ;;      # directory name under the host root
-  esac
-else
-  MODEL="$FMD_VLLM_OCR_MODEL"
-fi
-SERVED="${FMD_OCR_SERVED_NAME:-$(config_value T2 served_name)}"
 GPU_UTIL="${FMD_VLLM_GPU_MEM_UTIL:-0.85}"
 MAX_LEN="${FMD_OCR_MAX_MODEL_LEN:-8192}"
+
+# Point the vLLM helpers at one OCR tier. The adapter config is the single
+# source of model id and served name; only the port/pid/log differ per tier.
+set_vision_tier() {
+  local tier="$1" port="$2" slug="$3" hub
+  VISION_TIER="$tier"
+  PORT="$port"
+  PID_FILE="$RUN_DIR/vllm-$slug.pid"
+  LOG_FILE="$RUN_DIR/vllm-$slug.log"
+  hub="$(config_value "$tier" hub_id)"
+  if [ -n "${FMD_VLLM_OCR_MODEL:-}" ]; then
+    MODEL="$FMD_VLLM_OCR_MODEL"
+  else
+    case "$hub" in
+      /*) MODEL="$hub" ;;                 # explicit absolute path in config
+      "") MODEL="" ;;
+      *)  MODEL="$MODEL_DIR/$hub" ;;      # directory name under the host root
+    esac
+  fi
+  SERVED="${FMD_OCR_SERVED_NAME:-$(config_value "$tier" served_name)}"
+}
+
+set_vision_tier T2 "${FMD_OCR_VLLM_PORT:-8001}" ocr
 
 cmd_vision_install() {
   if [ ! -x "$VENV/bin/vllm" ]; then
@@ -89,11 +103,16 @@ cmd_vision_install() {
 }
 
 cmd_vision_start() {
-  [ -n "$MODEL" ] || { echo "no hub_id in $CONFIG backends.T2.service" >&2; exit 1; }
+  local prefetch
+  case "$VISION_TIER" in
+    T2b) prefetch="PaddlePaddle/PaddleOCR-VL-1.8" ;;
+    *)   prefetch="Qwen/Qwen3-VL-8B-Instruct-FP8" ;;
+  esac
+  [ -n "$MODEL" ] || { echo "no hub_id in $CONFIG backends.$VISION_TIER.service" >&2; exit 1; }
   [ -x "$VENV/bin/vllm" ] || { echo "no vLLM in $VENV — run: $0 vision-install" >&2; exit 1; }
   if [ ! -d "$MODEL" ]; then
     echo "no vision weights at $MODEL" >&2
-    echo "prefetch once: scripts/fetch_model.sh Qwen/Qwen3-VL-8B-Instruct-FP8" >&2
+    echo "prefetch once: scripts/fetch_model.sh $prefetch" >&2
     exit 1
   fi
   if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
@@ -169,8 +188,24 @@ case "${1:-status}" in
     "${COMPOSE[@]}" --profile ocr-paddle stop "$PADDLE_SERVICE"
     "${COMPOSE[@]}" --profile ocr-paddle rm -f "$PADDLE_SERVICE"
     ;;
+  paddle-vision-start)
+    set_vision_tier T2b "${FMD_OCR_PADDLE_VLLM_PORT:-8118}" ocr-paddle
+    cmd_vision_start
+    ;;
+  paddle-vision-status)
+    set_vision_tier T2b "${FMD_OCR_PADDLE_VLLM_PORT:-8118}" ocr-paddle
+    cmd_vision_status
+    ;;
+  paddle-vision-stop)
+    set_vision_tier T2b "${FMD_OCR_PADDLE_VLLM_PORT:-8118}" ocr-paddle
+    cmd_vision_stop
+    ;;
+  paddle-vision-logs)
+    set_vision_tier T2b "${FMD_OCR_PADDLE_VLLM_PORT:-8118}" ocr-paddle
+    tail -n "${2:-80}" "$LOG_FILE"
+    ;;
   *)
-    echo "usage: $0 {vision-install|vision-start|vision-status|vision-stop|vision-logs|build|start|status|stop|logs|paddle-start|paddle-stop}" >&2
+    echo "usage: $0 {vision-install|vision-start|vision-status|vision-stop|vision-logs|build|start|status|stop|logs|paddle-start|paddle-stop|paddle-vision-start|paddle-vision-status|paddle-vision-stop|paddle-vision-logs}" >&2
     exit 2
     ;;
 esac

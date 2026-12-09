@@ -22,9 +22,11 @@ Two engines, one contract, chosen by ``config/acquire.yaml`` -> ``backends.T2.se
     the bbox gate in ``config/acquire.yaml:bbox.gate_tiers``.
 
 ``paddleocr``
-    PaddleOCR-VL, kept as the alternative engine. PaddlePaddle's GPU wheels stop
-    at sm_90, so on an sm_120 host this backend is CPU-only (correct, slow).
-    Selected with ``FMD_OCR_BACKEND=paddleocr`` or ``FMD_OCR_TIER=T2b``.
+    PaddleOCR-VL-1.8 through the same service. The VLM is served by vLLM
+    (``vl_rec_backend="vllm-server"``) and the local PaddleOCR pipeline runs
+    layout detection on CUDA. There is no CPU path: a request without a CUDA
+    device is refused (invariant 11). Selected with
+    ``FMD_OCR_BACKEND=paddleocr`` or ``FMD_OCR_TIER=T2b``.
 
 Honesty rules (the reason this file is careful):
 
@@ -94,7 +96,7 @@ class Settings:
     timeout_s: float = 120.0
     json_mode: bool = True
     bbox_space: str = "normalized_1000"
-    device: str = "cpu"
+    device: str = "cuda"
     hub_id: str = ""
     config_path: str = ""
     config_error: str = ""
@@ -125,7 +127,7 @@ class Settings:
             timeout_s=float(pick("FMD_OCR_TIMEOUT_S", block.get("timeout_s", 120))),
             json_mode=_as_bool(pick("FMD_OCR_JSON_MODE", block.get("json_mode", True))),
             bbox_space=str(pick("FMD_OCR_BBOX_SPACE", block.get("bbox_space", "normalized_1000"))),
-            device=str(pick("FMD_OCR_DEVICE", block.get("device", "cpu"))),
+            device=str(pick("FMD_OCR_DEVICE", block.get("device", "cuda"))),
             hub_id=str(block.get("hub_id", "")),
             config_path=str(path or ""),
             config_error=error,
@@ -145,7 +147,7 @@ class Settings:
             raise BackendUnavailable(
                 f"bbox_space_unknown: {self.bbox_space!r} is not one of {', '.join(BBOX_SPACES)}"
             )
-        if self.backend == "qwen3vl" and not self.vllm_url:
+        if self.backend in {"qwen3vl", "paddleocr"} and not self.vllm_url:
             raise BackendUnavailable("vision_endpoint_unset: FMD_OCR_VLLM_URL is empty")
 
 
@@ -373,6 +375,31 @@ def normalise_blocks(
 # --------------------------------------------------------------------------- engines
 
 
+def _vllm_readiness(
+    settings: Settings, *, transport: httpx.BaseTransport | None = None
+) -> tuple[bool, str]:
+    """Is ``settings.served_name`` answering at ``settings.vllm_url``? Never raises."""
+    url = settings.vllm_url.rstrip("/") + "/models"
+    try:
+        with httpx.Client(transport=transport) as client:
+            response = client.get(url, timeout=5.0)
+            response.raise_for_status()
+            payload = response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        return False, (
+            f"vision_unavailable: vLLM is not answering at {settings.vllm_url} ({exc}); "
+            "start the OCR VLM server (GPU) first"
+        )
+    served = [str(row.get("id")) for row in (payload or {}).get("data") or [] if isinstance(row, dict)]
+    if settings.served_name not in served:
+        return False, (
+            f"model_not_served: {settings.served_name!r} is not loaded at "
+            f"{settings.vllm_url} (served: {served or 'none'}); a text model on this "
+            "port cannot read scans — start the vision weights"
+        )
+    return True, ""
+
+
 class Qwen3VLBackend:
     """Qwen3-VL behind vLLM's OpenAI-compatible `/chat/completions`."""
 
@@ -384,25 +411,7 @@ class Qwen3VLBackend:
 
     # -- readiness -------------------------------------------------------
     def check(self) -> tuple[bool, str]:
-        url = self.settings.vllm_url.rstrip("/") + "/models"
-        try:
-            with self._client() as client:
-                response = client.get(url, timeout=5.0)
-                response.raise_for_status()
-                payload = response.json()
-        except (httpx.HTTPError, ValueError) as exc:
-            return False, (
-                f"vision_unavailable: vLLM is not answering at {self.settings.vllm_url} ({exc}); "
-                "start it with `scripts/serve_ocr.sh vision-start`"
-            )
-        served = [str(row.get("id")) for row in (payload or {}).get("data") or [] if isinstance(row, dict)]
-        if self.settings.served_name not in served:
-            return False, (
-                f"model_not_served: {self.settings.served_name!r} is not loaded at "
-                f"{self.settings.vllm_url} (served: {served or 'none'}); a text model on this "
-                "port cannot read scans — start the vision weights"
-            )
-        return True, ""
+        return _vllm_readiness(self.settings, transport=self._transport)
 
     # -- extraction ------------------------------------------------------
     def extract_page(self, page: PageImage) -> list[Any]:
@@ -477,37 +486,79 @@ _USER_PROMPT = (
 
 
 class PaddleBackend:
-    """PaddleOCR-VL. GPU-less on sm_120; correct on CPU, slow."""
+    """PaddleOCR-VL-1.8: local Paddle layout pipeline on CUDA + vLLM VLM.
+
+    The VLM runs in vLLM (``vl_rec_backend="vllm-server"``); the local Paddle
+    pipeline still runs layout detection and post-processing, which is model
+    compute, so it must have CUDA too. There is no CPU path (invariant 11).
+    """
 
     name = "paddleocr"
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, *, transport: httpx.BaseTransport | None = None) -> None:
         self.settings = settings
+        self._transport = transport
         self._pipeline: Any = None
 
     def check(self) -> tuple[bool, str]:
+        try:
+            self._require_cuda()
+        except BackendUnavailable as exc:
+            return False, str(exc)
+        ready, reason = _vllm_readiness(self.settings, transport=self._transport)
+        if not ready:
+            return False, reason
         try:
             self._load()
         except BackendUnavailable as exc:
             return False, str(exc)
         return True, ""
 
+    def _require_cuda(self) -> str:
+        """Registry device -> PaddleX device. Anything but CUDA is refused."""
+        device = (self.settings.device or "").strip().lower()
+        if device == "cuda":
+            return "gpu"
+        if device.startswith("cuda:"):
+            return "gpu:" + device.split(":", 1)[1]
+        raise BackendUnavailable(
+            "cuda_required: PaddleOCR-VL is a GPU engine and has no CPU path "
+            f"(invariant 11); FMD_OCR_DEVICE={self.settings.device!r}. "
+            "Set device: cuda (or cuda:N)."
+        )
+
     def _load(self) -> Any:
         if self._pipeline is not None:
             return self._pipeline
+        device = self._require_cuda()
         try:
-            from paddleocr import PaddleOCRVL
-        except Exception as exc:  # ImportError, or a broken CUDA stack at import
-            raise BackendUnavailable(
-                f"engine_not_installed: paddleocr is not importable ({type(exc).__name__}: {exc}); "
-                "this backend is CPU-only on sm_120 hosts"
-            ) from exc
-        try:
-            self._pipeline = PaddleOCRVL(device=self.settings.device)
+            import paddle
         except Exception as exc:
             raise BackendUnavailable(
-                f"engine_start_failed: PaddleOCR-VL could not start on {self.settings.device} "
-                f"({type(exc).__name__}: {exc}); Paddle GPU wheels stop at sm_90, use CPU"
+                f"engine_not_installed: paddle is not importable ({type(exc).__name__}: {exc}); "
+                "install infra/ocr/requirements.txt (cu129 index)"
+            ) from exc
+        if not paddle.device.is_compiled_with_cuda() or paddle.device.cuda.device_count() < 1:
+            raise BackendUnavailable(
+                "cuda_unavailable: this PaddlePaddle build or host exposes no CUDA device; "
+                "PaddleOCR-VL has no CPU path (invariant 11)"
+            )
+        try:
+            from paddleocr import PaddleOCRVL
+        except Exception as exc:
+            raise BackendUnavailable(
+                f"engine_not_installed: paddleocr is not importable ({type(exc).__name__}: {exc})"
+            ) from exc
+        try:
+            self._pipeline = PaddleOCRVL(
+                device=device,
+                vl_rec_backend="vllm-server",
+                vl_rec_server_url=self.settings.vllm_url,
+            )
+        except Exception as exc:
+            raise BackendUnavailable(
+                f"engine_start_failed: PaddleOCR-VL could not start on {device} "
+                f"({type(exc).__name__}: {exc}); no CPU fallback exists"
             ) from exc
         return self._pipeline
 

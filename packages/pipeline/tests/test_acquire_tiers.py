@@ -546,9 +546,11 @@ def test_t2_and_t2b_engines_come_from_the_registry() -> None:
     assert policy.backend("T2").service["served_name"] == "Qwen3-VL-8B-Instruct"
     assert policy.backend("T2").endpoint_env == "FMD_T2_URL"
     assert policy.backend("T2b").tool == "paddleocr-vl"
+    assert policy.backend("T2b").model == "PaddleOCR-VL-1.8"
     assert policy.backend("T2b").endpoint_env == "FMD_T2B_URL"
     assert policy.backend("T2b").service["backend"] == "paddleocr"
-    assert policy.backend("T2b").service["device"] == "cpu"
+    assert policy.backend("T2b").service["served_name"] == "PaddleOCR-VL-1.8-0.9B"
+    assert policy.backend("T2b").service["device"] == "cuda"
 
 
 def _policy_with_t2_backend(name: str) -> AcquirePolicy:
