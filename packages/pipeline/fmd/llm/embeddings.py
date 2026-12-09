@@ -5,9 +5,10 @@ embedding model and it does not serve ``POST /v1/embeddings``. The embed path
 therefore never defaults to it. Two backends are provided and selected by
 config/env — never by code branches at the call sites:
 
-* ``cpu`` (default) — bge-m3 in-process via sentence-transformers, on CPU.
-  Zero VRAM: the text model keeps its measured 1,153 MiB headroom at 64k
-  (runbook §2.8) and the one-GPU-tenant rule (runbook §1) stays intact.
+* ``sentence_transformers`` (default) — bge-m3 in-process via
+  sentence-transformers, on **CUDA only**. There is no CPU device path: a
+  ``cpu`` device request raises (AGENTS.md invariant 11) and the GPU is freed by
+  batching smaller, never by moving the model to the CPU.
 * any declared ``openai_compatible`` provider — ``POST {base_url}/embeddings``
   in the OpenAI shape, which llama.cpp (``llama-server --embedding``) and
   hosted embedding APIs both implement. ``config/models.yaml`` declares the
@@ -21,7 +22,8 @@ back silently. Contract validation (dimension mismatch, count mismatch,
 ordering) raises :class:`EmbeddingError` instead of truncating.
 
 No weights are downloaded and no model is loaded at import time, at probe
-time, or in tests; the CPU backend loads weights lazily on first ``embed()``.
+time, or in tests; the in-process backend loads weights lazily on first
+``embed()``.
 """
 
 from __future__ import annotations
@@ -63,7 +65,10 @@ UNAVAILABLE_REASON = "embeddings_unavailable"
 
 #: In-process backend selector names (the ``embed`` profile's ``provider``).
 #: Anything else must name a provider declared under ``providers:``.
-CPU_BACKEND_NAMES = frozenset({"cpu", "sentence_transformers", "st"})
+IN_PROCESS_BACKEND_NAMES = frozenset({"sentence_transformers", "st"})
+#: Selector that used to mean "in-process on CPU". It is refused by name:
+#: CPU model compute is not a backend choice (invariant 11).
+FORBIDDEN_CPU_PROVIDER = "cpu"
 MOCK_BACKEND_NAMES = frozenset({"mock"})
 
 _DEFAULT_DIM = 1024
@@ -259,7 +264,7 @@ class OpenAIEmbeddings(EmbeddingBackend):
         metrics_emit(
             "embeddings",
             self.name,
-            device="cpu",
+            device="remote",  # the model runs in the HTTP server, not this process
             model=self.model,
             provider=self.kind,
             documents=len(texts),
@@ -293,27 +298,36 @@ class OpenAIEmbeddings(EmbeddingBackend):
 
 
 class SentenceTransformersEmbeddings(EmbeddingBackend):
-    """bge-m3 in-process on CPU via sentence-transformers (the default backend).
+    """bge-m3 in-process via sentence-transformers, on CUDA only.
 
     Weights load lazily on the first ``embed()`` call and never in tests or
     probes. ``probe()`` only checks that the package is importable, so a doctor
-    run stays a metadata check, not a multi-gigabyte download.
+    run stays a metadata check, not a multi-gigabyte download. ``cpu`` is not an
+    allowed device: the constructor refuses it (invariant 11), because a model
+    that silently lands on the CPU is exactly the fallback this repo bans.
     """
 
     kind = "sentence_transformers"
-    name = "cpu"
+    name = "sentence_transformers"
 
     def __init__(
         self,
         *,
         model: str = "BAAI/bge-m3",
         dim: int = _DEFAULT_DIM,
-        device: str = "cpu",
+        device: str = "cuda",
         batch_size: int = _DEFAULT_BATCH,
     ) -> None:
+        value = str(device or "").strip().lower()
+        if value.split(":", 1)[0] != "cuda":
+            raise ValueError(
+                f"device {device!r} is not an allowed compute device; invariant 11 "
+                "requires CUDA (cuda or cuda:N) — free the GPU or batch smaller, "
+                "never run the embedder on CPU"
+            )
         self.model = model
         self.dim = dim
-        self.device = device
+        self.device = value
         self.batch_size = max(1, int(batch_size))
         self._encoder: Any | None = None
 
@@ -479,8 +493,15 @@ def build_embedding_backend(
     model = profile.model
     provider_name = profile.provider
 
-    if provider_name in CPU_BACKEND_NAMES:
-        device = os.environ.get("FMD_EMBED_DEVICE", "cpu")
+    if provider_name == FORBIDDEN_CPU_PROVIDER:
+        raise EmbeddingsUnavailable(
+            "cpu is not an allowed compute device; invariant 11 requires CUDA. "
+            "Use 'sentence_transformers' (in-process bge-m3 on CUDA) or an "
+            "openai_compatible provider such as 'embed_openai' "
+            "(POST /v1/embeddings)"
+        )
+    if provider_name in IN_PROCESS_BACKEND_NAMES:
+        device = os.environ.get("FMD_EMBED_DEVICE", "cuda")
         return SentenceTransformersEmbeddings(
             model=model, dim=dim, device=device, batch_size=batch_size
         )
@@ -493,14 +514,15 @@ def build_embedding_backend(
         raise EmbeddingsUnavailable(
             f"{profile.provider_env or 'the embed provider variable'} names provider "
             f"{provider_name!r}, which is not declared under providers: in "
-            f"config/models.yaml. Declared providers: {known}. Use 'cpu' (default, "
-            "in-process bge-m3) or 'embed_openai' (POST /v1/embeddings)."
+            f"config/models.yaml. Declared providers: {known}. Use "
+            "'sentence_transformers' (in-process bge-m3 on CUDA) or "
+            "'embed_openai' (POST /v1/embeddings)."
         )
     if config.kind != "openai_compatible":
         raise EmbeddingsUnavailable(
             f"provider {provider_name!r} has kind {config.kind!r}, which cannot serve "
             "embeddings. Embeddings need an openai_compatible provider "
-            "(POST /v1/embeddings) or the 'cpu' backend."
+            "(POST /v1/embeddings) or the 'sentence_transformers' backend."
         )
     return OpenAIEmbeddings(
         provider_name,
@@ -550,12 +572,12 @@ def describe_embed_profile(
     mode = UNAVAILABLE_REASON if backend is None else "embeddings"
     in_process = backend is not None and backend.kind in {"sentence_transformers", "replay"}
     usable = not blockers and (reachable is not False if live else True)
-    # The in-process backends have no endpoint: the `cpu` provider entry in
-    # models.yaml is a registry placemarker, not a URL. Report a display string
-    # (never None — the doctor table formats base_url) and never name
-    # FMD_EMBED_DEVICE_URL as a missing variable, it is not one.
+    # The in-process backends have no endpoint: the `sentence_transformers`
+    # provider entry in models.yaml is a registry placemarker, not a URL. Report
+    # a display string (never None — the doctor table formats base_url) and
+    # never name FMD_EMBED_DEVICE_URL as a missing variable, it is not one.
     if in_process:
-        base_url = f"in-process ({getattr(backend, 'device', 'cpu')})"[:34]
+        base_url = f"in-process ({getattr(backend, 'device', 'unknown')})"[:34]
         base_url_env = None
         key_present = False
         key_required = False

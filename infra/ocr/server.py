@@ -23,7 +23,8 @@ Two engines, one contract, chosen by ``config/acquire.yaml`` -> ``backends.T2.se
 
 ``paddleocr``
     PaddleOCR-VL, kept as the alternative engine. PaddlePaddle's GPU wheels stop
-    at sm_90, so on an sm_120 host this backend is CPU-only (correct, slow).
+    at sm_90, so on an sm_120 host this backend is CPU-only: the one documented
+    hardware exception to the CUDA-only rule, pending the user's decision.
     Selected with ``FMD_OCR_BACKEND=paddleocr`` or ``FMD_OCR_TIER=T2b``.
 
 Honesty rules (the reason this file is careful):
@@ -94,7 +95,10 @@ class Settings:
     timeout_s: float = 120.0
     json_mode: bool = True
     bbox_space: str = "normalized_1000"
-    device: str = "cpu"
+    #: Compute device for the local engine. No CPU default: it is read from
+    #: config/env and validated per backend (CUDA only, except the documented
+    #: PaddleOCR-VL hardware exception).
+    device: str = ""
     hub_id: str = ""
     config_path: str = ""
     config_error: str = ""
@@ -121,11 +125,15 @@ class Settings:
             vllm_url=str(pick("FMD_OCR_VLLM_URL", block.get("vllm_url", ""))),
             dpi=int(pick("FMD_OCR_DPI", block.get("dpi", 200))),
             max_pages=int(pick("FMD_OCR_MAX_PAGES", block.get("max_pages", 40))),
-            max_side_px=int(pick("FMD_OCR_MAX_SIDE_PX", block.get("max_side_px", 2400))),
+            max_side_px=int(
+                pick("FMD_OCR_MAX_SIDE_PX", block.get("max_side_px", 2400))
+            ),
             timeout_s=float(pick("FMD_OCR_TIMEOUT_S", block.get("timeout_s", 120))),
             json_mode=_as_bool(pick("FMD_OCR_JSON_MODE", block.get("json_mode", True))),
-            bbox_space=str(pick("FMD_OCR_BBOX_SPACE", block.get("bbox_space", "normalized_1000"))),
-            device=str(pick("FMD_OCR_DEVICE", block.get("device", "cpu"))),
+            bbox_space=str(
+                pick("FMD_OCR_BBOX_SPACE", block.get("bbox_space", "normalized_1000"))
+            ),
+            device=str(pick("FMD_OCR_DEVICE", block.get("device", ""))),
             hub_id=str(block.get("hub_id", "")),
             config_path=str(path or ""),
             config_error=error,
@@ -140,13 +148,29 @@ class Settings:
                 f"set it in {self.config_path or 'config/acquire.yaml'} or FMD_OCR_BACKEND"
             )
         if not self.served_name:
-            raise BackendUnavailable("model_unset: no served name in config or FMD_OCR_SERVED_NAME")
+            raise BackendUnavailable(
+                "model_unset: no served name in config or FMD_OCR_SERVED_NAME"
+            )
         if self.bbox_space not in BBOX_SPACES:
             raise BackendUnavailable(
                 f"bbox_space_unknown: {self.bbox_space!r} is not one of {', '.join(BBOX_SPACES)}"
             )
         if self.backend == "qwen3vl" and not self.vllm_url:
             raise BackendUnavailable("vision_endpoint_unset: FMD_OCR_VLLM_URL is empty")
+        if self.backend == "paddleocr":
+            # HARDWARE-LIMITED EXCEPTION (needs the user's decision): Paddle's GPU
+            # wheels stop at sm_90, so CPU is the only working device for
+            # PaddleOCR-VL on this host. It must be configured explicitly.
+            if not self.device:
+                raise BackendUnavailable(
+                    "device_unset: set FMD_OCR_DEVICE or backends.T2b.service.device "
+                    "(cpu is the documented hardware exception for PaddleOCR-VL)"
+                )
+        elif self.device and not self.device.startswith("cuda"):
+            raise BackendUnavailable(
+                f"device_forbidden: {self.device!r}: cpu is not an allowed compute "
+                "device; invariant 11 requires CUDA"
+            )
 
 
 def _as_bool(value: Any) -> bool:
@@ -168,13 +192,17 @@ def _service_block(
         candidates.append(Path(explicit))
     else:
         candidates.append(Path("/config/acquire.yaml"))
-        candidates.append(Path(__file__).resolve().parents[2] / "config" / "acquire.yaml")
+        candidates.append(
+            Path(__file__).resolve().parents[2] / "config" / "acquire.yaml"
+        )
     for candidate in candidates:
         if not candidate.is_file():
             continue
         try:
             import yaml
-        except ImportError as exc:  # pragma: no cover - PyYAML is a hard dep of the image
+        except (
+            ImportError
+        ) as exc:  # pragma: no cover - PyYAML is a hard dep of the image
             return {}, candidate, f"ImportError: {exc}"
         try:
             data = yaml.safe_load(candidate.read_text(encoding="utf-8")) or {}
@@ -255,7 +283,13 @@ def _render_image(data: bytes, settings: Settings) -> list[PageImage]:
     with Image.open(io.BytesIO(data)) as opened:
         image = _bounded(opened.convert("RGB"), settings.max_side_px)
         return [
-            PageImage(page=1, width=image.width, height=image.height, png=_encode(image), blank=_blank(image))
+            PageImage(
+                page=1,
+                width=image.width,
+                height=image.height,
+                png=_encode(image),
+                blank=_blank(image),
+            )
         ]
 
 
@@ -283,15 +317,21 @@ def _payload_blocks(content: str) -> list[Any]:
         except (TypeError, ValueError):
             continue
     if data is None:
-        raise BackendFailure("malformed_output", f"engine did not return JSON: {content[:200]!r}")
+        raise BackendFailure(
+            "malformed_output", f"engine did not return JSON: {content[:200]!r}"
+        )
     if isinstance(data, dict):
         for key in ("blocks", "lines", "text_blocks", "result"):
             if isinstance(data.get(key), list):
                 return data[key]
-        raise BackendFailure("malformed_output", f"JSON has no block list: {content[:200]!r}")
+        raise BackendFailure(
+            "malformed_output", f"JSON has no block list: {content[:200]!r}"
+        )
     if isinstance(data, list):
         return data
-    raise BackendFailure("malformed_output", f"JSON is a {type(data).__name__}: {content[:200]!r}")
+    raise BackendFailure(
+        "malformed_output", f"JSON is a {type(data).__name__}: {content[:200]!r}"
+    )
 
 
 def _embedded_json(text: str) -> str | None:
@@ -316,8 +356,12 @@ def _scale_box(
     # the only fallback, and it is one-directional (never the reverse).
     normalised = space == "normalized_1000" and max(values) <= 1000.0
     if normalised:
-        values = [values[0] / 1000 * width, values[1] / 1000 * height,
-                  values[2] / 1000 * width, values[3] / 1000 * height]
+        values = [
+            values[0] / 1000 * width,
+            values[1] / 1000 * height,
+            values[2] / 1000 * width,
+            values[3] / 1000 * height,
+        ]
     x0 = min(max(values[0], 0.0), float(width))
     y0 = min(max(values[1], 0.0), float(height))
     x1 = min(max(values[2], 0.0), float(width))
@@ -349,12 +393,17 @@ def normalise_blocks(
         if not text:
             continue
         box = _scale_box(
-            item.get("block_bbox") or item.get("bbox"), width=page.width, height=page.height, space=space
+            item.get("block_bbox") or item.get("bbox"),
+            width=page.width,
+            height=page.height,
+            space=space,
         )
         candidates.append((index, text, box))
     candidates.sort(
         key=lambda entry: (
-            (entry[2][1], entry[2][0]) if entry[2] is not None else (float("inf"), float(entry[0]))
+            (entry[2][1], entry[2][0])
+            if entry[2] is not None
+            else (float("inf"), float(entry[0]))
         )
     )
     blocks: list[dict[str, Any]] = []
@@ -378,7 +427,9 @@ class Qwen3VLBackend:
 
     name = "qwen3vl"
 
-    def __init__(self, settings: Settings, *, transport: httpx.BaseTransport | None = None) -> None:
+    def __init__(
+        self, settings: Settings, *, transport: httpx.BaseTransport | None = None
+    ) -> None:
         self.settings = settings
         self._transport = transport
 
@@ -395,7 +446,11 @@ class Qwen3VLBackend:
                 f"vision_unavailable: vLLM is not answering at {self.settings.vllm_url} ({exc}); "
                 "start it with `scripts/serve_ocr.sh vision-start`"
             )
-        served = [str(row.get("id")) for row in (payload or {}).get("data") or [] if isinstance(row, dict)]
+        served = [
+            str(row.get("id"))
+            for row in (payload or {}).get("data") or []
+            if isinstance(row, dict)
+        ]
         if self.settings.served_name not in served:
             return False, (
                 f"model_not_served: {self.settings.served_name!r} is not loaded at "
@@ -417,7 +472,10 @@ class Qwen3VLBackend:
                     "content": [
                         {
                             "type": "image_url",
-                            "image_url": {"url": "data:image/png;base64," + base64.b64encode(page.png).decode()},
+                            "image_url": {
+                                "url": "data:image/png;base64,"
+                                + base64.b64encode(page.png).decode()
+                            },
                         },
                         {"type": "text", "text": _USER_PROMPT},
                     ],
@@ -440,13 +498,19 @@ class Qwen3VLBackend:
         try:
             payload = response.json()
         except ValueError as exc:
-            raise BackendFailure("malformed_output", f"engine returned non-JSON: {exc}") from exc
+            raise BackendFailure(
+                "malformed_output", f"engine returned non-JSON: {exc}"
+            ) from exc
         try:
             content = payload["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as exc:
-            raise BackendFailure("malformed_output", f"no choices[0].message.content: {payload}") from exc
+            raise BackendFailure(
+                "malformed_output", f"no choices[0].message.content: {payload}"
+            ) from exc
         if isinstance(content, list):  # some builds answer with content parts
-            content = "".join(str(part.get("text", "")) for part in content if isinstance(part, dict))
+            content = "".join(
+                str(part.get("text", "")) for part in content if isinstance(part, dict)
+            )
         return _payload_blocks(str(content))
 
     def _post(self, body: dict[str, Any]) -> httpx.Response:
@@ -472,7 +536,7 @@ _USER_PROMPT = (
     'Return JSON only: {"blocks": [{"bbox": [x0, y0, x1, y1], "text": "..."}]}. '
     "One entry per text block, in natural reading order (top to bottom, then left "
     "to right). bbox is the block's rectangle on the image scaled to a 0-1000 grid "
-    "for width and height. If the page has no text, return {\"blocks\": []}."
+    'for width and height. If the page has no text, return {"blocks": []}.'
 )
 
 
@@ -519,7 +583,9 @@ class PaddleBackend:
             try:
                 results = pipeline.predict(handle.name)
             except Exception as exc:
-                raise BackendFailure("backend_failed", f"PaddleOCR predict failed: {exc}") from exc
+                raise BackendFailure(
+                    "backend_failed", f"PaddleOCR predict failed: {exc}"
+                ) from exc
         if isinstance(results, dict):
             results = [results]
         items: list[Any] = []
@@ -530,7 +596,9 @@ class PaddleBackend:
             if not isinstance(payload, dict):
                 payload = result if isinstance(result, dict) else {}
             res = payload.get("res", payload)
-            items.extend(res.get("parsing_res_list") or res.get("layout_parsing_result") or [])
+            items.extend(
+                res.get("parsing_res_list") or res.get("layout_parsing_result") or []
+            )
         return items
 
 
@@ -604,11 +672,15 @@ def create_app(
             elif request.image_base64:
                 pages = _render_image(base64.b64decode(request.image_base64), resolved)
             else:
-                raise HTTPException(status_code=422, detail="pdf_base64 or image_base64 is required")
+                raise HTTPException(
+                    status_code=422, detail="pdf_base64 or image_base64 is required"
+                )
         except HTTPException:
             raise
         except Exception as exc:
-            raise HTTPException(status_code=422, detail=f"could not decode input: {exc}") from exc
+            raise HTTPException(
+                status_code=422, detail=f"could not decode input: {exc}"
+            ) from exc
         if not pages:
             raise HTTPException(status_code=422, detail="input contained no pages")
 

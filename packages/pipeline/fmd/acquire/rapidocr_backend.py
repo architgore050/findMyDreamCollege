@@ -19,14 +19,13 @@ and the PP-OCRv5-vs-Qwen preference is PROVISIONAL UNTIL MEASURED
 
 Measured on the reference host (RTX 5080 Laptop, 16 GB):
 
-* **device ``cpu`` is the default.** With llama-server resident (14.4 GiB)
-  only ~688 MiB VRAM is free; onnxruntime CUDA needs ~1.5–2 GiB and OOMs.
-  CPU measures 2.33 s/page (25.8 pages/min) — 200 pp ≈ 8 min.
-* ``device: cuda`` is opt-in for batch runs with the LLM server stopped. If
-  configured and the CUDA provider is missing or the free VRAM is below the
-  configured floor, the run **fails hard** with ``acquisition_failed:<reason>``
-  — never a silent CPU downgrade (AGENTS.md invariant 11). An explicitly
-  configured CPU device is still the legitimate default.
+* **CUDA is the only allowed device.** With llama-server resident the card is
+  short on VRAM; the answer is a smaller batch (or the pipeline's GPU window
+  that stops the server), never a CPU run. ONNX Runtime sessions are built with
+  ``CUDAExecutionProvider`` and nothing else; a missing CUDA provider, an
+  unmeasurable card or free VRAM below the configured floor fails the run with
+  ``acquisition_failed:<reason>`` (AGENTS.md invariant 11). An explicit ``cpu``
+  device is rejected by name, not honoured as a "legitimate default".
 
 Defects are handled, not hidden (all recorded per page in ``engine_meta``):
 
@@ -47,12 +46,13 @@ probe and the clock are injectable.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.metadata
 import logging
 import re
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -96,7 +96,12 @@ LANG_REC_VALUES = ("devanagari", "latin")
 LANG_REC_DEVANAGARI = "devanagari"
 
 _TRUTHY = {"1", "true", "yes", "on"}
-_DEVICES = {"cpu", "cuda"}
+#: The only allowed compute device family (``cuda`` / ``cuda:N``). CPU is not a
+#: fallback path; it is forbidden (AGENTS.md invariant 11).
+_DEVICES = {"cuda"}
+#: Execution providers a model session may be built with. The CPU provider is
+#: deliberately absent: ONNX Runtime's CPU EP is a fallback, not a compute plan.
+CUDA_PROVIDER = "CUDAExecutionProvider"
 _NVIDIA_SMI = (
     "nvidia-smi",
     "--query-gpu=memory.free",
@@ -119,9 +124,7 @@ def normalise_devanagari_digits(text: str) -> tuple[str, int]:
     if not any(0x0966 <= ord(char) <= 0x096F for char in text):
         return text, 0
     normalised = text.translate(_DEVANAGARI_DIGIT_MAP)
-    replaced = sum(
-        1 for char in text if 0x0966 <= ord(char) <= 0x096F
-    )
+    replaced = sum(1 for char in text if 0x0966 <= ord(char) <= 0x096F)
     return normalised, replaced
 
 
@@ -164,6 +167,25 @@ def vram_free_gib() -> float | None:
 # --------------------------------------------------------------------------- settings
 
 
+def _require_cuda_device(device: str) -> str:
+    """Normalise a device spec, refusing anything that is not CUDA.
+
+    ``cpu`` and ``auto`` are not "legitimate choices" with a docstring
+    exemption: invariant 11 bans CPU model compute, so the only honest answer
+    is a named failure that tells the operator to free the GPU or batch smaller.
+    """
+    value = str(device or "").strip().lower()
+    base = value.split(":", 1)[0]
+    if base not in _DEVICES:
+        raise AcquisitionFailed(
+            f"{ACQUISITION_FAILED_PREFIX}invalid_ocr_device",
+            f"device {value or device!r} is not an allowed compute device; "
+            "invariant 11 requires CUDA (cuda or cuda:N) — free the GPU or "
+            "batch smaller, never run the model on CPU",
+        )
+    return value
+
+
 @dataclass(frozen=True)
 class RapidOCRSettings:
     """The ``backends.T2`` block (models, device, budgets) as pure data.
@@ -172,7 +194,7 @@ class RapidOCRSettings:
     budget; ``config/acquire.yaml`` is the registry.
     """
 
-    device: str = "cpu"
+    device: str = "cuda"
     min_free_vram_gib: float = 2.0
     models_root: Path | None = None
     det_model_id: str = ""
@@ -190,6 +212,9 @@ class RapidOCRSettings:
     max_side_px: int = 2400
 
     def __post_init__(self) -> None:
+        # No CPU default and no silent device: a settings object that would run
+        # the ONNX graphs anywhere but CUDA is invalid by construction.
+        _require_cuda_device(self.device)
         if self.lang_rec not in LANG_REC_VALUES:
             raise TierUnavailable(
                 f"acquire.yaml: backends.T2.models.lang_rec {self.lang_rec!r} is not one of "
@@ -206,22 +231,16 @@ class RapidOCRSettings:
         """Parse the ``T2`` backend spec (+ env overrides) into settings."""
         env = dict(env if env is not None else {})
         models = getattr(spec, "models", None) or {}
-        device = str(
-            env.get("FMD_OCR_DEVICE")
-            or getattr(spec, "device", None)
-            or "cpu"
-        ).strip().lower()
-        base = device.split(":", 1)[0]
-        if base not in _DEVICES:
+        raw_device = env.get("FMD_OCR_DEVICE") or getattr(spec, "device", None)
+        if raw_device is None or not str(raw_device).strip():
             raise AcquisitionFailed(
                 f"{ACQUISITION_FAILED_PREFIX}invalid_ocr_device",
-                f"device {device!r} is not one of cpu|cuda|cuda:N",
+                "no OCR device configured: set FMD_OCR_DEVICE=cuda or "
+                "backends.T2.device; cpu/auto are not allowed compute devices "
+                "(invariant 11)",
             )
-        root = str(
-            env.get("FMD_RAPIDOCR_MODELS")
-            or models.get("artifacts_root")
-            or ""
-        ).strip()
+        device = _require_cuda_device(str(raw_device))
+        root = str(env.get("FMD_RAPIDOCR_MODELS") or models.get("artifacts_root") or "").strip()
         sha = models.get("sha256") or {}
         return cls(
             device=device,
@@ -234,9 +253,7 @@ class RapidOCRSettings:
             model_sha256={str(k): str(v) for k, v in sha.items()} if isinstance(sha, dict) else {},
             lang_rec=str(models.get("lang_rec", LANG_REC_DEVANAGARI) or LANG_REC_DEVANAGARI),
             min_box_confidence=float(getattr(spec, "min_box_confidence", 0.7) or 0.7),
-            conjunct_risk_score_max=float(
-                getattr(spec, "conjunct_risk_score_max", 0.85) or 0.85
-            ),
+            conjunct_risk_score_max=float(getattr(spec, "conjunct_risk_score_max", 0.85) or 0.85),
             normalise_digits=_as_bool(getattr(spec, "normalise_devanagari_digits", True)),
             max_pages=int(getattr(spec, "max_pages", 250) or 250),
             max_seconds=float(getattr(spec, "max_seconds", 900.0) or 900.0),
@@ -266,58 +283,51 @@ class RapidOCRBackend:
         runner: Any = None,
         runner_factory: Callable[[RapidOCRSettings, str, dict[str, Path]], Any] | None = None,
         clock: Callable[[], float] = time.monotonic,
-        vram_probe: Callable[[], float | None] = vram_free_gib,
+        vram_probe: Callable[[], float | None] | None = None,
     ) -> None:
         self.settings = settings
         self._injected_runner = runner
         self._runner_factory = runner_factory
         self._built_runner: Any = None
         self._clock = clock
-        self._vram_probe = vram_probe
+        self._vram_probe = vram_probe if vram_probe is not None else vram_free_gib
         self.device: str = settings.device.split(":", 1)[0]
         self.device_reason: str | None = None
 
     # ------------------------------------------------------------- device
 
     def resolve_device(self) -> tuple[str, str | None]:
-        """``(device, reason)``; a cuda request that cannot be honoured fails hard.
+        """``(device, reason)``; CUDA is the only allowed compute path.
 
-        ``cpu`` is the default (measured: 2.33 s/page; a resident LLM server
-        leaves ~688 MiB — onnxruntime CUDA OOMs there). ``cuda`` is opt-in, and
-        when it is requested it must actually run: a missing CUDA provider, an
-        unmeasurable card, or free VRAM below the configured floor raises
-        ``acquisition_failed:<reason>``. There is no silent CPU downgrade
-        (AGENTS.md invariant 11) — surface the defect so it gets fixed. An
-        explicitly configured CPU device remains legitimate and returns
-        ``("cpu", None)``.
+        A missing CUDA provider, an unmeasurable card, or free VRAM below the
+        configured floor raises ``acquisition_failed:<reason>``. There is no
+        CPU fallback (AGENTS.md invariant 11): free the GPU or batch smaller.
+        An explicit ``cpu`` request is rejected by name in
+        :func:`_require_cuda_device` before any provider is inspected.
         """
-        device = self.settings.device
-        if device == "cpu" or device.startswith("cpu"):
-            return "cpu", None
+        device = _require_cuda_device(self.settings.device)
         providers = _onnx_providers()
-        if "CUDAExecutionProvider" not in providers:
+        if CUDA_PROVIDER not in providers:
             raise AcquisitionFailed(
                 f"{ACQUISITION_FAILED_PREFIX}{CUDA_UNAVAILABLE_NO_PROVIDER}",
                 f"device {device!r} requested but onnxruntime reports no "
-                "CUDAExecutionProvider; install the CUDA onnxruntime build "
-                '(uv pip install "onnxruntime-gpu>=1.32") or set FMD_OCR_DEVICE=cpu '
-                "explicitly — no silent CPU fallback (invariant 11)",
+                f"{CUDA_PROVIDER} (available: {providers}); install the CUDA "
+                'onnxruntime build (uv pip install "onnxruntime-gpu>=1.32") '
+                "— no CPU fallback (invariant 11)",
             )
         free = self._vram_probe()
         if free is None:
             raise AcquisitionFailed(
                 f"{ACQUISITION_FAILED_PREFIX}{CUDA_PROBE_FAILED}",
                 f"device {device!r} requested but free VRAM could not be measured "
-                "(nvidia-smi); fix the probe or set FMD_OCR_DEVICE=cpu explicitly "
-                "— no silent CPU fallback (invariant 11)",
+                "(nvidia-smi); fix the probe — no CPU fallback (invariant 11)",
             )
         if free < self.settings.min_free_vram_gib:
             raise AcquisitionFailed(
                 f"{ACQUISITION_FAILED_PREFIX}{CUDA_UNAVAILABLE_VRAM}",
                 f"device {device!r} requested but {free:.2f} GiB free < "
                 f"min_free_vram_gib {self.settings.min_free_vram_gib:g}; free the GPU "
-                "or set FMD_OCR_DEVICE=cpu explicitly — no silent CPU fallback "
-                "(invariant 11)",
+                "or batch smaller — no CPU fallback (invariant 11)",
             )
         return device, None
 
@@ -522,9 +532,7 @@ class RapidOCRBackend:
             )
             kept_scores.append(float(score))
             if digits:
-                logger.info(
-                    "devanagari_digits page=%d normalised=%d", page_no, digits
-                )
+                logger.info("devanagari_digits page=%d normalised=%d", page_no, digits)
 
         page_text = "\n".join(block["block_content"] for block in kept)
         mean_score = sum(kept_scores) / len(kept_scores) if kept_scores else 0.0
@@ -563,16 +571,21 @@ class RapidOCRBackend:
 # --------------------------------------------------------------------------- runner glue
 
 
-def build_rapidocr_runner(
-    settings: RapidOCRSettings, device: str, models: dict[str, Path]
-) -> Any:
+def build_rapidocr_runner(settings: RapidOCRSettings, device: str, models: dict[str, Path]) -> Any:
     """Construct a ``rapidocr.RapidOCR`` with explicit pinned model paths.
 
     All parameters come from config; the runner never downloads at serve time
     (every path is resolved by :meth:`RapidOCRBackend.resolve_models` first).
     Param names verified against ``rapidocr`` 3.10 (``Global.*`` / ``Det.*`` /
     ``Rec.*`` / ``EngineConfig.onnxruntime.*``).
+
+    CUDA-only: the runner's own ``ProviderConfig`` always appends
+    ``CPUExecutionProvider`` (and quietly runs there when CUDA is missing), so
+    session construction is wrapped by :func:`_cuda_only_sessions`. Sessions are
+    built eagerly here, inside that scope, so the CUDA-only provider list is
+    what they get.
     """
+    device = _require_cuda_device(device)
     from rapidocr import RapidOCR
 
     params: dict[str, Any] = {
@@ -584,11 +597,60 @@ def build_rapidocr_runner(
         "Rec.model_path": str(models["rec"]),
         "Rec.rec_keys_path": str(models["rec_keys"]),
         "Rec.lang_type": settings.lang_rec,
-        "EngineConfig.onnxruntime.use_cuda": device.startswith("cuda"),
+        "EngineConfig.onnxruntime.use_cuda": True,
     }
     if device.startswith("cuda:"):
         params["EngineConfig.onnxruntime.cuda_ep_cfg.device_id"] = int(device.split(":", 1)[1])
-    return RapidOCR(params=_enum_params(params))
+    with _cuda_only_sessions():
+        runner = RapidOCR(params=_enum_params(params))
+        runner._load_det_model()
+        runner._load_rec_model()
+        if getattr(runner, "use_cls", False):
+            runner._load_cls_model()
+    return runner
+
+
+def cuda_only_providers(
+    *, available: list[str], cuda_ep_cfg: dict[str, Any]
+) -> list[tuple[str, dict[str, Any]]]:
+    """The only execution-provider list a model session may be built with.
+
+    ``CPUExecutionProvider`` is never returned: it is the implicit fallback
+    invariant 11 forbids. When CUDA is unavailable this raises instead of
+    letting ONNX Runtime quietly run the graphs on the CPU.
+    """
+    if CUDA_PROVIDER not in available:
+        raise AcquisitionFailed(
+            f"{ACQUISITION_FAILED_PREFIX}{CUDA_UNAVAILABLE_NO_PROVIDER}",
+            f"onnxruntime reports no {CUDA_PROVIDER} (available: {list(available)}); "
+            f"install the CUDA build with {INSTALL_COMMAND}",
+        )
+    return [(CUDA_PROVIDER, dict(cuda_ep_cfg))]
+
+
+@contextlib.contextmanager
+def _cuda_only_sessions() -> Iterator[None]:
+    """Force RapidOCR's ONNX Runtime sessions onto the CUDA EP only.
+
+    RapidOCR exposes no provider-list knob, so its ``ProviderConfig`` is
+    overridden for the duration of session construction: the CUDA EP is the
+    sole provider and a missing CUDA EP raises (never the implicit CPU EP).
+    The original method is restored in ``finally``.
+    """
+    from rapidocr.inference_engine.onnxruntime.provider_config import ProviderConfig
+
+    original = ProviderConfig.get_ep_list
+
+    def get_ep_list(self: Any) -> list[tuple[str, dict[str, Any]]]:
+        return cuda_only_providers(
+            available=list(self.had_providers), cuda_ep_cfg=self.cuda_ep_cfg()
+        )
+
+    ProviderConfig.get_ep_list = get_ep_list
+    try:
+        yield
+    finally:
+        ProviderConfig.get_ep_list = original
 
 
 def _onnx_providers() -> list[str]:
@@ -613,9 +675,7 @@ def _runner_output(output: Any) -> tuple[list[str], list[float], list[tuple[floa
 
         for box in np.asarray(boxes):
             xs, ys = box[:, 0], box[:, 1]
-            flattened.append(
-                (float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max()))
-            )
+            flattened.append((float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max())))
     return [str(t) for t in texts], scores, flattened
 
 
@@ -645,9 +705,7 @@ def _render_pdf(data: bytes, *, dpi: int, max_side_px: int) -> list[Any]:
         long_side = max(array.shape[0], array.shape[1])
         if long_side > max_side_px:
             factor = max_side_px / long_side
-            pil = pil.resize(
-                (max(1, int(pil.width * factor)), max(1, int(pil.height * factor)))
-            )
+            pil = pil.resize((max(1, int(pil.width * factor)), max(1, int(pil.height * factor))))
             array = np.asarray(pil)[:, :, ::-1]
         images.append(np.ascontiguousarray(array))
         page.close()
@@ -730,8 +788,7 @@ def _engine_meta(
 ) -> dict[str, Any]:
     """The reproducibility block: engine, versions, model ids, device, flags."""
     pages_public = [
-        {key: value for key, value in row.items() if key != "kept_scores"}
-        for row in page_rows
+        {key: value for key, value in row.items() if key != "kept_scores"} for row in page_rows
     ]
     return {
         "engine": ENGINE_NAME,
@@ -754,9 +811,7 @@ def _engine_meta(
         "devanagari_digits_normalized_total": digits_total,
         "conjunct_risk_pages": conjunct_pages,
         "confidence_min": round(min(scores), 4) if scores else None,
-        "confidence_mean": (
-            round(sum(scores) / len(scores), 4) if scores else None
-        ),
+        "confidence_mean": (round(sum(scores) / len(scores), 4) if scores else None),
         "pages": pages_public,
     }
 
@@ -770,6 +825,7 @@ def _version(distribution: str) -> str | None:
 
 __all__ = [
     "ACQUISITION_BUDGET_EXCEEDED",
+    "CUDA_PROVIDER",
     "CUDA_PROBE_FAILED",
     "CUDA_UNAVAILABLE_NO_PROVIDER",
     "CUDA_UNAVAILABLE_VRAM",
@@ -783,6 +839,7 @@ __all__ = [
     "RapidOCRSettings",
     "build_rapidocr_runner",
     "conjunct_risk",
+    "cuda_only_providers",
     "has_devanagari",
     "normalise_devanagari_digits",
     "vram_free_gib",

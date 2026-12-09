@@ -74,7 +74,10 @@ ARTIFACTS_UNAVAILABLE_OFFLINE = "artifacts_unavailable_offline"
 #: whitespace "text layer" is not evidence (never send it to the LLM).
 OCR_UNAVAILABLE_SPARSE_SCAN = "ocr_unavailable_sparse_scan"
 _TRUTHY = {"1", "true", "yes", "on"}
-_DEVICES = {"cpu", "auto", "cuda"}
+#: Allowed compute devices. CPU and Docling's own ``auto`` detection are
+#: forbidden: a model that silently lands on the CPU is the fallback invariant
+#: 11 bans (force the GPU; batch smaller when VRAM is short; else fail).
+_DEVICES = {"cuda"}
 
 logger = logging.getLogger(__name__)
 
@@ -107,24 +110,31 @@ def _enforce_offline_env() -> None:
 
 
 def docling_device(policy: AcquirePolicy) -> str:
-    """Resolve the Docling accelerator from env then registry, default ``cpu``.
+    """Resolve the Docling accelerator from env then registry: CUDA only.
 
     ``config/acquire.yaml:backends.T1.device`` is the source of truth; the
-    ``FMD_DOCLING_DEVICE`` env var is a per-run override (useful on a host whose
-    GPU is free). Anything outside ``cpu|auto|cuda|cuda:N`` is a config error,
-    not a silent ``auto``.
+    ``FMD_DOCLING_DEVICE`` env var is a per-run override. ``cpu`` and ``auto``
+    are refused with a named failure: ``auto`` is Docling's own implicit
+    detection (a library fallback) and CPU compute is banned by AGENTS.md
+    invariant 11. When VRAM is short the answer is a smaller batch, never a
+    different device.
     """
     spec = policy.backend("T1")
-    value = str(
-        os.environ.get("FMD_DOCLING_DEVICE")
-        or getattr(spec, "device", None)
-        or "cpu"
-    ).strip().lower()
+    raw = os.environ.get("FMD_DOCLING_DEVICE") or getattr(spec, "device", None)
+    if raw is None or not str(raw).strip():
+        raise AcquisitionFailed(
+            f"{ACQUISITION_FAILED_PREFIX}docling_device_unset",
+            "Docling needs an explicit CUDA device: set FMD_DOCLING_DEVICE=cuda "
+            "(or backends.T1.device); cpu/auto are not allowed compute devices "
+            "(invariant 11)",
+        )
+    value = str(raw).strip().lower()
     base = value.split(":", 1)[0]
     if base not in _DEVICES:
         raise AcquisitionFailed(
             f"{ACQUISITION_FAILED_PREFIX}invalid_docling_device",
-            f"device {value!r} is not one of cpu|auto|cuda|cuda:N",
+            f"device {value!r} is not allowed: cpu/auto are not allowed compute "
+            "devices (invariant 11); use cuda or cuda:N",
         )
     return value
 
@@ -136,10 +146,14 @@ def _preflight_cuda(device: str, policy: AcquirePolicy) -> None:
     would then OOM *after* downloading/loading weights, which used to be caught
     as a generic tier fallback and reported as a clean run with zero claims.
     This check turns that into ``acquisition_failed:insufficient_gpu_memory``
-    before the first allocation.
+    before the first allocation. Only ``cuda`` reaches it: anything else is a
+    named failure, never a quiet CPU conversion (invariant 11).
     """
     if not device.startswith("cuda"):
-        return
+        raise AcquisitionFailed(
+            f"{ACQUISITION_FAILED_PREFIX}invalid_docling_device",
+            f"device {device!r} is not an allowed compute device; invariant 11 requires CUDA",
+        )
     try:
         import torch
     except ImportError as exc:  # Docling itself is unusable without torch
@@ -155,15 +169,19 @@ def _preflight_cuda(device: str, policy: AcquirePolicy) -> None:
     raw_min = getattr(policy.backend("T1"), "min_free_vram_gib", 1.0)
     try:
         minimum = float(raw_min)
-    except (TypeError, ValueError):
-        minimum = 1.0
+    except (TypeError, ValueError) as exc:
+        raise AcquisitionFailed(
+            f"{ACQUISITION_FAILED_PREFIX}invalid_min_free_vram",
+            f"backends.T1.min_free_vram_gib {raw_min!r} is not a number",
+        ) from exc
     free_bytes, _total = torch.cuda.mem_get_info()
     free_gib = free_bytes / (1024**3)
     if free_gib < minimum:
         raise AcquisitionFailed(
             f"{ACQUISITION_FAILED_PREFIX}insufficient_gpu_memory",
             f"only {free_gib:.2f} GiB free, need >= {minimum:.2f} GiB; "
-            "stop the local LLM server or set FMD_DOCLING_DEVICE=cpu",
+            "stop the local LLM server or use a smaller batch (cpu is not an "
+            "allowed compute device; invariant 11)",
         )
 
 
@@ -182,9 +200,7 @@ def docling_artifacts_path(policy: AcquirePolicy) -> Path | None:
     itself interpolates ``${FMD_DOCLING_ARTIFACTS:-}``), then the environment.
     """
     spec = policy.backend("T1")
-    configured = getattr(spec, "artifacts_path", None) or os.environ.get(
-        "FMD_DOCLING_ARTIFACTS"
-    )
+    configured = getattr(spec, "artifacts_path", None) or os.environ.get("FMD_DOCLING_ARTIFACTS")
     value = str(configured or "").strip()
     return Path(value).expanduser() if value else None
 
@@ -525,10 +541,9 @@ def t1_extract(
         if offline_enabled():
             _require_docling_artifacts(artifacts)
         device = docling_device(policy)
-        if device != "cpu":
-            # PyTorch's caching allocator fragments under a co-resident LLM;
-            # expandable segments let it grow/shrink instead of failing late.
-            os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+        # PyTorch's caching allocator fragments under a co-resident LLM;
+        # expandable segments let it grow/shrink instead of failing late.
+        os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
         _preflight_cuda(device, policy)
         try:
             from docling.document_converter import DocumentConverter
@@ -556,13 +571,18 @@ def t1_extract(
     return _docling_doc(document, policy)
 
 
-def _docling_converter(
-    factory: Any, artifacts: Path | None, *, device: str | None = None
-) -> Any:
-    """Build a converter pinned to the configured local artifacts and device."""
+def _docling_converter(factory: Any, artifacts: Path | None, *, device: str) -> Any:
+    """Build a converter pinned to the configured local artifacts and CUDA device."""
+    from docling.datamodel.accelerator_options import AcceleratorOptions
     from docling.datamodel.base_models import InputFormat
     from docling.datamodel.pipeline_options import PdfPipelineOptions
     from docling.document_converter import PdfFormatOption
+
+    if not device or not device.startswith("cuda"):
+        raise AcquisitionFailed(
+            f"{ACQUISITION_FAILED_PREFIX}invalid_docling_device",
+            f"device {device!r} is not an allowed compute device; invariant 11 requires CUDA",
+        )
 
     options = PdfPipelineOptions()
     # HOTFIX (see prompts/cloud/FMD-CLOUD-014-acquisition-bounds.md): Docling's
@@ -572,13 +592,10 @@ def _docling_converter(
         options.do_ocr = False
     if artifacts is not None:
         options.artifacts_path = str(artifacts)
-    if device is not None:
-        from docling.datamodel.accelerator_options import AcceleratorOptions
-
-        options.accelerator_options = AcceleratorOptions(device=device)
-    return factory(
-        format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=options)}
-    )
+    # Never leave AcceleratorOptions unset: Docling's own default is `auto`,
+    # which silently lands on the CPU when no GPU is detected (invariant 11).
+    options.accelerator_options = AcceleratorOptions(device=device)
+    return factory(format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=options)})
 
 
 def _docling_doc(document: Any, policy: AcquirePolicy) -> ExtractedDoc:
@@ -1273,9 +1290,7 @@ def _devanagari_fallback(
     """
     spec = policy.backend("T2")
     configured = str(getattr(spec, "devanagari_fallback", "") or "").strip().lower()
-    note_prefix = (
-        f"T2 Indic self-check {ratio:.3f} < {policy.indic_self_check_min_ratio:g}"
-    )
+    note_prefix = f"T2 Indic self-check {ratio:.3f} < {policy.indic_self_check_min_ratio:g}"
     if t2b is None and configured == "qwen3vl" and t2_backend(policy) != "qwen3vl":
         try:
             fallback = _ocr_tier(
@@ -1290,9 +1305,7 @@ def _devanagari_fallback(
         except AcquisitionFailed:
             raise
         except TierUnavailable as exc:
-            return None, (
-                f"{note_prefix}; qwen3vl fallback unavailable: {exc}"
-            )
+            return None, (f"{note_prefix}; qwen3vl fallback unavailable: {exc}")
         return fallback, f"{note_prefix}; qwen3vl fallback engine recorded"
     try:
         fallback = (t2b or t2b_extract)(data)
@@ -1310,15 +1323,10 @@ def _scan_needs_ocr(base: ExtractedDoc, policy: AcquirePolicy) -> bool:
     profile = probe(base, policy)
     if profile.image_only:
         return True
-    return (
-        profile.chars_per_page < policy.min_chars_per_page
-        and not profile.tables_detected
-    )
+    return profile.chars_per_page < policy.min_chars_per_page and not profile.tables_detected
 
 
-def _fallback(
-    base: ExtractedDoc, tier: str, exc: Exception, policy: AcquirePolicy
-) -> ExtractedDoc:
+def _fallback(base: ExtractedDoc, tier: str, exc: Exception, policy: AcquirePolicy) -> ExtractedDoc:
     if base.is_empty:
         raise TierUnavailable(
             f"{tier} was selected but is unavailable ({exc}); T0 also produced no "

@@ -57,14 +57,16 @@ CPU_ONLY_TIERS = frozenset({"T0"})
 def converter_device(tier: str | None, requested: str | None) -> str:
     """The device the *converter* actually used for one document.
 
-    ``requested`` is the window-resolved device (``cuda``/``cpu``); it is only
-    meaningful for tiers that can use it. T0 is CPU-only by construction, so
-    reporting the env pin for it (the old ``_current_device``) claimed CUDA
-    work that never happened.
+    ``requested`` is the window-resolved device (``cuda``/``cuda:N``); it is
+    only meaningful for tiers that can use it. T0 is CPU-only by construction
+    (an approved exception: the PDF text layer is pure CPU), so reporting the
+    env pin for it (the old ``_current_device``) claimed CUDA work that never
+    happened. Nothing else may resolve to CPU: an unset device is reported as
+    ``unset``, never silently labelled ``cpu`` (invariant 11).
     """
     if tier in CPU_ONLY_TIERS:
         return "cpu"
-    return requested or _current_device() or "cpu"
+    return requested or _current_device() or "unset"
 
 
 #: Stable reason recorded when the stored snapshot bytes are unreadable.
@@ -277,7 +279,7 @@ class AcquisitionStage:
             self.progress_sink(
                 f"[acquire] doc={item.document_id} "
                 f"pages={item.pages if item.pages is not None else '-'} "
-                f"device={self.device or _current_device() or 'cpu'} seconds=0.0 "
+                f"device={self.device or _current_device() or 'unset'} seconds=0.0 "
                 f"cache_hit={item.cache_hit} status=started"
             )
 

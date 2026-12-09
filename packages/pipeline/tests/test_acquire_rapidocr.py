@@ -52,9 +52,15 @@ class FakeOutput:
         self.txts = tuple(txts)
         self.scores = tuple(scores)
         if boxes is None:
-            boxes = [[[0.0, float(10 + 30 * i)], [100.0, float(10 + 30 * i)],
-                      [100.0, float(30 + 30 * i)], [0.0, float(30 + 30 * i)]]
-                     for i in range(len(txts))]
+            boxes = [
+                [
+                    [0.0, float(10 + 30 * i)],
+                    [100.0, float(10 + 30 * i)],
+                    [100.0, float(30 + 30 * i)],
+                    [0.0, float(30 + 30 * i)],
+                ]
+                for i in range(len(txts))
+            ]
         self.boxes = np.asarray(boxes, dtype=float) if boxes else None
 
 
@@ -76,7 +82,7 @@ def _image(*, blank: bool = False) -> Any:
     if blank:
         return np.full((80, 200, 3), 255, dtype=np.uint8)
     # Non-uniform raster: a uniform image reads as "no ink" and is skipped.
-    return (np.arange(80 * 200 * 3, dtype=np.uint8).reshape(80, 200, 3) % 251)
+    return np.arange(80 * 200 * 3, dtype=np.uint8).reshape(80, 200, 3) % 251
 
 
 PINNED_FILES = (
@@ -92,7 +98,7 @@ def _settings(tmp_path, **overrides: Any) -> RapidOCRSettings:
     for name in PINNED_FILES:
         (tmp_path / name).write_bytes(b"fake-onnx-payload")
     defaults: dict[str, Any] = {
-        "device": "cpu",
+        "device": "cuda",
         "models_root": tmp_path,
         "det_model_id": "PP-OCRv6_det_small.onnx",
         "rec_model_id": "devanagari_PP-OCRv5_rec_mobile.onnx",
@@ -119,6 +125,20 @@ def _render(monkeypatch: pytest.MonkeyPatch, *images: Any) -> None:
     monkeypatch.setattr(module, "_render_pdf", lambda data, **kwargs: list(images))
 
 
+@pytest.fixture(autouse=True)
+def _cuda_only_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every backend test runs as if on a free CUDA card.
+
+    Invariant 11 makes CUDA the only allowed device, so the provider list and
+    the VRAM probe are stubbed here instead of being requested per test. The
+    hard-failure tests override the stub locally.
+    """
+    import fmd.acquire.rapidocr_backend as module
+
+    monkeypatch.setattr(module, "_onnx_providers", lambda: ["CUDAExecutionProvider"])
+    monkeypatch.setattr(module, "vram_free_gib", lambda: 8.0)
+
+
 # --------------------------------------------------------------------------- helpers / hygiene
 
 
@@ -142,8 +162,9 @@ def test_conjunct_risk_requires_low_confidence() -> None:
 
 def test_settings_reject_unknown_lang_rec(tmp_path) -> None:
     with pytest.raises(TierUnavailable):
-        RapidOCRSettings(models_root=tmp_path, rec_model_id="r", rec_keys_id="d",
-                         lang_rec="klingon")
+        RapidOCRSettings(
+            models_root=tmp_path, rec_model_id="r", rec_keys_id="d", lang_rec="klingon"
+        )
     assert "devanagari" in LANG_REC_VALUES and "latin" in LANG_REC_VALUES
 
 
@@ -155,11 +176,15 @@ def test_vram_probe_returns_none_without_nvidia_smi(monkeypatch) -> None:
 # --------------------------------------------------------------------------- device
 
 
-def test_device_defaults_to_cpu_from_the_registry() -> None:
-    """CPU is the measured default (llama-server resident, ~688 MiB free)."""
-    settings = RapidOCRSettings.from_spec(_policy().backend("T2"), env={})
-    assert settings.device == "cpu"
+def test_device_is_cuda_only_and_cpu_is_refused() -> None:
+    """Invariant 11: CUDA is the only compute device; ``cpu`` is not a choice."""
+    spec = _policy().backend("T2")
+    settings = RapidOCRSettings.from_spec(spec, env={"FMD_OCR_DEVICE": "cuda"})
+    assert settings.device == "cuda"
     assert settings.min_free_vram_gib >= 1.5  # onnxruntime CUDA needs ~1.5–2 GiB
+    with pytest.raises(AcquisitionFailed) as excinfo:
+        RapidOCRSettings.from_spec(spec, env={"FMD_OCR_DEVICE": "cpu"})
+    assert "invariant 11" in str(excinfo.value)
 
 
 def test_cuda_without_provider_is_a_hard_failure(monkeypatch, tmp_path) -> None:
@@ -171,7 +196,7 @@ def test_cuda_without_provider_is_a_hard_failure(monkeypatch, tmp_path) -> None:
     with pytest.raises(AcquisitionFailed) as excinfo:
         backend.resolve_device()
     assert CUDA_UNAVAILABLE_NO_PROVIDER in str(excinfo.value)
-    assert "no silent CPU fallback" in str(excinfo.value)
+    assert "no CPU fallback" in str(excinfo.value)
 
 
 def test_cuda_below_vram_floor_is_a_hard_failure(monkeypatch, tmp_path) -> None:
@@ -221,23 +246,86 @@ def test_cuda_with_free_vram_is_honoured(monkeypatch, tmp_path) -> None:
     assert payload["engine_meta"]["device"] == "cuda"
 
 
-def test_explicit_cpu_is_legitimate_even_without_a_cuda_provider(monkeypatch, tmp_path) -> None:
-    """An explicitly configured CPU device is the ideal, not a fallback."""
+def test_explicit_cpu_is_refused_even_without_a_cuda_provider(monkeypatch, tmp_path) -> None:
+    """An explicit CPU request is not a legitimate alternative any more."""
     monkeypatch.setattr(
         "fmd.acquire.rapidocr_backend._onnx_providers", lambda: ["CPUExecutionProvider"]
     )
-    backend = RapidOCRBackend(_settings(tmp_path, models_root=None, device="cpu"))
-    assert backend.resolve_device() == ("cpu", None)
+    with pytest.raises(AcquisitionFailed) as excinfo:
+        RapidOCRBackend(_settings(tmp_path, models_root=None, device="cpu"))
+    assert "invariant 11" in str(excinfo.value)
 
 
 def test_invalid_device_is_a_named_failure(tmp_path) -> None:
-    from fmd.acquire.rapidocr_backend import AcquisitionFailed as AF  # noqa: F401
-
     with pytest.raises(TierUnavailable) as excinfo:
         RapidOCRSettings.from_spec(
             _policy_with_t2_backend("rapidocr").backend("T2"), env={"FMD_OCR_DEVICE": "tpu"}
         )
-    assert "cpu|cuda" in str(excinfo.value)
+    assert "invariant 11" in str(excinfo.value)
+
+
+def test_model_sessions_are_built_with_cuda_only() -> None:
+    """ONNX Runtime gets exactly the CUDA EP; CPU is never in the provider list."""
+    from fmd.acquire.rapidocr_backend import cuda_only_providers
+
+    providers = cuda_only_providers(
+        available=["CUDAExecutionProvider", "CPUExecutionProvider"],
+        cuda_ep_cfg={"device_id": 0},
+    )
+    assert providers == [("CUDAExecutionProvider", {"device_id": 0})]
+
+    with pytest.raises(AcquisitionFailed) as excinfo:
+        cuda_only_providers(available=["CPUExecutionProvider"], cuda_ep_cfg={})
+    assert CUDA_UNAVAILABLE_NO_PROVIDER in str(excinfo.value)
+
+
+def test_runner_build_refuses_a_cpu_device(tmp_path) -> None:
+    from fmd.acquire.rapidocr_backend import build_rapidocr_runner
+
+    with pytest.raises(AcquisitionFailed) as excinfo:
+        build_rapidocr_runner(_settings(tmp_path), "cpu", {})
+    assert "invariant 11" in str(excinfo.value)
+
+
+def test_runner_build_loads_onnx_sessions_inside_the_cuda_only_scope(monkeypatch, tmp_path) -> None:
+    """The provider override must wrap session construction, not follow it."""
+    import contextlib
+    import sys
+    from types import SimpleNamespace
+
+    import fmd.acquire.rapidocr_backend as module
+
+    events: list[str] = []
+
+    @contextlib.contextmanager
+    def scope():
+        events.append("enter")
+        try:
+            yield
+        finally:
+            events.append("exit")
+
+    class FakeRapidOCR:
+        use_cls = False
+
+        def __init__(self, params) -> None:
+            events.append("init")
+
+        def _load_det_model(self) -> None:
+            events.append("det")
+
+        def _load_rec_model(self) -> None:
+            events.append("rec")
+
+    monkeypatch.setattr(module, "_cuda_only_sessions", scope)
+    monkeypatch.setitem(sys.modules, "rapidocr", SimpleNamespace(RapidOCR=FakeRapidOCR))
+
+    module.build_rapidocr_runner(
+        _settings(tmp_path),
+        "cuda",
+        {"det": tmp_path / "d", "rec": tmp_path / "r", "rec_keys": tmp_path / "k"},
+    )
+    assert events == ["enter", "init", "det", "rec", "exit"]
 
 
 # --------------------------------------------------------------------------- models
@@ -284,7 +372,7 @@ def test_models_root_env_overrides_config_and_relative_config_uses_repo(
     from fmd.acquire.rapidocr_backend import _repo_root
 
     spec = SimpleNamespace(
-        device="cpu",
+        device="cuda",
         min_free_vram_gib=2.0,
         models={
             "det": "PP-OCRv6_det_small.onnx",
@@ -350,9 +438,7 @@ def test_extract_returns_blocks_engine_meta_and_pages(monkeypatch, tmp_path) -> 
 
 def test_confidence_floor_drops_and_counts(monkeypatch, tmp_path) -> None:
     """Boxes under the configured floor are dropped AND counted, never kept."""
-    runner = FakeRunner(
-        [FakeOutput(["crisp text", "smudged guess"], [0.95, 0.42])]
-    )
+    runner = FakeRunner([FakeOutput(["crisp text", "smudged guess"], [0.95, 0.42])])
     backend = RapidOCRBackend(_settings(tmp_path), runner=runner)
     _render(monkeypatch, _image())
     payload = backend.extract(b"pdf")
@@ -506,14 +592,13 @@ def test_config_loader_rejects_unknown_backend(tmp_path) -> None:
     assert any("backends.T2.backend" in error for error in excinfo.value.errors)
 
 
-def test_t2_extract_through_rapidocr_carries_engine_metadata(
-    monkeypatch, tmp_path
-) -> None:
+def test_t2_extract_through_rapidocr_carries_engine_metadata(monkeypatch, tmp_path) -> None:
     """t2_extract (registry default) → payload → ExtractedDoc.engine_meta."""
     import fmd.acquire.rapidocr_backend as backend_module
     from fmd.config.loader import reset_registry_cache
 
     monkeypatch.setenv("FMD_RAPIDOCR_MODELS", str(tmp_path))
+    monkeypatch.setenv("FMD_OCR_DEVICE", "cuda")
     reset_registry_cache()
     try:
         for name in (
@@ -566,18 +651,30 @@ def test_engine_provenance_lands_on_the_claim_qualifier() -> None:
     from fmd.extract.pipeline import _attach_engine_provenance
 
     doc = _doc("Total fee INR 50000", tier="T2")
-    doc = doc.__class__(**{**doc.__dict__, "engine_meta": {
-        "engine": "rapidocr",
-        "engine_version": "3.10.0",
-        "model_ids": {"det": "PP-OCRv6_det_small.onnx",
-                      "rec": "devanagari_PP-OCRv5_rec_mobile.onnx"},
-        "device": "cpu",
-        "device_reason": None,
-        "granularity": "block",
-        "pages": [{"page": 1, "conjunct_risk": True,
-                   "dropped_low_confidence": 3,
-                   "devanagari_digits_normalized": 4}],
-    }})
+    doc = doc.__class__(
+        **{
+            **doc.__dict__,
+            "engine_meta": {
+                "engine": "rapidocr",
+                "engine_version": "3.10.0",
+                "model_ids": {
+                    "det": "PP-OCRv6_det_small.onnx",
+                    "rec": "devanagari_PP-OCRv5_rec_mobile.onnx",
+                },
+                "device": "cuda",
+                "device_reason": None,
+                "granularity": "block",
+                "pages": [
+                    {
+                        "page": 1,
+                        "conjunct_risk": True,
+                        "dropped_low_confidence": 3,
+                        "devanagari_digits_normalized": 4,
+                    }
+                ],
+            },
+        }
+    )
 
     class Claim(BaseModel):
         qualifier: dict = {}
@@ -586,7 +683,7 @@ def test_engine_provenance_lands_on_the_claim_qualifier() -> None:
     assert claim.qualifier["ocr_engine"] == "rapidocr"
     assert claim.qualifier["ocr_engine_version"] == "3.10.0"
     assert claim.qualifier["ocr_model_ids"]["rec"] == "devanagari_PP-OCRv5_rec_mobile.onnx"
-    assert claim.qualifier["ocr_device"] == "cpu"
+    assert claim.qualifier["ocr_device"] == "cuda"
     assert claim.qualifier["conjunct_risk"] is True
     assert claim.qualifier["ocr_dropped_low_confidence"] == 3
     assert claim.qualifier["devanagari_digits_normalized"] == 4
@@ -639,8 +736,7 @@ def test_devanagari_rec_model_id_is_in_the_runner_manifest() -> None:
     except ImportError:
         pytest.skip("rapidocr runner not installed in this environment (offline CI)")
     manifest = (
-        __import__("pathlib").Path(rapidocr.__file__).resolve().parent
-        / "default_models.yaml"
+        __import__("pathlib").Path(rapidocr.__file__).resolve().parent / "default_models.yaml"
     )
     assert manifest.is_file()
     text = manifest.read_text(encoding="utf-8")
@@ -648,9 +744,7 @@ def test_devanagari_rec_model_id_is_in_the_runner_manifest() -> None:
     assert "d6f0a906580e3fa6b324a318718f1f31f268b6ea8ef985f91c2012a37f52c91e" in text
 
 
-def test_devanagari_input_routes_to_the_pinned_rec_model(
-    tmp_path, monkeypatch
-) -> None:
+def test_devanagari_input_routes_to_the_pinned_rec_model(tmp_path, monkeypatch) -> None:
     """A Devanagari page is recognised by the pinned Devanagari rec model."""
     captured: dict[str, Any] = {}
 
@@ -660,9 +754,7 @@ def test_devanagari_input_routes_to_the_pinned_rec_model(
         captured["rec_keys_path"] = models["rec_keys"]
         return FakeRunner([FakeOutput(["कुल शुल्क ५०,०००"], [0.94])])
 
-    backend = RapidOCRBackend(
-        _settings(tmp_path), runner_factory=factory, vram_probe=lambda: None
-    )
+    backend = RapidOCRBackend(_settings(tmp_path), runner_factory=factory, vram_probe=lambda: 8.0)
     _render(monkeypatch, _image())
     payload = backend.extract(b"pdf")
 
@@ -672,9 +764,7 @@ def test_devanagari_input_routes_to_the_pinned_rec_model(
     assert has_devanagari(payload["blocks"][0]["block_content"])
 
 
-def test_devanagari_page_through_the_pipeline_stays_guarded(
-    tmp_path, monkeypatch
-) -> None:
+def test_devanagari_page_through_the_pipeline_stays_guarded(tmp_path, monkeypatch) -> None:
     """End-to-end: Devanagari scan → rapidocr → canonical text keeps the script."""
     runner = FakeRunner([FakeOutput(["कुल शुल्क ५०,००० प्रति वर्ष"], [0.94])])
     backend = RapidOCRBackend(_settings(tmp_path), runner=runner)
