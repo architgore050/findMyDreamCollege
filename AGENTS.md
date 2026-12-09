@@ -108,7 +108,7 @@ uncommitted work is work we can lose.
 8. **Append-only evidence, versioned scores.** Never mutate a claim; supersede it.
 9. **Politeness beats throughput.** robots.txt is honoured, no auth/CAPTCHA bypass, per-registrable-domain rate limits, truthful UA with contact.
 10. **No paid APIs in v1.** Open-source crawling only; model access goes through the provider-agnostic router.
-11. **No silent fallbacks — fail fast.** Any deviation from the configured ideal behaviour (e.g. CUDA OCR requested but no CUDA provider, a degraded device, a missing model, a skipped step) is a **visible failure that halts the entire pipeline**, never a silent downgrade or "make it work" fallback. `UNKNOWN`/degraded states must be explicit, recorded, and halting — not papered over. This is the project's iterative-improvement philosophy: surface the real defect immediately so it gets fixed, rather than shipping a run that quietly did the wrong thing.
+11. **No fallbacks. Fail fast.** Automatic fallbacks are a forbidden path, not merely forbidden when silent. This includes library defaults (ONNX Runtime CPU EP, torch CPU, llama.cpp layer offload caps, Docling `device=auto`), broad exception swallowing, tier/model/engine downgrades, and degraded modes. Force the GPU everywhere model compute happens; when VRAM is short, batch smaller; when it still does not fit, fail. Any CPU path that remains must be an explicitly approved exception (pure-CPU utility work with no GPU implementation), listed in a census doc, never an automatic degradation. `UNKNOWN` is a value; a degraded device is an error. Rationale: slow code that uses fallbacks is worse than code that does not work, because nobody notices the slow path or fixes it while the fallback "works fine".
 
 ## Layout
 

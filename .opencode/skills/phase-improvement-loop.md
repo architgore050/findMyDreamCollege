@@ -117,6 +117,10 @@ Never close a phase on "rejected, so fine". Trace every rejection reason.
 ## Rules
 - Orchestrator by default; subagents do the work; never investigate/code directly
   unless asked.
+- NO fallbacks (invariant 11): never degrade to CPU, a weaker tier/model/engine or
+  a degraded mode. Force the GPU; if VRAM is short, batch smaller; if it still
+  does not fit, FAIL. Any remaining CPU path must be an approved exception in the
+  census, never an automatic degradation.
 - Every subagent that FIXES anything must also `git commit` + `git push` its
   branch (the cloud remote is the backup; uncommitted work can be lost).
 - Single GPU: never run two GPU phases in parallel.
