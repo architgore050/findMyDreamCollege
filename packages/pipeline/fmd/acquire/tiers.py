@@ -49,6 +49,8 @@ from fmd.acquire.errors import (
 )
 from fmd.acquire.guards import (
     OCR_TIERS,
+    AnomalyReport,
+    PageEvidence,
     born_digital_length_warnings,
     detect_anomalies,
 )
@@ -73,6 +75,9 @@ ARTIFACTS_UNAVAILABLE_OFFLINE = "artifacts_unavailable_offline"
 #: Stable review reason: OCR could not run and the source is a scan, so the
 #: whitespace "text layer" is not evidence (never send it to the LLM).
 OCR_UNAVAILABLE_SPARSE_SCAN = "ocr_unavailable_sparse_scan"
+#: Stable review reason: the Indic self-check failed and the configured
+#: fallback engine could not run either. The detail carries the ratio and why.
+INDIC_FALLBACK_UNAVAILABLE = "indic_fallback_unavailable"
 _TRUTHY = {"1", "true", "yes", "on"}
 #: Allowed compute devices. CPU and Docling's own ``auto`` detection are
 #: forbidden: a model that silently lands on the CPU is the fallback invariant
@@ -274,6 +279,14 @@ class AcquirePolicy:
         return bool(self.acquire.tiers.devanagari_forces_t2)
 
     @property
+    def devanagari_min_chars(self) -> int:
+        return int(self.acquire.tiers.devanagari_min_chars)
+
+    @property
+    def devanagari_min_share(self) -> float:
+        return float(self.acquire.tiers.devanagari_min_share)
+
+    @property
     def t1_table_confidence_min(self) -> float:
         return float(self.acquire.tiers.t1_table_confidence_min)
 
@@ -283,7 +296,11 @@ class AcquirePolicy:
 
     @property
     def indic_self_check_min_chars(self) -> int:
-        return int(getattr(self.acquire.tiers, "t2_indic_self_check_min_chars", 5))
+        return int(self.acquire.tiers.t2_indic_self_check_min_chars)
+
+    @property
+    def indic_self_check_min_line_chars(self) -> int:
+        return int(self.acquire.tiers.t2_indic_self_check_min_line_chars)
 
     @property
     def anomaly(self) -> Any:
@@ -319,6 +336,19 @@ class TierDecision:
 # --------------------------------------------------------------------------- probing
 
 
+def _devanagari_evidence(text: str) -> tuple[int, float]:
+    """``(devanagari codepoints, share of script letters)`` for a text layer.
+
+    The share denominator is Devanagari + ASCII letters, the same quantity the
+    Indic self-check measures, so routing and the self-check cannot disagree
+    about whether a document is Devanagari-bearing.
+    """
+    devanagari = sum(1 for char in text if ord(char) in _DEVANAGARI)
+    latin = sum(1 for char in text if char.isascii() and char.isalpha())
+    total = devanagari + latin
+    return devanagari, (devanagari / total if total else 0.0)
+
+
 def probe(doc: ExtractedDoc, policy: AcquirePolicy | None = None) -> ScanProfile:
     policy = policy or AcquirePolicy.load()
     pages = max(len(doc.pages or doc.page_map), 1)
@@ -326,11 +356,13 @@ def probe(doc: ExtractedDoc, policy: AcquirePolicy | None = None) -> ScanProfile
     # with 14 pages and 26 newlines is image-only, not "sparse text".
     stripped = doc.text.strip()
     chars = len(stripped)
+    devanagari_chars, devanagari_share = _devanagari_evidence(stripped)
     return ScanProfile(
         page_count=pages,
         char_count=chars,
         chars_per_page=chars / pages,
-        devanagari=any(ord(char) in _DEVANAGARI for char in stripped),
+        devanagari_chars=devanagari_chars,
+        devanagari_share=devanagari_share,
         tables_detected=bool(doc.tables)
         or _looks_like_tables(
             stripped,
@@ -347,7 +379,7 @@ def plan_tiers(profile: ScanProfile, policy: AcquirePolicy | None = None) -> Tie
     """Cheapest tier that can plausibly answer, with stable reason codes."""
     policy = policy or AcquirePolicy.load()
     reasons: list[str] = []
-    if policy.devanagari_forces_t2 and profile.devanagari:
+    if policy.devanagari_forces_t2 and _devanagari_is_routing_evidence(profile, policy):
         reasons.append("devanagari")
         return TierDecision("T2", tuple(reasons))
     if profile.image_only:
@@ -369,6 +401,22 @@ def plan_tiers(profile: ScanProfile, policy: AcquirePolicy | None = None) -> Tie
     if reasons:
         return TierDecision("T1", tuple(reasons))
     return TierDecision("T0", ("clean_text_layer",))
+
+
+def _devanagari_is_routing_evidence(profile: ScanProfile, policy: AcquirePolicy) -> bool:
+    """Is Devanagari a real property of this document or a stray glyph?
+
+    Two floors: a count (one glyph read off a logo is not Hindi) and a share of
+    script letters (39 Devanagari characters in a 42k-character English report
+    are two prayer marks). A sparse text layer is exempt from the share floor:
+    when the layer is only page furniture, every character it carries is
+    proportionally more meaningful.
+    """
+    if profile.devanagari_chars < policy.devanagari_min_chars:
+        return False
+    if profile.chars_per_page < policy.min_chars_per_page:
+        return True
+    return profile.devanagari_share >= policy.devanagari_min_share
 
 
 def select_tier(profile: ScanProfile, policy: AcquirePolicy | None = None) -> str:
@@ -1089,16 +1137,20 @@ def _ocr_tables(raw_tables: list[Any]) -> list[Table]:
     return tables
 
 
-def indic_self_check(text: str) -> float:
+def indic_self_check(text: str, *, min_line_chars: int) -> float:
     """Share of script letters that are Devanagari on Devanagari-bearing lines.
 
-    A decoder that emits Latin mojibake for a Hindi block scores near 0; a
-    correct (possibly English-mixed) Hindi block scores high. Deterministic and
+    Only lines carrying at least ``min_line_chars`` Devanagari codepoints are
+    judged: one stray glyph on an English line is an OCR misread, not evidence
+    about the document's script, and must not drag the ratio down. A decoder
+    that emits Latin mojibake for a Hindi block scores near 0; a correct
+    (possibly English-mixed) Hindi block scores high. Deterministic and
     model-free.
     """
-    relevant = [
-        line for line in text.splitlines() if any(ord(char) in _DEVANAGARI for char in line)
-    ]
+    relevant: list[str] = []
+    for line in text.splitlines():
+        if sum(1 for char in line if ord(char) in _DEVANAGARI) >= min_line_chars:
+            relevant.append(line)
     if not relevant:
         return 1.0
     devanagari = 0
@@ -1123,6 +1175,12 @@ def apply_anomaly_guard(doc: ExtractedDoc, policy: AcquirePolicy) -> ExtractedDo
     decoder loops, length explosions and truncation. A T0/T1 document that
     trips the length diagnostic logs a warning and continues to extraction:
     a long born-digital fee table is evidence, not an anomaly.
+
+    A ``page_truncated`` trip is page-scoped: the affected pages are
+    quarantined (their blocks are dropped, the rest of the document is kept and
+    recorded) unless they are too large a share of the document, in which case
+    the whole document goes to T3. Block-level decoder loops still refuse the
+    document outright.
     """
     if doc.ocr_anomaly:
         return doc
@@ -1147,8 +1205,16 @@ def apply_anomaly_guard(doc: ExtractedDoc, policy: AcquirePolicy) -> ExtractedDo
         repeated_substring_ratio_floor=thresholds.ocr_repeated_substring_ratio,
         truncated_page_min_chars=thresholds.ocr_truncated_page_min_chars,
         truncated_page_min_pages=thresholds.ocr_truncated_page_min_pages,
+        truncated_min_drop_ratio=thresholds.ocr_truncated_page_min_drop_ratio,
+        truncated_tail_min_pages=thresholds.ocr_truncated_tail_min_pages,
+        page_numbers=tuple(page.page_no for page in doc.pages),
+        page_evidence=_page_evidence(doc),
     )
     if report.ocr_anomaly:
+        if all(trip.guard == "page_truncated" for trip in report.trips):
+            quarantined = _quarantine_truncated_pages(doc, report, policy)
+            if quarantined is not None:
+                return quarantined
         return replace(
             doc,
             ocr_anomaly=True,
@@ -1159,6 +1225,75 @@ def apply_anomaly_guard(doc: ExtractedDoc, policy: AcquirePolicy) -> ExtractedDo
             tier="T3",
         )
     return doc
+
+
+def _page_evidence(doc: ExtractedDoc) -> dict[int, PageEvidence]:
+    """Per-page engine counts from ``engine_meta`` (empty when not reported)."""
+    meta = doc.engine_meta or {}
+    rows = meta.get("pages") or []
+    evidence: dict[int, PageEvidence] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        page_no = _int_or_none(row.get("page") or row.get("page_no"))
+        if not page_no:
+            continue
+        evidence[page_no] = PageEvidence(
+            page_no=page_no,
+            boxes_raw=_int_or_none(row.get("boxes_raw")),
+            boxes_kept=_int_or_none(row.get("boxes")),
+            dropped_low_confidence=_int_or_none(row.get("dropped_low_confidence")),
+            blank=bool(row["blank"]) if "blank" in row and row["blank"] is not None else None,
+        )
+    return evidence
+
+
+def _int_or_none(value: Any) -> int | None:
+    try:
+        return None if value is None else int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _quarantine_truncated_pages(
+    doc: ExtractedDoc, report: AnomalyReport, policy: AcquirePolicy
+) -> ExtractedDoc | None:
+    """Drop the tripped pages' blocks and keep the document, or ``None`` for T3.
+
+    ``None`` means the page-scoped repair is not viable: too large a share of
+    the document tripped (a systemic decode failure) or nothing readable is
+    left. The caller then parks the whole document in T3 with the full record.
+    """
+    flagged = sorted({trip.page_no for trip in report.page_trips if trip.page_no is not None})
+    total_pages = len(doc.pages or doc.page_map) or 1
+    share = len(flagged) / total_pages
+    max_share = float(policy.anomaly.ocr_truncated_page_max_share)
+    if not flagged or share > max_share:
+        return None
+    quarantined = set(flagged)
+    kept = tuple(block for block in doc.blocks if block.page_no not in quarantined)
+    canonical = build_canonical(kept, doc.pages, outline_policy=_outline_policy(policy))
+    if not canonical.text.strip():
+        return None
+    note = (
+        f"page_truncated: quarantined pages {flagged} "
+        f"({share:.1%} of {total_pages} pages <= {max_share:.0%}); document continues"
+    )
+    return replace(
+        doc,
+        text=canonical.text,
+        page_map=[
+            PageSpan(page=page.page_no, char_start=page.char_start, char_end=page.char_end)
+            for page in canonical.pages
+        ],
+        canonical=canonical,
+        pages=canonical.pages,
+        blocks=kept,
+        anomaly_reasons=report.reasons,
+        anomalous_pages=tuple(flagged),
+        guard_trips=report.trips,
+        notes=doc.notes + (note,),
+    )
 
 
 def run_tiers(
@@ -1245,36 +1380,49 @@ def run_tiers(
     if result.ocr_anomaly or result.needs_review:
         return result
 
-    if any(ord(char) in _DEVANAGARI for char in result.text):
-        devanagari_chars = sum(1 for char in result.text if ord(char) in _DEVANAGARI)
-        if devanagari_chars < policy.indic_self_check_min_chars:
-            # A stray glyph is not a Hindi page; the fallback engine is not a
-            # routine for one OCR misread on an English scan.
-            return result
-        ratio = indic_self_check(result.text)
+    devanagari_chars, devanagari_share = _devanagari_evidence(result.text)
+    if (
+        devanagari_chars >= policy.indic_self_check_min_chars
+        and devanagari_share >= policy.devanagari_min_share
+    ):
+        # The document is actually Devanagari-bearing. An English transcript
+        # with a couple of stray glyphs never reaches the fallback engine.
+        ratio = indic_self_check(result.text, min_line_chars=policy.indic_self_check_min_line_chars)
         if ratio < policy.indic_self_check_min_ratio:
-            fallback_doc, fallback_note = _devanagari_fallback(
+            outcome = _devanagari_fallback(
                 data,
                 base=base,
                 t2b=t2b,
                 policy=policy,
                 ratio=ratio,
             )
-            if fallback_doc is None:
+            if outcome.doc is None:
                 return replace(
                     result,
                     tier="T3",
                     needs_review=True,
-                    notes=result.notes + (fallback_note or "",),
+                    review_reason=outcome.reason or INDIC_FALLBACK_UNAVAILABLE,
+                    review_detail=outcome.note,
+                    notes=result.notes + (outcome.note,),
                 )
-            fallback_doc = apply_anomaly_guard(fallback_doc, policy)
+            fallback_doc = apply_anomaly_guard(outcome.doc, policy)
             if fallback_doc.ocr_anomaly or fallback_doc.needs_review:
                 return fallback_doc
             return replace(
                 fallback_doc,
-                notes=fallback_doc.notes + (fallback_note,),
+                notes=fallback_doc.notes + (outcome.note,),
             )
     return result
+
+
+@dataclass(frozen=True)
+class _FallbackOutcome:
+    """The configured Devanagari fallback attempt and its audit trail."""
+
+    doc: ExtractedDoc | None
+    note: str
+    #: Stable code when ``doc`` is None: why the document is in T3.
+    reason: str | None = None
 
 
 def _devanagari_fallback(
@@ -1284,8 +1432,8 @@ def _devanagari_fallback(
     t2b: Any,
     policy: AcquirePolicy,
     ratio: float,
-) -> tuple[ExtractedDoc | None, str | None]:
-    """The configured Devanagari fallback after a failed Indic self-check.
+) -> _FallbackOutcome:
+    """Attempt the configured Devanagari fallback after a failed self-check.
 
     ``backends.T2.devanagari_fallback`` selects the engine: ``qwen3vl`` (the
     vLLM endpoint behind ``backends.T2.endpoint_env`` — Qwen3-VL stays fully
@@ -1293,6 +1441,10 @@ def _devanagari_fallback(
     ``t2b`` (the alternate engine tier, the legacy behaviour). An injected
     ``t2b`` callable keeps its legacy precedence so tests and callers that
     provide one get exactly what they passed.
+
+    When the configured engine is unavailable the outcome records *why* (the
+    stable reason plus the engine's message), so the T3 record never collapses
+    to a bare ``tier_escalation``.
     """
     spec = policy.backend("T2")
     configured = str(getattr(spec, "devanagari_fallback", "") or "").strip().lower()
@@ -1311,13 +1463,21 @@ def _devanagari_fallback(
         except AcquisitionFailed:
             raise
         except TierUnavailable as exc:
-            return None, (f"{note_prefix}; qwen3vl fallback unavailable: {exc}")
-        return fallback, f"{note_prefix}; qwen3vl fallback engine recorded"
+            return _FallbackOutcome(
+                None,
+                f"{note_prefix}; qwen3vl fallback unavailable: {exc}",
+                INDIC_FALLBACK_UNAVAILABLE,
+            )
+        return _FallbackOutcome(fallback, f"{note_prefix}; qwen3vl fallback engine recorded")
     try:
         fallback = (t2b or t2b_extract)(data)
     except TierUnavailable as exc:
-        return None, f"{note_prefix}; T2b unavailable: {exc}"
-    return fallback, f"{note_prefix}; T2b fallback run"
+        return _FallbackOutcome(
+            None,
+            f"{note_prefix}; T2b unavailable: {exc}",
+            INDIC_FALLBACK_UNAVAILABLE,
+        )
+    return _FallbackOutcome(fallback, f"{note_prefix}; T2b fallback run")
 
 
 def _scan_needs_ocr(base: ExtractedDoc, policy: AcquirePolicy) -> bool:
@@ -1377,6 +1537,7 @@ def _version(distribution: str) -> str | None:
 
 __all__ = [
     "ARTIFACTS_UNAVAILABLE_OFFLINE",
+    "INDIC_FALLBACK_UNAVAILABLE",
     "T2_BACKENDS",
     "AcquirePolicy",
     "OCRBackend",

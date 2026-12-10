@@ -277,6 +277,8 @@ class Extractor:
                             "url": getattr(document, "url", None),
                             "outcome": "t3",
                             "tier": "T3",
+                            "reason": reasons[0] if reasons else None,
+                            "detail": review.get("review_detail"),
                             "reasons": reasons,
                             "review": review,
                         }

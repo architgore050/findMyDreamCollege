@@ -119,7 +119,8 @@ def test_sparse_devanagari_text_dispatches_to_t2() -> None:
         page_count=1,
         char_count=7,
         chars_per_page=7.0,
-        devanagari=True,
+        devanagari_chars=7,
+        devanagari_share=1.0,
         tables_detected=False,
     )
     assert select_tier(profile, AcquirePolicy.load()) == "T2"
@@ -136,7 +137,8 @@ def test_scanned_page_without_text_layer_dispatches_to_t2() -> None:
         page_count=2,
         char_count=0,
         chars_per_page=0.0,
-        devanagari=False,
+        devanagari_chars=0,
+        devanagari_share=0.0,
         tables_detected=False,
         image_only=True,
     )

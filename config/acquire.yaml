@@ -31,6 +31,14 @@ tiers:
   table_min_rows: 3
   table_min_numeric_columns: 2
   devanagari_forces_t2: true
+  # Devanagari must be a real property of the document, not a stray glyph:
+  # route to Devanagari-capable OCR only above BOTH floors. The share is
+  # Devanagari / (Devanagari + Latin letters); 39 Devanagari characters in a
+  # 42k-character English report are two prayer marks, not a Hindi document.
+  # A sparse text layer (below text_min_chars_per_page) is exempt from the
+  # share floor: when the layer is only page furniture, each character counts.
+  devanagari_min_chars: 5
+  devanagari_min_share: 0.01
   # T1 table output below this share of unambiguous numeric cells escalates to T2.
   t1_table_confidence_min: 0.6
   # T2 output with Devanagari must pass this ratio or T2b runs. The ratio is
@@ -39,8 +47,13 @@ tiers:
   t2_indic_self_check_min_ratio: 0.5
   # The self-check needs evidence. A transcript with fewer Devanagari
   # codepoints than this is not a Hindi page (one stray glyph read off a logo
-  # must not push an English scan into the fallback engine).
+  # must not push an English scan into the fallback engine). This is the count
+  # floor for the self-check gate; routing has its own (devanagari_min_chars),
+  # kept equal on purpose: both decide "is this really Devanagari?".
   t2_indic_self_check_min_chars: 5
+  # ...and neither is a line with fewer Devanagari codepoints than this: one
+  # glyph on a long English line is a misread, not evidence of mojibake.
+  t2_indic_self_check_min_line_chars: 2
   # Deterministic 1% field audit (sha256-keyed, never random).
   adjudication_sample_rate: 0.01
 
@@ -101,11 +114,24 @@ anomaly:
   # periodic block (or one repeated line) scores ~1.0; a dense fee table with
   # varied numbers scores low and is not refused.
   ocr_repeated_substring_ratio: 0.5
-  # OCR only: an interior page (not first/last) with fewer than this many
-  # characters between substantial pages is a truncated decode.
+  # OCR only: an interior page with fewer than this many characters between
+  # substantial pages is a truncation CANDIDATE. It is only a trip with real
+  # evidence (see the drop-ratio and tail rules below); a photo page, caption
+  # or section divider is legitimately sparse and is kept.
   ocr_truncated_page_min_chars: 80
   # OCR only: truncation needs at least this many pages to judge neighbours.
   ocr_truncated_page_min_pages: 3
+  # OCR only: a sparse page whose detected boxes were mostly dropped (share of
+  # boxes below the confidence floor) is a failed page, not an empty one.
+  ocr_truncated_page_min_drop_ratio: 0.5
+  # OCR only: a contiguous tail run of near-empty pages (at least this many,
+  # preceded by substantial text) is evidence the decode stopped early.
+  ocr_truncated_tail_min_pages: 3
+  # OCR only: a page_truncated trip quarantines only the affected page(s) and
+  # the document continues. Above this share of tripped pages the failure is
+  # systemic (a broken decode, not a sparse figure page) and the document goes
+  # to T3.
+  ocr_truncated_page_max_share: 0.25
 
 backends:
   T0:

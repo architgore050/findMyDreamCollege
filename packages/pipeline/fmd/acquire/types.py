@@ -59,7 +59,11 @@ class ScanProfile:
     page_count: int
     char_count: int
     chars_per_page: float
-    devanagari: bool
+    #: Devanagari codepoints and their share of script letters. Routing needs
+    #: both a floor (a stray glyph is not Hindi) and a share (39 glyphs in an
+    #: English report are not a Hindi document).
+    devanagari_chars: int
+    devanagari_share: float
     tables_detected: bool
     two_column: bool = False
     table_confidence: float | None = None
@@ -90,6 +94,10 @@ class ExtractedDoc:
     #: Stable code for a review routed to T3 for a non-model reason (e.g.
     #: ``artifacts_unavailable_offline``). Anomaly reasons stay separate.
     review_reason: str | None = None
+    #: Human-readable detail for ``review_reason``: the measured value and why
+    #: the configured fallback could not run (e.g. the Indic self-check ratio
+    #: and the missing endpoint). Persisted with the T3 record, never lost.
+    review_detail: str | None = None
     two_column: bool = False
     table_confidence: float | None = None
     #: OCR engine provenance (engine, engine_version, model_ids, device,
@@ -144,6 +152,7 @@ class ExtractedDoc:
             "guard_trips_by_name": self.guard_trips_by_name(),
             "needs_review": self.needs_review,
             "review_reason": self.review_reason,
+            "review_detail": self.review_detail,
             "two_column": self.two_column,
             "table_confidence": self.table_confidence,
             "engine_meta": self.engine_meta,
@@ -160,6 +169,8 @@ class ExtractedDoc:
                 if self.review_reason
                 else (list(self.anomaly_reasons) or ["tier_escalation"])
             ),
+            "review_detail": self.review_detail,
+            "notes": list(self.notes),
             "guard_trips": [trip.as_dict() for trip in self.guard_trips],
             "guard_trips_by_name": self.guard_trips_by_name(),
             "anomalous_pages": list(self.anomalous_pages),

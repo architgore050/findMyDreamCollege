@@ -27,6 +27,12 @@ For an OCR block the baselines are:
   trips this, a dense fee table with varied numbers does not;
 * character-entropy collapse against the other blocks on the page.
 
+Page-level truncation is judged on evidence, not on sparseness alone: a page
+is tripped only when the engine found detector boxes but kept almost no text
+(high drop ratio), or when a contiguous tail run of near-empty pages follows
+real text. A photo page, a caption or a section divider is legitimately sparse
+and is kept; blank pages are never truncation evidence.
+
 Every refusal is a :class:`GuardTrip` carrying ``guard``, ``measured``,
 ``threshold``, ``granularity`` and a human-readable ``reason``. Nothing is
 dropped silently: the trips are attached to the document (``guard_trips``) and
@@ -41,7 +47,7 @@ from __future__ import annotations
 import logging
 import math
 import statistics
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 from fmd.acquire.canonical import TextBlock
@@ -98,6 +104,38 @@ class BlockAnomaly:
             "repetition_factor": self.repetition_factor,
             "trips": [trip.as_dict() for trip in self.trips],
         }
+
+
+@dataclass(frozen=True)
+class PageEvidence:
+    """What the OCR engine itself reported for one page.
+
+    Block text alone cannot tell a photo page (one caption) from a page whose
+    decode was cut off. These are the engine's own per-page counts, recorded in
+    ``engine_meta``: how many boxes detection found, how many survived the
+    confidence floor, and whether the page had any ink at all. ``None`` means
+    the engine did not report that number (an HTTP backend), never zero.
+    """
+
+    page_no: int
+    boxes_raw: int | None = None
+    boxes_kept: int | None = None
+    dropped_low_confidence: int | None = None
+    blank: bool | None = None
+
+    @property
+    def kept(self) -> int | None:
+        if self.boxes_kept is not None:
+            return self.boxes_kept
+        if self.boxes_raw is None:
+            return None
+        return max(self.boxes_raw - (self.dropped_low_confidence or 0), 0)
+
+    @property
+    def drop_ratio(self) -> float | None:
+        if not self.boxes_raw:
+            return None
+        return (self.boxes_raw - (self.kept or 0)) / self.boxes_raw
 
 
 @dataclass(frozen=True)
@@ -278,19 +316,31 @@ def detect_anomalies(
     repeated_substring_ratio_floor: float,
     truncated_page_min_chars: int,
     truncated_page_min_pages: int,
+    truncated_min_drop_ratio: float,
+    truncated_tail_min_pages: int,
+    page_numbers: Sequence[int] | None = None,
+    page_evidence: Mapping[int, PageEvidence] | None = None,
 ) -> AnomalyReport:
     """Flag OCR blocks/pages that look like decoder loops or truncation.
 
     Returns an empty report for any tier that is not OCR: born-digital T0/T1
     output is never refused by this function.
+
+    ``page_numbers`` is the full page list (including pages that produced no
+    text) and ``page_evidence`` the engine's per-page counts. Both are
+    optional: without them the guard judges only the pages that produced
+    blocks, exactly as before, and a truncation needs engine evidence or a
+    contiguous tail run.
     """
     if tier not in OCR_TIERS:
         return AnomalyReport()
 
     grouped = _blocks_by_page(blocks)
-    page_numbers = sorted(grouped)
+    evidence = dict(page_evidence or {})
+    page_numbers = sorted(set(grouped) | set(evidence) | set(page_numbers or ()))
     totals = {
-        page_no: sum(len(block.text) for block in grouped[page_no]) for page_no in page_numbers
+        page_no: sum(len(block.text) for block in grouped.get(page_no, ()))
+        for page_no in page_numbers
     }
 
     anomalies: list[BlockAnomaly] = []
@@ -298,7 +348,7 @@ def detect_anomalies(
     pages: list[int] = []
 
     for position, page_no in enumerate(page_numbers):
-        page_blocks = grouped[page_no]
+        page_blocks = grouped.get(page_no, [])
         page_total = totals[page_no]
         page_entropy = entropy(" ".join(block.text for block in page_blocks))
         page_is_substantial = page_total >= min_page_chars
@@ -321,9 +371,12 @@ def detect_anomalies(
             position,
             page_numbers,
             totals,
+            evidence,
             min_chars=truncated_page_min_chars,
             min_pages=truncated_page_min_pages,
             substantial_chars=min_page_chars,
+            min_drop_ratio=truncated_min_drop_ratio,
+            tail_min_pages=truncated_tail_min_pages,
         ):
             page_trips.append(
                 _trip(
@@ -331,7 +384,8 @@ def detect_anomalies(
                     page_total,
                     truncated_page_min_chars,
                     "page",
-                    "interior page carries almost no text between substantial pages",
+                    "page carries almost no kept text: detector boxes were dropped "
+                    "or the tail of the document is empty",
                     page_no=page_no,
                 )
             )
@@ -424,23 +478,83 @@ def _is_truncated(
     position: int,
     page_numbers: Sequence[int],
     totals: dict[int, int],
+    evidence: Mapping[int, PageEvidence],
     *,
     min_chars: int,
     min_pages: int,
     substantial_chars: int,
+    min_drop_ratio: float,
+    tail_min_pages: int,
 ) -> bool:
-    """An interior page far below its neighbours is a truncated decode.
+    """Is this page evidence of a truncated decode, not a legitimately sparse page?
 
-    The first and last pages are exempt: cover pages and short end notes are
-    legitimately sparse, so they cannot evidence truncation.
+    A photo page, a caption or a section divider carries little text and is not
+    a failure. Two signals are actual truncation evidence:
+
+    * **the engine found ink but kept nothing** — detector boxes exist on the
+      page, almost all of them were dropped (confidence floor), and the kept
+      text is near zero. That is a failed page, not an empty one.
+    * **a contiguous tail run of near-empty pages** at the end of the document,
+      preceded by real text: the decode stopped before the document did. Blank
+      pages (engine says no ink) and trailing blank pages are excluded: nothing
+      was lost there.
+
+    The first page is exempt (a cover is legitimately sparse). Without engine
+    evidence a lone sparse interior page is *not* flagged: it is far more
+    likely a figure/caption page than a truncated one.
     """
-    if len(page_numbers) < min_pages or position == 0 or position == len(page_numbers) - 1:
+    if len(page_numbers) < min_pages or position == 0:
         return False
-    page_total = totals[page_numbers[position]]
+    page_no = page_numbers[position]
+    page_total = totals.get(page_no, 0)
     if page_total >= min_chars:
         return False
-    neighbours = (totals[page_numbers[position - 1]], totals[page_numbers[position + 1]])
-    return max(neighbours) >= substantial_chars
+    page = evidence.get(page_no)
+    if (
+        page is not None
+        and page.boxes_raw
+        and ((page.kept or 0) == 0 or (page.drop_ratio or 0.0) >= min_drop_ratio)
+    ):
+        return True
+    return _in_truncated_tail(
+        position,
+        page_numbers,
+        totals,
+        evidence,
+        min_chars=min_chars,
+        substantial_chars=substantial_chars,
+        tail_min_pages=tail_min_pages,
+    )
+
+
+def _in_truncated_tail(
+    position: int,
+    page_numbers: Sequence[int],
+    totals: dict[int, int],
+    evidence: Mapping[int, PageEvidence],
+    *,
+    min_chars: int,
+    substantial_chars: int,
+    tail_min_pages: int,
+) -> bool:
+    """Is ``position`` inside a near-empty tail run preceded by real text?"""
+    end = len(page_numbers)
+    while end > 0 and _page_is_blank(page_numbers[end - 1], evidence):
+        end -= 1
+    start = end
+    while start > 0:
+        page_no = page_numbers[start - 1]
+        if _page_is_blank(page_no, evidence) or totals.get(page_no, 0) >= min_chars:
+            break
+        start -= 1
+    if end - start < tail_min_pages or not start <= position < end:
+        return False
+    return start > 0 and totals.get(page_numbers[start - 1], 0) >= substantial_chars
+
+
+def _page_is_blank(page_no: int, evidence: Mapping[int, PageEvidence]) -> bool:
+    page = evidence.get(page_no)
+    return bool(page is not None and page.blank)
 
 
 def born_digital_length_warnings(
@@ -487,6 +601,7 @@ __all__ = [
     "BlockAnomaly",
     "GuardTrip",
     "OCR_TIERS",
+    "PageEvidence",
     "born_digital_length_warnings",
     "detect_anomalies",
     "entropy",
