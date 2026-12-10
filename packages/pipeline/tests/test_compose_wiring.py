@@ -129,9 +129,11 @@ def test_api_host_gateway_and_dns_wiring_is_preserved() -> None:
     )
 
 
-def test_api_and_worker_reserve_the_gpu() -> None:
+def test_gpu_services_reserve_the_gpu() -> None:
     services = load_compose()["services"]
-    for name in ("api", "worker"):
+    # api/worker run acquisition; ocr-paddle runs the Paddle layout model. All
+    # three need the card, and none of them may start on a CPU device instead.
+    for name in ("api", "worker", "ocr-paddle"):
         devices = (
             services[name]
             .get("deploy", {})

@@ -94,6 +94,17 @@ set_vision_tier() {
 
 set_vision_tier T2 "${FMD_OCR_VLLM_PORT:-8001}" ocr
 
+# vLLM made per-request mm_processor_kwargs opt-in and rejects them with
+# HTTP 400 unless the server is started with --trust-request-mm-kwargs
+# ("Per-request mm_processor_kwargs are disabled by default"). PaddleOCR-VL
+# sends image pixel bounds as mm kwargs, so the T2b server needs the flag.
+# The flag is version-dependent (PaddleOCR documents 0.19; presence there is
+# unverified) and an unknown flag makes `vllm serve` exit at startup: detect it
+# from the CLI contract (--help=all) instead of assuming a version.
+vllm_supports_trust_mm_kwargs() {
+  "$VENV/bin/vllm" serve --help=all 2>&1 | grep -q -- '--trust-request-mm-kwargs'
+}
+
 cmd_vision_install() {
   if [ ! -x "$VENV/bin/vllm" ]; then
     FMD_VLLM_VENV="$VENV" "$REPO_ROOT/scripts/serve_local.sh" install
@@ -118,6 +129,22 @@ cmd_vision_start() {
   if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
     echo "already running: pid $(cat "$PID_FILE")"; exit 0
   fi
+  # FlashInfer JIT shells out to `ninja`; invoking $VENV/bin/vllm by absolute
+  # path leaves the venv's bin off PATH and the server died with
+  # FileNotFoundError: 'ninja'. Put the serving env first for the process tree.
+  export PATH="$VENV/bin:$PATH"
+  local -a trust_args=()
+  if [ "$VISION_TIER" = T2b ]; then
+    if vllm_supports_trust_mm_kwargs; then
+      trust_args+=(--trust-request-mm-kwargs)
+    else
+      echo "vLLM in $VENV has no --trust-request-mm-kwargs." >&2
+      echo "PaddleOCR-VL sends per-request mm_processor_kwargs (image pixel" >&2
+      echo "bounds) and the server rejects them without it (HTTP 400)." >&2
+      echo "Install a vLLM that supports the flag (0.33 verified) — no fallback." >&2
+      exit 1
+    fi
+  fi
   echo "serving $MODEL as '$SERVED' on 0.0.0.0:$PORT (ctx $MAX_LEN)"
   echo "log: $LOG_FILE"
   setsid nohup "$VENV/bin/vllm" serve "$MODEL" \
@@ -126,6 +153,7 @@ cmd_vision_start() {
     --max-model-len "$MAX_LEN" \
     --gpu-memory-utilization "$GPU_UTIL" \
     --limit-mm-per-prompt '{"image": 1}' \
+    "${trust_args[@]}" \
     --trust-remote-code >>"$LOG_FILE" 2>&1 &
   echo $! >"$PID_FILE"
   echo "pid $(cat "$PID_FILE") written to $PID_FILE"

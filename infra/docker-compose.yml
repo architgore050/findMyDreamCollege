@@ -150,7 +150,15 @@ services:
       # Paddle writes a cache on first start; only this subdirectory is writable.
       - ${MODEL_DIR:-/home/archit-gore/models}/paddlex:/models/paddlex
     # GPU for the local Paddle layout model. The VLM itself runs in vLLM on the
-    # host; same NVIDIA container toolkit prerequisite as `api`/`worker`.
+    # host. HOST PREREQUISITE (not installable from this repo): the NVIDIA
+    # container toolkit, configured for Docker (`nvidia-container-toolkit`, then
+    # `sudo nvidia-ctk runtime configure --runtime=docker` + restart Docker).
+    # Without it `docker compose --profile ocr-paddle up -d ocr-paddle` fails
+    # visibly with `could not select device driver ""`. There is no CPU
+    # fallback and the service must not be started without a GPU (invariant 11);
+    # on such a host the validated path is the host venv instead:
+    # `scripts/serve_ocr.sh paddle-vision-start` for the VLM plus uvicorn
+    # infra/ocr/server.py from a Paddle venv (see the runbook §3.7).
     deploy:
       resources:
         reservations:
