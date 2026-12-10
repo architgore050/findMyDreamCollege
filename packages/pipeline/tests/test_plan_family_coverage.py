@@ -364,7 +364,7 @@ def test_outline_headings_feed_the_heading_and_title_channels() -> None:
     with_tree = detect_family(
         url=NEUTRAL_URL,
         text_sample=sample,
-        outline_headings=("Annual Report 2023-24", "5. PLACEMENTS"),
+        outline_headings=("Annual Report 2023-24", "IQAC", "5. PLACEMENTS"),
     )
 
     assert without_tree[0] is None  # the sample alone cannot classify

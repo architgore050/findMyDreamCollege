@@ -1383,6 +1383,7 @@ def _cmd_classify_report(args: argparse.Namespace) -> int:
             phase_b_margin=thresholds.phase_b_margin,
             phase_a_min_score=thresholds.phase_a_min_score,
             phase_a_margin=thresholds.phase_a_margin,
+            min_independent_signals=getattr(thresholds, "min_independent_signals", None),
             recurring_min=getattr(thresholds, "recurring_min", None),
             table_min_rows=getattr(thresholds, "table_min_rows", None),
             sample_for=sample_for if args.with_text else None,

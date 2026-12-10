@@ -46,6 +46,7 @@ def replay_family(
     phase_b_margin: float,
     phase_a_min_score: float,
     phase_a_margin: float,
+    min_independent_signals: int | None = None,
     recurring_min: int | None = None,
     table_min_rows: int | None = None,
 ) -> tuple[str | None, float, str | None, dict[str, Any]]:
@@ -71,6 +72,7 @@ def replay_family(
             rules=rules,
             min_score=phase_b_min_score,
             margin=phase_b_margin,
+            min_independent_signals=min_independent_signals,
             recurring_min=recurring_min,
             table_min_rows=table_min_rows,
         )
@@ -102,6 +104,7 @@ def replay_family(
             rules=rules,
             min_score=phase_a_min_score,
             margin=phase_a_margin,
+            min_independent_signals=min_independent_signals,
         )
         signals.update(detected)
         best_score = score
@@ -127,6 +130,7 @@ def build_report(
     phase_b_margin: float,
     phase_a_min_score: float,
     phase_a_margin: float,
+    min_independent_signals: int | None = None,
     recurring_min: int | None = None,
     table_min_rows: int | None = None,
     sample_for: Callable[[Mapping[str, Any]], str | None] | None = None,
@@ -166,6 +170,7 @@ def build_report(
             phase_b_margin=phase_b_margin,
             phase_a_min_score=phase_a_min_score,
             phase_a_margin=phase_a_margin,
+            min_independent_signals=min_independent_signals,
             recurring_min=recurring_min,
             table_min_rows=table_min_rows,
         )

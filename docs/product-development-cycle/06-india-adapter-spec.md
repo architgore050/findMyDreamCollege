@@ -518,9 +518,11 @@ institution_sites.params` and is overridable per deployment.
    exam schedule, news, office order) veto them, and the adapter `family:`
    hints above remain reference-grade and outrank them; (b) a prospectus cover
    resolves by its own tables (fee rows → `fee_structure`, intake rows →
-   `seat_matrix`, else `curriculum`) and an annual-report cover is
+   `seat_matrix`; identity alone resolves nothing) and an annual-report cover is
    title-decisive `accreditation` with a `placement_report` signal hint when
-   placement sections fire. Negative guards are unchanged and pinned: staff
+   placement sections fire. A family is only declared from document text with
+   at least two distinct matched tokens, and a menu page read as text is
+   navigation, never evidence. Negative guards are unchanged and pinned: staff
    circulars, tender notices, event/news pages, convocation notices, exam
    schedules and the "Fee for recognition … Research Centre" order never
    classify. Details and the replan command: runbook §"Family coverage from

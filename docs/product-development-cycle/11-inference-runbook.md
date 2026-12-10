@@ -2355,16 +2355,33 @@ is accreditation even when its body carries fee tables. A prospectus is the one
 cover that does not name a single family, so it resolves through its own shape
 chain instead: prospectus identity in the cover → fee-table rows
 (≥ `phase_b.table_min_rows`) → `fee_structure`, else intake-table rows →
-`seat_matrix`, else `curriculum`. The chain records
+`seat_matrix`. Identity alone is not a family: a prospectus whose tables say
+neither is left to the ordinary text rules and abstains if they are silent.
+The chain records
 `prospectus_fee_table_rows` / `prospectus_intake_table_rows`; the pseudo-family
 never escapes `detect_family`.
+
+**Two signals, not one.** A family is declared from document text only when
+the winner matched at least `min_independent_signals` (2) *distinct tokens*.
+The same token seen through two channels (URL and cover) counts once, so
+"placement" inside "replacement" can never make a placement report on its own.
+A refused single-signal winner is `ambiguous_family` with
+`signals['required_independent_signals']`.
+
+**Gates before extraction.** A text sample that is a menu page (long run of
+short label lines, almost no prose, almost no data rows) is persisted as role
+`navigation` / `not_applicable` even when a URL or anchor hint named a family.
+When `phase_b.relevance.enabled` is set, a detected family whose text names no
+MLT/medical-laboratory vocabulary abstains with `not_mlt_relevant` instead of
+spending model calls. Both gates are configured in `plan.yaml` and pinned by
+`tests/test_plan_gates.py`.
 
 ### The intended classification (pinned by `tests/test_plan_family_coverage.py`)
 
 | Document type | Family |
 |---|---|
 | Annual report | `accreditation`, + `signals['secondary_hint']` (`placement_report`) when placement sections fire |
-| Prospectus / admission brochure | `fee_structure` (fee tables) → `seat_matrix` (intake tables) → `curriculum` |
+| Prospectus / admission brochure | `fee_structure` (fee tables) or `seat_matrix` (intake tables); no default family |
 | NIRF submission / AQAR / SSR / IQAC report | `accreditation` |
 | Fee circular / fee structure | `fee_structure` |
 | Seat matrix / intake statement | `seat_matrix` |

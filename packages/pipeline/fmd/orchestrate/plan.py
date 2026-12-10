@@ -417,6 +417,9 @@ class PlanningPass:
                 "role": role,
             }
         else:
+            # The plan may re-classify the role (a menu page read as text is
+            # navigation): its role is the decision, the stored row is history.
+            role = plan.role or role
             reason = (
                 DEFER_CODE if plan.deferred else stamp_reason(plan.persisted_reason, self.version)
             )

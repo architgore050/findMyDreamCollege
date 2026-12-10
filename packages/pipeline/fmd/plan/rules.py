@@ -40,8 +40,9 @@ never being a student fee structure.
 several families (fees, intake, curriculum), so a bare ``prospectus`` vote
 cannot pick one. When the prospectus identity appears in the title or heading
 lines of the acquired text, the chain resolves the document by its own tables:
-fee table rows → ``fee_structure``, else intake table rows → ``seat_matrix``,
-else ``curriculum``. The resolution and the row counts are recorded in the
+fee table rows → ``fee_structure``, else intake table rows → ``seat_matrix``.
+A prospectus whose tables say neither gets no family from the chain: identity
+is not a default. The resolution and the row counts are recorded in the
 signals; the pseudo-family ``prospectus`` never escapes :func:`detect_family`.
 
 Weights and the accept floor are separate from the rules so a stricter run does
@@ -83,6 +84,11 @@ class SignalWeights:
     min_score: float = 0.45
     #: Minimum distance from the runner-up; below this the document is ambiguous.
     margin: float = 0.10
+    #: Distinct matched tokens a winner needs before it can be declared. One
+    #: keyword can be a coincidence ("placement" inside "replacement", "fee" in
+    #: an administrative order); the same token seen through two channels is
+    #: still one signal. Below this the document is ``ambiguous_family``.
+    min_independent_signals: int = 2
     #: Occurrences needed before a recurring token counts.
     recurring_min: int = 3
     #: Table rows needed before a prospectus resolves to fee/seat.
@@ -411,7 +417,12 @@ def extension_of(url: str) -> str:
 
 
 def _matches(tokens: tuple[str, ...], haystack: str) -> int:
-    return sum(1 for token in tokens if token and normalise(token) in haystack)
+    return len(_matched_tokens(tokens, haystack))
+
+
+def _matched_tokens(tokens: tuple[str, ...], haystack: str) -> set[str]:
+    """Distinct normalised tokens present in ``haystack`` (substring match)."""
+    return {normalise(token) for token in tokens if token and normalise(token) in haystack}
 
 
 def _recurring_matches(tokens: tuple[str, ...], haystack: str, min_count: int) -> int:
@@ -422,9 +433,17 @@ def _recurring_matches(tokens: tuple[str, ...], haystack: str, min_count: int) -
     of repetition, not of independent vocabulary. Each qualifying token
     contributes once.
     """
+    return len(_recurring_tokens(tokens, haystack, min_count))
+
+
+def _recurring_tokens(tokens: tuple[str, ...], haystack: str, min_count: int) -> set[str]:
     if min_count < 2:
-        return 0
-    return sum(1 for token in tokens if token and haystack.count(normalise(token)) >= min_count)
+        return set()
+    return {
+        normalise(token)
+        for token in tokens
+        if token and haystack.count(normalise(token)) >= min_count
+    }
 
 
 # --------------------------------------------------------------------- headings
@@ -472,9 +491,7 @@ def is_heading_line(line: str) -> bool:
     # A short sentence-case label with no sentence inside ("Fee Structure
     # 2025-26") is still a heading; a wrapped prose fragment is not.
     return (
-        len(words) <= _LABEL_MAX_WORDS
-        and words[0][:1].isupper()
-        and not _SENTENCEISH.search(text)
+        len(words) <= _LABEL_MAX_WORDS and words[0][:1].isupper() and not _SENTENCEISH.search(text)
     )
 
 
@@ -666,8 +683,10 @@ def resolve_prospectus_shape(
     territory, not a classification. The chain is the spec'd precedence:
 
     fee table rows >= ``table_min_rows`` → ``fee_structure``; else intake table
-    rows → ``seat_matrix``; else ``curriculum``. Fee-table evidence is ignored
-    when the fee family's text veto fires (the administrative-fee case).
+    rows → ``seat_matrix``; else no resolution at all (the document is left to
+    the ordinary text rules, and abstains if they are silent). Fee-table
+    evidence is ignored when the fee family's text veto fires (the
+    administrative-fee case).
     """
     sample = text_sample or ""
     if not sample.strip():
@@ -702,9 +721,14 @@ def resolve_prospectus_shape(
     elif intake_rows >= min_rows:
         family, via = "seat_matrix", "intake_table"
     else:
-        family, via = "curriculum", "default"
+        # Identity alone is not a family. A prospectus whose own tables name
+        # neither fees nor intake is left to the ordinary text rules: they may
+        # still find a real family, and if they do not the document abstains.
+        # A default branch here used to hand out ``curriculum`` with a
+        # confident score for a document that had said nothing.
+        return None
 
-    confidence = weights.shape_identity + (weights.shape_table if via != "default" else 0.0)
+    confidence = weights.shape_identity + weights.shape_table
     if "title" in identity:
         confidence += weights.title
     confidence = round(min(1.0, confidence), 6)
@@ -769,15 +793,18 @@ def score_families(
 
     scores: list[FamilyScore] = []
     for rule in rules.families:
-        signals = {
-            "url": _matches(rule.url_tokens, url_key),
-            "anchor": _matches(rule.anchor_tokens, anchor_key),
-            "extension": int(bool(extension) and extension in rule.extensions),
-            "text": _matches(rule.text_tokens, text_key),
-            "heading": _matches(rule.heading_tokens, heading_key),
-            "recurring": _recurring_matches(rule.recurring_tokens, text_key, recurring_floor),
-            "title": _matches(rule.heading_tokens, title_key),
+        channels = {
+            "url": _matched_tokens(rule.url_tokens, url_key),
+            "anchor": _matched_tokens(rule.anchor_tokens, anchor_key),
+            "extension": {f"extension:{extension}"}
+            if extension and extension in rule.extensions
+            else set(),
+            "text": _matched_tokens(rule.text_tokens, text_key),
+            "heading": _matched_tokens(rule.heading_tokens, heading_key),
+            "recurring": _recurring_tokens(rule.recurring_tokens, text_key, recurring_floor),
+            "title": _matched_tokens(rule.heading_tokens, title_key),
         }
+        signals = {channel: len(found) for channel, found in channels.items()}
         # A negative-context phrase cancels the vote of the channel it appears
         # in; the veto itself stays visible in the signals for the run ledger.
         negatives = _rule_negatives(rule)
@@ -786,6 +813,7 @@ def score_families(
             if hits:
                 signals[f"{channel}_vetoed"] = hits
                 signals[channel] = 0
+                channels[channel] = set()
         # A veto in the text sample cancels every text-derived channel: the
         # administrative-fee cover names "Fee Details" and "Annual fee" while
         # never being a student fee structure.
@@ -793,6 +821,10 @@ def score_families(
             for channel in ("heading", "recurring", "title"):
                 if signals[channel]:
                     signals[channel] = 0
+                    channels[channel] = set()
+        # One signal per distinct token: the same word seen through the URL and
+        # the cover is one piece of evidence, not two.
+        signals["independent_tokens"] = len(set().union(*channels.values()))
         score = (
             signals["url"] * weights.url
             + signals["anchor"] * weights.anchor
@@ -830,6 +862,7 @@ def detect_family(
     rules: PlanRules = DEFAULT_RULES,
     min_score: float | None = None,
     margin: float | None = None,
+    min_independent_signals: int | None = None,
     recurring_min: int | None = None,
     table_min_rows: int | None = None,
     outline_headings: Sequence[str] | None = None,
@@ -840,19 +873,26 @@ def detect_family(
     planner, so this function only answers the heuristic question. A prospectus
     cover resolves through its own shape chain; a cover that names exactly one
     family (``Annual Report``, ``Fee Structure``) decides the document outright;
-    a tie or a thin margin is ``ambiguous_family``; no winner is
+    a winner with fewer than ``min_independent_signals`` distinct matched tokens
+    is refused; a tie or a thin margin is ``ambiguous_family``; no winner is
     ``family_undetected``.
 
-    ``min_score`` / ``margin`` / ``recurring_min`` / ``table_min_rows`` let
-    :mod:`fmd.plan.planner` apply the registry's per-phase thresholds without
-    forking the rule set. They default to the rule weights so standalone callers
-    (tests, fixtures) stay deterministic. ``outline_headings`` (W8) feed the
-    persisted section tree's heading titles into the heading/title channels;
-    ``None`` keeps the pre-W8 behaviour byte-identical.
+    ``min_score`` / ``margin`` / ``min_independent_signals`` / ``recurring_min``
+    / ``table_min_rows`` let :mod:`fmd.plan.planner` apply the registry's
+    per-phase thresholds without forking the rule set. They default to the rule
+    weights so standalone callers (tests, fixtures) stay deterministic.
+    ``outline_headings`` (W8) feed the persisted section tree's heading titles
+    into the heading/title channels; ``None`` keeps the pre-W8 behaviour
+    byte-identical.
     """
     weights = rules.weights
     floor = weights.min_score if min_score is None else min_score
     separation = weights.margin if margin is None else margin
+    required = (
+        weights.min_independent_signals
+        if min_independent_signals is None
+        else min_independent_signals
+    )
     ranked = [
         item
         for item in score_families(
@@ -878,6 +918,8 @@ def detect_family(
             "prospectus_identity": len(shape.identity),
             "prospectus_fee_table_rows": shape.fee_rows,
             "prospectus_intake_table_rows": shape.intake_rows,
+            # Identity plus the table that resolved it: two independent facts.
+            "independent_tokens": len(shape.identity) + 1,
         }
         if ranked:
             signals["best_score"] = round(ranked[0].score, 6)
@@ -891,15 +933,27 @@ def detect_family(
     if best.score < floor:
         return None, best.score, dict(best.signals), "family_undetected"
 
+    # One keyword is not a family. The same token seen through two channels is
+    # still one signal (see score_families), so this is a floor on distinct
+    # evidence, not on channel count. It applies when a document's own text (or
+    # persisted outline) is being judged; a URL/anchor discovery hint is not a
+    # document decision and is re-read once text arrives.
+    required_here = required if (text_sample or outline_headings) else 1
+    if int(best.signals.get("independent_tokens", 0)) < required_here:
+        signals = dict(best.signals)
+        signals["required_independent_signals"] = required_here
+        return None, round(best.score, 6), signals, "ambiguous_family"
+
     # Cover-page identity: exactly one family is named by the title line. The
     # document said what it is; body-table noise cannot tie that decision.
     title_families = [item.family for item in ranked if item.signals.get("title", 0) > 0]
     if len(title_families) == 1 and best.score >= floor:
-        signals = dict(best.signals)
         decisive = next(item for item in ranked if item.family == title_families[0])
-        signals["title_decisive"] = 1
-        _annotate_winner(decisive, ranked, signals)
-        return decisive.family, decisive.score, signals, None
+        if int(decisive.signals.get("independent_tokens", 0)) >= required_here:
+            signals = dict(best.signals)
+            signals["title_decisive"] = 1
+            _annotate_winner(decisive, ranked, signals)
+            return decisive.family, decisive.score, signals, None
 
     if len(ranked) > 1 and best.score - runner_up < separation:
         signals = dict(best.signals)

@@ -1,0 +1,230 @@
+"""Document-shape gates applied before extraction (document relevance planning).
+
+Two questions are answered here, neither of which the family rules may answer:
+
+``navigation``
+    Is this text a navigation/menu page rather than a document? An HTML menu
+    read as text is a long run of short label lines (``Examination``,
+    ``Results``, ``Contact Us``) with almost no prose and almost no data rows.
+    Such a page is a page to follow, never evidence to extract, whatever family
+    its URL or a discovery anchor suggested.
+
+``relevance``
+    Does the text carry any programme/medical-laboratory signal at all? A
+    surgical syllabus or a board-of-studies member list is a real document, but
+    it is not evidence about an MLT programme: extracting it spends model calls
+    to produce UNKNOWNs. The gate is optional (``config/plan.yaml``); when it is
+    enabled and no signal is present the planner abstains with a recorded
+    reason instead of deferring to extraction.
+
+Both gates are pure functions over the bounded text sample and a frozen
+thresholds dataclass. Vocabulary and thresholds are data: a deployment can
+replace them from ``config/plan.yaml`` without a code fork.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+
+@dataclass(frozen=True)
+class NavigationThresholds:
+    """Shape cutoffs for a navigation page (all configurable)."""
+
+    #: Fewer non-empty lines than this cannot be judged: a 3-line fee table is
+    #: not a menu, and a short notice is not either.
+    min_lines: int = 20
+    #: A menu label is short and has few words.
+    max_label_words: int = 6
+    max_label_chars: int = 60
+    #: Share of lines that must look like labels.
+    min_label_ratio: float = 0.70
+    #: A document has prose; a menu has almost none.
+    max_prose_ratio: float = 0.15
+    #: Data rows (amounts, codes, phone numbers, addresses) mark a table or a
+    #: list, not a menu. The board-of-studies list is exactly this shape.
+    max_data_ratio: float = 0.30
+
+    @classmethod
+    def from_mapping(cls, values: Mapping[str, Any] | None) -> NavigationThresholds:
+        if not values:
+            return cls()
+        defaults = cls()
+
+        def pick(key: str, default: Any) -> Any:
+            value = values.get(key)
+            return default if value is None else value
+
+        return cls(
+            min_lines=int(pick("min_lines", defaults.min_lines)),
+            max_label_words=int(pick("max_label_words", defaults.max_label_words)),
+            max_label_chars=int(pick("max_label_chars", defaults.max_label_chars)),
+            min_label_ratio=float(pick("min_label_ratio", defaults.min_label_ratio)),
+            max_prose_ratio=float(pick("max_prose_ratio", defaults.max_prose_ratio)),
+            max_data_ratio=float(pick("max_data_ratio", defaults.max_data_ratio)),
+        )
+
+
+@dataclass(frozen=True)
+class NavigationVerdict:
+    """Whether a sample is a navigation page, with the metrics that decided it."""
+
+    is_navigation: bool
+    signals: dict[str, Any]
+
+
+def navigation_verdict(
+    text: str | None, thresholds: NavigationThresholds | None = None
+) -> NavigationVerdict:
+    """Classify a text sample as a navigation/menu page.
+
+    A page is navigation when it has enough lines to judge, the lines are
+    overwhelmingly short labels, prose is almost absent, and data rows (lines
+    carrying digits: amounts, course codes, phone numbers) are a minority. The
+    data guard is what keeps a board-of-studies list or a fee table out.
+    """
+    limits = thresholds or NavigationThresholds()
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    if len(lines) < limits.min_lines:
+        return NavigationVerdict(False, {"navigation_lines": len(lines)})
+
+    labels = [
+        line
+        for line in lines
+        if len(line) <= limits.max_label_chars
+        and len(line.split()) <= limits.max_label_words
+        and not line.endswith((".", "!", "?", ";"))
+    ]
+    data = [line for line in lines if re.search(r"\d", line)]
+    prose = [line for line in lines if len(line.split()) > 8 or line.endswith(".")]
+
+    label_ratio = len(labels) / len(lines)
+    data_ratio = len(data) / len(lines)
+    prose_ratio = len(prose) / len(lines)
+    is_navigation = (
+        label_ratio >= limits.min_label_ratio
+        and prose_ratio <= limits.max_prose_ratio
+        and data_ratio <= limits.max_data_ratio
+    )
+    return NavigationVerdict(
+        is_navigation,
+        {
+            "navigation": int(is_navigation),
+            "navigation_lines": len(lines),
+            "navigation_label_ratio": round(label_ratio, 3),
+            "navigation_prose_ratio": round(prose_ratio, 3),
+            "navigation_data_ratio": round(data_ratio, 3),
+        },
+    )
+
+
+#: Programme / medical-laboratory vocabulary. A document that names none of
+#: these is not evidence about an MLT programme, however document-shaped it is.
+#: Short acronyms are matched with a left word boundary, so ``mlt`` never fires
+#: inside an unrelated word.
+DEFAULT_MLT_TOKENS: tuple[str, ...] = (
+    "medical laboratory",
+    "medical lab",
+    "laboratory technology",
+    "laboratory science",
+    "laboratory technician",
+    "medical technology",
+    "clinical laboratory",
+    "lab technician",
+    "paramedical",
+    "allied health",
+    "mlt",
+    "bmlt",
+    "dmlt",
+    "mls",
+    "pathology",
+    "microbiology",
+    "haematology",
+    "hematology",
+    "histopathology",
+    "biochemistry",
+    "blood bank",
+    "transfusion medicine",
+)
+
+
+@dataclass(frozen=True)
+class RelevanceRules:
+    """Optional MLT-relevance gate (``config/plan.yaml → phase_b.relevance``)."""
+
+    #: Off by default: the gate trades recall for the model calls it saves, so
+    #: a deployment opts in explicitly.
+    enabled: bool = False
+    tokens: tuple[str, ...] = DEFAULT_MLT_TOKENS
+    min_hits: int = 1
+
+    @classmethod
+    def from_mapping(cls, values: Mapping[str, Any] | None) -> RelevanceRules:
+        if not values:
+            return cls()
+        defaults = cls()
+        raw_tokens = values.get("tokens")
+        if raw_tokens is None:
+            tokens = defaults.tokens
+        elif isinstance(raw_tokens, str):
+            tokens = tuple(part.strip() for part in raw_tokens.split(",") if part.strip())
+        else:
+            tokens = tuple(str(token) for token in raw_tokens if str(token).strip())
+        enabled = values.get("enabled")
+        min_hits = values.get("min_hits")
+        return cls(
+            enabled=defaults.enabled if enabled is None else bool(enabled),
+            tokens=tokens,
+            min_hits=defaults.min_hits if min_hits is None else int(min_hits),
+        )
+
+
+@dataclass(frozen=True)
+class RelevanceVerdict:
+    """Whether a sample carries an MLT signal, with the matching terms."""
+
+    enabled: bool
+    relevant: bool
+    hits: tuple[str, ...]
+
+    @property
+    def signals(self) -> dict[str, Any]:
+        return {
+            "relevance_enabled": int(self.enabled),
+            "relevance_hits": len(self.hits),
+            "relevance_terms": list(self.hits[:5]),
+        }
+
+
+def _token_pattern(token: str) -> re.Pattern[str]:
+    # Left word boundary only: the token may be a stem (``laborator`` matches
+    # ``laboratory``) but it must not fire inside a longer word.
+    return re.compile(r"(?<![a-z0-9])" + re.escape(token.strip().lower()))
+
+
+def relevance_verdict(text: str | None, rules: RelevanceRules | None = None) -> RelevanceVerdict:
+    """Match the MLT vocabulary against a sample (left-boundary, case-folded)."""
+    policy = rules or RelevanceRules()
+    haystack = (text or "").lower()
+    hits = tuple(
+        token for token in policy.tokens if token.strip() and _token_pattern(token).search(haystack)
+    )
+    return RelevanceVerdict(
+        enabled=policy.enabled,
+        relevant=len(hits) >= policy.min_hits,
+        hits=hits,
+    )
+
+
+__all__ = [
+    "DEFAULT_MLT_TOKENS",
+    "NavigationThresholds",
+    "NavigationVerdict",
+    "RelevanceRules",
+    "RelevanceVerdict",
+    "navigation_verdict",
+    "relevance_verdict",
+]
