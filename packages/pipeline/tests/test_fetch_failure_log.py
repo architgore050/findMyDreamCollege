@@ -88,7 +88,7 @@ def permissive_robots() -> RobotsCache:
     return RobotsCache(fetch=lambda url: (404, ""), clock=FakeClock())
 
 
-def make_ladder(tiers, *, robots=None, stage: str | None = None) -> FetchLadder:
+def make_ladder(tiers, *, robots=None, stage: str | None = None, guard=None) -> FetchLadder:
     clock = FakeClock()
     return FetchLadder(
         fetchers=tiers,
@@ -96,6 +96,7 @@ def make_ladder(tiers, *, robots=None, stage: str | None = None) -> FetchLadder:
         politeness=PolitenessManager(clock=clock, jitter=0.0, store=InMemoryDomainStateStore()),
         clock=clock,
         sleeper=lambda seconds: None,
+        guard=guard,
         stage=stage,
     )
 
@@ -292,12 +293,14 @@ def test_ladder_success_not_logged(failures_dir: str) -> None:
 
 def test_ladder_logs_stage_abort_exception(failures_dir: str) -> None:
     """A stage-level raise (no result) is logged too, then re-raised unchanged."""
-    from fmd.net.policy import NetworkFault, NetworkUnavailable
+    from fmd.net.policy import NetworkFault, NetworkGuard, NetworkUnavailable
 
-    ladder = make_ladder([FakeTier("httpx", [200])])
+    # Budget 0: an outage aborts immediately (the LLM-router behaviour); the
+    # crawl's budgeted probing is covered in test_fetch_network.py.
+    ladder = make_ladder([FakeTier("httpx", [200])], guard=NetworkGuard(threshold=3, min_hosts=2))
     # The outage breaker trips after three DNS failures in a row: every later
     # fetch raises NetworkUnavailable before any tier attempt.
-    fault = NetworkFault("dns_failure", "dns_failure", False, "name or service not known")
+    fault = NetworkFault("dns_failure", "dns_failure", True, "name or service not known")
     ladder.guard.record_failure("host-a", fault)
     ladder.guard.record_failure("host-b", fault)
     ladder.guard.record_failure("host-c", fault)

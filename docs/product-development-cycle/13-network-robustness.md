@@ -21,15 +21,16 @@ HTTP/1.1 when the optional `h2` package is absent).
 | connect timeout | **4 s** | covers DNS + TCP + TLS; a DNS black hole fails in ≤4 s, not 8 s per host |
 | read / write timeout | 20 s | page fetch and discovery default |
 | pool timeout | 4 s | waiting for a pooled socket must not hang |
-| attempts | **3 total** (2 retries) | transient-only; the fetch ladder adds its own 3 tiers |
-| backoff | full jitter, 0.5 s → 30 s | decorrelates parallel retries after an outage |
+| attempts | **3 total** (2 retries) | registry `retry.max_attempts`; transport faults only |
+| backoff | full jitter, base → max | registry `retry.base_delay_s` / `max_delay_s`; bounded, never a hammer |
 | `Retry-After` | honoured, numeric **and** HTTP-date, capped 300 s | a wrong header cannot park a run |
-| outage breaker | **3 consecutive** DNS/connect failures across **≥2 distinct registrable domains** → `network_unavailable` | abort the stage only on a multi-host outage; one slow host is per-host backoff, never a global abort |
+| outage state | **3 consecutive** DNS/connect failures across **≥2 distinct registrable domains** | back off + probe; the first success recovers; abort only after `outage.budget_s` (600 s) with no success |
 | HTTP/2 | enabled when `h2` is installed | fewer connections on a lossy link |
 
 `request_with_retries()` is the only retry loop. It retries
-`{408, 425, 429, 500, 502, 503, 504}` and the retryable exceptions below; it
-does **not** retry 401/403/404/410.
+`{408, 425, 429, 500, 502, 503, 504}` and the retryable transport exceptions
+below; it does **not** retry 401/403/404/410, robots blocks or TLS/certificate
+errors.
 
 ## 2. Error taxonomy
 
@@ -38,41 +39,53 @@ Reason strings are what stages record and what users see.
 
 | fault | trigger | retryable | attempts | user-facing reason |
 |---|---|---|---|---|
-| `dns_failure` | `socket.gaierror`, "name or service not known" | **no** | 1 | "DNS resolution failed … the network is down" |
-| `connect_timeout` | `httpx.ConnectTimeout`, `net::ERR_CONNECTION_TIMED_OUT` | yes | 3 | "connect timed out" |
-| `read_timeout` | `httpx.ReadTimeout` (incl. mid-body) | yes | 3 | "read timed out" |
-| `write_timeout` | `httpx.WriteTimeout` | yes | 3 | "write timed out" |
+| `dns_failure` | `socket.gaierror`, "name or service not known" | **yes** | bounded | "DNS resolution failed … retrying within the outage budget" |
+| `connect_timeout` | `httpx.ConnectTimeout`, `net::ERR_CONNECTION_TIMED_OUT` | yes | bounded | "connect timed out" |
+| `read_timeout` | `httpx.ReadTimeout` (incl. mid-body) | yes | bounded | "read timed out" |
+| `write_timeout` | `httpx.WriteTimeout` | yes | bounded | "write timed out" |
 | `tls_error` | `ssl.SSLError`, certificate text | no | 1 | "TLS/certificate error" |
-| `rate_limited` | 429 | yes, `Retry-After` first | 3 | "rate limited" |
-| `server_error` | 5xx | yes | 3 | "server error" |
-| `truncated_body` | `RemoteProtocolError` "incomplete/peer closed" | yes | 3 | "response truncated" |
-| `connection_reset` | `ReadError`/`WriteError` | yes | 3 | "connection reset" |
-| `network_unreachable` | `ERR_INTERNET_DISCONNECTED`, "network is unreachable" | yes | 3 → breaker | `network_unavailable` |
+| `rate_limited` | 429 | yes, `Retry-After` first | bounded | "rate limited" |
+| `server_error` | 5xx | yes | bounded | "server error" |
+| `truncated_body` | `RemoteProtocolError` "incomplete/peer closed" | yes | bounded | "response truncated" |
+| `connection_reset` | `ReadError`/`WriteError` | yes | bounded | "connection reset" |
+| `network_unreachable` | `ERR_INTERNET_DISCONNECTED`, "network is unreachable" | yes | bounded → outage | `network_unavailable` |
 | `browser_crash` / `detached_frame` / `page_too_large` | Playwright strings, size cap | crash no; detached yes | 1 / 2 | "browser crashed" / "frame detached" / "page too large" |
 
-**DNS fail-fast fix.** `dns_failure` is non-retryable and counts toward the
-breaker. A host that cannot resolve costs one connect timeout (≤4 s) once, and
-three such failures *across at least two distinct registrable domains* abort the
-stage with `network_unavailable`. Previously each host paid a fresh 8 s connect
-budget and every URL retried the same dead lookup.
+**DNS is a transport fault (2026-12-10).** `dns_failure` is retried within the
+bounded per-request budget and counts toward the outage state: an office link
+that disappears and comes back is exactly the case this path exists for. The
+retries are spaced by the guard's probe backoff, never a hammer; the final
+failure is still honest.
 
-**Single-host isolation (2026-12-02).** The breaker is scoped to *distinct
+**Outage state machine (2026-12-10).** The breaker no longer aborts on the
+third failure. It enters an *outage* state: `check()` waits for the next probe
+(exponential from `probe_interval_s` 30 s, jittered, capped at
+`probe_max_interval_s` 300 s) and lets one fetch through. A failed probe
+schedules the next; **any successful fetch closes the outage and resets the
+budget** (a flapping link resumes work). Only when `budget_s` (default 600 s)
+elapses with no success does it raise `network_unavailable`; the crawl stage
+propagates that abort (one honest failure) instead of recording one abstention
+per remaining ref. `outage_budget_s=0` keeps the immediate-abort behaviour for
+the single-endpoint LLM router. All values live in `config/acquire.yaml`
+`web_politeness.fetch.outage`.
+
+**Single-host isolation (2026-12-02).** The outage state is scoped to *distinct
 registrable domains*, not raw event count: `threshold` (default 3) consecutive
-transport failures within `window_s` (default 120 s) trip it only when they span
+transport failures within `window_s` (default 120 s) count only when they span
 at least `min_hosts` (default 2) distinct domains. A single slow/unreachable host
 (e.g. one institution whose server just woke from sleep) produces repeated
 `connect_timeout`s that are handled by the existing per-host backoff/quarantine
 (`fmd.fetch.politeness`), so the stage keeps planning and fetching other sources.
-A genuine link-down fails on *every* host and still fast-aborts. All three numbers
-live in `config/acquire.yaml` `web_politeness.fetch.outage`; `min_hosts: 1`
-restores the historical single-host behaviour (the LLM router keeps its own
-single-endpoint guard). Any successful fetch clears the streak.
+A genuine link-down fails on *every* host. All numbers live in
+`config/acquire.yaml` `web_politeness.fetch.outage`; `min_hosts: 1` restores the
+historical single-host behaviour (the LLM router keeps its own single-endpoint
+guard).
 
 ## 3. Inventory (16 outbound paths)
 
 | # | module / function | protocol | timeout before | retry before | failure mode | policy now |
 |---|---|---|---|---|---|---|
-| 1 | `fmd.fetch.ladder.HttpxFetcher` (tier 1) | HTTPS/1.1+2 | fixed 20 s all phases | none (tier escalation only) | DNS/TLS hang, truncated body | shared client, 4 s connect, 20 s read, 2 attempts, breaker |
+| 1 | `fmd.fetch.ladder.HttpxFetcher` (tier 1) | HTTPS/1.1+2 | fixed 20 s all phases | none (tier escalation only) | DNS/TLS hang, truncated body | shared client, 4 s connect, 20 s read, bounded attempts, outage state |
 | 2 | `CurlCffiFetcher` (tier 2) | HTTPS (impersonate) | 25 s | none | timeout, DNS | same guard/breaker; no internal retry (ladder escalates) |
 | 3 | `PatchrightFetcher` (tier 3, browser) | Chromium/CDP | 30 s navigation, unbounded close | none | zombie Chromium, dead subresources | config-driven `BrowserPolicy`, asset blocking, page cap, per-domain lock, hard kill (§6) |
 | 4 | `fmd.fetch.robots.RobotsCache` | HTTPS | inherits tier | none | unreachable robots treated per-domain | shares ladder/guard; `NetworkUnavailable` propagates instead of marking every domain blocked |
@@ -222,10 +235,12 @@ path is real.
 * Offline tests (all with `httpx.MockTransport`, injected sleepers, fake timers):
   `tests/test_fetch_network.py`, `tests/test_llm_network.py`,
   `tests/test_discover_network.py`, `apps/web/lib/__tests__/api-network.test.ts`.
-  They cover DNS fail-fast, connect/read timeout, truncated body, 429 numeric
-  and HTTP-date `Retry-After`, 5xx-then-success, breaker abort, Range-ignored
-  resume, LLM mid-batch abort, single-slot local calls, browser classification
-  and UI timeout/retry rules. No test opens a socket or launches a browser.
+  They cover DNS bounded retry, connect/read timeout, truncated body, 429 numeric
+  and HTTP-date `Retry-After`, 5xx-then-success, the outage state machine
+  (transient recovery, sustained abort after the budget, exponential probe cap,
+  HTTP 404/read-timeout never counted as outage), Range-ignored resume, LLM
+  mid-batch abort, single-slot local calls, browser classification and UI
+  timeout/retry rules. No test opens a socket or launches a browser.
 * Residual (outside this workstream's edit scope): `fmd/adapters/nabh.py` and
   `fmd/acquire/tiers.py` still construct `httpx.post` directly. Both should
   migrate to `fmd.net.policy.make_client`/`request_with_retries`; the local OCR

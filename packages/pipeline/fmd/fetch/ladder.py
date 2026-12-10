@@ -367,17 +367,19 @@ class FetchLadder:
         self.fetchers = list(fetchers) if fetchers is not None else default_fetchers()
         self.clock = clock or SystemClock()
         self.politeness = politeness or PolitenessManager(clock=self.clock)
-        # One breaker for the whole ladder. A *global* outage abort requires
-        # failures across several distinct registrable domains (registry:
+        self.sleeper = sleeper or time.sleep
+        # One breaker for the whole ladder. A *global* outage requires failures
+        # across several distinct registrable domains (registry:
         # web_politeness.fetch.outage); one slow host is left to per-host
-        # backoff/quarantine instead of aborting the stage.
-        self.guard = guard or build_guard()
+        # backoff/quarantine instead of aborting the stage. The guard's probe
+        # backoff uses the ladder's clock/sleeper so tests stay instant and a
+        # real run waits for real.
+        self.guard = guard or build_guard(clock=self.clock.monotonic, sleeper=self.sleeper)
         _attach_guard(self.fetchers, self.guard)
         # robots.txt uses the same truthful UA and the same tier ladder, so a
         # 403 (UA/appearance block) escalates instead of being read as a
         # `Disallow: /` policy. Sharing the instances keeps one client pool.
         self.robots = robots or RobotsCache(clock=self.clock, fetchers=self.fetchers)
-        self.sleeper = sleeper or time.sleep
         # Recorded on every scrape-failure log entry so `fmd failures` can
         # attribute losses to the pipeline stage that asked for the URL.
         self.stage = stage

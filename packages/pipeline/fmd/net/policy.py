@@ -10,15 +10,18 @@ The hostel-wifi failure modes this module exists for:
 The policy is deliberately boring:
 
 ======================  =====================================================
-connect timeout         4 s (covers DNS + TCP + TLS; DNS failures fail fast)
+connect timeout         4 s (covers DNS + TCP + TLS)
 read/write timeout      20 s default, scales with ``max_tokens`` for LLMs
 pool timeout            4 s
-retries                 2 extra attempts (3 total) for transient faults
-backoff                 full-jitter exponential, 0.5 s → 30 s
+retries                 bounded transport retries (registry ``max_attempts``),
+                        including DNS; HTTP 4xx, robots blocks and TLS/cert
+                        errors are never retried
+backoff                 full-jitter exponential, base → max (registry)
 ``Retry-After``         numeric seconds *and* HTTP-date, capped at 300 s
 outage breaker          3 consecutive transport failures across ≥2 distinct
-                        domains → ``network_unavailable`` (one slow host is
-                        per-host backoff, not a global abort)
+                        domains → outage state: back off, probe, recover on
+                        any success, abort only after ``outage_budget_s``
+                        (one slow host is per-host backoff, not an outage)
 ======================  =====================================================
 
 Every class here is injectable (clock, sleeper, RNG), so tests assert bounded
@@ -27,6 +30,7 @@ attempts without sleeping and without touching the network.
 
 from __future__ import annotations
 
+import errno
 import logging
 import random
 import socket
@@ -52,8 +56,8 @@ NETWORK_UNAVAILABLE = "network_unavailable"
 RETRYABLE_STATUSES: frozenset[int] = frozenset({408, 425, 429, 500, 502, 503, 504})
 
 #: Faults that indicate the *network* is down (not one host misbehaving). Three
-#: in a row trip the run-level breaker so a stage aborts instead of failing
-#: every remaining item for minutes.
+#: in a row across distinct hosts enter the outage state so a stage backs off
+#: and probes instead of failing every remaining item for minutes.
 OUTAGE_KINDS: frozenset[str] = frozenset(
     {"dns_failure", "connect_timeout", "connection_error", "network_unreachable"}
 )
@@ -175,7 +179,7 @@ class FetchPolicy:
     timeout_requeue_s: float = 1800.0
     not_found_recheck_s: float = 90 * 86400.0
     max_frontier_backoff_s: float = 1800.0
-    #: Outage breaker. A *global* "the network is down" abort must require
+    #: Outage breaker. A *global* "the network is down" state must require
     #: failures across at least ``outage_min_hosts`` distinct registrable
     #: domains within ``outage_window_s`` seconds, not one slow/unreachable
     #: host. A single host's connect_timeouts are handled by per-host
@@ -185,6 +189,14 @@ class FetchPolicy:
     outage_threshold: int = 3
     outage_min_hosts: int = 2
     outage_window_s: float = 120.0
+    #: How long the crawl keeps backing off and probing after a global outage
+    #: before it aborts honestly. The link may come back at any time: the next
+    #: successful fetch closes the outage and resets the budget.
+    outage_budget_s: float = 600.0
+    #: Probe spacing (exponential from interval to max, jittered). Probes are
+    #: real fetches, so politeness and per-domain limits still apply.
+    outage_probe_interval_s: float = 30.0
+    outage_probe_max_interval_s: float = 300.0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "host_timeouts", dict(self.host_timeouts or {}))
@@ -212,6 +224,15 @@ def _positive(value: Any, default: float) -> float:
     except (TypeError, ValueError):
         return default
     return parsed if parsed > 0 else default
+
+
+def _non_negative(value: Any, default: float) -> float:
+    """Like :func:`_positive`, but 0 is meaningful (immediate outage abort)."""
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if parsed >= 0 else default
 
 
 def _timeouts(value: Any, base: Timeouts) -> Timeouts:
@@ -279,6 +300,9 @@ def fetch_policy_from_mapping(value: Any) -> FetchPolicy:
         outage_threshold=outage_threshold,
         outage_min_hosts=outage_min_hosts,
         outage_window_s=_positive(outage.get("window_s"), 120.0),
+        outage_budget_s=_non_negative(outage.get("budget_s"), 600.0),
+        outage_probe_interval_s=_positive(outage.get("probe_interval_s"), 30.0),
+        outage_probe_max_interval_s=_positive(outage.get("probe_max_interval_s"), 300.0),
     )
 
 
@@ -346,11 +370,20 @@ def _looks_like_dns(message: str) -> bool:
 def classify_exception(exc: BaseException) -> NetworkFault:
     """Map an ``httpx`` transport exception to a stable reason + retry policy.
 
-    ``dns_failure`` is deliberately **not** retryable: on a bad link every
-    retry is another multi-second stall. The caller records it with the outage
-    breaker, which aborts the stage.
+    Every transport fault is retryable, DNS included: a link that vanishes
+    and comes back is exactly the case the retry budget and the outage state
+    machine exist for. The retries are bounded and spaced (see
+    :class:`RetryPolicy` and :class:`NetworkGuard`), never a hammer. TLS and
+    certificate errors are the exception: retrying does not fix a bad
+    certificate, so they fail immediately.
     """
     text = f"{type(exc).__name__}: {exc}"
+    if isinstance(exc, socket.gaierror):
+        return NetworkFault("dns_failure", "dns_failure", True, text)
+    if isinstance(exc, ConnectionError):
+        return NetworkFault("connection_error", "connection_error", True, text)
+    if isinstance(exc, OSError) and exc.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH):
+        return NetworkFault("network_unreachable", NETWORK_UNAVAILABLE, True, text)
     if isinstance(exc, httpx.ConnectTimeout):
         return NetworkFault("connect_timeout", "connect_timeout", True, text)
     if isinstance(exc, httpx.ReadTimeout):
@@ -361,7 +394,7 @@ def classify_exception(exc: BaseException) -> NetworkFault:
         return NetworkFault("pool_timeout", "pool_timeout", True, text)
     if isinstance(exc, httpx.ConnectError):
         if _caused_by(exc, (socket.gaierror,)) or _looks_like_dns(str(exc)):
-            return NetworkFault("dns_failure", "dns_failure", False, text)
+            return NetworkFault("dns_failure", "dns_failure", True, text)
         lowered = str(exc).lower()
         if (
             _caused_by(exc, (ssl.SSLError,))
@@ -450,19 +483,31 @@ def backoff_delay(
 
 
 class NetworkGuard:
-    """Run-level outage breaker.
+    """Run-level outage breaker with a bounded, recoverable outage budget.
 
     Counts consecutive *network* faults (DNS, connect timeout, unreachable).
-    The breaker only trips when failures span at least ``min_hosts`` distinct
-    targets (registrable domains, when the caller groups them that way) within
-    the window: a single slow or unreachable host is a *host* problem, handled
-    by per-host backoff/quarantine, not a global outage. Requiring several
-    distinct hosts keeps a genuine link-down (which fails on every host) a fast
-    stage abort while one dead host no longer aborts the whole run.
+    The breaker only enters the outage state when failures span at least
+    ``min_hosts`` distinct targets (registrable domains, when the caller groups
+    them that way) within the window: a single slow or unreachable host is a
+    *host* problem, handled by per-host backoff/quarantine, not a global outage.
+    Requiring several distinct hosts keeps a genuine link-down (which fails on
+    every host) distinct from one dead host.
 
-    A successful response clears the streak, so one flaky host cannot abort a
-    run while other hosts still answer. ``min_hosts=1`` restores the historical
-    single-host behaviour (the LLM router's one-endpoint case).
+    Once in outage the guard is a state machine, not an immediate abort:
+
+    * **outage** - :meth:`check` sleeps until the next probe (exponential
+      backoff with jitter, capped at ``max_probe_interval_s``) and then lets one
+      fetch through. A failed probe schedules the next one; a successful fetch
+      (:meth:`record_success`, called on any HTTP answer) closes the outage and
+      resets the streak, so a flapping link resumes work instead of aborting.
+    * **aborted** - ``outage_budget_s`` elapsed with no success.
+      :meth:`check` raises :class:`NetworkUnavailable`: the stage stops
+      honestly instead of failing every remaining item.
+
+    ``outage_budget_s=0`` restores the historical abort-on-trip behaviour
+    (used by the single-endpoint LLM router). The fetch ladder builds its
+    guard from the registry (``config/acquire.yaml``), so the crawl's outage
+    budget is configuration, not a code constant.
     """
 
     def __init__(
@@ -471,30 +516,98 @@ class NetworkGuard:
         threshold: int = 3,
         min_hosts: int = 1,
         window_s: float = 120.0,
+        outage_budget_s: float = 0.0,
+        probe_interval_s: float = 30.0,
+        max_probe_interval_s: float = 300.0,
         clock: Callable[[], float] = time.monotonic,
+        sleeper: Callable[[float], None] = time.sleep,
+        rng: Callable[[], float] = random.random,
     ) -> None:
         self.threshold = max(1, threshold)
         self.min_hosts = max(1, min_hosts)
         self.window_s = window_s
+        self.outage_budget_s = max(0.0, float(outage_budget_s))
+        self.probe_interval_s = max(0.001, float(probe_interval_s))
+        self.max_probe_interval_s = max(self.probe_interval_s, float(max_probe_interval_s))
         self._clock = clock
+        self._sleeper = sleeper
+        self._rng = rng
         self._events: list[tuple[float, str, str]] = []
+        #: The breaker has detected an outage (still true while probing).
         self.tripped = False
         self.reason: str | None = None
+        self._outage = False
+        self._aborted = False
+        self._outage_started_at: float | None = None
+        self._next_probe_at = 0.0
+        self._probes = 0
+        self._recoveries = 0
 
     def check(self) -> None:
-        if self.tripped:
+        """Let one probe through, or raise once the outage budget is spent.
+
+        In the outage state this call *is* the probe gate: it sleeps until the
+        next scheduled probe (never past the remaining budget) and returns so
+        the caller can attempt one fetch. Any success resets the guard.
+        """
+        if self._aborted:
             raise NetworkUnavailable(
                 self.reason or "the network is unavailable; aborting instead of retrying every item"
             )
+        if not self._outage:
+            return
+        started = self._outage_started_at if self._outage_started_at is not None else self._clock()
+        now = self._clock()
+        remaining = self.outage_budget_s - (now - started)
+        if remaining <= 0:
+            self._abort(now)
+        wait = self._next_probe_at - now
+        if wait > 0:
+            self._sleeper(min(wait, remaining))
+            now = self._clock()
+            if self.outage_budget_s - (now - started) <= 0:
+                self._abort(now)
+
+    def raise_if_exhausted(self) -> None:
+        """Abort only when the outage budget is spent; never sleeps.
+
+        Used on the final attempt of a request: a failed item still reports its
+        own transport error, while an already-spent budget stops the stage.
+        """
+        if self._aborted:
+            raise NetworkUnavailable(
+                self.reason or "the network is unavailable; aborting instead of retrying every item"
+            )
+        if self._outage and self._outage_started_at is not None:
+            now = self._clock()
+            if self.outage_budget_s - (now - self._outage_started_at) <= 0:
+                self._abort(now)
 
     def record_success(self) -> None:
-        if not self.tripped:
-            self._events.clear()
+        """Any answered fetch proves the link is up: close the outage."""
+        if self._aborted:
+            return
+        self._events.clear()
+        if not self._outage:
+            return
+        elapsed = self._clock() - (self._outage_started_at or self._clock())
+        self._recoveries += 1
+        self._outage = False
+        self._outage_started_at = None
+        self._next_probe_at = 0.0
+        self._probes = 0
+        self.tripped = False
+        self.reason = None
+        logger.info("network recovered after %.1fs of outage; resuming", elapsed)
 
     def record_failure(self, target: str, fault: NetworkFault) -> None:
-        if fault.kind not in OUTAGE_KINDS:
+        if self._aborted or fault.kind not in OUTAGE_KINDS:
             return
         now = self._clock()
+        if self._outage:
+            # A failed probe: keep backing off, the budget gates the abort.
+            self._schedule_probe(now)
+            return
         self._events = [event for event in self._events if now - event[0] <= self.window_s]
         self._events.append((now, target, fault.kind))
         if len(self._events) < self.threshold:
@@ -505,40 +618,91 @@ class NetworkGuard:
         if len(hosts) < self.min_hosts:
             return
         kinds = sorted({kind for _, _, kind in self._events})
-        self.tripped = True
         self.reason = (
             f"{self.threshold} consecutive transport failures ({', '.join(kinds)}) "
             f"across {len(hosts)} distinct domains ({', '.join(hosts[:5])}). "
-            "The network is down; aborting this stage "
-            "instead of failing every remaining item. Retry the run when the link is back."
+            "The network looks down; backing off and probing for up to "
+            f"{self.outage_budget_s:g}s before aborting this stage."
         )
+        self.tripped = True
+        self._outage = True
+        self._outage_started_at = now
+        self._probes = 0
+        logger.warning("network outage detected: %s", self.reason)
+        self._schedule_probe(now)
+
+    def _schedule_probe(self, now: float) -> None:
+        """Exponential probe spacing with equal jitter (never a hammer)."""
+        ceiling = min(self.max_probe_interval_s, self.probe_interval_s * (2**self._probes))
+        self._probes += 1
+        delay = ceiling * (0.5 + 0.5 * self._rng())
+        self._next_probe_at = now + delay
+
+    def _abort(self, now: float) -> None:
+        elapsed = now - (self._outage_started_at if self._outage_started_at is not None else now)
+        self._aborted = True
+        self._outage = False
+        self.tripped = True
+        base = self.reason or "the network is unavailable"
+        self.reason = (
+            f"{base} No successful fetch in {elapsed:.0f}s "
+            f"(budget {self.outage_budget_s:g}s); aborting this stage."
+        )
+        raise NetworkUnavailable(self.reason)
 
     def reset(self) -> None:
         self._events.clear()
         self.tripped = False
         self.reason = None
+        self._outage = False
+        self._aborted = False
+        self._outage_started_at = None
+        self._next_probe_at = 0.0
+        self._probes = 0
 
     def state(self) -> dict[str, Any]:
+        now = self._clock()
+        started = self._outage_started_at
         return {
             "tripped": self.tripped,
+            "aborted": self._aborted,
+            "outage": self._outage,
+            "outage_elapsed_s": (now - started) if (self._outage and started is not None) else 0.0,
+            "outage_budget_s": self.outage_budget_s,
+            "next_probe_in_s": max(0.0, self._next_probe_at - now) if self._outage else 0.0,
+            "probes": self._probes,
+            "recoveries": self._recoveries,
             "failures": len(self._events),
             "distinct_hosts": len({target for _, target, _ in self._events}),
             "reason": self.reason,
         }
 
 
-def build_guard(policy: FetchPolicy | None = None) -> NetworkGuard:
+def build_guard(
+    policy: FetchPolicy | None = None,
+    *,
+    clock: Callable[[], float] = time.monotonic,
+    sleeper: Callable[[float], None] = time.sleep,
+    rng: Callable[[], float] = random.random,
+) -> NetworkGuard:
     """Build the run-level outage breaker from the registry fetch policy.
 
     The fetch ladder shares one guard across every tier; the LLM router keeps
-    its own single-endpoint guard (``min_hosts=1``). All thresholds are
-    registry data (``config/acquire.yaml`` ``web_politeness.fetch.outage``).
+    its own single-endpoint guard (``min_hosts=1``, no outage budget). All
+    thresholds are registry data (``config/acquire.yaml``
+    ``web_politeness.fetch.outage``).
     """
     resolved = policy or get_fetch_policy()
     return NetworkGuard(
         threshold=resolved.outage_threshold,
         min_hosts=resolved.outage_min_hosts,
         window_s=resolved.outage_window_s,
+        outage_budget_s=resolved.outage_budget_s,
+        probe_interval_s=resolved.outage_probe_interval_s,
+        max_probe_interval_s=resolved.outage_probe_max_interval_s,
+        clock=clock,
+        sleeper=sleeper,
+        rng=rng,
     )
 
 
@@ -635,18 +799,24 @@ def request_with_retries(
             fault = classify_exception(exc)
             if guard is not None:
                 guard.record_failure(target, fault)
-                guard.check()
             if not fault.retryable or attempt >= attempts:
+                if guard is not None:
+                    guard.raise_if_exhausted()
                 raise
+            if guard is not None:
+                guard.check()
             sleep(backoff_delay(attempt, retry=retry, rng=rng))
             continue
         except OSError as exc:  # a socket error that escaped httpx
             fault = classify_exception(exc)
             if guard is not None:
                 guard.record_failure(target, fault)
-                guard.check()
             if not fault.retryable or attempt >= attempts:
+                if guard is not None:
+                    guard.raise_if_exhausted()
                 raise
+            if guard is not None:
+                guard.check()
             sleep(backoff_delay(attempt, retry=retry, rng=rng))
             continue
 

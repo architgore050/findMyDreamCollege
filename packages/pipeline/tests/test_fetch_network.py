@@ -32,6 +32,7 @@ from fmd.net.policy import (
     NetworkUnavailable,
     RetryPolicy,
     Timeouts,
+    backoff_delay,
     build_guard,
     classify_browser_error,
     classify_exception,
@@ -111,7 +112,9 @@ def test_classification_taxonomy() -> None:
     dns = httpx.ConnectError("Name or service not known", request=request)
     dns.__cause__ = socket.gaierror(-2, "Name or service not known")
     assert classify_exception(dns).kind == "dns_failure"
-    assert classify_exception(dns).retryable is False
+    # DNS is a transport fault like any other: a link that disappears and comes
+    # back is retried (bounded, spaced by the outage guard), never hammered.
+    assert classify_exception(dns).retryable is True
 
     assert classify_exception(httpx.ConnectTimeout("x", request=request)).kind == (
         "connect_timeout"
@@ -134,13 +137,15 @@ def test_classification_taxonomy() -> None:
     )
 
 
-def test_dns_failure_fails_fast_without_retry() -> None:
+def test_dns_failure_is_retried_but_bounded() -> None:
     sleeper = RecordingSleeper()
     tier = HttpxFetcher(
         transport=httpx.MockTransport(_dns_handler),
         retry=RetryPolicy(max_attempts=3),
         sleeper=sleeper,
-        guard=NetworkGuard(threshold=3),
+        # A high threshold keeps the outage guard out of this assertion: we are
+        # testing the per-request retry budget, not the breaker.
+        guard=NetworkGuard(threshold=99),
     )
     calls = {"n": 0}
 
@@ -156,8 +161,9 @@ def test_dns_failure_fails_fast_without_retry() -> None:
     with pytest.raises(httpx.ConnectError):
         tier.fetch(FetchRequest(url="https://college.ac.in/page"))
 
-    assert calls["n"] == 1, "a DNS failure must not be retried"
-    assert sleeper.delays == []
+    assert calls["n"] == 3, "DNS is retried, but only within the bounded budget"
+    assert len(sleeper.delays) == 2
+    assert sleeper.total < 5.0, "backoff must stay bounded"
     tier.close()
 
 
@@ -442,6 +448,205 @@ def test_success_resets_the_outage_streak() -> None:
     guard.record_failure("a.example", fault)
     guard.record_failure("b.example", fault)
     assert guard.state()["tripped"] is False  # only 2 events since the reset
+
+
+# ------------------------------------------------- outage state machine (budget)
+
+
+def _dns_fault() -> NetworkFault:
+    return NetworkFault("dns_failure", "dns_failure", True, "name or service not known")
+
+
+def _outage_guard(clock: Clock, **overrides) -> NetworkGuard:
+    options = {
+        "threshold": 2,
+        "min_hosts": 2,
+        "outage_budget_s": 600.0,
+        "probe_interval_s": 30.0,
+        "max_probe_interval_s": 300.0,
+        "clock": clock.monotonic,
+        "sleeper": clock.advance,
+        "rng": lambda: 1.0,
+    }
+    options.update(overrides)
+    return NetworkGuard(**options)
+
+
+def test_transient_outage_recovers_and_resets_the_budget() -> None:
+    """The link disappears, then comes back: back off, probe, resume."""
+    clock = Clock()
+    guard = _outage_guard(clock)
+    guard.record_failure("a.example", _dns_fault())
+    guard.record_failure("b.example", _dns_fault())
+    assert guard.state()["outage"] is True
+    assert guard.state()["tripped"] is True
+
+    # check() waits for the first probe instead of aborting: budget is 600 s.
+    guard.check()
+    assert 0 < clock.monotonic() <= 30.0
+
+    # The probe got an answer -> outage closed, counters reset, work resumes.
+    guard.record_success()
+    assert guard.state()["tripped"] is False
+    assert guard.state()["outage"] is False
+    assert guard.state()["recoveries"] == 1
+    guard.check()  # no wait, no raise
+
+
+def test_transient_dns_outage_recovers_within_budget() -> None:
+    """One request survives a link that disappears for two attempts."""
+    clock = Clock()
+    guard = _outage_guard(
+        clock, threshold=2, min_hosts=1, probe_interval_s=10.0
+    )
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            exc = httpx.ConnectError("Name or service not known", request=request)
+            exc.__cause__ = socket.gaierror(-2, "Name or service not known")
+            raise exc
+        return httpx.Response(200, content=b"ok")
+
+    client = make_client(transport=httpx.MockTransport(handler))
+    try:
+        response = request_with_retries(
+            client,
+            "GET",
+            "https://a.example/",
+            retry=RetryPolicy(max_attempts=3),
+            guard=guard,
+            sleep=lambda seconds: clock.advance(seconds),
+        )
+    finally:
+        client.close()
+
+    assert response.status_code == 200
+    assert calls["n"] == 3
+    assert guard.state()["recoveries"] == 1
+    assert guard.state()["tripped"] is False
+
+
+def test_sustained_outage_aborts_after_the_budget() -> None:
+    clock = Clock()
+    guard = _outage_guard(
+        clock, outage_budget_s=100.0, probe_interval_s=10.0, max_probe_interval_s=40.0
+    )
+    guard.record_failure("a.example", _dns_fault())
+    guard.record_failure("b.example", _dns_fault())
+
+    with pytest.raises(NetworkUnavailable) as excinfo:
+        while True:
+            guard.check()  # sleeps the probe backoff (advances the clock)
+            guard.record_failure("a.example", _dns_fault())
+
+    assert "budget" in str(excinfo.value)
+    assert clock.monotonic() == pytest.approx(100.0, abs=0.001), "never past the budget"
+    assert guard.state()["aborted"] is True
+    # Once aborted, every further check raises without touching the network.
+    with pytest.raises(NetworkUnavailable):
+        guard.check()
+
+
+def test_probe_backoff_grows_exponentially_and_caps() -> None:
+    clock = Clock()
+    guard = _outage_guard(
+        clock, outage_budget_s=10_000.0, probe_interval_s=10.0, max_probe_interval_s=40.0
+    )
+    guard.record_failure("a.example", _dns_fault())
+    guard.record_failure("b.example", _dns_fault())
+
+    waits: list[float] = []
+    for _ in range(5):
+        before = clock.monotonic()
+        guard.check()
+        waits.append(clock.monotonic() - before)
+        guard.record_failure("a.example", _dns_fault())
+
+    assert waits == [10.0, 20.0, 40.0, 40.0, 40.0]
+
+
+def test_http_404_is_not_a_network_outage() -> None:
+    guard = NetworkGuard(threshold=1, min_hosts=1)
+    client = make_client(transport=httpx.MockTransport(lambda request: httpx.Response(404)))
+    try:
+        response = request_with_retries(client, "GET", "https://a.example/missing", guard=guard)
+    finally:
+        client.close()
+
+    assert response.status_code == 404
+    assert guard.state()["failures"] == 0
+    assert guard.state()["outage"] is False
+    # An explicit HTTP fault record is ignored by the outage counter too.
+    guard.record_failure("a.example", NetworkFault("not_found", "not_found", False, "HTTP 404"))
+    assert guard.state()["failures"] == 0
+    assert guard.state()["tripped"] is False
+
+
+def test_read_timeout_is_not_a_global_outage() -> None:
+    """A slow server is a host/request problem, not a dead link."""
+    guard = NetworkGuard(threshold=1, min_hosts=1)
+    fault = NetworkFault("read_timeout", "read_timeout", True, "read timed out")
+    for _ in range(5):
+        guard.record_failure("a.example", fault)
+    assert guard.state()["tripped"] is False
+    guard.check()  # still armed, not tripped
+
+
+def test_tls_certificate_error_is_not_retried() -> None:
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        raise httpx.ConnectError("certificate verify failed", request=request)
+
+    client = make_client(transport=httpx.MockTransport(handler))
+    try:
+        with pytest.raises(httpx.ConnectError):
+            request_with_retries(
+                client,
+                "GET",
+                "https://a.example/",
+                retry=RetryPolicy(max_attempts=3),
+                sleep=lambda _seconds: None,
+            )
+    finally:
+        client.close()
+
+    assert calls["n"] == 1, "a bad certificate does not improve by asking again"
+
+
+def test_backoff_is_bounded_and_jittered() -> None:
+    retry = RetryPolicy(max_attempts=10, base_delay=0.5, max_delay=30.0)
+    for attempt in range(1, 20):
+        for rng in (lambda: 0.0, lambda: 1.0):
+            assert 0.0 <= backoff_delay(attempt, retry=retry, rng=rng) <= 30.0
+    assert backoff_delay(1, retry=retry, rng=lambda: 1.0) == 0.5
+    assert backoff_delay(2, retry=retry, rng=lambda: 1.0) == 1.0
+    assert backoff_delay(20, retry=retry, rng=lambda: 1.0) == 30.0
+
+
+def test_outage_budget_is_registry_driven() -> None:
+    policy = fetch_policy_from_mapping(
+        {
+            "outage": {
+                "budget_s": 900,
+                "probe_interval_s": 15,
+                "probe_max_interval_s": 120,
+            }
+        }
+    )
+    guard = build_guard(policy)
+    assert guard.outage_budget_s == 900.0
+    assert guard.probe_interval_s == 15.0
+    assert guard.max_probe_interval_s == 120.0
+    # Absent block: the documented default budget, never an unbounded wait.
+    default_guard = build_guard(fetch_policy_from_mapping({}))
+    assert default_guard.outage_budget_s == 600.0
+    assert default_guard.probe_interval_s == 30.0
+    # 0 is meaningful: abort as soon as the outage is detected.
+    assert fetch_policy_from_mapping({"outage": {"budget_s": 0}}).outage_budget_s == 0.0
 
 
 def test_single_slow_host_does_not_abort_the_ladder() -> None:
