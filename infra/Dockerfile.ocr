@@ -5,10 +5,10 @@
 #   vision (default)  python:3.12-slim, no CUDA. Serves Qwen3-VL by calling the
 #                     vLLM process on the host over HTTP. vLLM is where the
 #                     sm_120 (Blackwell) kernels live; this container has none.
-#   paddle            nvidia/cuda base + paddlepaddle-gpu, which tops out at
-#                     sm_90. On an RTX 5080 that is "no kernel image is available
-#                     for execution on the device"; the compose service pins
-#                     FMD_OCR_DEVICE=cpu instead of pretending GPU OCR ran.
+#   paddle            nvidia/cuda base + paddlepaddle-gpu from Paddle's cu129
+#                     index (SM120-capable 3.2.1) + paddleocr 3.8. The VLM is
+#                     served by vLLM on the host; the local Paddle pipeline runs
+#                     layout detection on the GPU. No CPU path.
 #
 # NO WEIGHTS ARE DOWNLOADED HERE. The image holds Python, pdfium and server.py
 # only. Host weights live under $MODEL_DIR and are bind-mounted read-only at

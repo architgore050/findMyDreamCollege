@@ -771,7 +771,7 @@ changes. Table structure stays Docling/TableFormer (T1); it is not OCR's job.
 |---|---|---|
 | `rapidocr` (default) | in-process (pipeline venv) | T2 engine of record, CPU default |
 | `qwen3vl` | `/extract` service on `FMD_T2_URL` | Devanagari fallback + selectable backend; never default, never removed, never silent |
-| `paddleocr` | `/extract` service, CPU-only on sm_120 | alternate full pipeline (T2b) |
+| `paddleocr` | `/extract` service: Paddle layout on CUDA + vLLM VLM | alternate full pipeline (T2b) |
 
 Device policy is **measured, not assumed**: with llama-server resident
 (14.4 GiB) only ~688 MiB VRAM is free; onnxruntime CUDA needs ~1.5–2 GiB and
@@ -964,7 +964,7 @@ for a single page) →
 | `backend_unknown` / `model_unset` | `backends.<tier>.service.backend` or `served_name` absent |
 | `vision_unavailable` | vLLM is not answering at `FMD_OCR_VLLM_URL` — start it, or pull the weights |
 | `model_not_served` | a model is up but not the configured one (e.g. the 9B text model on 8001) |
-| `engine_not_installed` / `engine_start_failed` | PaddleOCR-VL import/CUDA failure (CPU is the fix on sm_120) |
+| `engine_not_installed` / `engine_start_failed` / `cuda_required` | PaddleOCR-VL import or CUDA failure; fix the CUDA stack, there is no CPU fallback |
 
 `POST /extract` answers **503 with the same `vision_unavailable: ...` reason**
 when the engine is down, and **503 `empty_result: ...`** when a non-blank page
@@ -991,22 +991,37 @@ stays in the response body and in `/health`. Putting the label into the note nee
 a one-line change in `_ocr_tier` (read the JSON `detail` when `status >= 400`); it
 is an acquire-workstream change, not a service change.
 
-### 3.7 T2b: PaddleOCR-VL, the retained alternative engine
+### 3.7 T2b: PaddleOCR-VL-1.8, the alternate engine on GPU
 
-PaddleOCR-VL is not deleted; it is selected by config, not by editing code:
+PaddleOCR-VL-1.8 is selected by config, not by editing code. It has no CPU
+path (invariant 11): the VLM is served by vLLM and the Paddle layout pipeline
+runs on CUDA.
 
 ```bash
-scripts/serve_ocr.sh paddle-start     # compose --profile ocr-paddle, port 8111
-curl -s localhost:8111/health         # engine: paddleocr, device: cpu
+scripts/serve_ocr.sh paddle-vision-start   # vLLM serves PaddleOCR-VL-1.8 on :8118
+scripts/serve_ocr.sh paddle-start          # compose --profile ocr-paddle, port 8111
+curl -s localhost:8111/health              # engine: paddleocr, model: PaddleOCR-VL-1.8-0.9B
 export FMD_T2B_URL=http://localhost:8111   # the tier's env var (acquire.yaml)
 ```
 
+The host vLLM must support the `PaddleOCRVLForConditionalGeneration`
+architecture (verified in `~/.venvs/fmd-vllm`: vLLM 0.33.0, torch 2.14.0+cu130
+with sm_120 in its arch list; PaddleOCR documents vLLM 0.19.0 for 1.8).
+`config/acquire.yaml:backends.T2b.service` pins the served name
+(`PaddleOCR-VL-1.8-0.9B`), the weight directory (`PaddleOCR-VL-1.8`) and
+`device: cuda`; `infra/ocr/server.py` refuses anything but CUDA and passes
+`vl_rec_backend="vllm-server"` to `PaddleOCRVL`.
+
 Compose service `ocr-paddle` builds `infra/ocr/requirements.txt`
-(paddlepaddle-gpu 2.6.2, paddleocr 3.7.0) on a CUDA 12.9 base but runs with
-`FMD_OCR_DEVICE=cpu`, because Paddle's GPU kernels stop at sm_90. Expect **seconds
-per page**, not milliseconds. It is a second opinion for pages where Qwen3-VL
-fails the Indic self-check, not the bulk path. Selecting it for T2 instead is
+(paddlepaddle-gpu 3.2.1 from Paddle's cu129 index, `paddleocr[doc-parser]`
+3.8.0) on a CUDA 12.9 base, reserves the GPU and runs with
+`FMD_OCR_DEVICE=cuda`. It is a second opinion for pages where Qwen3-VL fails
+the Indic self-check, not the bulk path. Selecting it for T2 instead is
 `FMD_OCR_BACKEND=paddleocr` on the `ocr` service.
+
+This is a GPU operation only: without a CUDA device the service reports
+`cuda_required`/`cuda_unavailable` and `/extract` answers 503. It never falls
+back to CPU.
 
 ### 3.8 Measurement, decision rule, and what shipping requires
 
@@ -1048,7 +1063,7 @@ engine + engine_version + model_ids on every scanned claim.
 
 | Symptom | Meaning | Action |
 |---|---|---|
-| `no kernel image is available for execution on the device` | wheel built for ≤ sm_90 (Paddle, or an old torch) | text model: use vLLM ≥ 0.19 (resolves cu130 torch, sm_120 present). Paddle OCR: no Blackwell kernel — serve T2 with Qwen3-VL (§3.1) and run Paddle as T2b on CPU |
+| `no kernel image is available for execution on the device` | wheel built for ≤ sm_90 (Paddle, or an old torch) | text model: use vLLM ≥ 0.19 (resolves cu130 torch, sm_120 present). Paddle OCR: install paddlepaddle-gpu from Paddle's cu129 index (§3.7); no CPU fallback |
 | `CUDA out of memory` at startup | `--gpu-memory-utilization 0.90` + desktop compositor on 16 GB | drop to `0.80`, then lower `FMD_MAX_MODEL_LEN` to 16384; record the change, 32k is the cost model's assumption |
 | `xgrammar` grammar/architecture error | constrained decoding does not cover the Qwen3.5 hybrid architecture | set `providers.local.supports_guided_json: false`; the router then degrades to JSON-instruct + schema validation. Report the degraded schema-valid rate separately — it is a different candidate |
 | repetition loop in raw `curl` output | decoding, not acquisition | confirm `enable_thinking: false` in `--default-chat-template-kwargs`, temperature 0, no repetition penalty. The pipeline's own guard (`fmd/acquire/guards.py`) routes loops to T3 |
@@ -1083,7 +1098,7 @@ reported, not tuned away.
 | Qwen3-VL-8B weights on this host | **absent** (only the text models are cached) | `ls ~/models` |
 | OCR service with no weights | `/health` → `unavailable` + `vision_unavailable: ...`; `/extract` → 503 with the same reason | `uvicorn server:app` on :8199, `curl /health`, then the fixture through `/extract` |
 | OCR blocks/pages through Qwen3-VL | **unverified** — needs the 10.6 GB download | §3.4 over the committed fixture |
-| PaddleOCR-VL on GPU here | not attempted; wheels ≤ sm_90, CPU is the supported path | §3.7 |
+| PaddleOCR-VL on GPU here | not run in this pass; vLLM + SM120 is the documented path, runtime check is an operator step | §3.7 |
 
 Do not copy the doc-10 §6 cost model's "8 pages/min" into a report until the
 unverified rows above are filled; they are the same unverified assumption. The
@@ -1228,11 +1243,6 @@ python -m fmd.cli acquire --device cuda --pages 300      # convert + cache, zero
 scripts/serve_local.sh start
 python -m fmd.cli extract --from-cache --limit 50        # zero Docling on this path
 scripts/serve_local.sh stop
-
-# Degraded mode: FMD_SERVER_CONTROL=off (or no server_script) falls back to
-# CPU acquisition + inline extraction and records server_control=degraded in
-# the summary — the run still happens, honestly labelled.
-FMD_SERVER_CONTROL=off python -m fmd.cli extract --batched --limit 20
 ```
 
 Exit codes: the run is non-zero only when nothing was extractable (or an
@@ -1278,11 +1288,11 @@ lifecycle is now a reusable phase manager, and the phases are **automatic**:
 * **`fmd acquire --phased`** — default on (`acquire.yaml:batch.phased_acquire`):
   the conversion pass runs inside an automatic stop-convert-restart window
   (still **zero LLM calls**), and the summary records
-  `phased/phase_control/phase_reason`. Without server control
-  (`FMD_SERVER_CONTROL=off`, no script) or on a starved card it degrades to
-  CPU with the reason in the summary — a run never fails purely for missing
-  GPU control. `--device auto` picks CUDA when a GPU with enough free VRAM is
-  visible, else CPU. **No manual server stop/start:**
+  `phased/phase_control/phase_reason`. Without server control (no script) or
+  on a starved card the window fails hard with the measured reason
+  (invariant 11) — it never degrades to CPU; `--device cpu` is the only CPU
+  path. `--device auto` picks CUDA when a controller exists and the GPU has
+  enough free VRAM, else raises. **No manual server stop/start:**
   `fmd acquire --limit 500` alone phases the whole backlog; a phased acquire
   leaves the model server running and `/health`-ready, so the next
   `fmd extract` (or worker tick) consumes the parses immediately. A
@@ -1337,10 +1347,11 @@ uv run python -m fmd.cli extract --batched --limit 500  # per cycle: stop -> acq
 uv run python -m fmd.cli metrics summary --run-id <id>  # "what was the bottleneck?"
 ```
 
-Still true: `FMD_SERVER_CONTROL=off` is the operator's switch for a strictly
-CPU run, `keep_server` is the only exit path that leaves the server up during
-a batched run, and the GPU path is validated only through fakes in CI — the
-operator runs the real pass (LQ-4).
+Still true: an explicit `--device cpu` is the operator's way to run strictly on
+CPU (the `FMD_SERVER_CONTROL=off` switch no longer exists), `keep_server` is
+the only exit path that leaves the server up during a batched run, and the GPU
+path is validated only through fakes in CI — the operator runs the real pass
+(LQ-4).
 
 ### 6.3 Whole-run orchestration and observability (doc 21, 2026-11-30)
 
@@ -1441,29 +1452,31 @@ the default converter under `HF_HUB_OFFLINE=1` took **7.6 s** to surface the
 Hugging Face cache error. The guard exists so the first number is the normal
 offline behaviour.
 
-**CPU T1 baseline (measured 2026-11-17):** the 11-page RUHS Ph.D. research-centre
-guidelines/fee PDF (19,036 characters, 7 detected tables) ran T1 with
-`device=cpu` in **47.9 s = 0.23 pages/s**, while `llama-server` stayed resident
-at 64k. That is the intended split. `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`
-is set automatically only on the CUDA path; it cannot help CPU and is not a
-substitute for stopping the other GPU consumer.
+**CPU T1 baseline (measured 2026-11-17, historical):** the 11-page RUHS Ph.D.
+research-centre guidelines/fee PDF (19,036 characters, 7 detected tables) ran
+T1 with `device=cpu` in **47.9 s = 0.23 pages/s**, while `llama-server` stayed
+resident at 64k. CPU conversion is no longer an allowed path (invariant 11):
+T1 runs on CUDA inside the GPU window, and a starved card is a named failure.
+`PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` is set on the CUDA path.
 
-## 8. Embeddings — bge-m3 on CPU (2026-11-18)
+## 8. Embeddings — bge-m3 on CUDA (2026-11-18 decision, superseded by invariant 11)
 
-Decision: **doc 10 §12**. The `embed` profile used to point at `local`
-(:8010) — the 26B chat server, which does not serve `/v1/embeddings` — so ER
-name matching and insight diversity silently ran on lexical heuristics. They
-now run on **bge-m3 in-process on CPU** (`FMD_EMBED_PROVIDER=cpu`, the
-default), costing **0 MiB VRAM** and leaving the one-GPU-tenant rule intact.
-An OpenAI-compatible `POST {FMD_EMBED_URL}/embeddings` backend
-(`FMD_EMBED_PROVIDER=embed_openai`, provider entry `embed_openai`) and the
-offline `mock` backend are env switches, never code changes.
+Decision: **doc 10 §12**, device superseded by invariant 11. The `embed`
+profile used to point at `local` (:8010) — the 26B chat server, which does not
+serve `/v1/embeddings` — so ER name matching and insight diversity silently
+ran on lexical heuristics. They now run on **bge-m3 in-process via
+sentence-transformers on CUDA** (`FMD_EMBED_PROVIDER=sentence_transformers`,
+the default). There is no CPU device path: `FMD_EMBED_DEVICE=cpu` is refused
+by name, and when VRAM is short the answer is a smaller batch or the GPU
+window, never the CPU. An OpenAI-compatible `POST {FMD_EMBED_URL}/embeddings`
+backend (`FMD_EMBED_PROVIDER=embed_openai`, provider entry `embed_openai`) and
+the offline `mock` backend are env switches, never code changes.
 
 ### 8.1 Cost and footprint
 
 | Item | Value | Class |
 |---|---|---|
-| VRAM for embeddings | **0 MiB** (in-process CPU; the 26B keeps its 1,153 MiB headroom) | structural, not measured |
+| VRAM for embeddings | in-process CUDA, inside the pipeline's GPU window (no separate tenant) | structural, not measured |
 | System RAM, bge-m3 fp32 | ~2.2 GB of 32 GB | estimate [U] |
 | System RAM, bge-m3 int8 (ONNX, if later needed) | ~1.1 GB | estimate [U] |
 | Weights on disk (`~/.cache/huggingface`, bge-m3) | ~2.3 GB fp16 | estimate [U] |
@@ -1476,7 +1489,7 @@ cd packages/pipeline
 uv sync --all-extras          # sentence-transformers ships with the `er` extra
 # prefetch the weights once so offline mode (§7) can use them:
 uv run python -c "from sentence_transformers import SentenceTransformer; \
-  SentenceTransformer('BAAI/bge-m3', device='cpu')"
+  SentenceTransformer('BAAI/bge-m3', device='cuda')"
 ```
 
 Offline mode (`FMD_OFFLINE=1` / `HF_HUB_OFFLINE=1`) then loads from the local
@@ -1490,9 +1503,9 @@ on first use. Selection:
 
 ```bash
 # default (no env needed)
-FMD_EMBED_PROVIDER=cpu          FMD_EMBED_MODEL=BAAI/bge-m3
+FMD_EMBED_PROVIDER=sentence_transformers FMD_EMBED_MODEL=BAAI/bge-m3
 # tuning (process env, read by fmd/llm/embeddings.py)
-FMD_EMBED_DEVICE=cpu            # the only supported device for this backend
+FMD_EMBED_DEVICE=cuda           # cuda/cuda:N only; cpu is refused (invariant 11)
 FMD_EMBED_BATCH=32              # texts per encode() batch
 FMD_EMBED_DIM=1024              # must match the model; mismatch is rejected
 # second llama.cpp instance (bge-m3 GGUF, --embedding, port 8011) or hosted:
@@ -1503,9 +1516,9 @@ FMD_EMBED_PROVIDER=mock
 
 **Never point the embed profile at `local`** (:8010): that process serves the
 gemma-4-26B chat GGUF and cannot embed. `models.yaml` says so at the profile.
-A `cpu` provider entry exists in `models.yaml` only because the registry
-loader cross-checks profile→provider; it is not an HTTP endpoint, and the
-doctor prints `in-process (cpu)` rather than a URL for it.
+The `sentence_transformers` provider entry exists in `models.yaml` only
+because the registry loader cross-checks profile→provider; it is not an HTTP
+endpoint, and the doctor prints `in-process (cuda)` rather than a URL for it.
 
 ### 8.4 Verify (copy-paste)
 
@@ -1582,7 +1595,7 @@ such, so a reviewer can tell which evidence produced a shortlist.
 | `--probe` → `embeddings_unavailable ... weights could not be loaded` | weights never prefetched, or offline mode set without a cache | run the §8.2 prefetch once while online |
 | `dimension_mismatch: ... 768, expected 1024` | `FMD_EMBED_MODEL` or `FMD_EMBED_DIM` changed without the other | align `profiles.embed.dim` with the served model; vectors are never truncated |
 | embed row `embed_openai` + `FMD_EMBED_URL is empty` | URL unset | set it (`llama-server --embedding --pooling cls --port 8011` or a hosted endpoint); it is deliberately not defaulted |
-| `vram_delta_mib` far from 0 on the CPU path | something loaded CUDA (torch picked GPU, or another process moved) | check `nvidia-smi`; `FMD_EMBED_DEVICE=cpu` is load-bearing |
+| `vram_delta_mib` far from 0 with the embedder idle | something loaded CUDA (another process moved) | check `nvidia-smi`; embeddings run on CUDA, never on the CPU |
 | hosted endpoint 401/5xx mid-run | key/quota/server | the run records `embeddings_unavailable` with the reason and continues lexically; fix and re-run |
 
 ## Measured: KV budget and context ceiling (2026-11-17, RTX 5080 Laptop 16303 MiB)

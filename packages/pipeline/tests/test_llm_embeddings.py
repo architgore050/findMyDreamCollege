@@ -75,7 +75,7 @@ def _models(**profile_extra: Any) -> ModelsConfig:
     )
 
 
-def test_registry_defaults_to_the_cpu_backend_and_bge_m3(monkeypatch) -> None:
+def test_registry_defaults_to_the_cuda_backend_and_bge_m3(monkeypatch) -> None:
     for var in (
         "FMD_EMBED_PROVIDER",
         "FMD_EMBED_MODEL",
@@ -86,17 +86,35 @@ def test_registry_defaults_to_the_cpu_backend_and_bge_m3(monkeypatch) -> None:
         monkeypatch.delenv(var, raising=False)
     models = load_registry(CONFIG_DIR, env={}).models
     embed = models.profiles["embed"]
-    assert embed.provider == "cpu"
+    assert embed.provider == "sentence_transformers"
     assert embed.model == "BAAI/bge-m3"
     assert embed.dim == 1024
     assert embed.degrade_reason == "embeddings_unavailable"
     assert embed.required is False
     backend = build_embedding_backend(models)
     assert isinstance(backend, SentenceTransformersEmbeddings)
-    assert backend.device == "cpu"
+    assert backend.device == "cuda"
     assert backend.model == "BAAI/bge-m3"
     assert backend.dim == 1024
     assert backend.batch_size == 32
+
+
+def test_cpu_device_is_refused(monkeypatch) -> None:
+    """Invariant 11: there is no CPU device path for the in-process embedder."""
+    monkeypatch.setenv("FMD_EMBED_DEVICE", "cpu")
+    models = load_registry(CONFIG_DIR, env={}).models
+    with pytest.raises(ValueError) as excinfo:
+        build_embedding_backend(models)
+    assert "invariant 11" in str(excinfo.value)
+
+
+def test_cpu_provider_is_refused() -> None:
+    """The old `cpu` selector is not a backend choice any more."""
+    models = _models()
+    models.profiles["embed"].provider = "cpu"
+    with pytest.raises(EmbeddingsUnavailable) as excinfo:
+        build_embedding_backend(models)
+    assert "invariant 11" in str(excinfo.value)
 
 
 def test_provider_is_switchable_by_env_without_code_changes(monkeypatch) -> None:
@@ -353,8 +371,8 @@ class _StubEncoder:
         return np.ones((len(texts), self.dim), dtype=float)
 
 
-def test_cpu_backend_probe_never_loads_weights() -> None:
-    backend = SentenceTransformersEmbeddings(model="BAAI/bge-m3", dim=1024, device="cpu")
+def test_in_process_backend_probe_never_loads_weights() -> None:
+    backend = SentenceTransformersEmbeddings(model="BAAI/bge-m3", dim=1024)
     if SentenceTransformersEmbeddings.available():
         ok, note = backend.probe()
         assert ok is True
@@ -362,7 +380,7 @@ def test_cpu_backend_probe_never_loads_weights() -> None:
         assert backend._encoder is None, "probe must stay a metadata check"
 
 
-def test_cpu_backend_validates_dimension_from_the_encoder(monkeypatch) -> None:
+def test_in_process_backend_validates_dimension_from_the_encoder(monkeypatch) -> None:
     backend = SentenceTransformersEmbeddings(dim=1024, batch_size=8)
     monkeypatch.setattr(backend, "_load", lambda: _StubEncoder(dim=768))
     with pytest.raises(EmbeddingError) as excinfo:
@@ -372,7 +390,7 @@ def test_cpu_backend_validates_dimension_from_the_encoder(monkeypatch) -> None:
     assert "1024" in str(excinfo.value)
 
 
-def test_cpu_backend_returns_positional_vectors(monkeypatch) -> None:
+def test_in_process_backend_returns_positional_vectors(monkeypatch) -> None:
     backend = SentenceTransformersEmbeddings(dim=1024, batch_size=8)
     monkeypatch.setattr(backend, "_load", lambda: _StubEncoder(dim=1024))
     batch = backend.embed(["Alpha Academy", "Beta Institute"])
@@ -382,7 +400,7 @@ def test_cpu_backend_returns_positional_vectors(monkeypatch) -> None:
     assert backend.embed([]).vectors == ()
 
 
-def test_cpu_backend_wraps_weight_load_failure_as_unavailability(monkeypatch) -> None:
+def test_in_process_backend_wraps_weight_load_failure_as_unavailability(monkeypatch) -> None:
     backend = SentenceTransformersEmbeddings(dim=1024)
 
     def boom() -> None:
@@ -404,9 +422,9 @@ def test_doctor_reports_embed_mode_and_blockers() -> None:
     models = load_registry(CONFIG_DIR, env={}).models
     report = doctor_report(models)
     row = next(item for item in report["profiles"] if item["profile"] == "embed")
-    assert row["provider"] == "cpu"
+    assert row["provider"] == "sentence_transformers"
     assert row["mode"] == "embeddings"
-    assert row["embed_backend"] == "cpu"
+    assert row["embed_backend"] == "sentence_transformers"
     assert row["degrade_reason"] == "embeddings_unavailable"
     assert row["required"] is False
 
@@ -424,7 +442,7 @@ def test_doctor_embed_row_is_ping_safe() -> None:
     models = load_registry(CONFIG_DIR, env={}).models
     report = ModelRouter(models).ping()
     row = next(item for item in report if item["profile"] == "embed")
-    assert row["provider"] == "cpu"
+    assert row["provider"] == "sentence_transformers"
     assert row["resolved"] is True
     assert json.dumps(report) != ""  # serialisable; secrets stay out by construction
 

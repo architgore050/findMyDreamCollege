@@ -5,7 +5,7 @@
 #   T0  pdftext           born-digital text layer, per-glyph boxes
 #   T1  Docling           layout + tables on clean scans, item/table-cell boxes
 #   T2  OCR               backend matrix: rapidocr (default) | qwen3vl | paddleocr
-#   T2b PaddleOCR-VL      alternate OCR engine; CPU-only on this sm_120 host
+#   T2b PaddleOCR-VL      alternate OCR engine (GPU: vLLM VLM + Paddle layout)
 #   T3  human queue       anomalies, low confidence; never an automated model
 #
 # T2 backend matrix (W7, 2026-11-19). RapidOCR is the RUNNER, not the model: an
@@ -116,13 +116,13 @@ backends:
     tool: docling
     model: docling
     granularity: span
-    # Device for the RT-DETR layout + TableFormer models. Default `cpu` on
-    # purpose: a local LLM server (llama-server, ~14 GiB at 64k) is normally
-    # resident on the only 16 GB GPU, and a second CUDA consumer OOMs the
-    # acquisition pass. `auto` restores Docling's own detection; `cuda` is an
-    # explicit opt-in for a host with a free card. Override per shell with
-    # FMD_DOCLING_DEVICE (same values) without editing this file.
-    device: ${FMD_DOCLING_DEVICE:-cpu}
+    # Device for the RT-DETR layout + TableFormer models. CUDA only
+    # (invariant 11): cpu/auto are refused with a named failure, never a silent
+    # CPU conversion. The batched runner stops the model server before
+    # converting, so the card is free by construction; when it is still short
+    # of VRAM the answer is a smaller batch, never another device. Override
+    # per shell with FMD_DOCLING_DEVICE (cuda / cuda:N).
+    device: ${FMD_DOCLING_DEVICE:-cuda}
     # CUDA preflight: fail before loading a model when less than this is free.
     # Only consulted when device resolves to cuda/cuda:N; a starved card is a
     # named acquisition failure, never a silent fallback to flat T0 text.
@@ -142,7 +142,7 @@ backends:
     #             Devanagari fallback and an explicit alternate backend;
     #             never the default, never removed, never silently used.
     # paddleocr — PaddleOCR-VL behind the same /extract contract (start the
-    #             service with FMD_OCR_BACKEND=paddleocr; CPU-only on sm_120).
+    #             service with FMD_OCR_BACKEND=paddleocr; GPU only, no CPU path).
     backend: ${FMD_T2_BACKEND:-rapidocr}
     tool: rapidocr
     model: PP-OCRv6-det-small + PP-OCRv5-devanagari-rec (RapidOCR runner)
@@ -151,15 +151,14 @@ backends:
     # on the host, http://ocr:8110 inside compose (infra/docker-compose.yml,
     # profile "ocr"). Unset => TierUnavailable and the page goes to review.
     endpoint_env: FMD_T2_URL
-    # ---- device (MEASURED 2026-11-19, amendment) ---------------------------
-    # Default `cpu`: with llama-server resident (14.4 GiB) only ~688 MiB VRAM
-    # is free; onnxruntime CUDA needs ~1.5–2 GiB and OOMs. Measured CPU rate
-    # 2.33 s/page (25.8 pages/min) => 200 pp ≈ 8 min. `cuda` is opt-in for
-    # batch runs with the LLM server stopped; when free VRAM is below
-    # min_free_vram_gib the CUDA path fails with a recorded
-    # `cuda_unavailable_vram` reason and the run continues on CPU — a device
-    # preference never crashes a run. FMD_OCR_DEVICE overrides per shell.
-    device: ${FMD_OCR_DEVICE:-cpu}
+    # ---- device (invariant 11: CUDA only) ---------------------------------
+    # With llama-server resident the card can be short on VRAM; the answer is
+    # a smaller batch or the automatic GPU window that stops the server, never
+    # a CPU run. A missing CUDA provider, an unprobeable card or free VRAM
+    # below min_free_vram_gib is a hard, recorded acquisition failure. An
+    # explicit `cpu` device is rejected by name. FMD_OCR_DEVICE (cuda / cuda:N)
+    # overrides per shell.
+    device: ${FMD_OCR_DEVICE:-cuda}
     # CUDA floor (GiB): onnxruntime CUDA EP needs ~1.5–2 GiB for these graphs.
     min_free_vram_gib: 2.0
     # ---- budgets (D18: bounded, visible, no partial claims) ----------------
@@ -241,17 +240,24 @@ backends:
       timeout_s: 120
   T2b:
     tool: paddleocr-vl
-    model: PaddleOCR-VL-1.6
+    model: PaddleOCR-VL-1.8
     granularity: block
-    # Same /extract contract, different engine. PaddlePaddle's GPU wheels stop at
-    # sm_90, so on this sm_120 host this service is CPU-only: correct but slow.
+    # Same /extract contract, different engine. The VLM is PaddleOCR-VL-1.8
+    # served by vLLM on the host (OpenAI-compatible, port 8118); the PaddleOCR
+    # pipeline in this service runs layout detection + post-processing on the
+    # GPU. There is NO CPU path (invariant 11): a host without CUDA is a named
+    # failure, never a slow success.
     # FMD_T2B_URL=http://localhost:8111 (host) — no service starts by default;
     # enable it with `docker compose --profile ocr-paddle up -d ocr-paddle`.
     endpoint_env: FMD_T2B_URL
     service:
       backend: paddleocr
-      served_name: PaddleOCR-VL-1.6
-      device: cpu
+      # Must match the vLLM server's --served-model-name.
+      served_name: PaddleOCR-VL-1.8-0.9B
+      # Directory name under $FMD_MODEL_DIR, never a Hub id at serve time.
+      hub_id: PaddleOCR-VL-1.8
+      vllm_url: http://host.docker.internal:8118/v1
+      device: cuda
       dpi: 200
       max_pages: 40
       max_side_px: 2400
@@ -320,11 +326,9 @@ batch:
   # Server-control script with the start|stop|status|probe contract
   # (scripts/serve_local.sh). Relative paths resolve against the repository
   # root. A configured script that is missing/unresolvable on the host is a
-  # visible failure that halts the GPU path (invariant 11) — never a silent
-  # CPU degrade. FMD_SERVER_CONTROL=off is the only legitimate opt-in to
-  # degraded mode: CPU acquisition + inline extraction, recorded in the run
-  # summary as server_control=degraded — the run still happens, honestly
-  # labelled.
+  # visible failure that halts the GPU path (invariant 11) - never a silent
+  # CPU degrade. There is no off switch: FMD_SERVER_CONTROL was removed and
+  # setting it is a hard error; a GPU phase without a controller fails.
   server_script: scripts/serve_local.sh
   # Never leave the model server running on any exit path unless this is
   # true: conversion failure, LLM failure and Ctrl-C all stop it (try/finally).
@@ -356,11 +360,12 @@ batch:
   prefetch_documents: 4
   # Automatic phase control (FMD-CLOUD-030). phased_acquire: `fmd acquire`
   # wraps its conversion pass in an automatic stop-convert-restart GPU window
-  # when a server controller is available (still zero LLM calls; CPU with a
-  # recorded reason when there is no controller). phased_extract: the worker's
-  # extract stage uses the batched phased route automatically (no manual
-  # server stop/start). Set either to false to opt out per deployment;
-  # FMD_PHASED_EXTRACT=off overrides the worker route per shell.
+  # (still zero LLM calls); without a server controller the GPU window fails
+  # hard (invariant 11) - an explicit --device cpu is the only CPU path.
+  # phased_extract: the worker's extract stage uses the batched phased route
+  # automatically (no manual server stop/start). Set either to false to opt
+  # out per deployment; FMD_PHASED_EXTRACT=off overrides the worker route per
+  # shell.
   phased_acquire: true
   phased_extract: true
 

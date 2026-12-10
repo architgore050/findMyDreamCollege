@@ -639,11 +639,12 @@ class AcquireBatchConfig(ConfigModel):
     pages: int = 100
     #: Docling device for the acquisition phase (cpu|auto|cuda). The batched
     #: runner stops the model server first, so cuda is the measured default;
-    #: `auto` defers to Docling's own detection.
+    #: `auto` resolves against the GPU memory probe and raises when it cannot
+    #: prove enough VRAM is free (never a CPU fallback).
     device: str = "cuda"
-    #: Server-control script (start|stop|status|probe contract). Unset or
-    #: missing on the host ⇒ degraded mode: CPU acquisition + inline
-    #: extraction, recorded in the summary — never a failed run by itself.
+    #: Server-control script (start|stop|status|probe contract). Unset means no
+    #: controller is configured; a GPU phase then fails hard (invariant 11).
+    #: A configured script that is missing on the host is also a hard error.
     server_script: str | None = None
     #: Leave the model server running after the batched run ends. Default off:
     #: every exit path stops the server (try/finally).
@@ -667,10 +668,10 @@ class AcquireBatchConfig(ConfigModel):
     #: (object store only — never a converter or the model server). 0 disables
     #: the prefetch worker; the acquire loop then reads live as before.
     prefetch_documents: int = 4
-    #: Automatic phase control for ``fmd acquire`` (FMD-CLOUD-030): when a
-    #: server controller is available, acquisition runs inside an automatic
-    #: stop-convert-restart GPU window (still zero LLM calls); without one it
-    #: degrades to CPU with a recorded reason. Disable for a strictly
+    #: Automatic phase control for ``fmd acquire`` (FMD-CLOUD-030): acquisition
+    #: runs inside an automatic stop-convert-restart GPU window (still zero LLM
+    #: calls); without a server controller it fails hard (invariant 11) - an
+    #: explicit ``--device cpu`` is the only CPU path. Disable for a strictly
     #: no-server-touching acquire run.
     phased_acquire: bool = True
     #: Automatic phased route for the worker's extract stage: when the batch

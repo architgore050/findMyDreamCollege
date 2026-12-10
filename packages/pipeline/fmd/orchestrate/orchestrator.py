@@ -578,9 +578,10 @@ class Orchestrator:
         :class:`ResourcePhaseManager` acquire window — the model server is
         stopped automatically for a CUDA window and restarted (ready) after,
         with no manual care and still zero LLM calls. ``None`` defers to the
-        caller; without server control the window degrades to CPU with a
-        recorded reason instead of failing the run. ``controller`` is the test
-        seam (and an embedded-caller override); the default resolves the
+        caller; a GPU window without server control (or on a starved card)
+        raises instead of degrading to CPU (invariant 11), while an explicit
+        ``cpu`` device request remains the only CPU path. ``controller`` is the
+        test seam (and an embedded-caller override); the default resolves the
         registry's own server script. ``gpu_memory_probe`` is the optional VRAM
         probe seam for the window; production keeps the manager's nvidia-smi
         default.
@@ -591,7 +592,7 @@ class Orchestrator:
         CUDA context then dies with the child before the manager restarts the
         LLM; waiting or ``empty_cache`` cannot release that context. The parent
         owns the window (stop → child → restart) and adopts the child's summary.
-        CPU/degraded windows and ``--no-phased`` keep the in-process path.
+        An explicit CPU window and ``--no-phased`` keep the in-process path.
         ``child_runner`` is the test seam (defaults to ``subprocess.run``).
         ``snapshot_ids`` (comma-separated) scopes a batch-cycle child to the
         exact snapshots the parent decided to convert; it is resolved back to
@@ -636,12 +637,11 @@ class Orchestrator:
         if manager is not None:
             with manager.acquire_phase(stage="acquire") as window:
                 # The converter must follow the window-resolved device, not the
-                # requested ``auto``. Pinning ``auto`` here would let Docling
-                # pick CUDA even after the window degraded to CPU (the OOM this
-                # fixes) and would skip the CUDA VRAM preflight entirely. The
-                # resolved device is cuda ⇒ preflighted by t1_extract; cpu ⇒ no
-                # CUDA is ever attempted. The child path already receives
-                # ``window.device`` explicitly.
+                # requested ``auto``: pinning ``auto`` would skip the CUDA VRAM
+                # preflight entirely (Docling would detect the device itself).
+                # The resolved device is cuda ⇒ preflighted by t1_extract;
+                # explicit cpu ⇒ no CUDA is ever attempted. The child path
+                # already receives ``window.device`` explicitly.
                 stage.device = window.device
                 if window.device.startswith("cuda") and child_base_argv:
                     # Child runs the conversion; its CUDA context is gone by the
@@ -933,15 +933,15 @@ class Orchestrator:
 
     # -------------------------------------------------------------------- worker
     def _worker_extract(self, *, limit: int | None = None) -> RunSummary:
-        """The worker's extract tick: the phased batched route when available.
+        """The worker's extract tick: the phased batched route when configured.
 
         Automatic (FMD-CLOUD-030): with ``acquire.yaml:batch.phased_extract``
-        on (default), a resolvable server controller and a real (non-replay)
-        router, the tick runs :class:`BatchedRunner` — per cycle stop server →
-        acquire a page-batch on CUDA → start server → extract — so a long
-        worker needs no manual server stop/start and no custom CPU runner.
-        Anything missing (no batch block, no controller, replay fixtures for
-        offline tests) falls back to the fused inline extract.
+        on (default) and a real (non-replay) router, the tick runs
+        :class:`BatchedRunner` — per cycle stop server → acquire a page-batch on
+        CUDA → start server → extract — so a long worker needs no manual server
+        stop/start. A replay router (offline tests) or a config/env opt-out uses
+        the fused extract; a missing server controller is a hard error from the
+        runner (invariant 11), never a silent CPU fallback.
         """
         if not self._phased_extract_enabled():
             return self.extract(limit=limit)
@@ -964,16 +964,16 @@ class Orchestrator:
         return summary
 
     def _phased_extract_enabled(self) -> bool:
-        """Config + environment + router + controller, in that order."""
+        """Config + environment + router, in that order.
+
+        Server control is not consulted here: when the phased route is chosen
+        the batched runner requires it and fails hard without it (invariant 11).
+        """
         override = os.environ.get("FMD_PHASED_EXTRACT", "").strip().lower()
         if override in {"off", "0", "false"}:
             return False
         batch = getattr(self.registry.acquire, "batch", None)
         if batch is None or not bool(getattr(batch, "phased_extract", True)):
-            return False
-        from fmd.orchestrate.gpu_phases import resolve_controller
-
-        if resolve_controller(registry=self.registry) is None:
             return False
         return not self._router_is_replay()
 

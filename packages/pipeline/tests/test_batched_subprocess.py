@@ -152,18 +152,33 @@ def test_parent_never_imports_docling_or_converts_in_process(
     assert len(runner.calls) == 1
 
 
-def test_no_child_for_cpu_or_degraded_window(tmp_path: Path, monkeypatch: Any) -> None:
+def test_no_child_for_explicit_cpu_window(tmp_path: Path) -> None:
     harness = _harness(tmp_path)
     runner = ControlledChildRunner(harness)
     harness.runner.child_runner = runner
-    monkeypatch.setenv("FMD_SERVER_CONTROL", "off")
+    harness.runner.device = "cpu"
 
     summary = harness.runner.run(limit=5)
 
     assert runner.calls == []
-    assert summary.metadata["server_control"] == "degraded"
+    assert summary.metadata["device"] == "cpu"
     assert summary.counts["extracted"] == 1  # in-process CPU conversion
-    assert not {"stop", "start", "wait_ready"} & set(harness.events)
+    assert "start" not in harness.events and "wait_ready" not in harness.events
+
+
+def test_missing_controller_is_a_hard_error(tmp_path: Path) -> None:
+    """No controller ⇒ no batched run (invariant 11), never a CPU fallback."""
+    import pytest
+
+    from fmd.orchestrate.gpu_phases import ServerControlError
+
+    harness = _harness(tmp_path)
+    harness.runner.controller = None
+
+    with pytest.raises(ServerControlError, match="server controller"):
+        harness.runner.run(limit=5)
+
+    assert harness.controller.events == []
 
 
 def test_child_base_argv_is_shared_mechanism() -> None:
