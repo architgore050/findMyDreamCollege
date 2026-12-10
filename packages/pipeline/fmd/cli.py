@@ -271,6 +271,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="also re-decide decided documents that are stale at the current planner version",
     )
     plan_parser.add_argument(
+        "--retry-abstained",
+        type=int,
+        default=None,
+        metavar="N",
+        help="also re-decide up to N abstained/needs_review documents whose reason is "
+        "planner-shaped (never a human-review decision), even at the current planner version",
+    )
+    plan_parser.add_argument(
         "--dry-run",
         action="store_true",
         help="compute every decision and print the counters, write nothing",
@@ -1310,6 +1318,7 @@ def _cmd_plan(args: argparse.Namespace) -> int:
             database,
             limit=args.limit,
             force=args.force,
+            retry_abstained=getattr(args, "retry_abstained", None),
             dry_run=args.dry_run,
         )
     finally:

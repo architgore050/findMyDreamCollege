@@ -21,6 +21,19 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from fmd.db.connection import Database, DatabaseError
 
+#: SQL predicate matching the plan reasons the planner itself writes (bare
+#: codes from crawl, stamped codes from a planning pass, or no reason at all).
+#: Free prose written by human review never matches, so a re-plan can never
+#: overwrite a manual decision. Literal ``%`` is doubled: psycopg formats the
+#: whole statement when the query carries parameters.
+_PLANNER_SHAPED_REASON = (
+    "(plan_reason IS NULL OR plan_reason LIKE '%%|plan_v%%' "
+    "OR plan_reason LIKE 'plan_v%%' "
+    "OR plan_reason IN ('family_undetected', 'ambiguous_family', "
+    "'entity_undetected', 'entity_unresolved', 'entity_ambiguous') "
+    "OR plan_reason LIKE 'unsupported_family:%%')"
+)
+
 
 class RowModel(BaseModel):
     model_config = ConfigDict(extra="ignore")
@@ -1966,7 +1979,12 @@ class DocumentsRepo:
         return [_document(row) for row in rows]
 
     def list_plan_candidates(
-        self, *, limit: int = 500, force: bool = False, planner_version: str | None = None
+        self,
+        *,
+        limit: int = 500,
+        force: bool = False,
+        retry_abstained: bool = False,
+        planner_version: str | None = None,
     ) -> list[DocumentRecord]:
         """Documents the planning stage (:mod:`fmd.orchestrate.plan`) must decide.
 
@@ -1986,7 +2004,23 @@ class DocumentsRepo:
         ``plan_v<planner_version>`` stamp. Reasons the planner does not write —
         the free prose human review leaves on a decision — are never returned,
         so a manual link or exclusion cannot be overwritten by a re-plan.
+
+        With ``retry_abstained=True`` the queue is the retry set instead:
+        ``abstained`` / ``needs_review`` rows whose reason is planner-shaped,
+        regardless of the planner-version stamp. Unlike ``force`` (which asks
+        "is this decision stale?"), a retry asks "did the inputs change?" — a
+        document that abstained because it had no readable text may have one
+        now, at the very same planner version. Human-review prose is still
+        never returned. ``force`` wins when both are set.
         """
+        if retry_abstained and not force:
+            with self.db.connection() as conn:
+                rows = conn.execute(
+                    "SELECT * FROM documents WHERE plan_state IN ('abstained', 'needs_review') "
+                    "AND " + _PLANNER_SHAPED_REASON + " ORDER BY id LIMIT %s",
+                    (limit,),
+                ).fetchall()
+            return [_document(row) for row in rows]
         if not force:
             with self.db.connection() as conn:
                 rows = conn.execute(
@@ -2012,14 +2046,7 @@ class DocumentsRepo:
             rows = conn.execute(
                 "SELECT * FROM documents WHERE plan_state IN "
                 "('linked', 'needs_review', 'abstained', 'not_applicable') "
-                # psycopg formats the whole statement, so literal % is doubled.
-                "AND (plan_reason IS NULL OR plan_reason LIKE '%%|plan_v%%' "
-                "OR plan_reason LIKE 'plan_v%%' "
-                "OR plan_reason IN ('family_undetected', 'ambiguous_family', "
-                "'entity_undetected', 'entity_unresolved', 'entity_ambiguous') "
-                "OR plan_reason LIKE 'unsupported_family:%%')"
-                + stale_filter
-                + " ORDER BY id LIMIT %s",
+                "AND " + _PLANNER_SHAPED_REASON + stale_filter + " ORDER BY id LIMIT %s",
                 tuple(params),
             ).fetchall()
         return [_document(row) for row in rows]

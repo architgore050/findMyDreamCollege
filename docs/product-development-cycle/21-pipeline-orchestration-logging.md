@@ -28,7 +28,7 @@ All commands run from `packages/pipeline` (or via `uv run fmd ...`).
 fmd pipeline run --stage crawl --limit 140
 
 # arbitrary chain, any length and order (repeats are allowed and reported)
-fmd pipeline run --chain crawl,acquire,extract,verify,score --limit 100
+fmd pipeline run --chain crawl,plan,acquire,extract,verify,score --limit 100
 
 # named chain from config/pipeline.yaml
 fmd pipeline run --chain e2e --limit 100

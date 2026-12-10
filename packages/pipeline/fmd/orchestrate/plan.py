@@ -265,6 +265,11 @@ class PlanningPass:
     * with ``--force`` the queue widens to decided documents that are stale at
       the current planner version (an unstamped or older-versioned plan reason).
       Decisions written by human review are never replanned.
+    * with ``--retry-abstained N`` up to N ``abstained`` / ``needs_review``
+      rows with a planner-shaped reason are re-decided even at the current
+      planner version: an abstention is a verdict on the inputs, and the inputs
+      (readable text, entity universe) can change between runs. Human-review
+      decisions stay untouched.
 
     Counters land in the run summary and, through the ledger, in
     ``pipeline_runs``. ``pipeline_runs.stage`` is a closed set without a
@@ -305,11 +310,22 @@ class PlanningPass:
         self._cache: dict[str, str] = {}
 
     # ------------------------------------------------------------------ candidates
-    def _candidate_ids(self, *, force: bool, limit: int) -> list[Any]:
+    def _candidate_ids(self, *, force: bool, retry_abstained: int, limit: int) -> list[Any]:
         fetch = getattr(self.documents, "list_plan_candidates", None)
         if fetch is None:  # a minimal repo without queue support: nothing to plan
             return []
-        return list(fetch(limit=limit, force=force, planner_version=self.version))
+        candidates = list(fetch(limit=limit, force=force, planner_version=self.version))
+        if retry_abstained:
+            # The retry set is bounded on its own: a run must not spend the
+            # whole extraction budget re-reading documents that keep abstaining.
+            seen = {getattr(row, "id", None) for row in candidates}
+            retries = fetch(
+                limit=retry_abstained,
+                retry_abstained=True,
+                planner_version=self.version,
+            )
+            candidates.extend(row for row in retries if getattr(row, "id", None) not in seen)
+        return candidates
 
     # ------------------------------------------------------------------------ text
     def _sample_text(self, snapshot: Any) -> str:
@@ -461,11 +477,22 @@ class PlanningPass:
         summary: Any,
         limit: int | None = None,
         force: bool = False,
+        retry_abstained: int | None = None,
         dry_run: bool = False,
     ) -> dict[str, Any]:
-        """Decide the unplanned queue; return the run's counter dict."""
+        """Decide the unplanned queue; return the run's counter dict.
+
+        ``retry_abstained=N`` additionally re-decides up to N abstained /
+        needs_review rows whose reason is planner-shaped. Unlike ``force`` it
+        does not care about the planner-version stamp: the inputs (readable
+        text, entity universe) may have changed under an unchanged planner.
+        Human-review prose is never retried, at any bound.
+        """
+        retry = int(retry_abstained or 0)
+        if retry < 0:
+            raise ValueError(f"retry_abstained must be non-negative, got {retry_abstained!r}")
         scan = self.SCAN_LIMIT if limit is None else max(1, int(limit))
-        candidates = self._candidate_ids(force=force, limit=scan)
+        candidates = self._candidate_ids(force=force, retry_abstained=retry, limit=scan)
         metrics: dict[str, Any] = {
             "candidates": len(candidates),
             "planned": 0,
@@ -482,19 +509,20 @@ class PlanningPass:
         summary.bump("plan.candidates", len(candidates))
 
         for document in candidates:
+            decided = getattr(document, "plan_state", None) not in (None, "planned")
             if (
-                force
-                and getattr(document, "plan_state", None) not in (None, "planned")
+                (force or retry)
+                and decided
                 and not is_replannable_reason(getattr(document, "plan_reason", None))
             ):
                 # A decision this pass does not recognise (human-review prose)
-                # is never replanned, whatever --force says.
+                # is never replanned, whatever --force or --retry-abstained says.
                 metrics["skipped_current"] += 1
                 summary.bump("plan.skipped_current")
                 continue
             if (
                 force
-                and getattr(document, "plan_state", None) not in (None, "planned")
+                and decided
                 and is_current_version(getattr(document, "plan_reason", None), self.version)
             ):
                 # Already decided at this planner version: stale versions only.
@@ -545,6 +573,7 @@ class PlanningPass:
         summary.metadata["stage_detail"] = "planning_pass"
         summary.metadata["planner_version"] = self.version
         summary.metadata["force"] = force
+        summary.metadata["retry_abstained"] = retry
         summary.metadata["reasons"] = dict(sorted(metrics["reasons"].items()))
         return metrics
 
@@ -602,6 +631,7 @@ def run_planning_pass(
     *,
     limit: int | None = None,
     force: bool = False,
+    retry_abstained: int | None = None,
     dry_run: bool = False,
     run_id: str | None = None,
     store: Any | None = None,
@@ -630,7 +660,9 @@ def run_planning_pass(
         started_at=utcnow(),
         dry_run=dry_run,
     )
-    stage.run(summary=summary, limit=limit, force=force, dry_run=dry_run)
+    stage.run(
+        summary=summary, limit=limit, force=force, retry_abstained=retry_abstained, dry_run=dry_run
+    )
     summary.finish()
     if ledger is None:
         from fmd.orchestrate.ledger import SqlLedger

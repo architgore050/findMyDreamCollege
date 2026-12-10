@@ -26,11 +26,29 @@ def test_registry_loads_and_hashes(pipeline_config):
     assert pipeline_config.version == "1"
     assert pipeline_config.stages["crawl"].supports_limit is True
     assert pipeline_config.stages["golden"].supports_limit is False
-    assert pipeline_config.chain("e2e") == ("crawl", "acquire", "extract", "verify", "score")
+    assert pipeline_config.chain("e2e") == (
+        "crawl",
+        "plan",
+        "acquire",
+        "extract",
+        "verify",
+        "score",
+    )
     assert pipeline_config.chain("crawl") == ("crawl",)
     assert pipeline_config.chain("score,crawl,score") == ("score", "crawl", "score")
     assert len(pipeline_config.sha256) == 64
     assert pipeline_config.source_path.name == "pipeline.yaml"
+
+
+def test_e2e_chain_plans_before_it_extracts(pipeline_config):
+    """A deferral must be resolved before anything reads the extractable queue."""
+    for name in ("e2e", "e2e-full"):
+        chain = pipeline_config.chain(name)
+        assert "plan" in chain
+        assert chain.index("plan") < chain.index("extract")
+    argv = render_argv(pipeline_config.stage("plan"), limit=5)
+    assert "--retry-abstained" in argv  # bounded same-version retry in the chain
+    assert argv[-2:] == ["--limit", "5"]
 
 
 def test_registry_rejects_unknown_stage_and_missing_file(config_dir: Path):

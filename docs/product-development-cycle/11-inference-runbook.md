@@ -2188,7 +2188,7 @@ through snapshot recovery, backfills or re-crawls were never planned.
 ```bash
 export DATABASE_URL=postgresql://fmd:fmd@localhost:5433/fmd
 cd packages/pipeline
-uv run fmd plan [--limit N] [--force] [--dry-run]
+uv run fmd plan [--limit N] [--force] [--retry-abstained N] [--dry-run]
 ```
 
 Resumable (oldest document id first, `--limit` bounds a run) and idempotent (a
@@ -2203,6 +2203,7 @@ should be extractable but is not —
 |---|---|
 | default | `plan_state IS NULL` (never planned) plus `plan_state = 'planned'` (Phase A deferrals, `plan_reason='defer_for_text'`) |
 | `--force` | adds *decided* rows (`linked` / `needs_review` / `abstained` / `not_applicable`) whose `plan_reason` is planner-shaped but not stamped at the current planner version |
+| `--retry-abstained N` | up to N `abstained` / `needs_review` rows with a planner-shaped reason, at **any** version stamp: an abstention is a verdict on the inputs, and readable text or the entity universe can change under an unchanged planner |
 
 Non-evidence roles (inventory / navigation) with no decision are planned to
 `not_applicable` — an answer, never an abstention. Decisions written by human
@@ -2248,7 +2249,7 @@ at the current version are skipped (`plan.skipped_current`).
 | `awaiting_text` | no snapshot or no T0 text layer |
 | `acquisition_failed` | T0 read raised; row untouched |
 | `unchanged` | decision identical to the stored row (idempotency proof) |
-| `plan.skipped_current` | `--force` skips: current-version stamp or human decision |
+| `plan.skipped_current` | `--force` / `--retry-abstained` skips: current-version stamp (force only) or human decision |
 
 `pipeline_runs.stage` is a closed set (`crawl/extract/score/worker/ingest`) and
 this wave must not migrate, so the run row is recorded under `stage='crawl'` —
@@ -2264,9 +2265,13 @@ FROM pipeline_runs WHERE run_id LIKE 'plan-%' ORDER BY started_at DESC;
 ### Running order
 
 Slot the pass between acquisition and extraction in the §6 ordered pass:
-`fmd plan` → `fmd extract` → `fmd verify` → `fmd score`. After a recovery drain,
-`fmd plan --dry-run` first: `plan.candidates` is the remaining planning debt and
-must fall to `0` (deferrals aside) after a real run.
+`fmd plan` → `fmd extract` → `fmd verify` → `fmd score`. The `e2e` / `e2e-full`
+chains in `config/pipeline.yaml` now run the `plan` stage immediately after
+crawl (`--retry-abstained 200`), so deferrals and retryable abstentions are
+resolved before anything consumes the extractable queue; `extract --batched`
+also runs the deferral bridge itself, so a direct route can never strand one.
+After a recovery drain, `fmd plan --dry-run` first: `plan.candidates` is the
+remaining planning debt and must fall to `0` (deferrals aside) after a real run.
 
 ### Proof (offline; no network, no model)
 
@@ -2276,7 +2281,10 @@ skipped; `defer_for_text` resolved by Phase B; evidence without snapshot →
 run writes nothing; `--dry-run` writes nothing; counters accurate; `--force`
 replans stale versions only; and `fmd extract` consumes the newly planned
 documents against the recorded provider — no change to `fmd/orchestrate/extract.py`.
-`tests/test_plan_db.py` pins the candidate SQL against Postgres. Measured CLI
+`--retry-abstained` re-decides same-version planner-shaped abstentions (a
+no-text retry becomes a deferral, never a terminal state) and never touches
+human-review prose; the batched route runs the deferral bridge before reading
+its queue. `tests/test_plan_db.py` pins the candidate SQL against Postgres. Measured CLI
 smoke (userspace Postgres 16.2, committed registry): a recovery-style document
 (url `…/fmd-2024-final.pdf`, stored snapshot, no plan) came out `linked`,
 `plan_reason='plan_v1'`, `extraction_family='placement_report'`, entity linked,
@@ -2376,6 +2384,9 @@ uv run fmd plan --force     # if any stale crawl-era rows remain
 
 `--force` replans planner-shaped reasons at older stamps only — rows stamped at
 the current version and human-review prose are skipped (`plan.skipped_current`).
+`--retry-abstained N` is the same-version counterpart: abstained/needs_review
+rows whose inputs may have changed are re-decided without waiting for a planner
+version bump (the e2e chain runs it with `N=200`).
 Expected shape of the run after replanning: `plan.reason.family_undetected`
 falls, `plan.family.accreditation` and the prospectus-resolved
 `fee_structure`/`seat_matrix`/`curriculum` counts rise, and the negative corpus

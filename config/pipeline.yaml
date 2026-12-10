@@ -112,6 +112,14 @@ stages:
     timeout_s: 2400
     categories: [network, frontier]
     count_key: planned
+  plan:
+    # Resolve Phase A deferrals and retry planner-shaped abstentions before
+    # anything consumes the extractable queue. T0 text only: no OCR, no model.
+    argv: [uv, run, --all-extras, python, -m, fmd.cli, plan, --retry-abstained, "200", --limit, "{limit}"]
+    supports_limit: true
+    timeout_s: 1800
+    categories: [db]
+    count_key: planned
   acquire:
     argv: [uv, run, --all-extras, python, -m, fmd.cli, acquire, --phased, --device, auto, --limit, "{limit}"]
     supports_limit: true
@@ -174,8 +182,8 @@ stages:
     count_key: stages
 
 chains:
-  e2e: [crawl, acquire, extract, verify, score]
-  e2e-full: [crawl, acquire, extract, verify, programmes, score, coverage, golden, failures, metrics]
+  e2e: [crawl, plan, acquire, extract, verify, score]
+  e2e-full: [crawl, plan, acquire, extract, verify, programmes, score, coverage, golden, failures, metrics]
 
 # Stage gate matrix. All numbers live here (registry data), never in code.
 # `dry_run.limit` builds an exact plan without executing a stage; `pytest` are
@@ -191,6 +199,14 @@ gates:
       - packages/pipeline/tests/test_orchestrate.py::test_crawl_marks_only_the_queued_domains_that_were_planned
       - packages/pipeline/tests/test_orchestrate.py::test_crawl_emits_cumulative_progress_for_planned_and_drained_refs
     real_work: {count_key: fetched, min_count: 1, limit: 140}
+  plan:
+    dry_run: {limit: 5}
+    pytest:
+      - packages/pipeline/tests/test_orchestrate_plan_pass.py::test_defer_for_text_is_resolved_by_phase_b
+      - packages/pipeline/tests/test_orchestrate_plan_pass.py::test_retry_abstained_replans_planner_shaped_rows
+      - packages/pipeline/tests/test_orchestrate_plan_pass.py::test_retry_abstained_never_touches_human_decisions
+      - packages/pipeline/tests/test_orchestrate_batched.py::test_batched_route_resolves_deferrals_before_the_queue
+    real_work: {count_key: planned, min_count: 0, limit: 10000}
   acquire:
     dry_run: {limit: 1}
     pytest:
