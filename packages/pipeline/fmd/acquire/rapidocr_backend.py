@@ -37,8 +37,12 @@ Defects are handled, not hidden (all recorded per page in ``engine_meta``):
 
 Every scanned page records the engine, runner version, model ids and block
 granularity in the payload (``engine_meta``), so a mixed-engine corpus stays
-reproducible. Budget aborts raise ``AcquisitionFailed`` with the stable
-``acquisition_budget_exceeded`` reason — no partial claims are published.
+reproducible. ``max_seconds`` is the **only** conversion budget: there is no
+page cap. Because the PDF's page count is known before any raster or OCR work,
+a document whose conservative page estimate cannot finish inside the budget is
+refused up front (``acquisition_budget_exceeded``, with pages and estimate in
+the reason) instead of being cut off at page N with all work lost; a document
+that starts runs fully. No partial claims are published.
 
 Tests never import onnxruntime or download models: the runner, the device
 probe and the clock are injectable.
@@ -206,8 +210,13 @@ class RapidOCRSettings:
     min_box_confidence: float = 0.7
     conjunct_risk_score_max: float = 0.85
     normalise_digits: bool = True
-    max_pages: int = 250
+    #: The single conversion budget (seconds per document). There is no page
+    #: cap: the page count is checked against this budget before conversion.
     max_seconds: float = 900.0
+    #: Conservative per-page conversion estimate (seconds), used only for the
+    #: pre-conversion check above. Measured on the reference host: 0.62 pages/s
+    #: ≈ 1.61 s/page; the configured value keeps margin.
+    seconds_per_page: float = 2.0
     dpi: int = 200
     max_side_px: int = 2400
 
@@ -224,6 +233,18 @@ class RapidOCRSettings:
             raise TierUnavailable(
                 "acquire.yaml: backends.T2.models must pin rec_model_id and rec_keys_id "
                 f"(Devanagari is a first-class LangRec value; prefetch with {PREFETCH_COMMAND})"
+            )
+        # A zero/negative budget would silently disable the bound (or the
+        # pre-conversion estimate): that is a degraded mode, so it is invalid.
+        if self.max_seconds <= 0:
+            raise TierUnavailable(
+                "acquire.yaml: backends.T2.max_seconds must be > 0 (the single "
+                "conversion budget; there is no page cap)"
+            )
+        if self.seconds_per_page <= 0:
+            raise TierUnavailable(
+                "acquire.yaml: backends.T2.seconds_per_page must be > 0 (the "
+                "pre-conversion estimate would be meaningless)"
             )
 
     @classmethod
@@ -255,8 +276,10 @@ class RapidOCRSettings:
             min_box_confidence=float(getattr(spec, "min_box_confidence", 0.7) or 0.7),
             conjunct_risk_score_max=float(getattr(spec, "conjunct_risk_score_max", 0.85) or 0.85),
             normalise_digits=_as_bool(getattr(spec, "normalise_devanagari_digits", True)),
-            max_pages=int(getattr(spec, "max_pages", 250) or 250),
-            max_seconds=float(getattr(spec, "max_seconds", 900.0) or 900.0),
+            # 0 is invalid, not "absent": the budget validators must see it, so
+            # only a missing key takes the default (no silent coercion).
+            max_seconds=_configured(getattr(spec, "max_seconds", None), 900.0),
+            seconds_per_page=_configured(getattr(spec, "seconds_per_page", None), 2.0),
             dpi=int(getattr(spec, "dpi", 200) or 200),
             max_side_px=int(getattr(spec, "max_side_px", 2400) or 2400),
         )
@@ -392,6 +415,21 @@ class RapidOCRBackend:
         # honoured — never a silent CPU downgrade (invariant 11).
         self.device, self.device_reason = self.resolve_device()
         models = self.resolve_models()
+        # Fail EARLY: the page count is known before any raster, model load or
+        # OCR work, so a document that cannot finish inside max_seconds is
+        # refused here with pages + estimate in the reason. A late abort at
+        # page N loses every converted page (D18); max_seconds is the only
+        # conversion budget, so a document that passes runs fully.
+        page_count = _pdf_page_count(data)
+        estimate = page_count * self.settings.seconds_per_page
+        if estimate > self.settings.max_seconds:
+            raise AcquisitionFailed(
+                f"{ACQUISITION_FAILED_PREFIX}{ACQUISITION_BUDGET_EXCEEDED}",
+                f"document has {page_count} pages; at the conservative estimate "
+                f"{self.settings.seconds_per_page:g}s/page that is {estimate:.0f}s > "
+                f"max_seconds {self.settings.max_seconds:g}s — refusing before "
+                "conversion; no partial claims are published (D18)",
+            )
         runner = self._runner(models)
         pages = _render_pdf(data, dpi=self.settings.dpi, max_side_px=self.settings.max_side_px)
 
@@ -403,14 +441,7 @@ class RapidOCRBackend:
         conjunct_pages: list[int] = []
         scores_all: list[float] = []
 
-        for index, image in enumerate(pages):
-            page_no = index + 1
-            if index >= self.settings.max_pages:
-                raise AcquisitionFailed(
-                    f"{ACQUISITION_FAILED_PREFIX}{ACQUISITION_BUDGET_EXCEEDED}",
-                    f"page budget {self.settings.max_pages} reached before page {page_no}; "
-                    "no partial claims are published (D18)",
-                )
+        for page_no, image in enumerate(pages, start=1):
             elapsed = self._clock() - started
             if elapsed >= self.settings.max_seconds:
                 raise AcquisitionFailed(
@@ -682,10 +713,9 @@ def _runner_output(output: Any) -> tuple[list[str], list[float], list[tuple[floa
 # --------------------------------------------------------------------------- rendering
 
 
-def _render_pdf(data: bytes, *, dpi: int, max_side_px: int) -> list[Any]:
-    """Render every page to a BGR ndarray at ``dpi`` (long side capped)."""
+def _open_pdf(data: bytes) -> Any:
+    """Open PDF bytes with pypdfium2, naming the install when it is missing."""
     try:
-        import numpy as np
         import pypdfium2 as pdfium
     except ImportError as exc:
         raise TierUnavailable(
@@ -693,9 +723,34 @@ def _render_pdf(data: bytes, *, dpi: int, max_side_px: int) -> list[Any]:
             "`uv sync --all-extras`"
         ) from exc
     try:
-        pdf = pdfium.PdfDocument(data)
+        return pdfium.PdfDocument(data)
     except Exception as exc:
         raise TierUnavailable(f"rapidocr could not open the PDF: {exc}") from exc
+
+
+def _pdf_page_count(data: bytes) -> int:
+    """Page count of the PDF container, read before any rasterisation.
+
+    The pre-conversion budget estimate needs only this number: failing after
+    rendering (or after N OCR pages) loses all the work for nothing (D18).
+    """
+    pdf = _open_pdf(data)
+    try:
+        return len(pdf)
+    finally:
+        pdf.close()
+
+
+def _render_pdf(data: bytes, *, dpi: int, max_side_px: int) -> list[Any]:
+    """Render every page to a BGR ndarray at ``dpi`` (long side capped)."""
+    try:
+        import numpy as np
+    except ImportError as exc:
+        raise TierUnavailable(
+            "T2 rendering needs pypdfium2 (and numpy): install the extraction extra with "
+            "`uv sync --all-extras`"
+        ) from exc
+    pdf = _open_pdf(data)
     images: list[Any] = []
     scale = dpi / 72.0
     for page in pdf:
@@ -727,6 +782,15 @@ def _as_bool(value: Any) -> bool:
     if isinstance(value, bool):
         return value
     return str(value).strip().lower() in _TRUTHY
+
+
+def _configured(value: Any, default: float) -> float:
+    """A configured number, defaulting only when absent.
+
+    ``0`` (or any explicit value) is passed through so the settings validators
+    can reject it: an invalid budget is a named failure, never the default.
+    """
+    return default if value is None or value == "" else float(value)
 
 
 def _repo_root() -> Path:

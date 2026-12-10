@@ -162,12 +162,19 @@ backends:
     # CUDA floor (GiB): onnxruntime CUDA EP needs ~1.5–2 GiB for these graphs.
     min_free_vram_gib: 2.0
     # ---- budgets (D18: bounded, visible, no partial claims) ----------------
-    # Per document. max_pages 250 / max_seconds 900 covers a 200-page annual
-    # report at the measured CPU rate (480 s) with headroom. An abort is a
-    # named `acquisition_failed:acquisition_budget_exceeded`, no claims are
+    # Per document. max_seconds is the ONLY conversion budget: there is no page
+    # cap (a 402-page scan at the measured 0.62 pages/s needs 648 s and fits).
+    # The PDF's page count is known before any conversion, so it is checked
+    # against this budget at `seconds_per_page` FIRST: a document that clearly
+    # cannot finish fails up front, with pages + estimate in the reason,
+    # instead of at page N with all work lost. An abort is a named
+    # `acquisition_failed:acquisition_budget_exceeded`, no claims are
     # published, and the run continues with the next document.
-    max_pages: 250
     max_seconds: 900
+    # Conservative per-page estimate (seconds) for that pre-conversion check.
+    # Measured on the reference host: 0.62 pages/s ≈ 1.61 s/page; this value
+    # keeps margin. It is an estimate, not a second budget.
+    seconds_per_page: 2.0
     # Page raster: rendered at `dpi`, downscaled when the long side exceeds
     # max_side_px (pages[].width/height report the analysed raster).
     dpi: 200

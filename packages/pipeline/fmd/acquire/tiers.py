@@ -20,8 +20,9 @@ Heavy dependencies are imported inside the tier functions. A base install
 imports this module and runs T0; T1/T2/T2b raise :class:`TierUnavailable` with
 the exact fix. CI runs T0 plus injected fakes only.
 
-Budget aborts (page/time) and device failures raise :class:`AcquisitionFailed`
-with stable ``acquisition_failed:`` reasons and are **never** converted into a
+Budget aborts (the single per-document time budget, checked up front against
+the page count) and device failures raise :class:`AcquisitionFailed` with
+stable ``acquisition_failed:`` reasons and are **never** converted into a
 cheaper-tier fallback: an aborted OCR publishes no partial claims (D18).
 """
 
