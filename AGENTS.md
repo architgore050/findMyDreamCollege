@@ -82,6 +82,12 @@ place?* Trace it to one of two roots:
 Never stop at "rejected, so it's fine". A rising rejection count is a signal to
 investigate, and every rejection reason gets traced to source-or-pipeline.
 
+**Compute is for processing, not for conserving.** Never exclude a document to
+save compute. Chunking exists so large documents can be ingested, not so they can
+be discarded accurately. A guard may quarantine a bad page or flag an anomaly; it
+must not throw away the document. Spending compute on a document is the point of
+having the compute.
+
 **Commit and push as you go.** Every subagent that fixes anything must also
 `git commit` and `git push` its branch. The cloud remote is the backup:
 uncommitted work is work we can lose.
