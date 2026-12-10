@@ -661,7 +661,14 @@ def test_section_scoped_claim_records_outline_breadcrumb_and_source() -> None:
     )
 
 
-def test_phrase_in_two_sections_stays_unknown_with_tree_bounds() -> None:
+def test_value_neutral_text_across_two_sections_resolves_as_value_neutral() -> None:
+    """A text value that cannot depend on location is not thrown away.
+
+    Two sections each hold the phrase once: the ladder has no unique scope,
+    but every occurrence parses to the same text value. One occurrence is
+    chosen deterministically and the choice is recorded as ``value_neutral``;
+    the span still points at a verbatim occurrence.
+    """
     text = (
         "4. Fees\n"
         "Hostel rent is Rs. 24,000 per semester.\n"
@@ -683,9 +690,72 @@ def test_phrase_in_two_sections_stays_unknown_with_tree_bounds() -> None:
         section_source="outline",
     )
 
-    rejection = next(item for item in result.rejections if item.field == "programme_name")
+    assert len(result.claims) == 1
+    claim = result.claims[0]
+    # The text parser strips the span's trailing period; the quote keeps it.
+    assert claim.value == "Hostel rent is Rs. 24,000 per semester"
+    assert claim.qualifier["disambiguation"] == "value_neutral"
+    assert claim.qualifier["resolution_scope"] == "section"
+    # The chosen section is one of the two holding the phrase, never a guess:
+    # it is the earliest of the equally narrow qualifying sections.
+    assert claim.qualifier["section_heading"] == "4. Fees"
+    assert text[claim.char_start : claim.char_end] == claim.quote
+
+
+def test_value_neutral_does_not_rescue_numeric_fields() -> None:
+    """The same digits can mean different things: a count keeps rejecting."""
+    first = "Intake seats 20\n"
+    second = "Intake seats 20\n"
+    text = first + second
+    pages = [
+        PageSpan(page=1, char_start=0, char_end=len(first)),
+        PageSpan(page=2, char_start=len(first), char_end=len(text)),
+    ]
+
+    result = validate_document(
+        SeatMatrix(intake=ExtractedField(quote="Intake seats 20")),
+        text,
+        extraction_id=1,
+        entity_id=2,
+        observed_at=OBSERVED,
+        pages=pages,
+    )
+
+    assert result.claims == []
+    rejection = next(item for item in result.rejections if item.field == "intake")
     assert rejection.reason == "ambiguous_span"
-    assert "sections hold exactly one occurrence" in rejection.detail
+    assert "2 pages hold exactly one occurrence" in rejection.detail
+
+
+def test_value_neutral_text_resolves_when_two_pages_hold_it_once_each() -> None:
+    first = "INSTITUTE OF MEDICAL SCIENCES\nGeneral notes.\n"
+    second = "INSTITUTE OF MEDICAL SCIENCES\nMore notes.\n"
+    text = first + second
+    pages = [
+        PageSpan(page=1, char_start=0, char_end=len(first)),
+        PageSpan(page=2, char_start=len(first), char_end=len(text)),
+    ]
+
+    result = validate_document(
+        SeatMatrix(
+            programme_name=ExtractedField(quote="INSTITUTE OF MEDICAL SCIENCES", confidence=0.9)
+        ),
+        text,
+        extraction_id=1,
+        entity_id=2,
+        observed_at=OBSERVED,
+        pages=pages,
+    )
+
+    assert result.rejections == []
+    claim = result.claims[0]
+    assert claim.value == "INSTITUTE OF MEDICAL SCIENCES"
+    assert claim.qualifier["disambiguation"] == "value_neutral"
+    assert claim.qualifier["resolution_scope"] == "page"
+    assert claim.qualifier["scope_page_no"] == 1
+    assert text[claim.char_start : claim.char_end] == "INSTITUTE OF MEDICAL SCIENCES"
+    outcome = outcome_for(result, "programme_name")
+    assert outcome.disambiguation == "value_neutral"
 
 
 def test_occurrence_outside_every_outline_section_is_invisible_to_the_rung() -> None:
@@ -941,3 +1011,32 @@ def test_multiple_magnitude_words_are_rejected_not_combined() -> None:
     rejection = next(item for item in result.rejections if item.field == "median_salary")
     assert rejection.reason == "unparseable_value"
     assert "magnitude" in rejection.detail
+
+
+def test_value_neutral_requires_every_occurrence_to_parse_alike() -> None:
+    """Same quote, different printed forms: the derived text differs, so reject.
+
+    ``Fee: INR 500`` canonically matches both ``Fee: ₹500`` and
+    ``Fee: Rs. 500``, but the spans print different text - the value is not
+    occurrence-independent and the claim must stay UNKNOWN.
+    """
+    first = "Fee: \u20b9500\n"
+    second = "Fee: Rs. 500\n"
+    text = first + second
+    pages = [
+        PageSpan(page=1, char_start=0, char_end=len(first)),
+        PageSpan(page=2, char_start=len(first), char_end=len(text)),
+    ]
+
+    result = validate_document(
+        SeatMatrix(programme_name=ExtractedField(quote="Fee: INR 500")),
+        text,
+        extraction_id=1,
+        entity_id=2,
+        observed_at=OBSERVED,
+        pages=pages,
+    )
+
+    assert result.claims == []
+    rejection = next(item for item in result.rejections if item.field == "programme_name")
+    assert rejection.reason == "ambiguous_span"

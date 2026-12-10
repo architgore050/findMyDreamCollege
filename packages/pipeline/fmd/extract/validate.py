@@ -12,31 +12,50 @@ turns that quote into a claim deterministically:
 
    * ``unique`` — the quote occurs exactly once document-wide
      (``resolution_scope: document``);
+   * ``unique_row`` — no context was supplied, but exactly one table row
+     holds exactly one occurrence of the quote (``resolution_scope: row``;
+     the row identity is recorded);
    * ``context_row`` — the quote is ambiguous but exactly one of its
      occurrences lies inside the table block whose anchor cell is the context
      (a block is the run of rows under one institute/heading cell, built from
-     the acquisition table cells when available) (``resolution_scope: row``);
-   * ``context_window`` — no table matched, but exactly one occurrence of the
-     quote lies on the same line as, or within ``CONTEXT_WINDOW_CHARS`` of,
-     exactly one occurrence of the context (``resolution_scope: row``);
+     the acquisition table cells when available) (``resolution_scope: row``).
+     A composite context (``"Tuition Fee / English / SEMESTER I"``) is split
+     on ``/``, ``,`` and ``|``; each part is matched against anchor cells and
+     column headers and the block with the most matching parts wins;
+   * ``context_window`` — no table matched, but one occurrence of the quote
+     lies on the same line as, or within ``CONTEXT_WINDOW_CHARS`` of, an
+     occurrence of the context. When several pairs qualify the nearest wins:
+     same line, then smallest distance, then same sentence; the criterion
+     that decided is recorded as ``window_tie_break`` (``resolution_scope:
+     row``);
    * ``unique_page`` — no row context was supplied, the quote is ambiguous
      document-wide, but exactly one **page** holds exactly one occurrence
-     (``resolution_scope: page``; the page number is recorded);
+     (``resolution_scope: page``; the page number is recorded). Lines that
+     repeat across a large fraction of pages (running headers/footers) are
+     boilerplate and never count as page-rung hits;
    * ``unique_section`` — no page qualifies, but exactly one **section**
      holds exactly one occurrence (``resolution_scope: section``; the heading
      is recorded, plus the W8 breadcrumb ``section_path`` — the root→leaf
      chain of heading titles from the document's outline tree, or the flat
-     heuristic blocks when the document has no tree).
+     heuristic blocks when the document has no tree);
+   * ``value_neutral`` — the ladder found no unique scope, but the field is a
+     text field whose value is occurrence-independent: every occurrence parses
+     to the same value. One occurrence is chosen deterministically by scope
+     (fewest occurrences per scope instance, then earliest occurrence) and the
+     choice is recorded as ``value_neutral``. Numeric fields never take this
+     route: the same digits can mean different things in different
+     rows/columns;
    * ``none`` — nothing disambiguated; the field abstains.
 
    A context that names a real table block but does not contain the quote is a
    contradiction and is rejected, never retried against a looser window. The
-   same holds for any *failed* context: the ladder widens only from **absence**
-   of context, never over a context that did not resolve — widening past a
-   stated location would attribute an occurrence the model did not point at.
-   Two occurrences that share the narrowest qualifying scope cancel out: two
-   pages or two sections each holding one occurrence leave the claim UNKNOWN —
-   there are no positional tie-breaks. Zero matches get exactly one repair
+   same holds for a context that occurs in the document but fails to
+   disambiguate. Only a context that matches **nothing** (no table anchor, no
+   column header, no occurrence of any of its parts) is treated as absent: the
+   ladder then continues to page/section and records ``context_unmatched`` on
+   the claim. Two occurrences that share the narrowest qualifying scope cancel
+   out for value-uncertain fields: two pages or two sections each holding one
+   occurrence leave the claim UNKNOWN. Zero matches get exactly one repair
    pass (strip edge punctuation / take the longest line) and then abstain.
 2. **Derive the value.** The resolved span is parsed by a type-specific parser
    (count, money+period, percentage, integer, date, grade, boolean, text). No
@@ -69,6 +88,7 @@ structured so the review console can render them verbatim.
 from __future__ import annotations
 
 import logging
+import math
 import re
 import unicodedata
 from bisect import bisect_right
@@ -105,10 +125,12 @@ RejectionReason = Literal[
 OutcomeKind = Literal["resolved", "ambiguous", "unresolved", "rejected", "abstained"]
 Disambiguation = Literal[
     "unique",
+    "unique_row",
     "context_row",
     "context_window",
     "unique_page",
     "unique_section",
+    "value_neutral",
     "none",
 ]
 #: How much of the document the resolver had to look at to make the quote
@@ -598,6 +620,12 @@ class SpanResolution:
     row: RowIdentity | None = None
     row_span: tuple[int, int] | None = None
     column_uncertain: bool = False
+    #: A supplied context matched nothing in the document; the ladder treated
+    #: it as absent and continued (recorded on the claim qualifier).
+    context_unmatched: bool = False
+    #: The criterion that picked the window-rung pair: ``same_line`` |
+    #: ``nearest`` | ``sentence`` (recorded as ``window_tie_break``).
+    tie_break: str | None = None
 
     @property
     def repaired(self) -> bool:
@@ -607,6 +635,16 @@ class SpanResolution:
 #: Same-line or +/- this many characters: the fallback block for a quote whose
 #: context is not a table cell. Deliberately small: a row is local, a page is not.
 CONTEXT_WINDOW_CHARS = 200
+
+#: The model often copies several table labels into ``context`` at once
+#: ("Tuition Fee / English / SEMESTER I"). Each part is matched separately.
+_CONTEXT_SPLIT = re.compile(r"[/,|]")
+
+#: A line repeated verbatim on at least this fraction of the document's pages
+#: is a running header/footer, not evidence. Verbatim only: two fee lines that
+#: differ by an amount are distinct evidence, never boilerplate.
+BOILERPLATE_PAGE_FRACTION = 0.5
+BOILERPLATE_MIN_PAGES = 3
 
 _NUMERIC_CELL = re.compile(r"^\d[\d,]*(?:\.\d+)?\s*%?$")
 
@@ -775,32 +813,65 @@ def _next_anchor_text(tables: list[Any], table_index: int, last_row: int, col: i
     return None
 
 
-def _table_block(text: str, context: str, tables: list[Any]) -> _TableBlock | None:
-    """Locate the table block whose anchor cell is exactly this context.
+def _context_parts(context: str) -> list[str]:
+    """Split a composite context into normalised, de-duplicated parts."""
+    parts: list[str] = []
+    for chunk in _CONTEXT_SPLIT.split(context):
+        part = _cell_norm(chunk)
+        if part and part not in parts:
+            parts.append(part)
+    return parts
 
-    A block starts at the row that prints the header cell (institute, group,
-    scheme) and runs until the same column is filled again. Exactly one such
-    anchor may match: a context that names two blocks does not disambiguate.
+
+def _context_matches(text: str, context: str, tables: list[Any] | None) -> bool:
+    """Whether a supplied context names anything in the document.
+
+    A context that matches nothing cannot point anywhere, so the ladder may
+    treat it as absent. Any match - the whole context in the text, or one part
+    equal to a table cell - makes it a real (and possibly failed) location that
+    must never be widened past.
     """
-    context_norm = _cell_norm(context)
-    if not context_norm:
-        return None
+    if _occurrences(text, context):
+        return True
+    parts = _context_parts(context)
+    if not tables or not parts:
+        return False
+    return bool(_anchors_for(tables, set(parts)))
+
+
+def _anchors_for(tables: list[Any], wanted: set[str]) -> list[tuple[int, int, int]]:
     anchors: list[tuple[int, int, int]] = []
     for table_index, table in enumerate(tables):
         for row_index, row in enumerate(_rows_of(table)):
             for col_index, cell in enumerate(row):
-                if _cell_norm(cell) == context_norm:
+                if _cell_norm(cell) in wanted:
                     anchors.append((table_index, row_index, col_index))
-    if len(anchors) != 1:
-        return None
-    table_index, row_index, col_index = anchors[0]
+    return anchors
+
+
+def _header_rows(table: Any) -> set[int]:
+    """Rows acquisition marked as column headers (row 0 when it said nothing)."""
+    rows: set[int] = set()
+    for link in _attr(table, "cells", None) or ():
+        header_row = _attr(link, "header_row", None)
+        if isinstance(header_row, int):
+            rows.add(header_row)
+    if not rows and _rows_of(table):
+        rows.add(0)
+    return rows
+
+
+def _block_from_anchor(
+    text: str, tables: list[Any], table_index: int, row_index: int, col_index: int
+) -> _TableBlock | None:
     rows = _rows_of(tables[table_index])
     last_row = len(rows)
-    for candidate in range(row_index + 1, len(rows)):
-        row = rows[candidate]
-        if col_index < len(row) and _cell_norm(row[col_index]):
-            last_row = candidate
-            break
+    if row_index not in _header_rows(tables[table_index]):
+        for candidate in range(row_index + 1, len(rows)):
+            row = rows[candidate]
+            if col_index < len(row) and _cell_norm(row[col_index]):
+                last_row = candidate
+                break
     context_text = rows[row_index][col_index]
     context_hits = _occurrences(text, context_text)
     if len(context_hits) != 1:
@@ -828,6 +899,64 @@ def _table_block(text: str, context: str, tables: list[Any]) -> _TableBlock | No
         anchor_col=col_index,
         column_header_uncertain=bool(_attr(tables[table_index], "column_header_uncertain", False)),
     )
+
+
+def _block_part_score(block: _TableBlock, parts: list[str]) -> int:
+    """How many context parts the block prints (its rows plus its header row)."""
+    cells: set[str] = set()
+    for row in block.rows[block.first_row : block.last_row]:
+        cells.update(_cell_norm(cell) for cell in row if _cell_norm(cell))
+    if block.rows:
+        cells.update(_cell_norm(cell) for cell in block.rows[0] if _cell_norm(cell))
+    return sum(1 for part in parts if part in cells)
+
+
+def _table_block(text: str, context: str, tables: list[Any]) -> _TableBlock | None:
+    """Locate the table block this context names.
+
+    The whole context is tried as one anchor cell first (the W7 contract).
+    When it is not a cell, a composite context is split on ``/``, ``,`` and
+    ``|`` and every part is matched against anchor cells and column headers:
+    the block whose rows print the most parts wins, and only when that block
+    is unique. A context that matches nothing returns ``None``; the caller
+    decides whether that means "absent" or "contradiction".
+
+    A block starts at the row that prints the header cell (institute, group,
+    scheme) and runs until the same column is filled again. A header-row
+    anchor names a column for the whole table, so its block is the table.
+    """
+    context_norm = _cell_norm(context)
+    if not context_norm:
+        return None
+    anchors = _anchors_for(tables, {context_norm})
+    if len(anchors) == 1:
+        return _block_from_anchor(text, tables, *anchors[0])
+    if anchors:
+        return None
+    parts = _context_parts(context)
+    if len(parts) < 2:
+        return None
+    candidates: dict[tuple[int, int], tuple[int, _TableBlock]] = {}
+    part_anchors = _anchors_for(tables, set(parts))
+    row_anchors = [
+        anchor for anchor in part_anchors if anchor[1] not in _header_rows(tables[anchor[0]])
+    ]
+    # A data cell names a row group; a header names a whole column and is only
+    # used when no data cell matched (otherwise the header's table-wide block
+    # would tie with the precise row block).
+    for anchor in row_anchors or part_anchors:
+        block = _block_from_anchor(text, tables, *anchor)
+        if block is None:
+            continue
+        score = _block_part_score(block, parts)
+        key = (block.table_index, block.first_row)
+        if key not in candidates or score > candidates[key][0]:
+            candidates[key] = (score, block)
+    if not candidates:
+        return None
+    best = max(score for score, _block in candidates.values())
+    winners = [block for score, block in candidates.values() if score == best]
+    return winners[0] if len(winners) == 1 else None
 
 
 def _column_header_for(
@@ -1005,6 +1134,26 @@ def _same_line(text: str, start: int, end: int, position: int) -> bool:
     return line_start <= position < line_end
 
 
+def _distance(first: tuple[int, int], second: tuple[int, int]) -> int:
+    """Gap between two spans (0 when they touch or overlap)."""
+    if first[1] <= second[0]:
+        return second[0] - first[1]
+    if second[1] <= first[0]:
+        return first[0] - second[1]
+    return 0
+
+
+_SENTENCE_END = re.compile(r"[.!?](?:\s|$)")
+
+
+def _same_sentence(text: str, first: tuple[int, int], second: tuple[int, int]) -> bool:
+    """True when no sentence terminator sits between the two spans."""
+    left, right = (first, second) if first[0] <= second[0] else (second, first)
+    if left[1] >= right[0]:
+        return True
+    return _SENTENCE_END.search(text, left[1], right[0]) is None
+
+
 def _resolve_in_window(
     text: str,
     quote: str,
@@ -1012,33 +1161,69 @@ def _resolve_in_window(
     context: str,
     detail: str,
 ) -> SpanResolution:
+    """Bounded-window rung with a deterministic nearest-match tie-break.
+
+    Every (quote occurrence, context occurrence) pair inside the same line or
+    the +/- ``CONTEXT_WINDOW_CHARS`` window is ranked by: same line first, then
+    smallest distance, then same sentence. The best pair must name exactly one
+    quote occurrence; the criterion that decided is recorded as
+    ``tie_break`` so the choice is auditable. Two occurrences that rank
+    identically still cancel out.
+    """
     context_hits = _occurrences(text, context)
     if not context_hits:
         return SpanResolution(
             "ambiguous", detail=f"{detail}; context {context!r} is not in the text"
         )
-    candidates: list[tuple[tuple[int, int, str], tuple[int, int]]] = []
+    pairs: list[tuple[tuple[int, int, str], tuple[int, int], bool, int, bool]] = []
     for hit in hits:
-        near = [
-            span
-            for span in context_hits
-            if _same_line(text, hit[0], hit[1], span[0])
-            or (
+        for span in context_hits:
+            same_line = _same_line(text, hit[0], hit[1], span[0])
+            if not same_line and not (
                 hit[0] - CONTEXT_WINDOW_CHARS <= span[0]
                 and span[1] <= hit[1] + CONTEXT_WINDOW_CHARS
+            ):
+                continue
+            pairs.append(
+                (
+                    hit,
+                    span,
+                    same_line,
+                    _distance((hit[0], hit[1]), span),
+                    _same_sentence(text, (hit[0], hit[1]), span),
+                )
             )
-        ]
-        if len(near) == 1:
-            candidates.append((hit, near[0]))
-    if len(candidates) != 1:
-        found = len(candidates)
-        reason = (
-            "no occurrence of the quote is next to exactly one occurrence of the context"
-            if found == 0
-            else f"{found} occurrences of the quote are next to the context"
+    if not pairs:
+        return SpanResolution(
+            "ambiguous",
+            detail=(
+                f"{detail}; no occurrence of the quote is next to an occurrence of the context"
+            ),
         )
-        return SpanResolution("ambiguous", detail=f"{detail}; {reason}")
-    (start, end, mode), context_span = candidates[0]
+
+    def rank(pair: tuple[tuple[int, int, str], tuple[int, int], bool, int, bool]) -> tuple:
+        return (0 if pair[2] else 1, pair[3], 0 if pair[4] else 1)
+
+    best = min(rank(pair) for pair in pairs)
+    winners = [pair for pair in pairs if rank(pair) == best]
+    winning_hits = {(pair[0][0], pair[0][1]) for pair in winners}
+    if len(winning_hits) != 1:
+        return SpanResolution(
+            "ambiguous",
+            detail=(
+                f"{detail}; {len(winning_hits)} occurrences of the quote are "
+                "equally close to the context"
+            ),
+        )
+    hit = winners[0][0]
+    context_span = min(pair[1] for pair in winners if pair[0] == hit)
+    if best[0] == 0:
+        tie_break = "same_line"
+    elif len({(pair[0][0], pair[0][1]) for pair in pairs if pair[3] == best[1]}) == 1:
+        tie_break = "nearest"
+    else:
+        tie_break = "sentence"
+    start, end, mode = hit
     matched = text[start:end]
     return SpanResolution(
         "resolved",
@@ -1053,6 +1238,7 @@ def _resolve_in_window(
         scope="row",
         context_quote=context,
         context_span=context_span,
+        tie_break=tie_break,
     )
 
 
@@ -1071,6 +1257,8 @@ def _tag(resolution: SpanResolution, rule: Disambiguation) -> SpanResolution:
         row=resolution.row,
         row_span=resolution.row_span,
         column_uncertain=resolution.column_uncertain,
+        context_unmatched=resolution.context_unmatched,
+        tie_break=resolution.tie_break,
     )
 
 
@@ -1078,12 +1266,15 @@ def _tag(resolution: SpanResolution, rule: Disambiguation) -> SpanResolution:
 # Document-wide uniqueness is a design flaw on long documents: a 100-page
 # annual report repeats "A" grade, "2024" and every programme name many times.
 # When no row context was supplied, uniqueness is re-attempted on progressively
-# wider instances of the narrowest exact boundary first (the page, which is
-# geometry, then the section, which is a printed heading). A scope instance
-# qualifies only when it holds exactly ONE occurrence of the quote; two
-# qualifying instances of the same width cancel out — no positional tie-breaks,
-# no "closest to top". Occurrences outside every candidate instance (crossing a
-# page boundary, or in no heading block) are not section/page candidates.
+# wider instances of the narrowest exact boundary first (a table row, then the
+# page, which is geometry, then the section, which is a printed heading). A
+# scope instance qualifies only when it holds exactly ONE occurrence; two
+# qualifying instances of the same width cancel out for value-uncertain fields
+# — no positional tie-breaks, no "closest to top". The bounded window is the
+# one rung with a nearest-match tie-break (same line, distance, sentence), and
+# a text field whose value is occurrence-independent resolves as value_neutral.
+# Occurrences outside every candidate instance (crossing a page boundary, or in
+# no heading block) are not section/page candidates.
 
 
 @dataclass(frozen=True)
@@ -1249,6 +1440,53 @@ def _section_containing(
     return bounds.containing(start, end)
 
 
+def _line_spans(text: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    start = 0
+    for line in text.splitlines(keepends=True):
+        spans.append((start, start + len(line)))
+        start += len(line)
+    if start < len(text):
+        spans.append((start, len(text)))
+    return spans
+
+
+def _boilerplate_spans(text: str, pages: Sequence[_PageBound]) -> list[tuple[int, int]]:
+    """Line spans that repeat across a large fraction of pages.
+
+    A running header/footer is printed verbatim on every page: it is layout,
+    not evidence, and must not count as a page-rung occurrence. A line with no
+    letters (a bare number) is never boilerplate: a repeated value may still be
+    the only evidence.
+    """
+    if len(pages) < BOILERPLATE_MIN_PAGES:
+        return []
+    pages_by_key: dict[str, set[int]] = {}
+    for start, end in _line_spans(text):
+        line = text[start:end].strip()
+        if not any(char.isalpha() for char in line):
+            continue
+        key = _cell_norm(line)
+        if len(key) < 4:
+            continue
+        page = _page_containing(start, end, pages)
+        if page is None:
+            continue
+        pages_by_key.setdefault(key, set()).add(
+            page.page_no if page.page_no is not None else id(page)
+        )
+    threshold = max(BOILERPLATE_MIN_PAGES, math.ceil(len(pages) * BOILERPLATE_PAGE_FRACTION))
+    boilerplate = {key for key, seen in pages_by_key.items() if len(seen) >= threshold}
+    if not boilerplate:
+        return []
+    spans: list[tuple[int, int]] = []
+    for start, end in _line_spans(text):
+        line = text[start:end].strip()
+        if line and _cell_norm(line) in boilerplate:
+            spans.append((start, end))
+    return spans
+
+
 def _resolve_in_page(
     text: str, quote: str, hits: list[tuple[int, int, str]], pages: Sequence[_PageBound]
 ) -> SpanResolution:
@@ -1256,8 +1494,17 @@ def _resolve_in_page(
 
     Pages holding two or more occurrences are not candidates; they do not
     block, they simply cannot resolve. More than one qualifying page is the
-    two-occurrences-share-the-scope case and stays ambiguous.
+    two-occurrences-share-the-scope case and stays ambiguous. Running
+    headers/footers are boilerplate and are excluded first: their repetition is
+    layout, not evidence.
     """
+    boilerplate = _boilerplate_spans(text, pages)
+    if boilerplate:
+        hits = [
+            hit
+            for hit in hits
+            if not any(start <= hit[0] and hit[1] <= end for start, end in boilerplate)
+        ]
     per_page: list[tuple[_PageBound, list[tuple[int, int, str]]]] = []
     for hit in hits:
         page = _page_containing(hit[0], hit[1], pages)
@@ -1355,6 +1602,109 @@ def _resolve_in_section(
     )
 
 
+def _first_occurrence(text: str, needle: str, start: int) -> tuple[int, int] | None:
+    """First exact occurrence of ``needle`` at/after ``start``, else canonical."""
+    position = text.find(needle, start)
+    if position != -1:
+        return position, position + len(needle)
+    hits = _occurrences(text[start:], needle)
+    if not hits:
+        return None
+    return start + hits[0][0], start + hits[0][1]
+
+
+def _row_spans(text: str, tables: list[Any]) -> list[tuple[int, int, int, int]]:
+    """Locate each table row in the text: ``(table, row, start, end)``.
+
+    Cells print in row order, so one cursor walks the document: a row is
+    located only when every non-empty cell is found in order after the previous
+    row. A row that cannot be located is dropped, never guessed.
+    """
+    located: list[tuple[int, int, int, int]] = []
+    cursor = 0
+    for table_index, table in enumerate(tables):
+        for row_index, row in enumerate(_rows_of(table)):
+            cells = [cell for cell in row if _cell_norm(cell)]
+            if not cells:
+                continue
+            start: int | None = None
+            end = cursor
+            probe = cursor
+            for cell in cells:
+                found = _first_occurrence(text, cell, probe)
+                if found is None:
+                    start = None
+                    break
+                if start is None:
+                    start = found[0]
+                end = found[1]
+                probe = found[1]
+            if start is None:
+                continue
+            located.append((table_index, row_index, start, end))
+            cursor = end
+    return located
+
+
+def _resolve_in_unique_row(
+    text: str, quote: str, hits: list[tuple[int, int, str]], tables: list[Any]
+) -> SpanResolution:
+    """Rung (b'): exactly one table row holds exactly one occurrence.
+
+    Table geometry is a location even when the model supplied no context: a
+    row that is the only row printing the quote, and prints it once, pins the
+    span to that row (the row identity is recorded). Two rows, or two
+    occurrences in one row, cancel out.
+    """
+    inside: list[tuple[int, int, list[tuple[int, int, str]], int, int]] = []
+    for table_index, row_index, start, end in _row_spans(text, tables):
+        row_hits = [hit for hit in hits if start <= hit[0] and hit[1] <= end]
+        if row_hits:
+            inside.append((table_index, row_index, row_hits, start, end))
+    if len(inside) != 1:
+        return SpanResolution(
+            "ambiguous",
+            detail=(
+                "no table row holds an occurrence of the quote"
+                if not inside
+                else f"{len(inside)} table rows hold an occurrence of the quote"
+            ),
+        )
+    table_index, row_index, row_hits, start, _end = inside[0]
+    if len(row_hits) != 1:
+        return SpanResolution(
+            "ambiguous",
+            detail=f"{len(row_hits)} occurrences of the quote fall in one table row",
+        )
+    hit = row_hits[0]
+    identity, row_span, uncertain = _identity_for_row(
+        text,
+        tables,
+        table_index,
+        row_index,
+        _rows_of(tables[table_index])[row_index],
+        quote,
+        (hit[0], hit[1]),
+        start,
+    )
+    matched = text[hit[0] : hit[1]]
+    return SpanResolution(
+        "resolved",
+        SpanMatch(
+            hit[0],
+            hit[1],
+            matched,
+            hit[2],  # type: ignore[arg-type]
+            1.0 if hit[2] == "exact" else _ratio(quote, matched),
+        ),
+        disambiguation="unique_row",
+        scope="row",
+        row=identity,
+        row_span=row_span,
+        column_uncertain=uncertain,
+    )
+
+
 def _resolve_scoped(
     text: str,
     quote: str,
@@ -1368,39 +1718,56 @@ def _resolve_scoped(
     """The narrowest-first ladder for an ambiguous quote.
 
     Row context first (a table block, else the bounded window) — table rows
-    win over any page-level match. A context that was supplied but failed is a
-    contradiction and is never widened past. Only when **no** context was
-    supplied does the ladder continue: page scope (exact geometry), then
-    section scope (printed headings), then UNKNOWN.
+    win over any page-level match. A context that was supplied and occurs in
+    the document but failed is a contradiction and is never widened past. A
+    context that matches nothing is treated as absent (``context_unmatched``)
+    and the ladder continues. Without a usable context: unique table row, page
+    scope (exact geometry), section scope (printed headings), then UNKNOWN.
     """
     context_text = (context or "").strip()
     hits = _quote_occurrences(text, quote)
     if not hits:
         return SpanResolution("ambiguous", detail=detail)
+    notes: list[str] = []
+    context_unmatched = False
     if context_text:
         if tables:
             block = _table_block(text, context_text, tables)
             if block is not None:
                 return _resolve_in_block(text, quote, block, tables, detail)
-        return _resolve_in_window(text, quote, hits, context_text, detail)
+        window = _resolve_in_window(text, quote, hits, context_text, detail)
+        if window.status == "resolved":
+            return window
+        if _context_matches(text, context_text, tables):
+            return window
+        context_unmatched = True
+        notes.append(
+            f"context {context_text!r} matched nothing in the document "
+            "(context_unmatched); treated as absent"
+        )
     page_bounds = _normalise_pages(pages)
     section_bounds = _normalise_sections(sections)
-    if not page_bounds and not section_bounds:
-        return SpanResolution("ambiguous", detail=f"{detail}; no row context was supplied")
-    notes: list[str] = []
+    if tables:
+        row_attempt = _resolve_in_unique_row(text, quote, hits, tables)
+        if row_attempt.status == "resolved":
+            return replace(row_attempt, context_unmatched=context_unmatched)
+        notes.append(row_attempt.detail)
     if page_bounds:
         page_attempt = _resolve_in_page(text, quote, hits, page_bounds)
         if page_attempt.status == "resolved":
-            return page_attempt
+            return replace(page_attempt, context_unmatched=context_unmatched)
         notes.append(page_attempt.detail)
     if section_bounds:
         section_attempt = _resolve_in_section(text, quote, hits, section_bounds, page_bounds)
         if section_attempt.status == "resolved":
-            return section_attempt
+            return replace(section_attempt, context_unmatched=context_unmatched)
         notes.append(section_attempt.detail)
+    if not context_text:
+        notes.insert(0, "no row context was supplied")
     return SpanResolution(
         "ambiguous",
-        detail="; ".join([f"{detail}; no row context was supplied", *notes]),
+        detail="; ".join([detail, *notes]),
+        context_unmatched=context_unmatched,
     )
 
 
@@ -1429,6 +1796,8 @@ def _with_scope(
         row=resolution.row,
         row_span=resolution.row_span,
         column_uncertain=resolution.column_uncertain,
+        context_unmatched=resolution.context_unmatched,
+        tie_break=resolution.tie_break,
     )
 
 
@@ -2146,6 +2515,95 @@ def _caption_currency_for(
     return None
 
 
+#: Kinds whose value is occurrence-independent when every occurrence parses
+#: alike: the span *is* the value. Numbers never qualify - the same digits mean
+#: different things in different rows/columns - so a numeric field keeps
+#: rejecting even when its occurrences coincide.
+_VALUE_NEUTRAL_KINDS = frozenset({"text"})
+
+
+def _value_neutral_resolution(
+    text: str,
+    quote: str,
+    spec: FieldSpec,
+    *,
+    pages: Sequence[Any] | None,
+    sections: Sequence[Any] | None,
+) -> SpanResolution | None:
+    """Resolve an ambiguous text quote when its value cannot depend on location.
+
+    Every occurrence is parsed; if they do not all produce the same value the
+    field is value-uncertain and nothing is resolved. Otherwise one occurrence
+    is chosen deterministically by scope: fewest occurrences per scope
+    instance, then earliest occurrence. The claim records
+    ``disambiguation: value_neutral`` plus the chosen scope, so the value is
+    supported by every occurrence while the span stays one verbatim occurrence.
+    """
+    if spec.unit_kind not in _VALUE_NEUTRAL_KINDS:
+        return None
+    hits = _quote_occurrences(text, quote)
+    if len(hits) < 2:
+        return None
+    values: list[Any] = []
+    for start, end, _mode in hits:
+        derived = _derive(spec, text[start:end])
+        if derived.reason is not None or derived.value is None:
+            return None
+        values.append(derived.value)
+    if any(value != values[0] for value in values[1:]):
+        return None
+    page_bounds = _normalise_pages(pages)
+    section_bounds = _normalise_sections(sections)
+    if not page_bounds and not section_bounds:
+        return None
+    best: tuple[tuple[int, int, int, int], int, _PageBound | None, _SectionBound | None] | None = (
+        None
+    )
+    for index, (start, end, _mode) in enumerate(hits):
+        page = _page_containing(start, end, page_bounds) if page_bounds else None
+        section = _section_containing(start, end, section_bounds) if section_bounds else None
+        if page is None and section is None:
+            continue
+        if page is not None:
+            count = sum(1 for hit in hits if _page_containing(hit[0], hit[1], page_bounds) == page)
+            key = (0, count, start)
+        else:
+            assert section is not None
+            count = sum(
+                1 for hit in hits if _section_containing(hit[0], hit[1], section_bounds) == section
+            )
+            key = (1, count, start)
+        if best is None or key < best[0]:
+            best = (key, index, page, section)
+    if best is None:
+        return None
+    _key, index, page, section = best
+    start, end, mode = hits[index]
+    matched = text[start:end]
+    return SpanResolution(
+        "resolved",
+        SpanMatch(
+            start,
+            end,
+            matched,
+            mode,  # type: ignore[arg-type]
+            1.0 if mode == "exact" else _ratio(quote, matched),
+        ),
+        disambiguation="value_neutral",
+        scope="page" if page is not None else "section",
+        page_no=(
+            page.page_no if page is not None else (section.page_no if section is not None else None)
+        ),
+        scope_span=(
+            (page.start, page.end)
+            if page is not None
+            else ((section.start, section.end) if section is not None else None)
+        ),
+        scope_label=(section.heading_text if page is None and section is not None else None),
+        scope_path=section.path if page is None and section is not None else None,
+    )
+
+
 def validate_document(
     document: FamilyDocument,
     text: str,
@@ -2234,6 +2692,22 @@ def validate_document(
                     scope=resolution.scope or "row",
                     page_no=located[0],
                 )
+                entry.resolution = resolution
+        if resolution.status == "ambiguous" and (
+            not (extracted.context or "").strip() or resolution.context_unmatched
+        ):
+            # Occurrence-independent text: every occurrence parses to the same
+            # value, so the value does not depend on which one the ladder would
+            # have picked. Record the choice instead of discarding the claim.
+            neutral = _value_neutral_resolution(
+                text,
+                str(extracted.quote),
+                spec,
+                pages=pages,
+                sections=sections,
+            )
+            if neutral is not None:
+                resolution = neutral
                 entry.resolution = resolution
         if resolution.status == "ambiguous":
             entry.rejection = Rejection(
@@ -2654,6 +3128,10 @@ def _build_claim(  # noqa: PLR0913 - explicit gates are clearer than a bag of st
         qualifier["context_char_start"], qualifier["context_char_end"] = (
             entry.resolution.context_span
         )
+    if entry.resolution.context_unmatched:
+        qualifier["context_unmatched"] = True
+    if entry.resolution.tie_break:
+        qualifier["window_tie_break"] = entry.resolution.tie_break
     if entry.resolution.row is not None:
         qualifier["row"] = entry.resolution.row.as_dict()
     if entry.resolution.row_span is not None:
