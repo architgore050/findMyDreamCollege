@@ -50,12 +50,16 @@ from pathlib import Path
 from typing import Any
 
 from fmd.acquire.errors import AcquisitionFailed
-from fmd.extract.pipeline import target_for_document
+from fmd.acquire.tiers import apply_anomaly_guard, plan_tiers, probe, t0_extract
+from fmd.extract.pdf import _is_pdf
+from fmd.extract.pipeline import resume_model_for, target_for_document
+from fmd.extract.prompts import current_prompt_refs
 from fmd.obs.metrics import emit as metrics_emit
 from fmd.orchestrate.acquire import AcquisitionStage
 from fmd.orchestrate.extract import DEFAULT_TOOL_VERSION, Extractor
 from fmd.orchestrate.gpu_phases import (  # noqa: F401 — re-exported (tests import from here)
     SCRIPTED,
+    PhaseWindow,
     ResourcePhaseManager,
     ScriptServerController,
     ServerControlError,
@@ -376,7 +380,7 @@ class BatchedRunner:
             allow_convert=allow_convert,
         )
 
-    def _acquisition_stage(self) -> AcquisitionStage:
+    def _acquisition_stage(self, *, device: str | None = None) -> AcquisitionStage:
         orchestrator = self.orchestrator
         from fmd.acquire.tiers import AcquirePolicy
 
@@ -389,7 +393,7 @@ class BatchedRunner:
             t2_parse_cache=self._t2_parse_cache(),
             policy=policy,
             tool_version=self.tool_version,
-            device=self.device,
+            device=device if device is not None else self.device,
             t0=self.t0,
             t1=self.t1,
         )
@@ -491,12 +495,17 @@ class BatchedRunner:
     def _resolve_queue(self, *, limit: int | None, summary: RunSummary) -> list[WorkItem]:
         orchestrator = self.orchestrator
         # --force widens the queue exactly like non-batched orchestrator.extract:
-        # no tool_version filter, so snapshots already extracted are selected
+        # no resume-key filter, so snapshots already extracted are selected
         # again (the extractor then runs the ForcedExtractPipeline, which never
-        # skips via _already_extracted). Default runs keep the resumable filter.
+        # skips via _already_extracted). Never-extracted snapshots come first,
+        # so --force cannot re-mine the same oldest ids forever while fresh
+        # documents wait behind them.
         pending = orchestrator.snapshots.list_extractable(
             None if self.force else self.tool_version,
             limit if limit is not None else 500,
+            prompt_versions=None if self.force else current_prompt_refs(),
+            model=None if self.force else self._resume_model(),
+            prefer_unprocessed=self.force,
         )
         cache = self._parse_cache()
         work: list[WorkItem] = []
@@ -617,6 +626,7 @@ class BatchedRunner:
         cycle_index = 0
         converter_devices: dict[str, int] = {}
         conversion_seconds = 0.0
+        window_skipped_reasons: dict[str, int] = {}
         try:
             remaining = list(work)
             self._phases = ResourcePhaseManager(
@@ -646,6 +656,10 @@ class BatchedRunner:
                         count
                     )
                 conversion_seconds += float(cycle_summary.metadata.get("conversion_seconds") or 0.0)
+                window = cycle_summary.metadata.get("gpu_window")
+                if isinstance(window, dict) and not window.get("opened", True):
+                    reason = str(window.get("reason") or "unknown")
+                    window_skipped_reasons[reason] = window_skipped_reasons.get(reason, 0) + 1
                 if cycle_summary.metadata.get("abort"):
                     summary.fail(
                         "extract_batched",
@@ -673,6 +687,10 @@ class BatchedRunner:
             "+".join(sorted(converter_devices)) if converter_devices else "cache"
         )
         summary.metadata["conversion_seconds"] = round(conversion_seconds, 3)
+        if window_skipped_reasons:
+            summary.metadata["gpu_window_skipped_reasons"] = dict(
+                sorted(window_skipped_reasons.items())
+            )
         summary.metadata["keep_server"] = self.keep_server
         summary.metadata["server_control"] = SCRIPTED
         attempted = summary.counts.get("extracted", 0) + summary.counts.get("abstained", 0)
@@ -692,6 +710,104 @@ class BatchedRunner:
                 acquire=self.orchestrator.registry.acquire
             )
         return self._sizing_policy_instance
+
+    def _resume_model(self) -> str | None:
+        """The model every extracting tier uses (``None`` when it varies)."""
+        router = getattr(self.orchestrator, "router", None)
+        if router is None:
+            return None
+        return resume_model_for(router, self._sizing_policy())
+
+    def _window_decision(self, to_convert: list[Any]) -> tuple[bool, str]:
+        """Does this batch justify stopping the text model for a CUDA window?
+
+        Every cache-missing document is probed with the CPU T0 parser: only a
+        document that would escalate to T1/T2 can use CUDA. A batch that is all
+        cache hits or all T0 conversions therefore never pays the stop/restart
+        (measured: 14.1 s restart + 18.3 s window for 0.143 s of conversion).
+        A probe that cannot decide (unreadable bytes, T0 unavailable) opens the
+        window: a CUDA tier is never silently run on CPU (invariant 11).
+        """
+        requested = (self.device or "").split(":", 1)[0].lower()
+        if requested not in {"cuda", "auto"}:
+            # Explicit cpu: the manager resolves cpu without stopping the
+            # server, so the existing window path is kept unchanged.
+            return True, "device_explicit"
+        if not to_convert:
+            return False, "all_cache_hits"
+        policy = self._sizing_policy()
+        probe_t0 = self.t0 or t0_extract
+        store = self._store_for_prefetch()
+        buffer = self._prefetch_buffer
+        for snapshot in to_convert:
+            # Prefer bytes the double buffer already read (off-thread, inside
+            # the previous window) over a fresh store read.
+            data = buffer.take(snapshot.sha256) if buffer is not None else None
+            if data is None:
+                try:
+                    data = store.get(snapshot.sha256)
+                except Exception:
+                    return True, "probe_unavailable"
+            if not _is_pdf(data, snapshot.content_type):
+                # Text/HTML decode is CPU-only by construction (no tier run).
+                continue
+            try:
+                base = apply_anomaly_guard(probe_t0(data), policy)
+            except Exception:
+                return True, "probe_failed"
+            if base.ocr_anomaly:
+                continue
+            decision = plan_tiers(probe(base, policy), policy)
+            if decision.tier != "T0":
+                return True, f"tier_{decision.tier.lower()}"
+        return False, "t0_only_batch"
+
+    @contextlib.contextmanager
+    def _kept_server_phase(self, cycle: RunSummary, reason: str, stop_event: Any = None):
+        """The no-CUDA equivalent of an acquire window: the server stays up.
+
+        A batch whose cache-missing documents all plan to T0 converts on CPU,
+        so stopping and restarting the 26B text model around it buys nothing
+        and the server is needed right after for extraction. The device is
+        pinned to cpu for the body (a conversion can never touch CUDA while the
+        model holds the card), and readiness is ensured before extraction.
+        """
+        window = PhaseWindow(
+            requested=self.device,
+            device="cpu",
+            control="none",
+            reason=f"window_skipped:{reason}",
+            restart=False,
+        )
+        restore = pin_device_env("cpu")
+        try:
+            yield window
+        finally:
+            restore()
+        if stop_event is not None and stop_event.is_set():
+            cycle.metadata.setdefault("gpu_window", {})["server"] = "not_started_interrupted"
+            return
+        controller = self.controller
+        assert controller is not None
+        try:
+            started = time.perf_counter()
+            controller.start()
+            window.start_s = time.perf_counter() - started
+            started = time.perf_counter()
+            controller.wait_ready(self.poll_timeout_s)
+            window.wait_ready_s = time.perf_counter() - started
+            window.ready = True
+        except Exception:
+            # Never leave a half-started server behind.
+            with contextlib.suppress(Exception):
+                controller.stop()
+            raise
+        cycle.metadata.setdefault("gpu_window", {}).update(
+            {
+                "server_start_s": round(window.start_s or 0.0, 3),
+                "server_wait_ready_s": round(window.wait_ready_s or 0.0, 3),
+            }
+        )
 
     def _submit_prefetch(self, remaining: list[WorkItem], buffer: PrefetchBuffer) -> None:
         """Candidates for the next cycle's acquire phase, read off-thread.
@@ -763,40 +879,53 @@ class BatchedRunner:
         cache_hit_ids: set[int] = set()
         converted_ids: set[int] = set()
         converter_devices: dict[str, int] = {}
+        # Plan the batch before any window: the plan reads cached page counts
+        # only, and the CUDA decision below must be made *before* the text model
+        # is stopped. Boundary rule: known/cache-hit documents consume pages in
+        # the parent; uncached ones are the conversion scope. The child enforces
+        # the page budget itself (a document that crosses is finished in full),
+        # so an uncached document is never split.
+        planned: list[tuple[WorkItem, int | None]] = []
+        to_convert: list[Any] = []
+        planned_pages = 0
+        for item in remaining:
+            if planned_pages >= self.batch_pages:
+                break
+            known = self._pages_for(item.snapshot.sha256)
+            if known is not None:
+                if planned_pages > 0 and planned_pages + int(known) > self.batch_pages:
+                    break
+                planned.append((item, int(known)))
+                planned_pages += int(known)
+            else:
+                planned.append((item, None))
+                to_convert.append(item.snapshot)
+        open_window, window_reason = self._window_decision(to_convert)
+        cycle.metadata["gpu_window"] = {
+            "opened": open_window,
+            "reason": window_reason,
+            "requested_device": self.device,
+        }
+        cycle.bump("gpu_windows" if open_window else "gpu_window_skipped")
         try:
-            # 1-2) one automatic acquire window from the shared phase manager:
-            #      ensure stopped → pin the device env → acquire the batch on
-            #      the configured device (zero LLM calls), taking documents one
-            #      at a time until the page total is reached → (on clean exit)
-            #      restart the server and wait for /health.
-            with manager.acquire_phase(
-                device=self.device, stage="extract_batched", stop_event=stop
-            ) as window:
+            # 1-2) acquisition for this batch. A conversion that may need CUDA
+            #      gets the shared phase manager's window: ensure stopped → pin
+            #      the device env → acquire (zero LLM calls) → restart the
+            #      server and wait for /health. A T0-only batch runs on CPU and
+            #      never stops/restarts the server (it is needed right after).
+            if open_window:
+                phase = manager.acquire_phase(
+                    device=self.device, stage="extract_batched", stop_event=stop
+                )
+            else:
+                phase = self._kept_server_phase(cycle, window_reason, stop_event=stop)
+            with phase as window:
                 conversion_started = time.perf_counter()
                 # The converter follows the window-resolved device, never the
                 # raw request (auto/cuda:N would otherwise bypass the preflight).
                 stage.device = window.device
                 use_child = window.device.startswith("cuda") and self.child_base_argv
-                # Plan the batch from the front of the queue with the same
-                # boundary rule: known/cache-hit documents consume pages in the
-                # parent; uncached ones are the child's conversion scope. The
-                # child enforces the page budget itself (a document that crosses
-                # is finished in full), so an uncached document is never split.
-                planned: list[tuple[WorkItem, int | None]] = []
-                to_convert: list[Any] = []
-                planned_pages = 0
-                for item in remaining:
-                    if planned_pages >= self.batch_pages:
-                        break
-                    known = self._pages_for(item.snapshot.sha256)
-                    if known is not None:
-                        if planned_pages > 0 and planned_pages + int(known) > self.batch_pages:
-                            break
-                        planned.append((item, int(known)))
-                        planned_pages += int(known)
-                    else:
-                        planned.append((item, None))
-                        to_convert.append(item.snapshot)
+                inline_stage = stage if open_window else self._acquisition_stage(device="cpu")
 
                 child_outcomes: dict[int, dict[str, Any]] = {}
                 child_attempted: set[int] = set()
@@ -846,8 +975,10 @@ class BatchedRunner:
                 # "acquisition_failed" was attempted and failed ⇒ pop but do not
                 # acquire; no outcome at all means the child's page budget left
                 # that document for the next cycle ⇒ keep it at the queue head.
+                # Child path only: the in-process path below consumes the same
+                # planned prefix itself.
                 for item, known in planned:
-                    if total_pages >= self.batch_pages:
+                    if not use_child or total_pages >= self.batch_pages:
                         break
                     if known is not None:
                         remaining.pop(0)
@@ -885,23 +1016,26 @@ class BatchedRunner:
                 if not use_child:
                     # In-process conversion: an explicit CPU request, or a
                     # caller that supplied no child argv. The stage already
-                    # follows the window's resolved device.
-                    while remaining and not stop.is_set():
-                        if total_pages >= self.batch_pages:
+                    # follows the window's resolved device. The batch was
+                    # planned at document boundaries above, so this consumes
+                    # exactly that prefix: a known-size document that would
+                    # cross is never started.
+                    for item, known in planned:
+                        if stop.is_set() or total_pages >= self.batch_pages:
                             break
-                        item = remaining[0]
-                        known = self._pages_for(item.snapshot.sha256)
                         if known is not None:
                             remaining.pop(0)
                             total_pages += int(known)
                             line_pages += int(known)
                             acquired.append(item)
+                            acquired_pages[int(item.snapshot.id)] = int(known)
+                            cache_hit_ids.add(int(item.snapshot.id))
                             continue
                         buffer = self._prefetch_buffer
                         data_for = (
                             (lambda sha, b=buffer: b.take(sha)) if buffer is not None else None
                         )
-                        stage.run(
+                        inline_stage.run(
                             summary=cycle,
                             selected=[item.snapshot],
                             dry_run=False,
@@ -928,6 +1062,23 @@ class BatchedRunner:
                                 converter_devices.get(str(device), 0) + 1
                             )
                 conversion_seconds = time.perf_counter() - conversion_started
+            if not open_window and abort is None:
+                escalated = sorted(
+                    {
+                        str(row.get("tier"))
+                        for row in cycle.outcomes
+                        if row.get("outcome") == "converted"
+                        and row.get("tier") in {"T1", "T2", "T2b"}
+                    }
+                )
+                if escalated:
+                    # The T0 probe said no CUDA tier would run, but conversion
+                    # escalated. Never quietly run a CUDA tier on CPU while the
+                    # text model holds the card (invariant 11): record and stop.
+                    abort = "cuda_tier_outside_window"
+                    cycle.fail("acquire", abort, cycle=cycle_index, tiers=escalated)
+                    cycle.metadata["abort"] = True
+                    cycle.metadata["abort_reason"] = abort
             # The window exited: the manager has restarted the server (or
             # skipped it for an interrupt) and the prefetch hook already ran.
             # 4) extract exactly the documents that acquired a parse this cycle
@@ -963,9 +1114,12 @@ class BatchedRunner:
             cycle.metadata["abort"] = True
             cycle.metadata["abort_reason"] = abort
         finally:
-            # Every exit path stops the server unless explicitly kept: a start
-            # failure, a conversion abort, an LLM failure, Ctrl-C mid-cycle.
-            if not self.keep_server:
+            # A window-owning cycle stops the server on every exit path unless
+            # explicitly kept: a start failure, a conversion abort, an LLM
+            # failure, Ctrl-C mid-cycle. A no-window cycle never stopped it, so
+            # it leaves it running for extraction and the next cycle; the
+            # run-final finally still stops it.
+            if open_window and not self.keep_server:
                 try:
                     controller.stop()
                 except Exception as exc:

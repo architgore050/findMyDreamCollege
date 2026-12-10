@@ -331,6 +331,48 @@ def t0_table_doc() -> ExtractedDoc:
     )
 
 
+def t0_clean_doc(
+    text: str = (
+        "Eligible students: 120\n"
+        "Students placed: 96\n"
+        "Placement rate: 80%\n"
+        "Median salary: INR 420000 per annum\n"
+        "The placement office publishes this report every year for the "
+        "institute. Internships are not counted as employment in these "
+        "figures. Contact the placement office for the detailed breakdown.\n"
+    ),
+) -> ExtractedDoc:
+    """A T0 result with a clean text layer (plans T0: no escalation)."""
+    block = TextBlock(page_no=1, text=text, bbox=(10.0, 10.0, 500.0, 400.0), granularity="span")
+    canonical = build_canonical(
+        [block],
+        [
+            PageGeometry(
+                page_no=1,
+                width=595.0,
+                height=842.0,
+                bbox=(0.0, 0.0, 595.0, 842.0),
+                char_start=0,
+                char_end=0,
+            )
+        ],
+    )
+    return ExtractedDoc(
+        text=canonical.text,
+        page_map=[
+            PageSpan(page=page.page_no, char_start=page.char_start, char_end=page.char_end)
+            for page in canonical.pages
+        ],
+        tables=[],
+        tier="T0",
+        tool="pdftext",
+        canonical=canonical,
+        pages=canonical.pages,
+        blocks=(block,),
+        bbox_granularity="span",
+    )
+
+
 def stub_payload() -> dict[str, Any]:
     """Quotes drawn verbatim from the report document's canonical text."""
     return {
@@ -406,7 +448,7 @@ class SnapshotHarness:
         self.store = SnapshotStore(tmp_path / "snapshots")
         self.documents = MemoryDocuments()
         self.extractions = MemoryExtractions()
-        self.claims = MemoryClaims()
+        self.claims = MemoryClaims(self.extractions)
         self.entities = MemoryEntities()
         self.snapshots = MemorySnapshots(self.extractions, self.documents)
         self.parse_repo = FakeParsesRepo()

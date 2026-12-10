@@ -74,6 +74,20 @@ class ExtractTarget:
     family: str
 
 
+def resume_model_for(router: Any, policy: TierPolicy) -> str | None:
+    """The one model every extracting tier resolves to, or ``None``.
+
+    The extraction resume key is ``(tool_version, prompt_version, model)``; the
+    model is only knowable before the parse when it does not depend on the
+    acquisition tier. T3 is excluded (human queue, never a model call).
+    """
+    profiles = getattr(getattr(router, "models", None), "profiles", None) or {}
+    purposes = {policy.profile_for(tier) for tier in ("T0", "T1", "T2", "T2b")}
+    models = {getattr(profiles.get(purpose), "model", None) for purpose in purposes}
+    models.discard(None)
+    return models.pop() if len(models) == 1 else None
+
+
 def target_for_document(document: Any, snapshot_id: int) -> tuple[ExtractTarget | None, str | None]:
     """Build a target from a document's plan columns (``documents.*``, 0003).
 
@@ -115,6 +129,9 @@ class ExtractResult:
     #: Chunk-path summary (``None`` on the single-pass path, which is unchanged).
     #: Shape documented in ``fmd/extract/chunking.py`` and runbook §9.
     chunking: dict[str, Any] | None = None
+    #: Ids of older active claims this extraction retired (same snapshot,
+    #: entity and predicate) via ``superseded_by`` (invariant 8).
+    superseded: list[int] = field(default_factory=list)
     #: Parse provenance (W10 parse cache): ``mode`` (``cache``|``live``|
     #: ``cache_only``), ``cache_hit``, ``pages``, and for misses the stable
     #: ``reason`` (``no_cache_entry``, ``missing_parse_cache``, ...) plus
@@ -270,7 +287,16 @@ class ExtractPipeline:
                     "chunking in config/models.yaml:chunking"
                 )
             return self._run_chunked(
-                target, snapshot, doc, prompt, schema, purpose, model, observed_at, config, resume,
+                target,
+                snapshot,
+                doc,
+                prompt,
+                schema,
+                purpose,
+                model,
+                observed_at,
+                config,
+                resume,
                 acquire_info=acquire_info,
             )
 
@@ -348,6 +374,7 @@ class ExtractPipeline:
             stored.append(
                 self.claims.create(adjusted.model_copy(update={"extraction_id": extraction.id}))
             )
+        superseded = self._supersede_previous(snapshot.id, extraction.id)
 
         return ExtractResult(
             target=target,
@@ -359,6 +386,7 @@ class ExtractPipeline:
             outcomes=validation.outcomes,
             adjudications=adjudications,
             acquire=acquire_info,
+            superseded=superseded,
         )
 
     def run_batch(self, targets: list[ExtractTarget]) -> list[ExtractResult]:
@@ -408,9 +436,7 @@ class ExtractPipeline:
         is persisted and :class:`ChunkedExtractError` is raised so the run
         ledger records an abstention, not an empty success.
         """
-        outline_index = (
-            SectionIndex(doc.canonical.outline) if doc.canonical is not None else None
-        )
+        outline_index = SectionIndex(doc.canonical.outline) if doc.canonical is not None else None
         plan = plan_windows(
             doc.text,
             window_chars=config.window_chars,
@@ -526,9 +552,7 @@ class ExtractPipeline:
                 absolute = replace(
                     item,
                     char_start=(
-                        item.char_start + window.char_start
-                        if item.char_start is not None
-                        else None
+                        item.char_start + window.char_start if item.char_start is not None else None
                     ),
                     char_end=(
                         item.char_end + window.char_start if item.char_end is not None else None
@@ -623,6 +647,7 @@ class ExtractPipeline:
             stored.append(
                 self.claims.create(adjusted.model_copy(update={"extraction_id": extraction.id}))
             )
+        superseded = self._supersede_previous(snapshot.id, extraction.id)
 
         return ExtractResult(
             target=target,
@@ -635,15 +660,40 @@ class ExtractPipeline:
             adjudications=adjudications,
             chunking=chunk_summary,
             acquire=acquire_info,
+            superseded=superseded,
         )
 
     # ------------------------------------------------------------------ internals
 
-    def _already_extracted(self, snapshot_id: int, prompt_ref: str) -> bool:
+    def _already_extracted(
+        self, snapshot_id: int, prompt_ref: str, model: str | None = None
+    ) -> bool:
+        """Is this snapshot already extracted under the same resume key?
+
+        The key is ``(tool_version, prompt_version, model)``: the same triple
+        SQL selection filters on. ``model`` defaults to the model every
+        extracting tier resolves to (:meth:`resume_model`); when tiers route to
+        different models it is unknowable before the parse and only the first
+        two fields are compared.
+        """
+        if model is None:
+            model = self.resume_model()
         for existing in self.extractions.list_for_snapshot(snapshot_id):
-            if existing.tool_version == self.tool_version and existing.prompt_version == prompt_ref:
-                return True
+            if existing.tool_version != self.tool_version or existing.prompt_version != prompt_ref:
+                continue
+            if model is not None and existing.model != model:
+                continue
+            return True
         return False
+
+    def resume_model(self) -> str | None:
+        """The one model every extracting tier uses, or ``None`` if it varies.
+
+        Only the tiers that actually call the text model count (T0/T1/T2/T2b;
+        T3 is the human queue). With tier-dependent models the tier is unknown
+        before the parse, so the model cannot be part of the resume key.
+        """
+        return resume_model_for(self.router, self.policy)
 
     def _chunk_resume(self, snapshot_id: int, prompt_ref: str) -> ChunkResume | None:
         """Resume state from the latest chunked extraction at this tool version.
@@ -690,6 +740,23 @@ class ExtractPipeline:
     def _model_for(self, purpose: str) -> str | None:
         profile = self.router.models.profiles.get(purpose)
         return profile.model if profile else None
+
+    def _supersede_previous(self, snapshot_id: int, extraction_id: int) -> list[int]:
+        """Retire this snapshot's older active claims for the predicates just written.
+
+        A re-extraction is append-only evidence: the new extraction is stored,
+        then the previous active claims with the same ``(entity, predicate)``
+        are pointed at the new ones through ``superseded_by`` (invariant 8).
+        Values are never mutated. A claims repository without that operation is
+        a configuration error, not a reason to silently keep duplicate copies.
+        """
+        method = getattr(self.claims, "supersede_previous", None)
+        if method is None:
+            raise ExtractError(
+                "claims repository does not implement supersede_previous; "
+                "re-extraction would leave duplicate unsuperseded claims"
+            )
+        return list(method(snapshot_id, extraction_id))
 
     def _adjudicate(self, claims: list[ClaimCreate], text: str) -> list[dict[str, Any]]:
         if self.adjudicator is None or not claims:
@@ -951,9 +1018,7 @@ def _attach_engine_provenance(claim: ClaimCreate, doc: ExtractedDoc) -> ClaimCre
         if isinstance(row, dict) and row.get("page") == page_no:
             qualifier["conjunct_risk"] = row.get("conjunct_risk")
             qualifier["ocr_dropped_low_confidence"] = row.get("dropped_low_confidence")
-            qualifier["devanagari_digits_normalized"] = row.get(
-                "devanagari_digits_normalized"
-            )
+            qualifier["devanagari_digits_normalized"] = row.get("devanagari_digits_normalized")
             break
     return claim.model_copy(update={"qualifier": qualifier})
 

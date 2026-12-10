@@ -184,3 +184,21 @@ inside the container, not just on the host.
 | G9.4 | Host venv cuDNN is not on the dynamic loader path | torch's `nvidia-cudnn-cu13` wheel ships only `libcudnn.so.9`; ONNX Runtime's CUDA provider `dlopen("libcudnn.so")` at the first Conv node, so a session can be *created* and still fail at inference | P0 | Fixed 2026-12-02: `fmd/orchestrate/cuda_env.py` creates the unversioned symlink and the phased parent passes an `LD_LIBRARY_PATH` containing that directory to the `acquire --no-phased` child. Validated on doc 1147 (182 pages, 90.8 s CUDA, rc=0). |
 | G9.5 | Phased child ignored parent acquisition scope | `--snapshot-ids`/`--pages` were applied to the parent plan but not forwarded to the `--no-phased` child, which re-queried its own queue | P0 | Fixed 2026-12-02: `Orchestrator._child_scope_args` forwards both; pinned by `test_child_argv_forwards_snapshot_scope_and_page_budget`. |
 
+
+## 12. Extraction resume key, supersession and CUDA-window gating (2026-12-08)
+
+Implemented: `SnapshotsRepo.list_extractable` filters on the same
+`(tool_version, prompt_version, model)` resume key the extractor's
+`_already_extracted` applies; `--force` drops the key but orders
+never-extracted snapshots first; a re-extraction links the snapshot's older
+active claims for the same `(entity, predicate)` to the new extraction's claims
+via `superseded_by`; and a batched cycle stops/restarts the LLM server window
+only when a cache-missing document may need a CUDA tier (decided by a T0 probe
+before the window opens). These are the deliberate limits, recorded per
+AGENTS.md:
+
+| ID | Deviation / limit | Why | Notes |
+|---|---|---|---|
+| D23.1 | The window decision probes each cache-missing PDF with T0 before the cycle | The tier that needs CUDA is only knowable after a T0 parse; a probe that cannot decide opens the window (conservative, invariant 11) | T0 is the CPU parser and is not cached anyway; a T0-only batch pays one extra T0 parse instead of a measured ~14 s server restart + ~18 s window for 0.143 s of conversion |
+| D23.2 | Supersession covers predicates present in the new extraction only | Invariant 8 is append-only: a predicate the new extraction no longer emits leaves the old claim as the only evidence | A predicate-level retraction would be a separate, explicit operation |
+| D23.3 | The model is part of the resume key only when every extracting tier resolves to one model | Before the parse the tier is unknown; guessing a per-tier model would silently skip or redo work | `resume_model_for` returns `None` when tiers route to different models; tool + prompt still resume |

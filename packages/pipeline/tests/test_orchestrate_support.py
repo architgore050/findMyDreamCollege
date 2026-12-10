@@ -241,20 +241,52 @@ class MemorySnapshots:
         return [row for row in self.rows if row.document_id == document_id]
 
     def list_without_extraction(
-        self, tool_version: str | None = None, limit: int = 100
+        self,
+        tool_version: str | None = None,
+        limit: int = 100,
+        *,
+        prompt_versions: list[str] | None = None,
+        model: str | None = None,
+        prefer_unprocessed: bool = False,
     ) -> list[SnapshotRecord]:
-        rows = self.rows
-        if tool_version is not None and self.extractions is not None:
-            done = {
-                row.snapshot_id for row in self.extractions.rows if row.tool_version == tool_version
-            }
-            rows = [row for row in rows if row.id not in done]
-        return sorted(rows, key=lambda row: row.id)[:limit]
+        rows = list(self.rows)
+        if self.extractions is not None:
+            # Mirror the SQL: with no key field supplied there is no resume
+            # filter at all (--force sees every snapshot).
+            if tool_version is not None or prompt_versions or model is not None:
+                done_ids: set[int] = set()
+                for existing in self.extractions.rows:
+                    if tool_version is not None and existing.tool_version != tool_version:
+                        continue
+                    if prompt_versions and existing.prompt_version not in prompt_versions:
+                        continue
+                    if model is not None and existing.model != model:
+                        continue
+                    done_ids.add(existing.snapshot_id)
+                rows = [row for row in rows if row.id not in done_ids]
+            if prefer_unprocessed:
+                processed = {row.snapshot_id for row in self.extractions.rows}
+                rows.sort(key=lambda row: (row.id in processed, row.id))
+                return rows[:limit]
+        rows.sort(key=lambda row: row.id)
+        return rows[:limit]
 
     def list_extractable(
-        self, tool_version: str | None = None, limit: int = 100
+        self,
+        tool_version: str | None = None,
+        limit: int = 100,
+        *,
+        prompt_versions: list[str] | None = None,
+        model: str | None = None,
+        prefer_unprocessed: bool = False,
     ) -> list[SnapshotRecord]:
-        rows = self.list_without_extraction(tool_version, len(self.rows) or 1)
+        rows = self.list_without_extraction(
+            tool_version,
+            len(self.rows) or 1,
+            prompt_versions=prompt_versions,
+            model=model,
+            prefer_unprocessed=prefer_unprocessed,
+        )
         if self.documents is None:
             return rows[:limit]
         planned = []
@@ -289,15 +321,42 @@ class MemoryExtractions:
 
 
 class MemoryClaims:
-    def __init__(self) -> None:
+    def __init__(self, extractions: MemoryExtractions | None = None) -> None:
         self.rows: list[ClaimRecord] = []
         self._next = 1
+        #: Needed to scope supersession to one snapshot; when absent the fake
+        #: assumes a single-snapshot test (the common case).
+        self.extractions = extractions
 
     def create(self, claim: ClaimCreate) -> ClaimRecord:
         record = ClaimRecord(**claim.model_dump(), id=self._next, superseded_by=None)
         self._next += 1
         self.rows.append(record)
         return record
+
+    def supersede_previous(self, snapshot_id: int, extraction_id: int) -> list[int]:
+        """Same rule as ClaimsRepo.supersede_previous, in memory."""
+        snapshot_extractions = None
+        if self.extractions is not None:
+            snapshot_extractions = {
+                row.id for row in self.extractions.rows if row.snapshot_id == snapshot_id
+            }
+        first: dict[tuple[int, str], int] = {}
+        for row in self.rows:
+            if row.extraction_id == extraction_id:
+                first.setdefault((row.entity_id, row.predicate), row.id)
+        superseded: list[int] = []
+        for index, row in enumerate(self.rows):
+            if row.superseded_by is not None or row.extraction_id == extraction_id:
+                continue
+            if snapshot_extractions is not None and row.extraction_id not in snapshot_extractions:
+                continue
+            target = first.get((row.entity_id, row.predicate))
+            if target is None:
+                continue
+            self.rows[index] = row.model_copy(update={"superseded_by": target})
+            superseded.append(row.id)
+        return superseded
 
     def list_for_entity(self, entity_id: int, **_: Any) -> list[ClaimRecord]:
         return [row for row in self.rows if row.entity_id == entity_id]

@@ -22,6 +22,8 @@ from fmd.db import (
     DocumentUpsert,
     EntitiesRepo,
     EntityCreate,
+    ExtractionCreate,
+    ExtractionsRepo,
     SnapshotCreate,
     SnapshotsRepo,
     applied_migrations,
@@ -263,6 +265,74 @@ def test_extract_queue_only_returns_planned_documents(db) -> None:
     pending = snapshots.list_extractable("1.0.0", limit=10)
 
     assert [row.document_id for row in pending] == [linked.id]
+
+
+def test_extract_queue_uses_the_full_resume_key_and_puts_fresh_work_first(db) -> None:
+    """Selection and the extractor's skip predicate share one key:
+    (tool_version, prompt_version, model). --force drops the key but returns
+    never-extracted snapshots before already-done ones."""
+    entity_id = _entity(db, f"Resume Institute {uuid.uuid4().hex[:6]}")
+    documents = DocumentsRepo(db)
+    snapshots = SnapshotsRepo(db)
+    extractions = ExtractionsRepo(db)
+    rows = []
+    for index in range(3):
+        document = documents.upsert(
+            DocumentUpsert(
+                url=f"https://example.ac.in/resume-{index}-{uuid.uuid4().hex}.pdf",
+                domain="example.ac.in",
+                extraction_family="placement_report",
+                entity_id=entity_id,
+                plan_state="linked",
+            )
+        )
+        rows.append(
+            snapshots.create(
+                SnapshotCreate(
+                    document_id=document.id,
+                    sha256=format(index + 1, "x") * 64,
+                    bytes_path=f"objects/{index}",
+                )
+            )
+        )
+    # Snapshot 1 is done at the current key; snapshot 2 only at an older prompt.
+    extractions.create(
+        ExtractionCreate(
+            snapshot_id=rows[0].id,
+            tool="test",
+            tool_version="1.0.0",
+            model="current-model",
+            prompt_version="placement_report@v3",
+            text="",
+        )
+    )
+    extractions.create(
+        ExtractionCreate(
+            snapshot_id=rows[1].id,
+            tool="test",
+            tool_version="1.0.0",
+            model="current-model",
+            prompt_version="placement_report@v2",
+            text="",
+        )
+    )
+
+    pending = snapshots.list_extractable(
+        "1.0.0", limit=10, prompt_versions=["placement_report@v3"], model="current-model"
+    )
+    # A different prompt is not done; a never-extracted snapshot is pending.
+    assert [row.id for row in pending] == [rows[1].id, rows[2].id]
+
+    # A model change re-opens even the row that matched tool + prompt.
+    model_bumped = snapshots.list_extractable(
+        "1.0.0", limit=10, prompt_versions=["placement_report@v3"], model="next-model"
+    )
+    assert [row.id for row in model_bumped] == [rows[0].id, rows[1].id, rows[2].id]
+
+    # --force: no key filter, but the fresh snapshot precedes the done ones
+    # (id 2 was extracted at a stale prompt, id 1 at the current one).
+    forced = snapshots.list_extractable(None, limit=10, prefer_unprocessed=True)
+    assert [row.id for row in forced] == [rows[2].id, rows[0].id, rows[1].id]
 
 
 # ------------------------------------------------------------------ planning-pass queue

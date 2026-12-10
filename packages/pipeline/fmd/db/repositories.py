@@ -10,7 +10,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -2280,6 +2280,48 @@ class InstitutionDomainsRepo:
         return {str(row["state"]): int(row["n"]) for row in rows}
 
 
+def _resume_key_clause(
+    *,
+    tool_version: str | None,
+    prompt_versions: Sequence[str] | None,
+    model: str | None,
+    snapshot_alias: str,
+) -> tuple[str, list[Any]]:
+    """The ``NOT EXISTS`` predicate for the extraction resume key.
+
+    ``(tool_version, prompt_version, model)`` is one key: only fields the caller
+    supplies are compared, and an extraction counts as "done" only when every
+    supplied field matches. The extractor's ``_already_extracted`` applies the
+    identical rule to one snapshot, so SQL selection and the per-document skip
+    can never disagree about what is already done.
+    """
+    conditions: list[str] = []
+    params: list[Any] = []
+    if tool_version is not None:
+        conditions.append("x.tool_version = %s")
+        params.append(tool_version)
+    if prompt_versions:
+        conditions.append("x.prompt_version = ANY(%s)")
+        params.append(list(prompt_versions))
+    if model is not None:
+        conditions.append("x.model = %s")
+        params.append(model)
+    if not conditions:
+        return "", []
+    clause = (
+        "NOT EXISTS (SELECT 1 FROM extractions x "
+        f"WHERE x.snapshot_id = {snapshot_alias}.id AND " + " AND ".join(conditions) + ")"
+    )
+    return clause, params
+
+
+def _queue_order(prefer_unprocessed: bool) -> str:
+    """Stable queue order; ``prefer_unprocessed`` puts never-extracted first."""
+    if not prefer_unprocessed:
+        return " ORDER BY s.id"
+    return " ORDER BY (EXISTS (SELECT 1 FROM extractions x2 WHERE x2.snapshot_id = s.id)), s.id"
+
+
 class SnapshotsRepo:
     def __init__(self, database: Database) -> None:
         self.db = database
@@ -2335,36 +2377,61 @@ class SnapshotsRepo:
         return [_snapshot(row) for row in rows]
 
     def list_without_extraction(
-        self, tool_version: str | None = None, limit: int = 100
+        self,
+        tool_version: str | None = None,
+        limit: int = 100,
+        *,
+        prompt_versions: Sequence[str] | None = None,
+        model: str | None = None,
+        prefer_unprocessed: bool = False,
     ) -> list[SnapshotRecord]:
-        """Snapshots with no extraction at (or above) ``tool_version``.
+        """Snapshots with no extraction matching the resume key.
 
-        The orchestrator's resumable extract queue: a snapshot that already has an
-        extraction at the requested version is not re-processed. Passing ``None``
-        returns every snapshot (``extract --force``), still in a stable order.
+        The resume key is ``(tool_version, prompt_version, model)``: every field
+        the caller provides must match for an extraction to count as "done", so
+        a snapshot extracted with a different prompt or model is still pending
+        (the extractor's ``_already_extracted`` applies the same rule).
+        ``prompt_versions`` is a set because the prompt is chosen per document
+        family. Passing every field as ``None`` returns every snapshot
+        (``extract --force``), still in a stable order.
+
+        ``prefer_unprocessed`` puts snapshots with at least one extraction
+        behind never-extracted ones: ``--force`` then mines fresh documents
+        first instead of re-running the same oldest ids forever.
         """
         sql = "SELECT * FROM snapshots s"
         params: list[Any] = []
-        if tool_version is not None:
-            sql += (
-                " WHERE NOT EXISTS (SELECT 1 FROM extractions x"
-                " WHERE x.snapshot_id = s.id AND x.tool_version = %s)"
-            )
-            params.append(tool_version)
-        sql += " ORDER BY s.id LIMIT %s"
+        clause, clause_params = _resume_key_clause(
+            tool_version=tool_version,
+            prompt_versions=prompt_versions,
+            model=model,
+            snapshot_alias="s",
+        )
+        if clause:
+            sql += " WHERE " + clause
+            params.extend(clause_params)
+        sql += _queue_order(prefer_unprocessed)
+        sql += " LIMIT %s"
         params.append(limit)
         with self.db.connection() as conn:
             rows = conn.execute(sql, tuple(params)).fetchall()
         return [_snapshot(row) for row in rows]
 
     def list_extractable(
-        self, tool_version: str | None = None, limit: int = 100
+        self,
+        tool_version: str | None = None,
+        limit: int = 100,
+        *,
+        prompt_versions: Sequence[str] | None = None,
+        model: str | None = None,
+        prefer_unprocessed: bool = False,
     ) -> list[SnapshotRecord]:
         """Snapshots whose document is planned: family + entity in columns.
 
         This is the extract queue after migration 0003. A document that is not
         planned (no family, no entity, or ``needs_review``) is never selected, so
-        it cannot be silently extracted against the wrong entity.
+        it cannot be silently extracted against the wrong entity. The resume
+        key and ``prefer_unprocessed`` ordering are :meth:`list_without_extraction`'s.
         """
         sql = (
             "SELECT s.* FROM snapshots s"
@@ -2374,13 +2441,17 @@ class SnapshotsRepo:
             " AND (d.plan_state IS NULL OR d.plan_state <> 'needs_review')"
         )
         params: list[Any] = []
-        if tool_version is not None:
-            sql += (
-                " AND NOT EXISTS (SELECT 1 FROM extractions x"
-                " WHERE x.snapshot_id = s.id AND x.tool_version = %s)"
-            )
-            params.append(tool_version)
-        sql += " ORDER BY s.id LIMIT %s"
+        clause, clause_params = _resume_key_clause(
+            tool_version=tool_version,
+            prompt_versions=prompt_versions,
+            model=model,
+            snapshot_alias="s",
+        )
+        if clause:
+            sql += " AND " + clause
+            params.extend(clause_params)
+        sql += _queue_order(prefer_unprocessed)
+        sql += " LIMIT %s"
         params.append(limit)
         with self.db.connection() as conn:
             rows = conn.execute(sql, tuple(params)).fetchall()
@@ -2781,6 +2852,46 @@ class ClaimsRepo:
             if row is None:
                 raise ValueError(f"claim {old_claim_id} is already superseded")
         return _claim(row)
+
+    def supersede_previous(self, snapshot_id: int, extraction_id: int) -> list[int]:
+        """Retire older active claims of a snapshot in favour of a new extraction.
+
+        Re-extracting a snapshot (``--force``, a prompt/model bump) appends a new
+        extraction and new claims; without this the old claims stay active and
+        the same fact exists in several unsuperseded copies. For every
+        ``(entity, predicate)`` the new extraction produced, the previous active
+        claims of the same snapshot are pointed at the first new claim for that
+        key (invariant 8: append, link, never mutate a value).
+
+        Returns the ids of the claims that were superseded, so the run summary
+        can report the count instead of hiding the rewrite.
+        """
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                """
+                WITH fresh AS (
+                    SELECT c.id, c.entity_id, c.predicate,
+                           row_number() OVER (
+                               PARTITION BY c.entity_id, c.predicate ORDER BY c.id
+                           ) AS rn
+                    FROM claims c
+                    WHERE c.extraction_id = %s
+                )
+                UPDATE claims AS prev
+                SET superseded_by = fresh.id
+                FROM fresh, extractions x
+                WHERE x.id = prev.extraction_id
+                  AND x.snapshot_id = %s
+                  AND prev.extraction_id <> %s
+                  AND prev.superseded_by IS NULL
+                  AND prev.entity_id = fresh.entity_id
+                  AND prev.predicate = fresh.predicate
+                  AND fresh.rn = 1
+                RETURNING prev.id
+                """,
+                (extraction_id, snapshot_id, extraction_id),
+            ).fetchall()
+        return [int(row["id"]) for row in rows]
 
     def correct_claim(
         self,

@@ -34,6 +34,7 @@ from fmd.extract.pipeline import (
     build_router,
     target_for_document,
 )
+from fmd.extract.prompts import current_prompt_refs
 from fmd.extract.validate import Rejection
 from fmd.orchestrate.ledger import RunSummary
 
@@ -165,19 +166,26 @@ class Extractor:
     ) -> None:
         if count_unplanned:
             self._count_unplanned(summary)
+        # One counter for every routed call of this run (extraction, chunk
+        # windows, verification): the summary's ``llm_calls``.
+        self._counting_router = CountingRouter(self.router) if self.router is not None else None
+        pipeline = self._pipeline(force=force)
         if selected is not None:
             # Batched mode (W10): the runner hands over exactly the snapshots
             # of one page-batch; the queue is not re-read here.
             pending = list(selected)
         else:
+            # Selection and the per-document skip share one resume key:
+            # (tool_version, prompt_version, model). A document extracted with
+            # a different prompt or model stays in the queue instead of being
+            # hidden by a tool_version-only SQL filter.
+            resume = getattr(pipeline, "resume_model", None)
             pending = self.snapshots.list_extractable(
                 None if force else self.tool_version,
                 limit if limit is not None else 500,
+                prompt_versions=None if force else current_prompt_refs(),
+                model=None if force else (resume() if callable(resume) else None),
             )
-        # One counter for every routed call of this run (extraction, chunk
-        # windows, verification): the summary's ``llm_calls``.
-        self._counting_router = CountingRouter(self.router) if self.router is not None else None
-        pipeline = self._pipeline(force=force)
         verifier = self._get_verifier()
         if verifier is not None:
             verifier.start_run()
@@ -300,6 +308,9 @@ class Extractor:
             summary.bump("extracted")
             summary.bump("claims", len(result.claims))
             summary.bump("rejected_claims", rejected)
+            superseded = len(getattr(result, "superseded", None) or [])
+            if superseded:
+                summary.bump("superseded", superseded)
             unknown = _unknown_count(result)
             if unknown is not None:
                 summary.bump("unknown", unknown)
@@ -315,6 +326,8 @@ class Extractor:
                 "claims": len(result.claims),
                 "rejected": rejected,
             }
+            if superseded:
+                entry["superseded"] = superseded
             if unknown is not None:
                 entry["unknown"] = unknown
             if isinstance(acquire, dict):
