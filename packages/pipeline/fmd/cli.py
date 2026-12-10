@@ -276,6 +276,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="compute every decision and print the counters, write nothing",
     )
     plan_parser.add_argument(
+        "--retry-abstained",
+        action="store_true",
+        help="also re-decide abstained documents whose scheduled retry is due "
+        "(bounded backoff; a human decision is never retried)",
+    )
+    plan_parser.add_argument(
         "--admit-evidence",
         type=Path,
         default=None,
@@ -1311,6 +1317,7 @@ def _cmd_plan(args: argparse.Namespace) -> int:
             limit=args.limit,
             force=args.force,
             dry_run=args.dry_run,
+            retry_abstained=bool(getattr(args, "retry_abstained", False)),
         )
     finally:
         database.close()

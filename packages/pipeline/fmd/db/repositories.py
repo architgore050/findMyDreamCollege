@@ -438,6 +438,42 @@ class ReviewAuditRecord(ReviewAuditCreate):
     created_at: datetime | None = None
 
 
+RetryStage = Literal["acquire", "extract", "plan"]
+RetrySubjectKind = Literal["document", "snapshot"]
+
+#: SQL predicate for a reason the planner itself may re-decide (mirrors
+#: :func:`fmd.plan.versioning.is_replannable_reason`). Literal ``%`` is doubled
+#: because psycopg formats the whole statement, not only the parameters.
+_PLANNER_SHAPED_REASON_SQL = (
+    "plan_reason IS NULL OR plan_reason LIKE '%%|plan_v%%' "
+    "OR plan_reason LIKE 'plan_v%%' "
+    "OR plan_reason IN ('family_undetected', 'ambiguous_family', "
+    "'entity_undetected', 'entity_unresolved', 'entity_ambiguous') "
+    "OR plan_reason LIKE 'unsupported_family:%%'"
+)
+
+
+class RetryStateRecord(RowModel):
+    """One bounded retry ledger row (migration 0015).
+
+    ``attempts`` counts failures already recorded, ``next_retry_at`` is the
+    exponential-backoff gate the queue honours and ``max_attempts`` is the
+    bound: at or above it the subject is no longer retried (and a document is
+    parked for review by its stage). A missing row means "no failure recorded",
+    never "zero attempts" or a success.
+    """
+
+    subject_kind: RetrySubjectKind
+    subject_id: int
+    stage: RetryStage
+    attempts: int
+    max_attempts: int
+    next_retry_at: datetime
+    last_reason: str | None = None
+    last_attempt_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
 class ProgrammeCreate(RowModel):
     institution_id: int
     name: str
@@ -1966,7 +2002,12 @@ class DocumentsRepo:
         return [_document(row) for row in rows]
 
     def list_plan_candidates(
-        self, *, limit: int = 500, force: bool = False, planner_version: str | None = None
+        self,
+        *,
+        limit: int = 500,
+        force: bool = False,
+        planner_version: str | None = None,
+        retry_abstained: bool = False,
     ) -> list[DocumentRecord]:
         """Documents the planning stage (:mod:`fmd.orchestrate.plan`) must decide.
 
@@ -1986,7 +2027,31 @@ class DocumentsRepo:
         ``plan_v<planner_version>`` stamp. Reasons the planner does not write —
         the free prose human review leaves on a decision — are never returned,
         so a manual link or exclusion cannot be overwritten by a re-plan.
+
+        ``retry_abstained=True`` (``fmd plan --retry-abstained``) adds the
+        scheduled retry path for planner abstentions to that default queue:
+        ``abstained`` rows with a planner-shaped reason, whose retry row is due
+        (no row = never retried = due now) and not exhausted. A document a
+        human reviewed is never returned: the audit trail outranks any retry.
         """
+        if retry_abstained and not force:
+            with self.db.connection() as conn:
+                rows = conn.execute(
+                    "SELECT * FROM documents d WHERE "
+                    "d.plan_state IS NULL OR d.plan_state = 'planned' OR ("
+                    "  d.plan_state = 'abstained' "
+                    "  AND (" + _PLANNER_SHAPED_REASON_SQL + ") "
+                    "  AND NOT EXISTS (SELECT 1 FROM review_audit r "
+                    "    WHERE r.kind = 'document' AND r.subject_id = d.id) "
+                    "  AND NOT EXISTS (SELECT 1 FROM retry_state rs "
+                    "    WHERE rs.subject_kind = 'document' AND rs.subject_id = d.id "
+                    "    AND rs.stage = 'plan' "
+                    "    AND (rs.next_retry_at > now() OR rs.attempts >= rs.max_attempts))) "
+                    "ORDER BY d.id LIMIT %s",
+                    (limit,),
+                ).fetchall()
+            return [_document(row) for row in rows]
+
         if not force:
             with self.db.connection() as conn:
                 rows = conn.execute(
@@ -2012,14 +2077,7 @@ class DocumentsRepo:
             rows = conn.execute(
                 "SELECT * FROM documents WHERE plan_state IN "
                 "('linked', 'needs_review', 'abstained', 'not_applicable') "
-                # psycopg formats the whole statement, so literal % is doubled.
-                "AND (plan_reason IS NULL OR plan_reason LIKE '%%|plan_v%%' "
-                "OR plan_reason LIKE 'plan_v%%' "
-                "OR plan_reason IN ('family_undetected', 'ambiguous_family', "
-                "'entity_undetected', 'entity_unresolved', 'entity_ambiguous') "
-                "OR plan_reason LIKE 'unsupported_family:%%')"
-                + stale_filter
-                + " ORDER BY id LIMIT %s",
+                "AND (" + _PLANNER_SHAPED_REASON_SQL + ")" + stale_filter + " ORDER BY id LIMIT %s",
                 tuple(params),
             ).fetchall()
         return [_document(row) for row in rows]
@@ -2091,6 +2149,11 @@ class DocumentsRepo:
                 """,
                 (entity_id, reason or "resolved by human review (link_entity)", document_id),
             ).fetchone()
+            if row:
+                # A human decision is final for the machine: clear the retry
+                # ledger so the next run gets a fresh budget instead of the
+                # backoff the automation left behind.
+                _clear_retry_for_document(conn, document_id)
         return _document(row) if row else None
 
     def review_mark_not_applicable(
@@ -2112,6 +2175,8 @@ class DocumentsRepo:
                 """,
                 (reason or "resolved by human review (mark_not_applicable)", document_id),
             ).fetchone()
+            if row:
+                _clear_retry_for_document(conn, document_id)
         return _document(row) if row else None
 
     def get(self, document_id: int) -> DocumentRecord | None:
@@ -2132,6 +2197,55 @@ class DocumentsRepo:
                 (domain, limit),
             ).fetchall()
         return [_document(row) for row in rows]
+
+    # ------------------------------------------------------------------ retries
+    def record_retry(
+        self,
+        document_id: int,
+        *,
+        stage: RetryStage,
+        reason: str | None,
+        max_attempts: int,
+        backoff_s: int,
+        max_backoff_s: int,
+    ) -> RetryStateRecord:
+        """Record one failure and schedule the next attempt (migration 0015)."""
+        with self.db.connection() as conn:
+            row = _record_retry(
+                conn,
+                subject_kind="document",
+                subject_id=document_id,
+                stage=stage,
+                reason=reason,
+                max_attempts=max_attempts,
+                backoff_s=backoff_s,
+                max_backoff_s=max_backoff_s,
+            )
+        return RetryStateRecord.model_validate(row)
+
+    def clear_retry(self, document_id: int, *, stage: RetryStage) -> int:
+        """Delete the retry row after a success; returns rows deleted."""
+        with self.db.connection() as conn:
+            return _clear_retry(conn, subject_kind="document", subject_id=document_id, stage=stage)
+
+    def get_retry(self, document_id: int, *, stage: RetryStage) -> RetryStateRecord | None:
+        with self.db.connection() as conn:
+            row = _get_retry(conn, subject_kind="document", subject_id=document_id, stage=stage)
+        return RetryStateRecord.model_validate(row) if row else None
+
+    def has_human_review(self, document_id: int) -> bool:
+        """Whether a human ever decided this document (append-only audit).
+
+        The retry machinery reads this before parking a document: a person's
+        decision survives every later automatic failure.
+        """
+        with self.db.connection() as conn:
+            row = conn.execute(
+                "SELECT EXISTS (SELECT 1 FROM review_audit "
+                "WHERE kind = 'document' AND subject_id = %s) AS decided",
+                (document_id,),
+            ).fetchone()
+        return bool(row and row["decided"])
 
 
 class ReviewAuditRepo:
@@ -2364,6 +2478,13 @@ class SnapshotsRepo:
         This is the extract queue after migration 0003. A document that is not
         planned (no family, no entity, or ``needs_review``) is never selected, so
         it cannot be silently extracted against the wrong entity.
+
+        Retry semantics (migration 0015): a parked acquisition failure or an
+        incomplete chunked extraction is retried when its backoff is due and its
+        bounded budget is not exhausted. An extraction with failed or uncovered
+        windows is *not* done just because a row exists at the tool version: the
+        latest row's ``chunking`` summary decides, so a partial extraction
+        auto-resumes instead of waiting for ``--force``.
         """
         sql = (
             "SELECT s.* FROM snapshots s"
@@ -2375,15 +2496,70 @@ class SnapshotsRepo:
         params: list[Any] = []
         if tool_version is not None:
             sql += (
-                " AND NOT EXISTS (SELECT 1 FROM extractions x"
-                " WHERE x.snapshot_id = s.id AND x.tool_version = %s)"
+                # Acquisition retry gate: skip while backing off or exhausted.
+                # A row exists only after a failure (deleted on success).
+                " AND NOT EXISTS (SELECT 1 FROM retry_state r"
+                "   WHERE r.subject_kind = 'document' AND r.subject_id = d.id"
+                "   AND r.stage = 'acquire'"
+                "   AND (r.next_retry_at > now() OR r.attempts >= r.max_attempts))"
+                # Extraction retry gate: same shape for failed chunk windows.
+                " AND NOT EXISTS (SELECT 1 FROM retry_state r"
+                "   WHERE r.subject_kind = 'snapshot' AND r.subject_id = s.id"
+                "   AND r.stage = 'extract'"
+                "   AND (r.next_retry_at > now() OR r.attempts >= r.max_attempts))"
+                " AND (NOT EXISTS (SELECT 1 FROM extractions x"
+                "   WHERE x.snapshot_id = s.id AND x.tool_version = %s)"
+                # ... unless the latest extraction at this tool version left
+                # windows failed or pages uncovered: then the snapshot resumes.
+                " OR EXISTS (SELECT 1 FROM extractions x"
+                "   WHERE x.id = (SELECT max(x2.id) FROM extractions x2"
+                "     WHERE x2.snapshot_id = s.id AND x2.tool_version = %s)"
+                "   AND (CASE WHEN jsonb_typeof("
+                "         x.structure_json->'chunking'->'failed_windows') = 'array'"
+                "       THEN jsonb_array_length("
+                "         x.structure_json->'chunking'->'failed_windows') ELSE 0 END > 0"
+                "     OR x.structure_json->'chunking'->>'budget_exhausted' = 'true')))"
             )
-            params.append(tool_version)
+            params.extend([tool_version, tool_version])
         sql += " ORDER BY s.id LIMIT %s"
         params.append(limit)
         with self.db.connection() as conn:
             rows = conn.execute(sql, tuple(params)).fetchall()
         return [_snapshot(row) for row in rows]
+
+    # ------------------------------------------------------------------ retries
+    def record_retry(
+        self,
+        snapshot_id: int,
+        *,
+        stage: RetryStage,
+        reason: str | None,
+        max_attempts: int,
+        backoff_s: int,
+        max_backoff_s: int,
+    ) -> RetryStateRecord:
+        """Record one failed chunk-window pass; schedules the next attempt."""
+        with self.db.connection() as conn:
+            row = _record_retry(
+                conn,
+                subject_kind="snapshot",
+                subject_id=snapshot_id,
+                stage=stage,
+                reason=reason,
+                max_attempts=max_attempts,
+                backoff_s=backoff_s,
+                max_backoff_s=max_backoff_s,
+            )
+        return RetryStateRecord.model_validate(row)
+
+    def clear_retry(self, snapshot_id: int, *, stage: RetryStage) -> int:
+        with self.db.connection() as conn:
+            return _clear_retry(conn, subject_kind="snapshot", subject_id=snapshot_id, stage=stage)
+
+    def get_retry(self, snapshot_id: int, *, stage: RetryStage) -> RetryStateRecord | None:
+        with self.db.connection() as conn:
+            row = _get_retry(conn, subject_kind="snapshot", subject_id=snapshot_id, stage=stage)
+        return RetryStateRecord.model_validate(row) if row else None
 
 
 class ExtractionsRepo:
@@ -4365,3 +4541,87 @@ def _score(row: dict[str, Any]) -> ScoreRecord:
 
 def _document_parse(row: dict[str, Any]) -> DocumentParseRecord:
     return DocumentParseRecord.model_validate(row)
+
+
+# --------------------------------------------------------------------------- retries
+# Shared by DocumentsRepo (document subjects) and SnapshotsRepo (snapshot
+# subjects): one ledger, one backoff formula. The delay doubles per recorded
+# attempt and is capped, so a permanently failing subject burns its budget in
+# bounded time instead of looping. ``now()`` is the database clock: every
+# process on the host agrees on the due time without trusting a local clock.
+
+
+def _record_retry(
+    conn: Any,
+    *,
+    subject_kind: RetrySubjectKind,
+    subject_id: int,
+    stage: RetryStage,
+    reason: str | None,
+    max_attempts: int,
+    backoff_s: int,
+    max_backoff_s: int,
+) -> dict[str, Any]:
+    row = conn.execute(
+        """
+        INSERT INTO retry_state
+            (subject_kind, subject_id, stage, attempts, max_attempts,
+             next_retry_at, last_reason, last_attempt_at)
+        VALUES (%s, %s, %s, 1, %s, now() + make_interval(secs => %s), %s, now())
+        ON CONFLICT (subject_kind, subject_id, stage) DO UPDATE SET
+            attempts = retry_state.attempts + 1,
+            max_attempts = EXCLUDED.max_attempts,
+            next_retry_at = now() + make_interval(secs => LEAST(
+                %s * power(2, retry_state.attempts), %s)),
+            last_reason = EXCLUDED.last_reason,
+            last_attempt_at = now(),
+            updated_at = now()
+        RETURNING *
+        """,
+        (
+            subject_kind,
+            subject_id,
+            stage,
+            max_attempts,
+            backoff_s,
+            reason,
+            backoff_s,
+            max_backoff_s,
+        ),
+    ).fetchone()
+    assert row is not None
+    return dict(row)
+
+
+def _clear_retry(
+    conn: Any, *, subject_kind: RetrySubjectKind, subject_id: int, stage: RetryStage
+) -> int:
+    deleted = conn.execute(
+        "DELETE FROM retry_state WHERE subject_kind = %s AND subject_id = %s AND stage = %s",
+        (subject_kind, subject_id, stage),
+    )
+    return int(getattr(deleted, "rowcount", 0) or 0)
+
+
+def _get_retry(
+    conn: Any, *, subject_kind: RetrySubjectKind, subject_id: int, stage: RetryStage
+) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT * FROM retry_state WHERE subject_kind = %s AND subject_id = %s AND stage = %s",
+        (subject_kind, subject_id, stage),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def _clear_retry_for_document(conn: Any, document_id: int) -> None:
+    """Drop every retry row a human decision supersedes (document + snapshots).
+
+    Called inside the review action's transaction: the person's link/exclusion
+    must not inherit the backoff or an exhausted budget the automation left.
+    """
+    conn.execute(
+        "DELETE FROM retry_state WHERE (subject_kind = 'document' AND subject_id = %s) "
+        "OR (subject_kind = 'snapshot' AND subject_id IN "
+        "(SELECT id FROM snapshots WHERE document_id = %s))",
+        (document_id, document_id),
+    )

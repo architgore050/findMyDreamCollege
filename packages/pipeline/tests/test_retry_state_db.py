@@ -1,0 +1,450 @@
+"""Bounded retry ledger (migration 0015) against Postgres.
+
+Covers the four retry properties the pipeline relies on: exponential backoff,
+a hard attempt bound, queue resume for failed chunk windows / acquisition
+failures, and human decisions clearing (and never being overwritten by) the
+ledger. Also proves the legacy ``acquisition_deferred_large_scan`` un-park.
+
+Skipped cleanly when ``DATABASE_URL`` is unset or unreachable (``pg_url``).
+No network, no model calls.
+"""
+
+from __future__ import annotations
+
+import shutil
+import uuid
+from datetime import UTC, datetime
+from pathlib import Path
+
+import psycopg
+import pytest
+
+from fmd.db import (
+    Database,
+    DocumentsRepo,
+    DocumentUpsert,
+    EntitiesRepo,
+    EntityCreate,
+    ExtractionCreate,
+    ExtractionsRepo,
+    SnapshotCreate,
+    SnapshotsRepo,
+    run_migrations,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+MIGRATIONS = REPO_ROOT / "db" / "migrations"
+
+
+@pytest.fixture
+def schema_database(pg_url: str):
+    """An empty schema; the caller decides which migrations to apply."""
+    schema = "test_retry_" + uuid.uuid4().hex[:10]
+    with psycopg.connect(pg_url, autocommit=True) as admin:
+        admin.execute(f'CREATE SCHEMA "{schema}"')
+    database = Database(pg_url, search_path=schema, min_size=1, max_size=3)
+    try:
+        yield database
+    finally:
+        database.close()
+        with psycopg.connect(pg_url, autocommit=True) as admin:
+            admin.execute(f'DROP SCHEMA "{schema}" CASCADE')
+
+
+@pytest.fixture
+def db(schema_database):
+    run_migrations(schema_database)
+    return schema_database
+
+
+def _entity(database) -> int:
+    return (
+        EntitiesRepo(database)
+        .create(
+            EntityCreate(
+                kind="institution",
+                canonical_name=f"Retry Institute {uuid.uuid4().hex[:6]}",
+                country="IN",
+            )
+        )
+        .id
+    )
+
+
+def _document(database, *, suffix: str | None = None, **fields) -> int:
+    return (
+        DocumentsRepo(database)
+        .upsert(
+            DocumentUpsert(
+                url=f"https://example.ac.in/{suffix or uuid.uuid4().hex}.pdf",
+                domain="example.ac.in",
+                **fields,
+            )
+        )
+        .id
+    )
+
+
+def _snapshot(database, document_id: int, marker: str = "a") -> int:
+    return (
+        SnapshotsRepo(database)
+        .create(
+            SnapshotCreate(
+                document_id=document_id,
+                sha256=marker * 64,
+                bytes_path=f"objects/{marker}",
+            )
+        )
+        .id
+    )
+
+
+def _extraction(
+    database,
+    snapshot_id: int,
+    *,
+    failed: bool = False,
+    budget: bool = False,
+    tool_version: str = "1.0.0",
+) -> int:
+    chunking = {
+        "mode": "chunked",
+        "window_count": 2,
+        "failed_windows": [1] if failed else [],
+        "budget_exhausted": budget,
+        "truncated": budget,
+        "pages_covered": 1 if budget else 2,
+        "pages_total": 2,
+    }
+    return (
+        ExtractionsRepo(database)
+        .create(
+            ExtractionCreate(
+                snapshot_id=snapshot_id,
+                tool="docling",
+                tool_version=tool_version,
+                model="fixture-model",
+                prompt_version="accreditation@v2",
+                text="canonical text",
+                structure={"chunking": chunking},
+            )
+        )
+        .id
+    )
+
+
+def _selected(database, tool_version: str = "1.0.0") -> list[int]:
+    return [row.id for row in SnapshotsRepo(database).list_extractable(tool_version, 50)]
+
+
+def _force_retry_due(database, *, kind: str, subject_id: int, stage: str) -> None:
+    with database.connection() as conn:
+        conn.execute(
+            "UPDATE retry_state SET next_retry_at = now() - interval '1 minute' "
+            "WHERE subject_kind = %s AND subject_id = %s AND stage = %s",
+            (kind, subject_id, stage),
+        )
+
+
+# ------------------------------------------------------------------ migration 0015
+
+
+def test_0015_unparks_only_unreviewed_legacy_deferred_rows(schema_database, tmp_path) -> None:
+    """The 4 legacy rows go back to the queue; human decisions never move."""
+    legacy = tmp_path / "migrations_0014"
+    legacy.mkdir()
+    for path in sorted(MIGRATIONS.glob("*.sql")):
+        if not path.name.startswith("0015"):
+            shutil.copy(path, legacy / path.name)
+    run_migrations(schema_database, legacy)
+
+    documents = DocumentsRepo(schema_database)
+    entity = _entity(schema_database)
+    parked = _document(
+        schema_database,
+        suffix="legacy-parked",
+        extraction_family="accreditation",
+        entity_id=entity,
+        plan_state="needs_review",
+        plan_reason="acquisition_deferred_large_scan",
+    )
+    human = _document(
+        schema_database,
+        suffix="legacy-human",
+        extraction_family="accreditation",
+        entity_id=entity,
+        plan_state="needs_review",
+        plan_reason="acquisition_deferred_large_scan",
+    )
+    unrelated = _document(
+        schema_database,
+        suffix="legacy-other",
+        extraction_family="accreditation",
+        entity_id=entity,
+        plan_state="needs_review",
+        plan_reason="acquisition_failed:docling_cuda_oom",
+    )
+    with schema_database.connection() as conn:
+        conn.execute(
+            "INSERT INTO review_audit (kind, subject_id, action) "
+            "VALUES ('document', %s, 'link_entity')",
+            (human,),
+        )
+
+    assert run_migrations(schema_database) == ["0015_retry_state"]
+
+    parked_row = documents.get(parked)
+    assert parked_row is not None
+    assert parked_row.plan_state == "linked"
+    assert parked_row.plan_reason == "requeued:acquisition_deferred_large_scan"
+    assert documents.get(human).plan_state == "needs_review"
+    assert documents.get(human).plan_reason == "acquisition_deferred_large_scan"
+    assert documents.get(unrelated).plan_state == "needs_review"
+
+
+# ------------------------------------------------------------------ backoff + bound
+
+
+def test_retry_backoff_doubles_and_caps(db) -> None:
+    documents = DocumentsRepo(db)
+    document = _document(db, extraction_family="accreditation", entity_id=_entity(db))
+
+    delays = []
+    for _ in range(5):
+        record = documents.record_retry(
+            document,
+            stage="acquire",
+            reason="acquisition_failed:docling_cuda_oom",
+            max_attempts=10,
+            backoff_s=60,
+            max_backoff_s=600,
+        )
+        delays.append((record.next_retry_at - datetime.now(UTC)).total_seconds())
+
+    # 60, 120, 240, 480, then the 600 s cap.
+    expected = [60, 120, 240, 480, 600]
+    final = documents.get_retry(document, stage="acquire")
+    assert final is not None and final.attempts == 5
+    for got, want in zip(delays, expected, strict=True):
+        assert abs(got - want) < 15, (delays, expected)
+
+
+def test_retry_attempts_are_bounded_but_counted(db) -> None:
+    documents = DocumentsRepo(db)
+    document = _document(db, extraction_family="accreditation", entity_id=_entity(db))
+
+    for _ in range(3):
+        documents.record_retry(
+            document,
+            stage="acquire",
+            reason="boom",
+            max_attempts=2,
+            backoff_s=0,
+            max_backoff_s=0,
+        )
+
+    record = documents.get_retry(document, stage="acquire")
+    assert record is not None
+    assert record.attempts == 3  # never silently clamped
+    assert record.attempts >= record.max_attempts  # the queue treats it as exhausted
+
+
+# ------------------------------------------------------------------ extract queue
+
+
+def test_extract_queue_resumes_failed_windows_with_a_bounded_retry(db) -> None:
+    snapshots = SnapshotsRepo(db)
+    entity = _entity(db)
+    document = _document(
+        db, extraction_family="accreditation", entity_id=entity, plan_state="linked"
+    )
+    snapshot = _snapshot(db, document)
+    _extraction(db, snapshot, failed=True)
+
+    # A partial extraction is not done: the snapshot is selected again.
+    assert _selected(db) == [snapshot]
+
+    snapshots.record_retry(
+        snapshot,
+        stage="extract",
+        reason="chunk_failed:1",
+        max_attempts=2,
+        backoff_s=0,
+        max_backoff_s=0,
+    )
+    assert _selected(db) == [snapshot]  # due now
+
+    with db.connection() as conn:
+        conn.execute(
+            "UPDATE retry_state SET next_retry_at = now() + interval '1 hour' "
+            "WHERE subject_kind = 'snapshot'"
+        )
+    assert _selected(db) == []  # backing off
+
+    _force_retry_due(db, kind="snapshot", subject_id=snapshot, stage="extract")
+    with db.connection() as conn:
+        conn.execute("UPDATE retry_state SET attempts = 2 WHERE subject_kind = 'snapshot'")
+    assert _selected(db) == []  # bounded: exhausted budget is not retried
+
+    # A newer complete extraction wins over the older failed one.
+    snapshots.clear_retry(snapshot, stage="extract")
+    _extraction(db, snapshot, failed=False)
+    assert _selected(db) == []
+
+
+def test_extract_queue_resumes_budget_exhausted_windows(db) -> None:
+    document = _document(
+        db,
+        extraction_family="accreditation",
+        entity_id=_entity(db),
+        plan_state="linked",
+    )
+    snapshot = _snapshot(db, document)
+    _extraction(db, snapshot, budget=True)
+
+    assert _selected(db) == [snapshot]
+
+
+def test_extract_queue_honours_acquisition_backoff_and_bound(db) -> None:
+    documents = DocumentsRepo(db)
+    document = _document(
+        db,
+        extraction_family="accreditation",
+        entity_id=_entity(db),
+        plan_state="linked",
+    )
+    snapshot = _snapshot(db, document)
+
+    documents.record_retry(
+        document,
+        stage="acquire",
+        reason="acquisition_failed:docling_cuda_oom",
+        max_attempts=2,
+        backoff_s=3600,
+        max_backoff_s=3600,
+    )
+    assert _selected(db) == []  # backing off
+
+    _force_retry_due(db, kind="document", subject_id=document, stage="acquire")
+    assert _selected(db) == [snapshot]  # due: retried
+
+    with db.connection() as conn:
+        conn.execute(
+            "UPDATE retry_state SET attempts = 2, next_retry_at = now() - interval '1 hour' "
+            "WHERE subject_kind = 'document'"
+        )
+    assert _selected(db) == []  # exhausted
+
+    documents.clear_retry(document, stage="acquire")
+    assert _selected(db) == [snapshot]  # success settles the ledger
+
+
+# ------------------------------------------------------------------ human override
+
+
+def test_human_review_clears_the_retry_ledger(db) -> None:
+    documents = DocumentsRepo(db)
+    snapshots = SnapshotsRepo(db)
+    entity = _entity(db)
+    document = _document(
+        db,
+        extraction_family="accreditation",
+        entity_id=entity,
+        plan_state="needs_review",
+    )
+    snapshot = _snapshot(db, document)
+    documents.record_retry(
+        document,
+        stage="acquire",
+        reason="acquisition_failed:docling_cuda_oom",
+        max_attempts=5,
+        backoff_s=3600,
+        max_backoff_s=3600,
+    )
+    snapshots.record_retry(
+        snapshot,
+        stage="extract",
+        reason="chunk_failed:1",
+        max_attempts=5,
+        backoff_s=3600,
+        max_backoff_s=3600,
+    )
+    assert documents.has_human_review(document) is False
+    # The API writes the append-only audit row before applying the decision;
+    # the repo call is what clears the machine ledger in the same transaction.
+    with db.connection() as conn:
+        conn.execute(
+            "INSERT INTO review_audit (kind, subject_id, action) "
+            "VALUES ('document', %s, 'link_entity')",
+            (document,),
+        )
+
+    updated = documents.review_link_entity(document, entity)
+
+    assert updated is not None and updated.plan_state == "linked"
+    # A person always gets a fresh budget; their decision is not gated by the
+    # backoff or an exhausted machine budget.
+    assert documents.get_retry(document, stage="acquire") is None
+    assert snapshots.get_retry(snapshot, stage="extract") is None
+    assert documents.has_human_review(document) is True
+
+
+# ------------------------------------------------------------------ plan retries
+
+
+def test_plan_retry_abstained_is_scheduled_bounded_and_human_safe(db) -> None:
+    documents = DocumentsRepo(db)
+    suffix = uuid.uuid4().hex[:6]
+    abstained = _document(
+        db,
+        suffix=f"abstained-{suffix}",
+        plan_state="abstained",
+        plan_reason="family_undetected|plan_v1",
+    )
+    human = _document(
+        db,
+        suffix=f"human-{suffix}",
+        plan_state="abstained",
+        plan_reason="family_undetected|plan_v1",
+    )
+    prose = _document(
+        db,
+        suffix=f"prose-{suffix}",
+        plan_state="abstained",
+        plan_reason="resolved by human review (link_entity)",
+    )
+    _document(db, suffix=f"linked-{suffix}", plan_state="linked", plan_reason="plan_v1")
+    with db.connection() as conn:
+        conn.execute(
+            "INSERT INTO review_audit (kind, subject_id, action) "
+            "VALUES ('document', %s, 'mark_not_applicable')",
+            (human,),
+        )
+
+    def queue() -> set[int]:
+        return {row.id for row in documents.list_plan_candidates(limit=50, retry_abstained=True)}
+
+    # No retry row yet: the first retry is due now. Human rows never return.
+    assert queue() == {abstained}
+    assert prose not in queue()
+
+    documents.record_retry(
+        abstained,
+        stage="plan",
+        reason="family_undetected",
+        max_attempts=2,
+        backoff_s=3600,
+        max_backoff_s=3600,
+    )
+    assert queue() == set()  # backing off
+
+    _force_retry_due(db, kind="document", subject_id=abstained, stage="plan")
+    assert queue() == {abstained}
+
+    with db.connection() as conn:
+        conn.execute(
+            "UPDATE retry_state SET attempts = 2, next_retry_at = now() - interval '1 hour' "
+            "WHERE subject_kind = 'document' AND subject_id = %s",
+            (abstained,),
+        )
+    assert queue() == set()  # bounded

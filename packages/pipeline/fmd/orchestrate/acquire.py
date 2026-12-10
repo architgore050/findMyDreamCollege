@@ -39,6 +39,11 @@ from fmd.extract.pipeline import target_for_document
 from fmd.obs.metrics import emit as metrics_emit
 from fmd.orchestrate.extract import DEFAULT_TOOL_VERSION
 from fmd.orchestrate.ledger import RunSummary
+from fmd.orchestrate.retry import (
+    RetryPolicy,
+    clear_failure,
+    record_and_maybe_park,
+)
 from fmd.store import SnapshotNotFound, SnapshotStore
 
 logger = logging.getLogger(__name__)
@@ -116,6 +121,7 @@ class AcquisitionStage:
         device: str | None = None,
         t2_parse_cache: ParseCache | Any | None = None,
         progress_sink: Any | None = None,
+        retry_policy: RetryPolicy | None = None,
     ) -> None:
         self.snapshots = snapshots
         self.documents = documents
@@ -127,6 +133,8 @@ class AcquisitionStage:
         self.t0 = t0
         self.t1 = t1
         self.device = device
+        #: Bounded retry for acquisition failures (config/pipeline.yaml:retry).
+        self.retry_policy = retry_policy or RetryPolicy.load()
         #: Per-document progress lines (id, pages, device, seconds, cache hit),
         #: flushed immediately so a long run's log says what happened instead
         #: of only "still running". None ⇒ silent (tests, batched inner loop).
@@ -365,6 +373,8 @@ class AcquisitionStage:
                             "device": device,
                         }
                     )
+                    # A cached parse settles a prior acquisition failure too.
+                    clear_failure(self.documents, subject_id=int(item.document_id), stage="acquire")
                     return {
                         "pages": hit_info.get("pages") or 0,
                         "tier": cache.tier,
@@ -490,6 +500,10 @@ class AcquisitionStage:
                 }
             )
             return None
+        if document is not None:
+            # Acquisition succeeded (live conversion or cache hit): settle the
+            # failure ledger so the next problem starts from a fresh budget.
+            clear_failure(self.documents, subject_id=int(document.id), stage="acquire")
         info = provenance.as_dict()
         pages = int((getattr(provenance, "info", None) or {}).get("pages") or 0)
         tier = getattr(doc, "tier", None)
@@ -542,20 +556,23 @@ class AcquisitionStage:
         return target_for_document(document, snapshot.id)
 
     def _mark_needs_review(self, document: Any, reason: str) -> None:
-        setter = getattr(self.documents, "set_plan", None)
-        if setter is None or document is None:
-            return
-        try:
-            setter(
-                int(document.id),
-                extraction_family=getattr(document, "extraction_family", None),
-                entity_id=getattr(document, "entity_id", None),
-                plan_state="needs_review",
-                plan_reason=reason,
-                role=getattr(document, "role", None),
-            )
-        except Exception as exc:  # observability must not mask the failure
-            logger.warning("could not persist acquisition failure on document: %s", exc)
+        """Record a retryable acquisition failure; park only at the last attempt.
+
+        A starved GPU or a page-budget abort is a host condition, not a verdict.
+        The failure goes into the bounded retry ledger (migration 0015) with
+        exponential backoff and the document keeps its plan, so the next run can
+        retry it. On the final attempt it is parked ``needs_review`` with the
+        stable reason -- unless a human already decided it, whose decision is
+        never overwritten.
+        """
+        record_and_maybe_park(
+            self.documents,
+            document,
+            stage="acquire",
+            reason=reason,
+            park_reason=reason,
+            policy=self.retry_policy,
+        )
 
 
 def _not_cached_record(doc: Any, info: dict[str, Any]) -> dict[str, Any]:

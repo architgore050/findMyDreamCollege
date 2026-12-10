@@ -37,6 +37,7 @@ from fmd.extract.pipeline import build_router
 from fmd.orchestrate import JsonFileLedger, Orchestrator
 from fmd.orchestrate.crawl import Crawler
 from fmd.orchestrate.ledger import RunSummary
+from fmd.orchestrate.retry import RetryPolicy
 from fmd.plan import DocumentPlanner
 from fmd.store import SnapshotStore
 
@@ -58,6 +59,7 @@ class Harness:
         fetcher: FakeFetcher | None = None,
         router: Any = None,
         frontend_limit: int = 10,
+        retry_policy: Any = None,
     ) -> None:
         self.clock = FakeClock()
         self.extractions = MemoryExtractions()
@@ -93,6 +95,7 @@ class Harness:
             router=router,
             run_id_factory=lambda: f"run-{next(self.run_ids)}",
             score_persist=self._persist,
+            retry_policy=retry_policy,
         )
 
     def _adapter(self, source: FakeSource) -> Any:
@@ -980,7 +983,6 @@ def test_extract_abstains_with_reason_for_an_unsupported_family(tmp_path, regist
     assert summary.failed is True
 
 
-
 def test_acquisition_oom_fails_the_run_and_marks_the_document(
     tmp_path, registry, monkeypatch
 ) -> None:
@@ -989,7 +991,14 @@ def test_acquisition_oom_fails_the_run_and_marks_the_document(
 
     text = (EXTRACT_FIXTURES / "placement_report.txt").read_text(encoding="utf-8")
     router = build_router(registry.models, mock=True, fixtures_dir=LLM_FIXTURES)
-    harness = Harness(tmp_path, registry, router=router)
+    # One attempt: this test is about the exhausted path (the retryable path has
+    # its own test), so the first OOM must park.
+    harness = Harness(
+        tmp_path,
+        registry,
+        router=router,
+        retry_policy=RetryPolicy(max_attempts=1, backoff_s=0, max_backoff_s=0),
+    )
     document = harness.documents.upsert(
         DocumentUpsert(
             url="https://college.ac.in/fee-structure.pdf",
@@ -1021,6 +1030,7 @@ def test_acquisition_oom_fails_the_run_and_marks_the_document(
     assert updated is not None
     assert updated.plan_reason == "acquisition_failed:docling_cuda_oom"
     assert updated.plan_state == "needs_review"
+
 
 def _programme(institution_id: int = 1) -> ProgrammeRecord:
     return ProgrammeRecord(

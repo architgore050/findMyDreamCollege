@@ -24,6 +24,7 @@ from fmd.db.repositories import (
     FrontierRecord,
     ProgrammeFilter,
     ProgrammeRecord,
+    RetryStateRecord,
     ScoreCreate,
     ScoreRecord,
     SnapshotCreate,
@@ -124,10 +125,75 @@ def response(
     )
 
 
+def memory_record_retry(
+    rows: dict[tuple[str, int, str], RetryStateRecord],
+    subject_kind: str,
+    subject_id: int,
+    *,
+    stage: str,
+    reason: str | None,
+    max_attempts: int,
+    backoff_s: int,
+    max_backoff_s: int,
+) -> RetryStateRecord:
+    """In-memory mirror of the ``retry_state`` upsert (same backoff formula)."""
+    key = (subject_kind, subject_id, stage)
+    prior = rows.get(key)
+    attempts = (prior.attempts if prior is not None else 0) + 1
+    delay = min(backoff_s * (2 ** (attempts - 1)), max_backoff_s)
+    now = datetime.now(UTC)
+    record = RetryStateRecord(
+        subject_kind=subject_kind,
+        subject_id=subject_id,
+        stage=stage,
+        attempts=attempts,
+        max_attempts=max_attempts,
+        next_retry_at=now + timedelta(seconds=delay),
+        last_reason=reason,
+        last_attempt_at=now,
+        updated_at=now,
+    )
+    rows[key] = record
+    return record
+
+
 class MemoryDocuments:
     def __init__(self) -> None:
         self.rows: dict[str, DocumentRecord] = {}
         self._next = 1
+        self.retries: dict[tuple[str, int, str], RetryStateRecord] = {}
+        #: Documents a human ever reviewed (the real repo reads review_audit).
+        self.human_reviews: set[int] = set()
+
+    def record_retry(
+        self,
+        document_id: int,
+        *,
+        stage: str,
+        reason: str | None,
+        max_attempts: int,
+        backoff_s: int,
+        max_backoff_s: int,
+    ) -> RetryStateRecord:
+        return memory_record_retry(
+            self.retries,
+            "document",
+            document_id,
+            stage=stage,
+            reason=reason,
+            max_attempts=max_attempts,
+            backoff_s=backoff_s,
+            max_backoff_s=max_backoff_s,
+        )
+
+    def clear_retry(self, document_id: int, *, stage: str) -> int:
+        return 1 if self.retries.pop(("document", document_id, stage), None) else 0
+
+    def get_retry(self, document_id: int, *, stage: str) -> RetryStateRecord | None:
+        return self.retries.get(("document", document_id, stage))
+
+    def has_human_review(self, document_id: int) -> bool:
+        return document_id in self.human_reviews
 
     def upsert(self, document: DocumentUpsert) -> DocumentRecord:
         existing = self.rows.get(document.url)
@@ -220,6 +286,34 @@ class MemorySnapshots:
         self.extractions = extractions
         self.documents = documents
         self._next = 1
+        self.retries: dict[tuple[str, int, str], RetryStateRecord] = {}
+
+    def record_retry(
+        self,
+        snapshot_id: int,
+        *,
+        stage: str,
+        reason: str | None,
+        max_attempts: int,
+        backoff_s: int,
+        max_backoff_s: int,
+    ) -> RetryStateRecord:
+        return memory_record_retry(
+            self.retries,
+            "snapshot",
+            snapshot_id,
+            stage=stage,
+            reason=reason,
+            max_attempts=max_attempts,
+            backoff_s=backoff_s,
+            max_backoff_s=max_backoff_s,
+        )
+
+    def clear_retry(self, snapshot_id: int, *, stage: str) -> int:
+        return 1 if self.retries.pop(("snapshot", snapshot_id, stage), None) else 0
+
+    def get_retry(self, snapshot_id: int, *, stage: str) -> RetryStateRecord | None:
+        return self.retries.get(("snapshot", snapshot_id, stage))
 
     def create(self, snapshot: SnapshotCreate) -> SnapshotRecord:
         for row in self.rows:

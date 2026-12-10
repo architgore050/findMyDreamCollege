@@ -167,3 +167,23 @@ inside the container, not just on the host.
 | G9.4 | Host venv cuDNN is not on the dynamic loader path | torch's `nvidia-cudnn-cu13` wheel ships only `libcudnn.so.9`; ONNX Runtime's CUDA provider `dlopen("libcudnn.so")` at the first Conv node, so a session can be *created* and still fail at inference | P0 | Fixed 2026-12-02: `fmd/orchestrate/cuda_env.py` creates the unversioned symlink and the phased parent passes an `LD_LIBRARY_PATH` containing that directory to the `acquire --no-phased` child. Validated on doc 1147 (182 pages, 90.8 s CUDA, rc=0). |
 | G9.5 | Phased child ignored parent acquisition scope | `--snapshot-ids`/`--pages` were applied to the parent plan but not forwarded to the `--no-phased` child, which re-queried its own queue | P0 | Fixed 2026-12-02: `Orchestrator._child_scope_args` forwards both; pinned by `test_child_argv_forwards_snapshot_scope_and_page_budget`. |
 
+
+## 12. Bounded retries instead of permanent parks (2026-12-10)
+
+Implemented: `retry_state` (migration 0015) is a durable retry ledger for the
+three failure classes that used to end in a human-only park: acquisition
+failures (`document`/`acquire`), failed or uncovered chunk windows
+(`snapshot`/`extract`) and planner abstentions (`document`/`plan`). Failures
+record `attempts`, an exponential `next_retry_at` and a `max_attempts` bound;
+success deletes the row; queues skip a subject that is backing off or
+exhausted. `fmd plan --retry-abstained` (registered as the `plan` pipeline
+stage) drives the abstention retry path. Legacy
+`acquisition_deferred_large_scan` parks are requeued by the migration when no
+human has reviewed them.
+
+| ID | Deviation / limit | Why | Notes |
+|---|---|---|---|
+| D23.1 | Attempts are per subject+stage, not reset on partial progress | A retry that fixes one window but leaves another failing is still not done; resetting on any progress would let a slow document retry forever | The budget is per tool version; a config change (e.g. higher window cap) is the operator's lever, and `--force` is the explicit unplanned override |
+| D23.2 | A capped chunk plan is retried like a failed window | `chunk_budget_exhausted` leaves text uncovered; retrying is only useful if the cap changed, but the backoff gives an operator time to change it and the bound stops the loop | After `max_attempts` the document is parked `extract_retry_exhausted:<reason>` |
+| D23.3 | Pre-existing `acquisition_failed:*` parks are not auto-requeued by the migration | They were parked by the old permanent-park code and may be genuine host limits; un-parking them silently would replay known-bad work | Only the 4 producer-less `acquisition_deferred_large_scan` rows are requeued; a human can link the others and the retry ledger starts fresh |
+| D23.4 | Human review clears the ledger but is never overwritten | `review_link_entity`/`review_mark_not_applicable` delete the document's and its snapshots' retry rows; later machine failures re-park only when the budget is spent and `review_audit` has no document decision | The audit trail is the override authority, checked by `DocumentsRepo.has_human_review` |

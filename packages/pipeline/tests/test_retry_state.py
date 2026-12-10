@@ -1,0 +1,236 @@
+"""Bounded retry policy and stage settlement (offline, no Postgres).
+
+The SQL ledger itself is proven in ``test_retry_state_db.py``; here we pin the
+policy contract, the chunk-incomplete classification and the extract stage's
+record/clear/park behaviour against the in-memory repositories.
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from test_orchestrate import Harness
+
+from fmd.db.repositories import DocumentUpsert, SnapshotCreate
+from fmd.orchestrate.extract import Extractor, _chunk_retry_reason
+from fmd.orchestrate.ledger import RunSummary, utcnow
+from fmd.orchestrate.retry import (
+    RetryConfigError,
+    RetryPolicy,
+    is_exhausted,
+    park_document,
+)
+
+
+def _config_dir(tmp_path, pipeline_yaml: str):
+    (tmp_path / "countries.yaml").write_text("countries: {}\n", encoding="utf-8")
+    (tmp_path / "pipeline.yaml").write_text(pipeline_yaml, encoding="utf-8")
+    return tmp_path
+
+
+# ------------------------------------------------------------------ policy
+
+
+def test_retry_policy_reads_the_registry() -> None:
+    policy = RetryPolicy.load()
+    assert policy.max_attempts >= 1
+    assert policy.max_backoff_s >= policy.backoff_s >= 0
+
+
+@pytest.mark.parametrize(
+    "pipeline_yaml",
+    [
+        "stages: {}\n",  # missing section
+        "retry: {max_attempts: 0, backoff_s: 1, max_backoff_s: 2}\n",  # zero attempts
+        "retry: {max_attempts: 2, backoff_s: 10, max_backoff_s: 5}\n",  # cap < base
+    ],
+)
+def test_retry_policy_rejects_missing_or_invalid_values(tmp_path, pipeline_yaml: str) -> None:
+    with pytest.raises(RetryConfigError):
+        RetryPolicy.load(_config_dir(tmp_path, pipeline_yaml))
+
+
+def test_retry_policy_accepts_a_valid_section(tmp_path) -> None:
+    policy = RetryPolicy.load(
+        _config_dir(
+            tmp_path,
+            "retry: {max_attempts: 3, backoff_s: 60, max_backoff_s: 600}\n",
+        )
+    )
+    assert (policy.max_attempts, policy.backoff_s, policy.max_backoff_s) == (3, 60, 600)
+
+
+def test_is_exhausted_is_a_bound_not_a_clamp() -> None:
+    assert is_exhausted(None) is False
+    row = SimpleNamespace(attempts=3, max_attempts=2)
+    assert is_exhausted(row) is True
+    assert is_exhausted(SimpleNamespace(attempts=1, max_attempts=2)) is False
+
+
+# ------------------------------------------------------------- chunk reason
+
+
+def test_chunk_retry_reason_only_flags_incomplete_chunked_passes() -> None:
+    def result(chunking: Any) -> Any:
+        return SimpleNamespace(chunking=chunking)
+
+    assert _chunk_retry_reason(result(None)) is None
+    assert _chunk_retry_reason(result({"mode": "single"})) is None
+    assert (
+        _chunk_retry_reason(
+            result({"mode": "chunked", "failed_windows": [1, 2], "truncated": False})
+        )
+        == "chunk_failed:2"
+    )
+    assert (
+        _chunk_retry_reason(result({"mode": "chunked", "failed_windows": [], "truncated": True}))
+        == "chunk_budget_exhausted"
+    )
+    assert (
+        _chunk_retry_reason(result({"mode": "chunked", "failed_windows": [], "truncated": False}))
+        is None
+    )
+
+
+# --------------------------------------------------------------- human override
+
+
+def test_park_document_never_overwrites_a_human_decision(tmp_path, registry) -> None:
+    harness = Harness(tmp_path, registry)
+    document = harness.documents.upsert(
+        DocumentUpsert(url="https://college.ac.in/decided.pdf", domain="college.ac.in")
+    )
+    harness.documents.human_reviews.add(document.id)
+
+    stored = harness.documents.get(document.id)
+    assert park_document(harness.documents, stored, reason="boom") is False
+    assert harness.documents.get(document.id).plan_state is None
+
+    harness.documents.human_reviews.discard(document.id)
+    assert park_document(harness.documents, stored, reason="boom") is True
+    assert harness.documents.get(document.id).plan_state == "needs_review"
+
+
+# --------------------------------------------------------------- extract stage
+
+
+class _StubPipeline:
+    """One scripted result per run (no model, no conversion)."""
+
+    def __init__(self, result: Any) -> None:
+        self.result = result
+
+    def run_batch(self, targets: list[Any]) -> list[Any]:
+        return [self.result for _ in targets]
+
+
+def _chunk_result(*, failed: int = 0, truncated: bool = False) -> Any:
+    return SimpleNamespace(
+        extraction_id=1,
+        claims=[],
+        rejections=[],
+        outcomes=[],
+        acquire=None,
+        skipped=False,
+        chunking={
+            "mode": "chunked",
+            "window_count": 2,
+            "failed_windows": list(range(1, failed + 1)),
+            "truncated": truncated,
+            "pages_covered": 1,
+            "pages_total": 2,
+            "deduped_claims": 0,
+            "resumed": False,
+        },
+    )
+
+
+def _seed_document(harness: Harness) -> tuple[Any, Any]:
+    document = harness.documents.upsert(
+        DocumentUpsert(
+            url="https://college.ac.in/long.pdf",
+            domain="college.ac.in",
+            extraction_family="placement_report",
+            entity_id=42,
+            plan_state="linked",
+            role="evidence",
+        )
+    )
+    snapshot = harness.snapshots.create(
+        SnapshotCreate(document_id=document.id, sha256="c" * 64, bytes_path="objects/c")
+    )
+    return document, snapshot
+
+
+def _extractor(harness: Harness, result: Any, policy: RetryPolicy) -> Extractor:
+    return Extractor(
+        snapshots=harness.snapshots,
+        documents=harness.documents,
+        extractions=harness.extractions,
+        claims=harness.claims,
+        entities=harness.entities,
+        store=harness.store,
+        router=None,
+        verify=False,
+        pipeline_factory=lambda _cls: _StubPipeline(result),
+        retry_policy=policy,
+    )
+
+
+def _run(harness: Harness, result: Any, policy: RetryPolicy) -> RunSummary:
+    summary = RunSummary(run_id="retry", stage="extract", started_at=utcnow())
+    _extractor(harness, result, policy).run(summary=summary, limit=5)
+    return summary
+
+
+def test_failed_window_records_a_retry_then_parks_at_the_bound(tmp_path, registry) -> None:
+    harness = Harness(tmp_path, registry)
+    document, snapshot = _seed_document(harness)
+    policy = RetryPolicy(max_attempts=2, backoff_s=0, max_backoff_s=0)
+
+    _run(harness, _chunk_result(failed=1), policy)
+    retry = harness.snapshots.get_retry(snapshot.id, stage="extract")
+    assert retry is not None and retry.attempts == 1
+    assert harness.documents.get(document.id).plan_state == "linked"
+
+    _run(harness, _chunk_result(failed=1), policy)
+    retry = harness.snapshots.get_retry(snapshot.id, stage="extract")
+    assert retry is not None and retry.attempts == 2
+    stored = harness.documents.get(document.id)
+    assert stored.plan_state == "needs_review"
+    assert stored.plan_reason == "extract_retry_exhausted:chunk_failed:1"
+
+
+def test_complete_pass_clears_the_retry(tmp_path, registry) -> None:
+    harness = Harness(tmp_path, registry)
+    document, snapshot = _seed_document(harness)
+    policy = RetryPolicy(max_attempts=5, backoff_s=0, max_backoff_s=0)
+    harness.snapshots.record_retry(
+        snapshot.id,
+        stage="extract",
+        reason="chunk_failed:1",
+        max_attempts=5,
+        backoff_s=0,
+        max_backoff_s=0,
+    )
+
+    _run(harness, _chunk_result(failed=0), policy)
+
+    assert harness.snapshots.get_retry(snapshot.id, stage="extract") is None
+    assert harness.documents.get(document.id).plan_state == "linked"
+
+
+def test_exhausted_window_does_not_park_a_human_decided_document(tmp_path, registry) -> None:
+    harness = Harness(tmp_path, registry)
+    document, snapshot = _seed_document(harness)
+    harness.documents.human_reviews.add(document.id)
+    policy = RetryPolicy(max_attempts=1, backoff_s=0, max_backoff_s=0)
+
+    _run(harness, _chunk_result(truncated=True), policy)
+
+    retry = harness.snapshots.get_retry(snapshot.id, stage="extract")
+    assert retry is not None and retry.attempts == 1
+    # Bounded (the row gates the queue) but the human's plan is untouched.
+    assert harness.documents.get(document.id).plan_state == "linked"

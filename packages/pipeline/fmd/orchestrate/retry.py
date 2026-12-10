@@ -1,0 +1,199 @@
+"""Bounded retry policy and ledger helpers for parked pipeline failures.
+
+A failure is not a decision. An acquisition OOM, a page-budget abort or one
+failed chunk window are host conditions that may clear on their own, so they are
+retried with exponential backoff up to a configured bound instead of being
+parked in the human queue forever. The durable ledger is ``retry_state``
+(migration 0015); this module owns the policy (``config/pipeline.yaml:retry``)
+and the small helpers the acquire, extract and plan stages share.
+
+Semantics kept by every caller:
+
+* a retry row is written on failure, deleted on success;
+* the queue skips a subject whose row is not due yet or whose attempts are
+  exhausted, so a permanently failing subject stops instead of looping;
+* after the last attempt the document is parked ``needs_review`` with the
+  stable reason (the honest human queue) — unless a human already decided it;
+* a human review action clears the rows, so a person always gets a fresh
+  budget and their decision is never overwritten by the retry machinery.
+
+``UNKNOWN`` stays a value: a missing retry row means "no failure recorded", not
+"attempts = 0" and never a silent success.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from fmd.paths import resolve_config_dir
+
+logger = logging.getLogger(__name__)
+
+RETRY_SECTION = "retry"
+
+
+class RetryConfigError(ValueError):
+    """The registry's ``retry`` section is missing or invalid."""
+
+
+@dataclass(frozen=True)
+class RetryPolicy:
+    """Bounded exponential backoff (``config/pipeline.yaml:retry``).
+
+    ``backoff_s`` is the delay after the first failure and doubles per attempt,
+    capped at ``max_backoff_s``. ``max_attempts`` is the total number of tries
+    before the subject is parked or left to a human.
+    """
+
+    max_attempts: int
+    backoff_s: int
+    max_backoff_s: int
+
+    @classmethod
+    def load(cls, config_dir: str | Path | None = None) -> RetryPolicy:
+        """Read the policy from the pipeline registry (never a code default)."""
+        path = resolve_config_dir(config_dir) / "pipeline.yaml"
+        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        section = raw.get(RETRY_SECTION) if isinstance(raw, Mapping) else None
+        if not isinstance(section, Mapping):
+            raise RetryConfigError(f"{path}: missing the {RETRY_SECTION!r} section")
+        try:
+            max_attempts = int(section["max_attempts"])
+            backoff_s = int(section["backoff_s"])
+            max_backoff_s = int(section["max_backoff_s"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RetryConfigError(
+                f"{path}: retry needs integer max_attempts, backoff_s and max_backoff_s"
+            ) from exc
+        if max_attempts < 1:
+            raise RetryConfigError(f"{path}: retry.max_attempts must be >= 1")
+        if backoff_s < 0 or max_backoff_s < 0:
+            raise RetryConfigError(f"{path}: retry backoff values must be >= 0")
+        if max_backoff_s < backoff_s:
+            raise RetryConfigError(f"{path}: retry.max_backoff_s must be >= retry.backoff_s")
+        return cls(
+            max_attempts=max_attempts,
+            backoff_s=backoff_s,
+            max_backoff_s=max_backoff_s,
+        )
+
+
+def record_failure(
+    repo: Any,
+    *,
+    subject_id: int,
+    stage: str,
+    reason: str | None,
+    policy: RetryPolicy,
+) -> Any | None:
+    """Upsert one failure into the retry ledger; return the row (or ``None``).
+
+    ``None`` only for repositories that do not implement the ledger (minimal
+    test fakes); the real ``DocumentsRepo`` / ``SnapshotsRepo`` always do.
+    """
+    recorder = getattr(repo, "record_retry", None)
+    if not callable(recorder):
+        return None
+    return recorder(
+        int(subject_id),
+        stage=stage,
+        reason=reason,
+        max_attempts=policy.max_attempts,
+        backoff_s=policy.backoff_s,
+        max_backoff_s=policy.max_backoff_s,
+    )
+
+
+def clear_failure(repo: Any, *, subject_id: int, stage: str) -> int:
+    """Delete the retry row for one subject+stage after a success."""
+    clearer = getattr(repo, "clear_retry", None)
+    if not callable(clearer):
+        return 0
+    return int(clearer(int(subject_id), stage=stage) or 0)
+
+
+def is_exhausted(record: Any | None) -> bool:
+    """Has this retry row used its whole bounded budget?"""
+    if record is None:
+        return False
+    attempts = int(getattr(record, "attempts", 0) or 0)
+    maximum = int(getattr(record, "max_attempts", 0) or 0)
+    return maximum > 0 and attempts >= maximum
+
+
+def park_document(documents: Any, document: Any, *, reason: str) -> bool:
+    """Move a document to the honest human queue unless a human already decided.
+
+    The retry machinery never overwrites a decision recorded in ``review_audit``
+    (``has_human_review``): a person's link or exclusion survives every later
+    automatic failure. Returns whether the park was written.
+    """
+    setter = getattr(documents, "set_plan", None)
+    if not callable(setter) or document is None:
+        return False
+    document_id = int(getattr(document, "id", 0) or 0)
+    checker = getattr(documents, "has_human_review", None)
+    if callable(checker) and checker(document_id):
+        return False
+    try:
+        setter(
+            document_id,
+            extraction_family=getattr(document, "extraction_family", None),
+            entity_id=getattr(document, "entity_id", None),
+            plan_state="needs_review",
+            plan_reason=reason,
+            role=getattr(document, "role", None),
+        )
+        return True
+    except Exception as exc:  # observability must not mask the original failure
+        logger.warning("could not persist retry-exhausted park on document: %s", exc)
+        return False
+
+
+def record_and_maybe_park(
+    documents: Any,
+    document: Any,
+    *,
+    stage: str,
+    reason: str | None,
+    park_reason: str,
+    policy: RetryPolicy,
+) -> Any | None:
+    """Record one acquisition/plan failure; park the document at the last attempt.
+
+    One call site for acquire (document rows) and plan (document rows): the
+    retry ledger is written first, and only an exhausted budget parks the
+    document. A human-decided document is never parked (but its retries still
+    stay bounded by the ledger row).
+    """
+    if document is None:
+        return None
+    record = record_failure(
+        documents,
+        subject_id=int(document.id),
+        stage=stage,
+        reason=reason,
+        policy=policy,
+    )
+    # A repository that cannot record a retry is treated as exhausted: park
+    # exactly like the pre-retry code, never drop the failure silently.
+    if record is None or is_exhausted(record):
+        park_document(documents, document, reason=park_reason)
+    return record
+
+
+__all__ = [
+    "RetryConfigError",
+    "RetryPolicy",
+    "clear_failure",
+    "is_exhausted",
+    "park_document",
+    "record_and_maybe_park",
+    "record_failure",
+]
