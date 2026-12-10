@@ -31,4 +31,8 @@ pillow==13.0.0
 fastapi==0.163.1
 uvicorn[standard]==0.54.0
 httpx==0.28.1
-PyYAML==6.0.3
+# paddlex 3.8.0 (pulled in by paddleocr[doc-parser]) pins pyyaml==6.0.2 exactly,
+# so a newer PyYAML makes this whole file unsatisfiable ("No solution found
+# when resolving dependencies") and the image build fails. The OCR server's
+# direct pin follows paddlex, not the newest release.
+PyYAML==6.0.2

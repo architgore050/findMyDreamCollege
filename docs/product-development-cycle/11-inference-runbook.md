@@ -1017,7 +1017,42 @@ Compose service `ocr-paddle` builds `infra/ocr/requirements.txt`
 3.8.0) on a CUDA 12.9 base, reserves the GPU and runs with
 `FMD_OCR_DEVICE=cuda`. It is a second opinion for pages where Qwen3-VL fails
 the Indic self-check, not the bulk path. Selecting it for T2 instead is
-`FMD_OCR_BACKEND=paddleocr` on the `ocr` service.
+`FMD_OCR_BACKEND=paddleocr` on the `ocr` service. The file pins
+`PyYAML==6.0.2` because paddlex 3.8.0 requires exactly that version; a newer
+PyYAML makes the whole requirement set unsatisfiable and the image build fails.
+
+Serving requirements, both hard (verified on sm_120, 2026-12-10):
+
+* vLLM 0.33 rejects PaddleOCR's per-request `mm_processor_kwargs` unless the
+  server trusts them (`400 ... Start the server with
+  --trust-request-mm-kwargs`). `scripts/serve_ocr.sh paddle-vision-start`
+  detects the `--trust-request-mm-kwargs` flag in `vllm serve --help=all` and
+  passes it; if the installed vLLM does not have it, the script refuses to
+  start instead of serving a process that would reject every request. The flag
+  is version-dependent (PaddleOCR documents vLLM 0.19; its presence there is
+  unverified), so the script probes the CLI instead of assuming a version;
+  0.33.0 is the version verified here.
+* FlashInfer's JIT needs `ninja`. The script puts the serving venv's `bin`
+  first on `PATH`, because invoking `$VENV/bin/vllm` by absolute path otherwise
+  leaves `ninja` (installed in that venv) invisible and vLLM dies with
+  `FileNotFoundError: 'ninja'`.
+
+Docker needs the NVIDIA container toolkit on the host; the repo cannot install
+it. Without it `docker compose --profile ocr-paddle up -d ocr-paddle` fails
+visibly with `could not select device driver ""`. That is the intended failure,
+not something to work around by dropping the GPU reservation - there is no CPU
+path. The validated path on such a host is the host venvs: vLLM on :8118 via
+`scripts/serve_ocr.sh paddle-vision-start`, plus the adapter from a Paddle venv
+with the same environment the compose service sets:
+
+```bash
+cd infra/ocr
+FMD_OCR_TIER=T2b FMD_OCR_DEVICE=cuda FMD_OCR_VLLM_URL=http://localhost:8118/v1 \
+  uvicorn server:app --host 127.0.0.1 --port 8111
+```
+
+It was validated exactly this way (vLLM 0.33.0 + PaddleOCR 3.8.0/paddlepaddle-gpu
+3.2.1, Hindi page OCR'd correctly).
 
 This is a GPU operation only: without a CUDA device the service reports
 `cuda_required`/`cuda_unavailable` and `/extract` answers 503. It never falls
