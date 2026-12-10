@@ -245,9 +245,12 @@ def test_seat_and_fee_family_hints_are_discovered_from_anchor_and_filename(adapt
 
     assert names["Fee-Structure-2025-26.pdf"].metadata["family"] == "fee_structure"
     assert names["Seat-Matrix-2025-26.pdf"].metadata["family"] == "seat_matrix"
+    # Institution-level reports are hinted into the institution-scoped family
+    # (accreditation), never into a programme-scoped one.
+    assert names["AQAR-2024-25.pdf"].metadata["family"] == "accreditation"
+    assert names["NIRF-2026-Data.pdf"].metadata["family"] == "accreditation"
     # Types without a declared family boost the queue but never classify.
     assert "family" not in names["Admission-Brochure-2026.pdf"].metadata
-    assert "family" not in names["NIRF-2026-Data.pdf"].metadata
     assert "family" not in names["Placement-Report-2024-25.pdf"].metadata
 
 
@@ -319,10 +322,12 @@ def test_pdf_first_reserve_keeps_evidence_documents_within_the_cap(registry) -> 
     # The reserved share (ceil(3 * 50%) = 2 slots) held only evidence-typed
     # documents, and the best evidence filled the whole cap here.
     assert all(ref.metadata.get("evidence_types") for ref in refs)
+    # Institution reports are evidence too: the AQAR outranks the prospectus
+    # on the configured weights (25 vs 25, tie broken by the evidence table).
     assert {ref.url.rsplit("/", 1)[-1] for ref in refs} == {
         "Fee-Structure-2025-26.pdf",
         "Seat-Matrix-2025-26.pdf",
-        "Admission-Brochure-2026.pdf",
+        "AQAR-2024-25.pdf",
     }
 
 

@@ -74,7 +74,9 @@ def test_seat_vocabulary_is_split_into_row_scoped_and_aggregate(registry) -> Non
     intake = rules["seats.intake"]
     total = rules["seats.total"]
     assert intake.component == "admission_realism"
-    assert total.component == "admission_realism"
+    # An aggregate is evidence only: it is never a programme's admission signal.
+    assert total.component is None
+    assert total.aggregate is True
     assert intake.unit_kind == "count" and total.unit_kind == "count"
     assert "THIS programme" in intake.description and "THIS institution" in intake.description
     assert "aggregate" in intake.description.lower()
@@ -87,6 +89,30 @@ def test_seat_vocabulary_is_split_into_row_scoped_and_aggregate(registry) -> Non
     specs = predicate_specs()
     assert specs["seats.intake"].unit_kind == "count"
     assert specs["seats.total"].unit_kind == "count"
+
+
+def test_recognition_scope_is_split_between_institution_and_programme(registry) -> None:
+    """True NAAC/UGC institution facts have their own predicate, not a programme's."""
+    rules = registry.predicates.predicates
+    programme = rules["accreditation.recognition_status"]
+    institution = rules["accreditation.institution_recognition_status"]
+
+    assert "THIS programme" in programme.description
+    assert "institution-level" in programme.description
+    assert "institution as a whole" in institution.description
+    assert "never one programme" in institution.description.lower()
+    assert institution.component == "academic_quality"
+    assert institution.scoring is not None
+    assert institution.scoring.transform == "recognition_status"
+
+
+def test_aggregate_scope_metadata_is_declared(registry) -> None:
+    """The aggregate flag and the known scope-confusion patterns are config data."""
+    rules = registry.predicates.predicates
+    assert rules["seats.total"].aggregate is True
+    assert rules["seats.intake"].aggregate is False
+    patterns = " ".join(rules["placement.eligible_count"].reject_patterns).lower()
+    assert "batch" in patterns and "strength" in patterns
 
 
 def test_every_predicate_declares_a_nonempty_description(registry) -> None:

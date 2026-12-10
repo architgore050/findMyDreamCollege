@@ -97,7 +97,7 @@ def test_single_claim_is_scored_but_widened(scoring: ScoringConfig) -> None:
 
 def test_namespaced_predicate_reaches_the_component(scoring: ScoringConfig) -> None:
     claim = {
-        "predicate": "seats.total",
+        "predicate": "seats.intake",
         "value": 100,
         "unit": "count",
         "claim_id": 1,
@@ -108,12 +108,12 @@ def test_namespaced_predicate_reaches_the_component(scoring: ScoringConfig) -> N
         "admission_realism"
     ]
     assert score.point is not None
-    assert [component.name for component in score.components] == ["total"]
+    assert [component.name for component in score.components] == ["intake"]
 
 
 def test_unit_mismatch_is_rejected_not_coerced(scoring: ScoringConfig) -> None:
     claim = {
-        "predicate": "seats.total",
+        "predicate": "seats.intake",
         "value": 100,
         "unit": "months",
         "claim_id": 1,

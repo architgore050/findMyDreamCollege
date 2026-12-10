@@ -8,6 +8,7 @@ from pydantic import ValidationError
 from fmd.extract.prompts import PROMPTS_DIR, load_prompt, prompt_versions
 from fmd.extract.schemas import (
     FAMILIES,
+    Accreditation,
     ExtractedField,
     FamilyDocument,
     SeatMatrix,
@@ -64,6 +65,7 @@ def test_every_family_keeps_v1_v2_and_tabular_families_add_their_next_version() 
     tabular_v4 = {"fee_structure"}
     tabular_v5 = {"seat_matrix"}
     wave3_v3 = {"exam_notification", "placement_report"}
+    scope_v3 = {"accreditation"}
     for family in FAMILIES:
         versions = prompt_versions(family)
         assert {"v1", "v2"}.issubset(set(versions)), f"{family} must keep v1 and v2"
@@ -72,7 +74,7 @@ def test_every_family_keeps_v1_v2_and_tabular_families_add_their_next_version() 
             expected = "v5"
         elif family in tabular_v4:
             expected = "v4"
-        elif family in wave3_v3:
+        elif family in wave3_v3 or family in scope_v3:
             expected = "v3"
         else:
             expected = "v2"
@@ -148,6 +150,29 @@ def test_wave2_prompts_state_the_full_contract() -> None:
             assert " ".join(marker.split()).lower() in flattened, (
                 f"{family}@{version} is missing the contract statement {marker!r}"
             )
+
+
+ACCREDITATION_SCOPE_MARKERS = (
+    "accreditation.institution_recognition_status",
+    "accreditation.recognition_status",
+    "ONLY for recognition of a NAMED PROGRAMME",
+    "follow the record they are printed with",
+)
+
+
+def test_accreditation_v3_separates_institution_and_programme_recognition() -> None:
+    """True NAAC/UGC institution facts have their own field; programmes keep theirs."""
+    prompt = load_prompt("accreditation", "v3")
+    flattened = " ".join(prompt.text.split()).lower()
+    for marker in ACCREDITATION_SCOPE_MARKERS:
+        assert " ".join(marker.split()).lower() in flattened, (
+            f"accreditation@v3 is missing the scope statement {marker!r}"
+        )
+    assert {"recognition_status", "institution_recognition_status"} <= set(Accreditation.SPECS)
+    assert (
+        Accreditation.SPECS["recognition_status"].predicate
+        != Accreditation.SPECS["institution_recognition_status"].predicate
+    )
 
 
 def test_v2_prompts_still_load_for_the_row_scoped_families() -> None:

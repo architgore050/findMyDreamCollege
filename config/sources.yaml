@@ -863,20 +863,27 @@ sources:
             - '(?i)(prospectus|admission brochure)'
         placement:
           filename:
-            - '(?i)(placement|annual[-_ ]?report|aqar|ssr|self[-_ ]?study|iqac)'
+            - '(?i)placement'
           anchor:
-            - '(?i)(placement|annual report|aqar|ssr|self study|iqac)'
-        nirf:
+            - '(?i)placement'
+        # Institution-level reports describe the institution as a whole; the
+        # only family that can hold their facts is the institution-scoped
+        # accreditation family. A NIRF/AQAR/SSR/IQAC/annual report must never
+        # be hinted into a programme-scoped family (seat/fee/placement).
+        institution_report:
+          family: accreditation
           filename:
-            - '(?i)(nirf|dcs)'
+            - '(?i)(nirf|dcs|aqar|ssr|self[-_ ]?study|iqac|annual[-_ ]?report)'
           anchor:
-            - '(?i)(nirf|dcs)'
+            - '(?i)(nirf|dcs|aqar|ssr|self study|iqac|annual report)'
+          hint:
+            - '(?i)(aqar|ssr|self[-_ ]?study|iqac|annual[-_ ]?report|nirf)'
       evidence_type_weights:
         seat_matrix: 40
         fee_structure: 40
         prospectus: 25
+        institution_report: 25
         placement: 15
-        nirf: 12
       # PDF-first budget reserve (W1 2026-11-18): this share of
       # max_documents_per_domain may only be filled by evidence-typed documents
       # (a non-vetoed evidence_types match). News, tender, gallery and untitled

@@ -147,6 +147,23 @@ before `run.end`. These are the deliberate limits, recorded per AGENTS.md:
 | D22.4 | T3 was previously mislabeled `skipped`/`already_extracted` | The skipped branch predated the T3 review path; `result.needs_review`/`result.review` were unread | `extract` now records `outcome: t3` + `t3_reason:<anomaly>` and emits no claims |
 | D22.5 | Quality stats are written best-effort and never mask the run verdict | Observability must not fail a healthy run (cleanup/metrics are best-effort) | A store failure emits a `quality.stats status=error` event; the run result is unchanged |
 
+## 12. Document-kind scope, recognition scope and aggregate discipline (2026-12-09)
+
+Measured on a real run: ~200 of 250 UNKNOWN field values came from documents
+assigned a programme-scoped family they cannot satisfy (NIRF/IQAC/annual
+reports, multi-programme prospectuses); 12/12 verifier rejections were correct
+but 5 quoted true institution-level NAAC/UGC facts with no institution-scoped
+predicate; and two institution-wide numbers were accepted into programme slots.
+The fix is content-based, not source/URL-based:
+
+| ID | Gap | Why | Pri | Notes |
+|---|---|---|---|---|
+| G12.1 | A discovery family hint could put an institution report into a programme family | A hint is a reference, not a declaration; the document's cover identity is stronger evidence | P0 | `fmd.plan.rules.document_scope` + `DocumentPlanner._scope_gate`: institution reports admit only `ScopeRules.institution_families`; a registry-declared family is still never reconsidered |
+| G12.2 | A multi-programme fee table could not attribute its amounts to one programme | `fee_structure` has no programme-identifying field, so per-programme amounts collapsed onto the institution | P0 | `programme_table_rows` counts programme-labelled numeric rows; `>= multi_programme_min_rows` on a non-attributable family abstains (`multi_programme_document`). Institution-wide fee sets (no programme-labelled rows) still extract |
+| G12.3 | Recognition status was programme-scoped while NAAC/UGC documents are institution-level | The verifier was right to reject a programme claim built from an institution certificate, but the fact was then lost | P0 | New `accreditation.institution_recognition_status` (+ `accreditation@v3`); programme materialisation still consumes only `accreditation.recognition_status`; `body`/`valid_until` descriptions now state their scope follows the record |
+| G12.4 | `seats.total` was scored as `admission_realism` | An aggregate across programmes/institutions is not a programme's admission signal; it inflated a specific programme's sub-score | P0 | `component: null` + `aggregate: true`; verifier requires aggregate wording for a supported aggregate verdict. `seats.intake` still scores |
+| G12.5 | A batch strength could be accepted as `placement.eligible_count` | Batch strength is the whole class, not the placement-eligible cohort, and inflates the rate denominator | P0 | Registry `reject_patterns` (config data) are enforced by the verifier even when the model says supported |
+
 ## 8. Parse-cache scope (wave v1-w3, 2026-11-21)
 
 | ID | Gap | Why | Pri | Notes |

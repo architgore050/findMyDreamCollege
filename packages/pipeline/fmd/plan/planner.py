@@ -30,7 +30,15 @@ from fmd.plan.roles import (
     is_extractable_role,
     role_for,
 )
-from fmd.plan.rules import DEFAULT_RULES, PlanRules, detect_family, normalise, score_families
+from fmd.plan.rules import (
+    DEFAULT_RULES,
+    PlanRules,
+    detect_family,
+    document_scope,
+    normalise,
+    programme_table_rows,
+    score_families,
+)
 
 PlanState = Literal[
     "planned", "linked", "needs_review", "abstained", "not_applicable", "defer_for_text"
@@ -50,6 +58,8 @@ PERSISTED_PLAN_STATES = {"defer_for_text": "planned"}
 ABSTAIN_CODES = (
     "family_undetected",
     "ambiguous_family",
+    "institution_scope_document",
+    "multi_programme_document",
     "entity_undetected",
     "entity_unresolved",
     "entity_ambiguous",
@@ -361,6 +371,60 @@ class DocumentPlanner:
         )
 
     # ------------------------------------------------------------------ internals
+    def _scope_gate(
+        self,
+        family: str | None,
+        family_source: FamilySource,
+        score: float,
+        signals: dict[str, Any],
+        reason: str | None,
+        *,
+        sample: str | None,
+    ) -> tuple[str | None, FamilySource, float, dict[str, Any], str | None]:
+        """Keep one family only when the document's own scope can satisfy it.
+
+        Content gate, Phase B only (Phase A has no text to read). A
+        registry-declared family is never reconsidered. An institution-level
+        report may only carry an institution-scoped family; a multi-programme
+        document that prints programme-labelled numeric rows may not carry a
+        family whose schema cannot attribute a value to one programme.
+        """
+        if sample is None or family_source == "registry":
+            return family, family_source, score, signals, reason
+        scope = document_scope(sample, rules=self.rules)
+        signals["document_scope"] = scope
+        if scope == "institution":
+            if family not in self.rules.scope.institution_families:
+                ranked = score_families(
+                    text_sample=sample,
+                    rules=self.rules,
+                    recurring_min=self.thresholds.recurring_min,
+                )
+                target_name = next(iter(self.rules.scope.institution_families), None)
+                target = next((item for item in ranked if item.family == target_name), None)
+                if target is not None and target.score > 0:
+                    signals["scope_gate"] = "institution_report"
+                    if family is not None:
+                        signals["scope_gated_family"] = family
+                    return target.family, "heuristic", target.score, signals, None
+                if family is not None:
+                    signals["scope_gate"] = "institution_report_abstain"
+                    signals["scope_gated_family"] = family
+                    return None, "none", score, signals, "institution_scope_document"
+            return family, family_source, score, signals, reason
+        if (
+            scope == "multi_programme"
+            and family is not None
+            and family not in self.rules.scope.programme_attributable
+        ):
+            rows = programme_table_rows(sample)
+            signals["programme_table_rows"] = rows
+            if rows >= self.rules.scope.multi_programme_min_rows:
+                signals["scope_gate"] = "multi_programme"
+                signals["scope_gated_family"] = family
+                return None, "none", score, signals, "multi_programme_document"
+        return family, family_source, score, signals, reason
+
     def _structure_hints(
         self, *, url: str, content_type: str | None, source: Any | None
     ) -> tuple[str, ...]:
@@ -399,9 +463,11 @@ class DocumentPlanner:
                 # unknown schema would either crash or fabricate a family.
                 return None, family_source, 0.0, signals, f"unsupported_family:{declared}"
             # Precedence invariant: a declared family is never reconsidered,
-            # downgraded or replaced by later text evidence.
+            # downgraded or replaced by later text evidence. A *reference* hint
+            # (discovery anchor) is not a declaration and still meets the
+            # content scope gate below.
             signals["declared"] = declared
-            return declared, family_source, 1.0, signals, None
+            return self._scope_gate(declared, family_source, 1.0, signals, None, sample=text_sample)
 
         if phase == "b":
             # Phase B reads text only. The URL was Phase A's evidence; letting it
@@ -419,7 +485,9 @@ class DocumentPlanner:
             signals.update(detected)
             signals["phase_b_score"] = score
             if family is not None:
-                return family, "heuristic", score, signals, None
+                return self._scope_gate(
+                    family, "heuristic", score, signals, None, sample=text_sample
+                )
             # Text found nothing: Phase A URL evidence is the weaker fallback.
             url_family, url_score, url_signals, url_reason = detect_family(
                 url=url,
@@ -431,18 +499,34 @@ class DocumentPlanner:
             signals.update({f"phase_a_{k}": v for k, v in url_signals.items()})
             if url_family is not None:
                 signals["fallback"] = "phase_a_url"
-                return url_family, "heuristic", url_score, signals, None
+                return self._scope_gate(
+                    url_family, "heuristic", url_score, signals, None, sample=text_sample
+                )
             # URL token evidence is silent too (or below its floor): the
             # filename shape is the last, weakest tier. One hinted family is an
             # answer; two are a refusal, never a guess.
             if len(hints) == 1 and (url_reason or "family_undetected") == "family_undetected":
                 signals["fallback"] = "structure_hint"
                 signals["structure_family"] = hints[0]
-                return hints[0], "heuristic", self.rules.weights.structure, signals, None
+                return self._scope_gate(
+                    hints[0],
+                    "heuristic",
+                    self.rules.weights.structure,
+                    signals,
+                    None,
+                    sample=text_sample,
+                )
             if len(hints) > 1:
                 signals["structure_hints_ambiguous"] = 1
             signals["best_score"] = score
-            return None, "none", score, signals, reason or url_reason
+            return self._scope_gate(
+                None,
+                "none",
+                score,
+                signals,
+                reason or url_reason,
+                sample=text_sample,
+            )
 
         family, score, detected, reason = detect_family(
             url=url,

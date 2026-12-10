@@ -81,6 +81,19 @@ def test_claims_become_one_programme_with_sourced_fields() -> None:
     assert draft.needs_review is False
 
 
+def test_institution_recognition_never_becomes_a_programme_status() -> None:
+    """Institution-scoped NAAC/UGC recognition is kept as evidence, not copied down."""
+    claims = [
+        claim(1, 1, "curriculum.programme_name", "B.Sc. MLT"),
+        claim(2, 1, "accreditation.institution_recognition_status", "recognised"),
+    ]
+    drafts, rejected = programme_drafts(claims, mapping())
+
+    assert rejected == []
+    assert drafts[0].recognition_status == "unknown"
+    assert "accreditation.institution_recognition_status" not in drafts[0].field_sources
+
+
 def test_missing_attributes_stay_null_and_are_not_invented() -> None:
     """A programme may be only a name and an institution; nothing is backfilled."""
     drafts, _ = programme_drafts(

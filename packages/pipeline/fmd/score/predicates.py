@@ -21,6 +21,7 @@ carry ``alias_of`` so callers can surface the deprecation.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -116,6 +117,11 @@ class PredicateRuleView:
     factor: float
     description: str | None = None
     alias_of: str | None = None
+    #: The predicate is a document-stated aggregate: its value must show
+    #: aggregate scope in the quote or context, never a single row's number.
+    aggregate: bool = False
+    #: Quote regexes that disqualify the claim whatever the model says.
+    reject_patterns: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -126,6 +132,8 @@ class PredicateRuleView:
             "unit_kind": self.unit_kind,
             "requires_denominator": self.requires_denominator,
             "requires_period": self.requires_period,
+            "aggregate": self.aggregate,
+            "reject_patterns": list(self.reject_patterns),
             "scoring": None
             if self.kind is None
             else {
@@ -200,6 +208,14 @@ class PredicateRegistry:
                     "means and its scope (per-row vs aggregate, per-year vs total); "
                     "every registry row must carry one."
                 )
+            reject_patterns = tuple(str(p) for p in (spec.get("reject_patterns") or ()) if p)
+            for pattern in reject_patterns:
+                try:
+                    re.compile(pattern)
+                except re.error as exc:
+                    raise PredicateRegistryError(
+                        f"predicate {predicate!r} has an invalid reject_pattern {pattern!r}: {exc}"
+                    ) from exc
             rules[str(predicate)] = PredicateRuleView(
                 predicate=str(predicate),
                 component=spec.get("component"),
@@ -212,6 +228,8 @@ class PredicateRegistry:
                 scale=float(scoring.get("scale", 1.0) or 1.0) if scoring else 1.0,
                 factor=float(scoring.get("factor", 1.0) or 1.0) if scoring else 1.0,
                 description=description,
+                aggregate=bool(spec.get("aggregate", False)),
+                reject_patterns=reject_patterns,
             )
         aliases_raw = raw.get("aliases") or {}
         if not isinstance(aliases_raw, Mapping):
@@ -248,6 +266,8 @@ class PredicateRegistry:
             factor=rule.factor,
             description=rule.description,
             alias_of=str(predicate),
+            aggregate=rule.aggregate,
+            reject_patterns=rule.reject_patterns,
         )
 
     def rules_for(self, component: str) -> tuple[PredicateRuleView, ...]:

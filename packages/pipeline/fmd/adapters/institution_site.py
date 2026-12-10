@@ -150,12 +150,17 @@ DEFAULT_EVIDENCE_TYPES: dict[str, dict[str, Any]] = {
         "anchor": [r"(?i)(prospectus|admission brochure)"],
     },
     "placement": {
-        "filename": [r"(?i)(placement|annual[-_ ]?report|aqar|ssr|self[-_ ]?study|iqac)"],
-        "anchor": [r"(?i)(placement|annual report|aqar|ssr|self study|iqac)"],
+        "filename": [r"(?i)placement"],
+        "anchor": [r"(?i)placement"],
     },
-    "nirf": {
-        "filename": [r"(?i)(nirf|dcs)"],
-        "anchor": [r"(?i)(nirf|dcs)"],
+    # Institution-level reports (NIRF/AQAR/SSR/IQAC/annual report) are the
+    # accreditation family's documents: they describe the institution as a
+    # whole, so they must never be hinted into a programme-scoped family.
+    "institution_report": {
+        "family": "accreditation",
+        "filename": [r"(?i)(nirf|dcs|aqar|ssr|self[-_ ]?study|iqac|annual[-_ ]?report)"],
+        "anchor": [r"(?i)(nirf|dcs|aqar|ssr|self study|iqac|annual report)"],
+        "hint": [r"(?i)(aqar|ssr|self[-_ ]?study|iqac|annual[-_ ]?report|nirf)"],
     },
 }
 
@@ -164,8 +169,8 @@ DEFAULT_EVIDENCE_TYPE_WEIGHTS: dict[str, int] = {
     "seat_matrix": 40,
     "fee_structure": 40,
     "prospectus": 25,
+    "institution_report": 25,
     "placement": 15,
-    "nirf": 12,
 }
 
 

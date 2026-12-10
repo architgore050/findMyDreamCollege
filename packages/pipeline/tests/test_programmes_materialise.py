@@ -374,25 +374,33 @@ def test_evidence_completeness_counts_fields_and_registry_components(registry) -
         claim(3, 2, "accreditation.naac_grade", "A+"),
         claim(4, 2, "seats.total", 195, unit="count"),
         claim(5, 2, "fee.tuition", 95000, unit="INR"),  # no component; not a materialised field
+        claim(6, 2, "seats.intake", 60, unit="count"),
     ]
     completeness = evidence_completeness(institution_claims, mapping, registry.predicates)
 
     assert completeness.fields_total == len(ATTRIBUTE_FIELDS) == 6
-    assert completeness.fields_backed == 4  # name, credential_level, internship, aggregate
+    assert completeness.fields_backed == 5  # name, credential_level, seats, aggregate, internship
     assert set(completeness.backed_fields) == {
         "name",
         "credential_level",
-        "internship_months",
+        "seats",
         "seats_total_aggregate",
+        "internship_months",
     }
     # credential_level rides on the name claim, never on a claim of its own.
     assert completeness.backed_fields[0] == "name"
     assert "academic_quality" in completeness.components_backed
     assert "clinical_training" in completeness.components_backed
-    # seats.total feeds admission_realism too — the registry scores the
-    # aggregate as an institution-level signal, even though materialisation
-    # refuses to write it into a row.
+    # admission_realism is backed by the row-scoped seats.intake only: the
+    # aggregate seats.total is counted as an attribute but is never scored, so
+    # an institution-wide total cannot become a programme value.
     assert "admission_realism" in completeness.components_backed
+    without_row_intake = evidence_completeness(
+        [item for item in institution_claims if item["predicate"] != "seats.intake"],
+        mapping,
+        registry.predicates,
+    )
+    assert "admission_realism" not in without_row_intake.components_backed
     assert completeness.components_total == 7  # the committed weights.yaml sub-scores
 
 

@@ -2683,10 +2683,14 @@ treated as intake. A document that states only an aggregate leaves
 `programmes.seats` NULL: `UNKNOWN` is a value, and a wrong attribution is
 worse than none.
 
-**Scoring** is unchanged: `seats.intake` feeds `admission_realism` through the
-same `seats` transform `seats.total` used; having both vocabulary rows just
-means an entity can be scored from either (or both, averaged as components)
-without any weight edit.
+**Scoring** (2026-12-09): only `seats.intake` feeds `admission_realism` through
+the `seats` transform. `seats.total` is evidence-only (`component: null`): an
+aggregate across programmes/institutions must never be published as one
+programme's admission signal (materialisation already refuses it). The
+aggregate row is still counted for evidence completeness, and the verifier
+guards it: a `seats.total` verdict of `supported` is only accepted when the
+quote, row label or context says the document states a total
+(`aggregate_scope_unstated:<predicate>` otherwise).
 
 ### Runbook table with definitions
 
