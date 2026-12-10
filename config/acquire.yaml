@@ -116,13 +116,13 @@ backends:
     tool: docling
     model: docling
     granularity: span
-    # Device for the RT-DETR layout + TableFormer models. Default `cpu` on
-    # purpose: a local LLM server (llama-server, ~14 GiB at 64k) is normally
-    # resident on the only 16 GB GPU, and a second CUDA consumer OOMs the
-    # acquisition pass. `auto` restores Docling's own detection; `cuda` is an
-    # explicit opt-in for a host with a free card. Override per shell with
-    # FMD_DOCLING_DEVICE (same values) without editing this file.
-    device: ${FMD_DOCLING_DEVICE:-cpu}
+    # Device for the RT-DETR layout + TableFormer models. CUDA only
+    # (invariant 11): cpu/auto are refused with a named failure, never a silent
+    # CPU conversion. The batched runner stops the model server before
+    # converting, so the card is free by construction; when it is still short
+    # of VRAM the answer is a smaller batch, never another device. Override
+    # per shell with FMD_DOCLING_DEVICE (cuda / cuda:N).
+    device: ${FMD_DOCLING_DEVICE:-cuda}
     # CUDA preflight: fail before loading a model when less than this is free.
     # Only consulted when device resolves to cuda/cuda:N; a starved card is a
     # named acquisition failure, never a silent fallback to flat T0 text.
@@ -151,15 +151,14 @@ backends:
     # on the host, http://ocr:8110 inside compose (infra/docker-compose.yml,
     # profile "ocr"). Unset => TierUnavailable and the page goes to review.
     endpoint_env: FMD_T2_URL
-    # ---- device (MEASURED 2026-11-19, amendment) ---------------------------
-    # Default `cpu`: with llama-server resident (14.4 GiB) only ~688 MiB VRAM
-    # is free; onnxruntime CUDA needs ~1.5–2 GiB and OOMs. Measured CPU rate
-    # 2.33 s/page (25.8 pages/min) => 200 pp ≈ 8 min. `cuda` is opt-in for
-    # batch runs with the LLM server stopped; when the CUDA provider is
-    # missing, the probe fails or free VRAM is below min_free_vram_gib the
-    # CUDA path fails hard (invariant 11) - it never continues on CPU.
-    # FMD_OCR_DEVICE overrides per shell; cpu must be requested explicitly.
-    device: ${FMD_OCR_DEVICE:-cpu}
+    # ---- device (invariant 11: CUDA only) ---------------------------------
+    # With llama-server resident the card can be short on VRAM; the answer is
+    # a smaller batch or the automatic GPU window that stops the server, never
+    # a CPU run. A missing CUDA provider, an unprobeable card or free VRAM
+    # below min_free_vram_gib is a hard, recorded acquisition failure. An
+    # explicit `cpu` device is rejected by name. FMD_OCR_DEVICE (cuda / cuda:N)
+    # overrides per shell.
+    device: ${FMD_OCR_DEVICE:-cuda}
     # CUDA floor (GiB): onnxruntime CUDA EP needs ~1.5–2 GiB for these graphs.
     min_free_vram_gib: 2.0
     # ---- budgets (D18: bounded, visible, no partial claims) ----------------

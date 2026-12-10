@@ -359,7 +359,7 @@ invented by the harness; omit them and the `$/page` column reads `n/a`.
 | `adjudicate` | `gemini` / `gemini-2.5-flash` | `FMD_ADJUDICATE_PROVIDER`, `FMD_ADJUDICATE_MODEL` | Documented example; reroute 2026-12-01 |
 | `entity_adjudication` | `local` / `Qwen3.5-9B-AWQ` | `FMD_ENTITY_ADJUDICATE_PROVIDER`, `FMD_ENTITY_ADJUDICATE_MODEL` | Pairwise only |
 | `nlp_rubric` | `gemini` / `gemini-2.5-flash` | `FMD_NLP_PROVIDER`, `FMD_NLP_MODEL` | Quote required |
-| `embed` | `cpu` (in-process) / `BAAI/bge-m3` | `FMD_EMBED_PROVIDER`, `FMD_EMBED_MODEL` | 1024-d; §12 (2026-11-18): CPU default, 0 VRAM; `embed_openai` = POST /v1/embeddings |
+| `embed` | `sentence_transformers` (in-process, CUDA) / `BAAI/bge-m3` | `FMD_EMBED_PROVIDER`, `FMD_EMBED_MODEL` | 1024-d; §12 (2026-11-18, device superseded by invariant 11); `embed_openai` = POST /v1/embeddings |
 
 **Guided JSON / architecture caveat.** `guided_json: true` is kept, but xgrammar (or the served backend's constrained decoder) must support the Qwen3.5 architecture in the pinned vLLM/SGLang build. If it does not, the router degrades to JSON-instruct plus schema validation; the bake-off must then report the degraded path's schema-valid rate, because it is not the same candidate. Verify the xgrammar/backend version before recording results.
 
@@ -417,6 +417,12 @@ These are the research's open claims, kept as claims — not as facts. Each must
 ---
 
 ## 12. Decision note — 2026-11-18 (embed provider: bge-m3 on CPU; the :8010 chat server is not an embedder)
+
+> **Superseded on device (invariant 11):** bge-m3 now runs in-process on
+> **CUDA** (`FMD_EMBED_PROVIDER=sentence_transformers`, `FMD_EMBED_DEVICE=cuda`).
+> The CPU option below is no longer available: `cpu` is refused by name. The
+> model choice (bge-m3, 1024-d) and the rejection of the :8010 chat server
+> still stand. Kept as the historical decision record.
 
 **This note supersedes §3.4 and the §8 `embed` row for serving only.** The
 embed model itself is unchanged: bge-m3, 1024-d, multilingual (§3.4 stands for
