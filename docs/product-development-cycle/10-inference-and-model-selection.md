@@ -136,7 +136,7 @@ A mid-tier hosted model is proposed for the **second pass only**: conflict resol
 
 No new evidence justified a change. bge-m3 remains the 1024-dimensional multilingual default already wired into `config/models.yaml`. This is an **unchanged baseline**, not a fresh benchmark result. If retrieval quality becomes a bottleneck, compare bge-m3 against a current multilingual embedding on our own claim/alias pairs; do not switch on a leaderboard alone.
 
-**Serving decision 2026-11-18:** see §12 — bge-m3 runs on CPU, in-process; the :8010 chat server is not an embedder.
+**Serving decision 2026-11-18:** see §12 — bge-m3 runs in-process on CUDA (`FMD_EMBED_DEVICE=cuda`; the CPU device was superseded by invariant 11); the :8010 chat server is not an embedder.
 
 ---
 

@@ -173,8 +173,8 @@ cycles stop-server → acquire one page-batch on CUDA → start-server
 (`/health` ready) → extract-from-cache, sizing by pages evaluated only at
 document boundaries (the crossing document always finishes; nothing is ever
 truncated or split; server stopped on every exit path unless
-`--keep-server`), with a degraded CPU fallback recorded when server control
-is unavailable. Measured break-even is ~20–25 pages/cycle against the ~20–25 s
+`--keep-server`), with a hard failure recorded when server control
+is unavailable (invariant 11; no CPU degrade). Measured break-even is ~20–25 pages/cycle against the ~20–25 s
 restart cost; the default batch is 100 pages (runbook §6.1).
 
 **Hard rules**

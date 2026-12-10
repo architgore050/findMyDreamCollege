@@ -769,17 +769,19 @@ changes. Table structure stays Docling/TableFormer (T1); it is not OCR's job.
 
 | Backend | Where it runs | Role |
 |---|---|---|
-| `rapidocr` (default) | in-process (pipeline venv) | T2 engine of record, CPU default |
+| `rapidocr` (default) | in-process (pipeline venv) | T2 engine of record, CUDA only (invariant 11) |
 | `qwen3vl` | `/extract` service on `FMD_T2_URL` | Devanagari fallback + selectable backend; never default, never removed, never silent |
 | `paddleocr` | `/extract` service: Paddle layout on CUDA + vLLM VLM | alternate full pipeline (T2b) |
 
-Device policy is **measured, not assumed**: with llama-server resident
-(14.4 GiB) only ~688 MiB VRAM is free; onnxruntime CUDA needs ~1.5–2 GiB and
-OOMs there. So `device: cpu` is the default and measures **2.33 s/page
-(25.8 pages/min) — 200 pp ≈ 8 min**. `device: cuda` is opt-in for batch runs
-with the LLM server stopped; if free VRAM is below `min_free_vram_gib` (2.0),
-the CUDA path fails with a recorded `cuda_unavailable_vram` reason and the run
-continues on CPU — a device preference never crashes a run.
+Device policy is **CUDA only** (invariant 11): with llama-server resident
+(14.4 GiB) only ~688 MiB VRAM is free and onnxruntime CUDA needs ~1.5–2 GiB,
+so the answer is the automatic GPU window that stops the server (or a smaller
+batch), never a CPU run. A missing CUDA provider or free VRAM below
+`min_free_vram_gib` (2.0) is a hard, recorded `cuda_unavailable_*` failure.
+The old CPU path measured **2.33 s/page (25.8 pages/min) — 200 pp ≈ 8 min**;
+that number is historical, not an option. `cpu` is refused by name; the only
+CPU work in this stage is pypdfium2 rasterisation (see
+`decisions/cpu-exceptions.md`).
 
 ### 3.1b Models are pinned (no URL guessing)
 
@@ -806,7 +808,7 @@ Verify the install is real (packages, pinned models, execution provider) with:
 
 ```bash
 uv run fmd llm doctor
-# ocr  engine=rapidocr  device=cpu  models=present  provider=cpu  status=ok
+# ocr  engine=rapidocr  device=cuda  models=present  provider=cuda  status=ok
 ```
 
 `models=present` means the configured det/rec files (and the rec dictionary)
@@ -855,16 +857,16 @@ pages with conjunct clusters at low confidence get a per-page `conjunct_risk`
 flag; Devanagari digits (०१२३) are normalised to ASCII when detected, logged,
 and counted — untested in our corpus, so never assumed correct.
 
-### 3.1d VRAM expectation (cuda opt-in)
+### 3.1d VRAM expectation (CUDA only)
 
 | Config | Free VRAM needed | What happens below the floor |
 |---|---|---|
-| `device: cpu` (default) | none | always runs; 2.33 s/page measured |
-| `device: cuda`, floor `min_free_vram_gib: 2.0` | ~1.5–2 GiB for the det+rec graphs | recorded `cuda_unavailable_vram` → CPU, run continues |
-| llama-server resident | ~688 MiB free measured | cuda is refused by name — do not force it |
+| `device: cuda`, floor `min_free_vram_gib: 2.0` | ~1.5–2 GiB for the det+rec graphs | hard `cuda_unavailable_vram` failure; no CPU fallback |
+| llama-server resident | ~688 MiB free measured | run inside the GPU window that stops the server; do not force |
 
-`FMD_OCR_DEVICE=cuda` (or acquire.yaml) opts in for a batch run with the LLM
-server stopped; `FMD_OCR_DEVICE=cpu` returns to the safe default. Licences:
+`FMD_OCR_DEVICE` selects `cuda` / `cuda:N`; `cpu` is refused by name
+(invariant 11). The historical CPU measurement (2.33 s/page) is not an
+available path. Licences:
 RapidOCR **Apache-2.0**, PP-OCRv5/v6 models **Apache-2.0** (ModelScope
 RapidAI/RapidOCR), PaddleOCR-VL **Apache-2.0**, Qwen3-VL **Apache-2.0**.
 Surya/Marker stay rejected (OpenRAIL-M, $5 M revenue cap).
@@ -982,7 +984,7 @@ its own stable codes: `models_missing: …` (names the prefetch command),
 `acquisition_failed:acquisition_budget_exceeded` (D18: page/time budget hit —
 no partial claims, the document is parked, the run continues with the next
 document). `cuda_unavailable_vram` / `cuda_unavailable_no_provider` are
-recorded reasons, not crashes: the backend continues on CPU.
+hard, recorded failures: there is no CPU fallback (invariant 11).
 
 **Measured limitation (2026-11-16).** `tiers._ocr_tier` formats an
 `httpx.HTTPStatusError`, which carries only status and URL, so the note reads
@@ -1142,9 +1144,10 @@ OCR rows have their own dependency: the 10.6 GB Qwen3-VL download.
 ## 6. Run this (copy-paste, in order)
 
 The GPU has exactly one resident model: `llama-server`. Docling (T1 layout +
-TableFormer) runs on **CPU** by default (`config/acquire.yaml:backends.T1.device:
-cpu`). That is deliberate, not a fallback: at 64k the text model holds ~14 GiB
-of the 15.5 GiB card, so a second CUDA consumer cannot fit. A Docling CUDA OOM
+TableFormer) runs on **CUDA** (`config/acquire.yaml:backends.T1.device: cuda`);
+the phased/batched runner stops `llama-server` first so the card is free, and
+`cpu`/`auto` are refused by name (invariant 11). The CPU numbers in the
+measurements below are historical. A Docling CUDA OOM
 is now `acquisition_failed:docling_cuda_oom`: the document is marked
 `needs_review`, the run summary is `ok:false`, and the CLI exits non-zero. It
 never reports a clean run with zero claims.
@@ -1212,8 +1215,9 @@ export FMD_VERIFY_PROVIDER=local  FMD_VERIFY_MODEL=gemma-4-26b-a4b-gguf
 uv run fmd extract --limit 3
 ```
 
-`FMD_DOCLING_DEVICE` overrides `backends.T1.device` per shell (`cpu|auto|cuda`).
-Use `cuda` only when the text server is stopped or the card is otherwise free;
+`FMD_DOCLING_DEVICE` overrides `backends.T1.device` per shell (`cuda` or
+`cuda:N`; `cpu`/`auto` are refused by name). Use `cuda` only when the text
+server is stopped or the card is otherwise free;
 when it is not, the preflight fails with
 `acquisition_failed:insufficient_gpu_memory` before any weights are loaded.
 
@@ -1305,8 +1309,8 @@ lifecycle is now a reusable phase manager, and the phases are **automatic**:
   `FMD_DOCLING_DEVICE`+`FMD_OCR_DEVICE` → yield → finally restart + poll
   `/health` ready (try/finally on every exit path). The VRAM verdict is taken
   **after** the stop (with a resident 26B the card always looks starved);
-  a card still below `min_free_vram_gib` after the stop degrades that window
-  to CPU with the reason recorded instead of OOM-ing Docling.
+  a card still below `min_free_vram_gib` after the stop fails that window
+  hard with the reason recorded (invariant 11) instead of OOM-ing Docling.
   **Post-CUDA restart grace (2026-11-29):** Docling's CUDA context can hold
   VRAM for a few seconds after the window closes. The 26B at 64k asks for
   12,952 MiB and exits with `cudaMalloc failed: out of memory` if restarted
@@ -1354,8 +1358,8 @@ lifecycle is now a reusable phase manager, and the phases are **automatic**:
   `nvidia-smi` looked free. The parent owns the whole stop → child → restart
   ordering, adopts the child's counts/outcomes, and surfaces a nonzero exit /
   missing or failed child summary as a failed cycle/run (never success).
-  Prefetch, cycle accounting and SIGINT handling are unchanged; CPU, degraded
-  and `--no-phased` runs keep the original in-process path.
+  Prefetch, cycle accounting and SIGINT handling are unchanged;
+  `--no-phased` runs keep the original in-process path.
 * **The worker phases itself** — `acquire.yaml:batch.phased_extract` (default
   on): when a server controller exists and the router is a real provider (not
   replay fixtures), the worker's extract tick runs the batched phased route

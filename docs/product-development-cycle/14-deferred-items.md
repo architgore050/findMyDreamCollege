@@ -31,10 +31,11 @@ disclosures; without vision they route to a human queue and the evidence is simp
 hotfix, because it is unbounded (no page cap, no time budget) and stalled a run for 25+
 minutes. That is a **development-mode** setting, not the product policy.
 
-**D18 status (W7 patch, 2026-11-19):** the bounded T2 tier is IMPLEMENTED — default backend
-`rapidocr` (PP-OCR det+rec over the RapidOCR runner, in-process), `device: cpu` default
-(measured 2.33 s/page ≈ 25.8 pages/min; cuda is opt-in with a recorded
-`cuda_unavailable_vram` fallback), pinned PP-OCRv6-det + PP-OCRv5-devanagari models,
+**D18 status (W7 patch, 2026-11-19; device updated for invariant 11):** the bounded T2 tier is
+IMPLEMENTED — default backend `rapidocr` (PP-OCR det+rec over the RapidOCR runner, in-process),
+CUDA only (the historical CPU measurement was 2.33 s/page ≈ 25.8 pages/min; a missing CUDA
+provider or short VRAM is a hard `cuda_unavailable_*` failure, never a fallback), pinned
+PP-OCRv6-det + PP-OCRv5-devanagari models,
 page/time budgets with `acquisition_budget_exceeded` abort semantics, per-page confidence
 floor + `conjunct_risk` + digit-normalisation accounting, engine metadata on every OCR claim,
 and Qwen3-VL retained as Devanagari fallback + selectable backend. **Not yet measured**: the

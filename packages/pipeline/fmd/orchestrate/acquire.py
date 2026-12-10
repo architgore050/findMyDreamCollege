@@ -50,7 +50,9 @@ DEVICE_ENV = "FMD_DOCLING_DEVICE"
 
 #: Tiers whose parser is pure Python and never touches the GPU (the native
 #: text/PDF parser). A T0 conversion is a CPU conversion even when the phase
-#: window pinned CUDA for the Docling tiers.
+#: window pinned CUDA for the Docling tiers. ROOM FOR IMPROVEMENT: approved
+#: CPU exception because no GPU text-extraction path exists; see
+#: docs/product-development-cycle/decisions/cpu-exceptions.md (row 1).
 CPU_ONLY_TIERS = frozenset({"T0"})
 
 

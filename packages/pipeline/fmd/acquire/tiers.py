@@ -411,7 +411,13 @@ def _two_column_page(page: dict[str, Any]) -> bool:
 
 
 def t0_extract(data: bytes, *, policy: AcquirePolicy | None = None) -> ExtractedDoc:
-    """Born-digital text via pdftext (lazy import; per-glyph provenance)."""
+    """Born-digital text via pdftext (lazy import; per-glyph provenance).
+
+    APPROVED CPU EXCEPTION, ROOM FOR IMPROVEMENT: pdftext/pdfium extract the
+    text layer on the host CPU; no GPU text-extraction path exists today.
+    Revisit if one appears. Census:
+    docs/product-development-cycle/decisions/cpu-exceptions.md (row 1).
+    """
     extraction = _import_pdftext()
     path = _write_temp(data)
     try:
