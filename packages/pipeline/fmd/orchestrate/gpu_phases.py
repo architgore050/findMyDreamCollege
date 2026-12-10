@@ -13,13 +13,13 @@ Why (measured, runbook §6): Docling converts 2–6× faster on CUDA
 cache (~589 MiB free after the CUDA context; Docling needs ~1.0–1.3 GiB), so
 the two GPU consumers must be time-multiplexed.
 
-Degradation contract: a run never fails purely for missing GPU control. No
-controller (``FMD_SERVER_CONTROL=off`` or no server script) or a starved card
-(nvidia-smi probe below ``min_free_vram_gib`` even after the stop) resolves the
-phase to CPU with an explicit recorded reason — matching the batched runner's
-historical degraded mode. The VRAM verdict is taken **after** the stop: with a
-resident 26B the card always looks starved, and the stop is exactly what frees
-it.
+Failure contract (invariant 11): there is no CPU/degraded alternative. A
+missing controller (no server script) or a starved card (nvidia-smi probe below
+``min_free_vram_gib`` even after the stop) raises :class:`ServerControlError`
+with the measured reason; the phase never runs its body on CPU. An explicit
+``cpu`` device request is the only CPU path (nothing asked for GPU). The VRAM
+verdict is taken **after** the stop: with a resident 26B the card always looks
+starved, and the stop is exactly what frees it.
 
 Restart contract (2026-11-29): Docling's CUDA context can keep holding VRAM for
 a few seconds after the window closes. llama-server's 26B at 64k needs ~13 GiB
@@ -55,9 +55,6 @@ import httpx
 
 from fmd.obs.metrics import query_gpu_memory
 
-#: Forces degraded mode for one run (no server control, no GPU batch window).
-SERVER_CONTROL_OFF = "off"
-DEGRADED = "degraded"
 SCRIPTED = "scripted"
 
 #: Device env vars pinned for the duration of an acquire phase. Docling reads
@@ -163,8 +160,7 @@ class ScriptServerController:
         if not self.script.is_file():
             raise ServerControlError(
                 f"server script {str(self.script)!r} does not exist; set "
-                "acquire.yaml:batch.server_script or run with FMD_SERVER_CONTROL=off "
-                "for degraded CPU mode"
+                "acquire.yaml:batch.server_script to a real start|stop script"
             )
         try:
             result = subprocess.run(
@@ -216,7 +212,19 @@ class ScriptServerController:
             # never become healthy, and a 600 s poll would idle the host.
             if self.pid_file.is_file():
                 try:
-                    pid = int(self.pid_file.read_text().strip())
+                    pid_text = self.pid_file.read_text().strip()
+                except OSError:
+                    # The server is rewriting/removing its pid file: no verdict.
+                    pid_text = ""
+                if pid_text:
+                    try:
+                        pid = int(pid_text)
+                    except ValueError as exc:
+                        # A corrupt pid file hides a real failure (a dead or
+                        # unmanageable server): fail loudly, never ignore it.
+                        raise ServerControlError(
+                            f"server pid file {str(self.pid_file)!r} is not a pid: {pid_text!r}"
+                        ) from exc
                     if pid > 0 and not Path(f"/proc/{pid}").exists():
                         detail = ""
                         log_file = self.pid_file.with_name("llama-server.log")
@@ -232,8 +240,6 @@ class ScriptServerController:
                             + (f" ({last_error})" if last_error else "")
                             + detail
                         )
-                except ValueError:
-                    pass
             time.sleep(self.poll_interval_s)
         raise ServerControlError(
             f"server not ready after {timeout_s:g}s at {self.health_url}"
@@ -241,22 +247,21 @@ class ScriptServerController:
         )
 
 
-class NullServerController:
-    """Degraded-mode controller: server control is explicitly off."""
+def reject_server_control_off() -> None:
+    """``FMD_SERVER_CONTROL`` is gone; any value is a hard error (invariant 11).
 
-    def stop(self) -> None:
-        return None
-
-    def start(self) -> None:
-        return None
-
-    def wait_ready(self, timeout_s: float) -> None:
-        return None
-
-
-def control_off() -> bool:
-    """Is server control explicitly disabled for this process?"""
-    return os.environ.get("FMD_SERVER_CONTROL", "").strip().lower() == SERVER_CONTROL_OFF
+    The variable used to opt a run into CPU/degraded mode. That mode no longer
+    exists, so a stale setting must fail loudly instead of silently doing
+    nothing (or leaving the operator believing the server is untouched).
+    """
+    value = os.environ.get("FMD_SERVER_CONTROL")
+    if value is None or not value.strip():
+        return
+    raise ServerControlError(
+        f"FMD_SERVER_CONTROL={value.strip()!r} is no longer supported: the "
+        "CPU/degraded phase mode was removed (invariant 11). Unset it; the "
+        "phase manager always drives the GPU server lifecycle."
+    )
 
 
 def pin_device_env(device: str):
@@ -292,9 +297,8 @@ class PhaseWindow:
 
     requested: str
     device: str
-    control: str = "none"  # scripted | degraded | none
+    control: str = "none"  # scripted | none
     reason: str | None = None
-    degraded: bool = False
     stopped_server: bool = False
     restart: bool = True
     ready: bool | None = None
@@ -316,7 +320,6 @@ class PhaseWindow:
             "device": self.device,
             "control": self.control,
             "reason": self.reason,
-            "degraded": self.degraded,
             "stopped_server": self.stopped_server,
             "restart": self.restart,
             "ready": self.ready,
@@ -345,16 +348,15 @@ def resolve_controller(
 ) -> ServerController | None:
     """The effective controller: injected wins, then the registry's script.
 
-    ``FMD_SERVER_CONTROL=off`` (the operator's switch) wins over everything and
-    yields ``None`` — degraded mode, the one legitimate CPU opt-in. A *configured*
-    script that cannot be resolved to a file is a visible failure
-    (``ServerControlError``, invariant 11): the GPU path must never silently
-    degrade to CPU because a script went missing. No script configured at all
-    (unset/empty, and no registry value) yields ``None`` — a legitimate
-    CPU-only configuration with nothing to drive.
+    There is no off switch: ``FMD_SERVER_CONTROL`` was removed and setting it
+    raises (invariant 11). A *configured* script that cannot be resolved to a
+    file is a visible failure (``ServerControlError``): the GPU path must never
+    silently degrade to CPU because a script went missing. No script configured
+    at all (unset/empty, and no registry value) yields ``None``; the caller then
+    decides whether it can run without server control (an explicit CPU request
+    can, a GPU phase raises).
     """
-    if control_off():
-        return None
+    reject_server_control_off()
     if controller is not None:
         return controller
     script = server_script
@@ -367,8 +369,7 @@ def resolve_controller(
     if not resolved.is_file():
         raise ServerControlError(
             f"server script {str(resolved)!r} does not exist; set "
-            "acquire.yaml:batch.server_script or run with FMD_SERVER_CONTROL=off "
-            "for degraded CPU mode"
+            "acquire.yaml:batch.server_script to a real start|stop script"
         )
     return ScriptServerController(script, base_url=local_base_url(registry))
 
@@ -410,11 +411,13 @@ class ResourcePhaseManager:
         self.keep_server = bool(keep_server)
         self.line_sink = line_sink or _stderr_line
         self._gpu_memory_probe = gpu_memory_probe or query_gpu_memory
-        self.min_free_vram_gib = (
-            float(min_free_vram_gib)
-            if min_free_vram_gib is not None
-            else self._configured_min_vram(registry)
-        )
+        if min_free_vram_gib is not None:
+            value = float(min_free_vram_gib)
+            if value <= 0:
+                raise ValueError(f"min_free_vram_gib must be > 0, got {min_free_vram_gib!r}")
+            self.min_free_vram_gib = value
+        else:
+            self.min_free_vram_gib = self._configured_min_vram(registry)
         # Restart policy is registry-driven (acquire.yaml:batch) with safe
         # constants when no registry is supplied; ``sleep_fn`` is the test seam
         # that makes the bounded waits deterministic (no real sleeping).
@@ -425,14 +428,14 @@ class ResourcePhaseManager:
             "server_min_free_vram_gib",
             DEFAULT_SERVER_MIN_FREE_VRAM_GIB,
         )
-        self.restart_attempts = max(
-            1,
-            int(
-                self._positive(
-                    restart_attempts, batch, "restart_attempts", DEFAULT_RESTART_ATTEMPTS
-                )
-            ),
+        attempts = self._positive(
+            restart_attempts, batch, "restart_attempts", DEFAULT_RESTART_ATTEMPTS
         )
+        if attempts != int(attempts):
+            raise ValueError(
+                f"acquire.yaml: batch.restart_attempts must be an integer, got {attempts:g}"
+            )
+        self.restart_attempts = int(attempts)
         self.restart_grace_s = self._nonnegative(
             restart_grace_s, batch, "restart_grace_s", DEFAULT_RESTART_GRACE_S
         )
@@ -455,22 +458,41 @@ class ResourcePhaseManager:
         return getattr(getattr(registry, "acquire", None), "batch", None)
 
     @staticmethod
-    def _positive(explicit: Any, batch: Any, key: str, default: float) -> float:
-        raw = explicit if explicit is not None else getattr(batch, key, None)
-        try:
-            value = float(raw)
-        except (TypeError, ValueError):
-            return default
-        return value if value > 0 else default
+    def _policy_number(
+        explicit: Any, batch: Any, key: str, *, default: float, minimum: float, exclusive: bool
+    ) -> float:
+        """A registry-driven policy number: absent ⇒ default, invalid ⇒ raise.
 
-    @staticmethod
-    def _nonnegative(explicit: Any, batch: Any, key: str, default: float) -> float:
+        The loader validates every value, so a bad one reaching here is a bug
+        (or an explicit override), never something to clamp: falling back to
+        the default would hide a real misconfiguration behind a plausible
+        number (invariant 11).
+        """
         raw = explicit if explicit is not None else getattr(batch, key, None)
+        if raw is None:
+            return default
         try:
             value = float(raw)
-        except (TypeError, ValueError):
-            return default
-        return value if value >= 0 else default
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"acquire.yaml: batch.{key} must be a number, got {raw!r}") from exc
+        if value < minimum or (exclusive and value == minimum):
+            relation = ">" if exclusive else ">="
+            raise ValueError(
+                f"acquire.yaml: batch.{key} must be {relation} {minimum:g}, got {value:g}"
+            )
+        return value
+
+    @classmethod
+    def _positive(cls, explicit: Any, batch: Any, key: str, default: float) -> float:
+        return cls._policy_number(
+            explicit, batch, key, default=default, minimum=0.0, exclusive=True
+        )
+
+    @classmethod
+    def _nonnegative(cls, explicit: Any, batch: Any, key: str, default: float) -> float:
+        return cls._policy_number(
+            explicit, batch, key, default=default, minimum=0.0, exclusive=False
+        )
 
     @staticmethod
     def _configured_min_vram(registry: Any) -> float:
@@ -478,11 +500,19 @@ class ResourcePhaseManager:
         backends = getattr(getattr(registry, "acquire", None), "backends", None) or {}
         spec = backends.get("T1")
         raw = getattr(spec, "min_free_vram_gib", None)
+        if raw is None:
+            return DEFAULT_MIN_FREE_VRAM_GIB
         try:
             value = float(raw)
-        except (TypeError, ValueError):
-            return DEFAULT_MIN_FREE_VRAM_GIB
-        return value if value > 0 else DEFAULT_MIN_FREE_VRAM_GIB
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"acquire.yaml: backends.T1.min_free_vram_gib must be a number, got {raw!r}"
+            ) from exc
+        if value <= 0:
+            raise ValueError(
+                f"acquire.yaml: backends.T1.min_free_vram_gib must be > 0, got {value:g}"
+            )
+        return value
 
     @staticmethod
     def _release_gpu_cache() -> None:
@@ -511,11 +541,12 @@ class ResourcePhaseManager:
             pass
 
     def _free_vram_gib(self) -> float | None:
-        """Free VRAM (GiB) via the injected probe; None when unprobeable."""
-        try:
-            memory = self._gpu_memory_probe()
-        except Exception:
-            return None
+        """Free VRAM (GiB) via the injected probe; None when unprobeable.
+
+        A probe that *raises* is a broken probe, not an unprobeable card: the
+        exception propagates (invariant 11) instead of being read as "no GPU".
+        """
+        memory = self._gpu_memory_probe()
         if not memory:
             return None
         free = memory.get("vram_free_mib")
@@ -536,10 +567,10 @@ class ResourcePhaseManager:
         if free is None or free >= required:
             return 0.0, None
         interval = self.restart_probe_interval_s
-        polls = max(1, math.ceil(self.restart_grace_s / interval)) if interval > 0 else 1
+        polls = max(1, math.ceil(self.restart_grace_s / interval))
         waited = 0.0
         for _ in range(polls):
-            step = min(interval, self.restart_grace_s - waited) if interval > 0 else 0.0
+            step = min(interval, self.restart_grace_s - waited)
             if step <= 0:
                 break
             self._sleep(step)
@@ -564,11 +595,12 @@ class ResourcePhaseManager:
     ) -> tuple[str, str | None]:
         """Pre-flight device resolution (no server interaction).
 
-        Returns ``(device, reason)``. ``auto`` becomes cuda only when the GPU
-        probe can see a card with enough free VRAM; anything else degrades to
-        cpu with the reason recorded. A cuda request without a controller is a
-        degradation (``no_server_control``), matching the historical
-        run-level fallback.
+        Returns ``(device, reason)`` for a request that can run: an explicit
+        ``cpu`` is always honoured (reason ``None``). ``auto`` resolves to cuda
+        only when a controller exists and the GPU probe sees enough free VRAM;
+        otherwise it raises with the measured reason. A ``cuda`` request without
+        a controller raises too: there is no CPU/degraded alternative
+        (invariant 11), and an assert is not a failure mode.
 
         ``free_gib`` is an override for callers that probed themselves; the
         manager does **not** probe before stopping the server — with a resident
@@ -578,18 +610,32 @@ class ResourcePhaseManager:
         base = value.split(":", 1)[0]
         if base == "cpu":
             return "cpu", None
+        if self.controller is None:
+            raise ServerControlError(
+                f"device {value!r} needs a server controller, but none is configured: "
+                "set acquire.yaml:batch.server_script (or pass a controller). The "
+                "CPU/degraded phase mode was removed (invariant 11)."
+            )
         if base == "auto":
             free = self._free_vram_gib() if free_gib is None else free_gib
             if free is None:
-                return "cpu", "auto:gpu_unprobeable (nvidia-smi absent)"
+                raise ServerControlError(
+                    "device 'auto' cannot be resolved: the GPU memory probe is "
+                    "unavailable (nvidia-smi absent); request --device cuda explicitly "
+                    "or fix the probe"
+                )
             if free < self.min_free_vram_gib:
-                return "cpu", f"auto:insufficient_gpu_memory({free:.2f}GiB free)"
+                raise ServerControlError(
+                    f"device 'auto' cannot be resolved: only {free:.2f} GiB VRAM free, "
+                    f"below the {self.min_free_vram_gib:.2f} GiB converter floor"
+                )
             return "cuda", None
         # cuda / cuda:N — the VRAM verdict is taken after the stop instead.
-        if self.controller is None:
-            return "cpu", "no_server_control"
         if free_gib is not None and free_gib < self.min_free_vram_gib:
-            return "cpu", f"insufficient_gpu_memory({free_gib:.2f}GiB free)"
+            raise ServerControlError(
+                f"device {value!r} needs {self.min_free_vram_gib:.2f} GiB free VRAM, "
+                f"only {free_gib:.2f} GiB available"
+            )
         return value, None
 
     @contextlib.contextmanager
@@ -603,12 +649,12 @@ class ResourcePhaseManager:
         """One automatic acquisition window: stop server → pin devices → yield
         → restart + wait_ready (try/finally).
 
-        Degrades to CPU — with an explicit reason on the yielded window and in
-        the metrics record — when there is no controller or the card cannot
-        fit the converters even after the stop. Every exit path is safe: the
-        env pin is always restored, and a restart failure is re-raised (as
-        ``ServerControlError``) only when the body itself was not already
-        failing.
+        Raises ``ServerControlError`` when the requested device cannot run on
+        the GPU (no controller, unprobeable card, not enough VRAM even after
+        the stop) instead of degrading to CPU (invariant 11). Every exit path
+        is safe: the env pin is always restored, and a restart failure is
+        re-raised (as ``ServerControlError``) only when the body itself was not
+        already failing.
         """
         requested = str(device or self.device).strip().lower()
         sink = _active_sink()
@@ -635,34 +681,35 @@ class ResourcePhaseManager:
     def _enter_window(self, requested: str, rec: dict[str, Any]) -> PhaseWindow:
         resolved, reason = self.resolve_device(requested)
         window = PhaseWindow(requested=requested, device=resolved, reason=reason)
-        if not resolved.startswith("cuda"):
-            # cpu: an explicit ``cpu`` request is legitimate (nothing asked for
-            # GPU). A ``cuda`` or ``auto`` request that resolved to cpu is an
-            # explicit, recorded degradation (invariant 11) — announced with its
-            # reason, never a silent downgrade that a summary could misread as a
-            # requested CPU run.
-            window.control = DEGRADED if requested.startswith("cuda") else "none"
-            window.degraded = requested != "cpu"
-            self._announce(window)
+        if resolved == "cpu":
+            # Only an explicit ``cpu`` request lands here: resolve_device
+            # raises for every cuda/auto request that cannot run on the GPU.
+            window.control = "none"
             rec.update(window.as_dict())
             return window
         controller = self.controller
-        assert controller is not None  # resolve_device guarantees this
+        if controller is None:  # resolve_device guarantees this; never assert
+            raise ServerControlError(
+                f"device {resolved!r} needs a server controller, but none is configured"
+            )
         started = time.perf_counter()
         controller.stop()
         window.stop_s = time.perf_counter() - started
         window.stopped_server = True
         window.control = SCRIPTED
         # The stop was the whole point: probe with the card now free. A card
-        # that is still starved degrades the window to CPU instead of OOM-ing
-        # Docling after it loads weights (the runbook's old failure mode).
+        # that is still starved is a hard failure (invariant 11) instead of
+        # OOM-ing Docling after it loads weights - and never a CPU body.
         free = self._free_vram_gib()
         if free is not None and free < self.min_free_vram_gib:
-            window.device = "cpu"
-            window.reason = f"insufficient_gpu_memory({free:.2f}GiB free after stop)"
-            window.control = DEGRADED
-            window.degraded = True
-            self._announce(window)
+            window.error = (
+                f"insufficient_gpu_memory: {free:.2f} GiB free after stopping the "
+                f"server, below the {self.min_free_vram_gib:.2f} GiB converter floor; "
+                "the model server was left stopped"
+            )
+            window.reason = window.error
+            rec.update(window.as_dict())
+            raise ServerControlError(window.error)
         rec.update(window.as_dict())
         return window
 
@@ -705,8 +752,9 @@ class ResourcePhaseManager:
         and delays land on the window and on the compute-metrics sink.
         """
         controller = self.controller
-        assert controller is not None
-        attempts = max(1, int(self.restart_attempts))
+        if controller is None:
+            raise ServerControlError("cannot restart the model server: no controller is configured")
+        attempts = self.restart_attempts
         last_exc: Exception | None = None
         stage = str((rec or {}).get("stage") or "acquire")
         for attempt in range(1, attempts + 1):
@@ -716,8 +764,8 @@ class ResourcePhaseManager:
                 if vram_reason:
                     window.restart_reason = vram_reason
                 free = self._free_vram_gib()
-                # Only the text-model floor matters here: a CPU-degraded Docling
-                # window still has its own (lower) converter floor.
+                # Only the text-model floor matters here: the converter floor
+                # was already checked when the window opened.
                 required = self.server_min_free_vram_gib
                 if free is not None and free < required:
                     # Never start into a known OOM: fail fast with the measured
@@ -758,7 +806,6 @@ class ResourcePhaseManager:
             raise ServerControlError(
                 f"server restart failed after {attempts} attempts: {last_exc}"
             ) from last_exc
-        self._announce(window, stage=f"restart failed after {type(body_error).__name__}")
 
     @staticmethod
     def _emit_restart_metric(window: PhaseWindow, *, stage: str, ok: bool) -> None:
@@ -786,16 +833,6 @@ class ResourcePhaseManager:
             restart_delay_s=round(window.restart_delay_s, 3),
         )
 
-    def _announce(self, window: PhaseWindow, *, stage: str | None = None) -> None:
-        """One flushed stderr line per degraded decision (logs that say why)."""
-        if not window.degraded:
-            return
-        suffix = f" ({stage})" if stage else ""
-        self.line_sink(
-            f"[gpu-phases] device={window.device} control={window.control} "
-            f"reason={window.reason}{suffix}"
-        )
-
 
 def _active_sink() -> Any:
     """The active compute-metrics sink (no-op recording when none is active)."""
@@ -815,20 +852,17 @@ __all__ = [
     "DEFAULT_RESTART_PROBE_INTERVAL_S",
     "DEFAULT_RESTART_RETRY_DELAY_S",
     "DEFAULT_SERVER_MIN_FREE_VRAM_GIB",
-    "DEGRADED",
     "DEVICE_ENV",
     "OCR_DEVICE_ENV",
-    "NullServerController",
     "PhaseWindow",
     "ResourcePhaseManager",
     "SCRIPTED",
-    "SERVER_CONTROL_OFF",
     "ScriptServerController",
     "ServerControlError",
     "ServerController",
-    "control_off",
     "local_base_url",
     "pin_device_env",
+    "reject_server_control_off",
     "resolve_controller",
     "resolve_script",
 ]

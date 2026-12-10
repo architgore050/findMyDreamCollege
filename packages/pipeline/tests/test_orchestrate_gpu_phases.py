@@ -17,12 +17,10 @@ from test_orchestrate_batched import BatchedHarness, _registry
 
 from fmd.obs.metrics import metrics_scope
 from fmd.orchestrate.gpu_phases import (
-    DEGRADED,
     SCRIPTED,
     ResourcePhaseManager,
     ScriptServerController,
     ServerControlError,
-    control_off,
     pin_device_env,
     resolve_controller,
 )
@@ -103,36 +101,55 @@ def test_acquire_phase_pins_both_device_envs_and_restores(monkeypatch) -> None:
     assert "FMD_OCR_DEVICE" not in os.environ
 
 
-def test_no_controller_degrades_to_cpu_with_reason() -> None:
+def test_cuda_without_controller_is_a_hard_error() -> None:
+    """invariant 11: no controller is a failure, never a CPU window."""
     manager = ResourcePhaseManager(controller=None, device="cuda")
     assert manager.has_control is False
-    device, reason = manager.resolve_device("cuda")
-    assert device == "cpu" and reason == "no_server_control"
-    with manager.acquire_phase(device="cuda") as window:
-        assert window.device == "cpu"
-        assert window.degraded is True
-        assert window.reason == "no_server_control"
-        assert window.stopped_server is False
+    with pytest.raises(ServerControlError, match="server controller"):
+        manager.resolve_device("cuda")
+    with (
+        pytest.raises(ServerControlError, match="server controller"),
+        manager.acquire_phase(device="cuda"),
+    ):
+        pass
+    # An explicit cpu request is still legitimate: nothing asked for the GPU.
+    assert manager.resolve_device("cpu") == ("cpu", None)
+    with manager.acquire_phase(device="cpu") as window:
+        assert window.device == "cpu" and window.control == "none"
 
 
-def test_fmd_server_control_off_disables_everything(monkeypatch) -> None:
-    monkeypatch.setenv("FMD_SERVER_CONTROL", "off")
-    assert control_off() is True
-    assert resolve_controller(server_script="scripts/serve_local.sh") is None
+def test_auto_without_controller_never_asserts() -> None:
+    """The latent bug: auto + enough VRAM + no controller used to return cuda
+    and blow up as an AssertionError in ``_enter_window``. It must be a clear
+    ``ServerControlError``."""
     manager = ResourcePhaseManager(
-        controller=FakeController(events=[]), device="cuda", gpu_memory_probe=_memory_probe(None)
+        controller=None, device="auto", gpu_memory_probe=_memory_probe(16000.0)
     )
-    # resolve_controller re-checks the env switch: the operator's switch wins
-    # even over an injected controller (the run-level degraded contract).
-    assert manager.has_control is False
-    device, reason = manager.resolve_device("cuda")
-    assert device == "cpu" and reason == "no_server_control"
+    with pytest.raises(ServerControlError, match="server controller"):
+        manager.resolve_device("auto")
+    with (
+        pytest.raises(ServerControlError, match="server controller"),
+        manager.acquire_phase(device="auto"),
+    ):
+        pass
+
+
+def test_fmd_server_control_off_is_a_hard_error(monkeypatch) -> None:
+    """The degraded-mode opt-in was removed: setting the old switch raises."""
+    monkeypatch.setenv("FMD_SERVER_CONTROL", "off")
+    with pytest.raises(ServerControlError, match="no longer supported"):
+        resolve_controller(server_script="scripts/serve_local.sh")
+    with pytest.raises(ServerControlError, match="no longer supported"):
+        ResourcePhaseManager(
+            controller=FakeController(events=[]),
+            device="cuda",
+            gpu_memory_probe=_memory_probe(None),
+        )
 
 
 def test_missing_server_script_hard_fails_by_default(monkeypatch, tmp_path) -> None:
     """invariant 11: a *configured* server script that is missing/unresolvable
-    is a visible failure, never a silent CPU degrade. Only FMD_SERVER_CONTROL=off
-    opts into degraded mode."""
+    is a visible failure, never a silent CPU degrade."""
     monkeypatch.delenv("FMD_SERVER_CONTROL", raising=False)
     missing = tmp_path / "does-not-exist" / "serve_local.sh"
     with pytest.raises(ServerControlError, match="does not exist"):
@@ -142,18 +159,21 @@ def test_missing_server_script_hard_fails_by_default(monkeypatch, tmp_path) -> N
         ResourcePhaseManager(server_script=str(missing), device="cuda")
 
 
-def test_no_script_configured_still_degrades(monkeypatch) -> None:
-    """No script configured at all (not merely missing) is a legitimate CPU-only
-    configuration: the manager has no control and degrades explicitly."""
+def test_no_script_configured_has_no_controller(monkeypatch) -> None:
+    """No script configured at all (not merely missing) yields no controller:
+    an explicit CPU request still runs, a GPU request is a hard error."""
     monkeypatch.delenv("FMD_SERVER_CONTROL", raising=False)
     assert resolve_controller(server_script=None) is None
     manager = ResourcePhaseManager(controller=None, device="cuda")
     assert manager.has_control is False
+    with pytest.raises(ServerControlError):
+        manager.resolve_device("cuda")
 
 
-def test_insufficient_vram_after_stop_degrades_to_cpu() -> None:
+def test_insufficient_vram_after_stop_is_a_hard_error() -> None:
     """The VRAM verdict is taken after the stop: a card still starved (some
-    other consumer) degrades the window to CPU instead of OOM-ing Docling."""
+    other consumer) fails the window instead of OOM-ing Docling or running the
+    body on CPU."""
     events: list[str] = []
     manager = ResourcePhaseManager(
         controller=FakeController(events=events),
@@ -163,12 +183,12 @@ def test_insufficient_vram_after_stop_degrades_to_cpu() -> None:
         server_min_free_vram_gib=0.4,  # free 0.49 GiB suffices for the fake server
         sleep_fn=lambda _: None,  # bounded 60 s VRAM grace is not slept offline
     )
-    with manager.acquire_phase(device="cuda") as window:
-        assert window.device == "cpu"
-        assert window.degraded is True
-        assert window.reason is not None and "insufficient_gpu_memory" in window.reason
-        assert events == ["stop"]  # the stop happened before the verdict
-    assert events == ["stop", "start", "wait_ready"]  # restarted for extraction
+    with (
+        pytest.raises(ServerControlError, match="insufficient_gpu_memory"),
+        manager.acquire_phase(device="cuda"),
+    ):
+        pass
+    assert events == ["stop"]  # the stop happened before the verdict; no restart
 
 
 def test_sufficient_vram_keeps_cuda() -> None:
@@ -181,11 +201,11 @@ def test_sufficient_vram_keeps_cuda() -> None:
         sleep_fn=lambda _: None,  # bounded 60 s VRAM grace is not slept offline
     )
     with manager.acquire_phase(device="cuda") as window:
-        assert window.device == "cuda" and window.degraded is False
+        assert window.device == "cuda"
+        assert window.control == SCRIPTED
 
 
-def test_auto_resolves_by_probe(monkeypatch) -> None:
-    monkeypatch.delenv("FMD_SERVER_CONTROL", raising=False)
+def test_auto_resolves_by_probe() -> None:
     manager = ResourcePhaseManager(
         controller=FakeController(events=[]),
         device="auto",
@@ -194,33 +214,31 @@ def test_auto_resolves_by_probe(monkeypatch) -> None:
     )
     assert manager.resolve_device("auto") == ("cuda", None)
     starved = ResourcePhaseManager(
-        controller=None, device="auto", gpu_memory_probe=_memory_probe(500.0), min_free_vram_gib=1.0
+        controller=FakeController(events=[]),
+        device="auto",
+        gpu_memory_probe=_memory_probe(500.0),
+        min_free_vram_gib=1.0,
     )
-    device, reason = starved.resolve_device("auto")
-    assert device == "cpu" and "insufficient_gpu_memory" in (reason or "")
+    with pytest.raises(ServerControlError, match="VRAM"):
+        starved.resolve_device("auto")
     blind = ResourcePhaseManager(
-        controller=None, device="auto", gpu_memory_probe=_memory_probe(None)
+        controller=FakeController(events=[]), device="auto", gpu_memory_probe=_memory_probe(None)
     )
-    device, reason = blind.resolve_device("auto")
-    assert device == "cpu" and "unprobeable" in (reason or "")
+    with pytest.raises(ServerControlError, match="probe"):
+        blind.resolve_device("auto")
 
 
-def test_auto_degrading_to_cpu_is_flagged_degraded(monkeypatch) -> None:
-    """invariant 11: an ``auto`` request that resolves to cpu (starved or
-    unprobeable card) is an explicit, recorded degradation — announced with its
-    reason, not a silent cpu fallback a summary could misread."""
-    monkeypatch.delenv("FMD_SERVER_CONTROL", raising=False)
+def test_auto_that_cannot_prove_vram_is_a_hard_error() -> None:
+    """invariant 11: an ``auto`` request that cannot resolve to cuda raises -
+    never a silent CPU window."""
     manager = ResourcePhaseManager(
-        controller=None,
+        controller=FakeController(events=[]),
         device="auto",
         gpu_memory_probe=_memory_probe(500.0),  # 0.5 GiB free < 1.0 floor
         min_free_vram_gib=1.0,
     )
-    with manager.acquire_phase(device="auto") as window:
-        assert window.device == "cpu"
-        assert window.degraded is True
-        assert window.control == "none"  # no server control was attempted
-        assert window.reason is not None and "insufficient_gpu_memory" in window.reason
+    with pytest.raises(ServerControlError, match="VRAM"), manager.acquire_phase(device="auto"):
+        pass
 
 
 def test_explicit_cpu_never_touches_the_server() -> None:
@@ -233,8 +251,28 @@ def test_explicit_cpu_never_touches_the_server() -> None:
     with manager.acquire_phase(device="cpu") as window:
         assert window.device == "cpu"
         assert window.control == "none"  # not a degradation: nothing asked for GPU
-        assert window.degraded is False
     assert events == []  # no stop, no start
+
+
+def test_probe_exception_propagates() -> None:
+    """A probe that raises is a broken probe, not an unprobeable card."""
+
+    def probe():
+        raise RuntimeError("nvidia-smi exploded")
+
+    manager = ResourcePhaseManager(controller=FakeController(events=[]), gpu_memory_probe=probe)
+    with pytest.raises(RuntimeError, match="nvidia-smi exploded"):
+        manager.resolve_device("auto")
+
+
+def test_invalid_restart_policy_raises_instead_of_defaulting() -> None:
+    """A bad policy number is a bug, never silently clamped to the default."""
+    with pytest.raises(ValueError, match="restart_attempts"):
+        ResourcePhaseManager(controller=FakeController(events=[]), restart_attempts=0)
+    with pytest.raises(ValueError, match="server_min_free_vram_gib"):
+        ResourcePhaseManager(controller=FakeController(events=[]), server_min_free_vram_gib=0)
+    with pytest.raises(ValueError, match="min_free_vram_gib"):
+        ResourcePhaseManager(controller=FakeController(events=[]), min_free_vram_gib=-1)
 
 
 def test_start_failure_aborts_window_and_leaves_server_stopped() -> None:
@@ -339,8 +377,8 @@ def test_vram_grace_is_bounded_when_the_card_never_frees() -> None:
     manager = ResourcePhaseManager(
         controller=FakeController(events=events),
         device="cuda",
-        gpu_memory_probe=_memory_probe(3000.0),  # fits Docling floor, never fits llama
-        min_free_vram_gib=13.0,  # trigger the bounded grace before the fail-fast
+        gpu_memory_probe=_memory_probe(3000.0),  # fits the converter floor, never the server
+        min_free_vram_gib=1.0,  # the window opens; the restart grace is the subject
         server_min_free_vram_gib=13.0,
         restart_grace_s=10.0,
         restart_probe_interval_s=5.0,
@@ -482,21 +520,18 @@ def test_orchestrator_acquire_phased_drives_the_server_lifecycle(tmp_path) -> No
     assert summary.metadata["device"] == "cuda"
 
 
-def test_orchestrator_acquire_phased_degraded_without_control(tmp_path, monkeypatch) -> None:
+def test_orchestrator_acquire_phased_without_control_fails(tmp_path, monkeypatch) -> None:
     registry = _registry()
     harness = BatchedHarness(tmp_path, registry, batch_pages=100)
     harness.add_document("https://college.ac.in/a.pdf", "a", 3)
     monkeypatch.setenv("FMD_SERVER_CONTROL", "off")
 
-    summary = harness.orchestrator.acquire(limit=5, phased=True, controller=harness.controller)
+    with pytest.raises(ServerControlError, match="no longer supported"):
+        harness.orchestrator.acquire(limit=5, phased=True, controller=harness.controller)
 
-    assert summary.failed is False
-    assert summary.metadata["phased"] is True
-    assert summary.metadata["phase_control"] == DEGRADED
-    assert summary.metadata["phase_reason"] == "no_server_control"
-    # No server control was attempted; the conversion still happened.
+    # No server control was attempted and nothing converted.
     assert not {"stop", "start", "wait_ready"} & set(harness.controller.events)
-    assert summary.counts["parsed"] == 1
+    assert harness.t1.calls == []
 
 
 def test_orchestrator_acquire_phased_dry_run_touches_nothing(tmp_path, monkeypatch) -> None:
@@ -622,9 +657,23 @@ def test_wait_ready_fails_fast_when_server_process_dies(tmp_path) -> None:
     (tmp_path / "llama-server.log").write_text("exiting due to model loading error\n")
     controller = ScriptServerController(
         script="scripts/serve_local.sh",
-        base_url="http://127.0.0.1:8010/v1",
+        base_url="http://127.0.0.1:9/v1",  # unreachable: no real server answers
         poll_interval_s=0.01,
         pid_file=pid_file,
     )
     with pytest.raises(ServerControlError, match="died while waiting"):
         controller.wait_ready(60.0)
+
+
+def test_wait_ready_rejects_a_corrupt_pid_file(tmp_path) -> None:
+    """A pid file that is not a pid hides a broken server state: fail, never pass."""
+    pid_file = tmp_path / "llama-server.pid"
+    pid_file.write_text("not-a-pid\n")
+    controller = ScriptServerController(
+        script="scripts/serve_local.sh",
+        base_url="http://127.0.0.1:9/v1",
+        poll_interval_s=0.01,
+        pid_file=pid_file,
+    )
+    with pytest.raises(ServerControlError, match="is not a pid"):
+        controller.wait_ready(1.0)

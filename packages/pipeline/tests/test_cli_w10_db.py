@@ -131,7 +131,6 @@ def test_cli_extract_batched_dry_run_prints_cycle_plan(
     """The batched dry run plans cycles with an unreachable model URL and
     writes nothing (exit 0)."""
     monkeypatch.setenv("FMD_LOCAL_LLM_URL", "http://127.0.0.1:9/v1")
-    monkeypatch.setenv("FMD_SERVER_CONTROL", "off")  # no server control in CI
     argv = [
         "--database-url",
         _dsn_with_schema(cli_empty_database),
@@ -151,7 +150,7 @@ def test_cli_extract_batched_dry_run_prints_cycle_plan(
     assert summary["dry_run"] is True
     assert summary["ok"] is True
     assert summary["metadata"]["batch_pages"] == 100
-    assert summary["metadata"]["server_control"] == "degraded"
+    assert summary["metadata"]["server_control"] == "scripted"
 
 
 def test_cli_extract_from_cache_with_no_cache_is_non_zero(
@@ -177,12 +176,11 @@ def test_cli_extract_from_cache_with_no_cache_is_non_zero(
 
 
 def test_cli_extract_batched_from_cache_with_no_cache_is_non_zero(
-    cli_empty_database, capsys, monkeypatch, snapshot_root
+    cli_empty_database, capsys, snapshot_root
 ) -> None:
     """``--batched --from-cache`` with a queued but uncached snapshot: the
     flags are honoured (no Docling) — exit 1, missing_parse_cache, mode
     from_cache — never a silent clean pass (P0b G-BATCH regression)."""
-    monkeypatch.setenv("FMD_SERVER_CONTROL", "off")  # no server control in CI
     _snapshot_with_document(cli_empty_database, snapshot_root)
     argv = [
         "--database-url",

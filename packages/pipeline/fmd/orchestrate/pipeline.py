@@ -422,12 +422,10 @@ def _teardown_server(plan: RunPlan, events: EventLog) -> dict[str, Any]:
         events.emit("server.stop", **record)
         return record
     try:
-        from fmd.orchestrate.gpu_phases import control_off, resolve_script
+        from fmd.orchestrate.gpu_phases import resolve_script
 
         script = plan.server_script
-        if control_off():
-            record["reason"] = "server_control_off"
-        elif not script:
+        if not script:
             record["reason"] = "no_server_script"
         else:
             resolved = resolve_script(script)

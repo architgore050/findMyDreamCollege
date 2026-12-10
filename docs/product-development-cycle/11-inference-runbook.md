@@ -1243,11 +1243,6 @@ python -m fmd.cli acquire --device cuda --pages 300      # convert + cache, zero
 scripts/serve_local.sh start
 python -m fmd.cli extract --from-cache --limit 50        # zero Docling on this path
 scripts/serve_local.sh stop
-
-# Degraded mode: FMD_SERVER_CONTROL=off (or no server_script) falls back to
-# CPU acquisition + inline extraction and records server_control=degraded in
-# the summary — the run still happens, honestly labelled.
-FMD_SERVER_CONTROL=off python -m fmd.cli extract --batched --limit 20
 ```
 
 Exit codes: the run is non-zero only when nothing was extractable (or an
@@ -1293,11 +1288,11 @@ lifecycle is now a reusable phase manager, and the phases are **automatic**:
 * **`fmd acquire --phased`** — default on (`acquire.yaml:batch.phased_acquire`):
   the conversion pass runs inside an automatic stop-convert-restart window
   (still **zero LLM calls**), and the summary records
-  `phased/phase_control/phase_reason`. Without server control
-  (`FMD_SERVER_CONTROL=off`, no script) or on a starved card it degrades to
-  CPU with the reason in the summary — a run never fails purely for missing
-  GPU control. `--device auto` picks CUDA when a GPU with enough free VRAM is
-  visible, else CPU. **No manual server stop/start:**
+  `phased/phase_control/phase_reason`. Without server control (no script) or
+  on a starved card the window fails hard with the measured reason
+  (invariant 11) — it never degrades to CPU; `--device cpu` is the only CPU
+  path. `--device auto` picks CUDA when a controller exists and the GPU has
+  enough free VRAM, else raises. **No manual server stop/start:**
   `fmd acquire --limit 500` alone phases the whole backlog; a phased acquire
   leaves the model server running and `/health`-ready, so the next
   `fmd extract` (or worker tick) consumes the parses immediately. A
@@ -1352,10 +1347,11 @@ uv run python -m fmd.cli extract --batched --limit 500  # per cycle: stop -> acq
 uv run python -m fmd.cli metrics summary --run-id <id>  # "what was the bottleneck?"
 ```
 
-Still true: `FMD_SERVER_CONTROL=off` is the operator's switch for a strictly
-CPU run, `keep_server` is the only exit path that leaves the server up during
-a batched run, and the GPU path is validated only through fakes in CI — the
-operator runs the real pass (LQ-4).
+Still true: an explicit `--device cpu` is the operator's way to run strictly on
+CPU (the `FMD_SERVER_CONTROL=off` switch no longer exists), `keep_server` is
+the only exit path that leaves the server up during a batched run, and the GPU
+path is validated only through fakes in CI — the operator runs the real pass
+(LQ-4).
 
 ### 6.3 Whole-run orchestration and observability (doc 21, 2026-11-30)
 

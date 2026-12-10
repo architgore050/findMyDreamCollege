@@ -20,7 +20,7 @@ from test_orchestrate_batched import BatchedHarness, _registry
 
 from fmd.cli import _acquire_child_argv
 from fmd.orchestrate.acquire import AcquisitionStage
-from fmd.orchestrate.gpu_phases import DEGRADED, SCRIPTED
+from fmd.orchestrate.gpu_phases import SCRIPTED, ServerControlError
 
 CHILD_BASE_ARGV = [sys.executable, "-m", "fmd.cli", "acquire", "--no-phased"]
 
@@ -228,18 +228,17 @@ def test_no_child_for_unphased_run(tmp_path: Path) -> None:
     assert "convert:r" in harness.events
 
 
-def test_no_child_for_degraded_cpu_window(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_no_child_for_explicit_cpu_window(tmp_path: Path) -> None:
     harness = _cuda_harness(tmp_path)
-    monkeypatch.setenv("FMD_SERVER_CONTROL", "off")
     runner = FakeChildRunner(harness.events)
 
-    summary = _run(harness, runner)
+    summary = _run(harness, runner, device="cpu")
 
     assert runner.calls == []
-    assert summary.metadata["phase_control"] == DEGRADED
+    assert summary.metadata["phase_control"] == "none"
     assert summary.metadata["device"] == "cpu"
     assert summary.counts["parsed"] == 1  # in-process CPU conversion
-    assert not {"stop", "start", "wait_ready"} & set(harness.events)
+    assert "start" not in harness.events and "wait_ready" not in harness.events
 
 
 def test_no_child_for_explicit_cpu_device(tmp_path: Path) -> None:
@@ -274,36 +273,19 @@ def _starved_probe(free_mib: float):
     return probe
 
 
-def test_auto_starved_converts_on_resolved_cpu_not_auto(tmp_path: Path) -> None:
-    """P0a regression: ``--phased --device auto`` on a starved card must convert
-    on the window-resolved ``cpu`` — never re-pin ``auto`` (which would let
-    Docling pick CUDA and OOM). The summary must agree with the converter."""
-    import os
-
+def test_auto_starved_is_a_hard_error_not_a_cpu_window(tmp_path: Path) -> None:
+    """invariant 11: ``--phased --device auto`` on a starved card raises with
+    the measured reason - it never re-pins ``auto`` or runs a CPU window."""
     harness = _cuda_harness(tmp_path)
-    # Starve the card below the T1 floor so the window resolves auto -> cpu.
+    # Starve the card below the T1 floor: auto cannot prove a CUDA window.
     harness.gpu_memory_probe = _starved_probe(500.0)  # 0.49 GiB free < 1.0 floor
-    seen: dict[str, str] = {}
-    inner = harness.t1
-
-    def recording_t1(data: bytes) -> Any:
-        seen["device"] = os.environ.get("FMD_DOCLING_DEVICE", "")
-        return inner(data)
-
-    harness.t1 = recording_t1
-    harness.orchestrator.t1 = recording_t1
     runner = FakeChildRunner(harness.events)
 
-    summary = _run(harness, runner, device="auto")
+    with pytest.raises(ServerControlError, match="VRAM"):
+        _run(harness, runner, device="auto")
 
-    # The converter saw the resolved cpu, not the requested auto.
-    assert seen["device"] == "cpu"
-    assert runner.calls == []  # cpu window: in-process, no child
-    assert summary.metadata["device"] == "cpu"
-    assert summary.metadata["phase_control"] == "none"
-    assert "insufficient_gpu_memory" in (summary.metadata.get("phase_reason") or "")
-    assert summary.counts["parsed"] == 1
-    assert "convert:r" in harness.events
+    assert runner.calls == []
+    assert "convert:r" not in harness.events
     assert not {"stop", "start", "wait_ready"} & set(harness.events)
 
 
