@@ -771,7 +771,7 @@ changes. Table structure stays Docling/TableFormer (T1); it is not OCR's job.
 |---|---|---|
 | `rapidocr` (default) | in-process (pipeline venv) | T2 engine of record, CPU default |
 | `qwen3vl` | `/extract` service on `FMD_T2_URL` | Devanagari fallback + selectable backend; never default, never removed, never silent |
-| `paddleocr` | `/extract` service, CPU-only on sm_120 | alternate full pipeline (T2b) |
+| `paddleocr` | `/extract` service: Paddle layout on CUDA + vLLM VLM | alternate full pipeline (T2b) |
 
 Device policy is **measured, not assumed**: with llama-server resident
 (14.4 GiB) only ~688 MiB VRAM is free; onnxruntime CUDA needs ~1.5–2 GiB and
@@ -964,7 +964,7 @@ for a single page) →
 | `backend_unknown` / `model_unset` | `backends.<tier>.service.backend` or `served_name` absent |
 | `vision_unavailable` | vLLM is not answering at `FMD_OCR_VLLM_URL` — start it, or pull the weights |
 | `model_not_served` | a model is up but not the configured one (e.g. the 9B text model on 8001) |
-| `engine_not_installed` / `engine_start_failed` | PaddleOCR-VL import/CUDA failure (CPU is the fix on sm_120) |
+| `engine_not_installed` / `engine_start_failed` / `cuda_required` | PaddleOCR-VL import or CUDA failure; fix the CUDA stack, there is no CPU fallback |
 
 `POST /extract` answers **503 with the same `vision_unavailable: ...` reason**
 when the engine is down, and **503 `empty_result: ...`** when a non-blank page
@@ -991,22 +991,37 @@ stays in the response body and in `/health`. Putting the label into the note nee
 a one-line change in `_ocr_tier` (read the JSON `detail` when `status >= 400`); it
 is an acquire-workstream change, not a service change.
 
-### 3.7 T2b: PaddleOCR-VL, the retained alternative engine
+### 3.7 T2b: PaddleOCR-VL-1.8, the alternate engine on GPU
 
-PaddleOCR-VL is not deleted; it is selected by config, not by editing code:
+PaddleOCR-VL-1.8 is selected by config, not by editing code. It has no CPU
+path (invariant 11): the VLM is served by vLLM and the Paddle layout pipeline
+runs on CUDA.
 
 ```bash
-scripts/serve_ocr.sh paddle-start     # compose --profile ocr-paddle, port 8111
-curl -s localhost:8111/health         # engine: paddleocr, device: cpu
+scripts/serve_ocr.sh paddle-vision-start   # vLLM serves PaddleOCR-VL-1.8 on :8118
+scripts/serve_ocr.sh paddle-start          # compose --profile ocr-paddle, port 8111
+curl -s localhost:8111/health              # engine: paddleocr, model: PaddleOCR-VL-1.8-0.9B
 export FMD_T2B_URL=http://localhost:8111   # the tier's env var (acquire.yaml)
 ```
 
+The host vLLM must support the `PaddleOCRVLForConditionalGeneration`
+architecture (verified in `~/.venvs/fmd-vllm`: vLLM 0.33.0, torch 2.14.0+cu130
+with sm_120 in its arch list; PaddleOCR documents vLLM 0.19.0 for 1.8).
+`config/acquire.yaml:backends.T2b.service` pins the served name
+(`PaddleOCR-VL-1.8-0.9B`), the weight directory (`PaddleOCR-VL-1.8`) and
+`device: cuda`; `infra/ocr/server.py` refuses anything but CUDA and passes
+`vl_rec_backend="vllm-server"` to `PaddleOCRVL`.
+
 Compose service `ocr-paddle` builds `infra/ocr/requirements.txt`
-(paddlepaddle-gpu 2.6.2, paddleocr 3.7.0) on a CUDA 12.9 base but runs with
-`FMD_OCR_DEVICE=cpu`, because Paddle's GPU kernels stop at sm_90. Expect **seconds
-per page**, not milliseconds. It is a second opinion for pages where Qwen3-VL
-fails the Indic self-check, not the bulk path. Selecting it for T2 instead is
+(paddlepaddle-gpu 3.2.1 from Paddle's cu129 index, `paddleocr[doc-parser]`
+3.8.0) on a CUDA 12.9 base, reserves the GPU and runs with
+`FMD_OCR_DEVICE=cuda`. It is a second opinion for pages where Qwen3-VL fails
+the Indic self-check, not the bulk path. Selecting it for T2 instead is
 `FMD_OCR_BACKEND=paddleocr` on the `ocr` service.
+
+This is a GPU operation only: without a CUDA device the service reports
+`cuda_required`/`cuda_unavailable` and `/extract` answers 503. It never falls
+back to CPU.
 
 ### 3.8 Measurement, decision rule, and what shipping requires
 
@@ -1048,7 +1063,7 @@ engine + engine_version + model_ids on every scanned claim.
 
 | Symptom | Meaning | Action |
 |---|---|---|
-| `no kernel image is available for execution on the device` | wheel built for ≤ sm_90 (Paddle, or an old torch) | text model: use vLLM ≥ 0.19 (resolves cu130 torch, sm_120 present). Paddle OCR: no Blackwell kernel — serve T2 with Qwen3-VL (§3.1) and run Paddle as T2b on CPU |
+| `no kernel image is available for execution on the device` | wheel built for ≤ sm_90 (Paddle, or an old torch) | text model: use vLLM ≥ 0.19 (resolves cu130 torch, sm_120 present). Paddle OCR: install paddlepaddle-gpu from Paddle's cu129 index (§3.7); no CPU fallback |
 | `CUDA out of memory` at startup | `--gpu-memory-utilization 0.90` + desktop compositor on 16 GB | drop to `0.80`, then lower `FMD_MAX_MODEL_LEN` to 16384; record the change, 32k is the cost model's assumption |
 | `xgrammar` grammar/architecture error | constrained decoding does not cover the Qwen3.5 hybrid architecture | set `providers.local.supports_guided_json: false`; the router then degrades to JSON-instruct + schema validation. Report the degraded schema-valid rate separately — it is a different candidate |
 | repetition loop in raw `curl` output | decoding, not acquisition | confirm `enable_thinking: false` in `--default-chat-template-kwargs`, temperature 0, no repetition penalty. The pipeline's own guard (`fmd/acquire/guards.py`) routes loops to T3 |
@@ -1083,7 +1098,7 @@ reported, not tuned away.
 | Qwen3-VL-8B weights on this host | **absent** (only the text models are cached) | `ls ~/models` |
 | OCR service with no weights | `/health` → `unavailable` + `vision_unavailable: ...`; `/extract` → 503 with the same reason | `uvicorn server:app` on :8199, `curl /health`, then the fixture through `/extract` |
 | OCR blocks/pages through Qwen3-VL | **unverified** — needs the 10.6 GB download | §3.4 over the committed fixture |
-| PaddleOCR-VL on GPU here | not attempted; wheels ≤ sm_90, CPU is the supported path | §3.7 |
+| PaddleOCR-VL on GPU here | not run in this pass; vLLM + SM120 is the documented path, runtime check is an operator step | §3.7 |
 
 Do not copy the doc-10 §6 cost model's "8 pages/min" into a report until the
 unverified rows above are filled; they are the same unverified assumption. The

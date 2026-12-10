@@ -57,7 +57,7 @@ def _settings(**overrides: Any) -> Any:
         "timeout_s": 5.0,
         "json_mode": True,
         "bbox_space": "normalized_1000",
-        "device": "cpu",
+        "device": "cuda",
         "config_path": str(CONFIG_PATH),
     }
     values.update(overrides)
@@ -301,7 +301,7 @@ def test_fenced_json_and_content_parts_are_accepted() -> None:
 
 def test_backend_unavailable_is_503_with_the_reason() -> None:
     backend = FakeBackend(
-        BLOCKS, failure=server.BackendUnavailable("engine_start_failed: sm_90 wheel on sm_120")
+        BLOCKS, failure=server.BackendUnavailable("cuda_required: no CPU path for PaddleOCR-VL")
     )
     client = TestClient(server.create_app(_settings(), backend=backend))
 
@@ -309,7 +309,26 @@ def test_backend_unavailable_is_503_with_the_reason() -> None:
     assert health["status"] == "ok"  # check() is the readiness gate, not the page call
     response = _post_image(client, FIXTURE.read_bytes())
     assert response.status_code == 503
-    assert "sm_90" in response.json()["detail"]
+    assert "cuda_required" in response.json()["detail"]
+
+
+def test_paddle_backend_refuses_a_non_cuda_device() -> None:
+    backend = server.PaddleBackend(_settings(backend="paddleocr", device="cpu"))
+
+    ready, reason = backend.check()
+
+    assert not ready
+    assert reason.startswith("cuda_required:")
+    assert "no CPU path" in reason
+
+
+def test_paddle_backend_requires_a_vllm_endpoint() -> None:
+    settings = _settings(backend="paddleocr", served_name="PaddleOCR-VL-1.8-0.9B", vllm_url="")
+
+    with pytest.raises(server.BackendUnavailable) as excinfo:
+        settings.validate_for_serving()
+
+    assert "vision_endpoint_unset" in str(excinfo.value)
 
 
 # --------------------------------------------------------------------------- health
@@ -368,7 +387,10 @@ def test_service_defaults_are_read_from_the_registry() -> None:
 
     alternate = server.Settings.load(env={"FMD_OCR_TIER": "T2b"}, config_path=CONFIG_PATH)
     assert alternate.backend == "paddleocr"
-    assert alternate.device == "cpu", "Paddle GPU wheels stop at sm_90 on this host"
+    assert alternate.served_name == "PaddleOCR-VL-1.8-0.9B"
+    assert alternate.device == "cuda", "PaddleOCR-VL is GPU-only (invariant 11)"
+    assert alternate.hub_id == "PaddleOCR-VL-1.8"
+    assert ":8118" in alternate.vllm_url
 
     overridden = server.Settings.load(
         env={

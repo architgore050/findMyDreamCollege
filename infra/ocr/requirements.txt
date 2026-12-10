@@ -1,11 +1,15 @@
-# OCR service dependencies — PaddleOCR-VL backend (T2b alternative engine).
+# OCR service dependencies — PaddleOCR-VL-1.8 backend (T2b).
 #
-# paddlepaddle-gpu from PyPI is the CUDA 12.6 build (sm_90 and below). Pinning it
-# makes the sm_120 failure reproducible instead of mysterious: on this host the
-# service therefore runs with FMD_OCR_DEVICE=cpu (see config/acquire.yaml
-# backends.T2b.service). It is not deleted — it is the second opinion engine.
-paddlepaddle-gpu==2.6.2
-paddleocr==3.7.0
+# PyPI's paddlepaddle-gpu stops at 2.6.2 (the old sm_90 pin). Paddle's cu129
+# index carries the SM120-capable 3.2.1 build that PaddleOCR 3.8 documents for
+# CUDA 12.9 / Blackwell (RTX 50-series): no CPU path, FMD_OCR_DEVICE must be
+# cuda (invariant 11). The VLM itself is served by vLLM on the host via
+# vl_rec_backend="vllm-server"; the local Paddle pipeline does layout detection.
+--extra-index-url https://www.paddlepaddle.org.cn/packages/stable/cu129/
+paddlepaddle-gpu==3.2.1
+# PaddleOCR 3.8 is the release that ships PaddleOCR-VL-1.8; the doc-parser
+# extra brings PaddleX and PP-DocLayoutV4.
+paddleocr[doc-parser]==3.8.0
 # --- RapidOCR runner (W7): the in-process T2 engine of record ----------------
 # RapidOCR is the RUNNER (an onnxruntime wrapper), not a model. The models it
 # loads are pinned in config/acquire.yaml:backends.T2.models — det

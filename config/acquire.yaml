@@ -5,7 +5,7 @@
 #   T0  pdftext           born-digital text layer, per-glyph boxes
 #   T1  Docling           layout + tables on clean scans, item/table-cell boxes
 #   T2  OCR               backend matrix: rapidocr (default) | qwen3vl | paddleocr
-#   T2b PaddleOCR-VL      alternate OCR engine; CPU-only on this sm_120 host
+#   T2b PaddleOCR-VL      alternate OCR engine (GPU: vLLM VLM + Paddle layout)
 #   T3  human queue       anomalies, low confidence; never an automated model
 #
 # T2 backend matrix (W7, 2026-11-19). RapidOCR is the RUNNER, not the model: an
@@ -142,7 +142,7 @@ backends:
     #             Devanagari fallback and an explicit alternate backend;
     #             never the default, never removed, never silently used.
     # paddleocr — PaddleOCR-VL behind the same /extract contract (start the
-    #             service with FMD_OCR_BACKEND=paddleocr; CPU-only on sm_120).
+    #             service with FMD_OCR_BACKEND=paddleocr; GPU only, no CPU path).
     backend: ${FMD_T2_BACKEND:-rapidocr}
     tool: rapidocr
     model: PP-OCRv6-det-small + PP-OCRv5-devanagari-rec (RapidOCR runner)
@@ -241,17 +241,24 @@ backends:
       timeout_s: 120
   T2b:
     tool: paddleocr-vl
-    model: PaddleOCR-VL-1.6
+    model: PaddleOCR-VL-1.8
     granularity: block
-    # Same /extract contract, different engine. PaddlePaddle's GPU wheels stop at
-    # sm_90, so on this sm_120 host this service is CPU-only: correct but slow.
+    # Same /extract contract, different engine. The VLM is PaddleOCR-VL-1.8
+    # served by vLLM on the host (OpenAI-compatible, port 8118); the PaddleOCR
+    # pipeline in this service runs layout detection + post-processing on the
+    # GPU. There is NO CPU path (invariant 11): a host without CUDA is a named
+    # failure, never a slow success.
     # FMD_T2B_URL=http://localhost:8111 (host) — no service starts by default;
     # enable it with `docker compose --profile ocr-paddle up -d ocr-paddle`.
     endpoint_env: FMD_T2B_URL
     service:
       backend: paddleocr
-      served_name: PaddleOCR-VL-1.6
-      device: cpu
+      # Must match the vLLM server's --served-model-name.
+      served_name: PaddleOCR-VL-1.8-0.9B
+      # Directory name under $FMD_MODEL_DIR, never a Hub id at serve time.
+      hub_id: PaddleOCR-VL-1.8
+      vllm_url: http://host.docker.internal:8118/v1
+      device: cuda
       dpi: 200
       max_pages: 40
       max_side_px: 2400
