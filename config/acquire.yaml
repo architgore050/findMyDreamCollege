@@ -320,8 +320,8 @@ batch:
   pages: 100
   # Docling device for the acquisition phase of each cycle. The batched
   # runner stops the model server first (that is the whole point), so `cuda`
-  # is the measured default; FMD_DOCLING_DEVICE still overrides per shell,
-  # and `fmd extract --device cpu` overrides per invocation.
+  # is the measured default; FMD_DOCLING_DEVICE still overrides per shell
+  # (cuda / cuda:N). cpu/auto are refused by name (invariant 11).
   device: cuda
   # Server-control script with the start|stop|status|probe contract
   # (scripts/serve_local.sh). Relative paths resolve against the repository
@@ -361,7 +361,7 @@ batch:
   # Automatic phase control (FMD-CLOUD-030). phased_acquire: `fmd acquire`
   # wraps its conversion pass in an automatic stop-convert-restart GPU window
   # (still zero LLM calls); without a server controller the GPU window fails
-  # hard (invariant 11) - an explicit --device cpu is the only CPU path.
+  # hard (invariant 11) - there is no CPU path.
   # phased_extract: the worker's extract stage uses the batched phased route
   # automatically (no manual server stop/start). Set either to false to opt
   # out per deployment; FMD_PHASED_EXTRACT=off overrides the worker route per
