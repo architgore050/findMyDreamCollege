@@ -3,7 +3,7 @@
 `fmd llm doctor` prints one line for OCR so a missing install or absent model
 is visible instead of surfacing later as a silent ``TierUnavailable``:
 
-``ocr  engine=rapidocr  device=cpu  models=present  provider=cpu  status=ok``
+``ocr  engine=rapidocr  device=cuda  models=present  provider=cuda  status=ok``
 
 Everything here is a *probe*, never a repair: no download, no model load, no
 network. ``models=present`` means the configured det/rec files (and the rec
@@ -11,6 +11,10 @@ dictionary) exist on disk under the registry's artifacts root
 (``FMD_RAPIDOCR_MODELS``, the same env the backend reads); it is never inferred
 from a successful import alone. The det graph may legitimately live inside the
 runner wheel, exactly as ``RapidOCRBackend.resolve_models`` allows.
+
+``provider`` is ``cuda`` when ONNX Runtime reports ``CUDAExecutionProvider`` and
+``none`` otherwise: the CPU provider is never a reported compute plan
+(invariant 11).
 """
 
 from __future__ import annotations
@@ -119,14 +123,14 @@ def diagnose_ocr(
             "engine": ENGINE_NAME,
             "device": "unknown",
             "models": "missing",
-            "provider": "cpu",
+            "provider": "none",
             "status": f"unavailable:{reason}",
             "reason": reason,
             "detail": config_error,
             "line": _format_line(
                 device="unknown",
                 models="missing",
-                provider="cpu",
+                provider="none",
                 status=f"unavailable:{reason}",
             ),
         }
@@ -148,7 +152,7 @@ def diagnose_ocr(
         available = _onnx_providers()
     else:
         available = []
-    provider = "cuda" if CUDA_PROVIDER in available else "cpu"
+    provider = "cuda" if CUDA_PROVIDER in available else "none"
 
     reason: str | None = None
     detail: str | None = None
@@ -174,7 +178,10 @@ def diagnose_ocr(
     elif device.startswith("cuda"):
         if CUDA_PROVIDER not in available:
             reason = CUDA_UNAVAILABLE_NO_PROVIDER
-            detail = "onnxruntime reports no CUDAExecutionProvider; run on cpu"
+            detail = (
+                "onnxruntime reports no CUDAExecutionProvider; install the CUDA "
+                "build (cpu is not an allowed compute device; invariant 11)"
+            )
         else:
             probe = vram_probe or vram_free_gib
             free = probe()

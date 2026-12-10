@@ -29,7 +29,7 @@ PYPROJECT = Path(__file__).resolve().parents[1] / "pyproject.toml"
 CONFIG_DIR = Path(__file__).resolve().parents[3] / "config"
 
 
-def _spec(*, device: str = "cpu", root: str = "", min_vram: float = 2.0) -> Any:
+def _spec(*, device: str = "cuda", root: str = "", min_vram: float = 2.0) -> Any:
     return SimpleNamespace(
         device=device,
         min_free_vram_gib=min_vram,
@@ -71,11 +71,11 @@ def test_ocr_ok_when_runner_models_and_provider_are_present(tmp_path: Path) -> N
     row = diagnose_ocr(
         _spec(root=str(tmp_path)),
         env=_env(tmp_path),
-        providers=["CPUExecutionProvider"],
+        providers=["CUDAExecutionProvider"],
         package_present=_installed,
     )
     assert row["line"] == (
-        "ocr  engine=rapidocr  device=cpu  models=present  provider=cpu  status=ok"
+        "ocr  engine=rapidocr  device=cuda  models=present  provider=cuda  status=ok"
     )
     assert row["models"] == "present"
     assert row["reason"] is None
@@ -86,7 +86,7 @@ def test_ocr_missing_runner_is_never_reported_green(tmp_path: Path) -> None:
     row = diagnose_ocr(
         _spec(root=str(tmp_path)),
         env=_env(tmp_path),
-        providers=["CPUExecutionProvider"],
+        providers=["CUDAExecutionProvider"],
         package_present=_missing("rapidocr"),
     )
     assert row["status"] == f"unavailable:{RAPIDOCR_MISSING}"
@@ -102,7 +102,7 @@ def test_ocr_missing_onnxruntime_is_unavailable(tmp_path: Path) -> None:
         package_present=_missing("onnxruntime"),
     )
     assert row["status"] == f"unavailable:{ONNXRUNTIME_MISSING}"
-    assert row["provider"] == "cpu"
+    assert row["provider"] == "none"
 
 
 def test_ocr_importable_runner_without_model_files_is_missing(tmp_path: Path) -> None:
@@ -111,7 +111,7 @@ def test_ocr_importable_runner_without_model_files_is_missing(tmp_path: Path) ->
     row = diagnose_ocr(
         _spec(root=str(tmp_path)),
         env=_env(tmp_path),
-        providers=["CPUExecutionProvider"],
+        providers=["CUDAExecutionProvider"],
         package_present=_installed,
     )
     assert row["status"] == f"unavailable:{MODELS_MISSING}"
@@ -119,7 +119,7 @@ def test_ocr_importable_runner_without_model_files_is_missing(tmp_path: Path) ->
     assert "devanagari_PP-OCRv5_rec_mobile.onnx" in row["detail"]
 
 
-def test_ocr_cuda_requested_without_cuda_provider_falls_back_to_cpu(
+def test_ocr_cuda_requested_without_cuda_provider_is_unavailable(
     tmp_path: Path,
 ) -> None:
     _write_models(tmp_path)
@@ -130,8 +130,9 @@ def test_ocr_cuda_requested_without_cuda_provider_falls_back_to_cpu(
         package_present=_installed,
     )
     assert row["device"] == "cuda"
-    assert row["provider"] == "cpu"
+    assert row["provider"] == "none"
     assert row["status"] == ("unavailable:" + ocr_doctor.CUDA_UNAVAILABLE_NO_PROVIDER)
+    assert "cpu is not an allowed compute device" in (row["detail"] or "")
 
 
 def test_ocr_cuda_below_vram_floor_is_named(tmp_path: Path) -> None:
@@ -148,10 +149,17 @@ def test_ocr_cuda_below_vram_floor_is_named(tmp_path: Path) -> None:
 
 
 def test_ocr_config_error_is_reported_not_raised() -> None:
-    broken = SimpleNamespace(device="cpu", models={})
+    broken = SimpleNamespace(device="cuda", models={})
     row = diagnose_ocr(broken, env={}, package_present=_installed)
     assert row["status"] == f"unavailable:{CONFIG_INVALID}"
     assert row["reason"] == CONFIG_INVALID
+
+
+def test_ocr_cpu_device_is_reported_as_forbidden() -> None:
+    """Invariant 11: the doctor never presents CPU as a usable OCR device."""
+    row = diagnose_ocr(_spec(device="cpu"), env={}, package_present=_installed)
+    assert row["status"] == f"unavailable:{CONFIG_INVALID}"
+    assert "invariant 11" in (row["detail"] or "")
 
 
 def test_diagnose_ocr_does_not_import_the_runner(
@@ -163,7 +171,7 @@ def test_diagnose_ocr_does_not_import_the_runner(
     diagnose_ocr(
         _spec(root=str(tmp_path)),
         env=_env(tmp_path),
-        providers=["CPUExecutionProvider"],
+        providers=["CUDAExecutionProvider"],
         package_present=_installed,
     )
     assert "rapidocr" not in sys.modules

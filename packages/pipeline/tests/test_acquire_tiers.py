@@ -158,6 +158,7 @@ def test_t1_artifacts_unavailable_on_a_scan_tries_t2() -> None:
 
 def test_sparse_scan_t2_unavailable_routes_to_t3_not_the_llm() -> None:
     """A page-number layer is not evidence: no T0 fallback, no claims."""
+
     def unavailable(_: bytes) -> ExtractedDoc:
         raise TierUnavailable("models_missing")
 
@@ -202,9 +203,7 @@ def test_one_stray_devanagari_glyph_does_not_trigger_the_fallback() -> None:
         b"ignored",
         policy=_policy(),
         t0=lambda _: _doc(""),
-        t2=lambda _: _doc(
-            "Annual report total income 50000 expenditure 42000 क", tier="T2"
-        ),
+        t2=lambda _: _doc("Annual report total income 50000 expenditure 42000 क", tier="T2"),
         t2b=lambda _: calls.append("T2b") or _doc("", tier="T2b"),
     )
     assert calls == []
@@ -303,6 +302,10 @@ def test_t0_missing_pdftext_names_the_fix(monkeypatch: pytest.MonkeyPatch) -> No
 
 
 def test_t1_missing_docling_names_the_fix(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FMD_DOCLING_DEVICE", "cuda")
+    # Device preflight is a separate hard failure (tested below); here the
+    # missing Docling install is the subject.
+    monkeypatch.setattr("fmd.acquire.tiers._preflight_cuda", lambda device, policy: None)
     monkeypatch.setitem(sys.modules, "docling.document_converter", None)
     with pytest.raises(TierUnavailable) as excinfo:
         t1_extract(b"%PDF-1.4")
@@ -388,6 +391,11 @@ def test_t2_rapidocr_without_models_names_the_prefetch(
     # An explicit empty root: the registry's default now points at the checked-in
     # data/rapidocr-models directory, so absence must be simulated, not assumed.
     monkeypatch.setenv("FMD_RAPIDOCR_MODELS", str(tmp_path))
+    monkeypatch.setenv("FMD_OCR_DEVICE", "cuda")
+    import fmd.acquire.rapidocr_backend as rapidocr_backend
+
+    monkeypatch.setattr(rapidocr_backend, "_onnx_providers", lambda: ["CUDAExecutionProvider"])
+    monkeypatch.setattr(rapidocr_backend, "vram_free_gib", lambda: 8.0)
     with pytest.raises(TierUnavailable) as excinfo:
         t2_extract(b"%PDF-1.4")
     assert "models_missing" in str(excinfo.value)
@@ -532,7 +540,6 @@ def test_t2_and_t2b_engines_come_from_the_registry() -> None:
     # Devanagari rec model pinned as a first-class LangRec value.
     assert policy.backend("T2").backend == "rapidocr"
     assert policy.backend("T2").tool == "rapidocr"
-    assert policy.backend("T2").device == "cpu"  # measured: llama-server resident
     models = policy.backend("T2").models
     assert models["det"] == "PP-OCRv6_det_small.onnx"
     assert models["rec"] == "devanagari_PP-OCRv5_rec_mobile.onnx"
@@ -602,9 +609,7 @@ def test_ocr_service_http_error_is_tier_unavailable(
     monkeypatch.setattr(tiers_module.httpx, "post", post)
 
     with pytest.raises(TierUnavailable) as excinfo:
-        t2_extract(
-            b"%PDF-1.4", policy=_policy_with_t2_backend("qwen3vl")
-        )
+        t2_extract(b"%PDF-1.4", policy=_policy_with_t2_backend("qwen3vl"))
     assert "ocr.test" in str(excinfo.value)
     assert str(status) in str(excinfo.value)
 
@@ -678,16 +683,37 @@ def test_image_only_page_with_no_vision_engine_produces_no_claims(
 # --------------------------------------------------------------------------- device / OOM
 
 
-def test_docling_device_defaults_to_cpu_and_is_env_overridable(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Local-LLM-resident hosts must not put Docling on the same GPU by default."""
+def test_docling_device_is_cuda_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Invariant 11: Docling gets an explicit CUDA device; cpu/auto fail by name."""
+    from fmd.acquire.tiers import docling_device
+
+    monkeypatch.setenv("FMD_DOCLING_DEVICE", "cuda")
+    assert docling_device(_policy()) == "cuda"
+    monkeypatch.setenv("FMD_DOCLING_DEVICE", "cuda:1")
+    assert docling_device(_policy()) == "cuda:1"
+    for forbidden in ("cpu", "auto"):
+        monkeypatch.setenv("FMD_DOCLING_DEVICE", forbidden)
+        with pytest.raises(Exception) as excinfo:
+            docling_device(_policy())
+        assert "invariant 11" in str(excinfo.value)
+
+
+def test_docling_device_unset_is_a_named_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
     from fmd.acquire.tiers import docling_device
 
     monkeypatch.delenv("FMD_DOCLING_DEVICE", raising=False)
-    assert docling_device(_policy()) == "cpu"
-    monkeypatch.setenv("FMD_DOCLING_DEVICE", "cuda")
-    assert docling_device(_policy()) == "cuda"
+
+    class Policy:
+        @staticmethod
+        def backend(tier: str):
+            assert tier == "T1"
+            return SimpleNamespace(device=None)
+
+    with pytest.raises(Exception) as excinfo:
+        docling_device(Policy())
+    assert "acquisition_failed:docling_device_unset" in str(excinfo.value)
 
 
 def test_invalid_docling_device_is_a_named_failure(monkeypatch: pytest.MonkeyPatch) -> None:

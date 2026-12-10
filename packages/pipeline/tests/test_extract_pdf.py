@@ -176,6 +176,10 @@ def test_unavailable_selected_tier_with_no_t0_text_fails_loudly() -> None:
 def test_docling_import_is_lazy_and_failure_names_the_fix(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("FMD_DOCLING_DEVICE", "cuda")
+    # Device preflight is a separate hard failure; here the missing Docling
+    # install is the subject.
+    monkeypatch.setattr("fmd.acquire.tiers._preflight_cuda", lambda device, policy: None)
     monkeypatch.setitem(sys.modules, "docling.document_converter", None)
     with pytest.raises(TierUnavailable) as excinfo:
         t1_extract(b"%PDF-1.4 nothing")

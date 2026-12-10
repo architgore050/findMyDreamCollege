@@ -61,7 +61,9 @@ def pinned_engine(monkeypatch):
 
 
 def _policy(registry=None):
-    registry = registry or load_registry(REPO_CONFIG, env={})
+    # CUDA is the only allowed device; the fingerprint excludes it, so pinning
+    # it here keeps these tests about engine identity, not device policy.
+    registry = registry or load_registry(REPO_CONFIG, env={"FMD_OCR_DEVICE": "cuda"})
     from fmd.acquire.tiers import AcquirePolicy
 
     return AcquirePolicy.load(acquire=registry.acquire)
@@ -161,24 +163,24 @@ def test_t2_fingerprint_in_the_key_and_engine_bump_changes_it(pinned_engine):
 
 def test_t2_device_change_is_still_a_hit(tmp_path, monkeypatch, pinned_engine):
     """The device is excluded from the T2 key, as from the T1 key: a CUDA OCR
-    parse is reusable by a CPU run and vice versa."""
-    cuda_registry = load_registry(REPO_CONFIG, env={"FMD_OCR_DEVICE": "cuda"})
-    cpu_registry = load_registry(REPO_CONFIG, env={})
-    cuda_policy = _policy(cuda_registry)
-    cpu_policy = _policy(cpu_registry)
-    fp_cuda = _fingerprint(cuda_policy)
-    fp_cpu = _fingerprint(cpu_policy)
-    assert fp_cuda["engine_version"] == fp_cpu["engine_version"]
-    assert fp_cuda["model_ids"] == fp_cpu["model_ids"]
-    assert parse_policy_digest(cuda_registry.acquire, tier="T2") == parse_policy_digest(
-        cpu_registry.acquire, tier="T2"
+    parse is reusable by another CUDA device index."""
+    device0_registry = load_registry(REPO_CONFIG, env={"FMD_OCR_DEVICE": "cuda"})
+    device1_registry = load_registry(REPO_CONFIG, env={"FMD_OCR_DEVICE": "cuda:1"})
+    device0_policy = _policy(device0_registry)
+    device1_policy = _policy(device1_registry)
+    fp0 = _fingerprint(device0_policy)
+    fp1 = _fingerprint(device1_policy)
+    assert fp0["engine_version"] == fp1["engine_version"]
+    assert fp0["model_ids"] == fp1["model_ids"]
+    assert parse_policy_digest(device0_registry.acquire, tier="T2") == parse_policy_digest(
+        device1_registry.acquire, tier="T2"
     )
 
     cache, store, _repo = _t2_cache(tmp_path)
     digest = store.put(PDF_BYTES)
-    doc_factory = lambda: rapidocr_doc(fingerprint=fp_cpu)  # noqa: E731
-    _live_t2(cache, digest, cpu_policy, doc_factory)
-    doc, hit = _live_t2(cache, digest, cuda_policy, doc_factory)
+    doc_factory = lambda: rapidocr_doc(fingerprint=fp1)  # noqa: E731
+    _live_t2(cache, digest, device1_policy, doc_factory)
+    doc, hit = _live_t2(cache, digest, device0_policy, doc_factory)
     assert hit.as_dict()["mode"] == "cache"
     assert doc.tier == "T2"
 
@@ -254,7 +256,7 @@ def test_model_id_change_invalidates(tmp_path, monkeypatch, pinned_engine, tmp_p
     acquire_yaml.write_text(
         text.replace(needle, "rec: swapped_PP-OCRv5_rec.onnx"), encoding="utf-8"
     )
-    swapped_policy = _policy(load_registry(config_copy / "config", env={}))
+    swapped_policy = _policy(load_registry(config_copy / "config", env={"FMD_OCR_DEVICE": "cuda"}))
 
     def swapped_factory() -> ExtractedDoc:
         return rapidocr_doc(fingerprint=_fingerprint(swapped_policy))
@@ -289,12 +291,10 @@ def test_t2_serialize_reconstruct_roundtrip_is_identity(pinned_engine):
 def test_live_and_cached_t2_parses_extract_identically(tmp_path, pinned_engine):
     """The T2 twin of the W10 equality proof: a live OCR run and its cached
     replay produce identical claims and identical qualifier spans."""
-    registry = load_registry(REPO_CONFIG, env={})
+    registry = load_registry(REPO_CONFIG, env={"FMD_OCR_DEVICE": "cuda"})
     t1_live = CountingT1(doc_factory=lambda: rapidocr_doc(fingerprint=pinned_engine))
 
-    live_harness, live_result, live_router = _extract_t2(
-        tmp_path / "live", registry, t1=t1_live
-    )
+    live_harness, live_result, live_router = _extract_t2(tmp_path / "live", registry, t1=t1_live)
     assert live_result.skipped is False
     assert live_result.acquire["mode"] == "live"
     assert live_router.calls, "the live path extracted claims"
@@ -382,7 +382,9 @@ def test_http_engine_t2_results_are_refused(tmp_path, monkeypatch):
     """qwen3vl/paddleocr have no locally pinnable engine version: their T2
     results are refused with a stable reason, never cached."""
     monkeypatch.setattr(parse_cache_module, "_distribution_version", lambda dist: None)
-    registry = load_registry(REPO_CONFIG, env={"FMD_T2_BACKEND": "qwen3vl"})
+    registry = load_registry(
+        REPO_CONFIG, env={"FMD_T2_BACKEND": "qwen3vl", "FMD_OCR_DEVICE": "cuda"}
+    )
     assert t2_engine_fingerprint(registry.acquire) is None
     policy = _policy(registry)
     cache, store, repo = _t2_cache(tmp_path)
