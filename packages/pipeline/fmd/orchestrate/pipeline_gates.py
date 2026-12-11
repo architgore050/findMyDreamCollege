@@ -4,8 +4,9 @@ Three checks, all registry-driven and all offline in their default form:
 
 * ``dry-run`` — assert the exact plan for each stage (no stage is executed);
 * ``pytest`` — run only the configured offline node ids;
-* ``real-work`` — assert a bounded, non-zero count and non-zero effective work
-  in a recorded run's ``events.ndjson`` via :func:`analyse_run`.
+* ``real-work`` — assert a bounded count in a recorded run's ``events.ndjson``
+  via :func:`analyse_run`; a crawl with zero effective work (drained frontier)
+  is reported as a warning, never a failure.
 
 This module never starts a pipeline stage, a model server or a GPU job. A real
 run is always an operator action; this runner only verifies what was recorded.
@@ -142,7 +143,11 @@ def check_pytest(
 def check_real_work(
     config: PipelineConfig, stages: Sequence[str], *, events_path: str | Path
 ) -> list[GateResult]:
-    """Assert bounded real work from a recorded run; UNKNOWN and zero-work fail."""
+    """Assert bounded work from a recorded run; UNKNOWN and failed stages fail.
+
+    A crawl that produced zero effective work is a drained frontier: it is
+    reported as a warning in the detail and does not fail the gate.
+    """
     report = analyse_run(events_path)
     records = {str(stage["stage"]): stage for stage in report["stages"]}
     results: list[GateResult] = []
@@ -178,10 +183,14 @@ def check_real_work(
             effective = (
                 sum(int(counts[name]) for name in effective_keys) if effective_keys else None
             )
+        notes: list[str] = []
         if stage_id == CRAWL_STAGE:
-            # Crawl has a real double-fetch case: effective work is the signal.
+            # A drained frontier is a normal outcome: every ref was already
+            # done or no URL was due. Zero effective work is an honest warning
+            # in the detail, never a gate failure; a failed crawl is still
+            # caught by the `ok` check below.
             if effective == 0:
-                problems.append("zero effective work (already_done/no_due only)")
+                notes.append("zero effective work (already_done/no_due only) - warning")
         else:
             # Non-crawl stages record no crawl counters, so `effective` is always
             # 0 for them; judge zero work on the stage's own count_key value.
@@ -195,6 +204,8 @@ def check_real_work(
             if ok
             else "; ".join(problems)
         )
+        if ok and notes:
+            detail = f"{detail}; {'; '.join(notes)}"
         results.append(GateResult(stage_id, "real_work", ok, detail))
     return results
 

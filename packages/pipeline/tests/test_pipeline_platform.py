@@ -571,6 +571,58 @@ def test_failure_is_fail_fast_and_honest(config_dir: Path, tmp_path: Path):
     assert classify_failure(ProcessResult(2), "CUDA out of memory") == "vram_oom"
 
 
+def test_zero_work_crawl_does_not_block_the_chain(config_dir: Path, tmp_path: Path):
+    """A drained crawl (rc 0, zero effective work) still runs the later stages."""
+    runner = FakeRunner(
+        {
+            "crawl": [
+                (
+                    "stdout",
+                    _summary(
+                        "crawl",
+                        {"already_done": 5, "effective": 0, "no_due": 5, "planned": 5},
+                    ),
+                )
+            ],
+            "acquire": [("stdout", _summary("acquire", {"parsed": 3}))],
+        }
+    )
+    plan = _plan(config_dir, chain="crawl,acquire", limit=5, log_dir=tmp_path / "drained")
+    result = run_pipeline(
+        _config(config_dir),
+        plan,
+        runner=runner,
+        resource_probes=(lambda: None, lambda _: None),
+    )
+
+    assert result.exit_code == 0 and result.status == "ok"
+    assert [call["stage"] for call in runner.calls] == ["crawl", "acquire"]
+    ends = [e for e in read_events(result.log_dir) if e["event"] == "stage.end"]
+    assert [e["stage"] for e in ends] == ["crawl", "acquire"]
+    assert ends[0]["counts"]["effective"] == 0 and ends[0]["returncode"] == 0
+
+
+def test_network_aborted_crawl_still_stops_the_chain(config_dir: Path, tmp_path: Path):
+    """A hard crawl failure (network outage) is never weakened to a warning."""
+    runner = FakeRunner(
+        {"crawl": [("stdout", _summary("crawl", {"planned": 5}, ok=False))]},
+        failures={"crawl": (1, "connection refused: network unavailable")},
+    )
+    plan = _plan(config_dir, chain="crawl,acquire", limit=5, log_dir=tmp_path / "network")
+    result = run_pipeline(
+        _config(config_dir),
+        plan,
+        runner=runner,
+        resource_probes=(lambda: None, lambda _: None),
+    )
+
+    assert result.exit_code == 1 and result.status == "failed"
+    assert [call["stage"] for call in runner.calls] == ["crawl"]
+    assert result.failure_reason.startswith("network")
+    run_end = next(e for e in read_events(result.log_dir) if e["event"] == "run.end")
+    assert run_end["status"] == "failed" and run_end["exit_code"] == 1
+
+
 def test_timeout_terms_and_kills_with_honest_reason(config_dir: Path, tmp_path: Path):
     runner = FakeRunner(timeout_stage="crawl")
     plan = _plan(config_dir, chain="crawl", limit=5, log_dir=tmp_path / "timeout")
@@ -1028,17 +1080,58 @@ def test_gates_dry_run_executes_no_subprocess(config_dir: Path, capsys, monkeypa
     assert all(result["check"] == "dry_run" for result in payload["results"])
 
 
-def test_gates_real_work_fails_on_zero_effective_work(config_dir: Path):
+def test_gates_real_work_reports_zero_effective_work_as_warning(config_dir: Path):
+    """A drained crawl is a warning in the detail; it does not fail the gate."""
     config = _config(config_dir)
-    failed = run_gates(config, ["crawl"], mode="real-work", events_path=FIXTURE_ZERO_WORK)
-    assert failed.ok is False
-    assert failed.results[0].check == "real_work"
-    assert "zero effective work" in failed.results[0].detail
-    assert "UNKNOWN" in failed.results[0].detail  # a missing count is not zero
+    zero = run_gates(config, ["crawl"], mode="real-work", events_path=FIXTURE_ZERO_WORK)
+    assert zero.ok is True
+    assert zero.results[0].check == "real_work"
+    assert "planned=10" in zero.results[0].detail
+    assert "zero effective work" in zero.results[0].detail
+    assert "warning" in zero.results[0].detail
 
     passed = run_gates(config, ["crawl"], mode="real-work", events_path=FIXTURE_RUN)
     assert passed.ok is True
-    assert "fetched=30" in passed.results[0].detail
+    assert "planned=60" in passed.results[0].detail
+    assert "zero effective work" not in passed.results[0].detail
+
+
+def test_gates_real_work_still_fails_a_failed_crawl(config_dir: Path, tmp_path: Path):
+    """A hard crawl failure (network abort) is never softened by the zero-work rule."""
+    events = [
+        json.loads(line)
+        for line in (FIXTURE_ZERO_WORK / "events.ndjson").read_text(encoding="utf-8").splitlines()
+    ]
+    end = next(event for event in events if event["event"] == "stage.end")
+    end.update(event="stage.failed", reason="network", returncode=1)
+    run_dir = tmp_path / "network-run"
+    run_dir.mkdir()
+    (run_dir / "events.ndjson").write_text(
+        "\n".join(json.dumps(event) for event in events) + "\n", encoding="utf-8"
+    )
+
+    failed = run_gates(_config(config_dir), ["crawl"], mode="real-work", events_path=run_dir)
+    assert failed.ok is False
+    assert "stage failed: network" in failed.results[0].detail
+
+
+def test_gates_real_work_fails_on_unknown_count(config_dir: Path, tmp_path: Path):
+    """A missing count stays UNKNOWN and fails; it is never read as zero."""
+    events = [
+        json.loads(line)
+        for line in (FIXTURE_ZERO_WORK / "events.ndjson").read_text(encoding="utf-8").splitlines()
+    ]
+    end = next(event for event in events if event["event"] == "stage.end")
+    end["counts"].pop("planned")
+    run_dir = tmp_path / "unknown-run"
+    run_dir.mkdir()
+    (run_dir / "events.ndjson").write_text(
+        "\n".join(json.dumps(event) for event in events) + "\n", encoding="utf-8"
+    )
+
+    failed = run_gates(_config(config_dir), ["crawl"], mode="real-work", events_path=run_dir)
+    assert failed.ok is False
+    assert "planned=UNKNOWN" in failed.results[0].detail
 
 
 def test_gates_real_work_accepts_non_crawl_stage_with_items_out(config_dir: Path):
