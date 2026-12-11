@@ -86,6 +86,7 @@ def test_0004_adds_roles_and_the_institution_domain_queue(schema_database, tmp_p
         "0012_extract_batched_stage",
         "0013_pipeline_runs_full_stage_set",
         "0014_pipeline_run_quality",
+        "0015_retry_state",
     ]
     assert run_migrations(schema_database) == []
 

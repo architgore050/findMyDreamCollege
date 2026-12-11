@@ -12,6 +12,17 @@
 
 version: "1"
 
+# Bounded retry policy for failures that used to park a document forever
+# (acquisition OOM/budget, failed chunk windows, planner abstentions).
+# Read by fmd.orchestrate.retry.RetryPolicy; the ledger is retry_state
+# (migration 0015). Backoff doubles per attempt and is capped, and after
+# max_attempts the failure is no longer retried (a document is then parked
+# needs_review unless a human already decided it).
+retry:
+  max_attempts: 5
+  backoff_s: 21600        # 6 hours after the first failure
+  max_backoff_s: 604800   # 7 days cap
+
 defaults:
   # Per-stage timeout. A stage is TERM'd, then KILL'd after this grace period.
   timeout_s: 2400
@@ -112,6 +123,12 @@ stages:
     timeout_s: 2400
     categories: [network, frontier]
     count_key: planned
+  plan:
+    argv: [uv, run, --all-extras, python, -m, fmd.cli, plan, --retry-abstained, --limit, "{limit}"]
+    supports_limit: true
+    timeout_s: 900
+    categories: [db]
+    count_key: planned
   acquire:
     argv: [uv, run, --all-extras, python, -m, fmd.cli, acquire, --phased, --device, auto, --limit, "{limit}"]
     supports_limit: true
@@ -191,6 +208,11 @@ gates:
       - packages/pipeline/tests/test_orchestrate.py::test_crawl_marks_only_the_queued_domains_that_were_planned
       - packages/pipeline/tests/test_orchestrate.py::test_crawl_emits_cumulative_progress_for_planned_and_drained_refs
     real_work: {count_key: fetched, min_count: 1, limit: 140}
+  plan:
+    dry_run: {limit: 5}
+    pytest:
+      - packages/pipeline/tests/test_orchestrate_plan_pass.py::test_retry_abstained_is_scheduled_and_bounded
+    real_work: {count_key: planned, min_count: 1, limit: 140}
   acquire:
     dry_run: {limit: 1}
     pytest:

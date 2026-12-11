@@ -21,6 +21,7 @@ from fmd.er import EntityCandidate, ERConfig
 from fmd.extract.pipeline import build_router
 from fmd.orchestrate.ledger import RunSummary, utcnow
 from fmd.orchestrate.plan import PlanningPass
+from fmd.orchestrate.retry import RetryPolicy
 from fmd.plan import DocumentPlanner
 
 ENTITY_NAME = "Fixture Institute of Medical Sciences"
@@ -54,10 +55,47 @@ class PassDocuments(MemoryDocuments):
         self.set_plan_calls += 1
         return super().set_plan(document_id, **fields)
 
+    def _shaped(self, reason: str | None) -> bool:
+        return (
+            reason is None
+            or reason in PLANNER_CODES
+            or reason.startswith("unsupported_family:")
+            or reason.startswith("plan_v")
+            or "|plan_v" in reason
+        )
+
+    def _retry_gated(self, document_id: int) -> bool:
+        """Mirror the SQL retry gate: not due yet or bounded budget spent."""
+        from datetime import UTC, datetime
+
+        record = self.retries.get(("document", document_id, "plan"))
+        if record is None:
+            return False
+        return record.next_retry_at > datetime.now(UTC) or record.attempts >= record.max_attempts
+
     def list_plan_candidates(
-        self, *, limit: int = 500, force: bool = False, planner_version: str | None = None
+        self,
+        *,
+        limit: int = 500,
+        force: bool = False,
+        planner_version: str | None = None,
+        retry_abstained: bool = False,
     ) -> list[Any]:
         rows = sorted(self.rows.values(), key=lambda row: row.id)
+        if retry_abstained and not force:
+            queue = [
+                row
+                for row in rows
+                if row.plan_state is None
+                or row.plan_state == "planned"
+                or (
+                    row.plan_state == "abstained"
+                    and self._shaped(row.plan_reason)
+                    and row.id not in self.human_reviews
+                    and not self._retry_gated(row.id)
+                )
+            ]
+            return queue[:limit]
         if not force:
             queue = [row for row in rows if row.plan_state is None or row.plan_state == "planned"]
             return queue[:limit]
@@ -555,3 +593,42 @@ def test_pass_run_summary_is_ledger_shaped(tmp_path, registry) -> None:
     for counter in ("planned", "linked", "plan.candidates"):
         assert counter in payload["counts"]
     assert payload["metadata"]["reasons"] == {}
+
+
+# ------------------------------------------------------- scheduled abstain retry
+
+
+def test_retry_abstained_is_scheduled_and_bounded(tmp_path, registry) -> None:
+    """An abstention gets a backoff row; --retry-abstained consumes it, bounded."""
+    harness = Harness(tmp_path, registry)
+    document = _document(harness, "https://college.ac.in/files/notes.pdf")
+    _seed_snapshot(
+        harness,
+        document,
+        b"Lorem ipsum dolor sit amet, consectetur adipiscing elit.\n",
+        "text/plain",
+    )
+    policy = RetryPolicy(max_attempts=2, backoff_s=0, max_backoff_s=0)
+    documents = PassDocuments()
+    documents.rows = harness.documents.rows
+    planner_pass = _pass(harness, registry, documents=documents, retry_policy=policy)
+
+    first = _summary()
+    planner_pass.run(summary=first)
+    stored = harness.documents.get(document.id)
+    assert stored.plan_state == "abstained"
+    retry = documents.get_retry(document.id, stage="plan")
+    assert retry is not None and retry.attempts == 1
+
+    # backoff 0 ⇒ due immediately; the retry run re-decides and consumes it.
+    second = _summary()
+    planner_pass.run(summary=second, retry_abstained=True)
+    retry = documents.get_retry(document.id, stage="plan")
+    assert retry is not None and retry.attempts == 2
+
+    # Bounded: an exhausted row is no longer a candidate, it does not loop.
+    third = _summary()
+    planner_pass.run(summary=third, retry_abstained=True)
+    assert third.counts.get("plan.candidates", 0) == 0
+    retry = documents.get_retry(document.id, stage="plan")
+    assert retry is not None and retry.attempts == 2

@@ -148,7 +148,6 @@ before `run.end`. These are the deliberate limits, recorded per AGENTS.md:
 | D22.4 | T3 was previously mislabeled `skipped`/`already_extracted` | The skipped branch predated the T3 review path; `result.needs_review`/`result.review` were unread | `extract` now records `outcome: t3` + `t3_reason:<anomaly>` and emits no claims |
 | D22.5 | Quality stats are written best-effort and never mask the run verdict | Observability must not fail a healthy run (cleanup/metrics are best-effort) | A store failure emits a `quality.stats status=error` event; the run result is unchanged |
 
-<<<<<<< HEAD
 ## 12. Document-kind scope, recognition scope and aggregate discipline (2026-12-09)
 
 Measured on a real run: ~200 of 250 UNKNOWN field values came from documents
@@ -188,7 +187,6 @@ carrying the input quote, pages examined, chunk window and model output.
 | D12.4 | Silent nulls remain countable as `abstain_unflagged` | If a prompt stops emitting flags, the aggregate must show it instead of looking clean | UNKNOWN is unchanged; flags refine it, never replace it |
 | D12.5 | No snapshot bytes are copied into flag incidents | Same reason as D22.3: the store may be offline at analysis time | Incidents embed the input quote, pages examined and model output; `artifact_refs.extraction_structure_ref` points at the persisted flags |
 | D12.6 | All seven families got a new prompt version (old files kept) | The abstain contract is in the system prompt; bumping is what makes resume re-extract under the new contract | Prompt history stays contiguous v1..vN; the recorded replay fixtures were re-keyed under the new prompt hashes (their responses stay valid: `abstain` is optional) |
-=======
 ### Context size vs extraction failures (2026-12-09)
 
 `quality-stats.json` schema 2 adds a `context_failures` block: one record per
@@ -206,7 +204,6 @@ extraction value and most of the failures.
 | ID | Deviation / limit | Why | Notes |
 |---|---|---|---|
 | D22.6 | `token_source` is `measured` only when the served GGUF tokenizer is available on CPU (`FMD_TOKENIZER_GGUF`/`FMD_VLLM_MODEL` + `llama_cpp`); otherwise `estimated` (chars/4) or UNKNOWN | Token-accurate counting must not fabricate precision, and counting tokens must never start a GPU job | `context_source` records where the footprint came from (`run_dir.input_chars`, `document_context.text`, `document_context.context_tokens`, `unavailable:<reason>`) |
->>>>>>> origin/v1/context-failure-metrics
 
 ## 8. Parse-cache scope (wave v1-w3, 2026-11-21)
 
@@ -246,3 +243,22 @@ AGENTS.md:
 | D23.1 | The window decision probes each cache-missing PDF with T0 before the cycle | The tier that needs CUDA is only knowable after a T0 parse; a probe that cannot decide opens the window (conservative, invariant 11) | T0 is the CPU parser and is not cached anyway; a T0-only batch pays one extra T0 parse instead of a measured ~14 s server restart + ~18 s window for 0.143 s of conversion |
 | D23.2 | Supersession covers predicates present in the new extraction only | Invariant 8 is append-only: a predicate the new extraction no longer emits leaves the old claim as the only evidence | A predicate-level retraction would be a separate, explicit operation |
 | D23.3 | The model is part of the resume key only when every extracting tier resolves to one model | Before the parse the tier is unknown; guessing a per-tier model would silently skip or redo work | `resume_model_for` returns `None` when tiers route to different models; tool + prompt still resume |
+## 12. Bounded retries instead of permanent parks (2026-12-10)
+
+Implemented: `retry_state` (migration 0015) is a durable retry ledger for the
+three failure classes that used to end in a human-only park: acquisition
+failures (`document`/`acquire`), failed or uncovered chunk windows
+(`snapshot`/`extract`) and planner abstentions (`document`/`plan`). Failures
+record `attempts`, an exponential `next_retry_at` and a `max_attempts` bound;
+success deletes the row; queues skip a subject that is backing off or
+exhausted. `fmd plan --retry-abstained` (registered as the `plan` pipeline
+stage) drives the abstention retry path. Legacy
+`acquisition_deferred_large_scan` parks are requeued by the migration when no
+human has reviewed them.
+
+| ID | Deviation / limit | Why | Notes |
+|---|---|---|---|
+| D23.1 | Attempts are per subject+stage, not reset on partial progress | A retry that fixes one window but leaves another failing is still not done; resetting on any progress would let a slow document retry forever | The budget is per tool version; a config change (e.g. higher window cap) is the operator's lever, and `--force` is the explicit unplanned override |
+| D23.2 | A capped chunk plan is retried like a failed window | `chunk_budget_exhausted` leaves text uncovered; retrying is only useful if the cap changed, but the backoff gives an operator time to change it and the bound stops the loop | After `max_attempts` the document is parked `extract_retry_exhausted:<reason>` |
+| D23.3 | Pre-existing `acquisition_failed:*` parks are not auto-requeued by the migration | They were parked by the old permanent-park code and may be genuine host limits; un-parking them silently would replay known-bad work | Only the 4 producer-less `acquisition_deferred_large_scan` rows are requeued; a human can link the others and the retry ledger starts fresh |
+| D23.4 | Human review clears the ledger but is never overwritten | `review_link_entity`/`review_mark_not_applicable` delete the document's and its snapshots' retry rows; later machine failures re-park only when the budget is spent and `review_audit` has no document decision | The audit trail is the override authority, checked by `DocumentsRepo.has_human_review` |

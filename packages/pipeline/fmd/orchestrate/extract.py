@@ -37,10 +37,21 @@ from fmd.extract.pipeline import (
 from fmd.extract.prompts import current_prompt_refs
 from fmd.extract.validate import Rejection
 from fmd.orchestrate.ledger import RunSummary
+from fmd.orchestrate.retry import (
+    RetryPolicy,
+    clear_failure,
+    is_exhausted,
+    park_document,
+    record_and_maybe_park,
+    record_failure,
+)
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_TOOL_VERSION = "1.0.0"
+
+#: Plan reason written when a snapshot's chunk windows exhausted their retries.
+EXTRACT_RETRY_EXHAUSTED_PREFIX = "extract_retry_exhausted:"
 
 
 class ForcedExtractPipeline(ExtractPipeline):
@@ -102,6 +113,7 @@ class Extractor:
         t0: Any = None,
         t1: Any | None = None,
         allow_convert: bool = True,
+        retry_policy: RetryPolicy | None = None,
     ) -> None:
         self.snapshots = snapshots
         self.documents = documents
@@ -111,6 +123,8 @@ class Extractor:
         self.store = store
         self.router = router
         self.tool_version = tool_version
+        #: Bounded retry for failed/uncovered chunk windows (migration 0015).
+        self.retry_policy = retry_policy or RetryPolicy.load()
         self.pipeline_factory = pipeline_factory
         self.verifier = verifier
         self.verifier_factory = verifier_factory
@@ -234,6 +248,9 @@ class Extractor:
                     )
                     logger.error("acquisition failed for snapshot %s: %s", snapshot.id, exc)
                     continue
+                # A failed pass is retried with backoff instead of being retried
+                # every run forever; the queue honours the ledger.
+                self._settle_extract_retry(snapshot, document, reason=str(reason))
                 logger.warning("extraction abstained for snapshot %s: %s", snapshot.id, exc)
                 summary.bump("abstained")
                 summary.outcomes.append(
@@ -259,6 +276,9 @@ class Extractor:
                     # already-extracted documents clear it).
                     summary.bump("missing_parse_cache")
                     summary.bump("abstained")
+                    # The parse may appear on a later acquire run: retry with
+                    # backoff, bounded like every other failed pass.
+                    self._settle_extract_retry(snapshot, document, reason="missing_parse_cache")
                     summary.outcomes.append(
                         {
                             "snapshot_id": snapshot.id,
@@ -278,6 +298,9 @@ class Extractor:
                     summary.bump("t3")
                     for anomaly in reasons:
                         summary.bump(f"t3_reason:{anomaly}")
+                    # T3 is a human decision, not a transient failure: never
+                    # auto-retried, and any earlier retry ledger is settled.
+                    self._settle_extract_retry(snapshot, document)
                     summary.outcomes.append(
                         {
                             "snapshot_id": snapshot.id,
@@ -292,6 +315,8 @@ class Extractor:
                         }
                     )
                     continue
+                # Already extracted with nothing left to resume: settled.
+                self._settle_extract_retry(snapshot, document)
                 summary.bump("skipped")
                 summary.outcomes.append(
                     {
@@ -336,11 +361,12 @@ class Extractor:
             }
             if superseded:
                 entry["superseded"] = superseded
-            if result.doc is not None:
+            doc = getattr(result, "doc", None)
+            if doc is not None:
                 # INPUT footprint the extractor actually read: the logs manager
                 # turns it into per-document context tokens (char/4 estimate
                 # unless a served tokenizer measures the stored text).
-                entry["input_chars"] = len(result.doc.text)
+                entry["input_chars"] = len(doc.text)
             if unknown is not None:
                 entry["unknown"] = unknown
             if flags:
@@ -402,6 +428,9 @@ class Extractor:
                 entry["unverified"] = len(result.claims)
             if rejected:
                 entry["reasons"] = [_rejection_reason(item) for item in result.rejections]
+            # Complete pass ⇒ settled; failed/uncovered windows ⇒ scheduled
+            # retry (and a park once the bounded budget is spent).
+            self._settle_extract_retry(snapshot, document, result=result)
             summary.outcomes.append(entry)
 
         if verifier is not None:
@@ -500,27 +529,55 @@ class Extractor:
 
     # ------------------------------------------------------------------ failures
     def _mark_acquisition_failed(self, document: Any, reason: str) -> None:
-        """Persist ``acquisition_failed:<reason>`` on the document row.
+        """Record a retryable acquisition failure; park only at the last attempt.
 
-        ``plan_state`` stays inside migration 0003's closed set, so the reason
-        lives in ``plan_reason`` and the state is ``needs_review``: the retry
-        queue stops silently re-running a document that cannot be acquired on
-        this host until a human acts.
+        ``plan_state`` stays inside migration 0003's closed set. Until the
+        bounded retry budget (migration 0015) is spent the document keeps its
+        plan and is retried after a backoff; on the final attempt the stable
+        ``acquisition_failed:<reason>`` is written to ``plan_reason`` with
+        ``needs_review``. A human decision recorded in ``review_audit`` is never
+        overwritten.
         """
-        setter = getattr(self.documents, "set_plan", None)
-        if setter is None or document is None:
+        record_and_maybe_park(
+            self.documents,
+            document,
+            stage="acquire",
+            reason=reason,
+            park_reason=reason,
+            policy=self.retry_policy,
+        )
+
+    def _settle_extract_retry(
+        self, snapshot: Any, document: Any, result: Any = None, *, reason: str | None = None
+    ) -> None:
+        """Record or clear one snapshot's chunk-window retry row.
+
+        ``reason`` wins when the caller already classified the failure (an
+        exception, ``missing_parse_cache``); otherwise the result's chunking
+        summary decides: failed windows or a capped plan are incomplete and get
+        a retry, a complete pass clears the row. At the bounded limit the
+        document is parked ``needs_review`` with ``extract_retry_exhausted:`` so
+        a permanently failing window stops instead of looping.
+        """
+        if reason is None and result is not None:
+            reason = _chunk_retry_reason(result)
+        snapshot_id = int(snapshot.id)
+        if reason is None:
+            clear_failure(self.snapshots, subject_id=snapshot_id, stage="extract")
             return
-        try:
-            setter(
-                int(document.id),
-                extraction_family=getattr(document, "extraction_family", None),
-                entity_id=getattr(document, "entity_id", None),
-                plan_state="needs_review",
-                plan_reason=reason,
-                role=getattr(document, "role", None),
+        record = record_failure(
+            self.snapshots,
+            subject_id=snapshot_id,
+            stage="extract",
+            reason=reason,
+            policy=self.retry_policy,
+        )
+        if is_exhausted(record):
+            park_document(
+                self.documents,
+                document,
+                reason=f"{EXTRACT_RETRY_EXHAUSTED_PREFIX}{reason}",
             )
-        except Exception as exc:  # observability must not mask the original failure
-            logger.warning("could not persist acquisition failure on document: %s", exc)
 
     # ------------------------------------------------------------------ linkage
     def _target(self, snapshot: Any, document: Any) -> tuple[ExtractTarget | None, str | None]:
@@ -572,6 +629,24 @@ def build_extract_router(
 
 def summarise_rejections(items: Iterable[Rejection]) -> list[str]:
     return [_rejection_reason(item) for item in items]
+
+
+def _chunk_retry_reason(result: Any) -> str | None:
+    """Why a chunked extraction is not done yet, or ``None`` when complete.
+
+    Failed windows are the obvious case; a capped plan (``budget_exhausted``)
+    also leaves text uncovered, so it resumes too (with backoff, so an operator
+    can raise the window cap first). A non-chunked extraction is always whole.
+    """
+    chunking = getattr(result, "chunking", None)
+    if not isinstance(chunking, dict) or chunking.get("mode") != "chunked":
+        return None
+    failed = chunking.get("failed_windows") or []
+    if failed:
+        return f"{CHUNK_FAILED_PREFIX}{len(failed)}"
+    if chunking.get("truncated"):
+        return CHUNK_BUDGET_EXHAUSTED
+    return None
 
 
 #: FieldOutcome.outcome values that mean "the value is UNKNOWN" (never 0/50).

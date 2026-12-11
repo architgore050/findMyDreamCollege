@@ -109,6 +109,7 @@ class Orchestrator:
         t2_parse_cache: Any | None = None,
         t0: Any | None = None,
         t1: Any | None = None,
+        retry_policy: Any | None = None,
     ) -> None:
         self.registry = registry
         self.database = database
@@ -117,6 +118,9 @@ class Orchestrator:
         self.run_id_factory = run_id_factory or (lambda: uuid.uuid4().hex)
         self.tool_version = tool_version
         self.max_source_failures = max_source_failures
+        #: Bounded retry policy (migration 0015); None ⇒ each stage loads the
+        #: registry's config/pipeline.yaml:retry.
+        self.retry_policy = retry_policy
         self._parse_cache_instance = parse_cache
         self._t2_parse_cache_instance = t2_parse_cache
         # Injected tier callables (test seams), handed to the extract stage.
@@ -548,6 +552,7 @@ class Orchestrator:
             t0=self.t0,
             t1=self.t1,
             allow_convert=allow_convert,
+            retry_policy=self.retry_policy,
         )
         extractor.run(summary=summary, limit=limit, force=force)
         summary.metadata["tool_version"] = self.tool_version
@@ -649,6 +654,7 @@ class Orchestrator:
             t0=self.t0,
             t1=self.t1,
             progress_sink=line_sink,
+            retry_policy=self.retry_policy,
         )
         if manager is not None:
             with manager.acquire_phase(stage="acquire") as window:

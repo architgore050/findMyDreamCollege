@@ -22,6 +22,7 @@ from fmd.acquire.tiers import AcquirePolicy
 from fmd.config import load_registry
 from fmd.orchestrate.acquire import AcquisitionStage
 from fmd.orchestrate.ledger import RunSummary, utcnow
+from fmd.orchestrate.retry import RetryPolicy
 
 REPO_CONFIG = __import__("pathlib").Path(__file__).resolve().parents[3] / "config"
 
@@ -285,7 +286,14 @@ def test_acquisition_failed_parks_document_and_fails_summary(tmp_path) -> None:
             "acquisition_failed:docling_cuda_oom", "CUDA OOM under the 26B's KV"
         )
 
-    stage = _stage(harness, registry, t0=CountingT0(), t1=oom)
+    # One attempt: the exhausted path parks with the stable reason.
+    stage = _stage(
+        harness,
+        registry,
+        t0=CountingT0(),
+        t1=oom,
+        retry_policy=RetryPolicy(max_attempts=1, backoff_s=0, max_backoff_s=0),
+    )
     summary = _summary()
     stage.run(summary=summary, limit=5)
 
@@ -297,6 +305,40 @@ def test_acquisition_failed_parks_document_and_fails_summary(tmp_path) -> None:
     assert document.plan_reason == "acquisition_failed:docling_cuda_oom"
     assert harness.parse_repo.count() == 0  # nothing cached
     assert summary.outcomes[0]["outcome"] == "acquisition_failed"
+
+
+def test_acquisition_failure_is_retried_before_parking(tmp_path) -> None:
+    """A first ``AcquisitionFailed`` schedules a retry, it does not park.
+
+    With two attempts allowed the document keeps its plan after the first
+    failure (the queue honours the backoff), and only the second one parks it.
+    """
+    registry = _registry()
+    harness = _harness(tmp_path, registry, RaisingRouter())
+    harness.add_pdf_document("https://college.ac.in/oom.pdf")
+
+    def oom(data: bytes):
+        raise AcquisitionFailed(
+            "acquisition_failed:docling_cuda_oom", "CUDA OOM under the 26B's KV"
+        )
+
+    policy = RetryPolicy(max_attempts=2, backoff_s=0, max_backoff_s=0)
+    stage = _stage(harness, registry, t0=CountingT0(), t1=oom, retry_policy=policy)
+    document = harness.documents.get_by_url("https://college.ac.in/oom.pdf")
+
+    stage.run(summary=_summary(), limit=5)
+    document = harness.documents.get(document.id)
+    assert document.plan_state == "linked"  # not parked yet
+    assert document.plan_reason is None
+    retry = harness.documents.get_retry(document.id, stage="acquire")
+    assert retry is not None and retry.attempts == 1 and retry.max_attempts == 2
+
+    stage.run(summary=_summary(), limit=5)  # backoff 0 ⇒ due immediately
+    document = harness.documents.get(document.id)
+    assert document.plan_state == "needs_review"
+    assert document.plan_reason == "acquisition_failed:docling_cuda_oom"
+    retry = harness.documents.get_retry(document.id, stage="acquire")
+    assert retry is not None and retry.attempts == 2
 
 
 def test_plan_reports_cache_status_without_touching_anything(tmp_path) -> None:

@@ -39,6 +39,7 @@ import logging
 from collections.abc import Callable, Iterable
 from typing import Any
 
+from fmd.orchestrate.retry import RetryPolicy, clear_failure, record_failure
 from fmd.plan import DocumentPlan, persist_plan
 from fmd.plan.planner import DEFER_CODE
 from fmd.plan.roles import ROLE_EVIDENCE, is_extractable_role
@@ -50,6 +51,9 @@ from fmd.plan.versioning import (
 )
 
 logger = logging.getLogger(__name__)
+
+#: Retry reason recorded when the planning pass could not read a snapshot.
+PLAN_ACQUIRE_FAILED = "plan_acquire_failed"
 
 
 def _pages(doc: Any) -> int:
@@ -289,6 +293,7 @@ class PlanningPass:
         policy: Any | None = None,
         text_sample_chars: int = 4000,
         version: str | None = None,
+        retry_policy: RetryPolicy | None = None,
     ) -> None:
         self.planner = planner
         self.documents = documents
@@ -298,6 +303,8 @@ class PlanningPass:
         self.policy = policy
         self.text_sample_chars = int(text_sample_chars)
         self.version = version or PLANNER_VERSION
+        #: Bounded retry for abstentions (``--retry-abstained``, migration 0015).
+        self.retry_policy = retry_policy or RetryPolicy.load()
         if acquire is None:
             acquire = _cheap_text
         self.acquire = acquire
@@ -305,11 +312,20 @@ class PlanningPass:
         self._cache: dict[str, str] = {}
 
     # ------------------------------------------------------------------ candidates
-    def _candidate_ids(self, *, force: bool, limit: int) -> list[Any]:
+    def _candidate_ids(
+        self, *, force: bool, limit: int, retry_abstained: bool = False
+    ) -> list[Any]:
         fetch = getattr(self.documents, "list_plan_candidates", None)
         if fetch is None:  # a minimal repo without queue support: nothing to plan
             return []
-        return list(fetch(limit=limit, force=force, planner_version=self.version))
+        return list(
+            fetch(
+                limit=limit,
+                force=force,
+                planner_version=self.version,
+                retry_abstained=retry_abstained,
+            )
+        )
 
     # ------------------------------------------------------------------------ text
     def _sample_text(self, snapshot: Any) -> str:
@@ -465,10 +481,17 @@ class PlanningPass:
         limit: int | None = None,
         force: bool = False,
         dry_run: bool = False,
+        retry_abstained: bool = False,
     ) -> dict[str, Any]:
-        """Decide the unplanned queue; return the run's counter dict."""
+        """Decide the unplanned queue; return the run's counter dict.
+
+        ``retry_abstained`` widens the queue to ``abstained`` documents whose
+        scheduled retry is due (``fmd plan --retry-abstained``). Every abstain
+        records a retry row with exponential backoff, so the retry path is
+        scheduled, bounded and never touches a human decision.
+        """
         scan = self.SCAN_LIMIT if limit is None else max(1, int(limit))
-        candidates = self._candidate_ids(force=force, limit=scan)
+        candidates = self._candidate_ids(force=force, limit=scan, retry_abstained=retry_abstained)
         metrics: dict[str, Any] = {
             "candidates": len(candidates),
             "planned": 0,
@@ -509,6 +532,15 @@ class PlanningPass:
             if plan is None and marker is None:
                 # Same per-document isolation as the extract-time stage: one
                 # unreadable snapshot is counted and warned, never a failed run.
+                # It is also scheduled (bounded) instead of retried every run.
+                if not dry_run:
+                    record_failure(
+                        self.documents,
+                        subject_id=int(document.id),
+                        stage="plan",
+                        reason=PLAN_ACQUIRE_FAILED,
+                        policy=self.retry_policy,
+                    )
                 metrics["acquisition_failed"] += 1
                 summary.bump("acquisition_failed")
                 continue
@@ -541,6 +573,20 @@ class PlanningPass:
                 # reason taxonomy is the same stable code set.
                 metrics["reasons"][reason] = metrics["reasons"].get(reason, 0) + 1
                 summary.bump(f"plan.reason.{reason}")
+            if not dry_run:
+                # An abstention is scheduled with backoff for the next
+                # --retry-abstained run; every decision (linked, needs_review,
+                # awaiting text, not_applicable) settles the ledger.
+                if state == "abstained":
+                    record_failure(
+                        self.documents,
+                        subject_id=int(document.id),
+                        stage="plan",
+                        reason=reason or "abstained",
+                        policy=self.retry_policy,
+                    )
+                else:
+                    clear_failure(self.documents, subject_id=int(document.id), stage="plan")
             if outcome == "unchanged":
                 metrics["unchanged"] += 1
                 summary.bump("unchanged")
@@ -548,6 +594,7 @@ class PlanningPass:
         summary.metadata["stage_detail"] = "planning_pass"
         summary.metadata["planner_version"] = self.version
         summary.metadata["force"] = force
+        summary.metadata["retry_abstained"] = retry_abstained
         summary.metadata["reasons"] = dict(sorted(metrics["reasons"].items()))
         return metrics
 
@@ -606,6 +653,7 @@ def run_planning_pass(
     limit: int | None = None,
     force: bool = False,
     dry_run: bool = False,
+    retry_abstained: bool = False,
     run_id: str | None = None,
     store: Any | None = None,
     planner: Any | None = None,
@@ -633,7 +681,13 @@ def run_planning_pass(
         started_at=utcnow(),
         dry_run=dry_run,
     )
-    stage.run(summary=summary, limit=limit, force=force, dry_run=dry_run)
+    stage.run(
+        summary=summary,
+        limit=limit,
+        force=force,
+        dry_run=dry_run,
+        retry_abstained=retry_abstained,
+    )
     summary.finish()
     if ledger is None:
         from fmd.orchestrate.ledger import SqlLedger
