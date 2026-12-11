@@ -32,6 +32,7 @@ from fmd.db.repositories import (
     SnapshotsRepo,
 )
 from fmd.extract.chunking import (
+    CONTEXT_EXCEEDED,
     ChunkedExtractError,
     ChunkingConfig,
     ChunkResume,
@@ -45,9 +46,12 @@ from fmd.extract.chunking import (
     filter_known_claims,
     is_context_overflow,
     known_claim_keys,
+    merge_ranges,
     plan_windows,
+    split_window,
     table_spans,
     to_absolute_offsets,
+    uncovered_ranges,
 )
 from fmd.extract.pdf import (
     ExtractedDoc,
@@ -57,6 +61,7 @@ from fmd.extract.pdf import (
 )
 from fmd.extract.prompts import load_prompt, user_message
 from fmd.extract.schemas import FamilyDocument, UnknownFamily, schema_for
+from fmd.extract.tokens import TokenCounter
 from fmd.extract.validate import Bands, FieldOutcome, Rejection, SpanRewrite, validate_document
 from fmd.llm import ModelRouter
 from fmd.store import SnapshotStore
@@ -198,6 +203,10 @@ class ExtractPipeline:
         self.adjudicator = adjudicator
         if adjudicate and adjudicator is None:
             self.adjudicator = VLMAdjudicator(router)
+        #: Resolved token counter, cached across documents (loading the served
+        #: GGUF vocabulary is a once-per-process cost, not a per-document one).
+        self._token_counter: TokenCounter | None = None
+        self._token_counter_key: tuple[Any, ...] | None = None
 
     # ------------------------------------------------------------------ public API
 
@@ -273,18 +282,37 @@ class ExtractPipeline:
             self.router.models,
             (getattr(self.router.models, "profiles", None) or {}).get(purpose),
         )
-        if not config.fits(doc.text):
+        counter = self._resolve_token_counter(config)
+        # The prompt (system text + user-turn envelope + outline metadata) is
+        # charged against the served context too. When the served tokenizer is
+        # loaded it is measured instead of trusted to the static headroom: the
+        # placement prompt alone is ~2.7k tokens, more than the 2048 default.
+        prompt_overhead = _prompt_overhead_tokens(
+            prompt.text, counter, document_sections=_document_sections_metadata(doc)
+        )
+        if prompt_overhead is not None:
+            config = replace(
+                config,
+                prompt_headroom_tokens=max(config.prompt_headroom_tokens, prompt_overhead),
+            )
+        if not config.fits(doc.text, counter):
             # W4: the canonical text cannot fit one call. Chunk it when enabled;
             # otherwise fail with the honest sizing code before wasting a call.
             if not config.enabled:
                 estimated = estimate_input_tokens(
                     prompt.text, user_message(doc.text), chars_per_token=config.chars_per_token
                 )
+                measured = (
+                    f", {counter.count(doc.text)} measured document tokens"
+                    if counter.source == "measured"
+                    else ""
+                )
                 raise ContextExceeded(
                     f"snapshot {snapshot.id}: canonical text is {len(doc.text)} chars "
-                    f"(~{estimated} tokens with the system prompt), over the context budget "
-                    f"of {config.context_tokens} tokens ({config.output_tokens} reserved for "
-                    f"output, {config.prompt_headroom_tokens} prompt headroom); enable "
+                    f"(~{estimated} tokens with the system prompt{measured}), over the "
+                    f"context budget of {config.context_tokens} tokens "
+                    f"({config.output_tokens} reserved for output, "
+                    f"{config.prompt_headroom_tokens} prompt headroom); enable "
                     "chunking in config/models.yaml:chunking"
                 )
             return self._run_chunked(
@@ -299,6 +327,8 @@ class ExtractPipeline:
                 config,
                 resume,
                 acquire_info=acquire_info,
+                token_counter=counter,
+                prompt_overhead=prompt_overhead,
             )
 
         try:
@@ -413,6 +443,8 @@ class ExtractPipeline:
         resume: ChunkResume | None,
         *,
         acquire_info: dict[str, Any] | None = None,
+        token_counter: TokenCounter | None = None,
+        prompt_overhead: int | None = None,
     ) -> ExtractResult:
         """The W4 chunk loop: one call per window, one extraction row per run.
 
@@ -422,14 +454,28 @@ class ExtractPipeline:
         the window's absolute start, so stored ``char_start``/``char_end`` are
         global and bbox/page projection works unchanged.
 
+        Sizing is token-accurate: the plan measures every window against
+        ``usable_tokens`` (served context minus output and prompt reserve) with
+        the served tokenizer when it is configured, else a conservative ratio,
+        and records ``token_source``. The prompt reserve is the measured
+        system-prompt + user-envelope cost when the served tokenizer is loaded
+        (never below the configured headroom), so the whole rendered call fits,
+        not just the body. No window is emitted over the budget, and each call
+        is re-checked against the served context before it is sent.
+
         Failure isolation: a window that raises is recorded with
-        ``chunk_failed:<n>`` (plus the classified provider reason) and the
-        remaining windows still run. Partial success is a real extraction row:
-        claims from the windows that resolved are persisted with per-window
-        outcomes, and a rerun retries only the failed windows — windows the
-        prior run completed are skipped from its structure and their claims are
-        excluded from this run by the same dedupe keys, so overlap facts are
-        never written twice.
+        ``chunk_failed:<n>`` (plus the classified provider reason). A
+        ``context_exceeded`` window is split in half at a paragraph boundary and
+        retried, at most ``max_window_splits`` times per lineage, every split
+        recorded; an unrecovered failure stays visible. The remaining windows
+        still run. Partial success is a real extraction row: claims from the
+        windows that resolved are persisted with per-window outcomes, and a
+        rerun retries only the failed windows.
+
+        Coverage is honest: ``pages_covered`` counts pages fully inside the
+        ranges successful windows owned, ``uncovered_ranges``/``pages_uncovered``
+        list what was not read, and ``truncated`` is true whenever anything is
+        uncovered (a failed window is never reported as full coverage).
 
         The window cap bounds one run's cost. When the cap stops the plan with
         text uncovered, the extraction records ``chunk_budget_exhausted`` with
@@ -440,10 +486,18 @@ class ExtractPipeline:
         ledger records an abstention, not an empty success.
         """
         outline_index = SectionIndex(doc.canonical.outline) if doc.canonical is not None else None
+        if config.usable_tokens <= 1:
+            raise ContextExceeded(
+                f"snapshot {snapshot.id}: no window budget left "
+                f"({config.context_tokens} served context - {config.output_tokens} output - "
+                f"{config.prompt_headroom_tokens} prompt); lower the reserves or raise the "
+                "served context"
+            )
+        window_chars = config.window_chars_for(doc.text, token_counter)
         plan = plan_windows(
             doc.text,
-            window_chars=config.window_chars,
-            overlap_chars=config.overlap_chars,
+            window_chars=window_chars,
+            overlap_chars=config.overlap_chars_for(window_chars),
             max_windows=config.max_windows_per_document,
             min_window_chars=config.min_window_chars,
             page_map=doc.page_map,
@@ -451,16 +505,21 @@ class ExtractPipeline:
             strategy=config.window_strategy,
             max_window_chars=config.max_window_chars,
             protected_spans=table_spans(doc.text, doc.tables, doc.page_map),
+            token_budget=config.usable_tokens if token_counter is not None else None,
+            token_counter=token_counter,
         )
         logger.info(
             "snapshot %s: chunking %s chars into %s window(s) (~%s chars each, "
-            "overlap %s, strategy %s)",
+            "overlap %s, strategy %s, token budget %s from %s, max window %s tokens)",
             snapshot.id,
             plan.total_chars,
             plan.window_count,
             plan.window_chars,
             plan.overlap_chars,
             plan.strategy,
+            plan.token_budget,
+            plan.token_source,
+            plan.max_window_tokens,
         )
         rejections: list[Rejection] = []
         rewrites: list[SpanRewrite] = []
@@ -471,61 +530,80 @@ class ExtractPipeline:
         structure_flags: list[dict[str, Any]] = []
         adjudications: list[dict[str, Any]] = []
         window_rows: list[dict[str, Any]] = []
+        splits: list[dict[str, Any]] = []
         collected: list[ClaimCreate] = []
-        for window in plan.windows:
-            prior = resume.completed_row(window) if resume is not None else None
-            row = {
+
+        def base_row(window: TextWindow) -> dict[str, Any]:
+            return {
                 "index": window.index,
                 "char_start": window.char_start,
                 "char_end": window.char_end,
                 "core_start": window.core_start,
                 "core_end": window.core_end,
                 "pages": list(window.pages),
+                "core_pages": list(window.core_pages),
+                "chars": window.length,
+                "tokens": window.tokens,
             }
-            window_rows.append(row)
-            if prior is not None:
-                row.update(
-                    status="completed_prior_run",
-                    code=None,
-                    reason=None,
-                    claims=prior.get("claims", 0),
-                    claims_key=prior.get("claims_key", []),
-                    prior_extraction_id=resume.prior_extraction_id,
-                )
-                continue
+
+        def attempt(
+            window: TextWindow,
+        ) -> tuple[dict[str, Any], list[ClaimCreate], str | None]:
+            """Call + validate one window; returns (row, claims, failure reason).
+
+            Before the call, the whole rendered prompt (system prompt +
+            delimited body + section metadata) is measured when the served
+            tokenizer is loaded: ``prompt_tokens + output_tokens`` must fit the
+            served context, not just the body. A window that fails that check
+            raises :class:`ContextExceeded` without a call, so the bounded
+            split recovery below treats it exactly like a provider overflow.
+            """
+            row = base_row(window)
+            body = user_message(
+                window.text,
+                document_sections=_window_sections_metadata(outline_index, window),
+            )
+            prompt_tokens: int | None = None
+            if token_counter is not None and token_counter.source == "measured":
+                prompt_tokens = token_counter.count(prompt.text) + token_counter.count(body)
+                row["prompt_tokens"] = prompt_tokens
             try:
+                if (
+                    prompt_tokens is not None
+                    and prompt_tokens + config.output_tokens > config.context_tokens
+                ):
+                    raise ContextExceeded(
+                        f"window {window.index}: prompt is {prompt_tokens} tokens plus "
+                        f"{config.output_tokens} reserved output, over the "
+                        f"{config.context_tokens}-token served context"
+                    )
                 payload = self.router.call(
                     purpose,
                     schema,
                     prompt.text,
-                    user_message(
-                        window.text,
-                        document_sections=_window_sections_metadata(outline_index, window),
-                    ),
+                    body,
                     input_ref=(
                         f"{snapshot.sha256}:{target.family}:{prompt.version}:w{window.index}"
                     ),
                 )
             except Exception as exc:
                 reason = classify_failure(exc)
-                code = chunk_failed_code(window.index)
                 logger.warning(
-                    "window %s/%s of snapshot %s failed (%s): %s",
+                    "window %s of snapshot %s failed (%s): %s",
                     window.index,
-                    plan.window_count,
                     snapshot.id,
                     reason,
                     exc,
                 )
                 row.update(
                     status="failed",
-                    code=code,
+                    code=chunk_failed_code(window.index),
                     reason=reason,
                     detail=str(exc)[:500],
                     claims=0,
                     claims_key=[],
                 )
-                continue
+                return row, [], reason
             window_pages, window_sections = _window_scope_bounds(doc, window)
             validation = validate_document(
                 payload,
@@ -580,6 +658,64 @@ class ExtractPipeline:
                 rejections=len(validation.rejections),
                 claims_key=[claim_keys_record(claim) for claim in window_claims],
             )
+            return row, window_claims, None
+
+        # Bounded recovery queue: (window, split depth, parent index). A window
+        # that overflows the served context is halved and its children retried,
+        # at most max_window_splits deep; nothing loops forever because depth
+        # strictly increases and every split shrinks the body.
+        queue: list[tuple[TextWindow, int, int | None]] = [(w, 0, None) for w in plan.windows]
+        next_index = plan.windows[-1].index if plan.windows else 0
+        while queue:
+            window, depth, parent = queue.pop(0)
+            prior = resume.completed_row(window) if resume is not None else None
+            if prior is not None:
+                row = base_row(window)
+                row.update(
+                    status="completed_prior_run",
+                    code=None,
+                    reason=None,
+                    claims=prior.get("claims", 0),
+                    claims_key=prior.get("claims_key", []),
+                    prior_extraction_id=resume.prior_extraction_id if resume else None,
+                    split_depth=depth,
+                )
+                if parent is not None:
+                    row["parent"] = parent
+                window_rows.append(row)
+                continue
+            row, window_claims, reason = attempt(window)
+            row["split_depth"] = depth
+            if parent is not None:
+                row["parent"] = parent
+            if reason == CONTEXT_EXCEEDED and depth < config.max_window_splits:
+                pair = split_window(
+                    doc.text,
+                    window,
+                    first_index=next_index + 1,
+                    page_map=doc.page_map,
+                    token_counter=token_counter,
+                )
+                if pair is not None:
+                    left, right = pair
+                    next_index += 2
+                    row.update(status="split", children=[left.index, right.index])
+                    window_rows.append(row)
+                    splits.append(
+                        {
+                            "parent": window.index,
+                            "children": [left.index, right.index],
+                            "depth": depth + 1,
+                            "char_start": window.char_start,
+                            "char_end": window.char_end,
+                            "boundary": left.char_end,
+                        }
+                    )
+                    queue.extend(
+                        [(left, depth + 1, window.index), (right, depth + 1, window.index)]
+                    )
+                    continue
+            window_rows.append(row)
             collected.extend(window_claims)
 
         deduped, dropped_in_run = dedupe_claims(collected, similarity=config.dedupe_similarity)
@@ -600,21 +736,54 @@ class ExtractPipeline:
                 "no extraction recorded this pass",
             )
 
+        # Honest coverage: only successful windows cover anything. A failed
+        # window (even after splits) leaves a range unread and must never be
+        # summarised as full page coverage.
+        ok_rows = [row for row in window_rows if row.get("status") in {"ok", "completed_prior_run"}]
+        covered = merge_ranges((int(row["core_start"]), int(row["core_end"])) for row in ok_rows)
+        uncovered = uncovered_ranges(covered, 0, plan.total_chars)
+        page_spans = _page_spans(doc.page_map)
+        pages_covered = sum(
+            1 for _page, start, end in page_spans if _range_covered(covered, start, end)
+        )
+        pages_partial = sum(
+            1
+            for _page, start, end in page_spans
+            if not _range_covered(covered, start, end)
+            and any(span_start < end and span_end > start for span_start, span_end in covered)
+        )
+        pages_uncovered = [
+            page
+            for page, start, end in page_spans
+            if any(span_start < end and span_end > start for span_start, span_end in uncovered)
+        ]
+
         chunk_summary = {
             "mode": "chunked",
             "config": {
                 "context_tokens": config.context_tokens,
                 "output_tokens": config.output_tokens,
                 "prompt_headroom_tokens": config.prompt_headroom_tokens,
+                "prompt_overhead_tokens": prompt_overhead,
+                "prompt_overhead_source": (
+                    "measured" if prompt_overhead is not None else "configured"
+                ),
                 "chars_per_token": config.chars_per_token,
-                "window_chars": config.window_chars,
-                "overlap_chars": config.overlap_chars,
+                "window_chars": plan.window_chars,
+                "overlap_chars": plan.overlap_chars,
                 "min_window_chars": config.min_window_chars,
                 "max_windows_per_document": config.max_windows_per_document,
                 "window_strategy": config.window_strategy,
                 "max_window_chars": config.max_window_chars,
                 "dedupe_similarity": config.dedupe_similarity,
+                "max_window_splits": config.max_window_splits,
+                "tokenizer": config.tokenizer,
+                "tokenizer_model": config.tokenizer_model,
             },
+            "token_source": plan.token_source,
+            "tokenizer_detail": token_counter.detail if token_counter is not None else None,
+            "token_budget": plan.token_budget,
+            "max_window_tokens": plan.max_window_tokens,
             "estimated_single_pass_tokens": estimate_input_tokens(
                 prompt.text, user_message(doc.text), chars_per_token=config.chars_per_token
             ),
@@ -624,12 +793,20 @@ class ExtractPipeline:
             "protected_spans": plan.protected_spans,
             "split_structures": plan.split_structures,
             "total_chars": plan.total_chars,
-            "truncated": plan.truncated,
+            # truncated = the plan was capped OR anything failed to be read.
+            "truncated": plan.truncated or bool(uncovered),
             "budget_exhausted": plan.truncated,
-            "pages_covered": plan.pages_covered,
+            "incomplete": bool(uncovered),
+            "pages_covered": pages_covered,
+            "pages_partial": pages_partial,
             "pages_total": plan.pages_total,
+            "pages_uncovered": pages_uncovered,
+            "covered_ranges": [list(span) for span in covered],
+            "uncovered_ranges": [list(span) for span in uncovered],
             "windows": window_rows,
             "failed_windows": [row["index"] for row in failed_rows],
+            "split_windows": [row["index"] for row in window_rows if row.get("status") == "split"],
+            "splits": splits,
             "deduped_claims": dropped_in_run + dropped_prior,
             "deduped_within_run": dropped_in_run,
             "deduped_against_prior": dropped_prior,
@@ -685,6 +862,32 @@ class ExtractPipeline:
             acquire=acquire_info,
             superseded=superseded,
         )
+
+    def _resolve_token_counter(self, config: ChunkingConfig) -> TokenCounter:
+        """Resolve (and cache) the configured token counter for this pipeline.
+
+        Loading the served GGUF vocabulary is a once-per-process cost. The
+        policy decides the fallback: ``auto`` records why it estimated,
+        ``measured`` raises :class:`TokenizerUnavailable` when it cannot load
+        (invariant 11: an operator asking for exact sizing gets a failure, not
+        a silent downgrade).
+        """
+        key = (
+            config.tokenizer,
+            config.tokenizer_model,
+            config.tokenizer_lib,
+            config.chars_per_token,
+        )
+        if self._token_counter is None or self._token_counter_key != key:
+            self._token_counter = config.token_counter()
+            self._token_counter_key = key
+            logger.info(
+                "token sizing: source=%s chars/token=%s detail=%s",
+                self._token_counter.source,
+                config.chars_per_token,
+                self._token_counter.detail,
+            )
+        return self._token_counter
 
     # ------------------------------------------------------------------ internals
 
@@ -902,6 +1105,27 @@ def _document_sections_metadata(doc: ExtractedDoc) -> str | None:
         return None
     lines = _render_outline_lines(canonical.outline)
     return "\n".join(lines)
+
+
+def _prompt_overhead_tokens(
+    prompt_text: str,
+    counter: TokenCounter | None,
+    *,
+    document_sections: str | None = None,
+) -> int | None:
+    """Tokens one call spends before its window body, or ``None`` if unmeasured.
+
+    The system prompt plus the user-turn envelope (delimiters + outline
+    metadata) with an empty body is the fixed per-call cost. Only the served
+    tokenizer can measure it: with the conservative estimate the configured
+    ``prompt_headroom_tokens`` stays the reserve, because an estimate cannot
+    tell the prompt apart from the body and the ratio already carries the
+    safety margin for both.
+    """
+    if counter is None or counter.source != "measured":
+        return None
+    envelope = user_message("", document_sections=document_sections)
+    return counter.count(prompt_text) + counter.count(envelope)
 
 
 def _window_sections_metadata(index: SectionIndex | None, window: TextWindow) -> str | None:
@@ -1186,3 +1410,32 @@ def describe_snapshot(snapshot: SnapshotRecord) -> dict[str, Any]:
         "content_type": snapshot.content_type,
         "fetched_at": snapshot.fetched_at.isoformat() if snapshot.fetched_at else None,
     }
+
+
+def _page_spans(page_map: Sequence[Any] | None) -> list[tuple[int, int, int]]:
+    """``(page, char_start, char_end)`` for every mapped page, in order."""
+    spans: list[tuple[int, int, int]] = []
+    for span in page_map or ():
+        page = getattr(span, "page", None)
+        start = getattr(span, "char_start", None)
+        end = getattr(span, "char_end", None)
+        if page is None or start is None or end is None:
+            continue
+        spans.append((int(page), int(start), int(end)))
+    return spans
+
+
+def _range_covered(ranges: Sequence[tuple[int, int]], start: int, end: int) -> bool:
+    """Is every char of ``[start, end)`` inside the merged ``ranges``?"""
+    if end <= start:
+        return True
+    cursor = start
+    for span_start, span_end in ranges:
+        if span_end <= cursor:
+            continue
+        if span_start > cursor:
+            return False
+        cursor = max(cursor, span_end)
+        if cursor >= end:
+            return True
+    return cursor >= end

@@ -35,7 +35,7 @@ Contract with the pipeline
 
 Structural windowing (``extract.window.strategy: structural``)
 --------------------------------------------------------------
-The default ``fixed`` strategy steps a character budget with overlap, so a
+The ``fixed`` strategy steps a character budget with overlap, so a
 long document re-reads the same text at every cut and can cut a table between
 its header and its rows. ``structural`` instead packs whole structural units
 (sections from the outline, table blocks with their header and caption) into
@@ -45,6 +45,8 @@ is still a verbatim slice of the canonical text, so span resolution is
 unchanged. ``extract.window.max_window_chars`` is the hard guard: no window
 body exceeds it, and a protected table larger than the guard is split only at
 line boundaries with the split counted in the plan (never silent).
+``structural`` is the configured default (document-reading-strategy.md DR-1);
+``fixed`` stays selectable for replaying the W4 behaviour.
 
 Claim dedupe (``extract.dedupe.similarity``)
 -------------------------------------------
@@ -55,6 +57,20 @@ merge when their normalised values are at least that similar. This only
 removes duplicate claims: span resolution and publication matching stay
 verbatim and are untouched by this setting.
 
+Token-accurate sizing
+---------------------
+Windows are budgeted in **tokens**, not chars. The served GGUF tokenizer
+measures a median 3.175 chars/token (p10 2.0) on the held corpus, so the old
+4.0-chars/token assumption over-filled windows and the first window of most
+chunked documents died with ``context_exceeded`` while the plan still claimed
+full coverage. :func:`plan_windows` now accepts an optional token counter
+(:mod:`fmd.extract.tokens`) and a hard ``token_budget``: every emitted window is
+measured, and a window that would exceed the budget is shrunk to the largest
+fitting prefix (boundary-aligned) before it is planned. ``token_source`` on the
+plan records ``measured`` (the served tokenizer) or ``estimated`` (the
+conservative fallback ratio), so a sizing decision is never anonymous. The
+token guard applies to both window strategies.
+
 Failure codes owned here: ``context_exceeded`` (a sizing fault, before or at
 call time), ``chunk_failed:<n>`` (window ``n`` failed; ``n`` is the 1-based
 window ordinal) and ``chunk_budget_exhausted`` (the per-document window cap
@@ -64,11 +80,18 @@ stopped the plan with pages still uncovered).
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
 from typing import Any
 
+from fmd.extract.tokens import (
+    DEFAULT_CHARS_PER_TOKEN,
+    TOKENIZER_POLICIES,
+    TokenCounter,
+    resolve_token_counter,
+)
 from fmd.extract.validate import canonicalise
 
 CONTEXT_EXCEEDED = "context_exceeded"
@@ -182,22 +205,29 @@ class ChunkingConfig:
     The sizing rule: of the served context, the output reservation
     (``output_tokens``, default the profile's ``max_tokens``) and the prompt
     headroom (``prompt_headroom_tokens``: system prompt, delimiters and
-    guided-JSON instructions) are subtracted first; the remainder is converted
-    to characters with the conservative ``chars_per_token``. That product is
-    the maximum body a single model call may carry, whether in one pass or as
-    one window.
+    guided-JSON instructions) are subtracted first; the remainder is the token
+    budget one model call may carry. With a token counter the char budget is
+    derived from the document's own measured chars/token; without one it uses
+    the conservative ``chars_per_token`` fallback (default 2.0). Either way
+    :func:`plan_windows` re-measures every window against the token budget and
+    shrinks it when needed, so the budget is a hard guard, not an estimate.
+
+    ``context_tokens`` is the smallest of the chunking block, the served
+    ``FMD_MAX_MODEL_LEN`` (the server's ``-c``) and the routed profile ceiling,
+    so no budget can be larger than what is actually served.
     """
 
     enabled: bool = True
     context_tokens: int = 65536
     output_tokens: int = 4096
     prompt_headroom_tokens: int = 2048
-    chars_per_token: float = 4.0
+    chars_per_token: float = DEFAULT_CHARS_PER_TOKEN
     overlap_tokens: int = 1024
     min_window_chars: int = 2000
     max_windows_per_document: int = 24
     #: ``fixed`` (W4 behaviour) or ``structural`` (pack whole sections/table
-    #: blocks). Default fixed: switching is an explicit operator choice.
+    #: blocks). ``structural`` is the configured default (DR-1); ``fixed`` stays
+    #: selectable for replaying the W4 behaviour.
     window_strategy: str = "fixed"
     #: Hard guard on one window body (including overlap). ``None`` = the
     #: budget-derived ``window_chars``; a smaller value tightens every window.
@@ -206,6 +236,15 @@ class ChunkingConfig:
     #: below 1.0 claims with the same predicate and location merge when their
     #: normalised values are at least this similar.
     dedupe_similarity: float = DEFAULT_DEDUPE_SIMILARITY
+    #: ``auto`` | ``measured`` | ``estimated`` (``fmd.extract.tokens``).
+    tokenizer: str = "auto"
+    #: GGUF of the served model (``FMD_TOKENIZER_MODEL``) and the llama.cpp
+    #: shared library (``FMD_LLAMA_CPP_LIB``). Empty = measured path unavailable.
+    tokenizer_model: str | None = None
+    tokenizer_lib: str | None = None
+    #: context_exceeded recovery: how many times one failed window lineage may
+    #: be split in half and retried before the failure is recorded.
+    max_window_splits: int = 2
 
     def __post_init__(self) -> None:
         strategy = str(self.window_strategy).strip().lower()
@@ -221,6 +260,17 @@ class ChunkingConfig:
         if not 0.0 <= similarity <= 1.0:
             raise ValueError("extract.dedupe.similarity must be between 0 and 1")
         object.__setattr__(self, "dedupe_similarity", similarity)
+        policy = str(self.tokenizer).strip().lower()
+        if policy not in TOKENIZER_POLICIES:
+            raise ValueError(
+                f"unknown chunking.tokenizer {self.tokenizer!r}; "
+                f"expected one of {', '.join(TOKENIZER_POLICIES)}"
+            )
+        object.__setattr__(self, "tokenizer", policy)
+        if float(self.chars_per_token) <= 0:
+            raise ValueError("chunking.chars_per_token must be > 0")
+        if int(self.max_window_splits) < 0:
+            raise ValueError("chunking.max_window_splits must be >= 0")
 
     @classmethod
     def from_models(cls, models: Any, profile: Any = None) -> ChunkingConfig:
@@ -230,10 +280,14 @@ class ChunkingConfig:
         ``extract.window.*``/``extract.dedupe.*`` are read from a top-level
         ``extract`` block when present, else from nested ``window``/``dedupe``
         blocks under ``chunking``, else from flat ``window_strategy``/
-        ``dedupe_similarity`` keys. ``context_tokens`` prefers the chunking
-        block (an operator may budget below the served ceiling), falls back to
-        the profile's declared ceiling, then to 65536. ``output_tokens``
-        prefers the chunking block, then the profile's ``max_tokens``.
+        ``dedupe_similarity`` keys. ``context_tokens`` is the SMALLEST of the
+        chunking block (an operator may budget below the served ceiling),
+        ``FMD_MAX_MODEL_LEN`` (the server's ``-c``, the only reliable statement
+        of what is actually served) and the profile's declared ceiling,
+        defaulting to 65536. A minimum, not a first match: a configured budget
+        above what the server serves would silently defeat the hard token
+        guard, so the served ceiling always wins. ``output_tokens`` prefers the
+        chunking block, then the profile's ``max_tokens``.
         """
         raw = getattr(models, "chunking", None)
         raw = dict(raw) if isinstance(raw, Mapping) else {}
@@ -246,7 +300,23 @@ class ChunkingConfig:
             extract = {}
         window = _setting_block(extract, raw, "window")
         dedupe = _setting_block(extract, raw, "dedupe")
-        context = raw.get("context_tokens") or getattr(profile, "context_tokens", None) or 65536
+        served = os.environ.get("FMD_MAX_MODEL_LEN")
+        served_context: int | None = None
+        if served not in (None, ""):
+            try:
+                served_context = int(served)
+            except ValueError as exc:
+                raise ValueError(f"FMD_MAX_MODEL_LEN must be an integer, got {served!r}") from exc
+        declared = [
+            int(value)
+            for value in (
+                raw.get("context_tokens"),
+                served_context,
+                getattr(profile, "context_tokens", None),
+            )
+            if value
+        ]
+        context = min(declared) if declared else 65536
         output = raw.get("output_tokens") or getattr(profile, "max_tokens", None) or 4096
         max_window = window.get("max_window_chars", raw.get("max_window_chars"))
         return cls(
@@ -254,7 +324,7 @@ class ChunkingConfig:
             context_tokens=int(context),
             output_tokens=int(output),
             prompt_headroom_tokens=int(raw.get("prompt_headroom_tokens", 2048)),
-            chars_per_token=float(raw.get("chars_per_token", 4.0)),
+            chars_per_token=float(raw.get("chars_per_token", DEFAULT_CHARS_PER_TOKEN)),
             overlap_tokens=int(raw.get("overlap_tokens", 1024)),
             min_window_chars=int(raw.get("min_window_chars", 2000)),
             max_windows_per_document=int(raw.get("max_windows_per_document", 24)),
@@ -266,16 +336,20 @@ class ChunkingConfig:
                     raw.get("dedupe_similarity", DEFAULT_DEDUPE_SIMILARITY),
                 )
             ),
+            tokenizer=str(raw.get("tokenizer", "auto")),
+            tokenizer_model=str(raw.get("tokenizer_model") or "") or None,
+            tokenizer_lib=str(raw.get("tokenizer_lib") or "") or None,
+            max_window_splits=int(raw.get("max_window_splits", 2)),
         )
 
     @property
     def usable_tokens(self) -> int:
-        """Context minus output reservation minus prompt headroom."""
+        """Context minus output reservation minus prompt headroom (hard budget)."""
         return max(1, self.context_tokens - self.output_tokens - self.prompt_headroom_tokens)
 
     @property
     def window_chars(self) -> int:
-        """Maximum canonical-text body one model call may carry."""
+        """Maximum canonical-text body one model call may carry (estimate)."""
         return max(1, int(self.usable_tokens * self.chars_per_token))
 
     @property
@@ -290,8 +364,41 @@ class ChunkingConfig:
             return self.window_chars
         return max(1, min(self.window_chars, int(self.max_window_chars)))
 
-    def fits(self, text: str) -> bool:
+    def token_counter(self) -> TokenCounter:
+        """Resolve the configured counter (measured or conservative estimate)."""
+        return resolve_token_counter(
+            self.tokenizer,
+            model_path=self.tokenizer_model,
+            lib_path=self.tokenizer_lib,
+            chars_per_token=self.chars_per_token,
+        )
+
+    def window_chars_for(self, text: str, counter: TokenCounter | None = None) -> int:
+        """Char budget for ``text``: measured chars/token when available.
+
+        The measured ratio is the document's own (one full count), so a table
+        heavy or token dense report gets proportionally smaller windows instead
+        of the corpus median. The token guard in :func:`plan_windows` stays the
+        hard bound; this only makes the plan efficient.
+        """
+        if counter is None:
+            return self.window_chars
+        ratio = float(self.chars_per_token)
+        if counter.source == "measured" and text:
+            tokens = counter.count(text)
+            if tokens > 0:
+                ratio = len(text) / tokens
+        return max(1, int(self.usable_tokens * ratio))
+
+    def overlap_chars_for(self, window_chars: int) -> int:
+        """Overlap for a window budget, keeping ``overlap_tokens`` proportional."""
+        ratio = window_chars / max(1, self.usable_tokens)
+        return max(0, round(self.overlap_tokens * ratio))
+
+    def fits(self, text: str, counter: TokenCounter | None = None) -> bool:
         """Can this text be extracted in the existing single pass?"""
+        if counter is not None:
+            return counter.count(text) <= self.usable_tokens
         return len(text) <= self.window_chars
 
 
@@ -328,6 +435,8 @@ class TextWindow:
     text: str
     pages: tuple[int, ...] = ()
     core_pages: tuple[int, ...] = ()
+    #: Measured tokens of ``text`` when a token counter planned this window.
+    tokens: int | None = None
 
     @property
     def length(self) -> int:
@@ -353,6 +462,13 @@ class WindowPlan:
     protected_spans: int = 0
     #: Protected spans larger than the guard that had to be split (structural).
     split_structures: int = 0
+    #: Hard token budget each window was measured against (``None`` when no
+    #: token counter planned this plan).
+    token_budget: int | None = None
+    #: ``measured`` | ``estimated`` | ``none``: where the token sizes came from.
+    token_source: str = "none"
+    #: Largest measured window body (0 when unmeasured).
+    max_window_tokens: int = 0
 
     @property
     def window_count(self) -> int:
@@ -455,6 +571,8 @@ def plan_windows(
     strategy: str = "fixed",
     max_window_chars: int | None = None,
     protected_spans: Sequence[tuple[int, int]] = (),
+    token_budget: int | None = None,
+    token_counter: TokenCounter | None = None,
 ) -> WindowPlan:
     """Split canonical text into verbatim, boundary-aligned windows.
 
@@ -475,10 +593,17 @@ def plan_windows(
     Every window remains ``text[start:end]`` verbatim: strategy changes the
     slicing, never the text.
 
+    ``token_counter`` + ``token_budget`` enforce a hard token ceiling: each
+    window body (overlap included) is measured and shrunk to the largest
+    fitting prefix before it is emitted. ``token_source`` records whether the
+    counter was the served tokenizer (``measured``) or the conservative
+    fallback (``estimated``). Without a counter the char budget is the only
+    bound, exactly as before.
+
     A tail shorter than ``min_window_chars`` is merged into the previous window
-    instead of becoming a stub call, and the overlap is clamped to half a
-    window so a misconfigured overlap can never make a window larger than the
-    budget it was sized from.
+    instead of becoming a stub call (only when the merge still fits the token
+    budget), and the overlap is clamped to half a window so a misconfigured
+    overlap can never make a window larger than the budget it was sized from.
     """
     name = str(strategy).strip().lower()
     if name not in WINDOW_STRATEGIES:
@@ -496,6 +621,8 @@ def plan_windows(
             section_starts=section_starts,
             max_window_chars=max_window_chars,
             protected_spans=protected_spans,
+            token_budget=token_budget,
+            token_counter=token_counter,
         )
     return _plan_fixed_windows(
         text,
@@ -505,6 +632,8 @@ def plan_windows(
         min_window_chars=min_window_chars,
         page_map=page_map,
         section_starts=section_starts,
+        token_budget=token_budget,
+        token_counter=token_counter,
     )
 
 
@@ -517,6 +646,8 @@ def _plan_fixed_windows(
     min_window_chars: int,
     page_map: Sequence[Any],
     section_starts: Sequence[int],
+    token_budget: int | None = None,
+    token_counter: TokenCounter | None = None,
 ) -> WindowPlan:
     """The W4 strategy: a character budget stepped with overlap (unchanged)."""
     total = len(text)
@@ -529,20 +660,40 @@ def _plan_fixed_windows(
     prev_cut = 0
     truncated = False
     while True:
-        target = prev_cut + window_chars
+        # The budget bounds the whole window body, overlap included, so the
+        # furthest a call may reach is measured from the window start.
+        start = 0 if not windows else _start_at_line(text, max(0, prev_cut - zone), prev_cut)
+        target = start + window_chars
         if target >= total:
-            start = 0 if not windows else max(0, prev_cut - zone)
+            end = _bounded_end(text, start, total, token_counter, token_budget)
+            if end <= prev_cut and start < prev_cut:
+                start = prev_cut
+                end = _bounded_end(text, start, total, token_counter, token_budget)
+            if end <= prev_cut:
+                raise ContextExceeded(
+                    f"no window fits the {token_budget}-token budget at offset {prev_cut}; "
+                    "raise the context budget or lower prompt_headroom_tokens/output_tokens"
+                )
             windows.append(
-                _window(
+                _make_window(
                     text,
                     len(windows) + 1,
                     start=start,
-                    end=total,
+                    end=end,
                     core_start=prev_cut,
                     page_map=page_map,
+                    token_counter=token_counter,
                 )
             )
-            break
+            if end >= total:
+                break
+            # The tail alone exceeds the token budget: the plan must continue
+            # from this cut instead of ending with an oversized window.
+            prev_cut = end
+            if len(windows) >= limit:
+                truncated = prev_cut < total
+                break
+            continue
         cut = _cut_before(
             text,
             target,
@@ -551,25 +702,43 @@ def _plan_fixed_windows(
             heading_starts=headings,
         )
         if total - cut < max(1, min_window_chars):
-            start = 0 if not windows else max(0, prev_cut - zone)
-            windows.append(
-                _window(
-                    text,
-                    len(windows) + 1,
-                    start=start,
-                    end=total,
-                    core_start=prev_cut,
-                    page_map=page_map,
+            merged = _bounded_end(text, start, total, token_counter, token_budget)
+            if merged >= total:
+                windows.append(
+                    _make_window(
+                        text,
+                        len(windows) + 1,
+                        start=start,
+                        end=total,
+                        core_start=prev_cut,
+                        page_map=page_map,
+                        token_counter=token_counter,
+                    )
                 )
+                break
+            # Merging the tail would overflow the token budget: keep the cut.
+        end = _bounded_end(text, start, cut, token_counter, token_budget)
+        if end <= prev_cut and start < prev_cut:
+            # The overlap prefix alone is over budget: retry without it.
+            start = prev_cut
+            end = _bounded_end(text, start, cut, token_counter, token_budget)
+        if end <= prev_cut:
+            raise ContextExceeded(
+                f"no window fits the {token_budget}-token budget at offset {prev_cut}; "
+                "raise the context budget or lower prompt_headroom_tokens/output_tokens"
             )
-            break
-        start = 0 if not windows else _start_at_line(text, max(0, prev_cut - zone), prev_cut)
         windows.append(
-            _window(
-                text, len(windows) + 1, start=start, end=cut, core_start=prev_cut, page_map=page_map
+            _make_window(
+                text,
+                len(windows) + 1,
+                start=start,
+                end=end,
+                core_start=prev_cut,
+                page_map=page_map,
+                token_counter=token_counter,
             )
         )
-        prev_cut = cut
+        prev_cut = end
         if len(windows) >= limit:
             truncated = prev_cut < total
             break
@@ -585,6 +754,9 @@ def _plan_fixed_windows(
         pages_covered=len(core_pages),
         truncated=truncated,
         strategy="fixed",
+        token_budget=token_budget,
+        token_source=(token_counter.source if token_counter is not None else "none"),
+        max_window_tokens=max((window.tokens or 0 for window in windows), default=0),
     )
 
 
@@ -599,6 +771,8 @@ def _plan_structural_windows(
     section_starts: Sequence[int],
     max_window_chars: int | None,
     protected_spans: Sequence[tuple[int, int]],
+    token_budget: int | None = None,
+    token_counter: TokenCounter | None = None,
 ) -> WindowPlan:
     """Pack whole structural units; overlap only inside an oversized section.
 
@@ -617,7 +791,7 @@ def _plan_structural_windows(
     line_zone = max(1, min(guard, 2000))
     minimum = max(1, min_window_chars)
     headings = tuple(sorted({int(start) for start in section_starts if 0 < int(start) < total}))
-    protections = _merge_ranges(
+    protections = merge_ranges(
         (max(0, int(start)), min(total, int(end))) for start, end in protected_spans
     )
     windows: list[TextWindow] = []
@@ -657,19 +831,30 @@ def _plan_structural_windows(
         if cut <= prev_cut:
             cut = min(total, prev_cut + guard)
         boundary = _is_structural_boundary(prev_cut, headings, protections)
+        end = _bounded_end(text, start, cut, token_counter, token_budget)
+        if end <= prev_cut and start < prev_cut:
+            # The overlap prefix alone is over budget: retry without it.
+            start = prev_cut
+            end = _bounded_end(text, start, cut, token_counter, token_budget)
+        if end <= prev_cut:
+            raise ContextExceeded(
+                f"no window fits the {token_budget}-token budget at offset {prev_cut}; "
+                "raise the context budget or lower prompt_headroom_tokens/output_tokens"
+            )
         windows.append(
-            _window(
+            _make_window(
                 text,
                 len(windows) + 1,
                 start=start,
-                end=cut,
+                end=end,
                 core_start=prev_cut,
                 page_map=page_map,
+                token_counter=token_counter,
             )
         )
         if prev_cut > 0 and boundary:
             structural_cuts += 1
-        prev_cut = cut
+        prev_cut = end
         if prev_cut >= total:
             break
         if len(windows) >= limit:
@@ -695,6 +880,9 @@ def _plan_structural_windows(
         structural_cuts=structural_cuts,
         protected_spans=len(protections),
         split_structures=split_structures,
+        token_budget=token_budget,
+        token_source=(token_counter.source if token_counter is not None else "none"),
+        max_window_tokens=max((window.tokens or 0 for window in windows), default=0),
     )
 
 
@@ -812,7 +1000,7 @@ def table_spans(
         if end > start:
             spans.append((start, end))
             cursor = end
-    return _merge_ranges(spans)
+    return merge_ranges(spans)
 
 
 def _ordered_cell_span(
@@ -835,15 +1023,167 @@ def _ordered_cell_span(
     return start, end
 
 
-def _merge_ranges(ranges: Iterable[tuple[int, int]]) -> tuple[tuple[int, int], ...]:
+def _make_window(
+    text: str,
+    index: int,
+    *,
+    start: int,
+    end: int,
+    core_start: int,
+    page_map: Sequence[Any],
+    token_counter: TokenCounter | None,
+) -> TextWindow:
+    window = _window(text, index, start=start, end=end, core_start=core_start, page_map=page_map)
+    if token_counter is None:
+        return window
+    return replace(window, tokens=token_counter.count(window.text))
+
+
+def _bounded_end(
+    text: str,
+    start: int,
+    end: int,
+    token_counter: TokenCounter | None,
+    token_budget: int | None,
+) -> int:
+    """Largest boundary-aligned ``end' <= end`` whose tokens fit the budget.
+
+    The hard guard behind every window: a plan may never emit a body that can
+    exceed the served token budget. Proportional shrinking converges in a few
+    measured steps; a final binary search handles tokenizer quirks where the
+    proportional estimate overshoots. Raises :class:`ContextExceeded` when even
+    one character cannot fit (a sizing misconfiguration, never a silent
+    oversized window).
+    """
+    if token_counter is None or token_budget is None or end <= start:
+        return end
+    budget = max(1, int(token_budget))
+    count = token_counter.count(text[start:end])
+    guard = 0
+    while count > budget and end - start > 1 and guard < 8:
+        scaled = max(1, int((end - start) * budget / count * 0.95))
+        candidate = start + min(scaled, end - start - 1)
+        snapped = _cut_before(
+            text,
+            candidate,
+            page_zone=max(1, min(500, candidate - start)),
+            line_zone=max(1, min(2000, candidate - start)),
+        )
+        end = snapped if start < snapped < end else candidate
+        count = token_counter.count(text[start:end])
+        guard += 1
+    if count <= budget:
+        return end
+    low, high, best = start + 1, end, start + 1
+    while low <= high:
+        middle = (low + high) // 2
+        if token_counter.count(text[start:middle]) <= budget:
+            best = middle
+            low = middle + 1
+        else:
+            high = middle - 1
+    if token_counter.count(text[start:best]) > budget:
+        raise ContextExceeded(
+            f"a single character at offset {start} exceeds the {budget}-token window budget"
+        )
+    return best
+
+
+def merge_ranges(ranges: Iterable[tuple[int, int]]) -> tuple[tuple[int, int], ...]:
     """Sorted, non-overlapping union of ``(start, end)`` ranges."""
     merged: list[tuple[int, int]] = []
-    for start, end in sorted(item for item in ranges if item[1] > item[0]):
+    for start, end in sorted((int(s), int(e)) for s, e in ranges if int(e) > int(s)):
         if merged and start <= merged[-1][1]:
             merged[-1] = (merged[-1][0], max(merged[-1][1], end))
         else:
             merged.append((start, end))
     return tuple(merged)
+
+
+def uncovered_ranges(
+    covered: Iterable[tuple[int, int]], start: int, end: int
+) -> tuple[tuple[int, int], ...]:
+    """Gaps of ``covered`` inside ``[start, end)`` (what a run did not read)."""
+    gaps: list[tuple[int, int]] = []
+    cursor = max(0, int(start))
+    limit = int(end)
+    for span_start, span_end in merge_ranges(covered):
+        if span_end <= cursor:
+            continue
+        if span_start >= limit:
+            break
+        if span_start > cursor:
+            gaps.append((cursor, min(span_start, limit)))
+        cursor = max(cursor, min(span_end, limit))
+        if cursor >= limit:
+            break
+    if cursor < limit:
+        gaps.append((cursor, limit))
+    return tuple(gap for gap in gaps if gap[1] > gap[0])
+
+
+def _nearest_boundary(text: str, token: str, low: int, high: int, target: int) -> int:
+    """Offset just past the ``token`` boundary nearest ``target`` in ``[low, high)``.
+
+    Searching backwards from ``target`` for the start and forwards for the end
+    and keeping the closer of the two is what makes a split balanced: the
+    plain ``rfind`` over the whole band snaps to its upper edge and can leave
+    one child 60% of the parent, which then overflows again and burns a retry.
+    Returns ``-1`` when the band holds no boundary.
+    """
+    before = text.rfind(token, low, min(high, target))
+    after = text.find(token, max(low, target), high)
+    candidates = [position + len(token) for position in (before, after) if position != -1]
+    if not candidates:
+        return -1
+    return min(candidates, key=lambda position: abs(position - target))
+
+
+def split_window(
+    text: str,
+    window: TextWindow,
+    *,
+    first_index: int,
+    page_map: Sequence[Any] = (),
+    token_counter: TokenCounter | None = None,
+) -> tuple[TextWindow, TextWindow] | None:
+    """Halve a failed window at a paragraph boundary (bounded overflow recovery).
+
+    The two children partition the parent's core range exactly (the left child
+    keeps the parent's overlap prefix), so their cores tile what the parent
+    owned and page accounting never double-counts. The cut is the paragraph
+    boundary nearest the core midpoint (a line boundary when no paragraph edge
+    is in the band), so both children are as close to half as the text allows.
+    Returns ``None`` when the window cannot be halved into two non-empty cores.
+    """
+    start, end = window.char_start, window.char_end
+    core_start, core_end = window.core_start, window.core_end
+    if end - start < 2 or core_end - core_start < 2:
+        return None
+    midpoint = (core_start + core_end) // 2
+    band = max(1, (core_end - core_start) // 8)
+    low = max(start + 1, midpoint - band)
+    high = min(end - 1, midpoint + band)
+    boundary = -1
+    if high > low:
+        boundary = _nearest_boundary(text, "\n\n", low, high, midpoint)
+        if boundary == -1:
+            boundary = _nearest_boundary(text, "\n", low, high, midpoint)
+    middle = boundary if start < boundary < end else midpoint
+    if not core_start < middle < core_end:
+        if not core_start < midpoint < core_end:
+            return None
+        middle = midpoint
+    left = _window(
+        text, first_index, start=start, end=middle, core_start=core_start, page_map=page_map
+    )
+    right = _window(
+        text, first_index + 1, start=middle, end=end, core_start=middle, page_map=page_map
+    )
+    if token_counter is not None:
+        left = replace(left, tokens=token_counter.count(left.text))
+        right = replace(right, tokens=token_counter.count(right.text))
+    return left, right
 
 
 def _window(
@@ -1166,8 +1506,11 @@ __all__ = [
     "filter_known_claims",
     "is_context_overflow",
     "known_claim_keys",
+    "merge_ranges",
     "plan_windows",
     "shift_outcome",
+    "split_window",
     "table_spans",
     "to_absolute_offsets",
+    "uncovered_ranges",
 ]

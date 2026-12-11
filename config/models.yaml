@@ -333,15 +333,36 @@ chunking:
   # W4 context chunking (runbook §9): documents whose canonical text cannot fit
   # one call are split into overlapping windows instead of dying with a 400
   # "request (N tokens) exceeds the available context size (65536)" that used to
-  # be recorded as http_error. Sizing rule: window_chars =
-  # (context_tokens - output_tokens - prompt_headroom_tokens) * chars_per_token;
-  # every window is a verbatim slice of the canonical text cut at page/line
-  # boundaries, claims are re-anchored to absolute offsets, and overlapping
-  # windows are deduped by (predicate, span) or (predicate, value + row context).
+  # be recorded as http_error. Sizing is in TOKENS: token_budget =
+  # context_tokens - output_tokens - prompt_headroom_tokens; every window is
+  # measured against it (served tokenizer when configured) and shrunk if needed,
+  # then cut at page/line boundaries. Claims are re-anchored to absolute
+  # offsets, and overlapping windows are deduped by (predicate, span) or
+  # (predicate, value + row context).
   enabled: true
-  chars_per_token: 4.0        # conservative text estimate; overestimating only
-                              # moves a doc to the chunk path a few pages early
-  prompt_headroom_tokens: 2048  # system prompt + delimiters + guided-JSON text
+  chars_per_token: 2.0        # CONSERVATIVE fallback ratio when the served
+                              # tokenizer is unavailable. Measured on the held
+                              # corpus with the served GGUF tokenizer: median
+                              # 3.175, p10 2.0. Never assume 4.0 again: that
+                              # over-filled windows by ~25% and overflowed the
+                              # first window of most chunked documents.
+  tokenizer: auto             # auto | measured | estimated. `auto` uses the
+                              # served GGUF vocab when it can be loaded on CPU,
+                              # else the conservative ratio (reason recorded in
+                              # the chunk summary's tokenizer_detail). `measured`
+                              # fails loudly if it cannot load; `estimated`
+                              # always uses chars_per_token.
+  tokenizer_model: ${FMD_TOKENIZER_MODEL:-}   # GGUF of the served model; vocab
+                              # only, CPU, zero GPU layers. Unset = unmeasured.
+  tokenizer_lib: ${FMD_LLAMA_CPP_LIB:-}       # libllama.so of the installed
+                              # llama.cpp build (ABI must match that build).
+  prompt_headroom_tokens: 2048  # system prompt + delimiters + guided-JSON text.
+                              # With the served tokenizer loaded the real
+                              # system-prompt + user-envelope cost is measured
+                              # and used whenever it is larger; this value is
+                              # the floor and the only reserve when sizing is
+                              # estimated (the placement prompt alone is ~2.7k
+                              # tokens, so the floor is not the whole story).
   # output_tokens is unset: it defaults to the profile's max_tokens (4096 for
   # bulk_extract). Set it here to reserve a different amount per deployment.
   overlap_tokens: 1024        # ~1 page of annual-report text, duplicated between
@@ -349,6 +370,7 @@ chunking:
                               # is whole in at least one of the two
   min_window_chars: 2000      # a smaller tail is merged into the previous
                               # window instead of becoming a stub model call
+                              # (only when the merge still fits the token budget)
   max_windows_per_document: 24  # per-RUN cost cap. A 400-page report (~27
                               # windows) stops at 24 and reports
                               # chunk_budget_exhausted with pages covered vs
@@ -380,10 +402,15 @@ chunking:
     # normalised value is at least this similar. Claim dedupe only: span
     # resolution and publication matching stay verbatim and are unaffected.
     similarity: 0.95
-  # context_tokens is unset: it defaults to the routed profile's own
-  # context_tokens (bulk_extract: 65536, the served -c). Set it here only to
-  # budget BELOW the served ceiling; setting it above is a misconfiguration
-  # that will surface as context_exceeded per window.
+  max_window_splits: 2        # context_exceeded recovery: split a failed window
+                              # in half at a paragraph boundary and retry, at
+                              # most this many times per window lineage. Each
+                              # split is recorded; an unrecovered failure stays
+                              # visible as a failed window.
+  # context_tokens is unset: it resolves to the SMALLEST of the chunking block,
+  # the served FMD_MAX_MODEL_LEN (the server's -c) and the routed profile's own
+  # context_tokens (bulk_extract: 65536). Set it here only to budget BELOW the
+  # served ceiling: a larger value can never win over what the server serves.
 
 
 routing_rules:

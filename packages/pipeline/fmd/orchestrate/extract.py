@@ -362,15 +362,21 @@ class Extractor:
                     summary.bump("chunk_failed_windows", len(failed_windows))
                     entry["chunk_failed_windows"] = list(failed_windows)
                     entry["reason"] = f"{CHUNK_FAILED_PREFIX}{len(failed_windows)}"
-                if chunking.get("truncated"):
+                if chunking.get("budget_exhausted"):
+                    # The window cap stopped the plan. A document can also be
+                    # incomplete because a window failed (above) or a split did
+                    # not recover it; that is chunk_failed, not a budget cap.
                     summary.bump("chunk_budget_exhausted")
                     entry["reason"] = entry.get("reason") or CHUNK_BUDGET_EXHAUSTED
                 entry["chunking"] = {
                     "window_count": chunking.get("window_count"),
                     "pages_covered": chunking.get("pages_covered"),
                     "pages_total": chunking.get("pages_total"),
+                    "pages_uncovered": chunking.get("pages_uncovered"),
                     "truncated": chunking.get("truncated"),
+                    "incomplete": chunking.get("incomplete"),
                     "failed_windows": failed_windows,
+                    "split_windows": chunking.get("split_windows"),
                     "deduped_claims": chunking.get("deduped_claims"),
                     "resumed": chunking.get("resumed"),
                 }
