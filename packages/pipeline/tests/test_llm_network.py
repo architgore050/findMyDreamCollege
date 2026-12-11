@@ -113,7 +113,7 @@ def test_5xx_is_retried_and_then_reported() -> None:
     assert len(sleeper.delays) == 2
 
 
-def test_dns_failure_is_not_retried_and_does_not_echo_the_key() -> None:
+def test_dns_failure_is_retried_but_does_not_echo_the_key() -> None:
     calls = {"n": 0}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -136,7 +136,9 @@ def test_dns_failure_is_not_retried_and_does_not_echo_the_key() -> None:
         _complete(provider)
 
     assert excinfo.value.reason == "dns_failure"
-    assert calls["n"] == 1
+    # DNS is a transport fault: retried within the bounded budget (invariant 11
+    # still holds - the final failure is honest and the key is never echoed).
+    assert calls["n"] == 3
     assert "sk-secret" not in str(excinfo.value)
 
 

@@ -1088,3 +1088,35 @@ def test_worker_one_tick_then_shutdown(tmp_path, registry) -> None:
     assert heartbeat["tick"] == 1
     assert heartbeat["process_id"] > 0
     assert len(list(harness.ledger.runs_dir.glob("*.json"))) == 4
+
+
+def test_crawl_stops_honestly_when_network_budget_is_exhausted(tmp_path, registry) -> None:
+    """A global outage past its budget aborts the stage with one honest reason.
+
+    It must not degrade into one abstention per remaining ref, and the ref must
+    stay requeueable for the next run (the link may be back by then).
+    """
+    from fmd.net.policy import NetworkUnavailable
+
+    source = FakeSource(id="fixture")
+    url = "https://alpha.ac.in/page"
+
+    def outage(_request: Any) -> Any:
+        raise NetworkUnavailable("no successful fetch within the outage budget")
+
+    harness = Harness(
+        tmp_path,
+        registry,
+        sources=[source],
+        adapters={source.id: FakeAdapter([_ref(url, source_id=source.id)])},
+        fetcher=FakeFetcher({url: outage}),
+    )
+
+    summary = harness.orchestrator.crawl(limit=1)
+
+    assert summary.failed is True
+    assert summary.metadata["network_abort"] == "network_unavailable"
+    assert [failure["reason"] for failure in summary.failures] == ["network_unavailable"]
+    assert summary.counts.get("network_aborted") == 1
+    row = harness.frontier.repo.get(url)
+    assert row is not None and row.state != "in_progress"

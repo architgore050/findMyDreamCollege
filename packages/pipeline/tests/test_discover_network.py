@@ -58,7 +58,7 @@ def test_searxng_retries_503_then_succeeds() -> None:
     assert [ref.url for ref in refs] == ["https://college.ac.in/placement.pdf"]
 
 
-def test_searxng_dns_failure_is_one_bounded_error() -> None:
+def test_searxng_dns_failure_is_retried_but_bounded() -> None:
     calls = {"n": 0}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -73,7 +73,7 @@ def test_searxng_dns_failure_is_one_bounded_error() -> None:
     )
     with pytest.raises(SearxngUnavailable, match="dns_failure"):
         searx.search("q")
-    assert calls["n"] == 1
+    assert calls["n"] == 3, "DNS is a transport fault: retried within the bounded budget"
 
 
 def test_searxng_total_outage_aborts_instead_of_empty_results() -> None:

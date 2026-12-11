@@ -51,7 +51,12 @@ from fmd.fetch.dedupe import (
 from fmd.fetch.politeness import registrable_domain
 from fmd.fetch.types import FetchRequest, FetchResult, TierUnavailable, http_date
 from fmd.frontier.queue import Frontier
-from fmd.net.policy import TIMEOUT_FAULT_KINDS, error_fault_kind, get_fetch_policy
+from fmd.net.policy import (
+    TIMEOUT_FAULT_KINDS,
+    NetworkUnavailable,
+    error_fault_kind,
+    get_fetch_policy,
+)
 from fmd.orchestrate.adapters import call_fetch
 from fmd.orchestrate.ledger import RunSummary
 from fmd.plan import persist_plan
@@ -273,6 +278,10 @@ class Crawler:
                     domains=[*seeds, *discovered],
                     progress_sink=self.progress_sink,
                 )
+            except NetworkUnavailable:
+                # The outage budget is spent: stop the stage honestly instead
+                # of recording one abstention per remaining ref.
+                raise
             except Exception as exc:  # one bad source never aborts the run
                 reason = getattr(exc, "reason", None) or type(exc).__name__
                 detail = str(exc)
@@ -414,6 +423,14 @@ class Crawler:
         self.frontier.repo.set_state(record.url, "in_progress")
         try:
             result = self._fetch(record, summary=summary)
+        except NetworkUnavailable as exc:
+            # The guard's outage budget is exhausted: requeue this ref and stop
+            # the stage with the honest reason (invariant 11: no degraded mode).
+            reason = str(getattr(exc, "reason", None) or "network_unavailable")
+            self.frontier.fail(record.url)
+            summary.bump("network_aborted")
+            summary.fail("crawl.network", reason, url=record.url, source_id=source_id or None)
+            raise
         except Exception as exc:  # transport/trap: an abstention with a reason
             reason = getattr(exc, "reason", None) or type(exc).__name__
             summary.bump("abstained")

@@ -441,7 +441,9 @@ web_politeness:
     # stays ON). Empty means system roots only. Env-overridable per deployment.
     ca_bundle: ${FMD_CA_BUNDLE:-}
     # Bounded retries; full jitter is applied by fmd.net.policy.backoff_delay.
-    retry: {max_attempts: 2, base_delay_s: 0.5, max_delay_s: 8, max_retry_after_s: 300}
+    # Transport faults (DNS, connect/read/write/pool timeouts, resets) are
+    # retried; HTTP 4xx, robots blocks and TLS/cert errors never are.
+    retry: {max_attempts: 3, base_delay_s: 1, max_delay_s: 30, max_retry_after_s: 300}
     # A timed-out ref is scheduled this far out so a long run cannot re-queue
     # it repeatedly within the same run. It remains eligible on the next run.
     timeout_requeue_s: 1800
@@ -449,15 +451,27 @@ web_politeness:
     not_found_recheck_days: 90
     # Ceiling on frontier exponential backoff (was unbounded 60·2^n).
     max_frontier_backoff_s: 1800
-    # Outage breaker. A *global* "the network is down" abort must span several
+    # Outage breaker. A *global* "the network is down" state must span several
     # distinct registrable domains, not one slow/unreachable host: a single
     # host's connect_timeouts are handled by per-host backoff/quarantine
     # (web_politeness + fmd.fetch.politeness), never by aborting the stage.
-    # `threshold` consecutive transport failures within `window_s` trip it only
-    # when they cover at least `min_hosts` distinct domains. A genuine link-down
-    # fails on every host and still fast-aborts. Set min_hosts: 1 to restore the
+    # `threshold` consecutive transport failures within `window_s` enter the
+    # outage state only when they cover at least `min_hosts` distinct domains.
+    # A genuine link-down fails on every host. Set min_hosts: 1 to restore the
     # historical single-host behaviour.
-    outage: {threshold: 3, min_hosts: 2, window_s: 120}
+    #
+    # While in outage the crawl backs off and probes (exponential from
+    # probe_interval_s, jittered, capped at probe_max_interval_s), and resumes
+    # on the first successful fetch. It aborts (honest network_unavailable)
+    # only after budget_s with no success: a flapping office link survives,
+    # a truly dead one still fails fast enough.
+    outage:
+      threshold: 3
+      min_hosts: 2
+      window_s: 120
+      budget_s: 600
+      probe_interval_s: 30
+      probe_max_interval_s: 300
     # Optional per-host overrides (hostname or eTLD+1 suffix). Verified slow
     # hosts only; add with a dated reason, never to raise concurrency.
     hosts: {}

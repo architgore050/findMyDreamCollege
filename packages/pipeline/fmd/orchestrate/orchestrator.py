@@ -33,6 +33,7 @@ from fmd.db.repositories import (
 )
 from fmd.fetch.ladder import FetchLadder
 from fmd.frontier.queue import Frontier
+from fmd.net.policy import NetworkUnavailable
 from fmd.orchestrate.acquire import AcquisitionStage
 from fmd.orchestrate.adapters import build_adapter
 from fmd.orchestrate.crawl import DEFAULT_SOURCE_FAILURE_BUDGET, Crawler
@@ -338,26 +339,41 @@ class Orchestrator:
             sources=selected,
             progress_sink=progress_sink,
         )
-        crawler.plan(
-            selected,
-            summary=summary,
-            limit=limit,
-            dry_run=dry_run,
-            domains={
-                source_id: [row.seed_url for row in rows] for source_id, rows in queued.items()
-            },
-            entity_hints={
-                row.seed_url: row.entity_id
-                for rows in queued.values()
-                for row in rows
-                if row.entity_id is not None
-            },
-        )
-        if not dry_run:
-            crawler.drain(summary=summary, limit=limit)
-            self._mark_domains_planned(queued, summary)
+        network_abort: NetworkUnavailable | None = None
+        try:
+            crawler.plan(
+                selected,
+                summary=summary,
+                limit=limit,
+                dry_run=dry_run,
+                domains={
+                    source_id: [row.seed_url for row in rows] for source_id, rows in queued.items()
+                },
+                entity_hints={
+                    row.seed_url: row.entity_id
+                    for rows in queued.values()
+                    for row in rows
+                    if row.entity_id is not None
+                },
+            )
+            if not dry_run:
+                crawler.drain(summary=summary, limit=limit)
+                self._mark_domains_planned(queued, summary)
+        except NetworkUnavailable as exc:
+            # The outage budget is exhausted with no success. Stop the crawl
+            # honestly: the summary carries network_unavailable and the run
+            # exits non-zero instead of failing every remaining ref one by one.
+            network_abort = exc
+            logger.warning("crawl stopped by network outage: %s", exc)
 
-        if dry_run:
+        if network_abort is not None:
+            summary.metadata["network_abort"] = str(
+                getattr(network_abort, "reason", None) or "network_unavailable"
+            )
+            if not any(entry.get("reason") == "network_unavailable" for entry in summary.failures):
+                summary.fail("crawl.network", "network_unavailable")
+            summary.failed = True
+        elif dry_run:
             summary.failed = bool(summary.failures) and summary.counts.get("planned", 0) == 0
         else:
             if summary.zero_effective_work:
