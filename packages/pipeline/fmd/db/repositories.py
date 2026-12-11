@@ -21,6 +21,19 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from fmd.db.connection import Database, DatabaseError
 
+#: SQL predicate matching the plan reasons the planner itself writes (bare
+#: codes from crawl, stamped codes from a planning pass, or no reason at all).
+#: Free prose written by human review never matches, so a re-plan can never
+#: overwrite a manual decision. Literal ``%`` is doubled: psycopg formats the
+#: whole statement when the query carries parameters.
+_PLANNER_SHAPED_REASON = (
+    "(plan_reason IS NULL OR plan_reason LIKE '%%|plan_v%%' "
+    "OR plan_reason LIKE 'plan_v%%' "
+    "OR plan_reason IN ('family_undetected', 'ambiguous_family', "
+    "'entity_undetected', 'entity_unresolved', 'entity_ambiguous') "
+    "OR plan_reason LIKE 'unsupported_family:%%')"
+)
+
 
 class RowModel(BaseModel):
     model_config = ConfigDict(extra="ignore")
@@ -2030,29 +2043,30 @@ class DocumentsRepo:
         so a manual link or exclusion cannot be overwritten by a re-plan.
 
         ``retry_abstained=True`` (``fmd plan --retry-abstained``) adds the
-        scheduled retry path for planner abstentions to that default queue:
-        ``abstained`` rows with a planner-shaped reason, whose retry row is due
-        (no row = never retried = due now) and not exhausted. A document a
-        human reviewed is never returned: the audit trail outranks any retry.
+        retry path for planner abstentions: ``abstained`` / ``needs_review``
+        rows whose reason is planner-shaped, regardless of the planner-version
+        stamp (unlike ``force``, a retry asks "did the inputs change?" at the
+        very same version). A retry row that is backing off or exhausted is
+        skipped (no row = never retried = due now), and a document a human
+        reviewed is never returned: the audit trail outranks any retry.
+        ``force`` wins when both are set.
         """
         if retry_abstained and not force:
             with self.db.connection() as conn:
                 rows = conn.execute(
                     "SELECT * FROM documents d WHERE "
-                    "d.plan_state IS NULL OR d.plan_state = 'planned' OR ("
-                    "  d.plan_state = 'abstained' "
-                    "  AND (" + _PLANNER_SHAPED_REASON_SQL + ") "
-                    "  AND NOT EXISTS (SELECT 1 FROM review_audit r "
-                    "    WHERE r.kind = 'document' AND r.subject_id = d.id) "
-                    "  AND NOT EXISTS (SELECT 1 FROM retry_state rs "
-                    "    WHERE rs.subject_kind = 'document' AND rs.subject_id = d.id "
-                    "    AND rs.stage = 'plan' "
-                    "    AND (rs.next_retry_at > now() OR rs.attempts >= rs.max_attempts))) "
+                    "d.plan_state IN ('abstained', 'needs_review') "
+                    "AND (" + _PLANNER_SHAPED_REASON_SQL + ") "
+                    "AND NOT EXISTS (SELECT 1 FROM review_audit r "
+                    "  WHERE r.kind = 'document' AND r.subject_id = d.id) "
+                    "AND NOT EXISTS (SELECT 1 FROM retry_state rs "
+                    "  WHERE rs.subject_kind = 'document' AND rs.subject_id = d.id "
+                    "  AND rs.stage = 'plan' "
+                    "  AND (rs.next_retry_at > now() OR rs.attempts >= rs.max_attempts)) "
                     "ORDER BY d.id LIMIT %s",
                     (limit,),
                 ).fetchall()
             return [_document(row) for row in rows]
-
         if not force:
             with self.db.connection() as conn:
                 rows = conn.execute(

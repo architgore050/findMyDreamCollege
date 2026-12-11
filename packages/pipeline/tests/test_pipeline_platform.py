@@ -167,7 +167,14 @@ def test_chain_order_named_chain_and_stage_limit_override(config_dir: Path):
     assert list(plan.stages[2].argv[-2:]) == ["--limit", "10"]
 
     named = _plan(config_dir, chain="e2e", limit=5)
-    assert [s.id for s in named.stages] == ["crawl", "acquire", "extract", "verify", "score"]
+    assert [s.id for s in named.stages] == [
+        "crawl",
+        "plan",
+        "acquire",
+        "extract",
+        "verify",
+        "score",
+    ]
     assert all(s.limit == 5 for s in named.stages)
 
     one = _plan(config_dir, stage="crawl", limit=140)
@@ -1017,7 +1024,7 @@ def test_gates_dry_run_executes_no_subprocess(config_dir: Path, capsys, monkeypa
     )
     payload = json.loads(capsys.readouterr().out)
     assert code == 0
-    assert payload["ok"] is True and payload["total"] == 5
+    assert payload["ok"] is True and payload["total"] == 6
     assert all(result["check"] == "dry_run" for result in payload["results"])
 
 

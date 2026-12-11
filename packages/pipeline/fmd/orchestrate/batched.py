@@ -70,6 +70,7 @@ from fmd.orchestrate.gpu_phases import (  # noqa: F401 — re-exported (tests im
     resolve_script,
 )
 from fmd.orchestrate.ledger import RunSummary, utcnow
+from fmd.orchestrate.plan import PlanStage
 
 
 @dataclass(frozen=True)
@@ -399,6 +400,29 @@ class BatchedRunner:
         )
 
     # ------------------------------------------------------------------ public
+    def _plan_deferrals(self, summary: RunSummary, *, limit: int | None) -> None:
+        """Resolve Phase A deferrals before the extract queue is read.
+
+        The non-batched ``orchestrator.extract`` has always run
+        :class:`PlanStage`; the batched route (``extract --batched`` and the
+        worker's phased tick) did not, so a document persisted as ``planned`` /
+        ``defer_for_text`` was stranded forever. Same stage, same T0 text
+        sample, no OCR and no model call: planning reads stored bytes only.
+        """
+        orchestrator = self.orchestrator
+        planner = getattr(orchestrator, "planner", None)
+        if planner is None:  # a minimal test double without a planner
+            return
+        stage = PlanStage(
+            planner=planner,
+            documents=orchestrator.documents,
+            snapshots=orchestrator.snapshots,
+            store=orchestrator.store if orchestrator.store is not None else orchestrator._store(),
+            sources=orchestrator._all_sources(),
+            text_sample_chars=orchestrator.registry.plan.phase_b.text_sample_chars,
+        )
+        stage.run(summary=summary, limit=limit)
+
     def run(
         self,
         *,
@@ -427,6 +451,10 @@ class BatchedRunner:
                 "acquire.yaml:batch.server_script (or pass a controller). The "
                 "CPU/degraded mode was removed (invariant 11)."
             )
+        if not dry_run:
+            # A deferral is never terminal: resolve it before the queue is read,
+            # in every route (chain, standalone --batched, worker tick).
+            self._plan_deferrals(summary, limit=limit)
         work = self._resolve_queue(limit=limit, summary=summary)
         if dry_run:
             return self._run_dry(summary, work)

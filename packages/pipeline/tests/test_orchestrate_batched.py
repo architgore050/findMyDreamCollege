@@ -362,6 +362,50 @@ def test_controller_call_order_stop_acquire_start_wait_extract_then_stop(tmp_pat
     assert summary.counts["pages"] == 3
 
 
+def test_batched_route_resolves_deferrals_before_the_queue(tmp_path) -> None:
+    """A ``planned``/``defer_for_text`` document is re-planned before the queue.
+
+    Regression: ``PlanStage`` only ran in the non-batched
+    ``orchestrator.extract``, so the batched route (``extract --batched``, the
+    worker tick) left every Phase A deferral stranded forever.
+    """
+    from test_w10_support import FETCHED_AT
+
+    from fmd.db.repositories import DocumentUpsert, SnapshotCreate
+
+    registry = _registry()
+    harness = BatchedHarness(tmp_path, registry, batch_pages=100)
+    body = b"Placement report 2026\nPlacement rate: 80%\n"
+    digest = harness.store.put(body)
+    document = harness.documents.upsert(
+        DocumentUpsert(
+            url="https://college.ac.in/files/deferred.txt",
+            domain="college.ac.in",
+            kind="report",
+            source_id="fixture",
+            extraction_family="placement_report",
+            entity_id=42,
+            plan_state="planned",
+            plan_reason="defer_for_text",
+            role="evidence",
+        )
+    )
+    harness.snapshots.create(
+        SnapshotCreate(
+            document_id=document.id,
+            sha256=digest,
+            bytes_path=f"objects/{digest[:2]}/{digest}",
+            content_type="text/plain",
+            fetched_at=FETCHED_AT,
+        )
+    )
+
+    summary = harness.runner.run(limit=5)
+
+    assert summary.counts["plan.deferred"] == 1
+    assert harness.documents.get(document.id).plan_state == "linked"
+
+
 def test_140_page_document_converts_in_full_and_extracts_in_same_cycle(tmp_path) -> None:
     """batch_pages=100: a 140-page document is taken (its size is unknowable
     before conversion), converted in full, extracted in the same cycle, and

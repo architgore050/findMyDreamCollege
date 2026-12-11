@@ -36,6 +36,17 @@ PLANNER_CODES = {
 }
 
 
+def _planner_shaped(reason: str | None) -> bool:
+    """Mirror of the SQL shape filter: planner codes/stamps, never human prose."""
+    return (
+        reason is None
+        or reason in PLANNER_CODES
+        or reason.startswith("unsupported_family:")
+        or reason.startswith("plan_v")
+        or "|plan_v" in reason
+    )
+
+
 class PassDocuments(MemoryDocuments):
     """MemoryDocuments with the planning-pass candidate queue.
 
@@ -83,18 +94,15 @@ class PassDocuments(MemoryDocuments):
     ) -> list[Any]:
         rows = sorted(self.rows.values(), key=lambda row: row.id)
         if retry_abstained and not force:
-            queue = [
-                row
-                for row in rows
-                if row.plan_state is None
-                or row.plan_state == "planned"
-                or (
-                    row.plan_state == "abstained"
-                    and self._shaped(row.plan_reason)
+            queue = [row for row in rows if row.plan_state in ("abstained", "needs_review")]
+            if self.strict_filter:
+                queue = [
+                    row
+                    for row in queue
+                    if self._shaped(row.plan_reason)
                     and row.id not in self.human_reviews
                     and not self._retry_gated(row.id)
-                )
-            ]
+                ]
             return queue[:limit]
         if not force:
             queue = [row for row in rows if row.plan_state is None or row.plan_state == "planned"]
@@ -105,14 +113,7 @@ class PassDocuments(MemoryDocuments):
                 continue
             reason = row.plan_reason
             if self.strict_filter:
-                shaped = (
-                    reason is None
-                    or reason in PLANNER_CODES
-                    or reason.startswith("unsupported_family:")
-                    or reason.startswith("plan_v")
-                    or "|plan_v" in reason
-                )
-                if not shaped:
+                if not _planner_shaped(reason):
                     continue  # human-review prose: never replanned
                 if planner_version and (
                     reason == f"plan_v{planner_version}"
@@ -523,6 +524,77 @@ def test_force_respects_the_strict_candidate_queue(tmp_path, registry) -> None:
     assert summary.counts.get("planned", 0) == 0
     assert harness.documents.get(current.id).plan_reason == "plan_v1"
     assert harness.documents.get(human.id).plan_reason == "resolved by human review (link_entity)"
+
+
+def test_retry_abstained_replans_planner_shaped_rows(tmp_path, registry) -> None:
+    documents = PassDocuments()
+    harness = Harness(tmp_path, registry)
+    documents.rows = harness.documents.rows
+    retryable = _document(
+        harness,
+        "https://college.ac.in/files/retry-placement.pdf",
+        plan_state="abstained",
+        # Current-version stamp: --force deliberately skips it, a retry must not
+        # (the inputs may have changed under an unchanged planner).
+        plan_reason="family_undetected|plan_v1",
+    )
+    _seed_snapshot(harness, retryable, _PLACEMENT_TEXT.encode(), "text/plain")
+    waiting = _document(
+        harness,
+        "https://college.ac.in/files/retry-entity.pdf",
+        plan_state="needs_review",
+        plan_reason="entity_ambiguous|plan_v1",
+    )
+
+    default = _summary()
+    _pass(harness, registry, documents=documents).run(summary=default)
+    assert default.counts["plan.candidates"] == 0
+
+    forced = _summary()
+    _pass(harness, registry, documents=documents).run(summary=forced, force=True)
+    assert forced.counts["plan.candidates"] == 0  # current stamps: nothing stale
+
+    summary = _summary()
+    _pass(harness, registry, documents=documents).run(summary=summary, retry_abstained=1)
+
+    assert summary.metadata["retry_abstained"] == 1
+    assert summary.counts["plan.candidates"] == 1  # the bound holds
+    stored = harness.documents.get(retryable.id)
+    assert stored.plan_state == "linked"
+    assert stored.plan_reason == "plan_v1"
+    assert harness.documents.get(waiting.id).plan_state == "needs_review"
+
+    # A retried abstention with no text is not terminal: it becomes a deferral
+    # the phase-B bridge resolves once text exists.
+    resumed = _summary()
+    _pass(harness, registry, documents=documents).run(summary=resumed, retry_abstained=1)
+    deferred = harness.documents.get(waiting.id)
+    assert deferred.plan_state == "planned"
+    assert deferred.plan_reason == "defer_for_text"
+
+
+def test_retry_abstained_never_touches_human_decisions(tmp_path, registry) -> None:
+    documents = PassDocuments()
+    documents.strict_filter = False  # exercise the pass's own guard, not the SQL
+    harness = Harness(tmp_path, registry)
+    documents.rows = harness.documents.rows
+    human = _document(
+        harness,
+        "https://college.ac.in/files/human.pdf",
+        extraction_family="placement_report",
+        entity_id=7,
+        plan_state="needs_review",
+        plan_reason="resolved by human review (keep entity 7)",
+    )
+
+    summary = _summary()
+    _pass(harness, registry, documents=documents).run(summary=summary, retry_abstained=10)
+
+    assert summary.counts["plan.skipped_current"] == 1
+    stored = harness.documents.get(human.id)
+    assert stored.plan_state == "needs_review"
+    assert stored.plan_reason == "resolved by human review (keep entity 7)"
+    assert stored.entity_id == 7
 
 
 def test_limit_bounds_the_run_and_resumes(tmp_path, registry) -> None:

@@ -231,6 +231,44 @@ def test_manual_alias_resolves_even_when_another_name_scores_higher(db) -> None:
     assert plan.state == "linked"
 
 
+def test_list_plan_candidates_retry_returns_shaped_abstentions_only(db) -> None:
+    documents = DocumentsRepo(db)
+    suffix = uuid.uuid4().hex[:6]
+    entity_id = _entity(db, f"Retry Institute {suffix}")
+
+    def _doc(name: str, **fields) -> Any:
+        return documents.upsert(
+            DocumentUpsert(
+                url=f"https://example.ac.in/retry-{name}-{suffix}.pdf",
+                domain="example.ac.in",
+                **fields,
+            )
+        )
+
+    current_stamp = _doc("current", plan_state="abstained", plan_reason="family_undetected|plan_v1")
+    crawl_era = _doc("crawl", plan_state="needs_review", plan_reason="entity_ambiguous")
+    linked = _doc(
+        "linked",
+        extraction_family="placement_report",
+        entity_id=entity_id,
+        plan_state="linked",
+        plan_reason="plan_v1",
+    )
+    human = _doc(
+        "human", plan_state="needs_review", plan_reason="resolved by human review (keep entity)"
+    )
+
+    retries = documents.list_plan_candidates(limit=100, retry_abstained=True)
+
+    # Same-version abstentions are retried (the inputs may have changed); human
+    # prose and non-abstained decisions are never returned.
+    assert {row.id for row in retries} == {current_stamp.id, crawl_era.id}
+    assert linked.id not in {row.id for row in retries}
+    assert human.id not in {row.id for row in retries}
+    # bounded per run
+    assert len(documents.list_plan_candidates(limit=1, retry_abstained=True)) == 1
+
+
 def test_extract_queue_only_returns_planned_documents(db) -> None:
     name = f"Queue Institute {uuid.uuid4().hex[:6]}"
     entity_id = _entity(db, name)
