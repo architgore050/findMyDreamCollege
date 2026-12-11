@@ -36,7 +36,8 @@ IMPLEMENTED — default backend `rapidocr` (PP-OCR det+rec over the RapidOCR run
 CUDA only (the historical CPU measurement was 2.33 s/page ≈ 25.8 pages/min; a missing CUDA
 provider or short VRAM is a hard `cuda_unavailable_*` failure, never a fallback), pinned
 PP-OCRv6-det + PP-OCRv5-devanagari models,
-page/time budgets with `acquisition_budget_exceeded` abort semantics, per-page confidence
+a single per-document time budget (the page count is checked against it before
+conversion) with `acquisition_budget_exceeded` abort semantics, per-page confidence
 floor + `conjunct_risk` + digit-normalisation accounting, engine metadata on every OCR claim,
 and Qwen3-VL retained as Devanagari fallback + selectable backend. **Not yet measured**: the
 `scripts/ocr_validate.py --ground-truth` run on real scans (doc 61 pages 3/5/7 seed) and the
@@ -62,8 +63,9 @@ D18 quality gates — the engine preference is provisional until that run (runbo
    OCR engine + version in the claim qualifier, so a reviewer can always see what was read and
    by what. Aborted OCR is a visible `acquisition_budget_exceeded`, never a silent zero.
 3. **Bounded batches.** OCR validation runs on small batches (≤10 documents) first, with
-   `max_pages` + `max_seconds` per document and a stage budget; measure pages/min before any
-   bulk run. Re-enable only when the measured rate is acceptable.
+   `max_seconds` as the single per-document conversion budget (the page count is checked
+   against it at a conservative s/page estimate before any work) and a stage budget; measure
+   pages/min before any bulk run. Re-enable only when the measured rate is acceptable.
 4. **Quality gate before shipping:** CER/chrF++ on real Hindi-header scans, table TEDS on
    merged-cell seat/fee tables, and offset-resolvability 100% at block granularity. Evaluation
    set from our own corpus, not synthetic pages.

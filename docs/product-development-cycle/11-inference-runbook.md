@@ -981,7 +981,9 @@ The in-process `rapidocr` backend (the T2 default) raises the same classes with
 its own stable codes: `models_missing: …` (names the prefetch command),
 `engine_not_installed: …` (names the install command),
 `no_text_layer: …` (unreadable image-only page → review), and
-`acquisition_failed:acquisition_budget_exceeded` (D18: page/time budget hit —
+`acquisition_failed:acquisition_budget_exceeded` (D18: the single
+per-document time budget is exhausted, or the page count cannot fit it and the
+document is refused before conversion with pages + estimate in the reason —
 no partial claims, the document is parked, the run continues with the next
 document). `cuda_unavailable_vram` / `cuda_unavailable_no_provider` are
 hard, recorded failures: there is no CPU fallback (invariant 11).

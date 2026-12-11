@@ -115,7 +115,7 @@ def parse_policy_digest(acquire: Any, tier: str = "T1") -> str:
         if value is None:
             continue
         projection[name] = _plain(value)
-    backends = (getattr(acquire, "backends", None) or {})
+    backends = getattr(acquire, "backends", None) or {}
     if tier == "T1":
         t1 = backends.get("T1")
         if t1 is not None:
@@ -130,10 +130,7 @@ def parse_policy_digest(acquire: Any, tier: str = "T1") -> str:
             }
             settings = _t2_settings(t2)
             projection["backends.T2.settings"] = (
-                {
-                    key: _plain(getattr(settings, key, None))
-                    for key in _T2_SETTINGS_FIELDS
-                }
+                {key: _plain(getattr(settings, key, None)) for key in _T2_SETTINGS_FIELDS}
                 if settings is not None
                 else None
             )
@@ -143,6 +140,10 @@ def parse_policy_digest(acquire: Any, tier: str = "T1") -> str:
 
 #: RapidOCRSettings fields that shape OCR output (raster, budgets, model ids,
 #: hygiene thresholds). The device is deliberately absent — see the header.
+#: ``max_pages`` was removed when ``max_seconds`` became the single conversion
+#: budget: the T2 digest changes, so T2 entries cached under the page-cap
+#: policy are reconverted (a digest mismatch is a cache miss, never a hit).
+#: T1 keys are untouched, so no ``PARSE_SCHEMA_VERSION`` bump is needed.
 _T2_SETTINGS_FIELDS = (
     "det_model_id",
     "rec_model_id",
@@ -153,8 +154,8 @@ _T2_SETTINGS_FIELDS = (
     "min_box_confidence",
     "conjunct_risk_score_max",
     "normalise_digits",
-    "max_pages",
     "max_seconds",
+    "seconds_per_page",
     "dpi",
     "max_side_px",
 )
@@ -197,7 +198,7 @@ def t2_engine_fingerprint(acquire: Any) -> dict[str, Any] | None:
     absent: it changes where the engine runs, never what it reads.
     """
     acquire = _acquire_of(acquire)
-    backends = (getattr(acquire, "backends", None) or {})
+    backends = getattr(acquire, "backends", None) or {}
     spec = backends.get("T2")
     if spec is None:
         return None
@@ -536,9 +537,7 @@ class ParseCache:
     # ------------------------------------------------------------------ keying
     def key_for(self, snapshot_sha256: str, policy: Any) -> str:
         acquire = _acquire_of(policy)
-        fingerprint = (
-            t2_engine_fingerprint(acquire) if self.tier == "T2" else None
-        )
+        fingerprint = t2_engine_fingerprint(acquire) if self.tier == "T2" else None
         return parse_key(
             snapshot_sha256,
             self.tier,

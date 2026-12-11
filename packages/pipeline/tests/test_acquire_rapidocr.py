@@ -8,6 +8,7 @@ runbook §3, not here.
 
 from __future__ import annotations
 
+import io
 from typing import Any
 
 import numpy as np
@@ -104,8 +105,8 @@ def _settings(tmp_path, **overrides: Any) -> RapidOCRSettings:
         "rec_model_id": "devanagari_PP-OCRv5_rec_mobile.onnx",
         "rec_keys_id": "ppocrv5_devanagari_dict.txt",
         "model_source": "modelscope:RapidAI/RapidOCR@v3.10.0",
-        "max_pages": 10,
         "max_seconds": 600.0,
+        "seconds_per_page": 2.0,
     }
     defaults.update(overrides)
     return RapidOCRSettings(**defaults)
@@ -122,6 +123,9 @@ def models_root(tmp_path):
 def _render(monkeypatch: pytest.MonkeyPatch, *images: Any) -> None:
     import fmd.acquire.rapidocr_backend as module
 
+    # Page count is read from the PDF before rendering; keep both seams fake
+    # so extract tests never need real PDF bytes.
+    monkeypatch.setattr(module, "_pdf_page_count", lambda data: len(images))
     monkeypatch.setattr(module, "_render_pdf", lambda data, **kwargs: list(images))
 
 
@@ -522,17 +526,63 @@ def test_progress_line_per_page(monkeypatch, tmp_path, caplog) -> None:
 # --------------------------------------------------------------------------- budgets (D18)
 
 
-def test_page_budget_aborts_with_stable_reason(monkeypatch, tmp_path) -> None:
+def test_page_estimate_aborts_before_conversion_with_stable_reason(monkeypatch, tmp_path) -> None:
+    """Too many pages for the time budget: refused before any OCR page runs."""
     runner = FakeRunner([FakeOutput(["text"], [0.9]) for _ in range(3)])
-    backend = RapidOCRBackend(_settings(tmp_path, max_pages=1), runner=runner)
+    backend = RapidOCRBackend(
+        _settings(tmp_path, max_seconds=5.0, seconds_per_page=2.0), runner=runner
+    )
     _render(monkeypatch, _image(), _image(), _image())
     with pytest.raises(AcquisitionFailed) as excinfo:
         backend.extract(b"pdf")
-    assert "acquisition_budget_exceeded" in str(excinfo.value)
+    message = str(excinfo.value)
+    assert "acquisition_budget_exceeded" in message
+    assert "3 pages" in message
+    assert "6s" in message and "max_seconds 5s" in message
+    assert runner.calls == []  # the failure is early: no page was converted
+
+
+def test_no_page_cap_when_the_time_estimate_fits(monkeypatch, tmp_path) -> None:
+    """max_seconds is the only budget: every page converts, however many there are."""
+    runner = FakeRunner([FakeOutput([f"page {i}"], [0.9]) for i in range(12)])
+    backend = RapidOCRBackend(
+        _settings(tmp_path, max_seconds=900.0, seconds_per_page=2.0), runner=runner
+    )
+    _render(monkeypatch, *(_image() for _ in range(12)))
+    payload = backend.extract(b"pdf")
+    assert len(payload["blocks"]) == 12
+    assert len(runner.calls) == 12
+
+
+def test_settings_reject_a_nonpositive_budget(tmp_path) -> None:
+    """A zero budget would silently disable the bound: invalid, not degraded."""
+    for overrides in ({"max_seconds": 0.0}, {"seconds_per_page": 0.0}):
+        with pytest.raises(TierUnavailable):
+            RapidOCRSettings(models_root=tmp_path, rec_model_id="r", rec_keys_id="d", **overrides)
+    # A configured 0 reaches the validator: it is never coerced to the default.
+    spec = _policy().backend("T2").model_copy(update={"max_seconds": 0})
+    with pytest.raises(TierUnavailable):
+        RapidOCRSettings.from_spec(spec, env={"FMD_OCR_DEVICE": "cuda"})
+
+
+def test_pdf_page_count_reads_the_container_before_render() -> None:
+    """The pre-conversion estimate uses the real PDF page count, not a guess."""
+    import fmd.acquire.rapidocr_backend as module
+
+    pdfium = pytest.importorskip("pypdfium2")
+    pdf = pdfium.PdfDocument.new()
+    try:
+        pdf.new_page(72, 72)
+        pdf.new_page(72, 72)
+        buffer = io.BytesIO()
+        pdf.save(buffer)
+    finally:
+        pdf.close()
+    assert module._pdf_page_count(buffer.getvalue()) == 2
 
 
 def test_time_budget_aborts_with_stable_reason(monkeypatch, tmp_path) -> None:
-    """A slow page hits the wall-clock budget: named abort, no partial claims."""
+    """A slow page hits the single wall-clock budget: named abort, no partial claims."""
     ticks = iter([0.0, 0.0, 1000.0, 1000.0, 1000.0])
     runner = FakeRunner([FakeOutput(["text"], [0.9]) for _ in range(3)])
     backend = RapidOCRBackend(
@@ -608,6 +658,7 @@ def test_t2_extract_through_rapidocr_carries_engine_metadata(monkeypatch, tmp_pa
         ):
             (tmp_path / name).write_bytes(b"fake")
         runner = FakeRunner([FakeOutput(["Total fee INR 50000"], [0.95])])
+        monkeypatch.setattr(backend_module, "_pdf_page_count", lambda data: 1)
         monkeypatch.setattr(backend_module, "_render_pdf", lambda data, **kw: [_image()])
         monkeypatch.setattr(
             backend_module,
