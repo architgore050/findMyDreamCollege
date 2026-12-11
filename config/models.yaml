@@ -364,7 +364,10 @@ chunking:
     #                inside a single section larger than the budget, so a long
     #                document reads wider context instead of re-reading the
     #                same text. Every window stays a verbatim slice.
-    strategy: fixed
+    # DECISION (document-reading-strategy.md DR-1, 2026-12-09): structural is
+    # the default for chunked documents; fixed-size stepping is retired as the
+    # default. `fixed` stays selectable for replaying the W4 behaviour.
+    strategy: structural
     # Hard guard on one window body (overlap included). Unset = the budget
     # derived from the sizing rule above. Lower it to shrink calls; a table
     # larger than the guard is split at row boundaries and the split is
