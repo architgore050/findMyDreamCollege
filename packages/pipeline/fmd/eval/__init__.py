@@ -8,6 +8,16 @@ dated source (see :mod:`fmd.eval.golden`).
 
 from __future__ import annotations
 
+from fmd.eval.ablation import (
+    ABLATION_ROLES,
+    AblationConfig,
+    AblationDiff,
+    AblationError,
+    AblationSelection,
+    diff_reports,
+    load_ablation_config,
+    resolve_ablation,
+)
 from fmd.eval.drift import compare_reports, ks_two_sample, population_stability_index
 from fmd.eval.golden import (
     Disambiguation,
@@ -36,6 +46,11 @@ from fmd.eval.run import (
 )
 
 __all__ = [
+    "ABLATION_ROLES",
+    "AblationConfig",
+    "AblationDiff",
+    "AblationError",
+    "AblationSelection",
     "DEFAULT_FAIL_UNDER",
     "EvalError",
     "EvalOutcome",
@@ -51,11 +66,14 @@ __all__ = [
     "Disambiguation",
     "apply_gate",
     "compare_reports",
+    "diff_reports",
     "ks_two_sample",
+    "load_ablation_config",
     "load_golden",
     "population_stability_index",
     "provenance_coverage",
     "render_summary",
+    "resolve_ablation",
     "run_evaluation",
     "write_report",
 ]

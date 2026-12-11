@@ -1,0 +1,91 @@
+# Named model profiles for ABLATION (see docs/product-development-cycle/08-eval-methodology.md).
+#
+# An ablation runs the SAME golden set twice, once per profile, and diffs the two
+# `fmd eval` reports. `scripts/model_ablation.sh` applies a profile's environment
+# to each run; nothing here starts a server or a GPU job. Offline works with the
+# `mock` replay provider; a real model run is a separate operator action.
+#
+# Roles map to the router profiles fmd actually resolves (config/models.yaml):
+#   extract -> bulk_extract   FMD_EXTRACT_PROVIDER / FMD_EXTRACT_MODEL
+#   verify  -> verify         FMD_VERIFY_PROVIDER  / FMD_VERIFY_MODEL
+#   nlp     -> nlp_rubric     FMD_NLP_PROVIDER     / FMD_NLP_MODEL
+#   embed   -> embed          FMD_EMBED_PROVIDER   / FMD_EMBED_MODEL
+#
+# A profile is an OVERLAY: it pins the roles it lists and nothing else. The two
+# profiles of one ablation must pin the SAME role set, so an unlisted role cannot
+# leak in from the shell environment and silently differ between the two runs.
+# provider/model/revision/prompt_version are recorded in the diff report;
+# revision is a free-form weights revision (quant tag, hub commit, served alias)
+# and prompt_version is an explicit `none` for roles with no versioned prompt.
+#
+# Add a candidate profile for the role you are ablating, e.g.:
+#   candidate-extract:
+#     description: "bigger extract model, same prompt"
+#     roles:
+#       extract: {provider: local, model: <served-alias>, revision: <quant>, prompt_version: placement_report/v3}
+# Keep every OTHER role identical to the profile you compare against.
+version: "1"
+
+roles:
+  extract:
+    model_profile: bulk_extract
+  verify:
+    model_profile: verify
+  nlp:
+    model_profile: nlp_rubric
+  embed:
+    model_profile: embed
+
+profiles:
+  # What config/models.yaml resolves today (2026-12-09). A reference point, not a
+  # recommendation: it is the "current" side of every ablation.
+  baseline:
+    description: "registry defaults: local Gemma extract/verify, gemini nlp, CPU bge-m3 embed"
+    roles:
+      extract:
+        provider: local
+        model: gemma-4-26b-a4b-gguf
+        revision: UD-IQ4_XS
+        prompt_version: placement_report/v3
+      verify:
+        provider: local
+        model: gemma-4-26b-a4b-gguf
+        revision: UD-IQ4_XS
+        prompt_version: v3
+      nlp:
+        provider: gemini
+        model: gemini-2.5-flash
+        revision: served-alias
+        prompt_version: none
+      embed:
+        provider: cpu
+        model: BAAI/bge-m3
+        revision: main
+        prompt_version: none
+
+  # Offline replay: the mock provider answers from committed fixtures. It proves
+  # the harness end-to-end with no model, network or GPU (the two runs are
+  # expected to be identical; a moving metric would mean nondeterminism).
+  mock:
+    description: "offline replay provider (committed fixtures; no model, no GPU)"
+    roles:
+      extract:
+        provider: mock
+        model: replay
+        revision: committed-fixtures
+        prompt_version: placement_report/v3
+      verify:
+        provider: mock
+        model: replay
+        revision: committed-fixtures
+        prompt_version: v3
+      nlp:
+        provider: mock
+        model: replay
+        revision: committed-fixtures
+        prompt_version: none
+      embed:
+        provider: mock
+        model: replay
+        revision: committed-fixtures
+        prompt_version: none
