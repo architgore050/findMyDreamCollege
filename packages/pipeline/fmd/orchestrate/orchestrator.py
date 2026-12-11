@@ -381,17 +381,23 @@ class Orchestrator:
             summary.failed = bool(summary.failures) and summary.counts.get("planned", 0) == 0
         else:
             if summary.zero_effective_work:
-                # A green run with nothing fetched is not success: every ref
-                # was already done or no URL was due. Record it as a finding
-                # so the run can never be read as progress.
-                summary.fail(
-                    "crawl.zero_work",
-                    "no effective crawl work",
-                    already_done=summary.counts.get("already_done", 0),
-                    no_due=summary.counts.get("no_due", 0),
+                # A drained frontier is a normal state, not a failure: every
+                # ref was already done or no URL was due. Record it honestly as
+                # a warning (never as progress) and keep the stage rc 0 so the
+                # chain can continue to the stages that still have work. A hard
+                # failure (network abort, adapter crash) still sets
+                # summary.failed below and in the network_abort branch above.
+                summary.metadata.setdefault("warnings", []).append(
+                    {
+                        "outcome": "warning",
+                        "reason": "zero_work",
+                        "already_done": summary.counts.get("already_done", 0),
+                        "no_due": summary.counts.get("no_due", 0),
+                    }
                 )
             # A single unimplemented or unreachable source is not a failed run
-            # when real outcomes exist; a run with zero outcomes is.
+            # when real outcomes exist; a run with zero outcomes and recorded
+            # failures is.
             summary.failed = bool(summary.failures) and summary.effective == 0
         if not dry_run:
             summary.metadata["frontier"] = self._frontier_counts()

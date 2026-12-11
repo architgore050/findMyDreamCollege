@@ -87,8 +87,10 @@ registry. `fmd pipeline gates` is a pure runner: `--dry-run` asserts plans
 without starting a stage, `--pytest` runs only the configured node ids, and
 `--real-work` reads `events.ndjson` through `analyse_run` and fails on UNKNOWN
 counts, out-of-bounds counts, failed stages and zero work. Zero work is
-stage-aware: `crawl` fails on `zero_effective_work` (its double-fetch case),
-every other stage fails when its own `count_key` value is 0. A real
+stage-aware: `crawl` reports `zero_effective_work` (a drained frontier) as a
+warning in the detail and judges its bounded `planned` count, while every other
+stage fails when its own `count_key` value is 0. A failed crawl (network abort,
+adapter crash) still fails the gate. A real
 run is an operator action, never part of `make test`.
 
 The child environment is an allowlist. Operational names (`DATABASE_URL`,
@@ -212,7 +214,11 @@ the prose is templated from those numbers. No network, GPU or model access.
   effective count is zero (every ref was already done or no URL was due); every
   other stage is a no-op when its own `count_key` items-out is 0 (a missing
   items-out is UNKNOWN, never zero). This keeps a non-crawl stage that recorded
-  `parsed`/`extracted`/… > 0 from being reported as a false zero. The command
+  `parsed`/`extracted`/… > 0 from being reported as a false zero. A drained
+  crawl is a finding, not a stage failure: the crawl summary records a
+  `zero_work` warning and exits 0 so the chain continues to the stages that
+  still have work; a hard crawl failure (network abort, adapter crash) still
+  exits non-zero. The command
   exits 0 unless a requested `--fail-on` name is present; `--fail-on zero-work`
   catches a green no-op run.
 * **Recommendations** — prioritised P1 (child failure, idle gaps), P2
@@ -248,7 +254,9 @@ events; UNKNOWN propagates as `null`; no paid APIs or keys; append-only event
 log and immutable manifest per run; no LLM call and no score emitted by the
 orchestrator. Queue bookkeeping (`already_done`, `no_due`) is never counted as
 work; a zero-work run is a finding, not success (judged on `effective` for
-`crawl`, on the stage's own `count_key` items-out for every other stage). Gate
+`crawl`, on the stage's own `count_key` items-out for every other stage). A
+drained crawl records the warning and exits 0; a hard failure still exits
+non-zero. Gate
 thresholds are registry data, gate checks execute no stage in dry-run mode, and `make test`
 stays offline. A deviation from the brief is recorded in doc 05.
 

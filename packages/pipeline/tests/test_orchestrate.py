@@ -256,7 +256,12 @@ def test_crawl_happy_path_stores_snapshot_and_document(tmp_path, registry) -> No
 
 
 def test_recrawl_already_done_is_reported_as_zero_effective_work(tmp_path, registry) -> None:
-    """A second identical crawl must not be a green run that did nothing."""
+    """A second identical crawl is zero work: an honest warning, not a failure.
+
+    A drained frontier is normal. The stage must stay rc 0 so the rest of the
+    chain (plan/acquire/extract) still runs, while the summary records the
+    zero-work warning so the run can never be read as progress.
+    """
     url = "https://college.ac.in/placement.txt"
     source = FakeSource(id="fixture")
     harness = Harness(
@@ -281,9 +286,18 @@ def test_recrawl_already_done_is_reported_as_zero_effective_work(tmp_path, regis
     assert second.counts["no_due"] == 1
     assert second.counts.get("fetched", 0) == 0
     assert second.effective == 0 and second.zero_effective_work is True
-    assert second.failed is True
-    assert any(failure["stage"] == "crawl.zero_work" for failure in second.failures)
+    assert second.failed is False
+    assert second.failures == []
+    assert second.metadata["warnings"] == [
+        {
+            "outcome": "warning",
+            "reason": "zero_work",
+            "already_done": 1,
+            "no_due": 1,
+        }
+    ]
     payload = json.loads(second.as_json())
+    assert payload["ok"] is True
     assert payload["effective"] == 0 and payload["zero_effective_work"] is True
     assert frontier_rows(harness.frontier)[0].state == "done"
 

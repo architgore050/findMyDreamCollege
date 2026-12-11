@@ -209,7 +209,10 @@ gates:
       - packages/pipeline/tests/test_orchestrate.py::test_crawl_plans_queued_domain_source_before_limit_is_consumed
       - packages/pipeline/tests/test_orchestrate.py::test_crawl_marks_only_the_queued_domains_that_were_planned
       - packages/pipeline/tests/test_orchestrate.py::test_crawl_emits_cumulative_progress_for_planned_and_drained_refs
-    real_work: {count_key: fetched, min_count: 1, limit: 140}
+    # A drained frontier is a normal crawl outcome: zero effective work is a
+    # recorded warning, never a stage failure. The gate still bounds planned
+    # refs and fails a crawl whose recorded stage failed.
+    real_work: {count_key: planned, min_count: 0, limit: 140}
   plan:
     dry_run: {limit: 5}
     pytest:
