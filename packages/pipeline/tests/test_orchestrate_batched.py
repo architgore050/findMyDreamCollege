@@ -1441,3 +1441,113 @@ def test_child_raw_logs_are_captured_per_cycle(tmp_path) -> None:
     assert "status=converted" in (run_dir / "raw" / "cycle-1-child.stderr.log").read_text()
     assert (run_dir / "raw" / "cycle-2-child.stdout.log").is_file()
     assert child.kwargs and all(k["env"]["FMD_ACQUIRE_CHILD"] == "1" for k in child.kwargs)
+
+
+# ------------------------------------------------ VRAM-aware batch shrinking
+# Measured VRAM pressure shrinks the batch (halved, floor one document) and
+# retries the same work; the device is never lowered (invariant 11).
+
+
+def _probe_after_pressure(*, starved_mib: float, freed_mib: float, after_sleeps: int):
+    """A probe that is starved until ``after_sleeps`` bounded waits happened."""
+    sleeps: list[float] = []
+
+    def probe():
+        free = freed_mib if len(sleeps) >= after_sleeps else starved_mib
+        return {"vram_used_mib": 0.0, "vram_free_mib": free, "vram_total_mib": 16303.0}
+
+    return probe, sleeps
+
+
+def test_vram_pressure_shrinks_the_batch_and_retries(tmp_path) -> None:
+    """A starved window halves batch.pages (100 → 50) and retries; the retried
+    window converts on CUDA, never on CPU."""
+    registry = _registry()
+    harness = BatchedHarness(tmp_path, registry, batch_pages=100)
+    harness.add_document("https://college.ac.in/a.pdf", "a", 60)
+    harness.add_document("https://college.ac.in/b.pdf", "b", 60)
+
+    probe, sleeps = _probe_after_pressure(
+        starved_mib=500.0,
+        freed_mib=16000.0,
+        after_sleeps=13,  # one full grace (12 polls) still starved, then freed
+    )
+    harness.runner._gpu_memory_probe = probe
+    harness.runner._restart_sleep = sleeps.append
+
+    summary = harness.runner.run(limit=5)
+
+    assert summary.failed is False
+    shrinks = summary.metadata["batch_shrinks"]
+    assert [(row["from_pages"], row["to_pages"]) for row in shrinks] == [(100, 50)]
+    assert shrinks[0]["free_gib"] == pytest.approx(500.0 / 1024.0, abs=1e-3)
+    assert shrinks[0]["required_gib"] == 2.0
+    assert summary.counts["extracted"] == 2
+    assert "cpu" not in summary.metadata["converter_devices"]
+    assert summary.metadata["converter_devices"].get("cuda") == 2
+    assert any("vram_pressure" in line for line in harness.lines)
+
+
+def test_single_document_still_too_big_fails_honestly(tmp_path) -> None:
+    """At the floor (one document/window) pressure is an honest failure with
+    measured numbers; nothing converts, and no CPU path exists."""
+    registry = _registry()
+    harness = BatchedHarness(tmp_path, registry, batch_pages=100)
+    harness.add_document("https://college.ac.in/a.pdf", "a", 3)
+    harness.runner._gpu_memory_probe = lambda: {
+        "vram_used_mib": 0.0,
+        "vram_free_mib": 500.0,
+        "vram_total_mib": 16303.0,
+    }
+    harness.runner._restart_sleep = lambda _: None
+
+    summary = harness.runner.run(limit=5)
+
+    assert summary.failed is True
+    failure = next(row for row in summary.failures if "insufficient_vram" in str(row.get("reason")))
+    assert failure["free_gib"] == pytest.approx(500.0 / 1024.0, abs=1e-3)
+    assert failure["required_gib"] == 2.0
+    assert harness.t1.calls == []  # nothing converted
+    assert "convert:a" not in harness.events
+    assert harness.controller.stopped is True
+    assert "batch_shrinks" not in summary.metadata  # nothing left to shrink
+
+
+def test_mid_window_vram_short_shrinks_and_retries_in_a_fresh_child(tmp_path) -> None:
+    """A VRAM-short failure *inside* a conversion window (the reproduced
+    incident: 0.48 GiB after a prior CUDA context) is retried with a smaller
+    batch in a fresh child, not turned into a document verdict."""
+    registry = _registry()
+    harness = BatchedHarness(tmp_path, registry, batch_pages=100)
+    harness.add_document("https://college.ac.in/a.pdf", "a", 60)
+    harness.add_document("https://college.ac.in/b.pdf", "b", 60)
+
+    class StarvedOnce(PageCountT1):
+        def __init__(self, inner: PageCountT1) -> None:
+            self.inner = inner
+            self.events = inner.events
+            self.calls: list[str] = []
+            self.failed = False
+
+        def __call__(self, data: bytes) -> Any:
+            if b"b" in data and not self.failed:
+                self.failed = True
+                from fmd.acquire.errors import AcquisitionFailed
+
+                raise AcquisitionFailed(
+                    "acquisition_failed:cuda_unavailable_vram",
+                    "device 'cuda' requested but 0.48 GiB free < "
+                    "min_free_vram_gib 2; free the GPU or batch smaller",
+                )
+            return self.inner(data)
+
+    harness.runner.t1 = StarvedOnce(harness.t1)
+
+    summary = harness.runner.run(limit=5)
+
+    assert summary.failed is False
+    shrinks = summary.metadata["batch_shrinks"]
+    assert [(row["from_pages"], row["to_pages"]) for row in shrinks] == [(100, 50)]
+    assert "cuda_unavailable_vram" in str(shrinks[0]["reason"])
+    assert summary.counts["extracted"] == 2
+    assert "cpu" not in summary.metadata["converter_devices"]
