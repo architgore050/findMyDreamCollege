@@ -59,11 +59,13 @@ from fmd.orchestrate.acquire import AcquisitionStage
 from fmd.orchestrate.extract import DEFAULT_TOOL_VERSION, Extractor
 from fmd.orchestrate.gpu_phases import (  # noqa: F401 — re-exported (tests import from here)
     SCRIPTED,
+    InsufficientVramError,
     PhaseWindow,
     ResourcePhaseManager,
     ScriptServerController,
     ServerControlError,
     ServerController,
+    is_vram_short_reason,
     pin_device_env,
     reject_server_control_off,
     resolve_controller,
@@ -673,9 +675,42 @@ class BatchedRunner:
             )
             while remaining and not stop.is_set():
                 cycle_index += 1
-                cycle_summary = self._run_cycle(
-                    cycle_index, remaining, stage, stop, summary=summary
-                )
+                # The configured batch.pages is the ceiling; under measured
+                # VRAM pressure this cycle retries with fewer pages/documents
+                # (halved, floor one document), never on another device.
+                budget = self.batch_pages
+                queue_before = list(remaining)
+                attempt = 0
+                while True:
+                    attempt += 1
+                    cycle_summary = self._run_cycle(
+                        cycle_index,
+                        remaining,
+                        stage,
+                        stop,
+                        summary=summary,
+                        page_budget=budget,
+                        attempt=attempt,
+                        can_shrink=budget > 1,
+                    )
+                    retry = cycle_summary.metadata.get("vram_retry")
+                    if not isinstance(retry, dict):
+                        break
+                    shrunk = max(1, budget // 2)
+                    if shrunk >= budget:  # defensive: one page is the floor
+                        break
+                    self._record_vram_shrink(
+                        summary,
+                        cycle=cycle_index,
+                        attempt=attempt,
+                        from_pages=budget,
+                        to_pages=shrunk,
+                        detail=retry,
+                    )
+                    budget = shrunk
+                    # Retry the same work: parses written by the aborted attempt
+                    # are cached, so the smaller window sees them as cache hits.
+                    remaining[:] = queue_before
                 _merge(summary, cycle_summary)
                 for device, count in (
                     cycle_summary.metadata.get("converter_devices") or {}
@@ -854,6 +889,75 @@ class BatchedRunner:
         ]
         buffer.submit(shas[: self.prefetch_depth])
 
+    def _record_vram_shrink(
+        self,
+        summary: RunSummary,
+        *,
+        cycle: int,
+        attempt: int,
+        from_pages: int,
+        to_pages: int,
+        detail: dict[str, Any],
+    ) -> None:
+        """Record one measured shrink: halve the batch, never change device.
+
+        The record (cycle, attempt, before/after pages, measured free and
+        required GiB) lands on the run summary so the decision is auditable
+        from the ledger alone, and one line makes it visible in the run log.
+        """
+        record = {
+            "cycle": cycle,
+            "attempt": attempt,
+            "from_pages": from_pages,
+            "to_pages": to_pages,
+            "scope_documents": detail.get("scope_documents"),
+            "free_gib": detail.get("free_gib"),
+            "required_gib": detail.get("required_gib"),
+            "waited_s": detail.get("waited_s"),
+            "reason": detail.get("reason"),
+        }
+        summary.metadata.setdefault("batch_shrinks", []).append(record)
+        metrics_emit(
+            "extract_batched",
+            "vram_shrink",
+            status="ok",
+            batch_pages_from=from_pages,
+            batch_pages_to=to_pages,
+            free_gib=record["free_gib"],
+            required_gib=record["required_gib"],
+        )
+        self.line_sink(
+            f"[batch] vram_pressure cycle={cycle} attempt={attempt} "
+            f"batch_pages={from_pages}->{to_pages} "
+            f"free_gib={record['free_gib']} required_gib={record['required_gib']} "
+            f"reason={record['reason']}"
+        )
+
+    @staticmethod
+    def _vram_short_from_rows(rows: Any, current: dict[str, Any] | None) -> dict[str, Any] | None:
+        """The first VRAM-short failure among outcome rows, else ``current``.
+
+        Reads the same stable reasons the window and the OCR preflight emit
+        (prefixed or bare), so a mid-window shortfall is retried smaller
+        instead of being mistaken for a document verdict.
+        """
+        if current is not None:
+            return current
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            reason = row.get("reason")
+            if reason and is_vram_short_reason(reason):
+                return {
+                    "reason": str(reason),
+                    "detail": row.get("detail"),
+                    "free_gib": row.get("free_gib"),
+                    "required_gib": row.get("required_gib"),
+                    "snapshot_id": row.get("snapshot_id"),
+                    "document_id": row.get("document_id"),
+                }
+        return None
+
     def _run_cycle(
         self,
         cycle_index: int,
@@ -862,6 +966,9 @@ class BatchedRunner:
         stop: threading.Event,
         *,
         summary: RunSummary,
+        page_budget: int | None = None,
+        attempt: int = 1,
+        can_shrink: bool = False,
     ) -> RunSummary:
         """One cycle: stop → acquire a page-batch → start → extract from cache.
 
@@ -907,6 +1014,12 @@ class BatchedRunner:
         cache_hit_ids: set[int] = set()
         converted_ids: set[int] = set()
         converter_devices: dict[str, int] = {}
+        #: This attempt's page ceiling: the configured batch.pages, halved by
+        #: the caller on each measured VRAM shortfall (never a static cap).
+        budget = max(int(page_budget if page_budget is not None else self.batch_pages), 1)
+        #: Set when this attempt could not get enough VRAM: the caller retries
+        #: with a smaller budget, or the cycle fails honestly when it cannot.
+        vram_short: dict[str, Any] | None = None
         # Plan the batch before any window: the plan reads cached page counts
         # only, and the CUDA decision below must be made *before* the text model
         # is stopped. Boundary rule: known/cache-hit documents consume pages in
@@ -917,11 +1030,11 @@ class BatchedRunner:
         to_convert: list[Any] = []
         planned_pages = 0
         for item in remaining:
-            if planned_pages >= self.batch_pages:
+            if planned_pages >= budget:
                 break
             known = self._pages_for(item.snapshot.sha256)
             if known is not None:
-                if planned_pages > 0 and planned_pages + int(known) > self.batch_pages:
+                if planned_pages > 0 and planned_pages + int(known) > budget:
                     break
                 planned.append((item, int(known)))
                 planned_pages += int(known)
@@ -929,6 +1042,11 @@ class BatchedRunner:
                 planned.append((item, None))
                 to_convert.append(item.snapshot)
         open_window, window_reason = self._window_decision(to_convert)
+        # Shrinking is only work reduction when the conversion scope holds
+        # more than one document: a single document runs in full (never
+        # truncated), so a smaller page budget cannot make it fit. At that
+        # floor VRAM pressure is an honest failure (invariant 11).
+        shrinkable = can_shrink and len(to_convert) > 1
         cycle.metadata["gpu_window"] = {
             "opened": open_window,
             "reason": window_reason,
@@ -952,6 +1070,10 @@ class BatchedRunner:
                 # The converter follows the window-resolved device, never the
                 # raw request (auto/cuda:N would otherwise bypass the preflight).
                 stage.device = window.device
+                if window.vram_wait_s:
+                    cycle.metadata.setdefault("gpu_window", {})["vram_wait_s"] = round(
+                        window.vram_wait_s, 3
+                    )
                 use_child = window.device.startswith("cuda") and self.child_base_argv
                 inline_stage = stage if open_window else self._acquisition_stage(device="cpu")
 
@@ -966,7 +1088,7 @@ class BatchedRunner:
                         "--snapshot-ids",
                         ",".join(str(snapshot.id) for snapshot in to_convert),
                         "--pages",
-                        str(self.batch_pages),
+                        str(budget),
                     ]
                     payload = Orchestrator._acquire_via_child(
                         summary=cycle,
@@ -978,13 +1100,24 @@ class BatchedRunner:
                         line_sink=None,
                         extra_args=extra,
                         run_dir=self.run_dir,
-                        # One file pair per cycle: a later cycle never
-                        # overwrites an earlier cycle's captured child logs.
-                        raw_prefix=f"cycle-{cycle_index}-",
+                        # One file pair per attempt: a retry never overwrites the
+                        # captured logs of the attempt that hit VRAM pressure.
+                        raw_prefix=(
+                            f"cycle-{cycle_index}-"
+                            if attempt <= 1
+                            else f"cycle-{cycle_index}-retry-{attempt}-"
+                        ),
                     )
-                    if payload is None or payload.get("ok") is False or cycle.failed:
+                    vram_short = self._vram_short_from_rows(
+                        (payload or {}).get("outcomes", []), vram_short
+                    )
+                    if (
+                        payload is None or payload.get("ok") is False or cycle.failed
+                    ) and vram_short is None:
                         # Never continue as if the batch converted: a failed
-                        # child is an honest cycle failure (abort below).
+                        # child is an honest cycle failure (abort below) —
+                        # unless the card was short, in which case the cycle
+                        # retries smaller instead (never on CPU).
                         abort = "child_conversion_failed"
                         cycle.fail("acquire", abort, cycle=cycle_index)
                         cycle.metadata["abort"] = True
@@ -1006,7 +1139,7 @@ class BatchedRunner:
                 # Child path only: the in-process path below consumes the same
                 # planned prefix itself.
                 for item, known in planned:
-                    if not use_child or total_pages >= self.batch_pages:
+                    if not use_child or total_pages >= budget:
                         break
                     if known is not None:
                         remaining.pop(0)
@@ -1049,7 +1182,7 @@ class BatchedRunner:
                     # exactly that prefix: a known-size document that would
                     # cross is never started.
                     for item, known in planned:
-                        if stop.is_set() or total_pages >= self.batch_pages:
+                        if stop.is_set() or total_pages >= budget:
                             break
                         if known is not None:
                             remaining.pop(0)
@@ -1089,6 +1222,11 @@ class BatchedRunner:
                             converter_devices[str(device)] = (
                                 converter_devices.get(str(device), 0) + 1
                             )
+                # One detection point for both routes: the child's adopted
+                # outcomes and the in-process stage's rows carry the same
+                # stable reasons. A VRAM shortfall here means "the card ran
+                # out mid-window", never "the document is bad".
+                vram_short = self._vram_short_from_rows(cycle.outcomes, vram_short)
                 conversion_seconds = time.perf_counter() - conversion_started
             if not open_window and abort is None:
                 escalated = sorted(
@@ -1114,7 +1252,7 @@ class BatchedRunner:
             #    payload that failed verification is recorded missing_parse_cache
             #    rather than silently re-converted inline; default True lets a
             #    missing parse convert inline).
-            if acquired and not stop.is_set() and abort is None:
+            if acquired and not stop.is_set() and abort is None and vram_short is None:
                 extractor = self._extractor(allow_convert=self._allow_convert)
                 snapshots = [item.snapshot for item in acquired]
                 # The acquire counters were already recorded by the window (or
@@ -1131,16 +1269,26 @@ class BatchedRunner:
                 )
                 if count_unplanned:
                     self._corpus_counted = True
+        except InsufficientVramError as exc:
+            # The window could not open: the card stayed below the converter
+            # floor after the bounded wait. Retry smaller, or fail honestly.
+            vram_short = exc.as_dict()
         except ServerControlError as exc:
             abort = f"server_control_failed: {exc}"
             cycle.fail("server_control", str(exc), cycle=cycle_index)
             cycle.metadata["abort"] = True
             cycle.metadata["abort_reason"] = abort
         except AcquisitionFailed as exc:
-            abort = f"acquisition_failed: {getattr(exc, 'reason', None) or exc}"
-            cycle.fail("acquire", abort, cycle=cycle_index)
-            cycle.metadata["abort"] = True
-            cycle.metadata["abort_reason"] = abort
+            reason = str(getattr(exc, "reason", None) or exc)
+            if is_vram_short_reason(reason) and shrinkable:
+                # A starved card is not a document verdict: retry the cycle
+                # with fewer pages/documents, never on another device.
+                vram_short = {"reason": reason, "detail": str(exc)}
+            else:
+                abort = f"acquisition_failed: {reason}"
+                cycle.fail("acquire", abort, cycle=cycle_index)
+                cycle.metadata["abort"] = True
+                cycle.metadata["abort_reason"] = abort
         finally:
             # A window-owning cycle stops the server on every exit path unless
             # explicitly kept: a start failure, a conversion abort, an LLM
@@ -1152,6 +1300,28 @@ class BatchedRunner:
                     controller.stop()
                 except Exception as exc:
                     cycle.fail("server_control", f"stop after cycle failed: {exc}")
+        if vram_short is not None and abort is None:
+            # Measured VRAM pressure. With room to shrink, hand the cycle back
+            # to the caller for a smaller retry; at the floor (one document/
+            # window) fail honestly with the measured numbers. There is no
+            # CPU branch here on purpose (invariant 11).
+            if shrinkable:
+                cycle.metadata["vram_retry"] = {**vram_short, "scope_documents": len(to_convert)}
+            else:
+                detail = str(vram_short.get("detail") or vram_short.get("reason") or "")
+                abort = f"insufficient_vram: {detail}" if detail else "insufficient_vram"
+                cycle.fail(
+                    "acquire",
+                    abort,
+                    cycle=cycle_index,
+                    **{
+                        key: vram_short[key]
+                        for key in ("free_gib", "required_gib", "waited_s", "snapshot_id")
+                        if vram_short.get(key) is not None
+                    },
+                )
+                cycle.metadata["abort"] = True
+                cycle.metadata["abort_reason"] = abort
         seconds = time.perf_counter() - started
         selected_count = remaining_before - len(remaining)
         converted_pages = sum(acquired_pages.get(sid, 0) for sid in converted_ids)
@@ -1186,7 +1356,11 @@ class BatchedRunner:
             pages=line_pages,
             cache_hits=len(cache_hit_ids),
             duration_ms=int(seconds * 1000),
-            status="interrupted" if stop.is_set() else ("aborted" if abort else "ok"),
+            status=(
+                "interrupted"
+                if stop.is_set()
+                else ("aborted" if abort else ("vram_retry" if vram_short is not None else "ok"))
+            ),
         )
         cycle.metadata["abort"] = cycle.metadata.get("abort", False)
         if stop.is_set():

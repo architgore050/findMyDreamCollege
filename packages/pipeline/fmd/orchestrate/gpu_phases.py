@@ -86,6 +86,56 @@ class ServerControlError(RuntimeError):
     """A stop/start/readiness operation failed; the phase aborts, server stopped."""
 
 
+class InsufficientVramError(ServerControlError):
+    """Free VRAM stayed below the converter floor after the bounded wait.
+
+    Carries the measured numbers so the caller can decide to shrink the batch
+    (fewer pages/documents) and retry; when it cannot shrink further the
+    error is the honest failure (invariant 11: never a CPU body).
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        free_gib: float | None = None,
+        required_gib: float | None = None,
+        waited_s: float = 0.0,
+    ) -> None:
+        super().__init__(message)
+        self.free_gib = free_gib
+        self.required_gib = required_gib
+        self.waited_s = waited_s
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "free_gib": self.free_gib,
+            "required_gib": self.required_gib,
+            "waited_s": round(self.waited_s, 3),
+            "reason": str(self),
+        }
+
+
+#: Stable acquisition failure reasons that mean "the card was short", not
+#: "the document is bad": the caller may shrink the batch and retry, never
+#: switch device (invariant 11).
+VRAM_SHORT_REASONS = frozenset(
+    {"cuda_unavailable_vram", "insufficient_gpu_memory", "docling_cuda_oom"}
+)
+#: Prefixes a failure reason may carry before the stable code.
+_REASON_PREFIXES = ("acquisition_failed:", "tier_unavailable:")
+
+
+def is_vram_short_reason(reason: Any) -> bool:
+    """Does ``reason`` (prefixed or bare) name a VRAM-short failure?"""
+    code = str(reason or "").strip()
+    for prefix in _REASON_PREFIXES:
+        if code.startswith(prefix):
+            code = code[len(prefix) :]
+            break
+    return code.split(":", 1)[0].strip() in VRAM_SHORT_REASONS
+
+
 class ServerController(Protocol):
     """The seam the phase manager drives. Tests inject a fake.
 
@@ -305,6 +355,8 @@ class PhaseWindow:
     stop_s: float | None = None
     start_s: float | None = None
     wait_ready_s: float | None = None
+    #: Bounded wait for the converter floor after the server stop (seconds).
+    vram_wait_s: float = 0.0
     error: str | None = None
     # Post-CUDA restart telemetry: attempts used, VRAM grace waited, retry
     # delays waited, and the last reason (no document text ever goes here).
@@ -326,6 +378,7 @@ class PhaseWindow:
             "stop_s": self.stop_s,
             "start_s": self.start_s,
             "wait_ready_s": self.wait_ready_s,
+            "vram_wait_s": round(self.vram_wait_s, 3),
             "error": self.error,
             "restart_attempts": self.restart_attempts,
             "restart_wait_s": self.restart_wait_s,
@@ -496,23 +549,33 @@ class ResourcePhaseManager:
 
     @staticmethod
     def _configured_min_vram(registry: Any) -> float:
-        """T1's own CUDA floor from the registry, when one is configured."""
+        """The strictest CUDA floor among the GPU backends, when configured.
+
+        Any tier may run inside a window (T1 Docling, T2 in-process RapidOCR,
+        T2b PaddleOCR), so the window must guarantee the largest floor, not
+        just T1's: a 1.0 GiB T1 floor let a window open at 1.2 GiB and the T2
+        OCR preflight then failed at 0.48 GiB. Every declared value is
+        validated; a bad one is a hard error, never silently skipped.
+        """
         backends = getattr(getattr(registry, "acquire", None), "backends", None) or {}
-        spec = backends.get("T1")
-        raw = getattr(spec, "min_free_vram_gib", None)
-        if raw is None:
-            return DEFAULT_MIN_FREE_VRAM_GIB
-        try:
-            value = float(raw)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(
-                f"acquire.yaml: backends.T1.min_free_vram_gib must be a number, got {raw!r}"
-            ) from exc
-        if value <= 0:
-            raise ValueError(
-                f"acquire.yaml: backends.T1.min_free_vram_gib must be > 0, got {value:g}"
-            )
-        return value
+        floors: list[float] = []
+        for tier in ("T1", "T2", "T2b"):
+            spec = backends.get(tier)
+            raw = getattr(spec, "min_free_vram_gib", None)
+            if raw is None:
+                continue
+            try:
+                value = float(raw)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"acquire.yaml: backends.{tier}.min_free_vram_gib must be a number, got {raw!r}"
+                ) from exc
+            if value <= 0:
+                raise ValueError(
+                    f"acquire.yaml: backends.{tier}.min_free_vram_gib must be > 0, got {value:g}"
+                )
+            floors.append(value)
+        return max(floors) if floors else DEFAULT_MIN_FREE_VRAM_GIB
 
     @staticmethod
     def _release_gpu_cache() -> None:
@@ -552,20 +615,18 @@ class ResourcePhaseManager:
         free = memory.get("vram_free_mib")
         return float(free) / 1024.0 if free is not None else None
 
-    def _await_server_vram(self) -> tuple[float, str | None]:
-        """Bounded grace wait for the text model's own VRAM requirement.
+    def _await_vram(self, required: float) -> tuple[float, float | None]:
+        """Bounded wait until ``required`` GiB are free; returns (waited, free).
 
-        Docling's CUDA context may still own VRAM a few seconds after the
-        window closes; starting llama-server then fails with cudaMalloc OOM.
-        Poll the injected probe (nvidia-smi in production) at most
+        Polls the injected probe (nvidia-smi in production) at most
         ``restart_grace_s / restart_probe_interval_s`` times. An unprobeable
-        card is advisory — it never blocks the start; the readiness poll still
-        decides the outcome. Returns ``(seconds_waited, reason)``.
+        card returns at once: the caller decides what that means (advisory for
+        a restart, a hard error for a CUDA window). Never unbounded: a card
+        that never frees costs exactly one configured grace.
         """
-        required = max(self.min_free_vram_gib, self.server_min_free_vram_gib)
         free = self._free_vram_gib()
         if free is None or free >= required:
-            return 0.0, None
+            return 0.0, free
         interval = self.restart_probe_interval_s
         polls = max(1, math.ceil(self.restart_grace_s / interval))
         waited = 0.0
@@ -578,6 +639,23 @@ class ResourcePhaseManager:
             free = self._free_vram_gib()
             if free is None or free >= required:
                 break
+        return waited, free
+
+    def _await_server_vram(self) -> tuple[float, str | None]:
+        """Bounded grace wait for the text model's own VRAM requirement.
+
+        Docling's CUDA context may still own VRAM a few seconds after the
+        window closes; starting llama-server then fails with cudaMalloc OOM.
+        Poll the injected probe at most ``restart_grace_s /
+        restart_probe_interval_s`` times. An unprobeable card is advisory — it
+        never blocks the start; the readiness poll still decides the outcome.
+        Returns ``(seconds_waited, reason)``.
+        """
+        required = max(self.min_free_vram_gib, self.server_min_free_vram_gib)
+        waited, free = self._await_vram(required)
+        if waited == 0.0:
+            # Nothing waited: no grace event to report (same as before).
+            return 0.0, None
         detail = (
             f"{free:.2f}/{required:.2f}GiB after {waited:g}s"
             if free is not None
@@ -697,19 +775,31 @@ class ResourcePhaseManager:
         window.stop_s = time.perf_counter() - started
         window.stopped_server = True
         window.control = SCRIPTED
-        # The stop was the whole point: probe with the card now free. A card
-        # that is still starved is a hard failure (invariant 11) instead of
-        # OOM-ing Docling after it loads weights - and never a CPU body.
-        free = self._free_vram_gib()
+        # The stop was the whole point: wait (bounded) for the released VRAM,
+        # then probe. With a resident 26B the card always looks starved before
+        # the stop; after it, the driver may still be draining the process, so
+        # an immediate probe can read a transient sliver (0.48 GiB measured)
+        # and hard-fail a document that a few seconds of wait would have let
+        # run. A card that is still starved after the grace is a hard failure
+        # (invariant 11) instead of OOM-ing the converter - and never a CPU
+        # body. The caller may shrink the batch and retry (InsufficientVramError).
+        waited, free = self._await_vram(self.min_free_vram_gib)
+        window.vram_wait_s = waited
         if free is not None and free < self.min_free_vram_gib:
             window.error = (
                 f"insufficient_gpu_memory: {free:.2f} GiB free after stopping the "
-                f"server, below the {self.min_free_vram_gib:.2f} GiB converter floor; "
+                f"server and waiting {waited:g}s, below the "
+                f"{self.min_free_vram_gib:.2f} GiB converter floor; "
                 "the model server was left stopped"
             )
             window.reason = window.error
             rec.update(window.as_dict())
-            raise ServerControlError(window.error)
+            raise InsufficientVramError(
+                window.error,
+                free_gib=free,
+                required_gib=self.min_free_vram_gib,
+                waited_s=waited,
+            )
         rec.update(window.as_dict())
         return window
 
@@ -853,6 +943,7 @@ __all__ = [
     "DEFAULT_RESTART_RETRY_DELAY_S",
     "DEFAULT_SERVER_MIN_FREE_VRAM_GIB",
     "DEVICE_ENV",
+    "InsufficientVramError",
     "OCR_DEVICE_ENV",
     "PhaseWindow",
     "ResourcePhaseManager",
@@ -860,6 +951,8 @@ __all__ = [
     "ScriptServerController",
     "ServerControlError",
     "ServerController",
+    "VRAM_SHORT_REASONS",
+    "is_vram_short_reason",
     "local_base_url",
     "pin_device_env",
     "reject_server_control_off",

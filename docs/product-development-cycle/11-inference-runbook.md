@@ -1326,6 +1326,20 @@ lifecycle is now a reusable phase manager, and the phases are **automatic**:
   and the reason are recorded on the phase record and as a
   `gpu_restart_retry` compute-metric record (counts/seconds only — no user
   data). Runs stay autonomous: no manual stop/start when a restart is late.
+  **VRAM-aware batch windows (2026-12-11):** the window floor is the
+  strictest `min_free_vram_gib` among the GPU backends (T1 1.0, T2 OCR 2.0
+  ⇒ 2.0), not just T1's: a 1.0 floor let a window open at 1.2 GiB and the
+  OCR preflight then failed the document at 0.48 GiB. After the stop the
+  manager now waits (bounded by the same `restart_grace_s` /
+  `restart_probe_interval_s`) for that floor before taking the verdict, so a
+  driver still draining the stopped server is not mistaken for a starved
+  card. If the card is still short, the batched runner halves `batch.pages`
+  (100 → 50 → … → one document/window), retries the same work in a fresh
+  window/child, and records every shrink in `summary.metadata.batch_shrinks`
+  (+ a `vram_shrink` metric and a `[batch] vram_pressure` log line). Only when
+  a single document/window still cannot fit does the cycle fail honestly with
+  the measured numbers (invariant 11). There is no CPU branch anywhere in
+  that path.
 * **`fmd acquire --phased`** — default on (`acquire.yaml:batch.phased_acquire`):
   the conversion pass runs inside an automatic stop-convert-restart window
   (still **zero LLM calls**), and the summary records

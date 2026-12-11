@@ -205,6 +205,39 @@ def test_sufficient_vram_keeps_cuda() -> None:
         assert window.control == SCRIPTED
 
 
+def test_window_waits_for_released_vram_then_opens() -> None:
+    """The stop is followed by a bounded wait: a transient sliver (the driver
+    still draining the stopped server, measured 0.48 GiB) is not a verdict."""
+    sleeps: list[float] = []
+
+    def probe():
+        free = 500.0 if not sleeps else 4000.0
+        return {"vram_used_mib": 0.0, "vram_free_mib": free, "vram_total_mib": 16303.0}
+
+    manager = ResourcePhaseManager(
+        controller=FakeController(events=[]),
+        device="cuda",
+        gpu_memory_probe=probe,
+        min_free_vram_gib=1.0,
+        server_min_free_vram_gib=1.0,
+        restart_probe_interval_s=5.0,
+        restart_grace_s=60.0,
+        sleep_fn=sleeps.append,
+    )
+    with manager.acquire_phase(device="cuda") as window:
+        assert window.device == "cuda"
+    assert sleeps == [5.0]  # one probe interval, then the card was free
+    assert window.vram_wait_s == 5.0
+
+
+def test_window_floor_is_the_strictest_gpu_backend() -> None:
+    """T2's OCR floor governs the window, not just T1's: opening at 1.2 GiB
+    would fail the OCR preflight at 0.48 GiB (the reproduced incident)."""
+    manager = ResourcePhaseManager(controller=FakeController(events=[]), registry=_registry())
+    # config/acquire.yaml: T1 1.0 GiB, T2 2.0 GiB -> the window guarantees 2.0.
+    assert manager.min_free_vram_gib == 2.0
+
+
 def test_auto_resolves_by_probe() -> None:
     manager = ResourcePhaseManager(
         controller=FakeController(events=[]),
