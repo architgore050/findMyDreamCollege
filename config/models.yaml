@@ -356,6 +356,27 @@ chunking:
                               # the tail without re-extracting the windows
                               # already done. Must stay small enough that
                               # window_count * max_tokens fits the budget.
+  window:
+    # How windows are planned:
+    #   fixed      - W4 behaviour: step a character budget, overlap every cut.
+    #   structural - pack whole outline sections and table blocks (header and
+    #                caption together); cut at section starts; overlap only
+    #                inside a single section larger than the budget, so a long
+    #                document reads wider context instead of re-reading the
+    #                same text. Every window stays a verbatim slice.
+    strategy: fixed
+    # Hard guard on one window body (overlap included). Unset = the budget
+    # derived from the sizing rule above. Lower it to shrink calls; a table
+    # larger than the guard is split at row boundaries and the split is
+    # recorded (chunking.split_structures), never silent.
+    # max_window_chars: 200000
+  dedupe:
+    # Near-duplicate threshold for claim dedupe across overlapping windows and
+    # against a prior run. 1.0 = exact keys only. Below 1.0 a claim also merges
+    # when it shares the predicate and the row/section location and its
+    # normalised value is at least this similar. Claim dedupe only: span
+    # resolution and publication matching stay verbatim and are unaffected.
+    similarity: 0.95
   # context_tokens is unset: it defaults to the routed profile's own
   # context_tokens (bulk_extract: 65536, the served -c). Set it here only to
   # budget BELOW the served ceiling; setting it above is a misconfiguration

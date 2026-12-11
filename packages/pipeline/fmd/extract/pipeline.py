@@ -46,6 +46,7 @@ from fmd.extract.chunking import (
     is_context_overflow,
     known_claim_keys,
     plan_windows,
+    table_spans,
     to_absolute_offsets,
 )
 from fmd.extract.pdf import (
@@ -447,14 +448,19 @@ class ExtractPipeline:
             min_window_chars=config.min_window_chars,
             page_map=doc.page_map,
             section_starts=_outline_starts(doc),
+            strategy=config.window_strategy,
+            max_window_chars=config.max_window_chars,
+            protected_spans=table_spans(doc.text, doc.tables, doc.page_map),
         )
         logger.info(
-            "snapshot %s: chunking %s chars into %s window(s) (~%s chars each, overlap %s)",
+            "snapshot %s: chunking %s chars into %s window(s) (~%s chars each, "
+            "overlap %s, strategy %s)",
             snapshot.id,
             plan.total_chars,
             plan.window_count,
             plan.window_chars,
             plan.overlap_chars,
+            plan.strategy,
         )
         rejections: list[Rejection] = []
         rewrites: list[SpanRewrite] = []
@@ -576,9 +582,11 @@ class ExtractPipeline:
             )
             collected.extend(window_claims)
 
-        deduped, dropped_in_run = dedupe_claims(collected)
+        deduped, dropped_in_run = dedupe_claims(collected, similarity=config.dedupe_similarity)
         if resume is not None:
-            kept, dropped_prior = filter_known_claims(deduped, resume.known)
+            kept, dropped_prior = filter_known_claims(
+                deduped, resume.known, similarity=config.dedupe_similarity
+            )
         else:
             kept, dropped_prior = deduped, 0
 
@@ -603,11 +611,18 @@ class ExtractPipeline:
                 "overlap_chars": config.overlap_chars,
                 "min_window_chars": config.min_window_chars,
                 "max_windows_per_document": config.max_windows_per_document,
+                "window_strategy": config.window_strategy,
+                "max_window_chars": config.max_window_chars,
+                "dedupe_similarity": config.dedupe_similarity,
             },
             "estimated_single_pass_tokens": estimate_input_tokens(
                 prompt.text, user_message(doc.text), chars_per_token=config.chars_per_token
             ),
             "window_count": plan.window_count,
+            "strategy": plan.strategy,
+            "structural_cuts": plan.structural_cuts,
+            "protected_spans": plan.protected_spans,
+            "split_structures": plan.split_structures,
             "total_chars": plan.total_chars,
             "truncated": plan.truncated,
             "budget_exhausted": plan.truncated,
