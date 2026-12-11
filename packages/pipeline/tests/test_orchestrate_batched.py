@@ -375,7 +375,9 @@ def test_batched_route_resolves_deferrals_before_the_queue(tmp_path) -> None:
 
     registry = _registry()
     harness = BatchedHarness(tmp_path, registry, batch_pages=100)
-    body = b"Placement report 2026\nPlacement rate: 80%\n"
+    # MLT-relevant text: the relevance gate abstains on an unrelated document,
+    # and this test is about the deferral being resolved, not about relevance.
+    body = b"Placement report 2026\nMedical Laboratory Technology\nPlacement rate: 80%\n"
     digest = harness.store.put(body)
     document = harness.documents.upsert(
         DocumentUpsert(

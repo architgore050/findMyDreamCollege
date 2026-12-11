@@ -40,7 +40,7 @@ profiles:
   # What config/models.yaml resolves today (2026-12-09). A reference point, not a
   # recommendation: it is the "current" side of every ablation.
   baseline:
-    description: "registry defaults: local Gemma extract/verify, gemini nlp, CPU bge-m3 embed"
+    description: "registry defaults: local Gemma extract/verify, gemini nlp, in-process bge-m3 embed (CUDA)"
     roles:
       extract:
         provider: local
@@ -58,7 +58,7 @@ profiles:
         revision: served-alias
         prompt_version: none
       embed:
-        provider: cpu
+        provider: sentence_transformers
         model: BAAI/bge-m3
         revision: main
         prompt_version: none
