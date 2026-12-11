@@ -159,7 +159,7 @@ def test_mock_pipeline_persists_validated_claims_from_recorded_fixture(
     extraction = extractions.rows[0]
     assert extraction.snapshot_id == 1
     assert extraction.tool == "fmd.extract"
-    assert extraction.prompt_version == "placement_report@v3"
+    assert extraction.prompt_version == "placement_report@v4"
     assert extraction.model == registry.models.profiles["bulk_extract"].model
     assert extraction.structure["tier"] == "T0"
     assert extraction.structure["family"] == "placement_report"
@@ -319,6 +319,50 @@ def test_quote_not_in_source_drops_the_field_and_records_a_rejection(
     failed = next(item for item in outcomes if item["field"] == "placed_count")
     assert failed["outcome"] == "unresolved"
     assert failed["char_start"] is None
+
+
+def test_pipeline_persists_structured_abstain_flags_in_structure_json(
+    tmp_path: Path, registry
+) -> None:
+    text = "Eligible students: 120\n"
+    store = SnapshotStore(tmp_path)
+    digest = store.put(text.encode("utf-8"))
+    payload = {
+        "cohort_year": {
+            **_field(None),
+            "abstain": {
+                "reason_code": "not_in_source",
+                "reason_text": "no batch year printed",
+                "pages_examined": [1],
+            },
+        },
+        "eligible_count": _field("Eligible students: 120", 0.95),
+        "placed_count": {
+            **_field(None),
+            "abstain": {"reason_code": "not_visible", "reason_text": "table cut off"},
+        },
+        "placement_rate": _field(None),
+        "median_salary": _field(None),
+        "highest_package": _field(None),
+        "internship_counted_as_employment": _field(None),
+        "outcome_basis": _field(None),
+    }
+    pipeline, extractions, _claims = _pipeline(
+        tmp_path, registry, StubRouter(registry.models, payload), digest
+    )
+
+    pipeline.run(ExtractTarget(snapshot_id=1, entity_id=7, family="placement_report"))
+
+    structure = extractions.rows[0].structure
+    assert structure["flags_by_reason"] == {"not_in_source": 1, "not_visible": 1}
+    flags = {item["field"]: item for item in structure["flags"]}
+    assert flags["cohort_year"]["reason_code"] == "not_in_source"
+    assert flags["cohort_year"]["pages_examined"] == [1]
+    assert flags["placed_count"]["reason_code"] == "not_visible"
+    # The flag rides beside the UNKNOWN outcome, it does not replace it.
+    outcomes = {item["field"]: item for item in structure["outcomes"]}
+    assert outcomes["cohort_year"]["outcome"] == "abstained"
+    assert outcomes["cohort_year"]["abstain"]["field"] == "cohort_year"
 
 
 def test_pipeline_records_a_guard_rejection_for_the_review_console(
@@ -1037,3 +1081,42 @@ def test_orchestrator_counts_value_level_unknown(tmp_path, registry) -> None:
     assert entry["outcome"] == "extracted"
     assert entry["unknown"] == 2
     assert summary.counts["unknown"] == 2
+
+
+def test_orchestrator_aggregates_abstain_flags_by_reason(tmp_path, registry) -> None:
+    """Structured abstain reasons are counted per document and per run."""
+    from fmd.extract.validate import FieldOutcome
+
+    result = ExtractResult(
+        target=ExtractTarget(snapshot_id=1, entity_id=7, family="placement_report"),
+        extraction_id=5,
+        claims=[],
+        outcomes=[
+            FieldOutcome(
+                field="a",
+                predicate="p",
+                outcome="abstained",
+                abstain={"field": "a", "reason_code": "not_in_source", "reason_text": "no"},
+            ),
+            FieldOutcome(
+                field="b",
+                predicate="p",
+                outcome="abstained",
+                abstain={"field": "b", "reason_code": "not_visible", "reason_text": "ocr"},
+            ),
+            FieldOutcome(field="c", predicate="p", outcome="abstained"),  # legacy silent null
+        ],
+    )
+    extractor = _orchestrator(tmp_path, registry, StubChunkPipeline(result=result))
+
+    summary = _run_summary()
+    extractor.run(summary=summary)
+
+    entry = summary.outcomes[0]
+    assert entry["flags_by_reason"] == {"not_in_source": 1, "not_visible": 1}
+    assert entry["abstain_unflagged"] == 1
+    assert summary.counts["abstain_reason:not_in_source"] == 1
+    assert summary.counts["abstain_reason:not_visible"] == 1
+    assert summary.counts["abstain_unflagged"] == 1
+    # The flag refines UNKNOWN; it never replaces the value-level count.
+    assert summary.counts["unknown"] == 3

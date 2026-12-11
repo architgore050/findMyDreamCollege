@@ -360,6 +360,8 @@ class ExtractPipeline:
                     "rewrites": [item.as_dict() for item in validation.rewrites],
                     "outcomes": [item.as_dict() for item in validation.outcomes],
                     "outcome_counts": validation.outcome_counts(),
+                    "flags": validation.flags(),
+                    "flags_by_reason": validation.flags_by_reason(),
                     "adjudications": adjudications,
                     "sections": _outline_structure(doc),
                 },
@@ -460,6 +462,7 @@ class ExtractPipeline:
         structure_rejections: list[dict[str, Any]] = []
         structure_rewrites: list[dict[str, Any]] = []
         structure_outcomes: list[dict[str, Any]] = []
+        structure_flags: list[dict[str, Any]] = []
         adjudications: list[dict[str, Any]] = []
         window_rows: list[dict[str, Any]] = []
         collected: list[ClaimCreate] = []
@@ -557,9 +560,12 @@ class ExtractPipeline:
                     char_end=(
                         item.char_end + window.char_start if item.char_end is not None else None
                     ),
+                    window=window.index,
                 )
                 outcomes.append(absolute)
                 structure_outcomes.append({**absolute.as_dict(), "window": window.index})
+                if absolute.abstain is not None:
+                    structure_flags.append({**absolute.abstain, "window": window.index})
             row.update(
                 status="ok",
                 code=None,
@@ -633,6 +639,8 @@ class ExtractPipeline:
                     "rewrites": structure_rewrites,
                     "outcomes": structure_outcomes,
                     "outcome_counts": _outcome_counts(structure_outcomes),
+                    "flags": structure_flags,
+                    "flags_by_reason": _flags_by_reason(structure_flags),
                     "adjudications": adjudications,
                     "chunking": chunk_summary,
                     "sections": _outline_structure(doc),
@@ -1073,6 +1081,15 @@ def _outcome_counts(structure_outcomes: list[dict[str, Any]]) -> dict[str, int]:
         key = str(outcome.get("outcome"))
         counts[key] = counts.get(key, 0) + 1
     return counts
+
+
+def _flags_by_reason(flags: list[dict[str, Any]]) -> dict[str, int]:
+    """Count structured abstain flags by reason code across windows."""
+    counts: dict[str, int] = {}
+    for flag in flags:
+        reason = str(flag.get("reason_code") or "unclassified")
+        counts[reason] = counts.get(reason, 0) + 1
+    return dict(sorted(counts.items()))
 
 
 # --------------------------------------------------------------------------- router

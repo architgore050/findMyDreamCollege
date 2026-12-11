@@ -54,6 +54,11 @@ QUALITY_STATS_FILENAME = "quality-stats.json"
 #: value, never 0/50). ``resolved``/``rejected`` are known outcomes.
 UNKNOWN_OUTCOMES = frozenset({"unresolved", "ambiguous", "abstained"})
 
+#: The four structured abstain reason codes (``fmd.extract.schemas.base``).
+#: Kept as data here (and in a fixed order) so a report always shows the same
+#: source-vs-pipeline split, even when a reason has zero observed flags.
+ABSTAIN_REASONS = ("not_in_source", "not_visible", "not_requested", "extraction_failed")
+
 #: Cacheable tiers (mirror of ``fmd.acquire.parse_cache.CACHED_TIERS``; kept as
 #: data here so the logs manager never imports the acquire runtime).
 CACHED_TIERS = frozenset({"T1", "T2"})
@@ -318,6 +323,115 @@ def _aggregate_unknown(summaries: dict[str, dict[str, Any]]) -> dict[str, Any]:
     return {"count": None, "source": None}
 
 
+# ------------------------------------------------------- structured abstain flags
+
+
+def _aggregate_flags(summaries: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate structured abstain reasons per run (source vs pipeline faults).
+
+    A field can be empty for three very different reasons, and the reason is
+    what decides the next action: ``not_in_source`` means find better source
+    data, ``not_visible`` means the conversion/window lost readable text,
+    ``not_requested`` means the document kind never carried the field, and
+    ``extraction_failed`` means the prompt/model could not turn readable text
+    into one exact quote. ``unflagged`` keeps the legacy silent nulls countable
+    so a prompt that stopped emitting flags is visible, not hidden.
+
+    Read from each extract outcome's ``flags`` (the full model output per
+    field); older summaries that only carry ``flags_by_reason`` are counted
+    from the aggregate with no per-field record.
+    """
+    by_reason: dict[str, int] = {}
+    by_field: dict[str, int] = {}
+    unflagged = 0
+    records: list[dict[str, Any]] = []
+    stages: set[str] = set()
+
+    def bump(reason: str, field_name: str | None) -> None:
+        by_reason[reason] = by_reason.get(reason, 0) + 1
+        if field_name:
+            by_field[field_name] = by_field.get(field_name, 0) + 1
+
+    for stage_name in ("extract", "extract_batched"):
+        extract = summaries.get(stage_name)
+        if not extract:
+            continue
+        stages.add(stage_name)
+        for outcome in extract.get("outcomes") or []:
+            if not isinstance(outcome, dict):
+                continue
+            if isinstance(outcome.get("abstain_unflagged"), (int, float)) and not isinstance(
+                outcome.get("abstain_unflagged"), bool
+            ):
+                unflagged += int(outcome["abstain_unflagged"])
+            flags = outcome.get("flags")
+            if isinstance(flags, list):
+                for flag in flags:
+                    if not isinstance(flag, dict):
+                        continue
+                    reason = str(flag.get("reason_code") or "unclassified")
+                    field_name = flag.get("field")
+                    bump(reason, field_name if isinstance(field_name, str) else None)
+                    records.append(
+                        {
+                            "stage": stage_name,
+                            "snapshot_id": outcome.get("snapshot_id"),
+                            "document_id": outcome.get("document_id"),
+                            "extraction_id": outcome.get("extraction_id"),
+                            "field": field_name,
+                            "predicate": flag.get("predicate"),
+                            "reason_code": reason,
+                            "reason_text": flag.get("reason_text"),
+                            "pages_examined": flag.get("pages_examined"),
+                            "window": flag.get("window"),
+                            "quote": flag.get("quote"),
+                            "outcome_detail": flag.get("outcome_detail"),
+                            "model_output": {
+                                "reason_code": flag.get("reason_code"),
+                                "reason_text": flag.get("reason_text"),
+                                "pages_examined": flag.get("pages_examined"),
+                            },
+                        }
+                    )
+                continue
+            # Older summaries: only the per-reason counts survived.
+            counts = outcome.get("flags_by_reason")
+            if isinstance(counts, dict):
+                for reason, count in counts.items():
+                    if not isinstance(count, (int, float)) or isinstance(count, bool):
+                        continue
+                    for _ in range(int(count)):
+                        bump(str(reason), None)
+                    records.append(
+                        {
+                            "stage": stage_name,
+                            "snapshot_id": outcome.get("snapshot_id"),
+                            "document_id": outcome.get("document_id"),
+                            "extraction_id": outcome.get("extraction_id"),
+                            "reason_code": str(reason),
+                            "count": int(count),
+                            "model_output": None,
+                        }
+                    )
+
+    ordered: dict[str, int] = {}
+    for reason in ABSTAIN_REASONS:
+        if reason in by_reason:
+            ordered[reason] = by_reason[reason]
+    for reason in sorted(by_reason):
+        if reason not in ordered:
+            ordered[reason] = by_reason[reason]
+
+    return {
+        "count": sum(by_reason.values()),
+        "by_reason": ordered,
+        "by_field": dict(sorted(by_field.items())),
+        "unflagged": unflagged,
+        "stages": sorted(stages),
+        "records": records,
+    }
+
+
 # ----------------------------------------------------------------- per-tier etc.
 
 
@@ -492,11 +606,20 @@ def _build_incidents(
     t3: dict[str, Any],
     unknown: dict[str, Any],
     failures: dict[str, Any],
+    flags: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """One incident record per negative event, with a log slice + artifact refs."""
     incidents: list[dict[str, Any]] = []
 
-    def add(kind: str, *, stage: str, reason: str, parts: list[Any], extra: dict[str, Any]) -> None:
+    def add(
+        kind: str,
+        *,
+        stage: str,
+        reason: str,
+        parts: list[Any],
+        extra: dict[str, Any],
+        artifact_refs: dict[str, Any] | None = None,
+    ) -> None:
         incident_id = _incident_id(run_id, kind, *parts)
         sha256 = extra.get("sha256")
         bytes_path, bytes_reason = _snapshot_bytes_path(sha256 if isinstance(sha256, str) else None)
@@ -510,6 +633,7 @@ def _build_incidents(
                     "snapshot_bytes_path": bytes_path,
                     "snapshot_bytes_reason": bytes_reason,
                     "log_ref": f"raw/{stage}.stdout.log",
+                    **(artifact_refs or {}),
                 },
                 **extra,
             }
@@ -551,6 +675,39 @@ def _build_incidents(
             reason="value_unknown",
             parts=[unknown.get("count")],
             extra={"count": unknown.get("count")},
+        )
+    for record in (flags or {}).get("records") or []:
+        stage = str(record.get("stage") or "extract")
+        extraction_id = record.get("extraction_id")
+        add(
+            "abstain_flag",
+            stage=stage,
+            reason=str(record.get("reason_code") or "unclassified"),
+            parts=[
+                record.get("snapshot_id"),
+                record.get("document_id"),
+                record.get("field"),
+                record.get("reason_code"),
+                record.get("window"),
+            ],
+            extra={
+                "snapshot_id": record.get("snapshot_id"),
+                "document_id": record.get("document_id"),
+                "extraction_id": extraction_id,
+                "field": record.get("field"),
+                "predicate": record.get("predicate"),
+                "input_quote": record.get("quote"),
+                "pages_examined": record.get("pages_examined"),
+                "window": record.get("window"),
+                "reason_text": record.get("reason_text"),
+                "outcome_detail": record.get("outcome_detail"),
+                "model_output": record.get("model_output"),
+            },
+            artifact_refs=(
+                {"extraction_structure_ref": (f"extractions/{extraction_id}/structure_json.flags")}
+                if extraction_id is not None
+                else None
+            ),
         )
     for summary_stage, summary in summaries.items():
         for failure in summary.get("failures") or []:
@@ -610,17 +767,19 @@ def compute_run_stats(run_dir: str | Path) -> dict[str, Any]:
     not_cached = _aggregate_not_cached(summaries)
     t3 = _aggregate_t3(summaries)
     unknown = _aggregate_unknown(summaries)
+    flags = _aggregate_flags(summaries)
     failures = _aggregate_failures(summaries, events)
     pages = _aggregate_pages(summaries)
     tiers = _aggregate_tiers(summaries)
     vram_peak = _vram_peak(events)
     crawl_insights = _crawl_insights(summaries)
-    incidents = _build_incidents(run_id, root, summaries, not_cached, t3, unknown, failures)
+    incidents = _build_incidents(run_id, root, summaries, not_cached, t3, unknown, failures, flags)
 
     findings = {
         "not_cached": not_cached["count"] > 0,
         "t3": t3["count"] > 0,
         "unknown": bool(unknown.get("count")),
+        "abstain_flags": flags["count"] > 0,
         "failure": failures["count"] > 0,
     }
 
@@ -630,6 +789,7 @@ def compute_run_stats(run_dir: str | Path) -> dict[str, Any]:
         "not_cached": not_cached,
         "t3": t3,
         "unknown": unknown,
+        "abstain_flags": flags,
         "failures": failures,
         "tiers": tiers,
         "pages": pages,
@@ -916,6 +1076,7 @@ def load_incidents(run_dir: str | Path) -> list[dict[str, Any]]:
 
 
 __all__ = [
+    "ABSTAIN_REASONS",
     "CACHED_TIERS",
     "INCIDENTS_DIRNAME",
     "LOGS_DIRNAME",

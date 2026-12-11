@@ -2,7 +2,8 @@
 
 Extraction is **quote-first**. The model emits only what it can copy: a verbatim
 ``quote``, a ``confidence`` and (when the field is null) a short
-``reason_if_null``. It never emits numbers, units or character offsets: models
+``reason_if_null`` plus an optional structured ``abstain`` flag. It never emits
+numbers, units or character offsets: models
 reliably identify the relevant text but reliably fail to reproduce exact span
 boundaries, so offsets and values are computed deterministically in
 :mod:`fmd.extract.validate` from the resolved span. A published number therefore
@@ -22,6 +23,12 @@ from pydantic import BaseModel, ConfigDict, Field
 
 JsonScalar = str | int | float | bool
 
+#: Why a field is empty. The four codes are deliberately distinct: ``not_in_source``
+#: is a source gap, ``not_visible`` a conversion/window gap, ``not_requested`` an
+#: out-of-scope document, and ``extraction_failed`` a prompt/model gap. A silent
+#: null (no flag) is the legacy shape and stays countable as "unflagged".
+AbstainReason = Literal["not_in_source", "not_visible", "not_requested", "extraction_failed"]
+
 UnitKind = Literal[
     "money",
     "count",
@@ -37,13 +44,36 @@ UnitKind = Literal[
 Period = Literal["one_time", "per_year", "per_month", "per_semester"]
 
 
+class AbstainFlag(BaseModel):
+    """Structured reason a field is empty (metadata, never evidence).
+
+    ``reason_code`` separates the three different meanings a null currently
+    conflates: the source never says it, the text was not readable in the
+    window, or the document kind does not carry the field. ``extraction_failed``
+    is the fourth case: the model saw the information but could not turn it
+    into one exact quote. ``field`` is filled deterministically by the pipeline
+    from the outer field key; the model is never asked to repeat it.
+    ``pages_examined`` is the page list the model actually inspected, when the
+    document prints page markers.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    field: str | None = None
+    reason_code: AbstainReason
+    reason_text: str | None = None
+    pages_examined: list[int] | None = None
+
+
 class ExtractedField(BaseModel):
     """One guided-JSON field. ``null`` means "the document did not say".
 
     ``quote`` is the evidence and the *only* place a value may come from;
     ``char_start``/``char_end`` are deliberately absent so the model cannot
     fabricate a boundary. ``reason_if_null`` is review-console metadata and is
-    never treated as evidence.
+    never treated as evidence. ``abstain`` refines a null with a structured
+    reason code (see :class:`AbstainFlag`); it is metadata too and never
+    becomes a value, a unit or a claim.
 
     ``context`` is the optional **row identifier**: the row label, column
     header or institute name a table cell belongs to. A table repeats the same
@@ -59,6 +89,7 @@ class ExtractedField(BaseModel):
     context: str | None = None
     confidence: float | None = Field(default=None, ge=0.0, le=1.0)
     reason_if_null: str | None = None
+    abstain: AbstainFlag | None = None
 
 
 @dataclass(frozen=True)

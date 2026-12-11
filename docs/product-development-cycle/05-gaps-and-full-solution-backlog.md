@@ -131,8 +131,9 @@ deliberate deviations/limits, recorded here per AGENTS.md:
 
 Implemented: `fmd.orchestrate.logs_manager` computes + persists per-run aggregate
 quality stats (not-cached count + exact reason, T3 count + anomaly reasons,
-value-level UNKNOWN count, per-tier counts, pages, pages/s, VRAM peak, phase-1
-crawl insights, and an incident-artifact index). Durable stores: a JSONL report
+value-level UNKNOWN count, structured abstain flags by reason, per-tier counts,
+pages, pages/s, VRAM peak, phase-1 crawl insights, and an incident-artifact
+index). Durable stores: a JSONL report
 under `<run_dir>/logs/quality-stats.json` + `incidents/<incident_id>.json` (always)
 and an optional `pipeline_run_quality` row (migration 0014) when a database is
 reachable. `fmd pipeline insights` reads and renders the block (and `--fail-on`
@@ -163,6 +164,29 @@ The fix is content-based, not source/URL-based:
 | G12.3 | Recognition status was programme-scoped while NAAC/UGC documents are institution-level | The verifier was right to reject a programme claim built from an institution certificate, but the fact was then lost | P0 | New `accreditation.institution_recognition_status` (+ `accreditation@v3`); programme materialisation still consumes only `accreditation.recognition_status`; `body`/`valid_until` descriptions now state their scope follows the record |
 | G12.4 | `seats.total` was scored as `admission_realism` | An aggregate across programmes/institutions is not a programme's admission signal; it inflated a specific programme's sub-score | P0 | `component: null` + `aggregate: true`; verifier requires aggregate wording for a supported aggregate verdict. `seats.intake` still scores |
 | G12.5 | A batch strength could be accepted as `placement.eligible_count` | Batch strength is the whole class, not the placement-eligible cohort, and inflates the rate denominator | P0 | Registry `reject_patterns` (config data) are enforced by the verifier even when the model says supported |
+## 12. Structured abstain flags (extract, 2026-12-09)
+
+A null field used to be one undifferentiated UNKNOWN. It now carries a
+structured `abstain` flag with a closed reason vocabulary, so a run can separate
+**source** faults (`not_in_source`), **conversion/window** faults
+(`not_visible`), **out-of-scope documents** (`not_requested`) and **prompt/model**
+faults (`extraction_failed`). The flag is metadata: it never becomes a value, a
+unit or a claim, and UNKNOWN stays a first-class value (the field is still
+counted in `unknown`). Flags are persisted in `extractions.structure_json`
+(`flags`, `flags_by_reason`), counted into the run summary
+(`abstain_reason:<code>`, `abstain_unflagged`), and aggregated by the logs
+manager into `abstain_flags.by_reason` + one `abstain_flag` incident per field
+carrying the input quote, pages examined, chunk window and model output.
+`fmd pipeline insights` renders the split. Limits, recorded per AGENTS.md:
+
+| ID | Deviation / limit | Why | Notes |
+|---|---|---|---|
+| D12.1 | `abstain` is a field of `ExtractedField`, not a separate document-level list | `FamilyDocument.validate_schema` requires `SPECS` to mirror the model fields exactly; a sidecar list would be a second contract to keep in sync | The flag is optional, so old prompts/payloads stay valid; new prompt versions teach it |
+| D12.2 | `reason_code` is required inside a flag; `field` is always overwritten by the pipeline | The model knows the reason, not the authoritative outer key; trusting a repeated name could mis-attribute a flag | `AbstainFlag(extra="forbid")`; unknown reason codes fail validation |
+| D12.3 | A flag is read only for a null field | A quote is evidence; a contradictory flag must never suppress or replace it | The contradiction is logged and the quote claim proceeds |
+| D12.4 | Silent nulls remain countable as `abstain_unflagged` | If a prompt stops emitting flags, the aggregate must show it instead of looking clean | UNKNOWN is unchanged; flags refine it, never replace it |
+| D12.5 | No snapshot bytes are copied into flag incidents | Same reason as D22.3: the store may be offline at analysis time | Incidents embed the input quote, pages examined and model output; `artifact_refs.extraction_structure_ref` points at the persisted flags |
+| D12.6 | All seven families got a new prompt version (old files kept) | The abstain contract is in the system prompt; bumping is what makes resume re-extract under the new contract | Prompt history stays contiguous v1..vN; the recorded replay fixtures were re-keyed under the new prompt hashes (their responses stay valid: `abstain` is optional) |
 
 ## 8. Parse-cache scope (wave v1-w3, 2026-11-21)
 

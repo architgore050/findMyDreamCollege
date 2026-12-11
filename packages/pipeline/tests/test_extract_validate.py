@@ -1040,3 +1040,89 @@ def test_value_neutral_requires_every_occurrence_to_parse_alike() -> None:
     assert result.claims == []
     rejection = next(item for item in result.rejections if item.field == "programme_name")
     assert rejection.reason == "ambiguous_span"
+# ------------------------------------------------------- structured abstain flags
+
+
+def flagged(
+    reason: str, *, text: str = "because", pages: list[int] | None = None
+) -> ExtractedField:
+    from fmd.extract.schemas import AbstainFlag
+
+    return ExtractedField(
+        quote=None,
+        reason_if_null=text,
+        abstain=AbstainFlag(
+            reason_code=reason,  # type: ignore[arg-type]
+            reason_text=text,
+            pages_examined=pages,
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "reason", ["not_in_source", "not_visible", "not_requested", "extraction_failed"]
+)
+def test_each_abstain_reason_survives_into_the_field_outcome(reason: str) -> None:
+    result = validate(placement(highest_package=flagged(reason, pages=[3])))
+
+    outcome = outcome_for(result, "highest_package")
+    assert outcome.outcome == "abstained"  # UNKNOWN stays a value, never 0/50
+    assert outcome.abstain == {
+        "field": "highest_package",
+        "reason_code": reason,
+        "reason_text": "because",
+        "pages_examined": [3],
+    }
+    assert result.flags_by_reason() == {reason: 1}
+
+
+def test_the_pipeline_fills_the_field_name_never_trusts_the_model() -> None:
+    from fmd.extract.schemas import AbstainFlag
+
+    field_with_lie = ExtractedField(
+        quote=None,
+        abstain=AbstainFlag(field="some_other_field", reason_code="not_in_source"),
+    )
+
+    result = validate(placement(highest_package=field_with_lie))
+
+    assert outcome_for(result, "highest_package").abstain["field"] == "highest_package"
+
+
+def test_flags_aggregate_by_reason_and_leave_unflagged_abstains_countable() -> None:
+    result = validate(
+        placement(
+            highest_package=flagged("not_in_source"),
+            recruiters_count=flagged("not_visible"),
+            outcome_basis=flagged("extraction_failed"),
+        )
+    )
+
+    assert result.flags_by_reason() == {
+        "extraction_failed": 1,
+        "not_in_source": 1,
+        "not_visible": 1,
+    }
+    # Every flagged field is still an abstention (UNKNOWN is a value), and the
+    # remaining silent nulls stay countable beside the flags.
+    assert all(item.outcome == "abstained" for item in result.outcomes if item.abstain)
+    assert len(result.flags()) == 3
+    assert (
+        sum(1 for item in result.outcomes if item.outcome == "abstained" and item.abstain is None)
+        == 2
+    )
+
+
+def test_a_quote_wins_over_a_contradictory_abstain_flag() -> None:
+    from fmd.extract.schemas import AbstainFlag
+
+    contradictory = ExtractedField(
+        quote="Eligible students: 120",
+        confidence=0.9,
+        abstain=AbstainFlag(reason_code="not_visible"),
+    )
+
+    result = validate(placement(eligible_count=contradictory))
+
+    assert outcome_for(result, "eligible_count").outcome == "resolved"
+    assert result.flags() == []  # metadata never overrides evidence

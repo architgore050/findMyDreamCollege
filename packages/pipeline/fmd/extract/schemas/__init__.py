@@ -9,6 +9,8 @@ from __future__ import annotations
 from fmd.extract.schemas.accreditation import Accreditation
 from fmd.extract.schemas.adjudication import AdjudicationVerdict
 from fmd.extract.schemas.base import (
+    AbstainFlag,
+    AbstainReason,
     ExtractedField,
     FamilyDocument,
     FieldSpec,
@@ -74,6 +76,8 @@ def predicate_specs() -> dict[str, FieldSpec]:
 __all__ = [
     "ADJUDICATION",
     "FAMILIES",
+    "AbstainFlag",
+    "AbstainReason",
     "Accreditation",
     "AdjudicationVerdict",
     "CostOfLiving",

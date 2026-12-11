@@ -434,3 +434,181 @@ def test_insights_reads_captured_extract_batched_dir(tmp_path: Path):
     assert quality["not_cached"]["by_reason"] == {"tier_uncached": 1}
     text = render_insights(report)
     assert "not_cached=1" in text
+
+
+# ------------------------------------------ structured abstain flags (extract)
+# A null field's reason decides the next action: source (not_in_source),
+# conversion/window (not_visible), document kind (not_requested) or prompt/model
+# (extraction_failed). The logs manager aggregates them per run and routes each
+# one into an incident with the quote, pages examined and the model output.
+
+
+def _flagged_extract_summary() -> dict[str, Any]:
+    def flag(
+        field: str,
+        predicate: str,
+        reason: str,
+        reason_text: str,
+        pages: list[int] | None = None,
+        *,
+        quote: str | None = None,
+        window: int | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "field": field,
+            "predicate": predicate,
+            "reason_code": reason,
+            "reason_text": reason_text,
+            "pages_examined": pages,
+            "quote": quote,
+            "window": window,
+            "outcome_detail": reason_text,
+        }
+
+    return {
+        "run_id": "flags-run",
+        "stage": "extract",
+        "started_at": "2026-12-05T10:00:00+00:00",
+        "finished_at": "2026-12-05T10:01:00+00:00",
+        "duration_ms": 60000,
+        "dry_run": False,
+        "ok": True,
+        "counts": {
+            "extracted": 2,
+            "unknown": 6,
+            "abstain_reason:not_in_source": 1,
+            "abstain_reason:not_visible": 1,
+            "abstain_reason:not_requested": 1,
+            "abstain_reason:extraction_failed": 1,
+            "abstain_unflagged": 2,
+        },
+        "failures": [],
+        "outcomes": [
+            {
+                "snapshot_id": 11,
+                "document_id": 110,
+                "extraction_id": 4,
+                "outcome": "extracted",
+                "unknown": 4,
+                "abstain_unflagged": 2,
+                "flags_by_reason": {
+                    "not_in_source": 1,
+                    "not_visible": 1,
+                    "not_requested": 1,
+                    "extraction_failed": 1,
+                },
+                "flags": [
+                    flag(
+                        "hostel_amount",
+                        "fee.hostel",
+                        "not_in_source",
+                        "no hostel fee row appears in the table",
+                        [1, 2],
+                    ),
+                    flag(
+                        "mess_amount",
+                        "fee.mess",
+                        "not_visible",
+                        "the mess column is OCR garbage",
+                        [3],
+                        window=2,
+                    ),
+                    flag(
+                        "transport_amount",
+                        "fee.other",
+                        "not_requested",
+                        "a transport fee is not part of this document kind",
+                    ),
+                    flag(
+                        "placement_rate",
+                        "placement.rate",
+                        "extraction_failed",
+                        "the printed percentage appears twice under different columns",
+                        [4],
+                        quote="50%",
+                    ),
+                ],
+            }
+        ],
+        "metadata": {},
+    }
+
+
+def test_abstain_flags_are_aggregated_by_reason(tmp_path: Path):
+    from fmd.orchestrate.logs_manager import capture_standalone_run
+
+    report = capture_standalone_run(tmp_path, _flagged_extract_summary())
+
+    flags = report["abstain_flags"]
+    assert flags["count"] == 4
+    # Fixed order: source fault, conversion/window fault, scope, prompt/model.
+    assert list(flags["by_reason"]) == [
+        "not_in_source",
+        "not_visible",
+        "not_requested",
+        "extraction_failed",
+    ]
+    assert flags["by_field"] == {
+        "hostel_amount": 1,
+        "mess_amount": 1,
+        "placement_rate": 1,
+        "transport_amount": 1,
+    }
+    # Silent nulls stay countable: a prompt that stopped flagging is visible.
+    assert flags["unflagged"] == 2
+    assert flags["stages"] == ["extract"]
+    assert report["findings"]["abstain_flags"] is True
+
+
+def test_abstain_flag_incidents_carry_quote_pages_and_model_output(tmp_path: Path):
+    from fmd.orchestrate.logs_manager import capture_standalone_run
+
+    report = capture_standalone_run(tmp_path, _flagged_extract_summary())
+
+    incidents = [item for item in report["incidents"] if item["kind"] == "abstain_flag"]
+    assert len(incidents) == 4
+    by_reason = {item["reason"]: item for item in incidents}
+
+    visible = by_reason["not_visible"]
+    assert visible["field"] == "mess_amount"
+    assert visible["predicate"] == "fee.mess"
+    assert visible["input_quote"] is None
+    assert visible["pages_examined"] == [3]
+    assert visible["window"] == 2
+    assert visible["model_output"] == {
+        "reason_code": "not_visible",
+        "reason_text": "the mess column is OCR garbage",
+        "pages_examined": [3],
+    }
+    assert visible["artifact_refs"]["log_ref"] == "raw/extract.stdout.log"
+    assert (
+        visible["artifact_refs"]["extraction_structure_ref"] == "extractions/4/structure_json.flags"
+    )
+    failed = by_reason["extraction_failed"]
+    assert failed["input_quote"] == "50%"
+    assert failed["pages_examined"] == [4]
+
+    # The incidents are durable artifacts on disk, not only in the report.
+    stored = load_incidents(tmp_path)
+    assert len([item for item in stored if item["kind"] == "abstain_flag"]) == 4
+
+
+def test_insights_renders_abstain_flag_split(tmp_path: Path):
+    from fmd.orchestrate.logs_manager import capture_standalone_run
+
+    capture_standalone_run(tmp_path, _flagged_extract_summary())
+    report = analyse_run(tmp_path)
+
+    assert report["quality"]["abstain_flags"]["count"] == 4
+    text = render_insights(report)
+    assert "abstain_flags=4" in text
+    assert "not_in_source" in text
+    assert "unflagged=2" in text
+
+
+def test_no_flags_renders_zero_not_a_missing_key():
+    stats = compute_run_stats(FIXTURE_QUALITY)
+    assert stats["abstain_flags"]["count"] == 0
+    assert stats["abstain_flags"]["by_reason"] == {}
+    assert stats["abstain_flags"]["unflagged"] == 0
+    assert stats["findings"]["abstain_flags"] is False

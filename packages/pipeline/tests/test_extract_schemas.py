@@ -8,6 +8,7 @@ from pydantic import ValidationError
 from fmd.extract.prompts import PROMPTS_DIR, load_prompt, prompt_versions
 from fmd.extract.schemas import (
     FAMILIES,
+    AbstainFlag,
     Accreditation,
     ExtractedField,
     FamilyDocument,
@@ -56,34 +57,35 @@ def test_every_family_declares_a_real_prompt_file_history_with_labels() -> None:
 
 
 def test_every_family_keeps_v1_v2_and_tabular_families_add_their_next_version() -> None:
-    # fee_structure was at v3, so wave 2 shipped v4 for it; seat_matrix went to
-    # v4 in wave 2 and to v5 with the seat-semantics split (intake vs
-    # aggregate); placement_report was at v2, so its next version is v3;
-    # exam_notification was at v2, so wave 3 (exam windows) shipped v3. Every
-    # other family stays at its current latest, and old files are kept
-    # everywhere.
-    tabular_v4 = {"fee_structure"}
-    tabular_v5 = {"seat_matrix"}
-    wave3_v3 = {"exam_notification", "placement_report"}
-    scope_v3 = {"accreditation"}
+    # The structured-abstain wave bumped every family by one: the prompt now
+    # teaches the four abstain reason codes. Older versions stay loadable for
+    # replaying historical extractions. accreditation keeps family-scope's
+    # scope-explicit v3 as history and ships v4, which combines those scope
+    # rules with the abstain flags.
+    latest = {
+        "accreditation": "v4",
+        "cost_of_living": "v3",
+        "curriculum": "v3",
+        "exam_notification": "v4",
+        "fee_structure": "v5",
+        "placement_report": "v4",
+        "seat_matrix": "v6",
+    }
     for family in FAMILIES:
         versions = prompt_versions(family)
         assert {"v1", "v2"}.issubset(set(versions)), f"{family} must keep v1 and v2"
         prompt = load_prompt(family)
-        if family in tabular_v5:
-            expected = "v5"
-        elif family in tabular_v4:
-            expected = "v4"
-        elif family in wave3_v3 or family in scope_v3:
-            expected = "v3"
-        else:
-            expected = "v2"
+        expected = latest[family]
         assert prompt.version == expected, f"{family} latest prompt must be {expected}"
         for marker in ANTI_INFLATION_MARKERS:
             assert marker in prompt.text, f"{family}/{prompt.version} is missing {marker!r}"
         assert "<<<" not in prompt.text
+        assert "not_in_source" in prompt.text
+        assert "not_visible" in prompt.text
+        assert "not_requested" in prompt.text
+        assert "extraction_failed" in prompt.text
         assert prompt.path.is_file()
-    for family in tabular_v4:
+    for family in ("fee_structure",):
         prompt = load_prompt(family, "v3")
         assert "context" in prompt.text
         assert "together they must identify exactly one location" in prompt.text
@@ -192,7 +194,7 @@ def test_prompts_are_files_not_inline_strings() -> None:
     prompt = load_prompt("placement_report")
     assert prompt.path.parent.name == "placement_report"
     assert prompt.path.parent.parent == PROMPTS_DIR
-    assert prompt.sha256 == load_prompt("placement_report", "v3").sha256
+    assert prompt.sha256 == load_prompt("placement_report", "v4").sha256
 
 
 def test_unknown_prompt_version_fails_with_available_versions() -> None:
@@ -210,6 +212,7 @@ def test_every_schema_field_is_nullable_and_carries_only_the_quote_shape() -> No
             "context",
             "confidence",
             "reason_if_null",
+            "abstain",
         }
         for name, _spec, extracted in document.fields():
             assert extracted is None, f"{family}.{name} must default to null"
@@ -242,10 +245,44 @@ def test_guided_json_schema_forbids_model_supplied_offsets_and_values() -> None:
         "context",
         "confidence",
         "reason_if_null",
+        "abstain",
     }
     assert "char_start" not in field_schema["properties"]
     assert "value" not in field_schema["properties"]
     assert field_schema["additionalProperties"] is False
+
+
+@pytest.mark.parametrize(
+    "reason", ["not_in_source", "not_visible", "not_requested", "extraction_failed"]
+)
+def test_abstain_flag_round_trips_for_every_reason(reason: str) -> None:
+    field = ExtractedField(
+        quote=None,
+        reason_if_null="why",
+        abstain=AbstainFlag(
+            reason_code=reason,  # type: ignore[arg-type]
+            reason_text="one concrete sentence",
+            pages_examined=[1, 3],
+        ),
+    )
+    payload = field.model_dump()
+    assert payload["abstain"]["reason_code"] == reason
+    assert ExtractedField.model_validate(payload) == field
+    # The flag is metadata: it never turns into a value or an offset.
+    assert payload["quote"] is None
+    assert "value" not in payload
+
+
+def test_abstain_reason_is_a_closed_vocabulary() -> None:
+    with pytest.raises(ValidationError):
+        AbstainFlag(reason_code="looked_wrong")  # type: ignore[arg-type]
+
+
+def test_abstain_flag_rejects_extra_keys_and_never_carries_a_value() -> None:
+    with pytest.raises(ValidationError):
+        AbstainFlag(reason_code="not_in_source", value=0)  # type: ignore[call-arg]
+    with pytest.raises(ValidationError):
+        ExtractedField(quote="120", abstain={"reason_code": "nope"})
 
 
 def test_extra_fields_are_rejected_by_the_schema() -> None:
