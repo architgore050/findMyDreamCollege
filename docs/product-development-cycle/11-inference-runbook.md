@@ -2966,10 +2966,20 @@ overlap_chars = overlap_tokens  * chars_per_token        # default ~1k tokens ~ 
 ```
 
 `context_tokens` is the **smallest** of the chunking block, the served
-`FMD_MAX_MODEL_LEN` (the server's `-c`) and the routed profile's
-`context_tokens` (`bulk_extract`: 65536) — a configured budget can only go
-below what the server serves, never above it. `output_tokens` is the
+`FMD_MAX_MODEL_LEN` (the server's `-c`, divided by the `-np` slot count) and the
+routed profile's `context_tokens` (`bulk_extract`: 65536) — a configured budget
+can only go below what the server serves, never above it. One request is served
+by one slot and llama.cpp splits `-c` evenly across `-np` slots
+(`n_ctx_slot = -c / -np`), so the slot count
+(`providers.local.max_concurrency`, `${FMD_PARALLEL_SLOTS:-2}`) divides the
+served ceiling: `-c 65536 -np 2` is a 32768 budget, and budgeting 65536 is what
+produced the measured `context_exceeded` failures. `output_tokens` is the
 profile's `max_tokens` (4096) unless overridden.
+
+Token counting needs the served GGUF and the llama.cpp build in the stage
+process: `FMD_TOKENIZER_MODEL` and `FMD_LLAMA_CPP_LIB` are entries of the
+pipeline child env allowlist (`config/pipeline.yaml`), so an exact counter is
+available inside pipeline stages, not only in a hand-run shell.
 
 Sizing is in **tokens**, not chars. The served GGUF tokenizer measures median
 3.175 chars/token (p10 2.0) on the held corpus, so the old 4.0 assumption

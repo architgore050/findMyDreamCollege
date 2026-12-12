@@ -39,7 +39,7 @@ from test_w10_support import (
 )
 
 from fmd.acquire.canonical import PageGeometry, build_canonical
-from fmd.acquire.parse_cache import ParseCache
+from fmd.acquire.parse_cache import CacheMiss, ParseCache
 from fmd.acquire.tiers import AcquirePolicy
 from fmd.config import load_registry
 from fmd.orchestrate import Orchestrator
@@ -1023,8 +1023,7 @@ def test_allow_convert_property_follows_flags(tmp_path) -> None:
 
 
 def test_default_run_is_live_and_converts(tmp_path) -> None:
-    """No flags ⇒ allow_convert=True and mode=live: the default path is
-    byte-for-byte the pre-fix behaviour (inline conversion allowed)."""
+    """No flags ⇒ the live cycle route: convert in the window, extract after."""
     registry = _registry()
     harness = BatchedHarness(tmp_path, registry, batch_pages=100)
     harness.add_document("https://college.ac.in/a.pdf", "a", 3)
@@ -1035,6 +1034,36 @@ def test_default_run_is_live_and_converts(tmp_path) -> None:
     assert summary.counts["extracted"] == 1
     assert summary.counts["converted"] == 1
     assert harness.controller.stopped is True
+
+
+def test_extraction_never_reconverts_inline_after_the_window(tmp_path) -> None:
+    """A parse the cache did not store is recorded, never re-converted inline.
+
+    The window has closed and the text model is resident again; an inline
+    CUDA conversion there aborts on VRAM (the card keeps <1 GiB for Docling
+    with the 26B server up), and shrinking cannot help a single document. So
+    after the window's one conversion, extraction is cache-only:
+    missing_parse_cache + abstained, with no second Docling call.
+    """
+    registry = _registry()
+    harness = BatchedHarness(tmp_path, registry, batch_pages=100)
+    harness.add_document("https://college.ac.in/uncached.pdf", "uncached", 5)
+    # The conversion succeeds but the parse is refused by the cache (the same
+    # shape as a T3/needs_review parse or a stale policy digest).
+    harness.parse_cache.store_parse = lambda *args, **kwargs: CacheMiss(  # type: ignore[method-assign]
+        None, "store_refusal", "refused"
+    )
+
+    summary = harness.runner.run(limit=5)
+
+    # Exactly one conversion: the CUDA window's. The extraction phase invoked
+    # no converter while the text model was resident.
+    assert harness.t1.calls == ["uncached"]
+    assert summary.counts["missing_parse_cache"] == 1
+    assert summary.counts["abstained"] == 1
+    assert summary.counts.get("extracted", 0) == 0
+    abstained = [row for row in summary.outcomes if row.get("outcome") == "abstained"]
+    assert abstained and abstained[0]["reason"] == "missing_parse_cache"
 
 
 def test_from_cache_uncached_records_missing_parse_no_docling(tmp_path) -> None:

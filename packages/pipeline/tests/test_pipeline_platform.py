@@ -571,6 +571,58 @@ def test_failure_is_fail_fast_and_honest(config_dir: Path, tmp_path: Path):
     assert classify_failure(ProcessResult(2), "CUDA out of memory") == "vram_oom"
 
 
+def test_classify_failure_prefers_the_recorded_vram_reason() -> None:
+    """The child's recorded reason outvotes a validation-shaped tail.
+
+    The tail is only the last 2000 chars: "unresolved_span" there must never
+    label a VRAM abort as a validation failure when the summary says
+    cuda_unavailable_vram.
+    """
+    tail = "unresolved_span: quote not found in window 3"
+    assert (
+        classify_failure(ProcessResult(2), tail, "acquisition_failed:cuda_unavailable_vram")
+        == "vram_oom"
+    )
+    assert classify_failure(ProcessResult(2), tail, "docling_cuda_oom") == "vram_oom"
+    # A non-VRAM recorded reason leaves the tail taxonomy in charge.
+    assert classify_failure(ProcessResult(2), tail, "schema_validation") == "validation"
+    # No recorded reason (the child died before writing a summary): tail only.
+    assert classify_failure(ProcessResult(2), "CUDA out of memory") == "vram_oom"
+
+
+def test_failure_taxonomy_uses_the_child_summary_reason(config_dir: Path, tmp_path: Path):
+    """End to end: a VRAM abort recorded in the summary is classified vram_oom
+    even when the stderr tail looks like a validation error."""
+    summary = json.dumps(
+        {
+            "run_id": "fake",
+            "stage": "extract",
+            "ok": False,
+            "counts": {"extracted": 0, "acquisition_failed": 1},
+            "failures": [
+                {"stage": "extract", "reason": "acquisition_failed:cuda_unavailable_vram"}
+            ],
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    runner = FakeRunner(
+        {"extract": [("stdout", summary)]},
+        failures={"extract": (2, "unresolved_span: quote not found in window")},
+    )
+    plan = _plan(config_dir, chain="extract", limit=1, log_dir=tmp_path / "vram")
+    result = run_pipeline(
+        _config(config_dir),
+        plan,
+        runner=runner,
+        resource_probes=(lambda: None, lambda _: None),
+    )
+    assert result.exit_code == 2 and result.status == "failed"
+    assert "vram_oom" in result.failure_reason
+    failed = [e for e in read_events(result.log_dir) if e["event"] == "stage.failed"]
+    assert failed and failed[0]["reason"] == "vram_oom"
+
+
 def test_zero_work_crawl_does_not_block_the_chain(config_dir: Path, tmp_path: Path):
     """A drained crawl (rc 0, zero effective work) still runs the later stages."""
     runner = FakeRunner(

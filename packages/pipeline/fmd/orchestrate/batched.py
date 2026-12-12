@@ -362,10 +362,13 @@ class BatchedRunner:
 
     @property
     def _allow_convert(self) -> bool:
-        """Inline conversion is disabled for ``--from-cache`` / ``--no-acquire``.
+        """Does this run manage a conversion window at all?
 
-        Mirrors the non-batched ``orchestrator.extract`` rule exactly:
-        ``allow_convert = not (from_cache or no_acquire)``.
+        ``--from-cache`` / ``--no-acquire`` take the cache-only route (no
+        Docling, no server lifecycle); every other run takes the cycle route.
+        Inside a cycle, extraction is cache-only after a CUDA window: the text
+        model is resident again, so a missing parse is recorded, never
+        re-converted beside it (see ``_run_cycle``).
         """
         return not (self.from_cache or self.no_acquire)
 
@@ -1277,13 +1280,21 @@ class BatchedRunner:
                     cycle.metadata["abort_reason"] = abort
             # The window exited: the manager has restarted the server (or
             # skipped it for an interrupt) and the prefetch hook already ran.
-            # 4) extract exactly the documents that acquired a parse this cycle
-            #    (allow_convert follows --from-cache/--no-acquire: when set, a
-            #    payload that failed verification is recorded missing_parse_cache
-            #    rather than silently re-converted inline; default True lets a
-            #    missing parse convert inline).
+            # 4) extract exactly the documents that acquired a parse this cycle.
+            #    After a CUDA window the text model is resident again, so that
+            #    extraction is CACHE-ONLY: a parse that was not stored (T3/
+            #    needs_review, a stale policy digest, a store refusal) is
+            #    recorded missing_parse_cache + abstained instead of being
+            #    re-converted inline beside the 26B. An inline CUDA conversion
+            #    there is a guaranteed VRAM abort (the card keeps <1 GiB with
+            #    the server up) and shrinking cannot help a single document; a
+            #    cache miss is resolved by the next acquire window. The
+            #    kept-server route is the one exception: the T0 probe proved
+            #    every document converts on CPU, T0 parses are never cached
+            #    (cheap to redo), and extraction needs that redo to extract the
+            #    document at all.
             if acquired and not stop.is_set() and abort is None and vram_short is None:
-                extractor = self._extractor(allow_convert=self._allow_convert)
+                extractor = self._extractor(allow_convert=not open_window)
                 snapshots = [item.snapshot for item in acquired]
                 # The acquire counters were already recorded by the window (or
                 # are normalised below): the extractor must not count the same

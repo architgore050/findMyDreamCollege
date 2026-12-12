@@ -433,7 +433,9 @@ chunking:
                               # split is recorded; an unrecovered failure stays
                               # visible as a failed window.
   # context_tokens is unset: it resolves to the SMALLEST of the chunking block,
-  # the served FMD_MAX_MODEL_LEN (the server's -c) and the routed profile's own
+  # the served FMD_MAX_MODEL_LEN (the server's -c, divided by the -np slot count
+  # from providers.local.max_concurrency: one request is served by one slot, so
+  # -c 65536 with -np 2 is a 32768 budget) and the routed profile's own
   # context_tokens (bulk_extract: 65536). Set it here only to budget BELOW the
   # served ceiling: a larger value can never win over what the server serves.
 

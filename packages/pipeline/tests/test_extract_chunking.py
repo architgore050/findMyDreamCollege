@@ -904,6 +904,34 @@ def test_chunking_context_never_exceeds_the_served_max_model_len(monkeypatch) ->
     assert config.usable_tokens == 32768 - 4096 - 2048
 
 
+def test_chunking_context_is_per_slot(monkeypatch) -> None:
+    """llama.cpp's -c is shared by -np slots: budget one slot, not the total."""
+    monkeypatch.setenv("FMD_MAX_MODEL_LEN", "65536")
+
+    class Local:
+        # config/models.yaml: max_concurrency = ${FMD_PARALLEL_SLOTS:-2} = -np.
+        max_concurrency = 2
+
+    class Models:
+        providers = {"local": Local()}
+
+    config = ChunkingConfig.from_models(Models(), None)
+    assert config.context_tokens == 32768
+    assert config.usable_tokens == 32768 - 4096 - 2048
+
+
+def test_chunking_context_with_one_slot_is_the_served_total(monkeypatch) -> None:
+    monkeypatch.setenv("FMD_MAX_MODEL_LEN", "32768")
+
+    class Local:
+        max_concurrency = 1
+
+    class Models:
+        providers = {"local": Local()}
+
+    assert ChunkingConfig.from_models(Models(), None).context_tokens == 32768
+
+
 def test_plan_raises_when_even_one_char_exceeds_the_budget() -> None:
     class HugeCounter:
         source = "measured"

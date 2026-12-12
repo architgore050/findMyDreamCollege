@@ -263,3 +263,23 @@ human has reviewed them.
 | D23.2 | A capped chunk plan is retried like a failed window | `chunk_budget_exhausted` leaves text uncovered; retrying is only useful if the cap changed, but the backoff gives an operator time to change it and the bound stops the loop | After `max_attempts` the document is parked `extract_retry_exhausted:<reason>` |
 | D23.3 | Pre-existing `acquisition_failed:*` parks are not auto-requeued by the migration | They were parked by the old permanent-park code and may be genuine host limits; un-parking them silently would replay known-bad work | Only the 4 producer-less `acquisition_deferred_large_scan` rows are requeued; a human can link the others and the retry ledger starts fresh |
 | D23.4 | Human review clears the ledger but is never overwritten | `review_link_entity`/`review_mark_not_applicable` delete the document's and its snapshots' retry rows; later machine failures re-park only when the budget is spent and `review_audit` has no document decision | The audit trail is the override authority, checked by `DocumentsRepo.has_human_review` |
+
+## 12. Extract-phase VRAM: window-only conversion and per-slot context (2026-12-12)
+
+Implemented: after a phased CUDA window restarts the 26B server, the extraction of that
+cycle is cache-only (`allow_convert=False`): a parse the cache did not keep (T3/
+`needs_review`, a stale policy digest, a store refusal) is recorded as
+`missing_parse_cache` + `abstained`, never re-converted inline beside the resident model
+(the measured `acquisition_failed:cuda_unavailable_vram`, 0.29–0.39 GiB free against a
+2 GiB floor).
+The chunker now budgets ONE llama.cpp slot: `FMD_MAX_MODEL_LEN` (`-c`) is divided by the
+local provider's slot count (`FMD_PARALLEL_SLOTS`, `-np`), because `-np` splits the total
+context. `FMD_TOKENIZER_MODEL` and `FMD_LLAMA_CPP_LIB` joined the pipeline child env
+allowlist so exact token counting is available inside stages. `classify_failure` now
+reads the child's recorded summary reason first (a VRAM reason maps to `vram_oom`) and
+keeps the stderr tail as the secondary signal.
+
+| ID | Deviation / limit | Why | Notes |
+|---|---|---|---|
+| D24.1 | The kept-server (T0-only) route still converts during extraction | The T0 probe proved every document in that batch converts on CPU, T0 parses are never cached (cheap to redo), and extraction needs that redo to read the document at all. No CUDA tier can run there without its own recorded failure: the resident 26B leaves under 1 GiB, so an unexpected escalation aborts visibly instead of silently succeeding | A cache-only extraction on that route would make every all-T0 batch yield zero extracted documents; the CUDA window route (the measured bug) is strictly cache-only |
+| D24.2 | The per-slot budget divides only the served `FMD_MAX_MODEL_LEN`, not the profile/block ceiling | The slot split is a llama.cpp serving fact stated by the served `-c`; the profile ceiling is a per-request declaration and is not assumed to be a total | With no served value the chunker keeps the existing minimum of block/profile ceilings |

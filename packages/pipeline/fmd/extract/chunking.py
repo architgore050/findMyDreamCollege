@@ -213,8 +213,9 @@ class ChunkingConfig:
     shrinks it when needed, so the budget is a hard guard, not an estimate.
 
     ``context_tokens`` is the smallest of the chunking block, the served
-    ``FMD_MAX_MODEL_LEN`` (the server's ``-c``) and the routed profile ceiling,
-    so no budget can be larger than what is actually served.
+    ``FMD_MAX_MODEL_LEN`` (the server's ``-c``, divided by its ``-np`` slots)
+    and the routed profile ceiling, so no budget can be larger than what one
+    request is actually served.
     """
 
     enabled: bool = True
@@ -284,10 +285,14 @@ class ChunkingConfig:
         chunking block (an operator may budget below the served ceiling),
         ``FMD_MAX_MODEL_LEN`` (the server's ``-c``, the only reliable statement
         of what is actually served) and the profile's declared ceiling,
-        defaulting to 65536. A minimum, not a first match: a configured budget
-        above what the server serves would silently defeat the hard token
-        guard, so the served ceiling always wins. ``output_tokens`` prefers the
-        chunking block, then the profile's ``max_tokens``.
+        defaulting to 65536. The served ``-c`` is a TOTAL: llama.cpp's ``-np``
+        slots split it evenly (``n_ctx_slot = -c / -np``) and one request is
+        served by one slot, so it is divided by the local provider's slot
+        count before it joins the minimum. A minimum, not a first match: a
+        configured budget above what the server serves would silently defeat
+        the hard token guard, so the served ceiling always wins.
+        ``output_tokens`` prefers the chunking block, then the profile's
+        ``max_tokens``.
         """
         raw = getattr(models, "chunking", None)
         raw = dict(raw) if isinstance(raw, Mapping) else {}
@@ -307,6 +312,12 @@ class ChunkingConfig:
                 served_context = int(served)
             except ValueError as exc:
                 raise ValueError(f"FMD_MAX_MODEL_LEN must be an integer, got {served!r}") from exc
+            # llama.cpp's -c is the TOTAL context: -np slots split it evenly
+            # (n_ctx_slot = -c / -np) and one request is served by one slot.
+            # Budgeting the total would size every window for a context no
+            # single request can use (the measured context_exceeded failure:
+            # -c 65536 with -np 2 serves 32768 per slot).
+            served_context = max(1, served_context // _served_slots(models))
         declared = [
             int(value)
             for value in (
@@ -411,6 +422,20 @@ def _setting_block(
         if isinstance(block, Mapping):
             return block
     return {}
+
+
+def _served_slots(models: Any) -> int:
+    """How many requests the local server serves at once (llama.cpp ``-np``).
+
+    The local provider's ``max_concurrency`` IS the slot count
+    (``config/models.yaml``: ``${FMD_PARALLEL_SLOTS:-2}``, the same variable
+    ``scripts/serve_local.sh`` passes to ``-np``), so the chunker reads the
+    registry value instead of duplicating the default. No local provider (a
+    test double, a hosted-only registry) means one slot.
+    """
+    providers = getattr(models, "providers", None)
+    local = providers.get("local") if isinstance(providers, Mapping) else None
+    return max(1, int(getattr(local, "max_concurrency", 1) or 1))
 
 
 # --------------------------------------------------------------------------- windows
