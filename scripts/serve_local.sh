@@ -26,6 +26,12 @@
 #           accepted (FMD_MAX_MODEL_LEN) but does NOT fit this GPU - the KV
 #           allocation of 2,720 MiB failed even at -np 1 (12.66 GiB weights +
 #           ~5.3 GiB KV + compute > 16.3 GiB).
+#           -np is a RUNTIME value, not a fixed server setting: the extraction
+#           scheduler (fmd/orchestrate/slots.py, models.yaml:extract.slots)
+#           sizes each document against -c / -np and restarts this script with
+#           fewer slots when a document needs more context than one slot
+#           offers, then restores the normal count. A single large document
+#           therefore gets the whole -c at -np 1.
 # Batching: -b 4096 -ub 2048 was chosen by sweep on 2026-11-18 (runbook §2.8):
 #           4,698 tok/s prefill on an 11.4k prompt vs 3,786 at 2048/512 (+24%),
 #           decode unchanged within noise (100.7 vs 103.5 tok/s), and it is the
@@ -56,7 +62,9 @@
 #   FMD_KV_TYPE       KV cache type          (default q8_0; set f16 for parity tests)
 #   FMD_PARALLEL_SLOTS parallel slots         (default 2; llama.cpp -np. -c is
 #                     shared: per-slot context is -c / slots. 4 slots at 64k
-#                     leave 487 MiB free and the 4th generation OOMs)
+#                     leave 487 MiB free and the 4th generation OOMs. The
+#                     extraction scheduler reconfigures this per document
+#                     group: fewer slots for a document that needs more context)
 #   FMD_SPEC          MTP speculative decode (default 0 = off; see docs §MTP)
 #   FMD_DRAFT         MTP drafter .gguf      (only read when FMD_SPEC=1)
 #   FMD_NGL           GPU layers             (default 999)

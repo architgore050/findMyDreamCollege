@@ -44,7 +44,7 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -58,7 +58,6 @@ from fmd.obs.metrics import emit as metrics_emit
 from fmd.orchestrate.acquire import AcquisitionStage
 from fmd.orchestrate.extract import DEFAULT_TOOL_VERSION, Extractor
 from fmd.orchestrate.gpu_phases import (  # noqa: F401 — re-exported (tests import from here)
-    CO_RESIDENT,
     SCRIPTED,
     InsufficientVramError,
     PhaseWindow,
@@ -74,6 +73,7 @@ from fmd.orchestrate.gpu_phases import (  # noqa: F401 — re-exported (tests im
 )
 from fmd.orchestrate.ledger import RunSummary, utcnow
 from fmd.orchestrate.plan import PlanStage
+from fmd.orchestrate.slots import SlotPhase, SlotPolicy, SlotServer, plan_slot_phases
 
 
 @dataclass(frozen=True)
@@ -246,7 +246,7 @@ class BatchedRunner:
         child_base_argv: list[str] | None = None,
         child_runner: Callable[..., Any] | None = None,
         run_dir: str | Path | None = None,
-        residency: str = "phased",
+        prompt_size_of: Callable[[WorkItem], int | None] | None = None,
     ) -> None:
         self.orchestrator = orchestrator
         #: Double buffering (wave v1-w4): while one cycle's extraction phase
@@ -258,10 +258,6 @@ class BatchedRunner:
         self.batch_pages = max(int(batch_pages), 1)
         self.device = device
         self.keep_server = bool(keep_server)
-        #: GPU residency: ``phased`` (stop the text model for the CUDA window)
-        #: or ``co_resident`` (keep it up, convert beside it). The phase manager
-        #: validates the value and records it per window.
-        self.residency = str(residency or "phased").strip().lower()
         self.poll_timeout_s = float(poll_timeout_s)
         self.tool_version = tool_version
         #: ``--from-cache`` / ``--no-acquire``: a missing cached parse is
@@ -294,6 +290,12 @@ class BatchedRunner:
         self._stop: threading.Event | None = None
         self._sizing_policy_instance: Any = None
         self._corpus_counted = False
+        self._token_counter_instance: Any = None
+        #: Size-aware slot scheduling: the policy is read from
+        #: ``models.yaml:extract.slots`` and the server is driven per phase.
+        #: ``prompt_size_of`` is the test seam for the served-tokenizer estimate.
+        self._prompt_size_of = prompt_size_of or self._prompt_tokens_for
+        self._slot_server: SlotServer | None = None
         self.line_sink = line_sink or _stderr_line
         self.controller = (
             controller
@@ -407,10 +409,142 @@ class BatchedRunner:
             max(1, int(getattr(pool, "window_concurrency", 1) or 1)),
         )
 
-    @property
-    def _co_resident(self) -> bool:
-        """True when this run keeps the text model resident across windows."""
-        return self.residency == CO_RESIDENT
+    def _slot_policy(self) -> SlotPolicy:
+        """The size-aware slot policy (``models.yaml:extract.slots``).
+
+        Absent block => the module's documented defaults (64k total, 2 slots,
+        floor 1), which mirror the served configuration; the registry in this
+        repo always sets it explicitly.
+        """
+        models = getattr(getattr(self.orchestrator, "registry", None), "models", None)
+        slots = getattr(getattr(models, "extract", None), "slots", None)
+        if slots is None:
+            return SlotPolicy()
+        return SlotPolicy(
+            total_context=int(slots.total_context),
+            max_slots=int(slots.max_slots),
+            min_slots=int(slots.min_slots),
+        )
+
+    # ------------------------------------------------------------------ slots
+    def _chunking_config(self) -> Any:
+        """The extraction sizing config for the currently served slots.
+
+        Reads the live environment (``FMD_MAX_MODEL_LEN`` / the slot count the
+        scheduler pinned) so a phase's budget always matches what the server
+        serves at that moment - the same rule the pipeline itself applies.
+        """
+        from fmd.extract.chunking import ChunkingConfig
+
+        models = self.orchestrator.registry.models
+        profile = (getattr(models, "profiles", None) or {}).get("bulk_extract")
+        return ChunkingConfig.from_models(models, profile)
+
+    def _token_counter(self) -> Any:
+        if self._token_counter_instance is None:
+            self._token_counter_instance = self._chunking_config().token_counter()
+        return self._token_counter_instance
+
+    def _reserve_tokens(self) -> int:
+        """Output reservation + prompt headroom: what one call needs beyond text."""
+        config = self._chunking_config()
+        return int(config.output_tokens) + int(config.prompt_headroom_tokens)
+
+    def _cached_text(self, snapshot_sha256: str) -> str | None:
+        """The stored parse text, first hit across the tier caches (T1 then T2)."""
+        policy = self._sizing_policy()
+        for cache in self._tier_caches():
+            try:
+                doc, _hit = cache.lookup(snapshot_sha256, policy)
+            except Exception:  # a sizing peek must never fail a cycle
+                continue
+            if doc is not None:
+                return doc.text
+        return None
+
+    def _prompt_tokens_for(self, item: WorkItem) -> int | None:
+        """Prompt-token estimate for one document (served tokenizer when available).
+
+        ``None`` when no cached parse text exists yet: the document is
+        converted inline in this cycle and the pipeline's own token guard
+        chunks whatever overflows, so an unmeasurable size is admitted rather
+        than skipped (never truncated, never dropped).
+        """
+        text = self._cached_text(item.snapshot.sha256)
+        if text is None:
+            return None
+        return int(self._token_counter().count(text))
+
+    def _slot_phases(self, acquired: list[WorkItem], cycle: RunSummary) -> Iterator[SlotPhase]:
+        """Plan and enter each slot phase, reconfiguring the server as needed.
+
+        The generator is consumed by the extractor: a phase's stop -> start at
+        a different ``-np`` happens exactly when that group is about to run, so
+        the server is only ever reconfigured between groups, never while a
+        generation is in flight. Every reconfiguration is recorded on the
+        cycle (and one line on the run log); the restore after the last phase
+        is the caller's finally.
+        """
+        server = self._slot_server
+        if server is None:
+            raise ServerControlError("size-aware slot scheduler is not initialised")
+        reserve = self._reserve_tokens()
+        counter = self._token_counter()
+        sizes = [self._prompt_size_of(item) for item in acquired]
+        phases = plan_slot_phases(
+            [item.snapshot for item in acquired],
+            sizes,
+            server.policy,
+            reserve_tokens=reserve,
+        )
+        cycle.metadata.setdefault(
+            "slot_sizing",
+            {
+                "tokenizer": getattr(counter, "source", None),
+                "detail": getattr(counter, "detail", None),
+                "total_context": server.policy.total_context,
+                "max_slots": server.policy.max_slots,
+                "min_slots": server.policy.min_slots,
+                "reserve_tokens": reserve,
+            },
+        )
+        for phase in phases:
+            change = server.ensure(phase.slots)
+            if change is not None:
+                cycle.metadata.setdefault("slot_restarts", []).append(change)
+                self.line_sink(
+                    f"[slots] restart slots={change['from_slots']}->{change['to_slots']} "
+                    f"stop_s={change['stop_s']} start_s={change['start_s']} "
+                    f"wait_ready_s={change['wait_ready_s']}"
+                )
+            cycle.metadata.setdefault("slot_phases", []).append(phase.as_dict())
+            yield phase
+
+    def _restore_slots(self, cycle: RunSummary, *, stop: threading.Event | None = None) -> None:
+        """Return the served slots to ``max_slots`` after extraction.
+
+        An interrupted run that will stop the server anyway skips the restart
+        (nothing survives to use it), while a kept server is always restored.
+        ``SlotServer.close`` restores the environment either way. A failed
+        restore is recorded and aborts the run - the server state is unknown,
+        so continuing would be a lie.
+        """
+        server = self._slot_server
+        if server is None:
+            return
+        interrupted = stop is not None and stop.is_set()
+        # An interrupted run that will stop the server anyway skips the restart;
+        # a kept server is always restored so its geometry matches the env.
+        restart = self.keep_server or not interrupted
+        try:
+            change = server.restore(restart=restart)
+        except Exception as exc:
+            cycle.fail("server_control", f"slot restore failed: {exc}")
+            cycle.metadata["abort"] = True
+            cycle.metadata["abort_reason"] = "slot_restore_failed"
+            return
+        if change is not None:
+            cycle.metadata.setdefault("slot_restarts", []).append(change)
 
     def _acquisition_stage(self, *, device: str | None = None) -> AcquisitionStage:
         orchestrator = self.orchestrator
@@ -475,9 +609,6 @@ class BatchedRunner:
         summary.metadata["mode"] = (
             "from_cache" if self.from_cache else ("no_acquire" if self.no_acquire else "live")
         )
-        # The GPU residency this run was configured for, on every path (dry,
-        # cache-only): a summary never has to guess it from events.
-        summary.metadata["residency"] = self.residency
         reject_server_control_off()
         if not dry_run and self._allow_convert and self.controller is None:
             raise ServerControlError(
@@ -703,8 +834,16 @@ class BatchedRunner:
                 line_sink=self.line_sink,
                 gpu_memory_probe=self._gpu_memory_probe,
                 sleep_fn=self._restart_sleep,
-                residency=self.residency,
                 on_restarted=lambda window: self._submit_prefetch(remaining, self._prefetch_buffer),
+            )
+            # Size-aware slots: during extraction the text model owns the card,
+            # and the useful parallelism depends on each document's prompt
+            # size (llama.cpp -c is TOTAL across -np slots). The server is
+            # reconfigured per phase through the same controller, recorded.
+            self._slot_server = SlotServer(
+                controller=controller,
+                policy=self._slot_policy(),
+                poll_timeout_s=self.poll_timeout_s,
             )
             while remaining and not stop.is_set():
                 cycle_index += 1
@@ -768,6 +907,9 @@ class BatchedRunner:
             if self._prefetch_buffer is not None:
                 self._prefetch_buffer.close()
                 self._prefetch_buffer = None
+            if self._slot_server is not None:
+                self._slot_server.close()
+                self._slot_server = None
             if not self.keep_server:
                 try:
                     controller.stop()
@@ -1301,13 +1443,17 @@ class BatchedRunner:
                 # parse again. The whole-corpus unplanned tally is counted once
                 # per run, never once per cycle.
                 count_unplanned = not self._corpus_counted
-                extractor.run(
-                    summary=cycle,
-                    selected=snapshots,
-                    force=self.force,
-                    count_acquire=False,
-                    count_unplanned=count_unplanned,
-                )
+                try:
+                    extractor.run(
+                        summary=cycle,
+                        selected=snapshots,
+                        force=self.force,
+                        count_acquire=False,
+                        count_unplanned=count_unplanned,
+                        phases=self._slot_phases(acquired, cycle),
+                    )
+                finally:
+                    self._restore_slots(cycle, stop=stop)
                 if count_unplanned:
                     self._corpus_counted = True
         except InsufficientVramError as exc:
@@ -1335,10 +1481,8 @@ class BatchedRunner:
             # explicitly kept: a start failure, a conversion abort, an LLM
             # failure, Ctrl-C mid-cycle. A no-window cycle never stopped it, so
             # it leaves it running for extraction and the next cycle; the
-            # run-final finally still stops it. co_resident keeps it up on
-            # purpose (it serves the extraction that follows and the next
-            # cycle); only the run-final stop applies there.
-            if open_window and not self.keep_server and not self._co_resident:
+            # run-final finally still stops it.
+            if open_window and not self.keep_server:
                 try:
                     controller.stop()
                 except Exception as exc:
@@ -1454,9 +1598,15 @@ def _merge(master: RunSummary, cycle: RunSummary) -> None:
     master.outcomes.extend(cycle.outcomes)
     master.failures.extend(cycle.failures)
     # Whole-corpus tallies are computed once per run; keep the by-reason detail
-    # on the outer summary (metadata is not merged wholesale).
-    if "corpus_unplanned" in cycle.metadata:
-        master.metadata["corpus_unplanned"] = cycle.metadata["corpus_unplanned"]
+    # on the outer summary (metadata is not merged wholesale). Slot scheduling
+    # records are per-phase evidence: accumulate them across cycles so the run
+    # summary alone shows every server reconfiguration and document group.
+    for key in ("corpus_unplanned", "slot_sizing"):
+        if key in cycle.metadata:
+            master.metadata[key] = cycle.metadata[key]
+    for key in ("slot_restarts", "slot_phases"):
+        if key in cycle.metadata:
+            master.metadata.setdefault(key, []).extend(cycle.metadata[key])
     if cycle.failed:
         master.failed = True
 

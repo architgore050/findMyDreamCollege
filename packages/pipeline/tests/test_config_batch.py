@@ -187,24 +187,24 @@ def test_prefetch_documents_is_loaded_and_validated(config_dir: Path) -> None:
     assert "prefetch_documents" in _load_error(config_dir)
 
 
-# ------------------------------------------------- residency + concurrency pools
+# ------------------------------------------------- slots + concurrency pools
 
 
-def test_batch_residency_is_loaded_and_validated(config_dir: Path) -> None:
-    """phased is the committed default (co_resident awaits the GPU measurement)."""
+def test_extract_slot_policy_is_loaded_and_validated(config_dir: Path) -> None:
+    """The size-aware slot policy comes from models.yaml:extract.slots."""
     registry = load_registry(config_dir, env={})
-    assert registry.acquire.batch.residency == "phased"
+    slots = registry.models.extract.slots
+    assert slots.total_context == 65536  # FMD_MAX_MODEL_LEN default
+    assert slots.max_slots == 2  # FMD_PARALLEL_SLOTS default (the served -np)
+    assert slots.min_slots == 1
 
-    payload = _acquire(config_dir)
-    payload["batch"]["residency"] = "co_resident"
-    _write(config_dir, payload)
-    assert load_registry(config_dir, env={}).acquire.batch.residency == "co_resident"
-
-    payload["batch"]["residency"] = "both"
-    _write(config_dir, payload)
+    models = yaml.safe_load((config_dir / "models.yaml").read_text(encoding="utf-8"))
+    models["extract"]["slots"]["min_slots"] = 4  # > max_slots
+    (config_dir / "models.yaml").write_text(
+        yaml.safe_dump(models, sort_keys=False), encoding="utf-8"
+    )
     message = _load_error(config_dir)
-    assert "batch.residency" in message
-    assert "phased, co_resident" in message
+    assert "extract.slots.min_slots" in message
 
 
 def test_extract_pools_are_loaded_and_validated(config_dir: Path) -> None:

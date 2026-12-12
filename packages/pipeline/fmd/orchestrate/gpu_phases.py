@@ -57,13 +57,6 @@ from fmd.obs.metrics import query_gpu_memory
 
 SCRIPTED = "scripted"
 
-#: GPU residency across an acquisition window (acquire.yaml:batch.residency).
-#: ``phased`` time-shares the card: stop the text model, convert, restart.
-#: ``co_resident`` keeps the text model resident and converts beside it.
-PHASED = "phased"
-CO_RESIDENT = "co_resident"
-RESIDENCY_MODES = (PHASED, CO_RESIDENT)
-
 #: Device env vars pinned for the duration of an acquire phase. Docling reads
 #: ``FMD_DOCLING_DEVICE`` (tiers.docling_device); the in-process OCR runner
 #: reads ``FMD_OCR_DEVICE`` (rapidocr_backend). Both must follow the window's
@@ -147,13 +140,17 @@ class ServerController(Protocol):
     """The seam the phase manager drives. Tests inject a fake.
 
     ``stop``/``start`` are "ensure" operations: calling them twice in a row is
-    legal. ``wait_ready`` polls until the server answers ``/health`` or raises
-    :class:`ServerControlError` after ``timeout_s``.
+    legal. ``start`` takes the slot count to serve (llama.cpp ``-np``); ``None``
+    keeps the ambient configuration (``FMD_PARALLEL_SLOTS``). A server cannot
+    be resized in place - ``-np`` is fixed at start - so a different count is
+    always a stop followed by a ``start(slots)``. ``wait_ready`` polls until
+    the server answers ``/health`` or raises :class:`ServerControlError` after
+    ``timeout_s``.
     """
 
     def stop(self) -> None: ...
 
-    def start(self) -> None: ...
+    def start(self, slots: int | None = None) -> None: ...
 
     def wait_ready(self, timeout_s: float) -> None: ...
 
@@ -213,12 +210,18 @@ class ScriptServerController:
         )
 
     # ------------------------------------------------------------------ helpers
-    def _run(self, action: str) -> None:
+    def _run(self, action: str, *, slots: int | None = None) -> None:
         if not self.script.is_file():
             raise ServerControlError(
                 f"server script {str(self.script)!r} does not exist; set "
                 "acquire.yaml:batch.server_script to a real start|stop script"
             )
+        env = None
+        if slots is not None:
+            # serve_local.sh reads FMD_PARALLEL_SLOTS for -np; the explicit
+            # value wins over the ambient one so a reconfigured start is the
+            # one that was asked for, never a stale environment.
+            env = {**os.environ, "FMD_PARALLEL_SLOTS": str(int(slots))}
         try:
             result = subprocess.run(
                 [str(self.script), action],
@@ -226,6 +229,7 @@ class ScriptServerController:
                 capture_output=True,
                 text=True,
                 timeout=self.timeout_s,
+                env=env,
             )
         except subprocess.TimeoutExpired as exc:
             raise ServerControlError(f"server script {action!r} timed out: {exc}") from exc
@@ -246,8 +250,8 @@ class ScriptServerController:
     def stop(self) -> None:
         self._run("stop")
 
-    def start(self) -> None:
-        self._run("start")
+    def start(self, slots: int | None = None) -> None:
+        self._run("start", slots=slots)
 
     def wait_ready(self, timeout_s: float) -> None:
         if not self.base_url:
@@ -359,8 +363,6 @@ class PhaseWindow:
     stopped_server: bool = False
     restart: bool = True
     ready: bool | None = None
-    #: GPU residency this window ran under (``phased`` | ``co_resident``).
-    residency: str = PHASED
     stop_s: float | None = None
     start_s: float | None = None
     wait_ready_s: float | None = None
@@ -384,7 +386,6 @@ class PhaseWindow:
             "stopped_server": self.stopped_server,
             "restart": self.restart,
             "ready": self.ready,
-            "residency": self.residency,
             "stop_s": self.stop_s,
             "start_s": self.start_s,
             "wait_ready_s": self.wait_ready_s,
@@ -465,7 +466,6 @@ class ResourcePhaseManager:
         restart_probe_interval_s: float | None = None,
         restart_retry_delay_s: float | None = None,
         sleep_fn: Any | None = None,
-        residency: str | None = None,
     ) -> None:
         self.controller = resolve_controller(
             controller=controller, server_script=server_script, registry=registry
@@ -486,15 +486,6 @@ class ResourcePhaseManager:
         # constants when no registry is supplied; ``sleep_fn`` is the test seam
         # that makes the bounded waits deterministic (no real sleeping).
         batch = self._configured_batch(registry)
-        # Residency: explicit wins, then acquire.yaml batch.residency, then the
-        # pre-existing phased behaviour (the default until co-residency is
-        # measured on the GPU).
-        raw_residency = residency if residency is not None else getattr(batch, "residency", PHASED)
-        self.residency = str(raw_residency or PHASED).strip().lower()
-        if self.residency not in RESIDENCY_MODES:
-            raise ValueError(
-                f"unknown residency {raw_residency!r}: expected one of {', '.join(RESIDENCY_MODES)}"
-            )
         self.server_min_free_vram_gib = self._positive(
             server_min_free_vram_gib,
             batch,
@@ -777,15 +768,8 @@ class ResourcePhaseManager:
 
     # ----------------------------------------------------------------- windows
     def _enter_window(self, requested: str, rec: dict[str, Any]) -> PhaseWindow:
-        if (
-            self.residency == CO_RESIDENT
-            and self.controller is not None
-            and not requested.startswith("cpu")
-        ):
-            return self._enter_co_resident(requested, rec)
         resolved, reason = self.resolve_device(requested)
         window = PhaseWindow(requested=requested, device=resolved, reason=reason)
-        window.residency = PHASED
         if resolved == "cpu":
             # Only an explicit ``cpu`` request lands here: resolve_device
             # raises for every cuda/auto request that cannot run on the GPU.
@@ -826,55 +810,6 @@ class ResourcePhaseManager:
                 free_gib=free,
                 required_gib=self.min_free_vram_gib,
                 waited_s=waited,
-            )
-        rec.update(window.as_dict())
-        return window
-
-    def _enter_co_resident(self, requested: str, rec: dict[str, Any]) -> PhaseWindow:
-        """Keep the text model resident and convert beside it (no stop/start).
-
-        User decision: batch several generations on one resident model instead
-        of holding models serially. The server is ensured running, then the
-        remaining VRAM is checked against the converter floor. That preflight
-        is **hard** (invariant 11): a card that cannot be probed, or that does
-        not show enough free VRAM for the converters, raises
-        :class:`ServerControlError` and fails the cycle visibly. It never
-        silently degrades to CPU and never starts a conversion into a known
-        OOM.
-
-        Note the honest sizing: with 64k q8 KV the resident model measured
-        15,052–15,150 MiB used of 16,303 MiB (runbook §2.7/§2.8), leaving
-        ~1.1–1.25 GiB free. Whether a given context/slot configuration leaves
-        room for Docling is a measurement, not an assumption here.
-        """
-        controller = self.controller
-        assert controller is not None  # the caller checked
-        window = PhaseWindow(
-            requested=requested,
-            device=requested if requested.startswith("cuda") else "cuda",
-            control=SCRIPTED,
-            reason="server_resident",
-            residency=CO_RESIDENT,
-        )
-        started = time.perf_counter()
-        controller.start()  # ensure: a no-op when the server is already healthy
-        window.start_s = time.perf_counter() - started
-        started = time.perf_counter()
-        controller.wait_ready(self.poll_timeout_s)
-        window.wait_ready_s = time.perf_counter() - started
-        window.ready = True
-        free = self._free_vram_gib()
-        if free is None:
-            raise ServerControlError(
-                "co_resident VRAM preflight failed: free VRAM is unprobeable; "
-                "refusing to convert beside the resident text model blind"
-            )
-        if free < self.min_free_vram_gib:
-            raise ServerControlError(
-                f"co_resident VRAM preflight failed: {free:.2f} GiB free < "
-                f"{self.min_free_vram_gib:.2f} GiB required by the converters while the "
-                "text model stays resident. Lower the served context/slot count, free the "
-                "card, or use residency: phased (stop the server for the CUDA window)."
             )
         rec.update(window.as_dict())
         return window
@@ -1012,7 +947,6 @@ def _stderr_line(text: str) -> None:
 
 
 __all__ = [
-    "CO_RESIDENT",
     "DEFAULT_MIN_FREE_VRAM_GIB",
     "DEFAULT_RESTART_ATTEMPTS",
     "DEFAULT_RESTART_GRACE_S",
@@ -1022,9 +956,7 @@ __all__ = [
     "DEVICE_ENV",
     "InsufficientVramError",
     "OCR_DEVICE_ENV",
-    "PHASED",
     "PhaseWindow",
-    "RESIDENCY_MODES",
     "ResourcePhaseManager",
     "SCRIPTED",
     "ScriptServerController",

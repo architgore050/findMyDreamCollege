@@ -39,8 +39,9 @@ class FakeController:
         self.events.append("stop")
         self.stopped = True
 
-    def start(self) -> None:
+    def start(self, slots: int | None = None) -> None:
         self.events.append("start")
+        self.slots = slots
         if self.fail_start:
             raise ServerControlError("simulated server start failure")
         self.stopped = False
@@ -712,129 +713,29 @@ def test_wait_ready_rejects_a_corrupt_pid_file(tmp_path) -> None:
         controller.wait_ready(1.0)
 
 
-# ---------------------------------------------------------------- residency
-# acquire.yaml:batch.residency. `phased` (default) time-shares the card;
-# `co_resident` keeps the text model up and converts beside it. The preflight
-# is hard: an unprobeable or starved card fails visibly, never silently.
+def test_script_controller_start_carries_the_slot_count(tmp_path, monkeypatch) -> None:
+    """``start(slots)`` hands serve_local.sh exactly the -np it must serve.
 
-
-def test_residency_defaults_to_phased() -> None:
-    manager = ResourcePhaseManager(
-        controller=FakeController(events=[]), device="cuda", gpu_memory_probe=_memory_probe(None)
+    The script reads FMD_PARALLEL_SLOTS; an explicit count wins over the
+    ambient environment (a stale value must never decide the geometry), and a
+    plain start/stop keeps the ambient one.
+    """
+    record = tmp_path / "record.txt"
+    script = tmp_path / "server.sh"
+    script.write_text(
+        f'#!/usr/bin/env bash\necho "$1 slots=${{FMD_PARALLEL_SLOTS:-unset}}" >> {record}\n',
+        encoding="utf-8",
     )
-    assert manager.residency == "phased"
+    script.chmod(0o755)
+    monkeypatch.setenv("FMD_PARALLEL_SLOTS", "9")
+    controller = ScriptServerController(script=script, base_url="http://127.0.0.1:9/v1")
 
+    controller.start(1)
+    controller.start()
+    controller.stop()
 
-def test_residency_reads_the_registry() -> None:
-    registry = _registry()
-    manager = ResourcePhaseManager(
-        controller=FakeController(events=[]),
-        registry=registry,
-        gpu_memory_probe=_memory_probe(None),
-    )
-    assert registry.acquire.batch.residency == "phased"
-    assert manager.residency == "phased"
-
-
-def test_unknown_residency_is_rejected() -> None:
-    with pytest.raises(ValueError, match="unknown residency"):
-        ResourcePhaseManager(controller=None, residency="both")
-
-
-def test_co_resident_keeps_the_server_up_through_the_window() -> None:
-    events: list[str] = []
-    manager = ResourcePhaseManager(
-        controller=FakeController(events=events),
-        device="cuda",
-        residency="co_resident",
-        gpu_memory_probe=_memory_probe(8000.0),
-        min_free_vram_gib=1.0,
-    )
-    with manager.acquire_phase(device="cuda", stage="extract_batched") as window:
-        assert window.residency == "co_resident"
-        assert window.stopped_server is False
-        assert window.device == "cuda"
-        assert window.ready is True
-        assert events == ["start", "wait_ready"]  # ensured, never stopped
-    assert events == ["start", "wait_ready"]  # no restart on exit either
-    controller = manager.controller
-    assert controller is not None and controller.stopped is False
-
-
-def test_co_resident_preflight_fails_visibly_when_vram_is_insufficient() -> None:
-    """invariant 11: a starved card fails the window loudly, never degrades."""
-    events: list[str] = []
-    manager = ResourcePhaseManager(
-        controller=FakeController(events=events),
-        device="cuda",
-        residency="co_resident",
-        gpu_memory_probe=_memory_probe(500.0),  # 0.49 GiB < 1.0 floor
-        min_free_vram_gib=1.0,
-    )
-    with (
-        pytest.raises(ServerControlError, match="co_resident VRAM preflight"),
-        manager.acquire_phase(device="cuda"),
-    ):
-        pass
-    assert "stop" not in events  # the server was never stopped
-
-
-def test_co_resident_preflight_fails_visibly_when_vram_is_unprobeable() -> None:
-    manager = ResourcePhaseManager(
-        controller=FakeController(events=[]),
-        device="cuda",
-        residency="co_resident",
-        gpu_memory_probe=_memory_probe(None),
-        min_free_vram_gib=1.0,
-    )
-    with (
-        pytest.raises(ServerControlError, match="unprobeable"),
-        manager.acquire_phase(device="cuda"),
-    ):
-        pass
-
-
-def test_co_resident_explicit_cpu_never_touches_the_server() -> None:
-    events: list[str] = []
-    manager = ResourcePhaseManager(
-        controller=FakeController(events=events),
-        device="cuda",
-        residency="co_resident",
-        gpu_memory_probe=_memory_probe(500.0),
-    )
-    with manager.acquire_phase(device="cpu") as window:
-        assert window.device == "cpu"
-        assert window.residency == "phased"  # no GPU window was ever opened
-    assert events == []
-
-
-def test_batched_runner_co_resident_never_stops_the_server_mid_run(tmp_path) -> None:
-    registry = _registry()
-    harness = BatchedHarness(tmp_path, registry, batch_pages=100)
-    harness.add_document("https://college.ac.in/r.pdf", "r", 3)
-    harness.runner.residency = "co_resident"
-
-    summary = harness.runner.run(limit=5)
-
-    assert summary.failed is False
-    assert summary.metadata["residency"] == "co_resident"
-    assert summary.counts["extracted"] == 1
-    # The window kept the server: the only stop is the run-final cleanup.
-    assert harness.events.count("stop") == 1
-    assert harness.events.index("stop") > harness.events.index("llm_call")
-    assert harness.events.index("wait_ready") < harness.events.index("convert:r")
-
-
-def test_batched_runner_co_resident_preflight_failure_fails_the_run(tmp_path) -> None:
-    registry = _registry()
-    harness = BatchedHarness(tmp_path, registry, batch_pages=100)
-    harness.add_document("https://college.ac.in/r.pdf", "r", 3)
-    harness.runner.residency = "co_resident"
-    harness.runner._gpu_memory_probe = _memory_probe(500.0)
-
-    summary = harness.runner.run(limit=5)
-
-    assert summary.failed is True
-    assert any("co_resident" in str(row.get("reason") or "") for row in summary.failures)
-    assert "convert:r" not in harness.events  # nothing was converted into an OOM
-    assert summary.counts.get("extracted", 0) == 0
+    assert record.read_text().splitlines() == [
+        "start slots=1",  # explicit: the requested -np
+        "start slots=9",  # no request: the ambient configuration
+        "stop slots=9",
+    ]

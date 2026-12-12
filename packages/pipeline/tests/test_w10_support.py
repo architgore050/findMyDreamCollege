@@ -119,8 +119,9 @@ class FakeServerController:
         self.stopped = True
         self.healthy = False
 
-    def start(self) -> None:
+    def start(self, slots: int | None = None) -> None:
         self.events.append("start")
+        self.slots = slots
         if self.fail_start:
             raise RuntimeError("simulated server start failure")
         self.healthy = True

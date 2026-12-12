@@ -151,8 +151,9 @@ class FakeController:
         self.events.append("stop")
         self.stopped = True
 
-    def start(self) -> None:
+    def start(self, slots: int | None = None) -> None:
         self.events.append("start")
+        self.slots = slots
         self.starts += 1
         if self.fail_start:
             raise ServerControlError("simulated server start failure")
@@ -919,9 +920,9 @@ class PhaseController(FakeController):
         self.phases["current"] = "window-closed"
         super().stop()
 
-    def start(self) -> None:
+    def start(self, slots: int | None = None) -> None:
         self.phases["current"] = "window-open"
-        super().start()
+        super().start(slots)
 
     def wait_ready(self, timeout_s: float) -> None:
         self.gate.wait(2.0)  # set by RecordingStore when the prefetched bytes land

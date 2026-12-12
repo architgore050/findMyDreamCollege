@@ -48,6 +48,7 @@ from fmd.orchestrate.retry import (
     record_and_maybe_park,
     record_failure,
 )
+from fmd.orchestrate.slots import SlotPhase
 
 logger = logging.getLogger(__name__)
 
@@ -208,6 +209,7 @@ class Extractor:
         selected: list[Any] | None = None,
         count_acquire: bool = True,
         count_unplanned: bool = True,
+        phases: Iterable[SlotPhase] | None = None,
     ) -> None:
         if count_unplanned:
             self._count_unplanned(summary)
@@ -240,15 +242,35 @@ class Extractor:
         # outcome records stay deterministic whatever finishes first, and every
         # side effect (verification, summary, verifier budget) runs on this
         # thread, never in a worker.
-        for _snapshot, work, error in ordered_parallel_map(
-            lambda snapshot: self._extract_one(pipeline, snapshot),
-            pending,
-            max_workers=self.concurrency,
-        ):
-            if error is not None:  # scheduler-level failure: never swallowed
-                raise error
-            assert work is not None
-            self._handle_outcome(summary, work, verifier, count_acquire=count_acquire)
+        #
+        # ``phases`` (the size-aware slot scheduler) overrides the single pool:
+        # each phase carries its own slot count and document group, and the
+        # per-phase worker cap is the smaller of the configured pool and the
+        # slots actually served - never more requests than the server can hold,
+        # never a chunk-window prefetch wider than one slot.
+        groups: Iterable[SlotPhase]
+        if phases is not None:
+            groups = phases
+        else:
+            groups = (SlotPhase(slots=self.concurrency, items=tuple(pending)),)
+        for phase in groups:
+            items = list(phase.items)
+            if not items:
+                continue
+            workers = max(1, min(self.concurrency, int(phase.slots)))
+            if phases is not None:
+                # A phase served by one slot must not prefetch two chunk windows:
+                # they would queue behind the single slot, not run in parallel.
+                pipeline.window_concurrency = max(1, min(self.window_concurrency, int(phase.slots)))
+            for _snapshot, work, error in ordered_parallel_map(
+                lambda snapshot: self._extract_one(pipeline, snapshot),
+                items,
+                max_workers=workers,
+            ):
+                if error is not None:  # scheduler-level failure: never swallowed
+                    raise error
+                assert work is not None
+                self._handle_outcome(summary, work, verifier, count_acquire=count_acquire)
 
         if verifier is not None:
             summary.metadata["verifier"] = {
@@ -514,7 +536,6 @@ class Extractor:
         # retry (and a park once the bounded budget is spent).
         self._settle_extract_retry(snapshot, document, result=result)
         summary.outcomes.append(entry)
-
 
     # ------------------------------------------------------------------ provenance
     @staticmethod
