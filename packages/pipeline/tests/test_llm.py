@@ -608,3 +608,66 @@ def test_provider_http_errors_never_echo_the_key() -> None:
             purpose="bulk_extract",
         )
     assert "sk-secret" not in str(excinfo.value)
+
+
+# ------------------------------------------------- concurrency-limited endpoints
+
+
+def test_local_endpoint_runs_up_to_max_concurrency_requests() -> None:
+    """The local endpoint limiter is a semaphore sized by max_concurrency, not
+    a single lock: two generations may be in flight for a 2-slot server.
+
+    A barrier of two only opens when both HTTP requests overlap; with the old
+    one-request-at-a-time lock it times out and both calls error.
+    """
+    import threading
+
+    barrier = threading.Barrier(2, timeout=5)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        barrier.wait()
+        return httpx.Response(
+            200,
+            json={
+                "model": "text-model",
+                "choices": [{"message": {"content": '{"value": 5}'}}],
+                "usage": {},
+            },
+        )
+
+    provider = OpenAICompatibleProvider(
+        "local",
+        ProviderConfig(
+            kind="openai_compatible",
+            # Unique port: the per-URL slot registry is process-wide and the
+            # first capacity seen for a URL wins.
+            base_url="http://127.0.0.1:9931/v1",
+            api_key="not-needed",
+            max_concurrency=2,
+        ),
+        transport=httpx.MockTransport(handler),
+    )
+    profile = ProfileConfig(provider="local", model="text-model", guided_json=True)
+    errors: list[BaseException] = []
+
+    def call() -> None:
+        try:
+            provider.complete(
+                model="text-model",
+                system="s",
+                user="u",
+                schema=Answer,
+                profile=profile,
+                prompt_sha256="x",
+                purpose="bulk_extract",
+            )
+        except BaseException as exc:  # noqa: BLE001 - surfaced by the assertion
+            errors.append(exc)
+
+    threads = [threading.Thread(target=call) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+
+    assert errors == []

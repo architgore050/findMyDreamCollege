@@ -1185,6 +1185,7 @@ def _batch_settings(args: argparse.Namespace) -> dict[str, Any]:
         "keep_server": False,
         "poll_timeout_s": 600,
         "prefetch_documents": 4,
+        "residency": "phased",
     }
     if batch is not None:
         defaults.update(
@@ -1195,6 +1196,7 @@ def _batch_settings(args: argparse.Namespace) -> dict[str, Any]:
                 "keep_server": bool(batch.keep_server),
                 "poll_timeout_s": int(batch.poll_timeout_s),
                 "prefetch_documents": int(batch.prefetch_documents),
+                "residency": str(getattr(batch, "residency", "phased")),
             }
         )
     if getattr(args, "batch_pages", None) is not None:
@@ -1227,6 +1229,7 @@ def _cmd_extract_batched(args: argparse.Namespace) -> int:
                 poll_timeout_s=settings["poll_timeout_s"],
                 prefetch_depth=settings["prefetch_documents"],
                 server_script=settings["server_script"],
+                residency=settings["residency"],
                 # --from-cache / --no-acquire: never convert inline (a missing
                 # cached parse is recorded missing_parse_cache, no Docling);
                 # --force re-extracts snapshots already processed.

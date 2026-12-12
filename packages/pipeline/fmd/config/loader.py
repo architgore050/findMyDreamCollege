@@ -359,6 +359,22 @@ def _validate_cross_references(registry: Registry, errors: list[str]) -> None:
         if provider.kind == "openai_compatible" and not provider.base_url:
             # base_url may be unresolved because an env var is unset; ping reports it.
             continue
+        if provider.max_concurrency < 1:
+            errors.append(
+                f"models.yaml: providers.{provider_name}.max_concurrency must be >= 1, "
+                f"got {provider.max_concurrency} (1 = one request at a time)"
+            )
+    extract_pool = getattr(models, "extract", None)
+    if extract_pool is not None:
+        if extract_pool.concurrency < 1:
+            errors.append(
+                f"models.yaml: extract.concurrency must be >= 1, got {extract_pool.concurrency}"
+            )
+        if extract_pool.window_concurrency < 1:
+            errors.append(
+                "models.yaml: extract.window_concurrency must be >= 1, "
+                f"got {extract_pool.window_concurrency}"
+            )
 
     # ---------------------------------------------------------------- entity resolution
     if not er.version.strip():
@@ -524,6 +540,11 @@ def _validate_cross_references(registry: Registry, errors: list[str]) -> None:
             errors.append(
                 "acquire.yaml: batch.server_script must be a path or unset (null); "
                 "an empty string would silently disable server control"
+            )
+        if batch.residency not in ("phased", "co_resident"):
+            errors.append(
+                f"acquire.yaml: batch.residency {batch.residency!r} is outside the known set "
+                "(phased, co_resident)"
             )
     cache_block = acquire.cache
     if cache_block is not None:

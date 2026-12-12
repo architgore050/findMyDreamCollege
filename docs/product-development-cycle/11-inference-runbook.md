@@ -530,6 +530,10 @@ on this model:
 | 128k | 1.43 GiB | 2.70 GiB | 14.10 GiB | 1.16 GiB | 0.66 — aggressive |
 | 256k (native) | 2.76 GiB | 5.20 GiB | 15.42 GiB | **−0.16 GiB** | impossible |
 
+The 256k row is now **[measured]**: at q8 KV the 2,720 MiB KV allocation failed
+even at `-np 1` on this card (12.66 GiB weights + ~5.3 GiB KV + compute
+> 16.3 GiB), so 262144 is accepted as a config value but does not fit this GPU.
+
 `overhead` = CUDA context + compute buffers. **Half-measured, not yet
 swept.** Anchor **[measured]**: `llama-server -ngl 999` with a trivial GGUF
 moves `nvidia-smi` from 14 MiB to 228 MiB, i.e. **~0.21 GiB is CUDA
@@ -712,12 +716,26 @@ at the cost of halving each stream's decode. Per-slot context is *not* too small
 `--kv-unified-per-slot` exists in b12468 but is a no-op when `-c` already sizes
 the shared pool; it only matters if you want `-c` omitted.
 
-**Default stays `-np 1`**, because the router issues one request at a time
-(`fmd/llm` has no thread pool), two slots drop 64k → 32k per request, and
-`-np 2` at `-ub 2048` leaves 963 MiB, under the rule. If a batch driver ever
-exists, the recipe is `-np 2 -c 65536 -ub 1024` (1,465 MiB free, +25%).
-Two GPUs' worth of extraction can also be had the boring way: two servers, one
-document each — but that needs a second card, not a flag.
+**Decision update (2026-12-09): `-np` is config-driven.** The router runs a
+bounded extraction pool (`config/models.yaml:extract.concurrency`) and the local
+endpoint limiter caps in-flight requests at the slot count
+(`providers.local.max_concurrency`), so `scripts/serve_local.sh` serves
+`FMD_PARALLEL_SLOTS` slots (default 2) instead of hardcoding `-np 1`.
+
+**Measured on this 16 GB card (2026-12-12) — hard limits, not projections:**
+
+- `-np` divides the context across slots; it does **not** shrink the KV
+  allocation. The KV cache is sized for the total `-c` whatever the slot count.
+- **256k total context at q8 KV does NOT load**: the KV allocation of
+  2,720 MiB failed even at `-np 1` (12.66 GiB weights + ~5.3 GiB KV + compute
+  > 16.3 GiB). `FMD_MAX_MODEL_LEN=262144` is accepted as a value but does not
+  fit this GPU.
+- **64k total with 4 slots leaves only 487 MiB free**, and the 4th concurrent
+  generation crashes the server with a cuBLAS workspace OOM (1–3 concurrent
+  generations succeed).
+
+Default is therefore `-np 2` (safe). The §2.8.3 rows above were measured at
+`-np 2` and still hold.
 
 ### 2.8.4 Thermals — 10 continuous minutes at the winning config
 

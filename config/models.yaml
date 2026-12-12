@@ -31,6 +31,14 @@ providers:
     requires_api_key: false
     supports_guided_json: true
     base_url_example: http://localhost:8010/v1
+    # In-flight requests this endpoint accepts. llama-server serves
+    # FMD_PARALLEL_SLOTS generations at once (-np, scripts/serve_local.sh), so
+    # the client limiter allows the same number; 1 serialises every call.
+    # Both sides read the same env var, so they cannot silently disagree.
+    # 2 is the safe default: at 64k total, 4 slots leave only 487 MiB free and
+    # the 4th concurrent generation crashes the server (cuBLAS workspace OOM);
+    # 1-3 succeed. -np divides the context but does not shrink the KV cache.
+    max_concurrency: ${FMD_PARALLEL_SLOTS:-2}
   api:
     base_url: ${FMD_API_LLM_URL}
     api_key: ${FMD_API_LLM_KEY}
@@ -112,11 +120,14 @@ profiles:
     # lands in `reasoning_content` and `content` is empty.
     #
     # Served name, not a hub id: `scripts/serve_local.sh` starts llama-server as
-    #   --alias gemma-4-26b-a4b-gguf -c 65536 -fa on -ctk q8_0 -ctv q8_0
-    #   -b 4096 -ub 2048 -np 1
+    #   --alias gemma-4-26b-a4b-gguf -c $FMD_MAX_MODEL_LEN -fa on
+    #   -ctk q8_0 -ctv q8_0 -b 4096 -ub 2048 -np $FMD_PARALLEL_SLOTS
     # (-b/-ub chosen by sweep 2026-11-18: +24% prefill, decode flat, 64k keeps
-    # 1,153 MiB free; see runbook §2.8). Change this string only together with
-    # the script's --alias, or every call 404s with "model not found".
+    # 1,153 MiB free; see runbook §2.8). -np defaults to 2 so several
+    # generations batch on one resident model; -c is the TOTAL context shared
+    # by the slots (each slot gets -c / -np) and -np does not shrink the KV
+    # allocation. Change this string only together with the script's --alias,
+    # or every call 404s with "model not found".
     provider: ${FMD_EXTRACT_PROVIDER:-local}
     model: ${FMD_EXTRACT_MODEL:-gemma-4-26b-a4b-gguf}
     provider_env: FMD_EXTRACT_PROVIDER
@@ -328,6 +339,20 @@ budgets:
   per_run_usd: 2.00
   hard_stop: true
   cache: true                 # keyed by (purpose, prompt_sha256, input_sha256, model)
+
+# Bounded extraction pools (user decision 2026-12-09: batch several generations
+# on one resident model). The local server exposes FMD_PARALLEL_SLOTS slots
+# (-np, scripts/serve_local.sh); these pools bound how much work the pipeline
+# keeps queued. The HARD in-flight cap is the endpoint limiter
+# (providers.local.max_concurrency, same env var): with 2 slots at most 2
+# requests are ever on the wire, whatever these pools say.
+#   concurrency          documents extracted at once (bounded pool). 1 = the
+#                        serial path, byte-for-byte the old behaviour.
+#   window_concurrency   chunk windows prefetched inside ONE document.
+# Absent block => (1, 1), the pre-concurrency behaviour.
+extract:
+  concurrency: 4
+  window_concurrency: 2
 
 chunking:
   # W4 context chunking (runbook §9): documents whose canonical text cannot fit
