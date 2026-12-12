@@ -391,6 +391,26 @@ _NON_MONEY_UNIT_AFTER = re.compile(
     r"\s*(?:%|percent\b|years?\b|months?\b|semesters?\b|hours?\b|seats?\b|students?\b|days?\b)",
     re.I,
 )
+#: Printed duration units, matched against the resolved span. A span that
+#: prints a unit different from the field's kind is a mismatch, never a
+#: relabel ("1 year" is not "1 month"). Devanagari words are printed units
+#: (वर्ष = year, माह = month, सेमेस्टर = semester), not a guess.
+_DURATION_UNITS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("semesters", re.compile(r"\bsemesters?\b|सेमेस्टर", re.I)),
+    ("months", re.compile(r"\bmonths?\b|\bmos?\b|माह|महीना|महीने", re.I)),
+    ("years", re.compile(r"\byears?\b|\byrs?\b|वर्ष", re.I)),
+    ("weeks", re.compile(r"\bweeks?\b|\bwks?\b", re.I)),
+    ("days", re.compile(r"\bdays?\b", re.I)),
+    ("hours", re.compile(r"\bhours?\b|\bhrs?\b", re.I)),
+)
+#: Kinds whose span prints a duration unit that must agree with the field.
+_DURATION_KINDS = frozenset({"months", "years", "hours"})
+#: Exact, deterministic conversions applied at materialisation. A conversion
+#: is arithmetic on printed evidence and is recorded on the claim; anything
+#: not in this table is a mismatch, not a guess.
+_DURATION_CONVERSIONS: dict[tuple[str, str], tuple[int, str]] = {
+    ("years", "months"): (12, "years*12=months"),
+}
 #: A printed numeric range ("3-5 LPA", "30,000 to 50,000") is two amounts.
 _RANGE_SEPARATOR = re.compile(r"\s*(?:-|to)\s*")
 #: A caption that names the currency of the money below it: "Amount in Rs.",
@@ -2389,6 +2409,13 @@ class DerivedValue:
     magnitude: int | None = None
     #: The printed magnitude token (``lakh``, ``LPA``) beside the multiplier.
     magnitude_text: str | None = None
+    #: The duration unit the span itself printed ("years", "months"), beside
+    #: the normalised unit. A converted value is never silently relabelled.
+    printed_unit: str | None = None
+    #: The deterministic conversion applied to the printed value
+    #: (``years*12=months``), recorded on the qualifier whenever it is not
+    #: identity.
+    unit_conversion: str | None = None
 
 
 def _currency_in(text: str | None) -> str | None:
@@ -2544,6 +2571,54 @@ def _borrow_currency(
     return None, None
 
 
+def _printed_duration_units(text: str) -> set[str]:
+    """The duration units the span itself prints (``years``, ``months``, ...)."""
+    return {name for name, pattern in _DURATION_UNITS if pattern.search(text)}
+
+
+def _duration_derived(kind: str, number: int, clean: str, span_text: str) -> DerivedValue:
+    """Derive a duration value, honouring the unit the span actually prints.
+
+    A span whose printed unit is the field's kind is copied as-is. The only
+    mismatch allowed is the exact years→months conversion (12 months per
+    year), recorded on the claim as ``printed_unit`` + ``unit_conversion``.
+    Every other mismatch is rejected: "1 year" must never be labelled 1 month,
+    and a mixed "1 year 6 months" span is ambiguous, not a value.
+    """
+    printed = _printed_duration_units(clean)
+    if len(printed) > 1:
+        return DerivedValue(
+            None,
+            reason="unparseable_unit",
+            detail=(
+                f"span {span_text!r} prints several duration units {sorted(printed)}; "
+                "refusing to pick one"
+            ),
+        )
+    printed_unit = next(iter(printed), None)
+    conversion: str | None = None
+    value = number
+    if printed_unit is not None and printed_unit != kind:
+        spec = _DURATION_CONVERSIONS.get((printed_unit, kind))
+        if spec is None:
+            return DerivedValue(
+                None,
+                reason="unparseable_unit",
+                detail=(
+                    f"span {span_text!r} prints {printed_unit!r} but the field requires "
+                    f"{kind!r}; refusing to relabel it"
+                ),
+            )
+        factor, conversion = spec
+        value = number * factor
+    return DerivedValue(
+        value,
+        unit=kind,
+        printed_unit=printed_unit,
+        unit_conversion=conversion,
+    )
+
+
 def _derive(
     spec: FieldSpec,
     span_text: str,
@@ -2586,6 +2661,8 @@ def _derive(
                 reason="unparseable_value",
                 detail=f"span {span_text!r} is not a whole count",
             )
+        if kind in _DURATION_KINDS:
+            return _duration_derived(kind, int(number), clean, span_text)
         return DerivedValue(int(number), unit=str(kind))
     if kind == "percent":
         ratio = _PERCENT_RATIO.search(clean)
@@ -3451,6 +3528,12 @@ def _build_claim(  # noqa: PLR0913 - explicit gates are clearer than a bag of st
         qualifier["date_text"] = entry.derived.date_text
         if entry.derived.precision == "day" and isinstance(value, str) and "T" in value:
             qualifier["tz"] = "Asia/Kolkata"
+    if spec.unit_kind in _NUMERIC_UNIT_KINDS and entry.derived.printed_unit is not None:
+        # The span's own unit, and the exact conversion when one was applied:
+        # a duration of "4 years" materialises as 48 months with both facts.
+        qualifier["printed_unit"] = entry.derived.printed_unit
+        if entry.derived.unit_conversion is not None:
+            qualifier["unit_conversion"] = entry.derived.unit_conversion
 
     confidence = entry.confidence * match.penalty
     confidence = max(0.0, min(1.0, confidence))

@@ -106,7 +106,8 @@ DEFAULT_FAMILY_HINT_PATTERNS: dict[str, tuple[str, ...]] = {
         r"(?<![a-z])nirf",
         r"(?<![a-z])iqac",
     ),
-    "placement_report": (r"placement",),
+    # Left word boundary: a "replacement" policy is not a placement report.
+    "placement_report": (r"(?<![a-z])placement",),
     # The administrative-fee case ("Fee for recognition … Research Centre")
     # carries "fee" but is not a fee structure; the fee family carries its own
     # negative patterns below.

@@ -527,6 +527,91 @@ def test_parse_number_handles_printed_formats_but_refuses_magnitudes() -> None:
     assert parse_number(True) is None
 
 
+# ---------------------------------------------------- duration unit contract
+
+
+def _curriculum(**overrides):
+    from fmd.extract.schemas import Curriculum
+
+    return Curriculum(**overrides)
+
+
+def test_duration_in_years_converts_to_months_and_records_the_printed_unit() -> None:
+    text = "B.Sc. Medical Laboratory Technology\nDuration: 4 years\n"
+    result = validate(
+        _curriculum(duration_months=field("Duration: 4 years")),
+        text,
+    )
+
+    assert result.rejections == []
+    claim = next(item for item in result.claims if item.predicate == "curriculum.duration_months")
+    assert claim.value == 48
+    assert claim.unit == "months"
+    assert claim.qualifier["printed_unit"] == "years"
+    assert claim.qualifier["unit_conversion"] == "years*12=months"
+
+
+def test_duration_with_a_mismatched_unit_is_rejected_not_relabelled() -> None:
+    text = "B.Sc. Medical Laboratory Technology\nDuration: 6 semesters\n"
+    result = validate(
+        _curriculum(duration_months=field("Duration: 6 semesters")),
+        text,
+    )
+
+    rejection = next(item for item in result.rejections if item.field == "duration_months")
+    assert rejection.reason == "unparseable_unit"
+    assert not any(item.predicate == "curriculum.duration_months" for item in result.claims)
+
+
+def test_duration_with_mixed_units_is_ambiguous() -> None:
+    text = "B.Sc. Medical Laboratory Technology\nDuration: 1 year 6 months\n"
+    result = validate(
+        _curriculum(duration_months=field("Duration: 1 year 6 months")),
+        text,
+    )
+
+    rejection = next(item for item in result.rejections if item.field == "duration_months")
+    assert rejection.reason == "unparseable_unit"
+
+
+def test_hours_field_refuses_a_months_span() -> None:
+    text = "B.Sc. Medical Laboratory Technology\nClinical internship: 6 months\n"
+    result = validate(
+        _curriculum(internship_hours=field("Clinical internship: 6 months")),
+        text,
+    )
+
+    rejection = next(item for item in result.rejections if item.field == "internship_hours")
+    assert rejection.reason == "unparseable_unit"
+
+
+def test_duration_in_printed_months_stays_months() -> None:
+    text = "B.Sc. Medical Laboratory Technology\nDuration (months): 24\n"
+    result = validate(
+        _curriculum(duration_months=field("Duration (months): 24")),
+        text,
+    )
+
+    claim = next(item for item in result.claims if item.predicate == "curriculum.duration_months")
+    assert claim.value == 24
+    assert claim.unit == "months"
+    assert claim.qualifier["printed_unit"] == "months"
+    assert "unit_conversion" not in claim.qualifier
+
+
+def test_hindi_duration_word_is_read_as_its_printed_unit() -> None:
+    # वर्ष = year: a Devanagari span must convert, never be read as 4 months.
+    text = "बी.एससी. मेडिकल लेबोरेटरी टेक्नोलॉजी\nअवधि: 4 वर्ष\n"
+    result = validate(
+        _curriculum(duration_months=field("अवधि: 4 वर्ष")),
+        text,
+    )
+
+    claim = next(item for item in result.claims if item.predicate == "curriculum.duration_months")
+    assert claim.value == 48
+    assert claim.qualifier["printed_unit"] == "years"
+
+
 def test_bands_come_from_yaml_not_python() -> None:
     bands = Bands.load()
     assert "INR" in bands.currencies

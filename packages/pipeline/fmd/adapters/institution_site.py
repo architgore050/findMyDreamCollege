@@ -19,13 +19,16 @@ fix the ordering and the budget:
 
 * ``evidence_types`` / ``evidence_type_weights`` — a data-driven boost table
   (filename + anchor level) for seat/intake/sanctioned, fee/tuition/hostel/mess,
-  prospectus/admission brochure, placement/annual report/AQAR/SSR and NIRF
-  links, overridable per deployment. An administrative fee URL ("Fee for
-  recognition of Institution as Research Centre …") is vetoed by the type's
-  ``negative`` patterns: no boost, no slot in the reserved budget, no family.
+  prospectus/admission brochure, placement/career, syllabus/curriculum,
+  annual report/AQAR/SSR and NIRF links, overridable per deployment. An
+  administrative fee URL ("Fee for recognition of Institution as Research
+  Centre …") is vetoed by the type's ``negative`` patterns: no boost, no slot
+  in the reserved budget, no family.
 * ``pdf_first_reserve_percent`` — a share of ``max_documents_per_domain`` is
   reserved for candidate evidence documents, so news/tender/gallery documents
-  can only fill the unreserved remainder.
+  can only fill the unreserved remainder. ``evidence_min_slots`` guarantees a
+  minimum share of that reserve for placement/curriculum documents, so a queue
+  crowded with institution-level reports cannot bury them.
 * family hints — a seat/fee document recognised at anchor/filename level is
   carried as ``metadata["family"]``; the planner treats it as a *reference*
   hint and a registry-declared ``extraction_family`` always outranks it.
@@ -145,32 +148,66 @@ DEFAULT_EVIDENCE_TYPES: dict[str, dict[str, Any]] = {
         ],
         "negative": list(ADMIN_FEE_NEGATIVE_PATTERNS),
     },
-    "prospectus": {
-        "filename": [r"(?i)(prospectus|admission[-_ ]?brochure)"],
-        "anchor": [r"(?i)(prospectus|admission brochure)"],
-    },
-    "placement": {
-        "filename": [r"(?i)placement"],
-        "anchor": [r"(?i)placement"],
-    },
     # Institution-level reports (NIRF/AQAR/SSR/IQAC/annual report) are the
     # accreditation family's documents: they describe the institution as a
-    # whole, so they must never be hinted into a programme-scoped family.
+    # whole, so they must never be hinted into a programme-scoped family. The
+    # table order puts them before the programme families so a link that
+    # matches both resolves to the institution-scoped hint.
     "institution_report": {
         "family": "accreditation",
         "filename": [r"(?i)(nirf|dcs|aqar|ssr|self[-_ ]?study|iqac|annual[-_ ]?report)"],
         "anchor": [r"(?i)(nirf|dcs|aqar|ssr|self study|iqac|annual report)"],
         "hint": [r"(?i)(aqar|ssr|self[-_ ]?study|iqac|annual[-_ ]?report|nirf)"],
     },
+    "prospectus": {
+        "filename": [r"(?i)(prospectus|admission[-_ ]?brochure)"],
+        "anchor": [r"(?i)(prospectus|admission brochure)"],
+    },
+    "placement": {
+        "family": "placement_report",
+        # Left word boundary: "replacement" is not a placement document.
+        "filename": [r"(?i)(?<![a-z])placement", r"(?i)(?<![a-z])career"],
+        "anchor": [r"(?i)(?<![a-z])placement", r"(?i)(?<![a-z])career"],
+        "hint": [
+            r"(?i)(placement[-_ ]?(report|cell|record|statistics|data|brochure|policy))",
+            r"(?i)(campus[-_ ]?placement|career[-_ ]?(cell|services|guidance))",
+        ],
+    },
+    "curriculum": {
+        "family": "curriculum",
+        "filename": [
+            r"(?i)(syllabus|syllabi|curricul)",
+            r"(?i)(course[-_ ]?structure|scheme[-_ ]?of[-_ ]?examination|regulations?)",
+        ],
+        "anchor": [
+            r"(?i)(syllabus|curriculum|course structure|scheme of examination)",
+        ],
+        "hint": [
+            r"(?i)(syllabus|curriculum|course[-_ ]?structure|scheme[-_ ]?examination)",
+        ],
+    },
 }
 
 #: Default boost per evidence type (``params.evidence_type_weights`` overrides).
+#: Placement and curriculum carry programme-level evidence, so they compete
+#: with (and here outrank) institution-level SSR/NIRF/annual reports instead of
+#: being buried by them.
 DEFAULT_EVIDENCE_TYPE_WEIGHTS: dict[str, int] = {
     "seat_matrix": 40,
     "fee_structure": 40,
     "prospectus": 25,
     "institution_report": 25,
-    "placement": 15,
+    "placement": 30,
+    "curriculum": 30,
+}
+
+#: Minimum kept slots per evidence type inside the PDF-first reserve
+#: (``params.evidence_min_slots`` overrides). Without this, a domain whose queue
+#: is full of SSR/AQAR/NIRF mirrors spends the whole document cap on them and a
+#: placement or curriculum document ranked lower is never fetched.
+DEFAULT_EVIDENCE_MIN_SLOTS: dict[str, int] = {
+    "placement": 1,
+    "curriculum": 1,
 }
 
 
@@ -234,6 +271,18 @@ class InstitutionSiteAdapter(BaseAdapter):
                 except (TypeError, ValueError):
                     continue
         return weights
+
+    def _evidence_min_slots(self) -> dict[str, int]:
+        """Minimum kept slots per evidence type (``params.evidence_min_slots``)."""
+        raw = self.param("evidence_min_slots") or {}
+        slots = dict(DEFAULT_EVIDENCE_MIN_SLOTS)
+        if isinstance(raw, dict):
+            for key, value in raw.items():
+                try:
+                    slots[str(key)] = max(0, int(value))
+                except (TypeError, ValueError):
+                    continue
+        return slots
 
     def _evidence_types_for(self, url: str, text: str) -> tuple[str, ...]:
         """Evidence types matching this link, in table order, vetoes applied.
@@ -586,26 +635,47 @@ class InstitutionSiteAdapter(BaseAdapter):
 
         ``pdf_first_reserve_percent`` of ``max_documents_per_domain`` may only be
         filled by evidence-typed documents (a link whose seat/fee/prospectus/
-        placement/NIRF vocabulary matched, vetoes applied). News, tender,
-        gallery and untitled documents can only fill the unreserved remainder —
-        they never consume the reserve. Evidence documents keep normal order;
-        unused reserved capacity simply goes unfilled by non-evidence documents.
+        placement/curriculum/NIRF vocabulary matched, vetoes applied). News,
+        tender, gallery and untitled documents can only fill the unreserved
+        remainder — they never consume the reserve. Evidence documents keep
+        normal order; unused reserved capacity simply goes unfilled by
+        non-evidence documents.
+
+        ``evidence_min_slots`` guarantees that a domain whose queue is crowded
+        with institution-level reports still keeps at least N placement /
+        curriculum documents: those slots are taken from the reserve before
+        the normal order fills the cap.
         """
         reserve = self._reserve_size(max_documents)
         if reserve <= 0:
             return refs[:max_documents]
         other_cap = max(0, max_documents - reserve)
-        kept: list[DocumentRef] = []
+        guaranteed: set[str] = set()
+        slot_budget = min(reserve, max_documents)
+        for name, minimum in self._evidence_min_slots().items():
+            picked = 0
+            for ref in refs:
+                if picked >= minimum or len(guaranteed) >= slot_budget:
+                    break
+                if ref.url in guaranteed:
+                    continue
+                if name in (ref.metadata.get("evidence_types") or ()):
+                    guaranteed.add(ref.url)
+                    picked += 1
+        kept: list[str] = list(guaranteed)
         others_admitted = 0
         for ref in refs:
             if len(kept) >= max_documents:
                 break
+            if ref.url in guaranteed:
+                continue
             if ref.metadata.get("evidence_types"):
-                kept.append(ref)
+                kept.append(ref.url)
             elif others_admitted < other_cap:
-                kept.append(ref)
+                kept.append(ref.url)
                 others_admitted += 1
-        return kept
+        keep = set(kept)
+        return [ref for ref in refs if ref.url in keep]
 
     def fetch(
         self,

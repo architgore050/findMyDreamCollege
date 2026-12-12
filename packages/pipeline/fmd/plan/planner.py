@@ -287,8 +287,15 @@ class DocumentPlanner:
             )
 
         sample = None
+        relevance_sample = None
         if resolved_phase == "b":
-            sample = (text_sample or "")[: self.thresholds.text_sample_chars]
+            text = text_sample or ""
+            sample = text[: self.thresholds.text_sample_chars]
+            # The relevance gate reads its own window: family detection is a
+            # cover-page decision, but programme vocabulary often appears only
+            # deeper in a real placement/curriculum document.
+            limit = self.thresholds.relevance.sample_chars
+            relevance_sample = text[:limit] if limit else text
 
         if sample:
             # A menu page read as text is navigation, whatever the URL or a
@@ -317,10 +324,10 @@ class DocumentPlanner:
         )
         signals["phase"] = resolved_phase
 
-        if sample and family is not None and self.thresholds.relevance.enabled:
+        if relevance_sample and family is not None and self.thresholds.relevance.enabled:
             # Optional MLT-relevance gate: a real document that is not about an
             # MLT programme abstains here, before any model call is spent.
-            relevance = relevance_verdict(sample, self.thresholds.relevance)
+            relevance = relevance_verdict(relevance_sample, self.thresholds.relevance)
             signals.update(relevance.signals)
             if not relevance.relevant:
                 return DocumentPlan(

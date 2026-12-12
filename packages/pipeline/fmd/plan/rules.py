@@ -416,20 +416,37 @@ def extension_of(url: str) -> str:
     return path.rsplit(".", 1)[-1].lower() if "." in path else ""
 
 
+def _token_pattern(token: str) -> re.Pattern[str]:
+    """A token matches at a word start, never inside a longer word.
+
+    Tokens are plain lowercase words/phrases, but substring matching would let
+    ``placement`` fire inside ``replacement`` (a fellowship syllabus was planned
+    as a placement report on exactly that). The left boundary keeps stems
+    working (``fee`` matches ``fees``, ``semester`` matches ``semesters``) while
+    refusing a match that starts mid-word. The haystack is already normalised.
+    """
+    return re.compile(r"(?<![a-z0-9])" + re.escape(token))
+
+
 def _matches(tokens: tuple[str, ...], haystack: str) -> int:
     return len(_matched_tokens(tokens, haystack))
 
 
 def _matched_tokens(tokens: tuple[str, ...], haystack: str) -> set[str]:
-    """Distinct normalised tokens present in ``haystack`` (substring match)."""
-    return {normalise(token) for token in tokens if token and normalise(token) in haystack}
+    """Distinct normalised tokens present in ``haystack`` at a word start."""
+    matched: set[str] = set()
+    for token in tokens:
+        key = normalise(token)
+        if key and _token_pattern(key).search(haystack):
+            matched.add(key)
+    return matched
 
 
 def _recurring_matches(tokens: tuple[str, ...], haystack: str, min_count: int) -> int:
     """Distinct tokens occurring at least ``min_count`` times in the sample.
 
-    Counting is substring-based on the normalised sample, so ``fee`` also
-    counts inside ``fees`` and ``fee structure``: a recurring count is evidence
+    Counting is prefix-based at a word start on the normalised sample, so
+    ``fee`` also counts inside ``fees``: a recurring count is evidence
     of repetition, not of independent vocabulary. Each qualifying token
     contributes once.
     """
@@ -442,7 +459,7 @@ def _recurring_tokens(tokens: tuple[str, ...], haystack: str, min_count: int) ->
     return {
         normalise(token)
         for token in tokens
-        if token and haystack.count(normalise(token)) >= min_count
+        if token and len(_token_pattern(normalise(token)).findall(haystack)) >= min_count
     }
 
 

@@ -85,6 +85,7 @@ def test_registry_role_map_overrides_the_page_default() -> None:
         ("Seat-Matrix-2025-26.pdf", ("seat_matrix",)),
         ("Sanctioned-Intake-2025.pdf", ("seat_matrix",)),
         ("Placement-Report-2024-25.pdf", ("placement_report",)),
+        ("Replacement-Fellowship-Policy.pdf", ()),
     ],
 )
 def test_filename_shapes_hint_their_family(filename: str, expected: tuple[str, ...]) -> None:
@@ -141,23 +142,17 @@ def test_hints_require_a_document_content_class() -> None:
     )
     # A bare directory path has no filename to hint from.
     assert (
-        family_hints_from_structure(url="https://college.ac.in/reports/", content_type=None)
-        == ()
+        family_hints_from_structure(url="https://college.ac.in/reports/", content_type=None) == ()
     )
 
 
 def test_registry_can_override_the_hint_vocabulary() -> None:
-    source = _Source(
-        {"family_hints": {"seat_matrix": [r"intake"], "accreditation": []}}
-    )
-    assert (
-        family_hints_from_structure(
-            url="https://college.ac.in/uploads/Intake-Statement-2025.pdf",
-            content_type="application/pdf",
-            source=source,
-        )
-        == ("seat_matrix",)
-    )
+    source = _Source({"family_hints": {"seat_matrix": [r"intake"], "accreditation": []}})
+    assert family_hints_from_structure(
+        url="https://college.ac.in/uploads/Intake-Statement-2025.pdf",
+        content_type="application/pdf",
+        source=source,
+    ) == ("seat_matrix",)
     assert (
         family_hints_from_structure(
             url="https://college.ac.in/uploads/Annual-Report-2025.pdf",
