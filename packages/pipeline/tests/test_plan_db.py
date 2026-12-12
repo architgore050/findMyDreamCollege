@@ -17,6 +17,8 @@ import pytest
 from fmd.db import (
     AliasCreate,
     AliasesRepo,
+    ClaimCreate,
+    ClaimsRepo,
     Database,
     DocumentsRepo,
     DocumentUpsert,
@@ -304,6 +306,88 @@ def test_extract_queue_only_returns_planned_documents(db) -> None:
     pending = snapshots.list_extractable("1.0.0", limit=10)
 
     assert [row.document_id for row in pending] == [linked.id]
+
+
+def test_byte_identical_documents_share_one_plan_and_one_extraction(db) -> None:
+    """Three URLs, same bytes: one canonical plan, aliases kept for provenance."""
+    name = f"Duplicate Institute {uuid.uuid4().hex[:6]}"
+    entity_id = _entity(db, name)
+    documents = DocumentsRepo(db)
+    snapshots = SnapshotsRepo(db)
+    suffix = uuid.uuid4().hex[:6]
+    rows = [
+        documents.upsert(
+            DocumentUpsert(
+                url=f"https://example.ac.in/office-notice-{index}-{suffix}.pdf",
+                domain="example.ac.in",
+            )
+        )
+        for index in range(3)
+    ]
+    sha = uuid.uuid4().hex * 2  # 64 hex chars: one page under three URLs
+    for row in rows:
+        snapshots.create(
+            SnapshotCreate(document_id=row.id, sha256=sha, bytes_path=f"objects/{sha}")
+        )
+
+    text = f"{name}\nPlacement Report 2024-25\nPlacement rate: 80%\n"
+    planner = _planner(db)
+    for index, row in enumerate(rows):
+        document = documents.get(row.id)
+        assert document is not None
+        # The third URL claims a different family: bytes must outrank the URL.
+        hint = "curriculum" if index == 2 else "placement_report"
+        persist_plan(
+            documents,
+            document,
+            planner.plan(document, family_hint=hint, text_sample=text),
+        )
+
+    canonical, *aliases = rows
+    stored_canonical = documents.get(canonical.id)
+    assert stored_canonical is not None
+    assert stored_canonical.plan_state == "linked"
+    assert stored_canonical.extraction_family == "placement_report"
+    assert stored_canonical.entity_id == entity_id
+    assert documents.duplicate_canonical(canonical.id) == canonical.id
+    for alias in aliases:
+        stored = documents.get(alias.id)
+        assert stored is not None
+        assert documents.duplicate_canonical(alias.id) == canonical.id
+        assert stored.plan_state == "not_applicable"
+        assert (stored.plan_reason or "").startswith(f"duplicate_of:{canonical.id}")
+        # Family assignment never disagrees across aliases of the same bytes.
+        assert stored.extraction_family == stored_canonical.extraction_family
+        assert stored.entity_id == stored_canonical.entity_id
+
+    # One extraction: the aliases share the plan but are never selected.
+    pending = snapshots.list_extractable("1.0.0", limit=10)
+    assert [row.document_id for row in pending] == [canonical.id]
+
+    # Provenance still resolves: the claim joins to the canonical URL, and the
+    # alias URL still maps to the same snapshot bytes (no row was deleted).
+    extraction = ExtractionsRepo(db).create(
+        ExtractionCreate(snapshot_id=pending[0].id, tool="test", text=text)
+    )
+    claim = ClaimsRepo(db).create(
+        ClaimCreate(
+            extraction_id=extraction.id,
+            entity_id=entity_id,
+            predicate="placement_rate",
+            value=80,
+            unit="percent",
+            quote="Placement rate: 80%",
+            char_start=text.index("Placement rate: 80%"),
+            char_end=text.index("Placement rate: 80%") + len("Placement rate: 80%"),
+        )
+    )
+    evidence = ClaimsRepo(db).evidence_with_provenance(claim.id)
+    assert evidence is not None
+    assert evidence.url == canonical.url
+    assert evidence.sha256 == sha
+    alias_document = documents.get_by_url(aliases[0].url)
+    assert alias_document is not None
+    assert [row.sha256 for row in snapshots.list_for_document(alias_document.id)] == [sha]
 
 
 def test_extract_queue_uses_the_full_resume_key_and_puts_fresh_work_first(db) -> None:

@@ -40,7 +40,7 @@ from collections.abc import Callable, Iterable
 from typing import Any
 
 from fmd.orchestrate.retry import RetryPolicy, clear_failure, record_failure
-from fmd.plan import DocumentPlan, persist_plan
+from fmd.plan import DocumentPlan, duplicate_alias_for, persist_plan
 from fmd.plan.planner import DEFER_CODE
 from fmd.plan.roles import ROLE_EVIDENCE, is_extractable_role
 from fmd.plan.versioning import (
@@ -369,6 +369,12 @@ class PlanningPass:
                 ),
                 None,
             )
+
+        # Byte-identical alias: the canonical document owns these bytes. Decide
+        # it before reading a snapshot, so an alias is never acquired for text.
+        alias = duplicate_alias_for(self.documents, int(document.id), DocumentPlan(role=role))
+        if alias is not None:
+            return alias, None
 
         snapshot = None
         fetch_latest = getattr(self.snapshots, "latest_for_document", None)

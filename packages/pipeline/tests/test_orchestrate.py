@@ -65,6 +65,7 @@ class Harness:
         self.extractions = MemoryExtractions()
         self.documents = MemoryDocuments()
         self.snapshots = MemorySnapshots(self.extractions, self.documents)
+        self.documents.snapshots = self.snapshots
         self.claims = MemoryClaims()
         self.entities = MemoryEntities()
         self.programmes = MemoryProgrammes()

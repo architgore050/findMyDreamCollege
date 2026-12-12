@@ -463,8 +463,14 @@ _PLANNER_SHAPED_REASON_SQL = (
     "OR plan_reason IN ('family_undetected', 'ambiguous_family', "
     "'entity_undetected', 'entity_unresolved', 'entity_ambiguous', "
     "'not_mlt_relevant') "
-    "OR plan_reason LIKE 'unsupported_family:%%'"
+    "OR plan_reason LIKE 'unsupported_family:%%' "
+    "OR plan_reason LIKE 'duplicate_of:%%'"
 )
+
+#: Prefix of ``documents.plan_reason`` on a byte-identical alias
+#: (:mod:`fmd.plan.duplicates`): ``duplicate_of:<canonical id>``, optionally
+#: followed by the planner stamp. Aliases are never extracted.
+_DUPLICATE_REASON_PREFIX = "duplicate_of:"
 
 
 class RetryStateRecord(RowModel):
@@ -1964,13 +1970,17 @@ class DocumentsRepo:
 
         Inventory and navigation documents were never extraction candidates, so
         they are counted as ``not_applicable`` — not as a family-detection
-        failure. Only evidence documents can be ``missing_family``,
-        ``needs_review`` or ``unresolved_entity``.
+        failure. A byte-identical alias is ``duplicate``: it has a family and an
+        entity (shared with its canonical) but extraction deliberately skips it.
+        Only evidence documents can be ``missing_family``, ``needs_review`` or
+        ``unresolved_entity``.
         """
         with self.db.connection() as conn:
             rows = conn.execute(
-                "SELECT role, plan_state, extraction_family, entity_id, count(*) AS n "
-                "FROM documents GROUP BY role, plan_state, extraction_family, entity_id"
+                "SELECT role, plan_state, plan_reason, extraction_family, entity_id, "
+                "count(*) AS n "
+                "FROM documents GROUP BY role, plan_state, plan_reason, "
+                "extraction_family, entity_id"
             ).fetchall()
         counts: dict[str, int] = {}
         for row in rows:
@@ -1978,6 +1988,8 @@ class DocumentsRepo:
             role = row["role"] or "evidence"
             if role != "evidence":
                 reason = "not_applicable"
+            elif (row["plan_reason"] or "").startswith(_DUPLICATE_REASON_PREFIX):
+                reason = "duplicate"
             elif row["extraction_family"] is None:
                 reason = "missing_family"
             elif row["plan_state"] == "needs_review":
@@ -2203,6 +2215,50 @@ class DocumentsRepo:
         with self.db.connection() as conn:
             row = conn.execute("SELECT * FROM documents WHERE url = %s", (url,)).fetchone()
         return _document(row) if row else None
+
+    def duplicate_canonical(self, document_id: int) -> int | None:
+        """Lowest evidence document id sharing this document's latest bytes.
+
+        Crawl dedupe only compares bytes inside one document URL, so the same
+        page can be stored under several URLs. Two evidence documents are the
+        same page when their *latest* snapshots share a sha256; the canonical is
+        the lowest id, which makes the relation stable and every alias point at
+        the same document.
+
+        Returns ``None`` when the document has no snapshot, its own id when it
+        is canonical (or unique), and the canonical id when it is an alias.
+        Non-evidence roles never join the group: an inventory or navigation row
+        is not an extraction candidate and must not shadow evidence bytes.
+        """
+        with self.db.connection() as conn:
+            row = conn.execute(
+                """
+                WITH mine AS (
+                    SELECT sha256 FROM snapshots
+                    WHERE document_id = %s
+                    ORDER BY fetched_at DESC NULLS LAST, id DESC
+                    LIMIT 1
+                ), candidates AS (
+                    SELECT DISTINCT s.document_id
+                    FROM snapshots s
+                    JOIN documents d ON d.id = s.document_id
+                    WHERE s.sha256 = (SELECT sha256 FROM mine)
+                      AND COALESCE(d.role, 'evidence') = 'evidence'
+                ), latest AS (
+                    SELECT DISTINCT ON (s.document_id) s.document_id, s.sha256
+                    FROM snapshots s
+                    WHERE s.document_id IN (SELECT document_id FROM candidates)
+                    ORDER BY s.document_id, s.fetched_at DESC NULLS LAST, s.id DESC
+                )
+                SELECT min(document_id) AS canonical
+                FROM latest
+                WHERE sha256 = (SELECT sha256 FROM mine)
+                """,
+                (document_id,),
+            ).fetchone()
+        if row is None or row["canonical"] is None:
+            return None
+        return int(row["canonical"])
 
     def list_by_domain(self, domain: str, limit: int = 100) -> list[DocumentRecord]:
         with self.db.connection() as conn:
@@ -2532,7 +2588,8 @@ class SnapshotsRepo:
     def latest_for_document(self, document_id: int) -> SnapshotRecord | None:
         with self.db.connection() as conn:
             row = conn.execute(
-                "SELECT * FROM snapshots WHERE document_id = %s ORDER BY fetched_at DESC LIMIT 1",
+                "SELECT * FROM snapshots WHERE document_id = %s "
+                "ORDER BY fetched_at DESC, id DESC LIMIT 1",
                 (document_id,),
             ).fetchone()
         return _snapshot(row) if row else None
@@ -2615,8 +2672,11 @@ class SnapshotsRepo:
             " WHERE d.role = 'evidence'"
             " AND d.extraction_family IS NOT NULL AND d.entity_id IS NOT NULL"
             " AND (d.plan_state IS NULL OR d.plan_state <> 'needs_review')"
+            # A byte-identical alias shares its canonical's family/entity but is
+            # never extracted: the canonical document owns those bytes.
+            " AND (d.plan_reason IS NULL OR d.plan_reason NOT LIKE %s)"
         )
-        params: list[Any] = []
+        params: list[Any] = [f"{_DUPLICATE_REASON_PREFIX}%"]
         if tool_version is not None:
             sql += (
                 # Acquisition retry gate: skip while backing off or exhausted.

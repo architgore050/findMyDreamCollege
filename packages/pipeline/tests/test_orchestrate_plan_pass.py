@@ -146,6 +146,7 @@ def _pass(harness: Harness, registry, *, documents: Any | None = None, **kwargs:
         # every test exercises the same queue contract the real repo implements.
         documents = PassDocuments()
         documents.rows = harness.documents.rows
+        documents.snapshots = harness.snapshots
     return PlanningPass(
         planner=_planner(registry),
         documents=documents,
@@ -205,6 +206,58 @@ def test_unplanned_document_is_planned_and_becomes_extractable(tmp_path, registr
     assert summary.counts["linked"] == 1
     assert summary.counts.get("still_abstained", 0) == 0
     assert summary.metadata["planner_version"] == VERSION
+
+
+# --------------------------------------------------- byte-identical URLs plan once
+
+
+def test_three_urls_with_same_bytes_are_one_plan_and_one_extraction(tmp_path, registry) -> None:
+    """The same page under three URLs is planned once, not once per URL.
+
+    Crawl dedupe only compares bytes within one document URL; the planning pass
+    must link identical latest snapshots across documents, keep one family for
+    the group, and never extract the aliases twice.
+    """
+    harness = Harness(tmp_path, registry)
+    urls = [
+        "https://bbau.ac.in/office/notice-2024.pdf",
+        "https://bbau.ac.in/office/notice-2024.pdf?download=1",
+        "http://bbau.ac.in/office/notice-2024.pdf",
+    ]
+    documents = [_document(harness, url) for url in urls]
+    for document in documents:
+        _seed_snapshot(harness, document, _PLACEMENT_TEXT.encode(), "text/plain")
+
+    summary = _summary()
+    _pass(harness, registry).run(summary=summary)
+
+    canonical, *aliases = documents
+    stored_canonical = harness.documents.get(canonical.id)
+    assert stored_canonical.plan_state == "linked"
+    assert stored_canonical.extraction_family == "placement_report"
+    assert stored_canonical.entity_id == 42
+    for alias in aliases:
+        stored = harness.documents.get(alias.id)
+        assert stored.plan_state == "not_applicable"
+        assert (stored.plan_reason or "").startswith(f"duplicate_of:{canonical.id}")
+        # Family assignment never disagrees across aliases of the same bytes.
+        assert stored.extraction_family == stored_canonical.extraction_family
+        assert stored.entity_id == stored_canonical.entity_id
+
+    # One plan, one extraction: only the canonical snapshot is extractable.
+    extractable = harness.snapshots.list_extractable("1.0.0", limit=10)
+    assert [row.document_id for row in extractable] == [canonical.id]
+
+    # Rows are kept: the alias URL still resolves to the same snapshot bytes.
+    alias = harness.documents.get_by_url(urls[1])
+    assert alias is not None and alias.id == aliases[0].id
+    alias_snapshot = harness.snapshots.latest_for_document(alias.id)
+    canonical_snapshot = harness.snapshots.latest_for_document(canonical.id)
+    assert alias_snapshot is not None and canonical_snapshot is not None
+    assert alias_snapshot.sha256 == canonical_snapshot.sha256
+
+    assert summary.counts["linked"] == 1
+    assert summary.counts["skipped_not_applicable"] == 2
 
 
 def test_phase_b_reads_the_stored_snapshot_not_the_url(tmp_path, registry) -> None:
@@ -602,7 +655,12 @@ def test_limit_bounds_the_run_and_resumes(tmp_path, registry) -> None:
     first = _document(harness, "https://college.ac.in/files/placement-2025.pdf")
     _seed_snapshot(harness, first, _PLACEMENT_TEXT.encode(), "text/plain")
     second = _document(harness, "https://college.ac.in/files/placement-2026.pdf")
-    _seed_snapshot(harness, second, _PLACEMENT_TEXT.encode(), "text/plain")
+    _seed_snapshot(
+        harness,
+        second,
+        (_PLACEMENT_TEXT + "\nAcademic year 2025-26\n").encode(),
+        "text/plain",
+    )
 
     summary = _summary()
     _pass(harness, registry).run(summary=summary, limit=1)

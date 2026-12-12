@@ -17,6 +17,12 @@ thin persistence seam.
 
 from __future__ import annotations
 
+from fmd.plan.duplicates import (
+    DUPLICATE_REASON_PREFIX,
+    duplicate_canonical_id,
+    duplicate_reason,
+    is_duplicate_reason,
+)
 from fmd.plan.gates import (
     DEFAULT_MLT_TOKENS,
     NavigationThresholds,
@@ -33,6 +39,8 @@ from fmd.plan.planner import (
     EntityCandidatePlan,
     PhaseThresholds,
     abstention_reason,
+    duplicate_alias_for,
+    duplicate_alias_plan,
     persist_plan,
 )
 from fmd.plan.roles import (
@@ -68,6 +76,7 @@ __all__ = [
     "DEFAULT_RULES",
     "DEFAULT_MLT_TOKENS",
     "DEFER_CODE",
+    "DUPLICATE_REASON_PREFIX",
     "DocumentPlan",
     "DocumentPlanner",
     "EntityCandidatePlan",
@@ -89,8 +98,13 @@ __all__ = [
     "collect_mentions",
     "detect_family",
     "document_scope",
+    "duplicate_alias_for",
+    "duplicate_alias_plan",
+    "duplicate_canonical_id",
+    "duplicate_reason",
     "family_hints_from_structure",
     "is_current_version",
+    "is_duplicate_reason",
     "is_replannable_reason",
     "navigation_verdict",
     "persist_plan",

@@ -24,6 +24,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from fmd.plan.duplicates import DUPLICATE_REASON_PREFIX
+
 #: Version assumed when ``config/plan.yaml`` does not declare one.
 PLANNER_VERSION_FALLBACK = "0"
 
@@ -131,6 +133,10 @@ def is_replannable_reason(reason: str | None) -> bool:
     if stamped_version(value) is not None:
         return True
     if value.startswith(UNSUPPORTED_FAMILY_PREFIX):
+        return True
+    if value.startswith(DUPLICATE_REASON_PREFIX):
+        # A duplicate alias is re-derived on every --force pass: the canonical
+        # may have been re-planned to a different family/entity since.
         return True
     return value in PLANNER_REASON_CODES
 

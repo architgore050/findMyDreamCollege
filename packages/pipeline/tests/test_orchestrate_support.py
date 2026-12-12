@@ -165,6 +165,9 @@ class MemoryDocuments:
         self.retries: dict[tuple[str, int, str], RetryStateRecord] = {}
         #: Documents a human ever reviewed (the real repo reads review_audit).
         self.human_reviews: set[int] = set()
+        #: Snapshot rows for duplicate-identity lookups (the real repo joins
+        #: ``snapshots``); wired by the harness, ``None`` disables the lookup.
+        self.snapshots: MemorySnapshots | None = None
 
     def record_retry(
         self,
@@ -219,6 +222,22 @@ class MemoryDocuments:
 
     def get_by_url(self, url: str) -> DocumentRecord | None:
         return self.rows.get(url)
+
+    def duplicate_canonical(self, document_id: int) -> int | None:
+        """Mirror of ``DocumentsRepo.duplicate_canonical`` over the fake rows."""
+        if self.snapshots is None:
+            return None
+        mine = self.snapshots.latest_for_document(document_id)
+        if mine is None:
+            return None
+        group = []
+        for row in self.rows.values():
+            if (row.role or "evidence") != "evidence":
+                continue
+            latest = self.snapshots.latest_for_document(row.id)
+            if latest is not None and latest.sha256 == mine.sha256:
+                group.append(row.id)
+        return min(group) if group else None
 
     def set_plan(
         self,
@@ -392,6 +411,9 @@ class MemorySnapshots:
             if document.extraction_family is None or document.entity_id is None:
                 continue
             if document.plan_state == "needs_review":
+                continue
+            if (document.plan_reason or "").startswith("duplicate_of:"):
+                # Byte-identical alias: its canonical owns the bytes.
                 continue
             planned.append(row)
         return planned[:limit]

@@ -23,6 +23,7 @@ from fmd.er.config import ERConfig
 from fmd.er.service import resolve
 from fmd.er.types import Alias, EntityCandidate, Mention, Resolution
 from fmd.extract.schemas import FAMILIES
+from fmd.plan.duplicates import duplicate_reason
 from fmd.plan.gates import (
     NavigationThresholds,
     RelevanceRules,
@@ -735,14 +736,76 @@ def _summarise(
     return None, 0.0, candidates, "entity_unresolved"
 
 
+def duplicate_alias_plan(
+    plan: DocumentPlan, canonical: Any | None, canonical_id: int
+) -> DocumentPlan:
+    """The plan for a byte-identical alias: share the canonical, never extract.
+
+    The alias carries the canonical's family/entity (so the two can never
+    disagree) but is ``not_applicable`` with ``duplicate_of:<canonical id>``:
+    extraction selects the canonical document only. The reason is the durable
+    alias relation; the alias row and its snapshot stay untouched so
+    provenance from the alias URL still resolves to the same bytes.
+    """
+    family = getattr(canonical, "extraction_family", None)
+    entity_id = getattr(canonical, "entity_id", None)
+    confidence = getattr(canonical, "plan_confidence", None)
+    return plan.model_copy(
+        update={
+            "family": family,
+            "family_source": "reference" if family else "none",
+            "entity_id": entity_id,
+            "entity_candidates": [],
+            "confidence": float(confidence) if confidence is not None else 0.0,
+            "abstain_reason": duplicate_reason(canonical_id),
+            "defer_reason": None,
+            "state": "not_applicable",
+            "signals": {**plan.signals, "duplicate_of": canonical_id},
+        }
+    )
+
+
+def duplicate_alias_for(
+    documents: Any, document_id: int, plan: DocumentPlan
+) -> DocumentPlan | None:
+    """The alias plan when ``document_id`` duplicates an earlier evidence document.
+
+    ``documents`` must expose ``duplicate_canonical(id)`` (the byte-identity
+    lookup) and ideally ``get(id)``; a minimal fake without the lookup simply
+    never dedupes. Returns ``None`` for unique documents, canonical documents
+    and non-evidence roles.
+    """
+    if plan.role != ROLE_EVIDENCE:
+        return None
+    canonical_for = getattr(documents, "duplicate_canonical", None)
+    if canonical_for is None:
+        return None
+    canonical_id = canonical_for(int(document_id))
+    if canonical_id is None or int(canonical_id) == int(document_id):
+        return None
+    getter = getattr(documents, "get", None)
+    canonical = getter(int(canonical_id)) if getter is not None else None
+    return duplicate_alias_plan(plan, canonical, int(canonical_id))
+
+
 def persist_plan(documents: Any, document: Any, plan: DocumentPlan) -> Any | None:
-    """Write a plan onto ``documents``; returns the updated row when supported."""
+    """Write a plan onto ``documents``; returns the updated row when supported.
+
+    This is the one write seam every planner uses (crawl, phase-B bridge,
+    planning pass, semantic admission), so duplicate identity is enforced here:
+    when the document's latest snapshot bytes already belong to an earlier
+    evidence document, the plan is folded into an alias of that canonical
+    document instead of planning the same page again.
+    """
     setter = getattr(documents, "set_plan", None)
     if setter is None:
         return None
     document_id = getattr(document, "id", None)
     if document_id is None:
         return None
+    alias = duplicate_alias_for(documents, int(document_id), plan)
+    if alias is not None:
+        plan = alias
     return setter(
         document_id,
         source_id=getattr(document, "source_id", None),
