@@ -111,6 +111,12 @@ class FieldSpec:
     ``aggregate`` marks a document-scoped aggregate (a printed total rather
     than one row's value): validation refuses it when the table spans several
     institutions and the row it came from cannot be attributed to one.
+    ``quote_requires`` and ``quote_rejects`` are content guards on the resolved
+    quote: the field's own vocabulary must appear in the quote (or in the
+    row/column label locating it), and a measured wrong-field shape must never
+    appear. They are deterministic backstops for the prompt, not a second
+    prompt: a quote that fails them is rejected at extraction instead of
+    travelling to the verifier.
     """
 
     predicate: str
@@ -124,6 +130,8 @@ class FieldSpec:
     value_pattern: str | None = None
     context: bool = False
     aggregate: bool = False
+    quote_requires: str | None = None
+    quote_rejects: tuple[str, ...] = ()
 
 
 class FamilyDocument(BaseModel):

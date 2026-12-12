@@ -69,12 +69,12 @@ def test_every_family_keeps_v1_v2_and_tabular_families_add_their_next_version() 
     # every remaining family once more: the same reviewed contract replaces the
     # contradictory "readable-but-unusable is not_visible" sentence.
     latest = {
-        "accreditation": "v5",
+        "accreditation": "v6",
         "cost_of_living": "v4",
         "curriculum": "v4",
         "exam_notification": "v5",
         "fee_structure": "v6",
-        "placement_report": "v5",
+        "placement_report": "v6",
         "seat_matrix": "v8",
     }
     for family in FAMILIES:
@@ -198,7 +198,7 @@ ACCREDITATION_SCOPE_MARKERS = (
 )
 
 
-@pytest.mark.parametrize("version", ["v3", "v4", "v5"])
+@pytest.mark.parametrize("version", ["v3", "v4", "v5", "v6"])
 def test_accreditation_prompts_separate_institution_and_programme_recognition(
     version: str,
 ) -> None:
@@ -254,8 +254,8 @@ def _assert_examples_flag_every_null(prompt: Prompt, model: type[FamilyDocument]
     return len(examples)
 
 
-def test_accreditation_v5_examples_flag_every_null() -> None:
-    prompt = load_prompt("accreditation", "v5")
+def test_accreditation_v6_examples_flag_every_null() -> None:
+    prompt = load_prompt("accreditation", "v6")
     assert _assert_examples_flag_every_null(prompt, Accreditation) == 2
     flattened = " ".join(prompt.text.split()).lower()
     for marker in (
@@ -264,7 +264,37 @@ def test_accreditation_v5_examples_flag_every_null() -> None:
         "for a non-null field, `abstain` is null",
     ):
         assert " ".join(marker.split()).lower() in flattened, (
-            f"accreditation@v5 is missing the abstain contract statement {marker!r}"
+            f"accreditation@v6 is missing the abstain contract statement {marker!r}"
+        )
+
+
+ACCREDITATION_RECORD_MARKERS = (
+    "A recognition field quotes a record, never a mere mention.",
+    "the quote must itself name the accreditation/regulatory body",
+    "a legislative or establishment clause",
+    "an acknowledgement, copyright, reference or syllabus-authority mention",
+    "`recognition_body` is also null when no grade, status or validity record is "
+    "extracted beside it",
+)
+
+
+def test_accreditation_v6_requires_the_quote_to_name_the_body_or_status() -> None:
+    """The measured wrong-field shapes are named in the prompt that must avoid them."""
+    prompt = load_prompt("accreditation", "v6")
+    flattened = " ".join(prompt.text.split()).lower()
+    for marker in ACCREDITATION_RECORD_MARKERS:
+        assert " ".join(marker.split()).lower() in flattened, (
+            f"accreditation@v6 is missing the record contract {marker!r}"
+        )
+    # The four measured shapes are quoted verbatim so the model sees what not to copy.
+    for shape in (
+        "established through the central universities",
+        "संसद के एक अधिनियम के माध्यम से",
+        "विश्वविद्यालय विधेयक 2007",
+        "prescribed by the indian council of agricultural research",
+    ):
+        assert " ".join(shape.split()).lower() in flattened, (
+            f"accreditation@v6 is missing the measured wrong-field shape {shape!r}"
         )
 
 
@@ -273,7 +303,7 @@ ABSTAIN_TEMPLATE_PROMPTS = (
     ("curriculum", "v4"),
     ("exam_notification", "v5"),
     ("fee_structure", "v6"),
-    ("placement_report", "v5"),
+    ("placement_report", "v6"),
     ("seat_matrix", "v8"),
 )
 
@@ -309,6 +339,31 @@ def test_abstain_template_prompts_teach_one_consistent_flag_contract(
     )
 
 
+PLACEMENT_DENOMINATOR_MARKERS = (
+    "must be the count the source calls ELIGIBLE",
+    "a batch/class strength",
+    "return null flagged `not_in_source`",
+    "several totals",
+    "return null flagged `extraction_failed`",
+    "row label or column header says eligible",
+)
+
+
+def test_placement_v6_asks_for_a_clear_eligible_denominator() -> None:
+    """A class count is not a denominator; an ambiguous aggregate is not a pick."""
+    prompt = load_prompt("placement_report", "v6")
+    flattened = " ".join(prompt.text.split()).lower()
+    for marker in PLACEMENT_DENOMINATOR_MARKERS:
+        assert " ".join(marker.split()).lower() in flattened, (
+            f"placement_report@v6 is missing the denominator statement {marker!r}"
+        )
+    # The measured shape is quoted in the aggregate-table trap.
+    assert "Undergraduate: all 267 students" in prompt.text
+    # The v5 contract survives the bump.
+    for marker in WAVE2_CONTRACT_MARKERS:
+        assert " ".join(marker.split()).lower() in flattened
+
+
 def test_v2_prompts_still_load_for_the_row_scoped_families() -> None:
     prompt = load_prompt("seat_matrix", "v2")
     assert prompt.ref == "seat_matrix@v2"
@@ -326,7 +381,7 @@ def test_prompts_are_files_not_inline_strings() -> None:
     prompt = load_prompt("placement_report")
     assert prompt.path.parent.name == "placement_report"
     assert prompt.path.parent.parent == PROMPTS_DIR
-    assert prompt.sha256 == load_prompt("placement_report", "v5").sha256
+    assert prompt.sha256 == load_prompt("placement_report", "v6").sha256
 
 
 def test_unknown_prompt_version_fails_with_available_versions() -> None:

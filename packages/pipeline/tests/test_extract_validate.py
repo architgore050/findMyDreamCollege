@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
 from fmd.acquire.canonical import TextBlock, build_canonical, outline_to_sections
 from fmd.acquire.types import PageSpan
 from fmd.extract.schemas import (
+    FAMILIES,
+    Accreditation,
     Curriculum,
     ExtractedField,
     FeeStructure,
@@ -1401,3 +1405,91 @@ def test_a_quote_wins_over_a_contradictory_abstain_flag() -> None:
 
     assert outcome_for(result, "eligible_count").outcome == "resolved"
     assert result.flags() == []  # metadata never overrides evidence
+
+
+# ------------------------------------------------------------------ quote-content guards
+
+REJECTION_FIXTURES = Path(__file__).parent / "fixtures" / "extract" / "verification_rejections.json"
+
+
+def _rejection_cases() -> list[dict]:
+    return json.loads(REJECTION_FIXTURES.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize(
+    "case", _rejection_cases(), ids=[str(case["id"]) for case in _rejection_cases()]
+)
+def test_measured_verification_rejections_are_stopped_at_extraction(case: dict) -> None:
+    """The seven claims the verifier rejected on the scale-50 run.
+
+    Each one is a quote that resolves but is not the field's evidence (a
+    legislative establishment clause, a curriculum authority, a class count
+    posing as the eligible cohort). The verifier was right to reject all
+    seven; the extraction guard now stops the same shape one stage earlier,
+    so no claim and no repair call are spent on it. The fixture stores the
+    verbatim quote and its source window from the run.
+    """
+    document = FAMILIES[case["family"]](
+        **{name: ExtractedField(**field) for name, field in case["fields"].items()}
+    )
+
+    result = validate(document, case["text"])
+
+    outcomes = {outcome.field: outcome.outcome for outcome in result.outcomes}
+    for name, expected in case["expected"].items():
+        assert outcomes[name] == expected
+    # The fields the fixture does not populate stay silent abstentions, never claims.
+    assert all(
+        outcome == "abstained" for name, outcome in outcomes.items() if name not in case["expected"]
+    )
+    assert result.claims == []
+    assert result.rejections and all(
+        rejection.reason == "guard_violation" for rejection in result.rejections
+    )
+
+
+def test_eligible_wording_in_the_row_or_column_label_still_counts() -> None:
+    """The guard is about the source's own wording, not a blanket number ban."""
+    document = PlacementReport(
+        eligible_count=ExtractedField(quote="120", context="Eligible for placement")
+    )
+
+    result = validate(document, "Eligible for placement\n120")
+
+    assert outcome_for(result, "eligible_count").outcome == "resolved"
+
+
+def test_ugc_act_recognition_wording_is_not_a_legislative_quote() -> None:
+    """A recognition clause that cites an Act is still recognition, not establishment."""
+    quote = "The College is recognised under Section 2(f) of the UGC Act."
+    document = Accreditation(institution_recognition_status=ExtractedField(quote=quote))
+
+    result = validate(document, quote)
+
+    assert outcome_for(result, "institution_recognition_status").outcome == "resolved"
+
+
+def test_body_with_a_grade_record_is_kept() -> None:
+    text = "University Grants Commission\nGrade: A+"
+    document = Accreditation(
+        naac_grade=ExtractedField(quote="Grade: A+"),
+        recognition_body=ExtractedField(quote="University Grants Commission"),
+    )
+
+    result = validate(document, text)
+
+    assert outcome_for(result, "recognition_body").outcome == "resolved"
+
+
+def test_body_from_a_ugc_act_recognition_clause_is_kept():
+    """An Act citation that names the regulator is recognition, not establishment."""
+    quote = "UNIVERSITY LISTED IN UGC AS PER THE SECTION 2(F) OF THE UGC ACT, 1956"
+    document = Accreditation(
+        institution_recognition_status=ExtractedField(quote=quote),
+        recognition_body=ExtractedField(quote=quote),
+    )
+
+    result = validate(document, quote)
+
+    assert outcome_for(result, "institution_recognition_status").outcome == "resolved"
+    assert outcome_for(result, "recognition_body").outcome == "resolved"
