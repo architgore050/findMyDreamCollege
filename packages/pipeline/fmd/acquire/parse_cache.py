@@ -292,6 +292,7 @@ def serialize_parse(doc: ExtractedDoc) -> bytes:
         "bbox_granularity": doc.bbox_granularity,
         "two_column": doc.two_column,
         "table_confidence": doc.table_confidence,
+        "legacy_font_indic": doc.legacy_font_indic,
         "engine_meta": doc.engine_meta,
         "pages": [
             {
@@ -376,6 +377,7 @@ def reconstruct_parse(payload: bytes | str | dict[str, Any], policy: Any) -> Ext
         bbox_granularity=str(data.get("bbox_granularity") or "span"),
         two_column=bool(data.get("two_column")),
         table_confidence=min(confidences) if confidences else None,
+        legacy_font_indic=bool(data.get("legacy_font_indic")),
         engine_meta=data.get("engine_meta"),
     )
 

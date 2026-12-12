@@ -5,8 +5,9 @@ turns that quote into a claim deterministically:
 
 1. **Resolve the span.** Exact occurrence first; if absent, canonicalise both
    sides (NFKC, unified quotes/dashes, Devanagari digits to ASCII, ``₹``/``Rs.``/
-   ``Rs``/``INR``/``rupees`` to ``INR``, Indian digit grouping removed, whitespace
-   collapsed) and retry. Only a **unique** occurrence is accepted. Several
+   ``Rs``/``INR``/``rupees`` to ``INR``, legacy-font bracket glyphs (``¼``/``½``)
+   to parentheses, Indian digit grouping removed, whitespace collapsed) and
+   retry. Only a **unique** occurrence is accepted. Several
    matches are disambiguated deterministically, narrowest scope first, and the
    chosen scope is recorded on the claim (W7 span-scope):
 
@@ -510,6 +511,14 @@ def _char_variants(char: str) -> str:
         return char.translate(_QUOTE_TABLE)
     if char in {"\u2013", "\u2014", "\u2212", "\u00a0", "\u202f"}:
         return char.translate(_QUOTE_TABLE)
+    if char == "\u00bc":
+        # Legacy-font Hindi (Kruti Dev / Chanakya) prints "(" as ¼ and ")" as
+        # ½. NFKC would expand them to "1⁄4"/"1⁄2", which can never match the
+        # model's ASCII parentheses; mapping to the bracket keeps the span
+        # anchored to the original glyph (the claim quote stays verbatim).
+        return "("
+    if char == "\u00bd":
+        return ")"
     return unicodedata.normalize("NFKC", char)
 
 

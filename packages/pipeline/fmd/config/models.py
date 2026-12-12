@@ -623,6 +623,10 @@ class AcquireTierThresholds(ConfigModel):
     devanagari_forces_t2: bool
     devanagari_min_chars: int
     devanagari_min_share: float
+    #: Legacy-font Hindi (Kruti Dev / Chanakya) has no Devanagari codepoints in
+    #: the text layer, so it needs its own routing switch and evidence floor.
+    legacy_indic_forces_t2: bool
+    legacy_indic_min_score: int
     t1_table_confidence_min: float
     t2_indic_self_check_min_ratio: float
     t2_indic_self_check_min_chars: int

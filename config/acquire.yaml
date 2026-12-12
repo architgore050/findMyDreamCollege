@@ -39,6 +39,19 @@ tiers:
   # share floor: when the layer is only page furniture, each character counts.
   devanagari_min_chars: 5
   devanagari_min_share: 0.01
+  # Legacy-font Hindi (Kruti Dev / Chanakya). A born-digital Hindi PDF set in a
+  # legacy font has NO Devanagari codepoints: the font maps Devanagari glyph
+  # shapes onto Latin/ASCII (or Latin-1) codepoints, so devanagari_forces_t2
+  # never fires and the flat text is Latin mojibake, not evidence. The detector
+  # (fmd/acquire/legacy_font.py) scores the fingerprint: word-adjacent ¼/½
+  # bracket glyphs, Indic ligature clusters ({k, Hk, Fk, ...), punctuation glued
+  # inside words (,d, :Ik, ;s), a k-dominated letter distribution and
+  # Chanakya-style Latin-1 glyphs. At or above the score, route the page to
+  # OCR/vision (it reads the rendered glyphs, not the text layer); if even OCR
+  # still returns the fingerprint, the document goes to human review with
+  # `legacy_font_undecodable` instead of feeding mojibake to the LLM.
+  legacy_indic_forces_t2: true
+  legacy_indic_min_score: 6
   # T1 table output below this share of unambiguous numeric cells escalates to T2.
   t1_table_confidence_min: 0.6
   # T2 output with Devanagari must pass this ratio or T2b runs. The ratio is

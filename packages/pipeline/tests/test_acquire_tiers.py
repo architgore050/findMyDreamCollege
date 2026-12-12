@@ -209,6 +209,70 @@ def test_sparse_text_layer_with_a_few_devanagari_chars_still_routes_to_t2() -> N
     assert plan_tiers(profile).tier == "T2"
 
 
+#: Legacy-font Hindi (Kruti Dev): no Devanagari codepoints at all, so the
+#: Devanagari routing evidence can never fire on it.
+LEGACY_HINDI = "1,000.00 \u00bcv{kjs ,d gtkj :Ik;s\u00bd"
+
+
+def test_legacy_font_hindi_routes_to_t2_with_its_reason() -> None:
+    decision = plan_tiers(probe(_doc(LEGACY_HINDI)))
+
+    assert decision.tier == "T2"
+    assert decision.reasons == ("legacy_font_indic",)
+
+
+def test_legacy_font_hindi_is_recorded_on_the_profile() -> None:
+    profile = probe(_doc(LEGACY_HINDI))
+
+    assert profile.devanagari_chars == 0
+    assert profile.legacy_indic is True
+
+
+def test_legacy_font_decoded_by_ocr_is_kept_and_recorded() -> None:
+    result = run_tiers(
+        b"ignored",
+        policy=_policy(),
+        t0=lambda _: _doc(LEGACY_HINDI),
+        t2=lambda _: _doc("कुल शुल्क ₹५०,००० प्रति वर्ष", tier="T2"),
+    )
+
+    assert result.tier == "T2"
+    assert result.legacy_font_indic is True
+    assert result.needs_review is False
+    assert any("legacy_font_indic" in note for note in result.notes)
+    assert result.to_structure()["legacy_font_indic"] is True
+
+
+def test_legacy_font_undecodable_routes_to_t3_with_a_reason() -> None:
+    result = run_tiers(
+        b"ignored",
+        policy=_policy(),
+        t0=lambda _: _doc(LEGACY_HINDI),
+        t2=lambda _: _doc(LEGACY_HINDI, tier="T2"),
+    )
+
+    assert result.tier == "T3"
+    assert result.needs_review is True
+    assert result.review_reason == "legacy_font_undecodable"
+    assert result.legacy_font_indic is True
+    assert result.as_review_item()["reasons"] == ["legacy_font_undecodable"]
+    assert result.review_detail is not None and "score=" in result.review_detail
+
+
+def test_legacy_font_empty_ocr_transcript_routes_to_t3() -> None:
+    """OCR that reads nothing from a legacy page is a failed decode, not text."""
+    result = run_tiers(
+        b"ignored",
+        policy=_policy(),
+        t0=lambda _: _doc(LEGACY_HINDI),
+        t2=lambda _: _doc("", tier="T2"),
+    )
+
+    assert result.tier == "T3"
+    assert result.review_reason == "legacy_font_undecodable"
+    assert result.review_detail is not None and "empty transcript" in result.review_detail
+
+
 def test_low_table_confidence_escalates_to_t2() -> None:
     profile = ScanProfile(
         page_count=1,

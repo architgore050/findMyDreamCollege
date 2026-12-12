@@ -5,16 +5,21 @@ Order (all thresholds in ``config/acquire.yaml``):
 1. T0 pdftext. Text layer present and ``text_min_chars_per_page`` met, no
    tables/two-column layout, Latin script → T0 is enough.
 2. Tables / two-column layout → T1 Docling (layout + table structure).
-3. Image-only pages, a T1 table-confidence below the configured floor, or
-   Devanagari text → T2 OCR. ``backends.T2.backend`` selects the engine:
-   ``rapidocr`` (in-process PP-OCR via the RapidOCR runner, default on this
-   host), ``qwen3vl`` (vLLM endpoint) or ``paddleocr`` (alternate engine).
+3. Image-only pages, a T1 table-confidence below the configured floor,
+   Devanagari text, or legacy-font Hindi (Kruti Dev / Chanakya: Latin mojibake
+   with Indic structure and no Devanagari codepoints) → T2 OCR.
+   ``backends.T2.backend`` selects the engine: ``rapidocr`` (in-process PP-OCR
+   via the RapidOCR runner, default on this host), ``qwen3vl`` (vLLM endpoint)
+   or ``paddleocr`` (alternate engine).
 4. T2's Indic self-check fails → the configured Devanagari fallback
    (``backends.T2.devanagari_fallback``: the Qwen3-VL endpoint, or the T2b
    tier) — never a silent mojibake transcript.
 5. Repetition-loop / entropy / length anomaly **in OCR output** → T3 human
    queue, never claims. T0/T1 output is never refused on length: a born-digital
    table is evidence, and the page-median rule is a log diagnostic there.
+6. Legacy-font Hindi that no tier could decode (still the same fingerprint, or
+   an empty transcript) → T3 with ``legacy_font_undecodable``; the fingerprint
+   is recorded on the parse either way.
 
 Heavy dependencies are imported inside the tier functions. A base install
 imports this module and runs T0; T1/T2/T2b raise :class:`TierUnavailable` with
@@ -55,6 +60,7 @@ from fmd.acquire.guards import (
     born_digital_length_warnings,
     detect_anomalies,
 )
+from fmd.acquire.legacy_font import detect_legacy_font_indic
 from fmd.acquire.outline import OutlinePolicy
 from fmd.acquire.rapidocr_backend import (
     RapidOCRBackend,
@@ -79,6 +85,10 @@ OCR_UNAVAILABLE_SPARSE_SCAN = "ocr_unavailable_sparse_scan"
 #: Stable review reason: the Indic self-check failed and the configured
 #: fallback engine could not run either. The detail carries the ratio and why.
 INDIC_FALLBACK_UNAVAILABLE = "indic_fallback_unavailable"
+#: Stable review reason: the text layer is legacy-font Hindi (non-Unicode
+#: Indic) and no tier could decode it - the transcript is still mojibake, so
+#: it is never handed to the extraction LLM.
+LEGACY_FONT_UNDECODABLE = "legacy_font_undecodable"
 _TRUTHY = {"1", "true", "yes", "on"}
 #: Allowed compute devices. CPU and Docling's own ``auto`` detection are
 #: forbidden: a model that silently lands on the CPU is the fallback invariant
@@ -297,6 +307,14 @@ class AcquirePolicy:
         return bool(self.acquire.tiers.devanagari_forces_t2)
 
     @property
+    def legacy_indic_forces_t2(self) -> bool:
+        return bool(self.acquire.tiers.legacy_indic_forces_t2)
+
+    @property
+    def legacy_indic_min_score(self) -> int:
+        return int(self.acquire.tiers.legacy_indic_min_score)
+
+    @property
     def devanagari_min_chars(self) -> int:
         return int(self.acquire.tiers.devanagari_min_chars)
 
@@ -381,6 +399,8 @@ def probe(doc: ExtractedDoc, policy: AcquirePolicy | None = None) -> ScanProfile
         chars_per_page=chars / pages,
         devanagari_chars=devanagari_chars,
         devanagari_share=devanagari_share,
+        legacy_indic=detect_legacy_font_indic(stripped, min_score=policy.legacy_indic_min_score)
+        is not None,
         tables_detected=bool(doc.tables)
         or _looks_like_tables(
             stripped,
@@ -399,6 +419,11 @@ def plan_tiers(profile: ScanProfile, policy: AcquirePolicy | None = None) -> Tie
     reasons: list[str] = []
     if policy.devanagari_forces_t2 and _devanagari_is_routing_evidence(profile, policy):
         reasons.append("devanagari")
+        return TierDecision("T2", tuple(reasons))
+    if policy.legacy_indic_forces_t2 and profile.legacy_indic:
+        # Legacy-font Hindi has no Devanagari codepoints in the text layer, so
+        # the check above cannot see it. OCR/vision reads the rendered glyphs.
+        reasons.append("legacy_font_indic")
         return TierDecision("T2", tuple(reasons))
     if profile.image_only:
         reasons.append("image_only")
@@ -1499,6 +1524,19 @@ def run_tiers(
     """Probe with T0, escalate only for a documented reason, fall back loudly."""
     policy = policy or AcquirePolicy.load()
     base = apply_anomaly_guard((t0 or t0_extract)(data), policy)
+    result = _escalate(data, base, policy=policy, t1=t1, t2=t2, t2b=t2b)
+    return _record_legacy_font(result, base, policy)
+
+
+def _escalate(
+    data: bytes,
+    base: ExtractedDoc,
+    *,
+    policy: AcquirePolicy,
+    t1: Any,
+    t2: Any,
+    t2b: Any,
+) -> ExtractedDoc:
     if base.ocr_anomaly:
         return base
     decision = plan_tiers(probe(base, policy), policy)
@@ -1542,6 +1580,7 @@ def run_tiers(
             escalated_reasons = set(escalated.reasons)
             if escalated.tier == "T2" and escalated_reasons & {
                 "devanagari",
+                "legacy_font_indic",
                 "low_table_confidence",
             }:
                 decision = TierDecision("T2", decision.reasons + escalated.reasons)
@@ -1604,6 +1643,50 @@ def run_tiers(
                 notes=fallback_doc.notes + (outcome.note,),
             )
     return result
+
+
+def _record_legacy_font(
+    result: ExtractedDoc,
+    base: ExtractedDoc,
+    policy: AcquirePolicy,
+) -> ExtractedDoc:
+    """Record legacy-font Indic evidence; refuse a still-undecodable transcript.
+
+    The text layer of a legacy-font Hindi PDF is Latin mojibake (Kruti Dev /
+    Chanakya), so no amount of Unicode normalisation makes it evidence. The
+    fingerprint is recorded on the parse and, when every tier still returns it,
+    the document goes to the human queue with ``legacy_font_undecodable``
+    instead of feeding mojibake to the extraction LLM. When OCR/vision decoded
+    the rendered page into real Devanagari the result is kept (the remaining
+    markers are mixed-script leftovers, not a failed decode).
+    """
+    evidence = detect_legacy_font_indic(base.text, min_score=policy.legacy_indic_min_score)
+    if evidence is None:
+        return result
+    note = (
+        "legacy_font_indic: text layer is legacy-font Hindi (non-Unicode Indic; "
+        f"{evidence.summary()})"
+    )
+    result = replace(result, legacy_font_indic=True, notes=result.notes + (note,))
+    remaining = detect_legacy_font_indic(result.text, min_score=policy.legacy_indic_min_score)
+    if result.needs_review:
+        return result
+    if remaining is None and not result.is_empty:
+        return result
+    if _devanagari_is_routing_evidence(probe(result, policy), policy):
+        return result
+    detail = remaining.summary() if remaining is not None else "empty transcript"
+    return replace(
+        result,
+        tier="T3",
+        needs_review=True,
+        review_reason=LEGACY_FONT_UNDECODABLE,
+        review_detail=(
+            f"legacy-font Hindi could not be decoded by {result.tier} "
+            f"({result.tool}); still {detail}"
+        ),
+        notes=result.notes + ("legacy-font Hindi could not be decoded; routed to human review",),
+    )
 
 
 @dataclass(frozen=True)
@@ -1729,6 +1812,7 @@ def _version(distribution: str) -> str | None:
 __all__ = [
     "ARTIFACTS_UNAVAILABLE_OFFLINE",
     "INDIC_FALLBACK_UNAVAILABLE",
+    "LEGACY_FONT_UNDECODABLE",
     "T2_BACKENDS",
     "AcquirePolicy",
     "OCRBackend",

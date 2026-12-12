@@ -37,6 +37,11 @@ from fmd.acquire.guards import (
     guard_trip_summary,
     repeated_substring_ratio,
 )
+from fmd.acquire.legacy_font import (
+    LegacyIndicEvidence,
+    detect_legacy_font_indic,
+    legacy_indic_evidence,
+)
 from fmd.acquire.outline import (
     OutlineNode,
     OutlinePolicy,
@@ -47,6 +52,7 @@ from fmd.acquire.outline import (
 )
 from fmd.acquire.tables import CellHeaderLink, TableCellAssociation, associate_headers
 from fmd.acquire.tiers import (
+    LEGACY_FONT_UNDECODABLE,
     AcquirePolicy,
     TierDecision,
     apply_anomaly_guard,
@@ -75,6 +81,8 @@ __all__ = [
     "CharAnchor",
     "ExtractedDoc",
     "GuardTrip",
+    "LegacyIndicEvidence",
+    "LEGACY_FONT_UNDECODABLE",
     "PageGeometry",
     "PageSpan",
     "ScanProfile",
@@ -94,9 +102,11 @@ __all__ = [
     "build_canonical",
     "build_outline",
     "detect_anomalies",
+    "detect_legacy_font_indic",
     "docling_artifacts_path",
     "guard_trip_summary",
     "indic_self_check",
+    "legacy_indic_evidence",
     "offline_enabled",
     "outline_summary",
     "plan_tiers",
@@ -109,4 +119,3 @@ __all__ = [
     "t2_extract",
     "t2b_extract",
 ]
-
