@@ -375,6 +375,20 @@ def _validate_cross_references(registry: Registry, errors: list[str]) -> None:
                 "models.yaml: extract.window_concurrency must be >= 1, "
                 f"got {extract_pool.window_concurrency}"
             )
+        slots = extract_pool.slots
+        if slots.total_context <= 0:
+            errors.append(
+                f"models.yaml: extract.slots.total_context must be > 0, got {slots.total_context}"
+            )
+        if slots.max_slots < 1:
+            errors.append(
+                f"models.yaml: extract.slots.max_slots must be >= 1, got {slots.max_slots}"
+            )
+        if slots.min_slots < 1 or slots.min_slots > slots.max_slots:
+            errors.append(
+                "models.yaml: extract.slots.min_slots must be >= 1 and <= max_slots, "
+                f"got min={slots.min_slots} max={slots.max_slots}"
+            )
 
     # ---------------------------------------------------------------- entity resolution
     if not er.version.strip():
@@ -540,11 +554,6 @@ def _validate_cross_references(registry: Registry, errors: list[str]) -> None:
             errors.append(
                 "acquire.yaml: batch.server_script must be a path or unset (null); "
                 "an empty string would silently disable server control"
-            )
-        if batch.residency not in ("phased", "co_resident"):
-            errors.append(
-                f"acquire.yaml: batch.residency {batch.residency!r} is outside the known set "
-                "(phased, co_resident)"
             )
     cache_block = acquire.cache
     if cache_block is not None:

@@ -591,6 +591,23 @@ class FallbackRule(ConfigModel):
     on: list[str] = Field(default_factory=list)
 
 
+class ExtractSlotsConfig(ConfigModel):
+    """Size-aware slot scheduling (models.yaml ``extract.slots``).
+
+    ``total_context`` is the server's ``-c`` - a TOTAL shared by the slots -
+    ``max_slots`` the normal parallelism (the served ``-np``) and ``min_slots``
+    the floor a large document may reduce to. The size thresholds are derived,
+    not separate knobs: a document is *small* when its prompt fits
+    ``total_context / max_slots``, *large* when it needs fewer slots, and
+    *oversized* when even ``total_context / min_slots`` cannot hold it (the
+    chunking path then processes it part by part).
+    """
+
+    total_context: int = 65536
+    max_slots: int = 2
+    min_slots: int = 1
+
+
 class ExtractConcurrencyConfig(ConfigModel):
     """Bounded extraction pools (models.yaml ``extract``).
 
@@ -598,10 +615,13 @@ class ExtractConcurrencyConfig(ConfigModel):
     once against the server's slot count. ``window_concurrency`` is the chunk
     window prefetch inside one document. Both are deliberately bounded: the
     server has a fixed number of slots and queueing past it buys nothing.
+    ``slots`` drives the size-aware scheduler that decides how many slots the
+    server should serve for each document group.
     """
 
     concurrency: int = 1
     window_concurrency: int = 1
+    slots: ExtractSlotsConfig = Field(default_factory=ExtractSlotsConfig)
 
 
 class ModelsConfig(ConfigModel):
@@ -724,12 +744,6 @@ class AcquireBatchConfig(ConfigModel):
     #: stop→acquire→start→extract cycles instead of the fused CPU loop — no
     #: manual server stop/start. ``FMD_PHASED_EXTRACT=off`` overrides per shell.
     phased_extract: bool = True
-    #: GPU residency across a batched extract cycle: ``phased`` (default) stops
-    #: the text model for the CUDA conversion window and restarts it after;
-    #: ``co_resident`` keeps it resident and converts beside it, with a HARD
-    #: VRAM preflight that fails the cycle visibly (invariant 11) when the card
-    #: cannot fit both. Kept ``phased`` until co-residency is measured on the GPU.
-    residency: str = "phased"
 
 
 class AcquireCacheConfig(ConfigModel):

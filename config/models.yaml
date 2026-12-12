@@ -353,6 +353,25 @@ budgets:
 extract:
   concurrency: 4
   window_concurrency: 2
+  # Size-aware slot scheduling (2026-12-12). During extraction the text model
+  # owns the whole card; llama.cpp serves -np slots from ONE total context, so
+  # per-slot = total_context / slots. Documents are admitted by prompt size:
+  #   * small (fits at max_slots)  -> run together, max_slots generations;
+  #   * large (needs more)        -> wait for the small ones, then the server is
+  #                                 restarted with fewer slots (down to
+  #                                 min_slots) so the document runs alone with
+  #                                 the full per-slot context; afterwards the
+  #                                 server is restored to max_slots;
+  #   * oversized (needs more than min_slots can hold) -> the existing chunking
+  #                                 path processes the document part by part.
+  # Size thresholds are derived from these three values, never hardcoded.
+  # Measured (runbook §2.8.3): -c is TOTAL across slots; 64k/-np 4 leaves 487
+  # MiB free and the 4th generation OOMs; 256k q8 KV does not allocate even at
+  # -np 1. max_slots must match the served -np (same env var).
+  slots:
+    total_context: ${FMD_MAX_MODEL_LEN:-65536}
+    max_slots: ${FMD_PARALLEL_SLOTS:-2}
+    min_slots: 1
 
 chunking:
   # W4 context chunking (runbook §9): documents whose canonical text cannot fit
@@ -433,11 +452,12 @@ chunking:
                               # split is recorded; an unrecovered failure stays
                               # visible as a failed window.
   # context_tokens is unset: it resolves to the SMALLEST of the chunking block,
-  # the served FMD_MAX_MODEL_LEN (the server's -c, divided by the -np slot count
-  # from providers.local.max_concurrency: one request is served by one slot, so
-  # -c 65536 with -np 2 is a 32768 budget) and the routed profile's own
-  # context_tokens (bulk_extract: 65536). Set it here only to budget BELOW the
-  # served ceiling: a larger value can never win over what the server serves.
+  # the served FMD_MAX_MODEL_LEN (the server's -c, divided by the live -np slot
+  # count: FMD_PARALLEL_SLOTS when set - the size-aware scheduler pins it while
+  # it reconfigures the server - else providers.local.max_concurrency) and the
+  # routed profile's own context_tokens (bulk_extract: 65536). Set it here only
+  # to budget BELOW the served ceiling: a larger value can never win over what
+  # the server serves.
   # When no served -c is known, the smallest declared ceiling is split by the
   # slot count instead of being handed whole to one request.
   #

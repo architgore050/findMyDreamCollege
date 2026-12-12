@@ -737,6 +737,28 @@ endpoint limiter caps in-flight requests at the slot count
 Default is therefore `-np 2` (safe). The §2.8.3 rows above were measured at
 `-np 2` and still hold.
 
+**Decision update (2026-12-12): `-np` is size-aware.** The scheduler
+(`fmd/orchestrate/slots.py`, `config/models.yaml:extract.slots`) treats the
+text model as the card's only owner during extraction and reconfigures `-np`
+per document group instead of keeping one server geometry for the whole run:
+
+| document | runs as |
+|---|---|
+| prompt + reserve fits `-c / max_slots` | parallel phase, up to `max_slots` generations |
+| needs fewer slots | waits for the small ones; the server restarts at the highest slot count that fits (down to `min_slots`), then is restored |
+| needs more than `-c / min_slots` | the existing chunking path processes it part by part (never skipped) |
+
+`-c` never changes; only `-np` does, through the same server controller
+(`scripts/serve_local.sh`), and every reconfiguration is recorded on the run
+summary (`slot_restarts`, `slot_phases`, `slot_sizing`). The admission reserve
+is the profile's output reservation plus prompt headroom, and the size
+thresholds are derived from `total_context`, `max_slots` and `min_slots` -
+never hardcoded. The LLM-owns-the-card policy also removed the `co_resident`
+conversion mode: conversion stays in the phased window with the server
+stopped, because with the model resident there is no room for Docling
+(measured ~1.1-1.25 GiB free at 64k, Docling needs ~1.0-1.3 GiB, and 487 MiB at
+`-np 4`).
+
 ### 2.8.4 Thermals — 10 continuous minutes at the winning config
 
 Continuous 11.4k-prefill + 256-token decode, telemetry every 20 s (30 samples):

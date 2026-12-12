@@ -444,12 +444,21 @@ def _setting_block(
 def _served_slots(models: Any) -> int:
     """How many requests the local server serves at once (llama.cpp ``-np``).
 
-    The local provider's ``max_concurrency`` IS the slot count
-    (``config/models.yaml``: ``${FMD_PARALLEL_SLOTS:-2}``, the same variable
-    ``scripts/serve_local.sh`` passes to ``-np``), so the chunker reads the
-    registry value instead of duplicating the default. No local provider (a
-    test double, a hosted-only registry) means one slot.
+    The live ``FMD_PARALLEL_SLOTS`` wins when set: the size-aware scheduler
+    pins it while it reconfigures the server per document group, so a phase
+    served by one slot budgets the whole context instead of a stale registry
+    default. Otherwise the local provider's ``max_concurrency`` IS the slot
+    count (``config/models.yaml``: ``${FMD_PARALLEL_SLOTS:-2}``, the same
+    variable ``scripts/serve_local.sh`` passes to ``-np``), so the chunker
+    reads the registry value instead of duplicating the default. No local
+    provider (a test double, a hosted-only registry) means one slot.
     """
+    raw = os.environ.get("FMD_PARALLEL_SLOTS")
+    if raw not in (None, ""):
+        try:
+            return max(1, int(raw))
+        except ValueError as exc:
+            raise ValueError(f"FMD_PARALLEL_SLOTS must be an integer, got {raw!r}") from exc
     providers = getattr(models, "providers", None)
     local = providers.get("local") if isinstance(providers, Mapping) else None
     return max(1, int(getattr(local, "max_concurrency", 1) or 1))
