@@ -92,6 +92,7 @@ def user_message(
     *,
     max_chars: int | None = None,
     document_sections: str | None = None,
+    document_kind: str | None = None,
 ) -> str:
     """The user turn: verbatim text, delimited so the quote is unambiguous.
 
@@ -119,5 +120,12 @@ def user_message(
             "\n\n---\n"
             "DOCUMENT SECTIONS (metadata only — NOT document text; never quote it):\n"
             f"{document_sections}"
+        )
+    if document_kind:
+        message += (
+            "\n\n---\n"
+            "DOCUMENT KIND (metadata only — NOT document text; never quote it):\n"
+            f"{document_kind}. A field this document kind cannot carry is null "
+            "flagged `not_requested`, not `not_in_source`."
         )
     return message

@@ -42,6 +42,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from functools import lru_cache
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -159,6 +160,44 @@ def ca_context(path: str | None) -> ssl.SSLContext | bool:
     return context
 
 
+def resolve_bundle_path(path: str) -> str:
+    """Resolve a registry CA-bundle path: relative paths live under ``config/``.
+
+    The registry is the only place the bundle is named (invariant 7), so a
+    relative value is anchored to the config directory rather than to the
+    process cwd (tests, CLI and the worker run from different directories).
+    """
+    candidate = Path(path).expanduser()
+    if candidate.is_absolute():
+        return str(candidate)
+    try:
+        from fmd.paths import resolve_config_dir
+
+        return str(resolve_config_dir() / candidate)
+    except Exception:  # noqa: BLE001 - no registry on disk: keep the raw path
+        return str(candidate)
+
+
+def host_bundle(bundles: Mapping[str, str], url: str) -> str | None:
+    """The CA bundle declared for ``url``'s host, longest suffix wins.
+
+    ``naac.gov.in`` matches ``naac.gov.in`` before ``gov.in``; a bare suffix
+    entry (no leading dot) also matches its subdomains, which is what a
+    registry key like ``gov.in`` means.
+    """
+    host = (urlsplit(url).hostname or "").lower().rstrip(".")
+    if not host:
+        return None
+    best: tuple[int, str] | None = None
+    for suffix, path in bundles.items():
+        key = str(suffix).lower().lstrip(".").rstrip(".")
+        if not key or not path:
+            continue
+        if (host == key or host.endswith("." + key)) and (best is None or len(key) > best[0]):
+            best = (len(key), str(path))
+    return best[1] if best else None
+
+
 @dataclass(frozen=True)
 class FetchPolicy:
     """All network numbers the fetch path uses, from the registry.
@@ -175,6 +214,10 @@ class FetchPolicy:
     retry: RetryPolicy = field(default_factory=lambda: replace(DEFAULT_RETRY, max_attempts=2))
     robots_retry: RetryPolicy | None = None
     ca_bundle: str = ""
+    #: Per-host extra CA bundles (host suffix -> path), additive to system
+    #: roots like ``ca_bundle``. A host whose server sends an incomplete
+    #: chain (naac.gov.in) is trusted by its missing intermediate only.
+    ca_bundles: Mapping[str, str] = field(default_factory=dict)
     robots_escalate_transport: bool = True
     canonicalise_https: bool = True
     timeout_requeue_s: float = 1800.0
@@ -212,6 +255,7 @@ class FetchPolicy:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "host_timeouts", dict(self.host_timeouts or {}))
+        object.__setattr__(self, "ca_bundles", dict(self.ca_bundles or {}))
         if self.robots_retry is None:
             object.__setattr__(self, "robots_retry", self.retry)
 
@@ -228,6 +272,19 @@ class FetchPolicy:
     @property
     def verify(self) -> ssl.SSLContext | bool:
         return ca_context(self.ca_bundle)
+
+    def bundle_for(self, url: str) -> str | None:
+        """The resolved CA bundle declared for this URL's host, if any."""
+        path = host_bundle(self.ca_bundles, url)
+        return resolve_bundle_path(path) if path else None
+
+    def verify_for(self, url: str) -> ssl.SSLContext | bool:
+        """TLS verification for one URL: host bundle first, then the global one.
+
+        Verification is never disabled; an unknown host falls back to the
+        global ``ca_bundle`` (possibly system roots only).
+        """
+        return ca_context(self.bundle_for(url) or self.ca_bundle)
 
 
 def _positive(value: Any, default: float) -> float:
@@ -284,6 +341,10 @@ def fetch_policy_from_mapping(value: Any) -> FetchPolicy:
     hosts = {
         str(host).lower().lstrip("."): _timeouts(spec, default) for host, spec in hosts_raw.items()
     }
+    bundles_raw = raw.get("ca_bundles") if isinstance(raw.get("ca_bundles"), Mapping) else {}
+    ca_bundles = {
+        str(host).lower().lstrip("."): str(path) for host, path in bundles_raw.items() if path
+    }
     curl = tiers.get("curl_cffi")
     curl_read = curl.get("read") if isinstance(curl, Mapping) else raw.get("curl_timeout_s")
     outage = raw.get("outage") if isinstance(raw.get("outage"), Mapping) else {}
@@ -311,6 +372,7 @@ def fetch_policy_from_mapping(value: Any) -> FetchPolicy:
         retry=_policy_retry(raw.get("retry")),
         robots_retry=_policy_retry(raw.get("robots_retry") or raw.get("retry")),
         ca_bundle=str(raw.get("ca_bundle") or ""),
+        ca_bundles=ca_bundles,
         robots_escalate_transport=bool(raw.get("robots_escalate_transport", True)),
         canonicalise_https=bool(raw.get("canonicalise_https", True)),
         timeout_requeue_s=_positive(raw.get("timeout_requeue_s"), 1800.0),

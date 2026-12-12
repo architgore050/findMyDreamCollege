@@ -44,7 +44,11 @@ from fmd.db import (
     discover_migrations,
     run_migrations,
 )
-from fmd.db.repositories import DomainPolitenessRecord
+from fmd.db.repositories import (
+    DomainPolitenessRecord,
+    InstitutionDomainSeed,
+    InstitutionDomainsRepo,
+)
 from fmd.fetch.types import FetchRequest, http_date
 
 pytestmark = pytest.mark.usefixtures("pg_database")
@@ -1017,3 +1021,53 @@ def test_robots_policy_persists_through_the_postgres_domain_store(pg_database) -
     row = CrawlFrontierRepo(pg_database).get_politeness(domain)
     assert row is not None and row.robots is not None
     assert row.robots["case"] == "policy"
+
+
+def test_set_plan_persists_the_planned_document_kind(pg_database) -> None:
+    documents = DocumentsRepo(pg_database)
+    url = f"https://kind-{_suffix()}.ac.in/NAAC-grade-sheet.pdf"
+    document = documents.upsert(DocumentUpsert(url=url, domain="kind.ac.in"))
+    assert document.kind is None
+    updated = documents.set_plan(
+        document.id,
+        extraction_family="accreditation",
+        entity_id=None,
+        plan_state="abstained",
+        kind="naac_grade_sheet",
+    )
+    assert updated is not None
+    assert updated.kind == "naac_grade_sheet"
+    # Omitting the kind keeps the stored one.
+    kept = documents.set_plan(
+        document.id, extraction_family="accreditation", entity_id=None, plan_state="abstained"
+    )
+    assert kept.kind == "naac_grade_sheet"
+
+
+def test_institution_domains_are_requeued_on_cadence_and_on_a_cap_change(pg_database) -> None:
+    repo = InstitutionDomainsRepo(pg_database)
+    domain = f"recrawl-{_suffix()}.ac.in"
+    repo.upsert(InstitutionDomainSeed(domain=domain, seed_url=f"https://{domain}/", priority=5))
+    assert [row.domain for row in repo.list_candidates(10)] == [domain]
+
+    repo.mark([domain], "planned", reason="adapter_planned", caps_version="v1")
+    # Planned is one-shot without a recrawl policy...
+    assert repo.list_candidates(10) == []
+    # ...and stays done under the same caps while the crawl is fresh.
+    assert repo.list_candidates(10, recrawl_after_days=90, caps_version="v1") == []
+    # A cap change makes the old crawl stale immediately.
+    due = repo.list_candidates(10, recrawl_after_days=90, caps_version="v2")
+    assert [row.domain for row in due] == [domain]
+    assert due[0].caps_version == "v1"
+    assert due[0].last_crawled_at is not None
+
+    # The cadence alone re-queues it once the last crawl is old enough.
+    with pg_database.connection() as conn:
+        conn.execute(
+            "UPDATE institution_domains SET last_crawled_at = now() - interval '91 days' "
+            "WHERE domain = %s",
+            (domain,),
+        )
+    assert [
+        row.domain for row in repo.list_candidates(10, recrawl_after_days=90, caps_version="v1")
+    ] == [domain]

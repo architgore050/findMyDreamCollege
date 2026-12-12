@@ -13,12 +13,14 @@ talks to a locally served ``firecrawl-local`` with ``FIRECRAWL_CLOUD=off``.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
+from typing import Any
 from urllib.parse import urlencode
 
 from fmd.fetch.failure_log import (
@@ -178,6 +180,10 @@ class HttpxFetcher:
     ) -> None:
         self._client = client
         self._owns_client = client is None
+        #: One pooled client per TLS trust setting (migration 0016 CA bundles):
+        #: an incomplete-chain host gets its own verify context, every other
+        #: host keeps the default. The key is the resolved bundle path ("" = none).
+        self._clients: dict[str, Any] = {}
         policy = get_fetch_policy()
         if timeout is None:
             self.timeouts = policy.timeouts
@@ -195,24 +201,30 @@ class HttpxFetcher:
         self.guard = guard
         self._sleeper = sleeper or time.sleep
 
-    def _get_client(self):
-        if self._client is None:
+    def _get_client(self, url: str = ""):
+        if self._client is not None:
+            return self._client
+        policy = get_fetch_policy()
+        bundle = policy.bundle_for(url) or policy.ca_bundle or ""
+        client = self._clients.get(bundle)
+        if client is None:
             from fmd.settings import get_settings
 
-            self._client = make_client(
+            client = make_client(
                 timeouts=self.timeouts,
                 transport=self.transport,
                 headers={"User-Agent": get_settings().user_agent},
-                verify=get_fetch_policy().verify,
+                verify=policy.verify_for(url),
             )
-        return self._client
+            self._clients[bundle] = client
+        return client
 
     def fetch(self, request: FetchRequest) -> FetchResult:
         method, headers, payload = _prepared(request)
         policy = get_fetch_policy()
         timeouts = request.timeouts or policy.for_host(request.url)
         response = request_with_retries(
-            self._get_client(),
+            self._get_client(request.url),
             method,
             request.url,
             retry=self.retry,
@@ -238,6 +250,10 @@ class HttpxFetcher:
         if self._owns_client and self._client is not None:
             self._client.close()
             self._client = None
+        for client in self._clients.values():
+            with contextlib.suppress(Exception):
+                client.close()
+        self._clients.clear()
 
 
 class CurlCffiFetcher:

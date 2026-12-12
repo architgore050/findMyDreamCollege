@@ -48,6 +48,7 @@ class InventoryFieldMap:
     institution_type: str | None = None
     website: str | None = None
     status: str | None = None
+    aishe_code: str | None = None
     list_key: str | None = None
     country: str | None = None
     keep_statuses: tuple[str, ...] = ()
@@ -66,6 +67,7 @@ class InventoryFieldMap:
             institution_type=_opt(fields.get("type")),
             website=_opt(fields.get("website")),
             status=_opt(fields.get("status")),
+            aishe_code=_opt(fields.get("aishe_code")),
             list_key=_opt(params.get("list_key")),
             country=_opt(params.get("country")),
             keep_statuses=tuple(str(value) for value in (params.get("keep_statuses") or ())),
@@ -92,6 +94,9 @@ class InventoryRecord:
     website: str | None = None
     status: str | None = None
     country: str | None = None
+    #: AISHE code (migration 0016): the join key shared with AISHE reports and
+    #: NAAC results PDFs. Absent means unknown, never guessed.
+    aishe_code: str | None = None
 
     @property
     def normalised_name(self) -> str:
@@ -183,6 +188,7 @@ def records_from_payload(
                 website=_opt(raw.get(field_map.website)) if field_map.website else None,
                 status=status,
                 country=field_map.country,
+                aishe_code=(_opt(raw.get(field_map.aishe_code)) if field_map.aishe_code else None),
             )
         )
     return kept, dropped

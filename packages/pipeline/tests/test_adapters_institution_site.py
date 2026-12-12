@@ -529,3 +529,28 @@ def test_fetch_emits_live_adapter_progress_during_the_crawl(registry) -> None:
         token in joined
         for token in (seed, second, pdf, "mtct", "NIRF", "IQAC", "href", "404", "http_404")
     )
+
+
+def test_naac_certificate_and_ugc_recognition_are_high_weight_evidence(adapter) -> None:
+    types = adapter._evidence_types_for(
+        "https://demoihs.ac.in/files/NAAC-Certificate-2024.pdf", "NAAC Certificate"
+    )
+    assert "naac_certificate" in types
+    types = adapter._evidence_types_for(
+        "https://demoihs.ac.in/files/UGC-2f-12B-approval-letter.pdf", "UGC 12B approval"
+    )
+    assert "ugc_recognition" in types
+    weights = adapter._evidence_type_weights()
+    assert weights["naac_certificate"] > weights["institution_report"]
+    assert weights["ugc_recognition"] > weights["institution_report"]
+
+
+def test_ugc_recognition_vetoes_an_administrative_recognition_fee(adapter) -> None:
+    types = adapter._evidence_types_for(ADMIN_FEE_URL, "Fee for recognition of Institution")
+    assert "ugc_recognition" not in types
+
+
+def test_evidence_type_family_hints_are_accreditation(adapter) -> None:
+    table = adapter._evidence_table()
+    assert table["naac_certificate"]["family"] == "accreditation"
+    assert table["ugc_recognition"]["family"] == "accreditation"

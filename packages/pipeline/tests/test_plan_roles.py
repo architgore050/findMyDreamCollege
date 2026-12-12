@@ -285,3 +285,51 @@ def test_not_applicable_is_never_counted_as_an_extraction_failure() -> None:
     assert summary.metadata["corpus_unplanned"] == {"missing_family": 1}
     assert summary.counts.get("plan.reason.family_undetected", 0) == 0
     assert summary.failed is False
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://college.ac.in/files/NAAC-Certificate-2024.pdf",
+        "https://college.ac.in/files/NAAC_grade_sheet.pdf",
+        "https://college.ac.in/files/UGC-approval-letter.pdf",
+        "https://college.ac.in/files/2f-12b-recognition.pdf",
+    ],
+)
+def test_accreditation_certificate_shapes_hint_the_accreditation_family(url: str) -> None:
+    assert "accreditation" in family_hints_from_structure(url=url, content_type="application/pdf")
+
+
+def test_document_kind_is_tagged_from_the_file_name() -> None:
+    from fmd.plan.roles import document_kind_from_structure
+
+    assert (
+        document_kind_from_structure(
+            url="https://college.ac.in/files/NAAC-grade-sheet.pdf",
+            content_type="application/pdf",
+        )
+        == "naac_grade_sheet"
+    )
+    assert (
+        document_kind_from_structure(
+            url="https://college.ac.in/files/UGC-12B-letter.pdf",
+            content_type="application/pdf",
+        )
+        == "ugc_recognition"
+    )
+    assert (
+        document_kind_from_structure(
+            url="https://college.ac.in/files/Annual-Report-2024.pdf",
+            content_type="application/pdf",
+        )
+        == "annual_report"
+    )
+    # A page is not a document and an administrative shape is vetoed.
+    assert document_kind_from_structure(url="https://college.ac.in/naac-certificate/") is None
+    assert (
+        document_kind_from_structure(
+            url="https://college.ac.in/files/NAAC-certificate-tender.pdf",
+            content_type="application/pdf",
+        )
+        is None
+    )

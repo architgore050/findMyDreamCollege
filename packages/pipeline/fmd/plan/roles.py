@@ -105,6 +105,14 @@ DEFAULT_FAMILY_HINT_PATTERNS: dict[str, tuple[str, ...]] = {
         r"(?<![a-z])ssr",
         r"(?<![a-z])nirf",
         r"(?<![a-z])iqac",
+        # Certificate / recognition shapes (accreditation cluster 2026-12):
+        # a NAAC certificate or grade sheet and a UGC 2(f)/12(B) approval letter
+        # are accreditation evidence, not navigation.
+        r"naac[-_ ]?(?:cert|certificate|grade|accreditation)",
+        r"grade[-_ ]?sheet",
+        r"ugc[-_ ]?(?:approval|recognition|letter)",
+        r"(?<![a-z0-9])12[-_ ]?\(?b\)?(?![a-z0-9])",
+        r"(?<![a-z0-9])2[-_ ]?\(?f\)?(?![a-z0-9])",
     ),
     # Left word boundary: a "replacement" policy is not a placement report.
     "placement_report": (r"(?<![a-z])placement",),
@@ -130,6 +138,25 @@ DEFAULT_FAMILY_HINT_PATTERNS: dict[str, tuple[str, ...]] = {
     "curriculum": (r"prospectus", r"admission[-_ ]?brochure", r"syllabus", r"curriculum"),
     # Deliberately none for exam_notification: a schedule or an admit card is
     # not evidence, and Phase A deferral already handles registrations.
+}
+
+#: Document-kind tags (migration 0016). A kind is a *shape* the extractor can
+#: reason about ("this is a NAAC grade sheet"), so a field the kind cannot carry
+#: is abstained as ``not_requested`` instead of looking like a source gap. The
+#: patterns run on the file name only, in declaration order (first match wins).
+DEFAULT_DOCUMENT_KIND_PATTERNS: dict[str, tuple[str, ...]] = {
+    "naac_certificate": (r"naac[-_ ]?cert", r"accreditation[-_ ]?certificate"),
+    "naac_grade_sheet": (r"grade[-_ ]?sheet", r"naac[-_ ]?grade"),
+    "ugc_recognition": (
+        r"ugc[-_ ]?(?:approval|recognition|letter)",
+        r"(?<![a-z0-9])12[-_ ]?\(?b\)?(?![a-z0-9])",
+        r"(?<![a-z0-9])2[-_ ]?\(?f\)?(?![a-z0-9])",
+    ),
+    "annual_report": (r"annual[-_ ]?report",),
+    "aqar": (r"(?<![a-z])aqar",),
+    "ssr": (r"(?<![a-z])ssr",),
+    "nirf": (r"(?<![a-z])nirf",),
+    "iqac": (r"(?<![a-z])iqac",),
 }
 
 #: Family-specific hint vetoes (same phrases as fmd.plan.rules).
@@ -201,6 +228,11 @@ class RoleRules:
         default_factory=lambda: dict(DEFAULT_FAMILY_HINT_NEGATIVES)
     )
     global_hint_negatives: tuple[str, ...] = GLOBAL_HINT_NEGATIVES
+    #: File-name-shape -> document kind (migration 0016), persisted as
+    #: ``documents.kind`` and passed to extraction as metadata.
+    document_kinds: Mapping[str, tuple[str, ...]] = field(
+        default_factory=lambda: dict(DEFAULT_DOCUMENT_KIND_PATTERNS)
+    )
 
     @classmethod
     def from_source(cls, source: object | None) -> RoleRules:
@@ -220,11 +252,17 @@ class RoleRules:
         if isinstance(raw_hints, Mapping):
             for family, patterns in raw_hints.items():
                 family_hints[str(family)] = tuple(str(value) for value in patterns)
+        document_kinds = dict(DEFAULT_DOCUMENT_KIND_PATTERNS)
+        raw_kinds = params.get("document_kinds") or {}
+        if isinstance(raw_kinds, Mapping):
+            for kind, patterns in raw_kinds.items():
+                document_kinds[str(kind)] = tuple(str(value) for value in patterns)
         return cls(
             role_map=role_map,
             structured_url_patterns=tuple(params.get("structured_url_patterns") or ()),
             evidence_url_patterns=tuple(params.get("evidence_url_patterns") or ()),
             family_hints=family_hints,
+            document_kinds=document_kinds,
         )
 
     @property
@@ -351,7 +389,35 @@ def family_hints_from_structure(
     return tuple(hints)
 
 
+def document_kind_from_structure(
+    *,
+    url: str,
+    content_type: str | None = None,
+    source: object | None = None,
+    rules: RoleRules | None = None,
+) -> str | None:
+    """The document kind the file name declares, or ``None``.
+
+    Same discipline as :func:`family_hints_from_structure`: only a real
+    document, only its file name, administrative shapes veto everything, and
+    the first declared kind wins (the table is ordered most-specific first).
+    The kind is metadata for the extractor's abstain decision; it never becomes
+    a claim or a family by itself.
+    """
+    rules = rules or RoleRules.from_source(source)
+    if classify_content(url=url, content_type=content_type, rules=rules) != "document":
+        return None
+    filename = _filename_of(url).lower()
+    if not filename or _any_pattern(rules.global_hint_negatives, filename):
+        return None
+    for kind, patterns in rules.document_kinds.items():
+        if _any_pattern(tuple(patterns), filename):
+            return kind
+    return None
+
+
 __all__ = [
+    "DEFAULT_DOCUMENT_KIND_PATTERNS",
     "DEFAULT_FAMILY_HINT_NEGATIVES",
     "DEFAULT_FAMILY_HINT_PATTERNS",
     "DEFAULT_ROLE_MAP",
@@ -365,6 +431,7 @@ __all__ = [
     "RoleConfigError",
     "RoleRules",
     "classify_content",
+    "document_kind_from_structure",
     "family_hints_from_structure",
     "is_extractable_role",
     "role_for",

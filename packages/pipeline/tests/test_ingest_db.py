@@ -24,7 +24,9 @@ from fmd.db import (
 )
 from fmd.db.repositories import (
     AliasesRepo,
+    ClaimsRepo,
     EntitiesRepo,
+    ExtractionsRepo,
     InstitutionDomainsRepo,
 )
 from fmd.orchestrate.ingest import InventoryStage
@@ -87,6 +89,7 @@ def test_0004_adds_roles_and_the_institution_domain_queue(schema_database, tmp_p
         "0013_pipeline_runs_full_stage_set",
         "0014_pipeline_run_quality",
         "0015_retry_state",
+        "0016_accreditation_source_capture",
     ]
     assert run_migrations(schema_database) == []
 
@@ -215,3 +218,97 @@ def test_ingest_is_idempotent_and_list_extractable_is_evidence_only(db, registry
     assert snapshots.list_extractable(None, limit=50) == []
     assert documents.count_unplanned() == {"not_applicable": 2}
     assert documents.counts_by_role() == {"inventory": 1, "navigation": 1}
+
+
+def test_ugc_status_is_a_sourced_claim_and_aishe_is_the_join_key(db, registry, tmp_path) -> None:
+    """2(f)/12(B) used to be parsed and dropped; AISHE used to have no home."""
+    seed_database(db, registry)
+    documents = DocumentsRepo(db)
+    snapshots = SnapshotsRepo(db)
+    store = SnapshotStore(tmp_path / "snapshots")
+    payload = UGC_PAYLOAD.encode("utf-8")
+    digest = store.put(payload)
+    inventory = documents.upsert(
+        DocumentUpsert(
+            url="https://www.ugc.gov.in/universitydetails/Getuniversity_details?unitypeID=0",
+            domain="ugc.gov.in",
+            source_id="ugc_university_list",
+            role="inventory",
+        )
+    )
+    snapshots.create(
+        SnapshotCreate(
+            document_id=inventory.id,
+            sha256=digest,
+            bytes_path=str(store.path_for(digest)),
+        )
+    )
+
+    entities = EntitiesRepo(db)
+    claims = ClaimsRepo(db)
+    extractions = ExtractionsRepo(db)
+    stage = InventoryStage(
+        documents=documents,
+        snapshots=snapshots,
+        store=store,
+        entities=entities,
+        aliases=AliasesRepo(db),
+        domains=InstitutionDomainsRepo(db),
+        sources=[registry.sources.by_id("ugc_university_list")],
+        registry=registry,
+        extractions=extractions,
+        claims=claims,
+    )
+    summary = RunSummary(run_id="recognition-1", stage="ingest", started_at=utcnow())
+    stage.run(summary=summary)
+
+    assert summary.counts["recognition_claims"] == 3
+    alpha = entities.find_normalised("institution", "alpha medical sciences")
+    assert alpha is not None
+    assert alpha.aishe_code == "U-0001"  # the AISHE join key is persisted
+    rows = claims.list_for_entity(
+        alpha.id, predicate="accreditation.institution_recognition_status"
+    )
+    assert len(rows) == 1
+    claim = rows[0]
+    assert claim.value == "2(f) & 12B"
+    assert claim.method == "extracted"
+    assert claim.verification_status == "supported"
+    extraction = extractions.get(claim.extraction_id)
+    assert extraction is not None
+    assert extraction.text[claim.char_start : claim.char_end] == claim.quote
+    assert claim.quote == '"status": "2(f) & 12B"'
+
+    # Two institutions print the same status text, but each claim points at its
+    # own row: the spans are distinct.
+    beta = entities.find_normalised("institution", "beta health")
+    beta_rows = claims.list_for_entity(
+        beta.id, predicate="accreditation.institution_recognition_status"
+    )
+    assert len(beta_rows) == 1
+    assert beta_rows[0].char_start != claim.char_start
+
+    # Gamma prints a different status and its span sits in Gamma's JSON row.
+    gamma = entities.find_normalised("institution", "gamma paramedical")
+    gamma_rows = claims.list_for_entity(
+        gamma.id, predicate="accreditation.institution_recognition_status"
+    )
+    assert len(gamma_rows) == 1
+    gamma_claim = gamma_rows[0]
+    assert gamma_claim.value == "2(f)"
+    gamma_text = extractions.get(gamma_claim.extraction_id).text
+    assert gamma_text[gamma_claim.char_start : gamma_claim.char_end] == gamma_claim.quote
+    assert gamma_text.rfind("Gamma Paramedical University", 0, gamma_claim.char_start) != -1
+
+    # Re-ingest is idempotent: no duplicate claims or extractions.
+    snapshot_id = snapshots.latest_for_document(inventory.id).id
+    extraction_count = len(extractions.list_for_snapshot(snapshot_id))
+    second = RunSummary(run_id="recognition-2", stage="ingest", started_at=utcnow())
+    stage.run(summary=second)
+    assert second.counts.get("recognition_claims", 0) == 0
+    assert second.counts["recognition_claims_existing"] == 3
+    alpha_claims = claims.list_for_entity(
+        alpha.id, predicate="accreditation.institution_recognition_status"
+    )
+    assert len(alpha_claims) == 1
+    assert len(extractions.list_for_snapshot(snapshot_id)) == extraction_count

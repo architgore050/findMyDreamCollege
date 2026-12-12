@@ -100,6 +100,9 @@ class EntityCreate(RowModel):
     # source is silent — never guessed.
     website_url: str | None = None
     institution_type: str | None = None
+    #: AISHE code (migration 0016): the identifier shared by the UGC inventory,
+    #: AISHE reports and NAAC results PDFs. NULL means unknown, never guessed.
+    aishe_code: str | None = None
 
 
 class EntityRecord(EntityCreate):
@@ -276,6 +279,10 @@ class InstitutionDomainRecord(InstitutionDomainSeed):
     first_seen: datetime | None = None
     last_seen: datetime | None = None
     last_queued_at: datetime | None = None
+    #: Recrawl bookkeeping (migration 0016): when the domain was last marked
+    #: planned and under which registry cap fingerprint.
+    last_crawled_at: datetime | None = None
+    caps_version: str | None = None
 
 
 class SnapshotCreate(RowModel):
@@ -1054,8 +1061,8 @@ class EntitiesRepo:
                 """
                 INSERT INTO entities
                     (kind, canonical_name, country, state, city, status, normalised_name,
-                     blocking_key, website_url, institution_type)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                     blocking_key, website_url, institution_type, aishe_code)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING *
                 """,
                 (
@@ -1069,6 +1076,7 @@ class EntitiesRepo:
                     create.blocking_key,
                     create.website_url,
                     create.institution_type,
+                    create.aishe_code,
                 ),
             ).fetchone()
         assert row is not None
@@ -1110,6 +1118,7 @@ class EntitiesRepo:
         website_url: str | None = None,
         normalised_name: str | None = None,
         blocking_key: str | None = None,
+        aishe_code: str | None = None,
     ) -> EntityRecord | None:
         """Fill inventory facts without clearing what a human/source already set.
 
@@ -1125,7 +1134,8 @@ class EntitiesRepo:
                     institution_type = COALESCE(%s, institution_type),
                     website_url = COALESCE(%s, website_url),
                     normalised_name = COALESCE(normalised_name, %s),
-                    blocking_key = COALESCE(blocking_key, %s)
+                    blocking_key = COALESCE(blocking_key, %s),
+                    aishe_code = COALESCE(aishe_code, %s)
                 WHERE id = %s
                 RETURNING *
                 """,
@@ -1136,6 +1146,7 @@ class EntitiesRepo:
                     website_url,
                     normalised_name,
                     blocking_key,
+                    aishe_code,
                     entity_id,
                 ),
             ).fetchone()
@@ -1920,6 +1931,7 @@ class DocumentsRepo:
         plan_confidence: float | None = None,
         plan_reason: str | None = None,
         role: str | None = None,
+        kind: str | None = None,
     ) -> DocumentRecord | None:
         """Persist a :class:`fmd.plan.DocumentPlan` on the document row.
 
@@ -1927,7 +1939,8 @@ class DocumentsRepo:
         decision about an existing document, and ``plan_state`` must be able to
         move backwards (e.g. ``linked`` → ``needs_review``) when evidence changes.
         ``role`` is only written when the planner supplies it; omitting it keeps
-        the crawl-time classification.
+        the crawl-time classification. ``kind`` is the planned document kind
+        (migration 0016), likewise never cleared by omission.
         """
         with self.db.connection() as conn:
             row = conn.execute(
@@ -1939,7 +1952,8 @@ class DocumentsRepo:
                     plan_state = %s,
                     plan_confidence = %s,
                     plan_reason = %s,
-                    role = COALESCE(%s, role)
+                    role = COALESCE(%s, role),
+                    kind = COALESCE(%s, kind)
                 WHERE id = %s
                 RETURNING *
                 """,
@@ -1951,6 +1965,7 @@ class DocumentsRepo:
                     plan_confidence,
                     plan_reason,
                     role,
+                    kind,
                     document_id,
                 ),
             ).fetchone()
@@ -2415,13 +2430,41 @@ class InstitutionDomainsRepo:
     def upsert_many(self, seeds: Iterable[InstitutionDomainSeed]) -> int:
         return sum(1 for seed in seeds if self.upsert(seed) is not None)
 
-    def list_candidates(self, limit: int = 500) -> list[InstitutionDomainRecord]:
-        """Every domain still worth crawling, highest priority first."""
+    def list_candidates(
+        self,
+        limit: int = 500,
+        *,
+        recrawl_after_days: float | None = None,
+        caps_version: str | None = None,
+    ) -> list[InstitutionDomainRecord]:
+        """Every domain still worth crawling, highest priority first.
+
+        With ``recrawl_after_days`` a ``planned`` domain becomes a candidate
+        again when it was crawled longer ago than that, or when it was crawled
+        under a different ``caps_version`` (the per-domain page/document caps
+        changed, so the old crawl no longer answers the current question).
+        Without it the historical one-shot behaviour is unchanged.
+        """
+        if recrawl_after_days is None:
+            with self.db.connection() as conn:
+                rows = conn.execute(
+                    "SELECT * FROM institution_domains WHERE state IN ('pending', 'queued') "
+                    "ORDER BY priority DESC, domain LIMIT %s",
+                    (limit,),
+                ).fetchall()
+            return [_institution_domain(row) for row in rows]
         with self.db.connection() as conn:
             rows = conn.execute(
-                "SELECT * FROM institution_domains WHERE state IN ('pending', 'queued') "
-                "ORDER BY priority DESC, domain LIMIT %s",
-                (limit,),
+                """
+                SELECT * FROM institution_domains
+                WHERE state IN ('pending', 'queued')
+                   OR (state = 'planned' AND (
+                        last_crawled_at IS NULL
+                        OR last_crawled_at < now() - (%s * interval '1 day')
+                        OR caps_version IS DISTINCT FROM %s))
+                ORDER BY priority DESC, domain LIMIT %s
+                """,
+                (float(recrawl_after_days), caps_version, limit),
             ).fetchall()
         return [_institution_domain(row) for row in rows]
 
@@ -2434,7 +2477,21 @@ class InstitutionDomainsRepo:
             ).fetchall()
         return [_institution_domain(row) for row in rows]
 
-    def mark(self, domains: Iterable[str], state: str, *, reason: str | None = None) -> int:
+    def mark(
+        self,
+        domains: Iterable[str],
+        state: str,
+        *,
+        reason: str | None = None,
+        caps_version: str | None = None,
+    ) -> int:
+        """Move domains in the queue, recording when/under what caps they were crawled.
+
+        ``planned`` means "the crawl happened": it stamps ``last_crawled_at``
+        and the cap fingerprint so the next ingest can decide whether the
+        domain is due again (migration 0016). ``queued`` only refreshes the
+        queue timestamp.
+        """
         names = [domain for domain in dict.fromkeys(domains) if domain]
         if not names:
             return 0
@@ -2442,9 +2499,12 @@ class InstitutionDomainsRepo:
             row = conn.execute(
                 "UPDATE institution_domains SET state = %s, "
                 "reason = COALESCE(%s, reason), "
-                "last_queued_at = CASE WHEN %s = 'queued' THEN now() ELSE last_queued_at END "
+                "last_queued_at = CASE WHEN %s = 'queued' THEN now() ELSE last_queued_at END, "
+                "last_crawled_at = CASE WHEN %s = 'planned' THEN now() ELSE last_crawled_at END, "
+                "caps_version = CASE WHEN %s = 'planned' THEN COALESCE(%s, caps_version) "
+                "                    ELSE caps_version END "
                 "WHERE domain = ANY(%s)",
-                (state, reason, state, names),
+                (state, reason, state, state, state, caps_version, names),
             )
         return int(getattr(row, "rowcount", 0) or 0)
 

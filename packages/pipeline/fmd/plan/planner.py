@@ -34,6 +34,7 @@ from fmd.plan.mentions import collect_mentions
 from fmd.plan.roles import (
     ROLE_EVIDENCE,
     ROLE_NAVIGATION,
+    document_kind_from_structure,
     family_hints_from_structure,
     is_extractable_role,
     role_for,
@@ -168,6 +169,10 @@ class DocumentPlan(_PlanModel):
     state: PlanState = "abstained"
     #: Migration 0004: a non-evidence role is ``not_applicable``, not a failure.
     role: str = ROLE_EVIDENCE
+    #: Migration 0016: the file-name shape ("naac_grade_sheet", "ugc_recognition",
+    #: ...) persisted as ``documents.kind`` and handed to extraction so a field
+    #: the kind cannot carry abstains as ``not_requested``, not ``not_in_source``.
+    document_kind: str | None = None
     signals: dict[str, Any] = Field(default_factory=dict)
 
     @property
@@ -425,6 +430,11 @@ class DocumentPlanner:
             defer_reason=defer_reason,
             state=state,
             role=resolved_role,
+            document_kind=document_kind_from_structure(
+                url=url,
+                content_type=getattr(document, "content_type", None),
+                source=source,
+            ),
             signals=signals,
         )
 
@@ -822,4 +832,5 @@ def persist_plan(documents: Any, document: Any, plan: DocumentPlan) -> Any | Non
         plan_confidence=plan.confidence,
         plan_reason=plan.persisted_reason,
         role=plan.role,
+        kind=plan.document_kind,
     )

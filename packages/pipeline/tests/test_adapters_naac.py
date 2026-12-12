@@ -58,3 +58,35 @@ def test_robots_disallow_abstains(registry) -> None:
     with pytest.raises(SourceUnavailable) as excinfo:
         list(NaacAdapter(source, ladder=ladder).fetch())
     assert excinfo.value.reason == "robots_disallow"
+
+
+_RESULTS = "/images/docs/AccreditationResults"
+RANKING_HTML = f"""
+<html><body><table>
+<tr><td><a href="{_RESULTS}/10SC/SC_10_Health_Sciences.pdf">Health Sciences</a></td></tr>
+<tr><td><a href="{_RESULTS}/20SC/SC_20_Other.pdf">Other Programme</a></td></tr>
+<tr><td><a href="{_RESULTS}/30SC/SC_30_Health_Sciences.pdf">Health Sciences</a></td></tr>
+<tr><td><a href="{_RESULTS}/5SC/SC_5_Other.pdf">Other Programme</a></td></tr>
+</table></body></html>
+"""
+
+
+def test_preferred_anchors_come_first_and_newest_sc_number_first(adapter) -> None:
+    refs = adapter.parse_listing(RANKING_HTML)
+    assert [ref.metadata["sc_number"] for ref in refs] == [30, 10, 20, 5]
+    assert [ref.metadata["naac_preferred"] for ref in refs] == [True, True, False, False]
+    assert refs[0].priority > refs[1].priority > refs[2].priority > refs[3].priority
+
+
+def test_max_documents_caps_the_preferred_first_backfill(registry) -> None:
+    source = registry.sources.by_id("naac_results")
+    params = dict(source.params or {})
+    params["max_documents"] = 3
+    capped = source.model_copy(update={"params": params})
+    refs = NaacAdapter(capped).parse_listing(RANKING_HTML)
+    assert [ref.metadata["sc_number"] for ref in refs] == [30, 10, 20]
+
+
+def test_teacher_education_is_excluded_even_from_backfill(adapter) -> None:
+    refs = adapter.parse_listing(fixture_text(NAAC_HTML))
+    assert not any("Teacher_Education" in ref.url for ref in refs)

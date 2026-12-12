@@ -148,6 +148,42 @@ DEFAULT_EVIDENCE_TYPES: dict[str, dict[str, Any]] = {
         ],
         "negative": list(ADMIN_FEE_NEGATIVE_PATTERNS),
     },
+    # Certificate/recognition evidence (W-accreditation 2026-12): a NAAC
+    # certificate or a UGC 2(f)/12(B) approval letter is primary accreditation
+    # evidence and must outrank a 45-point annual report mirror. Both carry the
+    # institution-scoped accreditation family, never a programme family.
+    "naac_certificate": {
+        "family": "accreditation",
+        "filename": [
+            r"(?i)(naac[-_ ]?(?:cert|certificate|grade|accreditation))",
+            r"(?i)(?:grade[-_ ]?sheet|accreditation[-_ ]?(?:cert|certificate|status))",
+        ],
+        "anchor": [
+            r"(?i)(naac (?:cert|certificate|grade)|accreditation (?:certificate|status))",
+            r"(?i)(grade sheet|naac accreditation)",
+        ],
+        "hint": [
+            r"(?i)(naac[-_ ]?(?:cert|certificate|grade))",
+            r"(?i)(accreditation[-_ ]?(?:cert|certificate|grade[-_ ]?sheet))",
+        ],
+    },
+    "ugc_recognition": {
+        "family": "accreditation",
+        "filename": [
+            r"(?i)(ugc[-_ ]?(?:approval|recognition|letter|status))",
+            r"(?i)(?:^|[/_-])(?:12[-_ ]?b|2[-_ ]?f)(?:$|[/_.-])",
+            r"(?i)(?:recognition|approval)[-_ ]?(?:letter|certificate|status)",
+        ],
+        "anchor": [
+            r"(?i)(ugc (?:approval|recognition|letter)|12\s*\(?\s*b\s*\)?|2\s*\(?\s*f\s*\)?)",
+            r"(?i)(recognition|approval) (?:letter|certificate|status)",
+        ],
+        "hint": [
+            r"(?i)(ugc[-_ ]?(?:approval|recognition|letter)|12[-_ ]?\(?b\)?|2[-_ ]?\(?f\)?)",
+            r"(?i)(?:recognition|approval)[-_ ]?(?:letter|certificate|status)",
+        ],
+        "negative": list(ADMIN_FEE_NEGATIVE_PATTERNS),
+    },
     # Institution-level reports (NIRF/AQAR/SSR/IQAC/annual report) are the
     # accreditation family's documents: they describe the institution as a
     # whole, so they must never be hinted into a programme-scoped family. The
@@ -199,6 +235,9 @@ DEFAULT_EVIDENCE_TYPE_WEIGHTS: dict[str, int] = {
     "institution_report": 25,
     "placement": 30,
     "curriculum": 30,
+    # Primary accreditation evidence outranks the annual-report mirrors.
+    "naac_certificate": 50,
+    "ugc_recognition": 45,
 }
 
 #: Minimum kept slots per evidence type inside the PDF-first reserve

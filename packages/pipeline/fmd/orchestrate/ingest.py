@@ -13,15 +13,21 @@ snapshot store, so a re-run over the same evidence produces the same rows.
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 from dataclasses import dataclass
 from typing import Any
 
 from fmd.db.repositories import (
     AliasCreate,
+    ClaimCreate,
+    ClaimVerification,
     EntityCreate,
+    ExtractionCreate,
     InstitutionDomainSeed,
 )
+from fmd.discover.base import params_from_source
 from fmd.er.normalise import blocking_key
 from fmd.ingest.inventory import (
     InventoryFieldMap,
@@ -65,6 +71,8 @@ class InventoryStage:
         sources: Any | None = None,
         registry: Any | None = None,
         naac_domains: Any | None = None,
+        extractions: Any | None = None,
+        claims: Any | None = None,
     ) -> None:
         self.documents = documents
         self.snapshots = snapshots
@@ -75,6 +83,11 @@ class InventoryStage:
         self.sources = {str(getattr(source, "id", "")): source for source in (sources or ())}
         self.registry = registry
         self.naac_domains = naac_domains
+        #: Optional evidence write path: the UGC inventory's 2(f)/12(B) status
+        #: used to be parsed and dropped. With these repos it becomes a sourced
+        #: claim (span -> extraction -> snapshot), never an unscoped column.
+        self.extractions = extractions
+        self.claims = claims
 
     # ------------------------------------------------------------------ helpers
     def _source(self, source_id: str | None) -> Any | None:
@@ -255,6 +268,10 @@ class InventoryStage:
         summary.bump("records", len(records))
         summary.bump("records_dropped", len(dropped))
         source_id = getattr(document, "source_id", None)
+        # One extraction row per inventory document, shared by its recognition
+        # claims: the text is the same payload and duplicating it per row would
+        # multiply a megabyte of JSON by the institution count.
+        recognition_extraction: dict[str, int | None] = {"id": None}
         for record in records:
             entity, created = self._upsert_entity(record, source_id=source_id)
             if entity is None:
@@ -264,6 +281,16 @@ class InventoryStage:
             summary.bump("aliases", self._put_aliases(entity.id, record, source_id=source_id))
             if self._put_domain(entity, record, source_id=source_id):
                 summary.bump("domains_discovered")
+            if self._put_recognition_claim(
+                document,
+                text,
+                record,
+                entity,
+                source_id=source_id,
+                summary=summary,
+                extraction=recognition_extraction,
+            ):
+                summary.bump("recognition_claims")
 
     def _upsert_entity(self, record: Any, *, source_id: str | None) -> tuple[Any | None, bool]:
         normalised = record.normalised_name
@@ -284,6 +311,7 @@ class InventoryStage:
                         state=record.state,
                         institution_type=record.institution_type,
                         website_url=record.website,
+                        aishe_code=getattr(record, "aishe_code", None),
                     )
                     or existing
                 )
@@ -301,9 +329,132 @@ class InventoryStage:
                 blocking_key=keys[0] if keys else None,
                 website_url=record.website,
                 institution_type=record.institution_type,
+                aishe_code=getattr(record, "aishe_code", None),
             )
         )
         return created, True
+
+    # ------------------------------------------------- recognition claims
+    def _existing_recognition_claim(self, entity_id: int, status: str) -> Any | None:
+        finder = getattr(self.claims, "list_for_entity", None)
+        if finder is None:
+            return None
+        for claim in finder(
+            entity_id, predicate="accreditation.institution_recognition_status", limit=200
+        ):
+            if str(getattr(claim, "value", "")) == status:
+                return claim
+        return None
+
+    @staticmethod
+    def _status_span(text: str, name: str, status: str) -> tuple[str, int, int] | None:
+        """The exact JSON fragment that prints this institution's status.
+
+        The inventory payload is JSON, so the span is the ``"status": "<value>"``
+        pair (whitespace tolerated), searched inside the object that carries this
+        institution's name. Two rows often print the same status; anchoring on
+        the name is what keeps each claim pointing at its own row. A value whose
+        row cannot be located is refused rather than attributed to the first
+        occurrence.
+        """
+        pattern = re.compile(r'"status"\s*:\s*' + re.escape(json.dumps(status)))
+        name_token = json.dumps(name)
+        positions = [match.start() for match in re.finditer(re.escape(name_token), text)]
+        for position in positions:
+            following = next((pos for pos in positions if pos > position), len(text))
+            match = pattern.search(text, position, following)
+            if match is not None:
+                return match.group(0), match.start(), match.end()
+        matches = list(pattern.finditer(text))
+        if len(matches) == 1:
+            match = matches[0]
+            return match.group(0), match.start(), match.end()
+        return None
+
+    def _put_recognition_claim(
+        self,
+        document: Any,
+        text: str,
+        record: Any,
+        entity: Any,
+        *,
+        source_id: str | None,
+        summary: RunSummary,
+        extraction: dict[str, int | None],
+    ) -> bool:
+        """Persist UGC 2(f)/12(B) status as a sourced claim, not a dropped field.
+
+        The value already lives in the inventory JSON; the claim points into
+        that exact JSON text (invariant 3) and is verified deterministically
+        because the field is structured, not model-read. A re-ingest is
+        idempotent: an existing unsuperseded claim with the same value is kept.
+        """
+        status = (getattr(record, "status", None) or "").strip()
+        if not status or entity is None:
+            return False
+        if self.claims is None or self.extractions is None:
+            summary.bump("recognition_claims_skipped")
+            return False
+        if self._existing_recognition_claim(entity.id, status) is not None:
+            summary.bump("recognition_claims_existing")
+            return False
+        span = self._status_span(text, record.name, status)
+        if span is None:
+            summary.outcomes.append(
+                {
+                    "document_id": getattr(document, "id", None),
+                    "url": getattr(document, "url", None),
+                    "outcome": "skipped",
+                    "reason": "recognition_status_span_not_found",
+                }
+            )
+            return False
+        quote, char_start, char_end = span
+        snapshot = self.snapshots.latest_for_document(document.id)
+        if snapshot is None:
+            return False
+        if extraction.get("id") is None:
+            created = self.extractions.create(
+                ExtractionCreate(
+                    snapshot_id=snapshot.id,
+                    tool="fmd.ingest.inventory",
+                    tool_version="1.0.0",
+                    text=text,
+                    structure={"source_id": source_id, "inventory_field": "status"},
+                )
+            )
+            extraction["id"] = created.id
+        claim = self.claims.create(
+            ClaimCreate(
+                extraction_id=int(extraction["id"]),
+                entity_id=entity.id,
+                predicate="accreditation.institution_recognition_status",
+                value=status,
+                unit="text",
+                qualifier={
+                    "source_id": source_id,
+                    "inventory_field": "status",
+                    "source_url": getattr(document, "url", None),
+                },
+                quote=quote,
+                char_start=char_start,
+                char_end=char_end,
+                confidence=1.0,
+                observed_at=getattr(snapshot, "fetched_at", None),
+                method="extracted",
+            )
+        )
+        verifier = getattr(self.claims, "record_verification", None)
+        if verifier is not None:
+            verifier(
+                claim.id,
+                ClaimVerification(
+                    status="supported",
+                    verified_by="ugc_inventory_json",
+                    notes={"verifier": "structured_inventory", "field": "status"},
+                ),
+            )
+        return True
 
     def _put_aliases(self, entity_id: int, record: Any, *, source_id: str | None) -> int:
         writer = getattr(self.aliases, "create_if_missing", None)
@@ -355,9 +506,38 @@ class InventoryStage:
         except Exception:  # pragma: no cover - defensive registry read
             return TargetWeights()
 
+    def _recrawl_policy(self) -> tuple[float | None, str | None]:
+        """Recrawl cadence and cap fingerprint from the institution source.
+
+        ``recrawl_after_days`` defaults to the source's own ``cadence_days``
+        (90 for institution sites) so the registry stays the single authority.
+        ``caps_version`` is an opaque string the source declares; a change means
+        the per-domain page/document caps moved and a planned domain is due
+        again immediately.
+        """
+        source = self._institution_source()
+        if source is None:
+            return None, None
+        params = params_from_source(source)
+        raw = params.get("recrawl_after_days", getattr(source, "cadence_days", None))
+        try:
+            days = float(raw) if raw is not None else None
+        except (TypeError, ValueError):
+            days = None
+        caps = params.get("caps_version")
+        return days, (str(caps) if caps else None)
+
     def _select_targets(self, *, summary: RunSummary) -> list[_Target]:
         weights = self._weights()
-        candidates = self.domains.list_candidates(limit=1000)
+        recrawl_after_days, caps_version = self._recrawl_policy()
+        if recrawl_after_days is None:
+            candidates = self.domains.list_candidates(limit=1000)
+        else:
+            candidates = self.domains.list_candidates(
+                limit=1000,
+                recrawl_after_days=recrawl_after_days,
+                caps_version=caps_version,
+            )
         naac = list(self.naac_domains() if callable(self.naac_domains) else ())
         targets: list[_Target] = []
         for row in candidates:

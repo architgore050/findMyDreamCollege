@@ -250,6 +250,7 @@ class MemoryDocuments:
         plan_confidence: float | None = None,
         plan_reason: str | None = None,
         role: str | None = None,
+        kind: str | None = None,
     ) -> DocumentRecord | None:
         record = self.get(document_id)
         if record is None:
@@ -265,6 +266,8 @@ class MemoryDocuments:
             updates["source_id"] = source_id
         if role is not None:
             updates["role"] = role
+        if kind is not None:
+            updates["kind"] = kind
         merged = record.model_copy(update=updates)
         self.rows[merged.url] = merged
         return merged
@@ -542,6 +545,7 @@ class MemoryEntities:
         website_url: str | None = None,
         normalised_name: str | None = None,
         blocking_key: str | None = None,
+        aishe_code: str | None = None,
     ) -> EntityRecord | None:
         record = self.get(entity_id)
         if record is None:
@@ -555,6 +559,7 @@ class MemoryEntities:
                 "website_url": website_url,
                 "normalised_name": normalised_name or record.normalised_name,
                 "blocking_key": blocking_key or record.blocking_key,
+                "aishe_code": aishe_code or record.aishe_code,
             }.items()
             if value is not None
         }

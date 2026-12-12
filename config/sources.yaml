@@ -58,6 +58,9 @@ sources:
           type: uni_type
           website: url
           status: status
+          # AISHE join key (migration 0016): shared with AISHE reports and the
+          # AISHE code printed on NAAC results PDFs. Often null -> unknown.
+          aishe_code: AIshe_code
       # Only these keys may enter a DocumentRef / normalised row. Contact and
       # auth fields are dropped on ingest (spec §2.6, §4.1.1).
       field_whitelist:
@@ -292,6 +295,8 @@ sources:
     name: NAAC accreditation results
     # Spec §4.3.1: http:// times out; only https:// works (incomplete cert chain,
     # so the fetch layer must trust the missing intermediate, never disable TLS).
+    # The intermediate is a per-host CA bundle in config/acquire.yaml
+    # (web_politeness.fetch.ca_bundles) under config/certs/.
     base_url: https://naac.gov.in/index.php/en/19-quick-links/62-accreditationresults
     kind: quality
     format: html
@@ -306,7 +311,21 @@ sources:
       extraction_family: accreditation
       listing_url: https://naac.gov.in/index.php/en/19-quick-links/62-accreditationresults
       pdf_href_pattern: '/images/docs/AccreditationResults/'
+      # Preferred anchors: the Health Sciences lists carry the medical
+      # institutions; cycle/CGPA rows are the other grade-bearing files.
       link_text_pattern: '(?i)health scien|1st cycle|2nd cycle|CGPA'
+      # Health Sciences lists are the medical institutions: they outrank the
+      # CGPA-change rows even at a lower SC number (priority band, not a drop).
+      primary_anchor_pattern: '(?i)health scien'
+      # Never attribute another school's list to a medical institution.
+      exclude_anchor_pattern: '(?i)teacher education'
+      # The SC number in the href is the recency key (258SC > 257SC); a newer
+      # Standing Committee supersedes an older grade.
+      sc_number_pattern: '(?i)(?:(\d{1,3})\s*(?:st|nd|rd|th)?\s*[-_ ]?SC\b|SC[-_ ]?(\d{1,3})\b)'
+      # Budget one run's intake: the listing is ~1,539 PDFs, so the preferred,
+      # newest files go first and the rest is a bounded backfill.
+      max_documents: 40
+      backfill: true
     notes: >-
       Single Joomla page with ~1,539 PDF anchors (born-digital). Do not
       pattern-match filenames; classify by anchor text + table context. The PDF
@@ -806,6 +825,12 @@ sources:
       # while giving the evidence reserve enough room to actually fill.
       max_pages_per_domain: 50
       max_documents_per_domain: 10
+      # Recrawl policy (migration 0016): a planned domain is due again after
+      # this many days, or immediately when caps_version changes (the caps
+      # above are the fingerprint's content). Domains crawled once under the
+      # old 3-PDF cap are therefore revisited instead of rotting as planned.
+      recrawl_after_days: 90
+      caps_version: "2026-12-p50-d10"
       yield_check_after: 25
       min_yield_percent: 2
       document_extensions: [.pdf]
@@ -893,6 +918,33 @@ sources:
             - '(?i)(syllabus|curriculum|course structure|scheme of examination)'
           hint:
             - '(?i)(syllabus|curriculum|course[-_ ]?structure|scheme[-_ ]?examination)'
+        # Certificate/recognition evidence (accreditation cluster 2026-12):
+        # a NAAC certificate/grade sheet or a UGC 2(f)/12(B) approval letter is
+        # primary accreditation evidence and outranks the annual-report mirrors.
+        naac_certificate:
+          family: accreditation
+          filename:
+            - '(?i)(naac[-_ ]?(?:cert|certificate|grade|accreditation))'
+            - '(?i)(?:grade[-_ ]?sheet|accreditation[-_ ]?(?:cert|certificate|status))'
+          anchor:
+            - '(?i)(naac (?:cert|certificate|grade)|accreditation (?:certificate|status))'
+            - '(?i)(grade sheet|naac accreditation)'
+          hint:
+            - '(?i)(naac[-_ ]?(?:cert|certificate|grade)|accreditation[-_ ]?(?:cert|certificate|grade[-_ ]?sheet))'
+        ugc_recognition:
+          family: accreditation
+          filename:
+            - '(?i)(ugc[-_ ]?(?:approval|recognition|letter|status))'
+            - '(?i)(?:^|[/_-])(?:12[-_ ]?b|2[-_ ]?f)(?:$|[/_.-])'
+            - '(?i)(?:recognition|approval)[-_ ]?(?:letter|certificate|status)'
+          anchor:
+            - '(?i)(ugc (?:approval|recognition|letter)|12\s*\(?\s*b\s*\)?|2\s*\(?\s*f\s*\)?)'
+            - '(?i)(recognition|approval) (?:letter|certificate|status)'
+          hint:
+            - '(?i)(ugc[-_ ]?(?:approval|recognition|letter)|12[-_ ]?\(?b\)?|2[-_ ]?\(?f\)?)'
+            - '(?i)(?:recognition|approval)[-_ ]?(?:letter|certificate|status)'
+          negative:
+            - '(?i)(fee for recognition|recognition of institution|research cent(re|er)|affiliation fee|inspection fee|re-?valuation fee)'
         # Institution-level reports describe the institution as a whole; the
         # only family that can hold their facts is the institution-scoped
         # accreditation family. A NIRF/AQAR/SSR/IQAC/annual report must never
@@ -914,6 +966,9 @@ sources:
         # NIRF/annual-report mirrors instead of being buried by them.
         placement: 30
         curriculum: 30
+        # Primary accreditation evidence outranks every report mirror.
+        naac_certificate: 50
+        ugc_recognition: 45
       # Minimum kept slots per evidence type inside the PDF-first reserve: a
       # domain whose queue is full of institution reports still fetches at
       # least one placement and one curriculum document when it links them.

@@ -83,6 +83,8 @@ class FakeDomain:
         self.entity_id = fields.get("entity_id")
         self.priority = fields.get("priority", 0)
         self.state = fields.get("state", "pending")
+        self.last_crawled_at = fields.get("last_crawled_at")
+        self.caps_version = fields.get("caps_version")
         self.institution_type = None
 
 
@@ -102,20 +104,44 @@ class MemoryDomains:
             self.rows[seed.domain] = existing
         return existing
 
-    def list_candidates(self, limit: int = 500) -> list[FakeDomain]:
-        rows = [row for row in self.rows.values() if row.state in {"pending", "queued"}]
+    def list_candidates(
+        self,
+        limit: int = 500,
+        *,
+        recrawl_after_days: float | None = None,
+        caps_version: str | None = None,
+    ) -> list[FakeDomain]:
+        rows = [
+            row
+            for row in self.rows.values()
+            if row.state in {"pending", "queued"}
+            or (
+                recrawl_after_days is not None
+                and row.state == "planned"
+                and (row.last_crawled_at is None or row.caps_version != caps_version)
+            )
+        ]
         return sorted(rows, key=lambda row: (-row.priority, row.domain))[:limit]
 
     def list_by_state(self, state: str, limit: int = 500) -> list[FakeDomain]:
         return [row for row in self.rows.values() if row.state == state][:limit]
 
-    def mark(self, domains, state: str, *, reason: str | None = None) -> int:
+    def mark(
+        self,
+        domains,
+        state: str,
+        *,
+        reason: str | None = None,
+        caps_version: str | None = None,
+    ) -> int:
         marked = 0
         for domain in domains:
             row = self.rows.get(domain)
             if row is None:
                 continue
             row.state = state
+            if state == "planned":
+                row.caps_version = caps_version
             marked += 1
         return marked
 

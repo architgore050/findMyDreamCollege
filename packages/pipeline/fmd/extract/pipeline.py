@@ -54,6 +54,7 @@ from fmd.extract.chunking import (
     to_absolute_offsets,
     uncovered_ranges,
 )
+from fmd.extract.derive import derived_accreditation_claims
 from fmd.extract.pdf import (
     ExtractedDoc,
     TierPolicy,
@@ -79,6 +80,10 @@ class ExtractTarget:
     snapshot_id: int
     entity_id: int
     family: str
+    #: Migration 0016: the planned document kind (naac_grade_sheet,
+    #: ugc_recognition, ...). Metadata for the abstain decision only: it is
+    #: never quoted and never becomes a claim.
+    document_kind: str | None = None
 
 
 def resume_model_for(router: Any, policy: TierPolicy) -> str | None:
@@ -115,7 +120,12 @@ def target_for_document(document: Any, snapshot_id: int) -> tuple[ExtractTarget 
     except UnknownFamily:
         return None, f"unsupported_family:{family}"
     return (
-        ExtractTarget(snapshot_id=snapshot_id, entity_id=int(entity_id), family=str(family)),
+        ExtractTarget(
+            snapshot_id=snapshot_id,
+            entity_id=int(entity_id),
+            family=str(family),
+            document_kind=getattr(document, "kind", None),
+        ),
         None,
     )
 
@@ -342,7 +352,11 @@ class ExtractPipeline:
                 purpose,
                 schema,
                 prompt.text,
-                user_message(doc.text, document_sections=_document_sections_metadata(doc)),
+                user_message(
+                    doc.text,
+                    document_sections=_document_sections_metadata(doc),
+                    document_kind=target.document_kind,
+                ),
                 input_ref=f"{snapshot.sha256}:{target.family}:{prompt.version}",
             )
         except ContextExceeded:
@@ -406,7 +420,10 @@ class ExtractPipeline:
         self._persist_sections(snapshot, doc)
 
         stored: list[Any] = []
-        for claim in validation.claims:
+        for claim in [
+            *validation.claims,
+            *derived_accreditation_claims(validation.claims, text=doc.text),
+        ]:
             adjusted = _apply_adjudications(claim, adjudications)
             adjusted = _attach_bbox_provenance(adjusted, doc)
             stored.append(
@@ -564,6 +581,7 @@ class ExtractPipeline:
             body = user_message(
                 window.text,
                 document_sections=_window_sections_metadata(outline_index, window),
+                document_kind=target.document_kind,
             )
             prompt_tokens: int | None = None
             if token_counter is not None and token_counter.source == "measured":
@@ -609,9 +627,7 @@ class ExtractPipeline:
                 batch.append(item)
                 if resume is None or resume.completed_row(item[0]) is None:
                     to_call.append(item[0])
-            calls = ordered_parallel_map(
-                call_window, to_call, max_workers=self.window_concurrency
-            )
+            calls = ordered_parallel_map(call_window, to_call, max_workers=self.window_concurrency)
             for window, depth, parent in batch:
                 prior = resume.completed_row(window) if resume is not None else None
                 if prior is not None:
@@ -875,7 +891,7 @@ class ExtractPipeline:
         self._persist_sections(snapshot, doc)
 
         stored: list[Any] = []
-        for claim in kept:
+        for claim in [*kept, *derived_accreditation_claims(kept, text=doc.text)]:
             adjusted = _attach_bbox_provenance(claim, doc)
             stored.append(
                 self.claims.create(adjusted.model_copy(update={"extraction_id": extraction.id}))

@@ -289,3 +289,24 @@ maps to `vram_oom`) and keeps the stderr tail as the secondary signal.
 |---|---|---|---|
 | D24.1 | The kept-server (T0-only) route still converts during extraction | The T0 probe proved every document in that batch converts on CPU, T0 parses are never cached (cheap to redo), and extraction needs that redo to read the document at all. No CUDA tier can run there without its own recorded failure: the resident 26B leaves under 1 GiB, so an unexpected escalation aborts visibly instead of silently succeeding | A cache-only extraction on that route would make every all-T0 batch yield zero extracted documents; the CUDA window route (the measured bug) is strictly cache-only |
 | D24.2 | The per-slot budget divides only the served `FMD_MAX_MODEL_LEN`, not the profile/block ceiling | The slot split is a llama.cpp serving fact stated by the served `-c`; the profile ceiling is a per-request declaration and is not assumed to be a total | With no served value the chunker splits the smallest declared ceiling by the slot count instead of keeping it whole: a ceiling must fit the server total, so the split never exceeds one slot |
+
+## 13. Accreditation source capture (2026-12-12)
+
+Implemented (config-driven, offline + DB tested; no GPU job):
+
+| Item | What changed | Where |
+|---|---|---|
+| NAAC results can actually be fetched | The server sends only its leaf; the public Sectigo DV R36 intermediate is committed and applied per host (`ca_bundles`), additive to system roots, never `verify=False` | `config/certs/`, `config/acquire.yaml`, `fmd.net.policy.FetchPolicy.verify_for`, `HttpxFetcher` per-trust client pool |
+| NAAC listing is ranked and bounded | Preferred anchors first (Health Sciences/cycles/CGPA), newest Standing Committee number first, Teacher-Education lists excluded, then a bounded backfill (`max_documents: 40`) | `fmd.adapters.naac`, `config/sources.yaml` |
+| Certificate/recognition evidence | New evidence types `naac_certificate` (50) and `ugc_recognition` (45), family `accreditation`, mirrored in the site registry; they outrank annual-report mirrors | `fmd.adapters.institution_site`, `config/sources.yaml` |
+| UGC 2(f)/12(B) was dropped | The inventory status is now a sourced claim (`accreditation.institution_recognition_status`, method `extracted`, exact JSON span, deterministically verified) instead of an unpersisted field | `fmd.orchestrate.ingest.InventoryStage._put_recognition_claim` |
+| Recrawl | `institution_domains.last_crawled_at` + `caps_version`; a planned domain is due again on cadence or when the cap fingerprint changes | migration 0016, `InstitutionDomainsRepo.list_candidates`, `config/sources.yaml:institution_sites` |
+| Document kind at planning time | File-name shape (`naac_grade_sheet`, `ugc_recognition`, ...) is persisted as `documents.kind` and handed to extraction as metadata so an out-of-kind field abstains `not_requested`, not `not_in_source` | `fmd.plan.roles.document_kind_from_structure`, `fmd.extract.prompts.user_message` |
+| NAAC validity | Standing Committee date + 5 years becomes `accreditation.valid_until` with `method: derived`, quoting the printed SC line (a printed validity always wins) | `fmd.extract.derive` |
+| AISHE join key | `entities.aishe_code` persisted from the UGC inventory (`AIshe_code`); the AISHE code is now a real join key on the entity side | migration 0016, `fmd.ingest.inventory`, `fmd.orchestrate.ingest` |
+
+Remaining gap (recorded, not silently dropped): the NAAC results PDF side of the
+AISHE join is not implemented. The accreditation schema has no `accreditation.aishe_code`
+field, so a NAAC grade cannot yet be linked to the entity it accredits end to end.
+Adding it is a prompt/schema change (`accreditation@v7`) plus a join pass; the
+migration and the entity-side key are already in place.

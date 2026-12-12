@@ -154,6 +154,8 @@ def test_0015_unparks_only_unreviewed_legacy_deferred_rows(schema_database, tmp_
     legacy = tmp_path / "migrations_0014"
     legacy.mkdir()
     for path in sorted(MIGRATIONS.glob("*.sql")):
+        # Everything after 0015 is pre-applied so 0015's data effect is what
+        # this test exercises; a later migration must not be replayed here.
         if not path.name.startswith("0015"):
             shutil.copy(path, legacy / path.name)
     run_migrations(schema_database, legacy)

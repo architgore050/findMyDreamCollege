@@ -492,6 +492,12 @@ web_politeness:
     # Extra intermediate CA bundle, additive to system roots (verification
     # stays ON). Empty means system roots only. Env-overridable per deployment.
     ca_bundle: ${FMD_CA_BUNDLE:-}
+    # Per-host intermediate bundles, additive to system roots. naac.gov.in
+    # sends only its leaf certificate (incomplete chain): trusting the public
+    # Sectigo DV R36 intermediate is the fix, never disabling verification
+    # (invariant 9). Relative paths resolve under config/.
+    ca_bundles:
+      naac.gov.in: certs/sectigo_public_server_authentication_ca_dv_r36.pem
     # Bounded retries; full jitter is applied by fmd.net.policy.backoff_delay.
     # Transport faults (DNS, connect/read/write/pool timeouts, resets) are
     # retried; HTTP 4xx, robots blocks and TLS/cert errors never are.

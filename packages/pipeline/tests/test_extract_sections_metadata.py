@@ -128,3 +128,16 @@ def test_prompt_files_are_untouched_by_the_metadata_block() -> None:
     prompt = load_prompt("fee_structure")
     assert "DOCUMENT SECTIONS" not in prompt.text
     assert prompt.version == "v6"
+
+
+def test_user_message_appends_document_kind_metadata_outside_the_delimiters() -> None:
+    message = user_message("Grade sheet body.\n", document_kind="naac_grade_sheet")
+    body_end = message.index(">>>")
+    kind_start = message.index("DOCUMENT KIND (metadata only")
+    assert kind_start > body_end
+    assert "naac_grade_sheet" in message[kind_start:]
+    assert "not_requested" in message[kind_start:]
+    # Metadata is opt-in: an unknown kind leaves the message unchanged.
+    assert user_message("Grade sheet body.\n") == user_message(
+        "Grade sheet body.\n", document_kind=None
+    )

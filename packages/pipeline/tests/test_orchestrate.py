@@ -121,8 +121,16 @@ class FakeInstitutionDomains:
     def list_by_state(self, state: str, limit: int = 500) -> list[Any]:
         return [row for row in self.rows if self.states[row.domain] == state][:limit]
 
-    def mark(self, domains: list[str], state: str, *, reason: str | None = None) -> None:
+    def mark(
+        self,
+        domains: list[str],
+        state: str,
+        *,
+        reason: str | None = None,
+        caps_version: str | None = None,
+    ) -> None:
         self.reasons.append(reason or "")
+        self.caps_version = caps_version
         for domain in domains:
             self.states[domain] = state
 

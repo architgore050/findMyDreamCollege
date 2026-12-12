@@ -464,9 +464,26 @@ class Orchestrator:
         if not domains or self.institution_domains is None:
             return
         try:
-            self.institution_domains.mark(domains, "planned", reason="adapter_planned")
+            self.institution_domains.mark(
+                domains,
+                "planned",
+                reason="adapter_planned",
+                caps_version=self._institution_caps_version(),
+            )
         except Exception as exc:  # pragma: no cover - queue bookkeeping only
             logger.warning("could not mark institution domains planned: %s", exc)
+
+    def _institution_caps_version(self) -> str | None:
+        """The institution site's declared cap fingerprint (migration 0016)."""
+        from fmd.discover.base import params_from_source
+
+        for source in self._all_sources():
+            if getattr(source, "adapter", None) != INSTITUTION_ADAPTER:
+                continue
+            value = params_from_source(source).get("caps_version")
+            if value:
+                return str(value)
+        return None
 
     def _document_roles(self) -> dict[str, int]:
         counter = getattr(self.documents, "counts_by_role", None)
@@ -494,6 +511,8 @@ class Orchestrator:
             domains=self.institution_domains,
             sources=self._all_sources(),
             registry=self.registry,
+            extractions=self.extractions,
+            claims=self.claims,
         )
         stage.run(summary=summary, limit=limit)
         summary.failed = bool(summary.failures)
