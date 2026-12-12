@@ -183,6 +183,39 @@ def test_a_declared_family_is_always_evidence() -> None:
     )
 
 
+def test_a_declared_document_role_beats_family_and_url() -> None:
+    """Discovery's per-ref role is honoured, not re-derived from the bytes.
+
+    A health university's affiliated-college list is inventory even when the
+    URL carries seat-matrix vocabulary and the planner would call it evidence.
+    """
+    source = _Source({"document_role": {"page": "navigation"}})
+    assert (
+        role_for(
+            url="https://x.ac.in/seat-matrix/exam-notification.pdf",
+            content_type="application/pdf",
+            source=source,
+            family="seat_matrix",
+            document_role="inventory",
+        )
+        == "inventory"
+    )
+    assert (
+        role_for(
+            url="https://x.ac.in/affiliated-colleges/",
+            content_type="text/html",
+            source=source,
+            document_role="evidence",
+        )
+        == "evidence"
+    )
+
+
+def test_an_invalid_declared_document_role_fails_loudly() -> None:
+    with pytest.raises(RoleConfigError):
+        role_for(url="https://x.ac.in/", document_role="maybe")
+
+
 def test_invalid_role_map_fails_loudly() -> None:
     with pytest.raises(RoleConfigError):
         RoleRules.from_source(_Source({"document_role": {"page": "maybe"}}))

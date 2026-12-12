@@ -310,3 +310,25 @@ AISHE join is not implemented. The accreditation schema has no `accreditation.ai
 field, so a NAAC grade cannot yet be linked to the entity it accredits end to end.
 Adding it is a prompt/schema change (`accreditation@v7`) plus a join pass; the
 migration and the entity-side key are already in place.
+
+## 14. Discovery targeting (2026-12-13)
+
+The seed universe was university-level while MLT is run by affiliated colleges:
+a month of frontier showed 75 domains / 211 institution URLs and 0 MLT URLs,
+`institution_domains` only ever came from structured UGC payloads, and targeting
+had no "this institution runs MLT" weight.
+
+| Item | What changed | Where |
+|---|---|---|
+| Affiliated-college lists are inventory | A health university's college-list page (option labels and off-host links) becomes entities and `institution_domains` rows, deduped by domain; a college with no published link gets an entity and no guessed seed | `fmd.ingest.colleges`, `InventoryStage._ingest_college_list` |
+| MLT-running institutions are crawled first | `params.targeting.programme_bonus` is added when the domain's entity has an in-scope programme or a live verified seat-matrix claim (`programme_predicates`) | `fmd.ingest.targeting`, `config/sources.yaml:institution_sites`, `ProgrammesRepo.in_scope_institution_ids`, `ClaimsRepo.entity_ids_for_predicates` |
+| Institution work is not starved in a bounded run | The planner already ordered the institution source first when it had queued domains (296c709); the drain now reserves `drain_reserve_share` of `--limit` for it so a flooded regulator frontier cannot bury it | `fmd.orchestrate.crawl.Crawler.drain`, `CrawlFrontierRepo.list_due(source_ids=...)` |
+| A ref's declared role is honoured | `document_role` persists on the frontier (migration 0017) and `role_for` returns it before family/URL heuristics: a college list stays inventory even when its URL looks like an exam notification | migration 0017, `fmd.plan.roles.role_for`, `fmd.orchestrate.crawl.Crawler._role` |
+
+Remaining gap (recorded, not implemented): NIRF and SearXNG still produce no
+documents in a host run. `https://www.nirfindia.org/` answers HTTP 403 to the
+crawler user agent (reachable, refusing us; no CAPTCHA/auth bypass is allowed),
+and the registry's SearXNG `base_url` `http://searxng:8080` is a compose-network
+hostname that does not resolve outside `docker compose`. Both are source
+reachability, not pipeline defects; closing them needs a permitted mirror or a
+self-hosted instance.

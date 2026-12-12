@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from fmd.db.repositories import (
@@ -29,6 +29,11 @@ from fmd.db.repositories import (
 )
 from fmd.discover.base import params_from_source
 from fmd.er.normalise import blocking_key
+from fmd.ingest.colleges import (
+    DEFAULT_PLACEHOLDER_PATTERN,
+    college_list_config,
+    college_records_from_html,
+)
 from fmd.ingest.inventory import (
     InventoryFieldMap,
     InventoryPayloadError,
@@ -56,6 +61,7 @@ class _Target:
     entity_id: int | None
     institution_type: str | None
     priority: int
+    has_programme: bool = False
 
 
 class InventoryStage:
@@ -73,6 +79,7 @@ class InventoryStage:
         naac_domains: Any | None = None,
         extractions: Any | None = None,
         claims: Any | None = None,
+        programmes: Any | None = None,
     ) -> None:
         self.documents = documents
         self.snapshots = snapshots
@@ -88,6 +95,9 @@ class InventoryStage:
         #: claim (span -> extraction -> snapshot), never an unscoped column.
         self.extractions = extractions
         self.claims = claims
+        #: Materialised programmes: a domain whose institution already runs an
+        #: in-scope programme is crawled first (params.targeting.programme_bonus).
+        self.programmes = programmes
 
     # ------------------------------------------------------------------ helpers
     def _source(self, source_id: str | None) -> Any | None:
@@ -224,19 +234,26 @@ class InventoryStage:
 
     def _ingest_document(self, document: Any, *, summary: RunSummary) -> None:
         source = self._source(getattr(document, "source_id", None))
+        college_config = college_list_config(
+            params_from_source(source) if source is not None else {}
+        )
         try:
-            field_map = InventoryFieldMap.from_source(source)
+            field_map: InventoryFieldMap | None = InventoryFieldMap.from_source(source)
         except InventoryPayloadError as exc:
-            summary.bump("skipped")
-            summary.outcomes.append(
-                {
-                    "document_id": getattr(document, "id", None),
-                    "url": getattr(document, "url", None),
-                    "outcome": "skipped",
-                    "reason": str(exc),
-                }
-            )
-            return
+            if college_config is None:
+                summary.bump("skipped")
+                summary.outcomes.append(
+                    {
+                        "document_id": getattr(document, "id", None),
+                        "url": getattr(document, "url", None),
+                        "outcome": "skipped",
+                        "reason": str(exc),
+                    }
+                )
+                return
+            # Not a structured inventory: this source declares an HTML
+            # affiliated-college list instead (health universities).
+            field_map = None
 
         text = self._text(document)
         if text is None:
@@ -248,6 +265,16 @@ class InventoryStage:
                     "outcome": "skipped",
                     "reason": "no_snapshot",
                 }
+            )
+            return
+
+        if field_map is None:
+            self._ingest_college_list(
+                document,
+                text,
+                source=source,
+                config=college_config or {},
+                summary=summary,
             )
             return
 
@@ -291,6 +318,83 @@ class InventoryStage:
                 extraction=recognition_extraction,
             ):
                 summary.bump("recognition_claims")
+
+    # --------------------------------------------------------- college lists
+    def _ingest_college_list(
+        self,
+        document: Any,
+        text: str,
+        *,
+        source: Any | None,
+        config: Any,
+        summary: RunSummary,
+    ) -> None:
+        """A health university's affiliated-college page -> entities + domains.
+
+        The page is inventory (it names institutions), so it is ingested, never
+        extracted. A college website is only taken from a link that leaves the
+        university's host; a name with no published link becomes an entity with
+        no crawl seed instead of a guessed domain.
+        """
+        params = params_from_source(source) if source is not None else {}
+        pattern = str(
+            config.get("college_pattern")
+            or params.get("college_pattern")
+            or r"(?i)college|institut"
+        )
+        placeholder = str(config.get("placeholder_pattern") or DEFAULT_PLACEHOLDER_PATTERN)
+        base_url = str(getattr(document, "url", "") or "")
+        records, dropped = college_records_from_html(
+            text,
+            college_pattern=pattern,
+            base_url=base_url,
+            placeholder_pattern=placeholder,
+        )
+        summary.bump("records", len(records))
+        summary.bump("records_dropped", len(dropped))
+        source_id = getattr(document, "source_id", None)
+        country = config.get("country")
+        institution_type = config.get("institution_type")
+        domain_count = 0
+        seen_domains: set[str] = set()
+        for record in records:
+            record = replace(
+                record,
+                country=str(country) if country else None,
+                institution_type=str(institution_type) if institution_type else None,
+            )
+            entity, created = self._upsert_entity(record, source_id=source_id)
+            if entity is None:
+                summary.bump("records_dropped")
+                continue
+            summary.bump("entities_created" if created else "entities_matched")
+            summary.bump("aliases", self._put_aliases(entity.id, record, source_id=source_id))
+            domain = domain_from_website(record.website)
+            if domain is not None and domain in seen_domains:
+                # One queue row per domain: two colleges on one host are still
+                # two entities, but they must not enqueue the host twice.
+                summary.bump("domains_deduped")
+                continue
+            if domain is not None:
+                seen_domains.add(domain)
+            if self._put_domain(
+                entity,
+                record,
+                source_id=source_id,
+                reason_prefix=f"college_list:{base_url}",
+            ):
+                summary.bump("domains_discovered")
+                domain_count += 1
+        summary.outcomes.append(
+            {
+                "document_id": getattr(document, "id", None),
+                "url": base_url,
+                "outcome": "college_list",
+                "colleges": len(records),
+                "domains": domain_count,
+                "dropped": len(dropped),
+            }
+        )
 
     def _upsert_entity(self, record: Any, *, source_id: str | None) -> tuple[Any | None, bool]:
         normalised = record.normalised_name
@@ -475,7 +579,14 @@ class InventoryStage:
                 written += 1
         return written
 
-    def _put_domain(self, entity: Any, record: Any, *, source_id: str | None) -> bool:
+    def _put_domain(
+        self,
+        entity: Any,
+        record: Any,
+        *,
+        source_id: str | None,
+        reason_prefix: str | None = None,
+    ) -> bool:
         domain = domain_from_website(record.website)
         url = seed_url(record.website)
         if domain is None or url is None:
@@ -485,6 +596,7 @@ class InventoryStage:
             has_website=True,
             weights=self._weights(),
         )
+        reason = ";".join(part for part in (reason_prefix, ",".join(score.reasons) or None) if part)
         self.domains.upsert(
             InstitutionDomainSeed(
                 domain=domain,
@@ -492,7 +604,7 @@ class InventoryStage:
                 entity_id=getattr(entity, "id", None),
                 discovered_by=source_id,
                 priority=score.priority,
-                reason=",".join(score.reasons) or None,
+                reason=reason or None,
             )
         )
         return True
@@ -539,22 +651,58 @@ class InventoryStage:
                 caps_version=caps_version,
             )
         naac = list(self.naac_domains() if callable(self.naac_domains) else ())
+        # Institutions that demonstrably run a programme in our scope are the
+        # whole point of discovery: crawl them before the rest of the universe.
+        programme_entities = self._programme_entity_ids()
+        seat_matrix_entities = self._seat_matrix_entity_ids(weights)
         targets: list[_Target] = []
         for row in candidates:
             entity = None
             if getattr(row, "entity_id", None) is not None:
                 getter = getattr(self.entities, "get", None)
                 entity = getter(row.entity_id) if getter is not None else None
+            entity_id = getattr(row, "entity_id", None)
             targets.append(
                 _Target(
                     domain=row.domain,
                     seed_url=row.seed_url,
-                    entity_id=row.entity_id,
+                    entity_id=entity_id,
                     institution_type=getattr(entity, "institution_type", None),
                     priority=int(getattr(row, "priority", 0) or 0),
+                    has_programme=(
+                        entity_id is not None
+                        and (
+                            int(entity_id) in programme_entities
+                            or int(entity_id) in seat_matrix_entities
+                        )
+                    ),
                 )
             )
         return select_targets(targets, weights=weights, naac_domains=naac)
+
+    def _programme_entity_ids(self) -> set[int]:
+        """Institution ids with a materialised in-scope programme."""
+        if self.programmes is None:
+            return set()
+        finder = getattr(self.programmes, "in_scope_institution_ids", None)
+        if finder is None:
+            return set()
+        return {int(value) for value in finder() if value is not None}
+
+    def _seat_matrix_entity_ids(self, weights: TargetWeights) -> set[int]:
+        """Institution ids with a live, supported seat-matrix claim.
+
+        A programme row is the materialised form, but a seat matrix can be
+        verified before scoping runs; both are "this institution runs a
+        programme". Predicates are registry data on the institution source.
+        """
+        predicates = tuple(getattr(weights, "programme_predicates", ()) or ())
+        if self.claims is None or not predicates:
+            return set()
+        finder = getattr(self.claims, "entity_ids_for_predicates", None)
+        if finder is None:
+            return set()
+        return {int(value) for value in finder(predicates) if value is not None}
 
 
 class ProgrammeStage:

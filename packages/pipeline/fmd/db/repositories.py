@@ -803,6 +803,9 @@ class FrontierUpsert(RowModel):
     source_id: str | None = None
     extraction_family: str | None = None
     entity_id: int | None = None
+    #: Role discovery declared for this ref (migration 0017). NULL keeps the
+    #: content-based classification in fmd.plan.roles.
+    document_role: str | None = None
 
     @classmethod
     def from_document_ref(cls, ref: Any, **fields: Any) -> FrontierUpsert:
@@ -839,6 +842,9 @@ class FrontierUpsert(RowModel):
         if metadata.get("entity_id") is not None and "entity_id" not in fields:
             with contextlib.suppress(TypeError, ValueError):
                 fields["entity_id"] = int(metadata["entity_id"])
+        role = metadata.get("document_role")
+        if role and "document_role" not in fields:
+            fields["document_role"] = str(role)
 
         return cls(
             url=ref.url,
@@ -3320,6 +3326,26 @@ class ClaimsRepo:
             row = conn.execute(sql, params).fetchone()
         return int(row["n"]) if row else 0
 
+    def entity_ids_for_predicates(self, predicates: Iterable[str]) -> list[int]:
+        """Entity ids carrying a live, supported claim for any predicate.
+
+        Discovery targeting uses this for seat-matrix evidence that has not
+        been materialised into a ``programmes`` row yet: the institution
+        demonstrably runs a programme in our scope even if scoping has not run.
+        """
+        wanted = [str(predicate) for predicate in predicates if predicate]
+        if not wanted:
+            return []
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT entity_id FROM claims "
+                "WHERE predicate = ANY(%s) AND superseded_by IS NULL "
+                "AND verification_status = 'supported' AND method <> 'modelled' "
+                "AND entity_id IS NOT NULL ORDER BY entity_id",
+                (wanted,),
+            ).fetchall()
+        return [int(row["entity_id"]) for row in rows]
+
     def claims_hash(self, entity_id: int) -> str:
         """Deterministic hash of the live claims for one entity.
 
@@ -3574,6 +3600,19 @@ class ProgrammesRepo:
                 (institution_id,),
             ).fetchall()
         return [_programme(row) for row in rows]
+
+    def in_scope_institution_ids(self) -> list[int]:
+        """Institution ids that already have an in-scope programme.
+
+        Discovery targeting reads this to crawl institutions that demonstrably
+        run a programme in our scope before the rest of the inventory.
+        """
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT institution_id FROM programmes "
+                "WHERE in_scope AND institution_id IS NOT NULL ORDER BY institution_id"
+            ).fetchall()
+        return [int(row["institution_id"]) for row in rows]
 
     def list_all(self) -> list[ProgrammeRecord]:
         """Every programme row, id order (requalification reads them all)."""
@@ -4374,8 +4413,8 @@ class CrawlFrontierRepo:
                 """
                 INSERT INTO crawl_frontier
                     (url, domain, priority, next_allowed_at, state, http_method, http_body,
-                     request_headers, source_id, extraction_family, entity_id)
-                VALUES (%s, %s, %s, COALESCE(%s, now()), %s, %s, %s, %s, %s, %s, %s)
+                     request_headers, source_id, extraction_family, entity_id, document_role)
+                VALUES (%s, %s, %s, COALESCE(%s, now()), %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (url) DO UPDATE SET
                     domain = EXCLUDED.domain,
                     priority = EXCLUDED.priority,
@@ -4399,6 +4438,8 @@ class CrawlFrontierRepo:
                     extraction_family = COALESCE(EXCLUDED.extraction_family,
                                                  crawl_frontier.extraction_family),
                     entity_id = COALESCE(EXCLUDED.entity_id, crawl_frontier.entity_id),
+                    document_role = COALESCE(EXCLUDED.document_role,
+                                             crawl_frontier.document_role),
                     updated_at = now()
                 RETURNING *
                 """,
@@ -4414,6 +4455,7 @@ class CrawlFrontierRepo:
                     item.source_id,
                     item.extraction_family,
                     item.entity_id,
+                    item.document_role,
                 ),
             ).fetchone()
         assert row is not None
@@ -4449,16 +4491,34 @@ class CrawlFrontierRepo:
             row = conn.execute("SELECT * FROM crawl_frontier WHERE url = %s", (url,)).fetchone()
         return FrontierRecord.model_validate(row) if row else None
 
-    def list_due(self, at: datetime, limit: int = 50) -> list[FrontierRecord]:
+    def list_due(
+        self,
+        at: datetime,
+        limit: int = 50,
+        *,
+        source_ids: Iterable[str] | None = None,
+    ) -> list[FrontierRecord]:
+        wanted = [str(value) for value in (source_ids or ()) if value]
         with self.db.connection() as conn:
-            rows = conn.execute(
-                """
-                SELECT * FROM crawl_frontier
-                WHERE state = 'queued' AND next_allowed_at <= %s
-                ORDER BY priority DESC, next_allowed_at ASC LIMIT %s
-                """,
-                (at, limit),
-            ).fetchall()
+            if wanted:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM crawl_frontier
+                    WHERE state = 'queued' AND next_allowed_at <= %s
+                      AND source_id = ANY(%s)
+                    ORDER BY priority DESC, next_allowed_at ASC LIMIT %s
+                    """,
+                    (at, wanted, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM crawl_frontier
+                    WHERE state = 'queued' AND next_allowed_at <= %s
+                    ORDER BY priority DESC, next_allowed_at ASC LIMIT %s
+                    """,
+                    (at, limit),
+                ).fetchall()
         return [FrontierRecord.model_validate(row) for row in rows]
 
     def set_state(

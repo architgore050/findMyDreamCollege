@@ -45,6 +45,7 @@ from fmd.db import (
     run_migrations,
 )
 from fmd.db.repositories import (
+    ClaimVerification,
     DomainPolitenessRecord,
     InstitutionDomainSeed,
     InstitutionDomainsRepo,
@@ -160,6 +161,11 @@ def test_evidence_and_claim_supersede_roundtrip(pg_database) -> None:
     current = claims.list_for_entity(entity.id)
     assert [row.id for row in current] == [replacement.id]
     assert claims.count_for_entity(entity.id) == 1
+    claims.record_verification(
+        replacement.id, ClaimVerification(status="supported", verified_by="fixture")
+    )
+    assert entity.id in claims.entity_ids_for_predicates(["internship_to_offer_conversion_12m"])
+    assert claims.entity_ids_for_predicates([]) == []
 
     page = claims.evidence_page(entity.id)
     assert page.total == 1
@@ -280,6 +286,7 @@ def test_programme_scores_costs_financing_exams(pg_database) -> None:
     )
     assert any(row.id == programme.id for row in listed)
     assert ProgrammesRepo(pg_database).count(ProgrammeFilter(institution_id=institution.id)) == 1
+    assert institution.id in ProgrammesRepo(pg_database).in_scope_institution_ids()
     facets = ProgrammesRepo(pg_database).facets(ProgrammeFilter(state="KA"))
     assert facets["credential_level"]["degree"] >= 1
 
@@ -388,9 +395,25 @@ def test_source_registry_and_llm_audit_and_frontier(pg_database) -> None:
 
     frontier = CrawlFrontierRepo(pg_database)
     url = f"https://example.ac.in/{suffix}"
-    frontier.enqueue(FrontierUpsert(url=url, domain="example.ac.in", priority=5))
+    frontier.enqueue(
+        FrontierUpsert(
+            url=url,
+            domain="example.ac.in",
+            priority=5,
+            source_id=source_id,
+            document_role="inventory",
+        )
+    )
+    other = f"https://other.ac.in/{suffix}"
+    frontier.enqueue(
+        FrontierUpsert(url=other, domain="other.ac.in", priority=99, source_id="other_source")
+    )
     due = frontier.list_due(datetime.now(UTC))
     assert any(row.url == url for row in due)
+    assert [row.url for row in frontier.list_due(datetime.now(UTC), source_ids=[source_id])] == [
+        url
+    ]
+    assert frontier.get(url).document_role == "inventory"
     updated = frontier.set_state(url, "done", tier_used="httpx", attempts=1)
     assert updated is not None and updated.state == "done"
     assert frontier.count_by_state().get("done", 0) >= 1

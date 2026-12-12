@@ -305,10 +305,23 @@ def role_for(
     content_type: str | None = None,
     source: object | None = None,
     family: str | None = None,
+    document_role: str | None = None,
     rules: RoleRules | None = None,
 ) -> str:
-    """Classify one fetched document. Deterministic; never guesses a family."""
+    """Classify one fetched document. Deterministic; never guesses a family.
+
+    A role discovery already declared for this exact ref (``document_role``)
+    wins over every heuristic *and* over a family hint: a college list that
+    links a seat-matrix PDF is inventory even when the URL also looks like an
+    exam notification. An invalid declared role is a registry/adaptor bug and
+    fails loudly instead of being silently reclassified.
+    """
     rules = rules or RoleRules.from_source(source)
+    if document_role is not None:
+        declared = str(document_role).strip().lower()
+        if declared not in ROLES:
+            raise RoleConfigError(f"declared document_role {document_role!r} is not one of {ROLES}")
+        return declared
     # Discovery/registry already said what this document is: that outranks any
     # URL heuristic, and an extractable family is evidence by definition.
     if family:

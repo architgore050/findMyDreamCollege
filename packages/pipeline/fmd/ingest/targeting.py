@@ -11,6 +11,8 @@ publish outcomes evidence. Every weight is data:
         type_weights: {central: 40, deemed: 30, state: 20}
         known_website_bonus: 15
         naac_bonus: 25
+        programme_bonus: 40
+        programme_predicates: [seats.intake, seats.sanctioned]
 
 ``priority_for`` is deterministic and explainable: it returns a score plus the
 reasons that produced it, so a run ledger can say *why* a domain was selected.
@@ -30,6 +32,14 @@ class TargetWeights:
     type_weights: Mapping[str, int] = field(default_factory=dict)
     known_website_bonus: int = 0
     naac_bonus: int = 0
+    #: Bonus for a domain whose institution already has an in-scope programme
+    #: (or a verified seat-matrix claim). This is the "actually runs MLT"
+    #: signal: it moves such institutions ahead of the university-level seed
+    #: universe instead of treating every inventory row alike.
+    programme_bonus: int = 0
+    #: Seat-matrix predicates that count as programme evidence when no
+    #: materialised programme row exists yet (registry data).
+    programme_predicates: tuple[str, ...] = ()
     #: Hard cap on domains handed to the institution-site adapter in one run.
     max_domains_per_run: int = 25
 
@@ -46,11 +56,18 @@ class TargetWeights:
                     weights[str(key).strip().casefold()] = int(value)
                 except (TypeError, ValueError):
                     continue
+        predicates = raw.get("programme_predicates") or ()
+        if isinstance(predicates, str):
+            predicates = (predicates,)
         return cls(
             base=_int(raw.get("base"), 0),
             type_weights=weights,
             known_website_bonus=_int(raw.get("known_website_bonus"), 0),
             naac_bonus=_int(raw.get("naac_bonus"), 0),
+            programme_bonus=_int(raw.get("programme_bonus"), 0),
+            programme_predicates=tuple(
+                str(value).strip() for value in predicates if str(value).strip()
+            ),
             max_domains_per_run=max(0, _int(raw.get("max_domains_per_run"), 25)),
         )
 
@@ -79,6 +96,7 @@ def priority_for(
     institution_type: str | None = None,
     has_website: bool = False,
     naac_available: bool = False,
+    has_programme: bool = False,
     weights: TargetWeights | None = None,
 ) -> TargetScore:
     """Score one domain from facts ingest actually observed."""
@@ -96,6 +114,9 @@ def priority_for(
     if naac_available and weights.naac_bonus:
         score += weights.naac_bonus
         reasons.append(f"naac_available+{weights.naac_bonus}")
+    if has_programme and weights.programme_bonus:
+        score += weights.programme_bonus
+        reasons.append(f"programme+{weights.programme_bonus}")
     return TargetScore(priority=score, reasons=tuple(reasons))
 
 
@@ -128,6 +149,7 @@ def select_targets(
             institution_type=getattr(candidate, "institution_type", None),
             has_website=bool(getattr(candidate, "seed_url", None)),
             naac_available=domain in naac,
+            has_programme=bool(getattr(candidate, "has_programme", False)),
             weights=weights,
         )
         scored.append((max(existing, computed.priority), domain, candidate))
