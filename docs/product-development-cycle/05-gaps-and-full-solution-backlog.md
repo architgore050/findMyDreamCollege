@@ -70,7 +70,7 @@ Everything v1 deliberately does **not** do, ordered by how much it blocks the or
 |---|---|---|---|---|
 | G6.1 | No hierarchical model | v1 uses heuristics + shrinkage | P2 | Replace shrinkage without schema change, per doc 02 research |
 | G6.2 | No learned ranker | No labels yet | BLOCKED | Requires multi-year outcomes + human panel |
-| G6.3 | Devanagari OCR is shaky | Docling silently drops rows on merged-cell tables | P1 | Mandatory VLM audit pass on 1% sample; row-count reconciliation |
+| G6.3 | Devanagari OCR is shaky | Docling silently drops rows on merged-cell tables | P1 | RapidOCR Devanagari rec is wired and the per-script confidence floor is configurable (`min_box_confidence_devanagari`, default = global). The floor tradeoff and the PP-OCRv5-vs-PaddleOCR-VL-1.8 engine choice await the GPU sweep in runbook §3.8.1 (`scripts/ocr_validate.py --min-box-confidence`). Mandatory VLM audit pass on 1% sample; row-count reconciliation |
 | G6.4 | Review corpus is thin | Few MLT-specific reviews exist | P1 | Widen sources: Reddit, Quora, YouTube transcripts, Telegram (public), LinkedIn posts |
 | G6.5 | No astroturfing model beyond heuristics | Duplicate/burst detection only | P2 | Needs labelled spam set |
 | G6.6 | No multilingual corpus | Hindi/Marathi/Tamil mentions ignored | P2 | bge-m3 covers embeddings; extraction needs prompt variants |

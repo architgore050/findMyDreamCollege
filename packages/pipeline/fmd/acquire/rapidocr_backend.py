@@ -118,6 +118,19 @@ def has_devanagari(text: str) -> bool:
     return any(ord(char) in DEVANAGARI_RANGE for char in text)
 
 
+def is_devanagari_majority(text: str) -> bool:
+    """Is a recognised box's text predominantly Devanagari?
+
+    Used only to pick the confidence floor: a box that the rec model read as
+    Devanagari gets the Devanagari floor, a Latin box (or one with a single
+    stray glyph) keeps the global floor. Ties go to Devanagari because the
+    script is the under-produced one.
+    """
+    devanagari = sum(1 for char in text if ord(char) in DEVANAGARI_RANGE)
+    latin = sum(1 for char in text if char.isascii() and char.isalpha())
+    return devanagari > 0 and devanagari >= latin
+
+
 def normalise_devanagari_digits(text: str) -> tuple[str, int]:
     """Devanagari digits → ASCII, with the number of replacements.
 
@@ -208,6 +221,13 @@ class RapidOCRSettings:
     model_sha256: dict[str, str] = field(default_factory=dict)
     lang_rec: str = LANG_REC_DEVANAGARI
     min_box_confidence: float = 0.7
+    #: Separate floor for boxes whose recognised text is Devanagari. The
+    #: Devanagari rec model is systematically less confident than Latin on the
+    #: same page (doc 62: 1845 boxes dropped at the 0.7 global floor), so the
+    #: tradeoff is measured, not assumed: `scripts/ocr_validate.py
+    #: --min-box-confidence` sweeps both floors against the real text layer.
+    #: ``None`` means "follow the global floor" until that measurement decides.
+    min_box_confidence_devanagari: float | None = None
     conjunct_risk_score_max: float = 0.85
     normalise_digits: bool = True
     #: The single conversion budget (seconds per document). There is no page
@@ -224,6 +244,10 @@ class RapidOCRSettings:
         # No CPU default and no silent device: a settings object that would run
         # the ONNX graphs anywhere but CUDA is invalid by construction.
         _require_cuda_device(self.device)
+        if self.min_box_confidence_devanagari is None:
+            # Unmeasured: one floor for every script. A configured value is
+            # never coerced, so 0.0 (keep everything) stays 0.0.
+            object.__setattr__(self, "min_box_confidence_devanagari", self.min_box_confidence)
         if self.lang_rec not in LANG_REC_VALUES:
             raise TierUnavailable(
                 f"acquire.yaml: backends.T2.models.lang_rec {self.lang_rec!r} is not one of "
@@ -246,6 +270,15 @@ class RapidOCRSettings:
                 "acquire.yaml: backends.T2.seconds_per_page must be > 0 (the "
                 "pre-conversion estimate would be meaningless)"
             )
+        for name, value in (
+            ("min_box_confidence", self.min_box_confidence),
+            ("min_box_confidence_devanagari", self.min_box_confidence_devanagari),
+        ):
+            if not 0.0 <= value <= 1.0:
+                raise TierUnavailable(
+                    f"acquire.yaml: backends.T2.{name} {value!r} is outside [0, 1] "
+                    "(a confidence floor is a probability)"
+                )
 
     @classmethod
     def from_spec(cls, spec: Any, env: dict[str, str] | None = None) -> RapidOCRSettings:
@@ -263,6 +296,7 @@ class RapidOCRSettings:
         device = _require_cuda_device(str(raw_device))
         root = str(env.get("FMD_RAPIDOCR_MODELS") or models.get("artifacts_root") or "").strip()
         sha = models.get("sha256") or {}
+        min_box_confidence = float(getattr(spec, "min_box_confidence", 0.7) or 0.7)
         return cls(
             device=device,
             min_free_vram_gib=float(getattr(spec, "min_free_vram_gib", 2.0) or 2.0),
@@ -273,7 +307,11 @@ class RapidOCRSettings:
             model_source=str(models.get("source", "") or ""),
             model_sha256={str(k): str(v) for k, v in sha.items()} if isinstance(sha, dict) else {},
             lang_rec=str(models.get("lang_rec", LANG_REC_DEVANAGARI) or LANG_REC_DEVANAGARI),
-            min_box_confidence=float(getattr(spec, "min_box_confidence", 0.7) or 0.7),
+            min_box_confidence=min_box_confidence,
+            # Absent => the global floor (no behaviour change until measured).
+            min_box_confidence_devanagari=_configured(
+                getattr(spec, "min_box_confidence_devanagari", None), min_box_confidence
+            ),
             conjunct_risk_score_max=float(getattr(spec, "conjunct_risk_score_max", 0.85) or 0.85),
             normalise_digits=_as_bool(getattr(spec, "normalise_devanagari_digits", True)),
             # 0 is invalid, not "absent": the budget validators must see it, so
@@ -437,6 +475,7 @@ class RapidOCRBackend:
         page_rows: list[dict[str, Any]] = []
         blocks: list[dict[str, Any]] = []
         dropped_total = 0
+        kept_low_devanagari_total = 0
         digits_total = 0
         conjunct_pages: list[int] = []
         scores_all: list[float] = []
@@ -456,6 +495,7 @@ class RapidOCRBackend:
             page_rows.append(page_row)
             blocks.extend(page_blocks)
             dropped_total += page_row["dropped_low_confidence"]
+            kept_low_devanagari_total += page_row["kept_low_confidence_devanagari"]
             digits_total += page_row["devanagari_digits_normalized"]
             if page_row["conjunct_risk"]:
                 conjunct_pages.append(page_no)
@@ -477,7 +517,8 @@ class RapidOCRBackend:
             elif raw_boxes == dropped_total:
                 why = (
                     f"all {raw_boxes} detected boxes were below "
-                    f"min_box_confidence={self.settings.min_box_confidence:g}"
+                    f"min_box_confidence={self.settings.min_box_confidence:g} "
+                    f"(devanagari {self.settings.min_box_confidence_devanagari:g})"
                 )
             else:
                 why = "detected boxes produced no usable transcript"
@@ -486,6 +527,8 @@ class RapidOCRBackend:
                 f"[pages={len(pages)} blank={blank_pages} boxes_raw={raw_boxes} "
                 f"dropped_low_confidence={dropped_total} "
                 f"min_box_confidence={self.settings.min_box_confidence:g} "
+                f"devanagari_min_box_confidence="
+                f"{self.settings.min_box_confidence_devanagari:g} "
                 f"dpi={self.settings.dpi}]; {why} — route the document to the "
                 "human queue"
             )
@@ -495,6 +538,7 @@ class RapidOCRBackend:
             models,
             page_rows=page_rows,
             dropped_total=dropped_total,
+            kept_low_devanagari_total=kept_low_devanagari_total,
             digits_total=digits_total,
             conjunct_pages=conjunct_pages,
             scores=scores_all,
@@ -542,14 +586,26 @@ class RapidOCRBackend:
 
         kept: list[dict[str, Any]] = []
         dropped = 0
+        kept_low_devanagari = 0
         kept_scores: list[float] = []
         digits_kept = 0
         for order, (text, score, box) in enumerate(
             zip(raw_texts, raw_scores, raw_boxes, strict=False)
         ):
-            if score < self.settings.min_box_confidence:
+            # Devanagari boxes get their own (measured) floor: the rec model is
+            # systematically less confident on the script, and one global floor
+            # either keeps Devanagari garbage or drops Devanagari evidence.
+            devanagari_box = is_devanagari_majority(str(text))
+            floor = (
+                self.settings.min_box_confidence_devanagari
+                if devanagari_box
+                else self.settings.min_box_confidence
+            )
+            if score < floor:
                 dropped += 1
                 continue
+            if score < self.settings.min_box_confidence:
+                kept_low_devanagari += 1
             normalised, digits = normalise_devanagari_digits(str(text))
             digits_kept += digits
             kept.append(
@@ -581,6 +637,7 @@ class RapidOCRBackend:
             "boxes": len(kept),
             "boxes_raw": len(raw_texts),
             "dropped_low_confidence": dropped,
+            "kept_low_confidence_devanagari": kept_low_devanagari,
             "devanagari_digits_normalized": digits_kept,
             "conjunct_risk": risk,
             "mean_confidence": round(mean_score, 4) if kept_scores else None,
@@ -846,6 +903,7 @@ def _engine_meta(
     *,
     page_rows: list[dict[str, Any]],
     dropped_total: int,
+    kept_low_devanagari_total: int,
     digits_total: int,
     conjunct_pages: list[int],
     scores: list[float],
@@ -871,7 +929,9 @@ def _engine_meta(
         "device": backend.device,
         "device_reason": backend.device_reason,
         "min_box_confidence": backend.settings.min_box_confidence,
+        "min_box_confidence_devanagari": backend.settings.min_box_confidence_devanagari,
         "dropped_low_confidence_total": dropped_total,
+        "kept_low_confidence_devanagari_total": kept_low_devanagari_total,
         "devanagari_digits_normalized_total": digits_total,
         "conjunct_risk_pages": conjunct_pages,
         "confidence_min": round(min(scores), 4) if scores else None,
@@ -905,6 +965,7 @@ __all__ = [
     "conjunct_risk",
     "cuda_only_providers",
     "has_devanagari",
+    "is_devanagari_majority",
     "normalise_devanagari_digits",
     "vram_free_gib",
 ]

@@ -3,7 +3,7 @@
 Everything here is offline: no Docling import, no network, no GPU. The "live
 conversion" is the real tier dispatcher (``run_tiers``) driven by a fake T0
 probe document and a fake T1 that builds the report document exactly the way
-``fmd.acquire.tiers._docling_doc`` would from Docling items — the same shape a
+``fmd.acquire.tiers._docling_extracted`` would from Docling items — the same shape a
 cached payload reconstructs.
 """
 
@@ -268,7 +268,7 @@ def report_table() -> Table:
 
 
 def report_doc(policy: OutlinePolicy | None = None) -> ExtractedDoc:
-    """The T1 document exactly as ``_docling_doc`` would build it."""
+    """The T1 document exactly as ``_docling_extracted`` would build it."""
     blocks = report_blocks()
     tables = [report_table()]
     canonical = build_canonical(blocks, report_pages(), outline_policy=policy or OutlinePolicy())

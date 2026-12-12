@@ -37,6 +37,10 @@ Usage
     uv run python scripts/ocr_validate.py --ground-truth \
         --documents /path/a.pdf /path/b.pdf /path/c.pdf --limit 3
 
+    # confidence-floor sweep: one engine per floor pair, same pages (§3.8.1)
+    uv run python scripts/ocr_validate.py --ground-truth --engine rapidocr \
+        --min-box-confidence 0.7 0.6 0.5 --devanagari-min-box-confidence 0.7 0.6 0.5
+
 Requires the runner extra on the host (rapidocr>=3.10, onnxruntime>=1.32);
 Qwen3-VL additionally needs ``FMD_T2_URL`` pointing at the /extract service.
 """
@@ -101,7 +105,9 @@ def _levenshtein(ref: str, hyp: str) -> int:
         current = [i]
         for j, hyp_char in enumerate(hyp, start=1):
             cost = 0 if ref_char == hyp_char else 1
-            current.append(min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + cost))
+            current.append(
+                min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + cost)
+            )
         previous = current
     return previous[-1]
 
@@ -231,11 +237,15 @@ def load_ground_truth_docs(
         try:
             data = _document_bytes(doc_id, bytes_root)
             count = _document_pages(data)
-            page_list = tuple(pages) if pages else (default_pages or tuple(range(1, count + 1)))
+            page_list = (
+                tuple(pages) if pages else (default_pages or tuple(range(1, count + 1)))
+            )
             docs.append(
                 GroundTruthDoc(
                     doc_id=doc_id,
-                    name=f"{entry['name']} (doc {doc_id})" if entry else f"doc {doc_id}",
+                    name=f"{entry['name']} (doc {doc_id})"
+                    if entry
+                    else f"doc {doc_id}",
                     pages=page_list,
                     data=data,
                 )
@@ -287,18 +297,48 @@ class PageResult:
 
 
 class RapidOCREngine:
-    """In-process PP-OCR via the pipeline's own backend (same params as T2)."""
+    """In-process PP-OCR via the pipeline's own backend (same params as T2).
+
+    ``min_box_confidence`` / ``devanagari_min_box_confidence`` override the
+    registry floors for one sweep entry: the same pages are transcribed at
+    several floors so CER/chrF++ decide the tradeoff (runbook §3.8).
+    """
 
     name = "rapidocr"
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        min_box_confidence: float | None = None,
+        devanagari_min_box_confidence: float | None = None,
+    ) -> None:
+        from dataclasses import replace
+
         from fmd.acquire.rapidocr_backend import RapidOCRBackend, RapidOCRSettings
         from fmd.acquire.tiers import AcquirePolicy
 
-        self.settings = RapidOCRSettings.from_spec(
+        settings = RapidOCRSettings.from_spec(
             AcquirePolicy.load().backend("T2"), env=dict(os.environ)
         )
-        self.backend = RapidOCRBackend(self.settings)
+        if min_box_confidence is not None:
+            settings = replace(
+                settings,
+                min_box_confidence=min_box_confidence,
+                min_box_confidence_devanagari=(
+                    devanagari_min_box_confidence
+                    if devanagari_min_box_confidence is not None
+                    else min_box_confidence
+                ),
+            )
+        elif devanagari_min_box_confidence is not None:
+            settings = replace(
+                settings, min_box_confidence_devanagari=devanagari_min_box_confidence
+            )
+        self.settings = settings
+        suffix = f"@{settings.min_box_confidence:.2f}"
+        if settings.min_box_confidence_devanagari != settings.min_box_confidence:
+            suffix += f"+dev{settings.min_box_confidence_devanagari:.2f}"
+        self.name = "rapidocr" + suffix
+        self.backend = RapidOCRBackend(settings)
 
     def run(self, data: bytes, pages: Sequence[int]) -> list[PageResult]:
         import fmd.acquire.rapidocr_backend as backend_module
@@ -315,14 +355,23 @@ class RapidOCREngine:
             try:
                 output = runner(image)
                 seconds = time.monotonic() - started
-                # Same confidence floor as the tier: below-floor boxes never
-                # reach the transcript (and are never scored against it).
+                # Same per-script confidence floors as the tier: below-floor
+                # boxes never reach the transcript (and are never scored).
                 kept = [
                     str(text)
-                    for text, score in zip(output.txts or (), output.scores or (), strict=False)
-                    if score >= self.settings.min_box_confidence
+                    for text, score in zip(
+                        output.txts or (), output.scores or (), strict=False
+                    )
+                    if score
+                    >= (
+                        self.settings.min_box_confidence_devanagari
+                        if backend_module.is_devanagari_majority(str(text))
+                        else self.settings.min_box_confidence
+                    )
                 ]
-                results.append(PageResult(page_no=page_no, text="\n".join(kept), seconds=seconds))
+                results.append(
+                    PageResult(page_no=page_no, text="\n".join(kept), seconds=seconds)
+                )
             except Exception as exc:
                 results.append(
                     PageResult(
@@ -366,7 +415,11 @@ class Qwen3VLEngine:
             try:
                 response = httpx.post(
                     self.url + "/extract",
-                    json={"image_base64": base64.b64encode(buffer.getvalue()).decode("ascii")},
+                    json={
+                        "image_base64": base64.b64encode(buffer.getvalue()).decode(
+                            "ascii"
+                        )
+                    },
                     timeout=300.0,
                 )
                 response.raise_for_status()
@@ -374,10 +427,14 @@ class Qwen3VLEngine:
                 text = "\n".join(
                     str(block.get("block_content") or block.get("text") or "")
                     for block in payload.get("blocks") or []
-                    if str(block.get("block_content") or block.get("text") or "").strip()
+                    if str(
+                        block.get("block_content") or block.get("text") or ""
+                    ).strip()
                 )
                 results.append(
-                    PageResult(page_no=page_no, text=text, seconds=time.monotonic() - started)
+                    PageResult(
+                        page_no=page_no, text=text, seconds=time.monotonic() - started
+                    )
                 )
             except Exception as exc:
                 results.append(
@@ -389,6 +446,26 @@ class Qwen3VLEngine:
                     )
                 )
         return results
+
+
+def build_sweep_engines(
+    floors: Sequence[float], devanagari_floors: Sequence[float] | None = None
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """One RapidOCR engine per confidence floor (the threshold measurement).
+
+    Each entry runs the same pages with the same models, so CER/chrF++ per
+    floor isolates the threshold's effect. The Devanagari floor follows the
+    global value unless an explicit list is given (then it is paired by index,
+    the last value repeating).
+    """
+    engines: dict[str, Any] = {}
+    for index, floor in enumerate(floors):
+        devanagari = None
+        if devanagari_floors:
+            devanagari = devanagari_floors[min(index, len(devanagari_floors) - 1)]
+        engine = RapidOCREngine(floor, devanagari)
+        engines[engine.name] = engine
+    return engines, {}
 
 
 def build_engines(requested: Sequence[str]) -> tuple[dict[str, Any], dict[str, str]]:
@@ -434,7 +511,13 @@ def run_measurement(args: argparse.Namespace) -> dict[str, Any]:
             f"(batch cap {MAX_DOCS_WITHOUT_I_KNOW}: small batches first, D18)"
         )
 
-    engines, unavailable = build_engines(requested)
+    floors = getattr(args, "min_box_confidence", None)
+    if floors:
+        engines, unavailable = build_sweep_engines(
+            floors, getattr(args, "devanagari_min_box_confidence", None)
+        )
+    else:
+        engines, unavailable = build_engines(requested)
     report: dict[str, Any] = {
         "baseline": BASELINE,
         "ground_truth": [
@@ -452,7 +535,9 @@ def run_measurement(args: argparse.Namespace) -> dict[str, Any]:
     }
 
     for doc in scored_docs:
-        reference = {page_no: _page_text_layer(doc.data, page_no) for page_no in doc.pages}
+        reference = {
+            page_no: _page_text_layer(doc.data, page_no) for page_no in doc.pages
+        }
         doc_row: dict[str, Any] = {
             "id": doc.doc_id,
             "name": doc.name,
@@ -486,7 +571,9 @@ def run_measurement(args: argparse.Namespace) -> dict[str, Any]:
             elapsed = time.monotonic() - started
             doc_row["engines"][engine_name] = {
                 "pages": rows,
-                "cer_mean": round(sum(cer_values) / len(cer_values), 4) if cer_values else None,
+                "cer_mean": round(sum(cer_values) / len(cer_values), 4)
+                if cer_values
+                else None,
                 "chrf_pp_mean": round(sum(chrf_values) / len(chrf_values), 4)
                 if chrf_values
                 else None,
@@ -562,7 +649,9 @@ def prefetch(models_root: Path) -> dict[str, Any]:
     }
     from fmd.acquire.rapidocr_backend import _enum_params
 
-    RapidOCR(params=_enum_params(params))  # resolves + downloads every missing pinned artifact
+    RapidOCR(
+        params=_enum_params(params)
+    )  # resolves + downloads every missing pinned artifact
 
     pinned = {
         "devanagari_PP-OCRv5_rec_mobile.onnx": (
@@ -600,6 +689,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="one-time ModelScope fetch of the pinned Devanagari models",
     )
     parser.add_argument("--engine", choices=(*ENGINES, "all"), default="all")
+    parser.add_argument(
+        "--min-box-confidence",
+        nargs="+",
+        type=float,
+        default=None,
+        help=(
+            "sweep the RapidOCR confidence floor: one engine per value, scored on the "
+            "same pages (the threshold tradeoff; runbook §3.8)"
+        ),
+    )
+    parser.add_argument(
+        "--devanagari-min-box-confidence",
+        nargs="+",
+        type=float,
+        default=None,
+        help="Devanagari floor per sweep entry (default: follow --min-box-confidence)",
+    )
     parser.add_argument("--limit", type=int, default=None, help="cap documents")
     parser.add_argument(
         "--doc",
@@ -609,10 +715,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--pages", default=None, help="comma-separated page numbers")
     parser.add_argument(
-        "--documents", nargs="*", default=None, help="explicit PDF paths instead of the corpus DB"
+        "--documents",
+        nargs="*",
+        default=None,
+        help="explicit PDF paths instead of the corpus DB",
     )
     parser.add_argument(
-        "--bytes-root", default=None, help="root to join relative snapshots.bytes_path against"
+        "--bytes-root",
+        default=None,
+        help="root to join relative snapshots.bytes_path against",
     )
     parser.add_argument(
         "--models-root",
@@ -667,7 +778,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not report["aggregate"] or all(
         stats.get("chrf_pp_mean") is None for stats in report["aggregate"].values()
     ):
-        print("\nERROR: no engine produced a scored page; nothing was measured", file=sys.stderr)
+        print(
+            "\nERROR: no engine produced a scored page; nothing was measured",
+            file=sys.stderr,
+        )
         return 1
     return 0
 
