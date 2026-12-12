@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import re
+
 import pytest
 from pydantic import ValidationError
 
@@ -60,10 +63,11 @@ def test_every_family_keeps_v1_v2_and_tabular_families_add_their_next_version() 
     # The structured-abstain wave bumped every family by one: the prompt now
     # teaches the four abstain reason codes. Older versions stay loadable for
     # replaying historical extractions. accreditation keeps family-scope's
-    # scope-explicit v3 as history and ships v4, which combines those scope
-    # rules with the abstain flags.
+    # scope-explicit v3 and the integration's v4 as history and ships v5, the
+    # reviewed prompt that tightens the abstain contract on top of those scope
+    # rules (every null flagged, no bare null).
     latest = {
-        "accreditation": "v4",
+        "accreditation": "v5",
         "cost_of_living": "v3",
         "curriculum": "v3",
         "exam_notification": "v4",
@@ -191,19 +195,70 @@ ACCREDITATION_SCOPE_MARKERS = (
 )
 
 
-def test_accreditation_v3_separates_institution_and_programme_recognition() -> None:
+@pytest.mark.parametrize("version", ["v3", "v4", "v5"])
+def test_accreditation_prompts_separate_institution_and_programme_recognition(
+    version: str,
+) -> None:
     """True NAAC/UGC institution facts have their own field; programmes keep theirs."""
-    prompt = load_prompt("accreditation", "v3")
+    prompt = load_prompt("accreditation", version)
     flattened = " ".join(prompt.text.split()).lower()
     for marker in ACCREDITATION_SCOPE_MARKERS:
         assert " ".join(marker.split()).lower() in flattened, (
-            f"accreditation@v3 is missing the scope statement {marker!r}"
+            f"accreditation@{version} is missing the scope statement {marker!r}"
         )
     assert {"recognition_status", "institution_recognition_status"} <= set(Accreditation.SPECS)
     assert (
         Accreditation.SPECS["recognition_status"].predicate
         != Accreditation.SPECS["institution_recognition_status"].predicate
     )
+
+
+def _json_blocks(text: str) -> list[dict[str, object]]:
+    return [json.loads(block) for block in re.findall(r"```json\n(.*?)```", text, re.DOTALL)]
+
+
+def test_accreditation_v5_examples_flag_every_null() -> None:
+    """The abstain contract is only real if the prompt's own examples obey it.
+
+    Every null field in a v5 few-shot carries both a short ``reason_if_null``
+    and an ``abstain`` flag from the closed vocabulary; every non-null field
+    carries neither. A bare null in an example would teach the model exactly
+    the silent abstain the contract forbids.
+    """
+    prompt = load_prompt("accreditation", "v5")
+    examples = [
+        block for block in _json_blocks(prompt.text) if set(block) == set(Accreditation.SPECS)
+    ]
+    assert len(examples) == 2, "both few-shot examples must carry all seven fields"
+    for example in examples:
+        Accreditation.model_validate(example)  # the examples obey the real schema
+        for name, field in example.items():
+            assert isinstance(field, dict), f"{name}: every field is an object, never a bare null"
+            if field.get("quote") is None:
+                assert field.get("reason_if_null"), f"{name}: a null must say why"
+                abstain = field.get("abstain")
+                assert isinstance(abstain, dict), f"{name}: a null must carry an abstain flag"
+                assert abstain["reason_code"] in {
+                    "not_in_source",
+                    "not_visible",
+                    "not_requested",
+                    "extraction_failed",
+                }, f"{name}: {abstain['reason_code']} is outside the closed vocabulary"
+                assert abstain.get("reason_text"), f"{name}: the flag needs a concrete sentence"
+            else:
+                assert field.get("abstain") is None, (
+                    f"{name}: a quote is evidence, never suppressed"
+                )
+                assert field.get("reason_if_null") is None, f"{name}: a quoted field is not null"
+    flattened = " ".join(prompt.text.split()).lower()
+    for marker in (
+        "never a bare `null`",
+        "a silent null is never correct",
+        "for a non-null field, `abstain` is null",
+    ):
+        assert " ".join(marker.split()).lower() in flattened, (
+            f"accreditation@v5 is missing the abstain contract statement {marker!r}"
+        )
 
 
 def test_v2_prompts_still_load_for_the_row_scoped_families() -> None:
