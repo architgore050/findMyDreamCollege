@@ -215,7 +215,10 @@ class ChunkingConfig:
     ``context_tokens`` is the smallest of the chunking block, the served
     ``FMD_MAX_MODEL_LEN`` (the server's ``-c``, divided by its ``-np`` slots)
     and the routed profile ceiling, so no budget can be larger than what one
-    request is actually served.
+    request is actually served. Without a served ``-c`` the profile ceiling is
+    divided by the slot count instead (one request = one slot), so an absent
+    env var can never silently budget a whole multi-slot context; an explicit
+    chunking-block budget still lowers the result.
     """
 
     enabled: bool = True
@@ -290,7 +293,14 @@ class ChunkingConfig:
         served by one slot, so it is divided by the local provider's slot
         count before it joins the minimum. A minimum, not a first match: a
         configured budget above what the server serves would silently defeat
-        the hard token guard, so the served ceiling always wins.
+        the hard token guard, so the served ceiling always wins. The chunking
+        block is an explicit per-request budget: it may lower the ceiling,
+        never raise it. When no served ``-c`` is known, the profile ceiling
+        (or 65536) is split by the slot count instead of being handed whole to
+        one request: a profile ceiling must fit the server's total, so
+        ``ceiling / slots`` can never exceed what one slot serves. Assuming
+        the whole ceiling is the bug that rejected documents as
+        ``context_exceeded`` instead of chunking them.
         ``output_tokens`` prefers the chunking block, then the profile's
         ``max_tokens``.
         """
@@ -305,6 +315,7 @@ class ChunkingConfig:
             extract = {}
         window = _setting_block(extract, raw, "window")
         dedupe = _setting_block(extract, raw, "dedupe")
+        slots = _served_slots(models)
         served = os.environ.get("FMD_MAX_MODEL_LEN")
         served_context: int | None = None
         if served not in (None, ""):
@@ -317,17 +328,23 @@ class ChunkingConfig:
             # Budgeting the total would size every window for a context no
             # single request can use (the measured context_exceeded failure:
             # -c 65536 with -np 2 serves 32768 per slot).
-            served_context = max(1, served_context // _served_slots(models))
-        declared = [
-            int(value)
-            for value in (
-                raw.get("context_tokens"),
-                served_context,
-                getattr(profile, "context_tokens", None),
-            )
-            if value
-        ]
-        context = min(declared) if declared else 65536
+            served_context = max(1, served_context // slots)
+        profile_ceiling = getattr(profile, "context_tokens", None)
+        if served_context is not None:
+            ceiling = served_context
+            if profile_ceiling:
+                ceiling = min(ceiling, int(profile_ceiling))
+        else:
+            # No served -c: still budget ONE slot. A profile ceiling must fit
+            # the server's total, so splitting it by the slot count can never
+            # exceed what a slot serves. The whole-ceiling assumption is what
+            # rejected documents as context_exceeded while the server served
+            # half of it.
+            ceiling = max(1, (int(profile_ceiling) if profile_ceiling else 65536) // slots)
+        # An explicit chunking budget is already per-request: it may lower the
+        # ceiling, never raise it.
+        budget = raw.get("context_tokens")
+        context = min(int(budget), ceiling) if budget else ceiling
         output = raw.get("output_tokens") or getattr(profile, "max_tokens", None) or 4096
         max_window = window.get("max_window_chars", raw.get("max_window_chars"))
         return cls(

@@ -2973,8 +2973,14 @@ by one slot and llama.cpp splits `-c` evenly across `-np` slots
 (`n_ctx_slot = -c / -np`), so the slot count
 (`providers.local.max_concurrency`, `${FMD_PARALLEL_SLOTS:-2}`) divides the
 served ceiling: `-c 65536 -np 2` is a 32768 budget, and budgeting 65536 is what
-produced the measured `context_exceeded` failures. `output_tokens` is the
-profile's `max_tokens` (4096) unless overridden.
+produced the measured `context_exceeded` failures. The chain exports
+`FMD_MAX_MODEL_LEN` and `FMD_PARALLEL_SLOTS` to every stage
+(`config/pipeline.yaml:env.set`, `${NAME:-default}` expanded from the parent
+env), so the server it starts and the chunker always read the same `-c`/`-np`.
+When no served `-c` is known the chunker still splits the smallest declared
+ceiling by the slot count: a ceiling must fit the server's total, so
+`ceiling / slots` can never exceed what one slot serves.
+`output_tokens` is the profile's `max_tokens` (4096) unless overridden.
 
 Token counting needs the served GGUF and the llama.cpp build in the stage
 process: `FMD_TOKENIZER_MODEL` and `FMD_LLAMA_CPP_LIB` are entries of the

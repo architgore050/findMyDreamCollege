@@ -96,7 +96,11 @@ run is an operator action, never part of `make test`.
 The child environment is an allowlist. Operational names (`DATABASE_URL`,
 provider selection flags, contact e-mail, RPS settings) are forwarded by name
 only; their values are never written to an event, a manifest or a dry-run
-plan. Every provider key and secret name is removed by explicit name
+plan. `env.set` entries are generic process settings; a `${NAME:-default}`
+value is expanded from the parent environment, so an operator export still
+wins while the variable is guaranteed to exist in the child (the llama.cpp
+serving geometry `FMD_MAX_MODEL_LEN`/`FMD_PARALLEL_SLOTS` reaches every stage
+that way). Every provider key and secret name is removed by explicit name
 (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `AWS_*`, `FMD_API_LLM_*`, …) and by
 pattern (`*_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`, `*_CREDENTIALS`, `AWS_*`,
 `*_PROXY`). No paid API or key is required anywhere.

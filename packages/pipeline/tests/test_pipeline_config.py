@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -188,6 +189,52 @@ def test_env_sanitization_keeps_operational_names_only(pipeline_config):
     assert "RANDOM_UNALLOWED" not in child
     # The policy summary contains names only — never a value.
     assert not any(value in str(summary) for value in ("sk-secret", "postgresql://", "AKIA"))
+
+
+def test_serving_geometry_is_always_in_the_child_env(pipeline_config):
+    """Every stage must know the llama.cpp -c/-np pair the server will use.
+
+    The extract stage's chunker divides FMD_MAX_MODEL_LEN by
+    FMD_PARALLEL_SLOTS; a stage env without them silently budgets the whole
+    multi-slot context for one request (the measured context_exceeded bug).
+    """
+    child, _ = build_child_env({}, pipeline_config)
+    assert child["FMD_MAX_MODEL_LEN"] == "65536"
+    assert child["FMD_PARALLEL_SLOTS"] == "2"
+
+    # An operator export still wins: the default is a fallback, not an override.
+    child, _ = build_child_env(
+        {"FMD_MAX_MODEL_LEN": "32768", "FMD_PARALLEL_SLOTS": "1"}, pipeline_config
+    )
+    assert child["FMD_MAX_MODEL_LEN"] == "32768"
+    assert child["FMD_PARALLEL_SLOTS"] == "1"
+
+
+def test_serving_defaults_match_the_standalone_server_script():
+    """pipeline.yaml and serve_local.sh declare the same serving geometry.
+
+    The chain always exports both variables, so a server it starts uses them;
+    serve_local.sh's own defaults only apply to a standalone start. Equal
+    numbers keep the chunker's per-slot budget honest either way, and this
+    test is what stops the two declarations from drifting apart.
+    """
+    config = load_pipeline_config(REPO_ROOT / "config")
+    script = (REPO_ROOT / "scripts" / "serve_local.sh").read_text(encoding="utf-8")
+    for name in ("FMD_MAX_MODEL_LEN", "FMD_PARALLEL_SLOTS"):
+        match = re.search(rf'^\w+="\$\{{{name}:-(\d+)\}}"', script, re.MULTILINE)
+        assert match is not None, f"{name} default not found in serve_local.sh"
+        assert config.env["set"][name] == f"${{{name}:-{match.group(1)}}}"
+
+
+def test_env_set_without_a_fallback_and_no_parent_value_fails_loudly(config_dir: Path):
+    path = config_dir / "pipeline.yaml"
+    text = path.read_text(encoding="utf-8")
+    path.write_text(
+        text.replace('"${FMD_MAX_MODEL_LEN:-65536}"', '"${FMD_MAX_MODEL_LEN}"', 1),
+        encoding="utf-8",
+    )
+    with pytest.raises(PipelineConfigError, match="FMD_MAX_MODEL_LEN"):
+        build_child_env({}, load_pipeline_config(config_dir))
 
 
 def test_committed_registry_loads_without_editing():

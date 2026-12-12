@@ -19,6 +19,7 @@ from typing import Any
 
 import yaml
 
+from fmd.config import ConfigError, interpolate_env
 from fmd.paths import resolve_config_dir
 
 PLACEHOLDERS = ("limit", "run_dir", "repo_dir")
@@ -225,8 +226,10 @@ def load_pipeline_config(config_dir: str | Path | None = None) -> PipelineConfig
     for stage_id, entry in raw_stages.items():
         entry = _require_mapping(entry, f"stages.{stage_id}")
         argv = entry.get("argv")
-        if not isinstance(argv, (list, tuple)) or not argv or not all(
-            isinstance(token, str) for token in argv
+        if (
+            not isinstance(argv, (list, tuple))
+            or not argv
+            or not all(isinstance(token, str) for token in argv)
         ):
             raise PipelineConfigError(f"stages.{stage_id}.argv must be a non-empty list of strings")
         unknown = {tok for tok in argv if tok.startswith("{") and tok.endswith("}")} - {
@@ -284,12 +287,12 @@ def load_pipeline_config(config_dir: str | Path | None = None) -> PipelineConfig
         dry_limit = None
         if dry is not None:
             dry = _require_mapping(dry, f"gates.{stage_id}.dry_run")
-            dry_limit = _optional_positive_int(
-                dry.get("limit"), f"gates.{stage_id}.dry_run.limit"
-            )
+            dry_limit = _optional_positive_int(dry.get("limit"), f"gates.{stage_id}.dry_run.limit")
         node_ids = entry.get("pytest", [])
-        if not isinstance(node_ids, (list, tuple)) or not node_ids or not all(
-            isinstance(node_id, str) and "::" in node_id for node_id in node_ids
+        if (
+            not isinstance(node_ids, (list, tuple))
+            or not node_ids
+            or not all(isinstance(node_id, str) and "::" in node_id for node_id in node_ids)
         ):
             raise PipelineConfigError(
                 f"gates.{stage_id}.pytest must be a non-empty list of NODE_ID strings"
@@ -401,6 +404,12 @@ def build_child_env(
     Only names are ever returned in the summary. Values of allowlisted settings
     (e.g. DATABASE_URL) are passed to the child but never written to a log, a
     manifest or an event — secrets must not leak through observability.
+
+    ``env.set`` values are expanded against ``parent`` (``${NAME:-default}``),
+    so a setting is always present in the child while an operator export still
+    wins. That is how the llama.cpp serving geometry reaches every stage: the
+    server started by the chain and the chunker that budgets its context read
+    the same numbers.
     """
     inherit = list(config.env["inherit"]) + list(config.env["allowlist"])
     child: dict[str, str] = {}
@@ -408,7 +417,17 @@ def build_child_env(
         if name in parent:
             child[name] = parent[name]
     for name, value in config.env["set"].items():
-        child[name] = value
+        try:
+            expanded = interpolate_env(value, parent)
+        except ConfigError as exc:
+            raise PipelineConfigError(f"env.set {name}: {exc}") from exc
+        if not isinstance(expanded, str) or not expanded:
+            raise PipelineConfigError(
+                f"env.set {name} resolved to {expanded!r}: every set value must "
+                "resolve to a non-empty string (give an unset variable a "
+                "${NAME:-default} fallback)"
+            )
+        child[name] = expanded
 
     patterns = [re.compile(p) for p in config.env["sanitize_patterns"]]
     forbidden = set(config.env["sanitize_names"])
