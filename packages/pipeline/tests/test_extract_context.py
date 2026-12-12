@@ -1185,3 +1185,118 @@ def test_composite_context_prefers_the_data_cell_block_over_the_header_block() -
     assert resolution.row is not None
     assert resolution.row.table_page == 1
     assert resolution.match.start > text.index("Institute 1 Medical College")
+
+
+# ------------------------------------------------------------------ multi-institution attribution
+
+MADRAS = "Madras Medical College & Govt. General Hospital, Chennai - 600 003"
+STANLEY = "Govt. Stanley Medical College & Hospital, Chennai - 600 001"
+CHENGALPATTU = "Chengalpattu Medical College & Hospital, Chengalpattu- 603 001"
+
+
+def multi_college_table() -> Table:
+    """The real TN AHS matrix shape: one university document, many colleges.
+
+    The institution is printed once per row group; the remaining rows (the
+    ``Total`` included) leave the column blank, exactly like the source PDF.
+    """
+    return build_table(
+        [
+            HEADER,
+            ["1", MADRAS, "1. B.Sc Cardio Pulmonary Perfusion Care Technology", "10"],
+            ["", "", "2. B.Sc Radiotherapy Technology", "20"],
+            ["", "", "Total", "136"],
+            ["2", STANLEY, "1. M.Sc Radiography & Imaging Technology", "10"],
+            ["", "", "3. B.Sc. Medical Laboratory Technology", "20"],
+            ["", "", "Total", "195"],
+            ["3", CHENGALPATTU, "3. B.Sc. Medical Laboratory Technology", "20"],
+            ["", "", "Total", "60"],
+        ],
+        page=1,
+    )
+
+
+def test_multi_college_matrix_attributes_each_row_to_its_college() -> None:
+    tables = [multi_college_table()]
+    text = linearise(tables)
+    document = SeatMatrix(
+        aggregate_seats=ExtractedField(quote="Total\n195", confidence=0.9),
+        intake=ExtractedField(
+            quote="3. B.Sc. Medical Laboratory Technology\n20",
+            context=STANLEY,
+            confidence=0.9,
+        ),
+    )
+
+    result = validate(document, text, tables=tables)
+
+    assert result.rejections == []
+    by_predicate = {claim.predicate: claim for claim in result.claims}
+    total = by_predicate["seats.total"]
+    assert total.value == 195
+    assert total.qualifier["institution"] == STANLEY
+    assert total.qualifier["institution_source"] == "row_group"
+    assert (
+        text[total.qualifier["institution_char_start"] : total.qualifier["institution_char_end"]]
+        == STANLEY
+    )
+    intake = by_predicate["seats.intake"]
+    assert intake.value == 20
+    assert intake.qualifier["institution"] == STANLEY
+    assert intake.qualifier["institution_source"] == "context_row"
+
+
+def test_multi_institution_table_refuses_an_unattributable_aggregate() -> None:
+    """A document-wide total over many colleges is refused, never given the university.
+
+    The ``Total`` row sits above every institution row, so no institution governs
+    it; the table itself prints two. Attributing it to the document entity would
+    publish one college's total as the university's.
+    """
+    table = build_table(
+        [
+            HEADER,
+            ["", "", "Total", "195"],
+            ["1", "Institute 1 Medical College", "1. B.Sc. Medical Laboratory Technology", "20"],
+            ["2", "Institute 2 Medical College", "2. B.Sc. Nutrition", "15"],
+        ],
+        page=1,
+    )
+    text = linearise([table])
+
+    result = validate(
+        SeatMatrix(aggregate_seats=ExtractedField(quote="Total\n195", confidence=0.9)),
+        text,
+        tables=[table],
+    )
+
+    assert result.claims == []
+    rejection = result.rejections[0]
+    assert rejection.reason == "institution_ambiguous"
+    assert rejection.predicate == "seats.total"
+    assert "multi-institution" in rejection.detail
+
+
+def test_single_institution_table_keeps_its_aggregate() -> None:
+    """One institution is not a matrix: the printed total stays a valid aggregate."""
+    table = build_table(
+        [
+            ["Course", "Intake"],
+            ["1. B.Sc. Medical Laboratory Technology", "20"],
+            ["Total", "20"],
+        ],
+        page=1,
+    )
+    text = linearise([table])
+
+    result = validate(
+        SeatMatrix(aggregate_seats=ExtractedField(quote="Total\n20", confidence=0.9)),
+        text,
+        tables=[table],
+    )
+
+    assert result.rejections == []
+    claim = result.claims[0]
+    assert claim.predicate == "seats.total"
+    assert claim.value == 20
+    assert "institution" not in claim.qualifier

@@ -108,6 +108,9 @@ class FieldSpec:
     document, never a default.
     ``value_pattern`` optionally narrows a free-text span to the meaningful
     phrase (still a verbatim substring of the resolved span).
+    ``aggregate`` marks a document-scoped aggregate (a printed total rather
+    than one row's value): validation refuses it when the table spans several
+    institutions and the row it came from cannot be attributed to one.
     """
 
     predicate: str
@@ -120,6 +123,7 @@ class FieldSpec:
     period_source: str | None = None
     value_pattern: str | None = None
     context: bool = False
+    aggregate: bool = False
 
 
 class FamilyDocument(BaseModel):
