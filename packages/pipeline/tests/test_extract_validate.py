@@ -172,6 +172,43 @@ def test_indian_digit_grouping_is_removed_before_matching() -> None:
     assert claim.quote == "Total first year: ₹1,50,000"
 
 
+# ------------------------------------------------------------------ legacy-font Indic
+
+
+def test_legacy_font_bracket_glyphs_canonicalise_to_parentheses() -> None:
+    from fmd.extract.validate import canonicalise
+
+    assert canonicalise("\u00bc")[0] == "("
+    assert canonicalise("\u00bd")[0] == ")"
+
+
+def test_legacy_font_bracket_quote_resolves_to_the_verbatim_span() -> None:
+    """KRUTI-DEV prints ( ) as ¼ ½; the model will quote the ASCII form."""
+    text = "Tuition fee: 1,000.00 \u00bcv{kjs ,d gtkj :Ik;s\u00bd per year\n"
+
+    resolution = resolve_quote(text, "Tuition fee: 1,000.00 (v{kjs ,d gtkj :Ik;s) per year")
+
+    assert resolution.status == "resolved"
+    assert resolution.match is not None
+    assert resolution.match.mode == "normalised"
+    # The matched quote is document text, never the model's rewritten form.
+    assert resolution.match.quote == text.strip()
+
+
+def test_legacy_font_bracket_quote_keeps_the_verbatim_span_as_the_value() -> None:
+    text = "Basis: fee 1,000.00 \u00bcv{kjs ,d gtkj :Ik;s\u00bd per year\n"
+    document = PlacementReport(
+        outcome_basis=field("Basis: fee 1,000.00 (v{kjs ,d gtkj :Ik;s) per year")
+    )
+
+    result = validate(document, text)
+
+    assert result.rejections == []
+    claim = next(item for item in result.claims if item.predicate == "placement.basis")
+    assert claim.quote == "Basis: fee 1,000.00 \u00bcv{kjs ,d gtkj :Ik;s\u00bd per year"
+    assert text[claim.char_start : claim.char_end] == claim.quote
+
+
 # ------------------------------------------------------------------ ambiguity / repair
 
 
@@ -1040,6 +1077,8 @@ def test_value_neutral_requires_every_occurrence_to_parse_alike() -> None:
     assert result.claims == []
     rejection = next(item for item in result.rejections if item.field == "programme_name")
     assert rejection.reason == "ambiguous_span"
+
+
 # ------------------------------------------------------- structured abstain flags
 
 

@@ -68,6 +68,10 @@ class ScanProfile:
     two_column: bool = False
     table_confidence: float | None = None
     image_only: bool = False
+    #: The text layer looks like legacy-font Hindi (Kruti Dev / Chanakya):
+    #: Latin mojibake with Indic structure, no Devanagari codepoints. It is a
+    #: routing signal, never a decode.
+    legacy_indic: bool = False
 
 
 @dataclass(frozen=True)
@@ -94,6 +98,10 @@ class ExtractedDoc:
     #: Stable code for a review routed to T3 for a non-model reason (e.g.
     #: ``artifacts_unavailable_offline``). Anomaly reasons stay separate.
     review_reason: str | None = None
+    #: The text layer carried a legacy-font Indic fingerprint (Kruti Dev /
+    #: Chanakya): non-Unicode Hindi mojibake. Recorded on the parse so the
+    #: routing decision and an undecodable transcript stay auditable.
+    legacy_font_indic: bool = False
     #: Human-readable detail for ``review_reason``: the measured value and why
     #: the configured fallback could not run (e.g. the Indic self-check ratio
     #: and the missing endpoint). Persisted with the T3 record, never lost.
@@ -153,6 +161,7 @@ class ExtractedDoc:
             "needs_review": self.needs_review,
             "review_reason": self.review_reason,
             "review_detail": self.review_detail,
+            "legacy_font_indic": self.legacy_font_indic,
             "two_column": self.two_column,
             "table_confidence": self.table_confidence,
             "engine_meta": self.engine_meta,
@@ -177,6 +186,7 @@ class ExtractedDoc:
             "page_count": len(self.pages or self.page_map),
             "table_confidence": self.table_confidence,
             "engine_meta": self.engine_meta,
+            "legacy_font_indic": self.legacy_font_indic,
         }
 
 
