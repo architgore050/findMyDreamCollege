@@ -4261,12 +4261,12 @@ class CrawlFrontierRepo:
                     priority = EXCLUDED.priority,
                     -- A terminal row keeps its later re-check stamp; live rows
                     -- keep the earliest discovery schedule as before.
-                    next_allowed_at = CASE WHEN crawl_frontier.state = 'done'
+                    next_allowed_at = CASE WHEN crawl_frontier.state IN ('done', 'failed')
                         THEN GREATEST(crawl_frontier.next_allowed_at,
                                       EXCLUDED.next_allowed_at)
                         ELSE LEAST(crawl_frontier.next_allowed_at,
                                    EXCLUDED.next_allowed_at) END,
-                    state = CASE WHEN crawl_frontier.state = 'done'
+                    state = CASE WHEN crawl_frontier.state IN ('done', 'failed')
                                  THEN crawl_frontier.state ELSE EXCLUDED.state END,
                     http_method = CASE
                         WHEN EXCLUDED.http_method = 'GET' AND crawl_frontier.http_method = 'POST'
@@ -4362,6 +4362,18 @@ class CrawlFrontierRepo:
                 (state, tier_used, attempts, url),
             ).fetchone()
         return FrontierRecord.model_validate(row) if row else None
+
+    def revive_failed(self, at: datetime) -> int:
+        """Requeue failed rows whose stamped recheck time has elapsed."""
+        with self.db.connection() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE crawl_frontier SET state = 'queued', updated_at = now()
+                WHERE state = 'failed' AND next_allowed_at <= %s
+                """,
+                (at,),
+            )
+            return int(cursor.rowcount or 0)
 
     def count_by_state(self) -> dict[str, int]:
         with self.db.connection() as conn:

@@ -178,6 +178,9 @@ class FetchPolicy:
     canonicalise_https: bool = True
     timeout_requeue_s: float = 1800.0
     not_found_recheck_s: float = 90 * 86400.0
+    #: A row that exhausted its attempts is parked, not buried: after this
+    #: cooldown it becomes due again (a transient 5xx or a host that recovered).
+    failed_recheck_s: float = 7 * 86400.0
     max_frontier_backoff_s: float = 1800.0
     #: Outage breaker. A *global* "the network is down" state must require
     #: failures across at least ``outage_min_hosts`` distinct registrable
@@ -270,8 +273,7 @@ def fetch_policy_from_mapping(value: Any) -> FetchPolicy:
     robots = _timeouts(raw.get("robots"), Timeouts(connect=3.0, read=8.0, write=5.0, pool=3.0))
     hosts_raw = raw.get("hosts") if isinstance(raw.get("hosts"), Mapping) else {}
     hosts = {
-        str(host).lower().lstrip("."): _timeouts(spec, default)
-        for host, spec in hosts_raw.items()
+        str(host).lower().lstrip("."): _timeouts(spec, default) for host, spec in hosts_raw.items()
     }
     curl = tiers.get("curl_cffi")
     curl_read = curl.get("read") if isinstance(curl, Mapping) else raw.get("curl_timeout_s")
@@ -296,6 +298,7 @@ def fetch_policy_from_mapping(value: Any) -> FetchPolicy:
         canonicalise_https=bool(raw.get("canonicalise_https", True)),
         timeout_requeue_s=_positive(raw.get("timeout_requeue_s"), 1800.0),
         not_found_recheck_s=_positive(raw.get("not_found_recheck_days"), 90) * 86400.0,
+        failed_recheck_s=_positive(raw.get("failed_recheck_days"), 7) * 86400.0,
         max_frontier_backoff_s=_positive(raw.get("max_frontier_backoff_s"), 1800.0),
         outage_threshold=outage_threshold,
         outage_min_hosts=outage_min_hosts,

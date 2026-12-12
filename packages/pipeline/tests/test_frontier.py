@@ -155,6 +155,36 @@ def test_failure_retries_then_marks_failed() -> None:
     assert failed.attempts == 2
 
 
+def test_failed_row_is_parked_then_revived_after_cooldown() -> None:
+    from fmd.net.policy import get_fetch_policy
+
+    frontier = make_frontier(max_attempts=1)
+    url = "https://college.ac.in/flaky"
+    frontier.enqueue(url)
+    assert frontier.claim() is not None
+
+    failed = frontier.fail(url)
+    assert failed is not None
+    assert failed.state == "failed"
+    stamped = frontier.repo.get(url)
+    assert stamped is not None
+    assert stamped.next_allowed_at == frontier.clock.now() + timedelta(
+        seconds=get_fetch_policy().failed_recheck_s
+    )
+
+    # A rediscovery must not bypass the cooldown...
+    frontier.enqueue(url)
+    assert frontier.repo.get(url).state == "failed"
+    # ...and the row is not claimable before it elapses.
+    assert frontier.revive_due() == 0
+    assert frontier.claim() is None
+
+    frontier.clock.advance(get_fetch_policy().failed_recheck_s + 1)
+    assert frontier.revive_due() == 1
+    assert frontier.repo.get(url).state == "queued"
+    assert frontier.claim() is not None
+
+
 def test_retry_backoff_moves_next_allowed_later() -> None:
     frontier = make_frontier()
     url = "https://college.ac.in/flaky"

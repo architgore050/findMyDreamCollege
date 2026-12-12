@@ -22,7 +22,7 @@ from fmd.fetch.dedupe import (
     effective_mode,
     hamming,
     is_pdf_payload,
-    pdf_text_sample,
+    pdf_text,
     row_identities,
     simhash64,
     text_sha256,
@@ -207,7 +207,7 @@ def test_distinct_pdfs_sharing_boilerplate_are_not_deduped(tmp_path, registry) -
         simhash64(a.decode("utf-8", "replace")), simhash64(b.decode("utf-8", "replace"))
     )
     assert raw_distance <= 3
-    texts = {first: pdf_text_sample(a), second: pdf_text_sample(b)}
+    texts = {first: pdf_text(a), second: pdf_text(b)}
     assert texts[first] and texts[second]
     assert hamming(simhash64(texts[first]), simhash64(texts[second])) > 3
 
@@ -240,8 +240,8 @@ def test_pdf_editions_of_one_template_are_not_collapsed(tmp_path, registry) -> N
     """
     first = "https://alpha.test/policy-2022-23.pdf"
     second = "https://alpha.test/policy-2023-24.pdf"
-    a = pdf_text_sample(fixture_bytes("policy_2022.pdf"))
-    b = pdf_text_sample(fixture_bytes("policy_2023.pdf"))
+    a = pdf_text(fixture_bytes("policy_2022.pdf"))
+    b = pdf_text(fixture_bytes("policy_2023.pdf"))
     assert a and b and a != b
     assert text_sha256(a) != text_sha256(b)
     assert hamming(simhash64(a), simhash64(b)) <= 3
@@ -266,7 +266,82 @@ def test_pdf_editions_of_one_template_are_not_collapsed(tmp_path, registry) -> N
     }
 
 
+def _multi_page_pdf(pages: list[str]) -> bytes:
+    """Minimal valid multi-page PDF with one text line per page.
+
+    Used to prove a PDF is fingerprinted over *all* pages: pages that differ
+    only after a shared prefix must never collapse.
+    """
+    objects: list[bytes] = []
+
+    def add(body: bytes) -> int:
+        objects.append(body)
+        return len(objects)  # 1-based object number
+
+    catalog = add(b"")
+    pages_obj = add(b"")
+    font = add(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    kids: list[int] = []
+    for text in pages:
+        content = f"BT /F1 12 Tf 72 720 Td ({text}) Tj ET".encode()
+        stream = add(b"<< /Length %d >>\nstream\n" % len(content) + content + b"\nendstream")
+        kids.append(
+            add(
+                (
+                    f"<< /Type /Page /Parent {pages_obj} 0 R /MediaBox [0 0 612 792] "
+                    f"/Resources << /Font << /F1 {font} 0 R >> >> /Contents {stream} 0 R >>"
+                ).encode()
+            )
+        )
+    objects[catalog - 1] = f"<< /Type /Catalog /Pages {pages_obj} 0 R >>".encode()
+    objects[pages_obj - 1] = (
+        f"<< /Type /Pages /Kids [{' '.join(f'{kid} 0 R' for kid in kids)}] /Count {len(kids)} >>"
+    ).encode()
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for number, body in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += f"{number} 0 obj\n".encode() + body + b"\nendobj\n"
+    xref = len(out)
+    out += f"xref\n0 {len(objects) + 1}\n".encode() + b"0000000000 65535 f \n"
+    for offset in offsets[1:]:
+        out += f"{offset:010d} 00000 n \n".encode()
+    out += (
+        f"trailer\n<< /Size {len(objects) + 1} /Root {catalog} 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+    ).encode()
+    return bytes(out)
+
+
+def test_pdf_text_reads_every_page() -> None:
+    body = _multi_page_pdf(["first", "second", "third", "fourth"])
+    text = pdf_text(body)
+    assert text is not None
+    for marker in ("first", "second", "third", "fourth"):
+        assert marker in text
+
+
+def test_pdfs_differing_after_a_shared_prefix_are_not_collapsed(tmp_path, registry) -> None:
+    """A bounded sample would call these duplicates; full text keeps both."""
+    shared = ["common cover", "common index", "common methodology"]
+    first = "https://alpha.test/seat-matrix-2023.pdf"
+    second = "https://beta.test/seat-matrix-2024.pdf"
+    a = _multi_page_pdf([*shared, "sanctioned intake 40"])
+    b = _multi_page_pdf([*shared, "sanctioned intake 60"])
+
+    harness = _run(
+        tmp_path,
+        registry,
+        {first: a, second: b},
+        content_type="application/pdf",
+    )
+
+    assert harness.summary.counts["stored"] == 2
+    assert harness.summary.counts.get("deduped", 0) == 0
+    assert len({row.text_sha256 for row in harness.snapshots.rows}) == 2
+
+
 def test_byte_identical_pdf_is_deduped_by_sha(tmp_path, registry) -> None:
+    """The same bytes are one document, whatever the text layer says."""
     first = "https://alpha.test/prospectus.pdf"
     second = "https://beta.test/prospectus-copy.pdf"
     body = fixture_bytes("annual_report_2023.pdf")
@@ -314,7 +389,7 @@ def test_pdfs_with_identical_extracted_text_are_deduped_at_text_level(tmp_path, 
     assert entry["reason"] == "duplicate_text_sha256"
     assert entry["basis"] == "extracted_text"
     assert entry["similarity"] == 1.0
-    assert entry["text_sha256"] == text_sha256(pdf_text_sample(a))
+    assert entry["text_sha256"] == text_sha256(pdf_text(a))
     assert entry["compared_url"] == first
 
 
@@ -325,7 +400,7 @@ def test_pdf_extraction_failure_falls_back_to_exact_only(tmp_path, registry) -> 
     third = "https://gamma.test/broken-a-copy.pdf"
     a = b"%PDF-1.4\n% deliberately malformed\n1 0 obj << >> endobj\ntrailer << >>\n"
     b = a + b"% second distinct broken body\n"
-    assert pdf_text_sample(a) is None and pdf_text_sample(b) is None
+    assert pdf_text(a) is None and pdf_text(b) is None
 
     harness = _run(
         tmp_path,
@@ -351,14 +426,14 @@ def test_pdf_extraction_failure_falls_back_to_exact_only(tmp_path, registry) -> 
         assert row.text_sha256 is None
 
 
-def test_pdf_text_sample_is_bounded_and_fail_safe() -> None:
+def test_pdf_text_is_complete_and_fail_safe() -> None:
     body = fixture_bytes("annual_report_2023.pdf")
-    full = pdf_text_sample(body)
+    full = pdf_text(body)
     assert full and full.startswith("St Xavier")
-    assert pdf_text_sample(body, max_chars=40) == full[:40]
-    assert pdf_text_sample(body, max_pages=1) == full  # single-page fixture
-    assert pdf_text_sample(b"not a pdf at all") is None
-    assert pdf_text_sample(b"") is None
+    # Every page is read: no page or character cap can hide a later difference.
+    assert pdf_text(body) == full
+    assert pdf_text(b"not a pdf at all") is None
+    assert pdf_text(b"") is None
     assert is_pdf_payload("application/pdf", b"") is True
     assert is_pdf_payload("application/octet-stream", b"%PDF-1.7\n...") is True
     assert is_pdf_payload("text/html", b"<html></html>") is False
@@ -412,18 +487,16 @@ def test_dedupe_settings_are_registry_driven_and_validated(registry) -> None:
     assert effective_mode(auto, content_type="application/json", text="{}") == "exact"
     assert effective_mode(auto, content_type="text/plain", text="prose") == "simhash"
 
-    # The institution evidence crawl uses text fingerprints over extracted PDF
-    # text, bounded so the decision stays inside the fetch path.
+    # The institution evidence crawl uses text fingerprints over complete
+    # extracted PDF text: exact equality is the only drop basis for a PDF.
     sites = dedupe_settings(registry.sources.by_id("institution_sites"))
     assert sites.mode == "simhash"
     assert sites.simhash_threshold == 3
-    assert sites.pdf_text_max_pages == 3
-    assert sites.pdf_text_max_chars == 20000
 
     with pytest.raises(ValueError):
         dedupe_settings(FakeSource(id="bad", params={"dedupe": {"mode": "fuzzy"}}))
     with pytest.raises(ValueError):
-        dedupe_settings(FakeSource(id="bad", params={"dedupe": {"text_max_pages": 0}}))
+        dedupe_settings(FakeSource(id="bad", params={"dedupe": {"simhash_threshold": 65}}))
 
 
 def test_row_identities_are_schema_agnostic() -> None:

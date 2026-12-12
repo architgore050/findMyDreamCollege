@@ -439,6 +439,29 @@ def test_frontier_repo_backoff_and_domain_accounting(pg_database) -> None:
     assert saved.robots is not None and saved.robots["status"] == 200
 
 
+def test_frontier_failed_rows_are_revived_after_the_recheck_stamp(pg_database) -> None:
+    domain = f"revive-{_suffix()}.ac.in"
+    url = f"https://{domain}/dead.pdf"
+    repo = CrawlFrontierRepo(pg_database)
+    now = datetime.now(UTC)
+
+    repo.enqueue(FrontierUpsert(url=url, domain=domain, next_allowed_at=now))
+    parked_until = now + timedelta(days=7)
+    repo.set_next_allowed_at(url, parked_until)
+    failed = repo.set_state(url, "failed", attempts=5)
+    assert failed is not None and failed.state == "failed"
+
+    # Re-discovery keeps the failed state and the later recheck stamp.
+    again = repo.enqueue(FrontierUpsert(url=url, domain=domain, next_allowed_at=now))
+    assert again.state == "failed"
+    assert again.next_allowed_at == parked_until
+
+    assert repo.revive_failed(now) == 0
+    assert repo.get(url).state == "failed"
+    assert repo.revive_failed(parked_until + timedelta(seconds=1)) == 1
+    assert repo.get(url).state == "queued"
+
+
 def test_conditional_get_roundtrip_preserves_validators_and_bumps_last_seen(pg_database) -> None:
     documents = DocumentsRepo(pg_database)
     snapshots = SnapshotsRepo(pg_database)

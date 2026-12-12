@@ -314,6 +314,7 @@ def test_registry_timeout_and_backoff_values_are_parsed() -> None:
             "hosts": {"slow.ac.in": {"read": 30}},
             "retry": {"max_attempts": 2, "base_delay_s": 0.5, "max_delay_s": 8},
             "timeout_requeue_s": 123,
+            "failed_recheck_days": 3,
             "max_frontier_backoff_s": 600,
         }
     )
@@ -322,6 +323,7 @@ def test_registry_timeout_and_backoff_values_are_parsed() -> None:
     assert policy.for_host("https://www.slow.ac.in/a").read == 30.0
     assert policy.timeouts.read == 9.0
     assert policy.timeout_requeue_s == 123.0
+    assert policy.failed_recheck_s == 3 * 86400.0
     assert policy.max_frontier_backoff_s == 600.0
 
 
@@ -387,11 +389,22 @@ def test_frontier_exponential_backoff_is_capped_from_registry() -> None:
     frontier = make_frontier(clock=clock)
     url = "https://flaky.ac.in/a"
     frontier.enqueue(url)
-    for _ in range(6):
+    for _ in range(4):  # below max_attempts: still a retry, capped by policy
         frontier.fail(url)
 
     record = frontier.repo.get(url)
     assert record is not None
+    assert record.state == "queued"
     assert record.next_allowed_at <= clock.now() + timedelta(
         seconds=get_fetch_policy().max_frontier_backoff_s
+    )
+
+    # The attempt that exhausts the budget parks the row for the recheck
+    # cooldown instead of retrying it forever.
+    frontier.fail(url)
+    parked = frontier.repo.get(url)
+    assert parked is not None
+    assert parked.state == "failed"
+    assert parked.next_allowed_at == clock.now() + timedelta(
+        seconds=get_fetch_policy().failed_recheck_s
     )
