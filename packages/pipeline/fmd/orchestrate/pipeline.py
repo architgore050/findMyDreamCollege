@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from fmd.obs.metrics import ResourceSampler, query_gpu_telemetry, query_process_usage, utcnow_iso
+from fmd.orchestrate.gpu_phases import is_vram_short_reason
 from fmd.orchestrate.pipeline_config import (
     PipelineConfig,
     PipelineConfigError,
@@ -371,10 +372,57 @@ def _items_out(stage: PlannedStage, counts: dict[str, int]) -> int | None:
     return None
 
 
-def classify_failure(result: ProcessResult, tail: str) -> str:
-    """Map a child failure onto the taxonomy consumed by insights."""
+def _recorded_failure_reason(stdout_path: Path, stderr_path: Path) -> str | None:
+    """The child's own failure reason from its final JSON summary.
+
+    The summary (``RunSummary.as_json``) carries the stable reasons the stage
+    recorded (``acquisition_failed:cuda_unavailable_vram``, …). It is the
+    authoritative cause; the stderr tail is only the last 2000 characters and
+    may be truncated before the real error or dominated by unrelated text.
+    """
+    for path in (stdout_path, stderr_path):
+        if not path.is_file():
+            continue
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in reversed(lines):
+            stripped = line.strip()
+            if not stripped.startswith("{"):
+                continue
+            try:
+                payload = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            failures = payload.get("failures")
+            if not isinstance(failures, list):
+                continue
+            reasons = [
+                str(entry["reason"])
+                for entry in failures
+                if isinstance(entry, dict) and entry.get("reason")
+            ]
+            # The LAST summary is authoritative: an empty failures list means
+            # no recorded reason, never "keep looking at an older line".
+            return reasons[-1] if reasons else None
+    return None
+
+
+def classify_failure(result: ProcessResult, tail: str, recorded_reason: str | None = None) -> str:
+    """Map a child failure onto the taxonomy consumed by insights.
+
+    ``recorded_reason`` is the child's own summary reason when one was
+    emitted; a VRAM cause there wins over the tail regexes (a tail that says
+    "unresolved_span" must never outvote ``cuda_unavailable_vram``). The tail
+    stays the secondary signal for children that die before writing a summary.
+    """
     if result.timed_out:
         return "timeout"
+    if recorded_reason and (is_vram_short_reason(recorded_reason) or _OOM.search(recorded_reason)):
+        return "vram_oom"
     text = f"{tail} {result.signal or ''}"
     if _OOM.search(text):
         return "vram_oom"
@@ -665,7 +713,8 @@ def run_pipeline(
 
             if not result.ok:
                 tail = spawn_error or _tail(stderr_path)
-                reason = classify_failure(result, tail)
+                recorded_reason = _recorded_failure_reason(stdout_path, stderr_path)
+                reason = classify_failure(result, tail, recorded_reason)
                 failure_reason = f"{reason} at stage '{planned.id}' (exit {result.returncode})"
                 events.emit(
                     "stage.failed",

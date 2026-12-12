@@ -135,6 +135,8 @@ def test_env_sanitization_keeps_operational_names_only(pipeline_config):
         "DATABASE_URL": "postgresql://fmd:fmd@localhost:5433/fmd",
         "FMD_EXTRACT_PROVIDER": "local",
         "FMD_CONTACT_EMAIL": "analyst@example.invalid",
+        "FMD_TOKENIZER_MODEL": "/models/gemma-4-26b-a4b-Q4_K_M.gguf",
+        "FMD_LLAMA_CPP_LIB": "/opt/llama.cpp/libllama.so",
         "OPENAI_API_KEY": "sk-secret",
         "ANTHROPIC_API_KEY": "sk-secret",
         "GEMINI_API_KEY": "secret",
@@ -165,6 +167,10 @@ def test_env_sanitization_keeps_operational_names_only(pipeline_config):
     assert child["UV_PROJECT_ENVIRONMENT"] == "/work/.venv"
     assert child["DATABASE_URL"] == parent["DATABASE_URL"]
     assert child["FMD_EXTRACT_PROVIDER"] == "local"
+    # Exact token counting needs the served GGUF and the llama.cpp build that
+    # reads it; both are pipeline allowlist entries, never dropped silently.
+    assert child["FMD_TOKENIZER_MODEL"] == parent["FMD_TOKENIZER_MODEL"]
+    assert child["FMD_LLAMA_CPP_LIB"] == parent["FMD_LLAMA_CPP_LIB"]
     assert child["PYTHONUNBUFFERED"] == "1"
     for secret_name in (
         "OPENAI_API_KEY",
