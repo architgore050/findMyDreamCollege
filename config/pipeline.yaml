@@ -41,8 +41,10 @@ defaults:
 # Child environment policy. `inherit` names are always copied from the parent
 # when present; `allowlist` names are operational settings the operator exports
 # at runtime (we store NAMES in the manifest, never values). `set` values are
-# generic, non-user-specific process settings. `sanitize` always wins, even for
-# a name that also appears in inherit/allowlist/set.
+# generic, non-user-specific process settings; a `${NAME:-default}` value is
+# expanded from the parent environment, so an operator export still wins while
+# the variable is guaranteed to exist in every stage. `sanitize` always wins,
+# even for a name that also appears in inherit/allowlist/set.
 env:
   policy: allowlist
   inherit:
@@ -67,8 +69,6 @@ env:
     - FMD_NLP_PROVIDER
     - FMD_EMBED_PROVIDER
     - FMD_DEFAULT_RPS
-    - FMD_PARALLEL_SLOTS
-    - FMD_MAX_MODEL_LEN
     - FMD_TOKENIZER_MODEL
     - FMD_LLAMA_CPP_LIB
     - FMD_RAPIDOCR_MODELS
@@ -76,6 +76,14 @@ env:
     - PLAYWRIGHT_MCP_HEADLESS
   set:
     PYTHONUNBUFFERED: "1"
+    # llama.cpp serving geometry: -c is the TOTAL context shared by -np slots.
+    # serve_local.sh starts the server from this same child env, and the
+    # chunker divides FMD_MAX_MODEL_LEN by FMD_PARALLEL_SLOTS, so the server
+    # and every extraction always agree on the per-slot context. The defaults
+    # mirror scripts/serve_local.sh (standalone starts); a drift test keeps
+    # them equal.
+    FMD_MAX_MODEL_LEN: "${FMD_MAX_MODEL_LEN:-65536}"
+    FMD_PARALLEL_SLOTS: "${FMD_PARALLEL_SLOTS:-2}"
   sanitize_names:
     - OPENAI_API_KEY
     - ANTHROPIC_API_KEY

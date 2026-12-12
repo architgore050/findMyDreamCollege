@@ -764,6 +764,8 @@ def test_dedupe_similarity_never_relaxes_span_publication() -> None:
         kept, _dropped = dedupe_claims([claim], similarity=threshold)
         assert kept[0].quote == claim.quote
         assert (kept[0].char_start, kept[0].char_end) == (claim.char_start, claim.char_end)
+
+
 # --------------------------------------------------------------------------- token sizing
 # The served tokenizer measures median 3.175 chars/token (p10 2.0); the old
 # 4.0 assumption over-filled windows and the first window of most chunked
@@ -930,6 +932,49 @@ def test_chunking_context_with_one_slot_is_the_served_total(monkeypatch) -> None
         providers = {"local": Local()}
 
     assert ChunkingConfig.from_models(Models(), None).context_tokens == 32768
+
+
+def test_chunking_block_budget_is_not_slot_split_without_served_value(monkeypatch) -> None:
+    """An explicit chunking budget is per-request already: only lower, never split."""
+    monkeypatch.delenv("FMD_MAX_MODEL_LEN", raising=False)
+
+    class Local:
+        max_concurrency = 2
+
+    class Models:
+        providers = {"local": Local()}
+        chunking = {"context_tokens": 800}
+
+    class Profile:
+        context_tokens = 65536
+        max_tokens = 4096
+
+    assert ChunkingConfig.from_models(Models(), Profile()).context_tokens == 800
+
+
+def test_chunking_context_without_served_value_is_conservatively_per_slot(monkeypatch) -> None:
+    """No served -c must not hand the whole declared ceiling to one request.
+
+    The profile ceiling must fit the server's total, so splitting it by the
+    slot count can never exceed what one slot serves. Assuming the whole
+    ceiling is the bug that rejected documents as context_exceeded instead of
+    chunking them (the server was serving -c 65536 over -np 2).
+    """
+    monkeypatch.delenv("FMD_MAX_MODEL_LEN", raising=False)
+
+    class Local:
+        max_concurrency = 2
+
+    class Models:
+        providers = {"local": Local()}
+
+    class Profile:
+        context_tokens = 65536
+        max_tokens = 4096
+
+    config = ChunkingConfig.from_models(Models(), Profile())
+    assert config.context_tokens == 32768
+    assert config.usable_tokens == 32768 - 4096 - 2048
 
 
 def test_plan_raises_when_even_one_char_exceeds_the_budget() -> None:

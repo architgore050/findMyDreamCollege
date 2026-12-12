@@ -275,12 +275,17 @@ cycle is cache-only (`allow_convert=False`): a parse the cache did not keep (T3/
 2 GiB floor).
 The chunker now budgets ONE llama.cpp slot: `FMD_MAX_MODEL_LEN` (`-c`) is divided by the
 local provider's slot count (`FMD_PARALLEL_SLOTS`, `-np`), because `-np` splits the total
-context. `FMD_TOKENIZER_MODEL` and `FMD_LLAMA_CPP_LIB` joined the pipeline child env
-allowlist so exact token counting is available inside stages. `classify_failure` now
-reads the child's recorded summary reason first (a VRAM reason maps to `vram_oom`) and
-keeps the stderr tail as the secondary signal.
+context. The stage env did not carry those values unless the operator exported them, so
+the chunker fell back to the 65536 profile ceiling while the server served 32768 per
+slot and two documents were rejected as `context_exceeded` instead of chunked;
+`config/pipeline.yaml:env.set` now always exports both (`${NAME:-default}` expanded
+from the parent env), and the chunker splits the declared ceiling by the slot count
+when no served `-c` is known. `FMD_TOKENIZER_MODEL` and `FMD_LLAMA_CPP_LIB` joined the
+pipeline child env allowlist so exact token counting is available inside stages.
+`classify_failure` now reads the child's recorded summary reason first (a VRAM reason
+maps to `vram_oom`) and keeps the stderr tail as the secondary signal.
 
 | ID | Deviation / limit | Why | Notes |
 |---|---|---|---|
 | D24.1 | The kept-server (T0-only) route still converts during extraction | The T0 probe proved every document in that batch converts on CPU, T0 parses are never cached (cheap to redo), and extraction needs that redo to read the document at all. No CUDA tier can run there without its own recorded failure: the resident 26B leaves under 1 GiB, so an unexpected escalation aborts visibly instead of silently succeeding | A cache-only extraction on that route would make every all-T0 batch yield zero extracted documents; the CUDA window route (the measured bug) is strictly cache-only |
-| D24.2 | The per-slot budget divides only the served `FMD_MAX_MODEL_LEN`, not the profile/block ceiling | The slot split is a llama.cpp serving fact stated by the served `-c`; the profile ceiling is a per-request declaration and is not assumed to be a total | With no served value the chunker keeps the existing minimum of block/profile ceilings |
+| D24.2 | The per-slot budget divides only the served `FMD_MAX_MODEL_LEN`, not the profile/block ceiling | The slot split is a llama.cpp serving fact stated by the served `-c`; the profile ceiling is a per-request declaration and is not assumed to be a total | With no served value the chunker splits the smallest declared ceiling by the slot count instead of keeping it whole: a ceiling must fit the server total, so the split never exceeds one slot |

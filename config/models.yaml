@@ -438,6 +438,12 @@ chunking:
   # -c 65536 with -np 2 is a 32768 budget) and the routed profile's own
   # context_tokens (bulk_extract: 65536). Set it here only to budget BELOW the
   # served ceiling: a larger value can never win over what the server serves.
+  # When no served -c is known, the smallest declared ceiling is split by the
+  # slot count instead of being handed whole to one request.
+  #
+  # The chain exports FMD_MAX_MODEL_LEN and FMD_PARALLEL_SLOTS into every stage
+  # (config/pipeline.yaml:env.set), so the server serve_local.sh starts and this
+  # budget always read the same -c/-np.
 
 
 routing_rules:
