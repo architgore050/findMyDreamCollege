@@ -19,9 +19,11 @@
     "wrong_field even after the repair pass. The wrong-row rule from verify@v2",
     "is untouched - the value is printed, but it belongs to the row-scoped",
     "field, not the aggregate one.",
-    "t03 is the genuine aggregate: quote 'Total\\n195', the Total row the",
-    "Stanley block itself prints. As seats.total it is supported: an aggregate",
-    "that the document states verifies, which is exactly what t02 must not.",
+    "t03 is the institution-wide Total row the Stanley block prints",
+    "(\"Total\\n195\", while MLT itself is 20). Recorded as supported by the model,",
+    "it is still rejected: seats.total is a PROGRAMME total, and an",
+    "institution-wide total is a different scope, not a bigger programme value.",
+    "The programme-level total is covered by the scope_discipline_v4 case.",
     "t04 is the same intake field resolved on the Chengalpattu block, whose MLT",
     "row is '1.' not '3.': a second row-scoped seats.intake claim that is",
     "correct in its own right.",
@@ -61,7 +63,7 @@
       "context": "Govt. Stanley Medical College & Hospital, Chennai - 600 001",
       "row_label": "Total",
       "column_header": "Intake",
-      "expected": "correct"
+      "expected": "wrong_field"
     },
     {
       "key": "t04",

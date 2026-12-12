@@ -69,7 +69,7 @@ def test_every_family_keeps_v1_v2_and_tabular_families_add_their_next_version() 
         "exam_notification": "v4",
         "fee_structure": "v5",
         "placement_report": "v4",
-        "seat_matrix": "v6",
+        "seat_matrix": "v7",
     }
     for family in FAMILIES:
         versions = prompt_versions(family)
@@ -118,6 +118,35 @@ def test_seat_matrix_v5_states_the_intake_vs_aggregate_split() -> None:
         wave_prompt = load_prompt("seat_matrix", version)
         assert "context" in wave_prompt.text
         assert "together they must identify exactly one location" in wave_prompt.text
+
+
+PROGRAMME_TOTAL_MARKERS = (
+    "FOR THIS PROGRAMME",
+    "institution-wide",
+    "NOT a programme value",
+    "never a total summed across programmes",
+)
+
+
+def test_seat_matrix_v7_scopes_the_aggregate_to_the_programme() -> None:
+    """An institution-wide Total row is not one programme's aggregate."""
+    prompt = load_prompt("seat_matrix", "v7")
+    flattened = " ".join(prompt.text.split()).lower()
+    for marker in PROGRAMME_TOTAL_MARKERS:
+        assert " ".join(marker.split()).lower() in flattened, (
+            f"seat_matrix@v7 is missing the aggregate-scope statement {marker!r}"
+        )
+    # The v5 intake/aggregate split survives (its aggregate sentence is the
+    # one the v7 programme-scope wording replaces).
+    for marker in (
+        "seats.intake",
+        "seats.total",
+        "sanctioned intake capacity printed for ONE programme row at ONE institution",
+        "Never copy one into the other",
+        "a row value is not a total, and a total is not one programme's intake",
+        "`aggregate_seats` is null",
+    ):
+        assert " ".join(marker.split()).lower() in flattened
 
 
 WAVE2_CONTRACT_MARKERS = (

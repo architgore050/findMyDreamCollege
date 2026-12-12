@@ -2767,6 +2767,16 @@ wraps a single row's value, the scope itself is wrong and that stays
 `wrong_field`. `verify_repair@v3` mirrors it. `config/models.yaml` pins
 `prompt_version: v3`; v1/v2 are kept and still load.
 
+**Scope guard and bounded repair (2026-12-12).** The verifier's deterministic
+backstop reads three registry fields: `reject_patterns` (a quote that is a known
+different quantity: batch strength in an eligible-count slot, NAAC/UGC/2(f) in
+the programme-recognition slot), `scope_terms` (the quote or its row/column
+label must use the field's own scope wording, e.g. "eligible") and `aggregate`
+(a total must be stated, must not be institution-wide, and must name what it
+totals). A claim the guard decides is never sent to repair, and a repair that
+does run carries a narrower question derived from the field's description and
+scope metadata instead of repeating the broad first-pass question.
+
 **Fixtures.** The committed replay fixtures were re-recorded under the v3
 prompt hashes (same verdict semantics as the v2 era). `row_context_v2`'s s01
 and s04 are now `seats.intake` (the real Stanley predicate after the split);

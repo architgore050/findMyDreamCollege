@@ -1,0 +1,13 @@
+{
+  "content": {
+    "judgements": [
+      {
+        "key": "r5",
+        "verdict": "supported",
+        "reason": "recorded"
+      }
+    ]
+  },
+  "tokens_in": 900,
+  "tokens_out": 120
+}

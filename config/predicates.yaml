@@ -60,6 +60,13 @@ predicates:
     label: "Programme recognition status"
     unit_kind: text
     scoring: {kind: transform, transform: recognition_status}
+    # NAAC accredits the institution, and UGC 2(f)/12(B) recognises the
+    # institution: none of them can be a programme's recognition, whatever the
+    # model says. Institution-level facts belong to the predicate below.
+    reject_patterns:
+      - '(?i)\bNAAC\b'
+      - '(?i)\bUGC\b'
+      - '(?i)\b(?:2\s*\(\s*f\s*\)|12\s*\(\s*B\s*\))'
     description: >-
       The regulator's recognition wording for THIS programme at THIS
       institution (recognised / conditional / not recognised), as the document
@@ -155,15 +162,22 @@ predicates:
     # admission_realism publishes an institution-wide total as a programme
     # value. Materialisation already refuses it; scoring must too.
     component: null
-    label: "Aggregate seats (document-stated total)"
+    label: "Aggregate seats (programme total)"
     unit_kind: count
     aggregate: true
+    # An institution-wide total is not a programme's total: the claim is
+    # attached to one programme, so a total summed across programmes is a
+    # different scope, not a bigger value of this field.
+    reject_patterns:
+      - '(?i)\binstitution[-\s]wide\b'
+      - '(?i)\bcollege[-\s]wide\b'
+      - '(?i)\ball\s+(?:programmes?|institutions?|colleges?)\b'
     description: >-
-      An aggregate seat total that the document itself states as a total (a
-      printed "Total" row summing programmes at an institution, or an
-      institution-wide/all-institutions figure); aggregate scope only, with the
-      scope it totals quoted alongside. A value quoted from a single programme
-      row must never be emitted here — that is seats.intake.
+      The seat total the document itself states FOR THIS PROGRAMME (a printed
+      "Total" row under the programme's own quota split, or "Total seats for
+      B.Sc. MLT: 40"); aggregate scope only, with the scope it totals quoted
+      alongside. Never an institution-wide total summed across programmes, and
+      never a value quoted from a single programme row (that is seats.intake).
   seats.admitted:
     unit_kind: count
     label: "Admitted (filled) seats"
@@ -211,16 +225,21 @@ predicates:
   placement.eligible_count:
     unit_kind: count
     # A batch/total strength is the whole class, not the placement-eligible
-    # cohort: accepting it inflates the rate's denominator.
+    # cohort: accepting it inflates the rate's denominator. The scope term is
+    # the positive side: a count is only an eligible count when the source (or
+    # its row/column label) actually calls it eligible.
     reject_patterns:
       - '(?i)\b(?:batch|students?|total)\s+strength\b'
       - '(?i)\btotal\s+(?:admitted|students|enrol+ment|on rolls)\b'
       - '(?i)\bsanctioned\s+intake\b'
+    scope_terms:
+      - '(?i)\beligib(?:le|ility)\b'
     description: >-
       The number of students the report says were ELIGIBLE for placement in its
       cohort, for THIS programme (or the stated branch scope); the denominator
-      of the placement rate. Never the batch strength, total admitted, total
-      enrolment or graduating-class size.
+      of the placement rate. Never the batch strength (including a bare
+      "538 Postgraduate" class count), total admitted, total enrolment or
+      graduating-class size.
   placement.placed_count:
     unit_kind: count
     description: >-

@@ -122,6 +122,9 @@ class PredicateRuleView:
     aggregate: bool = False
     #: Quote regexes that disqualify the claim whatever the model says.
     reject_patterns: tuple[str, ...] = ()
+    #: Regexes of which at least one must appear in the quote or its row /
+    #: column label: the field's own scope wording.
+    scope_terms: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -134,6 +137,7 @@ class PredicateRuleView:
             "requires_period": self.requires_period,
             "aggregate": self.aggregate,
             "reject_patterns": list(self.reject_patterns),
+            "scope_terms": list(self.scope_terms),
             "scoring": None
             if self.kind is None
             else {
@@ -209,13 +213,18 @@ class PredicateRegistry:
                     "every registry row must carry one."
                 )
             reject_patterns = tuple(str(p) for p in (spec.get("reject_patterns") or ()) if p)
-            for pattern in reject_patterns:
-                try:
-                    re.compile(pattern)
-                except re.error as exc:
-                    raise PredicateRegistryError(
-                        f"predicate {predicate!r} has an invalid reject_pattern {pattern!r}: {exc}"
-                    ) from exc
+            scope_terms = tuple(str(p) for p in (spec.get("scope_terms") or ()) if p)
+            for kind, patterns in (
+                ("reject_pattern", reject_patterns),
+                ("scope_term", scope_terms),
+            ):
+                for pattern in patterns:
+                    try:
+                        re.compile(pattern)
+                    except re.error as exc:
+                        raise PredicateRegistryError(
+                            f"predicate {predicate!r} has an invalid {kind} {pattern!r}: {exc}"
+                        ) from exc
             rules[str(predicate)] = PredicateRuleView(
                 predicate=str(predicate),
                 component=spec.get("component"),
@@ -230,6 +239,7 @@ class PredicateRegistry:
                 description=description,
                 aggregate=bool(spec.get("aggregate", False)),
                 reject_patterns=reject_patterns,
+                scope_terms=scope_terms,
             )
         aliases_raw = raw.get("aliases") or {}
         if not isinstance(aliases_raw, Mapping):
@@ -268,6 +278,7 @@ class PredicateRegistry:
             alias_of=str(predicate),
             aggregate=rule.aggregate,
             reject_patterns=rule.reject_patterns,
+            scope_terms=rule.scope_terms,
         )
 
     def rules_for(self, component: str) -> tuple[PredicateRuleView, ...]:
@@ -304,10 +315,7 @@ class PredicateRegistry:
         """Why a claim cannot feed ``rule``'s component, or ``None``."""
 
         if not unit_matches(rule.unit_kind, claim.unit):
-            return (
-                f"unit {claim.unit!r} does not match {rule.unit_kind!r} "
-                f"for {rule.predicate}"
-            )
+            return f"unit {claim.unit!r} does not match {rule.unit_kind!r} for {rule.predicate}"
         if rule.requires_period and not period_present(claim):
             return f"period required for {rule.predicate}"
         if rule.requires_denominator:
@@ -341,8 +349,6 @@ class PredicateRegistry:
     def as_dict(self) -> dict[str, Any]:
         return {
             "version": self.version,
-            "predicates": {
-                key: self._rules[key].as_dict() for key in sorted(self._rules)
-            },
+            "predicates": {key: self._rules[key].as_dict() for key in sorted(self._rules)},
             "aliases": dict(sorted(self._aliases.items())),
         }

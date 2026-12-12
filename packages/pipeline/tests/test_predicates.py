@@ -111,8 +111,30 @@ def test_aggregate_scope_metadata_is_declared(registry) -> None:
     rules = registry.predicates.predicates
     assert rules["seats.total"].aggregate is True
     assert rules["seats.intake"].aggregate is False
-    patterns = " ".join(rules["placement.eligible_count"].reject_patterns).lower()
+    # An institution-wide total is a different scope, not a bigger programme
+    # total; the pattern is data the verifier enforces whatever the model says.
+    total_patterns = " ".join(rules["seats.total"].reject_patterns).lower()
+    assert "institution" in total_patterns and "wide" in total_patterns
+    eligible = rules["placement.eligible_count"]
+    patterns = " ".join(eligible.reject_patterns).lower()
     assert "batch" in patterns and "strength" in patterns
+    # A count is only an eligible count when the source calls it eligible.
+    assert eligible.scope_terms
+    assert any("eligib" in term.lower() for term in eligible.scope_terms)
+
+
+def test_programme_recognition_rejects_institution_level_wording(registry) -> None:
+    """NAAC/UGC recognise institutions; they can never prove a programme's status."""
+    rules = registry.predicates.predicates
+    programme = " ".join(rules["accreditation.recognition_status"].reject_patterns).lower()
+    assert "naac" in programme and "ugc" in programme and "2" in programme
+    # The institution-scoped predicate keeps accepting that same wording.
+    institution = rules["accreditation.institution_recognition_status"]
+    assert not institution.reject_patterns
+
+    resolved = PredicateRegistry.from_config(registry.predicates)
+    assert resolved.resolve("accreditation.recognition_status").reject_patterns
+    assert resolved.resolve("placement.eligible_count").scope_terms
 
 
 def test_every_predicate_declares_a_nonempty_description(registry) -> None:
@@ -129,9 +151,7 @@ def test_every_predicate_declares_a_component_or_null_explicitly(registry) -> No
     weights = registry.weights.weights
     for predicate, rule in registry.predicates.predicates.items():
         if rule.component is not None:
-            assert rule.component in weights, (
-                f"{predicate}: dangling component {rule.component!r}"
-            )
+            assert rule.component in weights, f"{predicate}: dangling component {rule.component!r}"
 
 
 def test_seat_aliases_point_at_the_row_scoped_predicate(predicate_registry) -> None:
@@ -198,8 +218,13 @@ def test_new_predicates_are_evidence_only_and_carry_no_scoring(registry) -> None
     rules = registry.predicates.predicates
     for predicate in WAVE2_PREDICATES:
         rule = rules[predicate]
-        if predicate in {"seats.admitted", "seats.duration_months", "placement.salary_period",
-                         "placement.recruiters_count", "fee.period"}:
+        if predicate in {
+            "seats.admitted",
+            "seats.duration_months",
+            "placement.salary_period",
+            "placement.recruiters_count",
+            "fee.period",
+        }:
             assert rule.component is None, f"{predicate} must stay evidence-only"
             assert rule.scoring is None
 

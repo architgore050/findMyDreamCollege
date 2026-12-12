@@ -1,0 +1,100 @@
+{
+  "case_id": "scope_discipline_v4",
+  "text_file": "page.txt",
+  "notes": [
+    "Scope-discipline fixture (verify@v3 + registry scope metadata).",
+    "Every non-correct claim is recorded as SUPPORTED in llm/verify: the",
+    "deterministic scope guard must reject it anyway, so the fixture pins the",
+    "backstop rather than a model's good behaviour.",
+    "a141 is the measured false accept: seats.total=195 from the institution-",
+    "wide Total row (MLT itself is Intake 20). An institution-wide total is not",
+    "a programme total.",
+    "a141v is the valid programme-level total the seat field exists for.",
+    "a170 is the second measured false accept: placement.eligible_count=538",
+    "from '538 Postgraduate' batch strength, not the placement-eligible cohort.",
+    "a170v is a real eligible count (the source calls it eligible).",
+    "r1/r5 are true NAAC/UGC institution facts asserted as PROGRAMME",
+    "recognition: the fact is real, the scope is the institution's, so the",
+    "programme field rejects it.",
+    "r2/r4 are the same facts in their institution-scoped home: accepted.",
+    "r3 is a genuine programme recognition: accepted."
+  ],
+  "claims": [
+    {
+      "key": "a141",
+      "predicate": "seats.total",
+      "quote": "Total\n195",
+      "value": 195,
+      "unit": "count",
+      "context": "Govt. Stanley Medical College & Hospital, Chennai - 600 001",
+      "row_label": "Total",
+      "expected": "wrong_field"
+    },
+    {
+      "key": "a141v",
+      "predicate": "seats.total",
+      "quote": "B.Sc. Medical Laboratory Technology Total (all quotas): 40",
+      "value": 40,
+      "unit": "count",
+      "context": "Govt. Stanley Medical College & Hospital, Chennai - 600 001",
+      "row_label": "B.Sc. Medical Laboratory Technology",
+      "expected": "correct"
+    },
+    {
+      "key": "a170",
+      "predicate": "placement.eligible_count",
+      "quote": "538 Postgraduate",
+      "value": 538,
+      "unit": "count",
+      "expected": "wrong_field"
+    },
+    {
+      "key": "a170v",
+      "predicate": "placement.eligible_count",
+      "quote": "Eligible for placement: 120",
+      "value": 120,
+      "unit": "count",
+      "expected": "correct"
+    },
+    {
+      "key": "r1",
+      "predicate": "accreditation.recognition_status",
+      "quote": "NAAC Grade: A+",
+      "value": "A+",
+      "unit": "grade",
+      "expected": "wrong_field"
+    },
+    {
+      "key": "r2",
+      "predicate": "accreditation.institution_recognition_status",
+      "quote": "NAAC Grade: A+",
+      "value": "A+",
+      "unit": "grade",
+      "expected": "correct"
+    },
+    {
+      "key": "r3",
+      "predicate": "accreditation.recognition_status",
+      "quote": "B.Sc. Medical Laboratory Technology programme recognised by the State Medical Council",
+      "value": "recognised",
+      "unit": "text",
+      "expected": "correct"
+    },
+    {
+      "key": "r4",
+      "predicate": "accreditation.institution_recognition_status",
+      "quote": "The College is recognised under Section 2(f) of the UGC Act.",
+      "value": "recognised",
+      "unit": "text",
+      "expected": "correct"
+    },
+    {
+      "key": "r5",
+      "predicate": "accreditation.recognition_status",
+      "quote": "The College is recognised under Section 2(f) of the UGC Act.",
+      "value": "recognised",
+      "unit": "text",
+      "expected": "wrong_field"
+    }
+  ]
+}

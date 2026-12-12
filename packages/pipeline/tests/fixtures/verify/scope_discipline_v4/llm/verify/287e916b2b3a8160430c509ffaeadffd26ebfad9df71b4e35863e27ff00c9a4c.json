@@ -1,0 +1,48 @@
+{
+  "content": {
+    "judgements": [
+      {
+        "key": "a141",
+        "verdict": "supported",
+        "reason": "recorded"
+      },
+      {
+        "key": "a141v",
+        "verdict": "supported",
+        "reason": "recorded"
+      },
+      {
+        "key": "a170",
+        "verdict": "supported",
+        "reason": "recorded"
+      },
+      {
+        "key": "a170v",
+        "verdict": "supported",
+        "reason": "recorded"
+      },
+      {
+        "key": "r2",
+        "verdict": "supported",
+        "reason": "recorded"
+      },
+      {
+        "key": "r1",
+        "verdict": "supported",
+        "reason": "recorded"
+      },
+      {
+        "key": "r3",
+        "verdict": "supported",
+        "reason": "recorded"
+      },
+      {
+        "key": "r4",
+        "verdict": "supported",
+        "reason": "recorded"
+      }
+    ]
+  },
+  "tokens_in": 900,
+  "tokens_out": 120
+}

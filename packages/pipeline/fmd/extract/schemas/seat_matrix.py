@@ -3,8 +3,10 @@
 ``intake`` (``seats.intake``) is the sanctioned intake printed for ONE
 programme row at ONE institution — the Stanley case: a per-row value, never an
 aggregate. ``aggregate_seats`` (``seats.total``) exists only for a total the
-document itself states (a printed "Total" row); a row value must never be
-published under it, and an aggregate must never be attached to one programme.
+document itself states FOR THIS PROGRAMME (a programme Total row, never an
+institution-wide Total summing several programmes); a row value must never be
+published under it, and an institution total must never be attached to one
+programme.
 The registry declares ``seats.sanctioned`` (and the bare ``seats`` spelling) as
 aliases of ``seats.intake``, so the legacy vocabularies resolve to the row-scoped
 predicate. ``admitted`` is the *filled* count, a different fact, and is guarded

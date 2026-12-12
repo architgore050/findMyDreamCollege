@@ -418,7 +418,8 @@ def test_row_context_fixture_supports_the_stanley_claim_and_rejects_the_counterf
     s01 is the real Stanley claim (label+value quote, context_row to the Stanley
     block): verify@v2 must accept what v1 discarded as wrong_field. s02 is the
     same quote asserted against the Chengalpattu block, whose MLT row is "1."
-    not "3.": the wrong-row rule must survive the v2 relaxation, repair included.
+    not "3.": the wrong-row rule must survive the v2 relaxation. It is now
+    seats.total, so the aggregate scope guard decides it without a repair.
     """
     case = load_case(ROW_CASE_DIR)
     assert len(case.claims) == 4
@@ -438,8 +439,10 @@ def test_row_context_fixture_supports_the_stanley_claim_and_rejects_the_counterf
 
     assert decisions["s02"].status == "rejected"
     assert decisions["s02"].verdict == "wrong_field"
-    assert decisions["s02"].repair_attempted is True
-    assert decisions["s02"].reason == "verifier_wrong_field_after_repair"
+    # seats.total is an aggregate: the guard already decides the row value is
+    # the wrong scope, so no repair call is spent re-judging it.
+    assert decisions["s02"].repair_attempted is False
+    assert decisions["s02"].reason.startswith("aggregate_scope_unstated:")
 
     assert decisions["s03"].status == "rejected"
     assert decisions["s03"].verdict == "absent"
@@ -457,8 +460,8 @@ def test_row_context_fixture_supports_the_stanley_claim_and_rejects_the_counterf
     assert payload["supported"] == 2
     assert payload["rejected"] == 2
     assert payload["verified_rate"] == 1.0
-    assert run.calls == 2  # one bundle (all four share the small page) + one repair
-    assert run.repairs == 1
+    assert run.calls == 1  # one bundle; the guard-decided claim needs no repair
+    assert run.repairs == 0
 
 
 def test_row_context_fixture_eval_reports_the_same_numbers(registry) -> None:
@@ -467,7 +470,7 @@ def test_row_context_fixture_eval_reports_the_same_numbers(registry) -> None:
     assert payload["false_accepts"] == 0
     assert payload["correct_rejected"] == 0
     assert payload["verified_rate"] == 1.0
-    assert payload["calls"] == 2 and payload["repairs"] == 1
+    assert payload["calls"] == 1 and payload["repairs"] == 0
 
 
 # --------------------------------------------------------------------------- seat semantics case
@@ -483,10 +486,10 @@ def test_seat_semantics_fixture_supports_the_row_intake_and_rejects_the_row_as_t
     t01 is the Stanley claim as `seats.intake`: the registry description says
     the field is the sanctioned intake for THIS programme at THIS institution,
     so the row-scoped quote is correct and must be supported. t02 is the SAME
-    quote asserted as `seats.total`: the description says that field is only
-    for an aggregate the document itself states, so a row value stays
-    wrong_field, repair included. t03 is the genuine aggregate (the Total row
-    the Stanley block prints) and verifies as `seats.total`. t04 is a second
+    quote asserted as `seats.total`: the description says that field is a
+    programme total, so a row value stays wrong_field without a repair. t03 is
+    the institution-wide Total row (195 while MLT is 20): the model recorded
+    "supported" and the scope guard still rejects it. t04 is a second
     row-scoped intake on the Chengalpattu block. t05 is the money guard: a
     bare amount with no printed period is `absent`, unchanged by the split.
     """
@@ -504,14 +507,18 @@ def test_seat_semantics_fixture_supports_the_row_intake_and_rejects_the_row_as_t
     assert decisions["t01"].prompt_version == "verify@v3"
 
     # The same value labelled seats.total is rejected: wrong scope, not a
-    # missing number.
+    # missing number. The guard already decides it, so no repair is spent.
     assert decisions["t02"].status == "rejected"
     assert decisions["t02"].verdict == "wrong_field"
-    assert decisions["t02"].repair_attempted is True
-    assert decisions["t02"].reason == "verifier_wrong_field_after_repair"
+    assert decisions["t02"].repair_attempted is False
+    assert decisions["t02"].reason.startswith("aggregate_scope_unstated:")
 
-    # A genuine document-stated aggregate row still verifies as total.
-    assert decisions["t03"].status == "supported"
+    # The institution-wide Total row is not this programme's total either: the
+    # model recorded "supported", and the scope guard still rejects it.
+    assert decisions["t03"].status == "rejected"
+    assert decisions["t03"].verdict == "wrong_field"
+    assert decisions["t03"].repair_attempted is False
+    assert decisions["t03"].reason.startswith("aggregate_scope_unstated:")
     assert decisions["t03"].row_context is True
     assert decisions["t03"].expected_type == "count"
 
@@ -525,24 +532,81 @@ def test_seat_semantics_fixture_supports_the_row_intake_and_rejects_the_row_as_t
     assert decisions["t05"].expected_type == "money+period"
 
     payload = metrics.as_dict()
-    assert payload["fabrication_caught"] == 2
-    assert payload["fabricated_total"] == 2
+    assert payload["fabrication_caught"] == 3
+    assert payload["fabricated_total"] == 3
     assert payload["false_accepts"] == 0
     assert payload["correct_rejected"] == 0
-    assert payload["supported"] == 3
-    assert payload["rejected"] == 2
+    assert payload["supported"] == 2
+    assert payload["rejected"] == 3
     assert payload["verified_rate"] == 1.0
-    assert run.calls == 2  # one bundle (all five share the small page) + one repair
-    assert run.repairs == 1
+    # One bundle (all five share the small page); a guard-decided claim is
+    # never re-judged by a repair call.
+    assert run.calls == 1
+    assert run.repairs == 0
 
 
 def test_seat_semantics_fixture_eval_reports_the_same_numbers(registry) -> None:
     payload = evaluate_fixture_dir(SEAT_CASE_DIR, registry)
-    assert payload["fabrication_caught"] == 2
+    assert payload["fabrication_caught"] == 3
     assert payload["false_accepts"] == 0
     assert payload["correct_rejected"] == 0
     assert payload["verified_rate"] == 1.0
-    assert payload["calls"] == 2 and payload["repairs"] == 1
+    assert payload["calls"] == 1 and payload["repairs"] == 0
+
+
+# --------------------------------------------------- scope discipline case
+
+SCOPE_CASE_DIR = TESTS / "fixtures" / "verify" / "scope_discipline_v4"
+
+
+def test_scope_discipline_fixture_rejects_measured_false_accepts(registry) -> None:
+    """141/170 shapes are rejected even though the recorded model said supported.
+
+    a141: an institution-wide Total row as a programme seat total.
+    a170: a Postgraduate class strength as the placement-eligible count.
+    r1/r5: true NAAC/UGC institution facts asserted as programme recognition.
+    The same facts in their own scope (a141v, a170v, r2, r4, r3) stay supported.
+    """
+    case = load_case(SCOPE_CASE_DIR)
+    assert len(case.claims) == 9
+    router = build_router(registry.models, mock=True, fixtures_dir=str(case.fixtures_dir))
+    verifier = Verifier(router, predicates=registry.predicates)
+    run, metrics = run_case(case, verifier)
+
+    decisions = {decision.key: decision for decision in run.decisions}
+    assert decisions["a141"].status == "rejected"
+    assert decisions["a141"].verdict == "wrong_field"
+    assert decisions["a141"].reason == "aggregate_scope_unstated:seats.total"
+    assert decisions["a170"].status == "rejected"
+    assert decisions["a170"].reason == "scope_term_missing:placement.eligible_count"
+    assert decisions["r1"].status == "rejected"
+    assert decisions["r1"].reason == (
+        "rejected_by_predicate_scope:accreditation.recognition_status"
+    )
+    assert decisions["r5"].reason == (
+        "rejected_by_predicate_scope:accreditation.recognition_status"
+    )
+    for key in ("a141v", "a170v", "r2", "r3", "r4"):
+        assert decisions[key].status == "supported", key
+
+    payload = metrics.as_dict()
+    assert payload["fabrication_caught"] == 4
+    assert payload["fabricated_total"] == 4
+    assert payload["false_accepts"] == 0
+    assert payload["correct_rejected"] == 0
+    assert payload["supported"] == 5
+    assert payload["rejected"] == 4
+    assert payload["verified_rate"] == 1.0
+    assert run.repairs == 0  # every non-correct claim is guard-decided
+
+
+def test_scope_discipline_fixture_eval_reports_the_same_numbers(registry) -> None:
+    payload = evaluate_fixture_dir(SCOPE_CASE_DIR, registry)
+    assert payload["fabrication_caught"] == 4
+    assert payload["false_accepts"] == 0
+    assert payload["correct_rejected"] == 0
+    assert payload["verified_rate"] == 1.0
+    assert payload["repairs"] == 0
 
 
 def test_seat_semantics_fixture_quotes_and_contexts_resolve() -> None:
@@ -587,16 +651,92 @@ def test_aggregate_scope_is_guarded_even_when_the_model_says_supported(registry)
     assert decision.reason.startswith("aggregate_scope_unstated:")
 
 
-def test_aggregate_scope_accepts_the_documents_total_row(registry) -> None:
-    """The genuine aggregate keeps its own scope and stays supported."""
+def test_aggregate_scope_accepts_a_programme_total(registry) -> None:
+    """A total that names the programme it totals keeps its scope and verifies."""
+    text = "B.Sc. Medical Laboratory Technology Total (all quotas): 40"
+    verifier = Verifier(_supported_router(), policy=_policy(), predicates=registry.predicates)
+    total = ClaimView(
+        "k1",
+        "seats.total",
+        text,
+        0,
+        len(text),
+        value=40,
+        row_label="B.Sc. Medical Laboratory Technology",
+    )
+    run = verifier.verify_claims([total], text=text)
+
+    decision = run.decisions[0]
+    assert decision.status == "supported"
+    assert decision.verdict == "supported"
+
+
+def test_aggregate_scope_rejects_a_bare_total_row(registry) -> None:
+    """ "Total 195" says how much, not what it totals: no programme scope."""
     text = "Total\n195"
     verifier = Verifier(_supported_router(), policy=_policy(), predicates=registry.predicates)
     total = ClaimView("k1", "seats.total", text, 0, len(text), value=195, row_label="Total")
     run = verifier.verify_claims([total], text=text)
 
     decision = run.decisions[0]
-    assert decision.status == "supported"
-    assert decision.verdict == "supported"
+    assert decision.status == "rejected"
+    assert decision.verdict == "wrong_field"
+    assert decision.reason == "aggregate_scope_unstated:seats.total"
+
+
+def test_aggregate_scope_rejects_an_explicit_institution_wide_total(registry) -> None:
+    text = "Total across the institution: 195"
+    verifier = Verifier(_supported_router(), policy=_policy(), predicates=registry.predicates)
+    total = ClaimView("k1", "seats.total", text, 0, len(text), value=195)
+    run = verifier.verify_claims([total], text=text)
+
+    decision = run.decisions[0]
+    assert decision.status == "rejected"
+    assert decision.verdict == "wrong_field"
+    assert decision.reason == "aggregate_scope_institution_wide:seats.total"
+
+
+def test_programme_recognition_rejects_institution_wording_but_keeps_the_home(
+    registry,
+) -> None:
+    """A NAAC/UGC fact is real; it belongs to the institution predicate."""
+    text = "NAAC Grade: A+"
+    verifier = Verifier(_supported_router(), policy=_policy(), predicates=registry.predicates)
+    programme = ClaimView("p", "accreditation.recognition_status", text, 0, len(text))
+    institution = ClaimView("i", "accreditation.institution_recognition_status", text, 0, len(text))
+    run = verifier.verify_claims([programme, institution], text=text)
+
+    decisions = {decision.key: decision for decision in run.decisions}
+    assert decisions["p"].status == "rejected"
+    assert decisions["p"].verdict == "wrong_field"
+    assert decisions["p"].reason == "rejected_by_predicate_scope:accreditation.recognition_status"
+    assert decisions["i"].status == "supported"
+
+
+def test_eligible_count_needs_eligible_wording_not_a_class_count(registry) -> None:
+    """ "538 Postgraduate" is a class strength; only the source's own eligible
+    wording (or an Eligible column) can make a count the rate denominator."""
+    text = "538 Postgraduate"
+    verifier = Verifier(_supported_router(), policy=_policy(), predicates=registry.predicates)
+    claim = ClaimView("k1", "placement.eligible_count", text, 0, len(text), value=538)
+    run = verifier.verify_claims([claim], text=text)
+
+    decision = run.decisions[0]
+    assert decision.status == "rejected"
+    assert decision.verdict == "wrong_field"
+    assert decision.reason == "scope_term_missing:placement.eligible_count"
+
+    row = ClaimView(
+        "k2",
+        "placement.eligible_count",
+        "120",
+        0,
+        3,
+        value=120,
+        column_header="Eligible",
+    )
+    accepted = verifier.verify_claims([row], text="120")
+    assert accepted.decisions[0].status == "supported"
 
 
 def test_batch_strength_is_not_an_eligible_count(registry) -> None:
@@ -649,6 +789,41 @@ def test_repair_is_single_field_and_only_for_flagged_claims() -> None:
     repaired = next(decision for decision in run.decisions if decision.key == "k2")
     assert repaired.repair_attempted is True
     assert repaired.reason == "supported_after_repair"
+
+
+def test_repair_asks_a_narrower_question_from_the_registry(registry) -> None:
+    """A repair is not a blind re-judge: it carries the field's exact scope."""
+
+    def verdict(keys: list[str], repair: bool, call: int) -> dict[str, str]:
+        return {"k1": "supported"} if repair else {"k1": "contradicted"}
+
+    router = ScriptedRouter(verdict)
+    verifier = Verifier(router, policy=_policy(), predicates=registry.predicates)
+    claim = ClaimView("k1", "seats.intake", "Intake 20", 0, 9, value=20)
+    run = verifier.verify_claims([claim], text="Intake 20")
+
+    assert run.repairs == 1
+    repair_user = router.calls[1]["user"]
+    assert "PREVIOUS VERDICT: contradicted" in repair_user
+    assert "NARROWER QUESTION" in repair_user
+    assert "sanctioned intake capacity printed for THIS programme" in repair_user
+    assert "SAME scope as this claim" not in repair_user  # not an aggregate
+
+
+def test_repair_is_skipped_when_the_scope_guard_already_decides(registry) -> None:
+    """Bounded repair: never re-judge a claim the deterministic guard rejects."""
+    router = ScriptedRouter(lambda keys, repair, call: dict.fromkeys(keys, "wrong_field"))
+    verifier = Verifier(router, policy=_policy(), predicates=registry.predicates)
+    text = "538 Postgraduate"
+    claim = ClaimView("k1", "placement.eligible_count", text, 0, len(text), value=538)
+    run = verifier.verify_claims([claim], text=text)
+
+    assert len(router.calls) == 1
+    assert run.repairs == 0
+    decision = run.decisions[0]
+    assert decision.status == "rejected"
+    assert decision.repair_attempted is False
+    assert decision.reason == "scope_term_missing:placement.eligible_count"
 
 
 def test_repair_that_fails_rejects_the_claim_with_a_reason() -> None:

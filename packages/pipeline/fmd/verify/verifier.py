@@ -23,8 +23,11 @@ Contract:
 * several fields share a call only when their windows are *identical*, so the
   model never has to reason across pages;
 * ``contradicted`` / ``wrong_field`` get **one** single-field repair call; a
-  second bad verdict rejects the claim. ``absent`` rejects immediately (the
-  field should have been null);
+  second bad verdict rejects the claim. The repair carries a narrower question
+  derived from the registry description and scope metadata, not a repeat of the
+  broad field question; when the deterministic scope guard already decides the
+  claim, no repair is spent. ``absent`` rejects immediately (the field should
+  have been null);
 * a per-run claim and spend cap from config stops work honestly: remaining
   claims are marked ``unverified``, not ``supported``.
 
@@ -73,8 +76,23 @@ COUNT_KINDS = frozenset({"count", "hours"})
 #: Wording a document uses when it states an aggregate rather than one row.
 #: The registry's description is the general authority; this is the
 #: deterministic backstop for an aggregate-marked predicate.
-AGGREGATE_SCOPE = re.compile(
-    r"(?i)\b(total|grand\s+total|all\s+programmes?|all\s+institutions?|institution[-\s]wide)\b"
+AGGREGATE_SCOPE = re.compile(r"(?i)\b(total|grand\s+total)\b")
+
+#: Wording that fixes a total's scope at the institution rather than one
+#: programme. A total summed across programmes is a different scope, not a
+#: bigger value of a programme-scoped aggregate.
+INSTITUTION_SCOPE = re.compile(
+    r"(?i)\b(?:institution|college)[-\s]wide\b"
+    r"|\bacross\s+(?:the\s+)?(?:institution|college)\b"
+    r"|\ball\s+(?:programmes?|institutions?|colleges?)\b"
+)
+
+#: Words that describe a count but not what it counts. A total that says only
+#: "Total seats 195" has not stated the scope it totals; one that says
+#: "Total (B.Sc. MLT) 40" has.
+GENERIC_SCOPE_WORDS = re.compile(
+    r"(?i)\b(?:seats?|sanctioned|intake|admitted|filled|capacity|students?|"
+    r"number|count|programmes?|courses?)\b"
 )
 
 
@@ -169,12 +187,12 @@ def bundle_claims(
     )
     bundles: list[Bundle] = []
     for view in ordered:
-        start, end, window = bounded_window(
-            text, *seed_span(view, chars=chars), chars=chars
-        )
+        start, end, window = bounded_window(text, *seed_span(view, chars=chars), chars=chars)
         last = bundles[-1] if bundles else None
-        if last is not None and (last.start, last.end) == (start, end) and (
-            len(last.views) < max_fields
+        if (
+            last is not None
+            and (last.start, last.end) == (start, end)
+            and (len(last.views) < max_fields)
         ):
             last.views.append(view)
         else:
@@ -232,9 +250,9 @@ def bundle_message(bundle: Bundle) -> str:
     )
 
 
-def repair_message(view: ClaimView, window: str, previous: str) -> str:
+def repair_message(view: ClaimView, window: str, previous: str, question: str | None = None) -> str:
     payload = field_payload(view)
-    return (
+    message = (
         "SOURCE WINDOW (verbatim; the delimiters are not content):\n"
         "<<<\n"
         f"{window}\n"
@@ -243,6 +261,11 @@ def repair_message(view: ClaimView, window: str, previous: str) -> str:
         + json.dumps(payload, ensure_ascii=False, indent=2)
         + f"\n\nPREVIOUS VERDICT: {previous}"
     )
+    if question:
+        message += (
+            "\n\nNARROWER QUESTION (answer this, not the previous broad judgement):\n" + question
+        )
+    return message
 
 
 def _input_ref(bundle: Bundle) -> str:
@@ -383,9 +406,7 @@ class Verifier:
                 for remaining in bundles[index:]:
                     for view in remaining.views:
                         run.decisions.append(
-                            self._decision(
-                                view, status="unverified", reason="budget_exhausted"
-                            )
+                            self._decision(view, status="unverified", reason="budget_exhausted")
                         )
                 break
             judgements = self._ask_bundle(bundle, run)
@@ -418,9 +439,8 @@ class Verifier:
             self.policy.max_usd_per_run > 0
             and self._spent + self.policy.cost_per_call > self.policy.max_usd_per_run + 1e-12
         )
-    def _ask_bundle(
-        self, bundle: Bundle, run: VerificationRun
-    ) -> dict[str, FieldJudgement] | None:
+
+    def _ask_bundle(self, bundle: Bundle, run: VerificationRun) -> dict[str, FieldJudgement] | None:
         try:
             payload = self.router.call(
                 PURPOSE,
@@ -450,7 +470,7 @@ class Verifier:
                 PURPOSE,
                 VerdictBundle,
                 self.repair_prompt.text,
-                repair_message(view, window, previous),
+                repair_message(view, window, previous, self._narrower_question(view)),
                 input_ref=f"repair:{view.key}:{previous}",
             )
         except LLMError as exc:
@@ -499,7 +519,20 @@ class Verifier:
                 verdict=verdict,
                 reason=judgement.reason or "verifier_absent",
             )
-        # contradicted / wrong_field: exactly one single-field repair attempt.
+        # contradicted / wrong_field: when the deterministic scope guard already
+        # decides the claim, a second model look cannot change the verdict, so
+        # repair is skipped (bounded: never re-judge a claim the guard rejects).
+        guard = self._scope_guard(view)
+        if guard is not None:
+            return self._decision(
+                view,
+                status="rejected",
+                verdict="wrong_field",
+                reason=guard,
+                corrected_quote=judgement.corrected_quote,
+            )
+        # Otherwise exactly one single-field repair attempt, against a narrower
+        # question derived from the field's registry description and scope.
         repair = self._ask_repair(view, window, verdict, run)
         if repair is not None and repair.verdict == "supported":
             guard = self._scope_guard(view)
@@ -541,17 +574,21 @@ class Verifier:
         )
 
     def _scope_guard(self, view: ClaimView) -> str | None:
-        """Deterministic scope backstop for a model verdict of ``supported``.
+        """Deterministic scope backstop for a model verdict.
 
         The registry description is the general authority the model judges
-        against; this guard pins the two failure shapes a verdict can still get
-        wrong, both declared in ``config/predicates.yaml``:
+        against; this guard pins the failure shapes a verdict can still get
+        wrong, all declared in ``config/predicates.yaml``:
 
         * ``reject_patterns`` — the quote is a known scope confusion for this
-          field (a batch strength in an eligible-count slot);
-        * ``aggregate`` — an aggregate field whose quote, row label and context
-          never say it is a total: a single row's number cannot be published as
-          an aggregate (or vice versa).
+          field (a batch strength in an eligible-count slot, an institution
+          accreditation in a programme-recognition slot);
+        * ``scope_terms`` — the quote (or its row/column label) never uses the
+          field's own scope wording (a count nobody called "eligible");
+        * ``aggregate`` — an aggregate field whose quote does not state a total,
+          states an institution-wide total, or says only "Total <n>" without
+          the scope it totals: a row value cannot be published as an aggregate,
+          and an institution-wide total is not a programme's total.
 
         Returns a stable reason code, or ``None`` when the claim passes.
         """
@@ -562,11 +599,63 @@ class Verifier:
         for pattern in rule.reject_patterns:
             if re.search(pattern, quote):
                 return f"rejected_by_predicate_scope:{rule.predicate}"
+        if rule.scope_terms:
+            scope_text = " ".join(
+                part for part in (quote, view.row_label, view.column_header) if part
+            )
+            if not any(re.search(term, scope_text) for term in rule.scope_terms):
+                return f"scope_term_missing:{rule.predicate}"
         if rule.aggregate:
             scope_text = " ".join(part for part in (quote, view.row_label, view.context) if part)
+            if INSTITUTION_SCOPE.search(scope_text):
+                return f"aggregate_scope_institution_wide:{rule.predicate}"
             if not AGGREGATE_SCOPE.search(scope_text):
                 return f"aggregate_scope_unstated:{rule.predicate}"
+            # A bare "Total 195" says how much, not what it totals. Strip the
+            # aggregate and generic count words; a real scope label must remain.
+            labelled = AGGREGATE_SCOPE.sub(" ", f"{quote} {view.row_label or ''}")
+            labelled = GENERIC_SCOPE_WORDS.sub(" ", labelled)
+            if not re.search(r"[A-Za-z]", labelled):
+                return f"aggregate_scope_unstated:{rule.predicate}"
         return None
+
+    def _narrower_question(self, view: ClaimView) -> str | None:
+        """The specific question a repair must answer, from registry metadata.
+
+        A repair that re-asks the broad field question just re-judges the same
+        claim (the measured failure: 11/12 repairs upheld the first verdict).
+        The narrower question names the scope the field actually requires, so
+        the second pass can only accept a quote that satisfies that scope.
+        """
+        rule = self._rule_for(view.predicate)
+        if rule is None:
+            return None
+        parts = [
+            f"Does the quote state {rule.label!r} exactly as the registry defines it:"
+            f" {rule.description}"
+        ]
+        if rule.reject_patterns:
+            parts.append(
+                "A quote that names a different quantity or scope for this field"
+                " (a known confusion such as a batch strength in an eligible-count"
+                " slot, or institution accreditation in a programme-recognition"
+                " slot) is wrong_field, not supported."
+            )
+        if rule.scope_terms:
+            parts.append(
+                "The quote, row label or column header must itself use the field's"
+                " own scope wording; if none of them does, the value is a different"
+                " quantity and the answer is wrong_field."
+            )
+        if rule.aggregate:
+            parts.append(
+                "Is the printed total the total of the SAME scope as this claim"
+                " (one programme), rather than an institution-wide total summed"
+                " across programmes? If the window only prints another scope's"
+                " total, answer wrong_field; if it prints no total at all, answer"
+                " absent."
+            )
+        return " ".join(parts)
 
     def _decision(
         self,

@@ -353,6 +353,11 @@ class PredicateRule(ConfigModel):
     #: model's verdict (a known scope confusion such as batch strength in an
     #: eligible-count slot). Data, not a Python branch per predicate.
     reject_patterns: list[str] = Field(default_factory=list)
+    #: Regexes of which at least one must appear in the quote or its row /
+    #: column label: the field's own scope wording (e.g. "eligible" for an
+    #: eligible count). A count the source never calls eligible is not an
+    #: eligible count, whatever the model says.
+    scope_terms: list[str] = Field(default_factory=list)
 
     @field_validator("unit_kind")
     @classmethod
