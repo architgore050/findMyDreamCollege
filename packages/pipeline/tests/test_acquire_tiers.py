@@ -820,3 +820,131 @@ def test_docling_oom_does_not_fall_back_to_flat_t0_text() -> None:
         )
     assert excinfo.value.reason == "acquisition_failed:docling_cuda_oom"
     assert "out of memory" in str(excinfo.value)
+
+
+class _FakeBox:
+    def __init__(self) -> None:
+        self.l, self.t, self.r, self.b = 10, 10, 200, 30
+
+    def to_top_left_origin(self, page_height: float) -> _FakeBox:
+        return self
+
+
+def test_docling_wrapped_oom_is_not_mistaken_for_a_tier_fallback() -> None:
+    """Docling wraps the real OOM in a generic RuntimeError; the cause is read."""
+    from fmd.acquire.errors import AcquisitionFailed
+
+    class WrappedOomConverter:
+        def convert(self, path: str) -> object:
+            try:
+                raise RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB")
+            except RuntimeError as cause:
+                raise RuntimeError("Pipeline StandardPdfPipeline failed") from cause
+
+    with pytest.raises(AcquisitionFailed) as excinfo:
+        t1_extract(b"%PDF-1.4", converter=WrappedOomConverter(), policy=_policy())
+    assert excinfo.value.reason == "acquisition_failed:docling_cuda_oom"
+
+
+class _FakeProv:
+    def __init__(self, page_no: int) -> None:
+        self.page_no = page_no
+        self.bbox = _FakeBox()
+
+
+class _FakeItem:
+    data = None
+    label = None
+
+    def __init__(self, page_no: int) -> None:
+        self.text = f"page {page_no} text"
+        self.prov = [_FakeProv(page_no)]
+
+
+class _FakePage:
+    def __init__(self, page_no: int) -> None:
+        self.page_no = page_no
+        self.size = type("Size", (), {"width": 600.0, "height": 800.0})()
+
+
+class _FakeDoclingDocument:
+    def __init__(self, pages: range) -> None:
+        self.pages = {page: _FakePage(page) for page in pages}
+
+    def iterate_items(self):
+        return [(_FakeItem(page), 0) for page in sorted(self.pages)]
+
+
+class _RangeOomConverter:
+    """OOMs on the configured page ranges, returns a fake document otherwise."""
+
+    def __init__(self, oom: set[tuple[int, int]]) -> None:
+        self.oom = oom
+        self.calls: list[tuple[int, int]] = []
+
+    def convert(self, path: str, page_range: tuple[int, int] = (1, 10**9)):
+        self.calls.append(page_range)
+        if page_range in self.oom:
+            raise RuntimeError("CUDA out of memory. Tried to allocate 50.00 MiB")
+        start, end = page_range
+        return type("Result", (), {"document": _FakeDoclingDocument(range(start, end + 1))})()
+
+
+def _policy_with_t1_splits(value: int) -> AcquirePolicy:
+    from fmd.config import get_registry
+
+    acquire = get_registry().acquire.model_copy(deep=True)
+    spec = acquire.backends["T1"].model_copy(deep=True)
+    spec.__pydantic_extra__["oom_split_max_splits"] = value
+    acquire.backends["T1"] = spec
+    return AcquirePolicy.load(acquire=acquire)
+
+
+def test_docling_oom_retries_with_smaller_page_ranges(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A CUDA OOM halves the page range and merges the chunks into one parse."""
+    monkeypatch.setattr("fmd.acquire.tiers._pdf_page_count", lambda path: 8)
+    converter = _RangeOomConverter(oom={(1, 8), (1, 4)})
+
+    doc = t1_extract(b"%PDF-1.4", converter=converter, policy=_policy())
+
+    assert converter.calls == [(1, 8), (1, 4), (1, 2), (3, 4), (5, 8)]
+    assert [page.page_no for page in doc.pages] == list(range(1, 9))
+    assert doc.text.index("page 3 text") < doc.text.index("page 5 text")
+    assert {block.page_no for block in doc.blocks} == set(range(1, 9))
+    assert any(note.startswith("docling_oom_split pages=1-8") for note in doc.notes)
+    assert any(note.startswith("docling_oom_split pages=1-4") for note in doc.notes)
+
+
+def test_docling_single_page_oom_fails_honestly(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The split bottoms out at one page; that page still OOMs => hard failure."""
+    from fmd.acquire.errors import AcquisitionFailed
+
+    monkeypatch.setattr("fmd.acquire.tiers._pdf_page_count", lambda path: 2)
+    converter = _RangeOomConverter(oom={(1, 2), (1, 1)})
+
+    with pytest.raises(AcquisitionFailed) as excinfo:
+        t1_extract(b"%PDF-1.4", converter=converter, policy=_policy())
+
+    assert excinfo.value.reason == "acquisition_failed:docling_cuda_oom"
+    assert "single page 1" in str(excinfo.value)
+    assert "invariant 11" in str(excinfo.value)
+    assert converter.calls == [(1, 2), (1, 1)]
+
+
+def test_docling_oom_split_budget_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The configured split budget stops the retry loop, recorded in the reason."""
+    from fmd.acquire.errors import AcquisitionFailed
+
+    monkeypatch.setattr("fmd.acquire.tiers._pdf_page_count", lambda path: 2)
+    converter = _RangeOomConverter(oom={(1, 2)})
+
+    with pytest.raises(AcquisitionFailed) as excinfo:
+        t1_extract(
+            b"%PDF-1.4",
+            converter=converter,
+            policy=_policy_with_t1_splits(0),
+        )
+
+    assert excinfo.value.reason == "acquisition_failed:docling_cuda_oom"
+    assert "split budget (0) is exhausted" in str(excinfo.value)
+    assert converter.calls == [(1, 2)]

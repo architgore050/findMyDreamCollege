@@ -328,7 +328,7 @@ def _block_payload(block: TextBlock) -> dict[str, Any]:
 def reconstruct_parse(payload: bytes | str | dict[str, Any], policy: Any) -> ExtractedDoc:
     """Rebuild the :class:`ExtractedDoc` the extractor consumes from a payload.
 
-    Mirrors ``fmd.acquire.tiers._docling_doc``'s construction step for step
+    Mirrors ``fmd.acquire.tiers._docling_extracted``'s construction step for step
     (same ``build_canonical`` inputs, same table-confidence aggregation), so
     the cached object is indistinguishable from a live conversion of the same
     document. Raises :class:`ParseCacheError` on any structural mismatch.

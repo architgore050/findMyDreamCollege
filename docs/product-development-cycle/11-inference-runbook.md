@@ -1116,6 +1116,44 @@ DATABASE_URL=postgresql://fmd:fmd@localhost:5433/fmd \
 Either way the corpus stays reproducible: one engine per page, one transcript,
 engine + engine_version + model_ids on every scanned claim.
 
+### 3.8.1 Confidence-floor tradeoff (Devanagari) — measured, never assumed
+
+The RapidOCR backend applies a per-script floor: Devanagari boxes use
+`backends.T2.min_box_confidence_devanagari` (default: the global
+`min_box_confidence`, so nothing changes until measured), everything else uses
+the global floor. Every kept box below the global floor is counted
+(`kept_low_confidence_devanagari`, per page and total in `engine_meta`), and
+every dropped box is counted (`dropped_low_confidence`).
+
+Evidence from the stored parses (2026-12-11, docs 61 and 62, both Hindi):
+
+| Document | Boxes raw | Kept | Dropped at 0.7 | OCR chars / text-layer chars (median page) |
+|---|---|---|---|---|
+| 61 (GSV Hindi AR, 52 pp) | 1855 | 1468 | 387 | 0.99 |
+| 62 (119 pp) | 6135 | 4290 | 1845 | 1.04 |
+
+Devanagari-only coverage is lower than total coverage (doc 61 median 0.82,
+worst page 0.0; doc 62 median 0.93): the rec model under-produces the script on
+some pages. The dropped boxes' scores are not retained, so the threshold
+tradeoff cannot be decided from stored data alone.
+
+The measurement (GPU host, small batch first):
+
+```bash
+DATABASE_URL=postgresql://fmd:fmd@localhost:5433/fmd \
+  uv run python scripts/ocr_validate.py --ground-truth --engine rapidocr \
+  --min-box-confidence 0.7 0.6 0.5 --devanagari-min-box-confidence 0.7 0.6 0.5
+```
+
+Each floor pair is a separate engine (`rapidocr@0.70+dev0.50`) scored on the
+same pages against the real text layer: CER/chrF++ per floor decide whether the
+lower Devanagari floor recovers real text or adds garbage. Decision rule: keep
+the lowest Devanagari floor whose CER does not rise beyond the global-floor
+baseline by more than one point and whose chrF++ improves; otherwise keep the
+global floor and escalate the under-produced pages to the PaddleOCR-VL 1.8 GPU
+engine (`T2.backend: paddleocr`, wired through the same `/extract` contract) or
+the Qwen3-VL fallback, never to a silent lower bar.
+
 ## 4. Common failures
 
 | Symptom | Meaning | Action |
@@ -1167,10 +1205,14 @@ The GPU has exactly one resident model: `llama-server`. Docling (T1 layout +
 TableFormer) runs on **CUDA** (`config/acquire.yaml:backends.T1.device: cuda`);
 the phased/batched runner stops `llama-server` first so the card is free, and
 `cpu`/`auto` are refused by name (invariant 11). The CPU numbers in the
-measurements below are historical. A Docling CUDA OOM
-is now `acquisition_failed:docling_cuda_oom`: the document is marked
+measurements below are historical. A Docling CUDA OOM now first retries with a
+smaller work unit: the failing page range is halved and reconverted with
+Docling's `page_range` (up to `backends.T1.oom_split_max_splits` splits, each
+recorded as a `docling_oom_split` note on the parse and a warning in the run
+log). Only when a single page still OOMs is it
+`acquisition_failed:docling_cuda_oom`: the document is marked
 `needs_review`, the run summary is `ok:false`, and the CLI exits non-zero. It
-never reports a clean run with zero claims.
+never reports a clean run with zero claims, and it never falls back to CPU.
 
 **Measured 2026-11-20 (RTX 5080 Laptop 16303 MiB, 30 GB RAM; four documents,
 7–434 pages).** The "cannot fit" claim above is now quantified:

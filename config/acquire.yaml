@@ -153,6 +153,12 @@ backends:
     # Only consulted when device resolves to cuda/cuda:N; a starved card is a
     # named acquisition failure, never a silent fallback to flat T0 text.
     min_free_vram_gib: 1.0
+    # Bounded CUDA-OOM retries: on an OOM the failing page range is halved and
+    # reconverted (Docling `page_range`), reusing the already-loaded pipeline.
+    # Every split is recorded on the parse (`docling_oom_split` notes) and a
+    # single page that still OOMs fails honestly with
+    # `acquisition_failed:docling_cuda_oom`. Never another device (invariant 11).
+    oom_split_max_splits: 12
     # Local artifact cache for the layout and table-structure models. Docling
     # downloads these from Hugging Face on first use; that fetch is exactly what
     # stalls an extraction when the host has no network. Point this at a
@@ -209,6 +215,12 @@ backends:
     # Boxes below this recognition confidence are dropped AND counted per page
     # (`dropped_low_confidence`), never silently kept.
     min_box_confidence: 0.7
+    # Separate floor for boxes recognised as Devanagari: the rec model scores
+    # the script lower than Latin on the same page (doc 62: 1845 of 6135 boxes
+    # dropped at 0.7). DEFAULT = the global floor (no unmeasured change); the
+    # tradeoff is decided by `scripts/ocr_validate.py --min-box-confidence`
+    # against the real text layer (runbook §3.8), never by guessing.
+    min_box_confidence_devanagari: 0.7
     # Virama/conjunct sequences are error-prone (शक्ति→शक्ि, विश्व→विश्ष): a page
     # whose transcript contains conjunct clusters at low confidence (a dropped
     # box, or mean box score under this ceiling) is flagged `conjunct_risk`.

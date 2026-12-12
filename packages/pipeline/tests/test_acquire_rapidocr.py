@@ -25,6 +25,7 @@ from fmd.acquire.rapidocr_backend import (
     RapidOCRSettings,
     conjunct_risk,
     has_devanagari,
+    is_devanagari_majority,
     normalise_devanagari_digits,
     vram_free_gib,
 )
@@ -155,6 +156,47 @@ def test_devanagari_script_class_and_digits() -> None:
     assert count == 5  # ५० (2) + ००० (3)
     unchanged, zero = normalise_devanagari_digits("Total fee 50000")
     assert (unchanged, zero) == ("Total fee 50000", 0)
+
+
+def test_devanagari_majority_selects_the_script_floor() -> None:
+    """A Devanagari box is recognised by its own text; a stray glyph is not."""
+    assert is_devanagari_majority("कुल शुल्क प्रति वर्ष")
+    assert not is_devanagari_majority("Total fee INR 50000")
+    assert not is_devanagari_majority("Total fee 50000 क")
+
+
+def test_devanagari_floor_is_a_probability(tmp_path) -> None:
+    with pytest.raises(TierUnavailable):
+        RapidOCRSettings(
+            models_root=tmp_path,
+            rec_model_id="r",
+            rec_keys_id="d",
+            min_box_confidence_devanagari=1.5,
+        )
+
+
+def test_devanagari_floor_defaults_to_the_global_floor(tmp_path) -> None:
+    """No measured value yet: the Devanagari floor is the global floor."""
+    settings = _settings(tmp_path, min_box_confidence=0.6)
+    assert settings.min_box_confidence_devanagari == 0.6
+
+
+def test_devanagari_floor_comes_from_the_registry() -> None:
+    spec = _policy().backend("T2")
+    assert (
+        RapidOCRSettings.from_spec(
+            spec, env={"FMD_OCR_DEVICE": "cuda"}
+        ).min_box_confidence_devanagari
+        == 0.7
+    )
+    lowered = spec.model_copy(deep=True)
+    lowered.__pydantic_extra__["min_box_confidence_devanagari"] = 0.5
+    assert (
+        RapidOCRSettings.from_spec(
+            lowered, env={"FMD_OCR_DEVICE": "cuda"}
+        ).min_box_confidence_devanagari
+        == 0.5
+    )
 
 
 def test_conjunct_risk_requires_low_confidence() -> None:
@@ -450,6 +492,29 @@ def test_confidence_floor_drops_and_counts(monkeypatch, tmp_path) -> None:
     assert [block["block_content"] for block in payload["blocks"]] == ["crisp text"]
     assert payload["engine_meta"]["pages"][0]["dropped_low_confidence"] == 1
     assert payload["engine_meta"]["dropped_low_confidence_total"] == 1
+
+
+def test_devanagari_boxes_use_their_own_confidence_floor(monkeypatch, tmp_path) -> None:
+    """A lowered Devanagari floor recovers Devanagari boxes, never Latin ones."""
+    runner = FakeRunner(
+        [FakeOutput(["शुल्क प्रति वर्ष", "smudged latin", "crisp latin"], [0.62, 0.62, 0.95])]
+    )
+    backend = RapidOCRBackend(
+        _settings(tmp_path, min_box_confidence=0.7, min_box_confidence_devanagari=0.5),
+        runner=runner,
+    )
+    _render(monkeypatch, _image())
+    payload = backend.extract(b"pdf")
+
+    assert [block["block_content"] for block in payload["blocks"]] == [
+        "शुल्क प्रति वर्ष",
+        "crisp latin",
+    ]
+    page = payload["engine_meta"]["pages"][0]
+    assert page["dropped_low_confidence"] == 1
+    assert page["kept_low_confidence_devanagari"] == 1
+    assert payload["engine_meta"]["kept_low_confidence_devanagari_total"] == 1
+    assert payload["engine_meta"]["min_box_confidence_devanagari"] == 0.5
 
 
 def test_conjunct_risk_flagged_on_low_confidence_devanagari(monkeypatch, tmp_path) -> None:

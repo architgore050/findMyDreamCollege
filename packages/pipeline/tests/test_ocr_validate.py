@@ -188,6 +188,23 @@ def test_explicit_doc_runs_without_the_ground_truth_flag(
     assert "single-document run" in out.err
 
 
+def test_floor_sweep_builds_one_engine_per_floor(ov: Any) -> None:
+    """The threshold tradeoff is measured by running the same pages per floor."""
+    engines, unavailable = ov.build_sweep_engines([0.7, 0.5], None)
+    assert unavailable == {}
+    assert list(engines) == ["rapidocr@0.70", "rapidocr@0.50"]
+    assert engines["rapidocr@0.50"].settings.min_box_confidence == 0.5
+    # No explicit Devanagari floor: it follows the swept global floor.
+    assert engines["rapidocr@0.50"].settings.min_box_confidence_devanagari == 0.5
+
+
+def test_floor_sweep_pairs_devanagari_floors(ov: Any) -> None:
+    engines, _ = ov.build_sweep_engines([0.7, 0.6], [0.5])
+    assert list(engines) == ["rapidocr@0.70+dev0.50", "rapidocr@0.60+dev0.50"]
+    assert engines["rapidocr@0.60+dev0.50"].settings.min_box_confidence == 0.6
+    assert engines["rapidocr@0.60+dev0.50"].settings.min_box_confidence_devanagari == 0.5
+
+
 def test_no_mode_still_prints_help(ov: Any, capsys) -> None:
     rc = ov.main([])
     out = capsys.readouterr()

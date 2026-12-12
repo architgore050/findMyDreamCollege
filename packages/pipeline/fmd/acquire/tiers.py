@@ -34,7 +34,7 @@ import importlib.metadata
 import logging
 import os
 import tempfile
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -84,6 +84,10 @@ _TRUTHY = {"1", "true", "yes", "on"}
 #: forbidden: a model that silently lands on the CPU is the fallback invariant
 #: 11 bans (force the GPU; batch smaller when VRAM is short; else fail).
 _DEVICES = {"cuda"}
+#: Default bounded page-range splits after a Docling CUDA OOM. Each split
+#: halves the failing range, so 12 reaches a single page for documents up to
+#: 4096 pages. Registry: ``acquire.yaml:backends.T1.oom_split_max_splits``.
+_DEFAULT_OOM_SPLITS = 12
 
 logger = logging.getLogger(__name__)
 
@@ -192,11 +196,24 @@ def _preflight_cuda(device: str, policy: AcquirePolicy) -> None:
 
 
 def _is_oom(exc: BaseException) -> bool:
-    """True for torch/CUDA allocation failures (type or message based)."""
-    if type(exc).__name__ in {"OutOfMemoryError", "CudaError"}:
-        return True
-    text = str(exc).lower()
-    return "out of memory" in text or "outofmemory" in text
+    """True for torch/CUDA allocation failures (type or message based).
+
+    Docling wraps pipeline exceptions in a generic ``RuntimeError("Pipeline
+    ... failed")`` with the real OOM as ``__cause__``, so the whole cause chain
+    is inspected: classifying only the wrapper would route a CUDA OOM to the
+    T0 text fallback (invariant 11).
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if type(current).__name__ in {"OutOfMemoryError", "CudaError"}:
+            return True
+        text = str(current).lower()
+        if "out of memory" in text or "outofmemory" in text:
+            return True
+        current = current.__cause__ or current.__context__
+    return False
 
 
 def docling_artifacts_path(policy: AcquirePolicy) -> Path | None:
@@ -611,19 +628,180 @@ def t1_extract(
 
     path = _write_temp(data)
     try:
+        items, oom_notes = _docling_convert(converter, path, policy, device=device)
+    finally:
+        path.unlink(missing_ok=True)
+    doc = _docling_extracted(items, policy)
+    return replace(doc, notes=doc.notes + oom_notes) if oom_notes else doc
+
+
+@dataclass
+class _DoclingItems:
+    """Docling blocks/tables/page sizes, mergeable across page-range chunks.
+
+    A page-range retry converts a sub-range of the same PDF; each chunk's
+    block and table stream is appended in ascending page order, so every page
+    appears exactly once and in document order. A table that spans a chunk
+    boundary is parsed per chunk (the retry path only runs after an OOM, where
+    the alternative is losing the document).
+    """
+
+    blocks: list[TextBlock] = field(default_factory=list)
+    tables: list[Table] = field(default_factory=list)
+    heights: dict[int, float] = field(default_factory=dict)
+    widths: dict[int, float] = field(default_factory=dict)
+
+    def merge(self, other: _DoclingItems) -> None:
+        self.blocks.extend(other.blocks)
+        self.tables.extend(other.tables)
+        self.heights.update(other.heights)
+        self.widths.update(other.widths)
+
+
+@dataclass
+class _OomSplitState:
+    """Bounded, recorded page-range splits for one document's conversion."""
+
+    max_splits: int
+    splits: int = 0
+    #: One short note per split, persisted on the ExtractedDoc (audit trail).
+    notes: list[str] = field(default_factory=list)
+    #: Page ranges that hit the OOM, in attempt order (failure detail).
+    attempted: list[str] = field(default_factory=list)
+
+    def record(self, start: int, end: int, exc: BaseException) -> bool:
+        """Record one OOM; return whether another split is allowed."""
+        self.attempted.append(f"{start}-{end}")
+        if self.splits >= self.max_splits:
+            return False
+        self.splits += 1
+        mid = (start + end) // 2
+        note = (
+            f"docling_oom_split pages={start}-{end} -> {start}-{mid},{mid + 1}-{end}: "
+            f"{_oom_detail(exc)}"
+        )
+        self.notes.append(note)
+        logger.warning("%s", note)
+        return True
+
+
+def _oom_detail(exc: BaseException) -> str:
+    """First line of an OOM message, bounded (never a multi-KB dump)."""
+    first = (str(exc).strip().splitlines() or [type(exc).__name__])[0]
+    return first[:160]
+
+
+def _pdf_page_count(path: Path) -> int | None:
+    """Page count of the PDF container, or ``None`` when it cannot be read.
+
+    Only used to size the OOM retry: a conversion that cannot be split is still
+    attempted once and fails honestly on OOM. pypdfium2 is the same reader the
+    OCR tier rasterises with; a T1-only install without it simply cannot split.
+    """
+    try:
+        import pypdfium2 as pdfium
+    except ImportError:
+        return None
+    try:
+        pdf = pdfium.PdfDocument(str(path))
+    except Exception:  # not a PDF (test fixtures) or a damaged container
+        return None
+    try:
+        return len(pdf)
+    finally:
+        pdf.close()
+
+
+def _docling_oom_split_budget(policy: AcquirePolicy) -> int:
+    """Configured split bound (``acquire.yaml:backends.T1.oom_split_max_splits``)."""
+    raw = getattr(policy.backend("T1"), "oom_split_max_splits", _DEFAULT_OOM_SPLITS)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise AcquisitionFailed(
+            f"{ACQUISITION_FAILED_PREFIX}invalid_docling_oom_split_budget",
+            f"backends.T1.oom_split_max_splits {raw!r} is not an integer",
+        ) from exc
+    if value < 0:
+        raise AcquisitionFailed(
+            f"{ACQUISITION_FAILED_PREFIX}invalid_docling_oom_split_budget",
+            f"backends.T1.oom_split_max_splits must be >= 0, got {value}",
+        )
+    return value
+
+
+def _docling_convert(
+    converter: Any,
+    path: Path,
+    policy: AcquirePolicy,
+    *,
+    device: str | None,
+) -> tuple[_DoclingItems, tuple[str, ...]]:
+    """Convert a PDF with bounded page-range retries on a CUDA OOM.
+
+    Docling exposes ``page_range`` on ``DocumentConverter.convert``; halving the
+    failing range is the only memory lever that reuses the already-loaded
+    pipeline (changing ``images_scale``/batch sizes alters the pipeline options
+    hash and would rebuild/reload the models). Never another device: the
+    converter is pinned to CUDA, and a single page that still OOMs fails with
+    the stable ``acquisition_failed:docling_cuda_oom`` reason.
+    """
+    page_count = _pdf_page_count(path)
+    if page_count is None or page_count < 2:
         try:
             result = converter.convert(str(path))
         except Exception as exc:  # docling raises model/runtime specific errors
             if _is_oom(exc):
                 raise AcquisitionFailed(
                     f"{ACQUISITION_FAILED_PREFIX}docling_cuda_oom",
-                    f"Docling ran out of memory on device {device or 'injected'}: {exc}",
+                    f"Docling ran out of memory on device {device or 'injected'} and the "
+                    f"document cannot be split (page count unavailable): {exc}",
                 ) from exc
             raise TierUnavailable(f"Docling conversion failed: {exc}") from exc
-    finally:
-        path.unlink(missing_ok=True)
-    document = getattr(result, "document", result)
-    return _docling_doc(document, policy)
+        return _docling_items(getattr(result, "document", result)), ()
+
+    state = _OomSplitState(max_splits=_docling_oom_split_budget(policy))
+    items = _docling_convert_split(converter, path, 1, page_count, state, device=device)
+    return items, tuple(state.notes)
+
+
+def _docling_convert_split(
+    converter: Any,
+    path: Path,
+    start: int,
+    end: int,
+    state: _OomSplitState,
+    *,
+    device: str | None,
+) -> _DoclingItems:
+    """Convert ``start..end`` (inclusive), splitting on OOM until the bound."""
+    try:
+        result = converter.convert(str(path), page_range=(start, end))
+    except Exception as exc:
+        if not _is_oom(exc):
+            raise TierUnavailable(f"Docling conversion failed: {exc}") from exc
+        if start == end:
+            raise AcquisitionFailed(
+                f"{ACQUISITION_FAILED_PREFIX}docling_cuda_oom",
+                f"Docling ran out of memory on a single page {start} on device "
+                f"{device or 'injected'} after {state.splits} split(s) "
+                f"(attempted ranges: {', '.join(state.attempted)}); the page does not "
+                f"fit at any work unit. No CPU fallback (invariant 11): {_oom_detail(exc)}",
+            ) from exc
+        if not state.record(start, end, exc):
+            raise AcquisitionFailed(
+                f"{ACQUISITION_FAILED_PREFIX}docling_cuda_oom",
+                f"Docling ran out of memory on pages {start}-{end} on device "
+                f"{device or 'injected'} and the page-range split budget "
+                f"({state.max_splits}) is exhausted (attempted ranges: "
+                f"{', '.join(state.attempted)}). No CPU fallback (invariant 11): "
+                f"{_oom_detail(exc)}",
+            ) from exc
+        mid = (start + end) // 2
+        items = _docling_convert_split(converter, path, start, mid, state, device=device)
+        items.merge(_docling_convert_split(converter, path, mid + 1, end, state, device=device))
+        return items
+    return _docling_items(getattr(result, "document", result))
 
 
 def _docling_converter(factory: Any, artifacts: Path | None, *, device: str) -> Any:
@@ -653,14 +831,16 @@ def _docling_converter(factory: Any, artifacts: Path | None, *, device: str) -> 
     return factory(format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=options)})
 
 
-def _docling_doc(document: Any, policy: AcquirePolicy) -> ExtractedDoc:
+def _docling_items(document: Any) -> _DoclingItems:
+    """Docling document → blocks, tables and page sizes (no canonical text)."""
     pages_meta = getattr(document, "pages", None) or {}
-    heights: dict[int, float] = {}
-    widths: dict[int, float] = {}
+    items = _DoclingItems()
     for page_no, page in pages_meta.items():
         size = getattr(page, "size", None)
-        heights[int(getattr(page, "page_no", page_no))] = float(getattr(size, "height", 0.0) or 0.0)
-        widths[int(getattr(page, "page_no", page_no))] = float(getattr(size, "width", 0.0) or 0.0)
+        number = int(getattr(page, "page_no", page_no))
+        items.heights[number] = float(getattr(size, "height", 0.0) or 0.0)
+        items.widths[number] = float(getattr(size, "width", 0.0) or 0.0)
+    heights = items.heights
 
     blocks: list[TextBlock] = []
     tables: list[Table] = []
@@ -704,7 +884,17 @@ def _docling_doc(document: Any, policy: AcquirePolicy) -> ExtractedDoc:
                             granularity="span",
                         )
                     )
+    items.blocks = blocks
+    items.tables = tables
+    return items
 
+
+def _docling_extracted(items: _DoclingItems, policy: AcquirePolicy) -> ExtractedDoc:
+    """Merged Docling items → one canonical ExtractedDoc."""
+    blocks = items.blocks
+    tables = items.tables
+    heights = items.heights
+    widths = items.widths
     geoms = [
         PageGeometry(
             page_no=page_no,
