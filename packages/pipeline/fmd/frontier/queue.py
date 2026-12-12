@@ -55,7 +55,7 @@ class FrontierRepo(Protocol):
     ) -> FrontierRecord | None:  # pragma: no cover
         ...
 
-    def revive_failed(self, at: datetime) -> int:  # pragma: no cover
+    def revive_failed(self, at: datetime, limit: int | None = None) -> int:  # pragma: no cover
         ...
 
     def count_by_state(self) -> dict[str, int]:  # pragma: no cover
@@ -172,16 +172,22 @@ class InMemoryFrontierRepo:
         self._items[url] = record
         return record
 
-    def revive_failed(self, at: datetime) -> int:
-        revived = 0
-        for url, record in list(self._items.items()):
-            if record.state != "failed" or record.next_allowed_at > at:
-                continue
-            self._items[url] = record.model_copy(
+    def revive_failed(self, at: datetime, limit: int | None = None) -> int:
+        due = sorted(
+            (
+                record
+                for record in self._items.values()
+                if record.state == "failed" and record.next_allowed_at <= at
+            ),
+            key=lambda record: (record.next_allowed_at, record.url),
+        )
+        if limit is not None:
+            due = due[:limit]
+        for record in due:
+            self._items[record.url] = record.model_copy(
                 update={"state": "queued", "updated_at": datetime.now(UTC)}
             )
-            revived += 1
-        return revived
+        return len(due)
 
     def count_by_state(self) -> dict[str, int]:
         counts: dict[str, int] = {}
@@ -455,11 +461,12 @@ class Frontier:
     def counts(self) -> dict[str, int]:
         return self.repo.count_by_state()
 
-    def revive_due(self, at: datetime | None = None) -> int:
+    def revive_due(self, at: datetime | None = None, *, limit: int | None = None) -> int:
         """Return failed rows whose recheck cooldown has elapsed to the queue.
 
         A row that exhausted its attempts keeps its history (attempts, tier) but
         is no longer permanently dead: the same stamped ``next_allowed_at`` that
-        parks it is the clock that revives it. Returns how many woke up.
+        parks it is the clock that revives it. ``limit`` caps how many wake up
+        this run (oldest recheck first) so retries cannot starve new work.
         """
-        return self.repo.revive_failed(at or self.clock.now())
+        return self.repo.revive_failed(at or self.clock.now(), limit)

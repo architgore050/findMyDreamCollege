@@ -51,7 +51,7 @@ gap stays visible instead of inventing an attribution.
 
 | kind | meaning | how to read it |
 |---|---|---|
-| `robots_disallowed` | explicit robots `Disallow` | a real policy block; the institution is off-limits until a human agreement |
+| `robots_disallowed` | robots refusal; read `robots_reason` | `disallowed_by_robots` is a real policy block (off-limits until a human agreement); `unreachable_disallow` means robots.txt itself was unreachable (DNS/TLS/timeout) and deserves a retry, not a permanent block |
 | `http_404` / `http_410` | page gone | the link rotted; rediscover the page or drop the source entry |
 | `http_error` | any other >= 400 | one bad endpoint or a moved path |
 | `dns_failure`, `connect_timeout`, `connection_error`, `tls_error`, … | transport faults (full table: `13-network-robustness.md`) | flaky link or dead host; retry on a better connection |

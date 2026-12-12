@@ -975,3 +975,45 @@ def test_migration_0009_is_registered_and_idempotent(pg_database) -> None:
     # A re-apply is a no-op with the same checksum (never an error).
     versions = run_migrations(pg_database)
     assert versions == []
+
+
+def test_revive_failed_honours_the_per_run_cap(pg_database) -> None:
+    repo = CrawlFrontierRepo(pg_database)
+    now = datetime.now(UTC)
+    domain = f"cap-{_suffix()}.ac.in"
+    urls = [f"https://{domain}/{index}.pdf" for index in range(3)]
+    for url in urls:
+        repo.enqueue(FrontierUpsert(url=url, domain=domain, next_allowed_at=now))
+        repo.set_next_allowed_at(url, now - timedelta(seconds=1))
+        repo.set_state(url, "failed", attempts=5)
+
+    assert repo.revive_failed(now, limit=2) == 2
+    assert sum(1 for url in urls if repo.get(url).state == "queued") == 2
+    assert repo.revive_failed(now, limit=2) == 1
+
+
+def test_robots_policy_persists_through_the_postgres_domain_store(pg_database) -> None:
+    from fmd.fetch.ladder import FetchLadder
+    from fmd.fetch.types import FetchResult
+    from fmd.frontier.state import PostgresDomainStateStore
+
+    class Tier:
+        name = "httpx"
+
+        def fetch(self, request: FetchRequest) -> FetchResult:
+            return FetchResult(
+                url=request.url,
+                final_url=request.url,
+                status=200,
+                body=b"User-agent: *\nDisallow: /private\n",
+            )
+
+    domain = f"robots-{_suffix()}.ac.in"
+    store = PostgresDomainStateStore(pg_database)
+    ladder = FetchLadder(fetchers=[Tier()], domain_state=store)
+
+    assert ladder.robots.decision(f"https://{domain}/public").allowed is True
+
+    row = CrawlFrontierRepo(pg_database).get_politeness(domain)
+    assert row is not None and row.robots is not None
+    assert row.robots["case"] == "policy"

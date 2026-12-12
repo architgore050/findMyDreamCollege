@@ -502,10 +502,13 @@ class InstitutionSiteAdapter(BaseAdapter):
         seed: str,
         *,
         progress_sink: Callable[[str], None] | None = None,
-    ) -> tuple[list[DocumentRef], str | None]:
+    ) -> tuple[list[DocumentRef], str | None, int]:
         """Crawl one seed, reporting counter keys (never fetched content).
 
-        ``progress_sink`` receives a counter key from
+        Returns ``(refs, first_reason, pages_read)``: the reason is the first
+        fetch failure and the page count says whether anything was readable at
+        all, so the caller can never claim "nothing could be read" after a
+        successful page. ``progress_sink`` receives a counter key from
         :data:`_ADAPTER_PROGRESS_KEYS` at each hook; the caller owns the
         cumulative counters and the actual line emission.
         """
@@ -573,8 +576,8 @@ class InstitutionSiteAdapter(BaseAdapter):
         if max_documents:
             refs = self._apply_pdf_first_reserve(refs, max_documents)
         if not fetched_any:
-            return [], first_error or "unreachable"
-        return refs, None
+            return [], first_error or "unreachable", 0
+        return refs, None, pages
 
     def _apply_pdf_first_reserve(
         self, refs: list[DocumentRef], max_documents: int
@@ -643,9 +646,11 @@ class InstitutionSiteAdapter(BaseAdapter):
         refs: list[DocumentRef] = []
         seen: set[str] = set()
         first_reason: str | None = None
+        pages_read = 0
         for seed in seeds:
             bump("adapter.domains")  # domain attempted
-            found, reason = self._crawl(seed, progress_sink=bump)
+            found, reason, pages = self._crawl(seed, progress_sink=bump)
+            pages_read += pages
             if reason is not None and first_reason is None:
                 first_reason = reason
             for ref in found:
@@ -654,6 +659,16 @@ class InstitutionSiteAdapter(BaseAdapter):
                 seen.add(ref.url)
                 refs.append(ref)
         if not refs and first_reason is not None:
-            # Nothing was readable: "no documents" would be a lie.
-            raise SourceUnavailable(first_reason, detail="no institution page could be read")
+            # Say what really happened. A run that read pages on one seed and
+            # failed on another must not claim nothing was readable, and one
+            # that read nothing must not pretend a document filter was the
+            # problem.
+            if pages_read:
+                detail = (
+                    f"{pages_read} institution page(s) were read but no matching "
+                    f"documents; at least one seed was unreadable ({first_reason})"
+                )
+            else:
+                detail = "no institution page could be read"
+            raise SourceUnavailable(first_reason, detail=detail)
         return refs

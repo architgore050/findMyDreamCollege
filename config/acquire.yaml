@@ -506,6 +506,14 @@ web_politeness:
     failed_recheck_days: 7
     # Ceiling on frontier exponential backoff (was unbounded 60·2^n).
     max_frontier_backoff_s: 1800
+    # Cap on failed frontier rows revived per crawl run. A retry is real work,
+    # but an unbounded revival would fill the run with old failures and starve
+    # new discoveries; the rest stay parked for the next run.
+    revive_max_per_run: 25
+    # Share of seen refs already terminal (done/failed) at or above which the
+    # crawl summary records `saturated: true` plus a warning. A vacuous scale
+    # run (--limit consumed by already-done refs) must be visible, not green.
+    saturation_threshold: 0.9
     # Outage breaker. A *global* "the network is down" state must span several
     # distinct registrable domains, not one slow/unreachable host: a single
     # host's connect_timeouts are handled by per-host backoff/quarantine

@@ -155,7 +155,11 @@ class Orchestrator:
                 raise OrchestrationError("crawl requires a database or an injected frontier")
             frontier = Frontier.from_database(database)
         self.frontier = frontier
-        self.fetcher = fetcher if fetcher is not None else FetchLadder(stage="crawl")
+        self.fetcher = (
+            fetcher
+            if fetcher is not None
+            else FetchLadder(stage="crawl", domain_state=self.frontier.domain_state)
+        )
         self.adapter_factory = adapter_factory or (
             lambda source: build_adapter(
                 source,
@@ -345,6 +349,11 @@ class Orchestrator:
         )
         network_abort: NetworkUnavailable | None = None
         try:
+            if not dry_run:
+                # Wake cooled-down failures *before* planning: --limit must count
+                # refs that will actually be attempted, and the revival itself is
+                # capped so retries cannot starve new work.
+                crawler.revive(summary=summary)
             crawler.plan(
                 selected,
                 summary=summary,
@@ -361,7 +370,7 @@ class Orchestrator:
                 },
             )
             if not dry_run:
-                crawler.drain(summary=summary, limit=limit)
+                crawler.drain(summary=summary, limit=limit, revive=False)
                 self._mark_domains_planned(queued, summary)
         except NetworkUnavailable as exc:
             # The outage budget is exhausted with no success. Stop the crawl
@@ -402,6 +411,17 @@ class Orchestrator:
         if not dry_run:
             summary.metadata["frontier"] = self._frontier_counts()
             summary.metadata["roles"] = self._document_roles()
+            # Robots decisions are part of the run record: an explicit Disallow
+            # is a policy block, an unreachable robots.txt is a loss to retry,
+            # and a run that fetched pages while saying "nothing readable" was
+            # the observability bug this block exists to prevent.
+            robots = getattr(self.fetcher, "robots", None)
+            if robots is not None:
+                summary.metadata["robots"] = {
+                    **robots.summary(),
+                    "blocked_domains": list(robots.blocked_domains()),
+                    "unreachable_domains": list(robots.unreachable_domains()),
+                }
         return self._record(summary, dry_run=dry_run)
 
     def _queued_domains(self, selected: Iterable[Any]) -> dict[str, list[Any]]:

@@ -183,6 +183,14 @@ class FetchPolicy:
     #: cooldown it becomes due again (a transient 5xx or a host that recovered).
     failed_recheck_s: float = 7 * 86400.0
     max_frontier_backoff_s: float = 1800.0
+    #: Cap on failed frontier rows revived per crawl run. Retries are real work,
+    #: but an unbounded revival would fill the run with old failures and starve
+    #: new discoveries; the rest stay parked for the next run.
+    revive_max_per_run: int = 25
+    #: Share of seen refs that were already terminal (done/failed) at or above
+    #: which a crawl run is recorded as ``saturated``. A high value means the
+    #: run mostly replayed the frontier: a warning, never a failure.
+    saturation_threshold: float = 0.9
     #: Outage breaker. A *global* "the network is down" state must require
     #: failures across at least ``outage_min_hosts`` distinct registrable
     #: domains within ``outage_window_s`` seconds, not one slow/unreachable
@@ -287,6 +295,14 @@ def fetch_policy_from_mapping(value: Any) -> FetchPolicy:
         outage_min_hosts = max(1, int(outage.get("min_hosts", 2)))
     except (TypeError, ValueError):
         outage_min_hosts = 2
+    try:
+        revive_max = max(0, int(raw.get("revive_max_per_run", 25)))
+    except (TypeError, ValueError):
+        revive_max = 25
+    try:
+        saturation = float(raw.get("saturation_threshold", 0.9))
+    except (TypeError, ValueError):
+        saturation = 0.9
     return FetchPolicy(
         timeouts=default,
         robots_timeouts=robots,
@@ -301,6 +317,8 @@ def fetch_policy_from_mapping(value: Any) -> FetchPolicy:
         not_found_recheck_s=_positive(raw.get("not_found_recheck_days"), 90) * 86400.0,
         failed_recheck_s=_positive(raw.get("failed_recheck_days"), 7) * 86400.0,
         max_frontier_backoff_s=_positive(raw.get("max_frontier_backoff_s"), 1800.0),
+        revive_max_per_run=revive_max,
+        saturation_threshold=min(1.0, max(0.0, saturation)),
         outage_threshold=outage_threshold,
         outage_min_hosts=outage_min_hosts,
         outage_window_s=_positive(outage.get("window_s"), 120.0),

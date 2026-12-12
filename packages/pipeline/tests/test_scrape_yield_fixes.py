@@ -28,8 +28,9 @@ from test_orchestrate_support import (
 from fmd.adapters.institution_site import InstitutionSiteAdapter
 from fmd.adapters.links import is_rejected_url, registry_reject_patterns
 from fmd.discover.base import DocumentRef
+from fmd.fetch.ladder import FetchLadder
 from fmd.fetch.robots import RobotsCache, _robots_url
-from fmd.fetch.types import FetchRequest, FetchResult
+from fmd.fetch.types import FetchRequest, FetchResult, RobotsDecision
 from fmd.frontier.queue import Frontier
 from fmd.frontier.state import InMemoryDomainStateStore
 from fmd.net.policy import (
@@ -62,6 +63,8 @@ def _crawler(
     fetcher: Any,
     *,
     reject_patterns: tuple[str, ...] | None = None,
+    revive_max_per_run: int | None = None,
+    saturation_threshold: float | None = None,
 ) -> Crawler:
     documents = MemoryDocuments()
     return Crawler(
@@ -73,6 +76,8 @@ def _crawler(
         adapter_factory=lambda _source: adapter,
         sources=[FakeSource(id="fixture")],
         url_reject_patterns=reject_patterns,
+        revive_max_per_run=revive_max_per_run,
+        saturation_threshold=saturation_threshold,
     )
 
 
@@ -406,5 +411,225 @@ def test_frontier_exponential_backoff_is_capped_from_registry() -> None:
     assert parked is not None
     assert parked.state == "failed"
     assert parked.next_allowed_at == clock.now() + timedelta(
+        seconds=get_fetch_policy().failed_recheck_s
+    )
+
+
+# --------------------------------------------------------------------------- 4
+# --limit accounting, saturation, revive cap
+
+
+def test_limit_counts_only_refs_that_will_be_attempted() -> None:
+    """Terminal rows are visible no-ops; they must not consume --limit."""
+    clock = FakeClock()
+    frontier = make_frontier(clock=clock)
+    done = [f"https://college.ac.in/done-{index}.pdf" for index in range(3)]
+    for url in done:
+        frontier.enqueue(url)
+        frontier.complete(url)
+    fresh = ["https://college.ac.in/new-1.pdf", "https://college.ac.in/new-2.pdf"]
+    adapter = FakeAdapter([_ref(url) for url in done + fresh])
+    crawler = _crawler(frontier, adapter, FakeFetcher({}))
+    summary = _summary()
+
+    crawler.plan([FakeSource(id="fixture")], summary=summary, limit=2)
+
+    assert summary.counts["already_done"] == 3
+    assert summary.counts["planned"] == 2, "--limit must mean 2 attemptable refs"
+    assert {url for url in done + fresh if frontier.repo.get(url).state == "queued"} == set(fresh)
+    # 3 terminal of 5 seen is below the 0.9 threshold: not saturated.
+    assert "saturated" not in summary.metadata
+
+
+def test_terminal_refs_do_not_starve_a_later_source() -> None:
+    """The evidence bug: an early source's done refs ate the whole budget."""
+    clock = FakeClock()
+    frontier = make_frontier(clock=clock)
+    done_url = "https://first.ac.in/old.pdf"
+    frontier.enqueue(done_url)
+    frontier.complete(done_url)
+    new_url = "https://second.ac.in/new.pdf"
+    adapters = {
+        "first": FakeAdapter([_ref(done_url)]),
+        "second": FakeAdapter([_ref(new_url)]),
+    }
+    documents = MemoryDocuments()
+    crawler = Crawler(
+        frontier=frontier,
+        fetcher=FakeFetcher({}),
+        store=None,
+        documents=documents,
+        snapshots=MemorySnapshots(MemoryExtractions(), documents),
+        adapter_factory=lambda source: adapters[source.id],
+        sources=[FakeSource(id="first"), FakeSource(id="second")],
+    )
+    summary = _summary()
+
+    crawler.plan([FakeSource(id="first"), FakeSource(id="second")], summary=summary, limit=1)
+
+    assert summary.counts["already_done"] == 1
+    assert summary.counts["planned"] == 1
+    assert frontier.repo.get(new_url).state == "queued"
+    assert frontier.repo.get(done_url).state == "done"
+
+
+def test_saturated_scale_run_is_recorded_as_a_warning_not_a_failure() -> None:
+    clock = FakeClock()
+    frontier = make_frontier(clock=clock)
+    done = [f"https://college.ac.in/done-{index}.pdf" for index in range(9)]
+    for url in done:
+        frontier.enqueue(url)
+        frontier.complete(url)
+    fresh = "https://college.ac.in/new.pdf"
+    adapter = FakeAdapter([_ref(url) for url in done] + [_ref(fresh)])
+    crawler = _crawler(frontier, adapter, FakeFetcher({}), saturation_threshold=0.9)
+    summary = _summary()
+
+    crawler.plan([FakeSource(id="fixture")], summary=summary, limit=5)
+
+    assert summary.counts["already_done"] == 9
+    assert summary.counts["planned"] == 1
+    assert summary.metadata["saturated"] is True
+    assert summary.metadata["saturation"] == {
+        "ratio": 0.9,
+        "threshold": 0.9,
+        "already_done": 9,
+        "already_failed": 0,
+        "planned": 1,
+    }
+
+
+def test_revive_due_is_capped_so_retries_do_not_starve_new_work() -> None:
+    clock = FakeClock()
+    frontier = make_frontier(clock=clock)
+    urls = [f"https://college.ac.in/retry-{index}.pdf" for index in range(3)]
+    for url in urls:
+        frontier.enqueue(url)
+        frontier.repo.set_state(url, "failed", attempts=frontier.max_attempts)
+        frontier.repo.set_next_allowed_at(url, clock.now() - timedelta(seconds=1))
+
+    assert frontier.revive_due(limit=2) == 2
+    assert frontier.repo.count_by_state() == {"queued": 2, "failed": 1}
+    assert frontier.revive_due(limit=2) == 1
+    assert frontier.repo.count_by_state() == {"queued": 3}
+
+    # The crawler reads the cap from the registry unless injected.
+    frontier.repo.set_state(urls[0], "failed", attempts=frontier.max_attempts)
+    frontier.repo.set_next_allowed_at(urls[0], clock.now() - timedelta(seconds=1))
+    crawler = _crawler(frontier, FakeAdapter([]), FakeFetcher({}), revive_max_per_run=0)
+    summary = _summary()
+    assert crawler.revive(summary=summary) == 0
+    assert summary.counts.get("revived_failed", 0) == 0
+    assert frontier.repo.get(urls[0]).state == "failed"
+
+
+# --------------------------------------------------------------------------- 5
+# robots observability
+
+
+def test_robots_unreachable_is_distinguished_from_an_explicit_disallow() -> None:
+    frontier = make_frontier()
+    url = "https://college.ac.in/page"
+    frontier.enqueue(url)
+    decision = RobotsDecision(url=url, allowed=False, reason="unreachable_disallow")
+    result = FetchResult(
+        url=url, final_url=url, status=0, error="robots_disallowed", robots=decision
+    )
+    crawler = _crawler(frontier, FakeAdapter([]), FakeFetcher({url: result}))
+    summary = _summary()
+    crawler.plan([FakeSource(id="fixture")], summary=summary)
+
+    crawler._process(frontier.repo.get(url), summary=summary, source_id="fixture")
+
+    assert summary.counts["unreachable_disallow"] == 1
+    assert summary.counts.get("blocked_by_robots", 0) == 0
+    assert summary.outcomes[-1]["reason"] == "unreachable_disallow"
+    assert summary.sources[0]["robots_unreachable"] == 1
+
+    # An explicit Disallow is the site's policy answer, not a loss to retry.
+    blocked_url = "https://college.ac.in/private"
+    frontier.enqueue(blocked_url)
+    blocked = RobotsDecision(url=blocked_url, allowed=False, reason="disallowed_by_robots")
+    blocked_result = FetchResult(
+        url=blocked_url,
+        final_url=blocked_url,
+        status=0,
+        error="robots_disallowed",
+        robots=blocked,
+    )
+    crawler = _crawler(frontier, FakeAdapter([]), FakeFetcher({blocked_url: blocked_result}))
+    summary = _summary()
+    crawler.plan([FakeSource(id="fixture")], summary=summary)
+    crawler._process(frontier.repo.get(blocked_url), summary=summary, source_id="fixture")
+
+    assert summary.counts["blocked_by_robots"] == 1
+    assert summary.counts.get("unreachable_disallow", 0) == 0
+    assert summary.outcomes[-1]["reason"] == "blocked_by_robots"
+    assert summary.sources[0]["robots_blocked"] == 1
+
+
+def test_fetch_ladder_persists_robots_decisions_when_a_domain_store_is_given() -> None:
+    class Tier:
+        name = "httpx"
+
+        def fetch(self, request: FetchRequest) -> FetchResult:
+            return FetchResult(
+                url=request.url,
+                final_url=request.url,
+                status=200,
+                body=b"User-agent: *\nDisallow: /private\n",
+            )
+
+    store = InMemoryDomainStateStore()
+    ladder = FetchLadder(fetchers=[Tier()], domain_state=store)
+
+    assert ladder.robots.store is store
+    assert ladder.robots.decision("https://college.ac.in/public").allowed is True
+    state = store.load("college.ac.in")
+    assert state.robots_json is not None
+    assert state.robots_json["case"] == "policy"
+
+    # A second process sharing the store reuses the persisted policy instead of
+    # re-fetching robots.txt.
+    calls: list[str] = []
+
+    class NoFetch:
+        name = "httpx"
+
+        def fetch(self, request: FetchRequest) -> FetchResult:
+            calls.append(request.url)
+            raise AssertionError("robots.txt must come from the persisted store")
+
+    second = RobotsCache(fetchers=[NoFetch()], user_agent=UA, store=store)
+    assert second.decision("https://college.ac.in/private/page").allowed is False
+    assert calls == []
+
+
+# --------------------------------------------------------------------------- 6
+# timeout counter honesty
+
+
+def test_timeout_at_max_attempts_is_parked_not_deferred() -> None:
+    clock = FakeClock()
+    frontier = make_frontier(clock=clock)
+    url = "https://dhsgsu.ac.in/timeout"
+    frontier.enqueue(url)
+    frontier.repo.set_state(url, "queued", attempts=frontier.max_attempts - 1)
+    timeout = FetchResult(
+        url=url,
+        final_url=url,
+        status=0,
+        error="connect_timeout: simulated dead host",
+    )
+    crawler = _crawler(frontier, FakeAdapter([]), FakeFetcher({url: timeout}))
+    summary = _summary()
+
+    crawler._process(frontier.repo.get(url), summary=summary, source_id="fixture")
+
+    assert summary.counts["parked_timeout"] == 1
+    assert summary.counts.get("timeout_deferred", 0) == 0
+    after = frontier.repo.get(url)
+    assert after is not None and after.state == "failed"
+    assert after.next_allowed_at == clock.now() + timedelta(
         seconds=get_fetch_policy().failed_recheck_s
     )

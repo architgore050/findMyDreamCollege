@@ -264,17 +264,36 @@ stays offline. A deviation from the brief is recorded in doc 05.
 
 `config/acquire.yaml:web_politeness.fetch` is the single source of fetch
 timeouts, retry budgets and frontier cooldowns after the 2026-11-30 yield
-fixes. The crawl stage publishes two extra integer counters (still counted as
+fixes. The crawl stage publishes these extra integer counters (still counted as
 planning bookkeeping, **not** effective work):
 
 * `stale_skipped` — adapter refs dropped by
   `config/sources.yaml:url_reject_patterns` before a frontier row exists;
-* `timeout_deferred` — timed-out refs given the registry `timeout_requeue_s`
-  cooldown instead of the default 60 s exponential retry.
+* `timeout_deferred` — timed-out refs actually requeued with the registry
+  `timeout_requeue_s` cooldown instead of the default 60 s exponential retry;
+* `parked_timeout` — timed-out refs that hit `max_attempts` and were parked for
+  `failed_recheck_days`. They are off the queue, so counting them as
+  `timeout_deferred` claimed a retry that will not happen;
+* `blocked_by_robots` / `unreachable_disallow` — an explicit robots `Disallow`
+  versus a robots.txt that could not be obtained (DNS/TLS/timeout). The source
+  outcome carries `robots_blocked` / `robots_unreachable` and
+  `metadata.robots` records the robots cache's per-URL counts plus the blocked
+  and unreachable domains. An unreachable robots.txt is a loss to retry, not a
+  policy answer.
 
-A 404/410 is now a terminal `expire()` outcome: the frontier row becomes
-`done` with a future `next_allowed_at` and no yield credit, so a later plan
-reports it as `already_done` rather than fresh work. These counters are
-inspectable in the stage summary JSON / `fmd pipeline insights`; no raw URL or
-page content enters the event stream. See doc 18 for the failure taxonomy and
-the documented limitations.
+`--limit N` now counts refs that will actually be attempted: terminal rows
+(`done`, 404-expired, or `failed` in their recheck cooldown) are still
+upserted and reported as `already_done`/`already_failed`, but they no longer
+consume the budget and starve later sources. Failed rows are revived before
+planning, capped by `revive_max_per_run` so retries cannot starve new work.
+When terminal refs are at least `saturation_threshold` of the refs seen, the
+summary records `metadata.saturated: true` with the ratio and a warning is
+logged: a mostly-replayed `--limit` run is visible and cannot be mistaken for a
+scale test (it is still not a failure).
+
+A 404/410 is a terminal `expire()` outcome: the frontier row becomes `done`
+with a future `next_allowed_at` and no yield credit, so a later plan reports it
+as `already_done` rather than fresh work. These counters are inspectable in the
+stage summary JSON / `fmd pipeline insights`; no raw URL or page content enters
+the event stream. See doc 18 for the failure taxonomy and the documented
+limitations.

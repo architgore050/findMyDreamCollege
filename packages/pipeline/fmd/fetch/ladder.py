@@ -43,6 +43,7 @@ from fmd.fetch.types import (
     TierUnavailable,
     UnsupportedReplay,
 )
+from fmd.frontier.state import DomainStateStore
 from fmd.net.policy import (
     NetworkFault,
     NetworkGuard,
@@ -363,6 +364,7 @@ class FetchLadder:
         sleeper: Callable[[float], None] | None = None,
         guard: NetworkGuard | None = None,
         stage: str | None = None,
+        domain_state: DomainStateStore | None = None,
     ) -> None:
         self.fetchers = list(fetchers) if fetchers is not None else default_fetchers()
         self.clock = clock or SystemClock()
@@ -379,7 +381,13 @@ class FetchLadder:
         # robots.txt uses the same truthful UA and the same tier ladder, so a
         # 403 (UA/appearance block) escalates instead of being read as a
         # `Disallow: /` policy. Sharing the instances keeps one client pool.
-        self.robots = robots or RobotsCache(clock=self.clock, fetchers=self.fetchers)
+        # The persisted domain store (Postgres in a real crawl) backs the
+        # robots cache, so a restart does not re-fetch every robots.txt and
+        # robots decisions are auditable in ``domain_politeness``. Without one
+        # (tests, standalone fetches) it keeps an in-process store.
+        self.robots = robots or RobotsCache(
+            clock=self.clock, fetchers=self.fetchers, store=domain_state
+        )
         # Recorded on every scrape-failure log entry so `fmd failures` can
         # attribute losses to the pipeline stage that asked for the URL.
         self.stage = stage

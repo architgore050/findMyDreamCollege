@@ -49,6 +49,7 @@ from fmd.fetch.dedupe import (
     text_sha256,
 )
 from fmd.fetch.politeness import registrable_domain
+from fmd.fetch.robots import CASE_UNREACHABLE_DISALLOW
 from fmd.fetch.types import FetchRequest, FetchResult, TierUnavailable, http_date
 from fmd.frontier.queue import Frontier
 from fmd.net.policy import (
@@ -189,6 +190,8 @@ class Crawler:
         sources: Iterable[Any] | None = None,
         progress_sink: Callable[[str], None] | None = None,
         url_reject_patterns: Iterable[str] | None = None,
+        revive_max_per_run: int | None = None,
+        saturation_threshold: float | None = None,
     ) -> None:
         self.frontier = frontier
         self.fetcher = fetcher
@@ -202,6 +205,9 @@ class Crawler:
         self.max_source_failures = max_source_failures
         self.progress_sink = progress_sink
         self._reject_patterns = None if url_reject_patterns is None else tuple(url_reject_patterns)
+        # None ⇒ the registry's web_politeness.fetch values (config-driven).
+        self.revive_max_per_run = revive_max_per_run
+        self.saturation_threshold = saturation_threshold
         # sha256 -> (url, document_id); identities are scoped per source so a
         # mirrored listing on another host cannot suppress a real page.
         self._seen_sha: dict[str, tuple[str, int]] = {}
@@ -304,31 +310,50 @@ class Crawler:
                 summary.bump("stale_skipped", len(stale))
             unique = self._with_family_hints(unique)
             unique = self._with_entity_hints(unique, entity_hints or {})
-            if remaining is not None:
-                unique = unique[:remaining]
-            outcome["planned"] = len(unique)
-            summary.bump("planned", len(unique))
-            enqueued_refs: list[Any] = []
-            for ref in unique:
-                if dry_run:
+            if dry_run:
+                # Nothing is written, so there is no frontier state to consult:
+                # the dry run shows what the adapter offered, bounded by the
+                # budget exactly as before.
+                if remaining is not None:
+                    unique = unique[:remaining]
+                outcome["planned"] = len(unique)
+                summary.bump("planned", len(unique))
+                for ref in unique:
                     summary.planned_urls.append(ref.url)
                     self._emit_progress(summary, event="planned")
-                    continue
+                summary.sources.append(outcome)
+                if remaining is not None:
+                    remaining -= len(unique)
+                continue
+
+            # --limit N means N refs that will actually be attempted. A terminal
+            # row (done, 404-expired, or failed in its recheck cooldown) is a
+            # no-op re-crawl: it stays visible in the counts, but it must not
+            # consume the budget or every later source is never planned.
+            fresh_refs: list[Any] = []
+            terminal_refs: list[Any] = []
+            for ref in unique:
                 existing = self.frontier.repo.get(ref.url)
-                if existing is not None and getattr(existing, "state", None) in {
-                    "done",
-                    "failed",
-                }:
-                    # Idempotent upsert: a terminal row (including a 404
-                    # expired below, or a failed row in its recheck cooldown)
-                    # keeps its state AND its future re-check stamp, so
-                    # re-discovery cannot revive it early. The count makes the
-                    # no-op re-crawl visible, not fresh work.
-                    summary.bump(
-                        "already_done"
-                        if getattr(existing, "state", None) == "done"
-                        else "already_failed"
-                    )
+                state = getattr(existing, "state", None) if existing is not None else None
+                if state in {"done", "failed"}:
+                    summary.bump("already_done" if state == "done" else "already_failed")
+                    terminal_refs.append(ref)
+                else:
+                    fresh_refs.append(ref)
+            if remaining is not None:
+                fresh_refs = fresh_refs[:remaining]
+            outcome["planned"] = len(fresh_refs)
+            outcome["already_terminal"] = len(terminal_refs)
+            summary.bump("planned", len(fresh_refs))
+            enqueued_refs: list[Any] = []
+            # The terminal upsert is still idempotent (state and future recheck
+            # stamp survive re-discovery) but buys no budget.
+            for ref in terminal_refs:
+                self.frontier.repo.enqueue(frontier_upsert(ref, source_id=source_id))
+                enqueued_refs.append(ref)
+                outcome["enqueued"] += 1
+                summary.bump("enqueued")
+            for ref in fresh_refs:
                 self.frontier.repo.enqueue(frontier_upsert(ref, source_id=source_id))
                 enqueued_refs.append(ref)
                 outcome["enqueued"] += 1
@@ -348,7 +373,47 @@ class Crawler:
                 ]
             summary.sources.append(outcome)
             if remaining is not None:
-                remaining -= len(unique)
+                remaining -= len(fresh_refs)
+        self._note_saturation(summary)
+
+    def _note_saturation(self, summary: RunSummary) -> None:
+        """Make a vacuous scale run visible: a warning, never a failure.
+
+        The ratio is terminal refs over every ref the adapters offered. A high
+        value means ``--limit`` mostly replayed the frontier instead of
+        exercising current code, so the run cannot be counted as a scale test.
+        """
+        already_done = summary.counts.get("already_done", 0)
+        already_failed = summary.counts.get("already_failed", 0)
+        terminal = already_done + already_failed
+        planned = summary.counts.get("planned", 0)
+        seen = terminal + planned
+        if seen == 0:
+            return
+        threshold = (
+            self.saturation_threshold
+            if self.saturation_threshold is not None
+            else get_fetch_policy().saturation_threshold
+        )
+        ratio = terminal / seen
+        if ratio < threshold:
+            return
+        summary.metadata["saturated"] = True
+        summary.metadata["saturation"] = {
+            "ratio": round(ratio, 3),
+            "threshold": threshold,
+            "already_done": already_done,
+            "already_failed": already_failed,
+            "planned": planned,
+        }
+        logger.warning(
+            "crawl saturated: %d of %d seen refs were already terminal (%.0f%% >= %.0f%%); "
+            "--limit bought little or no fresh work",
+            terminal,
+            seen,
+            ratio * 100.0,
+            threshold * 100.0,
+        )
 
     def _with_family_hints(self, refs: list[Any]) -> list[Any]:
         """Carry the discovery anchor's family signal through the frontier.
@@ -402,13 +467,31 @@ class Crawler:
         return refs
 
     # --------------------------------------------------------------------- drain
-    def drain(self, *, summary: RunSummary, limit: int | None = None) -> None:
-        # Failed rows are parked with a recheck stamp, not buried: wake the ones
-        # whose cooldown elapsed before claiming work this run.
-        revived = self.frontier.revive_due()
+    def revive(self, *, summary: RunSummary) -> int:
+        """Wake failed rows whose recheck cooldown elapsed, capped per run.
+
+        Called before planning so ``--limit`` accounting sees the real state
+        (a revived row is fresh work again). The cap is registry-driven: an
+        unbounded revival would let old failures fill the run and starve new
+        discoveries.
+        """
+        limit = (
+            self.revive_max_per_run
+            if self.revive_max_per_run is not None
+            else get_fetch_policy().revive_max_per_run
+        )
+        revived = self.frontier.revive_due(limit=limit)
         if revived:
             summary.bump("revived_failed", revived)
-            logger.info("revived %d failed frontier row(s) after cooldown", revived)
+            logger.info("revived %d failed frontier row(s) after cooldown (cap %s)", revived, limit)
+        return revived
+
+    def drain(self, *, summary: RunSummary, limit: int | None = None, revive: bool = True) -> None:
+        # Failed rows are parked with a recheck stamp, not buried: wake the ones
+        # whose cooldown elapsed before claiming work this run. The orchestration
+        # path already revived before planning and passes revive=False.
+        if revive:
+            self.revive(summary=summary)
         processed = 0
         while limit is None or processed < limit:
             due = self.frontier.repo.list_due(utc(), 25)
@@ -491,21 +574,43 @@ class Crawler:
 
         reason = result.error or f"http_{result.status}"
         if result.status == 0 and reason == "robots_disallowed":
+            # An explicit robots Disallow is a policy block (invariant 9); an
+            # unreachable robots.txt (DNS/TLS/timeout) is an abstention. They
+            # must not share one reason: the first is the site saying no, the
+            # second is us failing to read it.
+            unreachable = getattr(result.robots, "reason", None) == CASE_UNREACHABLE_DISALLOW
+            robots_reason = "unreachable_disallow" if unreachable else "blocked_by_robots"
             summary.bump("abstained")
-            summary.outcomes.append({"url": record.url, "outcome": "abstained", "reason": reason})
+            summary.bump(robots_reason)
+            entry: dict[str, Any] = {
+                "url": record.url,
+                "outcome": "abstained",
+                "reason": robots_reason,
+            }
+            if source_id:
+                entry["source_id"] = source_id
+            summary.outcomes.append(entry)
+            self._note_robots_source(summary, source_id, unreachable=unreachable)
             self.frontier.fail(record.url)
             return
         # A timed-out ref gets a registry-sized cooldown so a single long run
         # cannot re-queue it every 60 s and spend ~40 s on each retry.
-        retry_after = None
-        if error_fault_kind(result.error) in TIMEOUT_FAULT_KINDS:
-            retry_after = get_fetch_policy().timeout_requeue_s
-            summary.bump("timeout_deferred")
-        self.frontier.fail(
+        is_timeout = error_fault_kind(result.error) in TIMEOUT_FAULT_KINDS
+        retry_after = get_fetch_policy().timeout_requeue_s if is_timeout else None
+        updated = self.frontier.fail(
             record.url,
             blocked=result.blocked or result.quarantined,
             retry_after=retry_after,
         )
+        if is_timeout:
+            # Only an actual requeue is "deferred"; a row parked for
+            # failed_recheck_days is off the queue and must not be counted as if
+            # the next run would retry it in 30 minutes.
+            state = getattr(updated, "state", None)
+            if state == "failed":
+                summary.bump("parked_timeout")
+            elif state == "queued":
+                summary.bump("timeout_deferred")
         summary.bump("failed")
         summary.outcomes.append({"url": record.url, "outcome": "failed", "reason": reason})
         summary.fail("crawl.fetch", reason, url=record.url, source_id=source_id or None)
@@ -570,6 +675,21 @@ class Crawler:
             body=dict(body) if isinstance(body, dict) else None,
             headers=headers,
         )
+
+    def _note_robots_source(
+        self, summary: RunSummary, source_id: str, *, unreachable: bool
+    ) -> None:
+        """Attribute a robots abstention to its source outcome.
+
+        ``robots_blocked`` (explicit Disallow) and ``robots_unreachable``
+        (DNS/TLS/timeout) are different losses; one shared counter hides which
+        one a run is paying for.
+        """
+        key = "robots_unreachable" if unreachable else "robots_blocked"
+        for outcome in summary.sources:
+            if outcome.get("source_id") == source_id:
+                outcome[key] = outcome.get(key, 0) + 1
+                return
 
     def _note_source_failure(self, source_id: str) -> None:
         if not source_id:

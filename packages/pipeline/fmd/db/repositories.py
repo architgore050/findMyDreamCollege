@@ -4363,16 +4363,34 @@ class CrawlFrontierRepo:
             ).fetchone()
         return FrontierRecord.model_validate(row) if row else None
 
-    def revive_failed(self, at: datetime) -> int:
-        """Requeue failed rows whose stamped recheck time has elapsed."""
+    def revive_failed(self, at: datetime, limit: int | None = None) -> int:
+        """Requeue failed rows whose stamped recheck time has elapsed.
+
+        ``limit`` caps how many rows wake up (oldest recheck first): retries are
+        real work, but an unbounded revival would starve new discoveries.
+        """
         with self.db.connection() as conn:
-            cursor = conn.execute(
-                """
-                UPDATE crawl_frontier SET state = 'queued', updated_at = now()
-                WHERE state = 'failed' AND next_allowed_at <= %s
-                """,
-                (at,),
-            )
+            if limit is None:
+                cursor = conn.execute(
+                    """
+                    UPDATE crawl_frontier SET state = 'queued', updated_at = now()
+                    WHERE state = 'failed' AND next_allowed_at <= %s
+                    """,
+                    (at,),
+                )
+            else:
+                cursor = conn.execute(
+                    """
+                    UPDATE crawl_frontier SET state = 'queued', updated_at = now()
+                    WHERE url IN (
+                        SELECT url FROM crawl_frontier
+                        WHERE state = 'failed' AND next_allowed_at <= %s
+                        ORDER BY next_allowed_at ASC, url ASC
+                        LIMIT %s
+                    )
+                    """,
+                    (at, limit),
+                )
             return int(cursor.rowcount or 0)
 
     def count_by_state(self) -> dict[str, int]:

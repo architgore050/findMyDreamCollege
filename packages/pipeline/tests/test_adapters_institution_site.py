@@ -129,6 +129,26 @@ def test_unreachable_domain_abstains(registry) -> None:
     with pytest.raises(SourceUnavailable) as excinfo:
         list(InstitutionSiteAdapter(source, ladder=ladder).fetch(domains=[SEED]))
     assert excinfo.value.reason == "unreachable"
+    assert "no institution page could be read" in str(excinfo.value)
+
+
+def test_mixed_readable_and_unreadable_seeds_report_pages_were_read(registry) -> None:
+    """One readable seed + one dead seed is not 'no page could be read'."""
+    source = registry.sources.by_id("institution_sites")
+    ladder = FakeLadder(
+        {
+            SEED: ok_result(SEED, "<html><body>Nothing published yet</body></html>"),
+            DEMO_SEED: failed_result(DEMO_SEED, status=0, error="timeout"),
+        }
+    )
+    with pytest.raises(SourceUnavailable) as excinfo:
+        list(InstitutionSiteAdapter(source, ladder=ladder).fetch(domains=[SEED, DEMO_SEED]))
+
+    assert excinfo.value.reason == "unreachable"
+    detail = str(excinfo.value)
+    assert "institution page(s) were read" in detail
+    assert "no matching documents" in detail
+    assert "no institution page could be read" not in detail
 
 
 def test_no_domain_abstains_without_fetching(registry) -> None:
