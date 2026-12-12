@@ -24,6 +24,7 @@ class FeeStructure(FamilyDocument):
             period_source=None,
             value_pattern=_FEE_PERIOD_PATTERN,
             context=True,
+            value_neutral=True,
         ),
         "tuition_amount": FieldSpec(
             "fee.tuition",

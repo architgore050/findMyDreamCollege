@@ -468,8 +468,17 @@ class DocumentPlanner:
                     rules=self.rules,
                     recurring_min=self.thresholds.recurring_min,
                 )
-                target_name = next(iter(self.rules.scope.institution_families), None)
-                target = next((item for item in ranked if item.family == target_name), None)
+                # The best-scoring institution-scoped family, not the first
+                # declared one: placement and accreditation both describe the
+                # institution, and the document's own text decides between them.
+                target = next(
+                    (
+                        item
+                        for item in ranked
+                        if item.family in self.rules.scope.institution_families
+                    ),
+                    None,
+                )
                 if target is not None and target.score > 0:
                     signals["scope_gate"] = "institution_report"
                     if family is not None:

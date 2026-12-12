@@ -324,6 +324,22 @@ def test_document_kind_is_tagged_from_the_file_name() -> None:
         )
         == "annual_report"
     )
+    # A NIRF data sheet whose name says placement is tagged by its table shape,
+    # not as a generic ranking submission; a plain NIRF file stays "nirf".
+    assert (
+        document_kind_from_structure(
+            url="https://college.ac.in/files/NIRF-2018_Placement-and-higher-studies.pdf",
+            content_type="application/pdf",
+        )
+        == "nirf_placement_data"
+    )
+    assert (
+        document_kind_from_structure(
+            url="https://college.ac.in/files/NIRF-2024.pdf",
+            content_type="application/pdf",
+        )
+        == "nirf"
+    )
     # A page is not a document and an administrative shape is vetoed.
     assert document_kind_from_structure(url="https://college.ac.in/naac-certificate/") is None
     assert (

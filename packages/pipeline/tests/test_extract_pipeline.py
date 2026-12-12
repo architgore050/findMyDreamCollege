@@ -164,7 +164,7 @@ def test_mock_pipeline_persists_validated_claims_from_recorded_fixture(
     extraction = extractions.rows[0]
     assert extraction.snapshot_id == 1
     assert extraction.tool == "fmd.extract"
-    assert extraction.prompt_version == "placement_report@v6"
+    assert extraction.prompt_version == "placement_report@v7"
     assert extraction.model == registry.models.profiles["bulk_extract"].model
     assert extraction.structure["tier"] == "T0"
     assert extraction.structure["family"] == "placement_report"
@@ -1122,12 +1122,17 @@ def test_call_time_prompt_guard_splits_before_the_request_overflows(
     # text): the call-time guard must still hold the served context, and the
     # bounded split recovery must handle what it flags.
     monkeypatch.setattr(extract_pipeline, "_prompt_overhead_tokens", lambda *args, **kwargs: None)
-    # The served context must still leave room for the real prompt plus two
-    # split levels: a longer prompt (v6 adds the denominator contract) shrinks
-    # the body budget, so the test context is sized to exercise recovery, not
-    # to pin a prompt size.
+    # The served context must still leave room for the real prompt plus the
+    # split levels: a longer prompt (v7 adds the shared-header contract) shrinks
+    # the body budget, so recovery gets one more bounded split level instead of
+    # pinning a prompt size.
+    served_context = 10000
     models = _chunk_models(
-        registry, context_tokens=10000, output_tokens=200, prompt_headroom_tokens=100
+        registry,
+        context_tokens=served_context,
+        output_tokens=200,
+        prompt_headroom_tokens=100,
+        max_window_splits=3,
     )
     router = ChunkedScriptedRouter(models, payload_for=_marker_payload)
     pipeline, _snapshots, _extractions, _claims, _store = _chunk_pipeline(tmp_path, text, router)
@@ -1140,7 +1145,7 @@ def test_call_time_prompt_guard_splits_before_the_request_overflows(
     parent = chunking["windows"][0]
     assert parent["status"] == "split"
     assert parent["reason"] == "context_exceeded"
-    assert parent["prompt_tokens"] + 200 > 10000  # the guard fired before the call
+    assert parent["prompt_tokens"] + 200 > served_context  # the guard fired before the call
     child_rows = [row for row in chunking["windows"] if row["index"] in parent["children"]]
     assert len(child_rows) == 2
     # The prompt overhead is fixed per call and a split only halves the body,
@@ -1151,7 +1156,7 @@ def test_call_time_prompt_guard_splits_before_the_request_overflows(
     assert not any(row["status"] == "failed" for row in chunking["windows"])
     for row in chunking["windows"]:
         if row["status"] in {"ok", "completed_prior_run"}:
-            assert row["prompt_tokens"] + 200 <= 10000
+            assert row["prompt_tokens"] + 200 <= served_context
     assert chunking["truncated"] is False
     assert chunking["uncovered_ranges"] == []
 

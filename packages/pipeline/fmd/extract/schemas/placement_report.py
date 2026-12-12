@@ -37,7 +37,9 @@ class PlacementReport(FamilyDocument):
             is_rate=True,
             denominator_field="eligible_count",
         ),
-        "salary_period": FieldSpec("placement.salary_period", unit_kind="text", context=True),
+        "salary_period": FieldSpec(
+            "placement.salary_period", unit_kind="text", context=True, value_neutral=True
+        ),
         "median_salary": FieldSpec(
             "salary.median",
             unit_required=True,

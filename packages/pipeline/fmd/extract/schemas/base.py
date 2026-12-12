@@ -116,7 +116,10 @@ class FieldSpec:
     row/column label locating it), and a measured wrong-field shape must never
     appear. They are deterministic backstops for the prompt, not a second
     prompt: a quote that fails them is rejected at extraction instead of
-    travelling to the verifier.
+    travelling to the verifier. ``value_neutral`` marks a field whose value is
+    the same at every occurrence of the quote (a document-level period sibling
+    such as ``salary_period``): an ambiguous quote is then resolved by the scope
+    ladder and recorded as ``value_neutral`` instead of rejected.
     """
 
     predicate: str
@@ -132,6 +135,7 @@ class FieldSpec:
     aggregate: bool = False
     quote_requires: str | None = None
     quote_rejects: tuple[str, ...] = ()
+    value_neutral: bool = False
 
 
 class FamilyDocument(BaseModel):

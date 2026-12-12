@@ -74,7 +74,7 @@ def test_every_family_keeps_v1_v2_and_tabular_families_add_their_next_version() 
         "curriculum": "v5",
         "exam_notification": "v5",
         "fee_structure": "v6",
-        "placement_report": "v6",
+        "placement_report": "v7",
         "seat_matrix": "v8",
     }
     for family in FAMILIES:
@@ -304,6 +304,7 @@ ABSTAIN_TEMPLATE_PROMPTS = (
     ("exam_notification", "v5"),
     ("fee_structure", "v6"),
     ("placement_report", "v6"),
+    ("placement_report", "v7"),
     ("seat_matrix", "v8"),
 )
 
@@ -364,6 +365,27 @@ def test_placement_v6_asks_for_a_clear_eligible_denominator() -> None:
         assert " ".join(marker.split()).lower() in flattened
 
 
+def test_placement_v7_forbids_joining_header_fragments_to_values() -> None:
+    """The measured loss: a quote like 'Rs. 300000' is never printed anywhere."""
+    prompt = load_prompt("placement_report", "v7")
+    flattened = " ".join(prompt.text.split()).lower()
+    for marker in (
+        "the joined string is not printed anywhere",
+        "quote only the value cell exactly as printed",
+        "do not prepend `rs.`, `inr`, `lpa`",
+        "put the column header or caption in `context`",
+        "`(lpa)` is lakhs per annum",
+        "capture the printed period phrase in `salary_period` even when it repeats",
+        "a salary column is a salary even when no eligible/placed count is printed",
+    ):
+        assert " ".join(marker.split()).lower() in flattened, (
+            f"placement_report@v7 is missing the shared-header statement {marker!r}"
+        )
+    # The v6 denominator contract survives the bump.
+    for marker in PLACEMENT_DENOMINATOR_MARKERS:
+        assert " ".join(marker.split()).lower() in flattened
+
+
 def test_v2_prompts_still_load_for_the_row_scoped_families() -> None:
     prompt = load_prompt("seat_matrix", "v2")
     assert prompt.ref == "seat_matrix@v2"
@@ -381,7 +403,7 @@ def test_prompts_are_files_not_inline_strings() -> None:
     prompt = load_prompt("placement_report")
     assert prompt.path.parent.name == "placement_report"
     assert prompt.path.parent.parent == PROMPTS_DIR
-    assert prompt.sha256 == load_prompt("placement_report", "v6").sha256
+    assert prompt.sha256 == load_prompt("placement_report", "v7").sha256
 
 
 def test_unknown_prompt_version_fails_with_available_versions() -> None:

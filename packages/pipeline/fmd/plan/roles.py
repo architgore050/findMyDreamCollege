@@ -155,6 +155,14 @@ DEFAULT_DOCUMENT_KIND_PATTERNS: dict[str, tuple[str, ...]] = {
     "annual_report": (r"annual[-_ ]?report",),
     "aqar": (r"(?<![a-z])aqar",),
     "ssr": (r"(?<![a-z])ssr",),
+    # A NIRF data sheet whose file name names placement/higher-studies is a
+    # placement table, not a ranking submission: the kind tells the extractor
+    # which fields it can carry. Most-specific first: this row precedes "nirf".
+    "nirf_placement_data": (
+        r"nirf.*placement",
+        r"placement.*nirf",
+        r"nirf.*higher[-_ ]?studies",
+    ),
     "nirf": (r"(?<![a-z])nirf",),
     "iqac": (r"(?<![a-z])iqac",),
 }

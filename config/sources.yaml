@@ -777,6 +777,9 @@ sources:
       # `{placeholder}` values are supplied at runtime; leads only, never evidence.
       query_templates:
         - "{institution} placement report"
+        - "{institution} BSc MLT placement report"
+        - "{institution} BSc MLT syllabus"
+        - "{institution} MLT internship regulation"
         - "{institution} BSc MLT"
         - "{institution} seat matrix"
     notes: Query templates only; results are leads, never evidence.
