@@ -62,7 +62,7 @@ def test_parse_hospitals_falls_back_to_markers_without_html(adapter) -> None:
 
 def test_parse_listing_emits_bounded_post_page_refs(adapter) -> None:
     refs = adapter.parse_listing(fixture_text(NABH_JSON))
-    assert len(refs) == 50  # max_pages from the registry, not 866
+    assert len(refs) == 866  # the whole directory: max_pages exceeds total_pages
     first = refs[0]
     # The URL repeats the safe parameters so a method-blind GET is not HTTP 400.
     assert first.url.startswith(f"{AJAX}?")
@@ -71,8 +71,8 @@ def test_parse_listing_emits_bounded_post_page_refs(adapter) -> None:
     # page is read only from the POST body, never the query string.
     assert first.metadata["request_body"] == {"action": "get_hospitals", "page": 1}
     assert first.metadata["request_headers"]["Referer"].endswith("/find-a-healthcare-organisation/")
-    assert refs[-1].metadata["request_body"][adapter.param("page_param")] == 50
-    assert refs[-1].metadata["page"] == 50
+    assert refs[-1].metadata["request_body"][adapter.param("page_param")] == 866
+    assert refs[-1].metadata["page"] == 866
 
 
 def test_parse_listing_keeps_registry_state_when_supplied(adapter) -> None:
@@ -109,7 +109,7 @@ def test_fetch_without_configured_states_sweeps_once(adapter, monkeypatch) -> No
     monkeypatch.setattr(adapter, "_post_json", fake_post)
     refs = list(adapter.fetch())
     assert posts == [{"action": "get_hospitals", "page": 1}]
-    assert len(refs) == 50
+    assert len(refs) == 866  # every advertised page, bounded by total_pages
 
 
 def test_http_400_surfaces_the_body_loudly(adapter, monkeypatch) -> None:

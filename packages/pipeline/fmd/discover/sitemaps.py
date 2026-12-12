@@ -18,8 +18,14 @@ from fmd.discover.base import DocumentRef, dedupe_refs
 logger = logging.getLogger(__name__)
 
 Fetcher = Callable[[str], bytes | str | None]
-MAX_SITEMAPS_PER_DOMAIN = 25
-MAX_URLS_PER_DOMAIN = 2_000
+# A WordPress/Joomla sitemap index splits posts, pages and media into dozens of
+# children; 25 stopped before the evidence pages were reached. 100 is still a
+# hard bound on expansion, and every child is fetched through the injected
+# fetcher so robots and per-domain politeness apply unchanged.
+MAX_SITEMAPS_PER_DOMAIN = 100
+# 2,000 URLs truncated large university sitemaps. A URL is a cheap in-memory
+# ref, not a fetch: the cap bounds memory, not politeness.
+MAX_URLS_PER_DOMAIN = 20_000
 MAX_DEPTH = 2
 
 

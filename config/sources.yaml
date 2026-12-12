@@ -247,7 +247,10 @@ sources:
     params:
       # One generic adapter, per-domain discovery mode (spec §4.1.4). A seed
       # without a verified entry is skipped with a reason, never guessed at.
-      max_pages: 5
+      # A health-science university's college list is often several nav hops
+      # deep; 5 pages only covered the homepage. 50 stays bounded while every
+      # fetch still goes through robots + the per-domain rate limit.
+      max_pages: 50
       college_pattern: '(?i)college|institut'
       pdf_href_pattern: '(?i)\.pdf($|\?)'
       document_text_pattern: '(?i)college|affiliat|syllabus|seat|course|prospectus'
@@ -368,7 +371,12 @@ sources:
       action_hospitals: get_hospitals
       state_param: selectState
       page_param: page
-      max_pages: 50
+      # The directory has ~866 pages today. A 50-page cap kept 1.2k of 21,637
+      # hospitals and silently truncated the rest. The bound now exceeds the
+      # advertised total, so min(total_pages, max_pages) is the whole directory;
+      # pagination still runs at one page per 2 s for >100 KB pages under the
+      # normal per-domain politeness.
+      max_pages: 1000
       # Verified 2026-11-16: `selectState` is accepted and ignored -- a
       # state-filtered POST returns the same 21,637 global results. Do not
       # sweep states until the server honours the filter. Registry-supplied
@@ -790,11 +798,14 @@ sources:
       # The crawl is bounded and stays on one registrable domain per seed.
       domains: []
       max_depth: 2
-      # Bulk-ramp first pass (2026-11-17): small, polite, reversible. A domain
-      # gets a cover page plus its highest-ranked links; evidence PDFs are the
-      # scarce budget. Raise only after a run's yield is reviewed.
-      max_pages_per_domain: 20
-      max_documents_per_domain: 3
+      # Bulk-ramp pass (2026-11-17) was deliberately tiny (20 pages / 3 PDFs).
+      # The 2026-12 review of the 50-domain run showed the caps, not the sites,
+      # were the binding constraint: evidence sits past the first nav ring and
+      # most domains publish more than 3 useful PDFs. 50 pages / 10 PDFs keeps
+      # a hard per-domain bound (robots + per-domain rate limits unchanged)
+      # while giving the evidence reserve enough room to actually fill.
+      max_pages_per_domain: 50
+      max_documents_per_domain: 10
       yield_check_after: 25
       min_yield_percent: 2
       document_extensions: [.pdf]
@@ -892,9 +903,12 @@ sources:
       pdf_first_reserve_percent: 50
       # Evidence targeting: how many inventory-discovered domains one run may
       # crawl, and how they are ranked. `naac_bonus` only applies when an
-      # accreditation claim already names the domain.
+      # accreditation claim already names the domain. 200 domains/run: the
+      # inventory holds >1,300 recognised universities and 50/run left most
+      # domains untouched for months. Per-domain politeness is what bounds the
+      # load, not this fan-out.
       targeting:
-        max_domains_per_run: 50
+        max_domains_per_run: 200
         base: 0
         known_website_bonus: 15
         naac_bonus: 25
@@ -904,18 +918,19 @@ sources:
           state: 20
           private: 5
       # Dedupe policy: text fingerprint, computed over *extracted document
-      # text*. `simhash` here fingerprints a bounded text sample (first
-      # `text_max_pages` pages, `text_max_chars` characters) taken through the
-      # T0 pdftext path; it never hashes raw PDF container bytes. Exact sha256
+      # text*. `simhash` here fingerprints extracted text taken through the T0
+      # pdftext path; it never hashes raw PDF container bytes. Exact sha256
       # still runs first and catches byte-identical mirrors; identical extracted
-      # text under different bytes is caught by its own text hash. If extraction
-      # fails (scan, encrypted/broken PDF) the fetch degrades to exact-only and
-      # the document is stored (audit 2026-11-18; migration 0007 records basis).
+      # text under different bytes is caught by its own text hash. A PDF is
+      # fingerprinted over its COMPLETE extracted text and only dropped when
+      # that text is identical: a bounded sample can collapse two editions of
+      # one template that share their first pages and differ later. If
+      # extraction fails (scan, encrypted/broken PDF) the fetch degrades to
+      # exact-only and the document is stored (audit 2026-11-18; migration 0007
+      # records basis).
       dedupe:
         mode: simhash
         simhash_threshold: 3
-        text_max_pages: 3
-        text_max_chars: 20000
       # Programme materialisation (migration 0006). Predicate names, the
       # credential rules, recognition vocabulary and the name-alias table are
       # data: the stage in fmd/orchestrate/ingest.py contains no programme

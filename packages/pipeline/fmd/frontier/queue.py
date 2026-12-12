@@ -55,6 +55,9 @@ class FrontierRepo(Protocol):
     ) -> FrontierRecord | None:  # pragma: no cover
         ...
 
+    def revive_failed(self, at: datetime) -> int:  # pragma: no cover
+        ...
+
     def count_by_state(self) -> dict[str, int]:  # pragma: no cover
         ...
 
@@ -101,10 +104,12 @@ class InMemoryFrontierRepo:
             ):
                 method = "POST"
             # A terminal row's expiry stamp must survive a re-discovery:
-            # GREATEST for done, LEAST for live rows (earliest discovery wins).
+            # GREATEST for done/failed, LEAST for live rows (earliest discovery
+            # wins). A failed row keeps its recheck cooldown instead of being
+            # revived by the next discovery of the same URL.
             schedule = (
                 max(existing.next_allowed_at, next_allowed)
-                if existing.state == "done"
+                if existing.state in {"done", "failed"}
                 else min(existing.next_allowed_at, next_allowed)
             )
             record = existing.model_copy(
@@ -112,7 +117,7 @@ class InMemoryFrontierRepo:
                     "domain": item.domain,
                     "priority": item.priority,
                     "next_allowed_at": schedule,
-                    "state": "done" if existing.state == "done" else item.state,
+                    "state": existing.state if existing.state in {"done", "failed"} else item.state,
                     "http_method": method,
                     "http_body": item.http_body
                     if item.http_body is not None
@@ -166,6 +171,17 @@ class InMemoryFrontierRepo:
         )
         self._items[url] = record
         return record
+
+    def revive_failed(self, at: datetime) -> int:
+        revived = 0
+        for url, record in list(self._items.items()):
+            if record.state != "failed" or record.next_allowed_at > at:
+                continue
+            self._items[url] = record.model_copy(
+                update={"state": "queued", "updated_at": datetime.now(UTC)}
+            )
+            revived += 1
+        return revived
 
     def count_by_state(self) -> dict[str, int]:
         counts: dict[str, int] = {}
@@ -396,9 +412,7 @@ class Frontier:
             seconds=get_fetch_policy().not_found_recheck_s
         )
         self.repo.set_next_allowed_at(url, when)
-        return self.repo.set_state(
-            url, "done", tier_used=tier, attempts=record.attempts + 1
-        )
+        return self.repo.set_state(url, "done", tier_used=tier, attempts=record.attempts + 1)
 
     def fail(
         self,
@@ -414,6 +428,13 @@ class Frontier:
         if blocked:
             return self.repo.set_state(url, "quarantined", attempts=attempts)
         if attempts >= self.max_attempts:
+            # Parked, not buried: stamp the recheck time exactly like the 404
+            # `expire` path. `revive_due` turns the row back into `queued` once
+            # the cooldown passes, so a transient outage does not kill a URL.
+            self.repo.set_next_allowed_at(
+                url,
+                self.clock.now() + timedelta(seconds=get_fetch_policy().failed_recheck_s),
+            )
             return self.repo.set_state(url, "failed", attempts=attempts)
         if retry_after is not None:
             # A caller-supplied wait (server Retry-After or a timeout cooldown)
@@ -433,3 +454,12 @@ class Frontier:
 
     def counts(self) -> dict[str, int]:
         return self.repo.count_by_state()
+
+    def revive_due(self, at: datetime | None = None) -> int:
+        """Return failed rows whose recheck cooldown has elapsed to the queue.
+
+        A row that exhausted its attempts keeps its history (attempts, tier) but
+        is no longer permanently dead: the same stamped ``next_allowed_at`` that
+        parks it is the clock that revives it. Returns how many woke up.
+        """
+        return self.repo.revive_failed(at or self.clock.now())

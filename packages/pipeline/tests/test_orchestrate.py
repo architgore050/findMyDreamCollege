@@ -129,9 +129,7 @@ class FakeInstitutionDomains:
 def _domain_row(domain: str, entity_id: int) -> Any:
     from types import SimpleNamespace
 
-    return SimpleNamespace(
-        domain=domain, seed_url=f"https://{domain}/", entity_id=entity_id
-    )
+    return SimpleNamespace(domain=domain, seed_url=f"https://{domain}/", entity_id=entity_id)
 
 
 def test_crawl_plans_queued_domain_source_before_limit_is_consumed(tmp_path, registry) -> None:
@@ -201,9 +199,7 @@ def test_crawl_marks_only_the_queued_domains_that_were_planned(tmp_path, registr
     summary = harness.orchestrator.crawl(limit=1)
 
     assert summary.counts["enqueued"] == 1
-    assert [outcome.get("domains") for outcome in summary.sources] == [
-        ["https://alpha.ac.in/"]
-    ]
+    assert [outcome.get("domains") for outcome in summary.sources] == [["https://alpha.ac.in/"]]
     assert domains.states == {"alpha.ac.in": "planned", "beta.ac.in": "queued"}
 
 
@@ -253,6 +249,27 @@ def test_crawl_happy_path_stores_snapshot_and_document(tmp_path, registry) -> No
     assert recorded["stage"] == "crawl"
     assert recorded["counts"]["stored"] == 1
     assert json.loads(summary.as_json())["run_id"] == summary.run_id
+
+
+def test_crawl_records_the_effective_user_agent(tmp_path, registry, caplog, monkeypatch) -> None:
+    """The run log must show the exact identity presented to every host."""
+    import logging
+
+    monkeypatch.delenv("FMD_USER_AGENT", raising=False)
+    monkeypatch.setenv("FMD_CONTACT_EMAIL", "crawler@example.invalid")
+    source = FakeSource(id="fixture")
+    harness = Harness(
+        tmp_path,
+        registry,
+        sources=[source],
+        adapters={source.id: FakeAdapter([])},
+    )
+
+    with caplog.at_level(logging.INFO, logger="fmd.orchestrate.crawl"):
+        harness.orchestrator.crawl(limit=5)
+
+    assert "crawl user-agent: findMyDreamCollege/" in caplog.text
+    assert "crawler@example.invalid" in caplog.text
 
 
 def test_recrawl_already_done_is_reported_as_zero_effective_work(tmp_path, registry) -> None:
@@ -671,9 +688,7 @@ def test_crawl_dry_run_plans_urls_and_writes_nothing(tmp_path, registry) -> None
     assert list(harness.store.objects.glob("*")) == []
 
 
-def test_crawl_emits_cumulative_progress_for_planned_and_drained_refs(
-    tmp_path, registry
-) -> None:
+def test_crawl_emits_cumulative_progress_for_planned_and_drained_refs(tmp_path, registry) -> None:
     from fmd.orchestrate.pipeline_progress import parse_progress_line
 
     urls = [f"https://college.ac.in/{index}.txt" for index in range(2)]

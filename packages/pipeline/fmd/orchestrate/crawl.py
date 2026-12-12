@@ -42,7 +42,7 @@ from fmd.fetch.dedupe import (
     effective_mode,
     hamming,
     is_pdf_payload,
-    pdf_text_sample,
+    pdf_text,
     row_identities,
     simhash64,
     similarity,
@@ -63,6 +63,7 @@ from fmd.plan import persist_plan
 from fmd.plan.planner import declared_family
 from fmd.plan.roles import RoleConfigError, role_for
 from fmd.plan.rules import DEFAULT_RULES, detect_family
+from fmd.settings import get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -200,15 +201,15 @@ class Crawler:
         self.sources_by_id = {str(getattr(source, "id", "")): source for source in sources or ()}
         self.max_source_failures = max_source_failures
         self.progress_sink = progress_sink
-        self._reject_patterns = (
-            None if url_reject_patterns is None else tuple(url_reject_patterns)
-        )
+        self._reject_patterns = None if url_reject_patterns is None else tuple(url_reject_patterns)
         # sha256 -> (url, document_id); identities are scoped per source so a
         # mirrored listing on another host cannot suppress a real page.
         self._seen_sha: dict[str, tuple[str, int]] = {}
-        # text-sha256 -> (url, document_id): identical extracted text under a
-        # different byte representation (recompressed/mirrored PDF).
-        self._seen_text_sha: dict[str, tuple[str, int]] = {}
+        # (payload_kind, text-sha256) -> (url, document_id): identical extracted
+        # text under a different byte representation (recompressed/mirrored
+        # PDF). Scoped by kind so a PDF's full text is never compared with an
+        # HTML page's decoded text.
+        self._seen_text_sha: dict[tuple[str, str], tuple[str, int]] = {}
         self._fingerprints: list[tuple[int, str, int, str]] = []
         self._identities: dict[str, set[str]] = {}
         self._identity_owner: dict[str, tuple[str, int, str]] = {}
@@ -255,6 +256,10 @@ class Crawler:
         domains: dict[str, list[str]] | None = None,
         entity_hints: dict[str, int] | None = None,
     ) -> None:
+        # Record the exact identity presented to every host this run. The UA is
+        # built from FMD_CONTACT_EMAIL (or an explicit FMD_USER_AGENT override);
+        # logging it makes a politeness audit possible from the run log alone.
+        logger.info("crawl user-agent: %s", get_settings().user_agent)
         remaining = limit
         for source in sources:
             if remaining is not None and remaining <= 0:
@@ -310,12 +315,20 @@ class Crawler:
                     self._emit_progress(summary, event="planned")
                     continue
                 existing = self.frontier.repo.get(ref.url)
-                if existing is not None and getattr(existing, "state", None) == "done":
+                if existing is not None and getattr(existing, "state", None) in {
+                    "done",
+                    "failed",
+                }:
                     # Idempotent upsert: a terminal row (including a 404
-                    # expired below) keeps its state AND its future re-check
-                    # stamp, so re-discovery cannot revive the dead URL. The
-                    # count makes the no-op re-crawl visible, not fresh work.
-                    summary.bump("already_done")
+                    # expired below, or a failed row in its recheck cooldown)
+                    # keeps its state AND its future re-check stamp, so
+                    # re-discovery cannot revive it early. The count makes the
+                    # no-op re-crawl visible, not fresh work.
+                    summary.bump(
+                        "already_done"
+                        if getattr(existing, "state", None) == "done"
+                        else "already_failed"
+                    )
                 self.frontier.repo.enqueue(frontier_upsert(ref, source_id=source_id))
                 enqueued_refs.append(ref)
                 outcome["enqueued"] += 1
@@ -390,6 +403,12 @@ class Crawler:
 
     # --------------------------------------------------------------------- drain
     def drain(self, *, summary: RunSummary, limit: int | None = None) -> None:
+        # Failed rows are parked with a recheck stamp, not buried: wake the ones
+        # whose cooldown elapsed before claiming work this run.
+        revived = self.frontier.revive_due()
+        if revived:
+            summary.bump("revived_failed", revived)
+            logger.info("revived %d failed frontier row(s) after cooldown", revived)
         processed = 0
         while limit is None or processed < limit:
             due = self.frontier.repo.list_due(utc(), 25)
@@ -650,6 +669,7 @@ class Crawler:
             self._remember(
                 sha=sha,
                 text_sha=decision["text_sha256"],
+                payload_kind=decision["payload_kind"],
                 url=record.url,
                 document_id=document.id,
                 fingerprint=decision["fingerprint"],
@@ -691,29 +711,28 @@ class Crawler:
         identities so two pages of one listing stay distinct.
 
         A PDF is never fingerprinted from ``result.text``: that is the container
-        bytes decoded as UTF-8. Its fingerprint is a bounded extracted-text
-        sample. If that sample is unavailable the decision degrades to exact
+        bytes decoded as UTF-8. Its fingerprint is the *complete* extracted
+        text. If extraction is unavailable the decision degrades to exact
         sha256 (``basis='raw_bytes'``) and the document is stored. A PDF is only
-        dropped on *identical* extracted text: two editions of one template are
-        a few tokens apart and must both survive.
+        dropped on *identical* full extracted text: two editions of one
+        template share their first pages and differ later, so a bounded sample
+        must never authorise the drop.
         """
         settings: DedupeSettings = dedupe_settings(self.sources_by_id.get(source_id))
         payload_kind = "pdf" if is_pdf_payload(content_type, result.body) else "text"
         text: str
         text_digest: str | None
         if payload_kind == "pdf":
-            sample = pdf_text_sample(
-                result.body,
-                max_pages=settings.pdf_text_max_pages,
-                max_chars=settings.pdf_text_max_chars,
-            )
-            if sample is None:
+            # Complete extracted text, never a bounded sample: a PDF may only be
+            # dropped when its whole text is identical to a stored document's.
+            full_text = pdf_text(result.body)
+            if full_text is None:
                 text = ""
                 text_digest = None
                 text_extraction = "unavailable"
             else:
-                text = sample
-                text_digest = text_sha256(sample)
+                text = full_text
+                text_digest = text_sha256(full_text)
                 text_extraction = "extracted"
         else:
             text = result.text
@@ -780,9 +799,11 @@ class Crawler:
             return decision
 
         # Same text under different bytes: a recompressed or mirrored PDF. Only
-        # meaningful when the mode actually uses text.
+        # meaningful when the mode actually uses text. The digest is scoped by
+        # payload kind: a PDF's full extracted text and an HTML page's decoded
+        # text are different bases and must never be compared as equal.
         if mode == "simhash" and text_digest is not None:
-            text_owner = self._seen_text_sha.get(text_digest)
+            text_owner = self._seen_text_sha.get((payload_kind, text_digest))
             if text_owner is not None:
                 decision.update(
                     {
@@ -864,6 +885,7 @@ class Crawler:
         *,
         sha: str,
         text_sha: str | None,
+        payload_kind: str,
         url: str,
         document_id: int,
         fingerprint: int | None,
@@ -873,7 +895,7 @@ class Crawler:
         """Record what a stored snapshot represents, for future comparisons."""
         self._seen_sha.setdefault(sha, (url, document_id))
         if text_sha is not None:
-            self._seen_text_sha.setdefault(text_sha, (url, document_id))
+            self._seen_text_sha.setdefault((payload_kind, text_sha), (url, document_id))
         if fingerprint is not None:
             self._fingerprints.append((fingerprint, url, document_id, source_id))
         if identities:

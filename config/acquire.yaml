@@ -488,6 +488,9 @@ web_politeness:
     timeout_requeue_s: 1800
     # A 404/410 row is terminal; this cooldown is the stamped re-check time.
     not_found_recheck_days: 90
+    # A row that exhausted its attempts is parked for this cooldown, then due
+    # again: a transient 5xx or a recovered host must not be buried forever.
+    failed_recheck_days: 7
     # Ceiling on frontier exponential backoff (was unbounded 60·2^n).
     max_frontier_backoff_s: 1800
     # Outage breaker. A *global* "the network is down" state must span several

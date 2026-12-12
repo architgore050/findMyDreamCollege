@@ -1753,9 +1753,16 @@ registry data and belongs in the run ledger with the numbers it produced.
 
 | key | value | meaning |
 |---|---|---|
-| `max_pages_per_domain` | `20` | navigation pages fetched per institution domain |
-| `max_documents_per_domain` | `3` | evidence PDFs kept per domain |
-| `targeting.max_domains_per_run` | `50` | inventory-discovered domains planned in one ingest |
+| `max_pages_per_domain` | `50` | navigation pages fetched per institution domain |
+| `max_documents_per_domain` | `10` | evidence PDFs kept per domain |
+| `targeting.max_domains_per_run` | `200` | inventory-discovered domains planned in one ingest |
+
+Raised 2026-12 from `20` / `3` / `50`: a review of the 50-domain run showed the
+caps, not the sites, were the binding constraint (evidence sits past the first
+navigation ring; most domains publish more than three useful PDFs; 50 domains
+per run left most of the >1,300-university inventory untouched for months).
+The bounds are still hard per-domain limits and robots + per-domain rate limits
+are unchanged.
 
 The per-run document cap is the CLI argument, not config: `fmd crawl --limit 300`.
 Politeness stays at the registry/env defaults (`FMD_DEFAULT_RPS=1` per
