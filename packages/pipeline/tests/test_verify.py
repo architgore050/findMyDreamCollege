@@ -191,6 +191,93 @@ def test_claim_view_carries_row_context_from_the_qualifier() -> None:
     assert "value" not in payload and "value_cell" not in payload
 
 
+def test_claim_view_prefers_the_rows_institution_over_a_stale_context() -> None:
+    """The verifier judges one row: a conflicting context anchor is never sent.
+
+    The extraction can carry both the institution its row belongs to and a raw
+    context anchor that names a neighbouring block (or a column header). The
+    payload must send the institution, so the verdict's note can only quote the
+    college the span belongs to.
+    """
+    claim = {
+        "id": 9,
+        "predicate": "seats.total",
+        "quote": "Total\n195",
+        "char_start": 100,
+        "char_end": 108,
+        "value": 195,
+        "qualifier": {
+            "context_quote": CHENGALPATTU,
+            "context_char_start": 10,
+            "context_char_end": 10 + len(CHENGALPATTU),
+            "institution": STANLEY,
+            "institution_source": "row_group",
+            "institution_char_start": 7,
+            "institution_char_end": 7 + len(STANLEY),
+            "row": {"row_label": "Total", "column_header": "Intake"},
+        },
+    }
+    view = ClaimView.from_claim(claim)
+    assert view.institution == STANLEY
+    assert view.institution_span == (7, 7 + len(STANLEY))
+
+    payload = field_payload(view)
+    assert payload["context"] == STANLEY
+    assert CHENGALPATTU not in json.dumps(payload)
+
+
+def test_verifier_call_sends_the_rows_institution_as_context() -> None:
+    """The call payload is the note's only source of a row identifier.
+
+    Both colleges print in the window, but only the institution the span's row
+    belongs to may appear as the field's context: otherwise a verdict can name
+    the college next door.
+    """
+    router = ScriptedRouter(lambda keys, _repair, _call: dict.fromkeys(keys, "supported"))
+    verifier = Verifier(router, policy=_policy())
+    text = f"{CHENGALPATTU}\nX\n{STANLEY}\nTotal\n195\n"
+    start = text.index("Total")
+    view = ClaimView(
+        key="k1",
+        predicate="seats.total",
+        quote="Total\n195",
+        char_start=start,
+        char_end=start + len("Total\n195"),
+        context=CHENGALPATTU,
+        institution=STANLEY,
+        institution_span=(text.index(STANLEY), text.index(STANLEY) + len(STANLEY)),
+    )
+
+    verifier.verify_claims([view], text=text)
+
+    user = router.calls[0]["user"]
+    assert f'"context": "{STANLEY}"' in user
+    assert f'"context": "{CHENGALPATTU}"' not in user
+
+
+def test_seed_span_covers_the_institution_heading() -> None:
+    filler = "filler " * 30
+    text = f"{CHENGALPATTU}\n{filler}\n{STANLEY}\n{filler}\nTotal\n195\n"
+    start = text.index("Total")
+    stanley_start = text.index(STANLEY)
+    view = ClaimView(
+        key="k1",
+        predicate="seats.total",
+        quote="Total\n195",
+        char_start=start,
+        char_end=start + len("Total\n195"),
+        context=CHENGALPATTU,
+        institution=STANLEY,
+        institution_span=(stanley_start, stanley_start + len(STANLEY)),
+    )
+
+    lo, hi, window = bounded_window(text, *seed_span(view, chars=400), chars=400)
+
+    assert lo <= start and hi >= start + len("Total\n195")
+    assert STANLEY in window
+    assert CHENGALPATTU not in window
+
+
 def test_field_payload_omits_absent_row_context() -> None:
     view = ClaimView("k1", "placement.rate", "80%", 0, 3)
     payload = field_payload(view)

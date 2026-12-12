@@ -24,7 +24,9 @@ class SeatMatrix(FamilyDocument):
         "intake_year": FieldSpec("seats.intake_year", context=True),
         "programme_name": FieldSpec("seats.programme_name", unit_kind="text", context=True),
         "intake": FieldSpec("seats.intake", unit_required=True, unit_kind="count"),
-        "aggregate_seats": FieldSpec("seats.total", unit_required=True, unit_kind="count"),
+        "aggregate_seats": FieldSpec(
+            "seats.total", unit_required=True, unit_kind="count", aggregate=True
+        ),
         "admitted": FieldSpec("seats.admitted", unit_required=True, unit_kind="count"),
         "duration_months": FieldSpec("seats.duration_months", unit_kind="months"),
         "government_quota": FieldSpec(

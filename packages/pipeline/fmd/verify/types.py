@@ -40,6 +40,12 @@ class ClaimView:
     field payload so a page-scoped quote is judged with that fact on the table,
     not treated as a bare suspicious quote, and the scope span widens the
     source window like a row span does.
+
+    Institution attribution: when the extractor identified the institution the
+    resolved table row belongs to, ``qualifier.institution`` carries its printed
+    name (with ``institution_char_start``/``institution_char_end``). It is the
+    one row identifier the payload sends as ``context``: a raw context anchor
+    can name a header or a neighbouring block, the institution cannot.
     """
 
     key: str
@@ -52,8 +58,10 @@ class ClaimView:
     context: str | None = None
     row_label: str | None = None
     column_header: str | None = None
+    institution: str | None = None
     context_span: tuple[int, int] | None = None
     row_span: tuple[int, int] | None = None
+    institution_span: tuple[int, int] | None = None
     resolution_scope: str | None = None
     scope_page: int | None = None
     scope_span: tuple[int, int] | None = None
@@ -89,8 +97,10 @@ class ClaimView:
             context=_text_or_none(qualifier.get("context_quote")),
             row_label=_text_or_none(row.get("row_label")),
             column_header=_text_or_none(row.get("column_header")),
+            institution=_text_or_none(qualifier.get("institution")),
             context_span=context_span,
             row_span=row_span,
+            institution_span=_span_of(qualifier, "institution_char_start", "institution_char_end"),
             resolution_scope=_text_or_none(qualifier.get("resolution_scope")),
             scope_page=(
                 int(scope_page)

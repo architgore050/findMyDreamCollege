@@ -165,7 +165,7 @@ def seed_span(view: ClaimView, *, chars: int) -> tuple[int, int]:
     only its position is lost).
     """
     start, end = view.char_start, view.char_end
-    for span in (view.context_span, view.row_span, view.scope_span):
+    for span in (view.institution_span, view.context_span, view.row_span, view.scope_span):
         if span is None:
             continue
         lo, hi = span
@@ -224,8 +224,12 @@ def field_payload(view: ClaimView) -> dict[str, Any]:
     }
     if view.description:
         payload["description"] = view.description
-    if view.context:
-        payload["context"] = view.context
+    # The row's institution is the one row identifier the verifier may reason
+    # about: a raw context anchor can name a header or a neighbouring block, so
+    # it is sent only when no institution was attributed.
+    context = view.institution or view.context
+    if context:
+        payload["context"] = context
     if view.row_label:
         payload["row_label"] = view.row_label
     if view.column_header:

@@ -101,6 +101,7 @@ from typing import Any, Literal
 import yaml
 
 from fmd.db.repositories import ClaimCreate
+from fmd.er.config import DEFAULT_LEXICON
 from fmd.extract.schemas.base import ExtractedField, FamilyDocument, FieldSpec, JsonScalar
 
 logger = logging.getLogger(__name__)
@@ -120,6 +121,7 @@ RejectionReason = Literal[
     "missing_period",
     "out_of_band",
     "guard_violation",
+    "institution_ambiguous",
 ]
 
 OutcomeKind = Literal["resolved", "ambiguous", "unresolved", "rejected", "abstained"]
@@ -1105,6 +1107,170 @@ def locate_row(
         match_span,
         0,
     )
+
+
+# --------------------------------------------------------------------------- institution
+
+
+@dataclass(frozen=True)
+class InstitutionIdentity:
+    """The institution one table row belongs to, and how the name was found.
+
+    ``source`` is ``context_row`` when the extractor's context anchor named the
+    institution the quote was resolved under, ``row_group`` when the name was
+    read from the institution column of the row's group (the matrix prints the
+    institution once and leaves its continuation rows blank).
+    """
+
+    name: str
+    source: Literal["context_row", "row_group"]
+    span: tuple[int, int] | None = None
+
+
+#: Generic institution words from the ER lexicon (never a name list).
+_INSTITUTION_MARKERS: tuple[str, ...] = tuple(
+    phrase.casefold() for phrase in DEFAULT_LEXICON.legal_phrases if phrase.strip()
+)
+
+
+def _looks_like_institution(value: str | None) -> bool:
+    text = _cell_norm(value).casefold()
+    return bool(text) and any(marker in text for marker in _INSTITUTION_MARKERS)
+
+
+def _institution_columns(table: Any) -> list[int]:
+    """Columns whose header cell names an institution (e.g. "Name of the Institution")."""
+    rows = _rows_of(table)
+    columns: list[int] = []
+    for row_index in sorted(_header_rows(table)):
+        if row_index >= len(rows):
+            continue
+        for col_index, cell in enumerate(rows[row_index]):
+            if _looks_like_institution(cell) and col_index not in columns:
+                columns.append(col_index)
+    return columns
+
+
+def _table_institution_names(tables: list[Any], table_index: int) -> set[str]:
+    """Distinct institutions governing one table's data rows (header rows excluded).
+
+    Each row is attributed to the nearest printed institution above it, so a
+    second institution-like column (an affiliated university beside the
+    college) does not turn one institution into two.
+    """
+    rows = _rows_of(tables[table_index])
+    headers = _header_rows(tables[table_index])
+    names: set[str] = set()
+    for row_index in range(len(rows)):
+        if row_index in headers:
+            continue
+        name = _row_group_institution(tables, table_index, row_index)
+        if name:
+            names.add(name)
+    return names
+
+
+def _document_is_multi_institution(tables: list[Any]) -> bool:
+    """True when the document's tables print more than one institution.
+
+    One table may hold every college (the TN matrix) or each page may hold one
+    college; both are multi-institution documents, and an unattributed aggregate
+    in either cannot be published as the document entity's.
+    """
+    distinct: list[str] = []
+    for table_index in range(len(tables)):
+        for name in sorted(_table_institution_names(tables, table_index)):
+            if not any(_same_institution(name, seen) for seen in distinct):
+                distinct.append(name)
+                if len(distinct) > 1:
+                    return True
+    return False
+
+
+def _row_group_institution(tables: list[Any], table_index: int, row_index: int) -> str | None:
+    """The institution governing ``row_index``: nearest printed cell above it.
+
+    A matrix prints the institution once at the head of its row group and leaves
+    the column blank on continuation rows (a ``Total`` row included), so the
+    nearest non-empty cell in an institution column is that row's institution.
+    Header cells are never institution names. Two columns that disagree leave
+    the row unattributed (``None``) instead of guessing.
+    """
+    rows = _rows_of(tables[table_index])
+    headers = _header_rows(tables[table_index])
+    best: tuple[int, int, str] | None = None  # (distance, -column, name)
+    for col_index in _institution_columns(tables[table_index]):
+        for candidate in range(row_index, -1, -1):
+            if candidate in headers or candidate >= len(rows):
+                continue
+            cell = rows[candidate][col_index] if col_index < len(rows[candidate]) else ""
+            if not _cell_norm(cell):
+                continue
+            key = (row_index - candidate, -col_index, cell.strip())
+            if best is None or key[:2] < best[:2]:
+                best = key
+            break
+    return best[2] if best is not None else None
+
+
+def _names_a_header(tables: list[Any], context: str) -> bool:
+    wanted = _cell_norm(context)
+    if not wanted:
+        return False
+    for table in tables:
+        rows = _rows_of(table)
+        for row_index in _header_rows(table):
+            if row_index < len(rows) and any(
+                _cell_norm(cell) == wanted for cell in rows[row_index]
+            ):
+                return True
+    return False
+
+
+def _same_institution(left: str, right: str) -> bool:
+    first, second = _cell_norm(left).casefold(), _cell_norm(right).casefold()
+    if not first or not second:
+        return False
+    return first == second or first in second or second in first
+
+
+def _institution_span(text: str, name: str, before: int | None) -> tuple[int, int] | None:
+    """The printed occurrence of ``name`` nearest before the value span."""
+    hits = _occurrences(text, name)
+    if not hits:
+        return None
+    if before is None:
+        return hits[0]
+    preceding = [hit for hit in hits if hit[1] <= before]
+    return preceding[-1] if preceding else hits[0]
+
+
+def _institution_identity(
+    text: str, tables: list[Any], resolution: SpanResolution
+) -> InstitutionIdentity | None:
+    """Which institution the resolved row belongs to, if the table says.
+
+    The row wins over the model's context: a context anchor can be a column
+    header or a nearby block, but the row the value was resolved in is the
+    authority. The context is used only when it names an institution, is not a
+    header, and does not contradict the row.
+    """
+    row = resolution.row
+    from_row = (
+        _row_group_institution(tables, row.table_index, row.row_index) if row is not None else None
+    )
+    context = (resolution.context_quote or "").strip()
+    if (
+        context
+        and _looks_like_institution(context)
+        and not _names_a_header(tables, context)
+        and (from_row is None or _same_institution(context, from_row))
+    ):
+        return InstitutionIdentity(context, "context_row", resolution.context_span)
+    if from_row:
+        before = resolution.match.start if resolution.match is not None else None
+        return InstitutionIdentity(from_row, "row_group", _institution_span(text, from_row, before))
+    return None
 
 
 def _resolve_in_block(
@@ -2478,6 +2644,8 @@ class _ResolvedField:
     confidence: float
     derived: DerivedValue | None = None
     rejection: Rejection | None = None
+    #: The institution the resolved table row belongs to (multi-college matrices).
+    institution: InstitutionIdentity | None = None
 
     @property
     def quote(self) -> str | None:
@@ -2643,9 +2811,14 @@ def validate_document(
     """Turn quote-first guided JSON into validated ``ClaimCreate`` rows.
 
     ``tables`` are the acquisition table objects for this document (``rows``,
-    ``page``, ``cells``, ``column_header_uncertain``). They are used only to
-    turn an ambiguous quote plus its row ``context`` into one location, and to
-    refuse a value whose column header is uncertain.
+    ``page``, ``cells``, ``column_header_uncertain``). They are used to
+    turn an ambiguous quote plus its row ``context`` into one location, to
+    refuse a value whose column header is uncertain, and to attribute a claim
+    to the institution its table row belongs to: a multi-college matrix prints
+    many institutions under one document entity, so the row's institution is
+    recorded on the claim and a document-scoped aggregate whose row institution
+    cannot be identified is refused rather than published as the document
+    entity's.
 
     ``pages`` are the document's page spans (``PageSpan``-like) and ``sections``
     the section bounds (``SectionGeometry``-like). W8 prefers the outline tree
@@ -2794,6 +2967,31 @@ def validate_document(
                     "the numeric cell's column header association is uncertain "
                     f"(acquisition flag); row context {resolution.context_quote!r} "
                     "is not a safe attribution"
+                ),
+                quote=resolution.match.quote if resolution.match else extracted.quote,
+            )
+        if entry.rejection is None and tables:
+            institution = _institution_identity(text, tables, entry.resolution)
+            if institution is not None:
+                entry.institution = institution
+        if (
+            entry.rejection is None
+            and spec.aggregate
+            and tables
+            and entry.institution is None
+            and _document_is_multi_institution(tables)
+        ):
+            # A document-scoped total resolved inside a matrix of many
+            # institutions cannot be attached to the document's entity: that is
+            # the wrong institution for every row but one. Refuse it instead.
+            entry.rejection = Rejection(
+                field=name,
+                predicate=spec.predicate,
+                reason="institution_ambiguous",
+                detail=(
+                    "the aggregate resolved inside a multi-institution table but the "
+                    "row's institution cannot be identified; refusing it rather than "
+                    "attributing it to the document entity"
                 ),
                 quote=resolution.match.quote if resolution.match else extracted.quote,
             )
@@ -3178,6 +3376,16 @@ def _build_claim(  # noqa: PLR0913 - explicit gates are clearer than a bag of st
         qualifier["row"] = entry.resolution.row.as_dict()
     if entry.resolution.row_span is not None:
         qualifier["row_char_start"], qualifier["row_char_end"] = entry.resolution.row_span
+    if entry.institution is not None:
+        # Row-level institution attribution: a multi-college matrix prints many
+        # institutions under one document entity, so the claim records the
+        # institution its row belongs to (and never the document title).
+        qualifier["institution"] = entry.institution.name
+        qualifier["institution_source"] = entry.institution.source
+        if entry.institution.span is not None:
+            qualifier["institution_char_start"], qualifier["institution_char_end"] = (
+                entry.institution.span
+            )
     value_text = _value_span_text(entry)
     if value_text and value_text != match.quote:
         qualifier["value_quote"] = value_text
