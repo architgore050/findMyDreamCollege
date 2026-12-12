@@ -11,6 +11,7 @@ from fmd.store import (
     SnapshotDirNotWritable,
     SnapshotNotFound,
     SnapshotStore,
+    resolve_snapshot_path,
 )
 
 
@@ -64,6 +65,51 @@ def test_path_for_rejects_non_sha256(tmp_path: Path) -> None:
     store = SnapshotStore(tmp_path)
     with pytest.raises(ValueError):
         store.path_for("../../etc/passwd")
+
+
+def test_legacy_absolute_bytes_path_is_rerooted(tmp_path: Path) -> None:
+    """A /data/... row from another host resolves under the configured root."""
+    store = SnapshotStore(tmp_path)
+    digest = store.put(b"legacy evidence")
+    legacy = f"/data/snapshots/objects/{digest[:2]}/{digest}"
+
+    assert resolve_snapshot_path(legacy, root=tmp_path) == store.path_for(digest)
+    assert store.resolve_path(legacy, digest) == store.path_for(digest)
+
+
+def test_existing_absolute_bytes_path_is_used_as_stored(tmp_path: Path) -> None:
+    store = SnapshotStore(tmp_path)
+    digest = store.put(b"evidence")
+    existing = store.path_for(digest)
+
+    assert resolve_snapshot_path(existing, root=tmp_path / "other-root") == existing
+
+
+def test_relative_bytes_path_resolves_under_the_root(tmp_path: Path) -> None:
+    store = SnapshotStore(tmp_path)
+    digest = store.put(b"relative evidence")
+
+    resolved = resolve_snapshot_path(f"objects/{digest[:2]}/{digest}", root=tmp_path)
+
+    assert resolved == store.path_for(digest)
+
+
+def test_legacy_path_without_objects_tail_uses_the_row_sha256(tmp_path: Path) -> None:
+    store = SnapshotStore(tmp_path)
+    digest = store.put(b"sha evidence")
+    legacy = f"/data/snapshots/blobs/{digest}"
+
+    assert resolve_snapshot_path(legacy, root=tmp_path, sha256=digest) == store.path_for(digest)
+
+
+def test_unresolvable_legacy_path_returns_the_rerooted_candidate(tmp_path: Path) -> None:
+    missing = "a" * 64
+    legacy = f"/data/snapshots/objects/aa/{missing}"
+
+    resolved = resolve_snapshot_path(legacy, root=tmp_path)
+
+    assert resolved == tmp_path / "objects" / "aa" / missing
+    assert not resolved.exists()
 
 
 def test_unwritable_root_fails_fast_with_legible_error(tmp_path: Path) -> None:

@@ -17,6 +17,7 @@ import base64
 import importlib.util
 import io
 import json
+import logging
 import os
 import sys
 from pathlib import Path
@@ -52,7 +53,7 @@ def _settings(**overrides: Any) -> Any:
         "served_name": "Qwen3-VL-8B-Instruct",
         "vllm_url": "http://vllm.test/v1",
         "dpi": 200,
-        "max_pages": 2,
+        "max_pages": 0,
         "max_side_px": 2400,
         "timeout_s": 5.0,
         "json_mode": True,
@@ -114,6 +115,25 @@ def _post_image(client: TestClient, data: bytes) -> Any:
     return client.post("/extract", json={"image_base64": base64.b64encode(data).decode("ascii")})
 
 
+def _pdf(page_count: int, *, ink: bool = True) -> bytes:
+    """A real multi-page PDF (PIL's writer), so PDF rendering is exercised."""
+    from PIL import Image, ImageDraw
+
+    images = []
+    for _ in range(page_count):
+        image = Image.new("RGB", (300, 400), (255, 255, 255))
+        if ink:
+            ImageDraw.Draw(image).line([(20, 20), (280, 380)], fill=(0, 0, 0), width=4)
+        images.append(image)
+    buffer = io.BytesIO()
+    images[0].save(buffer, format="PDF", save_all=True, append_images=images[1:])
+    return buffer.getvalue()
+
+
+def _post_pdf(client: TestClient, data: bytes) -> Any:
+    return client.post("/extract", json={"pdf_base64": base64.b64encode(data).decode("ascii")})
+
+
 BLOCKS = [
     {"bbox": [50, 400, 950, 460], "text": "शुल्क और पात्रता की जानकारी"},
     {"bbox": [40, 80, 900, 130], "text": "Total fee: INR 50000 per year"},
@@ -149,9 +169,9 @@ def test_extract_returns_the_documented_shape() -> None:
 
 
 def test_blocks_are_restored_to_reading_order_and_order_is_monotonic() -> None:
-    payload = _client(FakeBackend(BLOCKS)).post(
-        "/extract", json={"image_base64": _image_b64()}
-    ).json()
+    payload = (
+        _client(FakeBackend(BLOCKS)).post("/extract", json={"image_base64": _image_b64()}).json()
+    )
 
     blocks = payload["blocks"]
     assert [block["block_order"] for block in blocks] == [0, 1, 2]
@@ -166,9 +186,9 @@ def test_a_degenerate_box_is_reported_as_null_never_invented() -> None:
         {"bbox": [0, 0, 0, 0], "text": "degenerate"},
         {"bbox": [90, 90, 110, 110], "text": "normalised"},
     ]
-    payload = _client(FakeBackend(items)).post(
-        "/extract", json={"image_base64": _image_b64()}
-    ).json()
+    payload = (
+        _client(FakeBackend(items)).post("/extract", json={"image_base64": _image_b64()}).json()
+    )
 
     by_text = {block["block_content"]: block for block in payload["blocks"]}
     assert set(by_text) == {"degenerate", "normalised"}
@@ -224,6 +244,33 @@ def test_pdf_without_pages_is_rejected() -> None:
     response = _client(FakeBackend(BLOCKS)).post("/extract", json={})
 
     assert response.status_code == 422
+
+
+def test_pdf_processes_every_page_by_default() -> None:
+    """A 3-page PDF with max_pages=0 is fully processed, tail included."""
+    backend = FakeBackend(BLOCKS)
+    payload = _post_pdf(_client(backend, max_pages=0), _pdf(3)).json()
+
+    assert payload["pages_total"] == 3
+    assert payload["pages_processed"] == 3
+    assert payload["truncated"] is False
+    assert [page["page"] for page in payload["pages"]] == [1, 2, 3]
+    assert len(backend.calls) == 3
+
+
+def test_pdf_cap_is_reported_and_logged_never_silent(caplog: pytest.LogCaptureFixture) -> None:
+    """An explicit cap keeps only the head, but says so in the response and log."""
+    backend = FakeBackend(BLOCKS)
+    with caplog.at_level(logging.WARNING, logger="fmd.ocr"):
+        payload = _post_pdf(_client(backend, max_pages=1), _pdf(3)).json()
+
+    assert payload["pages_total"] == 3
+    assert payload["pages_processed"] == 1
+    assert payload["truncated"] is True
+    assert [page["page"] for page in payload["pages"]] == [1]
+    assert len(backend.calls) == 1
+    assert "truncated" in caplog.text
+    assert "1 of 3 pages" in caplog.text
 
 
 # --------------------------------------------------------------------------- failure mapping
@@ -384,6 +431,7 @@ def test_service_defaults_are_read_from_the_registry() -> None:
     assert primary.bbox_space == "normalized_1000"
     assert ":8001" in primary.vllm_url
     assert primary.hub_id == "Qwen3-VL-8B-Instruct-FP8"
+    assert primary.max_pages == 0, "no page cap by default: every page is processed"
 
     alternate = server.Settings.load(env={"FMD_OCR_TIER": "T2b"}, config_path=CONFIG_PATH)
     assert alternate.backend == "paddleocr"
@@ -391,6 +439,7 @@ def test_service_defaults_are_read_from_the_registry() -> None:
     assert alternate.device == "cuda", "PaddleOCR-VL is GPU-only (invariant 11)"
     assert alternate.hub_id == "PaddleOCR-VL-1.8"
     assert ":8118" in alternate.vllm_url
+    assert alternate.max_pages == 0
 
     overridden = server.Settings.load(
         env={

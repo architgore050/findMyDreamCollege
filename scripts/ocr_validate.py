@@ -251,6 +251,20 @@ def load_ground_truth_docs(
     return docs
 
 
+def _snapshot_path(record: Any, bytes_root: Path | None) -> Path:
+    """Resolve a snapshot row's bytes path against the configured root.
+
+    Legacy rows store absolute paths from another host
+    (``/data/snapshots/objects/...``). The resolver re-roots a missing path
+    under the snapshot root read-only -- the row itself is never rewritten.
+    """
+    from fmd.paths import resolve_snapshot_dir
+    from fmd.store import resolve_snapshot_path
+
+    root = bytes_root or resolve_snapshot_dir()
+    return resolve_snapshot_path(record.bytes_path, root=root, sha256=record.sha256)
+
+
 def _document_bytes(doc_id: int, bytes_root: Path | None) -> bytes:
     """Snapshot bytes for a corpus document (DB ``snapshots.bytes_path``)."""
     from fmd.db.connection import Database
@@ -267,9 +281,7 @@ def _document_bytes(doc_id: int, bytes_root: Path | None) -> bytes:
     record = SnapshotsRepo(db).latest_for_document(doc_id)
     if record is None:
         raise RuntimeError(f"doc {doc_id} has no snapshot in the corpus DB")
-    path = Path(record.bytes_path)
-    if not path.is_absolute() and bytes_root:
-        path = bytes_root / path
+    path = _snapshot_path(record, bytes_root)
     if not path.is_file():
         raise RuntimeError(f"snapshot bytes missing at {path}")
     return path.read_bytes()

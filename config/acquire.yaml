@@ -268,7 +268,10 @@ backends:
       # Service-side render/budget knobs (infra/ocr/server.py) for the HTTP
       # backends; the in-process rapidocr path reads the T2-level values above.
       dpi: 200
-      max_pages: 40
+      # 0 = render and OCR every page. A positive value is an explicit cap and
+      # is never silent: /extract reports truncated/pages_total/pages_processed
+      # and the service logs the truncation.
+      max_pages: 0
       max_side_px: 2400
       timeout_s: 120
   T2b:
@@ -292,7 +295,8 @@ backends:
       vllm_url: http://host.docker.internal:8118/v1
       device: cuda
       dpi: 200
-      max_pages: 40
+      # 0 = every page; a positive cap is reported in the response and logged.
+      max_pages: 0
       max_side_px: 2400
       timeout_s: 300
   T3:

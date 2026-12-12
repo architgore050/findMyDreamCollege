@@ -15,7 +15,40 @@ import tempfile
 from pathlib import Path
 
 _HASH_RE = re.compile(r"^[0-9a-f]{64}$")
+#: The content-addressed tail of a stored path: ``.../objects/<xx>/<sha256>``.
+_OBJECTS_TAIL = re.compile(r"(?:^|/)objects/([0-9a-f]{2})/([0-9a-f]{64})$")
 _CHUNK = 1024 * 1024
+
+
+def resolve_snapshot_path(
+    bytes_path: str | Path,
+    *,
+    root: str | Path,
+    sha256: str | None = None,
+) -> Path:
+    """Resolve a stored ``snapshots.bytes_path`` against the snapshot root.
+
+    Rows written by another deployment hold absolute paths
+    (``/data/snapshots/objects/ab/<sha>``) that do not exist on this host. The
+    store is content-addressed, so a missing path is re-rooted: the
+    ``objects/<xx>/<digest>`` tail (or the row's ``sha256``) under ``root``.
+    An existing stored path is used as-is. The row is never modified -- this
+    is a read-time resolver only.
+    """
+    root_path = Path(root).expanduser()
+    stored = Path(bytes_path).expanduser()
+    candidates = [stored if stored.is_absolute() else root_path / stored]
+    digest = sha256.lower() if sha256 and _HASH_RE.fullmatch(sha256.lower()) else None
+    if digest is None:
+        match = _OBJECTS_TAIL.search(stored.as_posix())
+        if match:
+            digest = match.group(2)
+    if digest:
+        candidates.append(root_path / "objects" / digest[:2] / digest)
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return candidates[-1]
 
 
 class SnapshotStoreError(RuntimeError):
@@ -70,6 +103,10 @@ class SnapshotStore:
     def path_for(self, sha256: str) -> Path:
         digest = self._validate(sha256)
         return self.objects / digest[:2] / digest
+
+    def resolve_path(self, bytes_path: str | Path, sha256: str | None = None) -> Path:
+        """Resolve a DB ``snapshots.bytes_path`` row against this store's root."""
+        return resolve_snapshot_path(bytes_path, root=self.root, sha256=sha256)
 
     def put(self, data: bytes) -> str:
         digest = self.sha256(data)

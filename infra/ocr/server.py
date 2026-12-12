@@ -6,7 +6,13 @@ to ``$FMD_T2_URL/extract`` and expects exactly
     {"blocks": [{"page": 1, "block_bbox": [x0, y0, x1, y1],
                  "block_order": 0, "block_content": "<text>"}, ...],
      "pages":  [{"page": 1, "width": W, "height": H, "bbox": [0, 0, W, H]}],
+     "pages_total": N, "pages_processed": N, "truncated": false,
      "tool": "...", "tool_version": "...", "model": "..."}
+
+Every page of a PDF is processed. ``max_pages`` is an explicit operator cap
+(0 = no cap); when a cap applies, the response says so
+(``truncated: true``, ``pages_total`` vs ``pages_processed``) and the service
+logs it. A truncated document is never presented as a complete one.
 
 Two engines, one contract, chosen by ``config/acquire.yaml`` -> ``backends.T2.service``
 (or ``T2b`` when ``FMD_OCR_TIER=T2b``):
@@ -48,6 +54,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import logging
 import os
 import re
 import tempfile
@@ -62,6 +69,7 @@ from pydantic import BaseModel
 TOOL = "fmd-ocr"
 ENGINES = ("qwen3vl", "paddleocr")
 BBOX_SPACES = ("normalized_1000", "pixels")
+logger = logging.getLogger("fmd.ocr")
 # A block list wrapped in prose or a ```json fence is common; recover it.
 _FENCE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", re.IGNORECASE)
 
@@ -91,7 +99,10 @@ class Settings:
     served_name: str = ""
     vllm_url: str = ""
     dpi: int = 200
-    max_pages: int = 40
+    #: 0 = every page. A positive value is an explicit cap and is reported in
+    #: the /extract response (``truncated``/``pages_total``/``pages_processed``)
+    #: and the log, never applied silently.
+    max_pages: int = 0
     max_side_px: int = 2400
     timeout_s: float = 120.0
     json_mode: bool = True
@@ -124,10 +135,8 @@ class Settings:
             served_name=str(pick("FMD_OCR_SERVED_NAME", block.get("served_name", ""))),
             vllm_url=str(pick("FMD_OCR_VLLM_URL", block.get("vllm_url", ""))),
             dpi=int(pick("FMD_OCR_DPI", block.get("dpi", 200))),
-            max_pages=int(pick("FMD_OCR_MAX_PAGES", block.get("max_pages", 40))),
-            max_side_px=int(
-                pick("FMD_OCR_MAX_SIDE_PX", block.get("max_side_px", 2400))
-            ),
+            max_pages=int(pick("FMD_OCR_MAX_PAGES", block.get("max_pages", 0))),
+            max_side_px=int(pick("FMD_OCR_MAX_SIDE_PX", block.get("max_side_px", 2400))),
             timeout_s=float(pick("FMD_OCR_TIMEOUT_S", block.get("timeout_s", 120))),
             json_mode=_as_bool(pick("FMD_OCR_JSON_MODE", block.get("json_mode", True))),
             bbox_space=str(pick("FMD_OCR_BBOX_SPACE", block.get("bbox_space", "normalized_1000"))),
@@ -146,9 +155,7 @@ class Settings:
                 f"set it in {self.config_path or 'config/acquire.yaml'} or FMD_OCR_BACKEND"
             )
         if not self.served_name:
-            raise BackendUnavailable(
-                "model_unset: no served name in config or FMD_OCR_SERVED_NAME"
-            )
+            raise BackendUnavailable("model_unset: no served name in config or FMD_OCR_SERVED_NAME")
         if self.bbox_space not in BBOX_SPACES:
             raise BackendUnavailable(
                 f"bbox_space_unknown: {self.bbox_space!r} is not one of {', '.join(BBOX_SPACES)}"
@@ -187,17 +194,13 @@ def _service_block(
         candidates.append(Path(explicit))
     else:
         candidates.append(Path("/config/acquire.yaml"))
-        candidates.append(
-            Path(__file__).resolve().parents[2] / "config" / "acquire.yaml"
-        )
+        candidates.append(Path(__file__).resolve().parents[2] / "config" / "acquire.yaml")
     for candidate in candidates:
         if not candidate.is_file():
             continue
         try:
             import yaml
-        except (
-            ImportError
-        ) as exc:  # pragma: no cover - PyYAML is a hard dep of the image
+        except ImportError as exc:  # pragma: no cover - PyYAML is a hard dep of the image
             return {}, candidate, f"ImportError: {exc}"
         try:
             data = yaml.safe_load(candidate.read_text(encoding="utf-8")) or {}
@@ -248,13 +251,21 @@ def _bounded(image: Any, max_side_px: int) -> Any:
     return image.resize(size)
 
 
-def _render_pdf(data: bytes, settings: Settings) -> list[PageImage]:
+def _render_pdf(data: bytes, settings: Settings) -> tuple[list[PageImage], int]:
+    """Render the PDF -> (pages, pages_total).
+
+    All pages are rendered unless the operator set an explicit ``max_pages``
+    cap. ``pages_total`` is always the document's real page count so the
+    caller can report a cap instead of losing the tail silently.
+    """
     import pypdfium2 as pdfium
 
     pdf = pdfium.PdfDocument(data)
+    pages_total = len(pdf)
+    limit = pages_total if settings.max_pages <= 0 else min(pages_total, settings.max_pages)
     pages: list[PageImage] = []
     try:
-        for index in range(min(len(pdf), settings.max_pages)):
+        for index in range(limit):
             page = pdf[index]
             image = page.render(scale=settings.dpi / 72.0).to_pil()
             image = _bounded(image, settings.max_side_px)
@@ -269,7 +280,7 @@ def _render_pdf(data: bytes, settings: Settings) -> list[PageImage]:
             )
     finally:
         pdf.close()
-    return pages
+    return pages, pages_total
 
 
 def _render_image(data: bytes, settings: Settings) -> list[PageImage]:
@@ -312,21 +323,15 @@ def _payload_blocks(content: str) -> list[Any]:
         except (TypeError, ValueError):
             continue
     if data is None:
-        raise BackendFailure(
-            "malformed_output", f"engine did not return JSON: {content[:200]!r}"
-        )
+        raise BackendFailure("malformed_output", f"engine did not return JSON: {content[:200]!r}")
     if isinstance(data, dict):
         for key in ("blocks", "lines", "text_blocks", "result"):
             if isinstance(data.get(key), list):
                 return data[key]
-        raise BackendFailure(
-            "malformed_output", f"JSON has no block list: {content[:200]!r}"
-        )
+        raise BackendFailure("malformed_output", f"JSON has no block list: {content[:200]!r}")
     if isinstance(data, list):
         return data
-    raise BackendFailure(
-        "malformed_output", f"JSON is a {type(data).__name__}: {content[:200]!r}"
-    )
+    raise BackendFailure("malformed_output", f"JSON is a {type(data).__name__}: {content[:200]!r}")
 
 
 def _embedded_json(text: str) -> str | None:
@@ -396,9 +401,7 @@ def normalise_blocks(
         candidates.append((index, text, box))
     candidates.sort(
         key=lambda entry: (
-            (entry[2][1], entry[2][0])
-            if entry[2] is not None
-            else (float("inf"), float(entry[0]))
+            (entry[2][1], entry[2][0]) if entry[2] is not None else (float("inf"), float(entry[0]))
         )
     )
     blocks: list[dict[str, Any]] = []
@@ -432,7 +435,9 @@ def _vllm_readiness(
             f"vision_unavailable: vLLM is not answering at {settings.vllm_url} ({exc}); "
             "start the OCR VLM server (GPU) first"
         )
-    served = [str(row.get("id")) for row in (payload or {}).get("data") or [] if isinstance(row, dict)]
+    served = [
+        str(row.get("id")) for row in (payload or {}).get("data") or [] if isinstance(row, dict)
+    ]
     if settings.served_name not in served:
         return False, (
             f"model_not_served: {settings.served_name!r} is not loaded at "
@@ -447,9 +452,7 @@ class Qwen3VLBackend:
 
     name = "qwen3vl"
 
-    def __init__(
-        self, settings: Settings, *, transport: httpx.BaseTransport | None = None
-    ) -> None:
+    def __init__(self, settings: Settings, *, transport: httpx.BaseTransport | None = None) -> None:
         self.settings = settings
         self._transport = transport
 
@@ -496,9 +499,7 @@ class Qwen3VLBackend:
         try:
             payload = response.json()
         except ValueError as exc:
-            raise BackendFailure(
-                "malformed_output", f"engine returned non-JSON: {exc}"
-            ) from exc
+            raise BackendFailure("malformed_output", f"engine returned non-JSON: {exc}") from exc
         try:
             content = payload["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as exc:
@@ -623,9 +624,7 @@ class PaddleBackend:
             try:
                 results = pipeline.predict(handle.name)
             except Exception as exc:
-                raise BackendFailure(
-                    "backend_failed", f"PaddleOCR predict failed: {exc}"
-                ) from exc
+                raise BackendFailure("backend_failed", f"PaddleOCR predict failed: {exc}") from exc
         if isinstance(results, dict):
             results = [results]
         items: list[Any] = []
@@ -636,9 +635,7 @@ class PaddleBackend:
             if not isinstance(payload, dict):
                 payload = result if isinstance(result, dict) else {}
             res = payload.get("res", payload)
-            items.extend(
-                res.get("parsing_res_list") or res.get("layout_parsing_result") or []
-            )
+            items.extend(res.get("parsing_res_list") or res.get("layout_parsing_result") or [])
         return items
 
 
@@ -706,11 +703,13 @@ def create_app(
         if not ready:
             raise HTTPException(status_code=503, detail=reason)
 
+        pages_total = 0
         try:
             if request.pdf_base64:
-                pages = _render_pdf(base64.b64decode(request.pdf_base64), resolved)
+                pages, pages_total = _render_pdf(base64.b64decode(request.pdf_base64), resolved)
             elif request.image_base64:
                 pages = _render_image(base64.b64decode(request.image_base64), resolved)
+                pages_total = len(pages)
             else:
                 raise HTTPException(
                     status_code=422, detail="pdf_base64 or image_base64 is required"
@@ -718,11 +717,20 @@ def create_app(
         except HTTPException:
             raise
         except Exception as exc:
-            raise HTTPException(
-                status_code=422, detail=f"could not decode input: {exc}"
-            ) from exc
+            raise HTTPException(status_code=422, detail=f"could not decode input: {exc}") from exc
         if not pages:
             raise HTTPException(status_code=422, detail="input contained no pages")
+        truncated = len(pages) < pages_total
+        if truncated:
+            # Never let a capped run look like a complete document: the
+            # response carries the marker and the operator sees the log line.
+            logger.warning(
+                "PDF truncated by max_pages=%d: processed %d of %d pages "
+                "(response marks truncated=true)",
+                resolved.max_pages,
+                len(pages),
+                pages_total,
+            )
 
         blocks: list[dict[str, Any]] = []
         page_rows: list[dict[str, Any]] = []
@@ -771,6 +779,9 @@ def create_app(
             "model": resolved.served_name,
             "pages": page_rows,
             "blocks": blocks,
+            "pages_total": pages_total,
+            "pages_processed": len(pages),
+            "truncated": truncated,
         }
 
     return app

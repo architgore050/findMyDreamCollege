@@ -11,6 +11,7 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -106,10 +107,7 @@ def test_fewer_than_three_documents_exits_nonzero(
 
 
 def test_over_ten_documents_is_refused_without_i_know(ov: Any, monkeypatch) -> None:
-    docs = [
-        ov.GroundTruthDoc(doc_id=i, name=f"doc{i}", pages=(1,), data=b"x")
-        for i in range(11)
-    ]
+    docs = [ov.GroundTruthDoc(doc_id=i, name=f"doc{i}", pages=(1,), data=b"x") for i in range(11)]
     monkeypatch.setattr(ov, "load_ground_truth_docs", lambda **kwargs: docs)
     with pytest.raises(SystemExit) as excinfo:
         ov.main(["--ground-truth", "--json"])
@@ -142,9 +140,7 @@ def test_full_measurement_against_a_real_text_layer(
         name = "qwen3vl"
 
         def run(self, data: bytes, pages: Any) -> list:
-            return [
-                ov.PageResult(page_no=p, text="", seconds=0.01) for p in pages
-            ]
+            return [ov.PageResult(page_no=p, text="", seconds=0.01) for p in pages]
 
     monkeypatch.setattr(
         ov,
@@ -171,9 +167,7 @@ def test_explicit_doc_runs_without_the_ground_truth_flag(
     ov: Any, monkeypatch: pytest.MonkeyPatch, sample_pdf: bytes, capsys
 ) -> None:
     """``--engine … --doc … --pages …`` is a run, not an argparse help dump."""
-    doc = ov.GroundTruthDoc(
-        doc_id=61, name="doc 61", pages=(1,), data=sample_pdf
-    )
+    doc = ov.GroundTruthDoc(doc_id=61, name="doc 61", pages=(1,), data=sample_pdf)
     monkeypatch.setattr(ov, "load_ground_truth_docs", lambda **kwargs: [doc])
 
     class Engine:
@@ -181,9 +175,7 @@ def test_explicit_doc_runs_without_the_ground_truth_flag(
 
         def run(self, data: bytes, pages: Any) -> list:
             return [
-                ov.PageResult(
-                    page_no=p, text=ov._page_text_layer(data, p), seconds=0.01
-                )
+                ov.PageResult(page_no=p, text=ov._page_text_layer(data, p), seconds=0.01)
                 for p in pages
             ]
 
@@ -201,6 +193,19 @@ def test_no_mode_still_prints_help(ov: Any, capsys) -> None:
     out = capsys.readouterr()
     assert rc == 2
     assert "usage:" in out.out
+
+
+def test_snapshot_path_reroots_a_legacy_data_path(ov: Any, tmp_path: Path) -> None:
+    """The reader resolves a stale /data/... row under the configured root."""
+    digest = "b" * 64
+    target = tmp_path / "objects" / digest[:2] / digest
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"%PDF-1.4")
+    record = SimpleNamespace(
+        bytes_path=f"/data/snapshots/objects/{digest[:2]}/{digest}", sha256=digest
+    )
+
+    assert ov._snapshot_path(record, tmp_path) == target
 
 
 def argparse_namespace() -> Any:

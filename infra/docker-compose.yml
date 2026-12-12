@@ -91,7 +91,9 @@ services:
       # vLLM, not a loader, so it never copies or downloads a model.
       FMD_MODEL_DIR: /models
       FMD_OCR_DPI: ${FMD_OCR_DPI:-200}
-      FMD_OCR_MAX_PAGES: ${FMD_OCR_MAX_PAGES:-40}
+      # 0 = every page. A positive cap is reported in /extract
+      # (truncated/pages_total/pages_processed) and logged, never silent.
+      FMD_OCR_MAX_PAGES: ${FMD_OCR_MAX_PAGES:-0}
       FMD_OCR_MAX_SIDE_PX: ${FMD_OCR_MAX_SIDE_PX:-2400}
     extra_hosts: ["host.docker.internal:host-gateway"]
     ports: ["${FMD_T2_PORT:-8110}:8110"]
@@ -137,7 +139,8 @@ services:
       # calls it; the GPU work stays in vLLM (and in the local layout model).
       FMD_OCR_VLLM_URL: ${FMD_OCR_VLLM_URL:-http://host.docker.internal:8118/v1}
       FMD_OCR_DPI: ${FMD_OCR_DPI:-200}
-      FMD_OCR_MAX_PAGES: ${FMD_OCR_MAX_PAGES:-40}
+      # 0 = every page; a positive cap is reported in the response and logged.
+      FMD_OCR_MAX_PAGES: ${FMD_OCR_MAX_PAGES:-0}
       # Weights live on the host, not in a docker volume: a rebuild or a volume
       # prune must never re-download 2 GB. Paddle caches its weights here.
       FMD_MODEL_DIR: /models

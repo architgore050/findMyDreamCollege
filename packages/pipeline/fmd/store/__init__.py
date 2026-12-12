@@ -6,6 +6,7 @@ from fmd.store.snapshot_store import (
     SnapshotNotFound,
     SnapshotStore,
     SnapshotStoreError,
+    resolve_snapshot_path,
 )
 
 __all__ = [
@@ -14,4 +15,5 @@ __all__ = [
     "SnapshotNotFound",
     "SnapshotStore",
     "SnapshotStoreError",
+    "resolve_snapshot_path",
 ]
