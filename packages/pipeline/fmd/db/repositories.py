@@ -20,6 +20,7 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from fmd.db.connection import Database, DatabaseError
+from fmd.identifiers import compact_aishe_code
 
 #: SQL predicate matching the plan reasons the planner itself writes (bare
 #: codes from crawl, stamped codes from a planning pass, or no reason at all).
@@ -1113,6 +1114,33 @@ class EntitiesRepo:
                 (kind, normalised_name),
             ).fetchone()
         return _entity(row) if row else None
+
+    def find_by_aishe_code(self, aishe_code: str) -> list[int]:
+        """Every entity id whose AISHE code is exactly this code (migration 0016).
+
+        Both sides are normalised (case, separators, surrounding whitespace)
+        before comparison; a stored string holding two codes, a different
+        number or a different prefix never matches. The result is a list, not a
+        single row: ``entities.aishe_code`` is deliberately not unique, so two
+        entity rows can carry the same printed code until ER merges them, and
+        the caller must treat more than one candidate as ambiguous instead of
+        picking one. A merged row resolves to its survivor.
+        """
+        key = compact_aishe_code(aishe_code)
+        if key is None:
+            return []
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT COALESCE(merged_into_entity_id, id) AS entity_id
+                FROM entities
+                WHERE aishe_code IS NOT NULL
+                  AND upper(regexp_replace(aishe_code, '[^A-Za-z0-9]', '', 'g')) = %s
+                ORDER BY entity_id
+                """,
+                (key,),
+            ).fetchall()
+        return [int(row["entity_id"]) for row in rows]
 
     def update_details(
         self,

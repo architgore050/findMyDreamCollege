@@ -29,6 +29,7 @@ from fmd.extract.chunking import (
     plan_windows,
 )
 from fmd.extract.pipeline import (
+    ExtractError,
     ExtractPipeline,
     ExtractResult,
     ExtractTarget,
@@ -144,6 +145,105 @@ def _pipeline(tmp_path: Path, registry, router, digest: str, snapshot_id: int = 
         store=store,
     )
     return pipeline, extractions, claims
+
+
+class FakeEntities:
+    """Exact AISHE lookup stand-in: code -> entity ids, recording every query."""
+
+    def __init__(self, by_code: dict[str, list[int]]) -> None:
+        self.by_code = by_code
+        self.asked: list[str] = []
+
+    def find_by_aishe_code(self, code: str) -> list[int]:
+        self.asked.append(code)
+        return list(self.by_code.get(code, []))
+
+
+def _accreditation_payload(aishe_quote: str | None, grade: str | None = "Grade: A+") -> dict:
+    return {
+        "institution_name": _field(None),
+        "aishe_code": _field(aishe_quote),
+        "programme_name": _field(None),
+        "naac_grade": _field(grade),
+        "recognition_status": _field(None),
+        "institution_recognition_status": _field(None),
+        "recognition_body": _field(None),
+        "valid_until": _field(None),
+    }
+
+
+def _accreditation_pipeline(tmp_path: Path, registry, payload: dict, *, entities=None):
+    store = SnapshotStore(tmp_path)
+    digest = store.put(b"AISHE Code: U-0523\nGrade: A+\n")
+    extractions = FakeExtractions()
+    claims = FakeClaims()
+    pipeline = ExtractPipeline(
+        StubRouter(registry.models, payload),
+        snapshots=FakeSnapshots([_snapshot(1, digest)]),
+        extractions=extractions,
+        claims=claims,
+        store=store,
+        entities=entities,
+    )
+    return pipeline, extractions, claims
+
+
+def test_accreditation_aishe_join_reattributes_claims_and_records_provenance(
+    tmp_path: Path, registry
+) -> None:
+    entities = FakeEntities({"U-0523": [77]})
+    pipeline, extractions, claims = _accreditation_pipeline(
+        tmp_path,
+        registry,
+        _accreditation_payload("AISHE Code: U-0523"),
+        entities=entities,
+    )
+
+    pipeline.run(ExtractTarget(snapshot_id=1, entity_id=7, family="accreditation"))
+
+    assert entities.asked == ["U-0523"]
+    assert {claim.entity_id for claim in claims.rows} == {77}
+    join = extractions.rows[0].structure["aishe_join"]
+    assert join["status"] == "matched"
+    assert join["entity_id"] == 77
+    assert join["previous_entity_ids"] == [7]
+    assert join["changed"] is True
+    assert join["snapshot_id"] == 1
+    assert join["document_id"] == 11
+    text = "AISHE Code: U-0523\nGrade: A+\n"
+    span = join["span"]
+    assert text[span["char_start"] : span["char_end"]] == span["quote"] == "AISHE Code: U-0523"
+    for claim in claims.rows:
+        assert claim.qualifier["aishe_join"]["entity_id"] == 77
+        assert claim.qualifier["aishe_join"]["char_start"] == span["char_start"]
+
+
+def test_accreditation_aishe_join_without_a_match_keeps_the_planned_entity(
+    tmp_path: Path, registry
+) -> None:
+    pipeline, extractions, claims = _accreditation_pipeline(
+        tmp_path,
+        registry,
+        _accreditation_payload("AISHE Code: U-0523"),
+        entities=FakeEntities({}),
+    )
+
+    pipeline.run(ExtractTarget(snapshot_id=1, entity_id=7, family="accreditation"))
+
+    assert {claim.entity_id for claim in claims.rows} == {7}
+    join = extractions.rows[0].structure["aishe_join"]
+    assert join["status"] == "unmatched"
+    assert join["entity_id"] is None
+
+
+def test_aishe_code_without_an_entity_repository_fails_loudly(tmp_path: Path, registry) -> None:
+    """No join repository is a configuration error, never a silent skip."""
+    pipeline, _extractions, _claims = _accreditation_pipeline(
+        tmp_path, registry, _accreditation_payload("AISHE Code: U-0523")
+    )
+
+    with pytest.raises(ExtractError, match="AISHE"):
+        pipeline.run(ExtractTarget(snapshot_id=1, entity_id=7, family="accreditation"))
 
 
 def test_mock_pipeline_persists_validated_claims_from_recorded_fixture(

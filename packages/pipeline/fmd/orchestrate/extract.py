@@ -192,6 +192,7 @@ class Extractor:
             store=self.store,
             tool_version=self.tool_version,
             sections=self.sections,
+            entities=self.entities,
             parse_cache=self.parse_cache,
             t2_parse_cache=self.t2_parse_cache,
             t0=self.t0,

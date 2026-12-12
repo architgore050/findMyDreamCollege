@@ -121,6 +121,7 @@ def test_0003_applies_over_0001_and_0002_and_is_idempotent(schema_database, tmp_
         "0014_pipeline_run_quality",
         "0015_retry_state",
         "0016_accreditation_source_capture",
+        "0017_aishe_join_index",
         "0017_frontier_document_role",
     ]
     assert run_migrations(schema_database) == []

@@ -24,6 +24,7 @@ from fmd.config.models import ModelsConfig, ProviderConfig
 from fmd.db.repositories import (
     ClaimCreate,
     ClaimsRepo,
+    EntitiesRepo,
     ExtractionCreate,
     ExtractionsRepo,
     SectionNodeCreate,
@@ -55,6 +56,7 @@ from fmd.extract.chunking import (
     uncovered_ranges,
 )
 from fmd.extract.derive import derived_accreditation_claims
+from fmd.extract.join import AisheJoin, apply_aishe_join, resolve_aishe_join
 from fmd.extract.pdf import (
     ExtractedDoc,
     TierPolicy,
@@ -174,6 +176,7 @@ class ExtractPipeline:
         adjudicate: bool = False,
         adjudicator: VLMAdjudicator | None = None,
         sections: SectionsRepo | Any | None = None,
+        entities: Any | None = None,
         parse_cache: Any | None = None,
         t2_parse_cache: Any | None = None,
         t0: Any = None,
@@ -209,6 +212,10 @@ class ExtractPipeline:
         #: The section-tree repo (W8). ``None`` keeps the outline audit-only:
         #: it still rides in ``structure_json`` but is not persisted as rows.
         self.sections = sections
+        #: Entity repository for the exact AISHE join (migration 0016). It is
+        #: only consulted when a document prints an AISHE code; a code without
+        #: a wired repository fails loudly instead of skipping the join.
+        self.entities = entities
         self.tool = tool
         self.tool_version = tool_version
         self.policy = policy or TierPolicy.load()
@@ -391,7 +398,12 @@ class ExtractPipeline:
             sections=section_bounds,
             section_source=section_source,
         )
-        adjudications = self._adjudicate(validation.claims, doc.text)
+        # Exact AISHE join before adjudication: a NAAC results record prints the
+        # institution's AISHE code, and only that code may re-attribute the claims
+        # to the entity it accredits (never a name similarity).
+        aishe_join = self._resolve_aishe_join(validation.claims, snapshot=snapshot)
+        claims = apply_aishe_join(validation.claims, aishe_join)
+        adjudications = self._adjudicate(claims, doc.text)
 
         extraction = self.extractions.create(
             ExtractionCreate(
@@ -413,6 +425,7 @@ class ExtractPipeline:
                     "flags": validation.flags(),
                     "flags_by_reason": validation.flags_by_reason(),
                     "adjudications": adjudications,
+                    "aishe_join": aishe_join.as_structure(),
                     "sections": _outline_structure(doc),
                 },
             )
@@ -421,8 +434,8 @@ class ExtractPipeline:
 
         stored: list[Any] = []
         for claim in [
-            *validation.claims,
-            *derived_accreditation_claims(validation.claims, text=doc.text),
+            *claims,
+            *derived_accreditation_claims(claims, text=doc.text),
         ]:
             adjusted = _apply_adjudications(claim, adjudications)
             adjusted = _attach_bbox_provenance(adjusted, doc)
@@ -775,6 +788,11 @@ class ExtractPipeline:
         else:
             kept, dropped_prior = deduped, 0
 
+        # One join per document, after dedupe: overlapping windows can repeat the
+        # same printed code, but only one distinct code may identify the entity.
+        aishe_join = self._resolve_aishe_join(kept, snapshot=snapshot)
+        kept = apply_aishe_join(kept, aishe_join)
+
         failed_rows = [row for row in window_rows if row.get("status") == "failed"]
         attempted = [row for row in window_rows if row.get("status") in {"ok", "failed"}]
         if attempted and all(row["status"] == "failed" for row in attempted):
@@ -883,6 +901,7 @@ class ExtractPipeline:
                     "flags": structure_flags,
                     "flags_by_reason": _flags_by_reason(structure_flags),
                     "adjudications": adjudications,
+                    "aishe_join": aishe_join.as_structure(),
                     "chunking": chunk_summary,
                     "sections": _outline_structure(doc),
                 },
@@ -1015,6 +1034,34 @@ class ExtractPipeline:
     def _model_for(self, purpose: str) -> str | None:
         profile = self.router.models.profiles.get(purpose)
         return profile.model if profile else None
+
+    def _resolve_aishe_join(
+        self, claims: Sequence[ClaimCreate], *, snapshot: SnapshotRecord
+    ) -> AisheJoin:
+        """Join a printed AISHE code to exactly one entity, or record why not.
+
+        The lookup is the repository's exact, normalised query over
+        ``entities.aishe_code``: no name is compared, no near code is accepted.
+        A document that prints a code without a wired entity repository is a
+        configuration error, not a silently skipped join (invariant 11).
+        """
+        if not any(claim.predicate == "accreditation.aishe_code" for claim in claims):
+            return AisheJoin(
+                status="no_code",
+                snapshot_id=snapshot.id,
+                document_id=snapshot.document_id,
+            )
+        if self.entities is None:
+            raise ExtractError(
+                f"snapshot {snapshot.id}: an AISHE code was extracted but no entity "
+                "repository is wired for the exact join"
+            )
+        return resolve_aishe_join(
+            claims,
+            lookup=self.entities.find_by_aishe_code,
+            snapshot_id=snapshot.id,
+            document_id=snapshot.document_id,
+        )
 
     def _supersede_previous(self, snapshot_id: int, extraction_id: int) -> list[int]:
         """Retire this snapshot's older active claims for the predicates just written.
@@ -1441,6 +1488,7 @@ def run_extract(
         claims=ClaimsRepo(database),
         store=store,
         sections=SectionsRepo(database),
+        entities=EntitiesRepo(database),
         **pipeline_kwargs,
     )
     return pipeline.run_batch(targets)

@@ -69,7 +69,7 @@ def test_every_family_keeps_v1_v2_and_tabular_families_add_their_next_version() 
     # every remaining family once more: the same reviewed contract replaces the
     # contradictory "readable-but-unusable is not_visible" sentence.
     latest = {
-        "accreditation": "v6",
+        "accreditation": "v7",
         "cost_of_living": "v4",
         "curriculum": "v5",
         "exam_notification": "v5",
@@ -198,7 +198,7 @@ ACCREDITATION_SCOPE_MARKERS = (
 )
 
 
-@pytest.mark.parametrize("version", ["v3", "v4", "v5", "v6"])
+@pytest.mark.parametrize("version", ["v3", "v4", "v5", "v6", "v7"])
 def test_accreditation_prompts_separate_institution_and_programme_recognition(
     version: str,
 ) -> None:
@@ -223,16 +223,20 @@ def _json_blocks(text: str) -> list[dict[str, object]]:
 ABSTAIN_CODES = {"not_in_source", "not_visible", "not_requested", "extraction_failed"}
 
 
-def _assert_examples_flag_every_null(prompt: Prompt, model: type[FamilyDocument]) -> int:
+def _assert_examples_flag_every_null(
+    prompt: Prompt, model: type[FamilyDocument], fields: set[str] | None = None
+) -> int:
     """The abstain contract is only real if the prompt's own examples obey it.
 
     Every null field in a few-shot carries both a short ``reason_if_null`` and
     an ``abstain`` flag from the closed vocabulary; every non-null field
     carries neither. A bare null in an example would teach the model exactly
-    the silent abstain the contract forbids. Returns the number of full
-    examples checked.
+    the silent abstain the contract forbids. ``fields`` is the example's field
+    set when the prompt predates a schema field (an old prompt stays exactly as
+    it shipped). Returns the number of full examples checked.
     """
-    examples = [block for block in _json_blocks(prompt.text) if set(block) == set(model.SPECS)]
+    expected = set(model.SPECS) if fields is None else set(fields)
+    examples = [block for block in _json_blocks(prompt.text) if set(block) == expected]
     assert examples, f"{prompt.ref}: no few-shot example carries every field"
     for example in examples:
         model.model_validate(example)  # the examples obey the real schema
@@ -256,7 +260,14 @@ def _assert_examples_flag_every_null(prompt: Prompt, model: type[FamilyDocument]
 
 def test_accreditation_v6_examples_flag_every_null() -> None:
     prompt = load_prompt("accreditation", "v6")
-    assert _assert_examples_flag_every_null(prompt, Accreditation) == 2
+    # v6 shipped before the AISHE join key: its examples carry the seven fields
+    # of that version, and the historical prompt is never rewritten.
+    assert (
+        _assert_examples_flag_every_null(
+            prompt, Accreditation, fields=set(Accreditation.SPECS) - {"aishe_code"}
+        )
+        == 2
+    )
     flattened = " ".join(prompt.text.split()).lower()
     for marker in (
         "never a bare `null`",
@@ -265,6 +276,22 @@ def test_accreditation_v6_examples_flag_every_null() -> None:
     ):
         assert " ".join(marker.split()).lower() in flattened, (
             f"accreditation@v6 is missing the abstain contract statement {marker!r}"
+        )
+
+
+def test_accreditation_v7_examples_flag_every_null_and_carry_the_aishe_key() -> None:
+    prompt = load_prompt("accreditation", "v7")
+    assert _assert_examples_flag_every_null(prompt, Accreditation) == 2
+    flattened = " ".join(prompt.text.split()).lower()
+    for marker in (
+        "never a bare `null`",
+        "a silent null is never correct",
+        "for a non-null field, `abstain` is null",
+        "the aishe code is copied, never inferred",
+        "exact join key",
+    ):
+        assert " ".join(marker.split()).lower() in flattened, (
+            f"accreditation@v7 is missing the contract statement {marker!r}"
         )
 
 
