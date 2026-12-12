@@ -90,6 +90,7 @@ def test_0004_adds_roles_and_the_institution_domain_queue(schema_database, tmp_p
         "0014_pipeline_run_quality",
         "0015_retry_state",
         "0016_accreditation_source_capture",
+        "0017_aishe_join_index",
     ]
     assert run_migrations(schema_database) == []
 
