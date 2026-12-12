@@ -153,7 +153,11 @@ class ScopeRules:
         "admission brochure",
         "admissions brochure",
     )
-    institution_families: tuple[str, ...] = ("accreditation",)
+    #: Placement claims are entity-scoped too: a NIRF/annual-report placement
+    #: table reports the institution's placed count and median salary, and the
+    #: placement schema has no programme row to attribute them to. Rerouting it
+    #: to accreditation discarded the placement evidence.
+    institution_families: tuple[str, ...] = ("accreditation", "placement_report")
     programme_attributable: tuple[str, ...] = (
         "accreditation",
         "curriculum",
@@ -760,6 +764,88 @@ def resolve_prospectus_shape(
 
 
 @dataclass(frozen=True)
+class NirfPlacementShape:
+    """A NIRF institute data sheet whose body is a placement/higher-studies table.
+
+    NIRF data sheets are institution reports, but their extractable content is
+    often placement: "Placement & Higher Studies", "Median salary of placed
+    graduates", "No. of students placed". The cover names the ranking framework,
+    which the accreditation family also claims, so without this explicit shape
+    the title channel decides accreditation and the placement table is never
+    extracted.
+    """
+
+    family: str
+    confidence: float
+    via: str
+    identity: tuple[str, ...]
+    metric_tokens: tuple[str, ...]
+
+
+#: Identity vocabulary of a NIRF data sheet (URL, anchor or cover title).
+_NIRF_SHEET_IDENTITY_TOKENS = (
+    "nirf",
+    "national institutional ranking framework",
+    "india rankings",
+)
+#: What a real placement/higher-studies section prints. Two distinct tokens are
+#: the floor: "placement details are enclosed" alone is a mention, not a table.
+_NIRF_PLACEMENT_METRIC_TOKENS = (
+    "placement",
+    "higher studies",
+    "median salary",
+    "students placed",
+    "no. of students placed",
+    "recruiters",
+)
+
+
+def resolve_nirf_placement_shape(
+    *,
+    url: str = "",
+    anchor_text: str | None = None,
+    text_sample: str | None = None,
+    rules: PlanRules = DEFAULT_RULES,
+    min_metrics: int = 2,
+) -> NirfPlacementShape | None:
+    """Resolve a NIRF institute data sheet to ``placement_report`` by its body.
+
+    Identity is read from the URL/anchor or the cover title only (a body mention
+    of NIRF inside an annual report is not identity), and the body must print at
+    least ``min_metrics`` distinct placement/higher-studies metric tokens. A
+    NIRF submission that merely says "placement details are enclosed" keeps its
+    accreditation family.
+    """
+    sample = text_sample or ""
+    if not sample.strip():
+        return None
+    cover_key = normalise(" ".join(title_candidates(sample)))
+    identity_key = normalise(f"{url} {anchor_text or ''} {cover_key}")
+    identity = tuple(
+        token for token in _NIRF_SHEET_IDENTITY_TOKENS if normalise(token) in identity_key
+    )
+    if not identity:
+        return None
+    metrics = tuple(sorted(_matched_tokens(_NIRF_PLACEMENT_METRIC_TOKENS, normalise(sample))))
+    if len(metrics) < min_metrics:
+        return None
+    # Same confidence arithmetic as the prospectus chain: identity plus the
+    # table that resolved it, with the cover-title bonus when NIRF is printed
+    # in the cover area rather than only in the URL.
+    in_cover = any(normalise(token) in cover_key for token in identity)
+    confidence = rules.weights.shape_identity + rules.weights.shape_table
+    if in_cover:
+        confidence += rules.weights.title
+    return NirfPlacementShape(
+        family="placement_report",
+        confidence=round(min(1.0, confidence), 6),
+        via="placement_metrics",
+        identity=identity,
+        metric_tokens=metrics,
+    )
+
+
+@dataclass(frozen=True)
 class FamilyScore:
     family: str
     score: float
@@ -941,6 +1027,23 @@ def detect_family(
         if ranked:
             signals["best_score"] = round(ranked[0].score, 6)
         return shape.family, shape.confidence, signals, None
+
+    nirf_shape = resolve_nirf_placement_shape(
+        url=url,
+        anchor_text=anchor_text,
+        text_sample=text_sample,
+        rules=rules,
+    )
+    if nirf_shape is not None:
+        signals = {
+            "nirf_identity": len(nirf_shape.identity),
+            "nirf_placement_metrics": len(nirf_shape.metric_tokens),
+            # Identity plus the metrics that resolved it: independent facts.
+            "independent_tokens": len(nirf_shape.identity) + len(nirf_shape.metric_tokens),
+        }
+        if ranked:
+            signals["best_score"] = round(ranked[0].score, 6)
+        return nirf_shape.family, nirf_shape.confidence, signals, None
 
     if not ranked:
         return None, 0.0, {}, "family_undetected"

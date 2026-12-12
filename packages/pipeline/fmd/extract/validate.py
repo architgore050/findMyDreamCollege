@@ -2217,7 +2217,9 @@ def _adjacent_currency(text: str, match: re.Match[str]) -> bool:
     return bool(_CURRENCY_CODE.search(before[-6:]) or _CURRENCY_CODE.search(after[:6]))
 
 
-def _money_amounts(clean: str) -> list[tuple[float, re.Match[str]]]:
+def _money_amounts(
+    clean: str, *, magnitude_context: bool = False
+) -> list[tuple[float, re.Match[str]]]:
     """Distinct money amounts a canonicalised span prints.
 
     A number is a money amount when it carries a currency or magnitude next to
@@ -2225,6 +2227,10 @@ def _money_amounts(clean: str) -> list[tuple[float, re.Match[str]]]:
     and numbers followed by a duration/rate/count unit (``2 years``, ``18%``)
     are not amounts. Duplicates by value collapse: the same amount printed
     twice is one amount, two different amounts are ambiguous.
+
+    ``magnitude_context`` is set when a header/caption declares the money unit
+    (LPA): a short decimal cell (``9.3``) is then an amount even though the
+    token itself carries neither currency nor magnitude.
     """
     amounts: list[tuple[float, re.Match[str]]] = []
     seen: set[float] = set()
@@ -2241,7 +2247,12 @@ def _money_amounts(clean: str) -> list[tuple[float, re.Match[str]]]:
         has_currency = bool(_CURRENCY_CODE.search(before) or _CURRENCY_CODE.search(after))
         following = after.lstrip()
         has_magnitude = _MAGNITUDE.match(following) is not None or _LPA.match(following) is not None
-        if not (has_currency or has_magnitude or sum(ch.isdigit() for ch in match.group(0)) >= 3):
+        if not (
+            has_currency
+            or has_magnitude
+            or magnitude_context
+            or sum(ch.isdigit() for ch in match.group(0)) >= 3
+        ):
             continue
         seen.add(value)
         amounts.append((value, match))
@@ -2554,19 +2565,57 @@ def _currency_in(text: str | None) -> str | None:
     return match.group(1) if match else None
 
 
-def _caption_currency(window: str) -> str | None:
-    """The currency a page/section caption declares, when exactly one is named.
+#: A salary caption that declares its money in lakhs per annum: "Median salary
+#: offered (LPA)", "Package (in lakhs per annum)". The magnitude and the period
+#: are part of the declaration, not a default: a bare number under this header
+#: is 100000x its printed digits and yearly.
+_CAPTION_LPA = re.compile(
+    r"\b(?:salary|salaries|package|pay|stipend|ctc|amounts?|figures?|values?)\b"
+    r"[^\n]{0,80}?\(?\s*(?P<token>LPA|lakhs?\s+per\s+annum|lacs?\s+per\s+annum)\s*\)?",
+    re.I,
+)
 
-    Two different caption currencies on the same page cancel out: borrowing
-    either would be a guess.
+
+@dataclass(frozen=True)
+class _MoneyCaption:
+    """What a page/section caption declares about the money printed below it."""
+
+    currency: str | None = None
+    magnitude: int | None = None
+    magnitude_text: str | None = None
+    period: str | None = None
+
+
+def _caption_money(window: str) -> _MoneyCaption | None:
+    """The money declaration of a page/section caption, when exactly one shape.
+
+    Two different caption currencies cancel out: borrowing either would be a
+    guess. An LPA caption is INR lakhs per annum, but when the same window also
+    prints an explicit currency caption the two declarations cannot be told
+    apart per table, so the magnitude is refused rather than guessed.
     """
     codes = {_currency_code(match.group("token")) for match in _CAPTION_CURRENCY.finditer(window)}
     codes |= {
         _currency_code(match.group("token")) for match in _CAPTION_CURRENCY_HI.finditer(window)
     }
-    if len(codes) == 1:
-        return next(iter(codes))
-    return None
+    if len(codes) > 1:
+        return None
+    lpa = _CAPTION_LPA.search(window)
+    if lpa is not None:
+        if codes:
+            # The page declares both an explicit currency caption and LPA:
+            # which table each belongs to is unknown, so the magnitude is a
+            # guess. Refuse it; the span's own unit (if any) still applies.
+            return None
+        return _MoneyCaption(
+            currency="INR",
+            magnitude=100_000,
+            magnitude_text=lpa.group("token"),
+            period="per_year",
+        )
+    if not codes:
+        return None
+    return _MoneyCaption(currency=next(iter(codes)))
 
 
 def _money_derived(
@@ -2575,7 +2624,7 @@ def _money_derived(
     *,
     span_text: str,
     column_header: str | None,
-    caption_currency: str | None,
+    caption: _MoneyCaption | None,
     default_currency: str | None,
     default_currency_from: str | None,
 ) -> DerivedValue:
@@ -2586,11 +2635,24 @@ def _money_derived(
     else:
         currency, currency_from = _borrow_currency(
             column_header=column_header,
-            caption_currency=caption_currency,
+            caption_currency=caption.currency if caption is not None else None,
             default_currency=default_currency,
             default_currency_from=default_currency_from,
         )
-    amounts = _money_amounts(clean)
+    # LPA may be printed in the span itself, in the table's column header, or in
+    # a page caption ("Median salary offered (LPA)"). All three are printed
+    # declarations of INR lakhs per annum; none is a default.
+    span_lpa = _LPA.search(clean)
+    header_lpa = _LPA.search(column_header or "")
+    caption_lpa = caption.magnitude_text if caption is not None and caption.magnitude else None
+    lpa_text: str | None = None
+    if span_lpa is not None:
+        lpa_text = span_lpa.group(0)
+    elif header_lpa is not None:
+        lpa_text = header_lpa.group(0)
+    elif caption_lpa is not None:
+        lpa_text = caption_lpa
+    amounts = _money_amounts(clean, magnitude_context=lpa_text is not None)
     if len(amounts) > 1:
         printed = ", ".join(f"{value:g}" for value, _ in amounts)
         return DerivedValue(
@@ -2602,8 +2664,7 @@ def _money_derived(
             ),
         )
     magnitudes = list(_MAGNITUDE.finditer(clean))
-    lpa = _LPA.search(clean)
-    if lpa is not None:
+    if lpa_text is not None:
         # LPA is lakhs per annum: an INR magnitude and a per-year period. It is
         # handled before period words so the "PA" inside "LPA" is never read as
         # "per annum" on a bare 6.
@@ -2626,7 +2687,7 @@ def _money_derived(
             period="per_year",
             currency_from="lpa" if currency is None else currency_from,
             magnitude=100_000,
-            magnitude_text=lpa.group(0),
+            magnitude_text=lpa_text,
         )
     if currency is None:
         return DerivedValue(
@@ -2713,7 +2774,7 @@ def _derive(
     default_currency: str | None = None,
     default_currency_from: str | None = None,
     column_header: str | None = None,
-    caption_currency: str | None = None,
+    caption: _MoneyCaption | None = None,
 ) -> DerivedValue:
     """Derive ``value``/``unit`` from the resolved span with a typed parser."""
     kind = spec.unit_kind
@@ -2724,7 +2785,7 @@ def _derive(
             clean,
             span_text=span_text,
             column_header=column_header,
-            caption_currency=caption_currency,
+            caption=caption,
             default_currency=default_currency,
             default_currency_from=default_currency_from,
         )
@@ -2874,13 +2935,13 @@ def _value_span_text(entry: _ResolvedField) -> str:
     return match.quote
 
 
-def _caption_currency_for(
+def _caption_money_for(
     text: str,
     entry: _ResolvedField,
     page_bounds: Sequence[_PageBound],
     sections: _SectionBounds | None,
-) -> str | None:
-    """The currency a same-page (or same-section) caption declares, if any.
+) -> _MoneyCaption | None:
+    """The money declaration a same-page (or same-section) caption makes, if any.
 
     Captions are searched only inside the claim's own page, or its own section
     when no page geometry was supplied: a currency printed elsewhere in the
@@ -2892,11 +2953,11 @@ def _caption_currency_for(
     located = _page_of_span(match.start, match.end, page_bounds)
     if located is not None:
         start, end = located[1]
-        return _caption_currency(text[start:end])
+        return _caption_money(text[start:end])
     if sections is not None:
         bound = _section_containing(match.start, match.end, sections)
         if bound is not None:
-            return _caption_currency(text[bound.start : bound.end])
+            return _caption_money(text[bound.start : bound.end])
     return None
 
 
@@ -3093,7 +3154,9 @@ def validate_document(
                 )
                 entry.resolution = resolution
         if resolution.status == "ambiguous" and (
-            not (extracted.context or "").strip() or resolution.context_unmatched
+            not (extracted.context or "").strip()
+            or resolution.context_unmatched
+            or spec.value_neutral
         ):
             # Occurrence-independent text: every occurrence parses to the same
             # value, so the value does not depend on which one the ladder would
@@ -3234,8 +3297,8 @@ def validate_document(
     for entry in resolved:
         if entry.rejection is not None or entry.resolution.match is None:
             continue
-        caption_currency = (
-            _caption_currency_for(text, entry, page_bounds, caption_sections)
+        caption = (
+            _caption_money_for(text, entry, page_bounds, caption_sections)
             if entry.spec.unit_kind == "money"
             else None
         )
@@ -3247,7 +3310,7 @@ def validate_document(
             column_header=entry.resolution.row.column_header
             if entry.resolution.row is not None
             else None,
-            caption_currency=caption_currency,
+            caption=caption,
         )
         if entry.derived.reason is not None:
             entry.rejection = Rejection(

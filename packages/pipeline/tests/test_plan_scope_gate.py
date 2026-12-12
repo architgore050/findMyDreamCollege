@@ -102,7 +102,7 @@ def test_reference_programme_hint_on_annual_report_is_regated_to_accreditation()
     """A discovery hint is not a declaration: institution content wins."""
     plan = _planner().plan(
         _document("https://example.ac.in/sites/Annual-Report-2023-24.pdf"),
-        family_hint="placement_report",
+        family_hint="fee_structure",
         text_sample=_text("annual_report.txt"),
         phase="b",
     )
@@ -112,19 +112,40 @@ def test_reference_programme_hint_on_annual_report_is_regated_to_accreditation()
     assert plan.state == "linked"
     assert plan.signals["document_scope"] == "institution"
     assert plan.signals["scope_gate"] == "institution_report"
-    assert plan.signals["scope_gated_family"] == "placement_report"
+    assert plan.signals["scope_gated_family"] == "fee_structure"
+
+
+def test_placement_hint_on_an_institution_report_is_kept() -> None:
+    """Placement claims are entity-scoped: an institution report may carry them.
+
+    The measured loss this pins: an institution-level NIRF/annual report with a
+    placement table was rerouted to accreditation, so its placed counts and
+    median salary were never extracted.
+    """
+    plan = _planner().plan(
+        _document("https://example.ac.in/sites/Annual-Report-2023-24.pdf"),
+        family_hint="placement_report",
+        text_sample=_text("annual_report.txt"),
+        phase="b",
+    )
+
+    assert plan.family == "placement_report"
+    assert plan.family_source == "reference"
+    assert plan.state == "linked"
+    assert plan.signals["document_scope"] == "institution"
+    assert "scope_gate" not in plan.signals
 
 
 def test_phase_a_keeps_the_hint_but_defers_for_text_then_regates() -> None:
     """A hint can only be gated once the document's content is read."""
     document = _document("https://example.ac.in/sites/Annual-Report-2023-24.pdf")
-    phase_a = _planner().plan(document, family_hint="placement_report", phase="a")
-    assert phase_a.family == "placement_report"
+    phase_a = _planner().plan(document, family_hint="fee_structure", phase="a")
+    assert phase_a.family == "fee_structure"
     assert phase_a.state == "defer_for_text"
 
     phase_b = _planner().plan(
         document,
-        family_hint="placement_report",
+        family_hint="fee_structure",
         text_sample=_text("annual_report.txt"),
         phase="b",
     )

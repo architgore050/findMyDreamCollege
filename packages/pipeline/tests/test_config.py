@@ -124,6 +124,12 @@ def test_discovery_params_are_registry_data(registry) -> None:
     assert searxng is not None and searxng.params is not None
     assert crawl is not None and crawl.params is not None
     assert searxng.params.query_templates
+    rendered = " ".join(searxng.params.query_templates)
+    # Placement and curriculum are evidence families with their own schema:
+    # discovery must ask for them, not only for the generic programme name.
+    assert "placement report" in rendered
+    assert "syllabus" in rendered
+    assert "internship regulation" in rendered
     assert crawl.params.domain_suffixes
     assert crawl.params.pdf_url_patterns
     assert crawl.params.index_glob

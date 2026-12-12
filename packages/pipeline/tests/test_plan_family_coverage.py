@@ -138,6 +138,36 @@ def test_annual_report_without_placement_sections_has_no_hint_in_the_plan() -> N
     assert "secondary_hint" not in plan.signals
 
 
+def test_nirf_data_sheet_with_placement_metrics_routes_to_placement() -> None:
+    """A NIRF data sheet whose body is a placement table is placement evidence.
+
+    The cover names the ranking framework, so the title channel would decide
+    accreditation and the placement table would never be extracted.
+    """
+    plan = _planner().plan(
+        _document("https://example.ac.in/nirf/NIRF-2024-Institute-Data.pdf"),
+        text_sample=_text("nirf_placement_data_sheet.txt"),
+        phase="b",
+    )
+
+    assert plan.family == "placement_report"
+    assert plan.family_source == "heuristic"
+    assert plan.state == "linked"
+    assert plan.signals["document_scope"] == "institution"
+    assert plan.signals["nirf_placement_metrics"] >= 2
+
+
+def test_nirf_submission_without_placement_metrics_stays_accreditation() -> None:
+    """A NIRF mention plus 'placement details are enclosed' is not a placement table."""
+    family, _confidence, signals, _reason = detect_family(
+        url="https://example.ac.in/sites/NIRF-2024.pdf",
+        text_sample=_text("nirf_submission.txt"),
+    )
+
+    assert family == "accreditation"
+    assert "nirf_placement_metrics" not in signals
+
+
 def test_exam_registration_notification_is_extractable_not_a_schedule() -> None:
     plan = _planner(ENTITY_UNIVERSITY).plan(
         _document("https://example.ac.in/uploads/exam-registration-2025.pdf"),

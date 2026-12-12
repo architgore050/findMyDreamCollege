@@ -378,6 +378,84 @@ def test_out_of_band_value_is_rejected() -> None:
     assert "plausibility band" in rejection.detail
 
 
+# ------------------------------------------------- NIRF-style shared headers
+
+
+NIRF_SALARY_TEXT = (
+    "Demo Institute of Health Sciences\n"
+    "Median salary of placed graduates (Amount in Rs.)\n"
+    "300000 per annum\n"
+    "Placement report\n"
+    "per annum 234000\n"
+)
+
+
+def test_shared_header_currency_and_repeated_period_still_produce_a_salary() -> None:
+    """The measured NIRF loss: a bare amount under one header, a repeated period.
+
+    The model quotes the value cell (``300000``) and the shared period phrase
+    (``per annum``, printed once per programme table). The period's location does
+    not change its value, so an ambiguous occurrence resolves as
+    ``value_neutral`` instead of being rejected; the currency is borrowed from
+    the printed ``(Amount in Rs.)`` caption.
+    """
+    document = PlacementReport(
+        salary_period=ExtractedField(quote="per annum", context="Placement report", confidence=0.8),
+        median_salary=field("300000"),
+    )
+
+    result = validate_document(
+        document,
+        NIRF_SALARY_TEXT,
+        extraction_id=1,
+        entity_id=2,
+        observed_at=OBSERVED,
+        pages=[PageSpan(page=1, char_start=0, char_end=len(NIRF_SALARY_TEXT))],
+    )
+
+    assert result.rejections == []
+    values = {claim.predicate: claim for claim in result.claims}
+    salary = values["salary.median"]
+    assert salary.value == 300000
+    assert salary.unit == "INR"
+    assert salary.qualifier["period"] == "per_year"
+    assert salary.qualifier["period_source"] == "placement.salary_period"
+    assert salary.qualifier["currency_source"] == "caption"
+    period = values["placement.salary_period"]
+    assert period.qualifier["disambiguation"] == "value_neutral"
+
+
+NIRF_LPA_TEXT = (
+    "University of Delhi\n"
+    "Placement detail\n"
+    "Name of the Company No of students recruited Median salary offered (LPA)\n"
+    "Deloitte 34 9.5\n"
+    "Wipro 37 9.7\n"
+)
+
+
+def test_lpa_in_the_shared_caption_supplies_magnitude_and_period() -> None:
+    """``(LPA)`` is a printed declaration: INR, lakhs, per year - never a default."""
+    document = PlacementReport(median_salary=field("9.5"))
+
+    result = validate_document(
+        document,
+        NIRF_LPA_TEXT,
+        extraction_id=1,
+        entity_id=2,
+        observed_at=OBSERVED,
+        pages=[PageSpan(page=1, char_start=0, char_end=len(NIRF_LPA_TEXT))],
+    )
+
+    assert result.rejections == []
+    salary = next(claim for claim in result.claims if claim.predicate == "salary.median")
+    assert salary.value == 950000
+    assert salary.unit == "INR"
+    assert salary.qualifier["period"] == "per_year"
+    assert salary.qualifier["magnitude"] == 100000
+    assert salary.qualifier["magnitude_text"] == "LPA"
+
+
 # ------------------------------------------------------------------ serialisation
 
 
