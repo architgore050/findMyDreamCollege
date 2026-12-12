@@ -8,7 +8,13 @@ import pytest
 
 from fmd.acquire.canonical import TextBlock, build_canonical, outline_to_sections
 from fmd.acquire.types import PageSpan
-from fmd.extract.schemas import ExtractedField, FeeStructure, PlacementReport, SeatMatrix
+from fmd.extract.schemas import (
+    Curriculum,
+    ExtractedField,
+    FeeStructure,
+    PlacementReport,
+    SeatMatrix,
+)
 from fmd.extract.validate import (
     Bands,
     Rejection,
@@ -1077,6 +1083,236 @@ def test_value_neutral_requires_every_occurrence_to_parse_alike() -> None:
     assert result.claims == []
     rejection = next(item for item in result.rejections if item.field == "programme_name")
     assert rejection.reason == "ambiguous_span"
+
+
+# --------------------------------------- word-number durations, counts and units
+# The scale-50 run rejected "three completed years" and "one year's rotatory
+# internship" as unparseable: the parser only read digits. A number word is now
+# parsed when it is unambiguous, converted to the field's unit deterministically,
+# and the printed words/unit/conversion are recorded on the qualifier.
+
+
+def test_word_number_years_convert_to_months_and_record_the_conversion() -> None:
+    document = Curriculum(duration_months=field("three completed years"))
+
+    result = validate(document, "Duration: three completed years\n")
+
+    assert result.rejections == []
+    claim = result.claims[0]
+    assert claim.value == 36
+    assert claim.unit == "months"
+    assert claim.qualifier["number_words"] == "three"
+    assert claim.qualifier["printed_unit"] == "years"
+    assert claim.qualifier["unit_conversion"] == "years->months"
+
+
+def test_a_printed_year_unit_on_a_digit_duration_converts_to_months() -> None:
+    document = Curriculum(duration_months=field("3 years"))
+
+    result = validate(document, "Duration: 3 years\n")
+
+    assert result.rejections == []
+    claim = result.claims[0]
+    assert claim.value == 36
+    assert claim.qualifier["unit_conversion"] == "years->months"
+
+
+def test_word_number_internship_year_is_twelve_months() -> None:
+    document = Curriculum(internship_months=field("one year's rotatory internship"))
+
+    result = validate(document, "Internship: one year's rotatory internship\n")
+
+    assert result.rejections == []
+    claim = result.claims[0]
+    assert claim.value == 12
+    assert claim.qualifier["number_words"] == "one"
+    assert claim.qualifier["printed_unit"] == "year"
+    assert claim.qualifier["unit_conversion"] == "years->months"
+
+
+def test_two_number_word_groups_are_rejected_not_summed() -> None:
+    document = Curriculum(duration_months=field("two to three years"))
+
+    result = validate(document, "Duration: two to three years\n")
+
+    assert result.claims == []
+    rejection = next(item for item in result.rejections if item.field == "duration_months")
+    assert rejection.reason == "unparseable_value"
+    assert "number word group" in rejection.detail
+
+
+def test_a_word_number_without_a_duration_unit_is_not_a_duration() -> None:
+    document = Curriculum(duration_months=field("One of the programmes"))
+
+    result = validate(document, "One of the programmes is listed\n")
+
+    assert result.claims == []
+    rejection = next(item for item in result.rejections if item.field == "duration_months")
+    assert rejection.reason == "unparseable_value"
+
+
+def test_a_duration_unit_that_cannot_convert_rejects() -> None:
+    document = Curriculum(duration_months=field("six hours training"))
+
+    result = validate(document, "Duration: six hours training\n")
+
+    assert result.claims == []
+    rejection = next(item for item in result.rejections if item.field == "duration_months")
+    assert rejection.reason == "unparseable_unit"
+
+
+def test_word_number_count_parses_a_printed_quantity() -> None:
+    document = SeatMatrix(intake=field("one hundred twenty seats"))
+
+    result = validate(document, "Intake: one hundred twenty seats\n")
+
+    assert result.rejections == []
+    claim = result.claims[0]
+    assert claim.value == 120
+    assert claim.qualifier["number_words"] == "one hundred twenty"
+
+
+# ---------------------------------------------------- printed currency variants
+# The Hindi fee table prints its currency as a word ("राशि (रूपये में)"); the
+# parser only knew the Latin rupee tokens, so a mandatory fee with no currency
+# in its own span was rejected as unparseable even though the page declared it.
+
+
+def test_devanagari_rupee_caption_supplies_the_currency() -> None:
+    text = (
+        "राजस्थान स्वास्थ्य विज्ञान विश्वविद्यालय, जयपुर\n"
+        "शुल्क का विवरण\n"
+        "राशि (रूपये में)\n"
+        "आवेदन फार्म शुल्क 1,000.00\n"
+        "per annum\n"
+    )
+    document = FeeStructure(
+        fee_period=field("per annum"),
+        mandatory_fees=field("आवेदन फार्म शुल्क 1,000.00"),
+    )
+
+    result = validate_document(
+        document,
+        text,
+        extraction_id=1,
+        entity_id=2,
+        observed_at=OBSERVED,
+        pages=[PageSpan(page=1, char_start=0, char_end=len(text))],
+    )
+
+    assert result.rejections == []
+    claim = next(item for item in result.claims if item.predicate == "fee.mandatory")
+    assert claim.value == 1000
+    assert claim.unit == "INR"
+    assert claim.qualifier["currency_source"] == "caption"
+
+
+def test_devanagari_rupee_column_header_supplies_the_currency() -> None:
+    tables = [
+        {
+            "rows": [["शुल्क का विवरण", "राशि (रूपये में)"], ["आवेदन फार्म शुल्क", "1,000.00"]],
+            "page": 1,
+            "cells": [
+                {
+                    "row": 1,
+                    "text": "1,000.00",
+                    "header_text": "राशि (रूपये में)",
+                    "ambiguous": False,
+                }
+            ],
+            "column_header_uncertain": False,
+        }
+    ]
+    text = "शुल्क का विवरण\nराशि (रूपये में)\nआवेदन फार्म शुल्क\n1,000.00\nper annum\n"
+    document = FeeStructure(
+        fee_period=field("per annum"),
+        mandatory_fees=field("1,000.00"),
+    )
+
+    result = validate_document(
+        document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED, tables=tables
+    )
+
+    assert result.rejections == []
+    claim = next(item for item in result.claims if item.predicate == "fee.mandatory")
+    assert claim.value == 1000
+    assert claim.unit == "INR"
+    assert claim.qualifier["currency_source"] == "column_header"
+
+
+def test_devanagari_rupee_in_the_span_is_the_currency() -> None:
+    text = "शुल्क: रूपये 1,000 प्रति वर्ष\n"
+    document = FeeStructure(mandatory_fees=field("शुल्क: रूपये 1,000 प्रति वर्ष"))
+
+    result = validate_document(document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED)
+
+    assert result.rejections == []
+    claim = result.claims[0]
+    assert claim.value == 1000
+    assert claim.unit == "INR"
+    assert claim.qualifier["period"] == "per_year"
+
+
+# -------------------------------------------- normalisation never accepts a lie
+# The three unresolved spans in the scale-50 run were checked against their
+# documents: a Hindi quote that drops printed characters, an ellipsis-joined
+# two-column quote, and a programme name that occurs nowhere. Presentation
+# variants normalise; visible differences still reject.
+
+
+def test_zero_width_formatting_characters_are_ignored_on_both_sides() -> None:
+    text = "Fee: 1000 INR per year\n"
+    resolution = resolve_quote(text, "Fee: 1000\u200b INR per year")
+
+    assert resolution.status == "resolved"
+    assert resolution.match is not None
+    assert resolution.match.mode == "normalised"
+    assert text[resolution.match.start : resolution.match.end] == "Fee: 1000 INR per year"
+
+
+def test_unicode_dash_and_bracket_variants_normalise() -> None:
+    text = "Session 2024-25 [provisional]\n"
+
+    dash = resolve_quote(text, "Session 2024\u201025")
+    bracket = resolve_quote(text, "Session 2024-25 \u2045provisional\u2046")
+
+    assert dash.status == "resolved"
+    assert bracket.status == "resolved"
+
+
+def test_an_ellipsis_joined_quote_is_never_verbatim() -> None:
+    text = (
+        "The Act received the assent of the President on 4th March, 2014.\n"
+        "The University is an institution of national importance.\n"
+    )
+    quote = (
+        "The Act received the assent of the President on 4th March, 2014... "
+        "The University is an institution of national importance."
+    )
+
+    resolution = resolve_quote(text, quote)
+
+    assert resolution.status == "unresolved"
+    assert "does not occur" in resolution.detail
+
+
+def test_a_quote_that_inserts_a_printed_character_is_not_accepted() -> None:
+    # The document prints "शक्त"; the model quote printed "शक्ति".
+    resolution = resolve_quote("गति शक्त विश्वविद्यालय", "गति शक्ति विश्वविद्यालय")
+
+    assert resolution.status == "unresolved"
+
+
+def test_a_span_without_a_grade_still_rejects() -> None:
+    from fmd.extract.schemas import Accreditation
+
+    document = Accreditation(naac_grade=field("NAAC Accredited"))
+    result = validate(document, "NAAC Accredited\n")
+
+    assert result.claims == []
+    rejection = next(item for item in result.rejections if item.field == "naac_grade")
+    assert rejection.reason == "unparseable_value"
+    assert "no grade" in rejection.detail
 
 
 # ------------------------------------------------------- structured abstain flags

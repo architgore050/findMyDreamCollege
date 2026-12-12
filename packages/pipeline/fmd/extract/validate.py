@@ -315,15 +315,30 @@ _QUOTE_TABLE = str.maketrans(
         "\u201c": '"',
         "\u201d": '"',
         "\u201e": '"',
+        "\u2010": "-",
+        "\u2011": "-",
+        "\u2012": "-",
         "\u2013": "-",
         "\u2014": "-",
+        "\u2015": "-",
         "\u2212": "-",
+        "\u2045": "[",
+        "\u2046": "]",
+        "\u2329": "<",
+        "\u232a": ">",
         "\u00a0": " ",
         "\u202f": " ",
     }
 )
+#: Invisible formatting characters (zero-width space/joiners, BOM, soft
+#: hyphen) print no content: dropping them from both sides lets a quote and its
+#: document agree on what a human reads. Never an excuse for a visible
+#: difference - a dropped/inserted letter still rejects.
+_INVISIBLE = re.compile("[\u00ad\u200b\u200c\u200d\u2060\ufeff]")
 _CURRENCY_TOKEN = re.compile(
-    r"\u20b9|\brs\.?|\binr\b|\binr(?=\d)|\$|\u00a3|\u20ac|\b(?:usd|gbp|eur)\b|\brupees?\b",
+    r"\u20b9|\brs\.?|\binr\b|\binr(?=\d)|\$|\u00a3|\u20ac|\b(?:usd|gbp|eur)\b|\brupees?\b"
+    r"|(?<![\u0900-\u097f])(?:रूपये|रुपये)(?![\u0900-\u097f])"
+    r"|(?<![\u0900-\u097f])रु\.?(?=\s*\d)",
     re.I,
 )
 _CURRENCY_NAMES = {"\u20b9": "INR", "$": "USD", "\u00a3": "GBP", "\u20ac": "EUR"}
@@ -391,6 +406,11 @@ _NON_MONEY_UNIT_AFTER = re.compile(
     r"\s*(?:%|percent\b|years?\b|months?\b|semesters?\b|hours?\b|seats?\b|students?\b|days?\b)",
     re.I,
 )
+#: A printed duration unit after a number (``3 years``, ``one year's``): the
+#: trailing ``\b`` stops before a possessive apostrophe, so ``year's`` is year.
+_TIME_UNIT_AFTER = re.compile(r"\s*(years?|months?|hours?)\b", re.I)
+#: Months per printed duration unit, for a field that counts months.
+_MONTHS_PER_UNIT = {"year": 12, "month": 1}
 #: A printed numeric range ("3-5 LPA", "30,000 to 50,000") is two amounts.
 _RANGE_SEPARATOR = re.compile(r"\s*(?:-|to)\s*")
 #: A caption that names the currency of the money below it: "Amount in Rs.",
@@ -401,6 +421,13 @@ _CAPTION_CURRENCY = re.compile(
     r"[^\n]{0,60}?\b(?:are\s+in|is\s+in|in)\b\s*(?:indian\s+)?"
     r"(?P<token>\u20b9|rs\.?|inr|rupees?|\$|\u00a3|\u20ac|usd|gbp|eur)",
     re.I,
+)
+#: The Hindi version of the same declaration: a fee-table header such as
+#: "राशि (रूपये में)" ("amount (in rupees)") puts the currency *before* the
+#: "in" word, so the English ``in <currency>`` order can never match it.
+_CAPTION_CURRENCY_HI = re.compile(
+    r"(?:राशि|शुल्क|फीस|फ़ीस|दर|रकम|भुगतान)[^\n]{0,40}?\(\s*"
+    r"(?P<token>रूपये|रुपये|रु)\s*\.?\s*(?:में\s*)?\)"
 )
 _PERCENT_RATIO = re.compile(r"(\d+(?:\.\d+)?)\s*(?:/|out\s+of)\s*(\d+(?:\.\d+)?)", re.I)
 _PERCENT_MARK = re.compile(r"%|\bper\s*cent\b|\bpercent(?:age)?\b", re.I)
@@ -511,7 +538,21 @@ def _transform_chars(
 def _char_variants(char: str) -> str:
     if char in {"\u2018", "\u2019", "\u201a", "\u201b", "\u201c", "\u201d", "\u201e"}:
         return char.translate(_QUOTE_TABLE)
-    if char in {"\u2013", "\u2014", "\u2212", "\u00a0", "\u202f"}:
+    if char in {
+        "\u2010",
+        "\u2011",
+        "\u2012",
+        "\u2013",
+        "\u2014",
+        "\u2015",
+        "\u2212",
+        "\u2045",
+        "\u2046",
+        "\u2329",
+        "\u232a",
+        "\u00a0",
+        "\u202f",
+    }:
         return char.translate(_QUOTE_TABLE)
     if char == "\u00bc":
         # Legacy-font Hindi (Kruti Dev / Chanakya) prints "(" as ¼ and ")" as
@@ -543,7 +584,7 @@ def _currency_code(token: str) -> str:
     if token in _CURRENCY_NAMES:
         return _CURRENCY_NAMES[token]
     lowered = token.lower().rstrip(".")
-    if lowered in {"rs", "inr", "rupee", "rupees"}:
+    if lowered in {"rs", "inr", "rupee", "rupees", "रूपये", "रुपये", "रु"}:
         return "INR"
     return token.upper()
 
@@ -582,6 +623,7 @@ def canonicalise(text: str) -> tuple[str, list[tuple[int, int]]]:
     value, mapping = _map_currency(text, identity)
     value, mapping = _transform_chars(value, mapping, _char_variants)
     value, mapping = _transform_chars(value, mapping, _expand_digits)
+    value, mapping = _map_replace(value, mapping, _INVISIBLE, "")
     value, mapping = _map_replace(value, mapping, _GROUPING_COMMA, "")
     value, mapping = _map_replace(value, mapping, _WHITESPACE, " ")
     start = len(value) - len(value.lstrip(" "))
@@ -2223,6 +2265,103 @@ def _number_words_value(text: str) -> int | None:
     return total + current if found else None
 
 
+def _word_number_groups(text: str) -> list[tuple[int, int, int]]:
+    """Consecutive number words as ``(start, end, value)`` groups.
+
+    ``twenty one`` is one group (21) because only whitespace/hyphens join two
+    words; ``two to three`` is two groups, which the caller must treat as
+    ambiguous rather than summing into 5.
+    """
+    groups: list[list[int]] = []
+    for match in _NUMBER_WORD.finditer(text):
+        if groups and re.fullmatch(r"[\s-]+", text[groups[-1][1] : match.start()]):
+            groups[-1][1] = match.end()
+        else:
+            groups.append([match.start(), match.end()])
+    values: list[tuple[int, int, int]] = []
+    for start, end in groups:
+        value = _number_words_value(text[start:end])
+        if value is not None:
+            values.append((start, end, value))
+    return values
+
+
+def _duration_derived(
+    spec: FieldSpec,
+    number: int,
+    clean: str,
+    *,
+    span_text: str,
+    number_words: str | None = None,
+) -> DerivedValue:
+    """Attach a printed duration unit and convert it to the field's unit.
+
+    A span that prints no unit keeps the bare number (a table cell inherits its
+    unit from the header). A printed unit that cannot be converted is a
+    rejection, never a silent mismatch: ``3 years`` for a months field is 36
+    months, not 3. The printed unit and the conversion are recorded on the
+    qualifier so a converted value is never silently converted.
+    """
+    unit_matches = list(_TIME_UNIT_AFTER.finditer(clean))
+    units = {match.group(1).lower().rstrip("s") for match in unit_matches}
+    if len(units) > 1:
+        printed_units = ", ".join(sorted(units))
+        return DerivedValue(
+            None,
+            reason="unparseable_unit",
+            detail=(
+                f"span {span_text!r} prints more than one duration unit "
+                f"({printed_units}); refusing to guess how they combine"
+            ),
+        )
+    if not unit_matches:
+        if number_words is not None:
+            # A bare word number ("one of the programmes") is a pronoun far
+            # more often than a duration; digits stay accepted because a table
+            # cell inherits its unit from the header.
+            return DerivedValue(
+                None,
+                reason="unparseable_value",
+                detail=(
+                    f"span {span_text!r} prints the number words {number_words!r} "
+                    "but no duration unit"
+                ),
+            )
+        return DerivedValue(number, unit=str(spec.unit_kind), number_words=number_words)
+    printed = unit_matches[0].group(1)
+    singular = next(iter(units))
+    if spec.unit_kind == "hours":
+        if singular != "hour":
+            return DerivedValue(
+                None,
+                reason="unparseable_unit",
+                detail=f"span {span_text!r} prints {printed!r} for an hours field",
+            )
+        return DerivedValue(number, unit="hours", printed_unit=printed, number_words=number_words)
+    if spec.unit_kind == "years":
+        if singular != "year":
+            return DerivedValue(
+                None,
+                reason="unparseable_unit",
+                detail=f"span {span_text!r} prints {printed!r} for a years field",
+            )
+        return DerivedValue(number, unit="years", printed_unit=printed, number_words=number_words)
+    factor = _MONTHS_PER_UNIT.get(singular)
+    if factor is None:
+        return DerivedValue(
+            None,
+            reason="unparseable_unit",
+            detail=f"span {span_text!r} prints {printed!r} for a months field",
+        )
+    return DerivedValue(
+        number * factor,
+        unit="months",
+        printed_unit=printed,
+        unit_conversion="years->months" if factor != 1 else None,
+        number_words=number_words,
+    )
+
+
 def _period_from_span(text: str) -> str | None:
     for period, pattern in _PERIOD_PATTERNS:
         if pattern.search(text):
@@ -2389,6 +2528,15 @@ class DerivedValue:
     magnitude: int | None = None
     #: The printed magnitude token (``lakh``, ``LPA``) beside the multiplier.
     magnitude_text: str | None = None
+    #: The printed number words the value came from (``three`` in "three
+    #: completed years"). Recorded on the qualifier: a value parsed from prose
+    #: keeps the prose it was parsed from.
+    number_words: str | None = None
+    #: The printed duration unit when the span names one (``years``).
+    printed_unit: str | None = None
+    #: The deterministic conversion applied to the printed number
+    #: (``years->months``); ``None`` when the printed unit already is the field's.
+    unit_conversion: str | None = None
 
 
 def _currency_in(text: str | None) -> str | None:
@@ -2407,6 +2555,9 @@ def _caption_currency(window: str) -> str | None:
     either would be a guess.
     """
     codes = {_currency_code(match.group("token")) for match in _CAPTION_CURRENCY.finditer(window)}
+    codes |= {
+        _currency_code(match.group("token")) for match in _CAPTION_CURRENCY_HI.finditer(window)
+    }
     if len(codes) == 1:
         return next(iter(codes))
     return None
@@ -2567,26 +2718,52 @@ def _derive(
             default_currency_from=default_currency_from,
         )
     if kind in {"count", "hours", "months", "years"}:
-        number = _first_number(clean)
-        if number is None:
+        digit = _NUMBER.search(clean)
+        if digit is not None:
+            number = float(digit.group(0))
+            if _MAGNITUDE.search(clean):
+                return DerivedValue(
+                    None,
+                    reason="unparseable_value",
+                    detail="magnitude words are not auto-scaled; quote the printed figure",
+                )
+            if not float(number).is_integer():
+                return DerivedValue(
+                    None,
+                    reason="unparseable_value",
+                    detail=f"span {span_text!r} is not a whole count",
+                )
+            if kind == "count":
+                return DerivedValue(int(number), unit=str(kind))
+            return _duration_derived(spec, int(number), clean, span_text=span_text)
+        groups = _word_number_groups(clean)
+        if len(groups) > 1:
+            printed_words = ", ".join(clean[start:end] for start, end, _ in groups)
+            return DerivedValue(
+                None,
+                reason="unparseable_value",
+                detail=(
+                    f"span {span_text!r} prints more than one number word group "
+                    f"({printed_words}); refusing to guess how they combine"
+                ),
+            )
+        if not groups:
             return DerivedValue(
                 None,
                 reason="unparseable_value",
                 detail=f"span {span_text!r} has no parseable integer",
             )
-        if _MAGNITUDE.search(clean):
-            return DerivedValue(
-                None,
-                reason="unparseable_value",
-                detail="magnitude words are not auto-scaled; quote the printed figure",
-            )
-        if not float(number).is_integer():
-            return DerivedValue(
-                None,
-                reason="unparseable_value",
-                detail=f"span {span_text!r} is not a whole count",
-            )
-        return DerivedValue(int(number), unit=str(kind))
+        start, end, value = groups[0]
+        words = clean[start:end]
+        if kind == "count":
+            if clean[end:].lstrip().lower().startswith("of "):
+                return DerivedValue(
+                    None,
+                    reason="unparseable_value",
+                    detail=f"span {span_text!r} uses {words!r} as a pronoun, not a count",
+                )
+            return DerivedValue(value, unit=str(kind), number_words=words)
+        return _duration_derived(spec, value, clean, span_text=span_text, number_words=words)
     if kind == "percent":
         ratio = _PERCENT_RATIO.search(clean)
         if ratio is not None:
@@ -3413,6 +3590,16 @@ def _build_claim(  # noqa: PLR0913 - explicit gates are clearer than a bag of st
             )
         qualifier["denominator"] = _as_claim_value(denominator)
         qualifier["numerator"] = value
+
+    if spec.unit_kind in _NUMERIC_UNIT_KINDS:
+        # How a count/duration was read from prose: the printed words, the
+        # printed unit and any deterministic conversion stay on the claim.
+        if entry.derived.number_words is not None:
+            qualifier["number_words"] = entry.derived.number_words
+        if entry.derived.printed_unit is not None:
+            qualifier["printed_unit"] = entry.derived.printed_unit
+        if entry.derived.unit_conversion is not None:
+            qualifier["unit_conversion"] = entry.derived.unit_conversion
 
     band = bands.band(spec.predicate)
     if (
