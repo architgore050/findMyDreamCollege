@@ -127,4 +127,4 @@ def test_prompt_files_are_untouched_by_the_metadata_block() -> None:
     # is about content, not about which version is current.)
     prompt = load_prompt("fee_structure")
     assert "DOCUMENT SECTIONS" not in prompt.text
-    assert prompt.version == "v5"
+    assert prompt.version == "v6"

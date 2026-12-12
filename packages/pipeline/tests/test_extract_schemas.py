@@ -8,7 +8,7 @@ import re
 import pytest
 from pydantic import ValidationError
 
-from fmd.extract.prompts import PROMPTS_DIR, load_prompt, prompt_versions
+from fmd.extract.prompts import PROMPTS_DIR, Prompt, load_prompt, prompt_versions
 from fmd.extract.schemas import (
     FAMILIES,
     AbstainFlag,
@@ -65,15 +65,17 @@ def test_every_family_keeps_v1_v2_and_tabular_families_add_their_next_version() 
     # replaying historical extractions. accreditation keeps family-scope's
     # scope-explicit v3 and the integration's v4 as history and ships v5, the
     # reviewed prompt that tightens the abstain contract on top of those scope
-    # rules (every null flagged, no bare null).
+    # rules (every null flagged, no bare null). The abstain-template fix bumped
+    # every remaining family once more: the same reviewed contract replaces the
+    # contradictory "readable-but-unusable is not_visible" sentence.
     latest = {
         "accreditation": "v5",
-        "cost_of_living": "v3",
-        "curriculum": "v3",
-        "exam_notification": "v4",
-        "fee_structure": "v5",
-        "placement_report": "v4",
-        "seat_matrix": "v7",
+        "cost_of_living": "v4",
+        "curriculum": "v4",
+        "exam_notification": "v5",
+        "fee_structure": "v6",
+        "placement_report": "v5",
+        "seat_matrix": "v8",
     }
     for family in FAMILIES:
         versions = prompt_versions(family)
@@ -132,13 +134,14 @@ PROGRAMME_TOTAL_MARKERS = (
 )
 
 
-def test_seat_matrix_v7_scopes_the_aggregate_to_the_programme() -> None:
+@pytest.mark.parametrize("version", ["v7", "v8"])
+def test_seat_matrix_prompts_scope_the_aggregate_to_the_programme(version: str) -> None:
     """An institution-wide Total row is not one programme's aggregate."""
-    prompt = load_prompt("seat_matrix", "v7")
+    prompt = load_prompt("seat_matrix", version)
     flattened = " ".join(prompt.text.split()).lower()
     for marker in PROGRAMME_TOTAL_MARKERS:
         assert " ".join(marker.split()).lower() in flattened, (
-            f"seat_matrix@v7 is missing the aggregate-scope statement {marker!r}"
+            f"seat_matrix@{version} is missing the aggregate-scope statement {marker!r}"
         )
     # The v5 intake/aggregate split survives (its aggregate sentence is the
     # one the v7 programme-scope wording replaces).
@@ -217,39 +220,43 @@ def _json_blocks(text: str) -> list[dict[str, object]]:
     return [json.loads(block) for block in re.findall(r"```json\n(.*?)```", text, re.DOTALL)]
 
 
-def test_accreditation_v5_examples_flag_every_null() -> None:
+ABSTAIN_CODES = {"not_in_source", "not_visible", "not_requested", "extraction_failed"}
+
+
+def _assert_examples_flag_every_null(prompt: Prompt, model: type[FamilyDocument]) -> int:
     """The abstain contract is only real if the prompt's own examples obey it.
 
-    Every null field in a v5 few-shot carries both a short ``reason_if_null``
-    and an ``abstain`` flag from the closed vocabulary; every non-null field
+    Every null field in a few-shot carries both a short ``reason_if_null`` and
+    an ``abstain`` flag from the closed vocabulary; every non-null field
     carries neither. A bare null in an example would teach the model exactly
-    the silent abstain the contract forbids.
+    the silent abstain the contract forbids. Returns the number of full
+    examples checked.
     """
-    prompt = load_prompt("accreditation", "v5")
-    examples = [
-        block for block in _json_blocks(prompt.text) if set(block) == set(Accreditation.SPECS)
-    ]
-    assert len(examples) == 2, "both few-shot examples must carry all seven fields"
+    examples = [block for block in _json_blocks(prompt.text) if set(block) == set(model.SPECS)]
+    assert examples, f"{prompt.ref}: no few-shot example carries every field"
     for example in examples:
-        Accreditation.model_validate(example)  # the examples obey the real schema
+        model.model_validate(example)  # the examples obey the real schema
         for name, field in example.items():
             assert isinstance(field, dict), f"{name}: every field is an object, never a bare null"
             if field.get("quote") is None:
                 assert field.get("reason_if_null"), f"{name}: a null must say why"
                 abstain = field.get("abstain")
                 assert isinstance(abstain, dict), f"{name}: a null must carry an abstain flag"
-                assert abstain["reason_code"] in {
-                    "not_in_source",
-                    "not_visible",
-                    "not_requested",
-                    "extraction_failed",
-                }, f"{name}: {abstain['reason_code']} is outside the closed vocabulary"
+                assert abstain["reason_code"] in ABSTAIN_CODES, (
+                    f"{name}: {abstain['reason_code']} is outside the closed vocabulary"
+                )
                 assert abstain.get("reason_text"), f"{name}: the flag needs a concrete sentence"
             else:
                 assert field.get("abstain") is None, (
                     f"{name}: a quote is evidence, never suppressed"
                 )
                 assert field.get("reason_if_null") is None, f"{name}: a quoted field is not null"
+    return len(examples)
+
+
+def test_accreditation_v5_examples_flag_every_null() -> None:
+    prompt = load_prompt("accreditation", "v5")
+    assert _assert_examples_flag_every_null(prompt, Accreditation) == 2
     flattened = " ".join(prompt.text.split()).lower()
     for marker in (
         "never a bare `null`",
@@ -259,6 +266,47 @@ def test_accreditation_v5_examples_flag_every_null() -> None:
         assert " ".join(marker.split()).lower() in flattened, (
             f"accreditation@v5 is missing the abstain contract statement {marker!r}"
         )
+
+
+ABSTAIN_TEMPLATE_PROMPTS = (
+    ("cost_of_living", "v4"),
+    ("curriculum", "v4"),
+    ("exam_notification", "v5"),
+    ("fee_structure", "v6"),
+    ("placement_report", "v5"),
+    ("seat_matrix", "v8"),
+)
+
+ABSTAIN_DISTINCTION_MARKERS = (
+    "absent from the document is `not_in_source`",
+    "unreadable (OCR garbage, a lost page) is `not_visible`",
+    "out of this document's kind or scope is `not_requested`",
+    "readable but impossible to turn into one exact value and quote is `extraction_failed`",
+    "An unreadable field is `not_visible`, never `extraction_failed`",
+)
+
+
+@pytest.mark.parametrize(("family", "version"), ABSTAIN_TEMPLATE_PROMPTS)
+def test_abstain_template_prompts_teach_one_consistent_flag_contract(
+    family: str, version: str
+) -> None:
+    """The shared abstain block states one mapping and its examples obey it.
+
+    The old sentence called a readable-but-unusable field ``not_visible`` while
+    the definitions said OCR garbage (unreadable) is ``not_visible`` and
+    readable-but-uncopyable is ``extraction_failed``. The reviewed block states
+    the four-way mapping explicitly, and every example flags every null.
+    """
+    prompt = load_prompt(family, version)
+    _assert_examples_flag_every_null(prompt, FAMILIES[family])
+    flattened = " ".join(prompt.text.split()).lower()
+    for marker in ABSTAIN_DISTINCTION_MARKERS:
+        assert " ".join(marker.split()).lower() in flattened, (
+            f"{family}@{version} is missing the abstain distinction {marker!r}"
+        )
+    assert "readable-but-unusable" not in flattened, (
+        f"{family}@{version} still teaches the contradictory readable-but-unusable label"
+    )
 
 
 def test_v2_prompts_still_load_for_the_row_scoped_families() -> None:
@@ -278,7 +326,7 @@ def test_prompts_are_files_not_inline_strings() -> None:
     prompt = load_prompt("placement_report")
     assert prompt.path.parent.name == "placement_report"
     assert prompt.path.parent.parent == PROMPTS_DIR
-    assert prompt.sha256 == load_prompt("placement_report", "v4").sha256
+    assert prompt.sha256 == load_prompt("placement_report", "v5").sha256
 
 
 def test_unknown_prompt_version_fails_with_available_versions() -> None:

@@ -33,7 +33,10 @@ def test_v3_prompt_exists_and_older_versions_are_kept() -> None:
     assert v2.ref == "exam_notification@v2"
     assert v3.ref == "exam_notification@v3"
     # v4 adds the structured abstain flags; v1-v3 stay for historical replay.
-    assert load_prompt("exam_notification").ref == "exam_notification@v4"
+    # v5 states the four abstain codes without the readable-but-unusable
+    # contradiction (unreadable is not_visible; readable-but-uncopyable is
+    # extraction_failed).
+    assert load_prompt("exam_notification").ref == "exam_notification@v5"
 
 
 def test_v3_prompt_states_the_window_contract() -> None:
