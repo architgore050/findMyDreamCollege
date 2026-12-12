@@ -11,7 +11,8 @@ Everything is registry-driven:
 * the country and the minimum fields live in ``params.inventory``;
 * no institution name, state, host or field name is hardcoded here.
 
-Only :mod:`fmd.ingest.inventory` (pure parsing) and
+Only :mod:`fmd.ingest.inventory` (pure parsing),
+:mod:`fmd.ingest.colleges` (affiliated-college lists) and
 :mod:`fmd.ingest.targeting` (pure priority scoring) live here. Database writes
 are orchestrated by :mod:`fmd.orchestrate.ingest`.
 """

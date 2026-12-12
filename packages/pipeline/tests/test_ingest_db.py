@@ -90,6 +90,7 @@ def test_0004_adds_roles_and_the_institution_domain_queue(schema_database, tmp_p
         "0014_pipeline_run_quality",
         "0015_retry_state",
         "0016_accreditation_source_capture",
+        "0017_frontier_document_role",
     ]
     assert run_migrations(schema_database) == []
 
@@ -312,3 +313,74 @@ def test_ugc_status_is_a_sourced_claim_and_aishe_is_the_join_key(db, registry, t
     )
     assert len(alpha_claims) == 1
     assert len(extractions.list_for_snapshot(snapshot_id)) == extraction_count
+
+
+def test_health_college_list_feeds_entities_and_institution_domains(db, registry, tmp_path) -> None:
+    """A health university's college list is inventory: entities + crawl seeds."""
+    seed_database(db, registry)
+    documents = DocumentsRepo(db)
+    snapshots = SnapshotsRepo(db)
+    store = SnapshotStore(tmp_path / "snapshots")
+    html = """
+    <html><body>
+      <select>
+        <option value="">Select College</option>
+        <option value="1">Stanley Medical College</option>
+        <option value="2">Stanley Dental College</option>
+        <option value="3">Madurai Medical College</option>
+      </select>
+      <a href="https://stanley.example.ac.in/">Stanley Medical College</a>
+      <a href="https://stanley.example.ac.in/dental">Stanley Dental College</a>
+      <a href="https://madurai.example.ac.in/">Madurai Medical College</a>
+    </body></html>
+    """
+    digest = store.put(html.encode("utf-8"))
+    url = "https://www.tnmgrmu.ac.in/affiliated-colleges-institutions/"
+    document = documents.upsert(
+        DocumentUpsert(
+            url=url,
+            domain="tnmgrmu.ac.in",
+            source_id="state_health_universities",
+            role="inventory",
+        )
+    )
+    snapshots.create(
+        SnapshotCreate(
+            document_id=document.id,
+            sha256=digest,
+            bytes_path=str(store.path_for(digest)),
+        )
+    )
+    source = registry.sources.by_id("state_health_universities")
+    stage = InventoryStage(
+        documents=documents,
+        snapshots=snapshots,
+        store=store,
+        entities=EntitiesRepo(db),
+        aliases=AliasesRepo(db),
+        domains=InstitutionDomainsRepo(db),
+        sources=[source],
+        registry=registry,
+    )
+
+    first = RunSummary(run_id="college-1", stage="ingest", started_at=utcnow())
+    stage.run(summary=first)
+
+    entities = EntitiesRepo(db)
+    stanley = entities.find_normalised("institution", "stanley medical")
+    assert stanley is not None
+    assert stanley.country == "IN"  # registry college_list.country
+    assert stanley.website_url == "https://stanley.example.ac.in/"
+    domains = InstitutionDomainsRepo(db)
+    assert domains.counts_by_state() == {"queued": 2}  # one host, two colleges
+    assert {row.domain for row in domains.list_by_state("queued")} == {
+        "stanley.example.ac.in",
+        "madurai.example.ac.in",
+    }
+    assert first.counts["domains_deduped"] == 1
+
+    second = RunSummary(run_id="college-2", stage="ingest", started_at=utcnow())
+    stage.run(summary=second)
+    assert second.counts.get("entities_created", 0) == 0
+    assert second.counts["entities_matched"] == 3
+    assert domains.counts_by_state() == {"queued": 2}

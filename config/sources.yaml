@@ -255,6 +255,13 @@ sources:
       # fetch still goes through robots + the per-domain rate limit.
       max_pages: 50
       college_pattern: '(?i)college|institut'
+      # The affiliated-college page is inventory: it names institutions, so the
+      # ingest stage turns it into entities and (when a college link leaves the
+      # university host) institution crawl domains. No domain is ever guessed
+      # from a name; a college with no published link has no seed.
+      college_list:
+        country: IN
+        placeholder_pattern: '(?i)^(select|choose|all|--)'
       pdf_href_pattern: '(?i)\.pdf($|\?)'
       document_text_pattern: '(?i)college|affiliat|syllabus|seat|course|prospectus'
       js_shell_markers: ['<div id="root"', '<script']
@@ -992,6 +999,20 @@ sources:
         base: 0
         known_website_bonus: 15
         naac_bonus: 25
+        # "This institution actually runs MLT" weight. It is fed from
+        # materialised in-scope programmes and from live seat-matrix claims
+        # (the predicates below), so a college that publishes an MLT seat
+        # matrix is crawled before the rest of the university-level universe.
+        programme_bonus: 40
+        programme_predicates:
+          - seats.intake
+          - seats.sanctioned
+          - seats.programme_name
+        # Share of a bounded crawl's refs reserved for the institution source
+        # when bulk regulators share the same --limit. The planner already
+        # orders the institution source first when it has queued domains; the
+        # reserve keeps a flooded frontier from burying it in the drain.
+        drain_reserve_share: 0.5
         type_weights:
           central: 40
           deemed: 30

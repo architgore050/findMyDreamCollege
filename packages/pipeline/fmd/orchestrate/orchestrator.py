@@ -370,7 +370,17 @@ class Orchestrator:
                 },
             )
             if not dry_run:
-                crawler.drain(summary=summary, limit=limit, revive=False)
+                crawler.drain(
+                    summary=summary,
+                    limit=limit,
+                    revive=False,
+                    reserve_share=self._institution_reserve_share(),
+                    reserved_source_ids=[
+                        str(getattr(source, "id", ""))
+                        for source in selected
+                        if getattr(source, "adapter", None) == INSTITUTION_ADAPTER
+                    ],
+                )
                 self._mark_domains_planned(queued, summary)
         except NetworkUnavailable as exc:
             # The outage budget is exhausted with no success. Stop the crawl
@@ -485,6 +495,26 @@ class Orchestrator:
                 return str(value)
         return None
 
+    def _institution_reserve_share(self) -> float:
+        """Reserved share of a bounded crawl for the institution source.
+
+        ``params.targeting.drain_reserve_share`` on the institution-site
+        source: registry data, clamped to [0, 1]. Zero when undeclared.
+        """
+        from fmd.discover.base import params_from_source
+
+        for source in self._all_sources():
+            if getattr(source, "adapter", None) != INSTITUTION_ADAPTER:
+                continue
+            targeting = params_from_source(source).get("targeting") or {}
+            if not isinstance(targeting, dict):
+                return 0.0
+            try:
+                return min(1.0, max(0.0, float(targeting.get("drain_reserve_share", 0.0))))
+            except (TypeError, ValueError):
+                return 0.0
+        return 0.0
+
     def _document_roles(self) -> dict[str, int]:
         counter = getattr(self.documents, "counts_by_role", None)
         if counter is None:
@@ -513,6 +543,7 @@ class Orchestrator:
             registry=self.registry,
             extractions=self.extractions,
             claims=self.claims,
+            programmes=self.programmes,
         )
         stage.run(summary=summary, limit=limit)
         summary.failed = bool(summary.failures)

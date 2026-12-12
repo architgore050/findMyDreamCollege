@@ -10,6 +10,7 @@ in :mod:`fmd.frontier.state`. No crawler state lives only in a process.
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, time, timedelta
 from typing import Protocol
@@ -38,7 +39,13 @@ class FrontierRepo(Protocol):
     def get(self, url: str) -> FrontierRecord | None:  # pragma: no cover
         ...
 
-    def list_due(self, at: datetime, limit: int = 50) -> list[FrontierRecord]:  # pragma: no cover
+    def list_due(
+        self,
+        at: datetime,
+        limit: int = 50,
+        *,
+        source_ids: Iterable[str] | None = None,
+    ) -> list[FrontierRecord]:  # pragma: no cover
         ...
 
     def set_next_allowed_at(
@@ -123,6 +130,7 @@ class InMemoryFrontierRepo:
                     if item.http_body is not None
                     else existing.http_body,
                     "request_headers": item.request_headers or existing.request_headers,
+                    "document_role": item.document_role or existing.document_role,
                     "updated_at": datetime.now(UTC),
                 }
             )
@@ -142,11 +150,20 @@ class InMemoryFrontierRepo:
         self._items[url] = record
         return record
 
-    def list_due(self, at: datetime, limit: int = 50) -> list[FrontierRecord]:
+    def list_due(
+        self,
+        at: datetime,
+        limit: int = 50,
+        *,
+        source_ids: Iterable[str] | None = None,
+    ) -> list[FrontierRecord]:
+        wanted = {str(value) for value in (source_ids or ()) if value}
         due = [
             record
             for record in self._items.values()
-            if record.state == "queued" and record.next_allowed_at <= at
+            if record.state == "queued"
+            and record.next_allowed_at <= at
+            and (not wanted or str(record.source_id or "") in wanted)
         ]
         due.sort(key=lambda r: (-r.priority, r.next_allowed_at))
         return due[:limit]

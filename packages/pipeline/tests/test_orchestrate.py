@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import itertools
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -1168,3 +1168,95 @@ def test_crawl_stops_honestly_when_network_budget_is_exhausted(tmp_path, registr
     assert summary.counts.get("network_aborted") == 1
     row = harness.frontier.repo.get(url)
     assert row is not None and row.state != "in_progress"
+
+
+def test_declared_document_role_survives_the_frontier_and_is_honoured(tmp_path, registry) -> None:
+    """A ref's declared role is not re-derived from the fetched bytes.
+
+    The health-university adapter marks its college list inventory; a URL that
+    also looks like an exam notification PDF must stay inventory.
+    """
+    source = FakeSource(id="health_universities")
+    url = "https://tnmgrmu.ac.in/seat-matrix/exam-notification.pdf"
+    harness = Harness(
+        tmp_path,
+        registry,
+        sources=[source],
+        adapters={
+            source.id: FakeAdapter(
+                [
+                    _ref(
+                        url,
+                        source_id=source.id,
+                        document_role="inventory",
+                        family="exam_notification",
+                    )
+                ]
+            )
+        },
+        fetcher=FakeFetcher(
+            {
+                url: response(
+                    url,
+                    body="<html>affiliated colleges</html>",
+                    headers={"content-type": "application/pdf"},
+                )
+            }
+        ),
+    )
+
+    harness.orchestrator.crawl(limit=2)
+
+    row = next(row for row in frontier_rows(harness.frontier) if row.url == url)
+    assert row.document_role == "inventory"
+    assert harness.documents.rows[url].role == "inventory"
+
+
+def test_drain_reserves_a_share_for_the_institution_source(tmp_path, registry) -> None:
+    """Bulk regulator rows must not bury institution work in a bounded drain."""
+    clock = FakeClock()
+    frontier = make_frontier(clock=clock)
+    bulk_urls = [f"https://bulk.example.ac.in/{index}.txt" for index in range(5)]
+    institution_url = "https://college.example.ac.in/b.txt"
+    payloads = {
+        url: response(url, body="bulk", headers={"content-type": "text/plain"}) for url in bulk_urls
+    }
+    payloads[institution_url] = response(
+        institution_url, body="college", headers={"content-type": "text/plain"}
+    )
+    for url in bulk_urls:
+        frontier.repo.enqueue(
+            FrontierUpsert(
+                url=url,
+                domain="bulk.example.ac.in",
+                source_id="bulk_regulator",
+                next_allowed_at=clock.now() - timedelta(seconds=60),
+            )
+        )
+    frontier.repo.enqueue(
+        FrontierUpsert(
+            url=institution_url,
+            domain="college.example.ac.in",
+            source_id="institution_sites",
+            next_allowed_at=clock.now(),
+        )
+    )
+    fetcher = FakeFetcher(payloads)
+    crawler = Crawler(
+        frontier=frontier,
+        fetcher=fetcher,
+        store=SnapshotStore(tmp_path / "snapshots"),
+        documents=MemoryDocuments(),
+        snapshots=MemorySnapshots(),
+        adapter_factory=lambda source: None,
+    )
+    summary = RunSummary(run_id="t", stage="crawl", started_at=datetime.now(UTC))
+
+    crawler.drain(
+        summary=summary,
+        limit=2,
+        reserve_share=0.5,
+        reserved_source_ids=["institution_sites"],
+    )
+
+    assert [request.url for request in fetcher.requests] == [institution_url, bulk_urls[0]]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -9,7 +10,7 @@ from typing import Any
 import pytest
 from test_orchestrate_support import MemoryDocuments, MemoryEntities, MemorySnapshots
 
-from fmd.db.repositories import DocumentUpsert, SnapshotCreate
+from fmd.db.repositories import DocumentUpsert, EntityCreate, SnapshotCreate
 from fmd.ingest import (
     InventoryFieldMap,
     TargetWeights,
@@ -18,6 +19,7 @@ from fmd.ingest import (
     records_from_payload,
     select_targets,
 )
+from fmd.ingest.colleges import college_records_from_html
 from fmd.ingest.inventory import InventoryPayloadError
 from fmd.orchestrate.ingest import InventoryStage
 from fmd.orchestrate.ledger import RunSummary, utcnow
@@ -71,6 +73,8 @@ class TargetSource(FakeSource):
             "targeting": {
                 "max_domains_per_run": 2,
                 "known_website_bonus": 15,
+                "programme_bonus": 40,
+                "programme_predicates": ["seats.intake"],
                 "type_weights": {"central": 40, "state": 20, "deemed": 30},
             }
         }
@@ -257,11 +261,14 @@ def test_domain_from_website(value, expected) -> None:
 
 
 class _Target:
-    def __init__(self, domain, priority=0, institution_type=None, seed_url=None):
+    def __init__(
+        self, domain, priority=0, institution_type=None, seed_url=None, has_programme=False
+    ):
         self.domain = domain
         self.seed_url = seed_url or f"https://{domain}/"
         self.priority = priority
         self.institution_type = institution_type
+        self.has_programme = has_programme
 
 
 def test_targeting_prefers_type_and_known_website_then_caps() -> None:
@@ -359,3 +366,218 @@ def test_pii_columns_never_enter_an_inventory_record() -> None:
     serialised = json.dumps(records[0].__dict__, default=str)
     assert "must-never-enter-ingest" not in serialised
     assert raw["user_password"] == "must-never-enter-ingest"
+
+
+# --------------------------------------------------- health college lists
+
+COLLEGE_HTML = """
+<html><body>
+  <select id="college">
+    <option value="">Select College</option>
+    <option value="1">Stanley Medical College</option>
+    <option value="2">Stanley Dental College</option>
+    <option value="3">Government Medical College, Pali</option>
+  </select>
+  <a href="https://stanley.example.ac.in/">Stanley Medical College</a>
+  <a href="https://stanley.example.ac.in/dental">Stanley Dental College</a>
+  <a href="https://tnmgrmu.ac.in/affiliated-colleges/">Affiliated Colleges</a>
+</body></html>
+"""
+
+
+def _seed_bytes(
+    documents,
+    snapshots,
+    objects,
+    *,
+    url: str,
+    source_id: str,
+    payload: bytes,
+    domain: str = "tnmgrmu.ac.in",
+    role: str = "inventory",
+) -> None:
+    document = documents.upsert(
+        DocumentUpsert(url=url, domain=domain, source_id=source_id, role=role)
+    )
+    digest = hashlib.sha256(payload).hexdigest()
+    objects[digest] = payload
+    snapshots.create(SnapshotCreate(document_id=document.id, sha256=digest, bytes_path="objects/x"))
+
+
+def _health_source() -> FakeSource:
+    source = FakeSource(source_id="state_health_universities", adapter="health_university")
+    source.params = {
+        "college_pattern": r"(?i)college",
+        "college_list": {"country": "IN"},
+    }
+    return source
+
+
+def test_college_list_reads_options_and_only_off_host_links() -> None:
+    records, dropped = college_records_from_html(
+        COLLEGE_HTML,
+        college_pattern=r"(?i)college",
+        base_url="https://tnmgrmu.ac.in/affiliated-colleges/",
+    )
+
+    assert [record.name for record in records] == [
+        "Stanley Medical College",
+        "Stanley Dental College",
+        "Government Medical College, Pali",
+    ]
+    assert [record.website for record in records] == [
+        "https://stanley.example.ac.in/",
+        "https://stanley.example.ac.in/dental",
+        None,
+    ]
+    # A placeholder and the two option/anchor repeats are dropped with a reason;
+    # the in-site "Affiliated Colleges" nav link is never a college at all.
+    assert [entry["reason"] for entry in dropped] == [
+        "placeholder",
+        "duplicate",
+        "duplicate",
+    ]
+
+
+def test_ingest_college_list_creates_entities_and_dedupes_domains() -> None:
+    documents = MemoryDocuments()
+    entities = MemoryEntities()
+    snapshots = MemorySnapshots(documents=documents)
+    aliases = MemoryAliases()
+    domains = MemoryDomains()
+    objects: dict[str, bytes] = {}
+    source = _health_source()
+    _seed_bytes(
+        documents,
+        snapshots,
+        objects,
+        url="https://tnmgrmu.ac.in/affiliated-colleges/",
+        source_id=source.id,
+        payload=COLLEGE_HTML.encode("utf-8"),
+    )
+    stage = _stage(objects, documents, snapshots, entities, aliases, domains, source)
+
+    first = RunSummary(run_id="run-1", stage="ingest", started_at=utcnow())
+    stage.run(summary=first)
+
+    assert first.counts["records"] == 3
+    assert first.counts["entities_created"] == 3
+    # Two colleges publish the same host: one queue row, not two.
+    assert first.counts["domains_discovered"] == 1
+    assert {row.domain for row in domains.rows.values()} == {"stanley.example.ac.in"}
+    assert any(
+        outcome.get("outcome") == "college_list" and outcome.get("domains") == 1
+        for outcome in first.outcomes
+    )
+
+    alias_count = len(aliases.rows)
+    second = RunSummary(run_id="run-2", stage="ingest", started_at=utcnow())
+    stage.run(summary=second)
+
+    assert second.counts.get("entities_created", 0) == 0
+    assert second.counts["entities_matched"] == 3
+    assert len(entities.rows) == 3
+    assert len(aliases.rows) == alias_count
+    assert len(domains.rows) == 1
+
+
+class FakeProgrammes:
+    def __init__(self, institution_ids: list[int]) -> None:
+        self.institution_ids = institution_ids
+
+    def in_scope_institution_ids(self) -> list[int]:
+        return list(self.institution_ids)
+
+
+class FakeClaims:
+    def __init__(self, entity_ids: list[int]) -> None:
+        self.entity_ids = entity_ids
+
+    def entity_ids_for_predicates(self, predicates) -> list[int]:
+        assert tuple(predicates) == ("seats.intake",)
+        return list(self.entity_ids)
+
+
+def test_targeting_prefers_institutions_that_run_a_programme() -> None:
+    weights = TargetWeights.from_params(
+        {
+            "targeting": {
+                "max_domains_per_run": 3,
+                "programme_bonus": 40,
+                "type_weights": {"central": 10},
+            }
+        }
+    )
+    rows = [
+        _Target("central.example.ac.in", institution_type="Central"),
+        _Target("college.example.ac.in", has_programme=True),
+    ]
+
+    chosen = select_targets(rows, weights=weights)
+
+    assert [row.domain for row in chosen] == [
+        "college.example.ac.in",
+        "central.example.ac.in",
+    ]
+    score = priority_for(has_programme=True, weights=weights)
+    assert score.priority == 40
+    assert score.reasons == ("programme+40",)
+
+
+def test_targeting_reads_programmes_and_seat_claims_from_repositories() -> None:
+    entities = MemoryEntities()
+    alpha = entities.create(EntityCreate(kind="institution", canonical_name="Alpha College"))
+    beta = entities.create(EntityCreate(kind="institution", canonical_name="Beta College"))
+    gamma = entities.create(EntityCreate(kind="institution", canonical_name="Gamma College"))
+    documents = MemoryDocuments()
+    snapshots = MemorySnapshots(documents=documents)
+    domains = MemoryDomains()
+    for entity, domain in ((alpha, "alpha.ac.in"), (beta, "beta.ac.in"), (gamma, "gamma.ac.in")):
+        domains.upsert(
+            type(
+                "Seed",
+                (),
+                {
+                    "domain": domain,
+                    "seed_url": f"https://{domain}/",
+                    "entity_id": entity.id,
+                    "priority": 0,
+                },
+            )()
+        )
+    source = TargetSource()
+    source.params = {
+        **source.params,
+        "targeting": {**source.params["targeting"], "max_domains_per_run": 3},
+    }
+    stage = InventoryStage(
+        documents=documents,
+        snapshots=snapshots,
+        store=FakeStore({}),
+        entities=entities,
+        aliases=MemoryAliases(),
+        domains=domains,
+        sources=[source],
+        registry=FakeRegistry([source]),
+        programmes=FakeProgrammes([alpha.id]),
+        claims=FakeClaims([beta.id]),
+    )
+
+    targets = stage._select_targets(
+        summary=RunSummary(run_id="run-t", stage="ingest", started_at=utcnow())
+    )
+
+    by_domain = {target.domain: target for target in targets}
+    assert by_domain["alpha.ac.in"].has_programme is True  # materialised programme
+    assert by_domain["beta.ac.in"].has_programme is True  # live seat-matrix claim
+    assert by_domain["gamma.ac.in"].has_programme is False
+    assert [target.domain for target in targets][:2] == ["alpha.ac.in", "beta.ac.in"]
+
+
+def test_college_list_reads_unclosed_option_tags() -> None:
+    """Browsers close <option> implicitly; a tag-perfect parser would lose names."""
+    html = '<select><option value="1">Alpha College<option value="2">Beta College</select>'
+    records, _ = college_records_from_html(
+        html, college_pattern=r"(?i)college", base_url="https://x.ac.in/"
+    )
+    assert [record.name for record in records] == ["Alpha College", "Beta College"]

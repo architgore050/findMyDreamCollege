@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -486,20 +487,52 @@ class Crawler:
             logger.info("revived %d failed frontier row(s) after cooldown (cap %s)", revived, limit)
         return revived
 
-    def drain(self, *, summary: RunSummary, limit: int | None = None, revive: bool = True) -> None:
+    def drain(
+        self,
+        *,
+        summary: RunSummary,
+        limit: int | None = None,
+        revive: bool = True,
+        reserve_share: float = 0.0,
+        reserved_source_ids: Iterable[str] = (),
+    ) -> None:
         # Failed rows are parked with a recheck stamp, not buried: wake the ones
         # whose cooldown elapsed before claiming work this run. The orchestration
         # path already revived before planning and passes revive=False.
         if revive:
             self.revive(summary=summary)
+        # Reserved share: a flooded frontier (bulk regulators with thousands of
+        # zero-priority rows) must not bury the institution source that
+        # discovery just targeted. Within a bounded run, this many slots are
+        # filled from the reserved sources first; unclaimed reserve falls back
+        # to the general queue so a run is never wasted when they have no work.
+        reserved = {str(value) for value in reserved_source_ids if value}
+        reserve_target = (
+            min(limit, int(math.ceil(limit * reserve_share)))
+            if limit is not None and reserve_share > 0 and reserved
+            else 0
+        )
+        reserved_done = 0
         processed = 0
         while limit is None or processed < limit:
-            due = self.frontier.repo.list_due(utc(), 25)
-            if not due:
+            batch = []
+            if reserved_done < reserve_target:
+                batch.extend(
+                    self.frontier.repo.list_due(
+                        utc(), reserve_target - reserved_done, source_ids=reserved
+                    )
+                )
+            seen = {record.url for record in batch}
+            batch.extend(
+                record
+                for record in self.frontier.repo.list_due(utc(), 25)
+                if record.url not in seen
+            )
+            if not batch:
                 summary.bump("no_due")
                 break
             progressed = False
-            for record in due:
+            for record in batch:
                 if limit is not None and processed >= limit:
                     break
                 source_id = str(getattr(record, "source_id", None) or "")
@@ -518,6 +551,8 @@ class Crawler:
                 self._process(record, summary=summary, source_id=source_id)
                 self._emit_progress(summary, event="drained")
                 processed += 1
+                if source_id in reserved and reserved_done < reserve_target:
+                    reserved_done += 1
             if not progressed:
                 break
 
@@ -1077,6 +1112,10 @@ class Crawler:
                 content_type=content_type,
                 source=source,
                 family=getattr(record, "extraction_family", None) or declared_family(source),
+                # Discovery's declaration survives the frontier (migration
+                # 0017): a college list stays inventory even when its URL
+                # looks like an exam notification.
+                document_role=getattr(record, "document_role", None),
             )
         except RoleConfigError as exc:
             summary.outcomes.append(
