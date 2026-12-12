@@ -433,5 +433,44 @@ def test_relevance_gate_does_not_override_an_undetected_family() -> None:
     assert plan.abstain_reason == "family_undetected"
 
 
+#: Filler that carries no programme vocabulary, longer than the 4,000-char
+#: family sample window; the MLT word sits past it.
+_DEEP_MLT_TEXT = ("General institutional policy paragraph without programme words.\n" * 200)[
+    :5000
+] + "\nB.Sc. Medical Laboratory Technology\n"
+
+
+def test_relevance_reads_past_the_family_sample_window() -> None:
+    plan = _relevance_planner(enabled=True).plan(
+        _document(),
+        family_hint="placement_report",
+        entity_id_hint=1,
+        text_sample=_DEEP_MLT_TEXT,
+        phase="b",
+    )
+
+    # Family detection still reads the cover (4,000 chars), but the relevance
+    # gate must see the programme name deeper in the body.
+    assert plan.abstain_reason != "not_mlt_relevant"
+    assert plan.signals["relevance_hits"] >= 1
+
+
+def test_relevance_window_is_configurable_and_bounds_the_read() -> None:
+    planner = _relevance_planner(enabled=True)
+    planner.thresholds = replace(
+        planner.thresholds,
+        relevance=RelevanceRules(enabled=True, sample_chars=4000),
+    )
+    plan = planner.plan(
+        _document(),
+        family_hint="placement_report",
+        entity_id_hint=1,
+        text_sample=_DEEP_MLT_TEXT,
+        phase="b",
+    )
+
+    assert plan.abstain_reason == "not_mlt_relevant"
+
+
 def test_default_rules_keep_the_two_signal_floor() -> None:
     assert DEFAULT_RULES.weights.min_independent_signals == 2

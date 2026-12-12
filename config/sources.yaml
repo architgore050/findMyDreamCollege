@@ -256,7 +256,7 @@ sources:
       document_text_pattern: '(?i)college|affiliat|syllabus|seat|course|prospectus'
       js_shell_markers: ['<div id="root"', '<script']
       js_shell_min_anchors: 1
-      navigate_pattern: '(?i)affiliat|college|institution|courses?'
+      navigate_pattern: '(?i)affiliat|college|institution|courses?|syllabus|regulation|curriculum|placement|career|internship|academic'
       # The university's own college-list pages are inventory (they name
       # institutions); the affiliation PDFs it links are evidence. Both are
       # classified from the fetched bytes by fmd.plan.roles.
@@ -273,7 +273,7 @@ sources:
           mode: sitemap
           verified: true
           sitemap_url: https://www.tnmgrmu.ac.in/wp-sitemap-posts-page-1.xml
-          sitemap_path_pattern: '(?i)affiliat|college|course'
+          sitemap_path_pattern: '(?i)affiliat|college|course|syllabus|regulation|curriculum|placement|career|internship|academic'
         wbuhs.ac.in:
           mode: html
           verified: false
@@ -873,10 +873,26 @@ sources:
           anchor:
             - '(?i)(prospectus|admission brochure)'
         placement:
+          family: placement_report
+          # Left word boundary: "replacement" is not a placement document.
           filename:
-            - '(?i)placement'
+            - '(?i)(?<![a-z])placement'
+            - '(?i)(?<![a-z])career'
           anchor:
-            - '(?i)placement'
+            - '(?i)(?<![a-z])placement'
+            - '(?i)(?<![a-z])career'
+          hint:
+            - '(?i)(placement[-_ ]?(report|cell|record|statistics|data|brochure|policy))'
+            - '(?i)(campus[-_ ]?placement|career[-_ ]?(cell|services|guidance))'
+        curriculum:
+          family: curriculum
+          filename:
+            - '(?i)(syllabus|syllabi|curricul)'
+            - '(?i)(course[-_ ]?structure|scheme[-_ ]?of[-_ ]?examination|regulations?)'
+          anchor:
+            - '(?i)(syllabus|curriculum|course structure|scheme of examination)'
+          hint:
+            - '(?i)(syllabus|curriculum|course[-_ ]?structure|scheme[-_ ]?examination)'
         # Institution-level reports describe the institution as a whole; the
         # only family that can hold their facts is the institution-scoped
         # accreditation family. A NIRF/AQAR/SSR/IQAC/annual report must never
@@ -894,7 +910,16 @@ sources:
         fee_structure: 40
         prospectus: 25
         institution_report: 25
-        placement: 15
+        # Programme-level evidence competes with the institution-level SSR/
+        # NIRF/annual-report mirrors instead of being buried by them.
+        placement: 30
+        curriculum: 30
+      # Minimum kept slots per evidence type inside the PDF-first reserve: a
+      # domain whose queue is full of institution reports still fetches at
+      # least one placement and one curriculum document when it links them.
+      evidence_min_slots:
+        placement: 1
+        curriculum: 1
       # PDF-first budget reserve (W1 2026-11-18): this share of
       # max_documents_per_domain may only be filled by evidence-typed documents
       # (a non-vetoed evidence_types match). News, tender, gallery and untitled

@@ -176,7 +176,9 @@ class HealthUniversityAdapter(BaseAdapter):
 
     def parse_sitemap(self, text: str, *, sitemap_url: str) -> list[DocumentRef]:
         """Sitemap-mode listing: affiliation pages filtered by path pattern (pure)."""
-        path_pattern = self.param("sitemap_path_pattern") or r"(?i)affiliat|college"
+        path_pattern = self.param("sitemap_path_pattern") or (
+            r"(?i)affiliat|college|syllabus|regulation|curriculum|placement|career|internship|academic"
+        )
         refs: list[DocumentRef] = []
         seen: set[str] = set()
         for match in re.finditer(r"<loc>\s*(.*?)\s*</loc>", text, re.IGNORECASE | re.DOTALL):
@@ -218,7 +220,9 @@ class HealthUniversityAdapter(BaseAdapter):
 
     def _crawl_nav(self, seed: str) -> list[DocumentRef]:
         max_pages = int(self.param("max_pages", 5) or 5)
-        nav_pattern = self.param("navigate_pattern") or r"(?i)affiliat|college|institution"
+        nav_pattern = self.param("navigate_pattern") or (
+            r"(?i)affiliat|college|institution|syllabus|regulation|curriculum|placement|career|internship|academic"
+        )
         queue = [seed]
         visited: set[str] = {seed}
         refs: list[DocumentRef] = []

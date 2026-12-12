@@ -71,6 +71,11 @@ phase_b:
   # `not_mlt_relevant` instead of spending model calls on an unrelated
   # document. Tokens default to fmd.plan.gates.DEFAULT_MLT_TOKENS; override
   # them here (a deployment may widen the vocabulary).
+  # `sample_chars` is the gate's own read window, independent of
+  # text_sample_chars: family detection is a cover-page decision, but a real
+  # placement/curriculum document often names the programme only deeper in the
+  # body, so the gate reads past the cover sample (0 = everything supplied).
   relevance:
     enabled: true
     min_hits: 1
+    sample_chars: 20000

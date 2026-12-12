@@ -99,6 +99,68 @@ def _stage(
     return stage, acquired
 
 
+def _stage_with_text_sample(planner: DocumentPlanner, text: str) -> list[int]:
+    """Run one deferred document through a stage and record planner samples."""
+    seen: list[int] = []
+
+    class _Recording(DocumentPlanner):
+        def plan(self, document, **kwargs):
+            seen.append(len(kwargs.get("text_sample") or ""))
+            return super().plan(document, **kwargs)
+
+    recording = _Recording(
+        candidates_provider=planner.candidates_provider,
+        er_config=_config(),
+        plan_config=None,
+    )
+    recording.thresholds = planner.thresholds
+    documents = MemoryDocuments()
+    row = documents.upsert(
+        DocumentUpsert(
+            url="https://example.ac.in/uploads/placement.pdf",
+            domain="example.ac.in",
+            plan_state="planned",
+            plan_reason=DEFER_CODE,
+        )
+    )
+    sha = "b" * 64
+    stage, _ = _stage(
+        recording,
+        documents,
+        _Snapshots([_Snapshot(1, row.id, sha)]),
+        _Store({sha: text.encode()}),
+    )
+    stage.run(summary=RunSummary(run_id="window", stage="extract", started_at=utcnow()))
+    return seen
+
+
+def test_plan_stage_reads_wider_text_when_relevance_needs_it() -> None:
+    from dataclasses import replace as dataclass_replace
+
+    from fmd.plan.gates import RelevanceRules
+
+    text = ("policy filler without programme words\n" * 400)[:6000]
+    planner = _planner()
+    wide = dataclass_replace(
+        planner.thresholds, relevance=RelevanceRules(enabled=True, sample_chars=20000)
+    )
+    planner.thresholds = wide
+
+    seen = _stage_with_text_sample(planner, text)
+
+    assert seen == [len(text)]
+    assert seen[0] > 4000
+
+
+def test_plan_stage_keeps_the_bounded_sample_when_relevance_is_off() -> None:
+    text = ("policy filler without programme words\n" * 400)[:6000]
+    planner = _planner()
+
+    seen = _stage_with_text_sample(planner, text)
+
+    assert seen == [4000]
+
+
 def test_ambiguous_url_defers_then_text_plans_family_and_entity() -> None:
     url = "https://example.ac.in/uploads/fee-2025.pdf"
     document = _document(url)

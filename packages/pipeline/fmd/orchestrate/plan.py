@@ -61,6 +61,24 @@ def _pages(doc: Any) -> int:
     return max(1, len(pages))
 
 
+def _sample_chars(planner: Any, text_sample_chars: int) -> int:
+    """The text window one planning read keeps.
+
+    Family detection reads the configured cover sample; the relevance gate may
+    read further into the body (a real placement/curriculum document often
+    names the programme only there). The planner owns that policy, so the
+    stages ask it rather than duplicating the config. Disabled relevance never
+    widens the read.
+    """
+    relevance = getattr(getattr(planner, "thresholds", None), "relevance", None)
+    extra = (
+        int(getattr(relevance, "sample_chars", 0) or 0)
+        if getattr(relevance, "enabled", False)
+        else 0
+    )
+    return max(int(text_sample_chars), extra)
+
+
 def _cheap_text(
     data: bytes,
     *,
@@ -104,6 +122,7 @@ class PlanStage:
         self.sources_by_id = {str(getattr(source, "id", "")): source for source in sources or ()}
         self.policy = policy
         self.text_sample_chars = int(text_sample_chars)
+        self.sample_chars = _sample_chars(planner, text_sample_chars)
         # The resume scan is wider than the per-run planning cap: deferred rows
         # may sit behind already-extracted snapshots in id order.
         self.scan_limit = 5000
@@ -173,7 +192,7 @@ class PlanStage:
                         content_type=getattr(snapshot, "content_type", None),
                         policy=self.policy,
                     )
-                    sample = str(getattr(doc, "text", "") or "")[: self.text_sample_chars]
+                    sample = str(getattr(doc, "text", "") or "")[: self.sample_chars]
                     pages = _pages(doc)
                     self._cache[sha] = (sample, pages)
                     cached = self._cache[sha]
@@ -307,6 +326,7 @@ class PlanningPass:
         self.sources_by_id = {str(getattr(source, "id", "")): source for source in sources or ()}
         self.policy = policy
         self.text_sample_chars = int(text_sample_chars)
+        self.sample_chars = _sample_chars(planner, text_sample_chars)
         self.version = version or PLANNER_VERSION
         #: Bounded retry for abstentions (``--retry-abstained``, migration 0015).
         self.retry_policy = retry_policy or RetryPolicy.load()
@@ -345,7 +365,7 @@ class PlanningPass:
                 content_type=getattr(snapshot, "content_type", None),
                 policy=self.policy,
             )
-            cached = str(getattr(doc, "text", "") or "")[: self.text_sample_chars]
+            cached = str(getattr(doc, "text", "") or "")[: self.sample_chars]
             self._cache[sha] = cached
         return cached
 

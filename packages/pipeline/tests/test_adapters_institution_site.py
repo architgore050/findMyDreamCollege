@@ -269,9 +269,11 @@ def test_seat_and_fee_family_hints_are_discovered_from_anchor_and_filename(adapt
     # (accreditation), never into a programme-scoped one.
     assert names["AQAR-2024-25.pdf"].metadata["family"] == "accreditation"
     assert names["NIRF-2026-Data.pdf"].metadata["family"] == "accreditation"
+    # Placement is a programme-scoped family of its own (it used to boost
+    # without classifying, so its documents were never extracted as placement).
+    assert names["Placement-Report-2024-25.pdf"].metadata["family"] == "placement_report"
     # Types without a declared family boost the queue but never classify.
     assert "family" not in names["Admission-Brochure-2026.pdf"].metadata
-    assert "family" not in names["Placement-Report-2024-25.pdf"].metadata
 
 
 def test_registry_declared_family_suppresses_discovery_hints(registry) -> None:
@@ -340,15 +342,61 @@ def test_pdf_first_reserve_keeps_evidence_documents_within_the_cap(registry) -> 
 
     assert len(refs) == 3  # the document cap is respected
     # The reserved share (ceil(3 * 50%) = 2 slots) held only evidence-typed
-    # documents, and the best evidence filled the whole cap here.
+    # documents, and the best evidence filled the whole cap here. The placement
+    # slot is guaranteed: the AQAR/NIRF mirrors would otherwise outrank it.
     assert all(ref.metadata.get("evidence_types") for ref in refs)
-    # Institution reports are evidence too: the AQAR outranks the prospectus
-    # on the configured weights (25 vs 25, tie broken by the evidence table).
     assert {ref.url.rsplit("/", 1)[-1] for ref in refs} == {
         "Fee-Structure-2025-26.pdf",
         "Seat-Matrix-2025-26.pdf",
-        "AQAR-2024-25.pdf",
+        "Placement-Report-2024-25.pdf",
     }
+
+
+def test_pdf_first_reserve_guarantees_placement_and_curriculum_slots(registry) -> None:
+    source = with_params(
+        registry.sources.by_id("institution_sites"),
+        max_documents_per_domain=4,
+        pdf_first_reserve_percent=50,
+    )
+    # Four fee documents outrank the placement/curriculum pair; without the
+    # minimum slots the whole cap would be spent on them.
+    html = "".join(
+        f'<a href="/files/fee/Fee-Structure-{year}.pdf">Fee Structure {year}</a>'
+        for year in range(2021, 2025)
+    ) + (
+        '<a href="/files/placement/Placement-Report-2024-25.pdf">Placement Report</a>'
+        '<a href="/files/syllabus/BSc-MLT-Syllabus.pdf">B.Sc. MLT Syllabus</a>'
+    )
+    ladder = FakeLadder({DEMO_SEED: ok_result(DEMO_SEED, html)})
+    refs = list(InstitutionSiteAdapter(source, ladder=ladder).fetch(domains=[DEMO_SEED]))
+
+    assert len(refs) == 4
+    names = {ref.url.rsplit("/", 1)[-1] for ref in refs}
+    assert {"Placement-Report-2024-25.pdf", "BSc-MLT-Syllabus.pdf"} <= names
+
+
+def test_curriculum_and_placement_evidence_carry_their_families(adapter) -> None:
+    html = (
+        '<a href="/files/syllabus/BSc-MLT-Syllabus-2025.pdf">B.Sc. MLT Syllabus</a>'
+        '<a href="/files/placement/Placement-Report-2024-25.pdf">Placement Report</a>'
+    )
+    names = _refs_by_filename(adapter.parse_listing(html, base_url=DEMO_SEED))
+
+    syllabus = names["BSc-MLT-Syllabus-2025.pdf"]
+    assert "curriculum" in syllabus.metadata["evidence_types"]
+    assert syllabus.metadata["family"] == "curriculum"
+    placement = names["Placement-Report-2024-25.pdf"]
+    assert "placement" in placement.metadata["evidence_types"]
+    assert placement.metadata["family"] == "placement_report"
+
+
+def test_replacement_is_not_a_placement_document(adapter) -> None:
+    html = '<a href="/files/Replacement-Fellowship-Policy.pdf">Replacement Fellowship</a>'
+    names = _refs_by_filename(adapter.parse_listing(html, base_url=DEMO_SEED))
+
+    ref = names["Replacement-Fellowship-Policy.pdf"]
+    assert "placement" not in (ref.metadata.get("evidence_types") or ())
+    assert "family" not in ref.metadata
 
 
 def test_pdf_first_reserve_caps_non_evidence_documents(registry) -> None:

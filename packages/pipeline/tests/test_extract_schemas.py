@@ -71,7 +71,7 @@ def test_every_family_keeps_v1_v2_and_tabular_families_add_their_next_version() 
     latest = {
         "accreditation": "v6",
         "cost_of_living": "v4",
-        "curriculum": "v4",
+        "curriculum": "v5",
         "exam_notification": "v5",
         "fee_structure": "v6",
         "placement_report": "v6",
@@ -300,7 +300,7 @@ def test_accreditation_v6_requires_the_quote_to_name_the_body_or_status() -> Non
 
 ABSTAIN_TEMPLATE_PROMPTS = (
     ("cost_of_living", "v4"),
-    ("curriculum", "v4"),
+    ("curriculum", "v5"),
     ("exam_notification", "v5"),
     ("fee_structure", "v6"),
     ("placement_report", "v6"),

@@ -475,3 +475,25 @@ def test_plan_is_serialisable_for_the_run_ledger() -> None:
     assert payload["family"] == "placement_report"
     assert payload["state"] == "linked"
     assert payload["entity_id"] == 3
+
+
+# --- token boundaries ---------------------------------------------------------
+
+
+def test_a_family_token_never_matches_inside_a_longer_word() -> None:
+    # The observed bug: "replacement" in a fellowship syllabus URL matched the
+    # placement token and planned the document as a placement report.
+    _, _, signals, reason = detect_family(
+        url="https://example.ac.in/uploads/replacement-fellowship-policy",
+        text_sample="Replacement fellowship policy for faculty members.",
+    )
+
+    assert signals.get("url", 0) == 0
+    assert reason == "family_undetected"
+
+    # The same token at a word start still matches.
+    _, _, positives, _ = detect_family(
+        url="https://example.ac.in/uploads/placement-report-2024",
+        text_sample="",
+    )
+    assert positives["url"] == 1

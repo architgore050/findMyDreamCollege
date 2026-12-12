@@ -160,6 +160,11 @@ class RelevanceRules:
     enabled: bool = False
     tokens: tuple[str, ...] = DEFAULT_MLT_TOKENS
     min_hits: int = 1
+    #: How much text the gate may read. It is deliberately independent of the
+    #: family sample window: family detection reads the cover, but a real
+    #: placement/curriculum document often names the programme only deeper in
+    #: the body. ``0`` means "everything the caller supplied".
+    sample_chars: int = 0
 
     @classmethod
     def from_mapping(cls, values: Mapping[str, Any] | None) -> RelevanceRules:
@@ -175,10 +180,14 @@ class RelevanceRules:
             tokens = tuple(str(token) for token in raw_tokens if str(token).strip())
         enabled = values.get("enabled")
         min_hits = values.get("min_hits")
+        sample_chars = values.get("sample_chars")
         return cls(
             enabled=defaults.enabled if enabled is None else bool(enabled),
             tokens=tokens,
             min_hits=defaults.min_hits if min_hits is None else int(min_hits),
+            sample_chars=defaults.sample_chars
+            if sample_chars is None
+            else max(0, int(sample_chars)),
         )
 
 
