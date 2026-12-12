@@ -573,6 +573,55 @@ def test_document_upsert_can_be_built_from_a_document_ref(pg_database) -> None:
     assert frontier_record.http_body == {"action": "states"}
 
 
+def test_aishe_entity_lookup_is_exact_normalised_and_never_unique(pg_database) -> None:
+    """The join key is exact after normalisation; duplicates stay visible."""
+    suffix = _suffix()
+    entities = EntitiesRepo(pg_database)
+    college = entities.create(
+        EntityCreate(
+            kind="institution",
+            canonical_name=f"AISHE College {suffix}",
+            aishe_code="U-0523",
+        )
+    )
+    duplicate = entities.create(
+        EntityCreate(
+            kind="institution",
+            canonical_name=f"AISHE Duplicate {suffix}",
+            aishe_code="U0523",
+        )
+    )
+    other = entities.create(
+        EntityCreate(
+            kind="institution",
+            canonical_name=f"AISHE Other {suffix}",
+            aishe_code="C-12345",
+        )
+    )
+    merged = entities.create(
+        EntityCreate(
+            kind="institution",
+            canonical_name=f"AISHE Merged {suffix}",
+            aishe_code="U-9999",
+        )
+    )
+    survivor = entities.create(
+        EntityCreate(kind="institution", canonical_name=f"AISHE Survivor {suffix}")
+    )
+    entities.merge(merged.id, survivor.id, score=1.0)
+
+    # Case/separator differences are the same key; the two rows stay two
+    # candidates (the caller must treat them as ambiguous, not pick one).
+    assert entities.find_by_aishe_code("U-0523") == [college.id, duplicate.id]
+    assert entities.find_by_aishe_code("u 0523") == [college.id, duplicate.id]
+    assert entities.find_by_aishe_code("C12345") == [other.id]
+    # A merged row resolves to its survivor.
+    assert entities.find_by_aishe_code("U-9999") == [survivor.id]
+    # Different digits and non-codes are never matched.
+    assert entities.find_by_aishe_code("U-0524") == []
+    assert entities.find_by_aishe_code("AISHE Code") == []
+
+
 def test_alias_accepts_manual_and_evidence_span(pg_database) -> None:
     suffix = _suffix()
     entity = EntitiesRepo(pg_database).create(

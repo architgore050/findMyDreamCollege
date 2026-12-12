@@ -35,6 +35,7 @@ from fmd.discover.base import DocumentRef
 from fmd.fetch.types import FetchRequest, FetchResult
 from fmd.frontier.queue import Frontier, InMemoryCrawlStats, InMemoryFrontierRepo
 from fmd.frontier.state import InMemoryDomainStateStore
+from fmd.identifiers import compact_aishe_code
 
 
 class FakeClock:
@@ -528,6 +529,17 @@ class MemoryEntities:
 
     def get(self, entity_id: int) -> EntityRecord | None:
         return next((row for row in self.rows if row.id == entity_id), None)
+
+    def find_by_aishe_code(self, aishe_code: str) -> list[int]:
+        key = compact_aishe_code(aishe_code)
+        if key is None:
+            return []
+        found: set[int] = set()
+        for row in self.rows:
+            if row.aishe_code is None or compact_aishe_code(row.aishe_code) != key:
+                continue
+            found.add(row.merged_into_entity_id or row.id)
+        return sorted(found)
 
     def create(self, create: EntityCreate) -> EntityRecord:
         record = EntityRecord(**create.model_dump(), id=self._next)

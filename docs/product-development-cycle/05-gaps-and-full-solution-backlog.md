@@ -303,10 +303,14 @@ Implemented (config-driven, offline + DB tested; no GPU job):
 | Recrawl | `institution_domains.last_crawled_at` + `caps_version`; a planned domain is due again on cadence or when the cap fingerprint changes | migration 0016, `InstitutionDomainsRepo.list_candidates`, `config/sources.yaml:institution_sites` |
 | Document kind at planning time | File-name shape (`naac_grade_sheet`, `ugc_recognition`, ...) is persisted as `documents.kind` and handed to extraction as metadata so an out-of-kind field abstains `not_requested`, not `not_in_source` | `fmd.plan.roles.document_kind_from_structure`, `fmd.extract.prompts.user_message` |
 | NAAC validity | Standing Committee date + 5 years becomes `accreditation.valid_until` with `method: derived`, quoting the printed SC line (a printed validity always wins) | `fmd.extract.derive` |
-| AISHE join key | `entities.aishe_code` persisted from the UGC inventory (`AIshe_code`); the AISHE code is now a real join key on the entity side | migration 0016, `fmd.ingest.inventory`, `fmd.orchestrate.ingest` |
+| AISHE join key (entity side) | `entities.aishe_code` persisted from the UGC inventory (`AIshe_code`); the AISHE code is now a real join key on the entity side | migration 0016, `fmd.ingest.inventory`, `fmd.orchestrate.ingest` |
+| AISHE join key (NAAC side) | The accreditation schema extracts `accreditation.aishe_code` from the code printed on the NAAC results PDF (`accreditation@v7`; v6 and earlier stay replayable). An exact join pass maps the printed code to `entities.aishe_code` and re-attributes that extraction's claims to the matched entity, recording snapshot/document/span provenance in `extractions.structure_json.aishe_join` and on each claim's `qualifier_json.aishe_join` | `fmd.extract.schemas.Accreditation`, `fmd.identifiers`, `fmd.extract.join`, `EntitiesRepo.find_by_aishe_code`, `fmd.extract.pipeline` |
 
-Remaining gap (recorded, not silently dropped): the NAAC results PDF side of the
-AISHE join is not implemented. The accreditation schema has no `accreditation.aishe_code`
-field, so a NAAC grade cannot yet be linked to the entity it accredits end to end.
-Adding it is a prompt/schema change (`accreditation@v7`) plus a join pass; the
-migration and the entity-side key are already in place.
+The join is exact-only by design (invariant 12): an unmatched code stays UNKNOWN
+(nothing is re-attributed, the record says `unmatched`), and a code carried by
+two entity rows is `ambiguous` with both candidates recorded and no entity
+chosen. The join never compares institution names, so it cannot override an
+exact identifier with a similar name. Residual risk: a document that prints
+several institutions' codes (a multi-institution Standing Committee list) is
+`ambiguous` unless the extractor's one-record quote isolates exactly one code;
+the claims keep their planned entity in that case rather than being guessed.

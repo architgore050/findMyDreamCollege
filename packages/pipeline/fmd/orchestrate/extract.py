@@ -191,6 +191,7 @@ class Extractor:
             store=self.store,
             tool_version=self.tool_version,
             sections=self.sections,
+            entities=self.entities,
             parse_cache=self.parse_cache,
             t2_parse_cache=self.t2_parse_cache,
             t0=self.t0,
@@ -514,7 +515,6 @@ class Extractor:
         # retry (and a park once the bounded budget is spent).
         self._settle_extract_retry(snapshot, document, result=result)
         summary.outcomes.append(entry)
-
 
     # ------------------------------------------------------------------ provenance
     @staticmethod

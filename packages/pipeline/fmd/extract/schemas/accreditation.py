@@ -30,6 +30,13 @@ _BODY_ESTABLISHMENT_ONLY = (
     r"(?=.*(?:अधिनियम|विधेयक))(?=.*(?:स्थापित|स्थापना|संसद|पारित))",
 )
 
+#: The AISHE code is the exact join key to ``entities.aishe_code`` (migration
+#: 0016). A quote may carry its printed label ("AISHE Code: U-0523"); the claim
+#: value is the code alone. The pattern is a narrowing of the resolved span,
+#: never a search of the rest of the document: when the quote holds no code the
+#: field is unparseable and abstains.
+_AISHE_CODE = r"(?i)\b([A-Z][\s.\-_/–—−]*\d{1,6})\b"
+
 #: A recognition *status* quote must state recognition wording, not merely name
 #: a body or describe what it prescribes. "The Course of Study ... prescribed
 #: by the Indian Council of Agricultural Research" is a curriculum statement,
@@ -45,6 +52,9 @@ class Accreditation(FamilyDocument):
     FAMILY = "accreditation"
     SPECS = {
         "institution_name": FieldSpec("accreditation.institution_name", unit_kind="text"),
+        "aishe_code": FieldSpec(
+            "accreditation.aishe_code", unit_kind="text", value_pattern=_AISHE_CODE
+        ),
         "programme_name": FieldSpec("accreditation.programme_name", unit_kind="text"),
         "naac_grade": FieldSpec("accreditation.naac_grade", unit_kind="grade"),
         "recognition_status": FieldSpec(
@@ -67,6 +77,7 @@ class Accreditation(FamilyDocument):
     }
 
     institution_name: ExtractedField | None = None
+    aishe_code: ExtractedField | None = None
     programme_name: ExtractedField | None = None
     naac_grade: ExtractedField | None = None
     recognition_status: ExtractedField | None = None

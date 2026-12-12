@@ -32,7 +32,7 @@
 # unflagged derived vocabulary). A predicate not in `predicates` or `aliases`
 # is reported as unknown, never silently ignored.
 
-version: "2026-12-09.1"
+version: "2026-12-12.1"
 
 predicates:
   # ---------------------------------------------------------------- accreditation
@@ -41,6 +41,14 @@ predicates:
     description: >-
       The institution's printed name as the document states it (a name label,
       never a count, date or status).
+  accreditation.aishe_code:
+    unit_kind: text
+    description: >-
+      The AISHE code the document prints for THIS institution (letter prefix
+      plus digits, e.g. U-0523), quoted verbatim. It is an identity/join key to
+      entities.aishe_code, never a score input and never inferred from a name;
+      it is evidence-only (component: null) because accreditation quality is
+      carried by the grade/status predicates it accompanies.
   accreditation.programme_name:
     unit_kind: text
     description: >-
