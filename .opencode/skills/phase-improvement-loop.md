@@ -56,6 +56,12 @@ Persist to a durable store (DB table / JSONL under the run dir), queryable via
    `scripts/run_logged.sh <log> <cmd>` (START + cmd + PID, 30 s HEARTBEAT, END rc,
    sibling `.status`). Sample `nvidia-smi` ~1 s to a sidecar CSV. Do NOT poll/tail;
    wait for real completion.
+   **A scale run must exercise the CURRENT code.** A run that mostly hits the
+   parse cache, a drained queue, or `already_done` frontier rows does not test
+   the current code - it replays old outputs. Force fresh work (`--force`,
+   uncached snapshots, a refilled queue, or a fresh frontier) and report the
+   cache-hit / no-op share. A run with zero effective work is NOT a scale test:
+   say so instead of counting it as one.
 4. **Tell the user the exact files to tail** (log, `.status`, `raw/`, summary,
    gpu csv) so they can monitor.
 5. **Dispatch a DEEP-ANALYSIS subagent** (mandatory, one per iteration) that
