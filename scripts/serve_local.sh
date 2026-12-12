@@ -13,12 +13,26 @@
 #           template and the constrained decoder the router needs.
 # KV cache: 8-bit (q8_0/q8_0) + flash attention. Measured cost table lives in
 #           docs/.../11-inference-runbook.md §2.7; the default below is the
-#           measured safe context with >=1 GiB VRAM headroom.
+#           measured safe context with >=1 GiB VRAM headroom. 64k q8 measured
+#           15,052-15,150 MiB used of 16,303 MiB (1,153-1,251 MiB free).
+# Slots  : -np FMD_PARALLEL_SLOTS (default 2) so several generations batch on
+#           one resident model. -c is the TOTAL context shared by the slots:
+#           each slot gets -c / -np (64k total over 2 slots = 32k per slot).
+#           -np divides the context; it does NOT shrink the KV allocation.
+#           Measured on this 16 GB card at 64k total: -np 4 leaves only 487 MiB
+#           free and the 4th concurrent generation crashes the server with a
+#           cuBLAS workspace OOM (1-3 concurrent succeed), so 2 is the safe
+#           default. Context is a config value, NOT a fit guarantee: 262144 is
+#           accepted (FMD_MAX_MODEL_LEN) but does NOT fit this GPU - the KV
+#           allocation of 2,720 MiB failed even at -np 1 (12.66 GiB weights +
+#           ~5.3 GiB KV + compute > 16.3 GiB).
 # Batching: -b 4096 -ub 2048 was chosen by sweep on 2026-11-18 (runbook §2.8):
 #           4,698 tok/s prefill on an 11.4k prompt vs 3,786 at 2048/512 (+24%),
 #           decode unchanged within noise (100.7 vs 103.5 tok/s), and it is the
 #           largest ubatch that still clears 1 GiB free at 64k (1,153 MiB).
 #           It is also why 96k is out of reach with this ubatch (619 MiB free).
+#           At -np 2 the same sweep measured 963 MiB free with -ub 2048 and
+#           1,465 MiB with -ub 1024 (§2.8.3): with slots > 1, check free VRAM.
 #
 #   scripts/serve_local.sh install  # fetch the llama-server binary if absent
 #   scripts/serve_local.sh start    # background serve on 127.0.0.1:8010
@@ -37,8 +51,12 @@
 #   FMD_LLAMA_SERVER  llama-server binary   (default ~/.local/llama.cpp/bin/llama-server)
 #   FMD_VLLM_PORT     port                  (default 8010)
 #   FMD_LLAMA_HOST    bind address          (default 127.0.0.1)
-#   FMD_MAX_MODEL_LEN context               (default: measured safe value)
+#   FMD_MAX_MODEL_LEN context               (default 65536; 262144 accepted but
+#                     does NOT fit this 16 GB card: the q8 KV allocation fails)
 #   FMD_KV_TYPE       KV cache type          (default q8_0; set f16 for parity tests)
+#   FMD_PARALLEL_SLOTS parallel slots         (default 2; llama.cpp -np. -c is
+#                     shared: per-slot context is -c / slots. 4 slots at 64k
+#                     leave 487 MiB free and the 4th generation OOMs)
 #   FMD_SPEC          MTP speculative decode (default 0 = off; see docs §MTP)
 #   FMD_DRAFT         MTP drafter .gguf      (only read when FMD_SPEC=1)
 #   FMD_NGL           GPU layers             (default 999)
@@ -55,12 +73,22 @@ SERVED="${FMD_SERVED_NAME:-gemma-4-26b-a4b-gguf}"
 PORT="${FMD_VLLM_PORT:-8010}"
 BIND="${FMD_LLAMA_HOST:-127.0.0.1}"
 # Context default: 65536 (runbook §2.7, measured 2026-11-18: 15,150 MiB used /
-# 1,153 MiB free at 64k with -b 4096 -ub 2048). 32k needs 14,682 MiB and 96k
-# needs 15,684 MiB, so 64k is the largest row that clears the >=1 GiB headroom
-# rule with this ubatch; 128k fails to allocate its compute buffers outright.
-# The 26B's 12.66 GiB of weights, not the KV cache, is what bounds context here.
+# 1,153 MiB free at 64k with -b 4096 -ub 2048, -np 1; a later run recorded
+# 15,052 MiB used). 32k needs 14,682 MiB and 96k needs 15,684 MiB, so 64k is
+# the largest row that clears the >=1 GiB headroom rule with this ubatch; 128k
+# failed to allocate its compute buffers outright at -ub 2048. The 26B's
+# 12.66 GiB of weights, not the KV cache, is what bounds context here.
+# FMD_MAX_MODEL_LEN may be raised (262144 is accepted) but that is a request,
+# not a measurement: KV grows with context, and at 256k the KV allocation of
+# 2,720 MiB failed even at -np 1 on this card (12.66 GiB weights + ~5.3 GiB KV
+# + compute > 16.3 GiB). 256k does NOT fit this GPU.
 CTX="${FMD_MAX_MODEL_LEN:-65536}"
 KV="${FMD_KV_TYPE:-q8_0}"
+# Number of llama.cpp slots (-np) served from the one context: the pool the
+# router's concurrency fills. Total context stays -c; per-slot is -c / slots.
+# 2 is the safe default: at 64k, 4 slots leave 487 MiB free and the 4th
+# concurrent generation crashes the server with a cuBLAS workspace OOM.
+SLOTS="${FMD_PARALLEL_SLOTS:-2}"
 NGL="${FMD_NGL:-999}"
 SPEC="${FMD_SPEC:-0}"
 DRAFT="${FMD_DRAFT:-$MODEL_DIR/gemma-4-26B-A4B-it-UD-IQ4_XS/mtp-gemma-4-26B-A4B-it.gguf}"
@@ -73,7 +101,7 @@ mkdir -p "$RUN_DIR"
 
 # Resolve a .gguf from a file or directory. In the weights directory the mmproj
 # (vision projector) and mtp-*.gguf (multi-token-prediction head) files are
-# ballast for this profile: -np 1 text extraction neither needs nor wants them.
+# ballast for this profile: text extraction neither needs nor wants them.
 resolve_model() {
   local spec="$1"
   if [ -f "$spec" ]; then echo "$spec"; return 0; fi
@@ -125,7 +153,13 @@ serve_args() {
     -fa on
     -ctk "$KV" -ctv "$KV"
     -b 4096 -ub 2048
-    -np 1
+    # -np: FMD_PARALLEL_SLOTS generations at once (continuous batching). -c is
+    # the total across slots, so per-slot context is CTX / SLOTS; -np does not
+    # shrink the KV allocation. Measured at -np 2, -c 65536: 963 MiB free
+    # (-ub 2048) / 1,465 MiB (-ub 1024), runbook §2.8.3. At -np 4 (64k) only
+    # 487 MiB remain and the 4th concurrent generation OOMs (cuBLAS
+    # workspace); 1-3 succeed.
+    -np "$SLOTS"
     --jinja
     -rea off
     --chat-template-kwargs '{"enable_thinking":false}'
@@ -165,7 +199,7 @@ cmd_start() {
   llama_bin >/dev/null || { echo "llama-server not found — run: $0 install" >&2; exit 1; }
   require_weights
   echo "serving $(basename "$MODEL") as '$SERVED' on $BIND:$PORT"
-  echo "  ctx $CTX, kv $KV, ngl $NGL, spec $SPEC"
+  echo "  ctx $CTX, kv $KV, ngl $NGL, spec $SPEC, slots $SLOTS"
   echo "log: $LOG_FILE"
   setsid nohup bash -c "$(printf '%q ' "$0" fg)" >>"$LOG_FILE" 2>&1 < /dev/null &
   echo $! >"$PID_FILE"
@@ -180,7 +214,7 @@ cmd_status() {
     echo "not running (no live pid in $PID_FILE)"
   fi
   echo "model: ${MODEL:-<unresolved: $MODEL_SPEC>}"
-  echo "ctx:   $CTX (kv $KV, ngl $NGL, spec $SPEC)"
+  echo "ctx:   $CTX (kv $KV, ngl $NGL, spec $SPEC, slots $SLOTS)"
   echo -n "health: "; curl -fsS "$BASE_URL/health" 2>/dev/null || echo "(no /health)"
   echo
   echo -n "/v1/models: "

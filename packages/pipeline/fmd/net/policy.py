@@ -35,6 +35,7 @@ import logging
 import random
 import socket
 import ssl
+import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
@@ -530,6 +531,7 @@ class NetworkGuard:
         self.probe_interval_s = max(0.001, float(probe_interval_s))
         self.max_probe_interval_s = max(self.probe_interval_s, float(max_probe_interval_s))
         self._clock = clock
+        self._lock = threading.Lock()
         self._sleeper = sleeper
         self._rng = rng
         self._events: list[tuple[float, str, str]] = []
@@ -585,51 +587,53 @@ class NetworkGuard:
 
     def record_success(self) -> None:
         """Any answered fetch proves the link is up: close the outage."""
-        if self._aborted:
-            return
-        self._events.clear()
-        if not self._outage:
-            return
-        elapsed = self._clock() - (self._outage_started_at or self._clock())
-        self._recoveries += 1
-        self._outage = False
-        self._outage_started_at = None
-        self._next_probe_at = 0.0
-        self._probes = 0
-        self.tripped = False
-        self.reason = None
-        logger.info("network recovered after %.1fs of outage; resuming", elapsed)
+        with self._lock:
+            if self._aborted:
+                return
+            self._events.clear()
+            if not self._outage:
+                return
+            elapsed = self._clock() - (self._outage_started_at or self._clock())
+            self._recoveries += 1
+            self._outage = False
+            self._outage_started_at = None
+            self._next_probe_at = 0.0
+            self._probes = 0
+            self.tripped = False
+            self.reason = None
+            logger.info("network recovered after %.1fs of outage; resuming", elapsed)
 
     def record_failure(self, target: str, fault: NetworkFault) -> None:
         if self._aborted or fault.kind not in OUTAGE_KINDS:
             return
-        now = self._clock()
-        if self._outage:
-            # A failed probe: keep backing off, the budget gates the abort.
+        with self._lock:
+            now = self._clock()
+            if self._outage:
+                # A failed probe: keep backing off, the budget gates the abort.
+                self._schedule_probe(now)
+                return
+            self._events = [event for event in self._events if now - event[0] <= self.window_s]
+            self._events.append((now, target, fault.kind))
+            if len(self._events) < self.threshold:
+                return
+            hosts = sorted({event_target for _, event_target, _ in self._events})
+            # A single host (or fewer than ``min_hosts`` distinct hosts) is a host
+            # problem, not a global outage: leave it to per-host backoff/quarantine.
+            if len(hosts) < self.min_hosts:
+                return
+            kinds = sorted({kind for _, _, kind in self._events})
+            self.reason = (
+                f"{self.threshold} consecutive transport failures ({', '.join(kinds)}) "
+                f"across {len(hosts)} distinct domains ({', '.join(hosts[:5])}). "
+                "The network looks down; backing off and probing for up to "
+                f"{self.outage_budget_s:g}s before aborting this stage."
+            )
+            self.tripped = True
+            self._outage = True
+            self._outage_started_at = now
+            self._probes = 0
+            logger.warning("network outage detected: %s", self.reason)
             self._schedule_probe(now)
-            return
-        self._events = [event for event in self._events if now - event[0] <= self.window_s]
-        self._events.append((now, target, fault.kind))
-        if len(self._events) < self.threshold:
-            return
-        hosts = sorted({event_target for _, event_target, _ in self._events})
-        # A single host (or fewer than ``min_hosts`` distinct hosts) is a host
-        # problem, not a global outage: leave it to per-host backoff/quarantine.
-        if len(hosts) < self.min_hosts:
-            return
-        kinds = sorted({kind for _, _, kind in self._events})
-        self.reason = (
-            f"{self.threshold} consecutive transport failures ({', '.join(kinds)}) "
-            f"across {len(hosts)} distinct domains ({', '.join(hosts[:5])}). "
-            "The network looks down; backing off and probing for up to "
-            f"{self.outage_budget_s:g}s before aborting this stage."
-        )
-        self.tripped = True
-        self._outage = True
-        self._outage_started_at = now
-        self._probes = 0
-        logger.warning("network outage detected: %s", self.reason)
-        self._schedule_probe(now)
 
     def _schedule_probe(self, now: float) -> None:
         """Exponential probe spacing with equal jitter (never a hammer)."""
@@ -651,31 +655,35 @@ class NetworkGuard:
         raise NetworkUnavailable(self.reason)
 
     def reset(self) -> None:
-        self._events.clear()
-        self.tripped = False
-        self.reason = None
-        self._outage = False
-        self._aborted = False
-        self._outage_started_at = None
-        self._next_probe_at = 0.0
-        self._probes = 0
+        with self._lock:
+            self._events.clear()
+            self.tripped = False
+            self.reason = None
+            self._outage = False
+            self._aborted = False
+            self._outage_started_at = None
+            self._next_probe_at = 0.0
+            self._probes = 0
 
     def state(self) -> dict[str, Any]:
-        now = self._clock()
-        started = self._outage_started_at
-        return {
-            "tripped": self.tripped,
-            "aborted": self._aborted,
-            "outage": self._outage,
-            "outage_elapsed_s": (now - started) if (self._outage and started is not None) else 0.0,
-            "outage_budget_s": self.outage_budget_s,
-            "next_probe_in_s": max(0.0, self._next_probe_at - now) if self._outage else 0.0,
-            "probes": self._probes,
-            "recoveries": self._recoveries,
-            "failures": len(self._events),
-            "distinct_hosts": len({target for _, target, _ in self._events}),
-            "reason": self.reason,
-        }
+        with self._lock:
+            now = self._clock()
+            started = self._outage_started_at
+            return {
+                "tripped": self.tripped,
+                "aborted": self._aborted,
+                "outage": self._outage,
+                "outage_elapsed_s": (
+                    (now - started) if (self._outage and started is not None) else 0.0
+                ),
+                "outage_budget_s": self.outage_budget_s,
+                "next_probe_in_s": max(0.0, self._next_probe_at - now) if self._outage else 0.0,
+                "probes": self._probes,
+                "recoveries": self._recoveries,
+                "failures": len(self._events),
+                "distinct_hosts": len({target for _, target, _ in self._events}),
+                "reason": self.reason,
+            }
 
 
 def build_guard(

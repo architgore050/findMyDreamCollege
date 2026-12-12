@@ -542,6 +542,7 @@ class Orchestrator:
         )
         stage.run(summary=summary, limit=limit)
         allow_convert = not (from_cache or no_acquire)
+        extract_pool = getattr(self.registry.models, "extract", None)
         extractor = Extractor(
             snapshots=self.snapshots,
             documents=self.documents,
@@ -559,6 +560,9 @@ class Orchestrator:
             t1=self.t1,
             allow_convert=allow_convert,
             retry_policy=self.retry_policy,
+            # Bounded pools from models.yaml:extract (absent => serial, 1/1).
+            concurrency=max(1, int(getattr(extract_pool, "concurrency", 1) or 1)),
+            window_concurrency=max(1, int(getattr(extract_pool, "window_concurrency", 1) or 1)),
         )
         extractor.run(summary=summary, limit=limit, force=force)
         summary.metadata["tool_version"] = self.tool_version
@@ -983,6 +987,7 @@ class Orchestrator:
             keep_server=bool(getattr(batch, "keep_server", False)),
             poll_timeout_s=int(getattr(batch, "poll_timeout_s", 600)),
             prefetch_depth=int(getattr(batch, "prefetch_documents", 4)),
+            residency=str(getattr(batch, "residency", "phased")),
             # Same child isolation as `acquire --phased`: env is inherited, so
             # no global flags are needed for the worker's child conversion.
             child_base_argv=acquire_child_base_argv(),

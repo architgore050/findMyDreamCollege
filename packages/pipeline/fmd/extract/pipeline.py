@@ -18,6 +18,7 @@ from fmd.acquire.canonical import outline_to_sections
 from fmd.acquire.outline import OutlineNode, SectionIndex, outline_summary
 from fmd.acquire.parse_cache import acquire_document
 from fmd.acquire.types import PageSpan
+from fmd.concurrency import ordered_parallel_map
 from fmd.config import Registry, get_registry
 from fmd.config.models import ModelsConfig, ProviderConfig
 from fmd.db.repositories import (
@@ -170,6 +171,7 @@ class ExtractPipeline:
         t2: Any = None,
         t2b: Any = None,
         allow_convert: bool = True,
+        window_concurrency: int = 1,
     ) -> None:
         self.router = router
         self.snapshots = snapshots
@@ -191,6 +193,9 @@ class ExtractPipeline:
         #: ``False`` for ``extract --from-cache`` / ``--no-acquire``: a missing
         #: cached parse is reported (``missing_parse_cache``), never converted.
         self.allow_convert = allow_convert
+        #: Bounded chunk-window prefetch (models.yaml ``extract``); 1 keeps the
+        #: serial window loop unchanged.
+        self.window_concurrency = max(1, int(window_concurrency))
         #: The section-tree repo (W8). ``None`` keeps the outline audit-only:
         #: it still rides in ``structure_json`` but is not persisted as rows.
         self.sections = sections
@@ -546,19 +551,16 @@ class ExtractPipeline:
                 "tokens": window.tokens,
             }
 
-        def attempt(
-            window: TextWindow,
-        ) -> tuple[dict[str, Any], list[ClaimCreate], str | None]:
-            """Call + validate one window; returns (row, claims, failure reason).
+        def call_window(window: TextWindow) -> tuple[Any, int | None]:
+            """Render, budget-check and call one window (runs on a worker thread).
 
-            Before the call, the whole rendered prompt (system prompt +
-            delimited body + section metadata) is measured when the served
-            tokenizer is loaded: ``prompt_tokens + output_tokens`` must fit the
-            served context, not just the body. A window that fails that check
-            raises :class:`ContextExceeded` without a call, so the bounded
-            split recovery below treats it exactly like a provider overflow.
+            The whole rendered prompt (system prompt + delimited body + section
+            metadata) is measured when the served tokenizer is loaded:
+            ``prompt_tokens + output_tokens`` must fit the served context, not
+            just the body. A window that fails that check raises
+            :class:`ContextExceeded` without a call, so the bounded split
+            recovery below treats it exactly like a provider overflow.
             """
-            row = base_row(window)
             body = user_message(
                 window.text,
                 document_sections=_window_sections_metadata(outline_index, window),
@@ -566,158 +568,189 @@ class ExtractPipeline:
             prompt_tokens: int | None = None
             if token_counter is not None and token_counter.source == "measured":
                 prompt_tokens = token_counter.count(prompt.text) + token_counter.count(body)
-                row["prompt_tokens"] = prompt_tokens
-            try:
-                if (
-                    prompt_tokens is not None
-                    and prompt_tokens + config.output_tokens > config.context_tokens
-                ):
-                    raise ContextExceeded(
-                        f"window {window.index}: prompt is {prompt_tokens} tokens plus "
-                        f"{config.output_tokens} reserved output, over the "
-                        f"{config.context_tokens}-token served context"
-                    )
-                payload = self.router.call(
-                    purpose,
-                    schema,
-                    prompt.text,
-                    body,
-                    input_ref=(
-                        f"{snapshot.sha256}:{target.family}:{prompt.version}:w{window.index}"
-                    ),
+            if (
+                prompt_tokens is not None
+                and prompt_tokens + config.output_tokens > config.context_tokens
+            ):
+                exc = ContextExceeded(
+                    f"window {window.index}: prompt is {prompt_tokens} tokens plus "
+                    f"{config.output_tokens} reserved output, over the "
+                    f"{config.context_tokens}-token served context"
                 )
-            except Exception as exc:
-                reason = classify_failure(exc)
-                logger.warning(
-                    "window %s of snapshot %s failed (%s): %s",
-                    window.index,
-                    snapshot.id,
-                    reason,
-                    exc,
-                )
-                row.update(
-                    status="failed",
-                    code=chunk_failed_code(window.index),
-                    reason=reason,
-                    detail=str(exc)[:500],
-                    claims=0,
-                    claims_key=[],
-                )
-                return row, [], reason
-            window_pages, window_sections = _window_scope_bounds(doc, window)
-            validation = validate_document(
-                payload,
-                window.text,
-                extraction_id=0,
-                entity_id=target.entity_id,
-                bands=self.bands,
-                observed_at=observed_at,
-                default_confidence=self.default_confidence,
-                tables=doc.tables,
-                pages=window_pages,
-                sections=window_sections,
-                section_source=_section_source(doc),
+                exc.prompt_tokens = prompt_tokens  # type: ignore[attr-defined]
+                raise exc
+            payload = self.router.call(
+                purpose,
+                schema,
+                prompt.text,
+                body,
+                input_ref=f"{snapshot.sha256}:{target.family}:{prompt.version}:w{window.index}",
             )
-            window_adjudications = self._adjudicate(validation.claims, window.text)
-            adjudications.extend({**item, "window": window.index} for item in window_adjudications)
-            window_claims: list[ClaimCreate] = []
-            for claim in validation.claims:
-                adjusted = _apply_adjudications(claim, window_adjudications)
-                window_claims.append(to_absolute_offsets(adjusted, window.char_start))
-            for item in validation.rejections:
-                rejections.append(item)
-                structure_rejections.append({**item.as_dict(), "window": window.index})
-            for item in validation.rewrites:
-                shifted = replace(
-                    item,
-                    after_start=item.after_start + window.char_start,
-                    after_end=item.after_end + window.char_start,
-                )
-                rewrites.append(shifted)
-                structure_rewrites.append({**shifted.as_dict(), "window": window.index})
-            for item in validation.outcomes:
-                absolute = replace(
-                    item,
-                    char_start=(
-                        item.char_start + window.char_start if item.char_start is not None else None
-                    ),
-                    char_end=(
-                        item.char_end + window.char_start if item.char_end is not None else None
-                    ),
-                    window=window.index,
-                )
-                outcomes.append(absolute)
-                structure_outcomes.append({**absolute.as_dict(), "window": window.index})
-                if absolute.abstain is not None:
-                    structure_flags.append({**absolute.abstain, "window": window.index})
-            row.update(
-                status="ok",
-                code=None,
-                reason=None,
-                claims=len(window_claims),
-                rejections=len(validation.rejections),
-                claims_key=[claim_keys_record(claim) for claim in window_claims],
-            )
-            return row, window_claims, None
+            return payload, prompt_tokens
 
         # Bounded recovery queue: (window, split depth, parent index). A window
         # that overflows the served context is halved and its children retried,
         # at most max_window_splits deep; nothing loops forever because depth
         # strictly increases and every split shrinks the body.
+        #
+        # Calls are prefetched one bounded round at a time (at most
+        # ``window_concurrency`` in flight) and consumed in queue order: the
+        # generation runs in parallel while validation, offsets and claim
+        # collection stay deterministic on this thread whatever completes
+        # first. Resumed windows are not calls (their rows replay from the
+        # prior run).
         queue: list[tuple[TextWindow, int, int | None]] = [(w, 0, None) for w in plan.windows]
         next_index = plan.windows[-1].index if plan.windows else 0
         while queue:
-            window, depth, parent = queue.pop(0)
-            prior = resume.completed_row(window) if resume is not None else None
-            if prior is not None:
+            batch: list[tuple[TextWindow, int, int | None]] = []
+            to_call: list[TextWindow] = []
+            while queue and len(to_call) < self.window_concurrency:
+                item = queue.pop(0)
+                batch.append(item)
+                if resume is None or resume.completed_row(item[0]) is None:
+                    to_call.append(item[0])
+            calls = ordered_parallel_map(
+                call_window, to_call, max_workers=self.window_concurrency
+            )
+            for window, depth, parent in batch:
+                prior = resume.completed_row(window) if resume is not None else None
+                if prior is not None:
+                    row = base_row(window)
+                    row.update(
+                        status="completed_prior_run",
+                        code=None,
+                        reason=None,
+                        claims=prior.get("claims", 0),
+                        claims_key=prior.get("claims_key", []),
+                        prior_extraction_id=resume.prior_extraction_id if resume else None,
+                        split_depth=depth,
+                    )
+                    if parent is not None:
+                        row["parent"] = parent
+                    window_rows.append(row)
+                    continue
                 row = base_row(window)
-                row.update(
-                    status="completed_prior_run",
-                    code=None,
-                    reason=None,
-                    claims=prior.get("claims", 0),
-                    claims_key=prior.get("claims_key", []),
-                    prior_extraction_id=resume.prior_extraction_id if resume else None,
-                    split_depth=depth,
-                )
+                _window, call_result, call_error = next(calls)
+                window_claims: list[ClaimCreate] = []
+                reason: str | None = None
+                if call_error is not None:
+                    exc = call_error
+                    if isinstance(exc, ContextExceeded):
+                        prompt_tokens = getattr(exc, "prompt_tokens", None)
+                        if prompt_tokens is not None:
+                            row["prompt_tokens"] = prompt_tokens
+                    reason = classify_failure(exc)
+                    logger.warning(
+                        "window %s of snapshot %s failed (%s): %s",
+                        window.index,
+                        snapshot.id,
+                        reason,
+                        exc,
+                    )
+                    row.update(
+                        status="failed",
+                        code=chunk_failed_code(window.index),
+                        reason=reason,
+                        detail=str(exc)[:500],
+                        claims=0,
+                        claims_key=[],
+                    )
+                else:
+                    assert call_result is not None
+                    payload, prompt_tokens = call_result
+                    if prompt_tokens is not None:
+                        row["prompt_tokens"] = prompt_tokens
+                    window_pages, window_sections = _window_scope_bounds(doc, window)
+                    validation = validate_document(
+                        payload,
+                        window.text,
+                        extraction_id=0,
+                        entity_id=target.entity_id,
+                        bands=self.bands,
+                        observed_at=observed_at,
+                        default_confidence=self.default_confidence,
+                        tables=doc.tables,
+                        pages=window_pages,
+                        sections=window_sections,
+                        section_source=_section_source(doc),
+                    )
+                    window_adjudications = self._adjudicate(validation.claims, window.text)
+                    adjudications.extend(
+                        {**item, "window": window.index} for item in window_adjudications
+                    )
+                    for claim in validation.claims:
+                        adjusted = _apply_adjudications(claim, window_adjudications)
+                        window_claims.append(to_absolute_offsets(adjusted, window.char_start))
+                    for item in validation.rejections:
+                        rejections.append(item)
+                        structure_rejections.append({**item.as_dict(), "window": window.index})
+                    for item in validation.rewrites:
+                        shifted = replace(
+                            item,
+                            after_start=item.after_start + window.char_start,
+                            after_end=item.after_end + window.char_start,
+                        )
+                        rewrites.append(shifted)
+                        structure_rewrites.append({**shifted.as_dict(), "window": window.index})
+                    for item in validation.outcomes:
+                        absolute = replace(
+                            item,
+                            char_start=(
+                                item.char_start + window.char_start
+                                if item.char_start is not None
+                                else None
+                            ),
+                            char_end=(
+                                item.char_end + window.char_start
+                                if item.char_end is not None
+                                else None
+                            ),
+                            window=window.index,
+                        )
+                        outcomes.append(absolute)
+                        structure_outcomes.append({**absolute.as_dict(), "window": window.index})
+                        if absolute.abstain is not None:
+                            structure_flags.append({**absolute.abstain, "window": window.index})
+                    row.update(
+                        status="ok",
+                        code=None,
+                        reason=None,
+                        claims=len(window_claims),
+                        rejections=len(validation.rejections),
+                        claims_key=[claim_keys_record(claim) for claim in window_claims],
+                    )
+                row["split_depth"] = depth
                 if parent is not None:
                     row["parent"] = parent
+                if reason == CONTEXT_EXCEEDED and depth < config.max_window_splits:
+                    pair = split_window(
+                        doc.text,
+                        window,
+                        first_index=next_index + 1,
+                        page_map=doc.page_map,
+                        token_counter=token_counter,
+                    )
+                    if pair is not None:
+                        left, right = pair
+                        next_index += 2
+                        row.update(status="split", children=[left.index, right.index])
+                        window_rows.append(row)
+                        splits.append(
+                            {
+                                "parent": window.index,
+                                "children": [left.index, right.index],
+                                "depth": depth + 1,
+                                "char_start": window.char_start,
+                                "char_end": window.char_end,
+                                "boundary": left.char_end,
+                            }
+                        )
+                        queue.extend(
+                            [(left, depth + 1, window.index), (right, depth + 1, window.index)]
+                        )
+                        continue
                 window_rows.append(row)
-                continue
-            row, window_claims, reason = attempt(window)
-            row["split_depth"] = depth
-            if parent is not None:
-                row["parent"] = parent
-            if reason == CONTEXT_EXCEEDED and depth < config.max_window_splits:
-                pair = split_window(
-                    doc.text,
-                    window,
-                    first_index=next_index + 1,
-                    page_map=doc.page_map,
-                    token_counter=token_counter,
-                )
-                if pair is not None:
-                    left, right = pair
-                    next_index += 2
-                    row.update(status="split", children=[left.index, right.index])
-                    window_rows.append(row)
-                    splits.append(
-                        {
-                            "parent": window.index,
-                            "children": [left.index, right.index],
-                            "depth": depth + 1,
-                            "char_start": window.char_start,
-                            "char_end": window.char_end,
-                            "boundary": left.char_end,
-                        }
-                    )
-                    queue.extend(
-                        [(left, depth + 1, window.index), (right, depth + 1, window.index)]
-                    )
-                    continue
-            window_rows.append(row)
-            collected.extend(window_claims)
-
+                collected.extend(window_claims)
         deduped, dropped_in_run = dedupe_claims(collected, similarity=config.dedupe_similarity)
         if resume is not None:
             kept, dropped_prior = filter_known_claims(

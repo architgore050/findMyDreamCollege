@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import threading
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -23,6 +25,7 @@ from fmd.extract.chunking import (
     ChunkedExtractError,
     ChunkingConfig,
     ContextExceeded,
+    chunk_failed_code,
     plan_windows,
 )
 from fmd.extract.pipeline import (
@@ -648,7 +651,7 @@ def _windows_containing(text: str, marker: str) -> list[int]:
     return [w.index for w in plan.windows if w.char_start <= position < w.char_end]
 
 
-def _chunk_pipeline(tmp_path: Path, text: str, router):
+def _chunk_pipeline(tmp_path: Path, text: str, router, *, window_concurrency: int = 1):
     store = SnapshotStore(tmp_path)
     digest = store.put(text.encode("utf-8"))
     snapshots = FakeSnapshots([_snapshot(1, digest)])
@@ -660,6 +663,7 @@ def _chunk_pipeline(tmp_path: Path, text: str, router):
         extractions=extractions,
         claims=claims,
         store=store,
+        window_concurrency=window_concurrency,
     )
     return pipeline, snapshots, extractions, claims, store
 
@@ -719,6 +723,91 @@ def test_long_document_splits_into_windows_and_offsets_stay_absolute(tmp_path, r
     assert extraction.text == text
     assert extraction.structure["chunking"]["window_count"] == chunking["window_count"]
     assert extraction.structure["outcome_counts"]["resolved"] >= 2
+
+
+class ConcurrencyRecordingRouter(ChunkedScriptedRouter):
+    """Records in-flight window calls; the first ``barrier_size`` overlap.
+
+    A barrier that only opens when two window calls are in flight makes the
+    concurrency assertion deterministic: with a serial window loop it times
+    out (BrokenBarrierError) and the windows are recorded as failed.
+    """
+
+    def __init__(self, models, *, payload_for=None, barrier_size: int = 0) -> None:
+        super().__init__(models, payload_for=payload_for)
+        self.lock = threading.Lock()
+        self.in_flight = 0
+        self.max_in_flight = 0
+        self.barrier = threading.Barrier(barrier_size) if barrier_size else None
+        self._waiters = 0
+
+    def call(self, purpose, schema, system, user, input_ref):
+        window_call = ":w" in input_ref
+        with self.lock:
+            self.in_flight += 1
+            self.max_in_flight = max(self.max_in_flight, self.in_flight)
+            wait = (
+                window_call
+                and self.barrier is not None
+                and self._waiters < self.barrier.parties
+            )
+            if wait:
+                self._waiters += 1
+        try:
+            if wait:
+                self.barrier.wait(timeout=5)
+            time.sleep(0.02)  # hold the slot so overlap is observable
+            return super().call(purpose, schema, system, user, input_ref)
+        finally:
+            with self.lock:
+                self.in_flight -= 1
+
+
+def test_window_calls_run_concurrently_and_stay_bounded(tmp_path, registry) -> None:
+    """window_concurrency=2: two window generations overlap, never more, and
+    the per-window rows/offsets stay in window order."""
+    text = _report_text(60)
+    router = ConcurrencyRecordingRouter(
+        _chunk_models(registry), payload_for=_marker_payload, barrier_size=2
+    )
+    pipeline, _snapshots, _extractions, _claims, _store = _chunk_pipeline(
+        tmp_path, text, router, window_concurrency=2
+    )
+    target = ExtractTarget(snapshot_id=1, entity_id=42, family="placement_report")
+
+    result = pipeline.run(target)
+
+    chunking = result.chunking
+    assert chunking is not None and chunking["mode"] == "chunked"
+    assert router.max_in_flight == 2  # reached the bound, never exceeded it
+    assert [row["index"] for row in chunking["windows"]] == list(
+        range(1, chunking["window_count"] + 1)
+    )
+    assert all(row["status"] == "ok" for row in chunking["windows"])
+    assert chunking["failed_windows"] == []
+
+
+def test_window_failure_stays_isolated_with_concurrent_calls(tmp_path, registry) -> None:
+    """One failed window is recorded against ITS index; the others still run."""
+    text = _report_text(60)
+    router = ConcurrencyRecordingRouter(
+        _chunk_models(registry), payload_for=_marker_payload
+    )
+    router.fail = {2: ProviderError("timeout", "simulated window timeout")}
+    pipeline, _snapshots, _extractions, _claims, _store = _chunk_pipeline(
+        tmp_path, text, router, window_concurrency=3
+    )
+    target = ExtractTarget(snapshot_id=1, entity_id=42, family="placement_report")
+
+    result = pipeline.run(target)
+
+    chunking = result.chunking
+    assert chunking is not None
+    rows = {row["index"]: row for row in chunking["windows"]}
+    assert rows[2]["status"] == "failed"
+    assert rows[2]["code"] == chunk_failed_code(2)
+    assert all(row["status"] == "ok" for index, row in rows.items() if index != 2)
+    assert chunking["failed_windows"] == [2]
 
 
 def test_overlap_windows_agree_on_one_claim(tmp_path, registry) -> None:
