@@ -1,0 +1,64 @@
+{
+  "case_id": "verification_rejections_v1",
+  "text_file": "page.txt",
+  "notes": [
+    "The six verifier-testable rejections from the scale-50 run.",
+    "Recorded verdicts are the model's real answers: 364 was called",
+    "supported and the eligible-count scope guard rejects it anyway;",
+    "the bill quotes (367/368) were absent; 354/360/372 were",
+    "wrong_field and stayed wrong_field through their one repair.",
+    "The seventh shape (373, body from an acknowledgement) shares its",
+    "quote with 372's curriculum sentence and is pinned by the",
+    "extraction fixture instead."
+  ],
+  "claims": [
+    {
+      "key": "claim-354",
+      "predicate": "accreditation.body",
+      "quote": "संसद के एक अधिनियम के माध्यम से एक केद्वीय विश्वविद्यालय के रूप में\nकी गई है",
+      "value": "संसद के एक अधिनियम के माध्यम से एक केद्वीय विश्वविद्यालय के रूप में\nकी गई है",
+      "unit": "text",
+      "expected": "wrong_field"
+    },
+    {
+      "key": "claim-360",
+      "predicate": "accreditation.body",
+      "quote": "established through the Central Universities (Amendment) Act 2022, passed by the\nParliament in August 2022",
+      "value": "established through the Central Universities (Amendment) Act 2022, passed by the\nParliament in August 2022",
+      "unit": "text",
+      "expected": "wrong_field"
+    },
+    {
+      "key": "claim-364",
+      "predicate": "placement.eligible_count",
+      "quote": "Undergraduate: all 267 students",
+      "value": 267,
+      "unit": "count",
+      "expected": "wrong_field"
+    },
+    {
+      "key": "claim-367",
+      "predicate": "accreditation.institution_recognition_status",
+      "quote": "नालंदा\nविश्वविद्यालय विधेयक 2007 को मार्च 2007 में पारित कर दिया।",
+      "value": "नालंदा\nविश्वविद्यालय विधेयक 2007 को मार्च 2007 में पारित कर दिया।",
+      "unit": "text",
+      "expected": "wrong_field"
+    },
+    {
+      "key": "claim-368",
+      "predicate": "accreditation.body",
+      "quote": "नालंदा\nविश्वविद्यालय विधेयक 2007 को मार्च 2007 में पारित कर दिया।",
+      "value": "नालंदा\nविश्वविद्यालय विधेयक 2007 को मार्च 2007 में पारित कर दिया।",
+      "unit": "text",
+      "expected": "wrong_field"
+    },
+    {
+      "key": "claim-372",
+      "predicate": "accreditation.recognition_status",
+      "quote": "The Course of Study for B.Sc. (Hons.)\nAgriculture course at RLBCAU shall be as\nprescribed by the Indian Council of Agricultural\nResearch.",
+      "value": "The Course of Study for B.Sc. (Hons.)\nAgriculture course at RLBCAU shall be as\nprescribed by the Indian Council of Agricultural\nResearch",
+      "unit": "text",
+      "expected": "wrong_field"
+    }
+  ]
+}

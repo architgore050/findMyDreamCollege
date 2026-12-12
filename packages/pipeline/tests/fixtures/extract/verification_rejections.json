@@ -1,0 +1,97 @@
+[
+  {
+    "id": 354,
+    "family": "accreditation",
+    "fields": {
+      "recognition_body": {
+        "quote": "संसद के एक अधिनियम के माध्यम से एक केद्वीय विश्वविद्यालय के रूप में\nकी गई है"
+      }
+    },
+    "text": "ितधारकों से इनपुट को आत्मसात करेगा\nऔर रोजगार-उन्मुख कार्यक्रमों का विकास करेगा।\n2\n\nप्रो. (डॉँ.) मनोज चौधरी\nकुलपति गति शक्त विश्वविद्यालय\nरेल मंत्रालय के तहत गति शक्त विश्विद्यालय (जी. एस. वी.) वडोदरा की स्थापना\n2022 में संसद के एक अधिनियम के माध्यम से एक केद्वीय विश्वविद्यालय के रूप में\nकी गई है, ताकि पूरे परिवहन और रसद क्षत्रो के लिए सव्वश्रे् श्रमशक्ति और प्रतिभा\nराजमागों, सड़कों, जलमागों और विमानन आदि में काम करने के लिए अनिवार्य\nमांग-संचालित पाठ्यक्रम और भारतीय रेलवे के सभी केंद्वीकृत प्रशिक्षण संस्थानों के",
+    "expected": {
+      "recognition_body": "rejected_guard:quote_rejects:accreditation.body"
+    }
+  },
+  {
+    "id": 360,
+    "family": "accreditation",
+    "fields": {
+      "recognition_body": {
+        "quote": "established through the Central Universities (Amendment) Act 2022, passed by the\nParliament in August 2022"
+      }
+    },
+    "text": "e environment and the planet, implementing ideas with\nenvironmental sustainability in mind.\n4\n\nAbout the University\nGati Shakti Vishwavidyalaya (GsV), India's first University in Transportation and Logistics\nsector, was established through the Central Universities (Amendment) Act 2022, passed by the\nParliament in August 2022. The University is sponsored by the Ministry of Railways, Govt. of\nIndia.\nThe University stands by its unique value proposition to offer logistics and transportation-\nfocused applied education, training, skilling and re",
+    "expected": {
+      "recognition_body": "rejected_guard:quote_rejects:accreditation.body"
+    }
+  },
+  {
+    "id": 364,
+    "family": "placement_report",
+    "fields": {
+      "eligible_count": {
+        "quote": "Undergraduate: all 267 students"
+      }
+    },
+    "text": "Sc. in Climate Change & Sustainability\nMaster of Public Health\nUNDERGRADUATE\nBachelor of Arts\nBachelor of Science\nB.Sc. B.Ed.\n267\n26\nStates & UTs\n22\nLanguages\nWORK EXPERIENCE\nPostgraduate · 538 students\n332 62% Freshers Undergraduate: all 267 students (100%) are freshers\nGENDER\nUndergraduate · 267\nFemale 146 (55%) Male 121 (45%)\nPostgraduate · 538\nFemale 281 (52.2%) Male 256 (47.6%) Other 1 (0.2%)\n14\n3%\n5+ years\nSTUDENTS BY STATE 26 States & UTs\nLANGUAGES\n22\nAssamese",
+    "expected": {
+      "eligible_count": "rejected_guard:quote_requires:placement.eligible_count"
+    }
+  },
+  {
+    "id": 367,
+    "family": "accreditation",
+    "fields": {
+      "institution_recognition_status": {
+        "quote": "नालंदा\nविश्वविद्यालय विधेयक 2007 को मार्च 2007 में पारित कर दिया।"
+      }
+    },
+    "text": "ort.indd x4\n29-Apr-14 2:52:30 PM\n\nईएएस के सेबू शिखर सम्मलेन में सदस्य राज्यों ने नालंदा विश्वविद्यालय के पुनरुद्वार की\nक्षेत्रीय पहल का स्वागत किया।\nइसी बीच बिहार विधानमंडल ने सर्वसम्मति से विश्वविद्यालय की स्थापना हेतु नालंदा\nविश्वविद्यालय विधेयक 2007 को मार्च 2007 में पारित कर दिया। इसके अतिरिक्त,\nको भी नालंदा परियोजना में सम्मिलित करने का निर्णय लिया क्योंकि वह नए\nअंतराष्रीय सहयोग और सहभागिता के ढांचे को समझने और विश्वविद्यालय संस्थान\n1 प्रोफेसर अमत्य सेन, अध्यक्ष, हार्र्ड विश्वविद्यालय\n3 श्री एन.",
+    "expected": {
+      "institution_recognition_status": "rejected_guard:quote_rejects:accreditation.institution_recognition_status"
+    }
+  },
+  {
+    "id": 368,
+    "family": "accreditation",
+    "fields": {
+      "recognition_body": {
+        "quote": "नालंदा\nविश्वविद्यालय विधेयक 2007 को मार्च 2007 में पारित कर दिया।"
+      }
+    },
+    "text": "ort.indd x4\n29-Apr-14 2:52:30 PM\n\nईएएस के सेबू शिखर सम्मलेन में सदस्य राज्यों ने नालंदा विश्वविद्यालय के पुनरुद्वार की\nक्षेत्रीय पहल का स्वागत किया।\nइसी बीच बिहार विधानमंडल ने सर्वसम्मति से विश्वविद्यालय की स्थापना हेतु नालंदा\nविश्वविद्यालय विधेयक 2007 को मार्च 2007 में पारित कर दिया। इसके अतिरिक्त,\nको भी नालंदा परियोजना में सम्मिलित करने का निर्णय लिया क्योंकि वह नए\nअंतराष्रीय सहयोग और सहभागिता के ढांचे को समझने और विश्वविद्यालय संस्थान\n1 प्रोफेसर अमत्य सेन, अध्यक्ष, हार्र्ड विश्वविद्यालय\n3 श्री एन.",
+    "expected": {
+      "recognition_body": "rejected_guard:quote_rejects:accreditation.body"
+    }
+  },
+  {
+    "id": 372,
+    "family": "accreditation",
+    "fields": {
+      "recognition_status": {
+        "quote": "The Course of Study for B.Sc. (Hons.)\nAgriculture course at RLBCAU shall be as\nprescribed by the Indian Council of Agricultural\nResearch."
+      }
+    },
+    "text": "8 of the Rani Lakshmi Bai Central Agricultural\nii.\nOrdinance No. 2 of 2014: Course of Study\nUniversity Act, 2014 (10 of 2014) with the\nlaid down for B.Sc. (Hons.) Agriculture\nprevious approval of the Central Government:\nThe Course of Study for B.Sc. (Hons.)\nAgriculture course at RLBCAU shall be as\nprescribed by the Indian Council of Agricultural\nResearch.\nili.\nOrdinance No. 3 of 2014 : Medium of\ninstruction and examination\nEnglish shall be the medium of instruction\nand examination in all Under-Graduate and\nPost-Graduate Courses, in the Rani Lakshmi\nBai Central Agricultur",
+    "expected": {
+      "recognition_status": "rejected_guard:quote_requires:accreditation.recognition_status"
+    }
+  },
+  {
+    "id": 373,
+    "family": "accreditation",
+    "fields": {
+      "recognition_status": {
+        "quote": "The Course of Study for B.Sc. (Hons.)\nAgriculture course at RLBCAU shall be as\nprescribed by the Indian Council of Agricultural\nResearch."
+      },
+      "recognition_body": {
+        "quote": "Indian Council of Agricultural Research"
+      }
+    },
+    "text": "iversity\nJhansi 284 003\nCompiled & Edited by\nDr. Kusumakar Sharma\nConsultant\nRani Lakshmi Bai Central Agricultural University\nJhansi 284 003\nAcknowledgement\nICAR-Directorate of Knowledge Management in Agriculture (DKMA)\nIndian Council of Agricultural Research, Krishi Anusandhan Bhavan-l,\nPusa Campus, New Delhi 110 012\nLasertypeset by M/s Print-O-World, 2579, Mandir Lane, Shadipur, New Delhi 110 08 and printed at M/s Royal Offset\nPrinters, A-89/1, Naraina Industrial Area, Pha\n\n8 of the Rani Lakshmi Bai Central Agricultural\nii.\nOrdinance No. 2 of 2014: Course of Study\nUniversity Act, 2014 (10 of 2014) with the\nlaid down for B.Sc. (Hons.) Agriculture\nprevious approval of the Central Government:\nThe Course of Study for B.Sc. (Hons.)\nAgriculture course at RLBCAU shall be as\nprescribed by the Indian Council of Agricultural\nResearch.\nili.\nOrdinance No. 3 of 2014 : Medium of\ninstruction and examination\nEnglish shall be the medium of instruction\nand examination in all Under-Graduate and\nPost-Graduate Courses, in the Rani Lakshmi\nBai Central Agricultur",
+    "expected": {
+      "recognition_status": "rejected_guard:quote_requires:accreditation.recognition_status",
+      "recognition_body": "rejected_guard:body_without_a_record"
+    }
+  }
+]

@@ -1,0 +1,11 @@
+{
+  "content": {
+    "judgements": [
+      {
+        "key": "claim-354",
+        "verdict": "wrong_field",
+        "reason": "recorded"
+      }
+    ]
+  }
+}

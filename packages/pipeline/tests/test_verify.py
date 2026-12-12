@@ -25,6 +25,7 @@ from fmd.verify.verifier import (
 TESTS = Path(__file__).parent
 CASE_DIR = TESTS / "fixtures" / "verify" / "fabrication_v1"
 ROW_CASE_DIR = TESTS / "fixtures" / "verify" / "row_context_v2"
+REJECTIONS_CASE_DIR = TESTS / "fixtures" / "verify" / "verification_rejections_v1"
 KEY_RE = re.compile(r'"key":\s*"([^"]+)"')
 
 STANLEY = "Govt. Stanley Medical College & Hospital, Chennai - 600 001"
@@ -1223,3 +1224,67 @@ def test_claim_verification_roundtrip_never_mutates_content(registry, pg_databas
     assert updated.confidence == claim.confidence
     assert claim.id not in {row.id for row in claims.list_unverified(limit=10_000)}
     assert claim.id in {row.id for row in claims.list_review_queue(limit=10_000)}
+
+
+# --------------------------------------------------------------------------- measured rejections
+
+
+def test_measured_verification_rejections_stay_rejected(registry) -> None:
+    """The six verifier-testable rejections from the scale-50 run.
+
+    Every claim is a quote that resolves in its window but is not the field's
+    evidence: a legislative establishment clause for `accreditation.body`, a
+    passed Bill for the institution recognition and the body, a curriculum
+    authority for the programme recognition, and a class count for
+    `placement.eligible_count`. The recorded answers are the model's real ones
+    (354/360/372 wrong_field and wrong_field again after their one repair,
+    367/368 absent, 364 supported) so this fixture pins two things at once:
+    the verifier keeps rejecting them, and 364 is rejected by the
+    deterministic scope guard even when the model accepts it.
+    """
+    case = load_case(REJECTIONS_CASE_DIR)
+    router = build_router(registry.models, mock=True, fixtures_dir=str(case.fixtures_dir))
+    verifier = Verifier(router, predicates=registry.predicates)
+    run, metrics = run_case(case, verifier)
+
+    decisions = {decision.key: decision for decision in run.decisions}
+    assert set(decisions) == {
+        "claim-354",
+        "claim-360",
+        "claim-364",
+        "claim-367",
+        "claim-368",
+        "claim-372",
+    }
+    # The Bill quotes state no recognition at all: absent rejects immediately.
+    for key in ("claim-367", "claim-368"):
+        assert decisions[key].status == "rejected"
+        assert decisions[key].verdict == "absent"
+        assert decisions[key].repair_attempted is False
+    # The wrong-field quotes survive their one repair as wrong_field.
+    for key in ("claim-354", "claim-360", "claim-372"):
+        assert decisions[key].status == "rejected"
+        assert decisions[key].verdict == "wrong_field"
+        assert decisions[key].repair_attempted is True
+    # The model called the class count supported; the scope guard decides it.
+    assert decisions["claim-364"].status == "rejected"
+    assert decisions["claim-364"].verdict == "wrong_field"
+    assert decisions["claim-364"].reason == "scope_term_missing:placement.eligible_count"
+    assert decisions["claim-364"].repair_attempted is False
+
+    payload = metrics.as_dict()
+    assert payload["fabrication_caught"] == 6
+    assert payload["fabricated_total"] == 6
+    assert payload["false_accepts"] == 0
+    assert payload["correct_rejected"] == 0
+    assert payload["verified_rate"] == 1.0
+    assert run.repairs == 3
+
+
+def test_measured_verification_rejections_eval_reports_the_same_numbers(registry) -> None:
+    payload = evaluate_fixture_dir(REJECTIONS_CASE_DIR, registry)
+    assert payload["fabrication_caught"] == 6
+    assert payload["false_accepts"] == 0
+    assert payload["correct_rejected"] == 0
+    assert payload["verified_rate"] == 1.0
+    assert payload["repairs"] == 3

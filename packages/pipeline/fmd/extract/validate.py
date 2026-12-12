@@ -3004,6 +3004,21 @@ def validate_document(
                 ),
                 quote=resolution.match.quote if resolution.match else extracted.quote,
             )
+        if entry.rejection is None:
+            guard = _quote_guard(entry)
+            if guard is not None:
+                guard_name, detail = guard
+                entry.rejection = Rejection(
+                    field=name,
+                    predicate=spec.predicate,
+                    reason="guard_violation",
+                    detail=detail,
+                    quote=entry.resolution.match.quote
+                    if entry.resolution.match is not None
+                    else extracted.quote,
+                    guard=guard_name,
+                )
+                logger.warning("guard %s rejected %s: %s", guard_name, name, detail)
         resolved.append(entry)
         if (
             entry.rejection is None
@@ -3207,6 +3222,51 @@ def _context_values(resolved: list[_ResolvedField]) -> dict[str, JsonScalar]:
     return values
 
 
+def _quote_guard(entry: _ResolvedField) -> tuple[str, str] | None:
+    """Content guards the field spec declares, applied to the resolved quote.
+
+    ``quote_rejects`` pins a measured wrong-field shape: the quote resolves, but
+    it is a different kind of statement (a legislative establishment clause in
+    a recognition slot) and must never become this field's claim.
+    ``quote_requires`` is the positive side: the field's own vocabulary must
+    appear in the quote or in the row/column label that locates it (a count
+    nobody calls eligible is not an eligible count, whatever its digits).
+
+    Returns ``(guard_name, detail)`` for the rejection, or ``None``.
+    """
+    spec = entry.spec
+    match = entry.resolution.match
+    if match is None:
+        return None
+    quote = match.quote
+    for pattern in spec.quote_rejects:
+        if re.search(pattern, quote):
+            return (
+                f"quote_rejects:{spec.predicate}",
+                "the quote is a known wrong-field shape for "
+                f"{spec.predicate} (a different kind of statement, not this field's evidence)",
+            )
+    if spec.quote_requires:
+        row = entry.resolution.row
+        scope_text = " ".join(
+            part
+            for part in (
+                quote,
+                entry.extracted.context,
+                row.row_label if row is not None else None,
+                row.column_header if row is not None else None,
+            )
+            if part
+        )
+        if re.search(spec.quote_requires, scope_text) is None:
+            return (
+                f"quote_requires:{spec.predicate}",
+                "the quote (and its row/column labels) never uses "
+                f"{spec.predicate}'s own scope wording",
+            )
+    return None
+
+
 def _cross_guards(resolved: list[_ResolvedField]) -> dict[str, tuple[str, str]]:
     """Semantic guards that hold regardless of what the model said."""
     guards: dict[str, tuple[str, str]] = {}
@@ -3293,6 +3353,30 @@ def _cross_guards(resolved: list[_ResolvedField]) -> dict[str, tuple[str, str]]:
             guards[admitted[0]] = (
                 "admitted_exceeds_sanctioned_intake",
                 f"admitted {admitted_value:g} exceeds sanctioned intake {total_value:g}",
+            )
+
+    # accreditation.body is the issuer of the grade/status/validity record the
+    # document prints. When this extraction attempted a record and none
+    # resolved, the quoted body issued nothing: it is a mention (an
+    # acknowledgement, a syllabus authority), not an accreditation. The guard
+    # deliberately fires only when a record was attempted: a body whose record
+    # lives in another chunk of the same document is not contradicted here.
+    # The measured shape was ICAR quoted as the body from an acknowledgement
+    # while the status quote was a curriculum sentence.
+    body = values("accreditation.body")
+    if body is not None:
+        records = (
+            "accreditation.naac_grade",
+            "accreditation.recognition_status",
+            "accreditation.institution_recognition_status",
+            "accreditation.valid_until",
+        )
+        attempted = any(entry.spec.predicate in records for entry in resolved)
+        if attempted and all(values(predicate) is None for predicate in records):
+            guards[body[0]] = (
+                "body_without_a_record",
+                "every grade/status/validity record attempted in this document failed, "
+                "so the quoted body issued nothing",
             )
     return guards
 

@@ -164,7 +164,7 @@ def test_mock_pipeline_persists_validated_claims_from_recorded_fixture(
     extraction = extractions.rows[0]
     assert extraction.snapshot_id == 1
     assert extraction.tool == "fmd.extract"
-    assert extraction.prompt_version == "placement_report@v5"
+    assert extraction.prompt_version == "placement_report@v6"
     assert extraction.model == registry.models.profiles["bulk_extract"].model
     assert extraction.structure["tier"] == "T0"
     assert extraction.structure["family"] == "placement_report"
@@ -602,10 +602,12 @@ def _marker_payload(user_text: str, index: int = 0) -> dict:
     payload = {name: _field(None) for name in PLACEMENT_FIELDS}
     if ELIGIBLE in user_text:
         payload["eligible_count"] = _field(ELIGIBLE)
-    elif CUMULATIVE in user_text:
-        payload["eligible_count"] = _field(CUMULATIVE)
     if PLACED in user_text:
         payload["placed_count"] = _field(PLACED)
+    elif CUMULATIVE in user_text:
+        # "96 of 120 placed" is a placed count, not an eligible count: the
+        # eligible guard requires the source's own eligible wording.
+        payload["placed_count"] = _field(CUMULATIVE)
     return {name: value for name, value in payload.items() if value["quote"] is not None}
 
 
@@ -746,11 +748,7 @@ class ConcurrencyRecordingRouter(ChunkedScriptedRouter):
         with self.lock:
             self.in_flight += 1
             self.max_in_flight = max(self.max_in_flight, self.in_flight)
-            wait = (
-                window_call
-                and self.barrier is not None
-                and self._waiters < self.barrier.parties
-            )
+            wait = window_call and self.barrier is not None and self._waiters < self.barrier.parties
             if wait:
                 self._waiters += 1
         try:
@@ -790,9 +788,7 @@ def test_window_calls_run_concurrently_and_stay_bounded(tmp_path, registry) -> N
 def test_window_failure_stays_isolated_with_concurrent_calls(tmp_path, registry) -> None:
     """One failed window is recorded against ITS index; the others still run."""
     text = _report_text(60)
-    router = ConcurrencyRecordingRouter(
-        _chunk_models(registry), payload_for=_marker_payload
-    )
+    router = ConcurrencyRecordingRouter(_chunk_models(registry), payload_for=_marker_payload)
     router.fail = {2: ProviderError("timeout", "simulated window timeout")}
     pipeline, _snapshots, _extractions, _claims, _store = _chunk_pipeline(
         tmp_path, text, router, window_concurrency=3
@@ -812,7 +808,7 @@ def test_window_failure_stays_isolated_with_concurrent_calls(tmp_path, registry)
 
 def test_overlap_windows_agree_on_one_claim(tmp_path, registry) -> None:
     whole = _report_text(60)
-    note = "Retention note: the same cohort of 120 students was tracked for three years."
+    note = "Retention note: the same 120 eligible students were tracked for three years."
     text = _text_with_note_in_overlap(whole, note)
     router = ChunkedScriptedRouter(
         _chunk_models(registry),
@@ -875,7 +871,12 @@ def test_window_failure_is_isolated_and_a_rerun_retries_only_that_window(
     assert failed_row["code"] == f"chunk_failed:{failing}"
     assert failed_row["reason"] == "timeout"
     assert failed_row["status"] == "failed"
-    assert {c.predicate for c in first.claims} == {"placement.eligible_count"}
+    # The cumulative "96 of 120 placed" line is a placed count (the eligible
+    # guard refuses it as a denominator); its window did not fail.
+    assert {c.predicate for c in first.claims} == {
+        "placement.eligible_count",
+        "placement.placed_count",
+    }
     assert len(first.claims) >= 1
     assert len(extractions.rows) == 1
     first_extraction = extractions.rows[0]
@@ -1072,7 +1073,10 @@ def test_unrecovered_overflow_is_reported_failed_and_truncated(tmp_path, registr
     assert chunking["pages_uncovered"]
     assert chunking["pages_covered"] < chunking["pages_total"]
     # The other windows still produced their claims and the row persisted.
-    assert {c.predicate for c in claims.rows} == {"placement.eligible_count"}
+    assert {c.predicate for c in claims.rows} == {
+        "placement.eligible_count",
+        "placement.placed_count",
+    }
     assert len(extractions.rows) == 1
 
 
@@ -1118,8 +1122,12 @@ def test_call_time_prompt_guard_splits_before_the_request_overflows(
     # text): the call-time guard must still hold the served context, and the
     # bounded split recovery must handle what it flags.
     monkeypatch.setattr(extract_pipeline, "_prompt_overhead_tokens", lambda *args, **kwargs: None)
+    # The served context must still leave room for the real prompt plus two
+    # split levels: a longer prompt (v6 adds the denominator contract) shrinks
+    # the body budget, so the test context is sized to exercise recovery, not
+    # to pin a prompt size.
     models = _chunk_models(
-        registry, context_tokens=9000, output_tokens=200, prompt_headroom_tokens=100
+        registry, context_tokens=10000, output_tokens=200, prompt_headroom_tokens=100
     )
     router = ChunkedScriptedRouter(models, payload_for=_marker_payload)
     pipeline, _snapshots, _extractions, _claims, _store = _chunk_pipeline(tmp_path, text, router)
@@ -1132,7 +1140,7 @@ def test_call_time_prompt_guard_splits_before_the_request_overflows(
     parent = chunking["windows"][0]
     assert parent["status"] == "split"
     assert parent["reason"] == "context_exceeded"
-    assert parent["prompt_tokens"] + 200 > 9000  # the guard fired before the call
+    assert parent["prompt_tokens"] + 200 > 10000  # the guard fired before the call
     child_rows = [row for row in chunking["windows"] if row["index"] in parent["children"]]
     assert len(child_rows) == 2
     # The prompt overhead is fixed per call and a split only halves the body,
@@ -1143,7 +1151,7 @@ def test_call_time_prompt_guard_splits_before_the_request_overflows(
     assert not any(row["status"] == "failed" for row in chunking["windows"])
     for row in chunking["windows"]:
         if row["status"] in {"ok", "completed_prior_run"}:
-            assert row["prompt_tokens"] + 200 <= 9000
+            assert row["prompt_tokens"] + 200 <= 10000
     assert chunking["truncated"] is False
     assert chunking["uncovered_ranges"] == []
 
