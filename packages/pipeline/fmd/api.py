@@ -11,8 +11,8 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 from collections.abc import Mapping, Sequence
-from contextlib import suppress
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
@@ -44,6 +44,8 @@ from fmd.db.repositories import (
 )
 from fmd.score.config import ScoringConfig
 from fmd.settings import get_settings
+
+logger = logging.getLogger(__name__)
 
 EMPTY_CLAIMS_HASH = hashlib.sha256(b"").hexdigest()
 
@@ -235,7 +237,10 @@ def health() -> dict[str, Any]:
             database_status = "up" if probe.ping() else "down"
         finally:
             probe.close()
-    except Exception:
+    except Exception as exc:
+        # The health payload reports "down"; the reason is recorded so a probe
+        # failure is diagnosable instead of being collapsed into the status.
+        logger.warning("database health probe failed: %s", exc)
         database_status = "down"
 
     payload: dict[str, Any] = {
@@ -326,8 +331,7 @@ def methodology() -> JSONResponse:
                 "single_claim_interval_half_width": weights.single_claim_interval_half_width,
             },
             "evidence_tiers": {
-                name: tier.model_dump(mode="json")
-                for name, tier in weights.evidence_tiers.items()
+                name: tier.model_dump(mode="json") for name, tier in weights.evidence_tiers.items()
             },
             "predicates_version": registry.predicates.version,
             "predicates_count": len(registry.predicates.predicates),
@@ -698,10 +702,8 @@ def _cost_snapshot(
         )
         for record in records
     ]
-    try:
-        rules = CostRules.from_config(registry.cost_rules)
-    except CostModelError:
-        return None
+    # Registry errors are not "unmodellable": they propagate (invariant 11).
+    rules = CostRules.from_config(registry.cost_rules)
 
     institution = EntitiesRepo(database).get(programme.institution_id)
     loan, family_income, _reasons = _financing_context(registry, claims, profile or {})
@@ -716,10 +718,7 @@ def _cost_snapshot(
     if programme.duration_months:
         kwargs["duration_months"] = programme.duration_months
     if institution is not None and institution.country:
-        with suppress(CostModelError):
-            kwargs["student_work"] = student_work_from_config(
-                registry.cost_rules, institution.country
-            )
+        kwargs["student_work"] = student_work_from_config(registry.cost_rules, institution.country)
     try:
         return compute(CostInputs(**kwargs), rules)
     except (CostModelError, ValueError):
@@ -1289,9 +1288,7 @@ def _programmes_by_required_exam(database: Database) -> dict[str, list[int]]:
     return {exam_id: sorted(ids) for exam_id, ids in sorted(mapping.items())}
 
 
-def _deciding_window_row(
-    rows: Sequence[Any], target_cycle: int | None
-) -> Any | None:
+def _deciding_window_row(rows: Sequence[Any], target_cycle: int | None) -> Any | None:
     """The cycle that decides an exam for this profile: the target intake
     year's window when one exists, else the latest observed cycle."""
 
@@ -1444,9 +1441,7 @@ def exam_windows(request: ProfileRequest) -> dict[str, Any]:
                 "closes": closes.isoformat() if closes else None,
                 "closes_text": date_text,
                 "precision": precision,
-                "sitting_dates": (
-                    deciding.sitting_dates if deciding is not None else None
-                ),
+                "sitting_dates": (deciding.sitting_dates if deciding is not None else None),
                 "observed_at": observed.isoformat() if observed else None,
                 "stale": stale,
                 "ttl_days": ttl,

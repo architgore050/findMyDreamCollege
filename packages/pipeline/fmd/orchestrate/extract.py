@@ -665,11 +665,12 @@ class Extractor:
 
     # ------------------------------------------------------------------ verification
     def _get_verifier(self) -> Any | None:
-        """Build the second pass once per run, or return ``None`` if unavailable.
+        """Build the second pass once per run, or return ``None`` if unconfigured.
 
-        Verification is optional by design: a missing profile or prompt must not
-        fail extraction. Every claim simply stays ``unverified``, which is the
-        honest state.
+        Verification is optional: no ``verify`` profile means every claim stays
+        ``unverified``, which is the honest state. But once a verifier IS
+        configured, a construction failure is a run failure (invariant 11):
+        silently disabling verification would degrade the whole run.
         """
         if not self.verify:
             return None
@@ -678,24 +679,20 @@ class Extractor:
         self._verifier_ready = True
         if self.verifier is not None:
             return self.verifier
-        try:
-            router = self._counting_router if self._counting_router is not None else self.router
-            if self.verifier_factory is not None:
-                self.verifier = self.verifier_factory(router)
-            else:
-                models = getattr(router, "models", None)
-                if models is None or "verify" not in models.profiles:
-                    return None
-                from fmd.verify import Verifier
+        router = self._counting_router if self._counting_router is not None else self.router
+        if self.verifier_factory is not None:
+            self.verifier = self.verifier_factory(router)
+        else:
+            models = getattr(router, "models", None)
+            if models is None or "verify" not in models.profiles:
+                return None
+            from fmd.verify import Verifier
 
-                self.verifier = Verifier(
-                    router,
-                    claims=self.claims,
-                    predicates=self.predicates,
-                )
-        except Exception as exc:  # config/prompt absence degrades, never crashes
-            logger.warning("verification disabled for this run: %s", exc)
-            self.verifier = None
+            self.verifier = Verifier(
+                router,
+                claims=self.claims,
+                predicates=self.predicates,
+            )
         return self.verifier
 
     def _verify(self, result: Any, verifier: Any | None) -> Any | None:

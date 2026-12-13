@@ -416,7 +416,9 @@ class AcquisitionStage:
             return None
         try:
             return data_for(sha256)
-        except Exception:  # a broken prefetch must never fail the document
+        except Exception as exc:
+            # A prefetch is an optimisation: read live instead, but say so.
+            logger.warning("prefetch read failed for snapshot %s: %s", sha256[:12], exc)
             return None
 
     def _convert(

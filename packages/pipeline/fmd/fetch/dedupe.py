@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import tempfile
 import unicodedata
@@ -41,6 +42,8 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 _WHITESPACE = re.compile(r"\s+")
 _TOKEN = re.compile(r"[a-z0-9]+")
@@ -142,7 +145,8 @@ def pdf_text(body: bytes) -> str | None:
             page_range=range(page_count),
             flatten_pdf=False,
         )
-    except Exception:  # any reader failure means "no text basis", not a drop
+    except Exception as exc:  # any reader failure means "no text basis", not a drop
+        logger.warning("PDF text basis unavailable; comparing exact bytes: %s", exc)
         return None
     finally:
         if path is not None:

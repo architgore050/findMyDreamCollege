@@ -73,17 +73,17 @@ def _guard_target(url: str) -> str:
     """The host identity the outage breaker groups failures by.
 
     The registrable domain (eTLD+1) so two subdomains of one institution count
-    as a single host; the bare hostname when the crawl extra (tldextract) is
-    absent. Never raises: a bad URL degrades to its hostname.
+    as a single host. A malformed URL is data and degrades to the raw string;
+    a missing crawl extra (tldextract) is a deployment failure and propagates.
     """
-    try:
-        domain = registrable_domain(url)
-        if domain:
-            return domain
-    except Exception:  # noqa: BLE001 - tldextract missing or a malformed URL
-        pass
     from urllib.parse import urlsplit
 
+    try:
+        domain = registrable_domain(url)
+    except ValueError:  # urlsplit rejects the URL: group by the raw string
+        return url.lower()
+    if domain:
+        return domain
     return (urlsplit(url).hostname or url).lower()
 
 
@@ -535,7 +535,8 @@ class FetchLadder:
                     stage=self.stage,
                 )
             )
-        except Exception:  # noqa: BLE001 - logging must never break the fetch path
+        except Exception as exc:  # logging must never break the fetch path
+            logger.warning("could not record fetch failure for %s: %s", url, exc)
             return
 
     def _fetch_impl(self, request: FetchRequest) -> FetchResult:

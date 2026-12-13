@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -34,6 +35,8 @@ from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 #: Fields every record carries (sorted key order keeps the JSONL diffable).
 RECORD_FIELDS = (
@@ -259,6 +262,7 @@ class ResourceSampler:
         self._thread: threading.Thread | None = None
         self._gpu: list[dict[str, float]] = []
         self._proc: list[dict[str, float]] = []
+        self._probe_errors: set[str] = set()
         self._lock = threading.Lock()
 
     # ------------------------------------------------------------------ control
@@ -292,18 +296,24 @@ class ResourceSampler:
 
     def _sample_once(self) -> None:
         with self._lock:
-            gpu = self._safe(self._probe_gpu)
+            gpu = self._safe(self._probe_gpu, "gpu")
             if gpu is not None:
                 self._gpu.append(gpu)
-            proc = self._safe(self._probe_proc)
+            proc = self._safe(self._probe_proc, "process")
             if proc is not None:
                 self._proc.append(proc)
 
-    @staticmethod
-    def _safe(probe: Any) -> dict[str, float] | None:
+    def _safe(self, probe: Any, name: str) -> dict[str, float] | None:
         try:
             return probe()
-        except Exception:  # a probe must never kill the sampler thread
+        except Exception as exc:  # a probe must never kill the sampler thread
+            if name not in self._probe_errors:
+                self._probe_errors.add(name)
+                logger.warning(
+                    "resource probe %r failed (further failures at debug): %s", name, exc
+                )
+            else:
+                logger.debug("resource probe %r failed: %s", name, exc)
             return None
 
     # ------------------------------------------------------------------ results
@@ -366,7 +376,8 @@ class ComputeMetrics:
             return ResourceSampler(interval_s=self.interval_s)
         try:
             return self._sampler_factory()
-        except Exception:  # a broken factory degrades to no sampling
+        except Exception as exc:  # sampling is telemetry: record, then run unsampled
+            logger.warning("sampler factory failed; this phase runs unsampled: %s", exc)
             return _NullSampler()
 
     def record(self, **fields: Any) -> dict[str, Any]:
@@ -415,7 +426,8 @@ class ComputeMetrics:
         started = time.perf_counter()
         try:
             sampler.__enter__()
-        except Exception:  # a failing sampler start must not fail the phase
+        except Exception as exc:  # sampling is telemetry: record, then run unsampled
+            logger.warning("sampler start failed; this phase runs unsampled: %s", exc)
             sampler = _NullSampler()
         try:
             yield rec
@@ -428,11 +440,13 @@ class ComputeMetrics:
             try:
                 sampler.__exit__(None, None, None)
                 rec.update(sampler.summary())
-            except Exception:  # sampling stays best-effort on the way out too
-                pass
+            except Exception as exc:  # sampling is telemetry: record, never fail the phase
+                logger.warning("sampler stop/summary failed: %s", exc)
             rec.setdefault("status", "ok")
-            with contextlib.suppress(Exception):  # metrics never fail the phase
+            try:
                 self.record(**rec)
+            except Exception as exc:  # metrics are telemetry: record, never fail the phase
+                logger.warning("could not write compute metric: %s", exc)
 
     # ------------------------------------------------------------------ reading
     def read(self, run_id: str | None = None) -> list[dict[str, Any]]:

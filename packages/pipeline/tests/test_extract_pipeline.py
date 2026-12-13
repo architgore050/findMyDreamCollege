@@ -1544,3 +1544,30 @@ def test_orchestrator_aggregates_abstain_flags_by_reason(tmp_path, registry) -> 
     assert summary.counts["abstain_unflagged"] == 1
     # The flag refines UNKNOWN; it never replaces the value-level count.
     assert summary.counts["unknown"] == 3
+
+
+def test_configured_verifier_construction_failure_propagates() -> None:
+    """Once a verifier is configured, failing to build it fails the run.
+
+    Silently disabling verification would degrade every claim in the run to
+    ``unverified`` while the run still reports success (invariant 11).
+    """
+    from types import SimpleNamespace
+
+    from fmd.orchestrate.extract import Extractor
+
+    def broken_factory(_router: Any) -> Any:
+        raise RuntimeError("verify prompt missing")
+
+    fake = SimpleNamespace(
+        verify=True,
+        _verifier_ready=False,
+        verifier=None,
+        _counting_router=None,
+        router=object(),
+        verifier_factory=broken_factory,
+        claims=None,
+        predicates=None,
+    )
+    with pytest.raises(RuntimeError, match="verify prompt missing"):
+        Extractor._get_verifier(fake)

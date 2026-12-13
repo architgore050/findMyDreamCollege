@@ -138,7 +138,8 @@ def _parse(
     policy = Protego.parse(text)
     try:
         crawl_delay = policy.crawl_delay(user_agent)
-    except Exception:  # pragma: no cover - protego is permissive
+    except Exception as exc:  # pragma: no cover - protego is permissive
+        logger.warning("could not read crawl-delay for %r: %s", user_agent, exc)
         crawl_delay = None
     sitemaps = tuple(getattr(policy, "sitemaps", ()) or ())
     return _CachedPolicy(

@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import pytest
 from test_orchestrate_support import (
     FakeAdapter,
     FakeClock,
@@ -1263,3 +1264,20 @@ def test_drain_reserves_a_share_for_the_institution_source(tmp_path, registry) -
     )
 
     assert [request.url for request in fetcher.requests] == [institution_url, bulk_urls[0]]
+
+
+def test_institution_reserve_share_rejects_malformed_registry(monkeypatch) -> None:
+    """Bad registry data is an error, never a silent zero reserve."""
+    from types import SimpleNamespace
+
+    from fmd.orchestrate.ingest import INSTITUTION_ADAPTER
+    from fmd.orchestrate.orchestrator import OrchestrationError, Orchestrator
+
+    source = SimpleNamespace(adapter=INSTITUTION_ADAPTER, id="institution_sites")
+    fake = SimpleNamespace(_all_sources=lambda: [source])
+    monkeypatch.setattr(
+        "fmd.discover.base.params_from_source",
+        lambda _source: {"targeting": {"drain_reserve_share": "lots"}},
+    )
+    with pytest.raises(OrchestrationError, match="drain_reserve_share"):
+        Orchestrator._institution_reserve_share(fake)

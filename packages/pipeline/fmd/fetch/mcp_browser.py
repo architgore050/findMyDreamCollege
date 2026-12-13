@@ -136,7 +136,8 @@ def _passthrough_env() -> dict[str, str]:
         from mcp.client.stdio import get_default_environment
 
         env.update(get_default_environment())
-    except Exception:  # noqa: BLE001 - env best-effort; never breaks the fetch
+    except Exception as exc:  # env best-effort; never breaks the fetch
+        logger.debug("MCP default environment unavailable: %s", exc)
         env.update({"HOME": os.environ.get("HOME", ""), "PATH": os.environ.get("PATH", "")})
     for key, value in os.environ.items():
         if key.startswith(_PASSTHROUGH_ENV_PREFIXES) and value != "":

@@ -166,16 +166,14 @@ def resolve_bundle_path(path: str) -> str:
     The registry is the only place the bundle is named (invariant 7), so a
     relative value is anchored to the config directory rather than to the
     process cwd (tests, CLI and the worker run from different directories).
+    An unresolvable config directory is an error, never a raw relative path.
     """
+    from fmd.paths import resolve_config_dir
+
     candidate = Path(path).expanduser()
     if candidate.is_absolute():
         return str(candidate)
-    try:
-        from fmd.paths import resolve_config_dir
-
-        return str(resolve_config_dir() / candidate)
-    except Exception:  # noqa: BLE001 - no registry on disk: keep the raw path
-        return str(candidate)
+    return str(resolve_config_dir() / candidate)
 
 
 def host_bundle(bundles: Mapping[str, str], url: str) -> str | None:
@@ -392,16 +390,16 @@ def fetch_policy_from_mapping(value: Any) -> FetchPolicy:
 
 @lru_cache(maxsize=1)
 def get_fetch_policy() -> FetchPolicy:
-    """Registry singleton for fetch timeouts/backoff; no code constants to edit."""
-    try:
-        from fmd.config import get_registry
+    """Registry singleton for fetch timeouts/backoff; no code constants to edit.
 
-        web = getattr(get_registry().acquire, "web_politeness", None)
-        raw = web.get("fetch") if isinstance(web, Mapping) else None
-        return fetch_policy_from_mapping(raw)
-    except Exception as exc:  # noqa: BLE001 - a bad registry must not abort a fetch
-        logger.warning("fetch registry unavailable (%s); using documented defaults", exc)
-        return fetch_policy_from_mapping({})
+    An absent ``web_politeness.fetch`` block means the documented defaults; an
+    unreadable registry is an error and propagates (never silently bypassed).
+    """
+    from fmd.config import get_registry
+
+    web = getattr(get_registry().acquire, "web_politeness", None)
+    raw = web.get("fetch") if isinstance(web, Mapping) else None
+    return fetch_policy_from_mapping(raw)
 
 
 class NetworkUnavailable(RuntimeError):

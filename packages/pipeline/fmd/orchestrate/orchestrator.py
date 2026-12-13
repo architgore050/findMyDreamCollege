@@ -527,20 +527,28 @@ class Orchestrator:
         """Reserved share of a bounded crawl for the institution source.
 
         ``params.targeting.drain_reserve_share`` on the institution-site
-        source: registry data, clamped to [0, 1]. Zero when undeclared.
+        source: registry data, clamped to [0, 1]. Zero when undeclared; a
+        malformed value is a registry error, never a silent zero.
         """
         from fmd.discover.base import params_from_source
 
         for source in self._all_sources():
             if getattr(source, "adapter", None) != INSTITUTION_ADAPTER:
                 continue
-            targeting = params_from_source(source).get("targeting") or {}
-            if not isinstance(targeting, dict):
-                return 0.0
+            raw = params_from_source(source).get("targeting") or {}
+            if not isinstance(raw, dict):
+                raise OrchestrationError(
+                    f"source {getattr(source, 'id', '?')!r}: targeting must be a mapping, "
+                    f"got {type(raw).__name__}"
+                )
+            value = raw.get("drain_reserve_share", 0.0)
             try:
-                return min(1.0, max(0.0, float(targeting.get("drain_reserve_share", 0.0))))
-            except (TypeError, ValueError):
-                return 0.0
+                return min(1.0, max(0.0, float(value)))
+            except (TypeError, ValueError) as exc:
+                raise OrchestrationError(
+                    f"source {getattr(source, 'id', '?')!r}: invalid "
+                    f"targeting.drain_reserve_share {value!r}"
+                ) from exc
         return 0.0
 
     def _document_roles(self) -> dict[str, int]:
@@ -549,7 +557,8 @@ class Orchestrator:
             return {}
         try:
             return dict(counter())
-        except Exception:  # pragma: no cover - stats must never fail a crawl
+        except Exception as exc:  # stats must never fail a crawl
+            logger.warning("could not count document roles: %s", exc)
             return {}
 
     # --------------------------------------------------------------------- ingest
@@ -580,7 +589,8 @@ class Orchestrator:
     def _frontier_counts(self) -> dict[str, int]:
         try:
             return dict(self.frontier.counts())
-        except Exception:  # pragma: no cover - stats must never fail a crawl
+        except Exception as exc:  # stats must never fail a crawl
+            logger.warning("could not read frontier counts: %s", exc)
             return {}
 
     # ------------------------------------------------------------------- extract

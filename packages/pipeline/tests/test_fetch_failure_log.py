@@ -10,6 +10,7 @@ the repository.
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
 
 import pytest
@@ -346,3 +347,18 @@ def test_duplicate_404s_grow_the_log(failures_dir: str) -> None:
         "https://www.nirfindia.org/two",
     ]
     assert all(record.ts and record.kind == "http_404" for record in records)
+
+
+def test_record_failure_records_an_unwritable_log(monkeypatch, caplog) -> None:
+    """Logging stays best-effort, but a lost failure record is never silent."""
+    import fmd.fetch.failure_log as failure_log
+
+    def unwritable():
+        raise OSError("disk full")
+
+    monkeypatch.setattr(failure_log, "failures_dir", unwritable)
+    failure = FetchFailure(ts="2026-04-01T00:00:00+00:00", url="https://a", kind="http_404")
+    with caplog.at_level(logging.WARNING):
+        record_failure(failure)
+    assert "could not append fetch failure for https://a" in caplog.text
+    assert "disk full" in caplog.text

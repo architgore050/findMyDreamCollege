@@ -962,3 +962,19 @@ def test_context_failures_jsonl_persisted(tmp_path: Path):
     first = json.loads(lines[0])
     assert first["snapshot_id"] == 101
     assert first["context_tokens"] is None
+
+
+def test_capture_standalone_run_records_a_failure(tmp_path, monkeypatch, caplog) -> None:
+    """Observability stays best-effort, but a lost quality-stats write is recorded."""
+    import logging
+
+    import fmd.orchestrate.logs_manager as logs_manager
+
+    def broken(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("stats store exploded")
+
+    monkeypatch.setattr(logs_manager, "store_run_stats", broken)
+    with caplog.at_level(logging.WARNING):
+        assert logs_manager.capture_standalone_run(tmp_path, {"stage": "acquire"}) == {}
+    assert "could not write run artifacts" in caplog.text
+    assert "stats store exploded" in caplog.text

@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import logging
 import os
 import re
 import sys
@@ -22,6 +23,8 @@ from fmd.db import Database, DatabaseError, MigrationError, migration_status, ru
 from fmd.db.preflight import ensure_schema_current
 from fmd.eval.ablation import ABLATION_ROLES
 from fmd.seed import SeedError, seed_database
+
+logger = logging.getLogger(__name__)
 
 
 class NotImplementedYet(RuntimeError):
@@ -1499,7 +1502,8 @@ def _cmd_classify_report(args: argparse.Namespace) -> int:
                     content_type=getattr(snapshot, "content_type", None),
                     policy=None,
                 )
-            except Exception:
+            except Exception as exc:
+                logger.warning("could not sample document %s for planning: %s", key, exc)
                 sample_cache[key] = None
                 return None
             sample = str(getattr(doc, "text", "") or "")[: planner.thresholds.text_sample_chars]
@@ -1575,7 +1579,8 @@ def _cmd_plan_admit_evidence(args: argparse.Namespace) -> int:
                     content_type=getattr(snapshot, "content_type", None),
                     policy=stage.policy,
                 )
-            except Exception:
+            except Exception as exc:
+                logger.warning("could not sample %s for planning: %s", url, exc)
                 return None
             sample = str(getattr(doc, "text", "") or "")[: stage.text_sample_chars]
             sample_cache[url] = sample

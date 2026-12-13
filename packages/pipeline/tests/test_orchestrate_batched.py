@@ -8,6 +8,7 @@ page counts are set per document. No GPU, no network, no Docling import.
 
 from __future__ import annotations
 
+import logging
 import os
 import signal
 import sys
@@ -1774,3 +1775,29 @@ def test_needs_review_conversion_is_reported_not_abstained(tmp_path) -> None:
     assert summary.counts["pages_not_extractable"] == 81
     rows = [row for row in summary.outcomes if row.get("outcome") == "not_extractable"]
     assert rows and rows[0]["tier"] == "T3" and rows[0]["pages"] == 81
+
+
+def test_cache_peek_failures_are_recorded(tmp_path, caplog) -> None:
+    """A sizing peek never fails the cycle, but a failing cache is never silent."""
+    harness = BatchedHarness(tmp_path, _registry())
+
+    class BrokenCache:
+        def has_parse(self, *args: Any) -> bool:
+            raise RuntimeError("cache down")
+
+        def pages_for(self, *args: Any) -> int:
+            raise RuntimeError("cache down")
+
+        def lookup(self, *args: Any) -> tuple[Any, bool]:
+            raise RuntimeError("cache down")
+
+    harness.runner._tier_caches = lambda: [BrokenCache()]
+    sha = "ab" * 32
+    with caplog.at_level(logging.WARNING):
+        assert harness.runner._has_parse(sha) is False
+        assert harness.runner._pages_for(sha) is None
+        assert harness.runner._cached_text(sha) is None
+    assert "parse-cache peek failed" in caplog.text
+    assert "parse-cache page count failed" in caplog.text
+    assert "parse-cache text lookup failed" in caplog.text
+    assert "cache down" in caplog.text

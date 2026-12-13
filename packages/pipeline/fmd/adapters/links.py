@@ -73,18 +73,14 @@ def _compiled(patterns: tuple[str, ...]) -> tuple[re.Pattern[str], ...]:
 
 @lru_cache(maxsize=1)
 def registry_reject_patterns() -> tuple[str, ...]:
-    """``config/sources.yaml:url_reject_patterns`` (best-effort, process-cached).
+    """``config/sources.yaml:url_reject_patterns`` (process-cached).
 
-    A missing/invalid registry yields no filters rather than aborting discovery:
-    the fetch path must not break on config, and the raw ref is still subject to
-    every other gate. Patterns are data; see the config file for dated reasons.
+    The registry is the only source of these filters: a missing/invalid registry
+    raises (invariant 11, fail fast) instead of silently crawling without them.
     """
-    try:
-        from fmd.config import get_registry
+    from fmd.config import get_registry
 
-        return tuple(get_registry().sources.url_reject_patterns or ())
-    except Exception:  # noqa: BLE001 - discovery must not break on config
-        return ()
+    return tuple(get_registry().sources.url_reject_patterns or ())
 
 
 def is_rejected_url(url: str, patterns: Iterable[str] = ()) -> bool:
@@ -186,11 +182,15 @@ def rank_decisions(decisions: Iterable[LinkDecision]) -> list[LinkDecision]:
 
 
 def same_site(first: str, second: str) -> bool:
-    """True when two URLs share a registrable domain (``ac.in`` aware)."""
+    """True when two URLs share a registrable domain (``ac.in`` aware).
+
+    A malformed URL is data, not a system failure: it is never the same site.
+    A missing ``tldextract`` is a deployment failure and propagates.
+    """
     try:
         return registrable_domain(first) == registrable_domain(second)
-    except Exception:  # pragma: no cover - tldextract missing in a bare install
-        return (urlsplit(first).hostname or "") == (urlsplit(second).hostname or "")
+    except ValueError:  # urlsplit rejects the URL: not a site we can follow
+        return False
 
 
 def js_shell_signals(

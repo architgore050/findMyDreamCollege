@@ -25,6 +25,7 @@ invariant 8) and can be redirected with ``FMD_SCRAPE_FAILURES_DIR``.
 from __future__ import annotations
 
 import json
+import logging
 import os
 from dataclasses import asdict, dataclass
 from dataclasses import fields as dataclass_fields
@@ -32,6 +33,8 @@ from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from fmd.fetch.types import FetchResult
@@ -101,7 +104,8 @@ def _source_prefixes() -> tuple[tuple[str, str], ...]:
         from fmd.config import load_registry
 
         registry = load_registry()
-    except Exception:  # noqa: BLE001 - logging must never depend on config
+    except Exception as exc:  # logging must never depend on config
+        logger.warning("source registry unavailable for failure attribution: %s", exc)
         return ()
     pairs: list[tuple[str, str]] = []
     for source in registry.sources.sources:
@@ -170,8 +174,8 @@ def record_failure(failure: FetchFailure) -> None:
         line = json.dumps(asdict(failure), ensure_ascii=False, sort_keys=True)
         with open(path, "a", encoding="utf-8") as handle:
             handle.write(line + "\n")
-    except Exception:  # noqa: BLE001 - logging must never break the fetch path
-        return
+    except Exception as exc:  # logging must never break the fetch path
+        logger.warning("could not append fetch failure for %s: %s", failure.url, exc)
 
 
 def read_failures(since: str | None = None) -> list[FetchFailure]:

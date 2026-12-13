@@ -7,6 +7,7 @@ router emission test drives a real ModelRouter with an injected fake provider.
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 from pathlib import Path
@@ -143,17 +144,19 @@ def test_sampler_with_fake_probes() -> None:
     assert summary["gpu_samples"] == 2
 
 
-def test_sampler_degrades_when_probes_fail() -> None:
+def test_sampler_degrades_when_probes_fail(caplog) -> None:
     def broken():
         raise RuntimeError("nvidia-smi exploded")
 
     sampler = ResourceSampler(interval_s=0.05, probe_gpu=broken, probe_proc=lambda: None)
-    with sampler:
+    with caplog.at_level(logging.WARNING), sampler:
         pass
     summary = sampler.summary()
     assert summary["gpu_util_pct"] is None
     assert summary["gpu_samples"] == 0
     assert summary["cpu_percent"] is None  # None-returning probe records nothing
+    assert "resource probe 'gpu' failed" in caplog.text
+    assert "nvidia-smi exploded" in caplog.text
 
 
 def test_query_helpers_absent_tools_are_none(monkeypatch) -> None:
@@ -327,17 +330,22 @@ def test_router_cache_hit_emits_zero_duration_metric(tmp_path) -> None:
     assert records[1]["duration_ms"] == 0
 
 
-def test_sampler_factory_failure_degrades_to_null(tmp_path) -> None:
+def test_sampler_factory_failure_degrades_to_null(tmp_path, caplog) -> None:
     def broken_factory():
         raise RuntimeError("no sampler today")
 
     metrics = ComputeMetrics(run_id="f", root=tmp_path, sampler_factory=broken_factory)
-    with metrics.phase("acquire", "convert", device="cuda") as rec:
+    with (
+        caplog.at_level(logging.WARNING),
+        metrics.phase("acquire", "convert", device="cuda") as rec,
+    ):
         rec["pages"] = 3
     (record,) = load_records(tmp_path, run_id="f")
     assert record["pages"] == 3
     assert record["gpu_util_pct"] is None
     assert record["status"] == "ok"
+    assert "sampler factory failed" in caplog.text
+    assert "no sampler today" in caplog.text
 
 
 def test_concurrent_records_are_atomic_lines(tmp_path) -> None:

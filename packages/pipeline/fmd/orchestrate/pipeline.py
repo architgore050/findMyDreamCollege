@@ -15,8 +15,8 @@ Invariants enforced here:
 
 from __future__ import annotations
 
-import contextlib
 import json
+import logging
 import os
 import re
 import subprocess
@@ -43,6 +43,8 @@ from fmd.orchestrate.pipeline_runner import (
     ProcessRunner,
     SubprocessRunner,
 )
+
+logger = logging.getLogger(__name__)
 
 MANIFEST_FILENAME = "manifest.json"
 TAIL_CHARS = 2000
@@ -813,8 +815,10 @@ def _store_quality_stats(plan: RunPlan, events: EventLog) -> None:
             if database is not None:
                 database.close()
     except Exception as exc:  # never mask the run result
-        with contextlib.suppress(Exception):
+        try:
             events.emit("quality.stats", status="error", reason=f"{type(exc).__name__}: {exc}")
+        except Exception as emit_exc:  # the event log itself failed: record, never mask
+            logger.warning("could not record quality.stats failure: %s", emit_exc)
 
 
 __all__ = [

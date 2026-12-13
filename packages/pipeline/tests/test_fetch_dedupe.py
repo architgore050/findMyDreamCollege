@@ -510,3 +510,12 @@ def test_row_identities_are_schema_agnostic() -> None:
     assert identities == frozenset({"acc_no=a-1", "acc_no=a-2", "name=beta hospital"})
     # Unknown fields must yield "unknown", never a spurious duplicate token.
     assert row_identities(payload, ["missing"]) == frozenset()
+
+
+def test_pdf_text_records_a_reader_failure(caplog) -> None:
+    """A reader failure means "no text basis" (bytes dedupe), and it is recorded."""
+    import logging
+
+    with caplog.at_level(logging.WARNING):
+        assert pdf_text(b"not a pdf at all") is None
+    assert "PDF text basis unavailable" in caplog.text

@@ -634,3 +634,20 @@ def test_timeout_at_max_attempts_is_parked_not_deferred() -> None:
     assert after.next_allowed_at == clock.now() + timedelta(
         seconds=get_fetch_policy().failed_recheck_s
     )
+
+
+def test_registry_reject_patterns_propagates_config_errors(monkeypatch) -> None:
+    """Discovery never runs without the registry's filters (no silent empty tuple)."""
+    from fmd.adapters import links
+    from fmd.config import ConfigError
+
+    links.registry_reject_patterns.cache_clear()
+    try:
+        monkeypatch.setattr(
+            "fmd.config.get_registry",
+            lambda: (_ for _ in ()).throw(ConfigError("bad registry")),
+        )
+        with pytest.raises(ConfigError):
+            registry_reject_patterns()
+    finally:
+        links.registry_reject_patterns.cache_clear()

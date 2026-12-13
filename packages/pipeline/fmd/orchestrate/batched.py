@@ -362,7 +362,13 @@ class BatchedRunner:
             try:
                 if cache.has_parse(snapshot_sha256, policy):
                     return True
-            except Exception:  # a sizing peek must never fail a cycle
+            except Exception as exc:  # a sizing peek must never fail a cycle
+                logger.warning(
+                    "parse-cache peek failed on %s for %s: %s",
+                    type(cache).__name__,
+                    snapshot_sha256[:12],
+                    exc,
+                )
                 continue
         return False
 
@@ -373,7 +379,13 @@ class BatchedRunner:
             try:
                 if cache.has_parse(snapshot_sha256, policy):
                     return cache.pages_for(snapshot_sha256, policy)
-            except Exception:
+            except Exception as exc:  # a sizing peek must never fail a cycle
+                logger.warning(
+                    "parse-cache page count failed on %s for %s: %s",
+                    type(cache).__name__,
+                    snapshot_sha256[:12],
+                    exc,
+                )
                 continue
         return None
 
@@ -514,7 +526,13 @@ class BatchedRunner:
         for cache in self._tier_caches():
             try:
                 doc, _hit = cache.lookup(snapshot_sha256, policy)
-            except Exception:  # a sizing peek must never fail a cycle
+            except Exception as exc:  # a sizing peek must never fail a cycle
+                logger.warning(
+                    "parse-cache text lookup failed on %s for %s: %s",
+                    type(cache).__name__,
+                    snapshot_sha256[:12],
+                    exc,
+                )
                 continue
             if doc is not None:
                 return doc.text
@@ -791,7 +809,10 @@ class BatchedRunner:
                     cache_hit = self._has_parse(snapshot.sha256)
                     if cache_hit:
                         known_pages = self._pages_for(snapshot.sha256)
-                except Exception:  # plan only: cache trouble is not a plan failure
+                except Exception as exc:  # plan only: cache trouble is not a plan failure
+                    logger.warning(
+                        "cache peek failed while planning %s: %s", snapshot.sha256[:12], exc
+                    )
                     cache_hit = False
             work.append(
                 WorkItem(
@@ -1054,14 +1075,24 @@ class BatchedRunner:
             if data is None:
                 try:
                     data = store.get(snapshot.sha256)
-                except Exception:
+                except Exception as exc:
+                    logger.warning(
+                        "store read failed while deciding the CUDA window for %s: %s",
+                        snapshot.sha256[:12],
+                        exc,
+                    )
                     return True, "probe_unavailable"
             if not _is_pdf(data, snapshot.content_type):
                 # Text/HTML decode is CPU-only by construction (no tier run).
                 continue
             try:
                 base = apply_anomaly_guard(probe_t0(data), policy)
-            except Exception:
+            except Exception as exc:
+                logger.warning(
+                    "T0 probe failed while deciding the CUDA window for %s: %s",
+                    snapshot.sha256[:12],
+                    exc,
+                )
                 return True, "probe_failed"
             if base.ocr_anomaly:
                 continue

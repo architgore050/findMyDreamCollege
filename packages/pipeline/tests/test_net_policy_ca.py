@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import ssl
 
+import pytest
+
 from fmd.net.policy import (
     FetchPolicy,
     ca_context,
     fetch_policy_from_mapping,
+    get_fetch_policy,
     host_bundle,
     resolve_bundle_path,
 )
@@ -39,6 +42,32 @@ def test_relative_bundle_paths_resolve_under_the_config_directory() -> None:
     resolved = resolve_bundle_path(BUNDLE)
     assert resolved.endswith(BUNDLE)
     assert "config" in resolved.split("/")
+
+
+def test_an_unresolvable_config_dir_is_an_error_not_a_raw_path(monkeypatch) -> None:
+    import fmd.paths
+
+    def missing():
+        raise fmd.paths.PathResolutionError("no config registry on disk")
+
+    monkeypatch.setattr(fmd.paths, "resolve_config_dir", missing)
+    with pytest.raises(fmd.paths.PathResolutionError):
+        resolve_bundle_path(BUNDLE)
+
+
+def test_a_broken_registry_is_an_error_not_documented_defaults(monkeypatch) -> None:
+    from fmd.config import ConfigError
+
+    get_fetch_policy.cache_clear()
+    try:
+        monkeypatch.setattr(
+            "fmd.config.get_registry",
+            lambda: (_ for _ in ()).throw(ConfigError("bad registry")),
+        )
+        with pytest.raises(ConfigError):
+            get_fetch_policy()
+    finally:
+        get_fetch_policy.cache_clear()
 
 
 def test_an_unreadable_bundle_degrades_to_system_roots_not_to_verify_off(tmp_path, caplog) -> None:

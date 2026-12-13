@@ -6,6 +6,7 @@ the CLI, API or workstream modules.
 
 from __future__ import annotations
 
+import logging
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -16,6 +17,8 @@ from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
 from fmd.settings import get_settings
+
+logger = logging.getLogger(__name__)
 
 
 class DatabaseError(RuntimeError):
@@ -81,7 +84,10 @@ class Database:
             with self.connection() as conn:
                 conn.execute("SELECT 1")
             return True
-        except Exception:
+        except Exception as exc:
+            # A health probe's contract is a bool, but the failure reason is
+            # recorded: "False" alone is not a diagnosis.
+            logger.warning("database ping failed: %s", exc)
             return False
 
     def _safe_url(self) -> str:

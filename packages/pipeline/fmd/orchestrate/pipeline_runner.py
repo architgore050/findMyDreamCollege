@@ -11,6 +11,7 @@ progress parser as it arrives. Timeouts terminate the whole process group
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import signal
 import subprocess
@@ -19,6 +20,8 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
+
+logger = logging.getLogger(__name__)
 
 OnLine = Callable[[str, str], None]
 
@@ -125,7 +128,12 @@ class SubprocessRunner:
                     handle.flush()
                     try:
                         on_line(stream, line.rstrip("\r\n"))
-                    except Exception:  # progress parsing must never kill a child
+                    except Exception as exc:
+                        # Progress parsing is telemetry: a parser bug must not
+                        # kill the child, but it must be recorded, not hidden.
+                        logger.warning("progress parser failed on %s line: %s", stream, exc)
+                        handle.write(f"[fmd] progress parser error: {type(exc).__name__}: {exc}\n")
+                        handle.flush()
                         continue
             finally:
                 pipe.close()

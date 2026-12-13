@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -54,6 +55,8 @@ from pathlib import Path
 from typing import Any
 
 from fmd.orchestrate.pipeline_events import read_events
+
+logger = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 2
 LOGS_DIRNAME = "logs"
@@ -706,7 +709,8 @@ def _served_gguf_token_counter() -> Callable[[str], int] | None:
         return None
     try:
         from llama_cpp import Llama
-    except Exception:
+    except Exception as exc:
+        logger.warning("served tokenizer unavailable (llama_cpp import): %s", exc)
         return None
     try:
         llama = Llama(
@@ -716,7 +720,8 @@ def _served_gguf_token_counter() -> Callable[[str], int] | None:
             n_gpu_layers=0,
             verbose=False,
         )
-    except Exception:
+    except Exception as exc:
+        logger.warning("served tokenizer unavailable (vocab load): %s", exc)
         return None
     return lambda text: len(llama.tokenize(text.encode("utf-8"), add_bos=False, special=False))
 
@@ -1657,7 +1662,8 @@ def capture_standalone_run(
             _write_events(root, events_from_summary(summary, run_dir=root))
 
         return store_run_stats(root, database=database)
-    except Exception:  # never mask the run verdict
+    except Exception as exc:  # never mask the run verdict
+        logger.warning("could not write run artifacts under %s: %s", root, exc)
         return {}
 
 

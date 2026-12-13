@@ -473,3 +473,16 @@ def test_not_cached_reason_tier_uncached_without_a_t0_cache(tmp_path) -> None:
     # The window requested CUDA, but a T0 parse is pure-Python CPU work.
     assert outcome["device"] == "cpu"
     assert summary.metadata["converter_devices"] == {"cpu": 1}
+
+
+def test_prefetch_failure_is_recorded(caplog) -> None:
+    """A broken prefetch falls back to a live read, and says why."""
+    import logging
+
+    def broken(_sha: str) -> bytes:
+        raise RuntimeError("store exploded")
+
+    with caplog.at_level(logging.WARNING):
+        assert AcquisitionStage._prefetched(broken, "abcdef1234567890") is None
+    assert "prefetch read failed for snapshot abcdef123456" in caplog.text
+    assert "store exploded" in caplog.text
