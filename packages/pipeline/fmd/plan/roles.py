@@ -421,14 +421,15 @@ def document_kind_from_structure(
 ) -> str | None:
     """The document kind the file name declares, or ``None``.
 
-    Same discipline as :func:`family_hints_from_structure`: only a real
-    document, only its file name, administrative shapes veto everything, and
-    the first declared kind wins (the table is ordered most-specific first).
-    The kind is metadata for the extractor's abstain decision; it never becomes
-    a claim or a family by itself.
+    Same discipline as :func:`family_hints_from_structure`, except that a
+    structured payload is a document *shape* too: the NAAC accreditation-status
+    directory is an XLS/XLSX inventory whose kind (``naac_directory``) is what
+    tells the ingest mapping how to read it. A navigation page still has no
+    kind, and administrative shapes veto everything. The kind is metadata for
+    the extractor/ingester; it never becomes a claim or a family by itself.
     """
     rules = rules or RoleRules.from_source(source)
-    if classify_content(url=url, content_type=content_type, rules=rules) != "document":
+    if classify_content(url=url, content_type=content_type, rules=rules) == "page":
         return None
     filename = _filename_of(url).lower()
     if not filename or _any_pattern(rules.global_hint_negatives, filename):

@@ -336,10 +336,30 @@ sources:
       # newest files go first and the rest is a bounded backfill.
       max_documents: 40
       backfill: true
+      # Accreditation-status directory (structured inventory): one workbook
+      # listing every accredited institution with state, CGPA, grade, validity
+      # and AISHE code. It is parsed deterministically by
+      # fmd.ingest.naac_directory into records and then into sourced claims
+      # (row-span -> extraction -> snapshot), never sent to a model: a
+      # spreadsheet row is structured data, and a model would let one row's
+      # grade drift to a neighbouring institution. Columns are found by header
+      # name, so a renamed column is a loud parse rejection, never a guess.
+      naac_directory:
+        family: accreditation
+        document_kind: naac_directory
+        url_patterns:
+          - '(?i)\.(?:xls|xlsx|csv)(?:[?#]|$)'
+        predicates:
+          grade: accreditation.naac_grade
+          valid_until: accreditation.valid_until
+          status: accreditation.institution_recognition_status
     notes: >-
       Single Joomla page with ~1,539 PDF anchors (born-digital). Do not
       pattern-match filenames; classify by anchor text + table context. The PDF
-      carries AISHE code, CGPA and grade (spec §4.3.1).
+      carries AISHE code, CGPA and grade (spec §4.3.1). The XLS/XLSX/CSV
+      accreditation-status directory is a structured inventory ingested by
+      fmd.ingest.naac_directory (rows -> claims joined by AISHE code, else the
+      exact normalised university name).
 
 
   - id: nirf_rankings

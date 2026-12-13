@@ -12,7 +12,8 @@ Everything is registry-driven:
 * no institution name, state, host or field name is hardcoded here.
 
 Only :mod:`fmd.ingest.inventory` (pure parsing),
-:mod:`fmd.ingest.colleges` (affiliated-college lists) and
+:mod:`fmd.ingest.colleges` (affiliated-college lists),
+:mod:`fmd.ingest.naac_directory` (accreditation-status workbook rows) and
 :mod:`fmd.ingest.targeting` (pure priority scoring) live here. Database writes
 are orchestrated by :mod:`fmd.orchestrate.ingest`.
 """

@@ -41,6 +41,14 @@ from fmd.ingest.inventory import (
     records_from_payload,
     seed_url,
 )
+from fmd.ingest.naac_directory import (
+    NaacDirectoryConfig,
+    NaacDirectoryError,
+    claim_specs,
+    parse_naac_directory,
+    render_records,
+    resolve_row_entity,
+)
 from fmd.ingest.programmes import ProgrammeMapping
 from fmd.ingest.targeting import TargetWeights, priority_for, select_targets
 from fmd.orchestrate.ledger import RunSummary
@@ -50,6 +58,10 @@ logger = logging.getLogger(__name__)
 DEFAULT_INVENTORY_LIMIT = 50
 #: Registry source whose adapter consumes the discovered domains.
 INSTITUTION_ADAPTER = "institution_site"
+#: Extraction tool/version for the deterministic NAAC-directory parse. It is
+#: the resume key: a re-ingest at the same version reuses the parse record.
+NAAC_DIRECTORY_TOOL = "fmd.ingest.naac_directory"
+NAAC_DIRECTORY_TOOL_VERSION = "1.0.0"
 
 
 @dataclass(frozen=True)
@@ -134,7 +146,8 @@ class InventoryStage:
             None,
         )
 
-    def _text(self, document: Any) -> str | None:
+    def _payload(self, document: Any) -> bytes | None:
+        """The latest snapshot's raw bytes (XLS/XLSX payloads are not UTF-8)."""
         snapshot = self.snapshots.latest_for_document(document.id)
         if snapshot is None:
             return None
@@ -144,8 +157,12 @@ class InventoryStage:
             logger.warning("inventory snapshot %s unreadable: %s", snapshot.id, exc)
             return None
         if isinstance(payload, bytes):
-            return payload.decode("utf-8", "replace")
-        return str(payload)
+            return payload
+        return str(payload).encode("utf-8")
+
+    def _text(self, document: Any) -> str | None:
+        payload = self._payload(document)
+        return None if payload is None else payload.decode("utf-8", "replace")
 
     # --------------------------------------------------------------------- run
     def _structured_source(self, source_id: str | None) -> Any | None:
@@ -175,11 +192,16 @@ class InventoryStage:
         if lister is None:
             return selected[:limit]
         for source in self._all_sources():
-            if getattr(source, "kind", None) != "inventory":
+            inventory = getattr(source, "kind", None) == "inventory"
+            naac_directory = NaacDirectoryConfig.from_source(source)
+            if not inventory and naac_directory is None:
                 continue
-            try:
-                InventoryFieldMap.from_source(source)
-            except InventoryPayloadError:
+            if inventory:
+                try:
+                    InventoryFieldMap.from_source(source)
+                except InventoryPayloadError:
+                    inventory = False
+            if not inventory and naac_directory is None:
                 continue
             base_url = getattr(source, "base_url", None)
             if not base_url:
@@ -197,7 +219,11 @@ class InventoryStage:
                     continue
                 if getattr(document, "id", None) in seen:
                     continue
-                if getattr(document, "role", None) == "inventory":
+                if getattr(document, "role", None) == "inventory" and naac_directory is None:
+                    continue
+                if naac_directory is not None and not naac_directory.matches(
+                    getattr(document, "url", "") or ""
+                ):
                     continue
                 seen.add(getattr(document, "id", None))
                 selected.append(document)
@@ -234,6 +260,29 @@ class InventoryStage:
 
     def _ingest_document(self, document: Any, *, summary: RunSummary) -> None:
         source = self._source(getattr(document, "source_id", None))
+        source_id = getattr(document, "source_id", None)
+        naac_config = NaacDirectoryConfig.from_source(source)
+        if naac_config is not None and naac_config.matches(getattr(document, "url", "") or ""):
+            payload = self._payload(document)
+            if payload is None:
+                summary.bump("skipped")
+                summary.outcomes.append(
+                    {
+                        "document_id": getattr(document, "id", None),
+                        "url": getattr(document, "url", None),
+                        "outcome": "skipped",
+                        "reason": "no_snapshot",
+                    }
+                )
+                return
+            self._ingest_naac_directory(
+                document,
+                payload,
+                config=naac_config,
+                source_id=source_id,
+                summary=summary,
+            )
+            return
         college_config = college_list_config(
             params_from_source(source) if source is not None else {}
         )
@@ -294,7 +343,6 @@ class InventoryStage:
 
         summary.bump("records", len(records))
         summary.bump("records_dropped", len(dropped))
-        source_id = getattr(document, "source_id", None)
         # One extraction row per inventory document, shared by its recognition
         # claims: the text is the same payload and duplicating it per row would
         # multiply a megabyte of JSON by the institution count.
@@ -395,6 +443,239 @@ class InventoryStage:
                 "dropped": len(dropped),
             }
         )
+
+    # ---------------------------------------------------- NAAC directory rows
+    def _entity_ids_by_name(self, normalised_name: str) -> list[int]:
+        """Exact ER-normalised name lookup: zero or one entity, never a guess."""
+        found = self.entities.find_normalised("institution", normalised_name)
+        return [] if found is None else [int(found.id)]
+
+    def _naac_extraction(self, document_id: int) -> Any | None:
+        """The newest directory extraction of this document, any snapshot."""
+        for snapshot in reversed(self.snapshots.list_for_document(document_id)):
+            for record in reversed(self.extractions.list_for_snapshot(snapshot.id)):
+                if (
+                    getattr(record, "tool", None) == NAAC_DIRECTORY_TOOL
+                    and getattr(record, "tool_version", None) == NAAC_DIRECTORY_TOOL_VERSION
+                ):
+                    return record
+        return None
+
+    @staticmethod
+    def _claim_value_key(value: Any) -> str:
+        return json.dumps(value, sort_keys=True, default=str)
+
+    def _active_naac_claims(
+        self,
+        cache: dict[tuple[int, str], list[Any]],
+        entity_id: int,
+        predicate: str,
+    ) -> list[Any]:
+        key = (entity_id, predicate)
+        if key not in cache:
+            cache[key] = list(self.claims.list_for_entity(entity_id, predicate=predicate))
+        return cache[key]
+
+    def _existing_naac_claim(
+        self,
+        cache: dict[tuple[int, str], list[Any]],
+        entity_id: int,
+        predicate: str,
+        value: Any,
+    ) -> bool:
+        wanted = self._claim_value_key(value)
+        return any(
+            self._claim_value_key(getattr(claim, "value", None)) == wanted
+            for claim in self._active_naac_claims(cache, entity_id, predicate)
+        )
+
+    def _ingest_naac_directory(
+        self,
+        document: Any,
+        payload: bytes,
+        *,
+        config: NaacDirectoryConfig,
+        source_id: str | None,
+        summary: RunSummary,
+    ) -> None:
+        """Turn directory rows into sourced claims, joined to exact entities.
+
+        One extraction per parse records the whole sheet text and every
+        unaligned row (UNKNOWN is a value). A row with no exact entity gets no
+        claim at all: misattributing a grade to a similarly named institution is
+        worse than leaving it unknown. Re-ingest is idempotent (same
+        entity/predicate/value is kept) and a changed value appends a new claim
+        that supersedes the old one.
+        """
+        snapshot = self.snapshots.latest_for_document(document.id)
+        if snapshot is None:
+            summary.bump("skipped")
+            summary.outcomes.append(
+                {
+                    "document_id": getattr(document, "id", None),
+                    "url": getattr(document, "url", None),
+                    "outcome": "skipped",
+                    "reason": "no_snapshot",
+                }
+            )
+            return
+        url = getattr(document, "url", None)
+        try:
+            parsed = parse_naac_directory(
+                payload, field_map=config.field_map, filename=str(url or "")
+            )
+        except NaacDirectoryError as exc:
+            summary.bump("rejected")
+            summary.outcomes.append(
+                {
+                    "document_id": getattr(document, "id", None),
+                    "url": url,
+                    "outcome": "rejected",
+                    "reason": str(exc),
+                }
+            )
+            return
+
+        text, rendered = render_records(parsed.records)
+        summary.bump("naac_rows", len(rendered))
+        summary.bump("naac_rows_dropped", len(parsed.dropped))
+        if self.claims is None or self.extractions is None:
+            summary.bump("naac_claims_skipped")
+            return
+
+        unaligned: list[dict[str, Any]] = []
+        pending: list[tuple[Any, Any, Any]] = []  # (ClaimCreate, join, spec)
+        seen: set[tuple[int, str, str]] = set()
+        existing: dict[tuple[int, str], list[Any]] = {}
+        aligned = 0
+        for row in rendered:
+            join = resolve_row_entity(
+                row.record,
+                aishe_lookup=self.entities.find_by_aishe_code,
+                name_lookup=self._entity_ids_by_name,
+            )
+            if join.entity_id is None:
+                summary.bump("naac_rows_unaligned")
+                unaligned.append(
+                    {
+                        "university": row.record.university,
+                        "state": row.record.state,
+                        "sheet": row.record.sheet,
+                        "row": row.record.row_number,
+                        "aishe_code": row.record.aishe_code,
+                        **join.as_structure(),
+                    }
+                )
+                continue
+            aligned += 1
+            summary.bump("naac_rows_aligned")
+            for spec in claim_specs(row, predicates=config.predicates):
+                key = (join.entity_id, spec.predicate, self._claim_value_key(spec.value))
+                if key in seen:
+                    summary.bump("naac_claims_duplicate")
+                    continue
+                seen.add(key)
+                if self._existing_naac_claim(existing, join.entity_id, spec.predicate, spec.value):
+                    summary.bump("naac_claims_existing")
+                    continue
+                qualifier = {
+                    "source_id": source_id,
+                    "source_url": url,
+                    "family": config.family,
+                    "document_kind": config.document_kind,
+                    "body": "NAAC",
+                    "sheet": row.record.sheet,
+                    "row": row.record.row_number,
+                    "university": row.record.university,
+                    "state": row.record.state,
+                    "cgpa": row.record.cgpa,
+                    "valid_until_raw": row.record.valid_until_raw,
+                    "aishe_code": row.record.aishe_code,
+                    "join": join.as_structure(),
+                }
+                claim = ClaimCreate(
+                    extraction_id=0,
+                    entity_id=join.entity_id,
+                    predicate=spec.predicate,
+                    value=spec.value,
+                    unit=spec.unit,
+                    qualifier=qualifier,
+                    quote=spec.quote,
+                    char_start=spec.char_start,
+                    char_end=spec.char_end,
+                    confidence=1.0,
+                    observed_at=getattr(snapshot, "fetched_at", None),
+                    method="extracted",
+                )
+                pending.append((claim, join, spec))
+
+        previous = self._naac_extraction(document.id)
+        if not pending and previous is not None:
+            summary.bump("naac_extraction_existing")
+            return
+        structure = {
+            "source_id": source_id,
+            "source_url": url,
+            "family": config.family,
+            "document_kind": config.document_kind,
+            "join_key": "aishe_code_then_exact_normalised_name",
+            "rows": len(rendered),
+            "rows_aligned": aligned,
+            "rows_unaligned": len(unaligned),
+            "dropped": list(parsed.dropped),
+            "unaligned": unaligned,
+            "claims": len(pending),
+        }
+        if previous is not None:
+            structure["supersedes_extraction_id"] = previous.id
+        extraction = self.extractions.create(
+            ExtractionCreate(
+                snapshot_id=snapshot.id,
+                tool=NAAC_DIRECTORY_TOOL,
+                tool_version=NAAC_DIRECTORY_TOOL_VERSION,
+                text=text,
+                structure=structure,
+            )
+        )
+        superseded = 0
+        for claim, _join, spec in pending:
+            stored = self.claims.create(claim.model_copy(update={"extraction_id": extraction.id}))
+            # A newer directory release replaces the old value: append the new
+            # claim, then point every active claim of this same directory
+            # document for that (entity, predicate) at it (invariant 8). Claims
+            # from other sources (a NAAC certificate, a UGC letter) are never
+            # superseded by a spreadsheet row.
+            for old in self._active_naac_claims(existing, stored.entity_id, spec.predicate):
+                qualifier = getattr(old, "qualifier", None) or {}
+                if qualifier.get("document_kind") != config.document_kind:
+                    continue
+                if qualifier.get("source_url") != url:
+                    continue
+                if self._claim_value_key(getattr(old, "value", None)) == self._claim_value_key(
+                    stored.value
+                ):
+                    continue
+                self.claims.supersede(old.id, stored.id)
+                superseded += 1
+            existing.setdefault((stored.entity_id, spec.predicate), []).append(stored)
+            verifier = getattr(self.claims, "record_verification", None)
+            if verifier is not None:
+                verifier(
+                    stored.id,
+                    ClaimVerification(
+                        status="supported",
+                        verified_by="naac_directory_row",
+                        notes={
+                            "verifier": "structured_inventory",
+                            "field": spec.field,
+                            "sheet": claim.qualifier["sheet"],
+                            "row": claim.qualifier["row"],
+                        },
+                    ),
+                )
+        summary.bump("naac_claims", len(pending))
+        if superseded:
+            summary.bump("naac_claims_superseded", superseded)
 
     def _upsert_entity(self, record: Any, *, source_id: str | None) -> tuple[Any | None, bool]:
         normalised = record.normalised_name

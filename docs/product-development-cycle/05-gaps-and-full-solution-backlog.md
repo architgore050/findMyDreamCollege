@@ -305,6 +305,7 @@ Implemented (config-driven, offline + DB tested; no GPU job):
 | NAAC validity | Standing Committee date + 5 years becomes `accreditation.valid_until` with `method: derived`, quoting the printed SC line (a printed validity always wins) | `fmd.extract.derive` |
 | AISHE join key (entity side) | `entities.aishe_code` persisted from the UGC inventory (`AIshe_code`); the AISHE code is now a real join key on the entity side | migration 0016, `fmd.ingest.inventory`, `fmd.orchestrate.ingest` |
 | AISHE join key (NAAC side) | The accreditation schema extracts `accreditation.aishe_code` from the code printed on the NAAC results PDF (`accreditation@v7`; v6 and earlier stay replayable). An exact join pass maps the printed code to `entities.aishe_code` and re-attributes that extraction's claims to the matched entity, recording snapshot/document/span provenance in `extractions.structure_json.aishe_join` and on each claim's `qualifier_json.aishe_join` | `fmd.extract.schemas.Accreditation`, `fmd.identifiers`, `fmd.extract.join`, `EntitiesRepo.find_by_aishe_code`, `fmd.extract.pipeline` |
+| NAAC directory workbook | The accreditation-status directory (XLS/XLSX/CSV: University, State, CGPA, Grade, Accreditation valid up to, AISHE) is parsed deterministically into records, rendered as one canonical `Label: value` line per row, joined to entities by exact AISHE code else exact normalised name, and persisted as `accreditation.naac_grade` / `accreditation.valid_until` / `accreditation.institution_recognition_status` claims with row spans and `body: NAAC`. The `naac_directory` document kind now also applies to structured payload shapes (an XLS inventory is a document shape, a nav page still is not) | `fmd.ingest.naac_directory`, `fmd.orchestrate.ingest.InventoryStage._ingest_naac_directory`, `fmd.plan.roles.document_kind_from_structure`, `config/sources.yaml:naac_results.params.naac_directory` |
 
 Remaining gap (recorded at 016a088, now closed): the NAAC results PDF side of the
 AISHE join is now implemented. The accreditation schema extracts
@@ -319,6 +320,24 @@ exact identifier with a similar name. Residual risk: a document that prints
 several institutions' codes (a multi-institution Standing Committee list) is
 `ambiguous` unless the extractor's one-record quote isolates exactly one code;
 the claims keep their planned entity in that case rather than being guessed.
+
+NAAC directory notes (2026-12-13): columns are matched by header name, never by
+position; a sheet without a university header is rejected. A row with no
+university is dropped with a reason. A row whose AISHE code matches no entity is
+`unmatched_aishe` and is **not** retried by name (a printed code that does not
+match is UNKNOWN, not a hint to fall back); only a row with no printed code uses
+the exact ER-normalised name. Unmatched/ambiguous rows are listed in
+`extractions.structure_json.unaligned` and produce no claim, so a directory
+grade can never be misattributed to a similarly named institution. A re-ingest
+of an unchanged workbook is idempotent; a changed grade appends a new claim and
+supersedes the old directory claim only (certificate/UGC claims are untouched).
+Residual risk / separate issue: the live NAAC directory URL is unreachable from
+the dev host (the NAAC host has an incomplete certificate chain, handled per
+host in `config/acquire.yaml`), so the parser is verified against committed
+CSV/XLSX/XLS fixtures, not a live fetch; the legacy `.xls` reader covers BIFF8
+cells (SST/LABEL/NUMBER/RK/MULRK and cached numeric FORMULA results) and would
+need the STRING record if NAAC publishes string-valued formulas carrying the
+directory values.
 
 ## 14. Discovery targeting (2026-12-13)
 

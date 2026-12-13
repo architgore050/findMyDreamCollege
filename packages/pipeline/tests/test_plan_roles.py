@@ -373,6 +373,23 @@ def test_document_kind_is_tagged_from_the_file_name() -> None:
         )
         == "nirf"
     )
+    # A structured payload has a document shape too: the NAAC directory is an
+    # XLS inventory and its kind is what tells the ingest mapping how to read it.
+    assert (
+        document_kind_from_structure(
+            url="https://naac.gov.in/images/docs/Accreditation-Status.xls",
+            content_type="application/vnd.ms-excel",
+        )
+        == "naac_directory"
+    )
+    # ... but an unnamed structured payload still has no kind.
+    assert (
+        document_kind_from_structure(
+            url="https://ugc.gov.in/universitydetails/Getuniversity_details",
+            content_type="application/json",
+        )
+        is None
+    )
     # A page is not a document and an administrative shape is vetoed.
     assert document_kind_from_structure(url="https://college.ac.in/naac-certificate/") is None
     assert (
