@@ -71,19 +71,15 @@ def _pages(doc: Any) -> int:
 def _sample_chars(planner: Any, text_sample_chars: int) -> int:
     """The text window one planning read keeps.
 
-    Family detection reads the configured cover sample; the relevance gate may
-    read further into the body (a real placement/curriculum document often
-    names the programme only there). The planner owns that policy, so the
-    stages ask it rather than duplicating the config. Disabled relevance never
-    widens the read.
+    The planner owns the policy (``PhaseThresholds.text_window_chars``: the
+    cover sample, widened by the relevance gate when it reads further into the
+    body), so the stages ask it rather than duplicating the config. A minimal
+    planner without thresholds keeps the caller's window.
     """
-    relevance = getattr(getattr(planner, "thresholds", None), "relevance", None)
-    extra = (
-        int(getattr(relevance, "sample_chars", 0) or 0)
-        if getattr(relevance, "enabled", False)
-        else 0
-    )
-    return max(int(text_sample_chars), extra)
+    window = getattr(getattr(planner, "thresholds", None), "text_window_chars", None)
+    if window is None:
+        return int(text_sample_chars)
+    return max(int(text_sample_chars), int(window))
 
 
 def seat_matrix_predicates(sources: Iterable[Any]) -> tuple[str, ...]:

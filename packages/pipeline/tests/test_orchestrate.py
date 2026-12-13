@@ -112,15 +112,41 @@ def _ref(url: str, *, source_id: str = "fixture", **metadata: Any) -> DocumentRe
 
 
 class FakeInstitutionDomains:
-    """Queued-domain queue stand-in: list_by_state + mark, no database."""
+    """Institution-domain queue stand-in: hints, candidates and state marks."""
 
-    def __init__(self, rows: list[Any]) -> None:
+    def __init__(self, rows: list[Any], *, states: dict[str, str] | None = None) -> None:
         self.rows = list(rows)
-        self.states = {row.domain: "queued" for row in rows}
+        self.states = dict(states or {row.domain: "queued" for row in rows})
         self.reasons: list[str] = []
+        self.caps_version: str | None = None
 
     def list_by_state(self, state: str, limit: int = 500) -> list[Any]:
-        return [row for row in self.rows if self.states[row.domain] == state][:limit]
+        return [row for row in self.rows if self.states.get(row.domain) == state][:limit]
+
+    def list_entity_hints(self, limit: int = 5000) -> list[Any]:
+        return [row for row in self.rows if row.entity_id is not None][:limit]
+
+    def list_candidates(self, limit: int = 500, **_policy: Any) -> list[Any]:
+        return [row for row in self.rows if self.states.get(row.domain) in ("pending", "queued")][
+            :limit
+        ]
+
+    def upsert(self, seed: Any) -> Any:
+        row = next((row for row in self.rows if row.domain == seed.domain), None)
+        if row is None:
+            row = _domain_row(seed.domain, seed.entity_id or 0)
+            self.rows.append(row)
+            self.states.setdefault(seed.domain, "pending")
+        row.seed_url = seed.seed_url
+        row.priority = getattr(seed, "priority", 0)
+        return row
+
+    def counts_by_state(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for row in self.rows:
+            state = self.states.get(row.domain, "pending")
+            counts[state] = counts.get(state, 0) + 1
+        return counts
 
     def mark(
         self,
@@ -972,6 +998,93 @@ def test_domain_entity_hint_links_a_discovered_pdf_to_its_institution(tmp_path, 
     assert "entity_id" not in refs[1].metadata
 
 
+def test_domain_entity_hints_include_non_queued_institution_domains(tmp_path, registry) -> None:
+    """A planned domain still identifies its institution (doc-892 shape).
+
+    ``www.ruhsraj.org`` was already crawled, so it left the queued tail; the
+    hint map used to be built from queued rows only and the institution's own
+    documents abstained as ``entity_undetected``.
+    """
+    domains = FakeInstitutionDomains(
+        [_domain_row("www.alpha.ac.in", 1)], states={"www.alpha.ac.in": "planned"}
+    )
+    harness = Harness(tmp_path, registry, sources=[FakeSource(id="counselling")])
+    harness.orchestrator.institution_domains = domains
+
+    hints = harness.orchestrator._entity_hints(harness.sources)
+    refs = Crawler(
+        frontier=harness.frontier,
+        fetcher=harness.fetcher,
+        store=None,
+        documents=harness.documents,
+        snapshots=harness.snapshots,
+        adapter_factory=lambda source: None,
+    )._with_entity_hints([DocumentRef(url="https://old.alpha.ac.in/uploads/notice.pdf")], hints)
+
+    assert hints == {"https://www.alpha.ac.in/": 1}
+    assert refs[0].metadata["entity_id"] == 1
+
+
+def test_domain_entity_hints_map_a_sources_own_base_url(tmp_path, registry) -> None:
+    """A source hosted at an institution domain is linked through the graph.
+
+    The counselling board's ``base_url`` (``alpha.ac.in``) is the parent of the
+    inventory row (``admissions.alpha.ac.in``): refs served from the source's
+    own host belong to the same institution.
+    """
+    domains = FakeInstitutionDomains([_domain_row("admissions.alpha.ac.in", 3)])
+    source = FakeSource(id="counselling", base_url="https://alpha.ac.in")
+    harness = Harness(tmp_path, registry, sources=[source])
+    harness.orchestrator.institution_domains = domains
+
+    hints = harness.orchestrator._entity_hints([source])
+
+    assert hints["https://admissions.alpha.ac.in/"] == 3
+    assert hints["https://alpha.ac.in"] == 3
+
+
+def test_ingest_stage_creates_entities_and_domains_from_inventory(tmp_path, registry) -> None:
+    """The chain's ingest stage populates a fresh database like the worker loop.
+
+    Before it was a stage, a fresh e2e run had no entities, no aliases and no
+    domain queue: the planner's candidate universe was empty and every
+    institution document abstained as ``entity_undetected``.
+    """
+    inventory = registry.sources.by_id("ugc_university_list")
+    institution = registry.sources.by_id("institution_sites")
+    harness = Harness(tmp_path, registry, sources=[inventory, institution])
+    domains = FakeInstitutionDomains([])
+    harness.orchestrator.institution_domains = domains
+
+    payload = (TESTS / "fixtures" / "ingest" / "ugc_university_details.json").read_bytes()
+    sha = harness.store.put(payload)
+    inventory_url = "https://www.ugc.gov.in/universitydetails/Getuniversity_details?unitypeID=1"
+    document = harness.documents.upsert(
+        DocumentUpsert(
+            url=inventory_url, domain="ugc.gov.in", source_id=inventory.id, role="inventory"
+        )
+    )
+    harness.snapshots.create(
+        SnapshotCreate(
+            document_id=document.id, sha256=sha, bytes_path=str(harness.store.path_for(sha))
+        )
+    )
+
+    summary = harness.orchestrator.ingest(limit=10)
+
+    assert summary.counts["inventory_documents"] == 1
+    assert summary.counts["entities_created"] == 3
+    assert summary.counts["domains_discovered"] == 2
+    assert summary.counts["domains_queued"] == 2
+    assert summary.failed is False
+    assert {row.domain for row in domains.rows} == {
+        "www.alpha-med.example.ac.in",
+        "beta-health.example.ac.in",
+    }
+    assert domains.counts_by_state() == {"queued": 2}
+    assert len(harness.entities.rows) == 3
+
+
 def test_crawl_carries_an_anchor_family_hint_into_the_frontier(tmp_path, registry) -> None:
     """A generic PDF filename is classified by the link text that found it."""
     url = "https://college.ac.in/files/2024-25.pdf"
@@ -1257,9 +1370,7 @@ def test_crawl_enqueues_earlier_sources_before_a_plan_network_abort(tmp_path, re
             good.id: FakeAdapter([_ref(url, source_id=good.id)]),
             bad.id: FakeAdapter(error=NetworkUnavailable("outage")),
         },
-        fetcher=FakeFetcher(
-            {url: response(url, body="x", headers={"content-type": "text/plain"})}
-        ),
+        fetcher=FakeFetcher({url: response(url, body="x", headers={"content-type": "text/plain"})}),
     )
 
     summary = harness.orchestrator.crawl(limit=5)

@@ -111,6 +111,17 @@ class PhaseThresholds:
     #: Table rows needed before a prospectus resolves to fee/seat (rules.py W5).
     table_min_rows: int
 
+    @property
+    def text_window_chars(self) -> int:
+        """The widest text window one planning read keeps.
+
+        The cover sample, or the relevance gate's own window when that is
+        wider and enabled. Entity mentions read this same window: an
+        institution named past the cover page is still a mention.
+        """
+        extra = int(self.relevance.sample_chars or 0) if self.relevance.enabled else 0
+        return max(self.text_sample_chars, extra)
+
     @classmethod
     def from_config(cls, config: Any | None, rules: PlanRules) -> PhaseThresholds:
         weights = rules.weights
@@ -312,6 +323,7 @@ class DocumentPlanner:
 
         sample = None
         relevance_sample = None
+        mention_sample = None
         if resolved_phase == "b":
             text = text_sample or ""
             sample = text[: self.thresholds.text_sample_chars]
@@ -320,6 +332,9 @@ class DocumentPlanner:
             # deeper in a real placement/curriculum document.
             limit = self.thresholds.relevance.sample_chars
             relevance_sample = text[:limit] if limit else text
+            # Entity mentions read the planner's widest window: the institution
+            # is often named in a header/footer past the cover sample.
+            mention_sample = text[: self.thresholds.text_window_chars]
 
         if sample:
             # A menu page read as text is navigation, whatever the URL or a
@@ -386,7 +401,7 @@ class DocumentPlanner:
             entity_id, entity_score, candidate_plans, entity_reason = self._resolve_entity(
                 document,
                 candidates,
-                text_sample=sample if resolved_phase == "b" else None,
+                text_sample=mention_sample if resolved_phase == "b" else None,
                 anchor_text=anchor_text,
                 max_mentions=self.thresholds.max_headings
                 if resolved_phase == "b"

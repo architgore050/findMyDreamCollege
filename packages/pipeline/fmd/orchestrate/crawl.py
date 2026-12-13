@@ -202,6 +202,61 @@ def _match_host(host: str, by_host: dict[str, int]) -> int | None:
     return None
 
 
+def _covering_entity(host: str, by_host: dict[str, int]) -> int | None:
+    """The entity of a known domain equal to, under, or above ``host``.
+
+    Downward is the ref rule (``files.alpha.ac.in`` belongs to ``alpha.ac.in``);
+    upward covers a source configured at a parent host (``ruhsraj.org``) while
+    the inventory row names a subdomain (``www.ruhsraj.org``).
+    """
+    entity_id = _match_host(host, by_host)
+    if entity_id is not None:
+        return entity_id
+    for seed_host, candidate in by_host.items():
+        if seed_host.endswith("." + host):
+            return candidate
+    return None
+
+
+def entity_hints(
+    domains: Iterable[Any] = (),
+    sources: Iterable[Any] = (),
+) -> dict[str, int]:
+    """Domain -> entity hints from the whole institution graph.
+
+    Ingest reasons at the institution level: a domain already crawled
+    (``planned``) or skipped still belongs to the same entity, so hints must
+    come from every ``institution_domains`` row, never only the ``queued``
+    tail. A source's own ``base_url`` is the same evidence from the registry
+    side (a counselling board serves admission PDFs on the university's host),
+    so its host is mapped onto the entity of any known domain it covers or
+    sits under. Keys are URLs; :meth:`Crawler._with_entity_hints` matches by
+    host, exact or subdomain.
+    """
+    hints: dict[str, int] = {}
+    by_host: dict[str, int] = {}
+    for row in domains:
+        entity_id = getattr(row, "entity_id", None)
+        seed_url = getattr(row, "seed_url", None)
+        if entity_id is None or not seed_url:
+            continue
+        hints[str(seed_url)] = int(entity_id)
+        host = _hostname(str(seed_url))
+        if host:
+            by_host.setdefault(host, int(entity_id))
+    for source in sources:
+        base_url = getattr(source, "base_url", None)
+        if not base_url:
+            continue
+        host = _hostname(str(base_url))
+        if not host or host in by_host:
+            continue
+        entity_id = _covering_entity(host, by_host)
+        if entity_id is not None:
+            hints[str(base_url)] = entity_id
+    return hints
+
+
 def _ref_belongs_to_domain(url: str, seed: str) -> bool:
     """Whether a planned ref came from a discovered runtime domain.
 

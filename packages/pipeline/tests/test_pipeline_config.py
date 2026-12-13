@@ -29,6 +29,7 @@ def test_registry_loads_and_hashes(pipeline_config):
     assert pipeline_config.stages["golden"].supports_limit is False
     assert pipeline_config.chain("e2e") == (
         "crawl",
+        "ingest",
         "plan",
         "acquire",
         "extract",
@@ -50,6 +51,17 @@ def test_e2e_chain_plans_before_it_extracts(pipeline_config):
         assert chain.index("plan") < chain.index("extract")
     argv = render_argv(pipeline_config.stage("plan"), limit=5)
     assert "--retry-abstained" in argv  # bounded same-version retry in the chain
+    assert argv[-2:] == ["--limit", "5"]
+
+
+def test_e2e_chain_ingests_inventory_before_it_plans(pipeline_config):
+    """A fresh database gets entities/domains from ingest before plan links."""
+    for name in ("e2e", "e2e-full"):
+        chain = pipeline_config.chain(name)
+        assert "ingest" in chain
+        assert chain.index("crawl") < chain.index("ingest") < chain.index("plan")
+    argv = render_argv(pipeline_config.stage("ingest"), limit=5)
+    assert "ingest" in argv
     assert argv[-2:] == ["--limit", "5"]
 
 

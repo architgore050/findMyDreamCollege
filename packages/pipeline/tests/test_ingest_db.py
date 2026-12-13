@@ -227,6 +227,51 @@ def test_ingest_is_idempotent_and_list_extractable_is_evidence_only(db, registry
     assert documents.counts_by_role() == {"inventory": 1, "navigation": 1}
 
 
+def test_orchestrator_ingest_stage_populates_a_fresh_database(db, registry, tmp_path) -> None:
+    """The chain's ingest stage is the same `Orchestrator.ingest` the worker runs.
+
+    A fresh database used to have no entities, aliases or domain queue because
+    ingest was reachable only from the worker loop: the e2e chain planned with
+    an empty candidate universe.
+    """
+    from fmd.orchestrate import Orchestrator
+
+    seed_database(db, registry)
+    store = SnapshotStore(tmp_path / "snapshots")
+    payload = UGC_PAYLOAD.encode("utf-8")
+    digest = store.put(payload)
+    documents = DocumentsRepo(db)
+    inventory_url = "https://www.ugc.gov.in/universitydetails/Getuniversity_details?unitypeID=1"
+    inventory = documents.upsert(
+        DocumentUpsert(
+            url=inventory_url,
+            domain="ugc.gov.in",
+            source_id="ugc_university_list",
+            role="inventory",
+        )
+    )
+    SnapshotsRepo(db).create(
+        SnapshotCreate(
+            document_id=inventory.id,
+            sha256=digest,
+            bytes_path=str(store.path_for(digest)),
+        )
+    )
+
+    orchestrator = Orchestrator(registry=registry, database=db, store=store)
+    try:
+        summary = orchestrator.ingest(limit=10)
+    finally:
+        orchestrator.close()
+
+    assert summary.counts["inventory_documents"] == 1
+    assert summary.counts["entities_created"] == 3
+    assert summary.counts["domains_queued"] == 2
+    assert summary.failed is False
+    assert EntitiesRepo(db).find_normalised("institution", "alpha medical sciences") is not None
+    assert InstitutionDomainsRepo(db).counts_by_state() == {"queued": 2}
+
+
 def test_ugc_status_is_a_sourced_claim_and_aishe_is_the_join_key(db, registry, tmp_path) -> None:
     """2(f)/12(B) used to be parsed and dropped; AISHE used to have no home."""
     seed_database(db, registry)

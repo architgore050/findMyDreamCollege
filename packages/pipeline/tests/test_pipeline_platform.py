@@ -167,6 +167,7 @@ def test_chain_order_named_chain_and_stage_limit_override(config_dir: Path):
     named = _plan(config_dir, chain="e2e", limit=5)
     assert [s.id for s in named.stages] == [
         "crawl",
+        "ingest",
         "plan",
         "acquire",
         "extract",
@@ -505,6 +506,33 @@ def test_run_success_events_manifest_and_no_secrets(config_dir: Path, tmp_path: 
     assert SECRET not in (result.log_dir / MANIFEST_FILENAME).read_text(encoding="utf-8")
     assert SECRET not in (result.log_dir / "events.ndjson").read_text(encoding="utf-8")
     assert (result.log_dir / "raw" / "01-crawl.stdout.log").is_file()
+
+
+def test_ingest_stage_runs_in_the_chain_and_records_its_items_out(config_dir: Path, tmp_path: Path):
+    """The e2e chain really executes ingest; its count_key is the ledger count."""
+    runner = FakeRunner(
+        {
+            "crawl": [("stdout", _summary("crawl", {"planned": 1}))],
+            "ingest": [
+                ("stdout", _summary("ingest", {"inventory_documents": 3, "entities_created": 2}))
+            ],
+        }
+    )
+    plan = _plan(config_dir, chain="crawl,ingest", limit=5, log_dir=tmp_path / "ingest-run")
+    result = run_pipeline(
+        _config(config_dir),
+        plan,
+        runner=runner,
+        resource_probes=(lambda: None, lambda _: None),
+    )
+
+    assert result.exit_code == 0 and result.status == "ok"
+    assert [call["stage"] for call in runner.calls] == ["crawl", "ingest"]
+    argv = runner.calls[1]["argv"]
+    assert argv[argv.index("fmd.cli") + 1] == "ingest"
+    ends = [e for e in read_events(result.log_dir) if e["event"] == "stage.end"]
+    ingest_end = next(e for e in ends if e["stage"] == "ingest")
+    assert ingest_end["items_out"] == 3
 
 
 def test_crawl_ref_progress_lines_emit_multiple_stage_progress_events(
@@ -1141,7 +1169,7 @@ def test_gates_dry_run_executes_no_subprocess(config_dir: Path, capsys, monkeypa
     )
     payload = json.loads(capsys.readouterr().out)
     assert code == 0
-    assert payload["ok"] is True and payload["total"] == 7
+    assert payload["ok"] is True and payload["total"] == 8
     assert all(result["check"] == "dry_run" for result in payload["results"])
 
 

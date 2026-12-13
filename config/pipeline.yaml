@@ -169,6 +169,17 @@ stages:
     timeout_per_item_s: 60
     categories: [network, frontier]
     count_key: planned
+  ingest:
+    # Inventory documents -> entities/aliases -> prioritised institution
+    # domains. Runs in the chain like the worker loop does, so a fresh database
+    # gets the entity universe the planner links against and the domain queue
+    # the next crawl consumes. Reads stored snapshots only: no network, no model.
+    argv: [uv, run, --all-extras, python, -m, fmd.cli, ingest, --limit, "{limit}"]
+    supports_limit: true
+    timeout_s: 1800
+    timeout_per_item_s: 10
+    categories: [db]
+    count_key: inventory_documents
   plan:
     # Resolve Phase A deferrals and retry planner-shaped abstentions before
     # anything consumes the extractable queue. T0 text only: no OCR, no model.
@@ -265,8 +276,8 @@ stages:
     count_key: stages
 
 chains:
-  e2e: [crawl, plan, acquire, extract, gapfill, verify, score]
-  e2e-full: [crawl, plan, acquire, extract, gapfill, verify, programmes, score, coverage, golden, failures, metrics]
+  e2e: [crawl, ingest, plan, acquire, extract, gapfill, verify, score]
+  e2e-full: [crawl, ingest, plan, acquire, extract, gapfill, verify, programmes, score, coverage, golden, failures, metrics]
 
 # Stage gate matrix. All numbers live here (registry data), never in code.
 # `dry_run.limit` builds an exact plan without executing a stage; `pytest` are
@@ -285,6 +296,15 @@ gates:
     # recorded warning, never a stage failure. The gate still bounds planned
     # refs and fails a crawl whose recorded stage failed.
     real_work: {count_key: planned, min_count: 0, limit: 140}
+  ingest:
+    dry_run: {limit: 5}
+    pytest:
+      - packages/pipeline/tests/test_orchestrate.py::test_ingest_stage_creates_entities_and_domains_from_inventory
+      - packages/pipeline/tests/test_orchestrate.py::test_domain_entity_hints_include_non_queued_institution_domains
+      - packages/pipeline/tests/test_plan.py::test_entity_mention_past_the_cover_sample_is_found
+    # On a recorded run the gate asserts the stage actually read inventory
+    # documents and never exceeded the bounded per-run document cap.
+    real_work: {count_key: inventory_documents, min_count: 1, limit: 10000}
   plan:
     dry_run: {limit: 5}
     pytest:

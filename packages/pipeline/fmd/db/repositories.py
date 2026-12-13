@@ -2517,6 +2517,21 @@ class InstitutionDomainsRepo:
             ).fetchall()
         return [_institution_domain(row) for row in rows]
 
+    def list_entity_hints(self, limit: int = 5000) -> list[InstitutionDomainRecord]:
+        """Every linked domain, whatever its queue state.
+
+        A domain already crawled (``planned``) or skipped still identifies the
+        same institution: entity hints must not be limited to the ``queued``
+        tail or every link an earlier run established is lost.
+        """
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM institution_domains WHERE entity_id IS NOT NULL "
+                "ORDER BY priority DESC, domain LIMIT %s",
+                (limit,),
+            ).fetchall()
+        return [_institution_domain(row) for row in rows]
+
     def mark(
         self,
         domains: Iterable[str],

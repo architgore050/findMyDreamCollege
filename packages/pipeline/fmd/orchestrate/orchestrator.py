@@ -37,7 +37,7 @@ from fmd.frontier.queue import Frontier
 from fmd.net.policy import NetworkUnavailable
 from fmd.orchestrate.acquire import AcquisitionStage
 from fmd.orchestrate.adapters import build_adapter
-from fmd.orchestrate.crawl import DEFAULT_SOURCE_FAILURE_BUDGET, Crawler
+from fmd.orchestrate.crawl import DEFAULT_SOURCE_FAILURE_BUDGET, Crawler, entity_hints
 from fmd.orchestrate.cuda_env import with_cuda_library_path
 from fmd.orchestrate.extract import DEFAULT_TOOL_VERSION, Extractor, build_extract_router
 from fmd.orchestrate.ingest import INSTITUTION_ADAPTER, InventoryStage
@@ -49,6 +49,10 @@ from fmd.plan import DocumentPlanner
 from fmd.store import SnapshotStore
 
 logger = logging.getLogger(__name__)
+
+#: Bound on the domain->entity hint map. The queue is a few thousand rows and
+#: only refs planned this run consume a hint, so the whole graph fits.
+_ENTITY_HINT_LIMIT = 5000
 
 
 def acquire_child_base_argv(
@@ -390,12 +394,7 @@ class Orchestrator:
                 domains={
                     source_id: [row.seed_url for row in rows] for source_id, rows in queued.items()
                 },
-                entity_hints={
-                    row.seed_url: row.entity_id
-                    for rows in queued.values()
-                    for row in rows
-                    if row.entity_id is not None
-                },
+                entity_hints=self._entity_hints(selected),
                 min_share=self._crawl_plan_min_share(),
             )
             if not dry_run:
@@ -480,6 +479,26 @@ class Orchestrator:
             logger.warning("could not read queued institution domains: %s", exc)
             return {}
         return {source_id: list(rows) for source_id in source_ids} if rows else {}
+
+    def _entity_hints(self, selected: Iterable[Any]) -> dict[str, int]:
+        """Domain -> entity hints from the whole institution graph.
+
+        Hints used to come only from the ``queued`` frontier tail, so a domain
+        already crawled (``planned``) lost its entity link and its documents
+        abstained as ``entity_undetected``. Every linked domain is included,
+        and a selected source's own ``base_url`` host is mapped onto the entity
+        of a known domain it covers or sits under (a counselling board serves
+        admission PDFs on the university's host). A read failure is logged and
+        never aborts a crawl: the planner can still link from text.
+        """
+        if self.institution_domains is None:
+            return {}
+        try:
+            rows = self.institution_domains.list_entity_hints(limit=_ENTITY_HINT_LIMIT)
+        except Exception as exc:  # observability must not abort a crawl
+            logger.warning("could not read institution domain hints: %s", exc)
+            return {}
+        return entity_hints(rows, selected)
 
     def _mark_domains_planned(self, queued: dict[str, list[Any]], summary: RunSummary) -> None:
         """Mark only the queued domains whose refs were actually enqueued.

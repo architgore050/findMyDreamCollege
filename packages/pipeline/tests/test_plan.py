@@ -31,10 +31,29 @@ def _document(url: str = NEUTRAL_URL) -> DocumentUpsert:
     return DocumentUpsert(url=url, domain="example.ac.in")
 
 
-def _planner(candidates: list[EntityCandidate] | None = None) -> DocumentPlanner:
+def _planner(
+    candidates: list[EntityCandidate] | None = None, *, plan_config: object | None = None
+) -> DocumentPlanner:
     return DocumentPlanner(
         candidates_provider=lambda: list(candidates or []),
         er_config=_config(),
+        plan_config=plan_config,
+    )
+
+
+def _plan_config(*, text_sample_chars: int = 4000, relevance_sample_chars: int = 20000) -> object:
+    """The plan.yaml shape the planner reads (cover sample + relevance window)."""
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        phase_a=SimpleNamespace(min_score=0.5, margin=0.1, acquire_floor=0.15),
+        phase_b=SimpleNamespace(
+            text_sample_chars=text_sample_chars,
+            max_headings=8,
+            min_score=0.5,
+            margin=0.1,
+            relevance={"enabled": True, "sample_chars": relevance_sample_chars},
+        ),
     )
 
 
@@ -418,6 +437,27 @@ def test_single_confident_candidate_is_linked() -> None:
     assert plan.extractable is True
     assert plan.abstain_reason is None
     assert plan.entity_candidates[0].entity_id == 7
+
+
+def test_entity_mention_past_the_cover_sample_is_found() -> None:
+    """The mention window is the planner's full text window, not 2000 chars.
+
+    An institution named in a header deep in the PDF was invisible to entity
+    linking while mentions.py kept its own 2000-char cap; it must be found in
+    the same window the relevance gate reads.
+    """
+    planner = _planner(
+        [EntityCandidate(entity_id=7, canonical_name=ENTITY_NAME, state="Delhi")],
+        plan_config=_plan_config(),
+    )
+    filler = "\n".join(f"Annexure {n}: general information" for n in range(500))
+    text = f"Placement Report 2024-25\nMedical Laboratory Technology\n{filler}\n{ENTITY_NAME}\n"
+    assert len(text) - len(ENTITY_NAME) > 2000
+
+    plan = planner.plan(_document(), family_hint="placement_report", text_sample=text)
+
+    assert plan.entity_id == 7
+    assert plan.state == "linked"
 
 
 def test_ambiguous_entity_is_never_guessed() -> None:

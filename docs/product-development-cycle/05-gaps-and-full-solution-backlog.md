@@ -119,7 +119,7 @@ deliberate deviations/limits, recorded here per AGENTS.md:
 
 | ID | Deviation / limit | Why | Notes |
 |---|---|---|---|
-| D21.1 | Named `e2e` chain is `crawl,acquire,extract,verify,score`; the old driver's `programmes`, `coverage`, `golden`, `failures`, `metrics` stages are in `e2e-full` | Keeps the short chain honest about what produces a shortlist; gates remain separately runnable | Both chains are registry data, not code |
+| D21.1 | Named `e2e` chain is `crawl,ingest,plan,acquire,extract,gapfill,verify,score`; the old driver's `programmes`, `coverage`, `golden`, `failures`, `metrics` stages are in `e2e-full` | Keeps the short chain honest about what produces a shortlist; gates remain separately runnable. `ingest` runs after `crawl` (the inventory documents it reads are fetched there) so a fresh database gets entities/aliases/domains before `plan` links against them, exactly like the worker loop | Both chains are registry data, not code |
 | D21.2 | Only `acquire` emits per-document progress lines today | Our other stage CLIs print a single summary JSON at completion | Their live view legitimately shows `awaiting first progress event`; counts are still real, never fabricated |
 | D21.3 | Restart count comes from repeated stage ids in the run chain, not a dedicated `stage.restart` event | A repeat is unambiguous in the plan and needs no extra event | `LiveView` accepts `stage.restart` if a future emitter adds it |
 | D21.4 | Resource idle is defined as utilisation < 5 % over samples that carry a value | Keeps UNKNOWN out of the fraction; absent GPU tools record null | Uses `fmd.obs.metrics` probes, no nvidia-smi code in the orchestrator |

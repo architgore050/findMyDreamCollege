@@ -10,8 +10,9 @@ finds *candidate strings*, never entity ids. It is deliberately conservative:
 * a line with an implausible shape (too short, too long, too many words) is
   dropped rather than truncated, because a truncated name is a wrong mention.
 
-Only the first ``max_chars`` of text and the first few headings are read: entity
-linking needs the cover page, not the whole PDF.
+Only the text window the caller supplies is read (the planner bounds it): entity
+linking needs the identity lines, not the whole PDF, but an institution named
+past the cover page is still a mention.
 """
 
 from __future__ import annotations
@@ -26,7 +27,6 @@ _HEADING = re.compile(r"<(title|h1|h2|h3)\b[^>]*>(.*?)</\1>", re.IGNORECASE | re
 _SPACE = re.compile(r"\s+")
 _PUNCT = " \t,;:|-–—·"
 
-DEFAULT_MAX_CHARS = 2000
 DEFAULT_MAX_MENTIONS = 8
 MAX_MENTION_WORDS = 14
 MAX_MENTION_CHARS = 160
@@ -64,14 +64,20 @@ def collect_mentions(
     text_sample: str | None = None,
     anchor_text: str | None = None,
     lexicon: Lexicon | None = None,
-    max_chars: int = DEFAULT_MAX_CHARS,
+    max_chars: int | None = None,
     max_mentions: int = DEFAULT_MAX_MENTIONS,
     normalise: Callable[[str], str] | None = None,
 ) -> list[str]:
-    """Ordered, de-duplicated name mentions found on a document's surface."""
+    """Ordered, de-duplicated name mentions found on a document's surface.
+
+    ``max_chars`` is an optional extra cap; by default the whole supplied text
+    window is read, so the window is the caller's policy (the planner's), not a
+    second hardcoded limit here.
+    """
     lex = lexicon or Lexicon.default()
     markers = _markers(lex)
-    sample = (text_sample or "")[:max_chars]
+    text = text_sample or ""
+    sample = text if max_chars is None else text[:max_chars]
     key_of = normalise or (lambda value: value.lower())
 
     candidates: list[str] = []

@@ -71,6 +71,7 @@ class FakeSource:
     enabled: bool = True
     seeds: list[str] = field(default_factory=list)
     params: dict[str, Any] | None = None
+    base_url: str | None = None
 
 
 class FakeAdapter:

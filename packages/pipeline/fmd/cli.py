@@ -91,6 +91,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="print the planned URLs and write nothing",
     )
 
+    ingest_parser = subparsers.add_parser(
+        "ingest",
+        help="inventory documents -> entities/aliases -> prioritised institution domains",
+    )
+    ingest_parser.add_argument(
+        "--limit", type=int, default=None, help="maximum inventory documents to ingest"
+    )
+
     extract_parser = subparsers.add_parser(
         "extract", help="snapshots -> extractions -> claims (WS-O glue)"
     )
@@ -1179,6 +1187,16 @@ def _cmd_crawl(args: argparse.Namespace) -> int:
             # stage.progress events; the final JSON summary stays authoritative.
             progress_sink=lambda line: print(line, flush=True),
         )
+    finally:
+        database.close()
+    print(summary.as_json())
+    return 1 if summary.failed else 0
+
+
+def _cmd_ingest(args: argparse.Namespace) -> int:
+    orchestrator, database = _orchestrator(args)
+    try:
+        summary = orchestrator.ingest(limit=args.limit)
     finally:
         database.close()
     print(summary.as_json())
@@ -3482,6 +3500,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_score(args)
         if args.command == "crawl":
             return _cmd_crawl(args)
+        if args.command == "ingest":
+            return _cmd_ingest(args)
         if args.command == "extract":
             return _cmd_extract(args)
         if args.command == "gapfill":
