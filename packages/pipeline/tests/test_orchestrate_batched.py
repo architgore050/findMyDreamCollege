@@ -1627,8 +1627,8 @@ class _GapfillQueue:
         self.consumed: list[tuple[int, int]] = []
         self.failed: list[tuple[int, str]] = []
 
-    def list_pending(self, limit: int):
-        return self.pending[:limit]
+    def list_pending(self, limit: int | None = None):
+        return self.pending if limit is None else self.pending[:limit]
 
     def consume(self, request_id: int, extraction_id: int):
         self.consumed.append((request_id, extraction_id))

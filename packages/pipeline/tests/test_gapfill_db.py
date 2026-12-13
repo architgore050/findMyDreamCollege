@@ -164,6 +164,8 @@ def test_request_queue_is_idempotent_and_settles(pg_database: Any) -> None:
     assert first.queued_now is True and first.attempts == 1
     assert second.id != first.id
     assert [row.id for row in repo.list_pending(10)] == [first.id, second.id]
+    # No limit drains the whole queue (--limit must not cap the extract drain).
+    assert [row.id for row in repo.list_pending()] == [first.id, second.id]
 
     consumed = repo.consume(first.id, extraction_id)
     assert consumed.status == "consumed"

@@ -22,7 +22,8 @@ Measured facts used (host: one 16 GB GPU, llama.cpp `-c 65536 -np 2`, q8 KV):
 
 | Fact | Number | Source |
 |---|---|---|
-| 64k q8 KV served | 15,052–15,150 MiB used of 16,303 MiB | `scripts/serve_local.sh:14-17`, runbook §2.7 |
+| 64k q8 KV served | 15,052–15,150 MiB used of 16,303 MiB (`-np 1`) | `scripts/serve_local.sh:14-17`, runbook §2.7 |
+| 64k `-np 2` idle, `-ub 2048` | 15,246 MiB used = 1,057 MiB total-used = 595 MiB allocatable | live run 2026-12-13, runbook §2.8.3 |
 | 256k q8 KV | does not fit even at `-np 1` | `scripts/serve_local.sh:22-28` |
 | `-c` is total, `-np` divides it | 64k / 2 slots = 32k per slot | `packages/pipeline/fmd/extract/chunking.py:319-331` |
 | Concurrent generations | 4th crashes (cuBLAS workspace) at only 487 MiB free; 1–3 succeed | `scripts/serve_local.sh:22-25` |
@@ -38,10 +39,10 @@ Measured facts used (host: one 16 GB GPU, llama.cpp `-c 65536 -np 2`, q8 KV):
 
 | Value | File | Current | Decision | Rationale | Code evidence |
 |---|---|---|---|---|---|
-| `FMD_MAX_MODEL_LEN` | `scripts/serve_local.sh:85`, `config/pipeline.yaml:116` | 65536 | **KEEP** | Measured largest context that clears ~1 GiB headroom on this 16 GB card (32k = 14,682 MiB, 64k = 15,052–15,150, 96k = 15,684 MiB fails the rule, 128k fails to allocate). Larger is a request, not a fit; 256k is measured not to fit. The chunker derives its per-request budget from it, so a larger number would silently over-budget. | `packages/pipeline/fmd/extract/chunking.py:289-331`; `scripts/serve_local.sh:75-85` |
-| `FMD_PARALLEL_SLOTS` | `scripts/serve_local.sh:91`, `config/pipeline.yaml:117` | 2 | **KEEP** | `-np` divides the one context: 2 slots = 32k/slot, 3 = 21.8k, 4 = 16k. The 4th concurrent generation OOMs at `-np 4` (487 MiB free). 3 is the measured safe ceiling but halves per-slot context versus 2 and no throughput comparison exists (UNKNOWN); the size-aware scheduler already drops slots per document, so 2 is the safe default, not a cap on concurrency. | `packages/pipeline/fmd/orchestrate/slots.py:52-87`; `scripts/serve_local.sh:87-91` |
+| `FMD_MAX_MODEL_LEN` | `scripts/serve_local.sh:103`, `config/pipeline.yaml:117` | 65536 | **KEEP** | The 2026-11-18 sweep at `-np 1` measured 32k = 14,682 MiB, 64k = 15,150 (1,153 MiB free), 96k = 15,684 (619 MiB); 128k failed to allocate. Decode is flat from 32k to 96k and documents are 2k–12k tokens, so a larger context buys nothing and only spends headroom. Larger is a request, not a fit; 256k is measured not to fit. The chunker derives its per-request budget from it, so a larger number would silently over-budget. | `packages/pipeline/fmd/extract/chunking.py:289-331`; `scripts/serve_local.sh:93-104` |
+| `FMD_PARALLEL_SLOTS` | `scripts/serve_local.sh:109`, `config/pipeline.yaml:117` | 2 | **KEEP** | `-np` divides the one context: 2 slots = 32k/slot, 3 = 21.8k, 4 = 16k. The 4th concurrent generation OOMs at `-np 4` (487 MiB free). 3 is the measured safe ceiling but halves per-slot context versus 2 and no throughput comparison exists (UNKNOWN); the size-aware scheduler already drops slots per document, so 2 is the safe default, not a cap on concurrency. | `packages/pipeline/fmd/orchestrate/slots.py:52-87`; `scripts/serve_local.sh:87-91` |
 | `FMD_KV_TYPE` | `scripts/serve_local.sh:86` | q8_0 | **KEEP** | f16 KV is the diagnostic alternative and does not fit at 64k; q8 is what the measurements were taken with. | `scripts/serve_local.sh:14-17,56` |
-| `-b 4096 -ub 2048` | `scripts/serve_local.sh:155` | 4096/2048 | **KEEP** | Swept 2026-11-18: 4,698 tok/s prefill vs 3,786 at 2048/512 (+24%), decode unchanged, and it is the largest ubatch that clears ~1 GiB free at `-np 1`. At `-np 2` free VRAM is 963 MiB with `-ub 2048` (vs 1,465 at `-ub 1024`): the ≥1 GiB rule is stated for `-np 1`, the measured crash point is 487 MiB, and no OOM has been observed at 2 slots. If a 2-slot OOM ever appears, dropping to `-ub 1024` is the measured fix. | `scripts/serve_local.sh:29-35,145-181` |
+| `-b 4096 -ub` | `scripts/serve_local.sh:173` | 4096/2048 → **4096/1024** | The 2026-11-18 sweep chose `-ub 2048` for prefill (4,784 vs 4,508 tok/s, +6%) as the largest ubatch clearing 1 GiB at `-np 1`. At the default `-np 2` the 2026-12-13 live run measured the idle server at 15,246 MiB used: 1,057 MiB by total-used but only 595 MiB allocatable (the driver reserves ~462 MiB), below the ≥1 GiB rule. `-ub 1024` is the measured 2-slot fix: 14,838 MiB used (1,465 MiB total-used, ~1,003 MiB allocatable during generation) and faster aggregate (83.4–83.6 vs 82.2–83.1 tok/s). The prefill cost applies only at `-np 1`, the oversized-document reconfiguration. | `scripts/serve_local.sh:42-48,173-183`; runbook §2.8.3 |
 | `-fa on` | `scripts/serve_local.sh:153` | on | **KEEP** | Flash attention is required for the q8 KV cache. | same |
 | `-ngl` | `scripts/serve_local.sh:92` | 999 | **KEEP** | Every layer on the GPU (invariant 11); the 26B fits. | same |
 | `FMD_SPEC` / drafter | `scripts/serve_local.sh:93-94,171-179` | 0 | **KEEP** | The gemma4 MTP drafter is absent on this host and the only local `mtp-*.gguf` is rejected by llama-server; the parity gate cannot run, so speculative decode stays off (a missing drafter is not a reason to load a wrong one). | same |
@@ -51,7 +52,11 @@ Measured facts used (host: one 16 GB GPU, llama.cpp `-c 65536 -np 2`, q8 KV):
 | model resolution | `scripts/serve_local.sh:70-71,105-116` | `$FMD_MODEL_DIR`, else `$MODEL_DIR`, else `~/models` | **KEEP** | Host weights are data. The largest non-`mmproj`/non-`mtp` GGUF in the directory is the text model; the vision projector and MTP heads are ballast for this profile. | same |
 | probe limits | `scripts/serve_local.sh:255,323` | 64 / 256 tokens, 300 s | **KEEP** | Probe is a smoke test, not a benchmark; 300 s covers a cold model load. | same |
 
-No value in `scripts/serve_local.sh` changed: every serving number there is already a measurement, and the two open trade-offs (`-ub` headroom at 2 slots, slots 2 vs 3) are recorded above as UNKNOWN rather than guessed.
+One value in `scripts/serve_local.sh` changed: `-ub` 2048 → 1024, on the
+measured 2-slot headroom (see the row above). Slots stay 2: `-np` divides the
+context rather than shrinking the KV allocation, so `-np 1` frees only ~96 MiB
+and gives up the measured +25% aggregate throughput; 4 slots is the measured
+crash point. Slots 2 vs 3 remains UNKNOWN (no throughput comparison).
 
 ## 2. Pipeline orchestration (`config/pipeline.yaml`)
 
@@ -199,7 +204,7 @@ they are kept and the measurement that would decide them is named.
 
 1. **Optimal `batch.pages`.** Break-even is measured (~20–25 pages), the marginal gain above 100 is not. Deciding it needs a GPU run comparing restarts/throughput at 100 vs 200+.
 2. **Slots 2 vs 3.** 3 is the measured safe ceiling; the throughput and chunking trade-off at 3 slots is unmeasured.
-3. **`-ub 2048` at 2 slots.** 963 MiB free is below the ≥1 GiB rule stated for `-np 1`; no OOM observed at 2 slots, crash measured at 487 MiB. A 2-slot OOM would decide `-ub 1024`.
+3. ~~**`-ub 2048` at 2 slots.**~~ **Decided 2026-12-13: `-ub 1024`.** The live idle measurement (595 MiB allocatable) put the old default below the ≥1 GiB rule; the measured `-ub 1024` row restores the margin and is faster at 2 slots.
 4. **`min_box_confidence` / Devanagari floor.** Must be swept with `scripts/ocr_validate.py --min-box-confidence` against the real text layer.
 5. **`dpi` / `max_side_px`.** No accuracy/latency curve measured; 200 dpi is the throughput measurement geometry.
 6. **Per-gap token budget.** The router records exact token usage in the LLM call log and metrics, but does not return it to the caller (`fmd/llm/router.py:156-260`), so a per-gap token budget cannot be enforced exactly without a router API change. The step cap bounds the number of calls and `max_text_chars` bounds each prompt; the wall-clock budget bounds the rest. Deferred rather than faked.

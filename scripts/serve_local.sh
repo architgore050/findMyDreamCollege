@@ -14,7 +14,10 @@
 # KV cache: 8-bit (q8_0/q8_0) + flash attention. Measured cost table lives in
 #           docs/.../11-inference-runbook.md §2.7; the default below is the
 #           measured safe context with >=1 GiB VRAM headroom. 64k q8 measured
-#           15,052-15,150 MiB used of 16,303 MiB (1,153-1,251 MiB free).
+#           15,052-15,150 MiB used of 16,303 MiB at -np 1 (1,153-1,251 MiB
+#           free). nvidia-smi additionally reserves ~462 MiB on this driver,
+#           so allocatable free is that minus ~462 MiB; the >=1 GiB rule and
+#           every table in the runbook use memory.total - memory.used.
 # Slots  : -np FMD_PARALLEL_SLOTS (default 2) so several generations batch on
 #           one resident model. -c is the TOTAL context shared by the slots:
 #           each slot gets -c / -np (64k total over 2 slots = 32k per slot).
@@ -22,7 +25,11 @@
 #           Measured on this 16 GB card at 64k total: -np 4 leaves only 487 MiB
 #           free and the 4th concurrent generation crashes the server with a
 #           cuBLAS workspace OOM (1-3 concurrent succeed), so 2 is the safe
-#           default. Context is a config value, NOT a fit guarantee: 262144 is
+#           default. A live 2-slot run (2026-12-13) measured the idle server
+#           at 15,246 MiB used: 1,057 MiB by memory.total-used but only 595 MiB
+#           allocatable after the driver reserve. The batching default below
+#           was lowered to -ub 1024 because of that measurement. Context is a
+#           config value, NOT a fit guarantee: 262144 is
 #           accepted (FMD_MAX_MODEL_LEN) but does NOT fit this GPU - the KV
 #           allocation of 2,720 MiB failed even at -np 1 (12.66 GiB weights +
 #           ~5.3 GiB KV + compute > 16.3 GiB).
@@ -32,13 +39,16 @@
 #           fewer slots when a document needs more context than one slot
 #           offers, then restores the normal count. A single large document
 #           therefore gets the whole -c at -np 1.
-# Batching: -b 4096 -ub 2048 was chosen by sweep on 2026-11-18 (runbook §2.8):
-#           4,698 tok/s prefill on an 11.4k prompt vs 3,786 at 2048/512 (+24%),
-#           decode unchanged within noise (100.7 vs 103.5 tok/s), and it is the
-#           largest ubatch that still clears 1 GiB free at 64k (1,153 MiB).
-#           It is also why 96k is out of reach with this ubatch (619 MiB free).
-#           At -np 2 the same sweep measured 963 MiB free with -ub 2048 and
-#           1,465 MiB with -ub 1024 (§2.8.3): with slots > 1, check free VRAM.
+# Batching: -b 4096 -ub 1024. The 2026-11-18 sweep chose -ub 2048 for prefill
+#           (4,784 tok/s vs 4,508 at -ub 1024, +6%) because it was the largest
+#           ubatch that clears 1 GiB at -np 1. At the default -np 2 it does
+#           not: the 2026-12-13 live run measured 595 MiB allocatable idle
+#           (see Slots above). -ub 1024 is the measured 2-slot fix: 14,838 MiB
+#           used with two concurrent 6k documents (1,465 MiB by total-used,
+#           ~1,003 MiB allocatable during generation and ~100 MiB more idle),
+#           and it is also faster there (83.4-83.6 vs 82.2-83.1 tok/s
+#           aggregate, runbook §2.8.3). The -6% prefill cost applies only at
+#           -np 1, the rare oversized-document reconfiguration.
 #
 #   scripts/serve_local.sh install  # fetch the llama-server binary if absent
 #   scripts/serve_local.sh start    # background serve on 127.0.0.1:8010
@@ -80,12 +90,12 @@ MODEL_SPEC="${FMD_VLLM_MODEL:-$MODEL_DIR/gemma-4-26B-A4B-it-UD-IQ4_XS}"
 SERVED="${FMD_SERVED_NAME:-gemma-4-26b-a4b-gguf}"
 PORT="${FMD_VLLM_PORT:-8010}"
 BIND="${FMD_LLAMA_HOST:-127.0.0.1}"
-# Context default: 65536 (runbook §2.7, measured 2026-11-18: 15,150 MiB used /
-# 1,153 MiB free at 64k with -b 4096 -ub 2048, -np 1; a later run recorded
-# 15,052 MiB used). 32k needs 14,682 MiB and 96k needs 15,684 MiB, so 64k is
-# the largest row that clears the >=1 GiB headroom rule with this ubatch; 128k
-# failed to allocate its compute buffers outright at -ub 2048. The 26B's
-# 12.66 GiB of weights, not the KV cache, is what bounds context here.
+# Context default: 65536. The 2026-11-18 sweep at -np 1 measured 32k = 14,682
+# MiB, 64k = 15,150 MiB (1,153 MiB free), 96k = 15,684 MiB (619 MiB free);
+# 128k failed to allocate its compute buffers. Decode is flat from 32k to 96k
+# and documents are 2k-12k tokens, so 64k is the operating point: more context
+# buys nothing and only spends headroom. The 26B's 12.66 GiB of weights, not
+# the KV cache, is what bounds context here.
 # FMD_MAX_MODEL_LEN may be raised (262144 is accepted) but that is a request,
 # not a measurement: KV grows with context, and at 256k the KV allocation of
 # 2,720 MiB failed even at -np 1 on this card (12.66 GiB weights + ~5.3 GiB KV
@@ -160,13 +170,14 @@ serve_args() {
     -c "$CTX"
     -fa on
     -ctk "$KV" -ctv "$KV"
-    -b 4096 -ub 2048
+    -b 4096 -ub 1024
     # -np: FMD_PARALLEL_SLOTS generations at once (continuous batching). -c is
     # the total across slots, so per-slot context is CTX / SLOTS; -np does not
-    # shrink the KV allocation. Measured at -np 2, -c 65536: 963 MiB free
-    # (-ub 2048) / 1,465 MiB (-ub 1024), runbook §2.8.3. At -np 4 (64k) only
-    # 487 MiB remain and the 4th concurrent generation OOMs (cuBLAS
-    # workspace); 1-3 succeed.
+    # shrink the KV allocation. Measured at -np 2, -c 65536: 14,838 MiB used
+    # (1,465 MiB free by total-used) with -ub 1024, the default; -ub 2048 used
+    # 15,340 MiB (963 MiB free), runbook §2.8.3. At -np 4 (64k) only 487 MiB
+    # remain and the 4th concurrent generation OOMs (cuBLAS workspace); 1-3
+    # succeed.
     -np "$SLOTS"
     --jinja
     -rea off

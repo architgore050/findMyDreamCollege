@@ -404,3 +404,19 @@ cannot be skipped up front: the pages are now reported instead of silently
 lost. The attempt bound is per (snapshot, field); a re-extraction that produces
 a new extraction id still reuses the same row, which is the intended one-row
 lifecycle.
+
+## 18. Gap-fill run #4: off-domain stop, capped drain and 2-slot VRAM headroom (2026-12-13)
+
+Live gap-fill run #4 (5 gaps, 2 slots, 64k) exposed three more defects:
+
+| ID | Cause | Fix | Where |
+|---|---|---|---|
+| D28.1 | An off-domain URL proposed by the planner ended the gap (`out_of_domain`) right after one search, even though the search returned ten results. The domain policy was a stop, not feedback | An off-domain fetch/candidate is now a recorded observation: the URL and the one allowed domain enter the planner state as a hard negative (`<url> is OFF-DOMAIN - stay on <domain>`), it does not consume a step, and the gap continues on its remaining budgets. Repeated off-domain proposals share the consecutive-rejection cap (`planner_stalled`), so a planner that ignores the feedback cannot burn the observation budget | `GapFillAgent._rejected_reason`/`_off_domain_reason`, `GapState.off_domain_urls`/`allowed_domain`, `render_state` |
+| D28.2 | The extract drain called `list_pending(--limit)`, so with more pending gap-fill requests than the document limit only `limit` were re-extracted | `list_pending()` takes no limit by default and the extract drain asks for the whole queue; `--limit` now bounds document extraction only | `GapfillRequestsRepo.list_pending`, `Extractor._consume_gapfill_requests` |
+| D28.3 | The idle 2-slot server used 15,246 MiB: 1,057 MiB by `memory.total - memory.used` but only 595 MiB allocatable (the driver reserves ~462 MiB), below the documented ≥1 GiB headroom. The rule had been stated for `-np 1` while the default is 2 slots | `-ub` 2048 → 1024: the measured 2-slot row is 14,838 MiB used (1,465 MiB total-used; ~1,003 MiB allocatable during generation, more when idle) and faster aggregate (83.4–83.6 vs 82.2–83.1 tok/s). Context (64k) and slots (2) stay: `-np 1` frees only ~96 MiB and loses the measured +25% aggregate; 32k halves per-slot context for no gain. The prefill cost (−6% at `-np 1`) only applies to oversized documents | `scripts/serve_local.sh`, runbook §2.8.3, `config-decisions-serving.md` |
+
+Residual risk: the `-ub 1024` idle footprint is derived from its loaded measurement
+and the 2-slot activation delta (this branch runs no GPU jobs), so the next GPU run
+should record the idle number. The off-domain cap means a planner that keeps
+proposing off-domain URLs still ends `planner_stalled` after the configured
+consecutive rejections; that is the intended bound, not a silent stop.

@@ -56,6 +56,14 @@ def render_state(state: GapState) -> str:
         f"abstain detail: {view['reason_text'] or ''}",
         f"window: {view['window']}",
         "",
+        "DOMAIN POLICY:",
+        (
+            f"stay on {view['allowed_domain']} - an off-domain URL is refused and does not "
+            "advance the budget; pick an on-domain URL or search instead"
+            if view["allowed_domain"]
+            else "no registrable-domain restriction"
+        ),
+        "",
         "QUERY ANCHOR (build every search query from these terms; never a generic word alone):",
         view["query_anchor"] or "unknown",
         "",

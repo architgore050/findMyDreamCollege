@@ -250,9 +250,7 @@ class Extractor:
         # Targeted re-extractions first: a gap-fill request is a normal extract
         # call with a narrower focus, never a direct claim write.
         if self.gapfill_requests is not None and not force:
-            self._consume_gapfill_requests(
-                pipeline, summary, verifier, limit=limit, count_acquire=count_acquire
-            )
+            self._consume_gapfill_requests(pipeline, summary, verifier, count_acquire=count_acquire)
         # Documents are independent units (own snapshot, own extraction row, own
         # claims), so they run in a bounded pool of ``concurrency`` against the
         # server's slots. Outcomes are consumed in queue order: counters and
@@ -308,19 +306,19 @@ class Extractor:
         summary: RunSummary,
         verifier: Any | None,
         *,
-        limit: int | None,
         count_acquire: bool,
     ) -> None:
-        """Run pending focused re-extractions, then settle each request.
+        """Run every pending focused re-extraction, then settle each request.
 
-        A request is consumed only when the pipeline persisted an extraction; a
-        failed pass marks it failed with the reason (never silently retried
-        forever). The resulting claims are ordinary claims - validated spans,
-        supersede, verification - because this is the same pipeline.
+        ``--limit`` bounds document extraction only: the request queue is
+        drained whole (live run #4 left requests pending because the limit was
+        applied here too). A request is consumed only when the pipeline
+        persisted an extraction; a failed pass marks it failed with the reason
+        (never silently retried forever). The resulting claims are ordinary
+        claims - validated spans, supersede, verification - because this is the
+        same pipeline.
         """
-        pending = self.gapfill_requests.list_pending(
-            limit if limit is not None else self.concurrency * 4
-        )
+        pending = self.gapfill_requests.list_pending()
         if not pending:
             return
         summary.bump("gapfill_requests_pending", len(pending))

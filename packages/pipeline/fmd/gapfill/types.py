@@ -202,6 +202,11 @@ class GapState:
     #: (an unsupported content type). Fetching one of these again is forbidden,
     #: not merely a duplicate: the live run re-fetched one PDF seven times.
     unreadable_urls: dict[str, str] = field(default_factory=dict)
+    #: Normalised off-domain URL -> the one allowed domain. A proposal here is
+    #: a recorded hard negative, not a stop: the planner can still recover.
+    off_domain_urls: dict[str, str] = field(default_factory=dict)
+    #: The registrable domain the domain policy allows ("" = no restriction).
+    allowed_domain: str = ""
     #: Candidate URLs already queued on the frontier this gap.
     appended_urls: list[str] = field(default_factory=list)
     #: Consecutive duplicate observations. The agent stops at
@@ -246,6 +251,10 @@ class GapState:
             for url, reason in self.unreadable_urls.items()
         ]
         lines.extend(
+            f"{url} is OFF-DOMAIN - stay on {domain}; never fetch or queue it"
+            for url, domain in self.off_domain_urls.items()
+        )
+        lines.extend(
             f'you already searched "{query}" - do not repeat this query' for query in self.queries
         )
         seen: set[str] = set()
@@ -276,6 +285,7 @@ class GapState:
             "field_label": self.field_label,
             "field_description": self.field_description,
             "query_anchor": self.query_anchor,
+            "allowed_domain": self.allowed_domain,
             "held_urls": sorted(self.held_urls),
             "queries": list(self.queries),
             "search_results": list(self.search_results),

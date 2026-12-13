@@ -322,15 +322,63 @@ def test_planner_stop_is_recorded_with_its_reason() -> None:
     assert result.steps[0].action == "stop"
 
 
-def test_out_of_domain_candidate_is_refused() -> None:
+def test_out_of_domain_candidate_is_a_hard_negative_not_a_stop() -> None:
+    """The gap keeps going after one off-domain proposal (live run #4)."""
+    off_domain = "https://elsewhere.example.net/naac.pdf"
+    on_domain = "https://example.ac.in/naac-grade.pdf"
     planner = ScriptedPlanner(
-        [AgentDecision(action="candidate", url="https://elsewhere.example.net/naac.pdf")]
+        [
+            AgentDecision(action="candidate", url=off_domain),
+            AgentDecision(action="candidate", url=on_domain),
+            AgentDecision(action="stop", reason="done"),
+        ]
     )
     result = _agent(planner).run(_gap())
 
+    assert result.status == "frontier_appended"
+    assert result.frontier_urls == [on_domain]
+    rejected = result.steps[0]
+    assert rejected.consumed is False
+    assert rejected.reason == "out_of_domain"
+    view = planner.states[-1]
+    assert view["allowed_domain"] == "example.ac.in"
+    assert any(
+        f"{off_domain} is OFF-DOMAIN - stay on example.ac.in" in line
+        for line in view["hard_negatives"]
+    )
+
+
+def test_out_of_domain_fetch_is_never_fetched_and_does_not_end_the_gap() -> None:
+    off_domain = "https://elsewhere.example.net/naac.pdf"
+    planner = ScriptedPlanner(
+        [
+            AgentDecision(action="fetch", url=off_domain),
+            AgentDecision(action="stop", reason="done"),
+        ]
+    )
+    fetcher = FakeFetcher()
+    result = _agent(planner, fetcher=fetcher).run(_gap())
+
+    assert fetcher.urls == []
+    assert result.reason == "done"
+    assert result.steps[0].consumed is False
+    assert result.steps[0].reason == "out_of_domain"
+
+
+def test_repeated_off_domain_proposals_stall_instead_of_burning_the_budget() -> None:
+    planner = ScriptedPlanner(
+        [
+            AgentDecision(action="candidate", url="https://elsewhere.example.net/naac.pdf")
+            for _ in range(6)
+        ]
+    )
+    result = _agent(planner, config=_config(max_observations_per_gap=8)).run(_gap())
+
     assert result.status == "stopped"
-    assert result.reason == "out_of_domain"
-    assert result.frontier_urls == []
+    assert result.reason == "planner_stalled"
+    rejected = [step for step in result.steps if not step.consumed]
+    assert len(rejected) == 3  # the configured consecutive cap
+    assert {step.reason for step in rejected} == {"out_of_domain"}
 
 
 def test_blocked_fetch_is_recorded_and_the_planner_sees_the_status() -> None:

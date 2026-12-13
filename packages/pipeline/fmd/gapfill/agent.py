@@ -103,6 +103,9 @@ class GapFillAgent:
                 institution=gap.entity_name or gap.domain,
             ),
             max_seconds=budgets.max_seconds_per_gap,
+            allowed_domain=(
+                _site_domain(gap) if self.config.policy.same_registrable_domain else ""
+            ),
         )
         held = self._held_document_reextract(state)
         if held is not None:
@@ -126,21 +129,21 @@ class GapFillAgent:
                     seconds_used=state.elapsed_s,
                 )
             decision = self.planner.plan(state)
-            duplicate = self._duplicate_reason(state, decision, candidates)
+            rejected = self._rejected_reason(state, decision, candidates)
             record = StepRecord(
                 step=state.steps_used + 1,
                 action=decision.action,
                 decision=decision.as_dict(),
-                consumed=duplicate is None,
+                consumed=rejected is None,
             )
-            if duplicate is not None:
+            if rejected is not None:
                 # A cheap observation: recorded for the planner and the
                 # incident, but it does not consume a step. A planner that
                 # ignores the hard negative is stopped instead of being given
                 # the whole observation budget to repeat one decision.
                 duplicate_streak += 1
                 state.duplicate_streak = duplicate_streak
-                record.reason = duplicate
+                record.reason = rejected
                 state.steps.append(record)
                 if duplicate_streak >= budgets.max_consecutive_duplicates_per_gap:
                     return self._finish(
@@ -207,8 +210,6 @@ class GapFillAgent:
         url = (decision.url or "").strip()
         if not _is_http_url(url):
             return "invalid_url"
-        if not self._allowed_url(state.gap, url):
-            return "out_of_domain"
         result = self.fetcher.fetch(url)
         text, note = text_from_fetch_result(result)
         final_url = result.final_url or url
@@ -257,8 +258,6 @@ class GapFillAgent:
         url = (decision.url or state.last_url or "").strip()
         if not _is_http_url(url):
             return self._finish(gap, state, "candidate_without_url", candidates)
-        if not self._allowed_url(gap, url):
-            return self._finish(gap, state, "out_of_domain", candidates)
         hint = (decision.hint or state.context_hint or "").strip() or None
         question = (decision.question or "").strip() or _default_question(gap)
         held = {_normalise_url(item) for item in state.held_urls}
@@ -426,6 +425,39 @@ class GapFillAgent:
         if resolve is None or not gap.predicate:
             return None
         return resolve(gap.predicate)
+
+    def _rejected_reason(
+        self, state: GapState, decision: AgentDecision, candidates: list[str]
+    ) -> str | None:
+        """Why this decision cannot run (repeat or off-domain), or ``None``.
+
+        Both kinds are cheap observations, never steps: a repeated decision
+        advances nothing, and an off-domain URL cannot be fetched or queued.
+        The live run ended a gap on the first off-domain proposal even though
+        the search had returned ten results, so the domain policy is now a
+        hard negative the planner can recover from, not a stop.
+        """
+        return self._duplicate_reason(state, decision, candidates) or self._off_domain_reason(
+            state, decision
+        )
+
+    def _off_domain_reason(self, state: GapState, decision: AgentDecision) -> str | None:
+        """Record an off-domain fetch/candidate as a hard negative.
+
+        The URL is remembered with the one domain that is allowed, so the
+        planner state can say "stay on <domain>" and the next planner call can
+        choose an on-domain action instead of the gap being terminated.
+        """
+        if decision.action not in ("fetch", "candidate"):
+            return None
+        if decision.action == "candidate":
+            url = (decision.url or state.last_url or "").strip()
+        else:
+            url = (decision.url or "").strip()
+        if not url or not _is_http_url(url) or self._allowed_url(state.gap, url):
+            return None
+        state.off_domain_urls[_normalise_url(url)] = _site_domain(state.gap) or "the institution"
+        return "out_of_domain"
 
     def _duplicate_reason(
         self, state: GapState, decision: AgentDecision, candidates: list[str]

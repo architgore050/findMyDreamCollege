@@ -716,6 +716,19 @@ at the cost of halving each stream's decode. Per-slot context is *not* too small
 `--kv-unified-per-slot` exists in b12468 but is a no-op when `-c` already sizes
 the shared pool; it only matters if you want `-c` omitted.
 
+**Decision update (2026-12-13): the default `-ub` is 1024.** A live 2-slot run
+at `-c 65536` measured the idle server at **15,246 MiB used** of 16,303 MiB:
+1,057 MiB by `memory.total - memory.used`, but only **595 MiB allocatable**,
+because this driver reserves ~462 MiB (`nvidia-smi memory.free` is the allocatable
+number; every table here uses total-used). That is below the ≥1 GiB headroom
+rule and close to the 487 MiB at which `-np 4` crashes. The `-ub 1024` row above
+is the measured 2-slot fix: 14,838 MiB used (1,465 MiB by total-used, ~1,003 MiB
+allocatable during generation, ~100 MiB more when idle) and it is also faster
+there (83.4–83.6 vs 82.2–83.1 tok/s aggregate). The cost is prefill at `-np 1`
+(4,508 vs 4,784 tok/s, −6%), and `-np 1` only runs for oversized documents. So
+`scripts/serve_local.sh` now serves `-b 4096 -ub 1024`; there is no second
+default.
+
 **Decision update (2026-12-09): `-np` is config-driven.** The router runs a
 bounded extraction pool (`config/models.yaml:extract.concurrency`) and the local
 endpoint limiter caps in-flight requests at the slot count

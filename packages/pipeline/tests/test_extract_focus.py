@@ -88,8 +88,8 @@ class _RequestsQueue:
         self.consumed: list[tuple[int, int]] = []
         self.failed: list[tuple[int, str]] = []
 
-    def list_pending(self, limit: int):
-        return self.pending[:limit]
+    def list_pending(self, limit: int | None = None):
+        return self.pending if limit is None else self.pending[:limit]
 
     def consume(self, request_id: int, extraction_id: int):
         self.consumed.append((request_id, extraction_id))
@@ -100,10 +100,10 @@ class _RequestsQueue:
         return SimpleNamespace(id=request_id, status="failed")
 
 
-def _request(snapshot_id: int) -> Any:
+def _request(snapshot_id: int, request_id: int = 9) -> Any:
     return SimpleNamespace(
-        id=9,
-        gap_id="gap-9",
+        id=request_id,
+        gap_id=f"gap-{request_id}",
         snapshot_id=snapshot_id,
         field="naac_grade",
         predicate="accreditation.naac_grade",
@@ -171,6 +171,21 @@ def test_extractor_runs_pending_requests_with_focus_and_consumes_them(tmp_path, 
     assert focus.question == "Which grade is printed?"
     assert focus.hint == "section 'Certificate', page 2"
     assert focus.gap_id == "gap-9"
+
+
+def test_limit_does_not_cap_the_gapfill_drain(tmp_path, registry) -> None:
+    """--limit bounds documents; every pending request is drained (live run #4)."""
+    harness = Harness(tmp_path, registry)
+    snapshot_id = _seed(harness)
+    stub = _StubPipeline(_result())
+    queue = _RequestsQueue([_request(snapshot_id, request_id=i) for i in range(1, 6)])
+    summary = RunSummary(run_id="gapfill-focus-drain-all", stage="extract", started_at=utcnow())
+
+    _extractor(harness, stub, queue).run(summary=summary, limit=1)
+
+    assert queue.consumed == [(i, 5) for i in range(1, 6)]
+    assert summary.counts["gapfill_requests_pending"] == 5
+    assert summary.counts["gapfill_requests_consumed"] == 5
 
 
 def test_extractor_marks_a_failed_request_with_its_reason(tmp_path, registry) -> None:

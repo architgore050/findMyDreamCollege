@@ -4654,17 +4654,23 @@ class GapfillRequestsRepo:
         record = GapfillRequestRecord.model_validate(row)
         return record.model_copy(update={"queued_now": queued_now})
 
-    def list_pending(self, limit: int) -> list[GapfillRequestRecord]:
+    def list_pending(self, limit: int | None = None) -> list[GapfillRequestRecord]:
+        """Pending requests, oldest first.
+
+        ``limit=None`` returns the whole queue: the extract drain must not be
+        capped by ``--limit``, which bounds documents, not re-extractions.
+        """
+        query = """
+            SELECT * FROM gapfill_requests
+            WHERE status = 'pending'
+            ORDER BY id
+        """
+        params: tuple[Any, ...] = ()
+        if limit is not None:
+            query += " LIMIT %s"
+            params = (limit,)
         with self.db.connection() as conn:
-            rows = conn.execute(
-                """
-                SELECT * FROM gapfill_requests
-                WHERE status = 'pending'
-                ORDER BY id
-                LIMIT %s
-                """,
-                (limit,),
-            ).fetchall()
+            rows = conn.execute(query, params).fetchall()
         return [GapfillRequestRecord.model_validate(row) for row in rows]
 
     def get(self, request_id: int) -> GapfillRequestRecord | None:
