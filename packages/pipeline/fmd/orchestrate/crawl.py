@@ -130,6 +130,60 @@ def frontier_upsert(ref: Any, *, source_id: str | None) -> FrontierUpsert:
     )
 
 
+def allocate_source_budget(
+    offers: Iterable[int],
+    limit: int | None,
+    *,
+    min_share: int = 1,
+) -> list[int]:
+    """Split a bounded crawl budget across the sources that offered work.
+
+    A fresh frontier must not be consumed by whichever source happens to run
+    first (a bulk regulator can offer thousands of PDFs and starve every other
+    adapter). ``offers`` is how many fresh refs each source has; the result is
+    how many of them this run may enqueue.
+
+    The allocation is max-min fair with a floor: every source with work first
+    receives up to ``min_share`` refs (in source order while the budget lasts),
+    then the remainder is water-filled: sources that can use less than their
+    current fair share release the difference to the others. Unclaimed budget
+    therefore always flows back instead of being lost. With no limit every
+    offer is granted; with one source it behaves exactly like the old
+    truncation.
+    """
+    counts = [max(0, int(value)) for value in offers]
+    allocation = [0] * len(counts)
+    if limit is None:
+        return counts[:]
+    remaining = max(0, int(limit))
+    if remaining == 0:
+        return allocation
+    active = [index for index, count in enumerate(counts) if count > 0]
+    floor = max(1, int(min_share))
+    for index in active:
+        if remaining <= 0:
+            break
+        granted = min(counts[index], floor, remaining)
+        allocation[index] = granted
+        remaining -= granted
+    while remaining > 0:
+        open_sources = [index for index in active if allocation[index] < counts[index]]
+        if not open_sources:
+            break
+        share = remaining // len(open_sources)
+        if share == 0:
+            # Fewer refs left than sources: grant one each, in source order.
+            for index in open_sources[:remaining]:
+                allocation[index] += 1
+            break
+        for index in open_sources:
+            granted = min(share, counts[index] - allocation[index])
+            if granted:
+                allocation[index] += granted
+                remaining -= granted
+    return allocation
+
+
 def _hostname(url: str) -> str:
     from urllib.parse import urlsplit
 
@@ -264,15 +318,22 @@ class Crawler:
         dry_run: bool = False,
         domains: dict[str, list[str]] | None = None,
         entity_hints: dict[str, int] | None = None,
+        min_share: int = 1,
     ) -> None:
         # Record the exact identity presented to every host this run. The UA is
         # built from FMD_CONTACT_EMAIL (or an explicit FMD_USER_AGENT override);
         # logging it makes a politeness audit possible from the run log alone.
         logger.info("crawl user-agent: %s", get_settings().user_agent)
-        remaining = limit
+        if limit is not None and limit <= 0:
+            self._note_saturation(summary)
+            return
+        # One entry per source that was planned: (source, outcome, offered refs,
+        # refs already enqueued without a budget). The budget is allocated only
+        # after every source has offered its refs, so a bulk source cannot eat
+        # the whole --limit before the others are even asked.
+        planned: list[tuple[Any, dict[str, Any], list[Any], list[Any]]] = []
+        network_abort: NetworkUnavailable | None = None
         for source in sources:
-            if remaining is not None and remaining <= 0:
-                break
             source_id = str(getattr(source, "id", ""))
             outcome: dict[str, Any] = {
                 "source_id": source_id,
@@ -292,10 +353,12 @@ class Crawler:
                     domains=[*seeds, *discovered],
                     progress_sink=self.progress_sink,
                 )
-            except NetworkUnavailable:
-                # The outage budget is spent: stop the stage honestly instead
-                # of recording one abstention per remaining ref.
-                raise
+            except NetworkUnavailable as exc:
+                # The outage budget is spent: stop asking the remaining
+                # adapters, but still enqueue what earlier sources offered
+                # before re-raising for the stage to record the abort.
+                network_abort = exc
+                break
             except Exception as exc:  # one bad source never aborts the run
                 reason = getattr(exc, "reason", None) or type(exc).__name__
                 detail = str(exc)
@@ -316,17 +379,8 @@ class Crawler:
             if dry_run:
                 # Nothing is written, so there is no frontier state to consult:
                 # the dry run shows what the adapter offered, bounded by the
-                # budget exactly as before.
-                if remaining is not None:
-                    unique = unique[:remaining]
-                outcome["planned"] = len(unique)
-                summary.bump("planned", len(unique))
-                for ref in unique:
-                    summary.planned_urls.append(ref.url)
-                    self._emit_progress(summary, event="planned")
-                summary.sources.append(outcome)
-                if remaining is not None:
-                    remaining -= len(unique)
+                # same fair-share allocation the real run uses.
+                planned.append((source, outcome, unique, []))
                 continue
 
             # --limit N means N refs that will actually be attempted. A terminal
@@ -343,11 +397,7 @@ class Crawler:
                     terminal_refs.append(ref)
                 else:
                     fresh_refs.append(ref)
-            if remaining is not None:
-                fresh_refs = fresh_refs[:remaining]
-            outcome["planned"] = len(fresh_refs)
             outcome["already_terminal"] = len(terminal_refs)
-            summary.bump("planned", len(fresh_refs))
             enqueued_refs: list[Any] = []
             # The terminal upsert is still idempotent (state and future recheck
             # stamp survive re-discovery) but buys no budget.
@@ -356,12 +406,33 @@ class Crawler:
                 enqueued_refs.append(ref)
                 outcome["enqueued"] += 1
                 summary.bump("enqueued")
-            for ref in fresh_refs:
-                self.frontier.repo.enqueue(frontier_upsert(ref, source_id=source_id))
+            planned.append((source, outcome, fresh_refs, enqueued_refs))
+
+        shares = allocate_source_budget(
+            [len(fresh) for _source, _outcome, fresh, _enqueued in planned],
+            limit,
+            min_share=min_share,
+        )
+        for (source, outcome, fresh_refs, enqueued_refs), share in zip(
+            planned, shares, strict=True
+        ):
+            source_id = str(getattr(source, "id", ""))
+            discovered = list((domains or {}).get(source_id) or ())
+            chosen = fresh_refs[:share]
+            outcome["planned"] = len(chosen)
+            summary.bump("planned", len(chosen))
+            for ref in chosen:
+                if not dry_run:
+                    self.frontier.repo.enqueue(frontier_upsert(ref, source_id=source_id))
+                    outcome["enqueued"] += 1
+                    summary.bump("enqueued")
+                else:
+                    summary.planned_urls.append(ref.url)
                 enqueued_refs.append(ref)
-                outcome["enqueued"] += 1
-                summary.bump("enqueued")
                 self._emit_progress(summary, event="planned")
+            if dry_run:
+                summary.sources.append(outcome)
+                continue
             # Only domains that actually produced an enqueued ref are reported.
             # A domain whose refs were truncated by the budget must stay queued
             # for the next run, not be silently marked planned.
@@ -375,8 +446,10 @@ class Crawler:
                     )
                 ]
             summary.sources.append(outcome)
-            if remaining is not None:
-                remaining -= len(fresh_refs)
+        if network_abort is not None:
+            # Refs offered before the outage are already enqueued; the stage
+            # still records the abort and exits non-zero.
+            raise network_abort
         self._note_saturation(summary)
 
     def _note_saturation(self, summary: RunSummary) -> None:

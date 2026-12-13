@@ -396,6 +396,7 @@ class Orchestrator:
                     for row in rows
                     if row.entity_id is not None
                 },
+                min_share=self._crawl_plan_min_share(),
             )
             if not dry_run:
                 crawler.drain(
@@ -522,6 +523,29 @@ class Orchestrator:
             if value:
                 return str(value)
         return None
+
+    def _crawl_plan_min_share(self) -> int:
+        """Floor every source with work gets before a bulk source may take more.
+
+        ``crawl.plan_min_share`` in ``config/sources.yaml``: registry data. A
+        missing block or value falls back to the documented default (one ref),
+        and a negative value is a registry error, never a silent zero.
+        """
+        policy = getattr(self.registry.sources, "crawl", None)
+        raw = (
+            policy.get("plan_min_share", 1)
+            if isinstance(policy, dict)
+            else getattr(policy, "plan_min_share", 1)
+        )
+        try:
+            value = int(raw)
+        except (TypeError, ValueError) as exc:
+            raise OrchestrationError(
+                f"invalid crawl.plan_min_share {raw!r} in sources.yaml"
+            ) from exc
+        if value < 0:
+            raise OrchestrationError(f"invalid crawl.plan_min_share {raw!r} in sources.yaml")
+        return value
 
     def _institution_reserve_share(self) -> float:
         """Reserved share of a bounded crawl for the institution source.

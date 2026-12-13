@@ -191,6 +191,19 @@ class SourceExclusion(ConfigModel):
     reason: str
 
 
+class CrawlPlanPolicy(ConfigModel):
+    """How a bounded crawl splits ``--limit`` across sources (sources.yaml → crawl).
+
+    A fresh frontier is dominated by whatever bulk source runs first, so the
+    budget is max-min fair-shared instead of consumed in source order. The
+    floor is the reserve every source with work gets before any source may take
+    more; the remainder is water-filled (a source that cannot use its share
+    releases it to the others).
+    """
+
+    plan_min_share: int = Field(default=1, ge=0)
+
+
 class SourcesConfig(ConfigModel):
     sources: list[Source] = Field(default_factory=list)
     exclusions: list[SourceExclusion] = Field(default_factory=list)
@@ -198,6 +211,8 @@ class SourcesConfig(ConfigModel):
     #: Regexes for discovered URLs that must never be planned (placeholders and
     #: dated stale paths). Registry data, not code (invariant 7).
     url_reject_patterns: list[str] = Field(default_factory=list)
+    #: Bounded-crawl budget spread across sources (see :class:`CrawlPlanPolicy`).
+    crawl: CrawlPlanPolicy = Field(default_factory=CrawlPlanPolicy)
 
     @field_validator("url_reject_patterns")
     @classmethod

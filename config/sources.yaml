@@ -20,6 +20,16 @@ url_reject_patterns:
   - '(?i)^https?://(?:www\.)?aiims\.edu/en/.*(?:courses|academic[-_]?programs)(?:-offered)?\.html(?:[?#]|$)'
   - '(?i)^https?://(?:www\.)?aiims\.edu/en/index\.html(?:[?#]|$)'
 
+# Bounded-crawl budget spread across sources (fresh-frontier yield, 2026-12-14).
+# A fixed --limit used to be consumed in source order: on a fresh frontier the
+# first bulk regulator offered ~50 PDFs and every later adapter was never even
+# asked, so the run had one regulator's documents and nothing else. The budget
+# is now max-min fair-shared across the sources that actually offered work:
+# `plan_min_share` refs are reserved for each of them first, and any share a
+# source cannot use flows back to the sources with more refs (never lost).
+crawl:
+  plan_min_share: 1
+
 
 sources:
   # ---------- inventory ----------
@@ -169,6 +179,19 @@ sources:
     trust: high
     adapter: ncahp
     enabled: true
+    params:
+      # The listing publishes the whole regulator corpus, not only recognition
+      # orders: regulations, council letters, press releases, adjudication
+      # notices. Those describe no institution and cannot satisfy a family, so
+      # they are stored as inventory (not_applicable) instead of being
+      # acquired, re-planned and abstained on as family_undetected.
+      document_role:
+        document: inventory
+      # Evidence among the regulator's PDFs: recognition orders for
+      # institutions, and the national draft curricula (curriculum family).
+      evidence_url_patterns:
+        - '(?i)/(?:ahp/)?recognition/'
+        - '(?i)curriculum'
     notes: Act 2021, MLS 2025 curriculum, AHP Registration Regulations 2026. Drives recognition_status.
 
   - id: state_paramedical_councils

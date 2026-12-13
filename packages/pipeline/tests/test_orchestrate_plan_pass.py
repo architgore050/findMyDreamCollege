@@ -398,10 +398,10 @@ def test_abstained_documents_carry_a_stable_reason(tmp_path, registry) -> None:
 
     stored = harness.documents.get(document.id)
     assert stored.plan_state == "abstained"
-    assert stored.plan_reason == "family_undetected|plan_v1"
+    assert stored.plan_reason == "family_undetected_text|plan_v1"
     assert summary.counts["still_abstained"] == 1
-    assert summary.metadata["reasons"] == {"family_undetected": 1}
-    assert summary.counts["plan.reason.family_undetected"] == 1
+    assert summary.metadata["reasons"] == {"family_undetected_text": 1}
+    assert summary.counts["plan.reason.family_undetected_text"] == 1
 
 
 def test_unsupported_registry_family_is_reported_not_guessed(tmp_path, registry) -> None:

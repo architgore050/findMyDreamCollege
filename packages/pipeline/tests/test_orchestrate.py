@@ -823,6 +823,77 @@ def test_crawl_limit_caps_documents(tmp_path, registry) -> None:
     assert summary.counts["stored"] == 2
 
 
+def test_allocate_source_budget_is_max_min_fair() -> None:
+    """Each source with work gets a share; unclaimed share flows back."""
+    from fmd.orchestrate.crawl import allocate_source_budget
+
+    # Two equal offers split the budget evenly.
+    assert allocate_source_budget([10, 10], 10) == [5, 5]
+    # A source that cannot use its share releases it to the other one.
+    assert allocate_source_budget([100, 1], 50) == [49, 1]
+    assert allocate_source_budget([1, 9], 10) == [1, 9]
+    # Every source gets its floor before a bulk source may take more.
+    assert allocate_source_budget([100, 100, 100], 5, min_share=1) == [2, 2, 1]
+    # No limit: every offer is granted. Zero limit: nothing is.
+    assert allocate_source_budget([7, 3], None) == [7, 3]
+    assert allocate_source_budget([7, 3], 0) == [0, 0]
+    # A configured floor reserves more per source when the budget allows.
+    assert allocate_source_budget([10, 10], 10, min_share=3) == [5, 5]
+    assert allocate_source_budget([5, 5], 5, min_share=3) == [3, 2]
+
+
+def test_crawl_spreads_the_limit_across_sources(tmp_path, registry) -> None:
+    """A bulk regulator must not consume the whole --limit on a fresh frontier."""
+    from collections import Counter
+
+    bulk = FakeSource(id="bulk_regulator", adapter="ncahp", kind="regulator")
+    small = FakeSource(id="small_registry", adapter="ugc", kind="inventory")
+    bulk_urls = [f"https://bulk.example.ac.in/{index}.pdf" for index in range(20)]
+    small_urls = [f"https://small.example.ac.in/{index}.json" for index in range(3)]
+    harness = Harness(
+        tmp_path,
+        registry,
+        sources=[bulk, small],
+        adapters={
+            bulk.id: FakeAdapter([_ref(url, source_id=bulk.id) for url in bulk_urls]),
+            small.id: FakeAdapter([_ref(url, source_id=small.id) for url in small_urls]),
+        },
+        fetcher=FakeFetcher(
+            {
+                url: response(url, body="body", headers={"content-type": "text/plain"})
+                for url in [*bulk_urls, *small_urls]
+            }
+        ),
+        frontend_limit=100,
+    )
+
+    summary = harness.orchestrator.crawl(limit=10)
+
+    planned = Counter(row.source_id for row in frontier_rows(harness.frontier))
+    # The small source keeps every ref it offered; the bulk source gets the
+    # remainder instead of the whole budget.
+    assert planned[small.id] == 3
+    assert planned[bulk.id] == 7
+    assert summary.counts["enqueued"] == 10
+
+
+def test_crawl_plan_min_share_reads_the_registry(registry) -> None:
+    assert registry.sources.crawl.plan_min_share == 1
+
+
+def test_crawl_plan_min_share_rejects_malformed_registry() -> None:
+    """Bad registry data is an error, never a silent zero share."""
+    from types import SimpleNamespace
+
+    from fmd.orchestrate.orchestrator import OrchestrationError, Orchestrator
+
+    fake = SimpleNamespace(
+        registry=SimpleNamespace(sources=SimpleNamespace(crawl={"plan_min_share": -1}))
+    )
+    with pytest.raises(OrchestrationError, match="plan_min_share"):
+        Orchestrator._crawl_plan_min_share(fake)
+
+
 def _seed_snapshot(harness: Harness, document, text: str) -> None:
     digest = harness.store.put(text.encode("utf-8"))
     harness.snapshots.create(
@@ -1169,6 +1240,34 @@ def test_crawl_stops_honestly_when_network_budget_is_exhausted(tmp_path, registr
     assert summary.counts.get("network_aborted") == 1
     row = harness.frontier.repo.get(url)
     assert row is not None and row.state != "in_progress"
+
+
+def test_crawl_enqueues_earlier_sources_before_a_plan_network_abort(tmp_path, registry) -> None:
+    """An outage in a later adapter must not discard the refs already offered."""
+    from fmd.net.policy import NetworkUnavailable
+
+    good = FakeSource(id="good")
+    bad = FakeSource(id="bad")
+    url = "https://alpha.ac.in/page"
+    harness = Harness(
+        tmp_path,
+        registry,
+        sources=[good, bad],
+        adapters={
+            good.id: FakeAdapter([_ref(url, source_id=good.id)]),
+            bad.id: FakeAdapter(error=NetworkUnavailable("outage")),
+        },
+        fetcher=FakeFetcher(
+            {url: response(url, body="x", headers={"content-type": "text/plain"})}
+        ),
+    )
+
+    summary = harness.orchestrator.crawl(limit=5)
+
+    assert summary.failed is True
+    assert summary.metadata["network_abort"] == "network_unavailable"
+    row = harness.frontier.repo.get(url)
+    assert row is not None and row.state == "queued"
 
 
 def test_declared_document_role_survives_the_frontier_and_is_honoured(tmp_path, registry) -> None:

@@ -296,6 +296,14 @@ upserted and reported as `already_done`/`already_failed`, but they no longer
 consume the budget and starve later sources. Failed and 404-expired rows are
 revived before planning once their recheck stamp passes, capped by
 `revive_max_per_run` so retries cannot starve new work.
+
+The same budget is max-min fair-shared across the sources that offered refs
+(`allocate_source_budget`): every source with work gets up to
+`config/sources.yaml:crawl.plan_min_share` refs first, then the remainder is
+water-filled, so a source that cannot use its share releases it to the others.
+Before this, a fresh frontier was consumed in source order: the first bulk
+regulator offered ~50 PDFs and every later adapter was never asked, so the run
+had one regulator's corpus and no institution evidence.
 When terminal refs are at least `saturation_threshold` of the refs seen, the
 summary records `metadata.saturated: true` with the ratio and a warning is
 logged: a mostly-replayed `--limit` run is visible and cannot be mistaken for a

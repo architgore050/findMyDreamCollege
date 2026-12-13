@@ -56,6 +56,10 @@ logger = logging.getLogger(__name__)
 #: Retry reason recorded when the planning pass could not read a snapshot.
 PLAN_ACQUIRE_FAILED = "plan_acquire_failed"
 
+#: Bound on per-document evidence kept in the run metadata: enough to act on,
+#: never the whole corpus (the DB rows carry the durable decision).
+_MAX_FAILURE_EVIDENCE = 50
+
 
 def _pages(doc: Any) -> int:
     pages = getattr(doc, "page_map", None) or getattr(doc, "pages", None) or ()
@@ -236,7 +240,13 @@ class PlanStage:
             "abstained": 0,
             "acquire_failed": 0,
             "pages_acquired": 0,
+            "pages_extractable": 0,
+            "pages_partial": 0,
             "pages_wasted": 0,
+            "no_text": 0,
+            "text_unmatched": 0,
+            "waste_reasons": {},
+            "failures": [],
             "family_counts": {},
             "abstain_reasons": {},
         }
@@ -293,15 +303,64 @@ class PlanStage:
                 summary.bump("plan.phase_b.still_abstained")
                 if plan.abstain_reason:
                     summary.bump(f"plan.reason.{plan.abstain_reason}")
-                metrics["pages_wasted"] += pages
+                self._count_pages(metrics, plan, sample=sample, pages=pages, document=document)
+            else:
+                metrics["pages_extractable"] += pages
             if resolved is not document:
                 document = resolved
 
         summary.bump("plan.phase_b.pages_acquired", metrics["pages_acquired"])
+        summary.bump("plan.phase_b.pages_extractable", metrics["pages_extractable"])
+        summary.bump("plan.phase_b.pages_partial", metrics["pages_partial"])
         summary.bump("plan.phase_b.pages_wasted", metrics["pages_wasted"])
+        summary.bump("plan.phase_b.no_text", metrics["no_text"])
+        summary.bump("plan.phase_b.text_unmatched", metrics["text_unmatched"])
+        for reason, pages in metrics["waste_reasons"].items():
+            summary.bump(f"plan.phase_b.wasted.{reason}", pages)
         if metrics["deferred"] or metrics["acquired"]:
             summary.metadata["phase_b"] = metrics
         return metrics["deferred"]
+
+    @staticmethod
+    def _count_pages(
+        metrics: dict[str, Any],
+        plan: DocumentPlan,
+        *,
+        sample: str,
+        pages: int,
+        document: Any,
+    ) -> None:
+        """Account for acquired pages by what the text actually bought.
+
+        A document that resolved a family (or an entity) is partial progress,
+        not waste. Only a document that resolved nothing is wasted, and its
+        pages are attributed to the exact reason -- never dropped silently --
+        with a bounded text-evidence record so the ledger can be acted on.
+        """
+        reason = plan.abstain_reason or plan.defer_reason or "unknown"
+        text_chars = len(sample.strip())
+        if text_chars == 0:
+            metrics["no_text"] += 1
+        elif plan.family is None and plan.entity_id is None:
+            metrics["text_unmatched"] += 1
+        if plan.family is not None or plan.entity_id is not None:
+            metrics["pages_partial"] += pages
+        else:
+            metrics["pages_wasted"] += pages
+            reasons = metrics["waste_reasons"]
+            reasons[reason] = reasons.get(reason, 0) + pages
+        failures = metrics["failures"]
+        if len(failures) < _MAX_FAILURE_EVIDENCE:
+            entry = {
+                "document_id": getattr(document, "id", None),
+                "url": getattr(document, "url", None),
+                "pages": pages,
+                "text_chars": text_chars,
+                "reason": reason,
+            }
+            if text_chars:
+                entry["head"] = " ".join(sample.split())[:160]
+            failures.append(entry)
 
     @staticmethod
     def _record(plan: DocumentPlan, metrics: dict[str, Any]) -> None:

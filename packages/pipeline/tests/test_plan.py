@@ -370,7 +370,7 @@ def test_admin_fee_order_planner_abstains_without_a_family() -> None:
     assert plan.family is None
     assert plan.family_source == "none"
     assert plan.state == "abstained"
-    assert plan.abstain_reason == "family_undetected"
+    assert plan.abstain_reason == "family_undetected_text"
 
 
 def test_fee_fixture_still_detects_fee_structure() -> None:

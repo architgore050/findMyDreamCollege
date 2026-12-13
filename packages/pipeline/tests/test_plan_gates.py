@@ -430,7 +430,7 @@ def test_relevance_gate_does_not_override_an_undetected_family() -> None:
         _document(), text_sample=BOARD_OF_STUDIES, phase="b"
     )
 
-    assert plan.abstain_reason == "family_undetected"
+    assert plan.abstain_reason == "family_undetected_text"
 
 
 #: Filler that carries no programme vocabulary, longer than the 4,000-char

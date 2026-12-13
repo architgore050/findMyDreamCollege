@@ -69,6 +69,11 @@ PERSISTED_PLAN_STATES = {"defer_for_text": "planned"}
 #: Reasons are stable codes, never prose: the run ledger and review queue filter them.
 ABSTAIN_CODES = (
     "family_undetected",
+    # Phase B read the acquired text and no family matched: the reason names
+    # the evidence that was actually consumed.
+    "family_undetected_text",
+    # Phase B acquired pages but there was no readable (born-digital) text.
+    "family_undetected_no_text",
     "ambiguous_family",
     "institution_scope_document",
     "multi_programme_document",
@@ -342,6 +347,14 @@ class DocumentPlanner:
             content_type=getattr(document, "content_type", None),
         )
         signals["phase"] = resolved_phase
+        if resolved_phase == "b" and family is None and family_reason == "family_undetected":
+            # The bare code cannot tell "there was no text to read" from "the
+            # text was read and named nothing". Both are recorded honestly:
+            # the first is an acquisition gap (OCR may still help), the second
+            # is a rule-coverage gap.
+            family_reason = (
+                "family_undetected_text" if (sample or "").strip() else "family_undetected_no_text"
+            )
 
         if relevance_sample and family is not None and self.thresholds.relevance.enabled:
             # Optional MLT-relevance gate: a real document that is not about an

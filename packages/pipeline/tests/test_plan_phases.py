@@ -17,7 +17,7 @@ from types import SimpleNamespace
 
 from test_orchestrate_support import MemoryDocuments
 
-from fmd.db.repositories import DocumentUpsert
+from fmd.db.repositories import DocumentRecord, DocumentUpsert
 from fmd.er import EntityCandidate, ERConfig
 from fmd.orchestrate.ledger import RunSummary, utcnow
 from fmd.orchestrate.plan import PlanStage
@@ -201,7 +201,8 @@ def test_admin_fee_cover_abstains_without_buying_text() -> None:
     phase_b = planner.plan(document, text_sample=ADMIN_FEE_COVER, phase="b")
     assert phase_b.family is None
     assert phase_b.state == "abstained"
-    assert phase_b.abstain_reason == "family_undetected"
+    # The reason names the evidence that was read: text was present and silent.
+    assert phase_b.abstain_reason == "family_undetected_text"
 
 
 def test_noise_text_abstains_without_buying_any_pages() -> None:
@@ -359,7 +360,109 @@ def test_run_summary_reports_resolution_and_wasted_acquisition_cost() -> None:
     assert summary.counts["plan.phase_b.resolved_family"] == 1
     assert summary.counts["plan.phase_b.pages_acquired"] == 8
     assert summary.counts["plan.phase_b.pages_wasted"] == 4
-    assert summary.metadata["phase_b"]["abstain_reasons"] == {"family_undetected": 1}
+    assert summary.counts["plan.phase_b.pages_extractable"] == 4
+    assert summary.counts["plan.phase_b.pages_partial"] == 0
+    assert summary.counts["plan.phase_b.wasted.family_undetected_text"] == 4
+    assert summary.metadata["phase_b"]["abstain_reasons"] == {"family_undetected_text": 1}
+
+
+def _defer_document(documents: MemoryDocuments, url: str) -> DocumentRecord:
+    return documents.upsert(
+        DocumentUpsert(
+            url=url,
+            domain="example.ac.in",
+            plan_state="planned",
+            plan_reason=DEFER_CODE,
+        )
+    )
+
+
+def test_phase_b_records_no_text_evidence_instead_of_silent_waste() -> None:
+    """Pages fetched but unreadable are a named outcome, never a silent loss."""
+    planner = _planner([EntityCandidate(entity_id=7, canonical_name=ENTITY_NAME)])
+    documents = MemoryDocuments()
+    row = _defer_document(documents, "https://example.ac.in/uploads/blank-scan.pdf")
+    snapshots = _Snapshots([_Snapshot(id=1, document_id=row.id, sha256="e" * 64)])
+    store = _Store({"e" * 64: b""})
+
+    def acquire(data, *, content_type=None, policy=None):
+        return SimpleNamespace(text="", page_map=[object()] * 2)
+
+    stage = PlanStage(
+        planner=planner,
+        documents=documents,
+        snapshots=snapshots,
+        store=store,
+        acquire=acquire,
+        text_sample_chars=4000,
+    )
+    summary = RunSummary(run_id="no-text", stage="extract", started_at=utcnow())
+    stage.run(summary=summary)
+
+    stored = documents.get(row.id)
+    assert stored is not None
+    assert stored.plan_state == "abstained"
+    assert stored.plan_reason == "family_undetected_no_text"
+    assert summary.counts["plan.phase_b.pages_acquired"] == 2
+    assert summary.counts["plan.phase_b.no_text"] == 1
+    assert summary.counts["plan.phase_b.pages_wasted"] == 2
+    assert summary.counts["plan.phase_b.wasted.family_undetected_no_text"] == 2
+    evidence = summary.metadata["phase_b"]["failures"]
+    assert evidence == [
+        {
+            "document_id": row.id,
+            "url": row.url,
+            "pages": 2,
+            "text_chars": 0,
+            "reason": "family_undetected_no_text",
+        }
+    ]
+
+
+def test_phase_b_records_why_read_text_still_abstained() -> None:
+    planner = _planner([EntityCandidate(entity_id=7, canonical_name=ENTITY_NAME)])
+    documents = MemoryDocuments()
+    row = _defer_document(documents, "https://example.ac.in/uploads/office-order-99.pdf")
+    snapshots = _Snapshots([_Snapshot(id=1, document_id=row.id, sha256="f" * 64)])
+    store = _Store({"f" * 64: NOISE_TEXT.encode()})
+    stage, _ = _stage(planner, documents, snapshots, store, pages=3)
+
+    summary = RunSummary(run_id="text", stage="extract", started_at=utcnow())
+    stage.run(summary=summary)
+
+    stored = documents.get(row.id)
+    assert stored is not None
+    assert stored.plan_reason == "family_undetected_text"
+    assert summary.counts["plan.phase_b.text_unmatched"] == 1
+    assert summary.counts["plan.phase_b.pages_wasted"] == 3
+    entry = summary.metadata["phase_b"]["failures"][0]
+    assert entry["text_chars"] > 0
+    assert entry["reason"] == "family_undetected_text"
+    assert entry["head"]
+
+
+def test_phase_b_counts_pages_that_resolved_a_family_as_partial_not_wasted() -> None:
+    """A family without an entity is progress; only nothing-resolved is waste."""
+    planner = _planner([])  # no entity universe: the family resolves alone
+    documents = MemoryDocuments()
+    row = _defer_document(documents, "https://example.ac.in/uploads/fee-order-2030.pdf")
+    snapshots = _Snapshots([_Snapshot(id=1, document_id=row.id, sha256="a" * 64)])
+    store = _Store({"a" * 64: FEE_TEXT.encode()})
+    stage, _ = _stage(planner, documents, snapshots, store, pages=5)
+
+    summary = RunSummary(run_id="partial", stage="extract", started_at=utcnow())
+    stage.run(summary=summary)
+
+    stored = documents.get(row.id)
+    assert stored is not None
+    assert stored.extraction_family == "fee_structure"
+    assert stored.entity_id is None
+    # No candidate universe at all: the entity question is unresolved, not
+    # undetected, and the reason says which one.
+    assert stored.plan_reason == "entity_unresolved"
+    assert summary.counts["plan.phase_b.pages_partial"] == 5
+    assert summary.counts["plan.phase_b.pages_wasted"] == 0
+    assert summary.counts["plan.phase_b.resolved_family"] == 1
 
 
 def test_plan_payload_exposes_the_deferred_state() -> None:
@@ -459,7 +562,7 @@ def test_negative_corpus_abstains_at_both_phases() -> None:
         assert phase_a.family is None, fixture
         assert phase_a.state in ("abstained", "defer_for_text"), fixture
         assert phase_b.family is None and phase_b.state == "abstained", fixture
-        assert phase_b.abstain_reason == "family_undetected", fixture
+        assert phase_b.abstain_reason == "family_undetected_text", fixture
 
 
 def test_structure_hint_resolves_when_the_text_layer_is_silent() -> None:

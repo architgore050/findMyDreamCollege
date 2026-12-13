@@ -201,7 +201,7 @@ def test_negative_corpus_stays_family_undetected(fixture: str, url: str) -> None
 
     assert plan.family is None
     assert plan.state == "abstained"
-    assert plan.abstain_reason == "family_undetected"
+    assert plan.abstain_reason == "family_undetected_text"
     assert plan.extractable is False
 
 
@@ -294,7 +294,7 @@ def test_two_structure_hints_are_a_refusal_not_a_guess() -> None:
 
     assert plan.family is None
     assert plan.state == "abstained"
-    assert plan.abstain_reason == "family_undetected"
+    assert plan.abstain_reason == "family_undetected_text"
     assert len(plan.signals["structure_hints"]) == 2
     assert plan.signals["structure_hints_ambiguous"] == 1
 

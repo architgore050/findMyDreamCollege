@@ -235,6 +235,57 @@ def test_structured_url_pattern_marks_a_mislabelled_xhr() -> None:
     )
 
 
+def test_regulator_corpus_is_inventory_except_recognition_and_curriculum(registry) -> None:
+    """NCAHP publishes reference material next to its recognition evidence.
+
+    Regulations, council letters, press releases and adjudication notices are
+    not institution evidence: they must be inventory (not_applicable), never
+    acquired and then abstained on as ``family_undetected``. Recognition orders
+    and the draft curricula stay evidence.
+    """
+    source = registry.sources.by_id("ncahp")
+    cases = {
+        "https://ncahp.abdm.gov.in/Resources/ImpLetters/PUBLIC NOTICE_Ext of last date of "
+        "Admission.pdf": "inventory",
+        "https://ncahp.abdm.gov.in/DraftRegulations/Draft Provisional Registration "
+        "Regulations 2026.pdf": "inventory",
+        "https://ncahp.abdm.gov.in/Regulations/ABandCACRegulations2026.pdf": "inventory",
+        "https://ncahp.abdm.gov.in/statecouncil/LetterSAHC/LETTER21-10-26.pdf": "inventory",
+        "https://ncahp.abdm.gov.in/publicnotices/Adjudicating Authorities and Appellate "
+        "Authorities 58A Act.pdf": "inventory",
+        "https://ncahp.abdm.gov.in/PressRelease/PressRelease06Oct2026.pdf": "inventory",
+        "https://ncahp.abdm.gov.in/DraftCurriculum/BScPrTDraftCurriculum.pdf": "evidence",
+        "https://ncahp.abdm.gov.in/ahp/Recognition/Rural-Allied-Healthcare-Institute.pdf": (
+            "evidence"
+        ),
+    }
+    for url, expected in cases.items():
+        assert role_for(url=url, content_type="application/pdf", source=source) == expected, url
+
+
+def test_regulator_reference_document_is_not_applicable_not_abstained(registry) -> None:
+    source = registry.sources.by_id("ncahp")
+    url = "https://ncahp.abdm.gov.in/Regulations/ABandCACRegulations2026.pdf"
+    role = role_for(url=url, content_type="application/pdf", source=source)
+    plan = DocumentPlanner().plan(
+        _Doc(url), source=source, role=role, text_sample="NCAHP regulations"
+    )
+    assert plan.state == "not_applicable"
+    assert plan.abstain_reason is None
+
+
+def test_draft_curriculum_pdf_maps_to_the_curriculum_family(registry) -> None:
+    source = registry.sources.by_id("ncahp")
+    url = "https://ncahp.abdm.gov.in/DraftCurriculum/BScPrTDraftCurriculum.pdf"
+    text = (
+        "National Commission for Allied and Healthcare Professions\n"
+        "Competency Based Curriculum\nSemester 1\nCourse Code: XYZ\nCredit: 4\n"
+    )
+    plan = DocumentPlanner().plan(_Doc(url), source=source, text_sample=text, phase="b")
+    assert plan.family == "curriculum"
+    assert plan.abstain_reason in ("entity_undetected", "entity_unresolved")
+
+
 # --------------------------------------------------------------- planner role
 
 

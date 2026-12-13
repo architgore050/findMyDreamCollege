@@ -2601,6 +2601,29 @@ falls, `plan.family.accreditation` and the prospectus-resolved
 (staff/tender/news/convocation/schedule) stays in `plan.reason.family_undetected`
 by design — those documents are not evidence.
 
+### Phase B accounting (2026-12-14)
+
+A Phase B read used to end in a bare `family_undetected` whatever it had
+learned, and every page of a non-extractable document was charged as "wasted"
+without a reason. The reason now names the evidence actually consumed:
+
+* `family_undetected_text` — text was read and no family matched (a rule
+  coverage gap; extend the vocabulary or the shape hints);
+* `family_undetected_no_text` — pages were fetched but there was no
+  born-digital text layer (an acquisition gap; OCR may still help).
+
+`plan.phase_b` metadata now carries `pages_extractable`, `pages_partial`
+(family or entity resolved), `pages_wasted` with `waste_reasons`, `no_text`,
+`text_unmatched`, and a bounded `failures` list with the per-document reason,
+page count and a text-evidence head. A document that resolved a family is
+partial progress, never silent waste.
+
+### Crawl budget spread (2026-12-14)
+
+`--limit` is now max-min fair-shared across the sources that offered refs
+(`allocate_source_budget`, floor `crawl.plan_min_share` in `sources.yaml`)
+instead of being consumed in source order (see doc 21 §9).
+
 ### Tests (all offline; DB tests need a live `DATABASE_URL`)
 
 `tests/test_plan.py` (channels, veto, determinism corpus-wide, ambiguity),

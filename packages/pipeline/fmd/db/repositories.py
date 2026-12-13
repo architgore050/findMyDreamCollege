@@ -30,7 +30,8 @@ from fmd.identifiers import compact_aishe_code
 _PLANNER_SHAPED_REASON = (
     "(plan_reason IS NULL OR plan_reason LIKE '%%|plan_v%%' "
     "OR plan_reason LIKE 'plan_v%%' "
-    "OR plan_reason IN ('family_undetected', 'ambiguous_family', "
+    "OR plan_reason IN ('family_undetected', 'family_undetected_text', "
+    "'family_undetected_no_text', 'ambiguous_family', "
     "'entity_undetected', 'entity_unresolved', 'entity_ambiguous') "
     "OR plan_reason LIKE 'unsupported_family:%%')"
 )
@@ -468,7 +469,8 @@ RetrySubjectKind = Literal["document", "snapshot"]
 _PLANNER_SHAPED_REASON_SQL = (
     "plan_reason IS NULL OR plan_reason LIKE '%%|plan_v%%' "
     "OR plan_reason LIKE 'plan_v%%' "
-    "OR plan_reason IN ('family_undetected', 'ambiguous_family', "
+    "OR plan_reason IN ('family_undetected', 'family_undetected_text', "
+    "'family_undetected_no_text', 'ambiguous_family', "
     "'entity_undetected', 'entity_unresolved', 'entity_ambiguous', "
     "'not_mlt_relevant') "
     "OR plan_reason LIKE 'unsupported_family:%%' "
