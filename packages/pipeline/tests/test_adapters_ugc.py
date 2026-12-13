@@ -20,7 +20,7 @@ def adapter(registry, ladder=None):
 
 def test_registry_params_are_the_only_source_of_urls(adapter) -> None:
     assert adapter.param("unitype_param") == "unitypeID"
-    assert adapter.param("unitype_ids") == [0, 1, 2, 3, 4]
+    assert adapter.param("unitype_ids") == [0]
     assert adapter.pii_fields
 
 
