@@ -30,11 +30,14 @@
 # `min_independent_signals` distinct matched tokens: one keyword is a
 # coincidence, the same word through two channels is still one signal.
 
-version: "3"
+version: "4"
 
 phase_a:
   # Minimum winning score for a family to be accepted from URL/anchor alone.
-  min_score: 0.45
+  # 0.50 is the smallest two-signal score (text 0.30 + recurring 0.20) and sits
+  # strictly above the strongest single channel (anchor 0.45): one anchor
+  # keyword alone is a coincidence, so it defers for text instead of deciding.
+  min_score: 0.50
   # Minimum separation from the runner-up; a thinner lead defers for text.
   margin: 0.10
   # Below this score the document is obvious noise: abstain, acquire nothing.
@@ -46,8 +49,10 @@ phase_b:
   # Bounded sample: Phase B reads the cover page, never the whole PDF.
   text_sample_chars: 4000
   max_headings: 8
-  # Same acceptance rule as Phase A, applied to the text signals.
-  min_score: 0.45
+  # Same acceptance rule as Phase A, applied to the text signals. Phase B also
+  # enforces min_independent_signals, whose smallest reachable score is 0.50,
+  # so this floor is the same "two signals, not one" rule.
+  min_score: 0.50
   margin: 0.10
   # Distinct matched tokens a family needs before it is declared. The same
   # token seen through two channels (URL + cover) counts once.

@@ -37,7 +37,10 @@ sources:
     params:
       api_endpoint: https://www.ugc.gov.in/universitydetails/Getuniversity_details
       unitype_param: unitypeID
-      unitype_ids: [0, 1, 2, 3, 4]
+      # 0 is the union of 1..4 (verified 1,304 rows; the parts partition it).
+      # Fetching the union AND its parts double-ingested every university and
+      # spent four extra fetches for no new row (ugc.py emits one ref per id).
+      unitype_ids: [0]
       # Role policy (migration 0004): the XHR is an inventory payload, an HTML
       # shell is a navigation page, and a PDF is evidence. The URL itself marks
       # the JSON payload even when a proxy mislabels the content type.
@@ -373,7 +376,12 @@ sources:
     cadence_days: 365
     trust: high
     adapter: ugc_pdf
-    enabled: true
+    # No `ugc_pdf` adapter exists in this build (fmd/orchestrate/adapters.py
+    # ADAPTER_CLASSES has no entry), and an enabled source with no adapter
+    # marks the whole crawl run failed (orchestrate/crawl.py summary.fail).
+    # Re-enable with a real listing URL once the adapter is implemented.
+    enabled: false
+    verify_first: true
 
   # ---------- clinical infrastructure (training-quality proxy) ----------
   # NABL is NOT a source: robots.txt is `Disallow: /` (spec §4.4.1). It is
@@ -732,7 +740,12 @@ sources:
     cadence_days: 30
     trust: high
     adapter: financing
-    enabled: true
+    # No `financing` adapter exists in this build (fmd/orchestrate/adapters.py
+    # ADAPTER_CLASSES has no entry), and an enabled source with no adapter
+    # marks the whole crawl run failed (orchestrate/crawl.py summary.fail).
+    # The host is also unreachable, so funding stays UNKNOWN either way.
+    # Re-enable when the adapter exists and the host answers.
+    enabled: false
     abstain: true
     expect_blocked: true
     notes: >-
@@ -748,7 +761,8 @@ sources:
     cadence_days: 30
     trust: high
     adapter: financing
-    enabled: true
+    # Same missing adapter and unreachable host as vidya_lakshmi.
+    enabled: false
     abstain: true
     expect_blocked: true
     notes: >-
@@ -763,7 +777,8 @@ sources:
     cadence_days: 30
     trust: high
     adapter: financing
-    enabled: true
+    # Same missing adapter as vidya_lakshmi; the host is WAF-blocked.
+    enabled: false
     abstain: true
     expect_blocked: true
     notes: >-
@@ -779,7 +794,12 @@ sources:
     cadence_days: 1
     trust: low
     adapter: searxng
-    enabled: true
+    # Discovery-only backend: the crawl stage builds a crawl adapter for every
+    # enabled source and there is none for searxng, which fails the run
+    # (orchestrate/crawl.py summary.fail). The client is constructed directly
+    # by the discovery code (gapfill/build.py reads this entry by id and never
+    # checks `enabled`). Re-enable once the crawl stage filters discovery kinds.
+    enabled: false
     params:
       # `{placeholder}` values are supplied at runtime; leads only, never evidence.
       query_templates:
@@ -799,7 +819,10 @@ sources:
     cadence_days: 30
     trust: low
     adapter: common_crawl
-    enabled: true
+    # Discovery-only backend with no crawl adapter (same reason as searxng).
+    # No code consumes this entry today; keep it as the declared Common Crawl
+    # vocabulary and re-enable when a discovery stage calls it.
+    enabled: false
     params:
       index_glob: https://data.commoncrawl.org/cc-index/table/cc-main/warc/crawl=*/subset=warc/*.parquet
       # Bare eTLDs, no leading dot. The sweep is bounded to the enabled country.
@@ -1035,8 +1058,17 @@ sources:
       # domain whose queue is full of institution reports still fetches at
       # least one placement and one curriculum document when it links them.
       evidence_min_slots:
+        # One guaranteed slot per programme-scoped core type. The reserve is
+        # half of max_documents_per_domain (5 of 10), so five entries fill it
+        # exactly. seat_matrix and fee_structure were missing even though they
+        # are the programme-level evidence (existence/intake and cost); a
+        # NAAC-directory or UGC-letter mirror (weight 55/45) could take every
+        # reserved slot ahead of them (measured 2026-11: seat 1, fee 0).
+        # placement_records is covered by placement (records outrank a policy
+        # note inside the family by weight 45 > 30).
+        seat_matrix: 1
+        fee_structure: 1
         placement: 1
-        placement_records: 1
         curriculum: 1
         naac_certificate: 1
       # PDF-first budget reserve (W1 2026-11-18): this share of
@@ -1072,7 +1104,11 @@ sources:
         drain_reserve_share: 0.5
         type_weights:
           central: 40
-          deemed: 30
+          # The entity's institution_type is the UGC uni_type verbatim
+          # ("Deemed to be Universities"), case-folded before lookup; a bare
+          # `deemed` key never matched (ingest/targeting.py:106-110), so 155
+          # deemed domains silently got no type bonus.
+          deemed to be universities: 30
           state: 20
           private: 5
       # Dedupe policy: text fingerprint, computed over *extracted document

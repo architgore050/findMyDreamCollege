@@ -19,7 +19,7 @@ def test_ugc_registry_matches_the_verified_json_xhr(registry) -> None:
     assert source.seeds == []
     assert source.params.api_endpoint.endswith("/Getuniversity_details")
     assert source.params.unitype_param == "unitypeID"
-    assert source.params.unitype_ids == [0, 1, 2, 3, 4]
+    assert source.params.unitype_ids == [0]
     assert "uni_name" in source.params.field_whitelist
     assert "AIshe_code" in source.params.field_whitelist
     assert {"user_password", "user_username", "Nodal_Mob"} <= set(source.pii_fields)
@@ -64,11 +64,40 @@ def test_pay_anchor_is_level_4_and_scanned(registry) -> None:
     assert source.format == "pdf_scan"
 
 
-def test_financing_sources_abstain(registry) -> None:
+def test_financing_sources_are_disabled_until_the_adapter_exists(registry) -> None:
     for source_id in ("vidya_lakshmi", "csis_subsidy", "pm_vidyalaxmi"):
         source = registry.sources.by_id(source_id)
+        # The abstain contract stays declared: attempt once, then abstain.
         assert source.abstain is True
-        assert source.enabled is True  # attempt once, then abstain
+        # But no `financing` adapter exists in this build, and an enabled
+        # source with no adapter marks the whole crawl run failed.
+        assert source.enabled is False
+
+
+def test_every_enabled_source_has_a_crawl_adapter(registry) -> None:
+    """`enabled: true` must mean the crawl stage can actually build it.
+
+    The crawl stage iterates every enabled source and records a source error
+    (failing the run) when its adapter cannot be built; discovery-only entries
+    are consumed directly by discovery code and must stay out of that loop.
+    """
+    from fmd.orchestrate.adapters import implemented_adapters
+
+    for source in registry.sources.enabled:
+        assert source.adapter in implemented_adapters(), (
+            f"{source.id} is enabled but adapter {source.adapter!r} has no "
+            "implementation; disable it until the adapter exists"
+        )
+
+
+def test_targeting_type_weights_match_the_stored_institution_types(registry) -> None:
+    from fmd.discover.base import params_from_source
+
+    params = params_from_source(registry.sources.by_id("institution_sites"))
+    weights = params["targeting"]["type_weights"]
+    # The lookup key is the UGC uni_type verbatim, case-folded
+    # (ingest/targeting.py priority_for). A near-miss key silently never matches.
+    assert set(weights) == {"central", "deemed to be universities", "state", "private"}
 
 
 def test_nirf_notes_record_the_ua_gate(registry) -> None:

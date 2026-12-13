@@ -31,7 +31,7 @@ exams:
     scope: national
     country: IN
     provider: NTA
-    used_for_mlt: false
+    used_for_mlt: partial
     notes: Not the national route for BSc MLT. Some states (e.g. Rajasthan) use NEET scores for paramedical UG. Re-verify per state per cycle.
     requires_travel: true
     remote_options: false
