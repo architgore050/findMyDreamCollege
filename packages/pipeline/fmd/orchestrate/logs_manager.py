@@ -468,6 +468,80 @@ def _aggregate_flags(summaries: dict[str, dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+# ------------------------------------------------------- rejected claim records
+
+
+def _aggregate_rejections(summaries: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Every rejected claim, by reason and field, with its model output.
+
+    A rejection is a question, not a success: the record keeps the field, the
+    attempted quote, the reason and detail so a dropped claim can be traced to
+    the source or to the pipeline. Older summaries carry only ``reasons``
+    strings; those are counted with no per-field record (never dropped).
+    """
+    by_reason: dict[str, int] = {}
+    by_field: dict[str, int] = {}
+    records: list[dict[str, Any]] = []
+    stages: set[str] = set()
+    for stage_name in ("extract", "extract_batched"):
+        extract = summaries.get(stage_name)
+        if not extract:
+            continue
+        stages.add(stage_name)
+        for outcome in extract.get("outcomes") or []:
+            if not isinstance(outcome, dict):
+                continue
+            if outcome.get("outcome") != "extracted":
+                # T3/abstained/skipped outcomes carry their own reasons; only
+                # rejected claims of an extracted document are claim rejections.
+                continue
+            rejections = outcome.get("rejections")
+            if isinstance(rejections, list):
+                for item in rejections:
+                    if not isinstance(item, dict):
+                        continue
+                    reason = str(item.get("reason") or "unknown")
+                    field_name = item.get("field")
+                    by_reason[reason] = by_reason.get(reason, 0) + 1
+                    if isinstance(field_name, str):
+                        by_field[field_name] = by_field.get(field_name, 0) + 1
+                    records.append(
+                        {
+                            "stage": stage_name,
+                            "snapshot_id": outcome.get("snapshot_id"),
+                            "document_id": outcome.get("document_id"),
+                            "extraction_id": outcome.get("extraction_id"),
+                            "field": field_name,
+                            "predicate": item.get("predicate"),
+                            "reason": reason,
+                            "detail": item.get("detail"),
+                            "input_quote": item.get("quote"),
+                            "guard": item.get("guard"),
+                            "model_output": item.get("model_output"),
+                        }
+                    )
+                continue
+            for reason in outcome.get("reasons") or []:
+                by_reason[str(reason)] = by_reason.get(str(reason), 0) + 1
+                records.append(
+                    {
+                        "stage": stage_name,
+                        "snapshot_id": outcome.get("snapshot_id"),
+                        "document_id": outcome.get("document_id"),
+                        "extraction_id": outcome.get("extraction_id"),
+                        "reason": str(reason),
+                        "model_output": None,
+                    }
+                )
+    return {
+        "count": sum(by_reason.values()),
+        "by_reason": dict(sorted(by_reason.items())),
+        "by_field": dict(sorted(by_field.items())),
+        "stages": sorted(stages),
+        "records": records,
+    }
+
+
 # ----------------------------------------------------------------- per-tier etc.
 
 
@@ -1119,6 +1193,7 @@ def _build_incidents(
     unknown: dict[str, Any],
     failures: dict[str, Any],
     flags: dict[str, Any] | None = None,
+    rejections: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """One incident record per negative event, with a log slice + artifact refs."""
     incidents: list[dict[str, Any]] = []
@@ -1221,6 +1296,40 @@ def _build_incidents(
                 else None
             ),
         )
+    for record in (rejections or {}).get("records") or []:
+        stage = str(record.get("stage") or "extract")
+        extraction_id = record.get("extraction_id")
+        add(
+            "rejected_claim",
+            stage=stage,
+            reason=str(record.get("reason") or "unknown"),
+            parts=[
+                record.get("snapshot_id"),
+                record.get("document_id"),
+                record.get("field"),
+                record.get("reason"),
+            ],
+            extra={
+                "snapshot_id": record.get("snapshot_id"),
+                "document_id": record.get("document_id"),
+                "extraction_id": extraction_id,
+                "field": record.get("field"),
+                "predicate": record.get("predicate"),
+                "input_quote": record.get("input_quote"),
+                "detail": record.get("detail"),
+                "guard": record.get("guard"),
+                "model_output": record.get("model_output"),
+            },
+            artifact_refs=(
+                {
+                    "extraction_structure_ref": (
+                        f"extractions/{extraction_id}/structure_json.rejections"
+                    )
+                }
+                if extraction_id is not None
+                else None
+            ),
+        )
     for summary_stage, summary in summaries.items():
         for failure in summary.get("failures") or []:
             if not isinstance(failure, dict):
@@ -1293,12 +1402,15 @@ def compute_run_stats(
     t3 = _aggregate_t3(summaries)
     unknown = _aggregate_unknown(summaries)
     flags = _aggregate_flags(summaries)
+    rejections = _aggregate_rejections(summaries)
     failures = _aggregate_failures(summaries, events)
     pages = _aggregate_pages(summaries)
     tiers = _aggregate_tiers(summaries)
     vram_peak = _vram_peak(events)
     crawl_insights = _crawl_insights(summaries)
-    incidents = _build_incidents(run_id, root, summaries, not_cached, t3, unknown, failures, flags)
+    incidents = _build_incidents(
+        run_id, root, summaries, not_cached, t3, unknown, failures, flags, rejections
+    )
     context_failures = _aggregate_context_failures(
         _per_document_records(
             summaries,
@@ -1312,6 +1424,7 @@ def compute_run_stats(
         "t3": t3["count"] > 0,
         "unknown": bool(unknown.get("count")),
         "abstain_flags": flags["count"] > 0,
+        "rejected_claims": rejections["count"] > 0,
         "failure": failures["count"] > 0,
     }
 
@@ -1322,6 +1435,7 @@ def compute_run_stats(
         "t3": t3,
         "unknown": unknown,
         "abstain_flags": flags,
+        "rejected_claims": rejections,
         "failures": failures,
         "tiers": tiers,
         "pages": pages,

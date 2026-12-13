@@ -203,6 +203,7 @@ class Extractor:
             t1=self.t1,
             allow_convert=self.allow_convert,
             window_concurrency=self.window_concurrency,
+            predicates=self.predicates,
         )
 
     def run(
@@ -537,6 +538,10 @@ class Extractor:
             entry["unverified"] = len(result.claims)
         if rejected:
             entry["reasons"] = [_rejection_reason(item) for item in result.rejections]
+            # Every rejected claim is a durable incident input: the reason
+            # alone cannot answer source-vs-pipeline, so the field, attempted
+            # quote and the resolver's classification travel with it.
+            entry["rejections"] = _rejection_records(result.rejections, result.outcomes)
         # Complete pass ⇒ settled; failed/uncovered windows ⇒ scheduled
         # retry (and a park once the bounded budget is spent).
         self._settle_extract_retry(snapshot, document, result=result)
@@ -726,6 +731,39 @@ def build_extract_router(
 
 def summarise_rejections(items: Iterable[Rejection]) -> list[str]:
     return [_rejection_reason(item) for item in items]
+
+
+def _rejection_records(items: Iterable[Any], outcomes: Iterable[Any]) -> list[dict[str, Any]]:
+    """Serialise every rejected claim with the model's own output for the field.
+
+    The run summary feeds the logs manager's incident artifacts: a bare reason
+    string cannot answer whether the source or the pipeline produced the
+    rejection, so each record keeps the field, the attempted quote and the
+    resolver's classification beside the reason.
+    """
+    by_field: dict[str, Any] = {}
+    for outcome in outcomes or ():
+        name = getattr(outcome, "field", None)
+        if isinstance(name, str) and name not in by_field:
+            by_field[name] = outcome
+    records: list[dict[str, Any]] = []
+    for item in items:
+        payload = (
+            item.as_dict()
+            if hasattr(item, "as_dict")
+            else {"reason": str(getattr(item, "reason", "rejected"))}
+        )
+        outcome = by_field.get(str(payload.get("field")))
+        if outcome is not None:
+            payload["model_output"] = {
+                "quote": getattr(outcome, "quote", None),
+                "disambiguation": getattr(outcome, "disambiguation", None),
+                "scope": getattr(outcome, "scope", None),
+                "repaired": getattr(outcome, "repaired", None),
+                "window": getattr(outcome, "window", None),
+            }
+        records.append(payload)
+    return records
 
 
 def _chunk_retry_reason(result: Any) -> str | None:

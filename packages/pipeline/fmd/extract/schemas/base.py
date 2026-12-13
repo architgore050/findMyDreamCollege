@@ -120,6 +120,13 @@ class FieldSpec:
     the same at every occurrence of the quote (a document-level period sibling
     such as ``salary_period``): an ambiguous quote is then resolved by the scope
     ladder and recorded as ``value_neutral`` instead of rejected.
+    ``reroute_to`` names the predicate that owns the resolved quote when the
+    predicate registry marks this field's quote as another predicate's scope
+    (an institution accreditation quoted in a programme-recognition slot): the
+    claim is re-attributed, with the source predicate recorded, instead of
+    being rejected downstream. ``records_polarity`` records whether a text span
+    states a yes/no answer on the claim qualifier, so a printed negative
+    accreditation answer stays a value instead of becoming UNKNOWN.
     """
 
     predicate: str
@@ -136,6 +143,8 @@ class FieldSpec:
     quote_requires: str | None = None
     quote_rejects: tuple[str, ...] = ()
     value_neutral: bool = False
+    reroute_to: str | None = None
+    records_polarity: bool = False
 
 
 class FamilyDocument(BaseModel):

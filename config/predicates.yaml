@@ -40,7 +40,12 @@ predicates:
     unit_kind: text
     description: >-
       The institution's printed name as the document states it (a name label,
-      never a count, date or status).
+      never a count, date or status). Any verbatim occurrence of the name is
+      evidence for this field, including one printed in a table row about
+      another topic (an award, a publication): a name label has no per-row
+      scope to confuse. It is wrong only when the window shows the name
+      belongs to a different entity, never because the surrounding row is
+      about something else.
   accreditation.aishe_code:
     unit_kind: text
     description: >-

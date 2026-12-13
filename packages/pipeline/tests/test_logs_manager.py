@@ -136,6 +136,83 @@ def test_unknown_is_none_when_no_outcomes(tmp_path: Path):
     assert stats["findings"]["unknown"] is False
 
 
+def test_rejected_claims_are_aggregated_and_persisted_as_incidents(tmp_path: Path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    summary = {
+        "stage": "extract",
+        "counts": {"extracted": 1, "rejected_claims": 1},
+        "outcomes": [
+            {
+                "snapshot_id": 68,
+                "document_id": 84,
+                "extraction_id": 265,
+                "outcome": "extracted",
+                "claims": 0,
+                "rejected": 1,
+                "reasons": ["unparseable_unit"],
+                "rejections": [
+                    {
+                        "field": "hostel_amount",
+                        "predicate": "fee.hostel",
+                        "reason": "unparseable_unit",
+                        "detail": "money span prints no currency",
+                        "quote": "8500.00",
+                        "guard": None,
+                        "model_output": {"quote": "8500.00", "disambiguation": "none"},
+                    }
+                ],
+            }
+        ],
+    }
+    (raw / "03-extract.stdout.log").write_text(json.dumps(summary) + "\n", encoding="utf-8")
+
+    stats = compute_run_stats(tmp_path)
+
+    rejected = stats["rejected_claims"]
+    assert rejected["count"] == 1
+    assert rejected["by_reason"] == {"unparseable_unit": 1}
+    assert rejected["by_field"] == {"hostel_amount": 1}
+    assert stats["findings"]["rejected_claims"] is True
+    incident = next(item for item in stats["incidents"] if item["kind"] == "rejected_claim")
+    assert incident["field"] == "hostel_amount"
+    assert incident["extraction_id"] == 265
+    assert incident["input_quote"] == "8500.00"
+    assert incident["model_output"]["quote"] == "8500.00"
+    assert incident["artifact_refs"]["extraction_structure_ref"] == (
+        "extractions/265/structure_json.rejections"
+    )
+
+
+def test_legacy_reason_strings_are_still_counted(tmp_path: Path):
+    """A summary written before rejection records existed is never dropped."""
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    summary = {
+        "stage": "extract",
+        "counts": {"extracted": 1},
+        "outcomes": [
+            {
+                "snapshot_id": 1,
+                "document_id": 2,
+                "outcome": "extracted",
+                "rejected": 2,
+                "reasons": ["ambiguous_span", "missing_period"],
+            }
+        ],
+    }
+    (raw / "03-extract.stdout.log").write_text(json.dumps(summary) + "\n", encoding="utf-8")
+
+    stats = compute_run_stats(tmp_path)
+
+    assert stats["rejected_claims"]["count"] == 2
+    assert stats["rejected_claims"]["by_reason"] == {
+        "ambiguous_span": 1,
+        "missing_period": 1,
+    }
+    assert len([i for i in stats["incidents"] if i["kind"] == "rejected_claim"]) == 2
+
+
 # ------------------------------------------------------------------ persist
 
 

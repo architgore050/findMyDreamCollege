@@ -360,3 +360,28 @@ grows by one payload per distinct T0 PDF; entries are content-addressed and
 shared across documents with identical bytes, and a `PARSE_SCHEMA_VERSION` bump
 invalidates them wholesale. The expired-row index is partial, so a frontier
 with no expired rows pays nothing.
+
+## 16. Rejection forensics: incidents, table-row resolution and scope re-routing (2026-12-13)
+
+The fresh run had 0 `ambiguous_span` / 0 `unparseable_unit` / 0 `missing_period`
+left in the summary but still dropped claims, and a dropped claim could not be
+traced to source-or-pipeline because the reason string was all that survived.
+Each ranked cause got a deterministic fix (no provenance weakening, no GPU run):
+
+| ID | Cause | Fix | Where |
+|---|---|---|---|
+| D26.1 | A rejected claim left only a warning + a reason string; the logs manager built incidents from abstain flags only | Every rejection now travels in the run summary (field, predicate, reason, detail, attempted quote, guard, model output: quote/disambiguation/scope/repaired/window) and becomes a `rejected_claim` incident with an `extractions/<id>/structure_json.rejections` artifact ref; `fmd pipeline insights` prints the by-reason/by-field aggregate | `fmd.orchestrate.extract._rejection_records`, `fmd.orchestrate.logs_manager._aggregate_rejections` / `_build_incidents` |
+| D26.2 | A label+value quote the table prints in separate cells ("Hostel Fee" / "8500.00") never matched contiguously, so it was unresolved before `locate_row` could run | A new `table_row` rung composes the quote from exactly one row (ordered token subsequence) and publishes only the row's verbatim value cell, recording the row anchor; a failure keeps the precise reason. Never publishes a non-verbatim quote | `fmd.extract.validate._compose_row_span`, `_row_prints_quote`, `_value_cell_for` |
+| D26.3 | A bare money cell failed even when its row's column header carried the currency: money was excluded from value-cell parsing and the header was only read from acquisition cell links | Money parses from the value cell when it carries a currency or the quote carries none; the column header falls back to the header row's cell at the value column when no per-cell link exists; inline currency words keep supplying the sibling currency | `fmd.extract.validate._value_span_text`, `_header_cell_for`, `_column_header_for` |
+| D26.4 | A bare rate under a `%` column header was rejected as "no percent sign" | The percent unit may come from the column header (printed declaration), still with the number from the span | `fmd.extract.validate._derive` |
+| D26.5 | `accreditation.body` accepted any nearby organisation (NIRF, Parliament, Ministry) | Orphan-body guard: the body is kept only when a grade/status/recognition/validity record resolved beside it or its own quote carries issuing wording | `fmd.extract.validate._cross_guards`, `_ISSUING_WORDING` |
+| D26.6 | Institution-level NAAC/UGC facts quoted in `recognition_status` were lost to the verifier's `reject_patterns` | When the owning institution field has no value, the quote is re-attributed to `accreditation.institution_recognition_status` and `rerouted_from` is recorded on the claim; the registry patterns stay as the duplicate backstop | `fmd.extract.validate._reroute_entries`, `FieldSpec.reroute_to`, `fmd.extract.schemas.accreditation` |
+| D26.7 | `seats.total` received a programme row value when `seats.intake` was null | seat_matrix v9 states that an empty `intake` never promotes a row value to an aggregate | `prompts/seat_matrix/v9.md` |
+| D26.8 | A printed negative accreditation answer ("Does your institute have a valid NAAC Accreditation? NO") became UNKNOWN | The answer is quoted as a value; the claim qualifier records `recognition_polarity` (positive/negative). No score vocabulary has `not_accredited`, so it is recorded on the qualifier, not invented as a value; accreditation v8 tells the model to quote it | `fmd.extract.validate._derive`, `DerivedValue.polarity`, `prompts/accreditation/v8.md` |
+| D26.9 | Claim 259 (`accreditation.institution_name` = "The Apollo University", page 91 of Apollo University's own annual report) was rejected `wrong_field` by the verifier after repair | Investigated: the name is the document entity's own name printed as a host institution in an award table; the verifier judged the row's topic. The predicate description now states that any verbatim occurrence of the name is evidence and a row about another topic is not a wrong field. Code unchanged: the verdict is model-driven | `config/predicates.yaml:accreditation.institution_name` |
+
+Residual risk: the verifier is an LLM, so D26.9 is a description fix, not a
+deterministic guarantee; the claim stays in the review queue when the model
+still disagrees. Table composition depends on acquisition's row geometry (the
+row must be locatable verbatim), and a composed quote is recorded with
+`mode=normalised`, so it carries the standard rewrite confidence penalty.
