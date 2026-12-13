@@ -1038,13 +1038,14 @@ def test_default_run_is_live_and_converts(tmp_path) -> None:
 
 
 def test_extraction_never_reconverts_inline_after_the_window(tmp_path) -> None:
-    """A parse the cache did not store is recorded, never re-converted inline.
+    """A parse the cache did not store is reported, never re-converted inline.
 
     The window has closed and the text model is resident again; an inline
     CUDA conversion there aborts on VRAM (the card keeps <1 GiB for Docling
     with the 26B server up), and shrinking cannot help a single document. So
-    after the window's one conversion, extraction is cache-only:
-    missing_parse_cache + abstained, with no second Docling call.
+    after the window's one conversion, extraction is cache-only: the document
+    is recorded ``not_extractable`` with the cache's exact refusal reason and
+    its pages, instead of a misleading ``missing_parse_cache`` abstain.
     """
     registry = _registry()
     harness = BatchedHarness(tmp_path, registry, batch_pages=100)
@@ -1060,11 +1061,13 @@ def test_extraction_never_reconverts_inline_after_the_window(tmp_path) -> None:
     # Exactly one conversion: the CUDA window's. The extraction phase invoked
     # no converter while the text model was resident.
     assert harness.t1.calls == ["uncached"]
-    assert summary.counts["missing_parse_cache"] == 1
-    assert summary.counts["abstained"] == 1
+    assert summary.counts.get("missing_parse_cache", 0) == 0
+    assert summary.counts.get("abstained", 0) == 0
+    assert summary.counts["not_extractable:store_refusal"] == 1
+    assert summary.counts["pages_not_extractable"] == 5
     assert summary.counts.get("extracted", 0) == 0
-    abstained = [row for row in summary.outcomes if row.get("outcome") == "abstained"]
-    assert abstained and abstained[0]["reason"] == "missing_parse_cache"
+    rows = [row for row in summary.outcomes if row.get("outcome") == "not_extractable"]
+    assert rows and rows[0]["reason"] == "store_refusal" and rows[0]["pages"] == 5
 
 
 def test_from_cache_uncached_records_missing_parse_no_docling(tmp_path) -> None:
@@ -1709,3 +1712,65 @@ def test_batched_run_drains_gapfill_requests_with_an_empty_document_queue(
 
     assert queue.consumed and queue.consumed[0][0] == 9
     assert summary.counts["gapfill_requests_consumed"] == 1
+
+
+def test_batched_live_run_drains_gapfill_requests_without_keep_server(
+    tmp_path, monkeypatch
+) -> None:
+    """The live cycle route drains pending requests even without --keep-server.
+
+    The drain is model work: it starts the text server when the last cycle
+    stopped it, and the run-final stop tears it down. One command closes the
+    gap-fill loop instead of leaving the request pending until the next run.
+    """
+    harness = BatchedHarness(tmp_path, _registry())
+    _document, snapshot = harness.add_document("https://college.ac.in/a.pdf", "a", 3)
+    _preacquire(harness)
+    queue = _GapfillQueue([_gapfill_request(snapshot.id)])
+    harness.orchestrator._optional = lambda repo: queue  # type: ignore[method-assign]
+    monkeypatch.setattr(harness.snapshots, "list_extractable", lambda *a, **k: [])
+    assert harness.runner.keep_server is False
+
+    summary = harness.runner.run(limit=5)
+
+    assert queue.consumed and queue.consumed[0][0] == 9
+    assert summary.counts["gapfill_requests_consumed"] == 1
+    assert "start" in harness.controller.events
+    assert "wait_ready" in harness.controller.events
+    assert harness.controller.stopped is True
+
+
+class ReviewT1(PageCountT1):
+    """Fake T1 that produces the human queue (T3/needs_review)."""
+
+    def __call__(self, data: bytes) -> Any:
+        from dataclasses import replace
+
+        return replace(
+            super().__call__(data),
+            tier="T3",
+            needs_review=True,
+            review_reason="ocr_self_check",
+        )
+
+
+def test_needs_review_conversion_is_reported_not_abstained(tmp_path) -> None:
+    """A T3 parse cannot be cached or extracted: say so, count its pages.
+
+    The conversion is not preventable (T3 is only known after the parse), but
+    the cache-only extraction after the window must not pretend it was a
+    missing cache entry: the exact refusal reason and the pages it cost are
+    reported.
+    """
+    harness = BatchedHarness(tmp_path, _registry())
+    harness.add_document("https://college.ac.in/scan.pdf", "scan", 81)
+    harness.runner.t1 = ReviewT1(harness.t1_pages, events=harness.events)
+
+    summary = harness.runner.run(limit=5)
+
+    assert summary.counts.get("missing_parse_cache", 0) == 0
+    assert summary.counts.get("abstained", 0) == 0
+    assert summary.counts["not_extractable:needs_review"] == 1
+    assert summary.counts["pages_not_extractable"] == 81
+    rows = [row for row in summary.outcomes if row.get("outcome") == "not_extractable"]
+    assert rows and rows[0]["tier"] == "T3" and rows[0]["pages"] == 81

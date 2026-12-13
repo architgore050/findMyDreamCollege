@@ -418,7 +418,9 @@ class BatchedRunner:
             gapfill_requests=gapfill_requests,
         )
 
-    def _drain_gapfill_requests(self, summary: RunSummary) -> None:
+    def _drain_gapfill_requests(
+        self, summary: RunSummary, *, controller: Any | None = None
+    ) -> None:
         """Run pending gap-fill re-extractions when there is no document work.
 
         A request targets a snapshot that was already extracted, so it never
@@ -426,12 +428,32 @@ class BatchedRunner:
         extract stage has nothing new would leave the request pending forever.
         Cache-only: the origin document was extracted before, so its parse is
         stored; a missing parse is recorded, never re-converted here.
+
+        ``controller`` (the live-cycle route) brings the text model back when
+        the last cycle stopped it: ``start`` is a no-op on a healthy server and
+        the caller's final stop tears it down again, so ``extract --batched``
+        closes the gap-fill loop with or without ``--keep-server``. The
+        cache-only route passes ``None`` and leaves the server exactly as the
+        operator left it.
         """
+        if self.force:
+            # --force re-extracts everything and never consumes requests.
+            return
         extractor = self._extractor(allow_convert=False)
         requests = extractor.gapfill_requests
         if requests is None or not requests.list_pending(1):
             return
-        extractor.run(summary=summary, selected=[], force=self.force, count_unplanned=False)
+        if controller is not None:
+            try:
+                controller.start()
+                controller.wait_ready(self.poll_timeout_s)
+            except Exception as exc:
+                summary.fail("gapfill_drain", f"server unavailable for drain: {exc}")
+                return
+        try:
+            extractor.run(summary=summary, selected=[], force=self.force, count_unplanned=False)
+        except Exception as exc:  # recorded, never hidden; the run exits non-zero
+            summary.fail("gapfill_drain", f"{type(exc).__name__}: {exc}")
 
     def _extract_pools(self) -> tuple[int, int]:
         """``(document, window)`` extraction pools from models.yaml ``extract``.
@@ -943,12 +965,13 @@ class BatchedRunner:
                         cycle=cycle_index,
                     )
                     break
-            # The server is kept for the rest of the chain: a pending gap-fill
-            # re-extraction can run even when the document queue was empty.
-            # A stopping run leaves them to the next one rather than calling
-            # the LLM with a server it is about to tear down.
-            if self.keep_server and not stop.is_set() and not summary.failed:
-                self._drain_gapfill_requests(summary)
+            # A pending gap-fill re-extraction is real work even when the
+            # document queue was empty. Drain it on every non-interrupted run,
+            # not only when --keep-server left the text model up: the drain
+            # starts the server itself when the last cycle stopped it, and the
+            # final stop below tears it down. One command closes the loop.
+            if not stop.is_set() and not summary.failed:
+                self._drain_gapfill_requests(summary, controller=controller)
         finally:
             restore_signal()
             if self._prefetch_buffer is not None:
@@ -1477,41 +1500,51 @@ class BatchedRunner:
                     cycle.metadata["abort_reason"] = abort
             # The window exited: the manager has restarted the server (or
             # skipped it for an interrupt) and the prefetch hook already ran.
-            # 4) extract exactly the documents that acquired a parse this cycle.
+            # 4) extract exactly the documents whose parse the cache holds.
             #    After a CUDA window the text model is resident again, so that
             #    extraction is CACHE-ONLY: a parse that was not stored (T3/
-            #    needs_review, a stale policy digest, a store refusal) is
-            #    recorded missing_parse_cache + abstained instead of being
-            #    re-converted inline beside the 26B. An inline CUDA conversion
-            #    there is a guaranteed VRAM abort (the card keeps <1 GiB with
-            #    the server up) and shrinking cannot help a single document; a
-            #    cache miss is resolved by the next acquire window. The
-            #    kept-server route is the one exception: the T0 probe proved
-            #    every document converts on CPU and extraction needs the text.
-            #    A cacheable T0 parse was stored by the probe, so this is a
-            #    cache hit; conversion stays allowed so a non-cacheable T0
-            #    parse (review/anomaly) is recorded, not silently dropped.
+            #    needs_review, a stale policy digest, a store refusal) cannot
+            #    be extracted and is reported with its exact reason + pages
+            #    instead of a misleading missing_parse_cache abstain. An inline
+            #    CUDA conversion there is a guaranteed VRAM abort (the card
+            #    keeps <1 GiB with the server up) and shrinking cannot help a
+            #    single document; a cache miss is resolved by the next acquire
+            #    window. The kept-server route is the one exception: the T0
+            #    probe proved every document converts on CPU and extraction
+            #    needs the text. A cacheable T0 parse was stored by the probe,
+            #    so this is a cache hit; conversion stays allowed so a
+            #    non-cacheable T0 parse (review/anomaly) is recorded, not
+            #    silently dropped.
             if acquired and not stop.is_set() and abort is None and vram_short is None:
-                extractor = self._extractor(allow_convert=not open_window)
-                snapshots = [item.snapshot for item in acquired]
-                # The acquire counters were already recorded by the window (or
-                # are normalised below): the extractor must not count the same
-                # parse again. The whole-corpus unplanned tally is counted once
-                # per run, never once per cycle.
-                count_unplanned = not self._corpus_counted
-                try:
-                    extractor.run(
-                        summary=cycle,
-                        selected=snapshots,
-                        force=self.force,
-                        count_acquire=False,
-                        count_unplanned=count_unplanned,
-                        phases=self._slot_phases(acquired, cycle),
-                    )
-                finally:
-                    self._restore_slots(cycle, stop=stop)
-                if count_unplanned:
-                    self._corpus_counted = True
+                # The kept-server route still converts inline, so every acquired
+                # document is usable there; after a window extraction is
+                # cache-only and only a stored parse is extractable.
+                extractable = (
+                    self._extractable_after_acquire(acquired, acquired_pages, cycle)
+                    if open_window
+                    else list(acquired)
+                )
+                if extractable:
+                    extractor = self._extractor(allow_convert=not open_window)
+                    snapshots = [item.snapshot for item in extractable]
+                    # The acquire counters were already recorded by the window (or
+                    # are normalised below): the extractor must not count the same
+                    # parse again. The whole-corpus unplanned tally is counted once
+                    # per run, never once per cycle.
+                    count_unplanned = not self._corpus_counted
+                    try:
+                        extractor.run(
+                            summary=cycle,
+                            selected=snapshots,
+                            force=self.force,
+                            count_acquire=False,
+                            count_unplanned=count_unplanned,
+                            phases=self._slot_phases(extractable, cycle),
+                        )
+                    finally:
+                        self._restore_slots(cycle, stop=stop)
+                    if count_unplanned:
+                        self._corpus_counted = True
         except InsufficientVramError as exc:
             # The window could not open: the card stayed below the converter
             # floor after the bounded wait. Retry smaller, or fail honestly.
@@ -1610,6 +1643,53 @@ class BatchedRunner:
             cycle.metadata["interrupted"] = True
         summary.bump("llm_calls", cycle.counts.get("llm_calls", 0))
         return cycle
+
+    def _extractable_after_acquire(
+        self,
+        acquired: list[WorkItem],
+        acquired_pages: dict[int, int],
+        cycle: RunSummary,
+    ) -> list[WorkItem]:
+        """Acquired documents whose parse the cache actually holds.
+
+        A window-owning cycle is followed by a CACHE-ONLY extraction, so a
+        parse the cache refused (T3/``needs_review``, a store refusal, a stale
+        policy digest) cannot be extracted. Re-running the extractor on it
+        would only record a misleading ``missing_parse_cache`` abstain; the
+        refusal is reported with its exact reason and the pages it cost
+        instead, so the waste is visible in the summary. A document with no
+        acquisition row is kept: absence of a row is not evidence that nothing
+        was stored.
+        """
+        rows = {
+            int(row["snapshot_id"]): row
+            for row in cycle.outcomes
+            if isinstance(row, dict) and row.get("snapshot_id") is not None
+        }
+        extractable: list[WorkItem] = []
+        for item in acquired:
+            snapshot_id = int(item.snapshot.id)
+            row = rows.get(snapshot_id)
+            if row is None or row.get("outcome") == "cache_hit" or row.get("stored"):
+                extractable.append(item)
+                continue
+            not_cached = row.get("not_cached") or {}
+            reason = str(not_cached.get("reason") or row.get("reason") or "not_stored")
+            pages = int(acquired_pages.get(snapshot_id) or row.get("pages") or 0)
+            cycle.bump(f"not_extractable:{reason}")
+            cycle.bump("pages_not_extractable", pages)
+            cycle.outcomes.append(
+                {
+                    "snapshot_id": item.snapshot.id,
+                    "document_id": item.snapshot.document_id,
+                    "url": item.url,
+                    "outcome": "not_extractable",
+                    "reason": reason,
+                    "pages": pages,
+                    "tier": row.get("tier"),
+                }
+            )
+        return extractable
 
     def _emit_line(
         self,

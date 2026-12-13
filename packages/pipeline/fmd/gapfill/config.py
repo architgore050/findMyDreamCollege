@@ -42,6 +42,11 @@ class GapfillBudgets(ConfigModel):
     max_text_chars: int = Field(default=12000, ge=1)
     max_frontier_appends_per_gap: int = Field(default=3, ge=1)
     max_reextract_requests_per_gap: int = Field(default=1, ge=0)
+    #: Durable per-(snapshot, field) bound for re-extraction requests
+    #: (gapfill_requests.attempts, migration 0022). The per-run budget above
+    #: bounds one gap-fill run; this bounds the whole lifecycle so a field that
+    #: keeps abstaining is retried a bounded number of times, then left alone.
+    max_attempts_per_field: int = Field(default=2, ge=1)
     max_extractions_scanned: int = Field(default=2000, ge=1)
 
 

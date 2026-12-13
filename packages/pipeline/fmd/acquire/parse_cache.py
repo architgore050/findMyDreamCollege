@@ -791,6 +791,9 @@ def acquire_document(
     parse) — a stored T2 parse implies these exact bytes are a scan that this
     engine+policy already read completely, so the OCR run is skipped outright;
     a stored T0 parse implies the text layer was already read and accepted.
+    A non-PDF document (text/HTML) uses the same T0 cache: its decode is a
+    complete parse too, so conversion followed by a cache-only extraction no
+    longer throws the work away.
     A miss converts live via the ordinary tier dispatch and stores the result
     in the cache matching the resulting tier when it is complete. With
     ``allow_convert=False`` (``extract --from-cache`` / ``--no-acquire``) a
@@ -799,13 +802,9 @@ def acquire_document(
     Returns ``(doc, provenance)``; ``doc`` is ``None`` only for the
     cache-only miss case.
     """
-    from fmd.extract.pdf import _is_pdf, extract_document
+    from fmd.extract.pdf import extract_document
 
-    if (
-        (cache is None and t2_cache is None and t0_cache is None)
-        or snapshot_sha256 is None
-        or not _is_pdf(data, content_type)
-    ):
+    if (cache is None and t2_cache is None and t0_cache is None) or snapshot_sha256 is None:
         if not allow_convert:
             # extract --from-cache / --no-acquire with nothing behind the run:
             # the document has no cached parse, and it will not be converted.
@@ -819,6 +818,10 @@ def acquire_document(
         miss.info["pages"] = _page_count(doc)
         return doc, miss
 
+    # Lookup runs for every content type, not only PDFs: a text/HTML document's
+    # T0 parse is as complete and replayable as a PDF text layer's, and the
+    # cache-only extraction that follows an acquisition window must be able to
+    # replay it instead of abstaining on work that was just converted.
     doc: ExtractedDoc | None = None
     provenance: CacheHit | CacheMiss
     if cache is not None:

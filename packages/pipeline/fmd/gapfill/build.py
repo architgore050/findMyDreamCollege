@@ -77,10 +77,10 @@ class RequestSink:
     def __init__(self, repo: Any) -> None:
         self.repo = repo
 
-    def create(self, request: ReextractionRequest) -> int:
+    def create(self, request: ReextractionRequest, *, max_attempts: int = 1) -> Any:
         from fmd.db.repositories import GapfillRequestCreate
 
-        record = self.repo.create(
+        return self.repo.create(
             GapfillRequestCreate(
                 gap_id=request.gap_id,
                 snapshot_id=request.snapshot_id,
@@ -92,9 +92,9 @@ class RequestSink:
                 predicate=request.predicate,
                 question=request.question,
                 hint=request.hint,
-            )
+            ),
+            max_attempts=max_attempts,
         )
-        return int(record.id)
 
 
 class FrontierSink:

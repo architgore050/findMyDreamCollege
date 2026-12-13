@@ -4502,10 +4502,17 @@ class GapfillRequestCreate(RowModel):
 class GapfillRequestRecord(GapfillRequestCreate):
     id: int
     status: GapfillRequestStatus = "pending"
+    #: How many times this (snapshot, field) has been queued (migration 0022).
+    attempts: int = 1
     consumed_by_extraction_id: int | None = None
     failure_reason: str | None = None
     created_at: datetime | None = None
     consumed_at: datetime | None = None
+    #: Transient (never a column): True only when the ``create`` call that
+    #: returned this record actually queued it (inserted or re-queued). A
+    #: terminal/exhausted row comes back unchanged with False, so a caller can
+    #: never report a pending request that does not exist.
+    queued_now: bool = False
 
 
 class GapfillRepo:
@@ -4581,42 +4588,71 @@ class GapfillRequestsRepo:
     def __init__(self, database: Database) -> None:
         self.db = database
 
-    def create(self, request: GapfillRequestCreate) -> GapfillRequestRecord:
-        """Insert, or return the existing request for the same (snapshot, field).
+    def create(
+        self, request: GapfillRequestCreate, *, max_attempts: int = 1
+    ) -> GapfillRequestRecord:
+        """Queue a request, bounded per (snapshot, field).
 
-        Idempotent by design: repeated gap-fill runs over the same abstention
-        never multiply work, and a field cannot be re-requested forever.
+        One row per (snapshot, field) ever: repeated gap-fill runs over the
+        same abstention never multiply work. A pending row is returned as-is.
+        A consumed/failed row is re-queued *in place* while
+        ``attempts < max_attempts`` (the registry's per-field bound), so a gap
+        that survives its first focused re-extraction gets one more honest
+        attempt instead of a silent no-op. When the row is exhausted or still
+        pending, it comes back with ``queued_now=False``: the caller reports
+        that nothing was queued, never a phantom request.
         """
+        if max_attempts < 1:
+            raise ValueError(f"max_attempts must be >= 1, got {max_attempts!r}")
+        values = (
+            request.gap_id,
+            request.extraction_id,
+            request.document_id,
+            request.entity_id,
+            request.family,
+            request.field,
+            request.predicate,
+            request.question,
+            request.hint,
+        )
         with self.db.connection() as conn:
             row = conn.execute(
                 """
-                INSERT INTO gapfill_requests
-                    (gap_id, snapshot_id, extraction_id, document_id, entity_id,
-                     family, field, predicate, question, hint)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (snapshot_id, field) DO NOTHING
+                UPDATE gapfill_requests
+                SET gap_id = %s, extraction_id = %s, document_id = %s, entity_id = %s,
+                    family = %s, field = %s, predicate = %s, question = %s, hint = %s,
+                    status = 'pending', attempts = attempts + 1,
+                    consumed_by_extraction_id = NULL, consumed_at = NULL,
+                    failure_reason = NULL
+                WHERE snapshot_id = %s AND field = %s
+                  AND status IN ('consumed', 'failed')
+                  AND attempts < %s
                 RETURNING *
                 """,
-                (
-                    request.gap_id,
-                    request.snapshot_id,
-                    request.extraction_id,
-                    request.document_id,
-                    request.entity_id,
-                    request.family,
-                    request.field,
-                    request.predicate,
-                    request.question,
-                    request.hint,
-                ),
+                (*values, request.snapshot_id, request.field, max_attempts),
             ).fetchone()
+            queued_now = row is not None
+            if row is None:
+                row = conn.execute(
+                    """
+                    INSERT INTO gapfill_requests
+                        (gap_id, snapshot_id, extraction_id, document_id, entity_id,
+                         family, field, predicate, question, hint, attempts)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1)
+                    ON CONFLICT (snapshot_id, field) DO NOTHING
+                    RETURNING *
+                    """,
+                    (request.gap_id, request.snapshot_id, *values[1:]),
+                ).fetchone()
+                queued_now = row is not None
             if row is None:
                 row = conn.execute(
                     "SELECT * FROM gapfill_requests WHERE snapshot_id = %s AND field = %s",
                     (request.snapshot_id, request.field),
                 ).fetchone()
         assert row is not None
-        return GapfillRequestRecord.model_validate(row)
+        record = GapfillRequestRecord.model_validate(row)
+        return record.model_copy(update={"queued_now": queued_now})
 
     def list_pending(self, limit: int) -> list[GapfillRequestRecord]:
         with self.db.connection() as conn:

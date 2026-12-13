@@ -160,6 +160,8 @@ def test_request_queue_is_idempotent_and_settles(pg_database: Any) -> None:
     second = repo.create(_request(**base, field="fee", predicate="fee.tuition"))
 
     assert duplicate.id == first.id
+    assert duplicate.queued_now is False  # already pending: nothing new queued
+    assert first.queued_now is True and first.attempts == 1
     assert second.id != first.id
     assert [row.id for row in repo.list_pending(10)] == [first.id, second.id]
 
@@ -175,6 +177,52 @@ def test_request_queue_is_idempotent_and_settles(pg_database: Any) -> None:
 
     with pytest.raises(DatabaseError):
         repo.consume(first.id, extraction_id)
+
+
+def test_request_is_requeued_only_within_the_attempt_bound(pg_database: Any) -> None:
+    """A settled request is re-queued while attempts remain, then left alone.
+
+    One row per (snapshot, field) stays: the second request reuses the row,
+    bumps ``attempts`` and returns to pending; after the bound it is returned
+    unchanged with ``queued_now=False`` (never reported as pending work).
+    """
+    ids = _seed(pg_database)
+    extraction_id = _extraction(pg_database, ids["snapshot"], grade=None)
+    repo = GapfillRequestsRepo(pg_database)
+    base = {
+        "snapshot_id": ids["snapshot"],
+        "extraction_id": extraction_id,
+        "document_id": ids["document"],
+        "entity_id": ids["entity"],
+    }
+
+    first = repo.create(_request(**base), max_attempts=2)
+    assert first.queued_now is True and first.attempts == 1
+    repo.consume(first.id, extraction_id)
+
+    second = repo.create(
+        _request(**base, gap_id=uuid.uuid4().hex[:16], question="Which grade, again?"),
+        max_attempts=2,
+    )
+    assert second.id == first.id
+    assert second.queued_now is True
+    assert second.status == "pending"
+    assert second.attempts == 2
+    assert second.question == "Which grade, again?"
+    assert second.consumed_by_extraction_id is None
+    assert [row.id for row in repo.list_pending(10)] == [first.id]
+
+    repo.consume(second.id, extraction_id)
+    exhausted = repo.create(_request(**base, gap_id=uuid.uuid4().hex[:16]), max_attempts=2)
+    assert exhausted.id == first.id
+    assert exhausted.queued_now is False
+    assert exhausted.status == "consumed"
+    assert exhausted.attempts == 2
+    assert repo.list_pending(10) == []
+
+    # A settled row can never be settled twice.
+    with pytest.raises(DatabaseError):
+        repo.fail(first.id, "no_extraction")
 
 
 def test_db_context_builds_gaps_with_section_hint(pg_database: Any) -> None:
@@ -213,9 +261,12 @@ def test_production_sinks_persist_a_request_and_a_frontier_url(pg_database: Any)
             predicate="accreditation.naac_grade",
             question="Which grade is printed?",
             hint="page 2",
-        )
+        ),
+        max_attempts=2,
     )
-    stored = GapfillRequestsRepo(pg_database).get(request_id)
+    assert request_id.queued_now is True
+    assert request_id.attempts == 1
+    stored = GapfillRequestsRepo(pg_database).get(request_id.id)
     assert stored is not None and stored.status == "pending"
 
     url = "https://gapfill.ac.in/grade-sheet.pdf"

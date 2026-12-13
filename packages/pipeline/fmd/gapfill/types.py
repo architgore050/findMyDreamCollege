@@ -344,6 +344,12 @@ class GapResult:
     frontier_urls: list[str] = field(default_factory=list)
     reextract: ReextractionRequest | None = None
     request_id: int | None = None
+    #: True only when the sink actually queued the request as pending. False
+    #: means the row was already pending or its bounded attempts are spent:
+    #: the run summary must not count it as queued work.
+    reextract_queued: bool = False
+    request_status: str | None = None
+    request_attempts: int | None = None
     frontier_refs: list[str] = field(default_factory=list)
     #: Wall time the agent spent on this gap (the time budget's audit trail).
     seconds_used: float = 0.0
@@ -363,6 +369,9 @@ class GapResult:
             "frontier_refs": list(self.frontier_refs),
             "reextract": self.reextract.as_dict() if self.reextract else None,
             "request_id": self.request_id,
+            "reextract_queued": self.reextract_queued,
+            "request_status": self.request_status,
+            "request_attempts": self.request_attempts,
             "seconds_used": round(self.seconds_used, 3),
         }
 

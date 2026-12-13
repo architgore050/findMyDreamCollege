@@ -385,3 +385,22 @@ deterministic guarantee; the claim stays in the review queue when the model
 still disagrees. Table composition depends on acquisition's row geometry (the
 row must be locatable verbatim), and a composed quote is recorded with
 `mode=normalised`, so it carries the standard rewrite confidence penalty.
+
+## 17. Gap-fill request lifecycle, live-mode drain and convert-then-abstain (2026-12-13)
+
+Live gap-fill run #3 (after the targeting/PDF fixes worked) exposed three
+defects in the loop that is supposed to close itself:
+
+| ID | Cause | Fix | Where |
+|---|---|---|---|
+| D27.1 | `gapfill_requests` is one row per (snapshot, field) with `ON CONFLICT DO NOTHING`; a second gap-fill run got the already-consumed row back and the stage still reported `reextract_requests: 1` with a request id. No pending work existed | Migration 0022 adds the durable `attempts` count. `create` re-queues a consumed/failed row in place while `attempts < max_attempts_per_field` (gapfill.yaml), resets its settled columns and returns `queued_now`; a pending or exhausted row returns unchanged with `queued_now=False`. The stage counts `reextract_requests` only when queued and reports `reextract_not_queued` otherwise (the outcome keeps request id/status/attempts for traceability) | `db/migrations/0022_gapfill_request_attempts.sql`, `GapfillRequestsRepo.create`, `GapfillStage._apply`, `GapfillSummary` |
+| D27.2 | `fmd extract --batched` without `--keep-server` stopped the text server and never drained pending gap-fill requests: `_drain_gapfill_requests` was gated on `keep_server`. One command could not close the loop | The live cycle route drains on every non-interrupted, non-failed run. The drain starts the server when the last cycle stopped it (`start` is a no-op on a healthy server, `wait_ready` before the LLM call) and the run-final stop tears it down; the cache-only route still leaves the server as the operator left it | `BatchedRunner._run_cycles`, `_drain_gapfill_requests(controller=...)` |
+| D27.3 | Convert-then-abstain: 3/5 documents converted (2 HTML/T0, 1 T3 needs_review, 83 pages) and the cache-only extraction then abstained `missing_parse_cache`. `acquire_document` skipped caching for every non-PDF, and a refused parse was still handed to the extractor | The T0 cache is consulted/stored for every content type (a text/HTML decode is a complete T0 parse), so converted T0 work is replayable. After a window, only acquired documents whose parse the cache holds are extracted; the rest are reported as `not_extractable:<reason>` plus `pages_not_extractable` with their exact cache refusal, never a misleading missing-cache abstain | `acquire_document`, `BatchedRunner._extractable_after_acquire` |
+
+Residual risk: the T0 key is byte-scoped, so the same bytes served with two
+different non-PDF content types share one entry (the difference is only the
+HTML vs plain decode). T3 is only knowable *after* the parse, so its conversion
+cannot be skipped up front: the pages are now reported instead of silently
+lost. The attempt bound is per (snapshot, field); a re-extraction that produces
+a new extraction id still reuses the same row, which is the intended one-row
+lifecycle.

@@ -39,8 +39,19 @@ class GapContextSource(Protocol):
         """URLs of documents already in the store for this institution."""
 
 
+class ReextractionRecord(Protocol):
+    """What a sink returns: the row's identity and whether it is now pending."""
+
+    id: int
+    status: str
+    attempts: int
+    queued_now: bool
+
+
 class ReextractionSink(Protocol):
-    def create(self, request: ReextractionRequest) -> int:  # pragma: no cover - protocol
+    def create(
+        self, request: ReextractionRequest, *, max_attempts: int
+    ) -> ReextractionRecord:  # pragma: no cover - protocol
         ...
 
 
@@ -60,6 +71,9 @@ class GapfillSummary:
     gaps_seen: int = 0
     gaps_processed: int = 0
     reextract_requests: int = 0
+    #: Re-extractions the sink did NOT queue (row pending already, or its
+    #: bounded attempts are spent). Reported separately, never as a request.
+    reextract_not_queued: int = 0
     frontier_appended: int = 0
     stopped: int = 0
     skipped_unavailable: int = 0
@@ -92,6 +106,7 @@ class GapfillSummary:
                 "gaps_seen": self.gaps_seen,
                 "gaps_processed": self.gaps_processed,
                 "reextract_requests": self.reextract_requests,
+                "reextract_not_queued": self.reextract_not_queued,
                 "frontier_appended": self.frontier_appended,
                 "stopped": self.stopped,
                 "skipped_unavailable": self.skipped_unavailable,
@@ -183,7 +198,10 @@ class GapfillStage:
             )
             summary.observations += sum(1 for step in result.steps if not step.consumed)
             if result.reextract is not None:
-                summary.reextract_requests += 1
+                if result.reextract_queued:
+                    summary.reextract_requests += 1
+                else:
+                    summary.reextract_not_queued += 1
             if result.frontier_refs or result.frontier_urls:
                 summary.frontier_appended += len(result.frontier_refs) or len(result.frontier_urls)
             if result.status == "stopped":
@@ -211,7 +229,14 @@ class GapfillStage:
         if result.reextract is not None:
             if self.requests is None:
                 raise GapfillStageError("a re-extraction request needs a requests sink")
-            result.request_id = self.requests.create(result.reextract)
+            record = self.requests.create(
+                result.reextract,
+                max_attempts=self.config.budgets.max_attempts_per_field,
+            )
+            result.request_id = int(record.id)
+            result.reextract_queued = bool(record.queued_now)
+            result.request_status = str(record.status)
+            result.request_attempts = int(record.attempts)
         if result.frontier_urls:
             if self.frontier is None:
                 raise GapfillStageError("a candidate URL needs a frontier sink")
@@ -231,6 +256,9 @@ class GapfillStage:
             "steps": result.steps_used,
             "seconds": round(result.seconds_used, 1),
             "request_id": result.request_id,
+            "reextract_queued": result.reextract_queued,
+            "request_status": result.request_status,
+            "request_attempts": result.request_attempts,
             "frontier_refs": list(result.frontier_refs),
         }
 

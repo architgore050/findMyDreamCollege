@@ -89,6 +89,41 @@ def test_t0_parse_is_stored_and_replayed_without_conversion(tmp_path) -> None:
     assert doc2.blocks == doc.blocks
 
 
+def test_non_pdf_t0_parse_is_stored_and_replayed(tmp_path) -> None:
+    """A text/HTML decode is a complete T0 parse too.
+
+    Without it, a document converted in an acquisition window could never be
+    extracted by the cache-only pass that follows: the work was thrown away.
+    """
+    cache, store, repo = _cache(tmp_path)
+    policy = _policy()
+    html = b"<html><body><h1>NAAC</h1><p>Grade A+</p></body></html>"
+    digest = store.put(html)
+
+    doc, miss = acquire_document(
+        html,
+        content_type="text/html; charset=utf-8",
+        policy=policy,
+        t0_cache=cache,
+        snapshot_sha256=digest,
+    )
+    assert doc is not None and doc.tier == "T0"
+    assert "NAAC" in doc.text and "<h1>" not in doc.text
+    assert miss.info["stored"] is True
+    assert repo.count() == 1
+
+    doc2, hit = acquire_document(
+        html,
+        content_type="text/html; charset=utf-8",
+        policy=policy,
+        t0_cache=cache,
+        snapshot_sha256=digest,
+        allow_convert=False,
+    )
+    assert hit.as_dict()["mode"] == "cache"
+    assert doc2 is not None and doc2.text == doc.text
+
+
 def test_t0_policy_change_invalidates_and_reconverts(tmp_path) -> None:
     cache, store, _repo = _cache(tmp_path)
     digest = store.put(PDF_BYTES)

@@ -46,12 +46,24 @@ class FakeGapContext:
 
 
 class FakeRequests:
-    def __init__(self) -> None:
+    def __init__(self, *, queued_now: bool = True, status: str | None = None) -> None:
         self.created = []
+        self.queued_now = queued_now
+        self.status = status or ("pending" if queued_now else "consumed")
+        self.attempts = 0
 
-    def create(self, request) -> int:
+    def create(self, request, *, max_attempts: int = 1):
+        from types import SimpleNamespace
+
         self.created.append(request)
-        return len(self.created)
+        if self.queued_now:
+            self.attempts += 1
+        return SimpleNamespace(
+            id=len(self.created),
+            status=self.status,
+            attempts=self.attempts,
+            queued_now=self.queued_now,
+        )
 
 
 class FakeFrontier:
@@ -122,6 +134,32 @@ def test_stage_applies_outputs_and_writes_artifacts(tmp_path) -> None:
     assert payload["steps"][0]["decision"]["action"] == "candidate"
     summary_payload = json.loads((tmp_path / "gapfill" / "summary.json").read_text())
     assert summary_payload["counts"]["reextract_requests"] == 1
+
+
+def test_consumed_reextract_is_reported_but_never_counted_as_queued(tmp_path) -> None:
+    """A terminal row returned by the sink is not pending work.
+
+    The live defect: a second gap-fill run over the same abstention got the
+    already-consumed row back and still reported ``reextract_requests: 1``.
+    The record is kept for traceability, the count is not.
+    """
+    gap = _gap()
+    context = FakeGapContext([gap], held={gap.gap_id: frozenset({gap.url})})
+    planner = ScriptedPlanner([AgentDecision(action="candidate", url=gap.url)])
+    requests = FakeRequests(queued_now=False, status="consumed")
+    stage, _, _ = _stage(tmp_path, planner, context, requests=requests)
+
+    summary = stage.run()
+
+    assert summary.reextract_requests == 0
+    assert summary.reextract_not_queued == 1
+    outcome = summary.outcomes[0]
+    assert outcome["request_id"] == 1
+    assert outcome["request_status"] == "consumed"
+    assert outcome["reextract_queued"] is False
+    payload = json.loads((tmp_path / "gapfill" / "summary.json").read_text())
+    assert payload["counts"]["reextract_requests"] == 0
+    assert payload["counts"]["reextract_not_queued"] == 1
 
 
 def test_new_url_is_queued_on_frontier_with_registry_priority(tmp_path) -> None:
