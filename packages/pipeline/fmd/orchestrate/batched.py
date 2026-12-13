@@ -641,6 +641,25 @@ class BatchedRunner:
             t1=self.t1,
         )
 
+    def _phase_manager(self, *, on_restarted: Any = None) -> ResourcePhaseManager:
+        """The shared phase manager for this run's CUDA windows.
+
+        Registry supplies the batch restart policy (server VRAM floor, grace,
+        attempts, delays) so every route (cycle, Phase B deferral bridge, the
+        worker tick) drives the same configured lifecycle.
+        """
+        return ResourcePhaseManager(
+            controller=self.controller,
+            registry=getattr(self.orchestrator, "registry", None),
+            device=self.device,
+            poll_timeout_s=self.poll_timeout_s,
+            keep_server=self.keep_server,
+            line_sink=self.line_sink,
+            gpu_memory_probe=self._gpu_memory_probe,
+            sleep_fn=self._restart_sleep,
+            on_restarted=on_restarted,
+        )
+
     # ------------------------------------------------------------------ public
     def _plan_deferrals(self, summary: RunSummary, *, limit: int | None) -> None:
         """Resolve Phase A deferrals before the extract queue is read.
@@ -648,9 +667,14 @@ class BatchedRunner:
         The non-batched ``orchestrator.extract`` has always run
         :class:`PlanStage`; the batched route (``extract --batched`` and the
         worker's phased tick) did not, so a document persisted as ``planned`` /
-        ``defer_for_text`` was stranded forever. Same stage, same T0 text
-        sample, no OCR and no model call: planning reads stored bytes only.
+        ``defer_for_text`` was stranded forever. Phase B buys its sample through
+        the real acquisition dispatcher (T0 → T1 → T2/T2b/T3, parse caches), so
+        a scanned document is OCR'd on the GPU inside a phase window instead of
+        being refused by a T0-only read. No window is opened when nothing is
+        pending: an empty deferral queue must not load the CUDA stack.
         """
+        from fmd.acquire.tiers import AcquirePolicy
+
         orchestrator = self.orchestrator
         planner = getattr(orchestrator, "planner", None)
         if planner is None:  # a minimal test double without a planner
@@ -662,8 +686,25 @@ class BatchedRunner:
             store=orchestrator.store if orchestrator.store is not None else orchestrator._store(),
             sources=orchestrator._all_sources(),
             text_sample_chars=orchestrator.registry.plan.phase_b.text_sample_chars,
+            policy=AcquirePolicy.load(acquire=orchestrator.registry.acquire),
+            parse_cache=self._parse_cache(),
+            t2_parse_cache=self._t2_parse_cache(),
+            t0_parse_cache=self._t0_parse_cache(),
+            t0=self.t0,
+            t1=self.t1,
+            allow_convert=self._allow_convert,
         )
-        stage.run(summary=summary, limit=limit)
+        if not stage.pending(limit=limit):
+            return
+        if not self._allow_convert:
+            # Cache-only mode: read stored parses, never convert. A miss stays
+            # deferred with its reason recorded.
+            stage.run(summary=summary, limit=limit)
+            return
+        manager = self._phase_manager()
+        with manager.acquire_phase(device=self.device, stage="extract_batched") as window:
+            stage.run(summary=summary, limit=limit)
+        summary.metadata["phase_b_gpu_window"] = window.as_dict()
 
     def run(
         self,
@@ -906,19 +947,8 @@ class BatchedRunner:
         window_skipped_reasons: dict[str, int] = {}
         try:
             remaining = list(work)
-            self._phases = ResourcePhaseManager(
-                controller=controller,
-                # Registry supplies the batch restart policy (server VRAM
-                # floor, grace, attempts, delays) so the CLI and worker paths
-                # share one config-driven source of truth.
-                registry=getattr(self.orchestrator, "registry", None),
-                device=self.device,
-                poll_timeout_s=self.poll_timeout_s,
-                keep_server=self.keep_server,
-                line_sink=self.line_sink,
-                gpu_memory_probe=self._gpu_memory_probe,
-                sleep_fn=self._restart_sleep,
-                on_restarted=lambda window: self._submit_prefetch(remaining, self._prefetch_buffer),
+            self._phases = self._phase_manager(
+                on_restarted=lambda window: self._submit_prefetch(remaining, self._prefetch_buffer)
             )
             # Size-aware slots: during extraction the text model owns the card,
             # and the useful parallelism depends on each document's prompt
@@ -1013,8 +1043,11 @@ class BatchedRunner:
         summary.metadata["device_requested"] = self.device
         summary.metadata["converter_devices"] = dict(sorted(converter_devices.items()))
         summary.metadata["device"] = (
-            "+".join(sorted(converter_devices)) if converter_devices else "cache"
+            "+".join(sorted(converter_devices)) if converter_devices else "none"
         )
+        # The execution path, not a device: a run that only replayed cached
+        # parses used no converter at all and must not report one.
+        summary.metadata["execution_path"] = "conversion" if converter_devices else "cache_only"
         summary.metadata["conversion_seconds"] = round(conversion_seconds, 3)
         if window_skipped_reasons:
             summary.metadata["gpu_window_skipped_reasons"] = dict(
@@ -1644,7 +1677,12 @@ class BatchedRunner:
         cycle.counts["pages_converted"] = converted_pages
         cycle.metadata["converter_devices"] = dict(sorted(converter_devices.items()))
         cycle.metadata["conversion_seconds"] = round(conversion_seconds, 3)
-        device_label = "+".join(sorted(converter_devices)) if converter_devices else "cache"
+        cycle.metadata["device_requested"] = self.device
+        # No converter ran (all cache hits): the honest device is "none", and
+        # the execution path says why. "cache" is a path, never a device.
+        device_label = "+".join(sorted(converter_devices)) if converter_devices else "none"
+        cycle.metadata["device"] = device_label
+        cycle.metadata["execution_path"] = "conversion" if converter_devices else "cache_only"
         self._emit_line(
             cycle_index,
             documents=len(acquired),

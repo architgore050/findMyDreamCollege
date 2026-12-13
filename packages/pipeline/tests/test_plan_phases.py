@@ -84,7 +84,7 @@ def _stage(
 ):
     acquired: list[str] = []
 
-    def acquire(data, *, content_type=None, policy=None):
+    def acquire(data, *, content_type=None, policy=None, snapshot_sha256=None):
         acquired.append(content_type or "")
         return SimpleNamespace(text=data.decode("utf-8"), page_map=[object()] * pages)
 
@@ -385,7 +385,7 @@ def test_phase_b_records_no_text_evidence_instead_of_silent_waste() -> None:
     snapshots = _Snapshots([_Snapshot(id=1, document_id=row.id, sha256="e" * 64)])
     store = _Store({"e" * 64: b""})
 
-    def acquire(data, *, content_type=None, policy=None):
+    def acquire(data, *, content_type=None, policy=None, snapshot_sha256=None):
         return SimpleNamespace(text="", page_map=[object()] * 2)
 
     stage = PlanStage(
@@ -415,6 +415,8 @@ def test_phase_b_records_no_text_evidence_instead_of_silent_waste() -> None:
             "pages": 2,
             "text_chars": 0,
             "reason": "family_undetected_no_text",
+            # Every acquired page carries the reason it produced no extraction.
+            "page_reasons": {"family_undetected_no_text": 2},
         }
     ]
 
@@ -463,6 +465,204 @@ def test_phase_b_counts_pages_that_resolved_a_family_as_partial_not_wasted() -> 
     assert summary.counts["plan.phase_b.pages_partial"] == 5
     assert summary.counts["plan.phase_b.pages_wasted"] == 0
     assert summary.counts["plan.phase_b.resolved_family"] == 1
+
+
+def test_phase_b_buys_the_sample_through_the_full_tier_dispatch(tmp_path) -> None:
+    """A scan is read through T0 -> T1, never refused by a T0-only reader."""
+    from test_orchestrate_support import MemorySnapshots
+    from test_w10_support import (
+        FETCHED_AT,
+        PDF_BYTES,
+        CountingT0,
+        CountingT1,
+        FakeParsesRepo,
+    )
+
+    from fmd.acquire.parse_cache import ParseCache
+    from fmd.acquire.tiers import AcquirePolicy
+    from fmd.config import load_registry
+    from fmd.db.repositories import SnapshotCreate
+    from fmd.store import SnapshotStore
+
+    registry = load_registry(Path(__file__).resolve().parents[3] / "config", env={})
+    store = SnapshotStore(tmp_path / "snapshots")
+    documents = MemoryDocuments()
+    snapshots = MemorySnapshots()
+    digest = store.put(PDF_BYTES)
+    document = documents.upsert(
+        DocumentUpsert(
+            url="https://college.ac.in/files/scan-seat-matrix.pdf",
+            domain="college.ac.in",
+            plan_state="planned",
+            plan_reason=DEFER_CODE,
+        )
+    )
+    snapshots.create(
+        SnapshotCreate(
+            document_id=document.id,
+            sha256=digest,
+            bytes_path=str(store.path_for(digest)),
+            content_type="application/pdf",
+            fetched_at=FETCHED_AT,
+        )
+    )
+    parse_repo = FakeParsesRepo()
+    cache = ParseCache(parse_repo, store)
+    t0, t1 = CountingT0(), CountingT1()
+    planner = _planner(
+        [EntityCandidate(entity_id=7, canonical_name="Institute of Medical Laboratory Sciences")]
+    )
+    stage = PlanStage(
+        planner=planner,
+        documents=documents,
+        snapshots=snapshots,
+        store=store,
+        policy=AcquirePolicy.load(acquire=registry.acquire),
+        parse_cache=cache,
+        t0=t0,
+        t1=t1,
+        text_sample_chars=4000,
+    )
+    summary = RunSummary(run_id="full-acquire", stage="extract", started_at=utcnow())
+    stage.run(summary=summary)
+
+    # T0 probed (its text layer looks like a table), so the dispatcher escalated
+    # to T1: the real acquire path ran, not a born-digital-only read.
+    assert t0.calls == 1
+    assert t1.calls == 1
+    # The complete T1 parse was stored in the parse cache under the snapshot's
+    # sha256, exactly like an acquire-stage conversion: a re-run replays it.
+    assert parse_repo.count() == 1
+    assert parse_repo.rows[next(iter(parse_repo.rows))].snapshot_sha256 == digest
+
+
+def test_phase_b_family_resolved_on_text_becomes_extractable(tmp_path) -> None:
+    """Family + entity resolved on the acquired text => pages are extractable."""
+    from test_orchestrate_support import MemorySnapshots
+    from test_w10_support import FETCHED_AT, PDF_BYTES, CountingT0, CountingT1
+
+    from fmd.acquire.tiers import AcquirePolicy
+    from fmd.config import load_registry
+    from fmd.db.repositories import SnapshotCreate
+    from fmd.store import SnapshotStore
+
+    registry = load_registry(Path(__file__).resolve().parents[3] / "config", env={})
+    store = SnapshotStore(tmp_path / "snapshots")
+    documents = MemoryDocuments()
+    snapshots = MemorySnapshots()
+    digest = store.put(PDF_BYTES)
+    document = documents.upsert(
+        DocumentUpsert(
+            url="https://college.ac.in/files/report-2026.pdf",
+            domain="college.ac.in",
+            plan_state="planned",
+            plan_reason=DEFER_CODE,
+        )
+    )
+    snapshots.create(
+        SnapshotCreate(
+            document_id=document.id,
+            sha256=digest,
+            bytes_path=str(store.path_for(digest)),
+            content_type="application/pdf",
+            fetched_at=FETCHED_AT,
+        )
+    )
+    planner = _planner(
+        [EntityCandidate(entity_id=7, canonical_name="Institute of Medical Laboratory Sciences")]
+    )
+    stage = PlanStage(
+        planner=planner,
+        documents=documents,
+        snapshots=snapshots,
+        store=store,
+        policy=AcquirePolicy.load(acquire=registry.acquire),
+        t0=CountingT0(),
+        t1=CountingT1(),
+        text_sample_chars=4000,
+    )
+    summary = RunSummary(run_id="resolved", stage="extract", started_at=utcnow())
+    stage.run(summary=summary)
+
+    stored = documents.get(document.id)
+    assert stored is not None
+    assert stored.extraction_family is not None
+    assert stored.entity_id == 7
+    assert stored.plan_state == "linked"
+    # Every acquired page was usable: none is partial or wasted.
+    assert summary.counts["plan.phase_b.pages_extractable"] == 3
+    assert summary.counts.get("plan.phase_b.pages_partial", 0) == 0
+    assert summary.counts.get("plan.phase_b.pages_wasted", 0) == 0
+
+
+def test_phase_b_unreadable_scan_is_no_text_not_partial(tmp_path) -> None:
+    """A URL-suggested family never turns unread pages into "partial text"."""
+    planner = _planner([EntityCandidate(entity_id=7, canonical_name=ENTITY_NAME)])
+    documents = MemoryDocuments()
+    row = _defer_document(documents, "https://example.ac.in/uploads/seat-matrix-2025.pdf")
+    snapshots = _Snapshots([_Snapshot(id=1, document_id=row.id, sha256="9" * 64)])
+    store = _Store({"9" * 64: b"%PDF-1.4 image only"})
+
+    def acquire(data, *, content_type=None, policy=None, snapshot_sha256=None):
+        return SimpleNamespace(
+            text="",
+            page_map=[object()] * 3,
+            tier="T2",
+            needs_review=True,
+            review_reason="ocr_unavailable_sparse_scan",
+        )
+
+    stage = PlanStage(
+        planner=planner,
+        documents=documents,
+        snapshots=snapshots,
+        store=store,
+        acquire=acquire,
+        text_sample_chars=4000,
+    )
+    summary = RunSummary(run_id="scan", stage="extract", started_at=utcnow())
+    stage.run(summary=summary)
+
+    # The family can come from the URL alone, but no page was readable: the
+    # pages are waste with the acquisition's reason, never "partial progress".
+    assert summary.counts["plan.phase_b.no_text"] == 1
+    assert summary.counts.get("plan.phase_b.pages_partial", 0) == 0
+    assert summary.counts["plan.phase_b.pages_wasted"] == 3
+    assert summary.counts["plan.phase_b.wasted.ocr_unavailable_sparse_scan"] == 3
+    entry = summary.metadata["phase_b"]["failures"][0]
+    assert entry["tier"] == "T2"
+    assert entry["needs_review"] is True
+    assert entry["review_reason"] == "ocr_unavailable_sparse_scan"
+    assert entry["page_reasons"] == {"ocr_unavailable_sparse_scan": 3}
+
+
+def test_phase_b_cache_only_miss_stays_deferred(tmp_path) -> None:
+    """--from-cache: no parse means nothing is read and nothing is decided."""
+    planner = _planner([EntityCandidate(entity_id=7, canonical_name=ENTITY_NAME)])
+    documents = MemoryDocuments()
+    row = _defer_document(documents, "https://example.ac.in/uploads/fee-order-2031.pdf")
+    snapshots = _Snapshots([_Snapshot(id=1, document_id=row.id, sha256="8" * 64)])
+    store = _Store({"8" * 64: FEE_TEXT.encode()})
+
+    def acquire(data, *, content_type=None, policy=None, snapshot_sha256=None):
+        return None  # cache-only miss
+
+    stage = PlanStage(
+        planner=planner,
+        documents=documents,
+        snapshots=snapshots,
+        store=store,
+        acquire=acquire,
+        text_sample_chars=4000,
+    )
+    summary = RunSummary(run_id="cache-only", stage="extract", started_at=utcnow())
+    stage.run(summary=summary)
+
+    stored = documents.get(row.id)
+    assert stored is not None
+    assert stored.plan_state == "planned"
+    assert stored.plan_reason == DEFER_CODE
+    assert summary.counts["plan.phase_b.no_parse_cache"] == 1
 
 
 def test_plan_payload_exposes_the_deferred_state() -> None:

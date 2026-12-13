@@ -126,11 +126,14 @@ def test_child_argv_forwards_snapshot_scope_and_page_budget(tmp_path: Path) -> N
     harness = _cuda_harness(tmp_path)
     runner = FakeChildRunner(harness.events)
 
-    _run(harness, runner, snapshot_ids="400", pages=7)
+    # A real queued snapshot id: an id the parent cannot resolve is no work,
+    # and no window is opened for it.
+    snapshot_id = str(harness.snapshots.rows[0].id)
+    _run(harness, runner, snapshot_ids=snapshot_id, pages=7)
 
     assert len(runner.calls) == 1
     argv, _ = runner.calls[0]
-    assert argv[argv.index("--snapshot-ids") + 1] == "400"
+    assert argv[argv.index("--snapshot-ids") + 1] == snapshot_id
     assert argv[argv.index("--pages") + 1] == "7"
 
 

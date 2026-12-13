@@ -289,8 +289,8 @@ def test_menu_page_role_is_persisted_by_the_plan_stage() -> None:
         documents=documents,
         snapshots=_Snapshots(),
         store=_Store(),
-        acquire=lambda data, *, content_type=None, policy=None: SimpleNamespace(
-            text=data.decode(), page_map=[object()]
+        acquire=lambda data, *, content_type=None, policy=None, snapshot_sha256=None: (
+            SimpleNamespace(text=data.decode(), page_map=[object()])
         ),
     )
     stage.run(summary=RunSummary(run_id="nav", stage="extract", started_at=utcnow()))

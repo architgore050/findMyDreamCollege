@@ -419,6 +419,22 @@ def summary_device(stage: AcquisitionStage) -> str:
     return stage.device
 
 
+def test_empty_queue_reports_no_device_and_converts_nothing(tmp_path) -> None:
+    """No work means no device: the request is reported separately, never as use."""
+    registry = _registry()
+    harness = _harness(tmp_path, registry, RaisingRouter())
+    stage = _stage(harness, registry, device="cuda")
+
+    summary = _summary()
+    stage.run(summary=summary, limit=5)
+
+    assert summary.counts["selected"] == 0
+    assert summary.metadata["device"] == "none"
+    assert summary.metadata["device_requested"] == "cuda"
+    assert summary.metadata["execution_path"] == "no_conversion"
+    assert summary.metadata["converter_devices"] == {}
+
+
 def test_parse_cache_is_never_a_run_failure(tmp_path) -> None:
     """A broken parse repo degrades acquisition to live conversion; the parse
     is still produced, the reason is recorded, nothing crashes."""

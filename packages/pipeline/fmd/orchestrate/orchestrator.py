@@ -665,6 +665,8 @@ class Orchestrator:
         # Evidence documents that Phase A deferred must reach text acquisition
         # before the extract queue is read. This is the only place the sample is
         # bought; the stage's cache makes a re-run idempotent.
+        from fmd.acquire.tiers import AcquirePolicy
+
         stage = PlanStage(
             planner=self.planner,
             documents=self.documents,
@@ -672,6 +674,15 @@ class Orchestrator:
             store=self._store(),
             sources=self._all_sources(),
             text_sample_chars=self.registry.plan.phase_b.text_sample_chars,
+            # Phase B buys its sample through the real acquire path (tier
+            # dispatch + parse caches), never a T0-only reader: a scanned
+            # document is OCR'd here, not refused for lacking a text layer.
+            policy=AcquirePolicy.load(acquire=self.registry.acquire),
+            parse_cache=parse_cache,
+            t2_parse_cache=self._t2_parse_cache(),
+            t0_parse_cache=self._t0_parse_cache(),
+            t0=self.t0,
+            t1=self.t1,
         )
         stage.run(summary=summary, limit=limit)
         allow_convert = not (from_cache or no_acquire)
@@ -852,7 +863,12 @@ class Orchestrator:
             progress_sink=line_sink,
             retry_policy=self.retry_policy,
         )
-        if manager is not None:
+        # Decide whether there is anything to convert BEFORE opening a window:
+        # an empty acquire queue must not stop the model server or load the
+        # CUDA stack just to run zero documents (invariant 11: the device
+        # reported is the device used, and no work means no device).
+        has_work = bool(stage.plan(limit=limit, selected=selected))
+        if manager is not None and has_work:
             with manager.acquire_phase(stage="acquire") as window:
                 # The converter must follow the window-resolved device, not the
                 # requested ``auto``: pinning ``auto`` would skip the CUDA VRAM
@@ -883,7 +899,9 @@ class Orchestrator:
                     )
             summary.metadata["phased"] = True
             summary.metadata["phase_control"] = window.control
-            summary.metadata["device"] = window.device
+            # The window's device is the *resolved request*; the stage's own
+            # metadata already carries what the converters actually used.
+            summary.metadata["device_requested"] = window.device
             if window.reason:
                 summary.metadata["phase_reason"] = window.reason
         else:
@@ -895,10 +913,19 @@ class Orchestrator:
                 selected=selected,
             )
             if phased:
-                # A dry run (or an explicitly requested phase with no window)
-                # records why no server lifecycle ran.
+                # A dry run, an empty queue (nothing worth a window), or an
+                # explicitly requested phase with no server control records why
+                # no server lifecycle ran.
                 summary.metadata["phased"] = False
-                summary.metadata["phase_reason"] = "dry_run" if dry_run else "no_server_control"
+                if dry_run:
+                    reason = "dry_run"
+                elif manager is not None:
+                    reason = "no_work"
+                    # The device the run asked for, even though no window ran.
+                    summary.metadata["device_requested"] = manager.device
+                else:
+                    reason = "no_server_control"
+                summary.metadata["phase_reason"] = reason
         summary.metadata["zero_llm_calls"] = True
         summary.failed = summary.failed or (
             summary.counts.get("selected", 0) > 0 and summary.counts.get("parsed", 0) == 0

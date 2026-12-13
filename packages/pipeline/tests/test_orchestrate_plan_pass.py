@@ -358,6 +358,34 @@ def test_snapshot_without_a_text_layer_awaits_text(tmp_path, registry) -> None:
     assert summary.counts["awaiting_text"] == 1
 
 
+def test_textless_document_with_an_entity_hint_is_routed_to_ocr(tmp_path, registry) -> None:
+    """A stored scan is never permanently refused by the T0-only pass.
+
+    With only an entity hint the old Phase A replay could abstain
+    (``family_undetected``) and the document left the queue forever. The pass
+    must keep it awaiting acquisition so the OCR path owns it.
+    """
+    from types import SimpleNamespace
+
+    harness = Harness(tmp_path, registry)
+    document = _document(
+        harness,
+        "https://college.ac.in/files/office-order-17119.pdf",
+        entity_id=42,
+    )
+    _seed_snapshot(harness, document, b"%PDF-1.4 scanned image only", "application/pdf")
+
+    summary = _summary()
+    _pass(harness, registry, acquire=lambda *a, **k: SimpleNamespace(text="")).run(summary=summary)
+
+    stored = harness.documents.get(document.id)
+    assert stored.plan_state == "planned"
+    assert stored.plan_reason == "defer_for_text"
+    assert stored.entity_id == 42  # the reference hint is preserved
+    assert summary.counts["awaiting_text"] == 1
+    assert summary.counts.get("still_abstained", 0) == 0
+
+
 def test_acquisition_failure_leaves_the_row_untouched(tmp_path, registry) -> None:
     harness = Harness(tmp_path, registry)
     document = _document(harness, "https://college.ac.in/files/placement.pdf")

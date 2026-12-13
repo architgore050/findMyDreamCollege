@@ -284,8 +284,14 @@ class AcquisitionStage:
                 device=device,
             )
         summary.bump("parsed", parsed)
-        summary.metadata["device"] = self.device or _current_device()
+        # What the converters actually used, never the request: T0 is CPU-only
+        # and a run with no document to convert used no device at all.
+        summary.metadata["device_requested"] = self.device or _current_device() or "unset"
         summary.metadata["converter_devices"] = dict(sorted(converter_devices.items()))
+        summary.metadata["device"] = (
+            "+".join(sorted(converter_devices)) if converter_devices else "none"
+        )
+        summary.metadata["execution_path"] = "conversion" if converter_devices else "no_conversion"
         summary.metadata["pages_budget"] = pages_budget
         summary.metadata["zero_llm_calls"] = True
 

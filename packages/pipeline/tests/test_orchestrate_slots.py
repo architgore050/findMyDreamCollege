@@ -246,7 +246,9 @@ def test_large_document_drains_to_one_slot_then_restores(tmp_path) -> None:
 
     assert summary.failed is False
     assert summary.counts["extracted"] == 2
-    assert summary.metadata["device"] == "cache"  # no converter ran: no CPU path
+    assert summary.metadata["device"] == "none"  # no converter ran: no device, not "cache"
+    assert summary.metadata["device_requested"] == "cuda"  # the request is kept separate
+    assert summary.metadata["execution_path"] == "cache_only"
     phases = summary.metadata["slot_phases"]
     assert [(p["slots"], p["documents"], p["chunked"]) for p in phases] == [
         (2, 1, False),
@@ -270,7 +272,8 @@ def test_oversized_document_goes_through_chunking_not_skipped(tmp_path) -> None:
 
     assert summary.failed is False
     assert summary.counts["extracted"] == 1  # processed, never skipped
-    assert summary.metadata["device"] == "cache"  # no converter ran: no CPU path
+    assert summary.metadata["device"] == "none"  # no converter ran: no device, not "cache"
+    assert summary.metadata["execution_path"] == "cache_only"
     assert summary.counts["chunked_documents"] == 1
     phase = summary.metadata["slot_phases"][0]
     assert phase["slots"] == 1 and phase["chunked"] is True

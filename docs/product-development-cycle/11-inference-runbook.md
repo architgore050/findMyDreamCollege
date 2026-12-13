@@ -2405,20 +2405,22 @@ review (prose reasons such as `resolved by human review (link_entity)`) are
 
 Precedence is the planner's own (reused, not reimplemented):
 **registry-declared family > Phase B text evidence > Phase A URL evidence**.
-Phase B reads the stored snapshot's born-digital text layer via T0 only — no
-OCR, no model, no network, bounded to `plan.yaml → phase_b.text_sample_chars`.
+The standalone pass reads the stored snapshot's born-digital text layer via T0
+only — no OCR, no model, no network, bounded to
+`plan.yaml → phase_b.text_sample_chars`; the extract-time `PlanStage` (Phase B)
+uses the full acquisition dispatcher.
 
 * evidence with a snapshot and readable text → planned at Phase B;
 * evidence with **no snapshot, or a snapshot with no T0 text layer** (a scan) →
-  **`awaiting_text`**: the row is persisted exactly like a Phase A deferral
-  (`plan_state='planned'`, `plan_reason='defer_for_text'`, family/entity
-  preserved), so the existing acquisition pipeline owns it and the next pass —
-  or the extract-time `PlanStage`, once a snapshot exists — resolves it. The
-  pass never links a document from its URL alone and never acquires text;
+  **`awaiting_text`**, always: the row is persisted exactly like a Phase A
+  deferral (`plan_state='planned'`, `plan_reason='defer_for_text'`, family/entity
+  preserved) so the OCR acquisition path owns it. It is never abstained for
+  lacking text. The pass never links a document from its URL alone and never
+  acquires text;
 * evidence whose T0 read fails (corrupt bytes, missing extraction extra) →
   counter `acquisition_failed`, row untouched, retried next run;
-* evidence with stored reference hints (discovery family / inventory entity) and
-  no text → re-affirmed at Phase A exactly as crawl would.
+* only evidence with **both** stored reference hints (discovery family and
+  inventory entity) and no text is decided at Phase A, exactly as crawl would.
 
 Planned decisions are stamped with the planner version
 (`config/plan.yaml → version`, e.g. `plan_reason='plan_v1'`; abstentions carry
@@ -2613,10 +2615,32 @@ without a reason. The reason now names the evidence actually consumed:
   born-digital text layer (an acquisition gap; OCR may still help).
 
 `plan.phase_b` metadata now carries `pages_extractable`, `pages_partial`
-(family or entity resolved), `pages_wasted` with `waste_reasons`, `no_text`,
-`text_unmatched`, and a bounded `failures` list with the per-document reason,
-page count and a text-evidence head. A document that resolved a family is
-partial progress, never silent waste.
+(family or entity resolved on readable text), `pages_wasted` with
+`waste_reasons`, `no_text`, `text_unmatched`, `no_parse_cache`, and a bounded
+`failures` list with the per-document reason, page count, per-page
+`page_reasons`, acquisition tier and review reason. Pages with zero readable
+text are `no_text`, never "partial" just because the URL suggested a family.
+
+### Phase B acquires for real (2026-12-14)
+
+Phase B used to read the born-digital text layer only (`_cheap_text`, T0). A
+scanned deferral therefore re-abstained forever even though its bytes were
+stored: the e2e run acquired 13 pages with zero text, and the acquire queue
+stayed empty. Phase B now buys its sample through the real acquisition
+dispatcher (`acquire_document`: T0 → T1 → T2/T2b → T3 as configured, with the
+tier parse caches), on the GPU inside a `ResourcePhaseManager` window in the
+batched route. The acquired text is what the planner re-detects on; a document
+whose family and entity resolve there becomes extractable, and anything short
+of that is recorded per document with its reason.
+
+The standalone `fmd plan` pass still reads T0 only, and that is now explicit:
+a stored scan is always routed to `awaiting_text` (never abstained) unless both
+reference hints already allow a Phase A decision. The OCR path owns it.
+
+Device honesty: a run with no conversion reports `device: "none"` and
+`execution_path: "cache_only"`/`"no_conversion"` (the request is kept separate
+as `device_requested`), and an empty acquire queue no longer stops the model
+server or opens a CUDA window (`phase_reason: "no_work"`).
 
 ### Crawl budget spread (2026-12-14)
 

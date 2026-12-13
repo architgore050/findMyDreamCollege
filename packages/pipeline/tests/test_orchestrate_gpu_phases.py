@@ -608,6 +608,26 @@ def test_orchestrator_acquire_phased_drives_the_server_lifecycle(tmp_path) -> No
     assert summary.metadata["device"] == "cuda"
 
 
+def test_orchestrator_acquire_skips_the_window_with_an_empty_queue(tmp_path) -> None:
+    """An empty acquire queue must not stop the server or load the CUDA stack."""
+    registry = _registry()
+    harness = BatchedHarness(tmp_path, registry, batch_pages=100)
+
+    summary = harness.orchestrator.acquire(
+        limit=5,
+        phased=True,
+        controller=harness.controller,
+        gpu_memory_probe=harness.gpu_memory_probe,
+    )
+
+    assert harness.controller.events == []  # no stop / start / wait_ready
+    assert summary.metadata["phased"] is False
+    assert summary.metadata["phase_reason"] == "no_work"
+    assert summary.metadata["device"] == "none"
+    assert summary.metadata["device_requested"] == "cuda"
+    assert summary.counts["selected"] == 0
+
+
 def test_orchestrator_acquire_phased_without_control_fails(tmp_path, monkeypatch) -> None:
     registry = _registry()
     harness = BatchedHarness(tmp_path, registry, batch_pages=100)

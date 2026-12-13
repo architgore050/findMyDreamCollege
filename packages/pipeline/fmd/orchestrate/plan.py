@@ -20,9 +20,11 @@ Both stages share the same rules:
   :class:`fmd.plan.DocumentPlanner` — the same functions crawl calls — with the
   fixed precedence registry-declared family > Phase B text evidence > Phase A
   URL evidence.
-* **T0 only, no OCR, no model.** A text sample is read from the stored
-  snapshot's born-digital text layer. A scanned document is not escalated here;
-  acquisition (T1/T2) belongs to the existing pipeline.
+* **No model call, no T0-only refusal.** The standalone pass reads the stored
+  snapshot's born-digital text layer (T0) only and routes a textless document to
+  ``awaiting_text``; it never abstains on it. Phase B goes through the real
+  acquisition dispatcher (T0 → T1 → T2/T2b/T3 as configured, GPU) so a scanned
+  document is OCR'd instead of being refused for having no text layer.
 * **Never plan from nothing.** An evidence document with no snapshot and no
   stored reference hints is reported as ``awaiting_text``
   (``plan_state='planned'``, ``plan_reason='defer_for_text'``) — never linked
@@ -167,7 +169,13 @@ def _cheap_text(
 
 
 class PlanStage:
-    """Resolve Phase A deferrals with a bounded sample of acquired text."""
+    """Resolve Phase A deferrals with the real acquisition path.
+
+    The sample is bought through the same tier dispatcher (and parse caches) as
+    ``fmd acquire``: a scanned document is OCR'd (T0 → T1 → T2/T2b, GPU) instead
+    of being refused for lacking a born-digital text layer. ``acquire`` stays an
+    injectable seam for tests; the default is :meth:`_acquire_document`.
+    """
 
     def __init__(
         self,
@@ -180,6 +188,14 @@ class PlanStage:
         acquire: Callable[..., Any] | None = None,
         policy: Any | None = None,
         text_sample_chars: int = 4000,
+        parse_cache: Any | None = None,
+        t2_parse_cache: Any | None = None,
+        t0_parse_cache: Any | None = None,
+        t0: Any = None,
+        t1: Any = None,
+        t2: Any = None,
+        t2b: Any = None,
+        allow_convert: bool = True,
     ) -> None:
         self.planner = planner
         self.documents = documents
@@ -192,12 +208,55 @@ class PlanStage:
         # The resume scan is wider than the per-run planning cap: deferred rows
         # may sit behind already-extracted snapshots in id order.
         self.scan_limit = 5000
-        if acquire is None:
-            acquire = _cheap_text
-        self.acquire = acquire
-        # sha256 -> (sample, pages). An interrupted run must not re-buy text.
-        self._cache: dict[str, tuple[str, int]] = {}
+        # Tier dispatch and its caches: a Phase B read is the acquire path, so
+        # an OCR'd page is cached exactly like an acquire-stage page and a
+        # re-run replays it instead of paying for the OCR twice.
+        self.parse_cache = parse_cache
+        self.t2_parse_cache = t2_parse_cache
+        self.t0_parse_cache = t0_parse_cache
+        self.t0 = t0
+        self.t1 = t1
+        self.t2 = t2
+        self.t2b = t2b
+        # ``--from-cache`` / ``--no-acquire``: a miss is recorded, never
+        # converted. Conversion is the default; there is no silent downgrade.
+        self.allow_convert = bool(allow_convert)
+        self.acquire = acquire or self._acquire_document
+        # sha256 -> (sample, pages, acquisition facts). An interrupted run must
+        # not re-buy text.
+        self._cache: dict[str, tuple[str, int, dict[str, Any]]] = {}
         self._done: set[int] = set()
+
+    def _acquire_document(
+        self,
+        data: bytes,
+        *,
+        content_type: str | None = None,
+        policy: Any | None = None,
+        snapshot_sha256: str | None = None,
+    ) -> Any:
+        """Full tier dispatch for one deferred document (the acquire path).
+
+        Returns ``None`` only in cache-only mode when no cached parse exists:
+        the document stays deferred for a later conversion run.
+        """
+        from fmd.acquire.parse_cache import acquire_document
+
+        doc, _provenance = acquire_document(
+            data,
+            content_type=content_type,
+            policy=policy,
+            cache=self.parse_cache,
+            t2_cache=self.t2_parse_cache,
+            t0_cache=self.t0_parse_cache,
+            snapshot_sha256=snapshot_sha256,
+            t0=self.t0,
+            t1=self.t1,
+            t2=self.t2,
+            t2b=self.t2b,
+            allow_convert=self.allow_convert,
+        )
+        return doc
 
     # ------------------------------------------------------------------- selection
     def _is_deferred(self, document: Any) -> bool:
@@ -245,7 +304,9 @@ class PlanStage:
             "pages_wasted": 0,
             "no_text": 0,
             "text_unmatched": 0,
+            "no_parse_cache": 0,
             "waste_reasons": {},
+            "partial_reasons": {},
             "failures": [],
             "family_counts": {},
             "abstain_reasons": {},
@@ -263,10 +324,26 @@ class PlanStage:
                         data,
                         content_type=getattr(snapshot, "content_type", None),
                         policy=self.policy,
+                        snapshot_sha256=sha,
                     )
+                    if doc is None:
+                        # Cache-only mode with no stored parse: nothing was read,
+                        # so nothing is decided. The row stays deferred.
+                        metrics["no_parse_cache"] += 1
+                        continue
                     sample = str(getattr(doc, "text", "") or "")[: self.sample_chars]
                     pages = _pages(doc)
-                    self._cache[sha] = (sample, pages)
+                    self._cache[sha] = (
+                        sample,
+                        pages,
+                        {
+                            "tier": getattr(doc, "tier", None),
+                            "needs_review": bool(getattr(doc, "needs_review", False)),
+                            "review_reason": getattr(doc, "review_reason", None),
+                            "is_empty": bool(getattr(doc, "is_empty", False)),
+                            "fallback_from": getattr(doc, "fallback_from", None),
+                        },
+                    )
                     cached = self._cache[sha]
                     metrics["acquired"] += 1
                     metrics["pages_acquired"] += pages
@@ -276,7 +353,7 @@ class PlanStage:
                 summary.bump("plan.phase_b.acquire_failed")
                 continue
 
-            sample, pages = cached
+            sample, pages, acquisition = cached
             plan = self.planner.plan(
                 document,
                 source=self.sources_by_id.get(str(getattr(document, "source_id", "") or "")),
@@ -303,9 +380,14 @@ class PlanStage:
                 summary.bump("plan.phase_b.still_abstained")
                 if plan.abstain_reason:
                     summary.bump(f"plan.reason.{plan.abstain_reason}")
-                self._count_pages(metrics, plan, sample=sample, pages=pages, document=document)
-            else:
-                metrics["pages_extractable"] += pages
+            self._count_pages(
+                metrics,
+                plan,
+                sample=sample,
+                pages=pages,
+                document=document,
+                acquisition=acquisition,
+            )
             if resolved is not document:
                 document = resolved
 
@@ -315,8 +397,11 @@ class PlanStage:
         summary.bump("plan.phase_b.pages_wasted", metrics["pages_wasted"])
         summary.bump("plan.phase_b.no_text", metrics["no_text"])
         summary.bump("plan.phase_b.text_unmatched", metrics["text_unmatched"])
+        summary.bump("plan.phase_b.no_parse_cache", metrics["no_parse_cache"])
         for reason, pages in metrics["waste_reasons"].items():
             summary.bump(f"plan.phase_b.wasted.{reason}", pages)
+        for reason, pages in metrics["partial_reasons"].items():
+            summary.bump(f"plan.phase_b.partial.{reason}", pages)
         if metrics["deferred"] or metrics["acquired"]:
             summary.metadata["phase_b"] = metrics
         return metrics["deferred"]
@@ -329,25 +414,45 @@ class PlanStage:
         sample: str,
         pages: int,
         document: Any,
+        acquisition: dict[str, Any] | None = None,
     ) -> None:
         """Account for acquired pages by what the text actually bought.
 
-        A document that resolved a family (or an entity) is partial progress,
-        not waste. Only a document that resolved nothing is wasted, and its
-        pages are attributed to the exact reason -- never dropped silently --
-        with a bounded text-evidence record so the ledger can be acted on.
+        * extractable (family + entity linked) -> ``pages_extractable``;
+        * no readable text -> ``no_text`` and the pages are waste, whatever
+          family the URL alone suggested: nothing was read, so nothing was
+          partially used;
+        * text read but nothing matched -> ``text_unmatched`` + waste;
+        * text read and a family (or entity) resolved -> ``pages_partial``
+          progress, with the remaining reason recorded per document.
+
+        Every non-extractable document lands in the bounded ``failures``
+        evidence with its page count, exact reason and acquisition facts
+        (tier, review reason) so a page is never dropped without a reason.
         """
+        facts = dict(acquisition or {})
         reason = plan.abstain_reason or plan.defer_reason or "unknown"
         text_chars = len(sample.strip())
+        if text_chars == 0 and facts.get("review_reason"):
+            # Nothing was readable: the acquisition's own reason is the
+            # page-level truth (e.g. OCR unavailable for a sparse scan).
+            reason = str(facts["review_reason"])
+        if plan.extractable:
+            metrics["pages_extractable"] += pages
+            return
         if text_chars == 0:
             metrics["no_text"] += 1
-        elif plan.family is None and plan.entity_id is None:
-            metrics["text_unmatched"] += 1
-        if plan.family is not None or plan.entity_id is not None:
-            metrics["pages_partial"] += pages
-        else:
             metrics["pages_wasted"] += pages
             reasons = metrics["waste_reasons"]
+            reasons[reason] = reasons.get(reason, 0) + pages
+        elif plan.family is None and plan.entity_id is None:
+            metrics["text_unmatched"] += 1
+            metrics["pages_wasted"] += pages
+            reasons = metrics["waste_reasons"]
+            reasons[reason] = reasons.get(reason, 0) + pages
+        else:
+            metrics["pages_partial"] += pages
+            reasons = metrics["partial_reasons"]
             reasons[reason] = reasons.get(reason, 0) + pages
         failures = metrics["failures"]
         if len(failures) < _MAX_FAILURE_EVIDENCE:
@@ -357,6 +462,11 @@ class PlanStage:
                 "pages": pages,
                 "text_chars": text_chars,
                 "reason": reason,
+                # Per-page disposition: every acquired page carries the reason
+                # it was not turned into an extraction.
+                "page_reasons": {reason: pages},
+                **{key: facts[key] for key in ("tier", "review_reason") if facts.get(key)},
+                **{key: True for key in ("needs_review", "is_empty") if facts.get(key)},
             }
             if text_chars:
                 entry["head"] = " ".join(sample.split())[:160]
@@ -399,11 +509,11 @@ class PlanningPass:
     * evidence with a stored snapshot is read at T0 only (born-digital text, no
       OCR, no model) and planned at Phase B — registry family first, then the
       document's own text, with Phase A URL evidence as the weaker fallback;
-    * evidence with no snapshot, or a snapshot with no T0 text layer, is
-      ``awaiting_text`` — persisted as ``planned`` / ``defer_for_text`` so the
-      existing acquisition pipeline picks it up — unless reference hints
-      (discovery family / inventory entity) already exist, in which case the
-      planner re-affirms them at Phase A exactly as crawl would;
+    * evidence with no snapshot, or a snapshot with no T0 text layer (a scan),
+      is always ``awaiting_text`` — persisted as ``planned`` / ``defer_for_text``
+      so acquisition can OCR it; a textless document is never abstained here.
+      Only when both reference hints (discovery family / inventory entity)
+      already exist is it decided at Phase A, exactly as crawl would;
     * a document whose T0 read fails is counted ``acquisition_failed`` and left
       untouched for the next run;
     * with ``--force`` the queue widens to decided documents that are stale at
@@ -536,23 +646,25 @@ class PlanningPass:
         family_hint = getattr(document, "extraction_family", None)
         entity_hint = getattr(document, "entity_id", None)
         if text is None or not text.strip():
-            # No stored bytes, or bytes with no born-digital text layer. The
-            # pass must not decide a family from the URL alone: without
-            # reference hints the honest answer is "awaiting text".
-            if family_hint is None and entity_hint is None:
-                return None, "awaiting_text"
-            return (
-                self.planner.plan(
-                    document,
-                    source=source,
-                    family_hint=family_hint,
-                    entity_id_hint=entity_hint,
-                    text_sample=None,
-                    role=role,
-                    phase="a",
-                ),
-                None,
-            )
+            # No stored bytes, or bytes with no born-digital text layer (a
+            # scan). This pass reads T0 only: it cannot OCR, so it must never
+            # turn "no text yet" into a terminal abstention. Only a document
+            # that can already be planned without text (both reference hints)
+            # is decided here; everything else keeps awaiting acquisition.
+            if family_hint is not None and entity_hint is not None:
+                return (
+                    self.planner.plan(
+                        document,
+                        source=source,
+                        family_hint=family_hint,
+                        entity_id_hint=entity_hint,
+                        text_sample=None,
+                        role=role,
+                        phase="a",
+                    ),
+                    None,
+                )
+            return None, "awaiting_text"
         return (
             self.planner.plan(
                 document,

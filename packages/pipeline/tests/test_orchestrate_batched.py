@@ -410,6 +410,66 @@ def test_batched_route_resolves_deferrals_before_the_queue(tmp_path) -> None:
     assert harness.documents.get(document.id).plan_state == "linked"
 
 
+def test_phase_b_ocrs_a_textless_deferral_inside_a_window(tmp_path) -> None:
+    """A stored scan is OCR'd (window + full tier dispatch) before the queue.
+
+    Regression: Phase B used a T0-only reader, so a scan with no text layer
+    re-abstained even though it had bytes -- the chain was starved forever.
+    """
+    from test_w10_support import FETCHED_AT
+
+    from fmd.db.repositories import DocumentUpsert, SnapshotCreate
+    from fmd.er import EntityCandidate, ERConfig
+    from fmd.plan import DocumentPlanner
+
+    registry = _registry()
+    harness = BatchedHarness(tmp_path, registry, batch_pages=100)
+    harness.orchestrator.planner = DocumentPlanner(
+        candidates_provider=lambda: [
+            EntityCandidate(entity_id=7, canonical_name="Institute of Medical Laboratory Sciences")
+        ],
+        er_config=ERConfig.from_mapping(
+            {"blocking": {"backend": "deterministic"}, "similarity": {"use_embeddings": False}}
+        ),
+        plan_config=registry.plan,
+    )
+    marker = "scan"
+    harness.t1_pages[marker] = 3
+    digest = harness.store.put(_pdf(marker))
+    document = harness.documents.upsert(
+        DocumentUpsert(
+            url="https://college.ac.in/files/seat-matrix-scan.pdf",
+            domain="college.ac.in",
+            role="evidence",
+            plan_state="planned",
+            plan_reason="defer_for_text",
+        )
+    )
+    harness.snapshots.create(
+        SnapshotCreate(
+            document_id=document.id,
+            sha256=digest,
+            bytes_path=f"objects/{digest[:2]}/{digest}",
+            content_type="application/pdf",
+            fetched_at=FETCHED_AT,
+        )
+    )
+
+    summary = harness.runner.run(limit=5)
+
+    stored = harness.documents.get(document.id)
+    assert stored is not None
+    assert stored.extraction_family is not None
+    assert stored.entity_id == 7
+    assert stored.plan_state == "linked"
+    # The OCR ran inside a phase window: server stopped, converter called,
+    # server restarted before anything else needed it.
+    assert harness.events[0] == "stop"
+    assert f"convert:{marker}" in harness.events
+    assert summary.metadata["phase_b_gpu_window"]["device"] == "cuda"
+    assert summary.counts["plan.phase_b.pages_extractable"] == 3
+
+
 def test_140_page_document_converts_in_full_and_extracts_in_same_cycle(tmp_path) -> None:
     """batch_pages=100: a 140-page document is taken (its size is unknowable
     before conversion), converted in full, extracted in the same cycle, and
