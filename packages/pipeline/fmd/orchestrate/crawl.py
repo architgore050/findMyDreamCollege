@@ -469,12 +469,14 @@ class Crawler:
 
     # --------------------------------------------------------------------- drain
     def revive(self, *, summary: RunSummary) -> int:
-        """Wake failed rows whose recheck cooldown elapsed, capped per run.
+        """Wake parked rows whose recheck cooldown elapsed, capped per run.
 
-        Called before planning so ``--limit`` accounting sees the real state
-        (a revived row is fresh work again). The cap is registry-driven: an
-        unbounded revival would let old failures fill the run and starve new
-        discoveries.
+        Failed rows (attempts exhausted) and 404/410-expired rows are both
+        parked with a future recheck stamp; both are real work again once it
+        passes. Called before planning so ``--limit`` accounting sees the real
+        state (a revived row is fresh work again). The cap is registry-driven:
+        an unbounded revival would let old failures fill the run and starve
+        new discoveries.
         """
         limit = (
             self.revive_max_per_run
@@ -483,8 +485,8 @@ class Crawler:
         )
         revived = self.frontier.revive_due(limit=limit)
         if revived:
-            summary.bump("revived_failed", revived)
-            logger.info("revived %d failed frontier row(s) after cooldown (cap %s)", revived, limit)
+            summary.bump("revived", revived)
+            logger.info("revived %d frontier row(s) after cooldown (cap %s)", revived, limit)
         return revived
 
     def drain(

@@ -15,6 +15,7 @@ from test_w10_support import (
     CountingT1,
     RaisingRouter,
     SnapshotHarness,
+    t0_clean_doc,
 )
 
 from fmd.acquire.errors import AcquisitionFailed
@@ -80,6 +81,42 @@ def test_acquire_makes_zero_llm_calls(tmp_path) -> None:
     assert summary.counts["pages"] == 3
     assert summary.metadata["zero_llm_calls"] is True
     assert summary.failed is False
+
+
+def test_t0_pdf_parse_is_cached_and_replayed(tmp_path) -> None:
+    """A T0 PDF is cached like T1/T2: the second run reads no bytes again."""
+    from fmd.acquire.parse_cache import ParseCache
+
+    class CleanT0:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def __call__(self, data: bytes):
+            self.calls += 1
+            return t0_clean_doc()
+
+    registry = _registry()
+    harness = _harness(tmp_path, registry, RaisingRouter())
+    harness.add_pdf_document("https://college.ac.in/text-layer.pdf")
+    t0 = CleanT0()
+    stage = _stage(
+        harness,
+        registry,
+        t0=t0,
+        t0_parse_cache=ParseCache(harness.parse_repo, harness.store, tier="T0"),
+    )
+
+    first = _summary()
+    stage.run(summary=first, limit=5)
+    assert t0.calls == 1
+    assert first.counts["cache_stores"] == 1
+    assert harness.parse_repo.count() == 1
+
+    second = _summary()
+    stage.run(summary=second, limit=5)
+    assert t0.calls == 1, "the cached T0 parse is replayed, never re-read"
+    assert second.counts["cache_hits"] == 1
+    assert second.counts.get("converted", 0) == 0
 
 
 def test_acquire_writes_cache_extract_consumes_it(tmp_path) -> None:
@@ -411,10 +448,9 @@ def test_parse_cache_is_never_a_run_failure(tmp_path) -> None:
     assert summary.counts["not_cached:store_refusal"] == 1
 
 
-def test_not_cached_reason_tier_uncached_for_non_pdf(tmp_path) -> None:
-    """A T0 document (real PDF or plain text) is simply not a cached tier: the
-    reason is ``tier_uncached`` with the tier attached, never ``not_pdf``, and
-    the converter device is the CPU the T0 parser actually used."""
+def test_not_cached_reason_tier_uncached_without_a_t0_cache(tmp_path) -> None:
+    """A T0 parse with no T0 cache configured is ``tier_uncached``, with the tier
+    attached and never ``not_pdf``; the converter device is the CPU T0 used."""
     registry = _registry()
     harness = _harness(tmp_path, registry, RaisingRouter())
     harness.add_pdf_document(

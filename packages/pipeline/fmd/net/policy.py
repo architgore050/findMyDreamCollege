@@ -226,9 +226,9 @@ class FetchPolicy:
     #: cooldown it becomes due again (a transient 5xx or a host that recovered).
     failed_recheck_s: float = 7 * 86400.0
     max_frontier_backoff_s: float = 1800.0
-    #: Cap on failed frontier rows revived per crawl run. Retries are real work,
-    #: but an unbounded revival would fill the run with old failures and starve
-    #: new discoveries; the rest stay parked for the next run.
+    #: Cap on parked frontier rows (failed or 404-expired) revived per crawl
+    #: run. Retries are real work, but an unbounded revival would fill the run
+    #: with old failures and starve new discoveries; the rest stay parked.
     revive_max_per_run: int = 25
     #: Share of seen refs that were already terminal (done/failed) at or above
     #: which a crawl run is recorded as ``saturated``. A high value means the

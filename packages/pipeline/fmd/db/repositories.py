@@ -864,6 +864,9 @@ class FrontierRecord(FrontierUpsert):
     tier_used: str | None = None
     ban_score: float | None = None
     yield_score: float | None = None
+    #: Set when a 404/410 expired this row (with ``next_allowed_at`` as the
+    #: re-check stamp) and cleared when it is revived (migration 0018).
+    expired_at: datetime | None = None
     updated_at: datetime | None = None
 
 
@@ -4571,6 +4574,30 @@ class CrawlFrontierRepo:
             ).fetchone()
         return FrontierRecord.model_validate(row) if row else None
 
+    def expire(self, url: str, when: datetime, tier: str | None = None) -> FrontierRecord | None:
+        """Park a 404/410 row: ``done`` + a re-check stamp + the expired marker.
+
+        ``expired_at`` is what lets :meth:`revive_expired` wake exactly these
+        rows later: a normal ``done`` row also has a ``next_allowed_at`` in the
+        past, so the stamp alone cannot distinguish them (migration 0018).
+        """
+        with self.db.connection() as conn:
+            row = conn.execute(
+                """
+                UPDATE crawl_frontier SET
+                    state = 'done',
+                    next_allowed_at = %s,
+                    expired_at = %s,
+                    tier_used = COALESCE(%s, tier_used),
+                    attempts = attempts + 1,
+                    updated_at = now()
+                WHERE url = %s
+                RETURNING *
+                """,
+                (when, when, tier, url),
+            ).fetchone()
+        return FrontierRecord.model_validate(row) if row else None
+
     def revive_failed(self, at: datetime, limit: int | None = None) -> int:
         """Requeue failed rows whose stamped recheck time has elapsed.
 
@@ -4593,6 +4620,43 @@ class CrawlFrontierRepo:
                     WHERE url IN (
                         SELECT url FROM crawl_frontier
                         WHERE state = 'failed' AND next_allowed_at <= %s
+                        ORDER BY next_allowed_at ASC, url ASC
+                        LIMIT %s
+                    )
+                    """,
+                    (at, limit),
+                )
+            return int(cursor.rowcount or 0)
+
+    def revive_expired(self, at: datetime, limit: int | None = None) -> int:
+        """Requeue 404/410-expired rows whose re-check stamp has elapsed.
+
+        The expired row is ``done`` + ``expired_at`` + a future
+        ``next_allowed_at``; once the stamp passes, the URL is due again and
+        the marker is cleared so a successful retry is an ordinary ``done``
+        row. ``limit`` caps how many wake up (oldest re-check first), exactly
+        like :meth:`revive_failed`.
+        """
+        with self.db.connection() as conn:
+            if limit is None:
+                cursor = conn.execute(
+                    """
+                    UPDATE crawl_frontier
+                    SET state = 'queued', expired_at = NULL, updated_at = now()
+                    WHERE state = 'done' AND expired_at IS NOT NULL
+                      AND next_allowed_at <= %s
+                    """,
+                    (at,),
+                )
+            else:
+                cursor = conn.execute(
+                    """
+                    UPDATE crawl_frontier
+                    SET state = 'queued', expired_at = NULL, updated_at = now()
+                    WHERE url IN (
+                        SELECT url FROM crawl_frontier
+                        WHERE state = 'done' AND expired_at IS NOT NULL
+                          AND next_allowed_at <= %s
                         ORDER BY next_allowed_at ASC, url ASC
                         LIMIT %s
                     )

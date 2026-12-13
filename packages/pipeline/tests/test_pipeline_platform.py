@@ -684,6 +684,10 @@ def test_timeout_terms_and_kills_with_honest_reason(config_dir: Path, tmp_path: 
         runner=runner,
         resource_probes=(lambda: None, lambda _: None),
     )
+    # The stage timeout is scaled by the queue size, not the flat registry cap.
+    crawl = _config(config_dir).stage("crawl")
+    assert runner.calls[0]["timeout_s"] == crawl.timeout_for(5)
+    assert runner.calls[0]["timeout_s"] > crawl.timeout_s
     assert result.exit_code == 124 and result.status == "failed"
     assert "timeout" in result.failure_reason and "TERM then KILL" in result.failure_reason
     events = read_events(result.log_dir)

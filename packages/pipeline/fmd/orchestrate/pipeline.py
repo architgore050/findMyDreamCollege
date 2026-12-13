@@ -247,7 +247,7 @@ def build_plan(
                 index=index,
                 id=stage_id,
                 argv=tuple(argv),
-                timeout_s=spec.timeout_s,
+                timeout_s=spec.timeout_for(effective_limit),
                 categories=spec.categories,
                 count_key=spec.count_key,
                 limit=effective_limit,

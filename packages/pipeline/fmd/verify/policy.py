@@ -17,7 +17,7 @@ from fmd.config.models import ModelsConfig
 PROFILE = "verify"
 DEFAULT_WINDOW_CHARS = 1200
 DEFAULT_BUNDLE_FIELDS = 8
-DEFAULT_MAX_CLAIMS = 500
+DEFAULT_MAX_CLAIMS = 10_000
 
 
 @dataclass(frozen=True)
@@ -26,6 +26,9 @@ class VerifyPolicy:
     bundle_fields: int = DEFAULT_BUNDLE_FIELDS
     max_claims_per_run: int = DEFAULT_MAX_CLAIMS
     max_usd_per_run: float = 0.0
+    #: The configured verifier provider (``profiles.verify.provider``). Only a
+    #: paid provider is bounded by ``max_usd_per_run``; see :attr:`usd_cap`.
+    provider: str = "local"
     input_tokens_per_call: int = 0
     output_tokens_per_call: int = 0
     input_per_mtok: float = 0.0
@@ -47,17 +50,24 @@ class VerifyPolicy:
             bundle_fields=max(1, int(data.get("bundle_fields_per_call") or DEFAULT_BUNDLE_FIELDS)),
             max_claims_per_run=max(0, int(data.get("max_claims_per_run") or DEFAULT_MAX_CLAIMS)),
             max_usd_per_run=max(0.0, float(data.get("max_usd_per_run") or 0.0)),
-            input_tokens_per_call=int(
-                cost.get("input_tokens_per_call") or 0
-            ),
-            output_tokens_per_call=int(
-                cost.get("output_tokens_per_call") or 0
-            ),
+            provider=str(data.get("provider") or "local"),
+            input_tokens_per_call=int(cost.get("input_tokens_per_call") or 0),
+            output_tokens_per_call=int(cost.get("output_tokens_per_call") or 0),
             input_per_mtok=float(pricing.get("input_per_mtok") or 0.0),
             output_per_mtok=float(pricing.get("output_per_mtok") or 0.0),
             prompt_name=str(data.get("prompt_name") or "verify"),
             prompt_version=data.get("prompt_version"),
         )
+
+    @property
+    def usd_cap(self) -> float:
+        """The USD cap in force for this provider (0 = no cap).
+
+        A local verifier costs nothing, so a configured USD cap must never stop
+        it: the cap exists to bound a *paid* provider's spend. A paid provider
+        keeps ``max_usd_per_run`` unchanged.
+        """
+        return 0.0 if self.provider == "local" else self.max_usd_per_run
 
     @property
     def cost_per_call(self) -> float:

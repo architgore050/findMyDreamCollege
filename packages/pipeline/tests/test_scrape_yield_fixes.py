@@ -156,6 +156,7 @@ def test_404_expires_row_with_future_stamp_and_no_yield_credit() -> None:
     assert after is not None
     assert after.state == "done"
     assert after.next_allowed_at == clock.now() + timedelta(days=90)
+    assert after.expired_at == after.next_allowed_at
     assert frontier.pages_today("rgu.ac.in") == 0
     assert frontier.repo.list_due(clock.now()) == []
 
@@ -519,7 +520,7 @@ def test_revive_due_is_capped_so_retries_do_not_starve_new_work() -> None:
     crawler = _crawler(frontier, FakeAdapter([]), FakeFetcher({}), revive_max_per_run=0)
     summary = _summary()
     assert crawler.revive(summary=summary) == 0
-    assert summary.counts.get("revived_failed", 0) == 0
+    assert summary.counts.get("revived", 0) == 0
     assert frontier.repo.get(urls[0]).state == "failed"
 
 

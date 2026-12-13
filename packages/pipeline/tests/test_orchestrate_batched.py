@@ -1306,6 +1306,36 @@ def test_t0_only_batch_skips_the_cuda_window_and_keeps_the_server(tmp_path) -> N
     assert harness.t1.calls == []
 
 
+def test_t0_probe_parse_is_reused_by_the_cycle_conversion(tmp_path) -> None:
+    """The T0 probe must not read the same document twice in one cycle.
+
+    With a T0 cache wired, the probe's final T0 parse is stored, so the
+    kept-server conversion right after it is a cache hit: the parser runs once
+    per document, not once for the window decision and once for acquisition.
+    """
+    from fmd.acquire.parse_cache import ParseCache
+
+    registry = _registry()
+    harness = BatchedHarness(tmp_path, registry, batch_pages=100)
+    harness.orchestrator._t0_parse_cache_instance = ParseCache(
+        harness.parse_repo, harness.store, tier="T0"
+    )
+    calls = {"n": 0}
+
+    def counting_t0(data):
+        calls["n"] += 1
+        return t0_clean_doc()
+
+    harness.runner.t0 = counting_t0
+    harness.add_document("https://college.ac.in/text.pdf", "text", 3)
+
+    summary = harness.runner.run(limit=5)
+
+    assert summary.counts["extracted"] == 1
+    assert calls["n"] == 1, "the probe parse is reused, not repeated"
+    assert harness.parse_repo.count() == 1
+
+
 def test_all_cache_hit_batch_skips_the_cuda_window(tmp_path) -> None:
     registry = _registry()
     harness = BatchedHarness(tmp_path, registry, batch_pages=100)

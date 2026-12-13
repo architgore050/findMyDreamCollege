@@ -52,6 +52,52 @@ def test_e2e_chain_plans_before_it_extracts(pipeline_config):
     assert argv[-2:] == ["--limit", "5"]
 
 
+def test_stage_timeout_scales_with_the_queue_and_keeps_a_watchdog(pipeline_config):
+    acquire = pipeline_config.stage("acquire")
+    assert acquire.timeout_per_item_s > 0
+    assert acquire.timeout_max_s is not None
+    # Bounded queue: base + per-item * limit, growing with the limit.
+    assert acquire.timeout_for(1) == acquire.timeout_s + acquire.timeout_per_item_s
+    assert acquire.timeout_for(140) == (acquire.timeout_s + acquire.timeout_per_item_s * 140)
+    assert acquire.timeout_for(140) > acquire.timeout_for(1)
+    # A queue so large the scale would explode is clamped by the watchdog...
+    assert acquire.timeout_for(10_000_000) == acquire.timeout_max_s
+    # ...and an unbounded run has no size to scale from: the watchdog bounds it.
+    assert acquire.timeout_for(None) == acquire.timeout_max_s
+    # A stage that declares no scaling keeps its flat timeout.
+    golden = pipeline_config.stage("golden")
+    assert golden.timeout_per_item_s == 0
+    assert golden.timeout_for(None) == golden.timeout_s
+    assert golden.timeout_for(500) == golden.timeout_s
+
+
+def test_registry_rejects_a_watchdog_below_the_base_timeout(config_dir: Path):
+    path = config_dir / "pipeline.yaml"
+    text = path.read_text(encoding="utf-8")
+    path.write_text(
+        text.replace(
+            "  acquire:\n    argv:",
+            "  acquire:\n    timeout_max_s: 10\n    argv:",
+            1,
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(PipelineConfigError, match="timeout_max_s"):
+        load_pipeline_config(config_dir)
+
+
+def test_timeout_scale_is_config_driven(config_dir: Path):
+    path = config_dir / "pipeline.yaml"
+    text = path.read_text(encoding="utf-8")
+    path.write_text(
+        text.replace("timeout_per_item_s: 300", "timeout_per_item_s: 7", 1),
+        encoding="utf-8",
+    )
+    config = load_pipeline_config(config_dir)
+    acquire = config.stage("acquire")
+    assert acquire.timeout_for(10) == acquire.timeout_s + 70
+
+
 def test_registry_rejects_unknown_stage_and_missing_file(config_dir: Path):
     config = load_pipeline_config(config_dir)
     with pytest.raises(PipelineConfigError, match="unknown stage"):

@@ -179,6 +179,7 @@ class ExtractPipeline:
         entities: Any | None = None,
         parse_cache: Any | None = None,
         t2_parse_cache: Any | None = None,
+        t0_parse_cache: Any | None = None,
         t0: Any = None,
         t1: Any = None,
         t2: Any = None,
@@ -197,6 +198,10 @@ class ExtractPipeline:
         #: T2 parse cache (wave v1-w3): consumed after the T1 lookup so a
         #: stored OCR parse skips the OCR run; live T2 results store here.
         self.t2_parse_cache = t2_parse_cache
+        #: T0 parse cache: the deterministic pdftext text-layer parse. Consumed
+        #: last (a final T0 parse), and stores what the probe already read so a
+        #: cycle never reads the same bytes twice.
+        self.t0_parse_cache = t0_parse_cache
         #: Injected tier callables (test seams, passed straight through to the
         #: tier dispatcher).
         self.t0 = t0
@@ -255,6 +260,7 @@ class ExtractPipeline:
             policy=self.policy,
             cache=self.parse_cache,
             t2_cache=self.t2_parse_cache,
+            t0_cache=self.t0_parse_cache,
             snapshot_sha256=snapshot.sha256,
             t0=self.t0,
             t1=self.t1,

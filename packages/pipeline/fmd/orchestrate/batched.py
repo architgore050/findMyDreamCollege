@@ -50,7 +50,14 @@ from pathlib import Path
 from typing import Any
 
 from fmd.acquire.errors import AcquisitionFailed
-from fmd.acquire.tiers import apply_anomaly_guard, plan_tiers, probe, t0_extract
+from fmd.acquire.parse_cache import cacheable
+from fmd.acquire.tiers import (
+    apply_anomaly_guard,
+    finalize_t0,
+    plan_tiers,
+    probe,
+    t0_extract,
+)
 from fmd.extract.pdf import _is_pdf
 from fmd.extract.pipeline import resume_model_for, target_for_document
 from fmd.extract.prompts import current_prompt_refs
@@ -324,6 +331,12 @@ class BatchedRunner:
             return getter()
         return None
 
+    def _t0_parse_cache(self) -> Any | None:
+        getter = getattr(self.orchestrator, "_t0_parse_cache", None)
+        if getter is not None:
+            return getter()
+        return None
+
     def _store_for_prefetch(self) -> Any:
         store = self.orchestrator.store
         if store is None:
@@ -331,14 +344,15 @@ class BatchedRunner:
         return store
 
     def _tier_caches(self) -> list[Any]:
-        """The tier caches in lookup order (T1 first, then T2).
+        """The tier caches in lookup order (T1, T2, then T0).
 
         Sizing consults every tier cache a document's parse may live in: since
-        wave v1-w3 a scanned document's parse is a T2 row, and a sizer that
-        reads T1 only would treat it as unknown-pages forever (converted in
-        full every cycle it appears, never deferred whole).
+        wave v1-w3 a scanned document's parse is a T2 row, and a T0 parse is
+        now cached too, so a sizer that reads one tier only would treat the
+        others as unknown-pages forever (converted in full every cycle it
+        appears, never deferred whole).
         """
-        caches = [self._parse_cache(), self._t2_parse_cache()]
+        caches = [self._parse_cache(), self._t2_parse_cache(), self._t0_parse_cache()]
         return [cache for cache in caches if cache is not None]
 
     def _has_parse(self, snapshot_sha256: str) -> bool:
@@ -352,7 +366,7 @@ class BatchedRunner:
         return False
 
     def _pages_for(self, snapshot_sha256: str) -> int | None:
-        """The cached page count, first hit across the tier caches (T1→T2)."""
+        """The cached page count, first hit across the tier caches (T1, T2, T0)."""
         policy = self._sizing_policy()
         for cache in self._tier_caches():
             try:
@@ -390,6 +404,7 @@ class BatchedRunner:
             sections=orchestrator.sections,
             parse_cache=self._parse_cache(),
             t2_parse_cache=self._t2_parse_cache(),
+            t0_parse_cache=self._t0_parse_cache(),
             t0=self.t0,
             t1=self.t1,
             allow_convert=allow_convert,
@@ -451,7 +466,7 @@ class BatchedRunner:
         return int(config.output_tokens) + int(config.prompt_headroom_tokens)
 
     def _cached_text(self, snapshot_sha256: str) -> str | None:
-        """The stored parse text, first hit across the tier caches (T1 then T2)."""
+        """The stored parse text, first hit across the tier caches (T1, T2, T0)."""
         policy = self._sizing_policy()
         for cache in self._tier_caches():
             try:
@@ -557,6 +572,7 @@ class BatchedRunner:
             store=orchestrator.store if orchestrator.store is not None else orchestrator._store(),
             parse_cache=self._parse_cache(),
             t2_parse_cache=self._t2_parse_cache(),
+            t0_parse_cache=self._t0_parse_cache(),
             policy=policy,
             tool_version=self.tool_version,
             device=device if device is not None else self.device,
@@ -998,6 +1014,14 @@ class BatchedRunner:
             decision = plan_tiers(probe(base, policy), policy)
             if decision.tier != "T0":
                 return True, f"tier_{decision.tier.lower()}"
+            # T0 is the final tier for these bytes: keep the probe parse so the
+            # conversion that follows is a cache hit, never a second read of
+            # the same document (the probe + convert double parse).
+            t0_cache = self._t0_parse_cache()
+            if t0_cache is not None:
+                parsed = finalize_t0(base, policy=policy)
+                if cacheable(parsed):
+                    t0_cache.store_parse(snapshot.sha256, parsed, policy)
         return False, "t0_only_batch"
 
     @contextlib.contextmanager
@@ -1432,9 +1456,10 @@ class BatchedRunner:
             #    the server up) and shrinking cannot help a single document; a
             #    cache miss is resolved by the next acquire window. The
             #    kept-server route is the one exception: the T0 probe proved
-            #    every document converts on CPU, T0 parses are never cached
-            #    (cheap to redo), and extraction needs that redo to extract the
-            #    document at all.
+            #    every document converts on CPU and extraction needs the text.
+            #    A cacheable T0 parse was stored by the probe, so this is a
+            #    cache hit; conversion stays allowed so a non-cacheable T0
+            #    parse (review/anomaly) is recorded, not silently dropped.
             if acquired and not stop.is_set() and abort is None and vram_short is None:
                 extractor = self._extractor(allow_convert=not open_window)
                 snapshots = [item.snapshot for item in acquired]

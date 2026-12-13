@@ -92,6 +92,7 @@ def test_0004_adds_roles_and_the_institution_domain_queue(schema_database, tmp_p
         "0016_accreditation_source_capture",
         "0017_aishe_join_index",
         "0017_frontier_document_role",
+        "0018_frontier_expired_recheck",
     ]
     assert run_migrations(schema_database) == []
 

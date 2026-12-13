@@ -185,6 +185,51 @@ def test_failed_row_is_parked_then_revived_after_cooldown() -> None:
     assert frontier.claim() is not None
 
 
+def test_expired_row_is_parked_then_revived_after_its_recheck_cooldown() -> None:
+    """A 404 is terminal only until its re-check stamp: a page that returns is retried."""
+    frontier = make_frontier()
+    url = "https://college.ac.in/returning"
+    frontier.enqueue(url)
+    assert frontier.claim() is not None
+
+    recheck = frontier.clock.now() + timedelta(days=90)
+    expired = frontier.expire(url, recheck_at=recheck)
+    assert expired is not None
+    assert expired.state == "done"
+    assert expired.expired_at == recheck
+
+    # Not claimable (and not revived) before the stamp...
+    assert frontier.revive_due() == 0
+    assert frontier.claim() is None
+    # ...the marker survives a rediscovery...
+    frontier.enqueue(url)
+    assert frontier.repo.get(url).state == "done"
+
+    # ...and once it elapses the row is fresh work again, marker cleared.
+    frontier.clock.advance(90 * 86400 + 1)
+    assert frontier.revive_due() == 1
+    revived = frontier.repo.get(url)
+    assert revived is not None
+    assert revived.state == "queued"
+    assert revived.expired_at is None
+    assert frontier.claim() is not None
+
+
+def test_revive_due_shares_the_cap_between_failed_and_expired_rows() -> None:
+    frontier = make_frontier()
+    for index in range(2):
+        url = f"https://college.ac.in/failed-{index}"
+        frontier.enqueue(url)
+        frontier.repo.set_state(url, "failed", attempts=frontier.max_attempts)
+        frontier.repo.set_next_allowed_at(url, frontier.clock.now() - timedelta(seconds=1))
+        expired = f"https://college.ac.in/expired-{index}"
+        frontier.enqueue(expired)
+        frontier.expire(expired, recheck_at=frontier.clock.now() - timedelta(seconds=1))
+
+    assert frontier.revive_due(limit=3) == 3
+    assert frontier.revive_due(limit=3) == 1
+
+
 def test_retry_backoff_moves_next_allowed_later() -> None:
     frontier = make_frontier()
     url = "https://college.ac.in/flaky"

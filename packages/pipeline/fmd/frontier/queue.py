@@ -65,6 +65,14 @@ class FrontierRepo(Protocol):
     def revive_failed(self, at: datetime, limit: int | None = None) -> int:  # pragma: no cover
         ...
 
+    def revive_expired(self, at: datetime, limit: int | None = None) -> int:  # pragma: no cover
+        ...
+
+    def expire(
+        self, url: str, when: datetime, tier: str | None = None
+    ) -> FrontierRecord | None:  # pragma: no cover
+        ...
+
     def count_by_state(self) -> dict[str, int]:  # pragma: no cover
         ...
 
@@ -205,6 +213,42 @@ class InMemoryFrontierRepo:
                 update={"state": "queued", "updated_at": datetime.now(UTC)}
             )
         return len(due)
+
+    def revive_expired(self, at: datetime, limit: int | None = None) -> int:
+        due = sorted(
+            (
+                record
+                for record in self._items.values()
+                if record.state == "done"
+                and record.expired_at is not None
+                and record.next_allowed_at <= at
+            ),
+            key=lambda record: (record.next_allowed_at, record.url),
+        )
+        if limit is not None:
+            due = due[:limit]
+        for record in due:
+            self._items[record.url] = record.model_copy(
+                update={"state": "queued", "expired_at": None, "updated_at": datetime.now(UTC)}
+            )
+        return len(due)
+
+    def expire(self, url: str, when: datetime, tier: str | None = None) -> FrontierRecord | None:
+        record = self._items.get(url)
+        if record is None:
+            return None
+        record = record.model_copy(
+            update={
+                "state": "done",
+                "next_allowed_at": when,
+                "expired_at": when,
+                "tier_used": tier if tier is not None else record.tier_used,
+                "attempts": record.attempts + 1,
+                "updated_at": datetime.now(UTC),
+            }
+        )
+        self._items[url] = record
+        return record
 
     def count_by_state(self) -> dict[str, int]:
         counts: dict[str, int] = {}
@@ -434,8 +478,7 @@ class Frontier:
         when = recheck_at or self.clock.now() + timedelta(
             seconds=get_fetch_policy().not_found_recheck_s
         )
-        self.repo.set_next_allowed_at(url, when)
-        return self.repo.set_state(url, "done", tier_used=tier, attempts=record.attempts + 1)
+        return self.repo.expire(url, when, tier)
 
     def fail(
         self,
@@ -479,11 +522,16 @@ class Frontier:
         return self.repo.count_by_state()
 
     def revive_due(self, at: datetime | None = None, *, limit: int | None = None) -> int:
-        """Return failed rows whose recheck cooldown has elapsed to the queue.
+        """Return parked rows whose recheck cooldown has elapsed to the queue.
 
-        A row that exhausted its attempts keeps its history (attempts, tier) but
-        is no longer permanently dead: the same stamped ``next_allowed_at`` that
-        parks it is the clock that revives it. ``limit`` caps how many wake up
-        this run (oldest recheck first) so retries cannot starve new work.
+        Two kinds of rows are parked the same way (a future ``next_allowed_at``)
+        and both are real work again once it passes: ``failed`` rows that
+        exhausted their attempts, and ``done`` rows expired by a 404/410. The
+        row keeps its history (attempts, tier) and ``limit`` caps how many wake
+        up this run (oldest recheck first) so retries cannot starve new work.
         """
-        return self.repo.revive_failed(at or self.clock.now(), limit)
+        when = at or self.clock.now()
+        failed = self.repo.revive_failed(when, limit)
+        remaining = None if limit is None else max(limit - failed, 0)
+        expired = self.repo.revive_expired(when, remaining)
+        return failed + expired

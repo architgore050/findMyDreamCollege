@@ -39,11 +39,33 @@ class StageSpec:
     timeout_s: float
     categories: tuple[str, ...]
     count_key: str | None = None
+    #: Wall time charged per queued item on top of ``timeout_s``. One item is
+    #: whatever the stage's ``--limit`` counts (documents for acquire/extract,
+    #: refs for crawl, claims for verify), so a large queue is not killed
+    #: mid-run by a timeout sized for a small one.
+    timeout_per_item_s: float = 0.0
+    #: Hard watchdog for the scaled timeout: a true hang still dies. ``None``
+    #: means no ceiling (only the scaled value applies).
+    timeout_max_s: float | None = None
     #: Whether a server-managed stage (argv carries ``--keep-server``) leaves
     #: the model server running. ``False`` (default) drops the token so the
     #: stage stops the server on exit and the chain teardown leaves the machine
     #: clean; ``True`` keeps it for operator/debugging runs.
     keep_server: bool = False
+
+    def timeout_for(self, limit: int | None) -> float:
+        """Effective timeout for a stage run bounded by ``limit`` items.
+
+        ``base + per_item * limit``, clamped to the watchdog. With no limit the
+        queue is unbounded, so the watchdog (when configured) is the only
+        honest bound; a stage that does not scale keeps its declared timeout.
+        """
+        if self.timeout_per_item_s <= 0:
+            return self.timeout_s
+        if limit is None:
+            return self.timeout_max_s if self.timeout_max_s is not None else self.timeout_s
+        scaled = self.timeout_s + self.timeout_per_item_s * limit
+        return min(scaled, self.timeout_max_s) if self.timeout_max_s is not None else scaled
 
     def summary(self) -> str:
         """Short human-readable description used in plans and manifests."""
@@ -147,6 +169,12 @@ def _nonnegative_int(value: Any, label: str) -> int:
     return value
 
 
+def _optional_positive_number(value: Any, label: str) -> float | None:
+    if value is None:
+        return None
+    return _positive_number(value, label)
+
+
 def _nonnegative_number(value: Any, label: str) -> float:
     try:
         number = float(value)
@@ -182,6 +210,12 @@ def load_pipeline_config(config_dir: str | Path | None = None) -> PipelineConfig
 
     defaults = _require_mapping(doc.get("defaults", {}), "defaults")
     defaults["timeout_s"] = _positive_number(defaults.get("timeout_s", 2400), "defaults.timeout_s")
+    defaults["timeout_per_item_s"] = _nonnegative_number(
+        defaults.get("timeout_per_item_s", 0), "defaults.timeout_per_item_s"
+    )
+    defaults["timeout_max_s"] = _optional_positive_number(
+        defaults.get("timeout_max_s"), "defaults.timeout_max_s"
+    )
     defaults["kill_grace_s"] = _positive_number(
         defaults.get("kill_grace_s", 10), "defaults.kill_grace_s"
     )
@@ -255,13 +289,29 @@ def load_pipeline_config(config_dir: str | Path | None = None) -> PipelineConfig
         if count_key is not None and not isinstance(count_key, str):
             raise PipelineConfigError(f"stages.{stage_id}.count_key must be a string or null")
         keep_server = bool(entry.get("keep_server", False))
+        timeout_s = _positive_number(
+            entry.get("timeout_s", defaults["timeout_s"]), f"stages.{stage_id}.timeout_s"
+        )
+        timeout_per_item_s = _nonnegative_number(
+            entry.get("timeout_per_item_s", defaults["timeout_per_item_s"]),
+            f"stages.{stage_id}.timeout_per_item_s",
+        )
+        timeout_max_s = _optional_positive_number(
+            entry.get("timeout_max_s", defaults["timeout_max_s"]),
+            f"stages.{stage_id}.timeout_max_s",
+        )
+        if timeout_max_s is not None and timeout_max_s < timeout_s:
+            raise PipelineConfigError(
+                f"stages.{stage_id}.timeout_max_s ({timeout_max_s:g}) must not be "
+                f"below timeout_s ({timeout_s:g})"
+            )
         stages[str(stage_id)] = StageSpec(
             id=str(stage_id),
             argv_template=tuple(argv),
             supports_limit=supports_limit,
-            timeout_s=_positive_number(
-                entry.get("timeout_s", defaults["timeout_s"]), f"stages.{stage_id}.timeout_s"
-            ),
+            timeout_s=timeout_s,
+            timeout_per_item_s=timeout_per_item_s,
+            timeout_max_s=timeout_max_s,
             categories=tuple(categories),
             count_key=count_key,
             keep_server=keep_server,

@@ -1335,7 +1335,13 @@ extraction re-converted every document. Two changes fix both halves:
   `t2_engine_fingerprint_unavailable`, never cached under an unpinned
   identity. A cached T2 parse implies these exact bytes are a scan the pinned
   engine read completely under the current policy: `fmd acquire`/`extract`
-  skip the OCR run outright (T1 cache consulted first, T2 second).
+  skip the OCR run outright (T1 cache consulted first, T2 second, T0 last).
+* **T0 parse cache (2026-12-13)** — the deterministic pdftext text-layer parse
+  is cached in the same store/table under its own tier-scoped key (the T0
+  policy digest covers the pdftext backend identity). The window-decision probe
+  stores its final T0 parse, so the conversion that follows (and a VRAM retry)
+  is a cache hit instead of a second read. T3 stays uncached: the human queue
+  always sets `needs_review`, so no complete parse exists to replay.
 * **Batched orchestrator** (`fmd extract --batched`): per cycle — ensure
   server stopped → acquire one page-batch on CUDA (zero LLM calls) → ensure
   server started and `/health` ready (poll with timeout) → extract that batch

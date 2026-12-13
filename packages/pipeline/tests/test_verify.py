@@ -1064,6 +1064,7 @@ def test_claim_cap_marks_the_remainder_unverified() -> None:
 
 def test_spend_cap_uses_configured_pricing() -> None:
     policy = _policy(
+        provider="openai",
         max_usd_per_run=0.001,
         bundle_fields=1,
         input_tokens_per_call=1000,
@@ -1076,6 +1077,41 @@ def test_spend_cap_uses_configured_pricing() -> None:
     assert run.budget_exhausted is True
     assert run.counts()["supported"] == 1
     assert run.counts()["unverified"] == 3
+
+
+def test_local_provider_is_never_stopped_by_the_usd_cap() -> None:
+    """A free local verifier has no spend to bound: the USD cap is paid-only.
+
+    Same pricing as the paid test above, so the only difference is the
+    provider: if the cap leaked into the local path, this run would stop after
+    one bundle exactly like the paid one.
+    """
+    policy = _policy(
+        provider="local",
+        max_usd_per_run=0.001,
+        bundle_fields=1,
+        input_tokens_per_call=1000,
+        input_per_mtok=1.0,
+    )
+    assert policy.usd_cap == 0.0
+    router = ScriptedRouter(lambda keys, repair, _call: dict.fromkeys(keys, "supported"))
+    verifier = Verifier(router, policy=policy)
+    run = verifier.verify_claims(_claims(4), text="alpha beta gamma")
+    assert run.budget_exhausted is False
+    assert run.counts()["supported"] == 4
+    assert run.counts()["unverified"] == 0
+
+
+def test_committed_verify_profile_caps_a_full_backlog() -> None:
+    """The local verifier's claim cap must not truncate a normal backlog."""
+    from fmd.config import load_registry
+    from fmd.paths import resolve_config_dir
+
+    policy = VerifyPolicy.load(load_registry(resolve_config_dir(), env={}).models)
+    assert policy is not None
+    assert policy.max_claims_per_run >= 10_000
+    assert policy.provider == "local"
+    assert policy.usd_cap == 0.0
 
 
 def test_cost_per_1k_claims_is_config_driven() -> None:

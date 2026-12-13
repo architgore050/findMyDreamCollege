@@ -1512,6 +1512,16 @@ def _quarantine_truncated_pages(
     )
 
 
+def finalize_t0(base: ExtractedDoc, *, policy: AcquirePolicy) -> ExtractedDoc:
+    """The final T0 result: legacy-font audit on an un-escalated T0 parse.
+
+    ``run_tiers`` returns exactly this for a T0 decision (``_escalate`` hands
+    ``base`` back unchanged), so a caller that already probed T0 can reproduce
+    the parse it will need later without reading the document a second time.
+    """
+    return _record_legacy_font(base, base, policy)
+
+
 def run_tiers(
     data: bytes,
     *,

@@ -242,7 +242,7 @@ AGENTS.md:
 
 | ID | Deviation / limit | Why | Notes |
 |---|---|---|---|
-| D23.1 | The window decision probes each cache-missing PDF with T0 before the cycle | The tier that needs CUDA is only knowable after a T0 parse; a probe that cannot decide opens the window (conservative, invariant 11) | T0 is the CPU parser and is not cached anyway; a T0-only batch pays one extra T0 parse instead of a measured ~14 s server restart + ~18 s window for 0.143 s of conversion |
+| D23.1 | The window decision probes each cache-missing PDF with T0 before the cycle | The tier that needs CUDA is only knowable after a T0 parse; a probe that cannot decide opens the window (conservative, invariant 11) | T0 parses are cached since §15, so the probe's parse is reused by the conversion instead of read twice; a T0-only batch pays no server stop/restart (measured ~14 s + ~18 s) for 0.143 s of conversion |
 | D23.2 | Supersession covers predicates present in the new extraction only | Invariant 8 is append-only: a predicate the new extraction no longer emits leaves the old claim as the only evidence | A predicate-level retraction would be a separate, explicit operation |
 | D23.3 | The model is part of the resume key only when every extracting tier resolves to one model | Before the parse the tier is unknown; guessing a per-tier model would silently skip or redo work | `resume_model_for` returns `None` when tiers route to different models; tool + prompt still resume |
 ## 12. Bounded retries instead of permanent parks (2026-12-10)
@@ -287,7 +287,7 @@ maps to `vram_oom`) and keeps the stderr tail as the secondary signal.
 
 | ID | Deviation / limit | Why | Notes |
 |---|---|---|---|
-| D24.1 | The kept-server (T0-only) route still converts during extraction | The T0 probe proved every document in that batch converts on CPU, T0 parses are never cached (cheap to redo), and extraction needs that redo to read the document at all. No CUDA tier can run there without its own recorded failure: the resident 26B leaves under 1 GiB, so an unexpected escalation aborts visibly instead of silently succeeding | A cache-only extraction on that route would make every all-T0 batch yield zero extracted documents; the CUDA window route (the measured bug) is strictly cache-only |
+| D24.1 | The kept-server (T0-only) route still converts during extraction | The T0 probe proved every document in that batch converts on CPU and extraction needs the text; conversion is allowed so a non-cacheable T0 parse (review/anomaly) is recorded rather than silently dropped. Since §15 a cacheable T0 parse is stored by the probe, so this "conversion" is a cache hit, not a second read. No CUDA tier can run there without its own recorded failure: the resident 26B leaves under 1 GiB, so an unexpected escalation aborts visibly instead of silently succeeding | A cache-only extraction on that route would make a T3/needs-review T0 batch yield zero recorded documents; the CUDA window route (the measured bug) is strictly cache-only |
 | D24.2 | The per-slot budget divides only the served `FMD_MAX_MODEL_LEN`, not the profile/block ceiling | The slot split is a llama.cpp serving fact stated by the served `-c`; the profile ceiling is a per-request declaration and is not assumed to be a total | With no served value the chunker splits the smallest declared ceiling by the slot count instead of keeping it whole: a ceiling must fit the server total, so the split never exceeds one slot |
 
 ## 13. Accreditation source capture (2026-12-12)
@@ -341,3 +341,22 @@ and the registry's SearXNG `base_url` `http://searxng:8080` is a compose-network
 hostname that does not resolve outside `docker compose`. Both are source
 reachability, not pipeline defects; closing them needs a permitted mirror or a
 self-hosted instance.
+
+## 15. Backlog finish: T0 cache, expired revival, verify caps, scaled timeouts (2026-12-13)
+
+Four bounded limits were closed, config-driven and tested offline / against Postgres
+(no GPU job):
+
+| ID | Decision | Why | Notes |
+|---|---|---|---|
+| D25.1 | T0 parses are cached (`CACHED_TIERS = T0, T1, T2`) | T0 (pdftext) is a complete, deterministic CPU read of the text layer; without a cache the window-decision probe, the conversion right after it and a VRAM retry each re-read the same bytes | Same store/table as T1/T2, tier-scoped key: the T0 projection covers the parse-shaping policy plus the `backends.T0` identity, so a parser or policy change misses instead of aliasing (the installed pdftext version is payload provenance, the same documented gap as T1's Docling version). The probe stores its final T0 parse, so the cycle conversion is a cache hit |
+| D25.2 | T3 stays uncached (and T2b stays uncached through `fallback_from`) | T3 is the human queue: every T3 parse is `needs_review`, so a stored payload could never be replayed as a complete parse; a T2b result is a fallback parse, not the pinned engine's output | `cacheable()` is the single gate; `tier_uncached` in the not-cached record keeps the exact reason |
+| D25.3 | 404/410-expired frontier rows are revived after their re-check cooldown | `expire` parked a row as `done` + a future `next_allowed_at`; `revive_due` only woke `failed` rows, so a URL that came back was never retried | migration 0018 adds `expired_at` (set on expire, cleared on revive); failed and expired rows share the registry's `revive_max_per_run` cap, oldest stamp first |
+| D25.4 | Verify caps: 10,000 claims per run; the USD cap bounds paid providers only | Verification is cheap local work and a 500-claim cap silently left most claims `budget_exhausted`; a free local provider has no spend for a USD cap to bound | `models.yaml:profiles.verify.max_claims_per_run`; `VerifyPolicy.usd_cap` is 0 for `provider: local`, `max_usd_per_run` still applies to a hosted verifier |
+| D25.5 | Stage timeout scales with the queue: `timeout_s + timeout_per_item_s * limit`, clamped by `timeout_max_s` | A flat cap sized for a small run killed a large run mid-work; the scaled value tracks the work while the watchdog still kills a true hang | `config/pipeline.yaml:defaults` + per stage (`crawl 60`, `plan 10`, `acquire 300`, `extract 180`, `verify 2`, `score 1`, `coverage 1` s/item), `fmd.orchestrate.pipeline_config.StageSpec.timeout_for` |
+
+Residual risk: a T0 payload keeps full per-glyph boxes, so the object store
+grows by one payload per distinct T0 PDF; entries are content-addressed and
+shared across documents with identical bytes, and a `PARSE_SCHEMA_VERSION` bump
+invalidates them wholesale. The expired-row index is partial, so a frontier
+with no expired rows pays nothing.

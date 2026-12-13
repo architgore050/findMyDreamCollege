@@ -297,7 +297,13 @@ profiles:
     prompt_version: v3
     window_chars: 1200
     bundle_fields_per_call: 8
-    max_claims_per_run: 500
+    # Verification is cheap local work: the cap bounds a runaway queue, it is
+    # not a sampling knob. A low cap silently leaves most claims unverified
+    # (budget_exhausted), so the default covers a full 10k-claim backlog.
+    max_claims_per_run: 10000
+    # Paid-provider guard only. The local provider is free, so
+    # fmd.verify.policy.VerifyPolicy.usd_cap is 0 (no cap) for it; a hosted
+    # verifier still stops here.
     max_usd_per_run: 0.05
     repair_attempts_per_claim: 1
     pricing: {input_per_mtok: 0.0, output_per_mtok: 0.0}

@@ -1,29 +1,33 @@
-"""Persistent parse cache for the T1 (Docling) conversion (W10 batched acquire).
+"""Persistent parse cache for the tiered acquisition conversion (W10 batched acquire).
 
 Why this exists (runbook §6, measured 2026-11-20): extraction was one fused
 loop — Docling T1 on CPU, then the LLM call — so the GPU idled during every
 conversion and re-running extraction re-converted every document. This module
-persists the T1 parse as versioned JSON in the content-addressed object store,
-with a lookup row in ``document_parses`` (migration 0011). Acquisition and
-extraction become two stages: ``fmd acquire`` converts and caches with zero LLM
-calls; ``fmd extract`` consumes cached parses while the model server is up.
+persists a complete tier parse as versioned JSON in the content-addressed
+object store, with a lookup row in ``document_parses`` (migration 0011).
+Acquisition and extraction become two stages: ``fmd acquire`` converts and
+caches with zero LLM calls; ``fmd extract`` consumes cached parses while the
+model server is up.
 
 Cache key = sha256 over a canonical JSON of
 
     (snapshot_sha256, tier, policy_digest, schema_version)
 
-* ``tier`` is the tier whose parse is stored — ``"T1"`` (Docling, born-digital)
-  and ``"T2"`` (in-process RapidOCR/PP-OCR scans) as of wave v1-w3. T0 pdftext
-  is cheap to redo and stays uncached; **T2 results from HTTP engines
-  (qwen3vl/paddleocr) are not cached**: their engine version is only knowable
-  by asking a service, so a model swap behind the same URL could not be
-  detected — exactly what the key must catch. In-process engines report a
-  locally derivable version (importlib.metadata) and are cached under an
-  ``engine_fingerprint`` (see below);
+* ``tier`` is the tier whose parse is stored — ``"T0"`` (pdftext, the
+  deterministic text-layer read), ``"T1"`` (Docling, born-digital) and
+  ``"T2"`` (in-process RapidOCR/PP-OCR scans). T3 (the human queue) is never
+  cached: it always sets ``needs_review``, so no complete parse exists to
+  replay. **T2 results from HTTP engines (qwen3vl/paddleocr) are not cached**:
+  their engine version is only knowable by asking a service, so a model swap
+  behind the same URL could not be detected — exactly what the key must catch.
+  In-process engines report a locally derivable version
+  (importlib.metadata) and are cached under an ``engine_fingerprint`` (see
+  below);
 * ``policy_digest`` covers the device-independent, parse-shaping subset of
   ``config/acquire.yaml`` — a policy or schema change invalidates. The digest
-  is tier-scoped: T1 projects the Docling block, T2 projects the T2 engine
-  block (engine selection, raster/budget/confidence knobs, model ids);
+  is tier-scoped: T0 projects the pdftext backend, T1 projects the Docling
+  block, T2 projects the T2 engine block (engine selection,
+  raster/budget/confidence knobs, model ids);
 * **the device is deliberately not part of the key**: a CUDA parse is
   reusable by a CPU run and vice versa, for every tier;
 * for cached tiers with a locally derivable engine identity (T2/RapidOCR) the
@@ -71,8 +75,12 @@ logger = logging.getLogger(__name__)
 PARSE_SCHEMA_VERSION = 1
 
 #: Tiers whose complete parses are cached. T2 covers the in-process OCR engine
-#: only (see the module docstring for why HTTP engines are excluded).
-CACHED_TIERS = ("T1", "T2")
+#: only (see the module docstring for why HTTP engines are excluded). T0 is
+#: deterministic CPU text extraction (pdftext), so its parse is as replayable
+#: as T1's; caching it stops the probe + conversion + retry paths from reading
+#: the same bytes again. T3 is the human queue: it never produces a parse
+#: (needs_review is always set), so there is nothing to cache.
+CACHED_TIERS = ("T0", "T1", "T2")
 
 # Stable miss/reconvert reasons (never prose).
 MISS_NO_ENTRY = "no_cache_entry"
@@ -105,9 +113,9 @@ def parse_policy_digest(acquire: Any, tier: str = "T1") -> str:
     parse-shaping blocks, so adding an unrelated knob to the registry never
     invalidates the cache wholesale. The digest is **tier-scoped**: the T1
     projection is byte-identical to the pre-T2 layout (existing T1 keys and
-    rows stay valid), while T2 additionally covers the T2 engine block and the
-    RapidOCR settings that shape OCR output. Device settings are excluded from
-    both projections.
+    rows stay valid), T2 additionally covers the T2 engine block and the
+    RapidOCR settings that shape OCR output, and T0 covers the pdftext backend
+    identity. Device settings are excluded from every projection.
     """
     projection: dict[str, Any] = {}
     for name in _PARSE_POLICY_FIELDS:
@@ -116,7 +124,13 @@ def parse_policy_digest(acquire: Any, tier: str = "T1") -> str:
             continue
         projection[name] = _plain(value)
     backends = getattr(acquire, "backends", None) or {}
-    if tier == "T1":
+    if tier == "T0":
+        t0 = backends.get("T0")
+        if t0 is not None:
+            projection["backends.T0"] = {
+                key: _plain(getattr(t0, key, None)) for key in _T1_PARSE_FIELDS
+            }
+    elif tier == "T1":
         t1 = backends.get("T1")
         if t1 is not None:
             projection["backends.T1"] = {
@@ -620,9 +634,9 @@ class ParseCache:
         """Write one *complete* parse; returns provenance, never raises.
 
         Order: payload bytes → object store (atomic) → lookup row. Only a
-        complete, cacheable parse (T1 born-digital, or T2 through a locally
-        pinned engine; no review flag; non-empty) is accepted; anything else is
-        reported with a reason and nothing is written.
+        complete, cacheable parse (T0 pdftext, T1 born-digital, or T2 through a
+        locally pinned engine; no review flag; non-empty) is accepted; anything
+        else is reported with a reason and nothing is written.
         """
         acquire = _acquire_of(policy)
         try:
@@ -739,7 +753,12 @@ def _page_count(doc: ExtractedDoc) -> int:
 
 
 def cacheable(doc: ExtractedDoc) -> bool:
-    """Is this acquisition result a complete T1 parse worth caching?"""
+    """Is this acquisition result a complete, replayable parse worth caching?
+
+    True for a T0/T1/T2 parse that is not a fallback and is neither flagged for
+    review nor empty. T3 (the human queue) is always ``needs_review`` and has no
+    parse to replay, so it stays uncached.
+    """
     return (
         doc.tier in CACHED_TIERS
         and doc.fallback_from is None
@@ -756,6 +775,7 @@ def acquire_document(
     policy: Any = None,
     cache: ParseCache | None = None,
     t2_cache: ParseCache | None = None,
+    t0_cache: ParseCache | None = None,
     snapshot_sha256: str | None = None,
     t0: Any = None,
     t1: Any = None,
@@ -766,14 +786,15 @@ def acquire_document(
     """The cached seam around :func:`fmd.extract.pdf.extract_document`.
 
     Lookup before conversion: a verified hit reconstructs the parse and invokes
-    no tier function at all. The T1 cache is consulted first; with a
-    ``t2_cache`` configured, the T2 cache is consulted next — a stored T2 parse
-    implies these exact bytes are a scan that this engine+policy already read
-    completely, so the OCR run is skipped outright. A miss converts live via
-    the ordinary tier dispatch and stores the result in the cache matching the
-    resulting tier when it is complete. With ``allow_convert=False``
-    (``extract --from-cache`` / ``--no-acquire``) a miss returns
-    ``(None, miss)`` instead of converting — no converter, no OCR.
+    no tier function at all. The T1 cache is consulted first, then T2, then T0
+    (each cache is tier-scoped, so at most one can hold these bytes' final
+    parse) — a stored T2 parse implies these exact bytes are a scan that this
+    engine+policy already read completely, so the OCR run is skipped outright;
+    a stored T0 parse implies the text layer was already read and accepted.
+    A miss converts live via the ordinary tier dispatch and stores the result
+    in the cache matching the resulting tier when it is complete. With
+    ``allow_convert=False`` (``extract --from-cache`` / ``--no-acquire``) a
+    miss returns ``(None, miss)`` instead of converting — no converter, no OCR.
 
     Returns ``(doc, provenance)``; ``doc`` is ``None`` only for the
     cache-only miss case.
@@ -781,7 +802,7 @@ def acquire_document(
     from fmd.extract.pdf import _is_pdf, extract_document
 
     if (
-        (cache is None and t2_cache is None)
+        (cache is None and t2_cache is None and t0_cache is None)
         or snapshot_sha256 is None
         or not _is_pdf(data, content_type)
     ):
@@ -812,6 +833,11 @@ def acquire_document(
         if doc is not None:
             return doc, t2_provenance
 
+    if t0_cache is not None:
+        doc, t0_provenance = t0_cache.lookup(snapshot_sha256, policy)
+        if doc is not None:
+            return doc, t0_provenance
+
     miss = provenance
     if not allow_convert:
         return None, CacheMiss(miss.key_digest, "missing_parse_cache", miss.reason)
@@ -820,7 +846,7 @@ def acquire_document(
     doc = extract_document(
         data, content_type=content_type, policy=policy, t0=t0, t1=t1, t2=t2, t2b=t2b
     )
-    tier_cache = t2_cache if (doc.tier == "T2" and t2_cache is not None) else cache
+    tier_cache = {"T0": t0_cache, "T1": cache, "T2": t2_cache}.get(str(doc.tier))
     if cacheable(doc) and tier_cache is not None:
         stored = tier_cache.store_parse(snapshot_sha256, doc, policy)
         miss.stored = isinstance(stored, CacheHit)

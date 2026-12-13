@@ -489,6 +489,49 @@ def test_frontier_failed_rows_are_revived_after_the_recheck_stamp(pg_database) -
     assert repo.get(url).state == "queued"
 
 
+def test_frontier_expired_rows_are_revived_after_the_recheck_stamp(pg_database) -> None:
+    domain = f"expired-{_suffix()}.ac.in"
+    url = f"https://{domain}/gone.pdf"
+    repo = CrawlFrontierRepo(pg_database)
+    now = datetime.now(UTC)
+
+    repo.enqueue(FrontierUpsert(url=url, domain=domain, next_allowed_at=now))
+    recheck = now + timedelta(days=90)
+    expired = repo.expire(url, recheck, tier="httpx")
+    assert expired is not None
+    assert expired.state == "done"
+    assert expired.expired_at == recheck
+    assert expired.tier_used == "httpx"
+    assert expired.attempts == 1
+
+    # A normally completed row (same state, past stamp) is not an expired row:
+    # only the marker makes it eligible, so it is never re-crawled.
+    plain = f"https://{domain}/done.pdf"
+    repo.enqueue(FrontierUpsert(url=plain, domain=domain, next_allowed_at=now))
+    repo.set_state(plain, "done")
+
+    assert repo.revive_expired(now) == 0
+    assert repo.get(url).state == "done"
+    assert repo.revive_expired(recheck + timedelta(seconds=1)) == 1
+    revived = repo.get(url)
+    assert revived.state == "queued"
+    assert revived.expired_at is None
+
+
+def test_revive_expired_honours_the_per_run_cap(pg_database) -> None:
+    repo = CrawlFrontierRepo(pg_database)
+    now = datetime.now(UTC)
+    domain = f"expcap-{_suffix()}.ac.in"
+    urls = [f"https://{domain}/{index}.pdf" for index in range(3)]
+    for url in urls:
+        repo.enqueue(FrontierUpsert(url=url, domain=domain, next_allowed_at=now))
+        repo.expire(url, now - timedelta(seconds=1))
+
+    assert repo.revive_expired(now, limit=2) == 2
+    assert sum(1 for url in urls if repo.get(url).state == "queued") == 2
+    assert repo.revive_expired(now, limit=2) == 1
+
+
 def test_conditional_get_roundtrip_preserves_validators_and_bumps_last_seen(pg_database) -> None:
     documents = DocumentsRepo(pg_database)
     snapshots = SnapshotsRepo(pg_database)

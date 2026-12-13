@@ -189,9 +189,13 @@ def _live_t2(cache, digest, policy, doc_or_t1, *, t2_cache=None, raw_t1=False):
     """One acquire_document call with the tier dispatcher faked at T1's seam.
 
     ``doc_or_t1`` is either a document factory (wrapped in a counting T1 fake)
-    or, with ``raw_t1=True``, a ready T1 callable (e.g. a raiser).
+    or, with ``raw_t1=True``, a ready T1 callable (e.g. a raiser). ``cache`` is
+    the T2 cache unless an explicit ``t2_cache`` is given, in which case it is
+    the T1 cache consulted first.
     """
     t1 = doc_or_t1 if raw_t1 else CountingT1(doc_factory=doc_or_t1)
+    if t2_cache is None:
+        cache, t2_cache = None, cache
     return acquire_document(
         PDF_BYTES,
         content_type="application/pdf",

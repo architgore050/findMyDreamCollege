@@ -26,6 +26,13 @@ retry:
 defaults:
   # Per-stage timeout. A stage is TERM'd, then KILL'd after this grace period.
   timeout_s: 2400
+  # Scale the timeout with the queue: effective = timeout_s + per_item * limit,
+  # clamped by timeout_max_s. `limit` is what the stage's --limit counts
+  # (documents for acquire/extract, refs for crawl, claims for verify), so a
+  # large run is never killed mid-work by a timeout sized for a small one.
+  # timeout_max_s is the hard watchdog that still kills a true hang.
+  timeout_per_item_s: 0
+  timeout_max_s: 86400
   kill_grace_s: 10
   # Emit a stage.progress event for every parsed progress line. 0 = no throttle.
   progress_throttle_s: 0
@@ -133,6 +140,7 @@ stages:
     argv: [uv, run, --all-extras, python, -m, fmd.cli, crawl, --limit, "{limit}"]
     supports_limit: true
     timeout_s: 2400
+    timeout_per_item_s: 60
     categories: [network, frontier]
     count_key: planned
   plan:
@@ -141,18 +149,21 @@ stages:
     argv: [uv, run, --all-extras, python, -m, fmd.cli, plan, --retry-abstained, "200", --limit, "{limit}"]
     supports_limit: true
     timeout_s: 1800
+    timeout_per_item_s: 10
     categories: [db]
     count_key: planned
   acquire:
     argv: [uv, run, --all-extras, python, -m, fmd.cli, acquire, --phased, --device, auto, --limit, "{limit}"]
     supports_limit: true
     timeout_s: 3600
+    timeout_per_item_s: 300
     categories: [gpu, ocr]
     count_key: parsed
   extract:
     argv: [uv, run, --all-extras, python, -m, fmd.cli, extract, --batched, --batch-pages, "100", --limit, "{limit}", --keep-server]
     supports_limit: true
     timeout_s: 3600
+    timeout_per_item_s: 180
     categories: [gpu, llm]
     count_key: extracted
     # keep_server: false (the default) drops the template's trailing
@@ -165,6 +176,7 @@ stages:
     argv: [uv, run, --all-extras, python, -m, fmd.cli, verify, --limit, "{limit}"]
     supports_limit: true
     timeout_s: 1800
+    timeout_per_item_s: 2
     categories: [llm]
     count_key: verified
   programmes:
@@ -177,12 +189,14 @@ stages:
     argv: [uv, run, --all-extras, python, -m, fmd.cli, score, --force, --limit, "{limit}"]
     supports_limit: true
     timeout_s: 1800
+    timeout_per_item_s: 1
     categories: [db]
     count_key: written
   coverage:
     argv: [uv, run, --all-extras, python, -m, fmd.cli, coverage-report, --limit, "{limit}", --json-out, "{run_dir}/coverage.json"]
     supports_limit: true
     timeout_s: 900
+    timeout_per_item_s: 1
     categories: [report]
     count_key: covered
   golden:

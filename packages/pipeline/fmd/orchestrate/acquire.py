@@ -123,6 +123,7 @@ class AcquisitionStage:
         t1: Any = None,
         device: str | None = None,
         t2_parse_cache: ParseCache | Any | None = None,
+        t0_parse_cache: ParseCache | Any | None = None,
         progress_sink: Any | None = None,
         retry_policy: RetryPolicy | None = None,
     ) -> None:
@@ -131,6 +132,7 @@ class AcquisitionStage:
         self.store = store
         self.parse_cache = parse_cache
         self.t2_parse_cache = t2_parse_cache
+        self.t0_parse_cache = t0_parse_cache
         self.policy = policy
         self.tool_version = tool_version
         self.t0 = t0
@@ -180,14 +182,24 @@ class AcquisitionStage:
             )
         return items
 
+    def _cached_tiers(self) -> frozenset[str]:
+        """Tiers this stage actually has a cache for (honest not-cached reason)."""
+        pairs = (
+            ("T0", self.t0_parse_cache),
+            ("T1", self.parse_cache),
+            ("T2", self.t2_parse_cache),
+        )
+        return frozenset(tier for tier, cache in pairs if cache is not None)
+
     def _cache_status(self, sha256: str) -> tuple[bool, int | None]:
-        """Cached-parse status across the tier caches (T1 first, then T2).
+        """Cached-parse status across the tier caches (T1, T2, then T0).
 
         A T2 row means these exact bytes were read completely by the pinned
-        OCR engine under the current policy — the snapshot converts zero pages
-        in this stage, exactly like a T1 hit.
+        OCR engine under the current policy, and a T0 row means the text layer
+        was already read and accepted: either way the snapshot converts zero
+        pages in this stage, exactly like a T1 hit.
         """
-        for cache in (self.parse_cache, self.t2_parse_cache):
+        for cache in (self.parse_cache, self.t2_parse_cache, self.t0_parse_cache):
             if cache is None:
                 continue
             try:
@@ -343,10 +355,10 @@ class AcquisitionStage:
         """
         if item.cache_hit:
             # Lookup happens before conversion; a verified hit reconstructs
-            # the parse and invokes no converter at all. T1 is consulted
-            # first, then T2 (the plan reported a hit in either cache).
+            # the parse and invokes no converter at all. The plan reported a
+            # hit in one of the tier caches, consulted in the same order.
             first_miss: dict[str, Any] | None = None
-            for cache in (self.parse_cache, self.t2_parse_cache):
+            for cache in (self.parse_cache, self.t2_parse_cache, self.t0_parse_cache):
                 if cache is None:
                     continue
                 started = time.perf_counter()
@@ -446,6 +458,7 @@ class AcquisitionStage:
                 policy=self.policy,
                 cache=self.parse_cache,
                 t2_cache=self.t2_parse_cache,
+                t0_cache=self.t0_parse_cache,
                 snapshot_sha256=item.sha256,
                 t0=self.t0,
                 t1=self.t1,
@@ -526,7 +539,7 @@ class AcquisitionStage:
                 # fallback_from, is_empty, tier_uncached, store_refusal,
                 # engine_unpinned) instead of discarding it. The logs manager
                 # aggregates these into the run's quality stats.
-                not_cached = _not_cached_record(doc, info)
+                not_cached = _not_cached_record(doc, info, cached_tiers=self._cached_tiers())
                 summary.bump(f"not_cached:{not_cached['reason']}")
         metrics_emit(
             "acquire",
@@ -578,15 +591,18 @@ class AcquisitionStage:
         )
 
 
-def _not_cached_record(doc: Any, info: dict[str, Any]) -> dict[str, Any]:
+def _not_cached_record(
+    doc: Any, info: dict[str, Any], *, cached_tiers: frozenset[str] = frozenset(CACHED_TIERS)
+) -> dict[str, Any]:
     """Structured not-cached reason for one converted-but-uncached document.
 
     Not-caching is a quality-signal failure, never a benign skip: the exact
     reason is preserved (tier, ``needs_review``, ``ocr_anomaly``,
     ``fallback_from``, ``is_empty``, ``tier_uncached``, ``store_refusal``,
-    ``engine_unpinned``) so the logs manager can aggregate + query it. A real
-    PDF whose tier is simply not cacheable (T0 native parser) is
-    ``tier_uncached`` with its tier attached — never ``not_pdf``.
+    ``engine_unpinned``) so the logs manager can aggregate + query it.
+    ``cached_tiers`` is the set of tiers this run actually configured a cache
+    for: a parse whose tier has none is ``tier_uncached`` with its tier
+    attached, never ``not_pdf``.
     """
     tier = getattr(doc, "tier", None)
     fallback_from = getattr(doc, "fallback_from", None)
@@ -594,7 +610,7 @@ def _not_cached_record(doc: Any, info: dict[str, Any]) -> dict[str, Any]:
     ocr_anomaly = bool(getattr(doc, "ocr_anomaly", False))
     is_empty = bool(getattr(doc, "is_empty", False))
     store_refusal = info.get("store_refusal")
-    tier_uncached = (tier not in CACHED_TIERS) or fallback_from is not None
+    tier_uncached = (tier not in cached_tiers) or fallback_from is not None
     engine_unpinned = store_refusal == "t2_engine_fingerprint_unavailable"
 
     if engine_unpinned:
@@ -609,7 +625,7 @@ def _not_cached_record(doc: Any, info: dict[str, Any]) -> dict[str, Any]:
         reason = "is_empty"
     elif fallback_from is not None:
         reason = "fallback_from"
-    elif tier not in CACHED_TIERS:
+    elif tier not in cached_tiers:
         reason = "tier_uncached"
     else:
         reason = "tier"

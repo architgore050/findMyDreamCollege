@@ -440,8 +440,8 @@ class Verifier:
         ):
             return False
         return not (
-            self.policy.max_usd_per_run > 0
-            and self._spent + self.policy.cost_per_call > self.policy.max_usd_per_run + 1e-12
+            self.policy.usd_cap > 0
+            and self._spent + self.policy.cost_per_call > self.policy.usd_cap + 1e-12
         )
 
     def _ask_bundle(self, bundle: Bundle, run: VerificationRun) -> dict[str, FieldJudgement] | None:

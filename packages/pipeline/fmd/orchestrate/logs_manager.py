@@ -73,8 +73,9 @@ UNKNOWN_OUTCOMES = frozenset({"unresolved", "ambiguous", "abstained"})
 ABSTAIN_REASONS = ("not_in_source", "not_visible", "not_requested", "extraction_failed")
 
 #: Cacheable tiers (mirror of ``fmd.acquire.parse_cache.CACHED_TIERS``; kept as
-#: data here so the logs manager never imports the acquire runtime).
-CACHED_TIERS = frozenset({"T1", "T2"})
+#: data here so the logs manager never imports the acquire runtime). T3 is the
+#: human queue and never yields a cacheable parse.
+CACHED_TIERS = frozenset({"T0", "T1", "T2"})
 
 #: Tiers counted per run (T2b is the OCR fallback tier; T3 is the human queue).
 TIER_ORDER = ("T0", "T1", "T2", "T2b", "T3")
@@ -192,8 +193,8 @@ def _not_cached_record(doc: Any, info: dict[str, Any]) -> dict[str, Any]:
     ``doc`` is the ``ExtractedDoc`` (may carry ``None`` fields); ``info`` is the
     ``CacheMiss.as_dict()`` payload (``store_refusal`` / ``reason``). The exact
     reason is preserved — never collapsed to a bare "skipped". A real PDF whose
-    tier is simply not cacheable (T0 native parser) is ``tier_uncached`` with
-    its tier attached, never ``not_pdf``.
+    tier is not cacheable (the T3 human queue, or a fallback parse) is
+    ``tier_uncached`` with its tier attached, never ``not_pdf``.
     """
     tier = getattr(doc, "tier", None)
     fallback_from = getattr(doc, "fallback_from", None)
