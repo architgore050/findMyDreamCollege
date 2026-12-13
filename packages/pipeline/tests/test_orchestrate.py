@@ -1198,7 +1198,10 @@ def test_declared_document_role_survives_the_frontier_and_is_honoured(tmp_path, 
             {
                 url: response(
                     url,
-                    body="<html>affiliated colleges</html>",
+                    # A real PDF: an HTML body under a .pdf URL is now a recorded
+                    # content_mismatch, not a stored document (see
+                    # test_fetch_integrity.py).
+                    body=(TESTS / "fixtures" / "dedupe" / "annual_report_2023.pdf").read_bytes(),
                     headers={"content-type": "application/pdf"},
                 )
             }

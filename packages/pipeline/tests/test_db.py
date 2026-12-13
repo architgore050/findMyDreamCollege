@@ -565,6 +565,45 @@ def test_conditional_get_roundtrip_preserves_validators_and_bumps_last_seen(pg_d
     assert snapshots.list_for_document(revalidated.id) == []
 
 
+def test_find_by_sha256_returns_the_earliest_owner_and_can_skip_non_evidence(
+    pg_database,
+) -> None:
+    documents = DocumentsRepo(pg_database)
+    snapshots = SnapshotsRepo(pg_database)
+    suffix = _suffix()
+    sha = suffix.ljust(64, "0")
+    navigation = documents.upsert(
+        DocumentUpsert(
+            url=f"https://example.ac.in/nav-{suffix}.html",
+            domain="example.ac.in",
+            role="navigation",
+        )
+    )
+    evidence = documents.upsert(
+        DocumentUpsert(
+            url=f"https://example.ac.in/notice-{suffix}.pdf",
+            domain="example.ac.in",
+            role="evidence",
+        )
+    )
+    for index, document in enumerate((navigation, evidence)):
+        snapshots.create(
+            SnapshotCreate(
+                document_id=document.id,
+                sha256=sha,
+                bytes_path=f"objects/{index}",
+            )
+        )
+
+    # The earliest row is the canonical owner ...
+    assert snapshots.find_by_sha256(sha).document_id == navigation.id
+    # ... but a navigation row must never shadow evidence bytes.
+    assert snapshots.find_by_sha256(sha, evidence_only=True).document_id == evidence.id
+    assert (
+        snapshots.find_by_sha256(sha, evidence_only=True, exclude_document_id=evidence.id) is None
+    )
+
+
 def test_seed_projects_registry(pg_database, registry) -> None:
     from fmd.seed import seed_database
 

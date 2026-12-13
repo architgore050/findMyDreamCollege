@@ -49,6 +49,7 @@ from fmd.fetch.dedupe import (
     similarity,
     text_sha256,
 )
+from fmd.fetch.integrity import CONTENT_MISMATCH, content_mismatch
 from fmd.fetch.politeness import registrable_domain
 from fmd.fetch.robots import CASE_UNREACHABLE_DISALLOW
 from fmd.fetch.types import FetchRequest, FetchResult, TierUnavailable, http_date
@@ -62,6 +63,7 @@ from fmd.net.policy import (
 from fmd.orchestrate.adapters import call_fetch
 from fmd.orchestrate.ledger import RunSummary
 from fmd.plan import persist_plan
+from fmd.plan.duplicates import duplicate_reason
 from fmd.plan.planner import declared_family
 from fmd.plan.roles import RoleConfigError, role_for
 from fmd.plan.rules import DEFAULT_RULES, detect_family
@@ -753,9 +755,27 @@ class Crawler:
     def _handle_ok(
         self, record: Any, result: FetchResult, *, summary: RunSummary, source_id: str
     ) -> None:
-        summary.bump("fetched")
         content_type = _header(result, "content-type")
         body = result.body or b""
+        mismatch = content_mismatch(record.url, content_type=content_type, body=body)
+        if mismatch is not None:
+            # A 2xx is not the requested resource: BBAU's "Office Notice ... .pdf"
+            # URLs answered with the homepage HTML and were stored as the notices.
+            # Never snapshot it: poisoned bytes would be planned and extracted as
+            # the document. The URL stays retryable through the frontier.
+            summary.bump(CONTENT_MISMATCH)
+            summary.outcomes.append(mismatch.as_outcome(source_id=source_id))
+            summary.fail(
+                "crawl.fetch",
+                CONTENT_MISMATCH,
+                url=record.url,
+                source_id=source_id or None,
+                content_type=mismatch.content_type,
+                detected=mismatch.detected,
+            )
+            self.frontier.fail(record.url)
+            return
+        summary.bump("fetched")
         sha = self.store.put(body)
         self._note_page_content(record, sha, summary=summary, source_id=source_id)
         role = self._role(record, content_type=content_type, source_id=source_id, summary=summary)
@@ -778,6 +798,7 @@ class Crawler:
             content_type=content_type,
             source_id=source_id,
             latest=latest,
+            document_id=document.id,
         )
         mode = decision["mode"]
         duplicate = decision["duplicate"]
@@ -844,11 +865,46 @@ class Crawler:
             pages=1 if result.costs_budget else 0,
             tier=result.fetcher_tier,
         )
-        document = self._plan(
-            document, source_id=source_id, text_sample=result.text, summary=summary
-        )
+        if duplicate and reason == "duplicate_sha256":
+            document = self._mark_exact_alias(
+                document, decision["compared_document_id"], summary=summary
+            )
+        else:
+            document = self._plan(
+                document, source_id=source_id, text_sample=result.text, summary=summary
+            )
         if source_id:
             self._source_failures[source_id] = 0
+
+    def _mark_exact_alias(
+        self, document: DocumentRecord, canonical_id: int | None, *, summary: RunSummary
+    ) -> DocumentRecord:
+        """Link a byte-identical document to its canonical at store time.
+
+        Exact bytes under a second URL are one document with an alias, never two
+        independent documents: the alias keeps its row (append-only provenance)
+        but is planned ``not_applicable``/``duplicate_of:<id>`` so it is never
+        extracted on its own. The canonical is the earliest stored snapshot for
+        these bytes, which makes the relation stable across runs.
+        """
+        setter = getattr(self.documents, "set_plan", None)
+        canonical = self.documents.get(int(canonical_id)) if canonical_id is not None else None
+        if setter is None or canonical is None:
+            return document
+        updated = setter(
+            document.id,
+            source_id=getattr(document, "source_id", None),
+            extraction_family=getattr(canonical, "extraction_family", None),
+            entity_id=getattr(canonical, "entity_id", None),
+            plan_state="not_applicable",
+            plan_confidence=getattr(canonical, "plan_confidence", None),
+            plan_reason=duplicate_reason(int(canonical_id)),
+            role=getattr(document, "role", None),
+            kind=getattr(canonical, "kind", None),
+        )
+        summary.bump("alias")
+        summary.bump("plan.not_applicable")
+        return updated if updated is not None else document
 
     def _dedupe_decision(
         self,
@@ -859,6 +915,7 @@ class Crawler:
         content_type: str | None,
         source_id: str,
         latest: SnapshotRecord | None,
+        document_id: int,
     ) -> dict[str, Any]:
         """Decide whether this fetch is a duplicate, and say exactly why.
 
@@ -942,6 +999,8 @@ class Crawler:
             return decision
 
         owner = self._seen_sha.get(sha)
+        if owner is None:
+            owner = self._stored_sha_owner(sha, document_id=document_id)
         if owner is not None:
             decision.update(
                 {
@@ -1062,6 +1121,26 @@ class Crawler:
                 self._identity_owner.setdefault(
                     f"{key}\x00{identity}", (url, document_id, source_id)
                 )
+
+    def _stored_sha_owner(self, sha: str, *, document_id: int) -> tuple[str, int] | None:
+        """Exact bytes already stored under another URL (durable identity).
+
+        ``_seen_sha`` only remembers what this process fetched; a mirror or a
+        second URL for the same bytes in a later run would otherwise become an
+        independent document. ``snapshots.sha256`` is the durable identity and
+        the earliest row is the canonical owner.
+        """
+        finder = getattr(self.snapshots, "find_by_sha256", None)
+        if finder is None:
+            return None
+        # Evidence only: an inventory/navigation row must never shadow the
+        # evidence bytes (alias would be planned not_applicable and never read).
+        stored = finder(sha, exclude_document_id=document_id, evidence_only=True)
+        if stored is None:
+            return None
+        document = self.documents.get(stored.document_id)
+        url = str(getattr(document, "url", "") or "")
+        return (url, int(stored.document_id))
 
     def _note_page_content(
         self, record: Any, sha: str, *, summary: RunSummary, source_id: str
