@@ -232,6 +232,7 @@ def test_devanagari_floor_defaults_to_the_global_floor(tmp_path) -> None:
 
 
 def test_devanagari_floor_comes_from_the_registry() -> None:
+    """The measured floor ships in acquire.yaml: the 2026-12-13 sweep kept 0.7."""
     spec = _policy().backend("T2")
     assert (
         RapidOCRSettings.from_spec(
@@ -247,6 +248,20 @@ def test_devanagari_floor_comes_from_the_registry() -> None:
         ).min_box_confidence_devanagari
         == 0.5
     )
+
+
+def test_swept_garbage_boxes_stay_below_the_devanagari_floor(monkeypatch, tmp_path) -> None:
+    """2026-12-13 sweep (§3.8.1): the boxes a lower floor would recover are
+    fragments, not text ('५२१' at 0.56, 'h३ त' at 0.60) -> 0.7 keeps them out."""
+    runner = FakeRunner([FakeOutput(["५२१", "h३ त", "कुल शुल्क प्रति वर्ष"], [0.56, 0.60, 0.95])])
+    backend = RapidOCRBackend(_settings(tmp_path, min_box_confidence=0.7), runner=runner)
+    _render(monkeypatch, _image())
+    payload = backend.extract(b"pdf")
+
+    assert [block["block_content"] for block in payload["blocks"]] == ["कुल शुल्क प्रति वर्ष"]
+    page = payload["engine_meta"]["pages"][0]
+    assert page["dropped_low_confidence"] == 2
+    assert page["kept_low_confidence_devanagari"] == 0
 
 
 def test_conjunct_risk_requires_low_confidence() -> None:
