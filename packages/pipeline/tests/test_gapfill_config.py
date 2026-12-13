@@ -67,6 +67,7 @@ def test_observation_budget_is_registry_data() -> None:
     config = load_gapfill_config()
 
     assert config.budgets.max_observations_per_gap >= 0
+    assert config.budgets.max_consecutive_duplicates_per_gap >= 1
 
 
 def test_programme_anchor_comes_from_the_taxonomy_label() -> None:

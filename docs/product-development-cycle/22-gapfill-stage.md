@@ -42,7 +42,29 @@ returns other programmes' documents and is not a lead.
 A repeated query/URL is recorded as a cheap **observation** (incident only) and
 never consumes a step: the live ADTU run burned all 8 steps re-appending the
 same candidate URL. `budgets.max_observations_per_gap` only bounds a planner
-that repeats forever.
+that repeats forever, and `budgets.max_consecutive_duplicates_per_gap` ends the
+gap with `planner_stalled` after N consecutive repeats: the duplicate is
+rendered in the planner state as an explicit hard negative ("you already tried
+X; do not repeat"), and a planner that ignores it is not given the whole
+observation budget to repeat one decision.
+
+A fetched PDF is read through the existing T0 text layer (`pdftext`, the
+approved CPU utility) so the planner can read it like any other page. A PDF
+whose bytes cannot be read (no text layer, pdftext unavailable, unsupported
+type) is recorded as **unreadable** and that URL is forbidden for the rest of
+the gap: the live run retried one Information Bulletin PDF seven times. The
+URL can still be queued as a frontier candidate - OCR is the acquire stage's
+job.
+
+Re-extraction targets only the document the gap came from. If the planner names
+a different held document, or asks for a re-extraction after fetching a newly
+discovered page, the URL is queued on the frontier instead and no request is
+written for an unrelated snapshot: the live NAAC gap fetched the NAAC page and
+then asked to re-extract the origin meeting-minutes snapshot. The batched
+extractor (`extract --batched`) consumes pending `gapfill_requests` through the
+same `Extractor` path as the non-batched stage, including a run whose document
+queue is empty (a request targets an already-extracted snapshot), so one chain
+closes the loop.
 
 Before the loop, a deterministic pre-check prefers a focused re-extraction when
 the held document can answer: the document family's schema declares the field
@@ -100,8 +122,12 @@ steps, not run failures: the planner sees the status and decides.
   (deterministic pre-check and planner `candidate`/`reextract`); new URL →
   frontier append; multiple candidates bounded; step/query/fetch budgets;
   repeated query/URL are observations that do not consume a step; observation
-  bound; out-of-domain refusal; blocked page recorded; bounded page slice;
-  query anchor (programme + field + institution); no value channel.
+  bound; consecutive duplicates end in `planner_stalled` and appear as hard
+  negatives in the planner state; PDF text through T0; an unreadable PDF is
+  fetched once and forbidden after; re-extraction only for the origin document
+  (another held URL or a newly fetched page is queued); out-of-domain refusal;
+  blocked page recorded; bounded page slice; query anchor (programme + field +
+  institution); no value channel.
 - `tests/test_gapfill_stage.py`: side effects + artifact contents, dry-run
   executes nothing, `fail`/`skip` policy, missing sink is a visible failure,
   the search endpoint is recorded in the summary.
@@ -112,5 +138,8 @@ steps, not run failures: the planner sees the status and decides.
 - `tests/test_extract_focus.py`: focus is metadata after the delimited text, a
   focused rerun bypasses the resume skip, a fabricated quote is still rejected,
   and the extractor consumes/fails requests.
+- `tests/test_orchestrate_batched.py`: the batched extractor is wired to the
+  gap-fill queue, consumes a pending request in a cycle, and drains requests
+  when the document queue is empty.
 - `tests/test_gapfill_db.py`: latest-extraction query, context/section data,
   idempotent request queue and settlement (Postgres).

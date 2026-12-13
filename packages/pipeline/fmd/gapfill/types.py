@@ -198,6 +198,16 @@ class GapState:
     search_results: list[str] = field(default_factory=list)
     visits: list[Visit] = field(default_factory=list)
     steps: list[StepRecord] = field(default_factory=list)
+    #: Normalised URL -> reason for bytes the agent fetched but could not read
+    #: (an unsupported content type). Fetching one of these again is forbidden,
+    #: not merely a duplicate: the live run re-fetched one PDF seven times.
+    unreadable_urls: dict[str, str] = field(default_factory=dict)
+    #: Candidate URLs already queued on the frontier this gap.
+    appended_urls: list[str] = field(default_factory=list)
+    #: Consecutive duplicate observations. The agent stops at
+    #: ``max_consecutive_duplicates_per_gap`` instead of burning the whole
+    #: observation budget on one repeated decision.
+    duplicate_streak: int = 0
     last_url: str | None = None
     last_text: str = ""
     last_status: int | None = None
@@ -222,6 +232,37 @@ class GapState:
     @property
     def steps_left(self) -> int:
         return max(0, self.max_steps - self.steps_used)
+
+    def hard_negatives(self) -> list[str]:
+        """What the planner already tried, stated as a prohibition.
+
+        The live run kept re-issuing the identical query and re-fetching the
+        same URL while the duplicate feedback sat in the observations list as
+        neutral prose. These lines are explicit "do not repeat" negatives; an
+        unreadable URL is listed as forbidden, never as a retry candidate.
+        """
+        lines: list[str] = [
+            f"you already fetched {url} and it was UNREADABLE ({reason}) - never fetch it again"
+            for url, reason in self.unreadable_urls.items()
+        ]
+        lines.extend(
+            f'you already searched "{query}" - do not repeat this query' for query in self.queries
+        )
+        seen: set[str] = set()
+        for visit in self.visits:
+            for url in (visit.url, visit.final_url):
+                if not url or url in seen:
+                    continue
+                seen.add(url)
+                detail = f"status={visit.status}"
+                if visit.error:
+                    detail += f", {visit.error}"
+                lines.append(f"you already fetched {url} ({detail}) - do not fetch it again")
+        lines.extend(
+            f"you already queued {url} as a candidate - do not name it again"
+            for url in self.appended_urls
+        )
+        return lines
 
     def planner_view(self) -> dict[str, Any]:
         """The bounded prompt payload: gap, held context slice, work so far."""
@@ -249,6 +290,8 @@ class GapState:
                 for step in self.steps
                 if not step.consumed
             ],
+            "hard_negatives": self.hard_negatives(),
+            "duplicate_streak": self.duplicate_streak,
             "last_url": self.last_url,
             "last_status": self.last_status,
             "last_page_slice": self.last_text,

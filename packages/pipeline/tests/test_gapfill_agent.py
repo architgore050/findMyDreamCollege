@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import importlib.util
 from dataclasses import fields
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -17,6 +19,21 @@ from fmd.gapfill.types import (
     GapfillUnavailable,
     GapResult,
 )
+
+FIXTURES = Path(__file__).parent / "fixtures" / "extract"
+PDF = FIXTURES / "placement_report.pdf"
+HAS_PDFTEXT = importlib.util.find_spec("pdftext") is not None
+
+
+def _body(url: str, body: bytes, content_type: str) -> FetchResult:
+    return FetchResult(
+        url=url,
+        final_url=url,
+        status=200,
+        headers={"content-type": content_type},
+        body=body,
+        fetcher_tier="httpx",
+    )
 
 
 def _gap(**overrides: Any) -> Gap:
@@ -468,6 +485,77 @@ def test_observation_budget_bounds_repeats() -> None:
     assert len([step for step in result.steps if not step.consumed]) == 2
 
 
+def test_consecutive_duplicates_stall_the_planner_instead_of_burning_the_budget() -> None:
+    """A planner that ignores the duplicate feedback is stopped explicitly."""
+    url = "https://example.ac.in/page"
+    planner = ScriptedPlanner([AgentDecision(action="fetch", url=url) for _ in range(6)])
+    fetcher = FakeFetcher({url: _page(url, "<html><body>text</body></html>")})
+
+    result = _agent(planner, fetcher=fetcher, config=_config(max_observations_per_gap=8)).run(
+        _gap()
+    )
+
+    assert result.status == "stopped"
+    assert result.reason == "planner_stalled"
+    assert fetcher.urls == [url]  # the URL is fetched once, never again
+    duplicates = [step for step in result.steps if not step.consumed]
+    assert len(duplicates) == 3  # the configured consecutive cap
+    assert {step.reason for step in duplicates} == {"duplicate_fetch"}
+
+
+def test_planner_state_carries_duplicates_as_hard_negatives() -> None:
+    planner = ScriptedPlanner(
+        [
+            AgentDecision(action="search", query="Example College NAAC grade"),
+            AgentDecision(action="search", query="  example college   naac grade "),
+            AgentDecision(action="stop", reason="done"),
+        ]
+    )
+    result = _agent(planner).run(_gap())
+
+    assert result.reason == "done"
+    view = planner.states[-1]
+    assert view["duplicate_streak"] == 1
+    assert any(
+        'already searched "Example College NAAC grade"' in line for line in view["hard_negatives"]
+    )
+
+
+# ----------------------------------------------------------------------- PDFs
+
+
+@pytest.mark.skipif(not HAS_PDFTEXT, reason="pdftext is not installed; run `uv sync --all-extras`")
+def test_pdf_fetch_is_read_through_the_t0_text_layer() -> None:
+    url = "https://example.ac.in/naac.pdf"
+    planner = ScriptedPlanner(
+        [
+            AgentDecision(action="fetch", url=url),
+            AgentDecision(action="stop", reason="done"),
+        ]
+    )
+    fetcher = FakeFetcher({url: _body(url, PDF.read_bytes(), "application/pdf")})
+    result = _agent(planner, fetcher=fetcher).run(_gap())
+
+    step = result.steps[0]
+    assert step.text_chars > 0
+    assert step.reason is None
+    assert planner.states[-1]["last_page_slice"]
+
+
+def test_unreadable_pdf_is_forbidden_after_the_first_fetch() -> None:
+    url = "https://example.ac.in/broken.pdf"
+    planner = ScriptedPlanner([AgentDecision(action="fetch", url=url) for _ in range(6)])
+    fetcher = FakeFetcher({url: _body(url, b"not a pdf", "application/pdf")})
+
+    result = _agent(planner, fetcher=fetcher).run(_gap())
+
+    assert result.reason == "planner_stalled"
+    assert fetcher.urls == [url]  # forbidden means never fetched again
+    repeats = [step for step in result.steps if not step.consumed]
+    assert repeats and all((step.reason or "").startswith("forbidden_fetch:") for step in repeats)
+    assert any("UNREADABLE" in line for line in planner.states[-1]["hard_negatives"])
+
+
 # ---------------------------------------------------------------- reextraction
 
 
@@ -489,6 +577,59 @@ def test_planner_can_request_reextract() -> None:
     assert result.reextract is not None
     assert result.reextract.question == "Which page prints the duration?"
     assert result.reextract.hint == "page 3"
+
+
+def test_candidate_on_other_held_document_queues_instead_of_reextracting() -> None:
+    """Only the gap's own document may be re-extracted; another held URL is queued."""
+    origin = "https://example.ac.in/naac.pdf"
+    other = "https://example.ac.in/aishe.pdf"
+    planner = ScriptedPlanner(
+        [AgentDecision(action="candidate", url=other), AgentDecision(action="stop", reason="done")]
+    )
+
+    result = _agent(planner).run(_gap(url=origin), held_urls=frozenset({origin, other}))
+
+    assert result.status == "frontier_appended"
+    assert result.reason == "done"
+    assert result.reextract is None
+    assert result.frontier_urls == [other]
+    assert result.steps[0].reason == "held_document_not_origin"
+
+
+def test_reextract_after_fetching_another_page_is_retargeted_to_it() -> None:
+    """The live NAAC gap re-read the origin minutes after fetching the NAAC page."""
+    origin = "https://example.ac.in/naac.pdf"
+    fetched = "https://example.ac.in/naac-2024"
+    planner = ScriptedPlanner(
+        [
+            AgentDecision(action="fetch", url=fetched),
+            AgentDecision(action="reextract", question="Which grade is printed?"),
+        ]
+    )
+    fetcher = FakeFetcher({fetched: _page(fetched, "<html>NAAC grade A+</html>")})
+
+    result = _agent(planner, fetcher=fetcher).run(_gap(url=origin), held_urls=frozenset({origin}))
+
+    assert result.status == "frontier_appended"
+    assert result.reason == "frontier_appended_from_fetched_page"
+    assert result.reextract is None
+    assert result.frontier_urls == [fetched]
+
+
+def test_reextract_after_refetching_the_origin_document_is_allowed() -> None:
+    origin = "https://example.ac.in/naac.pdf"
+    planner = ScriptedPlanner(
+        [
+            AgentDecision(action="fetch", url=origin),
+            AgentDecision(action="reextract", question="Which grade is printed?"),
+        ]
+    )
+    fetcher = FakeFetcher({origin: _page(origin, "<html>NAAC grade A+</html>")})
+
+    result = _agent(planner, fetcher=fetcher).run(_gap(url=origin), held_urls=frozenset({origin}))
+
+    assert result.status == "reextract_requested"
+    assert result.reextract is not None
 
 
 def test_reextract_budget_zero_refuses_the_action() -> None:

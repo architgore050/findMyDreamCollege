@@ -35,6 +35,10 @@ class GapfillBudgets(ConfigModel):
     #: Cheap observations per gap: a repeated query/URL is recorded but never
     #: consumes a step. This bound only stops a planner that repeats forever.
     max_observations_per_gap: int = Field(default=8, ge=0)
+    #: Consecutive duplicate observations tolerated before the gap ends with
+    #: ``planner_stalled``: a planner that ignores the duplicate feedback must
+    #: not burn the whole observation budget on one repeated decision.
+    max_consecutive_duplicates_per_gap: int = Field(default=3, ge=1)
     max_text_chars: int = Field(default=12000, ge=1)
     max_frontier_appends_per_gap: int = Field(default=3, ge=1)
     max_reextract_requests_per_gap: int = Field(default=1, ge=0)

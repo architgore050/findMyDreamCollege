@@ -108,6 +108,7 @@ class GapFillAgent:
         if held is not None:
             return held
         candidates: list[str] = []
+        duplicate_streak = 0
         while (
             state.steps_used < budgets.max_steps_per_gap
             and state.observations_used < state.max_observations
@@ -134,10 +135,24 @@ class GapFillAgent:
             )
             if duplicate is not None:
                 # A cheap observation: recorded for the planner and the
-                # incident, but it does not consume a step.
+                # incident, but it does not consume a step. A planner that
+                # ignores the hard negative is stopped instead of being given
+                # the whole observation budget to repeat one decision.
+                duplicate_streak += 1
+                state.duplicate_streak = duplicate_streak
                 record.reason = duplicate
                 state.steps.append(record)
+                if duplicate_streak >= budgets.max_consecutive_duplicates_per_gap:
+                    return self._finish(
+                        gap,
+                        state,
+                        "planner_stalled",
+                        candidates,
+                        seconds_used=self._clock() - started,
+                    )
                 continue
+            duplicate_streak = 0
+            state.duplicate_streak = 0
             state.steps.append(record)
             if decision.action == "search":
                 stop = self._search(state, record, decision)
@@ -170,9 +185,7 @@ class GapFillAgent:
             if state.steps_used >= budgets.max_steps_per_gap
             else "observation_budget_exhausted"
         )
-        return self._finish(
-            gap, state, reason, candidates, seconds_used=self._clock() - started
-        )
+        return self._finish(gap, state, reason, candidates, seconds_used=self._clock() - started)
 
     # ------------------------------------------------------------------ actions
     def _search(self, state: GapState, record: StepRecord, decision: AgentDecision) -> str | None:
@@ -199,6 +212,11 @@ class GapFillAgent:
         result = self.fetcher.fetch(url)
         text, note = text_from_fetch_result(result)
         final_url = result.final_url or url
+        if note and _is_unreadable_note(note):
+            # The bytes exist but cannot be read (unsupported content type).
+            # Retrying the same URL cannot change that: forbid it explicitly.
+            for fetched in {url, final_url}:
+                state.unreadable_urls[_normalise_url(fetched)] = note
         state.visits.append(
             Visit(
                 step=record.step,
@@ -243,8 +261,9 @@ class GapFillAgent:
             return self._finish(gap, state, "out_of_domain", candidates)
         hint = (decision.hint or state.context_hint or "").strip() or None
         question = (decision.question or "").strip() or _default_question(gap)
-        if url in state.held_urls:
-            # The answer is in a document already held: a targeted
+        held = {_normalise_url(item) for item in state.held_urls}
+        if _normalise_url(url) in held and self._is_origin_document(state, url):
+            # The answer is in the document the gap came from: a targeted
             # re-extraction, still through extract -> validate -> claim.
             if self.config.budgets.max_reextract_requests_per_gap <= 0:
                 return self._finish(gap, state, "reextract_budget_exhausted", candidates)
@@ -260,8 +279,14 @@ class GapFillAgent:
             )
         if len(candidates) >= self.config.budgets.max_frontier_appends_per_gap:
             return self._finish(gap, state, "frontier_budget_exhausted", candidates)
+        if _normalise_url(url) in held:
+            # A held URL that is not this gap's document: a re-extraction
+            # request would target the wrong snapshot. Queue it so its own
+            # snapshot goes through extract.
+            record.reason = "held_document_not_origin"
         record.url = url
         candidates.append(url)
+        state.appended_urls.append(url)
         return None
 
     def _reextract(
@@ -274,6 +299,19 @@ class GapFillAgent:
         gap = state.gap
         if self.config.budgets.max_reextract_requests_per_gap <= 0:
             return self._finish(gap, state, "reextract_budget_exhausted", candidates)
+        last_url = (state.last_url or "").strip()
+        if last_url and state.last_text.strip() and not self._is_origin_document(state, last_url):
+            # The planner read a newly fetched page, so the evidence is there,
+            # not in the held origin document. A re-extraction would target an
+            # unrelated snapshot (the live NAAC gap re-read meeting minutes):
+            # queue the fetched page instead and let its own snapshot extract.
+            if len(candidates) >= self.config.budgets.max_frontier_appends_per_gap:
+                return self._finish(gap, state, "frontier_budget_exhausted", candidates)
+            record.reason = "reextract_retargeted_to_fetched_page"
+            record.url = last_url
+            candidates.append(last_url)
+            state.appended_urls.append(last_url)
+            return self._finish(gap, state, "frontier_appended_from_fetched_page", candidates)
         question = (decision.question or "").strip() or _default_question(gap)
         hint = (decision.hint or state.context_hint or "").strip() or None
         reason = (decision.reason or "").strip() or "planner_requested_reextract"
@@ -372,6 +410,17 @@ class GapFillAgent:
         site = _site_domain(gap)
         return not site or registrable_domain(url) == site
 
+    @staticmethod
+    def _is_origin_document(state: GapState, url: str) -> bool:
+        """Is ``url`` the document this gap came from?
+
+        Only that document's snapshot is named by a re-extraction request. A
+        different held document (or a newly fetched page) has its own
+        snapshot, so queueing the URL is the only correct side effect.
+        """
+        origin = _normalise_url(state.gap.url or "")
+        return bool(origin) and _normalise_url(url) == origin
+
     def _rule_for(self, gap: Gap) -> object | None:
         resolve = getattr(self.predicates, "resolve", None)
         if resolve is None or not gap.predicate:
@@ -392,6 +441,8 @@ class GapFillAgent:
                 return "duplicate_query"
         elif decision.action == "fetch":
             url = _normalise_url(decision.url or "")
+            if url and url in state.unreadable_urls:
+                return f"forbidden_fetch: {state.unreadable_urls[url]}"
             visited = {_normalise_url(visit.url) for visit in state.visits}
             visited |= {_normalise_url(visit.final_url) for visit in state.visits}
             if url and url in visited:
@@ -402,6 +453,16 @@ class GapFillAgent:
                 url
                 and url not in state.held_urls
                 and url in {_normalise_url(item) for item in candidates}
+            ):
+                return "duplicate_candidate"
+        elif decision.action == "reextract":
+            # A re-extract after reading a new page is retargeted to that page;
+            # naming the same page twice is a duplicate, not another step.
+            last = _normalise_url(state.last_url or "")
+            if (
+                last
+                and not self._is_origin_document(state, last)
+                and last in {_normalise_url(item) for item in candidates}
             ):
                 return "duplicate_candidate"
         return None
@@ -441,6 +502,13 @@ def _site_domain(gap: Gap) -> str:
     if gap.domain:
         return registrable_domain(f"https://{gap.domain}")
     return ""
+
+
+def _is_unreadable_note(note: str) -> bool:
+    """Did the fetched bytes come back unreadable (not merely empty)?"""
+    return note.startswith(
+        ("unsupported_content_type", "pdf_text_unavailable", "unreadable_content")
+    )
 
 
 def _normalise_text(value: str) -> str:

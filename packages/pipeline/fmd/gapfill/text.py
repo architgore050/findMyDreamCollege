@@ -1,10 +1,12 @@
 """Bounded text extraction from a fetch result.
 
 The gap-fill agent reads pages, it does not parse evidence: HTML is reduced to
-visible text, plain text/XML/JSON pass through, and anything binary (PDF, DOCX,
-...) is reported as an unsupported content type instead of being decoded into
-garbage. No OCR, no Docling - a PDF candidate is still a valid frontier append,
-the normal acquire stage owns converting it.
+visible text, plain text/XML/JSON pass through, and a PDF is read through the
+existing T0 text layer (``pdftext``, the approved CPU utility) so the planner
+can read a fetched PDF instead of retrying it as a dead end. Anything truly
+binary (DOCX, ZIP, ...) is reported as an unsupported content type instead of
+being decoded into garbage. No OCR, no Docling - an unreadable PDF candidate is
+still a valid frontier append, the normal acquire stage owns converting it.
 """
 
 from __future__ import annotations
@@ -94,6 +96,12 @@ def text_from_fetch_result(result: FetchResult) -> tuple[str, str | None]:
     if content_type in {"application/pdf", "application/octet-stream"} or content_type.endswith(
         ("/pdf", "/zip", "/msword", "/vnd.openxmlformats-officedocument.wordprocessingml.document")
     ):
+        if (
+            content_type == "application/pdf"
+            or content_type.endswith("/pdf")
+            or _looks_pdf(result.body)
+        ):
+            return _pdf_text(result.body)
         return "", f"unsupported_content_type:{content_type or 'unknown'}"
     raw = result.text
     if content_type in {"text/html", "application/xhtml+xml"} or (
@@ -106,6 +114,32 @@ def text_from_fetch_result(result: FetchResult) -> tuple[str, str | None]:
     }:
         return normalise_text(raw), None
     return "", f"unsupported_content_type:{content_type or 'unknown'}"
+
+
+def _looks_pdf(data: bytes) -> bool:
+    return data.lstrip()[:5] == b"%PDF-"
+
+
+def _pdf_text(data: bytes) -> tuple[str, str | None]:
+    """Read a fetched PDF through the T0 text layer (``pdftext``).
+
+    This is the approved CPU utility (``docs/.../decisions/cpu-exceptions.md``
+    row 1), not a new engine: the same text layer acquisition uses. A PDF
+    without a text layer (or with pdftext unavailable) is recorded as
+    unreadable so the agent forbids retrying it; OCR stays the acquire stage's
+    job.
+    """
+    from fmd.acquire.errors import TierUnavailable
+    from fmd.acquire.tiers import t0_extract
+
+    try:
+        doc = t0_extract(data)
+    except TierUnavailable as exc:
+        return "", f"pdf_text_unavailable:{exc}"
+    text = normalise_text(doc.text)
+    if not text:
+        return "", "pdf_text_unavailable:empty_text_layer"
+    return text, None
 
 
 __all__ = ["html_to_text", "normalise_text", "text_from_fetch_result"]

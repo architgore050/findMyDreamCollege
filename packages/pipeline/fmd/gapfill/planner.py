@@ -40,6 +40,7 @@ def render_state(state: GapState) -> str:
         f"- {item['action']} {item['query'] or item['url'] or ''} ({item['reason']})"
         for item in view["observations"]
     ] or ["- none"]
+    negative_lines = [f"- {line}" for line in view["hard_negatives"]] or ["- none"]
     lines = [
         "GAP",
         f"field: {view['field']}",
@@ -74,6 +75,8 @@ def render_state(state: GapState) -> str:
         *visited_lines,
         "observations (repeated work; these did NOT consume a step):",
         *observation_lines,
+        "HARD NEGATIVES (already tried; repeating one advances nothing):",
+        *negative_lines,
         f"last url: {view['last_url']}",
         f"last status: {view['last_status']}",
         "last page slice:",

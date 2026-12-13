@@ -1611,3 +1611,101 @@ def test_mid_window_vram_short_shrinks_and_retries_in_a_fresh_child(tmp_path) ->
     assert "cuda_unavailable_vram" in str(shrinks[0]["reason"])
     assert summary.counts["extracted"] == 2
     assert "cpu" not in summary.metadata["converter_devices"]
+
+
+# ------------------------------------------------------- gap-fill requests (DB)
+
+
+class _GapfillQueue:
+    """In-memory stand-in for ``GapfillRequestsRepo``."""
+
+    def __init__(self, pending: list[Any]) -> None:
+        self.pending = pending
+        self.consumed: list[tuple[int, int]] = []
+        self.failed: list[tuple[int, str]] = []
+
+    def list_pending(self, limit: int):
+        return self.pending[:limit]
+
+    def consume(self, request_id: int, extraction_id: int):
+        self.consumed.append((request_id, extraction_id))
+        return SimpleNamespace(id=request_id, status="consumed")
+
+    def fail(self, request_id: int, reason: str):
+        self.failed.append((request_id, reason))
+        return SimpleNamespace(id=request_id, status="failed")
+
+
+def _gapfill_request(snapshot_id: int) -> Any:
+    return SimpleNamespace(
+        id=9,
+        gap_id="gap-9",
+        snapshot_id=snapshot_id,
+        field="placement_rate",
+        predicate="placement.rate",
+        question="What placement rate is printed?",
+        hint="page 1",
+    )
+
+
+def _preacquire(harness: BatchedHarness) -> None:
+    """Populate the parse cache without extracting (the origin doc's state)."""
+    from fmd.orchestrate.acquire import AcquisitionStage
+
+    stage = AcquisitionStage(
+        snapshots=harness.snapshots,
+        documents=harness.documents,
+        store=harness.store,
+        parse_cache=harness.parse_cache,
+        policy=AcquirePolicy.load(acquire=harness.registry.acquire),
+        t0=CountingT0(),
+        t1=harness.t1,
+    )
+    stage.run(
+        summary=RunSummary(run_id="s", stage="acquire", started_at=utcnow()),
+        limit=10,
+    )
+
+
+def test_batched_extractor_wires_gapfill_requests(tmp_path) -> None:
+    harness = BatchedHarness(tmp_path, _registry())
+    queue = _GapfillQueue([])
+    harness.orchestrator._optional = lambda repo: queue  # type: ignore[method-assign]
+
+    extractor = harness.runner._extractor(allow_convert=False)
+
+    assert extractor.gapfill_requests is queue
+
+
+def test_batched_cycle_consumes_pending_gapfill_request(tmp_path) -> None:
+    harness = BatchedHarness(tmp_path, _registry())
+    _document, snapshot = harness.add_document("https://college.ac.in/a.pdf", "a", 3)
+    _preacquire(harness)
+    queue = _GapfillQueue([_gapfill_request(snapshot.id)])
+    harness.orchestrator._optional = lambda repo: queue  # type: ignore[method-assign]
+    harness.runner.from_cache = True
+
+    summary = harness.runner.run(limit=5)
+
+    assert queue.failed == []
+    assert queue.consumed and queue.consumed[0][0] == 9
+    assert summary.counts["gapfill_requests_consumed"] == 1
+
+
+def test_batched_run_drains_gapfill_requests_with_an_empty_document_queue(
+    tmp_path, monkeypatch
+) -> None:
+    """A re-extraction targets an already-extracted snapshot: the extract queue
+    can be empty and the request must still run."""
+    harness = BatchedHarness(tmp_path, _registry())
+    _document, snapshot = harness.add_document("https://college.ac.in/a.pdf", "a", 3)
+    _preacquire(harness)
+    queue = _GapfillQueue([_gapfill_request(snapshot.id)])
+    harness.orchestrator._optional = lambda repo: queue  # type: ignore[method-assign]
+    monkeypatch.setattr(harness.snapshots, "list_extractable", lambda *a, **k: [])
+    harness.runner.from_cache = True
+
+    summary = harness.runner.run(limit=5)
+
+    assert queue.consumed and queue.consumed[0][0] == 9
+    assert summary.counts["gapfill_requests_consumed"] == 1
