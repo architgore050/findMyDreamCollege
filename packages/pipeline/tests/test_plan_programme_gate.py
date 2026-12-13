@@ -73,6 +73,16 @@ def test_verdict_does_not_treat_an_unrelated_programme_as_mlt() -> None:
     assert verdict.hits == ()
 
 
+def test_verdict_treats_an_empty_document_text_as_no_text() -> None:
+    """``""`` is "nothing to read", not evidence: no crash, no hit, same as None."""
+    evidence = ProgrammeEvidence()
+
+    assert mlt_programme_verdict(evidence, document_text="") == mlt_programme_verdict(
+        evidence, document_text=None
+    )
+    assert mlt_programme_verdict(evidence, document_text="   ").has_mlt is False
+
+
 # ------------------------------------------------------------------ planner gate
 
 
@@ -173,6 +183,87 @@ def test_phase_a_judges_the_url_before_acquiring_text() -> None:
         phase="a",
     )
     assert neutral.abstain_reason != "no_mlt_programme"
+
+
+def test_empty_text_sample_falls_back_to_the_url() -> None:
+    """A textless (scanned) document is judged by its URL, not by ``""``.
+
+    ``"" is not None`` used to discard the URL, so the gate could only rely on
+    claims/programmes -- circular on a fresh DB where none exist yet.
+    """
+    planner = _planner(lambda _entity_id: ProgrammeEvidence(institution_name=ENTITY))
+
+    plan = planner.plan(
+        DocumentUpsert(
+            url="https://example.ac.in/files/BSc-MLT-Syllabus.pdf", domain="example.ac.in"
+        ),
+        family_hint="curriculum",
+        entity_id_hint=1,
+        text_sample="",
+    )
+
+    assert plan.abstain_reason != "no_mlt_programme"
+    assert any(hit.startswith("document:") for hit in plan.signals["mlt_programme_signals"])
+
+
+def test_empty_text_sample_falls_back_to_the_anchor_text() -> None:
+    planner = _planner(lambda _entity_id: ProgrammeEvidence(institution_name=ENTITY))
+
+    plan = planner.plan(
+        DocumentUpsert(url="https://example.ac.in/files/report.pdf", domain="example.ac.in"),
+        family_hint="curriculum",
+        entity_id_hint=1,
+        text_sample="",
+        anchor_text="Medical Laboratory Technology syllabus",
+    )
+
+    assert plan.abstain_reason != "no_mlt_programme"
+    assert any(hit.startswith("document:") for hit in plan.signals["mlt_programme_signals"])
+
+
+def test_url_only_document_without_mlt_tokens_still_abstains() -> None:
+    planner = _planner(lambda _entity_id: ProgrammeEvidence(institution_name=ENTITY))
+
+    plan = planner.plan(
+        DocumentUpsert(
+            url="https://example.ac.in/files/annual-report-2024.pdf", domain="example.ac.in"
+        ),
+        family_hint="accreditation",
+        entity_id_hint=1,
+        text_sample="",
+    )
+
+    assert plan.state == "abstained"
+    assert plan.abstain_reason == "no_mlt_programme"
+
+
+def test_non_empty_text_sample_still_wins_over_the_url() -> None:
+    planner = _planner(lambda _entity_id: ProgrammeEvidence(institution_name=ENTITY))
+
+    plan = planner.plan(
+        DocumentUpsert(
+            url="https://example.ac.in/files/BSc-MLT-Syllabus.pdf", domain="example.ac.in"
+        ),
+        family_hint="placement_report",
+        entity_id_hint=1,
+        text_sample="Placement summary without programme vocabulary.\n",
+    )
+
+    assert plan.abstain_reason == "no_mlt_programme"
+
+
+def test_normal_text_sample_naming_mlt_keeps_the_plan_linked() -> None:
+    planner = _planner(lambda _entity_id: ProgrammeEvidence(institution_name=ENTITY))
+
+    plan = planner.plan(
+        DocumentUpsert(url="https://example.ac.in/files/report.pdf", domain="example.ac.in"),
+        family_hint="curriculum",
+        entity_id_hint=1,
+        text_sample="BSc Medical Laboratory Technology\nSemester I syllabus\n",
+    )
+
+    assert plan.state == "linked"
+    assert plan.abstain_reason is None
 
 
 def test_gate_is_inert_without_a_provider() -> None:
