@@ -1415,6 +1415,11 @@ def _attach_engine_provenance(claim: ClaimCreate, doc: ExtractedDoc) -> ClaimCre
     qualifier["ocr_model_ids"] = engine_meta.get("model_ids")
     qualifier["ocr_device"] = engine_meta.get("device")
     qualifier["ocr_device_reason"] = engine_meta.get("device_reason")
+    # The requested device is not evidence: carry the verified provider
+    # assignment too (rapidocr builds CUDA-compute sessions and proves it).
+    execution = engine_meta.get("execution") or {}
+    qualifier["ocr_device_actual"] = execution.get("device_actual")
+    qualifier["ocr_node_assignment"] = execution.get("node_assignment")
     qualifier["ocr_granularity"] = engine_meta.get("granularity")
     page_no = qualifier.get("page_no")
     for row in engine_meta.get("pages") or []:

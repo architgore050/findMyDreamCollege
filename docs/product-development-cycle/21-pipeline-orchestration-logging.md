@@ -157,7 +157,12 @@ the T2 OCR device is requested as `cuda` but onnxruntime has no
 `CUDAExecutionProvider` (or the card is unmeasurably/insufficiently free), the
 backend raises `acquisition_failed:cuda_unavailable_*` instead of converting on
 CPU; the acquire child exits non-zero and the run halts. An explicitly
-configured `cpu` device remains the legitimate default. The acquire stage also
+configured `cpu` device is rejected by name. The requested device is not
+evidence: after the ONNX Runtime sessions are built, their recorded per-node EP
+assignment is verified. Any node outside the CUDA EP is a named failure, except
+the shape-metadata ops ONNX Runtime itself places on the CPU EP (approved in the
+CPU-exceptions census and counted in the report); `engine_meta.execution` records
+the actual providers, node assignment and device. The acquire stage also
 emits a `[acquire] doc=... status=started` line before conversion; it signals
 activity only (never an output count) so a single slow PDF is visible as work,
 not an idle gap.

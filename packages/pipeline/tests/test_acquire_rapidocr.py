@@ -80,6 +80,56 @@ class FakeRunner:
         return FakeOutput([], [])
 
 
+class FakeSession:
+    """Minimal ONNX Runtime ``InferenceSession`` surface for provider checks."""
+
+    def __init__(
+        self,
+        *,
+        providers: tuple[str, ...] = ("CUDAExecutionProvider", "CPUExecutionProvider"),
+        cuda_nodes: int = 10,
+        cpu_ops: dict[str, int] | None = None,
+        foreign_ops: dict[str, dict[str, int]] | None = None,
+        options: dict[str, dict[str, str]] | None = None,
+    ) -> None:
+        self._providers = list(providers)
+        self._options = options or {provider: {} for provider in self._providers}
+        self._groups: list[tuple[str, str, int]] = []
+        if cuda_nodes:
+            self._groups.append(("CUDAExecutionProvider", "Conv", cuda_nodes))
+        for op_type, count in (cpu_ops or {}).items():
+            self._groups.append(("CPUExecutionProvider", op_type, count))
+        for provider, ops in (foreign_ops or {}).items():
+            for op_type, count in ops.items():
+                self._groups.append((provider, op_type, count))
+
+    def get_providers(self) -> list[str]:
+        return list(self._providers)
+
+    def get_provider_options(self) -> dict[str, dict[str, str]]:
+        return {provider: dict(values) for provider, values in self._options.items()}
+
+    def get_provider_graph_assignment_info(self) -> list[Any]:
+        from types import SimpleNamespace
+
+        return [
+            SimpleNamespace(
+                ep_name=provider,
+                get_nodes=lambda op=op_type, n=count: [
+                    SimpleNamespace(op_type=op, name=f"{op}_{index}") for index in range(n)
+                ],
+            )
+            for provider, op_type, count in self._groups
+        ]
+
+
+class FakeComponent:
+    """The RapidOCR detector/recognizer wrapper around an ORT session."""
+
+    def __init__(self, session: FakeSession) -> None:
+        self.session = type("Engine", (), {"session": session})()
+
+
 def _image(*, blank: bool = False) -> Any:
     if blank:
         return np.full((80, 200, 3), 255, dtype=np.uint8)
@@ -316,9 +366,17 @@ def test_model_sessions_are_built_with_cuda_only() -> None:
 
     providers = cuda_only_providers(
         available=["CUDAExecutionProvider", "CPUExecutionProvider"],
-        cuda_ep_cfg={"device_id": 0},
+        cuda_ep_cfg={"device_id": 0, "arena_extend_strategy": "kNextPowerOfTwo"},
     )
-    assert providers == [("CUDAExecutionProvider", {"device_id": 0})]
+    # device_id 0 is ONNX Runtime's default: keeping it would only trigger the
+    # plugin-EP probe warning. Other options are passed through untouched.
+    assert providers == [("CUDAExecutionProvider", {"arena_extend_strategy": "kNextPowerOfTwo"})]
+
+    providers = cuda_only_providers(
+        available=["CUDAExecutionProvider", "CPUExecutionProvider"],
+        cuda_ep_cfg={"device_id": 1},
+    )
+    assert providers == [("CUDAExecutionProvider", {"device_id": 1})]
 
     with pytest.raises(AcquisitionFailed) as excinfo:
         cuda_only_providers(available=["CPUExecutionProvider"], cuda_ep_cfg={})
@@ -359,19 +417,234 @@ def test_runner_build_loads_onnx_sessions_inside_the_cuda_only_scope(monkeypatch
 
         def _load_det_model(self) -> None:
             events.append("det")
+            self.text_det = FakeComponent(FakeSession())
 
         def _load_rec_model(self) -> None:
             events.append("rec")
+            self.text_rec = FakeComponent(FakeSession())
 
     monkeypatch.setattr(module, "_cuda_only_sessions", scope)
     monkeypatch.setitem(sys.modules, "rapidocr", SimpleNamespace(RapidOCR=FakeRapidOCR))
 
-    module.build_rapidocr_runner(
+    runner = module.build_rapidocr_runner(
         _settings(tmp_path),
         "cuda",
         {"det": tmp_path / "d", "rec": tmp_path / "r", "rec_keys": tmp_path / "k"},
     )
     assert events == ["enter", "init", "det", "rec", "exit"]
+    assert [report["model"] for report in runner._fmd_onnx_sessions] == ["det", "rec"]
+
+
+def test_session_report_proves_cuda_assignment() -> None:
+    """The provider list alone is not proof; the node assignment is.
+
+    ONNX Runtime puts shape massaging on the CPU EP by design; those nodes are
+    the approved exception and are counted, while the compute stays on CUDA.
+    """
+    from fmd.acquire.rapidocr_backend import cuda_session_report
+
+    report = cuda_session_report(
+        "rec",
+        FakeSession(
+            cuda_nodes=12,
+            cpu_ops={"Slice": 1, "Concat": 1},
+            options={"CUDAExecutionProvider": {"do_copy_in_default_stream": "true"}},
+        ),
+    )
+    assert report["providers"] == ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    assert report["node_assignment"] == {
+        "CUDAExecutionProvider": 12,
+        "CPUExecutionProvider": 2,
+    }
+    assert report["nodes_total"] == 14
+    assert report["shape_metadata_nodes"] == {"Slice": 1, "Concat": 1}
+    assert report["shape_metadata_node_names"] == ["Slice:Slice_0", "Concat:Concat_0"]
+    assert report["provider_options"]["CUDAExecutionProvider"] == {
+        "do_copy_in_default_stream": "true"
+    }
+
+
+def test_session_report_fails_on_cpu_compute() -> None:
+    """A CPU-assigned compute node is an invariant-11 failure, not a statistic."""
+    from fmd.acquire.rapidocr_backend import CUDA_SESSION_CPU_NODES, cuda_session_report
+
+    with pytest.raises(AcquisitionFailed) as excinfo:
+        cuda_session_report("rec", FakeSession(cuda_nodes=9, cpu_ops={"Conv": 1}))
+    assert CUDA_SESSION_CPU_NODES in str(excinfo.value)
+    assert "invariant 11" in str(excinfo.value)
+    assert "Conv" in str(excinfo.value)
+
+
+def test_session_report_fails_on_a_foreign_provider() -> None:
+    from fmd.acquire.rapidocr_backend import CUDA_SESSION_CPU_NODES, cuda_session_report
+
+    with pytest.raises(AcquisitionFailed) as excinfo:
+        cuda_session_report(
+            "rec",
+            FakeSession(
+                providers=("CUDAExecutionProvider", "TensorrtExecutionProvider"),
+                cuda_nodes=9,
+                foreign_ops={"TensorrtExecutionProvider": {"Conv": 1}},
+            ),
+        )
+    assert CUDA_SESSION_CPU_NODES in str(excinfo.value)
+
+
+def test_session_report_fails_without_a_recorded_assignment() -> None:
+    """No recorded assignment is unverifiable, never a silent pass."""
+    from fmd.acquire.rapidocr_backend import CUDA_SESSION_UNVERIFIABLE, cuda_session_report
+
+    with pytest.raises(AcquisitionFailed) as excinfo:
+        cuda_session_report("det", FakeSession(cuda_nodes=0))
+    assert CUDA_SESSION_UNVERIFIABLE in str(excinfo.value)
+
+
+def test_session_report_fails_without_the_cuda_provider() -> None:
+    from fmd.acquire.rapidocr_backend import CUDA_UNAVAILABLE_NO_PROVIDER, cuda_session_report
+
+    with pytest.raises(AcquisitionFailed) as excinfo:
+        cuda_session_report(
+            "det",
+            FakeSession(
+                providers=("CPUExecutionProvider",),
+                cuda_nodes=0,
+                cpu_ops={"Conv": 3},
+            ),
+        )
+    assert CUDA_UNAVAILABLE_NO_PROVIDER in str(excinfo.value)
+
+
+def test_runner_build_refuses_a_session_with_a_cpu_node(monkeypatch, tmp_path) -> None:
+    """A CUDA-only provider list is not enough: the assignment must be CUDA too."""
+    import contextlib
+    import sys
+    from types import SimpleNamespace
+
+    import fmd.acquire.rapidocr_backend as module
+
+    @contextlib.contextmanager
+    def scope():
+        yield
+
+    class FakeRapidOCR:
+        use_cls = False
+
+        def __init__(self, params) -> None:
+            pass
+
+        def _load_det_model(self) -> None:
+            self.text_det = FakeComponent(FakeSession(cuda_nodes=8, cpu_ops={"MatMul": 2}))
+
+        def _load_rec_model(self) -> None:
+            self.text_rec = FakeComponent(FakeSession())
+
+    monkeypatch.setattr(module, "_cuda_only_sessions", scope)
+    monkeypatch.setitem(sys.modules, "rapidocr", SimpleNamespace(RapidOCR=FakeRapidOCR))
+
+    with pytest.raises(AcquisitionFailed) as excinfo:
+        module.build_rapidocr_runner(
+            _settings(tmp_path),
+            "cuda",
+            {"det": tmp_path / "d", "rec": tmp_path / "r", "rec_keys": tmp_path / "k"},
+        )
+    assert module.CUDA_SESSION_CPU_NODES in str(excinfo.value)
+
+
+def test_execution_summary_reports_actual_provider_not_requested_device() -> None:
+    from fmd.acquire.rapidocr_backend import _execution_summary
+
+    summary = _execution_summary(
+        [
+            {
+                "providers": ["CUDAExecutionProvider", "CPUExecutionProvider"],
+                "provider_options": {"CUDAExecutionProvider": {"device_id": "1"}},
+                "node_assignment": {"CUDAExecutionProvider": 10, "CPUExecutionProvider": 1},
+                "shape_metadata_nodes": {"Slice": 1},
+            },
+            {
+                "providers": ["CUDAExecutionProvider", "CPUExecutionProvider"],
+                "provider_options": {"CUDAExecutionProvider": {"device_id": "1"}},
+                "node_assignment": {"CUDAExecutionProvider": 20},
+                "shape_metadata_nodes": {},
+            },
+        ]
+    )
+    assert summary == {
+        "verified": True,
+        "registered_providers": ["CPUExecutionProvider", "CUDAExecutionProvider"],
+        "node_assignment": {"CUDAExecutionProvider": 30, "CPUExecutionProvider": 1},
+        "shape_metadata_nodes": {"Slice": 1},
+        "device_actual": "cuda:1",
+    }
+    assert _execution_summary([]) == {
+        "verified": False,
+        "registered_providers": [],
+        "node_assignment": {},
+        "shape_metadata_nodes": {},
+        "device_actual": None,
+    }
+
+
+def test_cuda_only_sessions_records_assignment_and_disables_cpu_retry(monkeypatch) -> None:
+    """Assignment recording is forced and a failed CUDA session is never retried."""
+    import sys
+    from types import ModuleType
+
+    import fmd.acquire.rapidocr_backend as module
+
+    entries: dict[str, str] = {}
+    captured: dict[str, Any] = {}
+
+    class FakeSessionOptions:
+        def add_session_config_entry(self, key: str, value: str) -> None:
+            entries[key] = value
+
+    class FakeInferenceSession:
+        def __init__(self, *args, **kwargs) -> None:
+            captured["kwargs"] = kwargs
+
+    class FakeOrtInferSession:
+        @staticmethod
+        def _init_sess_opts(cfg):
+            return FakeSessionOptions()
+
+    class FakeProviderConfig:
+        had_providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+
+        def get_ep_list(self):
+            return ["original"]
+
+        def cuda_ep_cfg(self):
+            return {"device_id": 0}
+
+    provider_module = ModuleType("rapidocr.inference_engine.onnxruntime.provider_config")
+    provider_module.ProviderConfig = FakeProviderConfig
+    main_module = ModuleType("rapidocr.inference_engine.onnxruntime.main")
+    main_module.OrtInferSession = FakeOrtInferSession
+    main_module.InferenceSession = FakeInferenceSession
+    package = ModuleType("rapidocr.inference_engine.onnxruntime")
+    package.main = main_module
+    package.provider_config = provider_module
+    for name, fake in (
+        ("rapidocr", ModuleType("rapidocr")),
+        ("rapidocr.inference_engine", ModuleType("rapidocr.inference_engine")),
+        ("rapidocr.inference_engine.onnxruntime", package),
+        ("rapidocr.inference_engine.onnxruntime.main", main_module),
+        ("rapidocr.inference_engine.onnxruntime.provider_config", provider_module),
+    ):
+        monkeypatch.setitem(sys.modules, name, fake)
+
+    with module._cuda_only_sessions():
+        FakeOrtInferSession._init_sess_opts({})
+        main_module.InferenceSession("model.onnx")
+        providers = FakeProviderConfig().get_ep_list()
+
+    assert entries == {module.RECORD_EP_GRAPH_ASSIGNMENT: "1"}
+    assert captured["kwargs"]["enable_fallback"] is False
+    assert providers == [("CUDAExecutionProvider", {})]
+    # Everything is restored afterwards.
+    assert FakeProviderConfig().get_ep_list() == ["original"]
+    assert isinstance(FakeOrtInferSession.__dict__["_init_sess_opts"], staticmethod)
 
 
 # --------------------------------------------------------------------------- models
@@ -779,6 +1052,12 @@ def test_engine_provenance_lands_on_the_claim_qualifier() -> None:
                 },
                 "device": "cuda",
                 "device_reason": None,
+                "execution": {
+                    "verified": True,
+                    "registered_providers": ["CPUExecutionProvider", "CUDAExecutionProvider"],
+                    "node_assignment": {"CUDAExecutionProvider": 1042},
+                    "device_actual": "cuda:0",
+                },
                 "granularity": "block",
                 "pages": [
                     {
@@ -800,6 +1079,8 @@ def test_engine_provenance_lands_on_the_claim_qualifier() -> None:
     assert claim.qualifier["ocr_engine_version"] == "3.10.0"
     assert claim.qualifier["ocr_model_ids"]["rec"] == "devanagari_PP-OCRv5_rec_mobile.onnx"
     assert claim.qualifier["ocr_device"] == "cuda"
+    assert claim.qualifier["ocr_device_actual"] == "cuda:0"
+    assert claim.qualifier["ocr_node_assignment"] == {"CUDAExecutionProvider": 1042}
     assert claim.qualifier["conjunct_risk"] is True
     assert claim.qualifier["ocr_dropped_low_confidence"] == 3
     assert claim.qualifier["devanagari_digits_normalized"] == 4
