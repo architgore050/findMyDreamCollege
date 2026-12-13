@@ -208,13 +208,35 @@ def test_fallback_chain_uses_next_provider(tmp_path: Path) -> None:
 
 
 def test_verdict_live_schema_error_never_falls_back_to_api() -> None:
-    models = load_registry(CONFIG_DIR, env={}).models
-    assert any(
-        rule.from_provider == "local"
-        and rule.to_provider == "api"
-        and "json_schema_violation" in rule.on
-        for rule in models.fallbacks
-    ), "the test must exercise a real configured local -> api fallback"
+    # The registry itself configures no fallbacks (invariant 11); this test
+    # supplies one so allow_fallback=false has something real to suppress.
+    models = ModelsConfig.model_validate(
+        {
+            "providers": {
+                "local": {
+                    "kind": "openai_compatible",
+                    "base_url": "http://localhost:8010/v1",
+                },
+                "api": {
+                    "kind": "openai_compatible",
+                    "base_url": "http://api.invalid/v1",
+                    "api_key": "x",
+                },
+            },
+            "profiles": {
+                "verdict_live": {
+                    "provider": "local",
+                    "model": "local-model",
+                    "allow_fallback": False,
+                }
+            },
+            "budgets": {"daily_usd": 5, "per_run_usd": 2, "hard_stop": True, "cache": True},
+            "fallbacks": [
+                {"from": "local", "to": "api", "on": ["json_schema_violation"]},
+            ],
+        }
+    )
+    assert models.profiles["verdict_live"].allow_fallback is False
     original = ProviderError("json_schema_violation", "local: invalid verdict action")
 
     class SchemaFailingProvider:

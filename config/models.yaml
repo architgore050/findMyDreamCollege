@@ -173,7 +173,9 @@ profiles:
     model_example: gemini-2.5-flash
     temperature: 0
     guided_json: true
-    max_tokens: 8192
+    max_tokens: 4096           # the one measured output ceiling; 8192 was never
+                               # justified, scaled the read timeout to ~9 min and
+                               # can exceed a hosted model's completion cap
     required: false            # scanned/hard PDFs degrade per document
     degrade_reason: vision_unavailable
   adjudicate:
@@ -187,7 +189,6 @@ profiles:
     model_example: gemini-2.5-flash
     temperature: 0
     guided_json: true
-    bundle_pairs_per_call: 20
     required: false
   entity_adjudication:
     # evidence: pairwise match stays local
@@ -201,7 +202,6 @@ profiles:
     context_tokens: 65536
     quantization: int4
     thinking: false
-    bundle_pairs_per_call: 20
     required: false
   nlp_rubric:
     # evidence: mid-tier rubric, full context
@@ -211,6 +211,7 @@ profiles:
     model_env: FMD_NLP_MODEL
     model_example: gemini-2.5-flash
     temperature: 0
+    guided_json: true
     require_quoted_evidence: true
     required: false
   gapfill:
@@ -248,7 +249,9 @@ profiles:
     model_example: gemma-4-26b-a4b-gguf
     temperature: 0
     guided_json: true
-    max_tokens: 1024
+    max_tokens: 4096           # one call decides a bundle of up to 20 names
+                               # (programmes.yaml bundle_size): 1024 truncated
+                               # a full bundle's decisions + evidence
     context_tokens: 65536
     quantization: int4
     thinking: false
@@ -376,7 +379,13 @@ budgets:
 #   window_concurrency   chunk windows prefetched inside ONE document.
 # Absent block => (1, 1), the pre-concurrency behaviour.
 extract:
-  concurrency: 4
+  # Same single knob as the served slots (-np) and the endpoint limiter, so the
+  # pool, the server and the semaphore cannot disagree. The endpoint limiter is
+  # the hard cap, so a wider document pool only queues behind the same slots
+  # while holding more documents' state; 4 was the pre-measurement default
+  # from when -np defaulted to 4 (runbook §2.8.3: 4 slots OOM the 4th
+  # generation, 1-3 succeed).
+  concurrency: ${FMD_PARALLEL_SLOTS:-2}
   window_concurrency: 2
   # Size-aware slot scheduling (2026-12-12). During extraction the text model
   # owns the whole card; llama.cpp serves -np slots from ONE total context, so
@@ -425,13 +434,15 @@ chunking:
                               # only, CPU, zero GPU layers. Unset = unmeasured.
   tokenizer_lib: ${FMD_LLAMA_CPP_LIB:-}       # libllama.so of the installed
                               # llama.cpp build (ABI must match that build).
-  prompt_headroom_tokens: 2048  # system prompt + delimiters + guided-JSON text.
-                              # With the served tokenizer loaded the real
-                              # system-prompt + user-envelope cost is measured
-                              # and used whenever it is larger; this value is
-                              # the floor and the only reserve when sizing is
-                              # estimated (the placement prompt alone is ~2.7k
-                              # tokens, so the floor is not the whole story).
+  prompt_headroom_tokens: 4096  # system prompt + delimiters + guided-JSON text.
+                              # The largest current extraction prompt
+                              # (placement_report@v7, 15.7 kB) is ~3.2k tokens at
+                              # the measured prompt density and the envelope
+                              # adds more; the placement prompt alone was
+                              # already ~2.7k. With the served tokenizer loaded
+                              # the real cost is measured and used when larger;
+                              # this value is the floor and the only reserve
+                              # when sizing is estimated.
   # output_tokens is unset: it defaults to the profile's max_tokens (4096 for
   # bulk_extract). Set it here to reserve a different amount per deployment.
   overlap_tokens: 1024        # ~1 page of annual-report text, duplicated between
@@ -491,19 +502,17 @@ chunking:
   # budget always read the same -c/-np.
 
 
-routing_rules:
-  - if: {doc_kind: pdf_scan, pages_gt: 30}
-    use: hard_pdf
-  - if: {doc_kind: pdf_text}
-    use: bulk_extract
-  - if: {purpose: entity_adjudication}
-    use: adjudicate
-  - default: bulk_extract
+# No routing rules: nothing in the pipeline evaluates a doc-kind/default rule
+# (only a purpose-only rule is read, and every purpose is already a profile
+# name), so the scaffold's pdf_scan/pdf_text/entity_adjudication entries were
+# dead config that claimed routing which never happened. Extraction resolves
+# its profile per acquisition tier in fmd/extract/tiers.yaml.
+routing_rules: []
 
-# Note: the trigger key must stay quoted. Unquoted `on:` is a YAML 1.1 boolean
-# (True), which silently corrupts the key before pydantic ever sees it.
-fallbacks:
-  - {"from": local, "to": api, "on": [connection_error, timeout, json_schema_violation]}
-  - {"from": anthropic, "to": api, "on": [connection_error, timeout, json_schema_violation]}
-  - {"from": gemini, "to": api, "on": [connection_error, timeout, json_schema_violation]}
-  - {"from": api, "to": mock, "on": [budget_exhausted]}
+# No automatic provider/model fallback (AGENTS.md invariant 11): a failed call
+# surfaces its own reason to the caller, which may retry the same model or stop.
+# Switching to a different model or to replay is a new explicit run, never a
+# silent substitution. The four scaffold rules (local/anthropic/gemini -> api,
+# api -> mock on budget_exhausted) were never re-decided; api -> mock could even
+# replay fabricated fixtures in place of a real answer.
+fallbacks: []

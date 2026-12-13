@@ -210,7 +210,7 @@ def test_extract_slot_policy_is_loaded_and_validated(config_dir: Path) -> None:
 def test_extract_pools_are_loaded_and_validated(config_dir: Path) -> None:
     registry = load_registry(config_dir, env={})
     assert registry.models.extract is not None
-    assert registry.models.extract.concurrency == 4
+    assert registry.models.extract.concurrency == 2
     assert registry.models.extract.window_concurrency == 2
 
     models = yaml.safe_load((config_dir / "models.yaml").read_text(encoding="utf-8"))
