@@ -8,7 +8,7 @@ itself stays injectable and network-free in tests.
 
 from __future__ import annotations
 
-import os
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -22,9 +22,14 @@ from fmd.gapfill.artifacts import GapArtifactWriter
 from fmd.gapfill.collect import collect_gaps
 from fmd.gapfill.config import GapfillConfig, load_gapfill_config
 from fmd.gapfill.planner import LLMPlanner
+from fmd.gapfill.search import SearchEndpoint, resolve_searxng_base_url
 from fmd.gapfill.stage import GapfillStage, GapfillStageError
+from fmd.gapfill.targeting import programme_anchor
 from fmd.gapfill.types import Gap, GapfillUnavailable, ReextractionRequest
 from fmd.net.policy import NetworkUnavailable
+from fmd.score.predicates import PredicateRegistry, PredicateRegistryError
+
+logger = logging.getLogger(__name__)
 
 
 class SearxngSearcher:
@@ -39,6 +44,20 @@ class SearxngSearcher:
         except (SearxngUnavailable, NetworkUnavailable) as exc:
             raise GapfillUnavailable(f"search unavailable: {exc}") from exc
         return [ref.url for ref in refs]
+
+
+class UnavailableSearcher:
+    """Search backend that cannot run: the stage records a skip per gap.
+
+    Only wired under ``policy.on_unavailable: skip``; with ``fail`` the stage is
+    never built and the missing endpoint is a hard error.
+    """
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+
+    def search(self, query: str) -> list[str]:
+        raise GapfillUnavailable(f"search unavailable: {self.reason}")
 
 
 class LadderFetcher:
@@ -166,21 +185,33 @@ def build_gapfill_stage(
         raise GapfillStageError(
             f"search source {config.policy.search_source_id!r} is not in config/sources.yaml"
         )
-    # An operator export wins so the docker-only hostname never leaks into host
-    # runs; the registry remains the default (same rule as verdict-live).
-    base_url = os.environ.get("SEARXNG_URL", "").strip() or getattr(source, "base_url", None)
-    if not base_url:
-        raise GapfillStageError(
-            f"search source {config.policy.search_source_id!r} has no base_url "
-            "and SEARXNG_URL is unset"
+    endpoint: SearchEndpoint | None = resolve_searxng_base_url(getattr(source, "base_url", None))
+    if endpoint is None:
+        reason = (
+            f"no SearXNG endpoint resolves: set SEARXNG_URL or start the compose "
+            f"service ({config.policy.search_source_id})"
         )
+        if config.policy.on_unavailable != "skip":
+            raise GapfillStageError(reason)
+        searcher: Any = UnavailableSearcher(reason)
+        logger.warning("gapfill: %s (on_unavailable=skip)", reason)
+    else:
+        # Recorded in the run summary: a run never silently uses another URL.
+        logger.info("gapfill search endpoint: %s (source: %s)", endpoint.base_url, endpoint.source)
+        searcher = SearxngSearcher(SearxngClient(endpoint.base_url))
     if ladder is None:
         ladder = FetchLadder(stage="gapfill", domain_state=PostgresDomainStateStore(database))
+    try:
+        predicates = PredicateRegistry.from_config(registry.predicates)
+    except PredicateRegistryError as exc:
+        raise GapfillStageError(f"gapfill needs config/predicates.yaml: {exc}") from exc
     agent = GapFillAgent(
         planner=LLMPlanner(router, purpose=config.policy.planner_purpose),
-        searcher=SearxngSearcher(SearxngClient(str(base_url))),
+        searcher=searcher,
         fetcher=LadderFetcher(ladder),
         config=config,
+        programme=programme_anchor(registry.programmes),
+        predicates=predicates,
     )
     return GapfillStage(
         gaps=DbGapContext(GapfillRepo(database)),
@@ -189,6 +220,7 @@ def build_gapfill_stage(
         artifacts=GapArtifactWriter(Path(run_dir) / "gapfill"),
         requests=RequestSink(GapfillRequestsRepo(database)),
         frontier=FrontierSink(Frontier.from_database(database)),
+        search_endpoint=endpoint.as_dict() if endpoint else None,
     )
 
 
@@ -198,6 +230,7 @@ __all__ = [
     "LadderFetcher",
     "RequestSink",
     "SearxngSearcher",
+    "UnavailableSearcher",
     "build_gapfill_stage",
     "section_hint",
 ]

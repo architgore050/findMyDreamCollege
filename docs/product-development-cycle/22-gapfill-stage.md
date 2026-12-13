@@ -22,18 +22,44 @@ joined with `documents`/`entities` context:
   (`not_requested` for a document kind that cannot carry the field).
 
 For each gap (bounded by `--limit` and `budgets.max_gaps_per_run`) the agent
-loop runs at most `max_steps_per_gap` planner decisions. The planner (the
-`gapfill` model profile, prompt `fmd/gapfill/prompts/gapfill/v1.md`) may:
+loop runs at most `max_steps_per_gap` *effective* planner decisions. The planner
+(the `gapfill` model profile, prompt `fmd/gapfill/prompts/gapfill/v2.md`; v1 is
+kept) may:
 
 - `search` a query (SearXNG, free/self-hosted),
 - `fetch` one URL through the normal fetch ladder (robots, per-domain rate
   limits, browser tier only when a page blocks),
 - `candidate` a URL it judges to carry the field,
+- `reextract` the held document with a narrow question + page/section hint,
 - `stop` with a reason.
+
+Queries are anchored on the registry's programme label, the field's own words
+and the institution (`QUERY ANCHOR` in the prompt): a generic "syllabus" query
+returns other programmes' documents and is not a lead.
+
+A repeated query/URL is recorded as a cheap **observation** (incident only) and
+never consumes a step: the live ADTU run burned all 8 steps re-appending the
+same candidate URL. `budgets.max_observations_per_gap` only bounds a planner
+that repeats forever.
+
+Before the loop, a deterministic pre-check prefers a focused re-extraction when
+the held document can answer: the document family's schema declares the field
+and the field's own words appear in its text. This path needs no model call and
+emits the `gapfill_requests` row the live run never produced.
 
 Every decision, query, URL, HTTP status, tier, bounded page-text slice and model
 output is recorded per gap as an incident:
 `<run_dir>/gapfill/incidents/<gap_id>.json`, plus `summary.json`.
+
+## Search endpoint resolution
+
+`config/sources.yaml` names the compose hostname (`http://searxng:8080`), which
+does not resolve on the host. Resolution is first-hit-wins: `SEARXNG_URL` (an
+operator export always wins), then the registry URL when its host resolves, then
+the compose-published localhost port (`http://127.0.0.1:${SEARXNG_PORT:-8888}`).
+The chosen URL and its source are recorded in `summary.json` under
+`search_endpoint`. If no candidate resolves, the stage fails with a clear
+message, unless `policy.on_unavailable: skip` (then each gap records the skip).
 
 ## The only two outputs (never a value)
 
@@ -67,14 +93,19 @@ steps, not run failures: the planner sees the status and decides.
 
 ## Tests
 
-- `tests/test_gapfill_agent.py` (fakes): held document → re-extraction request;
-  new URL → frontier append; multiple candidates bounded; step/query/fetch
-  budgets; out-of-domain refusal; blocked page recorded; bounded page slice;
-  no value channel.
+- `tests/test_gapfill_agent.py` (fakes): held document → re-extraction request
+  (deterministic pre-check and planner `candidate`/`reextract`); new URL →
+  frontier append; multiple candidates bounded; step/query/fetch budgets;
+  repeated query/URL are observations that do not consume a step; observation
+  bound; out-of-domain refusal; blocked page recorded; bounded page slice;
+  query anchor (programme + field + institution); no value channel.
 - `tests/test_gapfill_stage.py`: side effects + artifact contents, dry-run
-  executes nothing, `fail`/`skip` policy, missing sink is a visible failure.
+  executes nothing, `fail`/`skip` policy, missing sink is a visible failure,
+  the search endpoint is recorded in the summary.
+- `tests/test_gapfill_search.py`: endpoint resolution order (env → registry →
+  compose localhost) and the no-endpoint case.
 - `tests/test_gapfill_collect.py` / `test_gapfill_config.py`: outcome filtering,
-  resolved-field exclusion, stable ids, registry validation.
+  resolved-field exclusion, stable ids, registry validation, programme anchor.
 - `tests/test_extract_focus.py`: focus is metadata after the delimited text, a
   focused rerun bypasses the resume skip, a fabricated quote is still rejected,
   and the extractor consumes/fails requests.

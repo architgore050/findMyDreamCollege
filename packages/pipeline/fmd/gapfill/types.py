@@ -21,7 +21,7 @@ import hashlib
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-Action = Literal["search", "fetch", "candidate", "stop"]
+Action = Literal["search", "fetch", "candidate", "reextract", "stop"]
 GapStatus = Literal["reextract_requested", "frontier_appended", "stopped"]
 
 
@@ -133,11 +133,16 @@ class Visit:
 
 @dataclass
 class StepRecord:
-    """One step of the bounded loop, persisted verbatim as an incident."""
+    """One planner decision, persisted verbatim as an incident.
+
+    ``consumed`` is the budget accounting: a repeated query/URL is a cheap
+    observation (``consumed=False``) and never burns a step.
+    """
 
     step: int
     action: Action
     decision: dict[str, Any]
+    consumed: bool = True
     query: str | None = None
     results: list[str] = field(default_factory=list)
     url: str | None = None
@@ -152,6 +157,7 @@ class StepRecord:
             "step": self.step,
             "action": self.action,
             "decision": self.decision,
+            "consumed": self.consumed,
             "query": self.query,
             "results": list(self.results),
             "url": self.url,
@@ -179,6 +185,11 @@ class GapState:
     max_queries: int
     max_fetches: int
     max_text_chars: int
+    max_observations: int = 0
+    programme: str | None = None
+    field_label: str | None = None
+    field_description: str | None = None
+    query_anchor: str | None = None
     queries: list[str] = field(default_factory=list)
     search_results: list[str] = field(default_factory=list)
     visits: list[Visit] = field(default_factory=list)
@@ -189,7 +200,12 @@ class GapState:
 
     @property
     def steps_used(self) -> int:
-        return len(self.steps)
+        """Effective steps only: duplicate observations never consume budget."""
+        return sum(1 for step in self.steps if step.consumed)
+
+    @property
+    def observations_used(self) -> int:
+        return sum(1 for step in self.steps if not step.consumed)
 
     @property
     def queries_used(self) -> int:
@@ -211,10 +227,24 @@ class GapState:
             "context_slice": slice_text(
                 self.context_text, [self.gap.field, self.gap.predicate or ""], self.max_text_chars
             ),
+            "programme": self.programme,
+            "field_label": self.field_label,
+            "field_description": self.field_description,
+            "query_anchor": self.query_anchor,
             "held_urls": sorted(self.held_urls),
             "queries": list(self.queries),
             "search_results": list(self.search_results),
             "visited": [visit.as_dict() for visit in self.visits],
+            "observations": [
+                {
+                    "action": step.action,
+                    "query": step.query,
+                    "url": step.url,
+                    "reason": step.reason,
+                }
+                for step in self.steps
+                if not step.consumed
+            ],
             "last_url": self.last_url,
             "last_status": self.last_status,
             "last_page_slice": self.last_text,
@@ -270,7 +300,8 @@ class GapResult:
 
     @property
     def steps_used(self) -> int:
-        return len(self.steps)
+        """Effective steps only; repeated-work observations are not steps."""
+        return sum(1 for step in self.steps if step.consumed)
 
     def as_dict(self) -> dict[str, Any]:
         return {

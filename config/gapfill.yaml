@@ -17,6 +17,10 @@ budgets:
   max_steps_per_gap: 8
   max_queries_per_gap: 4
   max_fetches_per_gap: 5
+  # Cheap observations per gap: a repeated query/URL is recorded in the
+  # incident but never consumes a step. This bound only stops a planner that
+  # repeats the same thing forever.
+  max_observations_per_gap: 8
   # Bounded text kept in the planner prompt and the per-gap artifact.
   max_text_chars: 12000
   max_frontier_appends_per_gap: 3

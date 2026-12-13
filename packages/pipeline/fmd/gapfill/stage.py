@@ -66,6 +66,7 @@ class GapfillSummary:
     steps: int = 0
     queries: int = 0
     fetches: int = 0
+    observations: int = 0
     stops: dict[str, int] = field(default_factory=dict)
     outcomes: list[dict[str, Any]] = field(default_factory=list)
     failures: list[dict[str, Any]] = field(default_factory=list)
@@ -97,6 +98,7 @@ class GapfillSummary:
                 "steps": self.steps,
                 "queries": self.queries,
                 "fetches": self.fetches,
+                "observations": self.observations,
             },
             "stops": dict(sorted(self.stops.items())),
             "outcomes": list(self.outcomes),
@@ -117,6 +119,7 @@ class GapfillStage:
         artifacts: GapArtifactWriter,
         requests: ReextractionSink | None = None,
         frontier: FrontierSink | None = None,
+        search_endpoint: dict[str, str] | None = None,
     ) -> None:
         self.gaps = gaps
         self.agent = agent
@@ -124,6 +127,7 @@ class GapfillStage:
         self.artifacts = artifacts
         self.requests = requests
         self.frontier = frontier
+        self.search_endpoint = search_endpoint
 
     def run(self, *, limit: int | None = None, dry_run: bool = False) -> GapfillSummary:
         summary = GapfillSummary(dry_run=dry_run)
@@ -171,8 +175,13 @@ class GapfillStage:
             path = self.artifacts.write_gap(result)
             summary.gaps_processed += 1
             summary.steps += result.steps_used
-            summary.queries += sum(1 for step in result.steps if step.action == "search")
-            summary.fetches += sum(1 for step in result.steps if step.action == "fetch")
+            summary.queries += sum(
+                1 for step in result.steps if step.action == "search" and step.consumed
+            )
+            summary.fetches += sum(
+                1 for step in result.steps if step.action == "fetch" and step.consumed
+            )
+            summary.observations += sum(1 for step in result.steps if not step.consumed)
             if result.reextract is not None:
                 summary.reextract_requests += 1
             if result.frontier_refs or result.frontier_urls:
@@ -192,6 +201,7 @@ class GapfillStage:
             {
                 **summary.as_dict(),
                 "runner": "gapfill",
+                "search_endpoint": self.search_endpoint,
                 "policy": self.config.policy.model_dump(),
                 "budgets": self.config.budgets.model_dump(),
             }

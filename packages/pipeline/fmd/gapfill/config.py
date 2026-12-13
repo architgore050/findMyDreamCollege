@@ -29,6 +29,9 @@ class GapfillBudgets(ConfigModel):
     max_steps_per_gap: int = Field(default=8, ge=1)
     max_queries_per_gap: int = Field(default=4, ge=0)
     max_fetches_per_gap: int = Field(default=5, ge=0)
+    #: Cheap observations per gap: a repeated query/URL is recorded but never
+    #: consumes a step. This bound only stops a planner that repeats forever.
+    max_observations_per_gap: int = Field(default=8, ge=0)
     max_text_chars: int = Field(default=12000, ge=1)
     max_frontier_appends_per_gap: int = Field(default=3, ge=1)
     max_reextract_requests_per_gap: int = Field(default=1, ge=0)

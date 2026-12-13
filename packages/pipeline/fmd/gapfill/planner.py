@@ -19,7 +19,7 @@ from fmd.llm.providers import LLMError
 class PlannerOutput(BaseModel):
     """The strict JSON contract of one planner step."""
 
-    action: Literal["search", "fetch", "candidate", "stop"]
+    action: Literal["search", "fetch", "candidate", "reextract", "stop"]
     query: str | None = None
     url: str | None = None
     question: str | None = None
@@ -36,17 +36,27 @@ def render_state(state: GapState) -> str:
         f"chars={item['text_chars']} error={item['error'] or 'none'}"
         for item in view["visited"]
     ] or ["- none"]
+    observation_lines = [
+        f"- {item['action']} {item['query'] or item['url'] or ''} ({item['reason']})"
+        for item in view["observations"]
+    ] or ["- none"]
     lines = [
         "GAP",
         f"field: {view['field']}",
-        f"family: {view['family']}",
+        f"field label: {view['field_label'] or view['field']}",
+        f"field registry description: {view['field_description'] or 'unknown'}",
+        f"family (document): {view['family']}",
         f"predicate: {view['predicate']}",
         f"institution: {view['entity_name'] or 'unknown'}",
+        f"programme: {view['programme'] or 'unknown'}",
         f"document: {view['url'] or 'unknown'}",
         f"document kind: {view['document_kind'] or 'unknown'}",
         f"abstain outcome: {view['outcome']} ({view['reason_code'] or 'unflagged'})",
         f"abstain detail: {view['reason_text'] or ''}",
         f"window: {view['window']}",
+        "",
+        "QUERY ANCHOR (build every search query from these terms; never a generic word alone):",
+        view["query_anchor"] or "unknown",
         "",
         f"CONTEXT HINT: {view['context_hint'] or 'none'}",
         "CONTEXT SLICE (a document we already hold; metadata only, not quotable):",
@@ -62,6 +72,8 @@ def render_state(state: GapState) -> str:
         f"search results: {view['search_results']}",
         "visited:",
         *visited_lines,
+        "observations (repeated work; these did NOT consume a step):",
+        *observation_lines,
         f"last url: {view['last_url']}",
         f"last status: {view['last_status']}",
         "last page slice:",
