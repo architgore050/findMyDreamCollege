@@ -10,6 +10,7 @@ import pytest
 from fmd.fetch.types import FetchResult
 from fmd.gapfill.agent import GapFillAgent
 from fmd.gapfill.config import GapfillBudgets, GapfillConfig, GapfillPolicy
+from fmd.gapfill.targeting import anchor_query
 from fmd.gapfill.types import (
     AgentDecision,
     Gap,
@@ -129,6 +130,32 @@ def _keys(payload: Any) -> set[str]:
 
 def test_gap_in_held_document_emits_reextract_request() -> None:
     held = "https://example.ac.in/naac.pdf"
+    planner = ScriptedPlanner([])
+    result = _agent(planner).run(
+        _gap(),
+        context_text="... certificate ... the NAAC grade is printed ...",
+        context_hint="section 'Certificate', page 2",
+        held_urls=frozenset({held}),
+    )
+
+    assert result.status == "reextract_requested"
+    assert result.reason == "answer_in_held_document"
+    assert result.frontier_urls == []
+    # The deterministic pre-check never spends a planner step.
+    assert planner.states == []
+    assert result.steps[0].action == "reextract"
+    request = result.reextract
+    assert request is not None
+    assert request.snapshot_id == 11
+    assert request.field == "naac_grade"
+    assert "naac grade" in request.question
+    assert request.hint == "section 'Certificate', page 2"
+    # Invariant: a re-extraction request has no value channel at all.
+    assert "value" not in _keys(request.as_dict())
+
+
+def test_candidate_on_held_url_from_planner_emits_reextract() -> None:
+    held = "https://example.ac.in/naac.pdf"
     planner = ScriptedPlanner(
         [
             AgentDecision(
@@ -139,21 +166,14 @@ def test_gap_in_held_document_emits_reextract_request() -> None:
             )
         ]
     )
-    result = _agent(planner).run(
-        _gap(), context_text="... certificate ... grade ...", held_urls=frozenset({held})
-    )
+    result = _agent(planner).run(_gap(), held_urls=frozenset({held}))
 
     assert result.status == "reextract_requested"
     assert result.reason == "answer_in_held_document"
-    assert result.frontier_urls == []
     request = result.reextract
     assert request is not None
-    assert request.snapshot_id == 11
-    assert request.field == "naac_grade"
     assert request.question.startswith("Which NAAC grade")
     assert request.hint == "section 'Certificate', page 2"
-    # Invariant: a re-extraction request has no value channel at all.
-    assert "value" not in _keys(request.as_dict())
 
 
 def test_new_url_candidate_appends_to_frontier() -> None:
@@ -312,3 +332,179 @@ def test_no_value_channel_on_the_result_type() -> None:
     names = {item.name for item in fields(GapResult)}
     assert "value" not in names
     assert {"frontier_urls", "reextract"} <= names
+
+
+# ------------------------------------------------------- budget (dedupe first)
+
+
+def test_duplicate_candidate_does_not_consume_a_step() -> None:
+    first = "https://example.ac.in/doc-1.pdf"
+    second = "https://example.ac.in/doc-2.pdf"
+    planner = ScriptedPlanner(
+        [
+            AgentDecision(action="candidate", url=first),
+            AgentDecision(action="candidate", url=first),
+            AgentDecision(action="candidate", url=second),
+            AgentDecision(action="stop", reason="done"),
+        ]
+    )
+    result = _agent(planner, config=_config(max_steps_per_gap=3)).run(_gap())
+
+    assert result.frontier_urls == [first, second]
+    assert result.reason == "done"
+    assert result.steps_used == 3  # two appends + stop; the repeat is free
+    duplicates = [step for step in result.steps if not step.consumed]
+    assert len(duplicates) == 1
+    assert duplicates[0].reason == "duplicate_candidate"
+
+
+def test_duplicate_search_query_does_not_consume_a_step() -> None:
+    planner = ScriptedPlanner(
+        [
+            AgentDecision(action="search", query="ADTU MLT duration"),
+            AgentDecision(action="search", query="  adtu   mlt duration "),
+            AgentDecision(action="search", query="ADTU MLT syllabus"),
+            AgentDecision(action="stop", reason="done"),
+        ]
+    )
+    searcher = FakeSearcher()
+    result = _agent(planner, searcher=searcher, config=_config(max_steps_per_gap=3)).run(_gap())
+
+    assert searcher.queries == ["ADTU MLT duration", "ADTU MLT syllabus"]
+    assert result.steps_used == 3
+    assert result.reason == "done"
+    assert [step.reason for step in result.steps if not step.consumed] == ["duplicate_query"]
+
+
+def test_duplicate_fetch_does_not_refetch_or_consume_a_step() -> None:
+    url = "https://example.ac.in/page"
+    planner = ScriptedPlanner(
+        [
+            AgentDecision(action="fetch", url=url),
+            AgentDecision(action="fetch", url=f"{url}#section"),
+            AgentDecision(action="stop", reason="done"),
+        ]
+    )
+    fetcher = FakeFetcher({url: _page(url, "<html><body>text</body></html>")})
+    result = _agent(planner, fetcher=fetcher, config=_config(max_steps_per_gap=2)).run(_gap())
+
+    assert fetcher.urls == [url]
+    assert result.steps_used == 2
+    assert [step.reason for step in result.steps if not step.consumed] == ["duplicate_fetch"]
+
+
+def test_observation_budget_bounds_repeats() -> None:
+    planner = ScriptedPlanner([AgentDecision(action="search", query="same") for _ in range(5)])
+    result = _agent(planner, config=_config(max_steps_per_gap=4, max_observations_per_gap=2)).run(
+        _gap()
+    )
+
+    assert result.status == "stopped"
+    assert result.reason == "observation_budget_exhausted"
+    assert result.steps_used == 1
+    assert len([step for step in result.steps if not step.consumed]) == 2
+
+
+# ---------------------------------------------------------------- reextraction
+
+
+def test_planner_can_request_reextract() -> None:
+    planner = ScriptedPlanner(
+        [
+            AgentDecision(
+                action="reextract",
+                question="Which page prints the duration?",
+                hint="page 3",
+                reason="held_document",
+            )
+        ]
+    )
+    result = _agent(planner).run(_gap())
+
+    assert result.status == "reextract_requested"
+    assert result.reason == "held_document"
+    assert result.reextract is not None
+    assert result.reextract.question == "Which page prints the duration?"
+    assert result.reextract.hint == "page 3"
+
+
+def test_reextract_budget_zero_refuses_the_action() -> None:
+    planner = ScriptedPlanner([AgentDecision(action="reextract", question="where?")])
+    result = _agent(planner, config=_config(max_reextract_requests_per_gap=0)).run(_gap())
+
+    assert result.status == "stopped"
+    assert result.reason == "reextract_budget_exhausted"
+
+
+def test_held_document_family_mismatch_does_not_reextract() -> None:
+    planner = ScriptedPlanner([AgentDecision(action="stop", reason="done")])
+    gap = _gap(family="curriculum")  # naac_grade lives in the accreditation schema
+    result = _agent(planner).run(
+        gap, context_text="the NAAC grade is A+", held_urls=frozenset({gap.url})
+    )
+
+    assert result.status == "stopped"
+    assert result.reextract is None
+    assert planner.states  # the planner was consulted
+
+
+def test_held_document_without_field_words_does_not_reextract() -> None:
+    planner = ScriptedPlanner([AgentDecision(action="stop", reason="done")])
+    gap = _gap()
+    result = _agent(planner).run(
+        gap, context_text="unrelated page text", held_urls=frozenset({gap.url})
+    )
+
+    assert result.reextract is None
+    assert planner.states
+
+
+# -------------------------------------------------------------------- targeting
+
+
+def test_query_anchor_is_programme_field_institution() -> None:
+    assert (
+        anchor_query(
+            programme="B.Sc. Medical Laboratory Technology",
+            field="duration months",
+            institution="ADTU",
+        )
+        == "B.Sc. Medical Laboratory Technology duration months ADTU"
+    )
+
+
+def test_planner_view_carries_anchor_registry_description_and_family() -> None:
+    class Rule:
+        label = "Programme duration (months)"
+        predicate = "curriculum.duration_months"
+        description = "The programme's total duration printed in months."
+
+    class Predicates:
+        def resolve(self, predicate):
+            return Rule()
+
+    gap = _gap(
+        entity_name="ADTU",
+        field="duration_months",
+        predicate="curriculum.duration_months",
+        family="curriculum",
+        document_kind="syllabus",
+    )
+    planner = ScriptedPlanner([AgentDecision(action="stop", reason="done")])
+    agent = GapFillAgent(
+        planner=planner,
+        searcher=FakeSearcher(),
+        fetcher=FakeFetcher(),
+        config=_config(),
+        programme="B.Sc. Medical Laboratory Technology",
+        predicates=Predicates(),
+    )
+    agent.run(gap, context_text="")
+
+    view = planner.states[0]
+    assert view["query_anchor"] == (
+        "B.Sc. Medical Laboratory Technology Programme duration (months) ADTU"
+    )
+    assert view["field_description"] == Rule.description
+    assert view["family"] == "curriculum"
+    assert view["programme"] == "B.Sc. Medical Laboratory Technology"

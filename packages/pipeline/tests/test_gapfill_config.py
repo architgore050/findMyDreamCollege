@@ -58,3 +58,17 @@ def test_policy_values_are_read_not_defaulted(tmp_path: Path) -> None:
     assert config.budgets.max_steps_per_gap == 2
     assert config.policy.on_unavailable == "skip"
     assert config.policy.skip_reason_codes == ["not_requested"]
+
+
+def test_observation_budget_is_registry_data() -> None:
+    config = load_gapfill_config()
+
+    assert config.budgets.max_observations_per_gap >= 0
+
+
+def test_programme_anchor_comes_from_the_taxonomy_label() -> None:
+    from fmd.config.loader import load_registry
+    from fmd.gapfill.targeting import programme_anchor
+
+    registry = load_registry()
+    assert programme_anchor(registry.programmes) == "B.Sc. Medical Laboratory Technology"

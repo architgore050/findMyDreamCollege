@@ -1,10 +1,11 @@
 """The bounded gap-fill agent loop.
 
-One gap, at most ``max_steps`` planner decisions. The planner may search, fetch
-a URL, name a candidate document, or stop. A candidate that names a document we
-already hold becomes a targeted re-extraction request; any other candidate is a
-frontier append. The loop never produces a claim value - see
-:mod:`fmd.gapfill.types`.
+One gap, at most ``max_steps`` *effective* planner decisions. The planner may
+search, fetch a URL, name a candidate document, ask for a focused re-extraction
+or stop. A candidate that names a document we already hold becomes a targeted
+re-extraction request; any other candidate is a frontier append. A repeated
+query/URL is recorded as a cheap observation and never burns the step budget.
+The loop never produces a claim value - see :mod:`fmd.gapfill.types`.
 """
 
 from __future__ import annotations
@@ -12,9 +13,11 @@ from __future__ import annotations
 from typing import Protocol
 from urllib.parse import urlsplit
 
+from fmd.extract.schemas import UnknownFamily, schema_for
 from fmd.fetch.politeness import registrable_domain
 from fmd.fetch.types import FetchResult
 from fmd.gapfill.config import GapfillConfig
+from fmd.gapfill.targeting import anchor_query, contains_any, field_keywords
 from fmd.gapfill.text import text_from_fetch_result
 from fmd.gapfill.types import (
     AgentDecision,
@@ -53,11 +56,15 @@ class GapFillAgent:
         searcher: SearchBackend,
         fetcher: PageFetcher,
         config: GapfillConfig,
+        programme: str | None = None,
+        predicates: object | None = None,
     ) -> None:
         self.planner = planner
         self.searcher = searcher
         self.fetcher = fetcher
         self.config = config
+        self.programme = programme
+        self.predicates = predicates
 
     def run(
         self,
@@ -68,6 +75,8 @@ class GapFillAgent:
         held_urls: frozenset[str] = frozenset(),
     ) -> GapResult:
         budgets = self.config.budgets
+        rule = self._rule_for(gap)
+        field_label = _field_label(gap.field, rule)
         state = GapState(
             gap=gap,
             context_text=context_text,
@@ -77,11 +86,38 @@ class GapFillAgent:
             max_queries=budgets.max_queries_per_gap,
             max_fetches=budgets.max_fetches_per_gap,
             max_text_chars=budgets.max_text_chars,
+            max_observations=budgets.max_observations_per_gap,
+            programme=self.programme,
+            field_label=field_label,
+            field_description=getattr(rule, "description", None),
+            query_anchor=anchor_query(
+                programme=self.programme,
+                field=field_label,
+                institution=gap.entity_name or gap.domain,
+            ),
         )
+        held = self._held_document_reextract(state)
+        if held is not None:
+            return held
         candidates: list[str] = []
-        for step in range(1, budgets.max_steps_per_gap + 1):
+        while (
+            state.steps_used < budgets.max_steps_per_gap
+            and state.observations_used < state.max_observations
+        ):
             decision = self.planner.plan(state)
-            record = StepRecord(step=step, action=decision.action, decision=decision.as_dict())
+            duplicate = self._duplicate_reason(state, decision, candidates)
+            record = StepRecord(
+                step=state.steps_used + 1,
+                action=decision.action,
+                decision=decision.as_dict(),
+                consumed=duplicate is None,
+            )
+            if duplicate is not None:
+                # A cheap observation: recorded for the planner and the
+                # incident, but it does not consume a step.
+                record.reason = duplicate
+                state.steps.append(record)
+                continue
             state.steps.append(record)
             if decision.action == "search":
                 stop = self._search(state, record, decision)
@@ -92,11 +128,18 @@ class GapFillAgent:
                 if outcome is not None:
                     return outcome
                 continue
+            elif decision.action == "reextract":
+                return self._reextract(state, record, decision, candidates)
             else:
                 return self._finish(gap, state, decision.reason or "planner_stopped", candidates)
             if stop is not None:
                 return self._finish(gap, state, stop, candidates)
-        return self._finish(gap, state, "step_budget_exhausted", candidates)
+        reason = (
+            "step_budget_exhausted"
+            if state.steps_used >= budgets.max_steps_per_gap
+            else "observation_budget_exhausted"
+        )
+        return self._finish(gap, state, reason, candidates)
 
     # ------------------------------------------------------------------ actions
     def _search(self, state: GapState, record: StepRecord, decision: AgentDecision) -> str | None:
@@ -170,30 +213,98 @@ class GapFillAgent:
         if url in state.held_urls:
             # The answer is in a document already held: a targeted
             # re-extraction, still through extract -> validate -> claim.
+            if self.config.budgets.max_reextract_requests_per_gap <= 0:
+                return self._finish(gap, state, "reextract_budget_exhausted", candidates)
+            record.url = url
+            record.reason = "answer_in_held_document"
             return GapResult(
                 gap=gap,
                 status="reextract_requested",
                 reason="answer_in_held_document",
                 steps=list(state.steps),
                 frontier_urls=list(candidates),
-                reextract=ReextractionRequest(
-                    gap_id=gap.gap_id,
-                    snapshot_id=gap.snapshot_id,
-                    extraction_id=gap.extraction_id,
-                    document_id=gap.document_id,
-                    entity_id=gap.entity_id,
-                    family=gap.family,
-                    field=gap.field,
-                    predicate=gap.predicate,
-                    question=question,
-                    hint=hint,
-                ),
+                reextract=self._request(state, question=question, hint=hint),
             )
         if len(candidates) >= self.config.budgets.max_frontier_appends_per_gap:
             return self._finish(gap, state, "frontier_budget_exhausted", candidates)
         record.url = url
         candidates.append(url)
         return None
+
+    def _reextract(
+        self,
+        state: GapState,
+        record: StepRecord,
+        decision: AgentDecision,
+        candidates: list[str],
+    ) -> GapResult:
+        gap = state.gap
+        if self.config.budgets.max_reextract_requests_per_gap <= 0:
+            return self._finish(gap, state, "reextract_budget_exhausted", candidates)
+        question = (decision.question or "").strip() or _default_question(gap)
+        hint = (decision.hint or state.context_hint or "").strip() or None
+        reason = (decision.reason or "").strip() or "planner_requested_reextract"
+        record.reason = reason
+        return GapResult(
+            gap=gap,
+            status="reextract_requested",
+            reason=reason,
+            steps=list(state.steps),
+            frontier_urls=list(candidates),
+            reextract=self._request(state, question=question, hint=hint),
+        )
+
+    def _held_document_reextract(self, state: GapState) -> GapResult | None:
+        """Prefer a focused re-extraction when the held document can answer.
+
+        The held document is the one the gap came from, so its family must be
+        able to carry the field (the family schema declares the predicate) and
+        the field's own words must appear in its text. Both are deterministic
+        checks on data we already have; no model call, no web step.
+        """
+        gap = state.gap
+        if self.config.budgets.max_reextract_requests_per_gap <= 0:
+            return None
+        if not state.context_text.strip():
+            return None
+        if not _family_can_carry(gap):
+            return None
+        keywords = field_keywords(gap.field, gap.predicate)
+        if not keywords or not contains_any(state.context_text, keywords):
+            return None
+        record = StepRecord(
+            step=1,
+            action="reextract",
+            decision={"action": "reextract", "source": "held_document_precheck"},
+            reason="answer_in_held_document",
+        )
+        state.steps.append(record)
+        return GapResult(
+            gap=gap,
+            status="reextract_requested",
+            reason="answer_in_held_document",
+            steps=list(state.steps),
+            reextract=self._request(
+                state,
+                question=_focused_question(gap, state.field_label),
+                hint=(state.context_hint or "").strip() or None,
+            ),
+        )
+
+    def _request(self, state: GapState, *, question: str, hint: str | None) -> ReextractionRequest:
+        gap = state.gap
+        return ReextractionRequest(
+            gap_id=gap.gap_id,
+            snapshot_id=gap.snapshot_id,
+            extraction_id=gap.extraction_id,
+            document_id=gap.document_id,
+            entity_id=gap.entity_id,
+            family=gap.family,
+            field=gap.field,
+            predicate=gap.predicate,
+            question=question,
+            hint=hint,
+        )
 
     def _finish(self, gap: Gap, state: GapState, reason: str, candidates: list[str]) -> GapResult:
         if candidates:
@@ -213,6 +324,68 @@ class GapFillAgent:
         site = _site_domain(gap)
         return not site or registrable_domain(url) == site
 
+    def _rule_for(self, gap: Gap) -> object | None:
+        resolve = getattr(self.predicates, "resolve", None)
+        if resolve is None or not gap.predicate:
+            return None
+        return resolve(gap.predicate)
+
+    def _duplicate_reason(
+        self, state: GapState, decision: AgentDecision, candidates: list[str]
+    ) -> str | None:
+        """Why this decision repeats work already done, or ``None``.
+
+        Repeated queries/URLs are observations, never steps: the live run
+        burned its whole budget re-appending one candidate URL.
+        """
+        if decision.action == "search":
+            query = _normalise_text(decision.query or "")
+            if query and query in {_normalise_text(item) for item in state.queries}:
+                return "duplicate_query"
+        elif decision.action == "fetch":
+            url = _normalise_url(decision.url or "")
+            visited = {_normalise_url(visit.url) for visit in state.visits}
+            visited |= {_normalise_url(visit.final_url) for visit in state.visits}
+            if url and url in visited:
+                return "duplicate_fetch"
+        elif decision.action == "candidate":
+            url = _normalise_url(decision.url or state.last_url or "")
+            if (
+                url
+                and url not in state.held_urls
+                and url in {_normalise_url(item) for item in candidates}
+            ):
+                return "duplicate_candidate"
+        return None
+
+
+def _family_can_carry(gap: Gap) -> bool:
+    """Does the document family's schema declare this field?"""
+    try:
+        schema = schema_for(gap.family)
+    except UnknownFamily:
+        return False
+    if gap.predicate:
+        return any(spec.predicate == gap.predicate for spec in schema.SPECS.values())
+    return gap.field in schema.SPECS
+
+
+def _field_label(field: str, rule: object | None) -> str:
+    label = getattr(rule, "label", None)
+    predicate = getattr(rule, "predicate", None)
+    if label and label != predicate:
+        return str(label)
+    return field.replace("_", " ")
+
+
+def _focused_question(gap: Gap, field_label: str | None) -> str:
+    who = gap.entity_name or "the institution"
+    what = field_label or gap.field.replace("_", " ")
+    return (
+        f"Does the held document state the {what} for {who}? "
+        "Quote the exact sentence with its page or section."
+    )
+
 
 def _site_domain(gap: Gap) -> str:
     if gap.url:
@@ -220,6 +393,18 @@ def _site_domain(gap: Gap) -> str:
     if gap.domain:
         return registrable_domain(f"https://{gap.domain}")
     return ""
+
+
+def _normalise_text(value: str) -> str:
+    return " ".join(value.lower().split())
+
+
+def _normalise_url(value: str) -> str:
+    url = value.strip()
+    if not url:
+        return ""
+    parts = urlsplit(url)
+    return parts._replace(fragment="").geturl().rstrip("/")
 
 
 def _is_http_url(url: str) -> bool:
@@ -232,4 +417,9 @@ def _default_question(gap: Gap) -> str:
     return f"Does this document state the {gap.field} for {who}?"
 
 
-__all__ = ["GapFillAgent", "GapPlanner", "PageFetcher", "SearchBackend"]
+__all__ = [
+    "GapFillAgent",
+    "GapPlanner",
+    "PageFetcher",
+    "SearchBackend",
+]

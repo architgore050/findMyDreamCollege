@@ -73,6 +73,7 @@ def _stage(
     config: GapfillConfig | None = None,
     requests: FakeRequests | None = None,
     frontier: FakeFrontier | None = None,
+    search_endpoint: dict[str, str] | None = None,
 ) -> tuple[GapfillStage, FakeRequests, FakeFrontier]:
     requests = requests if requests is not None else FakeRequests()
     frontier = frontier if frontier is not None else FakeFrontier()
@@ -89,6 +90,7 @@ def _stage(
         artifacts=GapArtifactWriter(tmp_path / "gapfill"),
         requests=requests,
         frontier=frontier,
+        search_endpoint=search_endpoint,
     )
     return stage, requests, frontier
 
@@ -244,6 +246,23 @@ def test_dry_run_executes_nothing(tmp_path) -> None:
     assert planner.states == []
     assert requests.created == [] and frontier.enqueued == []
     assert (tmp_path / "gapfill" / "summary.json").is_file()
+
+
+def test_search_endpoint_is_recorded_in_the_summary(tmp_path) -> None:
+    stage, _, _ = _stage(
+        tmp_path,
+        ScriptedPlanner([]),
+        FakeGapContext([]),
+        search_endpoint={"base_url": "http://127.0.0.1:8888", "source": "compose"},
+    )
+
+    stage.run()
+
+    payload = json.loads((tmp_path / "gapfill" / "summary.json").read_text())
+    assert payload["search_endpoint"] == {
+        "base_url": "http://127.0.0.1:8888",
+        "source": "compose",
+    }
 
 
 def test_missing_side_effect_sink_is_a_visible_failure(tmp_path) -> None:
