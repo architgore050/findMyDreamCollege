@@ -58,6 +58,7 @@ from fmd.acquire.tiers import (
     probe,
     t0_extract,
 )
+from fmd.db.repositories import GapfillRequestsRepo
 from fmd.extract.pdf import _is_pdf
 from fmd.extract.pipeline import resume_model_for, target_for_document
 from fmd.extract.prompts import current_prompt_refs
@@ -391,6 +392,8 @@ class BatchedRunner:
     def _extractor(self, *, allow_convert: bool) -> Extractor:
         orchestrator = self.orchestrator
         document_pool, window_pool = self._extract_pools()
+        optional = getattr(orchestrator, "_optional", None)
+        gapfill_requests = optional(GapfillRequestsRepo) if optional is not None else None
         return Extractor(
             snapshots=orchestrator.snapshots,
             documents=orchestrator.documents,
@@ -410,7 +413,25 @@ class BatchedRunner:
             allow_convert=allow_convert,
             concurrency=document_pool,
             window_concurrency=window_pool,
+            # Pending gap-fill re-extractions run first, exactly as in the
+            # non-batched Extractor: one chain closes the gap-fill loop.
+            gapfill_requests=gapfill_requests,
         )
+
+    def _drain_gapfill_requests(self, summary: RunSummary) -> None:
+        """Run pending gap-fill re-extractions when there is no document work.
+
+        A request targets a snapshot that was already extracted, so it never
+        appears in the extractable queue. Without this drain a chain whose
+        extract stage has nothing new would leave the request pending forever.
+        Cache-only: the origin document was extracted before, so its parse is
+        stored; a missing parse is recorded, never re-converted here.
+        """
+        extractor = self._extractor(allow_convert=False)
+        requests = extractor.gapfill_requests
+        if requests is None or not requests.list_pending(1):
+            return
+        extractor.run(summary=summary, selected=[], force=self.force, count_unplanned=False)
 
     def _extract_pools(self) -> tuple[int, int]:
         """``(document, window)`` extraction pools from models.yaml ``extract``.
@@ -687,6 +708,10 @@ class BatchedRunner:
                 selected=[item.snapshot for item in cached],
                 force=self.force,
             )
+        elif not stop.is_set():
+            # No cached document this run, but a pending gap-fill request is
+            # work of its own (it targets an already-extracted snapshot).
+            self._drain_gapfill_requests(summary)
         summary.bump("cycles", 1 if cached else 0)
         summary.metadata["batch_pages"] = self.batch_pages
         summary.metadata["device"] = self.device
@@ -918,6 +943,12 @@ class BatchedRunner:
                         cycle=cycle_index,
                     )
                     break
+            # The server is kept for the rest of the chain: a pending gap-fill
+            # re-extraction can run even when the document queue was empty.
+            # A stopping run leaves them to the next one rather than calling
+            # the LLM with a server it is about to tear down.
+            if self.keep_server and not stop.is_set() and not summary.failed:
+                self._drain_gapfill_requests(summary)
         finally:
             restore_signal()
             if self._prefetch_buffer is not None:

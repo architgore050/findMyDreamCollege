@@ -28,6 +28,12 @@ budgets:
   # incident but never consumes a step. This bound only stops a planner that
   # repeats the same thing forever.
   max_observations_per_gap: 8
+  # Consecutive duplicate observations before the gap stops with
+  # planner_stalled. The duplicate feedback is also rendered as a hard
+  # negative in the planner state; a planner that ignores it does not get the
+  # whole observation budget to repeat one decision (live run: 7 identical
+  # fetches of one PDF).
+  max_consecutive_duplicates_per_gap: 3
   # Bounded text kept in the planner prompt and the per-gap artifact.
   max_text_chars: 12000
   max_frontier_appends_per_gap: 3
