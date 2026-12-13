@@ -18,7 +18,8 @@ from typing import Any
 
 from fmd import __version__
 from fmd.config import ConfigError, load_registry
-from fmd.db import Database, DatabaseError, MigrationError, run_migrations
+from fmd.db import Database, DatabaseError, MigrationError, migration_status, run_migrations
+from fmd.db.preflight import ensure_schema_current
 from fmd.eval.ablation import ABLATION_ROLES
 from fmd.seed import SeedError, seed_database
 
@@ -60,7 +61,13 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    subparsers.add_parser("migrate", help="apply pending SQL migrations")
+    migrate_parser = subparsers.add_parser("migrate", help="apply pending SQL migrations")
+    migrate_parser.add_argument(
+        "--check",
+        action="store_true",
+        help="compare db/migrations with the database and exit non-zero on drift "
+        "(never applies anything)",
+    )
     subparsers.add_parser("seed", help="load countries/sources/exams config into the database")
 
     crawl_parser = subparsers.add_parser("crawl", help="run the crawl frontier (WS-O glue)")
@@ -1037,6 +1044,13 @@ def resolve_snapshot_store() -> Any:
 
 def _cmd_migrate(args: argparse.Namespace) -> int:
     with _database(args) as database:
+        if getattr(args, "check", False):
+            status = migration_status(database)
+            if not status.ok:
+                print(status.describe(), file=sys.stderr)
+                return 1
+            print(f"database schema is up to date ({len(status.discovered)} migrations applied)")
+            return 0
         applied = run_migrations(database)
     if not applied:
         print("database is up to date; no migrations applied")
@@ -1258,6 +1272,8 @@ def _cmd_extract_batched(args: argparse.Namespace) -> int:
     run_dir = _standalone_run_dir(args)
     summary_json = getattr(args, "summary_json", None)
     try:
+        if not args.dry_run:
+            ensure_schema_current(database)
         with metrics_scope():
             runner = BatchedRunner(
                 orchestrator=orchestrator,
@@ -1729,6 +1745,7 @@ def _cmd_worker(args: argparse.Namespace) -> int:
     orchestrator, database = _orchestrator(args)
     summaries: list[Any] = []
     try:
+        ensure_schema_current(database)
         with metrics_scope():
             summaries = orchestrator.worker(
                 limit=args.limit,
@@ -3321,6 +3338,14 @@ def _cmd_pipeline_run(args: argparse.Namespace, cli_argv: list[str] | None) -> i
     if args.dry_run:
         print(format_plan(_build()))
         return 0
+
+    # Fail fast (invariant 11) when the shared database is behind this checkout:
+    # a missing table at plan time or an unknown stage is otherwise cryptic.
+    preflight_database = _database(args)
+    try:
+        ensure_schema_current(preflight_database)
+    finally:
+        preflight_database.close()
 
     exit_code = 0
     cycle = 0

@@ -8,6 +8,7 @@ editing an applied migration is a hard error (AGENTS.md, schema changes).
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -68,6 +69,66 @@ def applied_migrations(database: Database) -> dict[str, str]:
             "SELECT version, checksum FROM schema_migrations ORDER BY version"
         ).fetchall()
     return {row["version"]: row["checksum"] for row in rows}
+
+
+@dataclass(frozen=True)
+class MigrationStatus:
+    """Drift between the migrations on disk and the ones applied to the database.
+
+    ``missing`` are on disk but not applied (the DB is behind the code),
+    ``modified`` were applied and then edited, and ``unknown_to_code`` are
+    applied but absent from this checkout (the checkout is older than the DB).
+    """
+
+    discovered: tuple[str, ...]
+    missing: tuple[str, ...]
+    modified: tuple[str, ...]
+    unknown_to_code: tuple[str, ...]
+
+    @property
+    def ok(self) -> bool:
+        return not (self.missing or self.modified or self.unknown_to_code)
+
+    def describe(self) -> str:
+        """The exact drift, with the command that fixes each case."""
+        lines = ["database schema does not match this checkout's migrations:"]
+        if self.missing:
+            lines.append("  missing (on disk, not applied): " + ", ".join(self.missing))
+            lines.append("  run: fmd migrate")
+        if self.modified:
+            lines.append("  modified after being applied: " + ", ".join(self.modified))
+            lines.append(
+                "  migrations are forward-only: add a new numbered migration instead "
+                "of editing an applied one"
+            )
+        if self.unknown_to_code:
+            lines.append("  applied but not in this checkout: " + ", ".join(self.unknown_to_code))
+            lines.append("  this checkout is older than the database: run: make sync")
+        return "\n".join(lines)
+
+
+def compare_migrations(
+    discovered: Iterable[Migration], applied: Mapping[str, str]
+) -> MigrationStatus:
+    """Pure drift comparison; never touches the database or the filesystem."""
+    on_disk = {migration.version: migration.checksum for migration in discovered}
+    return MigrationStatus(
+        discovered=tuple(sorted(on_disk)),
+        missing=tuple(version for version in sorted(on_disk) if version not in applied),
+        modified=tuple(
+            version
+            for version in sorted(on_disk)
+            if version in applied and applied[version] != on_disk[version]
+        ),
+        unknown_to_code=tuple(version for version in sorted(applied) if version not in on_disk),
+    )
+
+
+def migration_status(
+    database: Database, migrations_dir: str | Path | None = None
+) -> MigrationStatus:
+    """Compare ``db/migrations/*.sql`` with ``schema_migrations`` (read-only)."""
+    return compare_migrations(discover_migrations(migrations_dir), applied_migrations(database))
 
 
 def run_migrations(database: Database, migrations_dir: str | Path | None = None) -> list[str]:

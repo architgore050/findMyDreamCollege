@@ -4,8 +4,11 @@ from fmd.db.connection import Database, DatabaseError, get_database, reset_datab
 from fmd.db.migrations import (
     Migration,
     MigrationError,
+    MigrationStatus,
     applied_migrations,
+    compare_migrations,
     discover_migrations,
+    migration_status,
     run_migrations,
 )
 from fmd.db.repositories import (
@@ -83,6 +86,7 @@ __all__ = [
     "LLMCallsRepo",
     "Migration",
     "MigrationError",
+    "MigrationStatus",
     "ProgrammeCreate",
     "ProgrammeFieldEvidence",
     "ProgrammeFilter",
@@ -105,8 +109,10 @@ __all__ = [
     "SourceSeed",
     "SourcesRepo",
     "applied_migrations",
+    "compare_migrations",
     "discover_migrations",
     "get_database",
+    "migration_status",
     "reset_database",
     "run_migrations",
 ]

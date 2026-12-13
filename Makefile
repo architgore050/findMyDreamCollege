@@ -25,6 +25,41 @@ discovery: ## start with SearXNG enabled
 migrate: ## apply SQL migrations
 	$(COMPOSE) run --rm api python -m fmd.cli migrate
 
+migrate-check: ## compare migrations on disk with the DB (never applies)
+	$(COMPOSE) run --rm api python -m fmd.cli migrate --check
+
+sync: ## fetch origin and fast-forward main to origin/main (never force)
+	git fetch origin
+	@current=$$(git rev-parse --abbrev-ref HEAD); \
+	if [ "$$current" = "main" ]; then \
+		git merge --ff-only origin/main; \
+	else \
+		if git show-ref --verify --quiet refs/heads/main; then \
+			if ! git fetch origin main:main; then \
+				echo "could not fast-forward main (checked out in another worktree or diverged); leaving it untouched" >&2; \
+				exit 1; \
+			fi; \
+			echo "main fast-forwarded to origin/main"; \
+		else \
+			git branch main origin/main; \
+			echo "created local main at origin/main"; \
+		fi; \
+		echo "current checkout: $$current"; \
+	fi
+
+sync-check: ## report local main vs origin/main and the current checkout
+	@git fetch origin --quiet
+	@current=$$(git rev-parse --abbrev-ref HEAD); \
+	echo "current checkout: $$current"; \
+	if git show-ref --verify --quiet refs/heads/main; then \
+		counts=$$(git rev-list --left-right --count main...origin/main); \
+		ahead=$$(echo "$$counts" | cut -f1); behind=$$(echo "$$counts" | cut -f2); \
+		echo "local main: $$ahead ahead, $$behind behind origin/main"; \
+		if [ "$$behind" != "0" ]; then echo "run: make sync"; exit 1; fi; \
+	else \
+		echo "local main ref missing; run: make sync"; exit 1; \
+	fi
+
 seed: ## load config registry into the DB
 	$(COMPOSE) run --rm api python -m fmd.cli seed
 
@@ -62,4 +97,4 @@ fmt: ## auto-format
 	cd packages/pipeline && uv sync --all-extras --quiet && uv run ruff format . && uv run ruff check --fix .
 	cd apps/web && pnpm format
 
-.PHONY: help build up down reset discovery migrate seed crawl extract score pipeline worker eval dev test lint fmt
+.PHONY: help build up down reset discovery migrate migrate-check sync sync-check seed crawl extract score pipeline worker eval dev test lint fmt
