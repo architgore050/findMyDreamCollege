@@ -62,11 +62,19 @@ class Accreditation(FamilyDocument):
             unit_kind="text",
             quote_requires=_RECOGNITION_WORDING,
             quote_rejects=_BILL_PASSED,
+            # A NAAC/UGC statement is the institution's recognition, not one
+            # programme's: re-attribute it to the predicate that owns it
+            # (recorded as rerouted_from) instead of losing the fact to the
+            # verifier's scope backstop. The registry keeps the same patterns
+            # as the backstop for a duplicate when the institution field
+            # already resolved.
+            reroute_to="accreditation.institution_recognition_status",
         ),
         "institution_recognition_status": FieldSpec(
             "accreditation.institution_recognition_status",
             unit_kind="text",
             quote_rejects=_BILL_PASSED,
+            records_polarity=True,
         ),
         "recognition_body": FieldSpec(
             "accreditation.body",

@@ -39,8 +39,10 @@ TEXT = (
 OBSERVED = datetime(2026, 11, 16, 9, 30, tzinfo=UTC)
 
 
-def field(quote: str | None, *, confidence: float | None = 0.9) -> ExtractedField:
-    return ExtractedField(quote=quote, confidence=confidence)
+def field(
+    quote: str | None, *, confidence: float | None = 0.9, context: str | None = None
+) -> ExtractedField:
+    return ExtractedField(quote=quote, confidence=confidence, context=context)
 
 
 def placement(**overrides) -> PlacementReport:
@@ -1656,3 +1658,320 @@ def test_body_from_a_ugc_act_recognition_clause_is_kept():
 
     assert outcome_for(result, "institution_recognition_status").outcome == "resolved"
     assert outcome_for(result, "recognition_body").outcome == "resolved"
+
+
+# ------------------------------------------------- rejection forensics (table rows, units, scope)
+
+
+class _Table:
+    """Duck-typed acquisition table: rows, page, cells, uncertainty flag."""
+
+    def __init__(self, rows, *, page=1, cells=None, uncertain=False):
+        self.rows = rows
+        self.page = page
+        self.cells = cells or []
+        self.column_header_uncertain = uncertain
+
+
+def test_label_and_value_in_separate_cells_resolve_to_the_verbatim_value_cell() -> None:
+    """A label+value quote is composed from one row; only the cell is published."""
+    text = "Fee details\nParticulars Amount\nHostel Fee\n₹ 8500.00 per year\n"
+    tables = [_Table([["Particulars", "Amount"], ["Hostel Fee", "₹ 8500.00"]])]
+    document = FeeStructure(
+        hostel_amount=field("Hostel Fee 8500.00", context="Hostel Fee"),
+        fee_period=field("per year"),
+    )
+
+    result = validate_document(
+        document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED, tables=tables
+    )
+
+    assert result.rejections == []
+    claim = next(item for item in result.claims if item.predicate == "fee.hostel")
+    assert claim.quote == "₹ 8500.00"
+    assert text[claim.char_start : claim.char_end] == claim.quote
+    assert claim.qualifier["disambiguation"] == "table_row"
+    assert claim.qualifier["row"]["row_label"] == "Hostel Fee"
+
+
+def test_composed_table_quote_without_context_resolves_when_one_row_prints_it() -> None:
+    text = "Fee Head Particulars Amount (₹)\nHostel Fee Hostel\n8500.00 per year\n"
+    tables = [
+        _Table(
+            [
+                ["Fee Head", "Particulars", "Amount (₹)"],
+                ["Hostel Fee", "Hostel", "8500.00"],
+            ]
+        )
+    ]
+    document = FeeStructure(
+        hostel_amount=field("Hostel Fee 8500.00"),
+        fee_period=field("per year"),
+    )
+
+    result = validate_document(
+        document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED, tables=tables
+    )
+
+    assert result.rejections == []
+    claim = next(item for item in result.claims if item.predicate == "fee.hostel")
+    assert claim.quote == "8500.00"
+    assert claim.unit == "INR"
+    assert claim.qualifier["currency_source"] == "column_header"
+    assert claim.qualifier["disambiguation"] == "table_row"
+
+
+def test_a_composed_quote_that_cannot_be_anchored_rejects_with_the_precise_reason() -> None:
+    # The row's cells are not printed in the document text: no verbatim anchor.
+    text = "Fee details only\n"
+    tables = [_Table([["Particulars", "Amount"], ["Hostel Fee", "8500.00"]])]
+    document = FeeStructure(hostel_amount=field("Hostel Fee 8500.00"))
+
+    result = validate_document(
+        document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED, tables=tables
+    )
+
+    rejection = next(item for item in result.rejections if item.field == "hostel_amount")
+    assert rejection.reason == "unresolved_span"
+    assert "row cannot be located verbatim in the text" in rejection.detail
+
+
+def test_currency_is_borrowed_from_the_header_without_cell_links() -> None:
+    """The column header is geometry: it labels the cell even with no cell links."""
+    text = "Fee Head Amount (₹)\nTuition fee 85000 per year\n"
+    tables = [_Table([["Fee Head", "Amount (₹)"], ["Tuition fee", "85000"]])]
+    document = FeeStructure(
+        tuition_amount=field("85000", context="Tuition fee"),
+        fee_period=field("per year"),
+    )
+
+    result = validate_document(
+        document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED, tables=tables
+    )
+
+    assert result.rejections == []
+    claim = next(item for item in result.claims if item.predicate == "fee.tuition")
+    assert claim.value == 85000
+    assert claim.unit == "INR"
+    assert claim.qualifier["currency_source"] == "column_header"
+
+
+def test_a_money_value_cell_keeps_its_printed_currency() -> None:
+    text = "Fee Head Amount\nTuition fee ₹ 85000 per year\n"
+    tables = [_Table([["Fee Head", "Amount"], ["Tuition fee", "₹ 85000"]])]
+    document = FeeStructure(
+        tuition_amount=field("Tuition fee 85000", context="Tuition fee"),
+        fee_period=field("per year"),
+    )
+
+    result = validate_document(
+        document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED, tables=tables
+    )
+
+    assert result.rejections == []
+    claim = next(item for item in result.claims if item.predicate == "fee.tuition")
+    assert claim.quote == "₹ 85000"
+    assert claim.unit == "INR"
+
+
+def test_bare_rate_inherits_the_percent_unit_from_its_column_header() -> None:
+    text = "Particulars Placement %\nStudents placed 80\nEligible students 100\n"
+    tables = [
+        _Table(
+            [
+                ["Particulars", "Placement %"],
+                ["Students placed", "80"],
+                ["Eligible students", "100"],
+            ]
+        )
+    ]
+    document = PlacementReport(
+        placement_rate=field("80", context="Students placed"),
+        eligible_count=field("Eligible students 100"),
+    )
+
+    result = validate_document(
+        document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED, tables=tables
+    )
+
+    assert result.rejections == []
+    rate = next(item for item in result.claims if item.predicate == "placement.rate")
+    assert rate.value == pytest.approx(0.8)
+    assert rate.qualifier["denominator"] == 100
+
+
+def test_count_words_and_lpa_across_a_line_break_still_parse() -> None:
+    """Regression: printed number words and a magnitude split by a newline."""
+    curriculum = validate(Curriculum(semester_count=field("three semesters")), "three semesters")
+    assert next(c for c in curriculum.claims if c.predicate == "curriculum.semesters").value == 3
+
+    placement_result = validate(
+        PlacementReport(median_salary=field("6 \nLPA")), "Median salary\n6 \nLPA\n"
+    )
+    salary = next(c for c in placement_result.claims if c.predicate == "salary.median")
+    assert salary.value == 600000
+    assert salary.qualifier["magnitude_text"] == "LPA"
+
+
+def test_body_without_a_record_or_issuing_wording_is_an_orphan() -> None:
+    text = "NIRF Ranking 2024\nMinistry of Education\n"
+    document = Accreditation(recognition_body=field("Ministry of Education"))
+
+    result = validate(document, text)
+
+    outcome = outcome_for(result, "recognition_body")
+    assert outcome.outcome == "rejected_guard:orphan_body"
+
+
+def test_body_with_a_failed_record_attempt_is_rejected_as_body_without_a_record() -> None:
+    # The grade was attempted (quoted) but never resolved: the body issued nothing.
+    text = "Ministry of Education\nSomething unrelated\n"
+    document = Accreditation(
+        recognition_body=field("Ministry of Education"),
+        naac_grade=field("Something unrelated"),
+    )
+
+    result = validate(document, text)
+
+    outcome = outcome_for(result, "recognition_body")
+    assert outcome.outcome == "rejected_guard:body_without_a_record"
+
+
+def test_body_with_issuing_wording_survives_without_a_record() -> None:
+    text = "Accredited by NAAC\n"
+    document = Accreditation(recognition_body=field("Accredited by NAAC"))
+
+    result = validate(document, text)
+
+    assert outcome_for(result, "recognition_body").outcome == "resolved"
+
+
+def test_institution_level_recognition_is_rerouted_not_rejected(registry) -> None:
+    quote = "NAAC accredited with A+ grade"
+    document = Accreditation(recognition_status=field(quote))
+
+    result = validate_document(
+        document,
+        quote,
+        extraction_id=1,
+        entity_id=2,
+        observed_at=OBSERVED,
+        predicate_rules=registry.predicates,
+    )
+
+    assert result.rejections == []
+    claim = result.claims[0]
+    assert claim.predicate == "accreditation.institution_recognition_status"
+    assert claim.qualifier["rerouted_from"] == "accreditation.recognition_status"
+
+
+def test_a_printed_negative_accreditation_answer_is_a_value_with_polarity() -> None:
+    quote = "Does your institute have a valid NAAC Accreditation? NO"
+    document = Accreditation(institution_recognition_status=field(quote))
+
+    result = validate(document, quote)
+
+    claim = result.claims[0]
+    assert claim.value == quote
+    assert claim.qualifier["recognition_polarity"] == "negative"
+
+
+def test_a_printed_positive_accreditation_answer_records_positive_polarity() -> None:
+    quote = "Does your institute have a valid NAAC Accreditation? YES"
+    document = Accreditation(institution_recognition_status=field(quote))
+
+    result = validate(document, quote)
+
+    assert result.claims[0].qualifier["recognition_polarity"] == "positive"
+
+
+def test_inline_currency_words_supply_the_sibling_currency() -> None:
+    """``Indian Rupees`` is a printed currency declaration, not a default."""
+    text = "Indian Rupees\nTuition 85000 per year\n"
+    document = FeeStructure(
+        currency=field("Indian Rupees"),
+        tuition_amount=field("85000 per year"),
+    )
+
+    result = validate(document, text)
+
+    assert result.rejections == []
+    claim = next(item for item in result.claims if item.predicate == "fee.tuition")
+    assert claim.unit == "INR"
+    assert claim.qualifier["currency_source"] == "sibling:fee.currency"
+
+
+def test_a_currency_word_in_the_quote_borrows_its_code_from_the_header() -> None:
+    """``Rs. 300000`` composed against a row whose header declares the currency."""
+    text = "Fee Head Amount (Rs.)\nTuition fee 300000 per year\n"
+    tables = [_Table([["Fee Head", "Amount (Rs.)"], ["Tuition fee", "300000"]])]
+    document = FeeStructure(
+        tuition_amount=field("Rs. 300000", context="Tuition fee"),
+        fee_period=field("per year"),
+    )
+
+    result = validate_document(
+        document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED, tables=tables
+    )
+
+    assert result.rejections == []
+    claim = next(item for item in result.claims if item.predicate == "fee.tuition")
+    assert claim.quote == "300000"
+    assert claim.unit == "INR"
+    assert claim.qualifier["currency_source"] == "column_header"
+
+
+def test_a_value_cell_never_anchors_inside_a_longer_number() -> None:
+    """A cell ``8500`` is not anchored inside the printed ``18500``."""
+    text = "Particulars Amount\nHostel Fee\n18500\n"
+    tables = [_Table([["Particulars", "Amount"], ["Hostel Fee", "8500"]])]
+    document = FeeStructure(hostel_amount=field("Hostel Fee 8500"))
+
+    result = validate_document(
+        document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED, tables=tables
+    )
+
+    rejection = next(item for item in result.rejections if item.field == "hostel_amount")
+    assert rejection.reason == "unresolved_span"
+    assert "occurs 0 times in the row" in rejection.detail
+
+
+def test_a_bare_money_quote_borrows_the_value_cells_printed_currency() -> None:
+    text = "Particulars Amount\nTuition fee ₹ 85000 per year\n"
+    tables = [_Table([["Particulars", "Amount"], ["Tuition fee", "₹ 85000"]])]
+    document = FeeStructure(
+        tuition_amount=field("85000", context="Tuition fee"),
+        fee_period=field("per year"),
+    )
+
+    result = validate_document(
+        document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED, tables=tables
+    )
+
+    assert result.rejections == []
+    claim = next(item for item in result.claims if item.predicate == "fee.tuition")
+    assert claim.unit == "INR"
+    assert claim.qualifier["currency_source"] == "value_cell"
+
+
+def test_a_quote_that_prints_the_period_keeps_it_beside_a_bare_value_cell() -> None:
+    """The row's value cell never replaces a quote that prints the period."""
+    text = "Particulars Amount (INR) Period\nTuition fee 85000 per year\n"
+    tables = [
+        _Table(
+            [
+                ["Particulars", "Amount (INR)", "Period"],
+                ["Tuition fee", "85000", "per year"],
+            ]
+        )
+    ]
+    document = FeeStructure(tuition_amount=field("85000 per year", context="Tuition fee"))
+
+    result = validate_document(
+        document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED, tables=tables
+    )
+
+    assert result.rejections == []
+    claim = next(item for item in result.claims if item.predicate == "fee.tuition")
+    assert claim.value == 85000
+    assert claim.qualifier["period"] == "per_year"

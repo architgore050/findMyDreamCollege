@@ -16,6 +16,12 @@ turns that quote into a claim deterministically:
    * ``unique_row`` — no context was supplied, but exactly one table row
      holds exactly one occurrence of the quote (``resolution_scope: row``;
      the row identity is recorded);
+   * ``table_row`` — the quote is a label+value pair the table prints in
+     separate cells, so it never occurs contiguously: exactly one row prints
+     the quote's cells in order and the row's numeric value cell occurs once
+     in that row. The published quote is the verbatim value cell (never the
+     composed quote) and the row identity is recorded (``resolution_scope:
+     row``);
    * ``context_row`` — the quote is ambiguous but exactly one of its
      occurrences lies inside the table block whose anchor cell is the context
      (a block is the run of rows under one institute/heading cell, built from
@@ -131,6 +137,7 @@ Disambiguation = Literal[
     "unique_row",
     "context_row",
     "context_window",
+    "table_row",
     "unique_page",
     "unique_section",
     "value_neutral",
@@ -447,6 +454,15 @@ _CAPTION_CURRENCY_HI = re.compile(
 _PERCENT_RATIO = re.compile(r"(\d+(?:\.\d+)?)\s*(?:/|out\s+of)\s*(\d+(?:\.\d+)?)", re.I)
 _PERCENT_MARK = re.compile(r"%|\bper\s*cent\b|\bpercent(?:age)?\b", re.I)
 _GRADE = re.compile(r"\b(O|A\+\+|A\+|A|B\+\+|B\+|B|C\+\+|C)\b")
+#: Wording that marks a quote as an issuer/record rather than a nearby
+#: organisation mention: an issuing verb or a recognition/grade/validity noun.
+#: Used by the orphan-body guard: a body with no grade/status/validity record
+#: beside it is kept only when its own quote reads as an issuer.
+_ISSUING_WORDING = re.compile(
+    r"\b(?:accredit\w*|recogni[sz]\w*|approv\w*|affiliat\w*|issu\w*|award\w*|"
+    r"grant\w*|grade|valid\w*|certif\w*|status)\b|मान्यता|प्रत्यायन|श्रेणी",
+    re.I,
+)
 
 _PERIOD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     # Devanagari words are printed period words, not a guess: वर्ष = year,
@@ -734,7 +750,9 @@ _CONTEXT_SPLIT = re.compile(r"[/,|]")
 BOILERPLATE_PAGE_FRACTION = 0.5
 BOILERPLATE_MIN_PAGES = 3
 
-_NUMERIC_CELL = re.compile(r"^\d[\d,]*(?:\.\d+)?\s*%?$")
+_NUMERIC_CELL = re.compile(
+    r"^(?:(?:INR|USD|GBP|EUR|AUD|CAD|AED|SGD|JPY|CHF)\s*)?\d[\d,]*(?:\.\d+)?\s*%?$"
+)
 
 
 def _ratio(left: str, right: str) -> float:
@@ -1047,6 +1065,33 @@ def _table_block(text: str, context: str, tables: list[Any]) -> _TableBlock | No
     return winners[0] if len(winners) == 1 else None
 
 
+def _header_cell_for(
+    tables: list[Any], table_index: int, row_index: int, value_cell: str | None
+) -> str | None:
+    """The header row's text for the column of ``value_cell`` (geometry fallback).
+
+    Acquisition's per-cell links are the precise header association; when a
+    table carries none (or the value cell is not linked), the column index of
+    the value cell in its own row is matched against the header rows. This is
+    table geometry, not a guess: the cell sits in a column, and the header row
+    labels that column.
+    """
+    rows = _rows_of(tables[table_index])
+    if row_index >= len(rows) or not value_cell:
+        return None
+    wanted = _cell_norm(value_cell)
+    row = rows[row_index]
+    column = next((index for index, cell in enumerate(row) if _cell_norm(cell) == wanted), None)
+    if column is None:
+        return None
+    headers = [
+        rows[header][column].strip()
+        for header in sorted(_header_rows(tables[table_index]))
+        if header < len(rows) and column < len(rows[header]) and _cell_norm(rows[header][column])
+    ]
+    return " ".join(headers) if headers else None
+
+
 def _column_header_for(
     tables: list[Any], table_index: int, row_index: int, value_cell: str | None
 ) -> tuple[str | None, bool]:
@@ -1054,12 +1099,15 @@ def _column_header_for(
 
     ``column_header_uncertain`` is acquisition's merged-cell safety flag. When
     per-cell links exist they decide cell by cell; only when a table carries no
-    links does the table-wide flag apply.
+    links does the table-wide flag apply. A cell that is not linked falls back
+    to the header row cell of its own column (geometry), never to a guess.
     """
     table = tables[table_index]
     links = _attr(table, "cells", None) or ()
     if not links:
-        return None, bool(_attr(table, "column_header_uncertain", False))
+        return _header_cell_for(tables, table_index, row_index, value_cell), bool(
+            _attr(table, "column_header_uncertain", False)
+        )
     wanted = _cell_norm(value_cell)
     row_links = [
         link
@@ -1069,11 +1117,27 @@ def _column_header_for(
         and (not wanted or _cell_norm(_attr(link, "text", "")) == wanted)
     ]
     if not row_links:
-        return None, False
+        return _header_cell_for(tables, table_index, row_index, value_cell), False
     link = row_links[-1]
     return (
         _attr(link, "header_text", None),
         bool(_attr(link, "ambiguous", False)),
+    )
+
+
+def _value_cell_for(row: list[str], quote: str) -> str | None:
+    """The row's numeric cell the quote points at (the last token wins).
+
+    A quote is often a label plus a cell ("Hostel Fee 8500.00"): the cell that
+    matches the quote's last token is the value, never the row's serial number.
+    Without a token match the row's last numeric cell is the value.
+    """
+    tokens = _cell_norm(quote).split()
+    last_token = tokens[-1] if tokens else ""
+    numerics = [cell.strip() for cell in row if _is_numeric_cell(cell)]
+    return next(
+        (cell for cell in reversed(numerics) if _cell_norm(cell) == last_token),
+        numerics[-1] if numerics else None,
     )
 
 
@@ -1090,13 +1154,7 @@ def _identity_for_row(
     """Build the row identity (label, value cell, header) for one known row."""
     labels = [cell.strip() for cell in row if cell.strip() and not _is_numeric_cell(cell)]
     row_label = labels[-1] if labels else None
-    tokens = _cell_norm(quote).split()
-    last_token = tokens[-1] if tokens else ""
-    numerics = [cell.strip() for cell in row if _is_numeric_cell(cell)]
-    value_cell = next(
-        (cell for cell in reversed(numerics) if _cell_norm(cell) == last_token),
-        numerics[-1] if numerics else None,
-    )
+    value_cell = _value_cell_for(row, quote)
     header, uncertain = _column_header_for(tables, table_index, row_index, value_cell)
     row_span: tuple[int, int] | None = None
     if row_label:
@@ -1346,9 +1404,28 @@ def _resolve_in_block(
     inside = [hit for hit in hits if block.start <= hit[0] and hit[1] <= block.end]
     if len(inside) != 1:
         if not inside:
+            # The quote may be a label+value pair the table prints in separate
+            # cells: compose it from exactly one row of this block and publish
+            # only the row's verbatim value cell.
+            composed = _compose_row_span(
+                text,
+                quote,
+                tables,
+                [
+                    (block.table_index, row_index)
+                    for row_index in range(block.first_row, block.last_row)
+                ],
+                detail,
+            )
+            if composed.status == "resolved":
+                return replace(
+                    composed,
+                    context_quote=block.context_text,
+                    context_span=(block.start, block.start + len(block.context_text)),
+                )
             reason = (
                 f"context {block.context_text!r} names a table block that does not "
-                "contain the quote"
+                f"contain the quote; {composed.detail}"
             )
         else:
             reason = (
@@ -1957,6 +2034,160 @@ def _resolve_in_unique_row(
     )
 
 
+def _standalone_number(text: str, hit: tuple[int, int]) -> bool:
+    """Whether a numeric span is a whole printed token, not part of a longer one.
+
+    ``8500`` must not anchor inside ``18500`` or ``8500.50``: a neighbouring
+    digit continues it, and a neighbouring decimal point/grouping comma only
+    counts when a digit follows. Ordinary punctuation (a trailing comma or
+    full stop) is a boundary.
+    """
+    start, end = hit
+    if start > 0 and text[start - 1].isdigit():
+        return False
+    if end < len(text) and text[end].isdigit():
+        return False
+    if end + 1 < len(text) and text[end] in ".," and text[end + 1].isdigit():
+        return False
+    return not (start >= 2 and text[start - 1] in ".," and text[start - 2].isdigit())
+
+
+def _row_prints_quote(row_text: str, quote_norm: str, header_text: str = "") -> bool:
+    """Whether every token of the quote appears in the row text, in order.
+
+    A row prints its cells with separators and may interleave a currency cell
+    between the label and the number ("Hostel Fee" | "INR 8500.00"), so the
+    quote is matched as an ordered token subsequence, never as one contiguous
+    string. Order is required: a row that prints the number before the label
+    is not this quote's row. A currency code the row itself does not print may
+    come from the row's column header ("Rs. 300000" under "Amount (Rs.)"):
+    that is the same printed declaration, never a default.
+    """
+    position = 0
+    for token in quote_norm.split():
+        found = row_text.find(token, position)
+        if found == -1:
+            if _CURRENCY_CODE.fullmatch(token) and token in header_text:
+                continue
+            return False
+        position = found + len(token)
+    return True
+
+
+def _compose_row_span(
+    text: str,
+    quote: str,
+    tables: list[Any],
+    row_scope: Sequence[tuple[int, int]],
+    detail: str,
+) -> SpanResolution:
+    """Resolve a label+value quote that is not contiguous to one row's value cell.
+
+    A table prints a row's label and its number in separate cells ("Hostel Fee"
+    then "8500.00"), so a model that quotes the label+value pair verbatim-in-
+    spirit never matches the document text. This rung composes the quote from
+    the cells of exactly one row in ``row_scope`` and publishes only the row's
+    numeric value cell -- a verbatim document sub-span -- with the row anchor
+    recorded (``disambiguation: table_row``). It never publishes the composed
+    quote itself: a non-verbatim quote is not evidence.
+    """
+    quote_norm = _cell_norm(quote)
+    if not quote_norm or _NUMBER.search(quote_norm) is None:
+        return SpanResolution("ambiguous", detail=f"{detail}; the quote is not a table value")
+    header_text = {
+        table_index: " ".join(
+            _cell_norm(cell)
+            for header in sorted(_header_rows(table))
+            for cell in (_rows_of(table)[header] if header < len(_rows_of(table)) else [])
+            if _cell_norm(cell)
+        )
+        for table_index, table in enumerate(tables)
+    }
+    candidates = [
+        (table_index, row_index)
+        for table_index, row_index in row_scope
+        if row_index < len(_rows_of(tables[table_index]))
+        and _row_prints_quote(
+            " ".join(
+                _cell_norm(cell)
+                for cell in _rows_of(tables[table_index])[row_index]
+                if _cell_norm(cell)
+            ),
+            quote_norm,
+            header_text[table_index],
+        )
+    ]
+    if len(candidates) != 1:
+        reason = (
+            "no table row prints the quote's cells"
+            if not candidates
+            else f"{len(candidates)} table rows print the quote's cells"
+        )
+        return SpanResolution("ambiguous", detail=f"{detail}; {reason}")
+    table_index, row_index = candidates[0]
+    row = _rows_of(tables[table_index])[row_index]
+    value_cell = _value_cell_for(row, quote)
+    if not value_cell:
+        return SpanResolution(
+            "ambiguous", detail=f"{detail}; the row has no numeric value cell to anchor"
+        )
+    located = next(
+        (
+            (start, end)
+            for table, index, start, end in _row_spans(text, tables)
+            if (table, index) == (table_index, row_index)
+        ),
+        None,
+    )
+    if located is None:
+        return SpanResolution(
+            "ambiguous", detail=f"{detail}; the row cannot be located verbatim in the text"
+        )
+    row_start, row_end = located
+    cell_hits = [
+        hit
+        for hit in _occurrences(text, value_cell)
+        if row_start <= hit[0] and hit[1] <= row_end and _standalone_number(text, hit)
+    ]
+    if len(cell_hits) != 1:
+        return SpanResolution(
+            "ambiguous",
+            detail=(
+                f"{detail}; the row's value cell {value_cell!r} occurs "
+                f"{len(cell_hits)} times in the row"
+            ),
+        )
+    start, end = cell_hits[0]
+    header, uncertain = _column_header_for(tables, table_index, row_index, value_cell)
+    labels = [cell.strip() for cell in row if cell.strip() and not _is_numeric_cell(cell)]
+    identity = RowIdentity(
+        table_index=table_index,
+        table_page=_attr(tables[table_index], "page", None),
+        row_index=row_index,
+        row_label=labels[-1] if labels else None,
+        column_header=header,
+        value_cell=value_cell,
+    )
+    matched = text[start:end]
+    return SpanResolution(
+        "resolved",
+        SpanMatch(start, end, matched, "normalised", _ratio(quote, matched)),
+        disambiguation="table_row",
+        scope="row",
+        row=identity,
+        row_span=(row_start, row_end),
+        column_uncertain=uncertain,
+    )
+
+
+def _all_rows(tables: list[Any]) -> list[tuple[int, int]]:
+    return [
+        (table_index, row_index)
+        for table_index, table in enumerate(tables)
+        for row_index in range(len(_rows_of(table)))
+    ]
+
+
 def _resolve_scoped(
     text: str,
     quote: str,
@@ -2004,6 +2235,12 @@ def _resolve_scoped(
         if row_attempt.status == "resolved":
             return replace(row_attempt, context_unmatched=context_unmatched)
         notes.append(row_attempt.detail)
+        if _NUMBER.search(_cell_norm(quote)):
+            # A label+value quote printed in separate cells is composed from
+            # exactly one row; only the row's verbatim value cell is published.
+            composed = _compose_row_span(text, quote, tables, _all_rows(tables), detail)
+            if composed.status == "resolved":
+                return replace(composed, context_unmatched=context_unmatched)
     if page_bounds:
         page_attempt = _resolve_in_page(text, quote, hits, page_bounds)
         if page_attempt.status == "resolved":
@@ -2080,7 +2317,9 @@ def resolve_quote(
     bounded window second — ``scope=row``, table rows win over any page-level
     match); then, only when no context was supplied, page scope
     (``unique_page``, the page number is recorded) and section scope
-    (``unique_section``, the heading is recorded). Nothing here tries a second
+    (``unique_section``, the heading is recorded). An unresolved quote that is
+    a label+value pair printed in separate table cells is composed from one row
+    (``table_row``) before the repair pass. Nothing here tries a second
     candidate after the first fails: a row that cannot be located is
     ``ambiguous_span``, and a failed context is never widened past.
 
@@ -2112,6 +2351,27 @@ def resolve_quote(
             pages=pages,
             sections=sections,
         )
+    if resolution.status == "unresolved" and tables and _NUMBER.search(_cell_norm(raw)):
+        # A label+value quote the table prints in separate cells never matches
+        # contiguously. Compose it from one row (the context's block when the
+        # context names one) and publish only that row's verbatim value cell.
+        context_text = (context or "").strip()
+        block = _table_block(text, context_text, tables) if context_text else None
+        row_scope = (
+            [(block.table_index, row_index) for row_index in range(block.first_row, block.last_row)]
+            if block is not None
+            else _all_rows(tables)
+        )
+        composed = _compose_row_span(text, raw, tables, row_scope, resolution.detail)
+        if composed.status == "resolved":
+            if block is not None:
+                composed = replace(
+                    composed,
+                    context_quote=block.context_text,
+                    context_span=(block.start, block.start + len(block.context_text)),
+                )
+            return _finish(composed, "table_row", "row", page_bounds)
+        resolution = replace(resolution, detail=f"{resolution.detail}; {composed.detail}")
     if not repair:
         return resolution
     for candidate in _repair_candidates(raw):
@@ -2554,6 +2814,11 @@ class DerivedValue:
     #: (``years*12=months``), recorded on the qualifier whenever it is not
     #: identity.
     unit_conversion: str | None = None
+    #: The yes/no answer a text span states (``True`` yes, ``False`` no), when
+    #: the field records polarity: a printed negative accreditation answer
+    #: ("Does your institute have a valid NAAC Accreditation? NO") is a value,
+    #: never UNKNOWN.
+    polarity: bool | None = None
 
 
 def _currency_in(text: str | None) -> str | None:
@@ -2627,11 +2892,16 @@ def _money_derived(
     caption: _MoneyCaption | None,
     default_currency: str | None,
     default_currency_from: str | None,
+    cell_currency: str | None = None,
 ) -> DerivedValue:
     """Parse a money span: currency, one unambiguous amount, magnitude, period."""
     currency_match = _CURRENCY_CODE.search(clean)
     if currency_match is not None:
         currency, currency_from = currency_match.group(1), "span"
+    elif cell_currency is not None:
+        # The row's value cell prints the currency while the quote (a sub-span
+        # or a bare number) does not: the cell is the printed declaration.
+        currency, currency_from = cell_currency, "value_cell"
     else:
         currency, currency_from = _borrow_currency(
             column_header=column_header,
@@ -2775,6 +3045,7 @@ def _derive(
     default_currency_from: str | None = None,
     column_header: str | None = None,
     caption: _MoneyCaption | None = None,
+    cell_currency: str | None = None,
 ) -> DerivedValue:
     """Derive ``value``/``unit`` from the resolved span with a typed parser."""
     kind = spec.unit_kind
@@ -2788,6 +3059,7 @@ def _derive(
             caption=caption,
             default_currency=default_currency,
             default_currency_from=default_currency_from,
+            cell_currency=cell_currency,
         )
     if kind in {"count", "hours", "months", "years"}:
         digit = _NUMBER.search(clean)
@@ -2846,7 +3118,7 @@ def _derive(
                     None, reason="unparseable_value", detail="rate has a zero denominator"
                 )
             return DerivedValue(_as_claim_value(numerator / denominator), unit="ratio")
-        if not _PERCENT_MARK.search(clean):
+        if not _PERCENT_MARK.search(clean) and not _PERCENT_MARK.search(column_header or ""):
             return DerivedValue(
                 None,
                 reason="unparseable_value",
@@ -2887,7 +3159,8 @@ def _derive(
         return DerivedValue(
             None, reason="unparseable_value", detail="text span is empty after narrowing"
         )
-    return DerivedValue(value)
+    polarity = _parse_boolean(span_text) if spec.records_polarity else None
+    return DerivedValue(value, polarity=polarity)
 
 
 # --------------------------------------------------------------------------- validation
@@ -2904,6 +3177,10 @@ class _ResolvedField:
     rejection: Rejection | None = None
     #: The institution the resolved table row belongs to (multi-college matrices).
     institution: InstitutionIdentity | None = None
+    #: Source predicate when the registry marked the quote as another
+    #: predicate's scope: the claim is re-attributed, with the source recorded,
+    #: never silently dropped.
+    rerouted_from: str | None = None
 
     @property
     def quote(self) -> str | None:
@@ -3050,6 +3327,53 @@ def _value_neutral_resolution(
     )
 
 
+def _reroute_entries(entries: list[_ResolvedField], predicate_rules: Any | None) -> None:
+    """Re-attribute a resolved quote to the predicate that owns its scope.
+
+    ``FieldSpec.reroute_to`` names the owning predicate and the registry's
+    ``reject_patterns`` for the source predicate are the measured wording that
+    says the fact is out of scope (an institution accreditation quoted in a
+    programme-recognition slot). The fact is not dropped: it moves to the field
+    that owns it and the source predicate is recorded on the claim. When the
+    owning field already resolved its own quote, the source claim is a
+    duplicate and stays for the verifier's scope backstop, which rejects it
+    with a stable reason.
+    """
+    if predicate_rules is None:
+        return
+    if not any(
+        entry.rejection is None and entry.resolution.match is not None and entry.spec.reroute_to
+        for entry in entries
+    ):
+        return
+    if not hasattr(predicate_rules, "resolve"):
+        # The registry arrives either resolved or as its config model; both
+        # name the same rules, so the boundary accepts either and resolves here.
+        from fmd.score.predicates import PredicateRegistry
+
+        predicate_rules = PredicateRegistry.from_config(predicate_rules)
+    resolved_predicates = {
+        entry.spec.predicate
+        for entry in entries
+        if entry.rejection is None and entry.resolution.match is not None
+    }
+    for entry in entries:
+        if entry.rejection is not None or entry.resolution.match is None:
+            continue
+        target = entry.spec.reroute_to
+        if not target or target in resolved_predicates:
+            continue
+        rule = predicate_rules.resolve(entry.spec.predicate)
+        if rule is None:
+            continue
+        patterns = tuple(str(pattern) for pattern in getattr(rule, "reject_patterns", ()) or ())
+        if not any(re.search(pattern, entry.resolution.match.quote) for pattern in patterns):
+            continue
+        entry.rerouted_from = entry.spec.predicate
+        entry.spec = replace(entry.spec, predicate=target, reroute_to=None)
+        resolved_predicates.add(target)
+
+
 def validate_document(
     document: FamilyDocument,
     text: str,
@@ -3065,6 +3389,7 @@ def validate_document(
     pages: Sequence[Any] | None = None,
     sections: Sequence[Any] | None = None,
     section_source: str | None = None,
+    predicate_rules: Any | None = None,
 ) -> ValidationResult:
     """Turn quote-first guided JSON into validated ``ClaimCreate`` rows.
 
@@ -3090,6 +3415,11 @@ def validate_document(
 
     ``fuzzy_threshold`` is accepted for API stability but no longer used: the new
     contract never searches fuzzy windows, because a near-match is not a span.
+
+    ``predicate_rules`` is the predicate registry (``config/predicates.yaml``
+    resolved). It is consulted only to re-route a resolved quote that the
+    registry marks as another predicate's scope; without it no re-attribution
+    happens and the quote stays with the field the model chose.
     """
     del fuzzy_threshold
     bands = bands or Bands.load()
@@ -3290,6 +3620,7 @@ def validate_document(
                 )
             )
 
+    _reroute_entries(resolved, predicate_rules)
     sibling_currency = _context_currency(resolved)
     default_currency = sibling_currency[0] if sibling_currency else None
     default_currency_from = f"sibling:{sibling_currency[1]}" if sibling_currency else None
@@ -3311,6 +3642,11 @@ def validate_document(
             if entry.resolution.row is not None
             else None,
             caption=caption,
+            cell_currency=(
+                _currency_in(entry.resolution.row.value_cell)
+                if entry.resolution.row is not None and entry.spec.unit_kind == "money"
+                else None
+            ),
         )
         if entry.derived.reason is not None:
             entry.rejection = Rejection(
@@ -3607,15 +3943,15 @@ def _cross_guards(resolved: list[_ResolvedField]) -> dict[str, tuple[str, str]]:
             )
 
     # accreditation.body is the issuer of the grade/status/validity record the
-    # document prints. When this extraction attempted a record and none
-    # resolved, the quoted body issued nothing: it is a mention (an
-    # acknowledgement, a syllabus authority), not an accreditation. The guard
-    # deliberately fires only when a record was attempted: a body whose record
-    # lives in another chunk of the same document is not contradicted here.
-    # The measured shape was ICAR quoted as the body from an acknowledgement
-    # while the status quote was a curriculum sentence.
-    body = values("accreditation.body")
-    if body is not None:
+    # document prints. It is an orphan when no record resolved beside it AND
+    # its own quote carries no issuing wording: a nearby organisation mention
+    # (NIRF, Parliament, a ministry) is not an accreditation body. When a
+    # record was attempted and all failed, the reason says so; otherwise the
+    # body simply stands alone and is named an orphan. The measured shape was
+    # ICAR quoted as the body from an acknowledgement while the status quote
+    # was a curriculum sentence.
+    body_entry = by_predicate.get("accreditation.body")
+    if body_entry is not None:
         records = (
             "accreditation.naac_grade",
             "accreditation.recognition_status",
@@ -3623,11 +3959,14 @@ def _cross_guards(resolved: list[_ResolvedField]) -> dict[str, tuple[str, str]]:
             "accreditation.valid_until",
         )
         attempted = any(entry.spec.predicate in records for entry in resolved)
-        if attempted and all(values(predicate) is None for predicate in records):
-            guards[body[0]] = (
-                "body_without_a_record",
-                "every grade/status/validity record attempted in this document failed, "
-                "so the quoted body issued nothing",
+        record_resolved = any(values(predicate) is not None for predicate in records)
+        quote = body_entry.resolution.match.quote if body_entry.resolution.match is not None else ""
+        if not record_resolved and _ISSUING_WORDING.search(quote) is None:
+            guards[body_entry.name] = (
+                "body_without_a_record" if attempted else "orphan_body",
+                "no grade/status/validity record accompanies the quoted body and the "
+                "quote itself carries no issuing wording; a nearby organisation "
+                "mention is not an accreditation body",
             )
     return guards
 
@@ -3689,6 +4028,14 @@ def _build_claim(  # noqa: PLR0913 - explicit gates are clearer than a bag of st
 
     qualifier: dict[str, Any] = dict(context)
     qualifier["disambiguation"] = entry.resolution.disambiguation
+    if entry.rerouted_from:
+        # The fact was quoted for another predicate but belongs to this one:
+        # the source predicate travels with the claim, never silently dropped.
+        qualifier["rerouted_from"] = entry.rerouted_from
+    if entry.derived.polarity is not None:
+        # A printed yes/no answer is a value: record which way it reads so a
+        # negative accreditation stays queryable instead of becoming UNKNOWN.
+        qualifier["recognition_polarity"] = "positive" if entry.derived.polarity else "negative"
     if entry.resolution.scope is not None:
         qualifier["resolution_scope"] = entry.resolution.scope
     if entry.resolution.page_no is not None:

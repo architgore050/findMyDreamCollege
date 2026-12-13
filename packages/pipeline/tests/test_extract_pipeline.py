@@ -1438,6 +1438,49 @@ def test_orchestrator_records_t3_with_anomaly_reasons(tmp_path, registry) -> Non
     assert summary.counts.get("claims", 0) == 0
 
 
+def test_orchestrator_serialises_every_rejected_claim_for_incidents(tmp_path, registry) -> None:
+    """A rejection keeps its field, attempted quote and resolver classification."""
+    from fmd.extract.validate import FieldOutcome, Rejection
+
+    result = ExtractResult(
+        target=ExtractTarget(snapshot_id=1, entity_id=7, family="placement_report"),
+        extraction_id=5,
+        claims=[],
+        rejections=[
+            Rejection(
+                field="placed_count",
+                predicate="placement.placed_count",
+                reason="ambiguous_span",
+                detail="quote occurs more than once",
+                quote="96",
+            )
+        ],
+        outcomes=[
+            FieldOutcome(
+                field="placed_count",
+                predicate="placement.placed_count",
+                outcome="ambiguous",
+                detail="quote occurs more than once",
+                quote="96",
+                disambiguation="none",
+            )
+        ],
+    )
+    extractor = _orchestrator(tmp_path, registry, StubChunkPipeline(result=result))
+
+    summary = _run_summary()
+    extractor.run(summary=summary)
+
+    entry = summary.outcomes[0]
+    assert entry["rejected"] == 1
+    assert entry["reasons"] == ["ambiguous_span"]
+    record = entry["rejections"][0]
+    assert record["field"] == "placed_count"
+    assert record["predicate"] == "placement.placed_count"
+    assert record["quote"] == "96"
+    assert record["model_output"]["quote"] == "96"
+
+
 def test_orchestrator_counts_value_level_unknown(tmp_path, registry) -> None:
     """UNKNOWN field outcomes are counted per document (never 0/50)."""
     from fmd.extract.validate import FieldOutcome

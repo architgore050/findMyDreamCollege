@@ -186,12 +186,17 @@ class ExtractPipeline:
         t2b: Any = None,
         allow_convert: bool = True,
         window_concurrency: int = 1,
+        predicates: Any | None = None,
     ) -> None:
         self.router = router
         self.snapshots = snapshots
         self.extractions = extractions
         self.claims = claims
         self.store = store
+        #: The predicate registry (``config/predicates.yaml``), when wired: it
+        #: lets validation re-attribute a quote the registry marks as another
+        #: predicate's scope instead of rejecting the fact downstream.
+        self.predicates = predicates
         #: Parse cache (W10). ``None`` keeps the legacy fused behaviour: every
         #: run converts inline and nothing is cached.
         self.parse_cache = parse_cache
@@ -403,6 +408,7 @@ class ExtractPipeline:
             pages=doc.page_map or None,
             sections=section_bounds,
             section_source=section_source,
+            predicate_rules=self.predicates,
         )
         # Exact AISHE join before adjudication: a NAAC results record prints the
         # institution's AISHE code, and only that code may re-attribute the claims
@@ -708,6 +714,7 @@ class ExtractPipeline:
                         pages=window_pages,
                         sections=window_sections,
                         section_source=_section_source(doc),
+                        predicate_rules=self.predicates,
                     )
                     window_adjudications = self._adjudicate(validation.claims, window.text)
                     adjudications.extend(
@@ -1495,6 +1502,7 @@ def run_extract(
         store=store,
         sections=SectionsRepo(database),
         entities=EntitiesRepo(database),
+        predicates=registry.predicates,
         **pipeline_kwargs,
     )
     return pipeline.run_batch(targets)

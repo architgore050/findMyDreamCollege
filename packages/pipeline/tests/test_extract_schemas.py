@@ -69,13 +69,13 @@ def test_every_family_keeps_v1_v2_and_tabular_families_add_their_next_version() 
     # every remaining family once more: the same reviewed contract replaces the
     # contradictory "readable-but-unusable is not_visible" sentence.
     latest = {
-        "accreditation": "v7",
+        "accreditation": "v8",
         "cost_of_living": "v4",
         "curriculum": "v5",
         "exam_notification": "v5",
         "fee_structure": "v6",
         "placement_report": "v7",
-        "seat_matrix": "v8",
+        "seat_matrix": "v9",
     }
     for family in FAMILIES:
         versions = prompt_versions(family)
@@ -134,7 +134,7 @@ PROGRAMME_TOTAL_MARKERS = (
 )
 
 
-@pytest.mark.parametrize("version", ["v7", "v8"])
+@pytest.mark.parametrize("version", ["v7", "v8", "v9"])
 def test_seat_matrix_prompts_scope_the_aggregate_to_the_programme(version: str) -> None:
     """An institution-wide Total row is not one programme's aggregate."""
     prompt = load_prompt("seat_matrix", version)
@@ -198,7 +198,7 @@ ACCREDITATION_SCOPE_MARKERS = (
 )
 
 
-@pytest.mark.parametrize("version", ["v3", "v4", "v5", "v6", "v7"])
+@pytest.mark.parametrize("version", ["v3", "v4", "v5", "v6", "v7", "v8"])
 def test_accreditation_prompts_separate_institution_and_programme_recognition(
     version: str,
 ) -> None:
@@ -571,3 +571,32 @@ def test_family_models_declare_their_specs_before_use() -> None:
         assert FAMILIES[model.FAMILY] is model
         assert family == model.FAMILY
         model.validate_schema()
+
+
+def test_accreditation_v8_keeps_a_printed_negative_answer_as_a_value() -> None:
+    """A printed NO is evidence: the model must quote it, never abstain."""
+    prompt = load_prompt("accreditation", "v8")
+    flattened = " ".join(prompt.text.split()).lower()
+    for marker in (
+        "a printed negative answer is a value, never an abstain",
+        "does your institute have a valid naac accreditation? no",
+        "institution_recognition_status",
+        "records the negative polarity",
+    ):
+        assert " ".join(marker.split()).lower() in flattened, (
+            f"accreditation@v8 is missing the negative-answer statement {marker!r}"
+        )
+    assert _assert_examples_flag_every_null(prompt, Accreditation) == 2
+
+
+def test_seat_matrix_v9_prefers_intake_over_an_empty_aggregate() -> None:
+    """An empty `intake` never promotes a programme row value to an aggregate."""
+    prompt = load_prompt("seat_matrix", "v9")
+    flattened = " ".join(prompt.text.split()).lower()
+    for marker in (
+        "when a number could fill either and `intake` is still null, it fills `intake`",
+        "an empty field never promotes a row value to an aggregate",
+    ):
+        assert " ".join(marker.split()).lower() in flattened, (
+            f"seat_matrix@v9 is missing the intake-first statement {marker!r}"
+        )
