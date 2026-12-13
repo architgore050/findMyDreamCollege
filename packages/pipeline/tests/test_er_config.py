@@ -24,6 +24,7 @@ def test_er_yaml_loads_through_the_registry(registry) -> None:
     assert er.version == "er-v1"
     assert 0.0 <= er.thresholds.low < er.thresholds.high <= 1.0
     assert er.bands.order == ("reject", "adjudicate", "accept")
+    assert er.blocking.backend == "auto"
     assert er.adjudication.bundle_size == 20
     assert er.similarity.alias_type_weights["manual"] == 1.0
     # Honest placeholder: no calibrated m/u priors ship in v1.

@@ -71,8 +71,11 @@ Pipeline: `normalise_name` → `block` → `score_pairs` (band accept/reject/adj
 blocking_keys, config_version, notes`). `ResolutionBatch` also exposes
 `blocking` and the model verdicts. The service is **pure**: no DB writes, no
 network except an explicitly injected router; manual aliases/canonical locks win.
-DuckDB/Splink/embeddings are capability-gated and fall back deterministically
-(`used_fallback`, `embedding_unavailable`). `0002_er_audit_and_replay.sql`
+DuckDB/Splink are capability-gated but never fall back: `auto` resolves to one
+backend up front, a named-but-uninstalled backend raises `CapabilityUnavailable`
+with the install command, and mentions that block to no candidate are recorded in
+`BlockingResult.empty_mentions` instead of being expanded to all candidates.
+Embeddings report `embedding_unavailable` when absent. `0002_er_audit_and_replay.sql`
 defines `er_audit`, alias provenance spans and entity merge/blocking columns;
 the service itself still performs **no DB writes**, so repository/persistence
 wiring for that audit trail remains open.

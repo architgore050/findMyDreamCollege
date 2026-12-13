@@ -274,8 +274,6 @@ def _resolution_for(
     notes: list[str] = list(mention_norm.notes)
     if not scored:
         notes.append("no_blocked_candidates")
-    if blocking.used_fallback:
-        notes.append("blocking_fallback")
     if embedder is not None and not embedder.available and embedder.reason:
         notes.append(f"embedding_unavailable: {embedder.reason}")
 

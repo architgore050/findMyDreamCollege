@@ -115,13 +115,17 @@ class BlockingKeys(ErModel):
 
 
 class BlockingResult(ErModel):
-    """Candidate indices per mention index (mention_id -> candidate indices)."""
+    """Candidate indices per mention index (mention_id -> candidate indices).
+
+    ``empty_mentions`` is the explicit record of mentions that blocked to no
+    candidate. They keep an empty pair list; they are never expanded to all
+    candidates.
+    """
 
     backend: Literal["deterministic", "duckdb", "splink"]
     pairs: dict[str, list[int]]
     keys: dict[str, list[str]] = Field(default_factory=dict)
     reason: str | None = None
-    used_fallback: bool = False
     empty_mentions: list[str] = Field(default_factory=list)
 
 

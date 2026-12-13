@@ -135,14 +135,14 @@ class BandsConfig(ErConfigModel):
 
 
 class BlockingConfig(ErConfigModel):
+    # One backend is resolved from this name and then run; there is no fallback
+    # to another backend. ``auto`` resolves once (splink → duckdb → deterministic).
     backend: Literal["auto", "deterministic", "duckdb", "splink"] = "auto"
     use_state_token: bool = True
     use_pincode_soundex: bool = True
     use_name_soundex: bool = True
     min_token_length: int = 3
     soundex_length: int = 4
-    allow_global_fallback: bool = True
-    fallback_all_candidates: bool = True
 
 
 class SimilarityConfig(ErConfigModel):

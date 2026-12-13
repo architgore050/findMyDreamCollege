@@ -1,10 +1,15 @@
 """Stage 2 — candidate blocking (brief §10).
 
-Deterministic keys are the always-available path: ``(state, first token)`` and
-``(pincode, soundex)`` plus weak token/soundex keys for recall. splink/DuckDB
-pair generation sits behind a capability check and degrades to the deterministic
-blocker with a logged reason — blocking never crashes and never silently returns
-zero candidates for a mention.
+Exactly one backend is resolved from ``BlockingConfig.backend`` and then run;
+there is no fallback to another backend. ``auto`` resolves once, deterministically,
+to the best installed backend (splink → duckdb → deterministic). An explicitly
+configured splink/duckdb that is missing raises :class:`CapabilityUnavailable`
+naming the dependency and the install command.
+
+Deterministic keys are ``(state, first token)`` and ``(pincode, soundex)`` plus
+weak token/soundex keys for recall. A mention that matches no candidate keeps an
+empty pair list and is recorded in ``BlockingResult.empty_mentions``; it is never
+expanded to all candidates.
 """
 
 from __future__ import annotations
@@ -21,9 +26,12 @@ LOGGER = logging.getLogger(__name__)
 
 CAPABILITY_MODULES = {"splink": "splink", "duckdb": "duckdb"}
 
+# Best first. ``auto`` resolves to the first available name, once.
+AUTO_BACKEND_PRIORITY = ("splink", "duckdb", "deterministic")
+
 
 class CapabilityUnavailable(RuntimeError):
-    """Raised when an optional ER backend is not installed."""
+    """Raised when a configured ER backend is not installed."""
 
     def __init__(self, capability: str, detail: str = "") -> None:
         self.capability = capability
@@ -44,6 +52,21 @@ def splink_available() -> bool:
 
 def duckdb_available() -> bool:
     return capability_available("duckdb")
+
+
+def resolve_backend(backend: str) -> str:
+    """Resolve a configured backend name to the single backend to run.
+
+    Explicit names pass through unchanged (availability is checked by the
+    backend itself, which fails with the install command). ``auto`` picks the
+    best installed backend once; it never retries another backend at runtime.
+    """
+    if backend != "auto":
+        return backend
+    for name in AUTO_BACKEND_PRIORITY[:-1]:
+        if capability_available(name):
+            return name
+    return AUTO_BACKEND_PRIORITY[-1]
 
 
 def _name_keys(
@@ -124,19 +147,12 @@ def _pairs_from_keys(
     return pairs
 
 
-def _global_fallback(
+def _empty_mentions(
+    mentions: Sequence[Mention],
     pairs: dict[str, list[int]],
-    candidate_count: int,
-) -> list[int]:
-    if candidate_count == 0:
-        return []
-    empty = [int(key) for key, value in pairs.items() if not value]
-    if not empty:
-        return []
-    everyone = list(range(candidate_count))
-    for position in empty:
-        pairs[str(position)] = list(everyone)
-    return empty
+) -> list[str]:
+    """Mentions with no blocked candidate, recorded explicitly (never expanded)."""
+    return [mention.text for position, mention in enumerate(mentions) if not pairs[str(position)]]
 
 
 def block_deterministic(
@@ -151,17 +167,12 @@ def block_deterministic(
     mention_keys = [_mention_keys(m, config=cfg, lexicon=lex) for m in mentions]
     candidate_keys = [_candidate_keys(c, config=cfg, lexicon=lex) for c in candidates]
     pairs = _pairs_from_keys(mention_keys, candidate_keys)
-    empty_mentions: list[str] = []
-    if cfg.fallback_all_candidates:
-        positions = _global_fallback(pairs, len(candidates))
-        empty_mentions = [mentions[int(pos)].text for pos in positions]
     return BlockingResult(
         backend="deterministic",
         pairs=pairs,
         keys={str(i): list(keys) for i, keys in enumerate(mention_keys)},
         reason="deterministic keys (state+token, pincode+soundex, token, soundex)",
-        used_fallback=bool(empty_mentions),
-        empty_mentions=empty_mentions,
+        empty_mentions=_empty_mentions(mentions, pairs),
     )
 
 
@@ -217,17 +228,12 @@ def block_duckdb(
     mention_keys = [_mention_keys(m, config=cfg, lexicon=lex) for m in mentions]
     candidate_keys = [_candidate_keys(c, config=cfg, lexicon=lex) for c in candidates]
     pairs, backend = _duckdb_pairs(mention_keys, candidate_keys, backend="duckdb")
-    empty_mentions: list[str] = []
-    if cfg.fallback_all_candidates:
-        positions = _global_fallback(pairs, len(candidates))
-        empty_mentions = [mentions[int(pos)].text for pos in positions]
     return BlockingResult(
         backend=backend,  # type: ignore[arg-type]
         pairs=pairs,
         keys={str(i): list(keys) for i, keys in enumerate(mention_keys)},
         reason="duckdb exact-key join",
-        used_fallback=bool(empty_mentions),
-        empty_mentions=empty_mentions,
+        empty_mentions=_empty_mentions(mentions, pairs),
     )
 
 
@@ -263,45 +269,21 @@ def block(
     lexicon: Lexicon | None = None,
     logger: logging.Logger | None = None,
 ) -> BlockingResult:
-    """Run blocking, falling back deterministically and never raising."""
+    """Run exactly the resolved backend. A missing backend fails; it never switches."""
     cfg = config or BlockingConfig()
     log = logger or LOGGER
     lex = lexicon or Lexicon.default()
-    if cfg.backend in {"splink", "duckdb"}:
-        try:
-            if cfg.backend == "splink":
-                return block_splink(mentions, candidates, config=cfg, lexicon=lex)
-            return block_duckdb(mentions, candidates, config=cfg, lexicon=lex)
-        except CapabilityUnavailable as exc:
-            log.warning("ER blocking: %s; falling back to deterministic keys", exc)
-            fallback = block_deterministic(mentions, candidates, config=cfg, lexicon=lex)
-            return fallback.model_copy(
-                update={
-                    "reason": f"{exc}; fell back to deterministic blocking",
-                    "used_fallback": True,
-                }
-            )
-    if cfg.backend == "auto":
-        for name in ("splink", "duckdb"):
-            if capability_available(name):
-                try:
-                    if name == "splink":
-                        return block_splink(mentions, candidates, config=cfg, lexicon=lex)
-                    return block_duckdb(mentions, candidates, config=cfg, lexicon=lex)
-                except CapabilityUnavailable as exc:  # pragma: no cover - defensive
-                    log.warning("ER blocking: %s; trying next backend", exc)
-        log.info("ER blocking: neither splink nor duckdb installed; deterministic keys")
-        result = block_deterministic(mentions, candidates, config=cfg, lexicon=lex)
-        return result.model_copy(
-            update={
-                "reason": "splink/duckdb not installed; deterministic blocking",
-                "used_fallback": True,
-            }
-        )
+    backend = resolve_backend(cfg.backend)
+    log.debug("ER blocking backend: %s", backend)
+    if backend == "splink":
+        return block_splink(mentions, candidates, config=cfg, lexicon=lex)
+    if backend == "duckdb":
+        return block_duckdb(mentions, candidates, config=cfg, lexicon=lex)
     return block_deterministic(mentions, candidates, config=cfg, lexicon=lex)
 
 
 __all__ = [
+    "AUTO_BACKEND_PRIORITY",
     "CapabilityUnavailable",
     "block",
     "block_deterministic",
@@ -309,5 +291,6 @@ __all__ = [
     "block_splink",
     "capability_available",
     "duckdb_available",
+    "resolve_backend",
     "splink_available",
 ]
