@@ -105,8 +105,8 @@ class RunPlan:
     cli_argv: tuple[str, ...]
     kill_grace_s: float
     #: Chain-level server teardown (set when a server-managed stage runs and
-    #: keep_server is false). ``server_script`` is the stop script; teardown is
-    #: best-effort and never masks the run result.
+    #: server_control.keep_after_chain is false). ``server_script`` is the stop
+    #: script; teardown is best-effort and never masks the run result.
     stop_server: bool
     server_script: str | None
     server_stop_timeout_s: float
@@ -256,11 +256,12 @@ def build_plan(
         )
 
     # A server-managed stage is one whose argv template carries --keep-server
-    # (extract --batched). The chain stops the server after the last stage when
-    # such a stage runs and none of them asked to keep it (keep_server=true).
+    # (extract --batched). The server must stay up for the LLM stages that
+    # follow it, so the stage keeps it; the chain stops it once at the end
+    # unless the operator asked to keep it after the chain.
     server_stages = [spec for spec in specs if "--keep-server" in spec.argv_template]
-    keep_server = any(spec.keep_server for spec in server_stages)
-    stop_server = bool(server_stages) and not keep_server
+    keep_after_chain = bool(config.server_control.get("keep_after_chain", False))
+    stop_server = bool(server_stages) and not keep_after_chain
     server_script = config.server_control.get("script") if server_stages else None
     server_stop_timeout_s = float(config.server_control.get("stop_timeout_s", 60))
 
@@ -304,7 +305,7 @@ def format_plan(plan: RunPlan) -> str:
         + (
             f"stop after chain via {plan.server_script} (timeout {plan.server_stop_timeout_s:g}s)"
             if plan.stop_server
-            else "kept running (keep_server) or not server-managed"
+            else "kept running (server_control.keep_after_chain) or not server-managed"
         ),
         "env policy:   "
         f"{plan.env_summary['policy']}; inherit={plan.env_summary['inherit']}; "

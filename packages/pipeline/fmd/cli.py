@@ -1223,7 +1223,7 @@ def _batch_settings(args: argparse.Namespace) -> dict[str, Any]:
         "device": "cuda",
         "server_script": None,
         "keep_server": False,
-        "poll_timeout_s": 600,
+        "poll_timeout_s": 180,
         "prefetch_documents": 4,
     }
     if batch is not None:

@@ -219,6 +219,7 @@ class GapfillStage:
             "status": result.status,
             "reason": result.reason,
             "steps": result.steps_used,
+            "seconds": round(result.seconds_used, 1),
             "request_id": result.request_id,
             "frontier_refs": list(result.frontier_refs),
         }

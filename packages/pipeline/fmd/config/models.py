@@ -715,7 +715,7 @@ class AcquireBatchConfig(ConfigModel):
     #: every exit path stops the server (try/finally).
     keep_server: bool = False
     #: /health readiness poll ceiling for `wait_ready` after a server start.
-    poll_timeout_s: int = 600
+    poll_timeout_s: int = 180
     #: Post-CUDA restart grace: free VRAM (GiB) required before re-starting the
     #: text model (26B @ 64k needs ~13 GiB). Bounded polling and retries below
     #: keep an autonomous run from dying when Docling's CUDA context releases

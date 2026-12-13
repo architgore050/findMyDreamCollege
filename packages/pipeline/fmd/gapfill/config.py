@@ -26,7 +26,10 @@ class GapfillBudgets(ConfigModel):
     """Hard bounds. Every one of them is enforced by the agent loop."""
 
     max_gaps_per_run: int = Field(default=25, ge=1)
-    max_steps_per_gap: int = Field(default=8, ge=1)
+    max_steps_per_gap: int = Field(default=40, ge=1)
+    #: Wall-clock budget per gap. Steps bound decisions; this bounds slow work
+    #: (an LLM call, a search, a fetch with retries) that a step count cannot.
+    max_seconds_per_gap: float = Field(default=300.0, gt=0)
     max_queries_per_gap: int = Field(default=4, ge=0)
     max_fetches_per_gap: int = Field(default=5, ge=0)
     max_text_chars: int = Field(default=12000, ge=1)

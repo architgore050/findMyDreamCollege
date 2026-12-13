@@ -165,7 +165,9 @@ backends:
     # CUDA preflight: fail before loading a model when less than this is free.
     # Only consulted when device resolves to cuda/cuda:N; a starved card is a
     # named acquisition failure, never a silent fallback to flat T0 text.
-    min_free_vram_gib: 1.0
+    # Docling's RT-DETR + TableFormer need ~1.0-1.3 GiB (measured); 1.5 is the
+    # same conservative floor as gpu_phases.DEFAULT_MIN_FREE_VRAM_GIB.
+    min_free_vram_gib: 1.5
     # Bounded CUDA-OOM retries: on an OOM the failing page range is halved and
     # reconverted (Docling `page_range`), reusing the already-loaded pipeline.
     # Every split is recorded on the parse (`docling_oom_split` notes) and a
@@ -208,14 +210,17 @@ backends:
     min_free_vram_gib: 2.0
     # ---- budgets (D18: bounded, visible, no partial claims) ----------------
     # Per document. max_seconds is the ONLY conversion budget: there is no page
-    # cap (a 402-page scan at the measured 0.62 pages/s needs 648 s and fits).
-    # The PDF's page count is known before any conversion, so it is checked
+    # cap. The PDF's page count is known before any conversion, so it is checked
     # against this budget at `seconds_per_page` FIRST: a document that clearly
     # cannot finish fails up front, with pages + estimate in the reason,
     # instead of at page N with all work lost. An abort is a named
     # `acquisition_failed:acquisition_budget_exceeded`, no claims are
     # published, and the run continues with the next document.
-    max_seconds: 900
+    # 1800 s: the largest parsed document on the operator host is 434 pages
+    # (~700 s at the measured 0.62 pages/s); 900 s refused anything above 450
+    # pages at the pre-check estimate, only 16 pages of margin. 1800 s covers
+    # up to 900 pages at the estimate and is still a hard bound.
+    max_seconds: 1800
     # Conservative per-page estimate (seconds) for that pre-conversion check.
     # Measured on the reference host: 0.62 pages/s ≈ 1.61 s/page; this value
     # keeps margin. It is an estimate, not a second budget.
@@ -405,8 +410,9 @@ batch:
   keep_server: false
   # /health readiness poll ceiling after a server start. A start that is not
   # ready within this budget aborts the cycle with a clear error and leaves
-  # the server stopped.
-  poll_timeout_s: 600
+  # the server stopped. Measured start (load + /health at 64k) is 20-25 s;
+  # 180 s is ~7x and still covers a cold-disk load of the 12.66 GiB GGUF.
+  poll_timeout_s: 180
   # Post-CUDA restart grace (measured 2026-11-29). Docling's CUDA context can
   # hold VRAM for a few seconds after the acquisition window closes;
   # llama-server's 26B at 64k asks for 12952.27 MiB and exits with

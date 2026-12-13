@@ -22,7 +22,10 @@ joined with `documents`/`entities` context:
   (`not_requested` for a document kind that cannot carry the field).
 
 For each gap (bounded by `--limit` and `budgets.max_gaps_per_run`) the agent
-loop runs at most `max_steps_per_gap` planner decisions. The planner (the
+loop runs at most `max_steps_per_gap` planner decisions **and** at most
+`max_seconds_per_gap` seconds of wall time, whichever binds first (the time
+budget is checked before every planner call and the remainder is shown to the
+planner). The planner (the
 `gapfill` model profile, prompt `fmd/gapfill/prompts/gapfill/v1.md`) may:
 
 - `search` a query (SearXNG, free/self-hosted),
@@ -55,7 +58,8 @@ There is no value field in `GapResult`/`ReextractionRequest` by construction.
 ## Bounds and failure policy
 
 All bounds are registry data (`config/gapfill.yaml`): gaps per run, steps,
-queries, fetches, text chars, frontier appends per gap. A second bound,
+seconds per gap, queries, fetches, text chars, frontier appends per gap. A
+second bound,
 `UNIQUE (snapshot_id, field)` on `gapfill_requests`, prevents a field from being
 re-requested forever across runs.
 

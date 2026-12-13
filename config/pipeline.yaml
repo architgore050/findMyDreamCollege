@@ -84,6 +84,27 @@ env:
     - FMD_COMPUTE_METRICS
     - PLAYWRIGHT_MCP_HEADLESS
     - SEARXNG_URL
+    # Deployment paths/endpoints/modes a stage (or the model server it starts)
+    # reads. Forwarded by NAME only; values never reach an event or manifest.
+    # Excluded on purpose: device vars (the phase window pins them), KV/spec
+    # diagnostics, API-server settings and every sanitized secret.
+    - FMD_MODEL_DIR
+    - FMD_VLLM_MODEL
+    - FMD_LLAMA_SERVER
+    - FMD_VLLM_PORT
+    - FMD_RUN_DIR
+    - FMD_SERVER_MIN_FREE_VRAM_GIB
+    - FMD_DOCLING_ARTIFACTS
+    - FMD_T2_BACKEND
+    - FMD_T2_URL
+    - FMD_T2B_URL
+    - FMD_OFFLINE
+    - HF_HUB_OFFLINE
+    - FMD_CA_BUNDLE
+    - FMD_BROWSER_MCP_ENABLED
+    - FMD_BROWSER_MCP_COMMAND
+    - FMD_BROWSER_MCP_ARGS
+    - FMD_USER_AGENT
   set:
     PYTHONUNBUFFERED: "1"
     # llama.cpp serving geometry: -c is the TOTAL context shared by -np slots.
@@ -124,17 +145,18 @@ env:
     - "^AWS_"
     - "^.*_PROXY$"
 
-# Chain-level server teardown. When a chain runs a server-managed stage
-# (extract --batched, the only stage whose argv carries `--keep-server`) and
-# that stage's `keep_server` is false, the orchestrator stops the local model
-# server after the last stage via this script, so `fmd pipeline run --chain
-# e2e` ends with the server stopped and the machine clean. Best-effort: a
-# teardown failure is recorded (a `server.stop` event) and never masks the run
-# result. `script` must match acquire.yaml:batch.server_script. No paid
-# service, no external dependency.
+# Chain-level server teardown. The extract stage keeps the model server alive
+# (keep_server: true) for the LLM stages that follow it in the chain (gapfill,
+# verify); the orchestrator stops it once, after the last stage, via this
+# script. `script` must match acquire.yaml:batch.server_script. `keep_after_chain:
+# true` skips the teardown for an operator debugging session that wants the
+# server left up. Best-effort: a teardown failure is recorded (a `server.stop`
+# event) and never masks the run result. No paid service, no external
+# dependency.
 server_control:
   script: scripts/serve_local.sh
   stop_timeout_s: 60
+  keep_after_chain: false
 
 # Stage registry. `count_key` names the integer in the stage's final counts
 # that is treated as items-out; a missing key stays UNKNOWN (never 0).
@@ -156,25 +178,33 @@ stages:
     categories: [db]
     count_key: planned
   acquire:
-    argv: [uv, run, --all-extras, python, -m, fmd.cli, acquire, --phased, --device, auto, --limit, "{limit}"]
+    # --device cuda: the phased window stops the server FIRST, then takes the
+    # VRAM verdict. `auto` would probe free VRAM before the stop and refuse
+    # while the 26B is still resident (gpu_phases.resolve_device).
+    argv: [uv, run, --all-extras, python, -m, fmd.cli, acquire, --phased, --device, cuda, --limit, "{limit}"]
     supports_limit: true
     timeout_s: 3600
-    timeout_per_item_s: 300
+    # One item is one document; the per-document conversion budget is
+    # acquire.yaml backends.T2.max_seconds (1800 s), so the per-item wall
+    # allowance must not be below it or a legitimate large scan is killed.
+    timeout_per_item_s: 1800
     categories: [gpu, ocr]
     count_key: parsed
   extract:
-    argv: [uv, run, --all-extras, python, -m, fmd.cli, extract, --batched, --batch-pages, "100", --limit, "{limit}", --keep-server]
+    # No --batch-pages: acquire.yaml batch.pages is the single source (the CLI
+    # reads it when the flag is absent).
+    argv: [uv, run, --all-extras, python, -m, fmd.cli, extract, --batched, --limit, "{limit}", --keep-server]
     supports_limit: true
     timeout_s: 3600
     timeout_per_item_s: 180
     categories: [gpu, llm]
     count_key: extracted
-    # keep_server: false (the default) drops the template's trailing
-    # `--keep-server` token, so the extract stage stops the model server on
-    # exit and the chain teardown (server_control below) leaves the machine
-    # clean. Set true to leave the server running (operator/debugging);
-    # `fmd extract --keep-server` still works standalone.
-    keep_server: false
+    # keep_server: true leaves the model server running after this stage so
+    # the LLM stages that follow in the chain (gapfill, verify) can use it.
+    # The chain teardown (server_control above) stops it once at the end, so
+    # the machine is still clean. A standalone `fmd extract --batched` without
+    # --keep-server still stops the server itself.
+    keep_server: true
   gapfill:
     # After extract: reads that run's UNKNOWN field outcomes, then either queues
     # a candidate URL on the frontier or asks for a targeted re-extraction.
@@ -182,7 +212,9 @@ stages:
     argv: [uv, run, --all-extras, python, -m, fmd.cli, gapfill, --limit, "{limit}", --run-dir, "{run_dir}"]
     supports_limit: true
     timeout_s: 1800
-    timeout_per_item_s: 120
+    # One item is one gap: gapfill.yaml max_seconds_per_gap (300 s) plus stage
+    # overhead (startup, DB collection, artifacts, side effects).
+    timeout_per_item_s: 360
     categories: [llm, network, frontier, db]
     count_key: gaps_processed
   verify:

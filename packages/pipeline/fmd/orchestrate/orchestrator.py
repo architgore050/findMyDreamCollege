@@ -1137,7 +1137,7 @@ class Orchestrator:
             batch_pages=int(getattr(batch, "pages", 100)),
             device=str(getattr(batch, "device", "cuda")),
             keep_server=bool(getattr(batch, "keep_server", False)),
-            poll_timeout_s=int(getattr(batch, "poll_timeout_s", 600)),
+            poll_timeout_s=int(getattr(batch, "poll_timeout_s", 180)),
             prefetch_depth=int(getattr(batch, "prefetch_documents", 4)),
             # Same child isolation as `acquire --phased`: env is inherited, so
             # no global flags are needed for the worker's child conversion.

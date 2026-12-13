@@ -1,14 +1,17 @@
 """The bounded gap-fill agent loop.
 
-One gap, at most ``max_steps`` planner decisions. The planner may search, fetch
-a URL, name a candidate document, or stop. A candidate that names a document we
-already hold becomes a targeted re-extraction request; any other candidate is a
-frontier append. The loop never produces a claim value - see
-:mod:`fmd.gapfill.types`.
+One gap, at most ``max_steps`` planner decisions and at most
+``max_seconds_per_gap`` seconds of wall time (whichever binds first). The
+planner may search, fetch a URL, name a candidate document, or stop. A
+candidate that names a document we already hold becomes a targeted
+re-extraction request; any other candidate is a frontier append. The loop
+never produces a claim value - see :mod:`fmd.gapfill.types`.
 """
 
 from __future__ import annotations
 
+import time
+from collections.abc import Callable
 from typing import Protocol
 from urllib.parse import urlsplit
 
@@ -53,11 +56,13 @@ class GapFillAgent:
         searcher: SearchBackend,
         fetcher: PageFetcher,
         config: GapfillConfig,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.planner = planner
         self.searcher = searcher
         self.fetcher = fetcher
         self.config = config
+        self._clock = clock
 
     def run(
         self,
@@ -68,6 +73,7 @@ class GapFillAgent:
         held_urls: frozenset[str] = frozenset(),
     ) -> GapResult:
         budgets = self.config.budgets
+        started = self._clock()
         state = GapState(
             gap=gap,
             context_text=context_text,
@@ -77,9 +83,22 @@ class GapFillAgent:
             max_queries=budgets.max_queries_per_gap,
             max_fetches=budgets.max_fetches_per_gap,
             max_text_chars=budgets.max_text_chars,
+            max_seconds=budgets.max_seconds_per_gap,
         )
         candidates: list[str] = []
         for step in range(1, budgets.max_steps_per_gap + 1):
+            state.elapsed_s = self._clock() - started
+            if state.elapsed_s >= budgets.max_seconds_per_gap:
+                # Steps bound decisions; this bounds slow work (a fetch with
+                # retries, a stalled backend). Checked before the planner call
+                # so an exhausted gap never spends another model call.
+                return self._finish(
+                    gap,
+                    state,
+                    "time_budget_exhausted",
+                    candidates,
+                    seconds_used=state.elapsed_s,
+                )
             decision = self.planner.plan(state)
             record = StepRecord(step=step, action=decision.action, decision=decision.as_dict())
             state.steps.append(record)
@@ -90,13 +109,28 @@ class GapFillAgent:
             elif decision.action == "candidate":
                 outcome = self._candidate(state, record, decision, candidates)
                 if outcome is not None:
+                    outcome.seconds_used = self._clock() - started
                     return outcome
                 continue
             else:
-                return self._finish(gap, state, decision.reason or "planner_stopped", candidates)
+                return self._finish(
+                    gap,
+                    state,
+                    decision.reason or "planner_stopped",
+                    candidates,
+                    seconds_used=self._clock() - started,
+                )
             if stop is not None:
-                return self._finish(gap, state, stop, candidates)
-        return self._finish(gap, state, "step_budget_exhausted", candidates)
+                return self._finish(
+                    gap, state, stop, candidates, seconds_used=self._clock() - started
+                )
+        return self._finish(
+            gap,
+            state,
+            "step_budget_exhausted",
+            candidates,
+            seconds_used=self._clock() - started,
+        )
 
     # ------------------------------------------------------------------ actions
     def _search(self, state: GapState, record: StepRecord, decision: AgentDecision) -> str | None:
@@ -195,7 +229,15 @@ class GapFillAgent:
         candidates.append(url)
         return None
 
-    def _finish(self, gap: Gap, state: GapState, reason: str, candidates: list[str]) -> GapResult:
+    def _finish(
+        self,
+        gap: Gap,
+        state: GapState,
+        reason: str,
+        candidates: list[str],
+        *,
+        seconds_used: float = 0.0,
+    ) -> GapResult:
         if candidates:
             return GapResult(
                 gap=gap,
@@ -203,8 +245,15 @@ class GapFillAgent:
                 reason=reason,
                 steps=list(state.steps),
                 frontier_urls=list(candidates),
+                seconds_used=seconds_used,
             )
-        return GapResult(gap=gap, status="stopped", reason=reason, steps=list(state.steps))
+        return GapResult(
+            gap=gap,
+            status="stopped",
+            reason=reason,
+            steps=list(state.steps),
+            seconds_used=seconds_used,
+        )
 
     # ------------------------------------------------------------------ policy
     def _allowed_url(self, gap: Gap, url: str) -> bool:

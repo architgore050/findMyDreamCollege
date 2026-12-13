@@ -232,7 +232,7 @@ class RapidOCRSettings:
     normalise_digits: bool = True
     #: The single conversion budget (seconds per document). There is no page
     #: cap: the page count is checked against this budget before conversion.
-    max_seconds: float = 900.0
+    max_seconds: float = 1800.0
     #: Conservative per-page conversion estimate (seconds), used only for the
     #: pre-conversion check above. Measured on the reference host: 0.62 pages/s
     #: ≈ 1.61 s/page; the configured value keeps margin.
@@ -316,7 +316,7 @@ class RapidOCRSettings:
             normalise_digits=_as_bool(getattr(spec, "normalise_devanagari_digits", True)),
             # 0 is invalid, not "absent": the budget validators must see it, so
             # only a missing key takes the default (no silent coercion).
-            max_seconds=_configured(getattr(spec, "max_seconds", None), 900.0),
+            max_seconds=_configured(getattr(spec, "max_seconds", None), 1800.0),
             seconds_per_page=_configured(getattr(spec, "seconds_per_page", None), 2.0),
             dpi=int(getattr(spec, "dpi", 200) or 200),
             max_side_px=int(getattr(spec, "max_side_px", 2400) or 2400),

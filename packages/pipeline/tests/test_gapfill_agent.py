@@ -103,12 +103,17 @@ def _agent(
     searcher: FakeSearcher | None = None,
     fetcher: FakeFetcher | None = None,
     config: GapfillConfig | None = None,
+    clock: Any = None,
 ) -> GapFillAgent:
+    kwargs: dict[str, Any] = {}
+    if clock is not None:
+        kwargs["clock"] = clock
     return GapFillAgent(
         planner=planner,
         searcher=searcher or FakeSearcher(),
         fetcher=fetcher or FakeFetcher(),
         config=config or _config(),
+        **kwargs,
     )
 
 
@@ -189,6 +194,64 @@ def test_step_budget_stops_the_loop() -> None:
     assert result.reason == "step_budget_exhausted"
     assert result.steps_used == 3
     assert [step.query for step in result.steps] == ["query 0", "query 1", "query 2"]
+
+
+class FakeClock:
+    """A manually advanced clock; the ticking planner moves it."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class TickingPlanner(ScriptedPlanner):
+    """Consumes wall-clock time on every decision (a slow step)."""
+
+    def __init__(self, clock: FakeClock, seconds: float, decisions: list[Any]) -> None:
+        super().__init__(decisions)
+        self.clock = clock
+        self.seconds = seconds
+
+    def plan(self, state):
+        self.clock.now += self.seconds
+        return super().plan(state)
+
+
+def test_time_budget_stops_the_loop_before_the_step_budget() -> None:
+    """A step count cannot bound slow work; the wall-clock budget does."""
+    clock = FakeClock()
+    planner = TickingPlanner(
+        clock,
+        120.0,
+        [AgentDecision(action="search", query=f"query {index}") for index in range(10)],
+    )
+    result = _agent(
+        planner,
+        config=_config(max_steps_per_gap=40, max_seconds_per_gap=300),
+        clock=clock,
+    ).run(_gap())
+
+    assert result.status == "stopped"
+    assert result.reason == "time_budget_exhausted"
+    # Checks at 0 s, 120 s, 240 s pass; 360 s stops before a fourth decision.
+    assert result.steps_used == 3
+    assert result.seconds_used == 360.0
+
+
+def test_planner_view_carries_the_remaining_time() -> None:
+    planner = ScriptedPlanner(
+        [AgentDecision(action="search", query="q"), AgentDecision(action="stop", reason="done")]
+    )
+    result = _agent(
+        planner,
+        config=_config(max_steps_per_gap=4, max_seconds_per_gap=42),
+        clock=lambda: 0.0,
+    ).run(_gap())
+
+    assert result.reason == "done"
+    assert [state["seconds_left"] for state in planner.states] == [42.0, 42.0]
 
 
 def test_query_budget_stops_before_the_step_budget() -> None:
