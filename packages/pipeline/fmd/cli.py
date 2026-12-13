@@ -22,6 +22,7 @@ from fmd.config import ConfigError, load_registry
 from fmd.db import Database, DatabaseError, MigrationError, migration_status, run_migrations
 from fmd.db.preflight import ensure_schema_current
 from fmd.eval.ablation import ABLATION_ROLES
+from fmd.paths import find_repo_root
 from fmd.seed import SeedError, seed_database
 
 logger = logging.getLogger(__name__)
@@ -1939,7 +1940,7 @@ def _eval_report_target(args: argparse.Namespace, stream: str) -> Path | None:
     reports_dir = Path(args.report_out) if args.report_out else None
     from fmd.eval.product import default_report_path
 
-    repo_root = Path(__file__).resolve().parents[3]
+    repo_root = find_repo_root()
     return default_report_path(reports_dir or repo_root / "reports", stream)
 
 
@@ -1967,7 +1968,7 @@ def _cmd_eval_product(args: argparse.Namespace) -> int:
     if stream is None:
         print("fmd eval: --stream is required for --eval-kind product", file=sys.stderr)
         return 2
-    repo_root = Path(__file__).resolve().parents[3]
+    repo_root = find_repo_root()
 
     def _fixture_default(name: str) -> str:
         """Committed offline canary input; --fixture-path overrides it."""
@@ -2089,7 +2090,7 @@ def _cmd_eval_expert_panel(args: argparse.Namespace) -> int:
     from fmd.eval.product import build_product_report
     from fmd.eval.product import write_report as write_product_report
 
-    repo_root = Path(__file__).resolve().parents[3]
+    repo_root = find_repo_root()
     fixture_dir = (
         Path(args.fixture_path)
         if args.fixture_path
@@ -2139,7 +2140,7 @@ def _cmd_eval_verdict(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    repo_root = Path(__file__).resolve().parents[3]
+    repo_root = find_repo_root()
     fixture_dir = (
         Path(args.fixture_path)
         if args.fixture_path
@@ -2276,7 +2277,7 @@ def _cmd_eval_verdict_live(args: argparse.Namespace) -> int:
     from fmd.llm.providers import LLMError
     from fmd.llm.router import ModelRouter
 
-    repo_root = Path(__file__).resolve().parents[3]
+    repo_root = find_repo_root()
     fixture_dir = (
         Path(args.fixture_path)
         if args.fixture_path

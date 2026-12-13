@@ -40,8 +40,9 @@ from fmd.eval.rowctx import (
     row_block,
     window_occurrences,
 )
+from fmd.paths import find_repo_root
 
-REPO_ROOT = Path(__file__).resolve().parents[4]
+REPO_ROOT = find_repo_root()
 DEFAULT_GOLDEN_DIR = REPO_ROOT / "data" / "golden"
 
 Status = Literal["verified", "unverified"]
@@ -107,9 +108,7 @@ class GoldenValue(BaseModel):
         if self.context is not None and self.disambiguation is None:
             raise ValueError("a non-empty context must declare disambiguation")
         if self.disambiguation in {"context_row", "context_window"} and self.context is None:
-            raise ValueError(
-                f"disambiguation: {self.disambiguation} requires a non-empty context"
-            )
+            raise ValueError(f"disambiguation: {self.disambiguation} requires a non-empty context")
         if self.disambiguation == "unique" and self.context is not None:
             raise ValueError("disambiguation: unique contradicts a row context; drop the context")
         if self.status == "unverified":
@@ -368,8 +367,7 @@ def _check_context(
     if row.disambiguation == "unique":
         if len(quote_spans) != 1:
             problems.append(
-                f"{prefix}: disambiguation: unique but the quote occurs "
-                f"{len(quote_spans)} times"
+                f"{prefix}: disambiguation: unique but the quote occurs {len(quote_spans)} times"
             )
         return problems
 

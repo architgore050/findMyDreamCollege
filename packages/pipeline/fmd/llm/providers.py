@@ -27,6 +27,7 @@ from fmd.net.policy import (
     make_client,
     request_with_retries,
 )
+from fmd.paths import find_repo_root
 
 
 class LLMError(RuntimeError):
@@ -597,7 +598,7 @@ def _resolve_fixtures_dir(value: str) -> Path:
         if candidate.is_dir():
             return candidate
     # Return the repo-relative interpretation so the error message is useful.
-    return Path(__file__).resolve().parents[3] / path
+    return find_repo_root() / path
 
 
 class ReplayProvider:

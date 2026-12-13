@@ -34,13 +34,15 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from fmd.paths import find_repo_root
+
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from fmd.fetch.types import FetchResult
 
-#: Repo root: ``packages/pipeline/fmd/fetch/failure_log.py`` -> repo root.
-REPO_ROOT = Path(__file__).resolve().parents[4]
+#: Repo root resolved by walking up from this file (never a fixed parent index).
+REPO_ROOT = find_repo_root()
 
 #: Longest ``kind`` token kept from an error string (keeps the log scannable).
 KIND_MAX_CHARS = 64

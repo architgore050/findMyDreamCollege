@@ -15,11 +15,64 @@ country, source or user lives here.
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from pathlib import Path
+
+#: Markers that identify a repository root, in priority order. ``.git`` first:
+#: in a checkout ``packages/pipeline/pyproject.toml`` is nearer than the root,
+#: and callers need the repository root, not the package root.
+REPO_ROOT_MARKERS: tuple[str, ...] = (".git", "pyproject.toml")
+
+#: Explicit override for layouts where neither marker exists above the source
+#: (containers, installed wheels, mounted data directories).
+REPO_ROOT_ENV = "FMD_REPO_ROOT"
 
 
 class PathResolutionError(RuntimeError):
     """Raised when a required directory cannot be located."""
+
+
+def find_repo_root(
+    start: str | Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    """Locate the repository root without assuming a fixed source depth.
+
+    ``Path(__file__).resolve().parents[N]`` breaks as soon as the package is
+    copied somewhere shallower or deeper than the checkout (the Docker image
+    puts it at ``/app``), so every repo-relative path goes through here.
+
+    Resolution order:
+
+    1. ``FMD_REPO_ROOT`` when set (must be an existing directory);
+    2. the nearest ancestor of ``start`` (default: this file) holding ``.git``;
+    3. the nearest ancestor holding ``pyproject.toml``.
+
+    There is no fallback path: if nothing matches, :class:`PathResolutionError`
+    names the searched start and the override variable.
+    """
+    environment = os.environ if env is None else env
+    override = environment.get(REPO_ROOT_ENV, "").strip()
+    if override:
+        root = Path(override).expanduser()
+        if not root.is_dir():
+            raise PathResolutionError(f"{REPO_ROOT_ENV} points at {root}, which is not a directory")
+        return root.resolve()
+
+    origin = Path(start) if start is not None else Path(__file__)
+    origin = origin.expanduser().resolve()
+    search_start = origin if origin.is_dir() else origin.parent
+    ancestors = (search_start, *search_start.parents)
+    for marker in REPO_ROOT_MARKERS:
+        for candidate in ancestors:
+            if (candidate / marker).exists():
+                return candidate
+    raise PathResolutionError(
+        f"could not find the repository root from {search_start}: no directory "
+        f"upward contains .git or pyproject.toml. Set {REPO_ROOT_ENV} to the "
+        "repository root."
+    )
 
 
 def _walk_up(start: Path, relative: str) -> Path | None:

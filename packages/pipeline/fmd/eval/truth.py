@@ -34,7 +34,9 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-REPO_ROOT = Path(__file__).resolve().parents[4]
+from fmd.paths import find_repo_root
+
+REPO_ROOT = find_repo_root()
 DEFAULT_TRUTH_DIR = REPO_ROOT / "data" / "truth"
 
 NIRF_PARAM_KEYS = ("tlr", "rpc", "go", "oi", "pr")

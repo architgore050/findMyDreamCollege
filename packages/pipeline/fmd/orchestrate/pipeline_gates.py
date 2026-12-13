@@ -25,6 +25,7 @@ from typing import Any
 from fmd.orchestrate.pipeline import build_plan
 from fmd.orchestrate.pipeline_config import PipelineConfig
 from fmd.orchestrate.pipeline_insights import CRAWL_STAGE, EFFECTIVE_COUNT_KEYS, analyse_run
+from fmd.paths import find_repo_root
 
 DEFAULT_PYTEST_TIMEOUT_S = 300
 _TAIL_CHARS = 2000
@@ -72,7 +73,7 @@ class GateReport:
 
 def _default_pytest_runner(node_ids: Sequence[str]) -> tuple[int, str]:
     """Run the configured node ids from the repository root (offline tests)."""
-    repo_root = Path(__file__).resolve().parents[4]
+    repo_root = find_repo_root()
     completed = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", *node_ids],
         cwd=str(repo_root),
