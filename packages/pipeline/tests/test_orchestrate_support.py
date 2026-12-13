@@ -355,6 +355,26 @@ class MemorySnapshots:
         matches = [row for row in self.rows if row.document_id == document_id]
         return max(matches, key=lambda row: row.id) if matches else None
 
+    def find_by_sha256(
+        self,
+        sha256: str,
+        *,
+        exclude_document_id: int | None = None,
+        evidence_only: bool = False,
+    ) -> SnapshotRecord | None:
+        """Mirror of ``SnapshotsRepo.find_by_sha256``: earliest row wins."""
+        for row in self.rows:
+            if row.sha256 != sha256:
+                continue
+            if exclude_document_id is not None and row.document_id == exclude_document_id:
+                continue
+            if evidence_only and self.documents is not None:
+                document = self.documents.get(row.document_id)
+                if document is not None and (document.role or "evidence") != "evidence":
+                    continue
+            return row
+        return None
+
     def list_for_document(self, document_id: int) -> list[SnapshotRecord]:
         return [row for row in self.rows if row.document_id == document_id]
 

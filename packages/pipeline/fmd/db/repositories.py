@@ -2691,6 +2691,37 @@ class SnapshotsRepo:
             ).fetchone()
         return _snapshot(row) if row else None
 
+    def find_by_sha256(
+        self,
+        sha256: str,
+        *,
+        exclude_document_id: int | None = None,
+        evidence_only: bool = False,
+    ) -> SnapshotRecord | None:
+        """Earliest snapshot holding these exact bytes, optionally excluding one document.
+
+        Exact bytes are one document whatever the URL: the crawler uses this to
+        link a second URL to the canonical owner instead of storing an
+        independent document. Ordering by id makes the canonical stable.
+        ``evidence_only`` keeps an inventory/navigation row from shadowing
+        evidence bytes (the same rule ``duplicate_canonical`` applies).
+        """
+        sql = "SELECT s.* FROM snapshots s"
+        params: list[Any] = []
+        if evidence_only:
+            sql += " JOIN documents d ON d.id = s.document_id"
+        sql += " WHERE s.sha256 = %s"
+        params.append(sha256)
+        if evidence_only:
+            sql += " AND COALESCE(d.role, 'evidence') = 'evidence'"
+        if exclude_document_id is not None:
+            sql += " AND s.document_id <> %s"
+            params.append(int(exclude_document_id))
+        sql += " ORDER BY s.id LIMIT 1"
+        with self.db.connection() as conn:
+            row = conn.execute(sql, tuple(params)).fetchone()
+        return _snapshot(row) if row else None
+
     def list_for_document(self, document_id: int) -> list[SnapshotRecord]:
         with self.db.connection() as conn:
             rows = conn.execute(

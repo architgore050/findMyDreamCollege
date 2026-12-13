@@ -128,6 +128,7 @@ def test_0003_applies_over_0001_and_0002_and_is_idempotent(schema_database, tmp_
         "0017_aishe_join_index",
         "0017_frontier_document_role",
         "0018_frontier_expired_recheck",
+        "0019_snapshot_sha_index",
     ]
     assert run_migrations(schema_database) == []
     assert applied_migrations(schema_database) == {

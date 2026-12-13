@@ -293,6 +293,56 @@ def test_post_replay_survives_a_frontier_roundtrip(fresh_database, tmp_path) -> 
     assert document.request_headers == headers
 
 
+def test_identical_bytes_under_two_urls_share_one_snapshot_in_the_database(
+    fresh_database, tmp_path
+) -> None:
+    """Store-time identity is durable: a later run links the second URL as an alias."""
+    documents = DocumentsRepo(fresh_database)
+    snapshots = SnapshotsRepo(fresh_database)
+    frontier = Frontier.from_database(fresh_database)
+    store = SnapshotStore(tmp_path / "snapshots")
+    first = "https://fixture.ac.in/office/notice.pdf"
+    second = "https://fixture.ac.in/office/notice-mirror.pdf"
+    body = (Path(__file__).parent / "fixtures" / "dedupe" / "annual_report_2023.pdf").read_bytes()
+    fetcher = FakeFetcher(
+        {
+            first: response(first, body=body, headers={"content-type": "application/pdf"}),
+            second: response(second, body=body, headers={"content-type": "application/pdf"}),
+        }
+    )
+
+    summaries = []
+    for index, url in enumerate((first, second)):
+        frontier.enqueue_ref(DocumentRef(url=url, source_id="fixture_source"))
+        crawler = Crawler(
+            frontier=frontier,
+            fetcher=fetcher,
+            store=store,
+            documents=documents,
+            snapshots=snapshots,
+            adapter_factory=lambda _source: None,
+        )
+        summary = RunSummary(
+            run_id=f"db-dedupe-{index}", stage="crawl", started_at=datetime.now(UTC)
+        )
+        crawler.drain(summary=summary)
+        summaries.append(summary)
+
+    assert summaries[0].counts["stored"] == 1
+    assert summaries[1].counts["deduped"] == 1
+    with fresh_database.connection() as conn:
+        total = conn.execute("SELECT count(*) AS n FROM snapshots").fetchone()
+    assert int(total["n"]) == 1
+
+    canonical = documents.get_by_url(first)
+    alias = documents.get_by_url(second)
+    assert canonical is not None and alias is not None
+    assert alias.dedupe_reason == "duplicate_sha256"
+    assert alias.dedupe_compared_document_id == canonical.id
+    assert alias.plan_state == "not_applicable"
+    assert (alias.plan_reason or "").startswith(f"duplicate_of:{canonical.id}")
+
+
 def test_run_ledger_records_a_failed_run_as_failed(fresh_database, tmp_path) -> None:
     registry = load_registry(CONFIG_DIR, env={})
     source = FakeSource(id="broken")
