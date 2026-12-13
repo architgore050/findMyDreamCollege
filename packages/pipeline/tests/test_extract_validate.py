@@ -1484,6 +1484,65 @@ def test_a_span_without_a_grade_still_rejects() -> None:
     assert "no grade" in rejection.detail
 
 
+@pytest.mark.parametrize("grade", ["O", "A++", "A+", "A", "B++", "B+", "B", "C+", "C", "D"])
+def test_every_accepted_grade_round_trips_without_truncation(grade: str) -> None:
+    """``A+``/``A++`` must never be stored as ``A`` (the old word-boundary bug)."""
+    text = f"NAAC Grade: {grade}\n"
+    document = Accreditation(naac_grade=field(f"NAAC Grade: {grade}"))
+
+    result = validate(document, text)
+
+    assert result.rejections == []
+    claim = next(item for item in result.claims if item.predicate == "accreditation.naac_grade")
+    assert claim.value == grade
+    assert claim.unit == "grade"
+
+
+def test_grade_normalises_case_and_whitespace_only() -> None:
+    text = "NAAC Grade: a +\n"
+    document = Accreditation(naac_grade=field("NAAC Grade: a +"))
+
+    result = validate(document, text)
+
+    claim = next(item for item in result.claims if item.predicate == "accreditation.naac_grade")
+    assert claim.value == "A+"
+
+
+def test_lowercase_article_is_not_read_as_a_grade() -> None:
+    text = "The college has a grade of B++ from NAAC.\n"
+    document = Accreditation(naac_grade=field("a grade of B++"))
+
+    result = validate(document, text)
+
+    claim = next(item for item in result.claims if item.predicate == "accreditation.naac_grade")
+    assert claim.value == "B++"
+
+
+@pytest.mark.parametrize("quote", ["NAAC Grade: E", "NAAC Grade: A+++", "NAAC Grade: AA"])
+def test_invalid_grade_rejects(quote: str) -> None:
+    document = Accreditation(naac_grade=field(quote))
+
+    result = validate(document, quote + "\n")
+
+    assert result.claims == []
+    rejection = next(item for item in result.rejections if item.field == "naac_grade")
+    assert rejection.reason == "unparseable_value"
+
+
+def test_real_style_naac_quote_keeps_the_full_grade() -> None:
+    text = (
+        "The Institution is accredited with NAAC Grade A+ (CGPA 3.51) for a period of five years.\n"
+    )
+    quote = "NAAC Grade A+ (CGPA 3.51)"
+    document = Accreditation(naac_grade=field(quote))
+
+    result = validate(document, text)
+
+    claim = next(item for item in result.claims if item.predicate == "accreditation.naac_grade")
+    assert claim.value == "A+"
+    assert claim.quote == quote
+
+
 # ------------------------------------------------------- structured abstain flags
 
 

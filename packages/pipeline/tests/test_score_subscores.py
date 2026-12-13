@@ -104,9 +104,7 @@ def test_namespaced_predicate_reaches_the_component(scoring: ScoringConfig) -> N
         "source_id": 1,
     }
     context = ScoreContext(config=scoring, profile={})
-    score = compute_sub_scores(ClaimIndex.build([claim]), context, profile={})[
-        "admission_realism"
-    ]
+    score = compute_sub_scores(ClaimIndex.build([claim]), context, profile={})["admission_realism"]
     assert score.point is not None
     assert [component.name for component in score.components] == ["intake"]
 
@@ -120,9 +118,7 @@ def test_unit_mismatch_is_rejected_not_coerced(scoring: ScoringConfig) -> None:
         "source_id": 1,
     }
     context = ScoreContext(config=scoring, profile={})
-    score = compute_sub_scores(ClaimIndex.build([claim]), context, profile={})[
-        "admission_realism"
-    ]
+    score = compute_sub_scores(ClaimIndex.build([claim]), context, profile={})["admission_realism"]
     assert score.point is None
     assert any("unit" in item["reason"] for item in score.rejected)
 
@@ -216,9 +212,7 @@ def test_absent_prior_is_explicit_not_silent(scoring: ScoringConfig) -> None:
         },
     ]
     context = ScoreContext(config=scoring, profile={})
-    score = compute_sub_scores(ClaimIndex.build(claims), context, profile={})[
-        "student_life_safety"
-    ]
+    score = compute_sub_scores(ClaimIndex.build(claims), context, profile={})["student_life_safety"]
     assert score.shrinkage_inactive is True
     assert score.prior_adjusted == score.measured
     assert score.as_dict()["shrinkage_inactive"] is True
@@ -229,7 +223,13 @@ def test_configured_naac_transform_is_monotone(scoring: ScoringConfig) -> None:
     assert apply_transform("A++", spec) == 100.0
     assert apply_transform("A+", spec) == 90.0
     assert apply_transform("a +", spec) == 90.0
+    assert apply_transform("A", spec) == 80.0
+    # A+ and A are different bands: truncating the '+' is a wrong score.
+    assert apply_transform("A+", spec) != apply_transform("A", spec)
     assert apply_transform("B++", spec) == 68.0
+    assert apply_transform("B+", spec) == 60.0
+    assert apply_transform("B", spec) == 52.0
+    assert apply_transform("B+", spec) != apply_transform("B", spec)
     assert apply_transform("D", spec) == 10.0
     assert apply_transform("unknown-grade", spec) is None
 

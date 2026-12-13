@@ -453,7 +453,16 @@ _CAPTION_CURRENCY_HI = re.compile(
 )
 _PERCENT_RATIO = re.compile(r"(\d+(?:\.\d+)?)\s*(?:/|out\s+of)\s*(\d+(?:\.\d+)?)", re.I)
 _PERCENT_MARK = re.compile(r"%|\bper\s*cent\b|\bpercent(?:age)?\b", re.I)
-_GRADE = re.compile(r"\b(O|A\+\+|A\+|A|B\+\+|B\+|B|C\+\+|C)\b")
+#: One grade token: a quality letter plus up to two ``+`` marks. The token is
+#: matched whole -- a bare ``A`` alternative before ``A+`` (or a trailing
+#: ``\b`` after ``+``, which is not a word boundary) truncates ``A+``/``A++``
+#: to ``A`` and scores the wrong band. The lookarounds reject a partial token
+#: (``A`` inside ``A++`` or ``AA``) and a dotted abbreviation (``B.Pharm``).
+#: Lowercase is accepted only when a ``+`` follows: a bare lowercase ``a`` is
+#: the English article, not a grade. Only case and whitespace are normalised.
+_GRADE = re.compile(
+    r"(?<![\w+])(?P<grade>(?:[OABCD]|[oabcd](?=[ \t]*\+))(?:[ \t]*\+){0,2})(?![\w+])(?!\.\w)"
+)
 #: Wording that marks a quote as an issuer/record rather than a nearby
 #: organisation mention: an issuing verb or a recognition/grade/validity noun.
 #: Used by the orphan-body guard: a body with no grade/status/validity record
@@ -3142,12 +3151,18 @@ def _derive(
             )
         return DerivedValue(parsed_bool)
     if kind == "grade":
-        match = _GRADE.search(span_text)
-        if match is None:
+        matches = list(_GRADE.finditer(clean))
+        if not matches:
             return DerivedValue(
                 None, reason="unparseable_value", detail=f"span {span_text!r} has no grade"
             )
-        return DerivedValue(match.group(1), unit="grade")
+        # A plus-bearing token is never the article "a": prefer it over a bare
+        # letter when the quote contains both ("a grade of A+").
+        match = next((item for item in matches if "+" in item.group("grade")), matches[0])
+        # Keep the whole token (``A++`` is not ``A``); normalise case and
+        # printed spacing only, exactly like the scoring transform will.
+        grade = re.sub(r"\s+", "", match.group("grade")).upper()
+        return DerivedValue(grade, unit="grade")
     # text and untyped fields: the quote is the value, optionally narrowed.
     value = span_text.strip()
     if spec.value_pattern:
