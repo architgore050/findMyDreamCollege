@@ -25,7 +25,12 @@ Measured on the reference host (RTX 5080 Laptop, 16 GB):
   ``CUDAExecutionProvider`` and nothing else; a missing CUDA provider, an
   unmeasurable card or free VRAM below the configured floor fails the run with
   ``acquisition_failed:<reason>`` (AGENTS.md invariant 11). An explicit ``cpu``
-  device is rejected by name, not honoured as a "legitimate default".
+  device is rejected by name, not honoured as a "legitimate default". The
+  requested device is not evidence: after the sessions are built, every node's
+  recorded EP assignment is verified (``onnx_sessions`` in ``engine_meta``).
+  Any node assigned outside the CUDA EP fails, except the shape-metadata ops
+  ONNX Runtime itself places on the CPU EP (approved in the CPU-exceptions
+  census and counted in the report).
 
 Defects are handled, not hidden (all recorded per page in ``engine_meta``):
 
@@ -76,6 +81,10 @@ NO_TEXT_LAYER = "no_text_layer"
 CUDA_UNAVAILABLE_NO_PROVIDER = "cuda_unavailable_no_provider"
 CUDA_UNAVAILABLE_VRAM = "cuda_unavailable_vram"
 CUDA_PROBE_FAILED = "cuda_probe_failed"
+#: The built session could not prove where its nodes run (never a silent pass).
+CUDA_SESSION_UNVERIFIABLE = "cuda_session_unverifiable"
+#: A node was assigned to a non-CUDA execution provider (invariant 11).
+CUDA_SESSION_CPU_NODES = "cuda_session_cpu_nodes"
 #: D18 abort reason, raised as ``acquisition_failed:<code>``.
 ACQUISITION_BUDGET_EXCEEDED = "acquisition_budget_exceeded"
 #: Runner install pinned here and in infra/ocr/requirements.txt; the message
@@ -106,6 +115,36 @@ _DEVICES = {"cuda"}
 #: Execution providers a model session may be built with. The CPU provider is
 #: deliberately absent: ONNX Runtime's CPU EP is a fallback, not a compute plan.
 CUDA_PROVIDER = "CUDAExecutionProvider"
+#: ONNX Runtime session config key: record which EP every subgraph/node was
+#: assigned to, so the post-build check can report the assignment.
+RECORD_EP_GRAPH_ASSIGNMENT = "session.record_ep_graph_assignment_info"
+#: The implicit default provider ONNX Runtime always registers; it is not in
+#: the requested provider list and must carry no compute nodes.
+CPU_PROVIDER = "CPUExecutionProvider"
+#: Op types ONNX Runtime itself places on the CPU EP for shape massaging
+#: (metadata arithmetic over int64 shape tensors, not model compute). This is
+#: the approved invariant-11 exception recorded in
+#: ``docs/product-development-cycle/decisions/cpu-exceptions.md``; anything
+#: else assigned to the CPU EP fails the session. Deliberately excludes real
+#: compute/arithmetic ops (Conv, MatMul, Mul, Add, …) so a compute node cannot
+#: hide behind this list.
+SHAPE_METADATA_OPS = frozenset(
+    {
+        "Cast",
+        "Concat",
+        "ConstantOfShape",
+        "Gather",
+        "Range",
+        "ReduceProd",
+        "Reshape",
+        "Shape",
+        "Slice",
+        "Squeeze",
+        "Unsqueeze",
+    }
+)
+#: The runner components that own an ONNX Runtime session, in report order.
+_SESSION_COMPONENTS = (("det", "text_det"), ("rec", "text_rec"), ("cls", "text_cls"))
 _NVIDIA_SMI = (
     "nvidia-smi",
     "--query-gpu=memory.free",
@@ -354,6 +393,9 @@ class RapidOCRBackend:
         self._vram_probe = vram_probe if vram_probe is not None else vram_free_gib
         self.device: str = settings.device.split(":", 1)[0]
         self.device_reason: str | None = None
+        #: Per-session provider/assignment evidence from the built runner. The
+        #: requested device is not evidence; this is (empty for injected fakes).
+        self.onnx_sessions: list[dict[str, Any]] = []
 
     # ------------------------------------------------------------- device
 
@@ -443,6 +485,7 @@ class RapidOCRBackend:
             ) from exc
         factory = self._runner_factory or build_rapidocr_runner
         self._built_runner = factory(self.settings, self.device, models)
+        self.onnx_sessions = list(getattr(self._built_runner, "_fmd_onnx_sessions", []))
         return self._built_runner
 
     # ------------------------------------------------------------- extract
@@ -671,7 +714,9 @@ def build_rapidocr_runner(settings: RapidOCRSettings, device: str, models: dict[
     ``CPUExecutionProvider`` (and quietly runs there when CUDA is missing), so
     session construction is wrapped by :func:`_cuda_only_sessions`. Sessions are
     built eagerly here, inside that scope, so the CUDA-only provider list is
-    what they get.
+    what they get. After construction every session is verified by
+    :func:`verify_cuda_sessions`: the actual provider assignment is recorded on
+    the runner (``_fmd_onnx_sessions``) and any non-CUDA node is a hard failure.
     """
     device = _require_cuda_device(device)
     from rapidocr import RapidOCR
@@ -695,6 +740,7 @@ def build_rapidocr_runner(settings: RapidOCRSettings, device: str, models: dict[
         runner._load_rec_model()
         if getattr(runner, "use_cls", False):
             runner._load_cls_model()
+    runner._fmd_onnx_sessions = verify_cuda_sessions(runner)
     return runner
 
 
@@ -706,6 +752,13 @@ def cuda_only_providers(
     ``CPUExecutionProvider`` is never returned: it is the implicit fallback
     invariant 11 forbids. When CUDA is unavailable this raises instead of
     letting ONNX Runtime quietly run the graphs on the CPU.
+
+    ``device_id`` 0 is ONNX Runtime's CUDA default and carries no information,
+    but its presence makes ONNX Runtime 1.32 probe for a *plugin* EP device
+    before creating the classic CUDA provider and log a benign
+    ``No registered plugin EP device found for 'CUDAExecutionProvider'``
+    warning. Dropping the redundant default keeps the log honest; a non-zero
+    device id is kept because it selects the GPU.
     """
     if CUDA_PROVIDER not in available:
         raise AcquisitionFailed(
@@ -713,32 +766,193 @@ def cuda_only_providers(
             f"onnxruntime reports no {CUDA_PROVIDER} (available: {list(available)}); "
             f"install the CUDA build with {INSTALL_COMMAND}",
         )
-    return [(CUDA_PROVIDER, dict(cuda_ep_cfg))]
+    cfg = dict(cuda_ep_cfg)
+    if str(cfg.get("device_id", "")).strip() in {"", "0"}:
+        cfg.pop("device_id", None)
+    return [(CUDA_PROVIDER, cfg)]
+
+
+def cuda_session_report(name: str, session: Any) -> dict[str, Any]:
+    """Verify one ONNX Runtime session's compute is CUDA; report the assignment.
+
+    The registered provider list alone proves nothing: ONNX Runtime always
+    registers the CPU EP as the implicit default. The proof is the recorded
+    node assignment (``session.record_ep_graph_assignment_info``):
+
+    * ``CUDAExecutionProvider`` must be the first registered provider;
+    * every node assigned to a provider other than CUDA must be a shape
+      metadata op (``SHAPE_METADATA_OPS``, the approved invariant-11 exception);
+    * any other non-CUDA assignment (Conv, MatMul, Mul, … or another EP) fails;
+    * a session that recorded nothing is unverifiable, never a pass.
+
+    The approved shape-metadata nodes are counted in the report, so a change in
+    what ONNX Runtime puts on the CPU is visible in ``engine_meta``.
+    """
+    providers = [str(provider) for provider in session.get_providers()]
+    if not providers or providers[0] != CUDA_PROVIDER:
+        raise AcquisitionFailed(
+            f"{ACQUISITION_FAILED_PREFIX}{CUDA_UNAVAILABLE_NO_PROVIDER}",
+            f"{name} ONNX session registered {providers}, with {CUDA_PROVIDER} "
+            "not first; invariant 11 forbids a CPU compute path",
+        )
+    raw_options = getattr(session, "get_provider_options", lambda: {})()
+    provider_options = {
+        str(provider): {str(key): str(value) for key, value in dict(values).items()}
+        for provider, values in dict(raw_options).items()
+    }
+    assignment = getattr(session, "get_provider_graph_assignment_info", None)
+    if assignment is None:
+        raise AcquisitionFailed(
+            f"{ACQUISITION_FAILED_PREFIX}{CUDA_SESSION_UNVERIFIABLE}",
+            f"{name} ONNX session cannot report its EP node assignment; "
+            "CUDA execution cannot be proven",
+        )
+    assigned: dict[str, int] = {}
+    cpu_ops: dict[str, int] = {}
+    cpu_node_names: list[str] = []
+    foreign: dict[str, dict[str, int]] = {}
+    for subgraph in assignment():
+        provider = str(subgraph.ep_name)
+        nodes = list(subgraph.get_nodes())
+        assigned[provider] = assigned.get(provider, 0) + len(nodes)
+        if provider == CUDA_PROVIDER:
+            continue
+        for node in nodes:
+            op_type = str(node.op_type)
+            if provider == CPU_PROVIDER:
+                cpu_ops[op_type] = cpu_ops.get(op_type, 0) + 1
+                cpu_node_names.append(f"{op_type}:{node.name}" if node.name else op_type)
+            else:
+                foreign.setdefault(provider, {})
+                foreign[provider][op_type] = foreign[provider].get(op_type, 0) + 1
+    total = sum(assigned.values())
+    if total == 0:
+        raise AcquisitionFailed(
+            f"{ACQUISITION_FAILED_PREFIX}{CUDA_SESSION_UNVERIFIABLE}",
+            f"{name} ONNX session recorded no node assignment (providers: "
+            f"{providers}); CUDA execution cannot be proven",
+        )
+    if foreign:
+        raise AcquisitionFailed(
+            f"{ACQUISITION_FAILED_PREFIX}{CUDA_SESSION_CPU_NODES}",
+            f"{name} ONNX session assigned nodes to non-CUDA execution "
+            f"providers {foreign}; invariant 11 forbids non-CUDA compute "
+            f"(providers: {providers})",
+        )
+    unapproved = {op: count for op, count in cpu_ops.items() if op not in SHAPE_METADATA_OPS}
+    if unapproved:
+        raise AcquisitionFailed(
+            f"{ACQUISITION_FAILED_PREFIX}{CUDA_SESSION_CPU_NODES}",
+            f"{name} ONNX session assigned {sum(unapproved.values())} of {total} "
+            f"nodes to the CPU EP with unapproved op types {unapproved}; "
+            f"invariant 11 forbids CPU compute (providers: {providers})",
+        )
+    logger.info(
+        "ocr_onnx_session model=%s providers=%s nodes=%s shape_metadata=%s device_id=%s",
+        name,
+        providers,
+        assigned,
+        cpu_ops,
+        provider_options.get(CUDA_PROVIDER, {}).get("device_id", "0"),
+    )
+    return {
+        "model": name,
+        "providers": providers,
+        "provider_options": provider_options,
+        "node_assignment": assigned,
+        "nodes_total": total,
+        # Approved shape-metadata exception: int64 shape tensors only.
+        "shape_metadata_nodes": cpu_ops,
+        "shape_metadata_node_names": cpu_node_names,
+    }
+
+
+def verify_cuda_sessions(runner: Any) -> list[dict[str, Any]]:
+    """Verify every model session of a RapidOCR runner is CUDA-only.
+
+    Runs after the sessions are built (and before any page is converted): a
+    runner with no det/rec session, or with any node assigned outside the CUDA
+    EP (other than the approved shape-metadata exception), is a named
+    ``acquisition_failed`` instead of a quiet CPU run (invariant 11).
+    """
+    reports: list[dict[str, Any]] = []
+    for name, attribute in _SESSION_COMPONENTS:
+        component = getattr(runner, attribute, None)
+        if component is None:
+            continue
+        session = getattr(getattr(component, "session", None), "session", None)
+        if session is None:
+            raise AcquisitionFailed(
+                f"{ACQUISITION_FAILED_PREFIX}{CUDA_SESSION_UNVERIFIABLE}",
+                f"rapidocr {name} component has no ONNX Runtime session to verify",
+            )
+        reports.append(cuda_session_report(name, session))
+    missing = {"det", "rec"} - {report["model"] for report in reports}
+    if missing:
+        raise AcquisitionFailed(
+            f"{ACQUISITION_FAILED_PREFIX}{CUDA_SESSION_UNVERIFIABLE}",
+            f"rapidocr built no ONNX Runtime session for {sorted(missing)}; "
+            "CUDA execution cannot be proven",
+        )
+    return reports
 
 
 @contextlib.contextmanager
 def _cuda_only_sessions() -> Iterator[None]:
-    """Force RapidOCR's ONNX Runtime sessions onto the CUDA EP only.
+    """Force RapidOCR's ONNX Runtime sessions onto a verified CUDA-only plan.
 
-    RapidOCR exposes no provider-list knob, so its ``ProviderConfig`` is
-    overridden for the duration of session construction: the CUDA EP is the
-    sole provider and a missing CUDA EP raises (never the implicit CPU EP).
-    The original method is restored in ``finally``.
+    RapidOCR exposes no provider-list or session-option knob, so for the
+    duration of session construction:
+
+    * ``ProviderConfig.get_ep_list`` returns the CUDA EP only (a missing CUDA
+      EP raises; the implicit CPU EP is never in the list);
+    * every ``SessionOptions`` gets
+      ``session.record_ep_graph_assignment_info=1``, so
+      :func:`verify_cuda_sessions` can prove which nodes are CUDA and which are
+      the approved shape-metadata exception (the blanket
+      ``session.disable_cpu_ep_fallback`` option is not used: ONNX Runtime
+      deliberately puts shape massaging on the CPU EP, so it would reject the
+      pinned model instead of proving compute placement);
+    * ``InferenceSession`` is subclassed with ``enable_fallback=False``: ONNX
+      Runtime's Python wrapper otherwise retries a failed CUDA session on the
+      CPU providers.
+
+    Everything is restored in ``finally``.
     """
+    from rapidocr.inference_engine.onnxruntime import main as ort_main
     from rapidocr.inference_engine.onnxruntime.provider_config import ProviderConfig
 
-    original = ProviderConfig.get_ep_list
+    original_ep_list = ProviderConfig.get_ep_list
+    original_init_sess_opts = ort_main.OrtInferSession._init_sess_opts
+    original_init_sess_opts_descriptor = ort_main.OrtInferSession.__dict__["_init_sess_opts"]
+    original_inference_session = ort_main.InferenceSession
 
     def get_ep_list(self: Any) -> list[tuple[str, dict[str, Any]]]:
         return cuda_only_providers(
             available=list(self.had_providers), cuda_ep_cfg=self.cuda_ep_cfg()
         )
 
+    def init_sess_opts(cfg: Any) -> Any:
+        options = original_init_sess_opts(cfg)
+        options.add_session_config_entry(RECORD_EP_GRAPH_ASSIGNMENT, "1")
+        return options
+
+    class NoFallbackInferenceSession(original_inference_session):
+        """Never retry a failed CUDA session on the CPU providers."""
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            kwargs["enable_fallback"] = False
+            super().__init__(*args, **kwargs)
+
     ProviderConfig.get_ep_list = get_ep_list
+    ort_main.OrtInferSession._init_sess_opts = staticmethod(init_sess_opts)
+    ort_main.InferenceSession = NoFallbackInferenceSession
     try:
         yield
     finally:
-        ProviderConfig.get_ep_list = original
+        ProviderConfig.get_ep_list = original_ep_list
+        ort_main.OrtInferSession._init_sess_opts = original_init_sess_opts_descriptor
+        ort_main.InferenceSession = original_inference_session
 
 
 def _onnx_providers() -> list[str]:
@@ -897,6 +1111,47 @@ def _find_model(model_id: str, root: Path | None, *, allow_bundled: bool) -> Pat
     return None
 
 
+def _execution_summary(sessions: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate verified session reports into one honest execution summary.
+
+    ``registered_providers`` may include ``CPUExecutionProvider``: ONNX Runtime
+    always registers it as the implicit default. ``node_assignment`` is the
+    proof of where compute ran; with a verified runner it is CUDA only, apart
+    from the approved shape-metadata exception counted in
+    ``shape_metadata_nodes``. ``device_actual`` comes from the CUDA provider's
+    configured device id (0 when omitted, which is ONNX Runtime's default),
+    never from the request.
+    """
+    if not sessions:
+        return {
+            "verified": False,
+            "registered_providers": [],
+            "node_assignment": {},
+            "shape_metadata_nodes": {},
+            "device_actual": None,
+        }
+    registered = sorted({provider for report in sessions for provider in report["providers"]})
+    assigned: dict[str, int] = {}
+    shape_metadata: dict[str, int] = {}
+    for report in sessions:
+        for provider, count in report["node_assignment"].items():
+            assigned[provider] = assigned.get(provider, 0) + count
+        for op_type, count in report["shape_metadata_nodes"].items():
+            shape_metadata[op_type] = shape_metadata.get(op_type, 0) + count
+    device_ids = {
+        report["provider_options"].get(CUDA_PROVIDER, {}).get("device_id", "0")
+        for report in sessions
+    }
+    device_actual = f"cuda:{device_ids.pop()}" if len(device_ids) == 1 else "cuda"
+    return {
+        "verified": True,
+        "registered_providers": registered,
+        "node_assignment": assigned,
+        "shape_metadata_nodes": shape_metadata,
+        "device_actual": device_actual,
+    }
+
+
 def _engine_meta(
     backend: RapidOCRBackend,
     models: dict[str, Path],
@@ -926,8 +1181,12 @@ def _engine_meta(
         "model_sha256": backend.settings.model_sha256,
         "lang_rec": backend.settings.lang_rec,
         "granularity": "block",
+        # ``device`` is the REQUESTED device; ``execution`` is what the built
+        # sessions proved (actual providers and per-node assignment).
         "device": backend.device,
         "device_reason": backend.device_reason,
+        "onnx_sessions": backend.onnx_sessions,
+        "execution": _execution_summary(backend.onnx_sessions),
         "min_box_confidence": backend.settings.min_box_confidence,
         "min_box_confidence_devanagari": backend.settings.min_box_confidence_devanagari,
         "dropped_low_confidence_total": dropped_total,
@@ -950,7 +1209,10 @@ def _version(distribution: str) -> str | None:
 __all__ = [
     "ACQUISITION_BUDGET_EXCEEDED",
     "CUDA_PROVIDER",
+    "CPU_PROVIDER",
     "CUDA_PROBE_FAILED",
+    "CUDA_SESSION_CPU_NODES",
+    "CUDA_SESSION_UNVERIFIABLE",
     "CUDA_UNAVAILABLE_NO_PROVIDER",
     "CUDA_UNAVAILABLE_VRAM",
     "ENGINE_NAME",
@@ -959,14 +1221,18 @@ __all__ = [
     "LANG_REC_VALUES",
     "NO_TEXT_LAYER",
     "PREFETCH_COMMAND",
+    "RECORD_EP_GRAPH_ASSIGNMENT",
+    "SHAPE_METADATA_OPS",
     "RapidOCRBackend",
     "RapidOCRSettings",
     "build_rapidocr_runner",
     "conjunct_risk",
     "cuda_only_providers",
+    "cuda_session_report",
     "has_devanagari",
     "is_devanagari_majority",
     "normalise_devanagari_digits",
+    "verify_cuda_sessions",
     "vram_free_gib",
 ]
 

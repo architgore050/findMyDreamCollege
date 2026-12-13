@@ -19,7 +19,8 @@ exceptions. A CPU path that is not listed here is not an exception; it is a bug.
 | 4 | Device telemetry: nvidia-smi VRAM + utilisation | `packages/pipeline/fmd/obs/metrics.py:122-231` (`nvidia_smi_path`, `_smi_query`, `query_gpu_telemetry`, `query_gpu_memory`), `packages/pipeline/fmd/acquire/rapidocr_backend.py:105-108` (`_NVIDIA_SMI`), `:143-161` (`vram_free_gib`) | Reading driver counters through `nvidia-smi` is device telemetry, not compute. | **ROOM FOR IMPROVEMENT:** use NVML bindings directly if subprocess overhead ever matters; the probe must stay a probe (absent tool means a null metric), never a compute path. |
 | 5 | Process metrics (`ps` cpu% / RSS) | `packages/pipeline/fmd/obs/metrics.py:198-221` (`query_process_usage`) | Reading OS process counters is host telemetry, not compute. | None identified. |
 | 6 | DB / JSON / sha256 / file I/O | `packages/pipeline/fmd/store/snapshot_store.py:60-61` (sha256), `:70-79` (object path/write), `:98-118` (read+verify); `packages/pipeline/fmd/orchestrate/logs_manager.py:654-662` and `:798-801` (atomic JSON writes); `packages/pipeline/fmd/db/repositories.py` (psycopg DB access) | hashlib, json, pathlib and psycopg are host I/O; there is no GPU implementation to use. | None identified; keep model tensors out of these paths. |
-| 7 | PDF rasterisation (pypdfium2) | `packages/pipeline/fmd/acquire/rapidocr_backend.py:685-710` (`_render_pdf`), `infra/ocr/server.py:251-275` (`_render_pdf`); also `packages/pipeline/fmd/fetch/dedupe.py:130`, `packages/pipeline/fmd/eval/pdfpage.py:144` | pdfium renders page bitmaps on the host CPU; our stack has no GPU rasteriser, and rendering is not model compute. | **ROOM FOR IMPROVEMENT:** if a GPU-backed renderer is ever adopted, render there and keep the OCR on CUDA; today the CPU raster feeds the CUDA detector. |
+| 7 | PDF rasterisation (pypdfium2) | `packages/pipeline/fmd/acquire/rapidocr_backend.py` (`_render_pdf`), `infra/ocr/server.py:251-275` (`_render_pdf`); also `packages/pipeline/fmd/fetch/dedupe.py:130`, `packages/pipeline/fmd/eval/pdfpage.py:144` | pdfium renders page bitmaps on the host CPU; our stack has no GPU rasteriser, and rendering is not model compute. | **ROOM FOR IMPROVEMENT:** if a GPU-backed renderer is ever adopted, render there and keep the OCR on CUDA; today the CPU raster feeds the CUDA detector. |
+| 8 | ONNX Runtime shape-massaging subgraph | `packages/pipeline/fmd/acquire/rapidocr_backend.py` (`SHAPE_METADATA_OPS`, `cuda_session_report`) | ONNX Runtime deliberately assigns shape related ops (metadata arithmetic over int64 shape tensors) to the CPU EP to improve performance: measured on the pinned rec model, 2 of 346 nodes (`Slice`, `Concat`), with every `Conv`/`MatMul` on CUDA. There is no GPU implementation that avoids the host round-trip for shape values. | **ROOM FOR IMPROVEMENT:** fold the shape subgraph into initializers (ORT `shape_optimizer`) so the session becomes fully CUDA-assigned; until then the nodes are counted per session in `engine_meta` and any op outside `SHAPE_METADATA_OPS` on CPU is a named `cuda_session_cpu_nodes` failure. |
 
 All other pure-Python utility work (parsing, validation, regex, scheduling, CLI)
 is CPU by nature and has no GPU implementation; it is covered by the same
@@ -32,8 +33,13 @@ any of these, and a CPU request is a named failure, never a fallback:
 
 - **Docling** (T1 layout + TableFormer): `packages/pipeline/fmd/acquire/tiers.py:107-150`
   (`docling_device`, `_preflight_cuda`) refuses `cpu` and `auto`.
-- **RapidOCR** (T2, PP-OCR det+rec): `packages/pipeline/fmd/acquire/rapidocr_backend.py:102-108`
-  (`_DEVICES = {"cuda"}`, `CUDAExecutionProvider` only).
+- **RapidOCR** (T2, PP-OCR det+rec): `packages/pipeline/fmd/acquire/rapidocr_backend.py`
+  (`_DEVICES = {"cuda"}`, `CUDAExecutionProvider` only; sessions are built with
+  `enable_fallback=False` and record their EP graph assignment, which is
+  verified after construction). ONNX Runtime still registers its CPU EP
+  implicitly as the default provider; it may carry only the approved
+  shape-metadata nodes (row 8), and any other CPU-assigned node is a named
+  `acquisition_failed:cuda_session_cpu_nodes`.
 - **Embeddings** (bge-m3): `packages/pipeline/fmd/llm/embeddings.py:497-505`
   refuses the `cpu` provider by name.
 - **LLM** (chat/extraction): served by llama.cpp/vLLM on the GPU over HTTP
