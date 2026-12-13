@@ -83,6 +83,7 @@ def render_state(state: GapState) -> str:
         "",
         "BUDGET",
         f"steps_left: {view['steps_left']}",
+        f"seconds_left: {view['seconds_left']}",
         f"queries_left: {view['queries_left']}",
         f"fetches_left: {view['fetches_left']}",
     ]

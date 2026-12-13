@@ -21,6 +21,7 @@ def test_committed_registry_loads_with_bounded_defaults(config_dir: Path) -> Non
     assert config.version == "1"
     assert config.budgets.max_gaps_per_run >= 1
     assert config.budgets.max_steps_per_gap >= 1
+    assert config.budgets.max_seconds_per_gap > 0
     assert config.policy.on_unavailable == "fail"
     assert "abstained" in config.policy.gap_outcomes
 
@@ -36,6 +37,7 @@ def test_missing_file_fails_loudly(tmp_path: Path) -> None:
     [
         "version: '2'\n",
         "version: '1'\nbudgets: {max_steps_per_gap: 0}\n",
+        "version: '1'\nbudgets: {max_seconds_per_gap: 0}\n",
         "version: '1'\npolicy: {on_unavailable: maybe}\n",
     ],
 )
@@ -49,13 +51,14 @@ def test_policy_values_are_read_not_defaulted(tmp_path: Path) -> None:
     _write(
         tmp_path,
         "version: '1'\n"
-        "budgets: {max_gaps_per_run: 3, max_steps_per_gap: 2}\n"
+        "budgets: {max_gaps_per_run: 3, max_steps_per_gap: 2, max_seconds_per_gap: 12.5}\n"
         "policy: {on_unavailable: skip, skip_reason_codes: [not_requested]}\n",
     )
     config = load_gapfill_config(tmp_path)
 
     assert config.budgets.max_gaps_per_run == 3
     assert config.budgets.max_steps_per_gap == 2
+    assert config.budgets.max_seconds_per_gap == 12.5
     assert config.policy.on_unavailable == "skip"
     assert config.policy.skip_reason_codes == ["not_requested"]
 

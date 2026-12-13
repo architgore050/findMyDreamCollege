@@ -373,11 +373,15 @@ def load_pipeline_config(config_dir: str | Path | None = None) -> PipelineConfig
     server_script = raw_server.get("script")
     if server_script is not None and not isinstance(server_script, str):
         raise PipelineConfigError("server_control.script must be a string or null")
+    keep_after_chain = raw_server.get("keep_after_chain", False)
+    if not isinstance(keep_after_chain, bool):
+        raise PipelineConfigError("server_control.keep_after_chain must be a boolean")
     server_control = {
         "script": server_script,
         "stop_timeout_s": _positive_number(
             raw_server.get("stop_timeout_s", 60), "server_control.stop_timeout_s"
         ),
+        "keep_after_chain": keep_after_chain,
     }
 
     return PipelineConfig(

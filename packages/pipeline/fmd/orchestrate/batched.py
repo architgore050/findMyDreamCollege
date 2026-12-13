@@ -238,7 +238,7 @@ class BatchedRunner:
         batch_pages: int = 100,
         device: str = "cuda",
         keep_server: bool = False,
-        poll_timeout_s: float = 600,
+        poll_timeout_s: float = 180,
         server_script: str | Path | None = None,
         tool_version: str = DEFAULT_TOOL_VERSION,
         from_cache: bool = False,

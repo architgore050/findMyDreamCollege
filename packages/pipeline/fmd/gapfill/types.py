@@ -190,6 +190,10 @@ class GapState:
     field_label: str | None = None
     field_description: str | None = None
     query_anchor: str | None = None
+    #: Wall-clock budget and the time already spent, refreshed by the agent
+    #: before every planner call so the planner sees an honest remainder.
+    max_seconds: float = 0.0
+    elapsed_s: float = 0.0
     queries: list[str] = field(default_factory=list)
     search_results: list[str] = field(default_factory=list)
     visits: list[Visit] = field(default_factory=list)
@@ -249,6 +253,7 @@ class GapState:
             "last_status": self.last_status,
             "last_page_slice": self.last_text,
             "steps_left": self.steps_left,
+            "seconds_left": max(0.0, round(self.max_seconds - self.elapsed_s, 1)),
             "queries_left": max(0, self.max_queries - self.queries_used),
             "fetches_left": max(0, self.max_fetches - self.fetches_used),
         }
@@ -297,6 +302,8 @@ class GapResult:
     reextract: ReextractionRequest | None = None
     request_id: int | None = None
     frontier_refs: list[str] = field(default_factory=list)
+    #: Wall time the agent spent on this gap (the time budget's audit trail).
+    seconds_used: float = 0.0
 
     @property
     def steps_used(self) -> int:
@@ -313,6 +320,7 @@ class GapResult:
             "frontier_refs": list(self.frontier_refs),
             "reextract": self.reextract.as_dict() if self.reextract else None,
             "request_id": self.request_id,
+            "seconds_used": round(self.seconds_used, 3),
         }
 
 

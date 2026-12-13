@@ -738,20 +738,20 @@ def _plan_with_server_script(config_dir: Path, script: str, **kwargs: Any):
     )
 
 
-def test_e2e_plan_stops_server_by_default(config_dir: Path):
-    """e2e includes the server-managed extract stage; keep_server=false ⇒ stop."""
+def test_e2e_plan_keeps_server_for_llm_stages_and_stops_it_at_the_end(config_dir: Path):
+    """extract keeps the server for gapfill/verify; the chain stops it once."""
     plan = _plan(config_dir, chain="e2e", limit=5)
     extract = next(s for s in plan.stages if s.id == "extract")
-    assert "--keep-server" not in extract.argv  # dropped by default
+    assert "--keep-server" in extract.argv
     assert plan.stop_server is True
     assert plan.server_script == "scripts/serve_local.sh"
 
 
-def test_keep_server_true_plan_does_not_stop_server(config_dir: Path):
-    """A stage with keep_server=true keeps the token and skips teardown."""
+def test_keep_after_chain_true_plan_does_not_stop_server(config_dir: Path):
+    """An explicit keep_after_chain is the only way to leave the server up."""
     path = config_dir / "pipeline.yaml"
     text = path.read_text(encoding="utf-8")
-    text = text.replace("    keep_server: false", "    keep_server: true", 1)
+    text = text.replace("  keep_after_chain: false", "  keep_after_chain: true", 1)
     path.write_text(text, encoding="utf-8")
     plan = _plan(config_dir, chain="e2e", limit=5)
     extract = next(s for s in plan.stages if s.id == "extract")

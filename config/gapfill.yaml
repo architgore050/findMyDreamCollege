@@ -13,8 +13,15 @@ version: "1"
 budgets:
   # Hard cap per run; --limit can only lower it.
   max_gaps_per_run: 25
-  # Planner decisions per gap: search/fetch/candidate/stop all count.
-  max_steps_per_gap: 8
+  # Planner decisions per gap: search/fetch/candidate/stop all count. The
+  # productive actions are already bounded (4 queries + 5 fetches + 3 appends +
+  # 1 re-extract = 13), so 40 leaves ~3x for refused actions and retries.
+  max_steps_per_gap: 40
+  # Wall-clock budget per gap, checked before every planner call. Measured
+  # 31.5 s/gap at 8 steps (~4 s/step); 40 steps is ~160 s, so 300 s covers
+  # slow fetches without letting one gap hold the stage. The stage's per-item
+  # timeout (pipeline.yaml) is sized above this.
+  max_seconds_per_gap: 300
   max_queries_per_gap: 4
   max_fetches_per_gap: 5
   # Cheap observations per gap: a repeated query/URL is recorded in the

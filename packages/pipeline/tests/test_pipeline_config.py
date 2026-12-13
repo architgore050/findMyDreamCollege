@@ -59,8 +59,8 @@ def test_stage_timeout_scales_with_the_queue_and_keeps_a_watchdog(pipeline_confi
     assert acquire.timeout_max_s is not None
     # Bounded queue: base + per-item * limit, growing with the limit.
     assert acquire.timeout_for(1) == acquire.timeout_s + acquire.timeout_per_item_s
-    assert acquire.timeout_for(140) == (acquire.timeout_s + acquire.timeout_per_item_s * 140)
-    assert acquire.timeout_for(140) > acquire.timeout_for(1)
+    assert acquire.timeout_for(10) == (acquire.timeout_s + acquire.timeout_per_item_s * 10)
+    assert acquire.timeout_for(10) > acquire.timeout_for(1)
     # A queue so large the scale would explode is clamped by the watchdog...
     assert acquire.timeout_for(10_000_000) == acquire.timeout_max_s
     # ...and an unbounded run has no size to scale from: the watchdog bounds it.
@@ -77,8 +77,8 @@ def test_registry_rejects_a_watchdog_below_the_base_timeout(config_dir: Path):
     text = path.read_text(encoding="utf-8")
     path.write_text(
         text.replace(
-            "  acquire:\n    argv:",
-            "  acquire:\n    timeout_max_s: 10\n    argv:",
+            "    supports_limit: true\n    timeout_s: 3600\n",
+            "    supports_limit: true\n    timeout_max_s: 10\n    timeout_s: 3600\n",
             1,
         ),
         encoding="utf-8",
@@ -91,7 +91,7 @@ def test_timeout_scale_is_config_driven(config_dir: Path):
     path = config_dir / "pipeline.yaml"
     text = path.read_text(encoding="utf-8")
     path.write_text(
-        text.replace("timeout_per_item_s: 300", "timeout_per_item_s: 7", 1),
+        text.replace("timeout_per_item_s: 1800", "timeout_per_item_s: 7", 1),
         encoding="utf-8",
     )
     config = load_pipeline_config(config_dir)
@@ -131,37 +131,34 @@ def test_render_argv_limit_override_and_placeholders(pipeline_config):
         render_argv(pipeline_config.stage("coverage"), limit=5)
 
 
-def test_extract_keep_server_defaults_false_and_drops_token(pipeline_config):
-    """Default keep_server=false drops the template's --keep-server token."""
+def test_extract_keeps_server_for_the_llm_stages_after_it(pipeline_config):
+    """The chain keeps the server through gapfill/verify; teardown stops it."""
     extract = pipeline_config.stage("extract")
-    assert extract.keep_server is False
-    argv = render_argv(extract, limit=5)
-    assert "--keep-server" not in argv
+    assert extract.keep_server is True
+    assert "--keep-server" in render_argv(extract, limit=5)
     # ...and no dangling --limit when no limit applies.
     assert "--limit" not in render_argv(extract)
-    # The token is still in the template, so keep_server=true re-emits it.
-    kept = pipeline_config.stage("extract")
-    assert "--keep-server" in kept.argv_template
 
 
-def test_render_argv_keeps_server_when_stage_keep_server_true(pipeline_config):
-    """A stage with keep_server=true keeps the --keep-server token."""
+def test_render_argv_drops_server_when_stage_keep_server_false(pipeline_config):
+    """A stage with keep_server=false drops the --keep-server token."""
     extract = pipeline_config.stage("extract")
-    kept = StageSpec(
+    dropped = StageSpec(
         id=extract.id,
         argv_template=extract.argv_template,
         supports_limit=extract.supports_limit,
         timeout_s=extract.timeout_s,
         categories=extract.categories,
         count_key=extract.count_key,
-        keep_server=True,
+        keep_server=False,
     )
-    assert "--keep-server" in render_argv(kept, limit=5)
+    assert "--keep-server" not in render_argv(dropped, limit=5)
 
 
 def test_server_control_block_is_parsed(pipeline_config):
     assert pipeline_config.server_control["script"] == "scripts/serve_local.sh"
     assert pipeline_config.server_control["stop_timeout_s"] == 60
+    assert pipeline_config.server_control["keep_after_chain"] is False
 
 
 def test_server_control_script_null_is_allowed(config_dir: Path):
@@ -185,6 +182,10 @@ def test_env_sanitization_keeps_operational_names_only(pipeline_config):
         "FMD_CONTACT_EMAIL": "analyst@example.invalid",
         "FMD_TOKENIZER_MODEL": "/models/gemma-4-26b-a4b-Q4_K_M.gguf",
         "FMD_LLAMA_CPP_LIB": "/opt/llama.cpp/libllama.so",
+        # Deployment settings a stage reads: paths, endpoints and modes.
+        "FMD_MODEL_DIR": "/models",
+        "FMD_T2_URL": "http://localhost:8110",
+        "FMD_OFFLINE": "1",
         "OPENAI_API_KEY": "sk-secret",
         "ANTHROPIC_API_KEY": "sk-secret",
         "GEMINI_API_KEY": "secret",
@@ -219,6 +220,10 @@ def test_env_sanitization_keeps_operational_names_only(pipeline_config):
     # reads it; both are pipeline allowlist entries, never dropped silently.
     assert child["FMD_TOKENIZER_MODEL"] == parent["FMD_TOKENIZER_MODEL"]
     assert child["FMD_LLAMA_CPP_LIB"] == parent["FMD_LLAMA_CPP_LIB"]
+    # The operator's deployment settings reach the stage by name.
+    assert child["FMD_MODEL_DIR"] == "/models"
+    assert child["FMD_T2_URL"] == "http://localhost:8110"
+    assert child["FMD_OFFLINE"] == "1"
     assert child["PYTHONUNBUFFERED"] == "1"
     for secret_name in (
         "OPENAI_API_KEY",

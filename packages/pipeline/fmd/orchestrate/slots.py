@@ -184,7 +184,7 @@ class SlotServer:
 
     controller: Any
     policy: SlotPolicy
-    poll_timeout_s: float = 600.0
+    poll_timeout_s: float = 180.0
     env: MutableMapping[str, str] = field(default_factory=lambda: os.environ)
     #: The slots the server is believed to be serving now. The phase manager
     #: restarts the server at the ambient configuration before extraction, so
