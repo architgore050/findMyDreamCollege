@@ -410,14 +410,11 @@ class DocumentPlanner:
                     self.thresholds.programme_evidence,
                     # Same wide window as the relevance gate: a real document
                     # often names the programme past the cover sample. Phase A
-                    # has no text yet; the URL and anchor are all the evidence
-                    # there is, and a syllabus URL naming MLT must not be gated
-                    # out before acquisition.
-                    document_text=(
-                        relevance_sample
-                        if relevance_sample is not None
-                        else f"{url} {anchor_text or ''}"
-                    ),
+                    # has no text yet, and a Phase B document can have an empty
+                    # sample (a scanned page with no OCR text); in both cases
+                    # the URL and anchor are all the evidence there is, and a
+                    # syllabus URL naming MLT must not be gated out.
+                    document_text=relevance_sample or f"{url} {anchor_text or ''}",
                 )
                 signals.update(verdict.signals)
                 if not verdict.has_mlt:
