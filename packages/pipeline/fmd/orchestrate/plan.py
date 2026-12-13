@@ -888,6 +888,7 @@ def build_planning_pass(
         ClaimsRepo,
         DocumentsRepo,
         EntitiesRepo,
+        InstitutionDomainsRepo,
         ProgrammesRepo,
         SnapshotsRepo,
     )
@@ -911,6 +912,7 @@ def build_planning_pass(
         planner = DocumentPlanner(
             entities=entities,
             aliases=aliases,
+            institution_domains=InstitutionDomainsRepo(database) if database is not None else None,
             er_config=getattr(registry, "er", None),
             plan_config=getattr(registry, "plan", None),
             programme_evidence=evidence,

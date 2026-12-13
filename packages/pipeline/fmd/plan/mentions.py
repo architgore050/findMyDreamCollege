@@ -7,8 +7,9 @@ finds *candidate strings*, never entity ids. It is deliberately conservative:
 * a plain-text line is a candidate only when it contains one of the generic
   institution markers the ER lexicon already publishes (``config/er.yaml``),
   so no institution or state vocabulary is hardcoded here;
-* a line with an implausible shape (too short, too long, too many words) is
-  dropped rather than truncated, because a truncated name is a wrong mention.
+* a line with an implausible shape (too short, too long, too many words, a
+  sentence rather than a name) is dropped rather than truncated, because a
+  truncated name is a wrong mention.
 
 Only the text window the caller supplies is read (the planner bounds it): entity
 linking needs the identity lines, not the whole PDF, but an institution named
@@ -26,6 +27,12 @@ _TAG = re.compile(r"<[^>]+>")
 _HEADING = re.compile(r"<(title|h1|h2|h3)\b[^>]*>(.*?)</\1>", re.IGNORECASE | re.DOTALL)
 _SPACE = re.compile(r"\s+")
 _PUNCT = " \t,;:|-–—·"
+# A leading list/section number ("1.", "2)", "(3)") is not part of a name.
+_ENUMERATION = re.compile(r"^\s*(?:\(?\d{1,3}[.)]|[-•*])\s+")
+# A name does not end like a sentence and does not contain one sentence after
+# another ("... status. The Internal ...").
+_SENTENCE_END = re.compile(r"[.;:!?]\s*$")
+_SENTENCE_BREAK = re.compile(r"(?:[a-z]{3}|\d)[.!?]\s+\S")
 
 DEFAULT_MAX_MENTIONS = 8
 MAX_MENTION_WORDS = 14
@@ -35,21 +42,58 @@ MAX_MENTION_CHARS = 160
 def _clean(value: str) -> str:
     text = _TAG.sub(" ", value)
     text = text.replace("&amp;", "&").replace("&nbsp;", " ").replace("&#39;", "'")
-    return _SPACE.sub(" ", text).strip(_PUNCT)
+    text = _SPACE.sub(" ", text).strip(_PUNCT)
+    return _ENUMERATION.sub("", text, count=1)
 
 
 def _markers(lexicon: Lexicon) -> tuple[str, ...]:
     return tuple(phrase.lower() for phrase in lexicon.legal_phrases if phrase.strip())
 
 
-def _plausible(text: str, markers: tuple[str, ...]) -> bool:
+def _contains_marker(lowered: str, markers: tuple[str, ...]) -> bool:
+    """A marker matches as a whole phrase, never inside a longer word.
+
+    "Affiliated Colleges" is not the "college" marker: the plural word is a
+    sentence about colleges, not an institution name.
+    """
+    return any(re.search(rf"(?<!\w){re.escape(marker)}(?!\w)", lowered) for marker in markers)
+
+
+def _name_shaped(words: list[str], lexicon: Lexicon) -> bool:
+    """The line is name-shaped: at most one lowercase non-connector word.
+
+    A capitalised word (or an uncased script / acronym / number) is name-like;
+    connectors such as "of" and "and" are expected inside names. Lowercase
+    words like "concerned", "offered", "will", "be" or "held" mark prose, so a
+    line with more than one of them is a sentence, not a name. One is
+    tolerated for parenthetical boilerplate ("(Deemed to be University)").
+    """
+    connectors = lexicon.stopwords | {"&"}
+    cased = [word for word in words if any(char.isalpha() for char in word)]
+    if not cased:
+        return False
+    shaped = sum(
+        1
+        for word in cased
+        if word.strip(".,;:()[]'\"-–—").casefold() in connectors or not word.islower()
+    )
+    return len(cased) - shaped <= 1 and shaped * 2 >= len(cased)
+
+
+def _plausible(text: str, markers: tuple[str, ...], lexicon: Lexicon) -> bool:
     if not text or len(text) > MAX_MENTION_CHARS:
         return False
     words = text.split()
     if not 2 <= len(words) <= MAX_MENTION_WORDS:
         return False
-    lowered = text.lower()
-    return any(marker in lowered for marker in markers)
+    if text[0].islower():
+        # A line that begins like a sentence is one.
+        return False
+    if _SENTENCE_END.search(text) or _SENTENCE_BREAK.search(text):
+        return False
+    if not _contains_marker(text.lower(), markers):
+        return False
+    return _name_shaped(words, lexicon)
 
 
 def _lines(text: str | None) -> list[str]:
@@ -92,7 +136,7 @@ def collect_mentions(
     seen: set[str] = set()
     mentions: list[str] = []
     for candidate in candidates:
-        if not _plausible(candidate, markers):
+        if not _plausible(candidate, markers, lex):
             continue
         key = key_of(candidate)
         if key in seen:

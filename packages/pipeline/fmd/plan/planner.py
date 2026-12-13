@@ -15,6 +15,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -259,10 +260,10 @@ class DocumentPlanner:
         *,
         entities: Any | None = None,
         aliases: Any | None = None,
+        institution_domains: Any | None = None,
         er_config: ERConfig | None = None,
         rules: PlanRules = DEFAULT_RULES,
         router: Any | None = None,
-        candidate_limit: int = 500,
         max_mentions: int = 8,
         use_embeddings: bool = False,
         candidates_provider: Callable[[], Sequence[EntityCandidate]] | None = None,
@@ -271,11 +272,15 @@ class DocumentPlanner:
     ) -> None:
         self.entities = entities
         self.aliases = aliases
+        #: Optional domain -> entity hint (institution_domains). When present, a
+        #: document hosted on a known institution domain carries that
+        #: institution's state/city as ER context; when absent, no context is
+        #: invented (a mention with unknown state keeps state=None).
+        self.institution_domains = institution_domains
         self.rules = rules
         self.plan_config = plan_config
         self.thresholds = PhaseThresholds.from_config(plan_config, rules)
         self.router = router
-        self.candidate_limit = candidate_limit
         self.max_mentions = max_mentions
         self.candidates_provider = candidates_provider
         #: Institution-level programme evidence (DB-backed runs supply it; a
@@ -387,7 +392,6 @@ class DocumentPlanner:
                     signals=signals,
                 )
 
-        candidates = self._candidate_universe()
         candidate_plans: list[EntityCandidatePlan] = []
         entity_id: int | None = None
         entity_score = 0.0
@@ -400,7 +404,6 @@ class DocumentPlanner:
         else:
             entity_id, entity_score, candidate_plans, entity_reason = self._resolve_entity(
                 document,
-                candidates,
                 text_sample=mention_sample if resolved_phase == "b" else None,
                 anchor_text=anchor_text,
                 max_mentions=self.thresholds.max_headings
@@ -715,35 +718,51 @@ class DocumentPlanner:
         return family, "heuristic" if family else "none", score, signals, reason
 
     def _candidate_universe(self) -> list[EntityCandidate]:
+        """Every institution entity, never a truncated prefix.
+
+        ER's own blocking decides which candidates a mention can pair with, so
+        the universe must be complete: the old fixed ``LIMIT 500`` silently
+        dropped every institution past the 500th id and a verbatim letterhead
+        could not resolve. The table is bounded by the institution inventory
+        (1-2k rows in v1); the mention count is bounded by the planner.
+        """
         if self.candidates_provider is not None:
             return list(self.candidates_provider())
         if self.entities is None or not hasattr(self.entities, "list"):
             return []
-        try:
-            rows = self.entities.list(kind="institution", limit=self.candidate_limit)
-        except TypeError:  # a minimal repo without the keyword-only shape
-            rows = self.entities.list("institution", self.candidate_limit)
+        rows = self.entities.list(kind="institution", limit=None, include_merged=False)
+        if not rows:
+            return []
+        alias_index = self._alias_index()
         candidates: list[EntityCandidate] = []
         for row in rows:
             if getattr(row, "merged_into_entity_id", None) is not None:
                 continue
+            entity_id = getattr(row, "id", None)
             candidates.append(
                 EntityCandidate(
-                    entity_id=getattr(row, "id", None),
+                    entity_id=entity_id,
                     canonical_name=row.canonical_name,
                     state=getattr(row, "state", None),
                     city=getattr(row, "city", None),
-                    aliases=self._aliases(getattr(row, "id", None)),
+                    aliases=alias_index.get(entity_id, []),
                 )
             )
         return candidates
 
-    def _aliases(self, entity_id: int | None) -> list[Alias]:
-        if entity_id is None or self.aliases is None:
-            return []
-        aliases: list[Alias] = []
-        for row in self.aliases.list_for_entity(entity_id):
-            aliases.append(
+    def _alias_index(self) -> dict[int, list[Alias]]:
+        """All live aliases grouped by entity, in one read.
+
+        The candidate universe is the whole institution table, so a per-entity
+        query would be one round trip per candidate for every document. The
+        alias table is small (thousands of rows) and this is the same
+        non-rejected set ``list_for_entity`` exposes.
+        """
+        if self.aliases is None:
+            return {}
+        index: dict[int, list[Alias]] = {}
+        for row in self.aliases.list_all():
+            index.setdefault(int(row.entity_id), []).append(
                 Alias(
                     alias=row.alias,
                     alias_type=row.alias_type,
@@ -751,12 +770,32 @@ class DocumentPlanner:
                     source_id=getattr(row, "source_id", None),
                 )
             )
-        return aliases
+        return index
+
+    def _mention_context(self, document: Any) -> tuple[str | None, str | None, str | None]:
+        """(source_id, state, city) already known about this document.
+
+        Only facts the pipeline holds are returned: the document's source id,
+        and - when the URL host is a known institution domain - that entity's
+        state/city. Nothing is guessed from the name or the text.
+        """
+        source_id = getattr(document, "source_id", None)
+        state = city = None
+        if self.institution_domains is not None:
+            host = getattr(document, "domain", None)
+            if not host:
+                host = urlsplit(str(getattr(document, "url", "") or "")).hostname
+            entity_id = self.institution_domains.entity_for_host(str(host)) if host else None
+            if entity_id is not None and self.entities is not None:
+                entity = self.entities.get(int(entity_id))
+                if entity is not None:
+                    state = getattr(entity, "state", None)
+                    city = getattr(entity, "city", None)
+        return source_id, state, city
 
     def _resolve_entity(
         self,
         document: Any,
-        candidates: Sequence[EntityCandidate],
         *,
         text_sample: str | None,
         anchor_text: str | None,
@@ -772,11 +811,22 @@ class DocumentPlanner:
         )
         if not mentions:
             return None, 0.0, [], "entity_undetected"
+        candidates = self._candidate_universe()
         if not candidates:
             return None, 0.0, [], "entity_unresolved"
 
+        source_id, state, city = self._mention_context(document)
         resolutions = resolve(
-            [Mention(text=name, doc_id=_doc_id(document)) for name in mentions],
+            [
+                Mention(
+                    text=name,
+                    doc_id=_doc_id(document),
+                    source_id=source_id,
+                    state=state,
+                    city=city,
+                )
+                for name in mentions
+            ],
             candidates,
             config=self.er_config,
             router=self.router,
