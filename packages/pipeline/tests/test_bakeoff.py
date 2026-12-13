@@ -61,6 +61,7 @@ CONTENT = {
     },
 }
 
+
 class FakeProvider:
     kind = "replay"
     supports_guided_json = False
@@ -181,9 +182,7 @@ def _ground_truth(
     return path
 
 
-def _run(
-    tmp_path: Path, *, eligible_value: int = 120, fail: bool = False
-) -> Any:
+def _run(tmp_path: Path, *, eligible_value: int = 120, fail: bool = False) -> Any:
     ground_truth = _ground_truth(tmp_path, eligible_value=eligible_value)
     candidate = bakeoff.Candidate(
         name="fake-9b",
@@ -306,6 +305,7 @@ def test_models_config_defaults_and_every_profile_is_env_overridable() -> None:
         "verify",
         "programme_equivalence",
         "verdict_live",
+        "gapfill",
         "embed",
     }
     # `hard_pdf` is the hosted fallback: provider `api` plus the shared

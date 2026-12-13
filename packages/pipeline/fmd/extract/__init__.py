@@ -30,6 +30,7 @@ from fmd.extract.pdf import (
 )
 from fmd.extract.pipeline import (
     ExtractError,
+    ExtractFocus,
     ExtractPipeline,
     ExtractResult,
     ExtractTarget,
@@ -54,6 +55,7 @@ __all__ = [
     "Band",
     "Bands",
     "ExtractError",
+    "ExtractFocus",
     "ExtractPipeline",
     "ExtractResult",
     "ExtractTarget",

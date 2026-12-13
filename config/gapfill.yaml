@@ -1,0 +1,45 @@
+# Gap-fill stage registry (docs 22). Data only: budgets, outcome filters,
+# unavailable-backend policy. No applicant data, no institution values.
+#
+# A gap is an UNKNOWN field outcome from the latest extraction of a snapshot.
+# For each gap (bounded) the agent gets a strict step budget to search/fetch the
+# institution's own pages and then either:
+#   - queue a discovered candidate URL on the crawl frontier, or
+#   - emit a targeted re-extraction request for a document we already hold.
+# It never writes a claim value; the normal extract -> validate -> claim path
+# does that, with a verbatim span.
+version: "1"
+
+budgets:
+  # Hard cap per run; --limit can only lower it.
+  max_gaps_per_run: 25
+  # Planner decisions per gap: search/fetch/candidate/stop all count.
+  max_steps_per_gap: 8
+  max_queries_per_gap: 4
+  max_fetches_per_gap: 5
+  # Bounded text kept in the planner prompt and the per-gap artifact.
+  max_text_chars: 12000
+  max_frontier_appends_per_gap: 3
+  max_reextract_requests_per_gap: 1
+  # Latest extractions scanned to find gaps (newest first), so a huge DB is
+  # never scanned whole for one bounded run.
+  max_extractions_scanned: 2000
+
+policy:
+  # fail: the run exits non-zero when the model/search backend is unavailable
+  #       (default: no silent degradation, AGENTS.md invariant 11).
+  # skip: record the reason per gap and continue with the next gap.
+  on_unavailable: fail
+  # Outcome kinds that count as an UNKNOWN field worth chasing.
+  gap_outcomes: [abstained, unresolved]
+  # Abstain reason codes that are not a source gap. Empty chases every reason.
+  skip_reason_codes: []
+  # Only fetch/search the institution's own registrable domain.
+  same_registrable_domain: true
+  # Recorded in the artifact for audit; the fetch ladder owns tier order and
+  # only escalates to the browser tier when a page blocks.
+  allow_browser_tier: true
+  search_source_id: searxng
+  planner_purpose: gapfill
+  # Frontier priority of a discovered candidate URL (higher = sooner).
+  frontier_priority: 10

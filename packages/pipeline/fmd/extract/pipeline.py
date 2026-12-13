@@ -88,6 +88,40 @@ class ExtractTarget:
     document_kind: str | None = None
 
 
+@dataclass(frozen=True)
+class ExtractFocus:
+    """A targeted re-extraction request emitted by the gap-fill stage.
+
+    It carries a question and a page/section hint, never a value. The prompt
+    gets it as metadata (not quotable text), the normal schema/validation path
+    runs unchanged, and the resulting claims carry verbatim spans from the
+    document itself.
+    """
+
+    field: str
+    question: str
+    hint: str | None = None
+    predicate: str | None = None
+    gap_id: str | None = None
+
+    def as_structure(self) -> dict[str, Any]:
+        return {
+            "gap_id": self.gap_id,
+            "field": self.field,
+            "predicate": self.predicate,
+            "question": self.question,
+            "hint": self.hint,
+        }
+
+    def metadata(self) -> str:
+        hint = f" Page/section hint: {self.hint}." if self.hint else ""
+        return (
+            f"Field to re-check: {self.field}. Question: {self.question}.{hint} "
+            "Answer only with a verbatim quote from the document text; abstain "
+            "with a reason when the document does not contain it."
+        )
+
+
 def resume_model_for(router: Any, policy: TierPolicy) -> str | None:
     """The one model every extracting tier resolves to, or ``None``.
 
@@ -242,12 +276,15 @@ class ExtractPipeline:
 
     # ------------------------------------------------------------------ public API
 
-    def run(self, target: ExtractTarget) -> ExtractResult:
+    def run(self, target: ExtractTarget, focus: ExtractFocus | None = None) -> ExtractResult:
         snapshot = self.snapshots.get(target.snapshot_id)
         if snapshot is None:
             raise ExtractError(f"snapshot {target.snapshot_id} does not exist")
         prompt = load_prompt(target.family)
-        already = self._already_extracted(snapshot.id, prompt.ref)
+        # A focused re-extraction is deliberately not resumed: the whole point
+        # is a new look at the same snapshot with a narrower question. It still
+        # goes through the same prompt/schema/validation/claim path below.
+        already = False if focus is not None else self._already_extracted(snapshot.id, prompt.ref)
         resume = self._chunk_resume(snapshot.id, prompt.ref) if already else None
         if already and (resume is None or not resume.has_failures):
             logger.info(
@@ -321,7 +358,10 @@ class ExtractPipeline:
         # loaded it is measured instead of trusted to the static headroom: the
         # placement prompt alone is ~2.7k tokens, more than the 2048 default.
         prompt_overhead = _prompt_overhead_tokens(
-            prompt.text, counter, document_sections=_document_sections_metadata(doc)
+            prompt.text,
+            counter,
+            document_sections=_document_sections_metadata(doc),
+            focus=focus.metadata() if focus is not None else None,
         )
         if prompt_overhead is not None:
             config = replace(
@@ -362,6 +402,7 @@ class ExtractPipeline:
                 acquire_info=acquire_info,
                 token_counter=counter,
                 prompt_overhead=prompt_overhead,
+                focus=focus,
             )
 
         try:
@@ -374,6 +415,7 @@ class ExtractPipeline:
                     doc.text,
                     document_sections=_document_sections_metadata(doc),
                     document_kind=target.document_kind,
+                    focus=focus.metadata() if focus is not None else None,
                 ),
                 input_ref=f"{snapshot.sha256}:{target.family}:{prompt.version}",
             )
@@ -439,6 +481,7 @@ class ExtractPipeline:
                     "adjudications": adjudications,
                     "aishe_join": aishe_join.as_structure(),
                     "sections": _outline_structure(doc),
+                    **({"focus": focus.as_structure()} if focus is not None else {}),
                 },
             )
         )
@@ -492,6 +535,7 @@ class ExtractPipeline:
         acquire_info: dict[str, Any] | None = None,
         token_counter: TokenCounter | None = None,
         prompt_overhead: int | None = None,
+        focus: ExtractFocus | None = None,
     ) -> ExtractResult:
         """The W4 chunk loop: one call per window, one extraction row per run.
 
@@ -607,6 +651,7 @@ class ExtractPipeline:
                 window.text,
                 document_sections=_window_sections_metadata(outline_index, window),
                 document_kind=target.document_kind,
+                focus=focus.metadata() if focus is not None else None,
             )
             prompt_tokens: int | None = None
             if token_counter is not None and token_counter.source == "measured":
@@ -917,6 +962,7 @@ class ExtractPipeline:
                     "aishe_join": aishe_join.as_structure(),
                     "chunking": chunk_summary,
                     "sections": _outline_structure(doc),
+                    **({"focus": focus.as_structure()} if focus is not None else {}),
                 },
             )
         )
@@ -1221,6 +1267,7 @@ def _prompt_overhead_tokens(
     counter: TokenCounter | None,
     *,
     document_sections: str | None = None,
+    focus: str | None = None,
 ) -> int | None:
     """Tokens one call spends before its window body, or ``None`` if unmeasured.
 
@@ -1233,7 +1280,7 @@ def _prompt_overhead_tokens(
     """
     if counter is None or counter.source != "measured":
         return None
-    envelope = user_message("", document_sections=document_sections)
+    envelope = user_message("", document_sections=document_sections, focus=focus)
     return counter.count(prompt_text) + counter.count(envelope)
 
 

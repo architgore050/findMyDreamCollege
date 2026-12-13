@@ -74,6 +74,8 @@ env:
     - FMD_ADJUDICATE_PROVIDER
     - FMD_ENTITY_ADJUDICATE_PROVIDER
     - FMD_NLP_PROVIDER
+    - FMD_GAPFILL_PROVIDER
+    - FMD_GAPFILL_MODEL
     - FMD_EMBED_PROVIDER
     - FMD_DEFAULT_RPS
     - FMD_TOKENIZER_MODEL
@@ -81,6 +83,7 @@ env:
     - FMD_RAPIDOCR_MODELS
     - FMD_COMPUTE_METRICS
     - PLAYWRIGHT_MCP_HEADLESS
+    - SEARXNG_URL
   set:
     PYTHONUNBUFFERED: "1"
     # llama.cpp serving geometry: -c is the TOTAL context shared by -np slots.
@@ -172,6 +175,16 @@ stages:
     # clean. Set true to leave the server running (operator/debugging);
     # `fmd extract --keep-server` still works standalone.
     keep_server: false
+  gapfill:
+    # After extract: reads that run's UNKNOWN field outcomes, then either queues
+    # a candidate URL on the frontier or asks for a targeted re-extraction.
+    # Never writes a claim value. Bounds live in config/gapfill.yaml.
+    argv: [uv, run, --all-extras, python, -m, fmd.cli, gapfill, --limit, "{limit}", --run-dir, "{run_dir}"]
+    supports_limit: true
+    timeout_s: 1800
+    timeout_per_item_s: 120
+    categories: [llm, network, frontier, db]
+    count_key: gaps_processed
   verify:
     argv: [uv, run, --all-extras, python, -m, fmd.cli, verify, --limit, "{limit}"]
     supports_limit: true
@@ -219,8 +232,8 @@ stages:
     count_key: stages
 
 chains:
-  e2e: [crawl, plan, acquire, extract, verify, score]
-  e2e-full: [crawl, plan, acquire, extract, verify, programmes, score, coverage, golden, failures, metrics]
+  e2e: [crawl, plan, acquire, extract, gapfill, verify, score]
+  e2e-full: [crawl, plan, acquire, extract, gapfill, verify, programmes, score, coverage, golden, failures, metrics]
 
 # Stage gate matrix. All numbers live here (registry data), never in code.
 # `dry_run.limit` builds an exact plan without executing a stage; `pytest` are
@@ -260,6 +273,15 @@ gates:
       - packages/pipeline/tests/test_extract_pipeline.py::test_mock_pipeline_persists_validated_claims_from_recorded_fixture
       - packages/pipeline/tests/test_orchestrate.py::test_extract_resumes_and_is_idempotent
     real_work: {count_key: extracted, min_count: 1, limit: 140}
+  gapfill:
+    dry_run: {limit: 2}
+    pytest:
+      - packages/pipeline/tests/test_gapfill_agent.py::test_gap_in_held_document_emits_reextract_request
+      - packages/pipeline/tests/test_gapfill_agent.py::test_new_url_candidate_appends_to_frontier
+      - packages/pipeline/tests/test_gapfill_stage.py::test_stage_applies_outputs_and_writes_artifacts
+    # A run with no UNKNOWN fields is a normal empty run; the gate bounds it
+    # instead of demanding work the data does not have.
+    real_work: {count_key: gaps_processed, min_count: 0, limit: 140}
   verify:
     dry_run: {limit: 5}
     pytest:

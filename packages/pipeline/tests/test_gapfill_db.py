@@ -1,0 +1,227 @@
+"""Gap-fill repositories against Postgres: latest extractions, request queue."""
+
+from __future__ import annotations
+
+import uuid
+from typing import Any
+
+import pytest
+
+from fmd.db.connection import DatabaseError
+from fmd.db.repositories import (
+    CrawlFrontierRepo,
+    DocumentsRepo,
+    DocumentUpsert,
+    EntitiesRepo,
+    EntityCreate,
+    ExtractionCreate,
+    ExtractionsRepo,
+    GapfillRepo,
+    GapfillRequestCreate,
+    GapfillRequestsRepo,
+    SnapshotCreate,
+    SnapshotsRepo,
+)
+from fmd.frontier.queue import Frontier
+from fmd.gapfill.build import DbGapContext, FrontierSink, RequestSink
+from fmd.gapfill.config import GapfillBudgets, GapfillConfig
+from fmd.gapfill.types import ReextractionRequest
+
+
+def _seed(pg_database: Any) -> dict[str, int]:
+    entity = EntitiesRepo(pg_database).create(
+        EntityCreate(
+            kind="institution",
+            canonical_name=f"Gapfill Institute {uuid.uuid4().hex[:6]}",
+            country="IN",
+        )
+    )
+    document = DocumentsRepo(pg_database).upsert(
+        DocumentUpsert(
+            url=f"https://gapfill-{uuid.uuid4().hex[:6]}.ac.in/naac.pdf",
+            domain="gapfill.ac.in",
+            kind="naac_grade_sheet",
+            entity_id=entity.id,
+            plan_state="linked",
+            extraction_family="accreditation",
+        )
+    )
+    snapshot = SnapshotsRepo(pg_database).create(
+        SnapshotCreate(
+            document_id=document.id,
+            sha256=uuid.uuid4().hex * 2,
+            bytes_path="objects/gapfill",
+        )
+    )
+    return {"entity": entity.id, "document": document.id, "snapshot": snapshot.id}
+
+
+def _extraction(pg_database: Any, snapshot_id: int, *, grade: str | None) -> int:
+    outcomes = [
+        {
+            "field": "naac_grade",
+            "predicate": "accreditation.naac_grade",
+            "outcome": "resolved" if grade else "abstained",
+            "quote": grade,
+            "abstain": None if grade else {"reason_code": "not_in_source"},
+            "window": 0,
+            "char_start": 5,
+            "char_end": 7,
+        },
+        {
+            "field": "fee",
+            "predicate": "fee.tuition",
+            "outcome": "abstained",
+            "abstain": {"reason_code": "not_requested"},
+            "window": 0,
+        },
+    ]
+    return (
+        ExtractionsRepo(pg_database)
+        .create(
+            ExtractionCreate(
+                snapshot_id=snapshot_id,
+                tool="fmd.extract",
+                tool_version="1.0.0",
+                model="fixture-model",
+                prompt_version="accreditation@v1",
+                text="printed text with a heading",
+                structure={
+                    "family": "accreditation",
+                    "outcomes": outcomes,
+                    "sections": {
+                        "nodes": [
+                            {"title": "Certificate", "char_start": 0, "page_no": 2},
+                            {"title": "Annexure", "char_start": 100, "page_no": 4},
+                        ]
+                    },
+                },
+            )
+        )
+        .id
+    )
+
+
+def _request(**overrides: Any) -> GapfillRequestCreate:
+    values: dict[str, Any] = {
+        "gap_id": uuid.uuid4().hex[:16],
+        "snapshot_id": 1,
+        "extraction_id": 1,
+        "document_id": 1,
+        "entity_id": None,
+        "family": "accreditation",
+        "field": "naac_grade",
+        "predicate": "accreditation.naac_grade",
+        "question": "Which NAAC grade is printed?",
+        "hint": "section 'Certificate', page 2",
+    }
+    values.update(overrides)
+    return GapfillRequestCreate(**values)
+
+
+def test_latest_extraction_per_snapshot_and_context(pg_database: Any) -> None:
+    ids = _seed(pg_database)
+    first = _extraction(pg_database, ids["snapshot"], grade=None)
+    second = _extraction(pg_database, ids["snapshot"], grade="A+")
+    repo = GapfillRepo(pg_database)
+
+    rows = [
+        row for row in repo.list_latest_extractions(5000) if row["snapshot_id"] == ids["snapshot"]
+    ]
+
+    assert [row["extraction_id"] for row in rows] == [second]
+    assert second != first
+    row = rows[0]
+    assert row["entity_name"].startswith("Gapfill Institute")
+    assert row["url"].startswith("https://gapfill-")
+    assert row["kind"] == "naac_grade_sheet"
+
+    context = repo.extraction_context(second)
+    assert context is not None
+    assert context["text"] == "printed text with a heading"
+
+    assert repo.held_urls_for_entity(ids["entity"]) == [row["url"]]
+    assert repo.held_urls_for_entity(None) == []
+
+
+def test_request_queue_is_idempotent_and_settles(pg_database: Any) -> None:
+    ids = _seed(pg_database)
+    extraction_id = _extraction(pg_database, ids["snapshot"], grade=None)
+    repo = GapfillRequestsRepo(pg_database)
+    base = {
+        "snapshot_id": ids["snapshot"],
+        "extraction_id": extraction_id,
+        "document_id": ids["document"],
+        "entity_id": ids["entity"],
+    }
+
+    first = repo.create(_request(**base))
+    duplicate = repo.create(_request(**base, gap_id=uuid.uuid4().hex[:16]))
+    second = repo.create(_request(**base, field="fee", predicate="fee.tuition"))
+
+    assert duplicate.id == first.id
+    assert second.id != first.id
+    assert [row.id for row in repo.list_pending(10)] == [first.id, second.id]
+
+    consumed = repo.consume(first.id, extraction_id)
+    assert consumed.status == "consumed"
+    assert consumed.consumed_by_extraction_id == extraction_id
+    assert [row.id for row in repo.list_pending(10)] == [second.id]
+
+    failed = repo.fail(second.id, "missing_parse_cache")
+    assert failed.status == "failed"
+    assert failed.failure_reason == "missing_parse_cache"
+    assert repo.list_pending(10) == []
+
+    with pytest.raises(DatabaseError):
+        repo.consume(first.id, extraction_id)
+
+
+def test_db_context_builds_gaps_with_section_hint(pg_database: Any) -> None:
+    ids = _seed(pg_database)
+    _extraction(pg_database, ids["snapshot"], grade=None)
+    context = DbGapContext(GapfillRepo(pg_database))
+    config = GapfillConfig(version="1", budgets=GapfillBudgets(max_extractions_scanned=5000))
+
+    gaps = context.list_gaps(100, config)
+    mine = [gap for gap in gaps if gap.snapshot_id == ids["snapshot"]]
+
+    assert [gap.field for gap in mine] == ["naac_grade", "fee"]
+    text, hint = context.context_for(mine[0])
+    assert text == "printed text with a heading"
+    assert hint == "section 'Certificate', page 2"
+    assert ids["entity"] is not None
+    held = context.held_urls(mine[0])
+    assert any(url.endswith("/naac.pdf") for url in held), (mine[0].as_dict(), held)
+
+
+def test_production_sinks_persist_a_request_and_a_frontier_url(pg_database: Any) -> None:
+    ids = _seed(pg_database)
+    extraction_id = _extraction(pg_database, ids["snapshot"], grade=None)
+    requests = RequestSink(GapfillRequestsRepo(pg_database))
+    frontier = FrontierSink(Frontier.from_database(pg_database))
+
+    request_id = requests.create(
+        ReextractionRequest(
+            gap_id="sink-gap",
+            snapshot_id=ids["snapshot"],
+            extraction_id=extraction_id,
+            document_id=ids["document"],
+            entity_id=ids["entity"],
+            family="accreditation",
+            field="naac_grade",
+            predicate="accreditation.naac_grade",
+            question="Which grade is printed?",
+            hint="page 2",
+        )
+    )
+    stored = GapfillRequestsRepo(pg_database).get(request_id)
+    assert stored is not None and stored.status == "pending"
+
+    url = "https://gapfill.ac.in/grade-sheet.pdf"
+    frontier_ref = frontier.enqueue(url, priority=10)
+    row = CrawlFrontierRepo(pg_database).get(url)
+    assert row is not None
+    assert frontier_ref == url
+    assert row.state == "queued"
+    assert row.priority == 10

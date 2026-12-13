@@ -25,6 +25,7 @@ from fmd.db.repositories import (
     DocumentsRepo,
     EntitiesRepo,
     ExtractionsRepo,
+    GapfillRequestsRepo,
     InstitutionDomainsRepo,
     ProgrammesRepo,
     ScoresRepo,
@@ -662,6 +663,8 @@ class Orchestrator:
             # Bounded pools from models.yaml:extract (absent => serial, 1/1).
             concurrency=max(1, int(getattr(extract_pool, "concurrency", 1) or 1)),
             window_concurrency=max(1, int(getattr(extract_pool, "window_concurrency", 1) or 1)),
+            # Pending gap-fill requests run first with a targeted focus.
+            gapfill_requests=self._optional(GapfillRequestsRepo),
         )
         extractor.run(summary=summary, limit=limit, force=force)
         summary.metadata["tool_version"] = self.tool_version
@@ -678,6 +681,55 @@ class Orchestrator:
             and summary.counts.get("skipped", 0) == 0
         )
         return self._record(summary, dry_run=False) if record else summary.finish()
+
+    # ------------------------------------------------------------------ gapfill
+    def gapfill(
+        self,
+        *,
+        limit: int | None = None,
+        run_dir: Any | None = None,
+        dry_run: bool = False,
+        record: bool = True,
+    ) -> RunSummary:
+        """Bounded gap-fill: UNKNOWN fields -> discovery or re-extraction requests.
+
+        Never writes a claim value (see :mod:`fmd.gapfill`). Requires a database
+        (gaps come from stored extractions, outputs go to the frontier and the
+        re-extraction queue) and a run directory for the per-gap incidents.
+        """
+        from pathlib import Path
+
+        from fmd.gapfill.build import build_gapfill_stage
+
+        if self.database is None:
+            raise OrchestrationError("gapfill requires a database")
+        summary = self._summary("gapfill", dry_run=dry_run)
+        directory = (
+            Path(run_dir)
+            if run_dir is not None
+            else Path("reports") / "gapfill-runs" / summary.run_id
+        )
+        stage = build_gapfill_stage(
+            database=self.database,
+            registry=self.registry,
+            router=self.router,
+            run_dir=directory,
+        )
+        outcome = stage.run(limit=limit, dry_run=dry_run)
+        payload = outcome.as_dict()
+        for key, value in payload["counts"].items():
+            summary.counts[key] = int(value)
+        summary.metadata["gapfill"] = payload
+        summary.metadata["run_dir"] = str(directory)
+        summary.outcomes.extend(payload["outcomes"])
+        summary.failed = outcome.failed
+        for failure in payload["failures"]:
+            summary.fail(
+                "gapfill",
+                str(failure.get("reason") or "failed"),
+                **{key: value for key, value in failure.items() if key not in {"code", "reason"}},
+            )
+        return self._record(summary, dry_run=dry_run) if record else summary.finish()
 
     # ------------------------------------------------------------------- acquire
     def acquire(

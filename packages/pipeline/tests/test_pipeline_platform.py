@@ -50,9 +50,7 @@ FIXTURE_RUN = Path(__file__).resolve().parent / "fixtures" / "pipeline_run"
 FIXTURE_ZERO_WORK = Path(__file__).resolve().parent / "fixtures" / "pipeline_run_zero_work"
 FIXTURE_NETWORK = Path(__file__).resolve().parent / "fixtures" / "pipeline_run_network"
 FIXTURE_ACQUIRE_OK = Path(__file__).resolve().parent / "fixtures" / "pipeline_run_acquire_ok"
-FIXTURE_ACQUIRE_ZERO = (
-    Path(__file__).resolve().parent / "fixtures" / "pipeline_run_acquire_zero"
-)
+FIXTURE_ACQUIRE_ZERO = Path(__file__).resolve().parent / "fixtures" / "pipeline_run_acquire_zero"
 SECRET = "sk-should-never-reach-a-child"
 
 
@@ -172,6 +170,7 @@ def test_chain_order_named_chain_and_stage_limit_override(config_dir: Path):
         "plan",
         "acquire",
         "extract",
+        "gapfill",
         "verify",
         "score",
     ]
@@ -392,8 +391,7 @@ def test_progress_parser_reads_real_counts_only():
 
 def test_started_acquire_line_is_activity_not_output():
     started = parse_progress_line(
-        "[acquire] doc=1147 pages=182 device=cpu seconds=0.0 "
-        "cache_hit=False status=started"
+        "[acquire] doc=1147 pages=182 device=cpu seconds=0.0 cache_hit=False status=started"
     )
     assert started is not None and started.source == "acquire_started"
     assert started.counts == {}
@@ -405,8 +403,7 @@ def test_started_acquire_line_is_activity_not_output():
 
     acc = ProgressAccumulator("parsed")
     first = acc.observe(
-        "[acquire] doc=1147 pages=182 device=cpu seconds=0.0 "
-        "cache_hit=False status=started"
+        "[acquire] doc=1147 pages=182 device=cpu seconds=0.0 cache_hit=False status=started"
     )
     assert first is not None and first.counts == {}
     assert acc.counts == {}  # a started doc is not a completed output
@@ -423,18 +420,34 @@ def test_in_flight_started_line_suppresses_false_idle_gap():
 
     stages = [{"stage": "acquire", "duration_s": 800.0}]
     in_flight = [
-        {"event": "stage.progress", "stage": "acquire", "elapsed_s": 3.0,
-         "raw": "[acquire] doc=1 status=started"},
-        {"event": "stage.progress", "stage": "acquire", "elapsed_s": 798.0,
-         "raw": "[acquire] doc=1 status=converted_or_cached"},
+        {
+            "event": "stage.progress",
+            "stage": "acquire",
+            "elapsed_s": 3.0,
+            "raw": "[acquire] doc=1 status=started",
+        },
+        {
+            "event": "stage.progress",
+            "stage": "acquire",
+            "elapsed_s": 798.0,
+            "raw": "[acquire] doc=1 status=converted_or_cached",
+        },
     ]
     assert _idle_gaps(stages, events=in_flight, threshold_s=60.0) == []
 
     idle = [
-        {"event": "stage.progress", "stage": "acquire", "elapsed_s": 3.0,
-         "raw": "[acquire] doc=1 status=converted_or_cached"},
-        {"event": "stage.progress", "stage": "acquire", "elapsed_s": 798.0,
-         "raw": "[acquire] doc=2 status=converted_or_cached"},
+        {
+            "event": "stage.progress",
+            "stage": "acquire",
+            "elapsed_s": 3.0,
+            "raw": "[acquire] doc=1 status=converted_or_cached",
+        },
+        {
+            "event": "stage.progress",
+            "stage": "acquire",
+            "elapsed_s": 798.0,
+            "raw": "[acquire] doc=2 status=converted_or_cached",
+        },
     ]
     gaps = _idle_gaps(stages, events=idle, threshold_s=60.0)
     assert gaps and gaps[0]["gap_s"] == 795.0
@@ -704,9 +717,7 @@ def _write_stop_script(tmp_path: Path, *, exit_code: int = 0) -> Path:
     marker = tmp_path / "server-stopped"
     script = tmp_path / "serve_local.sh"
     script.write_text(
-        "#!/usr/bin/env bash\n"
-        f'touch "{marker}"\n'
-        f"exit {exit_code}\n",
+        f'#!/usr/bin/env bash\ntouch "{marker}"\nexit {exit_code}\n',
         encoding="utf-8",
     )
     script.chmod(0o755)
@@ -890,9 +901,7 @@ def test_live_renderer_snapshot_plain_and_tty():
     assert "still running" not in text
 
     tty = FakeTTY()
-    ansi_view = LiveView(
-        events_path, stream=tty, now_fn=lambda: "2026-11-30T00:06:40+00:00"
-    )
+    ansi_view = LiveView(events_path, stream=tty, now_fn=lambda: "2026-11-30T00:06:40+00:00")
     assert ansi_view.ansi is True
     ansi_view.poll()
     ansi_view.render()
@@ -1132,7 +1141,7 @@ def test_gates_dry_run_executes_no_subprocess(config_dir: Path, capsys, monkeypa
     )
     payload = json.loads(capsys.readouterr().out)
     assert code == 0
-    assert payload["ok"] is True and payload["total"] == 6
+    assert payload["ok"] is True and payload["total"] == 7
     assert all(result["check"] == "dry_run" for result in payload["results"])
 
 

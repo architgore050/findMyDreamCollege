@@ -93,6 +93,7 @@ def user_message(
     max_chars: int | None = None,
     document_sections: str | None = None,
     document_kind: str | None = None,
+    focus: str | None = None,
 ) -> str:
     """The user turn: verbatim text, delimited so the quote is unambiguous.
 
@@ -106,6 +107,10 @@ def user_message(
     document text — validation resolves quotes against the extraction text
     only, so a heading string that exists only in this metadata cannot resolve
     as a claim quote.
+
+    ``focus`` is the gap-fill re-extraction request (field + question +
+    page/section hint), appended as metadata for the same reason: it narrows
+    where the model looks, it can never be quoted as a claim.
     """
     body = text if max_chars is None else text[:max_chars]
     message = (
@@ -127,5 +132,11 @@ def user_message(
             "DOCUMENT KIND (metadata only — NOT document text; never quote it):\n"
             f"{document_kind}. A field this document kind cannot carry is null "
             "flagged `not_requested`, not `not_in_source`."
+        )
+    if focus:
+        message += (
+            "\n\n---\n"
+            "TARGETED RE-EXTRACTION (metadata only — NOT document text; never quote it):\n"
+            f"{focus}"
         )
     return message

@@ -160,6 +160,29 @@ def _build_parser() -> argparse.ArgumentParser:
         "of --summary-json when given",
     )
 
+    gapfill_parser = subparsers.add_parser(
+        "gapfill",
+        help="bounded UNKNOWN-field gap fill: discover the missing source or "
+        "request a targeted re-extraction (never writes a value)",
+    )
+    gapfill_parser.add_argument("--limit", type=int, default=None, help="maximum gaps to process")
+    gapfill_parser.add_argument(
+        "--run-dir",
+        default=None,
+        metavar="DIR",
+        help="directory for per-gap incident artifacts and summary.json "
+        "(default: reports/gapfill-runs/<run_id>)",
+    )
+    gapfill_parser.add_argument(
+        "--dry-run", action="store_true", help="collect and print gaps; execute no step"
+    )
+    gapfill_parser.add_argument(
+        "--summary-json",
+        default=None,
+        metavar="PATH",
+        help="write the run summary JSON to PATH instead of stdout",
+    )
+
     acquire_parser = subparsers.add_parser(
         "acquire",
         help="convert documents into cached parses (W10); makes zero LLM calls",
@@ -1141,6 +1164,23 @@ def _cmd_crawl(args: argparse.Namespace) -> int:
     finally:
         database.close()
     print(summary.as_json())
+    return 1 if summary.failed else 0
+
+
+def _cmd_gapfill(args: argparse.Namespace) -> int:
+    orchestrator, database = _orchestrator(args)
+    try:
+        summary = orchestrator.gapfill(
+            limit=args.limit,
+            run_dir=args.run_dir,
+            dry_run=args.dry_run,
+        )
+    finally:
+        database.close()
+    if args.summary_json:
+        Path(args.summary_json).write_text(summary.as_json(), encoding="utf-8")
+    else:
+        print(summary.as_json())
     return 1 if summary.failed else 0
 
 
@@ -3413,6 +3453,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_crawl(args)
         if args.command == "extract":
             return _cmd_extract(args)
+        if args.command == "gapfill":
+            return _cmd_gapfill(args)
         if args.command == "acquire":
             return _cmd_acquire(args)
         if args.command == "metrics":
@@ -3450,12 +3492,21 @@ def main(argv: list[str] | None = None) -> int:
         print(f"fmd {args.command}: {exc}", file=sys.stderr)
         return 1
     except Exception as exc:
+        from fmd.gapfill.config import GapfillConfigError
+        from fmd.gapfill.stage import GapfillStageError
         from fmd.orchestrate import OrchestrationError
         from fmd.orchestrate.pipeline_config import PipelineConfigError
         from fmd.orchestrate.pipeline_events import EventLogError
         from fmd.orchestrate.pipeline_insights import PipelineInsightsError
 
-        expected = (OrchestrationError, PipelineConfigError, EventLogError, PipelineInsightsError)
+        expected = (
+            OrchestrationError,
+            PipelineConfigError,
+            EventLogError,
+            PipelineInsightsError,
+            GapfillConfigError,
+            GapfillStageError,
+        )
         if isinstance(exc, expected):
             print(f"fmd {args.command}: {exc}", file=sys.stderr)
             return 1

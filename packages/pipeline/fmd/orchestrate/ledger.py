@@ -41,6 +41,7 @@ EFFECTIVE_COUNT_KEYS_BY_STAGE: dict[str, tuple[str, ...]] = {
     "acquire": ("parsed",),
     "extract": ("extracted",),
     "extract_batched": ("extracted",),
+    "gapfill": ("gaps_processed",),
     "verify": ("verified",),
     "score": ("written",),
     "ingest": ("records",),

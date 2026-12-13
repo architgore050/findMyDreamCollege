@@ -332,6 +332,7 @@ def test_every_profile_provider_and_model_are_env_switchable() -> None:
         "verify",
         "programme_equivalence",
         "verdict_live",
+        "gapfill",
         "embed",
     }
     assert "ocr_vlm" not in models.profiles

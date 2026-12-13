@@ -761,6 +761,7 @@ class PipelineRunCreate(RowModel):
         "worker",
         "ingest",
         "extract_batched",
+        "gapfill",
     ]
     started_at: datetime
     finished_at: datetime | None = None
@@ -4474,6 +4475,202 @@ class DocumentParsesRepo:
         with self.db.connection() as conn:
             row = conn.execute("SELECT count(*) AS n FROM document_parses").fetchone()
         return int(row["n"]) if row else 0
+
+
+GapfillRequestStatus = Literal["pending", "consumed", "failed", "superseded"]
+
+
+class GapfillRequestCreate(RowModel):
+    """One targeted re-extraction request emitted by the gap-fill stage.
+
+    It carries a question and a hint, never a value: the extract stage answers
+    it through the normal prompt/schema/validation path.
+    """
+
+    gap_id: str
+    snapshot_id: int
+    extraction_id: int
+    document_id: int
+    entity_id: int | None = None
+    family: str
+    field: str
+    predicate: str | None = None
+    question: str
+    hint: str | None = None
+
+
+class GapfillRequestRecord(GapfillRequestCreate):
+    id: int
+    status: GapfillRequestStatus = "pending"
+    consumed_by_extraction_id: int | None = None
+    failure_reason: str | None = None
+    created_at: datetime | None = None
+    consumed_at: datetime | None = None
+
+
+class GapfillRepo:
+    """Read side of the gap-fill stage: latest extractions + their context."""
+
+    def __init__(self, database: Database) -> None:
+        self.db = database
+
+    def list_latest_extractions(self, limit: int) -> list[dict[str, Any]]:
+        """The newest extraction of every snapshot, newest first, bounded.
+
+        One row per snapshot with the document/entity context the gap collector
+        needs; the outcomes themselves stay in ``structure_json`` so no schema
+        change is needed to read them.
+        """
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM (
+                    SELECT DISTINCT ON (e.snapshot_id)
+                        e.id            AS extraction_id,
+                        e.snapshot_id,
+                        e.structure_json,
+                        e.page_range,
+                        s.document_id,
+                        d.url,
+                        d.domain,
+                        d.kind,
+                        d.entity_id,
+                        ent.canonical_name AS entity_name
+                    FROM extractions e
+                    JOIN snapshots s ON s.id = e.snapshot_id
+                    JOIN documents d ON d.id = s.document_id
+                    LEFT JOIN entities ent ON ent.id = d.entity_id
+                    ORDER BY e.snapshot_id, e.id DESC
+                ) latest
+                ORDER BY extraction_id DESC
+                LIMIT %s
+                """,
+                (limit,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def extraction_context(self, extraction_id: int) -> dict[str, Any] | None:
+        with self.db.connection() as conn:
+            row = conn.execute(
+                "SELECT id, text, structure_json, page_range FROM extractions WHERE id = %s",
+                (extraction_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def held_urls_for_entity(self, entity_id: int | None) -> list[str]:
+        """URLs with stored bytes for an institution (a document we already hold)."""
+        if entity_id is None:
+            return []
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT d.url
+                FROM documents d
+                JOIN snapshots s ON s.document_id = d.id
+                WHERE d.entity_id = %s
+                ORDER BY d.url
+                """,
+                (entity_id,),
+            ).fetchall()
+        return [row["url"] for row in rows]
+
+
+class GapfillRequestsRepo:
+    """The re-extraction queue consumed by the extract stage."""
+
+    def __init__(self, database: Database) -> None:
+        self.db = database
+
+    def create(self, request: GapfillRequestCreate) -> GapfillRequestRecord:
+        """Insert, or return the existing request for the same (snapshot, field).
+
+        Idempotent by design: repeated gap-fill runs over the same abstention
+        never multiply work, and a field cannot be re-requested forever.
+        """
+        with self.db.connection() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO gapfill_requests
+                    (gap_id, snapshot_id, extraction_id, document_id, entity_id,
+                     family, field, predicate, question, hint)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (snapshot_id, field) DO NOTHING
+                RETURNING *
+                """,
+                (
+                    request.gap_id,
+                    request.snapshot_id,
+                    request.extraction_id,
+                    request.document_id,
+                    request.entity_id,
+                    request.family,
+                    request.field,
+                    request.predicate,
+                    request.question,
+                    request.hint,
+                ),
+            ).fetchone()
+            if row is None:
+                row = conn.execute(
+                    "SELECT * FROM gapfill_requests WHERE snapshot_id = %s AND field = %s",
+                    (request.snapshot_id, request.field),
+                ).fetchone()
+        assert row is not None
+        return GapfillRequestRecord.model_validate(row)
+
+    def list_pending(self, limit: int) -> list[GapfillRequestRecord]:
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM gapfill_requests
+                WHERE status = 'pending'
+                ORDER BY id
+                LIMIT %s
+                """,
+                (limit,),
+            ).fetchall()
+        return [GapfillRequestRecord.model_validate(row) for row in rows]
+
+    def get(self, request_id: int) -> GapfillRequestRecord | None:
+        with self.db.connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM gapfill_requests WHERE id = %s", (request_id,)
+            ).fetchone()
+        return GapfillRequestRecord.model_validate(row) if row else None
+
+    def consume(self, request_id: int, extraction_id: int) -> GapfillRequestRecord:
+        with self.db.connection() as conn:
+            row = conn.execute(
+                """
+                UPDATE gapfill_requests
+                SET status = 'consumed',
+                    consumed_by_extraction_id = %s,
+                    consumed_at = now()
+                WHERE id = %s AND status = 'pending'
+                RETURNING *
+                """,
+                (extraction_id, request_id),
+            ).fetchone()
+        if row is None:
+            raise DatabaseError(
+                f"gapfill request {request_id} is not pending; it cannot be consumed twice"
+            )
+        return GapfillRequestRecord.model_validate(row)
+
+    def fail(self, request_id: int, reason: str) -> GapfillRequestRecord:
+        with self.db.connection() as conn:
+            row = conn.execute(
+                """
+                UPDATE gapfill_requests
+                SET status = 'failed', failure_reason = %s
+                WHERE id = %s AND status = 'pending'
+                RETURNING *
+                """,
+                (reason, request_id),
+            ).fetchone()
+        if row is None:
+            raise DatabaseError(f"gapfill request {request_id} is not pending; cannot fail it")
+        return GapfillRequestRecord.model_validate(row)
 
 
 class CrawlFrontierRepo:

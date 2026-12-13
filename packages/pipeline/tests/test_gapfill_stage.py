@@ -1,0 +1,268 @@
+"""Gap-fill stage: bounded loop -> frontier/re-extraction, artifacts, policy."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from test_gapfill_agent import (
+    FakeFetcher,
+    FakeSearcher,
+    ScriptedPlanner,
+    _config,
+    _gap,
+    _page,
+)
+
+from fmd.gapfill.agent import GapFillAgent
+from fmd.gapfill.artifacts import GapArtifactWriter
+from fmd.gapfill.config import GapfillConfig
+from fmd.gapfill.stage import GapfillStage
+from fmd.gapfill.types import AgentDecision, Gap, GapfillUnavailable
+
+
+class FakeGapContext:
+    def __init__(
+        self,
+        gaps: list[Gap],
+        *,
+        contexts: dict[str, tuple[str, str | None]] | None = None,
+        held: dict[str, frozenset[str]] | None = None,
+    ) -> None:
+        self.gaps = gaps
+        self.contexts = contexts or {}
+        self.held = held or {}
+        self.listed_with: int | None = None
+
+    def list_gaps(self, limit, config):
+        self.listed_with = limit
+        return self.gaps[:limit]
+
+    def context_for(self, gap):
+        return self.contexts.get(gap.gap_id, ("context text", "page 1"))
+
+    def held_urls(self, gap):
+        return self.held.get(gap.gap_id, frozenset())
+
+
+class FakeRequests:
+    def __init__(self) -> None:
+        self.created = []
+
+    def create(self, request) -> int:
+        self.created.append(request)
+        return len(self.created)
+
+
+class FakeFrontier:
+    def __init__(self) -> None:
+        self.enqueued: list[tuple[str, int]] = []
+
+    def enqueue(self, url: str, *, priority: int = 0) -> str:
+        self.enqueued.append((url, priority))
+        return url
+
+
+def _stage(
+    tmp_path: Path,
+    planner: ScriptedPlanner,
+    gaps: FakeGapContext,
+    *,
+    searcher: FakeSearcher | None = None,
+    fetcher: FakeFetcher | None = None,
+    config: GapfillConfig | None = None,
+    requests: FakeRequests | None = None,
+    frontier: FakeFrontier | None = None,
+) -> tuple[GapfillStage, FakeRequests, FakeFrontier]:
+    requests = requests if requests is not None else FakeRequests()
+    frontier = frontier if frontier is not None else FakeFrontier()
+    agent = GapFillAgent(
+        planner=planner,
+        searcher=searcher or FakeSearcher(),
+        fetcher=fetcher or FakeFetcher(),
+        config=config or _config(),
+    )
+    stage = GapfillStage(
+        gaps=gaps,
+        agent=agent,
+        config=config or _config(),
+        artifacts=GapArtifactWriter(tmp_path / "gapfill"),
+        requests=requests,
+        frontier=frontier,
+    )
+    return stage, requests, frontier
+
+
+def test_stage_applies_outputs_and_writes_artifacts(tmp_path) -> None:
+    gap = _gap()
+    held = gap.url
+    context = FakeGapContext([gap], held={gap.gap_id: frozenset({held})})
+    planner = ScriptedPlanner(
+        [AgentDecision(action="candidate", url=held, question="Where is the grade?", hint="p2")]
+    )
+    stage, requests, frontier = _stage(tmp_path, planner, context)
+
+    summary = stage.run()
+
+    assert summary.gaps_seen == 1
+    assert summary.gaps_processed == 1
+    assert summary.reextract_requests == 1
+    assert summary.frontier_appended == 0
+    assert not summary.failed
+    assert len(requests.created) == 1
+    assert requests.created[0].field == gap.field
+    assert frontier.enqueued == []
+    artifact = Path(summary.outcomes[0]["artifact"])
+    assert artifact.is_file()
+    payload = json.loads(artifact.read_text(encoding="utf-8"))
+    assert payload["status"] == "reextract_requested"
+    assert payload["request_id"] == 1
+    assert payload["steps"][0]["decision"]["action"] == "candidate"
+    summary_payload = json.loads((tmp_path / "gapfill" / "summary.json").read_text())
+    assert summary_payload["counts"]["reextract_requests"] == 1
+
+
+def test_new_url_is_queued_on_frontier_with_registry_priority(tmp_path) -> None:
+    gap = _gap()
+    new_url = "https://example.ac.in/naac-certificate.pdf"
+    context = FakeGapContext([gap])
+    planner = ScriptedPlanner(
+        [
+            AgentDecision(action="fetch", url=new_url),
+            AgentDecision(action="candidate", url=new_url),
+            AgentDecision(action="stop", reason="done"),
+        ]
+    )
+    fetcher = FakeFetcher({new_url: _page(new_url, "<html><body>NAAC grade A+</body></html>")})
+    stage, requests, frontier = _stage(tmp_path, planner, context, fetcher=fetcher)
+
+    summary = stage.run()
+
+    assert requests.created == []
+    assert frontier.enqueued == [(new_url, 10)]
+    assert summary.frontier_appended == 1
+    assert summary.outcomes[0]["frontier_refs"] == [new_url]
+
+
+def test_no_gaps_is_an_empty_success(tmp_path) -> None:
+    planner = ScriptedPlanner([])
+    stage, requests, frontier = _stage(tmp_path, planner, FakeGapContext([]))
+
+    summary = stage.run()
+
+    assert summary.gaps_seen == 0
+    assert summary.gaps_processed == 0
+    assert not summary.failed
+    assert requests.created == [] and frontier.enqueued == []
+    assert planner.states == []
+
+
+def test_limit_can_only_lower_the_registry_cap(tmp_path) -> None:
+    gaps = [_gap(field=f"field_{index}") for index in range(5)]
+    context = FakeGapContext(gaps)
+    stage, _, _ = _stage(
+        tmp_path,
+        ScriptedPlanner([]),
+        context,
+        config=_config(max_gaps_per_run=2),
+    )
+
+    stage.run(limit=99, dry_run=True)
+    assert context.listed_with == 2
+
+    stage.run(limit=1, dry_run=True)
+    assert context.listed_with == 1
+
+
+def test_unavailable_fail_policy_marks_the_run_failed_and_stops(tmp_path) -> None:
+    gaps = [_gap(field="a"), _gap(field="b")]
+    context = FakeGapContext(gaps)
+    planner = ScriptedPlanner(
+        [AgentDecision(action="search", query="one"), AgentDecision(action="search", query="two")]
+    )
+    searcher = FakeSearcher(error=GapfillUnavailable("search unavailable"))
+    stage, _, _ = _stage(tmp_path, planner, context, searcher=searcher)
+
+    summary = stage.run()
+
+    assert summary.failed
+    assert summary.failures[0]["reason"] == "search unavailable"
+    assert summary.gaps_processed == 0
+    assert summary.stops == {"unavailable:search unavailable": 1}
+    assert len(summary.outcomes) == 1
+
+
+def test_unavailable_skip_policy_records_and_continues(tmp_path) -> None:
+    first, second = _gap(field="a"), _gap(field="b")
+    held = second.url
+    context = FakeGapContext([first, second], held={second.gap_id: frozenset({held})})
+    planner = ScriptedPlanner(
+        [
+            AgentDecision(action="search", query="one"),
+            AgentDecision(action="candidate", url=held),
+        ]
+    )
+    searcher = _FailOnce(FakeSearcher())
+    config = _config()
+    config = config.model_copy(
+        update={"policy": config.policy.model_copy(update={"on_unavailable": "skip"})}
+    )
+    stage, requests, _ = _stage(tmp_path, planner, context, searcher=searcher, config=config)
+
+    summary = stage.run()
+
+    assert not summary.failed
+    assert summary.skipped_unavailable == 1
+    assert summary.gaps_processed == 1
+    assert len(requests.created) == 1
+
+
+class _FailOnce(FakeSearcher):
+    def __init__(self, inner: FakeSearcher) -> None:
+        super().__init__()
+        self.inner = inner
+        self.calls = 0
+
+    def search(self, query: str) -> list[str]:
+        self.calls += 1
+        if self.calls == 1:
+            raise GapfillUnavailable("search unavailable")
+        return self.inner.search(query)
+
+
+def test_dry_run_executes_nothing(tmp_path) -> None:
+    gaps = [_gap(field="a"), _gap(field="b")]
+    context = FakeGapContext(gaps)
+    planner = ScriptedPlanner([])
+    stage, requests, frontier = _stage(tmp_path, planner, context)
+
+    summary = stage.run(dry_run=True)
+
+    assert summary.dry_run
+    assert summary.gaps_seen == 2
+    assert [item["status"] for item in summary.outcomes] == ["planned", "planned"]
+    assert planner.states == []
+    assert requests.created == [] and frontier.enqueued == []
+    assert (tmp_path / "gapfill" / "summary.json").is_file()
+
+
+def test_missing_side_effect_sink_is_a_visible_failure(tmp_path) -> None:
+    gap = _gap()
+    context = FakeGapContext([gap], held={gap.gap_id: frozenset({gap.url})})
+    planner = ScriptedPlanner([AgentDecision(action="candidate", url=gap.url)])
+    agent = GapFillAgent(
+        planner=planner, searcher=FakeSearcher(), fetcher=FakeFetcher(), config=_config()
+    )
+    stage = GapfillStage(
+        gaps=context,
+        agent=agent,
+        config=_config(),
+        artifacts=GapArtifactWriter(tmp_path / "gapfill"),
+        requests=None,
+        frontier=None,
+    )
+
+    summary = stage.run()
+
+    assert summary.failed
+    assert summary.failures[0]["code"] == "gapfill.side_effect"

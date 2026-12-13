@@ -32,6 +32,7 @@ from fmd.concurrency import ordered_parallel_map
 from fmd.db.repositories import ClaimsRepo, ExtractionsRepo, SectionsRepo, SnapshotsRepo
 from fmd.extract.chunking import CHUNK_BUDGET_EXHAUSTED, CHUNK_FAILED_PREFIX
 from fmd.extract.pipeline import (
+    ExtractFocus,
     ExtractPipeline,
     ExtractTarget,
     build_router,
@@ -141,6 +142,7 @@ class Extractor:
         retry_policy: RetryPolicy | None = None,
         concurrency: int = 1,
         window_concurrency: int = 1,
+        gapfill_requests: Any | None = None,
     ) -> None:
         self.snapshots = snapshots
         self.documents = documents
@@ -176,6 +178,9 @@ class Extractor:
         #: path, byte-for-byte the pre-concurrency behaviour.
         self.concurrency = max(1, int(concurrency))
         self.window_concurrency = max(1, int(window_concurrency))
+        #: Gap-fill re-extraction queue (migration 0020). Pending requests run
+        #: first, with a targeted focus, through the normal pipeline.
+        self.gapfill_requests = gapfill_requests
         self._counting_router: CountingRouter | None = None
         self._verifier_ready = False
         self._verifier_cost = 0.0
@@ -242,6 +247,12 @@ class Extractor:
         verifier = self._get_verifier()
         if verifier is not None:
             verifier.start_run()
+        # Targeted re-extractions first: a gap-fill request is a normal extract
+        # call with a narrower focus, never a direct claim write.
+        if self.gapfill_requests is not None and not force:
+            self._consume_gapfill_requests(
+                pipeline, summary, verifier, limit=limit, count_acquire=count_acquire
+            )
         # Documents are independent units (own snapshot, own extraction row, own
         # claims), so they run in a bounded pool of ``concurrency`` against the
         # server's slots. Outcomes are consumed in queue order: counters and
@@ -289,6 +300,76 @@ class Extractor:
         if self._counting_router is not None:
             summary.bump("llm_calls", self._counting_router.calls)
             self._counting_router = None
+
+    # ------------------------------------------------------------------ gap-fill requests
+    def _consume_gapfill_requests(
+        self,
+        pipeline: ExtractPipeline,
+        summary: RunSummary,
+        verifier: Any | None,
+        *,
+        limit: int | None,
+        count_acquire: bool,
+    ) -> None:
+        """Run pending focused re-extractions, then settle each request.
+
+        A request is consumed only when the pipeline persisted an extraction; a
+        failed pass marks it failed with the reason (never silently retried
+        forever). The resulting claims are ordinary claims - validated spans,
+        supersede, verification - because this is the same pipeline.
+        """
+        pending = self.gapfill_requests.list_pending(
+            limit if limit is not None else self.concurrency * 4
+        )
+        if not pending:
+            return
+        summary.bump("gapfill_requests_pending", len(pending))
+        for request in pending:
+            snapshot = self.snapshots.get(request.snapshot_id)
+            document = self.documents.get(snapshot.document_id) if snapshot is not None else None
+            target, reason = (
+                self._target(snapshot, document)
+                if snapshot is not None
+                else (None, "missing_snapshot")
+            )
+            if target is None:
+                self.gapfill_requests.fail(request.id, reason or "unresolved_target")
+                summary.bump("gapfill_request_failed")
+                continue
+            focus = ExtractFocus(
+                field=request.field,
+                question=request.question,
+                hint=request.hint,
+                predicate=request.predicate,
+                gap_id=request.gap_id,
+            )
+            try:
+                result = pipeline.run(target, focus=focus)
+            except Exception as exc:  # per-request isolation; reported, never hidden
+                self.gapfill_requests.fail(request.id, f"{type(exc).__name__}: {exc}")
+                summary.bump("gapfill_request_failed")
+                self._handle_outcome(
+                    summary,
+                    _DocumentWork(snapshot=snapshot, document=document, target=target, error=exc),
+                    verifier,
+                    count_acquire=count_acquire,
+                )
+                continue
+            extraction_id = getattr(result, "extraction_id", None)
+            if extraction_id is None:
+                acquire = getattr(result, "acquire", None)
+                reason = acquire.get("reason") if isinstance(acquire, dict) else None
+                self.gapfill_requests.fail(request.id, reason or "no_extraction")
+                summary.bump("gapfill_request_failed")
+            else:
+                self.gapfill_requests.consume(request.id, int(extraction_id))
+                summary.bump("gapfill_requests_consumed")
+            self._handle_outcome(
+                summary,
+                _DocumentWork(snapshot=snapshot, document=document, target=target, result=result),
+                verifier,
+                count_acquire=count_acquire,
+            )
 
     # ------------------------------------------------------------------ one document
     def _extract_one(self, pipeline: ExtractPipeline, snapshot: Any) -> _DocumentWork:

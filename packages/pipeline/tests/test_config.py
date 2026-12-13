@@ -39,6 +39,7 @@ def test_valid_registry_loads(registry) -> None:
         "verify",
         "programme_equivalence",
         "verdict_live",
+        "gapfill",
         "embed",
     }
     assert registry.models.profiles["hard_pdf"].provider == "api"

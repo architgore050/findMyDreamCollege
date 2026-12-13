@@ -213,6 +213,25 @@ profiles:
     temperature: 0
     require_quoted_evidence: true
     required: false
+  gapfill:
+    # Bounded gap-fill planner (config/gapfill.yaml): one search/fetch/
+    # candidate/stop decision per call. It decides where to look; it never
+    # writes a field value.
+    provider: ${FMD_GAPFILL_PROVIDER:-local}
+    allow_fallback: false
+    model: ${FMD_GAPFILL_MODEL:-gemma-4-26b-a4b-gguf}
+    provider_env: FMD_GAPFILL_PROVIDER
+    model_env: FMD_GAPFILL_MODEL
+    model_example: gemma-4-26b-a4b-gguf
+    temperature: 0
+    guided_json: true
+    max_tokens: 512
+    context_tokens: 65536
+    quantization: int4
+    thinking: false
+    required: false
+    degrade_reason: gapfill_unavailable
+    pricing: {input_per_mtok: 0.0, output_per_mtok: 0.0}
   programme_equivalence:
     # W9 Tier-2 semantic equivalence classifier (config/programmes.yaml is the
     # taxonomy of record). Purpose `programme_equivalence`: given a programme

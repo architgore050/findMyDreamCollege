@@ -32,6 +32,7 @@ def test_registry_loads_and_hashes(pipeline_config):
         "plan",
         "acquire",
         "extract",
+        "gapfill",
         "verify",
         "score",
     )
