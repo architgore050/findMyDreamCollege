@@ -15,6 +15,21 @@ Investigate or code directly only when the user asks for it, or when one lookup 
 
 **Hard rule for cloud agents:** everything must be pushed to `main` locally **before** you tell a cloud agent to pull from `main`. Do not launch a cloud agent against a stale or divergent local `main` — refresh (`git fetch origin` and fast-forward local `main` to `origin/main`) and merge any local work first.
 
+## Sync before a run (checkout + schema)
+
+A stale checkout or a shared database behind the code turns into cryptic failures
+(a missing `retry_state` table at plan time, a `pipeline_runs_stage_check`
+rejection of a stage the DB does not know). Sync both before long runs:
+
+- `make sync-check` reports local `main` vs `origin/main` (and the current checkout);
+  `make sync` fetches and fast-forwards `main` only (never force).
+- `fmd migrate --check` compares `db/migrations/*.sql` with `schema_migrations`
+  and lists exactly which migrations are missing; it never applies anything.
+  Fix with `fmd migrate`.
+- `fmd pipeline run`, `fmd worker` and `fmd extract --batched` run the same check
+  as a preflight and refuse to start when the DB is behind.
+  `FMD_MIGRATION_PREFLIGHT=warn` downgrades that to a warning (default: `fail`).
+
 ## Long-running commands
 
 Any command that can exceed ~2 minutes (crawls, acquisition, model runs, full suites against the DB) follows this protocol:
@@ -137,6 +152,9 @@ TypeScript: `pnpm`, `eslint`, `prettier`, `zod` for runtime schemas.
 ```
 make up          # postgres + pgvector + api + web
 make migrate     # apply SQL migrations
+fmd migrate --check  # compare code migrations with the DB (never applies)
+make sync        # fetch origin and fast-forward main (never force)
+make sync-check  # report local main vs origin/main
 make seed        # load config registry into DB
 make crawl       # run the frontier (respects budgets)
 make extract     # snapshots -> extractions -> claims
