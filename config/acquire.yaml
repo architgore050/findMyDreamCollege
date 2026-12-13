@@ -235,9 +235,13 @@ backends:
     min_box_confidence: 0.7
     # Separate floor for boxes recognised as Devanagari: the rec model scores
     # the script lower than Latin on the same page (doc 62: 1845 of 6135 boxes
-    # dropped at 0.7). DEFAULT = the global floor (no unmeasured change); the
-    # tradeoff is decided by `scripts/ocr_validate.py --min-box-confidence`
-    # against the real text layer (runbook §3.8), never by guessing.
+    # dropped at 0.7). MEASURED 2026-12-13 (runbook §3.8.1): sweeping the
+    # Devanagari floor 0.7/0.6/0.5/0.4 against doc 61's real Unicode text layer
+    # recovered no verbatim multi-character box at any lower floor (CER moved
+    # -0.29 points at best, chrF++ never improved; the recovered text is
+    # fragmentary, e.g. '५५', '।ह १h ८h५'). KEEP the global floor; the
+    # under-produced pages are escalated by `devanagari_fallback`, not by a
+    # lower bar. Revisit only with a better Devanagari rec model.
     min_box_confidence_devanagari: 0.7
     # Virama/conjunct sequences are error-prone (शक्ति→शक्ि, विश्व→विश्ष): a page
     # whose transcript contains conjunct clusters at low confidence (a dropped

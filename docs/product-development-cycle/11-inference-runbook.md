@@ -1172,12 +1172,14 @@ worst page 0.0; doc 62 median 0.93): the rec model under-produces the script on
 some pages. The dropped boxes' scores are not retained, so the threshold
 tradeoff cannot be decided from stored data alone.
 
-The measurement (GPU host, small batch first):
+The measurement (GPU host, small batch first) — every entry keeps the global
+floor at 0.7 and lowers only the Devanagari floor, so the pairing is explicit:
 
 ```bash
 DATABASE_URL=postgresql://fmd:fmd@localhost:5433/fmd \
   uv run python scripts/ocr_validate.py --ground-truth --engine rapidocr \
-  --min-box-confidence 0.7 0.6 0.5 --devanagari-min-box-confidence 0.7 0.6 0.5
+  --min-box-confidence 0.7 0.7 0.7 0.7 \
+  --devanagari-min-box-confidence 0.7 0.6 0.5 0.4
 ```
 
 Each floor pair is a separate engine (`rapidocr@0.70+dev0.50`) scored on the
@@ -1185,9 +1187,35 @@ same pages against the real text layer: CER/chrF++ per floor decide whether the
 lower Devanagari floor recovers real text or adds garbage. Decision rule: keep
 the lowest Devanagari floor whose CER does not rise beyond the global-floor
 baseline by more than one point and whose chrF++ improves; otherwise keep the
-global floor and escalate the under-produced pages to the PaddleOCR-VL 1.8 GPU
-engine (`T2.backend: paddleocr`, wired through the same `/extract` contract) or
-the Qwen3-VL fallback, never to a silent lower bar.
+global floor.
+
+**Measured 2026-12-13** (RTX 5080 Laptop, CUDAExecutionProvider, in-process
+RapidOCR; doc 61 pages 1–33 = every page with a real Unicode text layer, doc 62
+pages 2/5/8/9/18/30/41/50/87/110/114; the venv's `nvidia/cudnn/lib` and
+`nvidia/cu13/lib` were on `LD_LIBRARY_PATH` so ORT's CUDA EP finds cuDNN):
+
+| Devanagari floor | doc 61 CER | doc 61 chrF++ | kept boxes | text yield | recovered boxes | verbatim in reference | doc 62 CER | doc 62 chrF++ |
+|---|---|---|---|---|---|---|---|---|
+| **0.70** (global) | **0.4430** | **0.7257** | 810 | 0.897 | 0 | 0 | 0.4573 | 0.4872 |
+| 0.60 | 0.4434 | 0.7257 | 816 | 0.898 | 6 | 0 | 0.4570 | 0.4872 |
+| 0.50 | 0.4424 | 0.7255 | 839 | 0.904 | 29 | 0 | 0.4516 | 0.4879 |
+| 0.40 | 0.4401 | 0.7253 | 881 | 0.917 | 71 | 0 | 0.4478 | 0.4879 |
+
+Every recovered box (score in `[floor, 0.7)`, Devanagari) was checked against
+the page's text layer: **none** appears verbatim (≥ 3 characters) at any lower
+floor. The recovered text is fragmentary (`५५`, `।ह १h ८h५`, `h३ त`), the
+0.29-percentage-point CER gain at 0.4 is accidental character overlap (per-page
+deltas go both ways: p15 −3.2 points, p28 +2.3 points), and chrF++ never
+improves. Doc 62's text layer is legacy-font encoded (81/119 pages carry ≥ 5 %
+foreign glyphs, e.g. `िवʷिवȨालय` for `विश्वविद्यालय`), so its CER is relative
+only and cannot decide the floor.
+
+**Decision (2026-12-13): KEEP 0.7.** No lower floor satisfies the rule
+(chrF++ must improve; it does not) and none recovers correct multi-character
+text. Under-produced pages are escalated by the existing `devanagari_fallback`
+(Qwen3-VL) or the PaddleOCR-VL engine, never by a silent lower bar.
+`T2.min_box_confidence_devanagari: 0.7` stays; revisit only with a better
+Devanagari rec model.
 
 ## 4. Common failures
 
