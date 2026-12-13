@@ -2517,6 +2517,21 @@ class InstitutionDomainsRepo:
             ).fetchall()
         return [_institution_domain(row) for row in rows]
 
+    def has_pending(self) -> bool:
+        """True when the queue still holds a domain a crawl could take.
+
+        ``pending`` and ``queued`` are exactly the states
+        :meth:`list_candidates` selects without a recrawl policy; ``planned``
+        and ``skipped`` are terminal for this queue (a planned domain comes
+        back only through the recrawl policy, which the drain criterion does
+        not wait out).
+        """
+        with self.db.connection() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM institution_domains WHERE state IN ('pending', 'queued') LIMIT 1"
+            ).fetchone()
+        return row is not None
+
     def list_entity_hints(self, limit: int = 5000) -> list[InstitutionDomainRecord]:
         """Every linked domain, whatever its queue state.
 
@@ -4852,6 +4867,32 @@ class CrawlFrontierRepo:
                     (at, limit),
                 ).fetchall()
         return [FrontierRecord.model_validate(row) for row in rows]
+
+    def has_pending(self, at: datetime | None = None) -> bool:
+        """True when the frontier holds work a crawl could do now.
+
+        A ``queued`` row is pending only once ``next_allowed_at`` has elapsed:
+        a row waiting out retry/rate-limit backoff is not work this cycle can
+        do, and counting it would busy-loop the ``--until-drained`` chain.
+        The same stamp decides the parked rows: ``failed`` rows and 404/410
+        expired ``done`` rows become pending again when ``revive_due`` can
+        wake them. ``in_progress`` is deliberately not counted: ``list_due``
+        never claims it (a stale marker is crash recovery, not drain work).
+        """
+        when = at or datetime.now(UTC)
+        with self.db.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM crawl_frontier
+                WHERE (state = 'queued' AND next_allowed_at <= %s)
+                   OR (state = 'failed' AND next_allowed_at <= %s)
+                   OR (state = 'done' AND expired_at IS NOT NULL
+                       AND next_allowed_at <= %s)
+                LIMIT 1
+                """,
+                (when, when, when),
+            ).fetchone()
+        return row is not None
 
     def set_state(
         self,

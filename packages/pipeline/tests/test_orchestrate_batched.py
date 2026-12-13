@@ -410,6 +410,59 @@ def test_batched_route_resolves_deferrals_before_the_queue(tmp_path) -> None:
     assert harness.documents.get(document.id).plan_state == "linked"
 
 
+def test_empty_extract_queue_after_phase_b_does_not_restart_the_server(tmp_path) -> None:
+    """A resolved-but-not-extractable deferral must not load the text model.
+
+    Measured in the e2e run: 13-15 GiB held ~10 s after Phase B for zero LLM
+    calls while the extract queue stayed empty. The acquire window still runs
+    (the deferral's bytes are read), but its exit checks the extract queue:
+    nothing extractable -> the server stays stopped instead of restarting for
+    nobody. The cycle path starts it itself when extraction has work.
+    """
+    from test_w10_support import FETCHED_AT
+
+    from fmd.db.repositories import DocumentUpsert, SnapshotCreate
+
+    registry = _registry()
+    harness = BatchedHarness(tmp_path, registry, batch_pages=100)
+    # MLT-irrelevant text: the relevance gate abstains, so the deferral is
+    # resolved without ever becoming extractable.
+    body = b"Weather report\nRainfall 12 mm this week.\n"
+    digest = harness.store.put(body)
+    document = harness.documents.upsert(
+        DocumentUpsert(
+            url="https://college.ac.in/files/weather.txt",
+            domain="college.ac.in",
+            kind="report",
+            source_id="fixture",
+            plan_state="planned",
+            plan_reason="defer_for_text",
+            role="evidence",
+        )
+    )
+    harness.snapshots.create(
+        SnapshotCreate(
+            document_id=document.id,
+            sha256=digest,
+            bytes_path=f"objects/{digest[:2]}/{digest}",
+            content_type="text/plain",
+            fetched_at=FETCHED_AT,
+        )
+    )
+
+    summary = harness.runner.run(limit=5)
+
+    assert summary.counts["plan.deferred"] == 1
+    assert harness.documents.get(document.id).plan_state != "linked"
+    assert summary.counts.get("cycles", 0) == 0
+    # The window ran (the server was stopped for it) but was not restarted.
+    assert "stop" in harness.events
+    assert "start" not in harness.events
+    assert "wait_ready" not in harness.events
+    assert summary.metadata["phase_b_gpu_window"]["restart"] is False
+    assert harness.controller.stopped is True
+
+
 def test_phase_b_ocrs_a_textless_deferral_inside_a_window(tmp_path) -> None:
     """A stored scan is OCR'd (window + full tier dispatch) before the queue.
 

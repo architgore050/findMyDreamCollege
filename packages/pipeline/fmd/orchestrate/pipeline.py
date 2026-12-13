@@ -436,19 +436,59 @@ def classify_failure(result: ProcessResult, tail: str, recorded_reason: str | No
     return "child_nonzero"
 
 
+@dataclass(frozen=True)
+class PendingWork:
+    """What the chain still has to drain, by queue.
+
+    Every field means "work a cycle could actually do now", never a raw row
+    count: the repo queries exclude rows parked in retry/backoff, so ``any``
+    going False really means "nothing left to run" and the ``--until-drained``
+    loop cannot busy-spin while waiting out a cooldown.
+    """
+
+    extractable: bool = False
+    frontier: bool = False
+    institution_domains: bool = False
+
+    @property
+    def any(self) -> bool:
+        return self.extractable or self.frontier or self.institution_domains
+
+
+def probe_pending_work(database: Any, *, tool_version: str | None = None) -> PendingWork:
+    """Read the queues ``--until-drained`` watches from one database.
+
+    ``extractable`` is the extract queue (``SnapshotsRepo.list_extractable``,
+    the same query the extract stage selects from), ``frontier`` the crawl
+    frontier's claimable rows and ``institution_domains`` the institution-site
+    queue. Watching only the extract queue was the bug: a cycle stopped with
+    hundreds of institution domains and frontier URLs still waiting.
+    """
+    from fmd.db.repositories import CrawlFrontierRepo, InstitutionDomainsRepo, SnapshotsRepo
+    from fmd.orchestrate.extract import DEFAULT_TOOL_VERSION
+
+    version = tool_version if tool_version is not None else DEFAULT_TOOL_VERSION
+    return PendingWork(
+        extractable=bool(SnapshotsRepo(database).list_extractable(version, 1)),
+        frontier=CrawlFrontierRepo(database).has_pending(),
+        institution_domains=InstitutionDomainsRepo(database).has_pending(),
+    )
+
+
 def should_continue_cycle(
     cycle: int,
     result: RunResult,
     *,
     drain: bool,
     max_cycles: int | None,
-    has_pending: bool,
+    pending: PendingWork,
 ) -> bool:
     """Decide whether an ``--until-drained`` loop runs another cycle.
 
     A failed cycle stops the loop (fail fast). ``max_cycles`` is a hard cap.
-    Single-shot (``drain=False``) never continues. Otherwise continue only while
-    the queue still has pending work.
+    Single-shot (``drain=False``) never continues. Otherwise continue only
+    while a queue still has pending work (extract, crawl frontier or
+    institution domains).
     """
     if result.exit_code != 0:
         return False
@@ -456,7 +496,7 @@ def should_continue_cycle(
         return False
     if not drain:
         return False
-    return bool(has_pending)
+    return pending.any
 
 
 def _teardown_server(plan: RunPlan, events: EventLog) -> dict[str, Any]:
@@ -823,6 +863,7 @@ def _store_quality_stats(plan: RunPlan, events: EventLog) -> None:
 
 __all__ = [
     "MANIFEST_FILENAME",
+    "PendingWork",
     "PlannedStage",
     "RunPlan",
     "RunResult",
@@ -830,6 +871,7 @@ __all__ = [
     "classify_failure",
     "format_plan",
     "parse_stage_limits",
+    "probe_pending_work",
     "run_pipeline",
     "should_continue_cycle",
 ]

@@ -704,6 +704,11 @@ class BatchedRunner:
         manager = self._phase_manager()
         with manager.acquire_phase(device=self.device, stage="extract_batched") as window:
             stage.run(summary=summary, limit=limit)
+            # Restart the text model only when extraction actually has work:
+            # phase B may resolve every deferral to a non-extractable plan
+            # (measured: ~10 s and 13-15 GiB held for zero LLM calls). The
+            # cycle path starts the server itself when its batch needs it.
+            window.restart = bool(self._pending_snapshots(1))
         summary.metadata["phase_b_gpu_window"] = window.as_dict()
 
     def run(
@@ -806,7 +811,22 @@ class BatchedRunner:
         )
         return self._finish(summary, dry_run=False)
 
-    # ------------------------------------------------------------------ dry run
+    # ------------------------------------------------------------ queue selection
+    def _pending_snapshots(self, limit: int) -> list[Any]:
+        """The extract queue, exactly as ``_resolve_queue`` selects it.
+
+        ``--force`` widens the queue (no resume-key filter); the same arguments
+        feed the drain decision after Phase B and the work plan itself, so the
+        two can never disagree about whether extraction has something to do.
+        """
+        return self.orchestrator.snapshots.list_extractable(
+            None if self.force else self.tool_version,
+            limit,
+            prompt_versions=None if self.force else current_prompt_refs(),
+            model=None if self.force else self._resume_model(),
+            prefer_unprocessed=self.force,
+        )
+
     def _resolve_queue(self, *, limit: int | None, summary: RunSummary) -> list[WorkItem]:
         orchestrator = self.orchestrator
         # --force widens the queue exactly like non-batched orchestrator.extract:
@@ -815,13 +835,7 @@ class BatchedRunner:
         # skips via _already_extracted). Never-extracted snapshots come first,
         # so --force cannot re-mine the same oldest ids forever while fresh
         # documents wait behind them.
-        pending = orchestrator.snapshots.list_extractable(
-            None if self.force else self.tool_version,
-            limit if limit is not None else 500,
-            prompt_versions=None if self.force else current_prompt_refs(),
-            model=None if self.force else self._resume_model(),
-            prefer_unprocessed=self.force,
-        )
+        pending = self._pending_snapshots(limit if limit is not None else 500)
         cache = self._parse_cache()
         work: list[WorkItem] = []
         for snapshot in pending:
@@ -866,6 +880,7 @@ class BatchedRunner:
             )
         return work
 
+    # ------------------------------------------------------------------ dry run
     def _run_dry(self, summary: RunSummary, work: list[WorkItem]) -> RunSummary:
         """The cycle plan: documents, known pages, expected cache hits.
 

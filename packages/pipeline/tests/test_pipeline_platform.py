@@ -846,33 +846,59 @@ def test_chain_teardown_skipped_when_not_server_managed(config_dir: Path, tmp_pa
 
 
 def test_should_continue_cycle_single_shot_never_continues():
-    from fmd.orchestrate.pipeline import should_continue_cycle
+    from fmd.orchestrate.pipeline import PendingWork, should_continue_cycle
 
     ok = RunResult("r", Path("/tmp"), 0, "ok", None)
-    assert should_continue_cycle(1, ok, drain=False, max_cycles=None, has_pending=True) is False
+    assert (
+        should_continue_cycle(
+            1, ok, drain=False, max_cycles=None, pending=PendingWork(frontier=True)
+        )
+        is False
+    )
 
 
-def test_should_continue_cycle_drains_while_pending():
-    from fmd.orchestrate.pipeline import should_continue_cycle
+def test_should_continue_cycle_drains_while_any_queue_has_work():
+    from fmd.orchestrate.pipeline import PendingWork, should_continue_cycle
 
     ok = RunResult("r", Path("/tmp"), 0, "ok", None)
-    assert should_continue_cycle(1, ok, drain=True, max_cycles=None, has_pending=True) is True
-    assert should_continue_cycle(1, ok, drain=True, max_cycles=None, has_pending=False) is False
+    # Each queue alone is enough: the extract queue used to be the only one
+    # watched, so a cycle stopped with institution domains still waiting.
+    for pending in (
+        PendingWork(extractable=True),
+        PendingWork(frontier=True),
+        PendingWork(institution_domains=True),
+    ):
+        assert should_continue_cycle(1, ok, drain=True, max_cycles=None, pending=pending) is True
+    assert should_continue_cycle(1, ok, drain=True, max_cycles=None, pending=PendingWork()) is False
+
+
+def test_should_continue_cycle_stops_when_only_backoff_waits():
+    """Rows parked behind a retry stamp are not pending: no busy-loop."""
+    from fmd.orchestrate.pipeline import PendingWork, should_continue_cycle
+
+    ok = RunResult("r", Path("/tmp"), 0, "ok", None)
+    # probe_pending_work reports nothing claimable while every row is parked
+    # (the frontier query filters on next_allowed_at), so the loop stops
+    # instead of cycling until the cap while a cooldown runs out.
+    assert should_continue_cycle(1, ok, drain=True, max_cycles=None, pending=PendingWork()) is False
 
 
 def test_should_continue_cycle_respects_max_cycles_and_failure():
-    from fmd.orchestrate.pipeline import should_continue_cycle
+    from fmd.orchestrate.pipeline import PendingWork, should_continue_cycle
 
     ok = RunResult("r", Path("/tmp"), 0, "ok", None)
     failed = RunResult("r", Path("/tmp"), 1, "failed", "boom")
-    assert should_continue_cycle(2, ok, drain=True, max_cycles=2, has_pending=True) is False
-    assert should_continue_cycle(1, ok, drain=True, max_cycles=2, has_pending=True) is True
-    assert should_continue_cycle(1, failed, drain=True, max_cycles=None, has_pending=True) is False
+    pending = PendingWork(frontier=True)
+    assert should_continue_cycle(2, ok, drain=True, max_cycles=2, pending=pending) is False
+    assert should_continue_cycle(1, ok, drain=True, max_cycles=2, pending=pending) is True
+    assert should_continue_cycle(1, failed, drain=True, max_cycles=None, pending=pending) is False
 
 
 def test_cli_until_drained_repeats_while_pending(config_dir: Path, capsys, monkeypatch):
-    """`--until-drained` runs the chain again while the queue has work, then
+    """`--until-drained` runs the chain again while any queue has work, then
     stops; the default single-shot is unchanged (covered elsewhere)."""
+    from fmd.orchestrate.pipeline import PendingWork
+
     monkeypatch.setattr("fmd.orchestrate.pipeline_config.resolve_config_dir", lambda _: config_dir)
     seen: list[str] = []
 
@@ -881,8 +907,8 @@ def test_cli_until_drained_repeats_while_pending(config_dir: Path, capsys, monke
         return RunResult(plan.run_id, plan.log_dir, 0, "ok", None)
 
     monkeypatch.setattr("fmd.orchestrate.pipeline.run_pipeline", fake_run)
-    pending = iter([True, False])
-    monkeypatch.setattr("fmd.cli._pending_extractable", lambda *a, **k: next(pending))
+    pending = iter([PendingWork(frontier=True), PendingWork()])
+    monkeypatch.setattr("fmd.cli._pending_work", lambda *a, **k: next(pending))
     code = main(
         [
             "--config-dir",

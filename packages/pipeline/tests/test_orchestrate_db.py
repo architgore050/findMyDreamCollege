@@ -389,3 +389,93 @@ def test_cli_extract_and_score_exit_zero_when_nothing_to_do(
     payload = json.loads(captured.strip().splitlines()[-1])
     assert payload["stage"] == "score"
     assert payload["ok"] is True
+
+
+def test_pending_work_probe_watches_crawl_and_domain_queues(fresh_database) -> None:
+    """--until-drained must see crawl work, not only the extract queue.
+
+    A row parked in retry backoff is not pending: counting it would keep the
+    cycle loop running while the cooldown has nothing to do. Once the stamp
+    elapses (failed/expired rows revive) it is work again.
+    """
+    from datetime import timedelta
+
+    from fmd.db.repositories import (
+        CrawlFrontierRepo,
+        DocumentsRepo,
+        DocumentUpsert,
+        FrontierUpsert,
+        InstitutionDomainSeed,
+        InstitutionDomainsRepo,
+        SnapshotCreate,
+        SnapshotsRepo,
+    )
+    from fmd.orchestrate.pipeline import PendingWork, probe_pending_work
+
+    database = fresh_database
+    seed_database(database, load_registry(CONFIG_DIR, env={}))
+    assert probe_pending_work(database) == PendingWork()
+
+    now = datetime.now(UTC)
+    frontier = CrawlFrontierRepo(database)
+    domain = f"drain-{uuid.uuid4().hex[:8]}.ac.in"
+    url = f"https://{domain}/page.pdf"
+    frontier.enqueue(FrontierUpsert(url=url, domain=domain, next_allowed_at=now))
+    assert probe_pending_work(database) == PendingWork(frontier=True)
+
+    # Backoff-only: parked, so a cycle would do nothing.
+    frontier.set_next_allowed_at(url, now + timedelta(minutes=5))
+    assert probe_pending_work(database) == PendingWork()
+
+    # A parked failed row is work again once its recheck stamp elapses.
+    frontier.set_state(url, "failed")
+    frontier.set_next_allowed_at(url, now - timedelta(seconds=1))
+    assert probe_pending_work(database) == PendingWork(frontier=True)
+    frontier.set_next_allowed_at(url, now + timedelta(minutes=5))
+    assert probe_pending_work(database) == PendingWork()
+
+    # Same for a 404-expired done row: only the elapsed stamp wakes it.
+    frontier.set_state(url, "queued")
+    frontier.expire(url, now + timedelta(days=90))
+    assert probe_pending_work(database) == PendingWork()
+    frontier.set_next_allowed_at(url, now - timedelta(seconds=1))
+    assert probe_pending_work(database) == PendingWork(frontier=True)
+
+    # Terminal rows are drained (revive clears the expired marker).
+    frontier.revive_expired(now)
+    frontier.set_state(url, "done")
+    assert probe_pending_work(database) == PendingWork()
+
+    # The institution-domain queue counts pending/queued, not planned.
+    domains = InstitutionDomainsRepo(database)
+    seed = InstitutionDomainSeed(
+        domain=f"drain2-{uuid.uuid4().hex[:8]}.ac.in", seed_url="https://example.ac.in"
+    )
+    domains.upsert(seed)
+    assert probe_pending_work(database) == PendingWork(institution_domains=True)
+    domains.mark([seed.domain], "planned")
+    assert probe_pending_work(database) == PendingWork()
+
+    # And the extract queue still counts: a planned snapshot is work.
+    entity = EntitiesRepo(database).create(
+        EntityCreate(kind="institution", canonical_name="Drain Institute", country="IN")
+    )
+    document = DocumentsRepo(database).upsert(
+        DocumentUpsert(
+            url=f"https://{domain}/evidence.pdf",
+            domain=domain,
+            extraction_family="placement_report",
+            entity_id=entity.id,
+            role="evidence",
+        )
+    )
+    SnapshotsRepo(database).create(
+        SnapshotCreate(
+            document_id=document.id,
+            sha256="a" * 64,
+            bytes_path=f"objects/aa/{'a' * 64}",
+            content_type="application/pdf",
+            fetched_at=now,
+        )
+    )
+    assert probe_pending_work(database) == PendingWork(extractable=True)

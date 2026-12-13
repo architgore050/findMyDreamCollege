@@ -15,7 +15,7 @@ import re
 import sys
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fmd import __version__
 from fmd.config import ConfigError, load_registry
@@ -24,6 +24,9 @@ from fmd.db.preflight import ensure_schema_current
 from fmd.eval.ablation import ABLATION_ROLES
 from fmd.paths import find_repo_root
 from fmd.seed import SeedError, seed_database
+
+if TYPE_CHECKING:
+    from fmd.orchestrate.pipeline import PendingWork
 
 logger = logging.getLogger(__name__)
 
@@ -3304,17 +3307,16 @@ def _cmd_programmes(args: argparse.Namespace) -> int:
     return 2
 
 
-def _pending_extractable(database_url: str | None, config_dir: str | None) -> bool:
-    """True when the extract queue still has work (reuse the existing check).
+def _pending_work(database_url: str | None) -> PendingWork:
+    """Every queue the ``--until-drained`` loop still has to drain.
 
-    Uses ``SnapshotsRepo.list_extractable`` — the same extract-queue query the
-    extract stage selects from — so ``--until-drained`` stops exactly when the
-    queue the chain drains is empty. Raises (never silently degrades) when no
-    database is reachable, matching the fail-fast invariant.
+    The extract queue alone was not the whole chain: crawl frontier rows and
+    institution domains are work too (the richest source). ``probe_pending_work``
+    excludes rows parked in retry/backoff, so a loop waiting out a cooldown does
+    not spin. Raises (never silently degrades) when no database is reachable,
+    matching the fail-fast invariant.
     """
-    from fmd.db import Database
-    from fmd.db.repositories import SnapshotsRepo
-    from fmd.orchestrate.extract import DEFAULT_TOOL_VERSION
+    from fmd.orchestrate.pipeline import probe_pending_work
     from fmd.orchestrate.pipeline_config import PipelineConfigError
 
     url = database_url or os.environ.get("DATABASE_URL")
@@ -3324,13 +3326,14 @@ def _pending_extractable(database_url: str | None, config_dir: str | None) -> bo
         )
     database = Database(url)
     try:
-        return bool(SnapshotsRepo(database).list_extractable(DEFAULT_TOOL_VERSION, 1))
+        return probe_pending_work(database)
     finally:
         database.close()
 
 
 def _cmd_pipeline_run(args: argparse.Namespace, cli_argv: list[str] | None) -> int:
     from fmd.orchestrate.pipeline import (
+        PendingWork,
         build_plan,
         format_plan,
         parse_stage_limits,
@@ -3396,17 +3399,16 @@ def _cmd_pipeline_run(args: argparse.Namespace, cli_argv: list[str] | None) -> i
                 flush=True,
             )
         exit_code = result.exit_code
-        has_pending = (
-            _pending_extractable(getattr(args, "database_url", None), args.config_dir)
-            if drain
-            else False
-        )
+        pending = _pending_work(getattr(args, "database_url", None)) if drain else PendingWork()
         if not should_continue_cycle(
-            cycle, result, drain=drain, max_cycles=max_cycles, has_pending=has_pending
+            cycle, result, drain=drain, max_cycles=max_cycles, pending=pending
         ):
             break
         print(
-            f"pipeline: queue not drained after cycle {cycle}; starting cycle {cycle + 1}",
+            f"pipeline: queue not drained after cycle {cycle} "
+            f"(extractable={pending.extractable} frontier={pending.frontier} "
+            f"institution_domains={pending.institution_domains}); "
+            f"starting cycle {cycle + 1}",
             file=sys.stderr,
             flush=True,
         )
