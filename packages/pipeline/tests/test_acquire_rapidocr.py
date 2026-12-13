@@ -189,9 +189,13 @@ def _cuda_only_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     hard-failure tests override the stub locally.
     """
     import fmd.acquire.rapidocr_backend as module
+    from fmd.orchestrate import cuda_env
 
     monkeypatch.setattr(module, "_onnx_providers", lambda: ["CUDAExecutionProvider"])
     monkeypatch.setattr(module, "vram_free_gib", lambda: 8.0)
+    # cuDNN preloading is a process-level side effect; the runner tests that
+    # assert it replace this no-op, every other test stays hermetic.
+    monkeypatch.setattr(cuda_env, "ensure_cudnn_loaded", lambda: None)
 
 
 # --------------------------------------------------------------------------- helpers / hygiene
@@ -450,6 +454,93 @@ def test_runner_build_loads_onnx_sessions_inside_the_cuda_only_scope(monkeypatch
     )
     assert events == ["enter", "init", "det", "rec", "exit"]
     assert [report["model"] for report in runner._fmd_onnx_sessions] == ["det", "rec"]
+
+
+def test_phase_b_in_process_runner_preloads_cudnn_before_sessions(monkeypatch, tmp_path) -> None:
+    """Phase B converts in the parent: cuDNN is loaded before RapidOCR builds sessions."""
+    import contextlib
+    import sys
+    from types import SimpleNamespace
+
+    import fmd.acquire.rapidocr_backend as module
+    from fmd.orchestrate import cuda_env
+
+    events: list[str] = []
+
+    def preload() -> None:
+        events.append("cudnn")
+
+    monkeypatch.setattr(cuda_env, "ensure_cudnn_loaded", preload)
+
+    @contextlib.contextmanager
+    def scope():
+        events.append("enter")
+        try:
+            yield
+        finally:
+            events.append("exit")
+
+    class FakeRapidOCR:
+        use_cls = False
+
+        def __init__(self, params) -> None:
+            events.append("init")
+
+        def _load_det_model(self) -> None:
+            events.append("det")
+            self.text_det = FakeComponent(FakeSession())
+
+        def _load_rec_model(self) -> None:
+            events.append("rec")
+            self.text_rec = FakeComponent(FakeSession())
+
+    monkeypatch.setattr(module, "_cuda_only_sessions", scope)
+    monkeypatch.setitem(sys.modules, "rapidocr", SimpleNamespace(RapidOCR=FakeRapidOCR))
+
+    module.build_rapidocr_runner(
+        _settings(tmp_path),
+        "cuda",
+        {"det": tmp_path / "d", "rec": tmp_path / "r", "rec_keys": tmp_path / "k"},
+    )
+
+    assert events == ["cudnn", "enter", "init", "det", "rec", "exit"]
+
+
+def test_runner_build_reports_a_cudnn_load_failure_as_ocr_runner_failed(
+    monkeypatch, tmp_path
+) -> None:
+    """A preload failure is the named reason with its cause, never a CPU run."""
+    import sys
+    from types import SimpleNamespace
+
+    import fmd.acquire.rapidocr_backend as module
+    from fmd.orchestrate import cuda_env
+
+    def fail() -> None:
+        raise OSError("libcudnn.so.9: cannot open shared object file")
+
+    monkeypatch.setattr(cuda_env, "ensure_cudnn_loaded", fail)
+    built: list[str] = []
+
+    class FakeRapidOCR:
+        use_cls = False
+
+        def __init__(self, params) -> None:
+            built.append("init")
+
+    monkeypatch.setitem(sys.modules, "rapidocr", SimpleNamespace(RapidOCR=FakeRapidOCR))
+
+    with pytest.raises(AcquisitionFailed) as excinfo:
+        module.build_rapidocr_runner(
+            _settings(tmp_path),
+            "cuda",
+            {"det": tmp_path / "d", "rec": tmp_path / "r", "rec_keys": tmp_path / "k"},
+        )
+
+    assert "ocr_runner_failed" in str(excinfo.value)
+    assert isinstance(excinfo.value.__cause__, OSError)
+    assert "libcudnn.so.9" in str(excinfo.value.__cause__)
+    assert built == []
 
 
 def test_session_report_proves_cuda_assignment() -> None:

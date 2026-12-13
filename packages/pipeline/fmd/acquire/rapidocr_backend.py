@@ -704,6 +704,28 @@ class RapidOCRBackend:
 # --------------------------------------------------------------------------- runner glue
 
 
+def _preload_cudnn() -> None:
+    """Load the venv's cuDNN before RapidOCR builds its ONNX Runtime sessions.
+
+    Phase B converts deferred documents in the parent process, and
+    ``LD_LIBRARY_PATH`` only reaches the dynamic loader at process start, so the
+    phased acquire child's environment fix does not apply here;
+    ``cuda_env.ensure_cudnn_loaded`` registers the library's SONAME instead.
+    A failure is the named ``ocr_runner_failed`` reason carrying its cause,
+    never a CPU run (invariant 11).
+    """
+    from fmd.orchestrate import cuda_env
+
+    try:
+        cuda_env.ensure_cudnn_loaded()
+    except OSError as exc:
+        raise AcquisitionFailed(
+            f"{ACQUISITION_FAILED_PREFIX}ocr_runner_failed",
+            f"cuDNN could not be loaded for the in-process ONNX Runtime CUDA "
+            f"session: {type(exc).__name__}: {exc} (no CPU fallback; invariant 11)",
+        ) from exc
+
+
 def build_rapidocr_runner(settings: RapidOCRSettings, device: str, models: dict[str, Path]) -> Any:
     """Construct a ``rapidocr.RapidOCR`` with explicit pinned model paths.
 
@@ -721,6 +743,9 @@ def build_rapidocr_runner(settings: RapidOCRSettings, device: str, models: dict[
     the runner (``_fmd_onnx_sessions``) and any non-CUDA node is a hard failure.
     """
     device = _require_cuda_device(device)
+    # The sessions are built in this process (Phase B runs the conversion in the
+    # parent), where the acquire child's LD_LIBRARY_PATH is not in effect.
+    _preload_cudnn()
     from rapidocr import RapidOCR
 
     params: dict[str, Any] = {

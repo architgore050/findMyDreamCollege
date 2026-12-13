@@ -11,9 +11,15 @@ system cuDNN, no ``ld.so.conf`` entry) that lookup fails:
 
 The provider is listed and a session can be *created* (so a provider check is
 not enough); the failure only appears when inference runs. Invariant 11 forbids
-papering over this with a CPU fallback, so the acquisition child is launched
-with an ``LD_LIBRARY_PATH`` that contains a directory with the unversioned
-symlink.
+papering over this with a CPU fallback, so the same cuDNN directory is made
+visible one of two ways, depending on the process boundary:
+
+* a child process is launched with an ``LD_LIBRARY_PATH`` that contains a
+  directory with the unversioned symlink (:func:`with_cuda_library_path`);
+* an in-process session (Phase B converts deferred documents in the parent)
+  cannot use ``LD_LIBRARY_PATH``: the dynamic loader reads it once, at process
+  start. :func:`ensure_cudnn_loaded` loads the library with ``ctypes`` first, so
+  the provider's ``dlopen`` resolves the already-loaded SONAME.
 
 This is deliberately narrow: only the cuDNN directory is added. The CUDA
 runtime/cuBLAS/cuRAND libraries are already resolvable through the system
@@ -22,11 +28,17 @@ loader path (``/usr/local/cuda`` or the container base image).
 
 from __future__ import annotations
 
+import ctypes
 import sysconfig
 from collections.abc import Mapping
 from pathlib import Path
 
-__all__ = ["cuda_library_path_prefix", "ensure_cudnn_symlink", "with_cuda_library_path"]
+__all__ = [
+    "cuda_library_path_prefix",
+    "ensure_cudnn_loaded",
+    "ensure_cudnn_symlink",
+    "with_cuda_library_path",
+]
 
 
 def _cudnn_library_dir() -> Path | None:
@@ -45,6 +57,18 @@ def ensure_cudnn_symlink(directory: Path) -> Path | None:
     if link.exists():
         return link
 
+    target = _newest_versioned(directory)
+    if target is None:
+        return None
+    try:
+        link.symlink_to(target.name)
+    except OSError:
+        return None
+    return link
+
+
+def _newest_versioned(directory: Path) -> Path | None:
+    """The highest ``libcudnn.so.N`` in *directory* (the symlink's target)."""
     versioned = [p for p in directory.glob("libcudnn.so.*") if p.name != "libcudnn.so"]
     if not versioned:
         return None
@@ -53,12 +77,26 @@ def ensure_cudnn_symlink(directory: Path) -> Path | None:
         parts = path.name.split(".")[2:]
         return tuple(int(part) for part in parts if part.isdigit())
 
-    target = max(versioned, key=_version)
-    try:
-        link.symlink_to(target.name)
-    except OSError:
+    return max(versioned, key=_version)
+
+
+def ensure_cudnn_loaded() -> Path | None:
+    """Load the pip cuDNN into this process for an in-process ONNX Runtime session.
+
+    ``LD_LIBRARY_PATH`` cannot help here (see the module docstring): loading the
+    library with ``ctypes`` registers its SONAME in the process, which is what
+    ONNX Runtime's ``dlopen("libcudnn.so.9")`` resolves against. Returns the
+    loaded path, or ``None`` when this interpreter has no pip cuDNN directory
+    (a system cuDNN is already on the loader path).
+    """
+    directory = _cudnn_library_dir()
+    if directory is None:
         return None
-    return link
+    library = ensure_cudnn_symlink(directory) or _newest_versioned(directory)
+    if library is None:
+        return None
+    ctypes.CDLL(str(library))
+    return library
 
 
 def cuda_library_path_prefix() -> str | None:
