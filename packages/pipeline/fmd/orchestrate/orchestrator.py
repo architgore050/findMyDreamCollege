@@ -192,6 +192,7 @@ class Orchestrator:
             else DocumentPlanner(
                 entities=self.entities,
                 aliases=self.aliases,
+                institution_domains=self.institution_domains,
                 er_config=registry.er,
                 plan_config=registry.plan,
                 programme_evidence=programme_evidence_provider(

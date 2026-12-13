@@ -1225,3 +1225,25 @@ def test_institution_domains_are_requeued_on_cadence_and_on_a_cap_change(pg_data
     assert [
         row.domain for row in repo.list_candidates(10, recrawl_after_days=90, caps_version="v1")
     ] == [domain]
+
+
+def test_institution_domain_entity_hint_matches_subdomains(pg_database) -> None:
+    """A host belongs to the entity of its domain, exact or under it."""
+    entity_id = (
+        EntitiesRepo(pg_database)
+        .create(
+            EntityCreate(
+                kind="institution", canonical_name=f"Hint University {_suffix()}", country="IN"
+            )
+        )
+        .id
+    )
+    repo = InstitutionDomainsRepo(pg_database)
+    domain = f"hint-{_suffix()}.ac.in"
+    repo.upsert(
+        InstitutionDomainSeed(domain=domain, seed_url=f"https://{domain}/", entity_id=entity_id)
+    )
+
+    assert repo.entity_for_host(domain) == entity_id
+    assert repo.entity_for_host(f"files.{domain}") == entity_id
+    assert repo.entity_for_host("unknown.example.org") is None

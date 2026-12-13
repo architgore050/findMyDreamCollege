@@ -34,6 +34,7 @@ from fmd.db import (
     discover_migrations,
     run_migrations,
 )
+from fmd.db.repositories import InstitutionDomainSeed, InstitutionDomainsRepo
 from fmd.er import ERConfig
 from fmd.orchestrate.plan import programme_evidence_provider
 from fmd.plan import DocumentPlanner, persist_plan
@@ -86,10 +87,8 @@ def _entity(database, name: str, state: str = "Delhi") -> int:
     )
 
 
-def _document(database, url: str, **fields) -> int:
-    return (
-        DocumentsRepo(database).upsert(DocumentUpsert(url=url, domain="example.ac.in", **fields)).id
-    )
+def _document(database, url: str, *, domain: str = "example.ac.in", **fields) -> int:
+    return DocumentsRepo(database).upsert(DocumentUpsert(url=url, domain=domain, **fields)).id
 
 
 # ------------------------------------------------------------------ migration 0003
@@ -263,6 +262,65 @@ def test_ambiguous_entity_leaves_null_and_marks_needs_review(db) -> None:
     assert {first, second} == {
         item.entity_id for item in plan.entity_candidates if item.entity_id is not None
     }
+
+
+def test_entity_past_the_old_500_row_window_resolves(db) -> None:
+    """The candidate universe is the whole institution table, not its first 500 ids.
+
+    The observed defect: the planner fetched ``EntitiesRepo.list(limit=500)``
+    (ordered by id), so a verbatim letterhead mention of an institution created
+    after the 500th row blocked to nothing and the document abstained as
+    ``entity_unresolved``.
+    """
+    entities = EntitiesRepo(db)
+    for index in range(510):
+        entities.create(
+            EntityCreate(
+                kind="institution", canonical_name=f"Filler Institute {index}", country="IN"
+            )
+        )
+    target_name = "Rajasthan University of Health Sciences"
+    target_id = _entity(db, target_name, state="Rajasthan")
+    assert target_id > 500
+
+    document_id = _document(db, f"https://ruhsraj.org/{uuid.uuid4().hex}.pdf", domain="ruhsraj.org")
+    text = "Rajasthan University Of Health Sciences\nOffice Order\n"
+
+    document = DocumentsRepo(db).get(document_id)
+    plan = _planner(db).plan(document, family_hint="accreditation", text_sample=text)
+
+    assert plan.entity_id == target_id
+    assert plan.state == "linked"
+    assert plan.abstain_reason is None
+
+
+def test_institution_domain_hint_steers_state_conflict(db) -> None:
+    """The domain's entity gives the mention its state, so a twin is not a tie."""
+    name = f"Twin Institute of Health Sciences {uuid.uuid4().hex[:6]}"
+    delhi = _entity(db, name, state="Delhi")
+    _entity(db, name, state="Kerala")
+    InstitutionDomainsRepo(db).upsert(
+        InstitutionDomainSeed(
+            domain="example.ac.in", seed_url="https://example.ac.in/", entity_id=delhi
+        )
+    )
+    document_id = _document(db, f"https://example.ac.in/{uuid.uuid4().hex}.pdf")
+    document = DocumentsRepo(db).get(document_id)
+    text = f"{name}\nPlacement Report 2024-25\n"
+
+    # Without context the two identical names tie: never guessed.
+    plain = _planner(db).plan(document, family_hint="placement_report", text_sample=text)
+    assert plain.entity_id is None
+    assert plain.abstain_reason == "entity_ambiguous"
+
+    hinted = DocumentPlanner(
+        entities=EntitiesRepo(db),
+        aliases=AliasesRepo(db),
+        institution_domains=InstitutionDomainsRepo(db),
+        er_config=_config(),
+    ).plan(document, family_hint="placement_report", text_sample=text)
+    assert hinted.entity_id == delhi
+    assert hinted.state == "linked"
 
 
 def test_manual_alias_resolves_even_when_another_name_scores_higher(db) -> None:

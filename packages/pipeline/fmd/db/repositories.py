@@ -1209,10 +1209,16 @@ class EntitiesRepo:
     def list(
         self,
         kind: str | None = None,
-        limit: int = 100,
+        limit: int | None = 100,
         offset: int = 0,
         include_merged: bool = True,
     ) -> list[EntityRecord]:
+        """Rows ordered by id; ``limit=None`` returns the whole (filtered) table.
+
+        The candidate universe for ER must be complete, so the planner passes
+        ``limit=None``: a truncated prefix silently hides every entity past the
+        cut. ``limit`` stays optional for the paging callers.
+        """
         conditions: list[str] = []
         params: list[Any] = []
         if kind is not None:
@@ -1221,12 +1227,12 @@ class EntitiesRepo:
         if not include_merged:
             conditions.append("merged_into_entity_id IS NULL")
         where = (" WHERE " + " AND ".join(conditions)) if conditions else ""
-        params.extend([limit, offset])
+        sql = f"SELECT * FROM entities{where} ORDER BY id"  # noqa: S608
+        if limit is not None:
+            sql += " LIMIT %s OFFSET %s"
+            params.extend([limit, offset])
         with self.db.connection() as conn:
-            rows = conn.execute(
-                f"SELECT * FROM entities{where} ORDER BY id LIMIT %s OFFSET %s",  # noqa: S608
-                tuple(params),
-            ).fetchall()
+            rows = conn.execute(sql, tuple(params)).fetchall()
         return [_entity(row) for row in rows]
 
     # ------------------------------------------------------------------ merge audit
@@ -1754,6 +1760,20 @@ class AliasesRepo:
                 "SELECT * FROM entity_aliases WHERE entity_id = %s "
                 "AND review_status <> 'rejected' ORDER BY id",
                 (entity_id,),
+            ).fetchall()
+        return [AliasRecord.model_validate(row) for row in rows]
+
+    def list_all(self) -> list[AliasRecord]:
+        """Every alias that still counts for resolution, grouped-ready by entity.
+
+        The same non-rejected set as :meth:`list_for_entity` in one read: the
+        ER candidate universe is the whole institution table, so a query per
+        entity would be one round trip per candidate for every document.
+        """
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM entity_aliases WHERE review_status <> 'rejected' "
+                "ORDER BY entity_id, id"
             ).fetchall()
         return [AliasRecord.model_validate(row) for row in rows]
 
@@ -2531,6 +2551,29 @@ class InstitutionDomainsRepo:
                 (limit,),
             ).fetchall()
         return [_institution_domain(row) for row in rows]
+
+    def entity_for_host(self, host: str) -> int | None:
+        """The entity a URL host belongs to, or ``None`` when the host is unknown.
+
+        A document may be served from a subdomain (``files.ruhsraj.org``) of the
+        registrable domain the inventory linked (``ruhsraj.org``), so the host
+        matches a stored domain when it is equal to it or under it. The longest
+        matching domain wins, so a specific institution domain always outranks
+        a broader one. Never guesses: an unknown host has no entity.
+        """
+        host = (host or "").strip().lower().rstrip(".")
+        if not host:
+            return None
+        with self.db.connection() as conn:
+            row = conn.execute(
+                "SELECT entity_id FROM institution_domains "
+                "WHERE entity_id IS NOT NULL AND (%s = domain OR %s LIKE '%%.' || domain) "
+                "ORDER BY length(domain) DESC LIMIT 1",
+                (host, host),
+            ).fetchone()
+        if row is None or row["entity_id"] is None:
+            return None
+        return int(row["entity_id"])
 
     def mark(
         self,
