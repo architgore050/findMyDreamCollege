@@ -296,5 +296,6 @@ def test_prompt_size_reads_the_cached_parse_text(tmp_path) -> None:
     assert text is not None and tokens is not None
     assert tokens == harness.runner._token_counter().count(text)
     assert harness.runner._token_counter().source in {"measured", "estimated"}
-    # Reserve = output + prompt headroom, the same rule the pipeline applies.
-    assert harness.runner._reserve_tokens() == 4096 + 2048
+    # Reserve = output + prompt headroom, the same rule the pipeline applies
+    # (config/models.yaml: bulk_extract max_tokens + chunking.prompt_headroom).
+    assert harness.runner._reserve_tokens() == 4096 + 4096

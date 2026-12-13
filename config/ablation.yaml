@@ -17,6 +17,10 @@
 # provider/model/revision/prompt_version are recorded in the diff report;
 # revision is a free-form weights revision (quant tag, hub commit, served alias)
 # and prompt_version is an explicit `none` for roles with no versioned prompt.
+# The extract role spans every extraction family, so its prompt_version is the
+# exact current ref set (fmd.extract.prompts.current_prompt_refs), not one
+# family: a stale label would hide a prompt change from the confound check.
+# Update it whenever a family prompt is bumped.
 #
 # Add a candidate profile for the role you are ablating, e.g.:
 #   candidate-extract:
@@ -46,7 +50,7 @@ profiles:
         provider: local
         model: gemma-4-26b-a4b-gguf
         revision: UD-IQ4_XS
-        prompt_version: placement_report/v3
+        prompt_version: "accreditation@v8,adjudicate@v1,cost_of_living@v4,curriculum@v5,exam_notification@v5,fee_structure@v6,placement_report@v7,seat_matrix@v9"
       verify:
         provider: local
         model: gemma-4-26b-a4b-gguf
@@ -73,7 +77,7 @@ profiles:
         provider: mock
         model: replay
         revision: committed-fixtures
-        prompt_version: placement_report/v3
+        prompt_version: "accreditation@v8,adjudicate@v1,cost_of_living@v4,curriculum@v5,exam_notification@v5,fee_structure@v6,placement_report@v7,seat_matrix@v9"
       verify:
         provider: mock
         model: replay
