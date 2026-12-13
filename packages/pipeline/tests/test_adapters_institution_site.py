@@ -545,6 +545,83 @@ def test_naac_certificate_and_ugc_recognition_are_high_weight_evidence(adapter) 
     assert weights["ugc_recognition"] > weights["institution_report"]
 
 
+def test_naac_certificate_with_a_grade_letter_and_directory_outrank_reports(adapter) -> None:
+    """The observed real shape: ``NAAC-A-Certificate-min.pdf`` (A+ grade)."""
+    html = (
+        '<a href="/wp-content/uploads/2025/11/NAAC-A-Certificate-min.pdf">NAAC Certificate</a>'
+        '<a href="/files/naac/NAAC-Accreditation-Status.pdf">NAAC Accreditation Status</a>'
+        '<a href="/files/nirf/NIRF-2026-Data.pdf">NIRF 2026 Data</a>'
+    )
+    names = _refs_by_filename(adapter.parse_listing(html, base_url=DEMO_SEED))
+
+    certificate = names["NAAC-A-Certificate-min.pdf"]
+    assert "naac_certificate" in certificate.metadata["evidence_types"]
+    assert certificate.metadata["family"] == "accreditation"
+    directory = names["NAAC-Accreditation-Status.pdf"]
+    assert "naac_directory" in directory.metadata["evidence_types"]
+    assert directory.metadata["family"] == "accreditation"
+    report = names["NIRF-2026-Data.pdf"]
+    assert certificate.metadata["link_score"] > report.metadata["link_score"]
+    assert directory.metadata["link_score"] > report.metadata["link_score"]
+
+
+def test_placement_records_outrank_a_policy_pdf(adapter) -> None:
+    html = (
+        '<a href="/student-placement-records">Student Placement Records</a>'
+        '<a href="/files/placement/Placement-Policy-2024.pdf">Placement Policy</a>'
+        '<a href="/files/placement/Placement-Records-2024-25.pdf">Placement Records 2024-25</a>'
+        '<a href="/files/nirf/NIRF-2026-Data.pdf">NIRF 2026 Data</a>'
+    )
+    refs = adapter.parse_listing(html, base_url=DEMO_SEED)
+    names = _refs_by_filename(refs)
+
+    records = names["Placement-Records-2024-25.pdf"]
+    policy = names["Placement-Policy-2024.pdf"]
+    assert "placement_records" in records.metadata["evidence_types"]
+    assert records.metadata["family"] == "placement_report"
+    assert records.metadata["link_score"] > policy.metadata["link_score"]
+    assert records.metadata["link_score"] > names["NIRF-2026-Data.pdf"].metadata["link_score"]
+    # The records *page* is navigation (it is crawled, not extracted), but it is
+    # the best hop on the page: its HTML tables hold the placed counts.
+    nav = adapter.parse_navigation(html, base_url=DEMO_SEED)
+    assert nav[0].endswith("/student-placement-records")
+
+
+def test_programme_page_is_the_best_navigation_hop(adapter) -> None:
+    html = (
+        '<a href="/about/">About Us</a>'
+        '<a href="/academics/programmes-offered">Programmes Offered</a>'
+        '<a href="/gallery/">Photo Gallery</a>'
+    )
+    nav = adapter.parse_navigation(html, base_url=DEMO_SEED)
+
+    assert nav[0].endswith("/academics/programmes-offered")
+    assert not any("gallery" in url for url in nav)
+
+
+def test_aishe_code_link_is_boosted_above_an_untyped_document(adapter) -> None:
+    html = (
+        '<a href="/files/aishe-code.pdf">AISHE Code</a>'
+        '<a href="/files/forms/generic-application-form.pdf">Click here to download</a>'
+    )
+    names = _refs_by_filename(adapter.parse_listing(html, base_url=DEMO_SEED))
+
+    aishe = names["aishe-code.pdf"]
+    assert "aishe_code" in aishe.metadata["evidence_types"]
+    assert (
+        aishe.metadata["link_score"] > names["generic-application-form.pdf"].metadata["link_score"]
+    )
+
+
+def test_nirf_bracket_id_is_kept_as_an_institute_code(adapter) -> None:
+    html = '<a href="/files/nirf/NIRF-2026-Data.pdf">NIRF 2026 Data [IR-E-U-1389]</a>'
+    names = _refs_by_filename(adapter.parse_listing(html, base_url=DEMO_SEED))
+
+    ref = names["NIRF-2026-Data.pdf"]
+    assert ref.metadata["institute_id"] == "IR-E-U-1389"
+    assert ref.metadata["institute_codes"] == ["IR-E-U-1389"]
+
+
 def test_ugc_recognition_vetoes_an_administrative_recognition_fee(adapter) -> None:
     types = adapter._evidence_types_for(ADMIN_FEE_URL, "Fee for recognition of Institution")
     assert "ugc_recognition" not in types

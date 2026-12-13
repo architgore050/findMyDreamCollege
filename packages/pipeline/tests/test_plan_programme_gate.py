@@ -1,0 +1,194 @@
+"""Institution-level programme gate (offline).
+
+The measured gap: inventory planned MLT extraction for an institution that does
+not offer MLT at all. A document-shaped PDF from such an institution is not
+worth a model call, so the planner abstains with ``no_mlt_programme`` instead of
+linking a family to it. The gate is evidence-driven and inert without evidence:
+a pure planner run (no institution graph) keeps its historical behaviour.
+"""
+
+from __future__ import annotations
+
+from fmd.db.repositories import DocumentUpsert
+from fmd.er import EntityCandidate, ERConfig
+from fmd.plan import DocumentPlanner
+from fmd.plan.gates import ProgrammeEvidence, mlt_programme_verdict
+
+ENTITY = "Demo Institute of Health Sciences"
+TEXT = f"{ENTITY}\nPlacement Report 2024-25\nStudents placed: 96\nMedian salary: 4.2 LPA\n"
+
+
+def _config() -> ERConfig:
+    return ERConfig.from_mapping(
+        {"blocking": {"backend": "deterministic"}, "similarity": {"use_embeddings": False}}
+    )
+
+
+def _planner(evidence=None, name: str = ENTITY) -> DocumentPlanner:
+    return DocumentPlanner(
+        candidates_provider=lambda: [EntityCandidate(entity_id=1, canonical_name=name)],
+        er_config=_config(),
+        programme_evidence=evidence,
+    )
+
+
+def _document() -> DocumentUpsert:
+    return DocumentUpsert(
+        url="https://example.ac.in/files/placement-report-2024-25.pdf", domain="example.ac.in"
+    )
+
+
+def _plan(planner: DocumentPlanner, text: str = TEXT):
+    return planner.plan(_document(), family_hint="placement_report", text_sample=text)
+
+
+# ------------------------------------------------------------------ pure verdict
+
+
+def test_verdict_needs_at_least_one_of_the_three_signals() -> None:
+    assert mlt_programme_verdict(ProgrammeEvidence()).has_mlt is False
+    assert mlt_programme_verdict(None).has_mlt is False
+
+    seat = mlt_programme_verdict(ProgrammeEvidence(seat_matrix=True))
+    assert seat.has_mlt is True
+    assert "seat_matrix" in seat.hits
+
+    named = mlt_programme_verdict(ProgrammeEvidence(programme_names=("B.Sc. MLT",)))
+    assert named.has_mlt is True
+    assert "name:mlt" in named.hits
+
+    printed = mlt_programme_verdict(
+        ProgrammeEvidence(), document_text="BSc Medical Laboratory Technology"
+    )
+    assert printed.has_mlt is True
+    assert "document:medical laboratory" in printed.hits
+
+
+def test_verdict_does_not_treat_an_unrelated_programme_as_mlt() -> None:
+    verdict = mlt_programme_verdict(
+        ProgrammeEvidence(institution_name="Auro University", programme_names=("B.Sc. Nursing",))
+    )
+
+    assert verdict.has_mlt is False
+    assert verdict.hits == ()
+
+
+# ------------------------------------------------------------------ planner gate
+
+
+def test_no_mlt_programme_evidence_abstains_with_a_recorded_reason() -> None:
+    plan = _plan(
+        _planner(
+            lambda _entity_id: ProgrammeEvidence(
+                institution_name="Auro University", programme_names=("B.Sc. Nursing",)
+            )
+        )
+    )
+
+    assert plan.state == "abstained"
+    assert plan.abstain_reason == "no_mlt_programme"
+    assert plan.family == "placement_report"
+    assert plan.signals["mlt_programme"] == 0
+    assert plan.extractable is False
+
+
+def test_a_materialised_mlt_programme_keeps_the_plan_linked() -> None:
+    plan = _plan(
+        _planner(
+            lambda _entity_id: ProgrammeEvidence(
+                institution_name=ENTITY,
+                programme_names=("B.Sc. Medical Laboratory Technology",),
+            )
+        )
+    )
+
+    assert plan.state == "linked"
+    assert plan.abstain_reason is None
+    assert plan.signals["mlt_programme"] == 1
+
+
+def test_seat_matrix_claim_or_institution_name_is_programme_evidence() -> None:
+    seat = _plan(
+        _planner(lambda _entity_id: ProgrammeEvidence(institution_name=ENTITY, seat_matrix=True))
+    )
+    assert seat.state == "linked"
+
+    named = _plan(
+        _planner(
+            lambda _entity_id: ProgrammeEvidence(
+                institution_name="Institute of Medical Laboratory Technology"
+            ),
+            name="Institute of Medical Laboratory Technology",
+        ),
+        text="Institute of Medical Laboratory Technology\nPlacement Report 2024-25\n",
+    )
+    assert named.state == "linked"
+    assert any(hit.startswith("name:") for hit in named.signals["mlt_programme_signals"])
+
+
+def test_document_text_naming_an_mlt_programme_is_evidence() -> None:
+    """A syllabus/placement page can print the programme before any DB row exists."""
+    plan = _plan(
+        _planner(lambda _entity_id: ProgrammeEvidence(institution_name=ENTITY)),
+        text=(
+            f"{ENTITY}\nBSc Medical Laboratory Technology\n"
+            "Placement Report 2024-25\nStudents placed: 96\n"
+        ),
+    )
+
+    assert plan.state == "linked"
+    assert any(hit.startswith("document:") for hit in plan.signals["mlt_programme_signals"])
+
+
+def test_phase_a_judges_the_url_before_acquiring_text() -> None:
+    """A non-MLT PDF abstains early; a syllabus URL naming MLT is still acquired."""
+    planner = _planner(lambda _entity_id: ProgrammeEvidence(institution_name=ENTITY))
+
+    syllabus = planner.plan(
+        DocumentUpsert(
+            url="https://example.ac.in/files/BSc-MLT-Syllabus.pdf", domain="example.ac.in"
+        ),
+        family_hint="curriculum",
+        entity_id_hint=1,
+        phase="a",
+    )
+    assert syllabus.abstain_reason != "no_mlt_programme"
+
+    annual = planner.plan(
+        DocumentUpsert(
+            url="https://example.ac.in/files/annual-report-2024.pdf", domain="example.ac.in"
+        ),
+        family_hint="accreditation",
+        entity_id_hint=1,
+        phase="a",
+    )
+    assert annual.abstain_reason == "no_mlt_programme"
+
+    # A live seat-matrix claim is institution evidence even with a neutral URL.
+    seat_planner = _planner(lambda _entity_id: ProgrammeEvidence(seat_matrix=True))
+    neutral = seat_planner.plan(
+        DocumentUpsert(url="https://example.ac.in/files/report-2024.pdf", domain="example.ac.in"),
+        family_hint="accreditation",
+        entity_id_hint=1,
+        phase="a",
+    )
+    assert neutral.abstain_reason != "no_mlt_programme"
+
+
+def test_gate_is_inert_without_a_provider() -> None:
+    plan = _plan(_planner())
+
+    assert plan.state == "linked"
+    assert "mlt_programme" not in plan.signals
+
+
+def test_gate_is_inert_when_no_entity_is_resolved() -> None:
+    planner = DocumentPlanner(
+        candidates_provider=lambda: [],
+        er_config=_config(),
+        programme_evidence=lambda _entity_id: ProgrammeEvidence(),
+    )
+
+    plan = _plan(planner)
+
+    assert plan.abstain_reason != "no_mlt_programme"

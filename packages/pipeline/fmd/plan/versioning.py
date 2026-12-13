@@ -48,6 +48,7 @@ PLANNER_REASON_CODES = frozenset(
         "entity_unresolved",
         "entity_ambiguous",
         "not_mlt_relevant",
+        "no_mlt_programme",
         "not_applicable",
     }
 )

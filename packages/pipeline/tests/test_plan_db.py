@@ -26,6 +26,8 @@ from fmd.db import (
     EntityCreate,
     ExtractionCreate,
     ExtractionsRepo,
+    ProgrammeCreate,
+    ProgrammesRepo,
     SnapshotCreate,
     SnapshotsRepo,
     applied_migrations,
@@ -33,7 +35,9 @@ from fmd.db import (
     run_migrations,
 )
 from fmd.er import ERConfig
+from fmd.orchestrate.plan import programme_evidence_provider
 from fmd.plan import DocumentPlanner, persist_plan
+from fmd.plan.gates import mlt_programme_verdict
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 MIGRATIONS = REPO_ROOT / "db" / "migrations"
@@ -177,6 +181,44 @@ def test_0003_applies_over_0001_and_0002_and_is_idempotent(schema_database, tmp_
 
 
 # ------------------------------------------------------------------ planner persistence
+
+
+def test_programme_evidence_provider_reads_the_institution_graph(db) -> None:
+    """The gate's evidence is the same graph targeting trusts, read from the DB."""
+    suffix = uuid.uuid4().hex[:6]
+    mlt = _entity(db, f"MLT Institute {suffix}")
+    other = _entity(db, f"Auro University {suffix}")
+    ProgrammesRepo(db).create(
+        ProgrammeCreate(
+            institution_id=mlt,
+            name=f"B.Sc. Medical Laboratory Technology {suffix}",
+            credential_level="degree",
+        )
+    )
+    ProgrammesRepo(db).create(
+        ProgrammeCreate(
+            institution_id=other,
+            name=f"B.Sc. Nursing {suffix}",
+            credential_level="degree",
+        )
+    )
+
+    provider = programme_evidence_provider(
+        programmes=ProgrammesRepo(db),
+        claims=ClaimsRepo(db),
+        entities=EntitiesRepo(db),
+        seat_matrix_predicates=("seats.intake",),
+    )
+
+    assert provider is not None
+    assert provider(mlt) is not None
+    assert any("Medical Laboratory" in name for name in provider(mlt).programme_names)
+    # A programme row that is not MLT is not programme evidence: the name has
+    # to carry MLT vocabulary (or a seat matrix / printed MLT line must exist).
+    assert provider(other).programme_names == (f"B.Sc. Nursing {suffix}",)
+    assert provider(other).seat_matrix is False
+    verdict = mlt_programme_verdict(provider(other))
+    assert verdict.has_mlt is False
 
 
 def test_single_confident_candidate_is_persisted_on_the_document(db) -> None:

@@ -79,3 +79,12 @@ phase_b:
     enabled: true
     min_hits: 1
     sample_chars: 20000
+  # Institution-level programme gate: a document from an institution with no
+  # MLT programme evidence (no MLT name or programme row, no live seat-matrix
+  # claim, and no MLT programme printed in the document itself) is not planned
+  # for extraction; it abstains with `no_mlt_programme` instead of spending
+  # model calls. The evidence comes from the institution graph in DB-backed
+  # runs; a pure planner run is inert.
+  # Tokens default to fmd.plan.gates.DEFAULT_MLT_PROGRAMME_TOKENS.
+  programme_evidence:
+    enabled: true
