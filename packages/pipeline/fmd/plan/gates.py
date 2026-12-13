@@ -1,6 +1,6 @@
 """Document-shape gates applied before extraction (document relevance planning).
 
-Two questions are answered here, neither of which the family rules may answer:
+Three questions are answered here, none of which the family rules may answer:
 
 ``navigation``
     Is this text a navigation/menu page rather than a document? An HTML menu
@@ -17,9 +17,17 @@ Two questions are answered here, neither of which the family rules may answer:
     enabled and no signal is present the planner abstains with a recorded
     reason instead of deferring to extraction.
 
-Both gates are pure functions over the bounded text sample and a frozen
-thresholds dataclass. Vocabulary and thresholds are data: a deployment can
-replace them from ``config/plan.yaml`` without a code fork.
+``programme``
+    Does the institution actually run an MLT programme? A document from an
+    institution with no programme evidence (no MLT name or programme row, no
+    live seat-matrix claim, and no MLT programme printed in the document) is not
+    planned for extraction: it abstains with ``no_mlt_programme``. The evidence
+    is supplied by the caller (the DB-backed orchestration reads the institution
+    graph), so a pure planner run stays inert.
+
+All gates are pure functions over the bounded text sample, the institution
+evidence and frozen thresholds dataclasses. Vocabulary and thresholds are data:
+a deployment can replace them from ``config/plan.yaml`` without a code fork.
 """
 
 from __future__ import annotations
@@ -228,12 +236,136 @@ def relevance_verdict(text: str | None, rules: RelevanceRules | None = None) -> 
     )
 
 
+#: MLT vocabulary narrow enough to identify a *programme* (not a topic): a
+#: document about pathology in general is not proof that the institution runs
+#: an MLT programme, while a name or seat matrix that says MLT is.
+DEFAULT_MLT_PROGRAMME_TOKENS: tuple[str, ...] = (
+    "medical laboratory",
+    "medical lab",
+    "laboratory technology",
+    "laboratory science",
+    "clinical laboratory",
+    "medical technology",
+    "mlt",
+    "bmlt",
+    "dmlt",
+    "mls",
+    "bmls",
+)
+
+
+@dataclass(frozen=True)
+class ProgrammeEvidenceRules:
+    """Institution-level programme gate (``config/plan.yaml``).
+
+    A document belongs to an institution, and extraction is only worth its
+    model calls when that institution demonstrably runs an MLT programme. The
+    gate is enabled by default but inert unless a caller supplies institution
+    evidence (the DB-backed orchestration does; pure unit tests do not).
+    """
+
+    enabled: bool = True
+    tokens: tuple[str, ...] = DEFAULT_MLT_PROGRAMME_TOKENS
+
+    @classmethod
+    def from_mapping(cls, values: Mapping[str, Any] | None) -> ProgrammeEvidenceRules:
+        if not values:
+            return cls()
+        defaults = cls()
+        raw_tokens = values.get("tokens")
+        if raw_tokens is None:
+            tokens = defaults.tokens
+        elif isinstance(raw_tokens, str):
+            tokens = tuple(part.strip() for part in raw_tokens.split(",") if part.strip())
+        else:
+            tokens = tuple(str(token) for token in raw_tokens if str(token).strip())
+        enabled = values.get("enabled")
+        return cls(
+            enabled=defaults.enabled if enabled is None else bool(enabled),
+            tokens=tokens,
+        )
+
+
+@dataclass(frozen=True)
+class ProgrammeEvidence:
+    """What the institution graph knows about one institution's programmes.
+
+    ``seat_matrix`` is a live supported seat claim, ``programme_names`` every
+    materialised programme name (matched against the MLT vocabulary so an
+    out-of-scope row is not silently treated as MLT) and ``institution_name``
+    the entity's own name (a "Medical Laboratory Technology Institute" declares
+    the programme in its name).
+    """
+
+    institution_name: str | None = None
+    programme_names: tuple[str, ...] = ()
+    seat_matrix: bool = False
+
+
+@dataclass(frozen=True)
+class ProgrammeVerdict:
+    """Whether an institution shows MLT programme evidence, and which signals."""
+
+    has_mlt: bool
+    hits: tuple[str, ...] = ()
+
+    @property
+    def signals(self) -> dict[str, Any]:
+        return {
+            "mlt_programme": int(self.has_mlt),
+            "mlt_programme_signals": list(self.hits),
+        }
+
+
+def mlt_programme_verdict(
+    evidence: ProgrammeEvidence | None,
+    rules: ProgrammeEvidenceRules | None = None,
+    *,
+    document_text: str | None = None,
+) -> ProgrammeVerdict:
+    """Decide whether MLT programme evidence exists for this institution.
+
+    Any one registry-fed signal is enough: a live seat-matrix claim, an MLT name
+    (institution or materialised programme), or the document's own text naming
+    an MLT programme (a syllabus/placement page can print it before any
+    programme row exists). No evidence at all is a refusal
+    (``has_mlt=False``), never a guess: the caller abstains with a recorded
+    reason.
+    """
+    policy = rules or ProgrammeEvidenceRules()
+    if evidence is None:
+        return ProgrammeVerdict(has_mlt=False, hits=())
+    hits: list[str] = []
+    if evidence.seat_matrix:
+        hits.append("seat_matrix")
+    names = ((evidence.institution_name,) if evidence.institution_name else ()) + tuple(
+        evidence.programme_names
+    )
+    for name in names:
+        lowered = (name or "").lower()
+        for token in policy.tokens:
+            if token.strip() and _token_pattern(token).search(lowered):
+                hits.append(f"name:{token}")
+    if document_text:
+        lowered_text = document_text.lower()
+        for token in policy.tokens:
+            if token.strip() and _token_pattern(token).search(lowered_text):
+                hits.append(f"document:{token}")
+    unique = tuple(dict.fromkeys(hits))
+    return ProgrammeVerdict(has_mlt=bool(unique), hits=unique)
+
+
 __all__ = [
+    "DEFAULT_MLT_PROGRAMME_TOKENS",
     "DEFAULT_MLT_TOKENS",
     "NavigationThresholds",
     "NavigationVerdict",
+    "ProgrammeEvidence",
+    "ProgrammeEvidenceRules",
+    "ProgrammeVerdict",
     "RelevanceRules",
     "RelevanceVerdict",
+    "mlt_programme_verdict",
     "navigation_verdict",
     "relevance_verdict",
 ]

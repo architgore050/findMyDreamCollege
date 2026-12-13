@@ -41,7 +41,7 @@ from fmd.orchestrate.cuda_env import with_cuda_library_path
 from fmd.orchestrate.extract import DEFAULT_TOOL_VERSION, Extractor, build_extract_router
 from fmd.orchestrate.ingest import INSTITUTION_ADAPTER, InventoryStage
 from fmd.orchestrate.ledger import JsonFileLedger, RunLedger, RunSummary, SqlLedger, utcnow
-from fmd.orchestrate.plan import PlanStage
+from fmd.orchestrate.plan import PlanStage, programme_evidence_provider, seat_matrix_predicates
 from fmd.orchestrate.score import score_programmes
 from fmd.paths import resolve_snapshot_dir
 from fmd.plan import DocumentPlanner
@@ -189,6 +189,12 @@ class Orchestrator:
                 aliases=self.aliases,
                 er_config=registry.er,
                 plan_config=registry.plan,
+                programme_evidence=programme_evidence_provider(
+                    programmes=self.programmes,
+                    claims=self.claims,
+                    entities=self.entities,
+                    seat_matrix_predicates=seat_matrix_predicates(registry.enabled_sources()),
+                ),
             )
         )
 

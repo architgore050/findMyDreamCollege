@@ -108,7 +108,8 @@ DEFAULT_FAMILY_HINT_PATTERNS: dict[str, tuple[str, ...]] = {
         # Certificate / recognition shapes (accreditation cluster 2026-12):
         # a NAAC certificate or grade sheet and a UGC 2(f)/12(B) approval letter
         # are accreditation evidence, not navigation.
-        r"naac[-_ ]?(?:cert|certificate|grade|accreditation)",
+        r"naac.{0,24}?(?:cert|certificate|grade|accreditation)",
+        r"naac[-_ ]?(?:directory|status)",
         r"grade[-_ ]?sheet",
         r"ugc[-_ ]?(?:approval|recognition|letter)",
         r"(?<![a-z0-9])12[-_ ]?\(?b\)?(?![a-z0-9])",
@@ -145,7 +146,8 @@ DEFAULT_FAMILY_HINT_PATTERNS: dict[str, tuple[str, ...]] = {
 #: is abstained as ``not_requested`` instead of looking like a source gap. The
 #: patterns run on the file name only, in declaration order (first match wins).
 DEFAULT_DOCUMENT_KIND_PATTERNS: dict[str, tuple[str, ...]] = {
-    "naac_certificate": (r"naac[-_ ]?cert", r"accreditation[-_ ]?certificate"),
+    "naac_certificate": (r"naac.{0,24}?cert", r"accreditation[-_ ]?certificate"),
+    "naac_directory": (r"naac[-_ ]?(?:directory|status)", r"accreditation[-_ ]?status"),
     "naac_grade_sheet": (r"grade[-_ ]?sheet", r"naac[-_ ]?grade"),
     "ugc_recognition": (
         r"ugc[-_ ]?(?:approval|recognition|letter)",

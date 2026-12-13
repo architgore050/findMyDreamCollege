@@ -6,7 +6,12 @@ import pytest
 
 from fmd.db.repositories import ClaimCreate
 from fmd.extract.join import apply_aishe_join, resolve_aishe_join
-from fmd.identifiers import find_aishe_codes, normalise_aishe_code
+from fmd.identifiers import (
+    find_aishe_codes,
+    find_institute_codes,
+    find_nirf_institute_ids,
+    normalise_aishe_code,
+)
 
 TEXT = "AISHE Code: U-0523\nGrade: A+\n"
 
@@ -78,6 +83,35 @@ def test_no_code_or_several_codes_is_not_a_key(printed: str | None) -> None:
 
 def test_find_aishe_codes_keeps_every_printed_code() -> None:
     assert find_aishe_codes("U-0523; C 999") == ["U-0523", "C-999"]
+
+
+def test_nirf_bracket_id_is_an_institute_code_not_an_aishe_code() -> None:
+    """``[IR-E-U-1389]`` must never be read as AISHE ``U-1389``: that joins wrongly."""
+    printed = "St. Xavier College [IR-E-U-1389]"
+
+    assert find_nirf_institute_ids(printed) == ["IR-E-U-1389"]
+    assert find_aishe_codes(printed) == []
+    assert normalise_aishe_code(printed) is None
+    assert find_institute_codes(printed) == [("nirf", "IR-E-U-1389")]
+
+
+def test_institute_codes_keep_printed_order_and_both_kinds() -> None:
+    printed = "AISHE Code: U-0523 [IR-E-U-1389]"
+
+    assert find_institute_codes(printed) == [
+        ("aishe", "U-0523"),
+        ("nirf", "IR-E-U-1389"),
+    ]
+    # The AISHE normaliser still sees exactly the one real AISHE code.
+    assert find_aishe_codes(printed) == ["U-0523"]
+
+
+def test_nirf_id_is_recognised_with_or_without_brackets() -> None:
+    """The bracket is punctuation; the bare table-cell form is the same id."""
+    assert find_nirf_institute_ids("ranked at IR-E-U-1389") == ["IR-E-U-1389"]
+    assert find_institute_codes("ranked at IR-E-U-1389") == [("nirf", "IR-E-U-1389")]
+    # And it is still never read as an AISHE code.
+    assert find_aishe_codes("ranked at IR-E-U-1389") == []
 
 
 # ------------------------------------------------------------------ resolution

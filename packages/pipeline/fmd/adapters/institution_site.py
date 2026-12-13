@@ -56,6 +56,7 @@ from fmd.adapters.links import (
     same_site,
 )
 from fmd.discover.base import DocumentRef
+from fmd.identifiers import find_nirf_institute_ids
 from fmd.net.policy import canonical_url, get_fetch_policy
 
 logger = logging.getLogger(__name__)
@@ -155,16 +156,37 @@ DEFAULT_EVIDENCE_TYPES: dict[str, dict[str, Any]] = {
     "naac_certificate": {
         "family": "accreditation",
         "filename": [
-            r"(?i)(naac[-_ ]?(?:cert|certificate|grade|accreditation))",
-            r"(?i)(?:grade[-_ ]?sheet|accreditation[-_ ]?(?:cert|certificate|status))",
+            # "NAAC-A-Certificate-min.pdf": the grade letter sits between the
+            # words, so a fixed separator between "naac" and "cert" misses it.
+            r"(?i)naac.{0,24}?(?:cert|certificate|grade)",
+            r"(?i)(?:grade[-_ ]?sheet|accreditation[-_ ]?certificate)",
         ],
         "anchor": [
-            r"(?i)(naac (?:cert|certificate|grade)|accreditation (?:certificate|status))",
-            r"(?i)(grade sheet|naac accreditation)",
+            r"(?i)(naac.{0,24}?(?:cert|certificate|grade)|accreditation certificate)",
+            r"(?i)(grade sheet|naac grade)",
         ],
         "hint": [
             r"(?i)(naac[-_ ]?(?:cert|certificate|grade))",
             r"(?i)(accreditation[-_ ]?(?:cert|certificate|grade[-_ ]?sheet))",
+        ],
+    },
+    # The NAAC accreditation-status directory (one XLS/PDF listing every
+    # accredited institution with CGPA, grade and validity) is institution-level
+    # accreditation evidence: it outranks AQAR/SSR mirrors that only describe
+    # one institution's self-study.
+    "naac_directory": {
+        "family": "accreditation",
+        "filename": [
+            r"(?i)naac[-_ ]?(?:directory|status|accreditation[-_ ]?status)",
+            r"(?i)accreditation[-_ ]?(?:directory|status[-_ ]?list)",
+        ],
+        "anchor": [
+            r"(?i)(naac (?:directory|status)|accreditation (?:directory|status))",
+            r"(?i)(accredited institutions?|list of accredited)",
+        ],
+        "hint": [
+            r"(?i)(naac[-_ ]?(?:directory|status)|accreditation[-_ ]?(?:directory|status))",
+            r"(?i)(accredited institutions?|list of accredited)",
         ],
     },
     "ugc_recognition": {
@@ -209,6 +231,23 @@ DEFAULT_EVIDENCE_TYPES: dict[str, dict[str, Any]] = {
             r"(?i)(campus[-_ ]?placement|career[-_ ]?(cell|services|guidance))",
         ],
     },
+    # Records/statistics outrank a policy note or a one-page update: the
+    # measured gap was a domain where the placement-records page existed but
+    # the queue spent its slots on policy PDFs. Same family, higher boost.
+    "placement_records": {
+        "family": "placement_report",
+        "filename": [
+            r"(?i)placement[-_ ]?(?:record|statistic|data|summary|brochure)",
+            r"(?i)student[-_ ]?placement",
+        ],
+        "anchor": [
+            r"(?i)placement[-_ ]?(?:record|statistic|data|summary|brochure)",
+            r"(?i)student[-_ ]?placement",
+        ],
+        "hint": [
+            r"(?i)placement[-_ ]?(?:record|statistic|data|summary|brochure)",
+        ],
+    },
     "curriculum": {
         "family": "curriculum",
         "filename": [
@@ -222,6 +261,28 @@ DEFAULT_EVIDENCE_TYPES: dict[str, dict[str, Any]] = {
             r"(?i)(syllabus|curriculum|course[-_ ]?structure|scheme[-_ ]?examination)",
         ],
     },
+    # A "Programmes Offered" / "Courses" page is the index that leads to the
+    # syllabus and seat matrix; it was the missing resource on ~11 institutions.
+    # It is navigation-grade evidence (boost only, no family): the planner still
+    # decides from the page's own text.
+    "programme_page": {
+        "filename": [
+            r"(?i)(programmes?|courses?)[-_ ]?(?:offered|list|details)",
+            r"(?i)academic[-_ ]?programmes?",
+        ],
+        "anchor": [
+            r"(?i)(programmes? offered|courses? offered|programme list|academic programmes?)",
+            r"(?i)(list of (?:programmes?|courses?))",
+        ],
+    },
+    # The AISHE code is the institution's national identifier. A page or PDF
+    # that prints it is institution-level evidence, not a programme document.
+    "aishe_code": {
+        "family": "accreditation",
+        "filename": [r"(?i)(?<![a-z])aishe"],
+        "anchor": [r"(?i)(?<![a-z])aishe"],
+        "hint": [r"(?i)aishe[-_ ]?(?:code|directory|report|id)"],
+    },
 }
 
 #: Default boost per evidence type (``params.evidence_type_weights`` overrides).
@@ -234,10 +295,14 @@ DEFAULT_EVIDENCE_TYPE_WEIGHTS: dict[str, int] = {
     "prospectus": 25,
     "institution_report": 25,
     "placement": 30,
+    "placement_records": 45,
     "curriculum": 30,
+    "programme_page": 35,
     # Primary accreditation evidence outranks the annual-report mirrors.
-    "naac_certificate": 50,
+    "naac_certificate": 55,
+    "naac_directory": 55,
     "ugc_recognition": 45,
+    "aishe_code": 35,
 }
 
 #: Minimum kept slots per evidence type inside the PDF-first reserve
@@ -246,7 +311,9 @@ DEFAULT_EVIDENCE_TYPE_WEIGHTS: dict[str, int] = {
 #: placement or curriculum document ranked lower is never fetched.
 DEFAULT_EVIDENCE_MIN_SLOTS: dict[str, int] = {
     "placement": 1,
+    "placement_records": 1,
     "curriculum": 1,
+    "naac_certificate": 1,
 }
 
 
@@ -565,6 +632,15 @@ class InstitutionSiteAdapter(BaseAdapter):
                 "match_reason": decision.reason,
                 "found_on": base,
             }
+            # A bracketed NIRF institute id printed beside the link is an
+            # institute-code candidate (``[IR-E-U-1389]``), never an AISHE code:
+            # its ``U-1389`` tail is a ranking serial. Kept as provenance on the
+            # ref so a later join can use the stable NIRF key.
+            institute_ids = find_nirf_institute_ids(f"{decision.text} {decision.url}")
+            if institute_ids:
+                metadata["institute_codes"] = institute_ids
+                if len(institute_ids) == 1:
+                    metadata["institute_id"] = institute_ids[0]
             if types:
                 metadata["evidence_types"] = list(types)
             hint = self._family_hint(decision.url, decision.text, types)

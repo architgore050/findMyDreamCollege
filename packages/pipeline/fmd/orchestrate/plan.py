@@ -41,6 +41,7 @@ from typing import Any
 
 from fmd.orchestrate.retry import RetryPolicy, clear_failure, record_failure
 from fmd.plan import DocumentPlan, duplicate_alias_for, persist_plan
+from fmd.plan.gates import ProgrammeEvidence
 from fmd.plan.planner import DEFER_CODE
 from fmd.plan.roles import ROLE_EVIDENCE, is_extractable_role
 from fmd.plan.versioning import (
@@ -77,6 +78,67 @@ def _sample_chars(planner: Any, text_sample_chars: int) -> int:
         else 0
     )
     return max(int(text_sample_chars), extra)
+
+
+def seat_matrix_predicates(sources: Iterable[Any]) -> tuple[str, ...]:
+    """Seat-matrix predicates declared by the institution source (registry data)."""
+    from fmd.ingest.targeting import TargetWeights
+
+    for source in sources:
+        if getattr(source, "adapter", None) != "institution_site":
+            continue
+        return tuple(TargetWeights.from_source(source).programme_predicates)
+    return ()
+
+
+def programme_evidence_provider(
+    *,
+    programmes: Any | None,
+    claims: Any | None,
+    entities: Any | None,
+    seat_matrix_predicates: Iterable[str] = (),
+) -> Callable[[int], ProgrammeEvidence | None] | None:
+    """DB-backed institution programme evidence for the planner gate.
+
+    Returns ``None`` when the repositories cannot answer (pure/offline runs),
+    so the gate stays inert instead of guessing. The signals are exactly the
+    ones targeting already trusts: a live supported seat-matrix claim and the
+    MLT vocabulary in the institution's or a materialised programme's name.
+    Per-institution lookups are cached for the run.
+    """
+    if programmes is None or claims is None:
+        return None
+    predicates = tuple(str(value) for value in seat_matrix_predicates if value)
+    claim_ids = getattr(claims, "entity_ids_for_predicates", None)
+    seat_matrix = (
+        {int(value) for value in claim_ids(predicates)}
+        if predicates and callable(claim_ids)
+        else set()
+    )
+    names_for = getattr(programmes, "names_for_institution", None)
+    cache: dict[int, ProgrammeEvidence | None] = {}
+
+    def evidence_for(entity_id: int) -> ProgrammeEvidence | None:
+        key = int(entity_id)
+        if key in cache:
+            return cache[key]
+        entity = None
+        if entities is not None and hasattr(entities, "get"):
+            entity = entities.get(key)
+            if entity is None:
+                # An entity id with no row is unknown, not "no programme": never
+                # turn a dangling reference into an abstention.
+                cache[key] = None
+                return None
+        value = ProgrammeEvidence(
+            institution_name=getattr(entity, "canonical_name", None),
+            programme_names=tuple(names_for(key)) if callable(names_for) else (),
+            seat_matrix=key in seat_matrix,
+        )
+        cache[key] = value
+        return value
+
+    return evidence_for
 
 
 def _cheap_text(
@@ -654,7 +716,14 @@ def build_planning_pass(
     entities/aliases repositories, and the snapshot store serves T0 reads.
     Returns ``(pass, ledger)`` so the caller owns run recording.
     """
-    from fmd.db.repositories import AliasesRepo, DocumentsRepo, EntitiesRepo, SnapshotsRepo
+    from fmd.db.repositories import (
+        AliasesRepo,
+        ClaimsRepo,
+        DocumentsRepo,
+        EntitiesRepo,
+        ProgrammesRepo,
+        SnapshotsRepo,
+    )
     from fmd.plan import DocumentPlanner
     from fmd.store import SnapshotStore
 
@@ -664,13 +733,21 @@ def build_planning_pass(
         store = SnapshotStore(resolve_snapshot_dir())
     entities = EntitiesRepo(database) if database is not None else None
     aliases = AliasesRepo(database) if database is not None else None
-    planner = planner or DocumentPlanner(
-        entities=entities,
-        aliases=aliases,
-        er_config=getattr(registry, "er", None),
-        plan_config=getattr(registry, "plan", None),
-    )
     selected = list(sources) if sources is not None else list(registry.enabled_sources())
+    if planner is None:
+        evidence = programme_evidence_provider(
+            programmes=ProgrammesRepo(database) if database is not None else None,
+            claims=ClaimsRepo(database) if database is not None else None,
+            entities=entities,
+            seat_matrix_predicates=seat_matrix_predicates(selected),
+        )
+        planner = DocumentPlanner(
+            entities=entities,
+            aliases=aliases,
+            er_config=getattr(registry, "er", None),
+            plan_config=getattr(registry, "plan", None),
+            programme_evidence=evidence,
+        )
     version = planner_version(getattr(registry, "plan", None))
     phase_b = getattr(registry.plan, "phase_b", None)
     stage = PlanningPass(

@@ -919,6 +919,19 @@ sources:
           hint:
             - '(?i)(placement[-_ ]?(report|cell|record|statistics|data|brochure|policy))'
             - '(?i)(campus[-_ ]?placement|career[-_ ]?(cell|services|guidance))'
+        # Records/statistics outrank a policy note or a one-page update: the
+        # measured gap was a domain where the placement-records page existed but
+        # the queue spent its slots on policy PDFs.
+        placement_records:
+          family: placement_report
+          filename:
+            - '(?i)placement[-_ ]?(?:record|statistic|data|summary|brochure)'
+            - '(?i)student[-_ ]?placement'
+          anchor:
+            - '(?i)placement[-_ ]?(?:record|statistic|data|summary|brochure)'
+            - '(?i)student[-_ ]?placement'
+          hint:
+            - '(?i)placement[-_ ]?(?:record|statistic|data|summary|brochure)'
         curriculum:
           family: curriculum
           filename:
@@ -928,19 +941,54 @@ sources:
             - '(?i)(syllabus|curriculum|course structure|scheme of examination)'
           hint:
             - '(?i)(syllabus|curriculum|course[-_ ]?structure|scheme[-_ ]?examination)'
+        # "Programmes Offered" / "Courses" index pages lead to the syllabus and
+        # seat matrix; they were the missing resource on ~11 institutions.
+        # Navigation-grade evidence (boost only, no family).
+        programme_page:
+          filename:
+            - '(?i)(programmes?|courses?)[-_ ]?(?:offered|list|details)'
+            - '(?i)academic[-_ ]?programmes?'
+          anchor:
+            - '(?i)(programmes? offered|courses? offered|programme list|academic programmes?)'
+            - '(?i)(list of (?:programmes?|courses?))'
+        # The AISHE code is the institution's national identifier.
+        aishe_code:
+          family: accreditation
+          filename:
+            - '(?i)(?<![a-z])aishe'
+          anchor:
+            - '(?i)(?<![a-z])aishe'
+          hint:
+            - '(?i)aishe[-_ ]?(?:code|directory|report|id)'
         # Certificate/recognition evidence (accreditation cluster 2026-12):
         # a NAAC certificate/grade sheet or a UGC 2(f)/12(B) approval letter is
         # primary accreditation evidence and outranks the annual-report mirrors.
         naac_certificate:
           family: accreditation
           filename:
-            - '(?i)(naac[-_ ]?(?:cert|certificate|grade|accreditation))'
-            - '(?i)(?:grade[-_ ]?sheet|accreditation[-_ ]?(?:cert|certificate|status))'
+            # "NAAC-A-Certificate-min.pdf": the grade letter sits between the
+            # words, so a fixed separator between "naac" and "cert" misses it.
+            - '(?i)naac.{0,24}?(?:cert|certificate|grade)'
+            - '(?i)(?:grade[-_ ]?sheet|accreditation[-_ ]?certificate)'
           anchor:
-            - '(?i)(naac (?:cert|certificate|grade)|accreditation (?:certificate|status))'
-            - '(?i)(grade sheet|naac accreditation)'
+            - '(?i)(naac.{0,24}?(?:cert|certificate|grade)|accreditation certificate)'
+            - '(?i)(grade sheet|naac grade)'
           hint:
             - '(?i)(naac[-_ ]?(?:cert|certificate|grade)|accreditation[-_ ]?(?:cert|certificate|grade[-_ ]?sheet))'
+        # The NAAC accreditation-status directory (every accredited
+        # institution with CGPA, grade and validity) is institution-level
+        # accreditation evidence.
+        naac_directory:
+          family: accreditation
+          filename:
+            - '(?i)naac[-_ ]?(?:directory|status|accreditation[-_ ]?status)'
+            - '(?i)accreditation[-_ ]?(?:directory|status[-_ ]?list)'
+          anchor:
+            - '(?i)(naac (?:directory|status)|accreditation (?:directory|status))'
+            - '(?i)(accredited institutions?|list of accredited)'
+          hint:
+            - '(?i)(naac[-_ ]?(?:directory|status)|accreditation[-_ ]?(?:directory|status))'
+            - '(?i)(accredited institutions?|list of accredited)'
         ugc_recognition:
           family: accreditation
           filename:
@@ -975,16 +1023,22 @@ sources:
         # Programme-level evidence competes with the institution-level SSR/
         # NIRF/annual-report mirrors instead of being buried by them.
         placement: 30
+        placement_records: 45
         curriculum: 30
+        programme_page: 35
         # Primary accreditation evidence outranks every report mirror.
-        naac_certificate: 50
+        naac_certificate: 55
+        naac_directory: 55
         ugc_recognition: 45
+        aishe_code: 35
       # Minimum kept slots per evidence type inside the PDF-first reserve: a
       # domain whose queue is full of institution reports still fetches at
       # least one placement and one curriculum document when it links them.
       evidence_min_slots:
         placement: 1
+        placement_records: 1
         curriculum: 1
+        naac_certificate: 1
       # PDF-first budget reserve (W1 2026-11-18): this share of
       # max_documents_per_domain may only be filled by evidence-typed documents
       # (a non-vetoed evidence_types match). News, tender, gallery and untitled

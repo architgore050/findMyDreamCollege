@@ -26,7 +26,10 @@ from fmd.extract.schemas import FAMILIES
 from fmd.plan.duplicates import duplicate_reason
 from fmd.plan.gates import (
     NavigationThresholds,
+    ProgrammeEvidence,
+    ProgrammeEvidenceRules,
     RelevanceRules,
+    mlt_programme_verdict,
     navigation_verdict,
     relevance_verdict,
 )
@@ -73,6 +76,7 @@ ABSTAIN_CODES = (
     "entity_unresolved",
     "entity_ambiguous",
     "not_mlt_relevant",
+    "no_mlt_programme",
 )
 
 DEFER_CODE = "defer_for_text"
@@ -95,6 +99,8 @@ class PhaseThresholds:
     navigation: NavigationThresholds
     #: Optional MLT-relevance gate (gates.py); disabled unless configured.
     relevance: RelevanceRules
+    #: Institution-level programme gate (gates.py); inert without evidence.
+    programme_evidence: ProgrammeEvidenceRules
     #: Recurrence count before a recurring token counts (rules.py W5).
     recurring_min: int
     #: Table rows needed before a prospectus resolves to fee/seat (rules.py W5).
@@ -115,6 +121,7 @@ class PhaseThresholds:
                 min_independent_signals=weights.min_independent_signals,
                 navigation=NavigationThresholds(),
                 relevance=RelevanceRules(),
+                programme_evidence=ProgrammeEvidenceRules(),
                 recurring_min=weights.recurring_min,
                 table_min_rows=weights.table_min_rows,
             )
@@ -135,6 +142,9 @@ class PhaseThresholds:
             ),
             navigation=NavigationThresholds.from_mapping(getattr(phase_b, "navigation", None)),
             relevance=RelevanceRules.from_mapping(getattr(phase_b, "relevance", None)),
+            programme_evidence=ProgrammeEvidenceRules.from_mapping(
+                getattr(phase_b, "programme_evidence", None)
+            ),
             recurring_min=int(getattr(phase_b, "recurring_min", 0) or weights.recurring_min),
             table_min_rows=int(getattr(phase_b, "table_min_rows", 0) or weights.table_min_rows),
         )
@@ -241,6 +251,7 @@ class DocumentPlanner:
         use_embeddings: bool = False,
         candidates_provider: Callable[[], Sequence[EntityCandidate]] | None = None,
         plan_config: Any | None = None,
+        programme_evidence: Callable[[int], ProgrammeEvidence | None] | None = None,
     ) -> None:
         self.entities = entities
         self.aliases = aliases
@@ -251,6 +262,9 @@ class DocumentPlanner:
         self.candidate_limit = candidate_limit
         self.max_mentions = max_mentions
         self.candidates_provider = candidates_provider
+        #: Institution-level programme evidence (DB-backed runs supply it; a
+        #: pure planner test leaves it None and the gate stays inert).
+        self.programme_evidence = programme_evidence
         base = er_config or ERConfig()
         # Planning runs inside crawl/extract: it must be reproducible offline, so
         # embeddings are opt-in even when the registry enables them for ER merges.
@@ -365,6 +379,51 @@ class DocumentPlanner:
                 if resolved_phase == "b"
                 else self.max_mentions,
             )
+
+        if (
+            family is not None
+            and entity_id is not None
+            and self.programme_evidence is not None
+            and self.thresholds.programme_evidence.enabled
+        ):
+            # Institution-level gate: a document from an institution with no
+            # MLT programme evidence is not worth a model call, however
+            # document-shaped it is. It abstains with a recorded reason (never
+            # 0/50 and never a silent drop), so the run ledger can count it.
+            institution = self.programme_evidence(int(entity_id))
+            if institution is not None:
+                verdict = mlt_programme_verdict(
+                    institution,
+                    self.thresholds.programme_evidence,
+                    # Same wide window as the relevance gate: a real document
+                    # often names the programme past the cover sample. Phase A
+                    # has no text yet; the URL and anchor are all the evidence
+                    # there is, and a syllabus URL naming MLT must not be gated
+                    # out before acquisition.
+                    document_text=(
+                        relevance_sample
+                        if relevance_sample is not None
+                        else f"{url} {anchor_text or ''}"
+                    ),
+                )
+                signals.update(verdict.signals)
+                if not verdict.has_mlt:
+                    return DocumentPlan(
+                        family=family,
+                        family_source=family_source,
+                        entity_id=entity_id,
+                        entity_candidates=candidate_plans,
+                        confidence=0.0,
+                        abstain_reason="no_mlt_programme",
+                        state="abstained",
+                        role=resolved_role,
+                        document_kind=document_kind_from_structure(
+                            url=url,
+                            content_type=getattr(document, "content_type", None),
+                            source=source,
+                        ),
+                        signals=signals,
+                    )
 
         best_score = float(signals.get("best_score", family_conf))
         if resolved_phase == "a":

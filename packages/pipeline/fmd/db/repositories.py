@@ -3645,6 +3645,20 @@ class ProgrammesRepo:
             ).fetchall()
         return [int(row["institution_id"]) for row in rows]
 
+    def names_for_institution(self, institution_id: int) -> list[str]:
+        """Every materialised programme name at one institution (id order).
+
+        The planner's institution gate matches these against the MLT
+        vocabulary: an institution whose only rows are nursing/pharmacy is not
+        MLT-running even though it has programmes.
+        """
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                "SELECT name FROM programmes WHERE institution_id = %s ORDER BY id",
+                (int(institution_id),),
+            ).fetchall()
+        return [str(row["name"]) for row in rows if row["name"]]
+
     def list_all(self) -> list[ProgrammeRecord]:
         """Every programme row, id order (requalification reads them all)."""
         with self.db.connection() as conn:
