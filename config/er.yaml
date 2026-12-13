@@ -18,6 +18,13 @@ bands:
   accept_at_or_above: high
   reject_at_or_below: low
 
+# Blocking. Exactly one backend is resolved from `backend` and then run; there
+# is no fallback to another backend. `auto` resolves once to the best installed
+# backend (splink → duckdb → deterministic). Naming splink/duckdb without the
+# `er` extra fails with the install command instead of degrading.
+blocking:
+  backend: auto
+
 # Ambiguous pairs per model call; bundles are cached by pair hash.
 bundling:
   bundle_size: 20

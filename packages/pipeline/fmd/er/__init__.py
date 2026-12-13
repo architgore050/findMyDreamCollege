@@ -15,6 +15,7 @@ from fmd.er.blocking import (
     block_duckdb,
     block_splink,
     duckdb_available,
+    resolve_backend,
     splink_available,
 )
 from fmd.er.config import (
@@ -104,6 +105,7 @@ __all__ = [
     "normalise_name",
     "pair_hash",
     "resolve",
+    "resolve_backend",
     "resolve_with_audit",
     "score_pair",
     "score_pairs",
