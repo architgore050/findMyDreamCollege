@@ -9,10 +9,13 @@ idempotent. Sharding keeps directories small: ``objects/<first two hex>/<sha256>
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import re
 import tempfile
 from pathlib import Path
+
+LOGGER = logging.getLogger(__name__)
 
 _HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 #: The content-addressed tail of a stored path: ``.../objects/<xx>/<sha256>``.
@@ -154,8 +157,10 @@ class SnapshotStore:
             with path.open("rb") as handle:
                 while chunk := handle.read(_CHUNK):
                     hasher.update(chunk)
-        except OSError:
-            return False
+        except OSError as exc:
+            # An unreadable object is not a "not intact" verdict: the caller
+            # must not treat an I/O error as corruption (or overwrite evidence).
+            raise SnapshotStoreError(f"cannot read snapshot {digest} at {path}: {exc}") from exc
         return hasher.hexdigest() == digest
 
     def exists(self, sha256: str) -> bool:
@@ -163,11 +168,17 @@ class SnapshotStore:
 
     @staticmethod
     def _fsync_dir(directory: Path) -> None:
+        # Directory fsync is a durability best-effort: the bytes are already
+        # renamed into place, so a failure is recorded, never turned into a
+        # "write failed" (the object exists and verifies) nor silently dropped.
         try:
             fd = os.open(directory, os.O_RDONLY)
-        except OSError:
+        except OSError as exc:
+            LOGGER.warning("snapshot store: cannot open %s for fsync: %s", directory, exc)
             return
         try:
             os.fsync(fd)
+        except OSError as exc:
+            LOGGER.warning("snapshot store: fsync of %s failed: %s", directory, exc)
         finally:
             os.close(fd)

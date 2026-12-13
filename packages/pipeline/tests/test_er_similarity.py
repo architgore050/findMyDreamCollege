@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+import pytest
 from er_support import candidate_by_id, er_config, lexicon
 
 from fmd.er.config import Lexicon, SimilarityConfig
 from fmd.er.normalise import normalise_name
 from fmd.er.similarity import (
     EmbeddingScorer,
-    SentenceTransformerEmbedder,
     char_ratio,
     score_pair,
     similarity_backend,
@@ -27,8 +27,10 @@ def _score(mention_text: str, candidate: EntityCandidate, *, mention_state=None,
     return score_pair(mention, norm, candidate, config=config.similarity, lexicon=config.lexicon)
 
 
-def test_difflib_is_the_offline_fallback() -> None:
-    assert similarity_backend() in {"difflib", "rapidfuzz"}
+def test_difflib_is_the_only_similarity_backend() -> None:
+    # One best way (invariant 12): an undeclared rapidfuzz install must not
+    # silently change every score between environments.
+    assert similarity_backend() == "difflib"
 
 
 def test_char_and_token_measures() -> None:
@@ -140,7 +142,7 @@ def test_embedding_path_and_in_memory_cache() -> None:
         Mention(text="Alpha Academy"),
         normalise_name("Alpha Academy", CFG.lexicon),
         candidate,
-        config=SimilarityConfig(),
+        config=SimilarityConfig(use_embeddings=True),
         lexicon=CFG.lexicon,
         embedder=embedder,
     )
@@ -148,7 +150,7 @@ def test_embedding_path_and_in_memory_cache() -> None:
         Mention(text="Alpha Academy"),
         normalise_name("Alpha Academy", CFG.lexicon),
         candidate,
-        config=SimilarityConfig(),
+        config=SimilarityConfig(use_embeddings=True),
         lexicon=CFG.lexicon,
         embedder=embedder,
     )
@@ -159,12 +161,18 @@ def test_embedding_path_and_in_memory_cache() -> None:
     assert embedder.available is True
 
 
-def test_embedding_unavailable_degrades_without_error(monkeypatch) -> None:
-    monkeypatch.setattr(SentenceTransformerEmbedder, "available", staticmethod(lambda: False))
-    embedder = EmbeddingScorer()
-    assert embedder.available is False
-    assert embedder.reason
-    assert embedder.similarity("a", "b") is None
+def test_embedding_unavailable_raises_instead_of_degrading_to_lexical() -> None:
+    from fmd.llm.embeddings import EmbeddingsUnavailable
+
+    with pytest.raises(EmbeddingsUnavailable) as excinfo:
+        EmbeddingScorer()
+    assert "from_models" in str(excinfo.value)
+
+    marker = EmbeddingScorer(reason="FMD_EMBED_PROVIDER names an undeclared provider")
+    assert marker.available is False
+    assert marker.mode == "embeddings_unavailable"
+    with pytest.raises(EmbeddingsUnavailable):
+        marker.similarity("a", "b")
 
 
 def test_scores_are_bounded_and_deterministic() -> None:
@@ -177,9 +185,9 @@ def test_scores_are_bounded_and_deterministic() -> None:
 
 
 # ----------------------------------------------------------------- W1 embed-provider:
-# the fallback must be visible. When the backend or model is absent the scorer
-# records the canonical `embeddings_unavailable` mode with the exact variable to
-# fix, keeps the lexical features, and leaves features.embedding empty.
+# embeddings are an explicit choice. When the backend or model is absent the
+# scorer raises with the exact variable to fix instead of silently scoring
+# lexically; lexical scoring happens only when use_embeddings is disabled.
 
 
 class _BrokenBackend:
@@ -191,11 +199,10 @@ class _BrokenBackend:
         raise RuntimeError("connection refused")
 
 
-def test_unavailable_mode_names_the_exact_env_variable() -> None:
+def _ghost_embedder_models():
     from fmd.config.models import ModelsConfig
-    from fmd.er.similarity import EmbeddingScorer
 
-    models = ModelsConfig.model_validate(
+    return ModelsConfig.model_validate(
         {
             "providers": {},
             "profiles": {
@@ -209,54 +216,63 @@ def test_unavailable_mode_names_the_exact_env_variable() -> None:
             "budgets": {"daily_usd": 1, "per_run_usd": 1, "hard_stop": True, "cache": True},
         }
     )
-    embedder = EmbeddingScorer.from_models(models)
-    assert embedder.available is False
-    assert embedder.mode == "embeddings_unavailable"
-    assert "FMD_EMBED_PROVIDER" in embedder.reason
 
 
-def test_unavailable_embedder_keeps_lexical_features_and_surfaces_mode() -> None:
-    from fmd.config.models import ModelsConfig
+def test_unavailable_embedder_raises_with_the_exact_env_variable() -> None:
     from fmd.er.similarity import EmbeddingScorer
+    from fmd.llm.embeddings import EmbeddingsUnavailable
 
-    models = ModelsConfig.model_validate(
-        {
-            "providers": {},
-            "profiles": {
-                "embed": {
-                    "provider": "ghost",
-                    "model": "bge-m3",
-                    "dim": 1024,
-                    "provider_env": "FMD_EMBED_PROVIDER",
-                }
-            },
-            "budgets": {"daily_usd": 1, "per_run_usd": 1, "hard_stop": True, "cache": True},
-        }
-    )
-    embedder = EmbeddingScorer.from_models(models)
+    with pytest.raises(EmbeddingsUnavailable) as excinfo:
+        EmbeddingScorer.from_models(_ghost_embedder_models())
+    assert "FMD_EMBED_PROVIDER" in str(excinfo.value)
+
+
+def test_unavailable_embedder_is_refused_when_embeddings_are_requested() -> None:
+    from fmd.er.similarity import EmbeddingScorer
+    from fmd.llm.embeddings import EmbeddingsUnavailable
+
+    marker = EmbeddingScorer(reason="FMD_EMBED_PROVIDER names an undeclared provider")
+    with pytest.raises(EmbeddingsUnavailable):
+        score_pair(
+            Mention(text="Alpha Academy"),
+            normalise_name("Alpha Academy", CFG.lexicon),
+            EntityCandidate(entity_id=40, canonical_name="Alpha Academy"),
+            config=SimilarityConfig(use_embeddings=True),
+            lexicon=CFG.lexicon,
+            embedder=marker,
+        )
+
+
+def test_lexical_scoring_is_the_explicit_default() -> None:
     scored = score_pair(
         Mention(text="Alpha Academy"),
         normalise_name("Alpha Academy", CFG.lexicon),
         EntityCandidate(entity_id=40, canonical_name="Alpha Academy"),
-        config=SimilarityConfig(use_embeddings=True),
+        config=SimilarityConfig(),  # use_embeddings defaults to False
         lexicon=CFG.lexicon,
-        embedder=embedder,
+        embedder=None,
     )
     assert scored.features.embedding is None
-    assert scored.features.token_jaccard == 1.0  # documented lexical features intact
+    assert scored.features.token_jaccard == 1.0
     assert scored.similarity_method == similarity_backend()
 
 
-def test_runtime_backend_failure_fails_fast_and_becomes_visible() -> None:
+def test_runtime_backend_failure_propagates_with_cause() -> None:
     from fmd.er.similarity import EmbeddingScorer
+    from fmd.llm.embeddings import EmbeddingError
 
     embedder = EmbeddingScorer(backend=_BrokenBackend())
     assert embedder.mode == "embeddings"
-    assert embedder.similarity("a", "b") is None
-    assert embedder.available is False, "one failure deactivates the path for the run"
-    assert embedder.mode == "embeddings_unavailable"
-    assert "connection refused" in embedder.reason
-    assert embedder.similarity("a", "b") is None  # no retry churn, still lexical
+    with pytest.raises(EmbeddingError) as excinfo:
+        embedder.similarity("a", "b")
+    assert isinstance(excinfo.value.__cause__, RuntimeError)
+    assert "connection refused" in str(excinfo.value)
+    # The backend is not disabled and no failed score is cached: a later call
+    # retries and raises again instead of silently switching to lexical.
+    assert embedder.available is True
+    assert embedder.mode == "embeddings"
+    with pytest.raises(EmbeddingError):
+        embedder.similarity("a", "b")
 
 
 def test_router_adapter_serves_pairwise_similarity_with_a_vector_cache() -> None:

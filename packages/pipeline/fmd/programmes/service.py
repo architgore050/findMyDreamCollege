@@ -119,9 +119,7 @@ class ProgrammeScoper:
             self.config.definition.version,
         )
 
-    def scope_all(
-        self, inputs: Sequence[ScopeInput]
-    ) -> list[tuple[ScopeInput, ScopeDecision]]:
+    def scope_all(self, inputs: Sequence[ScopeInput]) -> list[tuple[ScopeInput, ScopeDecision]]:
         """Decide every input; one decision per input, order preserved.
 
         Manual decisions win, rules decide the obvious, and everything left
@@ -132,9 +130,7 @@ class ProgrammeScoper:
         pending: list[tuple[ScopeInput, EquivalenceCandidate]] = []
         countries: dict[str, str | None] = {}
         for inp in inputs:
-            normalised, matched_alias = self.taxonomy.resolve_alias(
-                inp.raw_name, inp.country
-            )
+            normalised, matched_alias = self.taxonomy.resolve_alias(inp.raw_name, inp.country)
             key = self.cache_key(inp, normalised)
             record = self.store.get(key) if self.store is not None else None
             if record is not None and record.tier == "manual":
@@ -169,19 +165,10 @@ class ProgrammeScoper:
             for note in notes:
                 _log_note(note)
             for inp, candidate in pending:
-                results.append(
-                    (
-                        inp,
-                        semantic.get(candidate.key)
-                        or ScopeDecision(
-                            in_scope=False,
-                            tier="semantic",
-                            reason="semantic_unavailable_uncertain",
-                            needs_review=True,
-                            prompt_version=self.config.classifier.prompt_version,
-                        ),
-                    )
-                )
+                # classify either decided every pending key or raised; a missing
+                # key is a classifier bug that must surface, never a silent
+                # "uncertain" substitute (invariant 11).
+                results.append((inp, semantic[candidate.key]))
         return results
 
 
@@ -336,9 +323,7 @@ def record_manual_decision(
             entity_kind = getattr(entity, "kind", None)
     normalised, _matched = taxonomy.resolve_alias(row.name, country)
     institution_type = f"{entity_kind or 'institution'}:{country or ''}"
-    key = decision_cache_key(
-        normalised, institution_type, config.definition.version
-    )
+    key = decision_cache_key(normalised, institution_type, config.definition.version)
     store = RepoDecisionStore(programmes) if hasattr(programmes, "scope_decision_put") else None
     previous = None
     if store is not None:
@@ -375,11 +360,7 @@ def record_manual_decision(
             }
         )
 
-    reasons = [
-        reason
-        for reason in (row.review_reasons or [])
-        if reason != SCOPE_UNCERTAIN_REASON
-    ]
+    reasons = [reason for reason in (row.review_reasons or []) if reason != SCOPE_UNCERTAIN_REASON]
     updated = None
     if hasattr(programmes, "update_scope"):
         updated = programmes.update_scope(
@@ -626,9 +607,7 @@ def requalify_programmes(
             unchanged += 1
             continue
         desired_reasons = [
-            reason
-            for reason in (row.review_reasons or [])
-            if reason != SCOPE_UNCERTAIN_REASON
+            reason for reason in (row.review_reasons or []) if reason != SCOPE_UNCERTAIN_REASON
         ]
         stored_evidence = list(getattr(row, "scope_evidence", None) or [])
         desired_evidence = list(decision.evidence) if decision else stored_evidence
@@ -702,9 +681,7 @@ def requalify_programmes(
 
     notes: list[str] = []
     if merges:
-        notes.append(
-            f"{len(merges)} duplicate row(s) folded (row-numbering normalisation)"
-        )
+        notes.append(f"{len(merges)} duplicate row(s) folded (row-numbering normalisation)")
     tally = _tally_decisions(decisions)
     return RequalifyResult(
         rows=len(rows),
@@ -732,10 +709,7 @@ def _tally_decisions(
     """
     tally = {"would_admit": 0, "would_reject": 0, "would_defer": 0, "would_classify": 0}
     for _inp, decision in decisions:
-        if (
-            decision.tier == "semantic"
-            and decision.reason == "semantic_unavailable_uncertain"
-        ):
+        if decision.tier == "semantic" and decision.reason == "semantic_unavailable_uncertain":
             tally["would_classify"] += 1
             tally["would_defer"] += 1
         elif decision.in_scope:

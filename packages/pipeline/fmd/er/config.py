@@ -163,7 +163,10 @@ class SimilarityConfig(ErConfigModel):
     state_conflict_penalty: float = 0.35
     city_conflict_penalty: float = 0.80
     pincode_conflict_penalty: float = 0.25
-    use_embeddings: bool = True
+    #: Explicit opt-in: lexical scoring is the default and embeddings are an
+    #: alternative that must be configured (and backed by a working embedder),
+    #: never an automatic fallback (invariant 12).
+    use_embeddings: bool = False
     embedding_model: str = "BAAI/bge-m3"
     embedding_weight: float = 1.0
 

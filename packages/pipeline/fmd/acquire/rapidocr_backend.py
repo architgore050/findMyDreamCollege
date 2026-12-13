@@ -211,12 +211,14 @@ def vram_free_gib() -> float | None:
             timeout=10,
             check=True,
         ).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("vram probe: nvidia-smi unavailable: %s", exc)
         return None
     first = raw.splitlines()[0].strip() if raw else ""
     try:
         return float(first) / 1024.0
-    except ValueError:
+    except ValueError as exc:
+        logger.warning("vram probe: unparseable nvidia-smi output %r: %s", first, exc)
         return None
 
 
@@ -956,10 +958,16 @@ def _cuda_only_sessions() -> Iterator[None]:
 
 
 def _onnx_providers() -> list[str]:
-    """Available onnxruntime execution providers, ``[]`` without onnxruntime."""
+    """Available onnxruntime execution providers, ``[]`` without onnxruntime.
+
+    A presence probe, not an error path: the empty list makes the caller report
+    the named ``cuda_unavailable_no_provider`` failure. The missing package is
+    recorded so ``[]`` is never mistaken for "installed but no providers".
+    """
     try:
         import onnxruntime
-    except ImportError:
+    except ImportError as exc:
+        logger.debug("onnxruntime probe: not installed: %s", exc)
         return []
     return list(onnxruntime.get_available_providers())
 
@@ -1103,7 +1111,8 @@ def _find_model(model_id: str, root: Path | None, *, allow_bundled: bool) -> Pat
     if allow_bundled:
         try:
             import rapidocr as runner_pkg
-        except ImportError:
+        except ImportError as exc:
+            logger.debug("model lookup: rapidocr runner not installed: %s", exc)
             return None
         bundled = Path(runner_pkg.__file__).parent / "models" / model_id
         if bundled.is_file():
@@ -1241,15 +1250,13 @@ def _enum_params(params: dict) -> dict:
     """rapidocr 3.10 requires Enum values, not strings (TypeError otherwise).
 
     Discovered the hard way: the runner was mocked in tests, so this only surfaced
-    on the first real prefetch. Maps the string config to the package's enums when
-    they are importable, and leaves already-Enum values untouched.
+    on the first real prefetch. Maps the string config to the package's enums;
+    already-Enum values are untouched. A runner without these enums, or a value
+    the enum does not accept, is a version/config error and fails with the key
+    and value named.
     """
-    from contextlib import suppress
+    from rapidocr.utils.typings import LangRec, ModelType, OCRVersion
 
-    try:
-        from rapidocr.utils.typings import LangRec, ModelType, OCRVersion
-    except Exception:  # older runner without these enums
-        return params
     mapping = {
         "Det.ocr_version": OCRVersion,
         "Rec.ocr_version": OCRVersion,
@@ -1261,7 +1268,12 @@ def _enum_params(params: dict) -> dict:
     for key, enum_cls in mapping.items():
         value = out.get(key)
         if isinstance(value, str):
-            # leave invalid values alone; the runner reports a clear error
-            with suppress(ValueError):
+            try:
                 out[key] = enum_cls(value)
+            except ValueError as exc:
+                raise TierUnavailable(
+                    f"rapidocr runner rejected {key}={value!r}: valid values are "
+                    f"{[item.value for item in enum_cls]}; install the pinned runner "
+                    f"version with {INSTALL_COMMAND}"
+                ) from exc
     return out

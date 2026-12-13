@@ -40,6 +40,7 @@ second lifecycle implementation.
 from __future__ import annotations
 
 import contextlib
+import logging
 import math
 import os
 import subprocess
@@ -54,6 +55,8 @@ from typing import Any, Protocol
 import httpx
 
 from fmd.obs.metrics import query_gpu_memory
+
+LOGGER = logging.getLogger(__name__)
 
 SCRIPTED = "scripted"
 
@@ -592,27 +595,31 @@ class ResourcePhaseManager:
     def _release_gpu_cache() -> None:
         """Drop Docling/PyTorch's cached CUDA blocks held in THIS process.
 
-        Best-effort only, and a no-op for the phased ``fmd acquire --device
-        cuda`` path: there the conversion runs in a child process whose CUDA
-        context dies on exit, before this window closes and the LLM restarts.
-        Emptying the allocator is not enough on its own — a live context keeps
-        ~2.2 GiB that makes the 26B + 64k KV restart OOM. This method remains
-        for the in-process (batched/unphased) paths and is harmless here.
-        """
-        try:
-            import gc
+        Cleanup, not a decision: it runs in the window's ``finally`` before the
+        server restart, so it must never raise (that would skip ``_exit_window``
+        and leave the server stopped). A failure is recorded instead of hidden.
 
-            gc.collect()
-        except Exception:
-            pass
+        No-op for the phased ``fmd acquire --device cuda`` path: there the
+        conversion runs in a child process whose CUDA context dies on exit,
+        before this window closes and the LLM restarts. Emptying the allocator
+        is not enough on its own — a live context keeps ~2.2 GiB that makes the
+        26B + 64k KV restart OOM. This method remains for the in-process
+        (batched/unphased) paths and is harmless here.
+        """
+        import gc
+
+        gc.collect()
         try:
             import torch
-
+        except ImportError as exc:
+            LOGGER.debug("gpu cache release: torch not installed: %s", exc)
+            return
+        try:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
                 torch.cuda.synchronize()
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001 - cleanup must not skip the restart
+            LOGGER.warning("gpu cache release failed: %s: %s", type(exc).__name__, exc)
 
     def _free_vram_gib(self) -> float | None:
         """Free VRAM (GiB) via the injected probe; None when unprobeable.
@@ -832,8 +839,14 @@ class ResourcePhaseManager:
         elif window.stopped_server and (interrupted or body_error is None):
             # Interrupted, or a caller-set restart=False: leave it stopped, but
             # make "stopped" explicit (the controller ops are idempotent).
-            with contextlib.suppress(Exception):
+            try:
                 self.controller.stop()  # type: ignore[union-attr]
+            except Exception as exc:  # noqa: BLE001 - cleanup: record, never mask the phase error
+                LOGGER.warning(
+                    "server stop during phase cleanup failed: %s: %s",
+                    type(exc).__name__,
+                    exc,
+                )
         rec.update(window.as_dict())
 
     def _restart(
@@ -895,8 +908,14 @@ class ResourcePhaseManager:
                 window.restart_reason = f"attempt {attempt}/{attempts}: {type(exc).__name__}: {exc}"
                 # Leave the box safe: a half-started server must not survive a
                 # failed attempt (or the final, propagated failure).
-                with contextlib.suppress(Exception):
+                try:
                     controller.stop()
+                except Exception as stop_exc:  # noqa: BLE001 - cleanup is recorded
+                    LOGGER.warning(
+                        "server stop after a failed restart attempt failed: %s: %s",
+                        type(stop_exc).__name__,
+                        stop_exc,
+                    )
                 if attempt < attempts:
                     self._sleep(self.restart_retry_delay_s)
                     window.restart_delay_s += self.restart_retry_delay_s

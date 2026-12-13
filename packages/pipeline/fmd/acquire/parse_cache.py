@@ -61,6 +61,8 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any
 
+from pydantic import BaseModel
+
 from fmd.acquire.canonical import PageGeometry, TextBlock, build_canonical
 from fmd.acquire.errors import AcquisitionFailed, TierUnavailable
 from fmd.acquire.outline import OutlinePolicy
@@ -179,24 +181,22 @@ def _t2_settings(spec: Any) -> Any | None:
     """The validated RapidOCR settings for the T2 spec, or ``None``.
 
     Pure data construction (no model load). A registry that cannot produce
-    valid settings cannot run T2 either; the digest then carries ``None`` so
-    the key still changes if the registry is repaired into validity.
+    valid settings cannot run T2 either, so the settings error propagates
+    instead of being flattened to ``None``: the caller records it as a cache
+    miss/refusal reason and the T2 backend fails with the same error.
     """
-    try:
-        from fmd.acquire.rapidocr_backend import RapidOCRSettings
+    from fmd.acquire.rapidocr_backend import RapidOCRSettings
 
-        return RapidOCRSettings.from_spec(spec, env={})
-    except Exception:
-        return None
+    return RapidOCRSettings.from_spec(spec, env={})
 
 
 def _distribution_version(distribution: str) -> str | None:
-    """Installed-package version, or ``None`` (cheap; no model load)."""
-    try:
-        import importlib.metadata as _metadata
+    """Installed-package version, or ``None`` when absent (no model load)."""
+    import importlib.metadata as _metadata
 
+    try:
         return _metadata.version(distribution)
-    except Exception:
+    except _metadata.PackageNotFoundError:
         return None
 
 
@@ -248,12 +248,8 @@ def _plain(value: Any) -> Any:
         }
     if isinstance(value, (list, tuple, set)):
         return [_plain(item) for item in value]
-    model_dump = getattr(value, "model_dump", None)
-    if callable(model_dump):
-        try:
-            return _plain(model_dump())
-        except TypeError:
-            pass
+    if isinstance(value, BaseModel):
+        return _plain(value.model_dump())
     if hasattr(value, "__dataclass_fields__"):
         return {key: _plain(getattr(value, key)) for key in sorted(value.__dataclass_fields__)}
     return str(value)

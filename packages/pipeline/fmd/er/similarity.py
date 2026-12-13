@@ -1,17 +1,17 @@
 """Stage 3 — similarity scoring (brief §10).
 
-Token/character similarity (rapidfuzz when installed, ``difflib`` otherwise),
-alias-type-aware comparison and an optional embedding path behind a capability
-gate. The output is a heuristic, calibrated-ish probability plus the features
-that produced it, so a reviewer can audit a merge.
+Token/character similarity (``difflib``, always available), alias-type-aware
+comparison and an optional embedding path behind a capability gate. The output
+is a heuristic, calibrated-ish probability plus the features that produced it,
+so a reviewer can audit a merge.
 
-The embedding path is never silent: when the backend or model is absent (or
-fails at runtime), the scorer records the canonical ``embeddings_unavailable``
-mode with the cause, keeps the documented lexical features (token Jaccard +
-character ratio + acronym + context), and ``features.embedding`` stays ``None``
-so the audit trail shows which evidence was used. Backend selection is
-config/env driven (``FMD_EMBED_PROVIDER``), never a code branch (see
-``fmd.llm.embeddings``).
+Lexical features are the default and always run. Embeddings are an explicit
+choice (``similarity.use_embeddings``) and are never a fallback: when they are
+requested but no backend is configured, or the backend fails at runtime, the
+scorer raises (``EmbeddingsUnavailable`` / ``EmbeddingError``) instead of
+silently scoring lexically. Backend selection is config/env driven
+(``FMD_EMBED_PROVIDER``) through :meth:`EmbeddingScorer.from_models`, never a
+code branch (see ``fmd.llm.embeddings``).
 
 This is not yet Fellegi–Sunter: there are no configured m/u priors (see report).
 """
@@ -19,7 +19,6 @@ This is not yet Fellegi–Sunter: there are no configured m/u priors (see report
 from __future__ import annotations
 
 import hashlib
-import logging
 import math
 from collections.abc import Sequence
 from typing import Any, Protocol
@@ -35,16 +34,10 @@ from fmd.er.types import (
     SimilarityFeatures,
 )
 
-LOGGER = logging.getLogger(__name__)
-
-try:  # pragma: no cover - installed only with the `er` extra
-    from rapidfuzz import fuzz as _rapidfuzz_fuzz
-except ImportError:  # pragma: no cover - standard offline path
-    _rapidfuzz_fuzz = None
-
 
 def similarity_backend() -> str:
-    return "rapidfuzz" if _rapidfuzz_fuzz is not None else "difflib"
+    """The one similarity implementation, recorded in audit output."""
+    return "difflib"
 
 
 def token_jaccard(left: Sequence[str], right: Sequence[str]) -> float:
@@ -64,19 +57,15 @@ def char_ratio(a: str, b: str) -> float:
     """Character-level similarity in [0, 1]."""
     if not a or not b:
         return 0.0
-    if _rapidfuzz_fuzz is not None:  # pragma: no cover - er extra
-        return float(_rapidfuzz_fuzz.ratio(a, b)) / 100.0
     return _difflib_ratio(a, b)
 
 
 def token_ratio(a: str, b: str) -> float:
-    """Token-sort similarity in [0, 1] (rapidfuzz ``token_sort_ratio`` or difflib)."""
+    """Token-sort similarity in [0, 1]."""
     if not a or not b:
         return 0.0
     left = " ".join(sorted(a.split()))
     right = " ".join(sorted(b.split()))
-    if _rapidfuzz_fuzz is not None:  # pragma: no cover - er extra
-        return float(_rapidfuzz_fuzz.token_sort_ratio(left, right)) / 100.0
     return _difflib_ratio(left, right)
 
 
@@ -115,47 +104,15 @@ class RouterEmbeddings:
         return cosine(self._vectors[left], self._vectors[right])
 
 
-class SentenceTransformerEmbedder:
-    """bge-m3 via sentence-transformers; lazy, CPU-friendly, embedding-cached."""
-
-    name = "sentence-transformers"
-
-    def __init__(self, model_name: str = "BAAI/bge-m3") -> None:
-        self.model_name = model_name
-        self._model = None
-        self._vectors: dict[str, list[float]] = {}
-
-    @staticmethod
-    def available() -> bool:
-        import importlib.util
-
-        return importlib.util.find_spec("sentence_transformers") is not None
-
-    def _load(self):
-        if self._model is None:
-            from sentence_transformers import SentenceTransformer
-
-            self._model = SentenceTransformer(self.model_name)
-        return self._model
-
-    def _embed(self, text: str) -> list[float]:
-        if text not in self._vectors:
-            vector = self._load().encode([text], normalize_embeddings=True)[0]
-            self._vectors[text] = [float(value) for value in vector]
-        return self._vectors[text]
-
-    def similarity(self, left: str, right: str) -> float:
-        a, b = self._embed(left), self._embed(right)
-        return max(0.0, min(1.0, sum(x * y for x, y in zip(a, b, strict=True))))
-
-
 class EmbeddingScorer:
     """Capability-gated embedding similarity with an in-memory pair cache.
 
     ``mode`` is the surfaced contract: ``"embeddings"`` while the backend
     works, ``"embeddings_unavailable"`` (with ``reason`` naming the exact
-    missing piece) once the backend is absent or has failed — the documented
-    lexical features remain in use either way.
+    missing piece) when constructed as an explicit unavailable marker. There
+    is no automatic lexical fallback: an unavailable or failing backend raises
+    from :meth:`similarity`; callers that want lexical scoring disable
+    ``similarity.use_embeddings`` instead of relying on a degraded embedder.
     """
 
     #: Canonical mode token, mirrored in run summaries and audit output.
@@ -166,20 +123,18 @@ class EmbeddingScorer:
         self,
         backend: EmbeddingBackend | None = None,
         *,
-        model_name: str = "BAAI/bge-m3",
         cache: dict[str, float] | None = None,
         reason: str | None = None,
     ) -> None:
-        self.reason: str | None = reason
+        from fmd.llm.embeddings import EmbeddingsUnavailable
+
         if backend is None and reason is None:
-            if SentenceTransformerEmbedder.available():
-                backend = SentenceTransformerEmbedder(model_name)
-            else:
-                self.reason = (
-                    "sentence-transformers is not installed: run `uv sync --all-extras` "
-                    "in packages/pipeline, or set FMD_EMBED_PROVIDER to a declared "
-                    "openai_compatible embeddings provider"
-                )
+            raise EmbeddingsUnavailable(
+                "no embedding backend: build one from the registry with "
+                "EmbeddingScorer.from_models(models), or disable "
+                "similarity.use_embeddings to score lexically"
+            )
+        self.reason: str | None = reason
         self.backend = backend
         self._cache = cache if cache is not None else {}
 
@@ -192,15 +147,13 @@ class EmbeddingScorer:
     ) -> EmbeddingScorer:
         """Build the scorer from the registry's ``embed`` profile (config/env).
 
-        A missing backend/model is recorded as ``embeddings_unavailable`` with
-        the factory's remediation message — never a silent lexical run.
+        A missing backend/model raises ``EmbeddingsUnavailable`` with the
+        factory's remediation message: embeddings are an explicit choice, so
+        an unusable choice is an error, never a silent lexical run.
         """
-        from fmd.llm.embeddings import EmbeddingsUnavailable, build_embedding_backend
+        from fmd.llm.embeddings import build_embedding_backend
 
-        try:
-            backend = build_embedding_backend(models)
-        except EmbeddingsUnavailable as exc:
-            return cls(cache=cache, reason=str(exc))
+        backend = build_embedding_backend(models)
         return cls(backend=RouterEmbeddings(backend), cache=cache)
 
     @property
@@ -212,21 +165,24 @@ class EmbeddingScorer:
         """``"embeddings"`` when the backend works, else ``embeddings_unavailable``."""
         return self.MODE_EMBEDDINGS if self.available else self.MODE_UNAVAILABLE
 
-    def similarity(self, left: str, right: str) -> float | None:
-        if self.backend is None:
-            return None
-        digest = hashlib.sha256(f"{self.backend.name}\x00{left}\x00{right}".encode()).hexdigest()
+    def similarity(self, left: str, right: str) -> float:
+        from fmd.llm.embeddings import EmbeddingError, EmbeddingsUnavailable
+
+        backend = self.backend
+        if backend is None:
+            raise EmbeddingsUnavailable(
+                self.reason or "no embedding backend is configured for this scorer"
+            )
+        digest = hashlib.sha256(f"{backend.name}\x00{left}\x00{right}".encode()).hexdigest()
         if digest in self._cache:
             return self._cache[digest]
         try:
-            score = max(0.0, min(1.0, float(self.backend.similarity(left, right))))
-        except Exception as exc:  # noqa: BLE001 - degradation must never break ER
-            # Deactivate the path for the rest of the run: one failure is
-            # recorded loudly (mode + reason + audit note), not retried per pair.
-            self.backend = None
-            self.reason = f"embedding backend failed: {exc}"
-            LOGGER.warning("ER similarity: %s", self.reason)
-            return None
+            score = max(0.0, min(1.0, float(backend.similarity(left, right))))
+        except Exception as exc:  # noqa: BLE001 - re-raised with backend context
+            raise EmbeddingError(
+                "embedding_backend_failed",
+                f"{backend.name} failed to score a pair: {type(exc).__name__}: {exc}",
+            ) from exc
         self._cache[digest] = score
         return score
 
@@ -325,10 +281,16 @@ def score_pair(
 
     matches, conflicts = _context(mention, candidate, lex)
     embedding: float | None = None
-    if embedder is not None and cfg.use_embeddings:
+    if cfg.use_embeddings:
+        from fmd.llm.embeddings import EmbeddingsUnavailable
+
+        if embedder is None:
+            raise EmbeddingsUnavailable(
+                "similarity.use_embeddings is enabled but no embedder was supplied; "
+                "pass EmbeddingScorer.from_models(models) or disable it for lexical scoring"
+            )
         embedding = embedder.similarity(mention_norm.text, best_form.text)
-        if embedding is not None:
-            best_name_score = max(best_name_score, embedding * cfg.embedding_weight)
+        best_name_score = max(best_name_score, embedding * cfg.embedding_weight)
 
     score = best_name_score + cfg.context_weight * _context_value(matches)
     if conflicts["state"]:
@@ -407,7 +369,6 @@ __all__ = [
     "EmbeddingBackend",
     "EmbeddingScorer",
     "RouterEmbeddings",
-    "SentenceTransformerEmbedder",
     "candidate_sort_key",
     "char_ratio",
     "cosine",

@@ -279,9 +279,11 @@ def test_settings_reject_unknown_lang_rec(tmp_path) -> None:
     assert "devanagari" in LANG_REC_VALUES and "latin" in LANG_REC_VALUES
 
 
-def test_vram_probe_returns_none_without_nvidia_smi(monkeypatch) -> None:
+def test_vram_probe_returns_none_without_nvidia_smi(monkeypatch, caplog) -> None:
     monkeypatch.setenv("PATH", "/nonexistent")
-    assert vram_free_gib() is None
+    with caplog.at_level("DEBUG"):
+        assert vram_free_gib() is None
+    assert any("nvidia-smi unavailable" in record.message for record in caplog.records)
 
 
 # --------------------------------------------------------------------------- device

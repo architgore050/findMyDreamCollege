@@ -8,6 +8,7 @@ and dedupes against aliases already known for the entity.
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Iterable, Sequence
 from typing import Literal
@@ -15,6 +16,8 @@ from typing import Literal
 from fmd.er.config import AliasMiningConfig, Lexicon
 from fmd.er.normalise import normalise_name, normalise_text
 from fmd.er.types import Alias, ErModel, SchemaAliasType
+
+LOGGER = logging.getLogger(__name__)
 
 EvidenceKind = Literal["header", "body", "footer"]
 
@@ -229,7 +232,13 @@ def _local_name_candidates(
         if transliterate is not None:
             try:
                 latin = transliterate(alias)
-            except Exception:  # noqa: BLE001 - a hook failure must not stop mining
+            except Exception as exc:  # noqa: BLE001 - a hook failure must not stop mining
+                LOGGER.warning(
+                    "alias mining: transliteration of %r failed: %s: %s",
+                    alias,
+                    type(exc).__name__,
+                    exc,
+                )
                 latin = ""
             if latin and latin != alias:
                 found.append(

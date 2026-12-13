@@ -120,9 +120,14 @@ def resolve_with_audit(
     ordered_candidates = sorted(candidates, key=candidate_sort_key)
     blocking = block(mentions, ordered_candidates, config=cfg.blocking, lexicon=lexicon, logger=log)
 
-    active_embedder = embedder
-    if active_embedder is None and cfg.similarity.use_embeddings:
-        active_embedder = EmbeddingScorer(model_name=cfg.similarity.embedding_model)
+    if embedder is None and cfg.similarity.use_embeddings:
+        from fmd.llm.embeddings import EmbeddingsUnavailable
+
+        raise EmbeddingsUnavailable(
+            "similarity.use_embeddings is enabled but resolve_with_audit got no "
+            "embedder; pass embedder=EmbeddingScorer.from_models(models) or disable "
+            "it for lexical scoring"
+        )
 
     scored_by_mention: dict[int, list[ScoredCandidate]] = {}
     pairs: list[AdjudicationPair] = []
@@ -135,7 +140,7 @@ def resolve_with_audit(
             mention_norms[index],
             chosen_candidates,
             config=cfg,
-            embedder=active_embedder,
+            embedder=embedder,
         )
         scored = [
             item.model_copy(update={"band": band_for(item.score, cfg.thresholds)})
@@ -162,7 +167,7 @@ def resolve_with_audit(
                 config=cfg,
                 pair_owner=pair_owner,
                 mention_index=index,
-                embedder=active_embedder,
+                embedder=embedder,
             )
         )
     batch = ResolutionBatch(
@@ -221,7 +226,6 @@ def audit_decisions(
             )
         )
     return decisions
-
 
 
 def resolve(

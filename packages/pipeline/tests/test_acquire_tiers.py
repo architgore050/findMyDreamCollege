@@ -1012,3 +1012,14 @@ def test_docling_oom_split_budget_is_bounded(monkeypatch: pytest.MonkeyPatch) ->
     assert excinfo.value.reason == "acquisition_failed:docling_cuda_oom"
     assert "split budget (0) is exhausted" in str(excinfo.value)
     assert converter.calls == [(1, 2)]
+
+
+def test_page_count_probe_records_an_unreadable_container(tmp_path, caplog) -> None:
+    """The OOM-split sizing probe is best-effort but never silent."""
+    from fmd.acquire.tiers import _pdf_page_count
+
+    broken = tmp_path / "broken.pdf"
+    broken.write_bytes(b"not a pdf")
+    with caplog.at_level("DEBUG"):
+        assert _pdf_page_count(broken) is None
+    assert any("page count" in record.message for record in caplog.records)

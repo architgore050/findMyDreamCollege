@@ -10,9 +10,8 @@ Conservative by construction:
 * no evidence and no field signal anywhere in the context ⇒ ``uncertain``
   **without a model call** (nothing to cite, so nothing to admit);
 * a model ``yes`` that cites no evidence is downgraded to ``uncertain``;
-* every other failure of the model path (profile unresolved, provider error,
-  outage, missing fixture) degrades to ``uncertain`` — the row becomes
-  ``needs_review`` and never enters the ranking;
+* a model failure (provider error, outage, missing fixture) propagates: an
+  unavailable classifier is a run failure, never a silent ``uncertain`` row;
 * decisions are batched and cached by sha256 over (normalised name,
   institution type, definition version): one call per new name, not per row.
   Model, prompt version and cache flag are recorded per decision for audit.
@@ -291,20 +290,6 @@ def classify(
             definition_text=taxonomy.definition_text(),
             router=router,
         )
-        if response is None:
-            notes.append(f"{classifier.purpose}: model unavailable; bundle left uncertain")
-            for candidate in bundle:
-                decisions.setdefault(
-                    candidate.key,
-                    ScopeDecision(
-                        in_scope=False,
-                        tier="semantic",
-                        reason="semantic_unavailable_uncertain",
-                        needs_review=True,
-                        prompt_version=classifier.prompt_version,
-                    ),
-                )
-            continue
         by_key = {decision.key: decision for decision in response.decisions}
         for candidate in bundle:
             raw = by_key.get(candidate.key)
@@ -319,9 +304,7 @@ def classify(
                 verdict = _validated(candidate, raw)
                 if verdict is not raw:
                     notes.append(f"{candidate.key}: yes without evidence downgraded to uncertain")
-            decision = _to_scope_decision(
-                verdict, classifier.prompt_version, model=model_id
-            )
+            decision = _to_scope_decision(verdict, classifier.prompt_version, model=model_id)
             decisions[candidate.key] = decision
             if store is not None and classifier.cache:
                 store.put(
@@ -346,9 +329,7 @@ def classify(
                     }
                 )
     if bundles:
-        LOGGER.info(
-            "programme equivalence: %d bundle(s), %d name(s)", bundles, len(ordered)
-        )
+        LOGGER.info("programme equivalence: %d bundle(s), %d name(s)", bundles, len(ordered))
     return decisions, notes
 
 
@@ -363,9 +344,9 @@ def _validated(candidate: EquivalenceCandidate, raw: EquivalenceDecision) -> Equ
         return raw.model_copy(
             update={
                 "equivalent": "uncertain",
-                "rationale": (
-                    raw.rationale + " — yes without citable evidence downgraded"
-                ).strip(" —"),
+                "rationale": (raw.rationale + " — yes without citable evidence downgraded").strip(
+                    " —"
+                ),
             }
         )
     return raw
@@ -378,14 +359,13 @@ def _call_router(
     prompt_version: str,
     definition_text: str,
     router: Any,
-) -> EquivalenceResponse | None:
-    """Call the router through the configured purpose; degrade to ``None``.
+) -> EquivalenceResponse:
+    """Call the router through the configured purpose.
 
-    Never raises: an unavailable model is a designed outcome (``uncertain``),
-    not a run failure. The router itself handles provider fallbacks.
+    A model failure propagates (``LLMError`` or the provider's own error): the
+    classifier never turns an outage into a silent ``uncertain`` verdict. The
+    router itself handles provider selection, not error suppression.
     """
-    from fmd.llm import LLMError
-
     items = [
         EquivalenceItem(
             key=candidate.key,
@@ -399,20 +379,13 @@ def _call_router(
     ]
     system, user = build_prompt(items, definition_text, prompt_version)
     input_ref = ",".join(item.key for item in sorted(items, key=lambda entry: entry.key))
-    try:
-        result = router.call(  # type: ignore[attr-defined]
-            purpose=purpose,
-            schema=EquivalenceResponse,
-            system=system,
-            user=user,
-            input_ref=input_ref,
-        )
-    except LLMError as exc:
-        LOGGER.warning("programme equivalence: %s failed: %s", purpose, exc)
-        return None
-    except Exception as exc:  # noqa: BLE001 - degrade, never abort materialisation
-        LOGGER.warning("programme equivalence: %s failed: %s", purpose, exc)
-        return None
+    result = router.call(  # type: ignore[attr-defined]
+        purpose=purpose,
+        schema=EquivalenceResponse,
+        system=system,
+        user=user,
+        input_ref=input_ref,
+    )
     if isinstance(result, EquivalenceResponse):
         return result
     if hasattr(result, "model_dump"):

@@ -62,6 +62,34 @@ def _memory_probe(free_mib: float | None):
     return probe
 
 
+def test_release_gpu_cache_records_a_cuda_failure(monkeypatch, caplog) -> None:
+    """Cleanup runs in the window's finally: it records, never raises."""
+    import sys
+    import types
+
+    fake_torch = types.ModuleType("torch")
+    fake_cuda = types.SimpleNamespace(
+        is_available=lambda: True,
+        empty_cache=lambda: (_ for _ in ()).throw(RuntimeError("cuda context wedged")),
+        synchronize=lambda: None,
+    )
+    fake_torch.cuda = fake_cuda
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    with caplog.at_level("WARNING"):
+        ResourcePhaseManager._release_gpu_cache()
+    assert any("gpu cache release failed" in record.message for record in caplog.records)
+    assert any("cuda context wedged" in record.message for record in caplog.records)
+
+
+def test_release_gpu_cache_without_torch_is_recorded(monkeypatch, caplog) -> None:
+    import sys
+
+    monkeypatch.setitem(sys.modules, "torch", None)  # `import torch` raises ImportError
+    with caplog.at_level("DEBUG"):
+        ResourcePhaseManager._release_gpu_cache()
+    assert any("torch not installed" in record.message for record in caplog.records)
+
+
 # --------------------------------------------------------------------- manager
 
 
@@ -496,6 +524,32 @@ def test_stop_event_skips_restart() -> None:
         pass
     assert "start" not in events
     assert window.ready is None
+
+
+def test_cleanup_stop_failure_is_recorded_not_raised(caplog) -> None:
+    """The interrupted-window cleanup stop is best-effort: record, never mask."""
+
+    class CleanupFailsController(FakeController):
+        def __init__(self) -> None:
+            super().__init__(events=[])
+            self.stop_calls = 0
+
+        def stop(self) -> None:
+            self.stop_calls += 1
+            super().stop()
+            if self.stop_calls > 1:
+                raise RuntimeError("stop exploded")
+
+    manager = ResourcePhaseManager(
+        controller=CleanupFailsController(),
+        device="cuda",
+        gpu_memory_probe=_memory_probe(None),
+    )
+    stop = threading.Event()
+    stop.set()
+    with caplog.at_level("WARNING"), manager.acquire_phase(device="cuda", stop_event=stop):
+        pass
+    assert any("cleanup failed" in record.message for record in caplog.records)
 
 
 def test_caller_can_set_restart_false() -> None:

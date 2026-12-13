@@ -75,6 +75,18 @@ def _fingerprint(policy):
     return fp
 
 
+def test_invalid_t2_settings_propagate_instead_of_silently_unpinning(monkeypatch) -> None:
+    """A broken T2 registry is a config error, not an anonymous "unpinned"."""
+    from fmd.acquire.rapidocr_backend import RapidOCRSettings
+
+    def boom(*_args, **_kwargs):
+        raise ValueError("bad T2 settings")
+
+    monkeypatch.setattr(RapidOCRSettings, "from_spec", boom)
+    with pytest.raises(ValueError, match="bad T2 settings"):
+        t2_engine_fingerprint(_policy())
+
+
 def _t2_cache(
     tmp_path: Path, repo: FakeParsesRepo | None = None
 ) -> tuple[ParseCache, any, FakeParsesRepo]:

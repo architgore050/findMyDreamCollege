@@ -84,9 +84,7 @@ class FakeStore:
         return record
 
 
-def _candidate(name: str, *, country: str | None = "AU", evidence: tuple[str, ...] = ()) -> (
-    tuple
-):
+def _candidate(name: str, *, country: str | None = "AU", evidence: tuple[str, ...] = ()) -> tuple:
     config = load_registry(CONFIG_PATH, env={}).programmes
     normalised = " ".join(name.casefold().split())
     key = decision_cache_key(normalised, f"institution:{country or ''}", config.definition.version)
@@ -248,20 +246,19 @@ def test_unavailable_model_degrades_to_uncertain_needs_review(registry) -> None:
     assert any("no model router" in note for note in notes)
 
 
-def test_provider_error_degrades_to_uncertain_not_a_crash(registry) -> None:
+def test_provider_error_propagates_instead_of_becoming_uncertain(registry) -> None:
     class ExplodingRouter:
         def call(self, **_kwargs):
             raise RuntimeError("endpoint exploded")
 
-    candidate, key = _candidate("Bachelor of Laboratory Practice")
-    decisions, notes = classify(
-        [candidate],
-        taxonomy=Taxonomy(registry.programmes),
-        config=registry.programmes,
-        router=ExplodingRouter(),
-    )
-    assert decisions[key].needs_review
-    assert any("model unavailable" in note for note in notes)
+    candidate, _key = _candidate("Bachelor of Laboratory Practice")
+    with pytest.raises(RuntimeError, match="endpoint exploded"):
+        classify(
+            [candidate],
+            taxonomy=Taxonomy(registry.programmes),
+            config=registry.programmes,
+            router=ExplodingRouter(),
+        )
 
 
 def test_cached_semantic_decision_makes_zero_provider_calls(registry) -> None:
@@ -354,9 +351,7 @@ def test_one_call_per_new_name_not_per_row(registry) -> None:
         )
         for i in range(5)
     ]
-    decisions, _notes = classify(
-        candidates, taxonomy=taxonomy, config=config, router=router
-    )
+    decisions, _notes = classify(candidates, taxonomy=taxonomy, config=config, router=router)
     # One shared decision for the one name; five rows did not mean five calls,
     # and the prompt carried the name once.
     assert len(decisions) == 1
@@ -500,9 +495,7 @@ def test_replay_provider_serves_the_classifier_prompt(tmp_path, monkeypatch) -> 
         country=candidate.country,
         evidence=evidence,
     )
-    system, user = __import__(
-        "fmd.programmes.classifier", fromlist=["build_prompt"]
-    ).build_prompt(
+    system, user = __import__("fmd.programmes.classifier", fromlist=["build_prompt"]).build_prompt(
         [
             SimpleNamespace(
                 key=candidate.key,

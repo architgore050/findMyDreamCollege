@@ -67,6 +67,48 @@ def test_path_for_rejects_non_sha256(tmp_path: Path) -> None:
         store.path_for("../../etc/passwd")
 
 
+def test_unreadable_object_is_an_error_not_a_false_verdict(tmp_path: Path, monkeypatch) -> None:
+    """An I/O error while verifying must not read as "corrupt" (or overwrite)."""
+    from fmd.store import SnapshotStoreError
+
+    store = SnapshotStore(tmp_path)
+    digest = store.put(b"evidence")
+    target = store.path_for(digest)
+    real_open = Path.open
+
+    def failing_open(self, *args, **kwargs):
+        if self == target:
+            raise OSError("input/output error")
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", failing_open)
+    with pytest.raises(SnapshotStoreError) as excinfo:
+        store.verify(digest)
+    assert isinstance(excinfo.value.__cause__, OSError)
+    assert "input/output error" in str(excinfo.value)
+
+
+def test_directory_fsync_failure_is_recorded_not_swallowed(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    import fmd.store.snapshot_store as snapshot_store_module
+
+    store = SnapshotStore(tmp_path)
+    real_open = snapshot_store_module.os.open
+    shard = store.objects / hashlib.sha256(b"durable evidence").hexdigest()[:2]
+
+    def failing_open(path, flags, *args, **kwargs):
+        if Path(path) == shard:
+            raise OSError("fsync directory unavailable")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(snapshot_store_module.os, "open", failing_open)
+    with caplog.at_level("WARNING"):
+        digest = store.put(b"durable evidence")
+    assert store.get(digest) == b"durable evidence"
+    assert any("fsync" in record.message for record in caplog.records)
+
+
 def test_legacy_absolute_bytes_path_is_rerooted(tmp_path: Path) -> None:
     """A /data/... row from another host resolves under the configured root."""
     store = SnapshotStore(tmp_path)

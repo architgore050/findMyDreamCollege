@@ -91,3 +91,19 @@ def test_alias_rows_match_the_schema_types() -> None:
     assert {row.alias_type for row in rows} <= allowed
     assert {row.entity_id for row in rows} == {7}
     assert {row.source_id for row in rows} == {"ugc"}
+
+
+def test_transliteration_hook_failure_is_recorded_and_mining_continues(caplog) -> None:
+    def broken(_value: str) -> str:
+        raise RuntimeError("transliterator offline")
+
+    with caplog.at_level("WARNING"):
+        aliases = mine_aliases(
+            load_text("document.txt"),
+            canonical_name=CANONICAL,
+            lexicon=lexicon(),
+            transliterate=broken,
+        )
+    assert any(alias.alias_type == "local_name" for alias in aliases)
+    assert not any(alias.alias_type == "transliteration" for alias in aliases)
+    assert any("transliteration" in record.message for record in caplog.records)

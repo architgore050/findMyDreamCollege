@@ -62,9 +62,7 @@ DIAGNOSTIC_DOCLING_LABELS_ABSENT = "docling_labels_absent"
 
 DEVANAGARI_RANGE = range(0x0900, 0x0980)
 
-_ROMAN = (
-    r"i{1,3}|iv|v|vi{1,3}|ix|x|xi{1,3}|xiv|xv|xvi{1,3}|xix|xx"
-)
+_ROMAN = r"i{1,3}|iv|v|vi{1,3}|ix|x|xi{1,3}|xiv|xv|xvi{1,3}|xix|xx"
 #: Leading enumeration markers: ``4.``, ``4.2``, ``1)``, ``(iii)``, ``c.``,
 #: Devanagari ``१.``/``१.२``. Depth = dot-separated part count.
 _NUMBERED_PREFIX = re.compile(
@@ -141,10 +139,9 @@ class OutlinePolicy:
         for key in ("docling_labels", "furniture_labels"):
             if isinstance(values.get(key), list):
                 values[key] = tuple(str(item) for item in values[key])
-        try:
-            return cls(**values)
-        except TypeError:
-            return cls()
+        # A TypeError here means acquire.yaml:outline has a known key with an
+        # unusable value shape; that is a config error, never a silent default.
+        return cls(**values)
 
 
 @dataclass(frozen=True)

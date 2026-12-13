@@ -725,11 +725,13 @@ def _pdf_page_count(path: Path) -> int | None:
     """
     try:
         import pypdfium2 as pdfium
-    except ImportError:
+    except ImportError as exc:
+        logger.debug("docling OOM split: pypdfium2 unavailable, page count unknown: %s", exc)
         return None
     try:
         pdf = pdfium.PdfDocument(str(path))
-    except Exception:  # not a PDF (test fixtures) or a damaged container
+    except Exception as exc:  # not a PDF (test fixtures) or a damaged container
+        logger.debug("docling OOM split: page count unavailable for %s: %s", path, exc)
         return None
     try:
         return len(pdf)

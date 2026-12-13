@@ -42,7 +42,6 @@ from fmd.er.service import AuditSink, audit_decisions, resolve, resolve_with_aud
 from fmd.er.similarity import (
     EmbeddingBackend,
     EmbeddingScorer,
-    SentenceTransformerEmbedder,
     score_pair,
     score_pairs,
 )
@@ -90,7 +89,6 @@ __all__ = [
     "Resolution",
     "ResolutionBatch",
     "ScoredCandidate",
-    "SentenceTransformerEmbedder",
     "SimilarityConfig",
     "Thresholds",
     "adjudicate",
