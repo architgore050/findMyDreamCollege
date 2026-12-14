@@ -352,6 +352,77 @@ def test_unknown_declared_family_abstains_instead_of_guessing() -> None:
     assert plan.abstain_reason == "unsupported_family:not_a_family"
 
 
+# --- a registry declaration is URL-scoped when the source says so (2026-12) --
+# A counselling portal publishes everything: RUHS had 84 administrative PDFs
+# (fee notices, schedules, results, recruitment, board elections) tagged
+# seat_matrix by one blanket source-level declaration. The declaration now
+# carries URL patterns and everything else is decided by the document itself.
+
+RUHS_SEAT_SCOPE = {
+    "params": {
+        "extraction_family": "seat_matrix",
+        "extraction_family_url_patterns": [
+            r"(?i)seat[-_ ]?matrix",
+            r"(?i)sanctioned[-_ ]?intake",
+        ],
+    }
+}
+RUHS_FEE_NOTICE_URL = "https://ruhsraj.org/main/Affiliation-Fee-Calendar-2026-27.pdf"
+RUHS_SEAT_MATRIX_URL = "https://ruhsraj.org/main/Seat-Matrix-MLT-2025-26.pdf"
+
+
+def test_scoped_registry_family_does_not_tag_a_fee_notice() -> None:
+    text = (FIXTURES / "fee_admin_order.txt").read_text(encoding="utf-8")
+
+    plan = _planner().plan(
+        _document(url=RUHS_FEE_NOTICE_URL), source=RUHS_SEAT_SCOPE, text_sample=text
+    )
+
+    assert plan.family is None
+    assert plan.family != "seat_matrix"
+    assert plan.family_source == "none"
+    assert plan.signals["declared_family_scope"] == "url_unmatched"
+
+
+def test_scoped_registry_family_still_applies_to_a_seat_matrix_url() -> None:
+    text = (FIXTURES / "seat_matrix.txt").read_text(encoding="utf-8")
+
+    plan = _planner().plan(
+        _document(url=RUHS_SEAT_MATRIX_URL), source=RUHS_SEAT_SCOPE, text_sample=text
+    )
+
+    assert plan.family == "seat_matrix"
+    assert plan.family_source == "registry"
+    assert plan.signals["declared_family_scope"] == "url_matched"
+
+
+def test_unscoped_registry_declaration_still_applies_to_every_url() -> None:
+    # Backward compatibility: no patterns means the declaration is unchanged.
+    plan = _planner().plan(
+        _document(url=RUHS_FEE_NOTICE_URL),
+        source={"params": {"extraction_family": "seat_matrix"}},
+        text_sample="hello",
+    )
+
+    assert plan.family == "seat_matrix"
+    assert plan.family_source == "registry"
+    assert "declared_family_scope" not in plan.signals
+
+
+def test_source_without_a_declaration_is_unaffected_by_scoping() -> None:
+    text = (FIXTURES / "placement_report.txt").read_text(encoding="utf-8")
+
+    plan = _planner().plan(
+        _document(url="https://example.ac.in/uploads/notice-2025.pdf"),
+        source={"params": {}},
+        text_sample=text,
+    )
+
+    assert plan.family == "placement_report"
+    assert plan.family_source == "heuristic"
+    assert "declared_family_scope" not in plan.signals
+
+
 # --- administrative-fee negative case (W1 2026-11-18) -------------------------
 # Observed on RUHS (2026-11-17): "Guidelines … Fee for recognition of Institution
 # as Research Centre for Ph.D. Course" — an administrative order whose URL token

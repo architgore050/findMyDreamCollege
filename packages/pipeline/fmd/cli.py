@@ -1503,7 +1503,7 @@ def _cmd_classify_report(args: argparse.Namespace) -> int:
         for row in rows:
             record = dict(row)
             source = sources_by_id.get(str(row.get("source_id") or ""))
-            record["declared_family"] = declared_family(source)
+            record["declared_family"] = declared_family(source, url=str(row.get("url") or ""))
             enriched.append(record)
         sample_cache: dict[str, str | None] = {}
 

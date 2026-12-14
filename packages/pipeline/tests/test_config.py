@@ -119,6 +119,20 @@ def test_discovery_source_missing_required_param_is_rejected(config_dir: Path) -
     assert "common_crawl" in message
 
 
+def test_invalid_family_url_scope_pattern_is_rejected(config_dir: Path) -> None:
+    path = config_dir / "sources.yaml"
+    payload = _read(path)
+    _discovery_source(payload, "counselling_rajasthan")["params"][
+        "extraction_family_url_patterns"
+    ] = ["(unclosed"]
+    _write(path, payload)
+    with pytest.raises(ConfigError) as excinfo:
+        load_registry(config_dir, env={})
+    message = str(excinfo.value)
+    assert "extraction_family_url_patterns" in message
+    assert "sources.yaml" in message
+
+
 def test_discovery_params_are_registry_data(registry) -> None:
     searxng = registry.sources.by_id("searxng")
     crawl = registry.sources.by_id("common_crawl_index")

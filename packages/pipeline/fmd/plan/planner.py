@@ -6,12 +6,17 @@ id: an entity link is either produced by :func:`fmd.er.resolve` in its accept
 band (or by an authoritative manual alias) or left NULL for review.
 
 Registry first: if the source entry declares ``extraction_family`` (under
-``params``), that family is used as-is. Heuristics only run for sources that do
-not declare a family; their signals are the data in :mod:`fmd.plan.rules`.
+``params``), that family is used as-is -- unless the declaration is scoped by
+``params.extraction_family_url_patterns``, in which case it only applies to
+document URLs matching one of those patterns. Heuristics run for sources that
+do not declare a family *for this document*; their signals are the data in
+:mod:`fmd.plan.rules`. A scoped-out declaration falls through to detection,
+never to a default family.
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -86,6 +91,9 @@ ABSTAIN_CODES = (
 )
 
 DEFER_CODE = "defer_for_text"
+
+#: Registry param that scopes a source's ``extraction_family`` to URL regexes.
+FAMILY_URL_PATTERNS_PARAM = "extraction_family_url_patterns"
 
 
 @dataclass(frozen=True)
@@ -237,11 +245,39 @@ def abstention_reason(plan: DocumentPlan) -> str | None:
     return plan.abstain_reason
 
 
-def declared_family(source: Any) -> str | None:
-    """The family a registry entry declares, or ``None``.
+def family_url_patterns(source: Any) -> tuple[str, ...]:
+    """URL regexes that scope a source's ``extraction_family`` (registry data).
+
+    Read from ``params.extraction_family_url_patterns``; empty means the
+    declaration is not scoped and applies to every document of the source.
+    """
+    if source is None:
+        return ()
+    raw = params_from_source(source).get(FAMILY_URL_PATTERNS_PARAM) or ()
+    return tuple(value for value in (str(item).strip() for item in raw) if value)
+
+
+def _url_in_scope(url: str | None, patterns: Sequence[str]) -> bool:
+    """Whether ``url`` matches one of the scoping patterns.
+
+    No patterns means no scope (everything matches). A scoped declaration
+    without a URL cannot be shown to apply, so it does not (never a fallback).
+    """
+    if not patterns:
+        return True
+    if not url:
+        return False
+    return any(re.search(pattern, url, re.IGNORECASE) for pattern in patterns)
+
+
+def declared_family(source: Any, url: str | None = None) -> str | None:
+    """The family a registry entry declares for ``url``, or ``None``.
 
     Accepts a pydantic ``Source``, a seeded ``SourceRecord`` (params nested under
-    ``config``) or a raw mapping, via :func:`params_from_source`.
+    ``config``) or a raw mapping, via :func:`params_from_source`. When the entry
+    scopes its declaration with ``params.extraction_family_url_patterns``, the
+    family is returned only for a URL matching one of the patterns; every other
+    document gets ``None`` so the planner's own detection decides.
     """
     if source is None:
         return None
@@ -249,9 +285,11 @@ def declared_family(source: Any) -> str | None:
     value = params.get("extraction_family")
     if value is None:
         value = getattr(source, "extraction_family", None)
-    if isinstance(value, str) and value.strip():
-        return value.strip()
-    return None
+    if not isinstance(value, str) or not value.strip():
+        return None
+    if not _url_in_scope(url, family_url_patterns(source)):
+        return None
+    return value.strip()
 
 
 class DocumentPlanner:
@@ -313,7 +351,7 @@ class DocumentPlanner:
         resolved_role = role or role_for(
             url=url,
             source=source,
-            family=family_hint or declared_family(source),
+            family=family_hint or declared_family(source, url=url),
         )
         if not is_extractable_role(resolved_role):
             # Inventory and navigation were never extraction candidates. This is
@@ -606,7 +644,8 @@ class DocumentPlanner:
         phase: Phase,
         content_type: str | None = None,
     ) -> tuple[str | None, FamilySource, float, dict[str, Any], str | None]:
-        declared = declared_family(source)
+        registry_family = declared_family(source, url=url)
+        declared = registry_family
         if declared is None and family_hint:
             declared = str(family_hint).strip() or None
             family_source: FamilySource = "reference"
@@ -618,6 +657,12 @@ class DocumentPlanner:
         # all silent. A declared family is never reconsidered by them.
         hints = self._structure_hints(url=url, content_type=content_type, source=source)
         signals: dict[str, Any] = {"structure_hints": list(hints)}
+        scopes = family_url_patterns(source)
+        if scopes:
+            # Honest accounting: the registry declaration was URL-scoped and
+            # this document did or did not match it. Unmatched documents are
+            # decided by their own text/URL evidence, never by a default.
+            signals["declared_family_scope"] = "url_matched" if registry_family else "url_unmatched"
 
         if declared:
             if declared not in FAMILIES:
