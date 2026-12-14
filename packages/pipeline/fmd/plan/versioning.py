@@ -52,6 +52,10 @@ PLANNER_REASON_CODES = frozenset(
         "not_mlt_relevant",
         "no_mlt_programme",
         "not_applicable",
+        # Written when the bounded Phase B gate parks a deferral no cheap
+        # signal could target: a future --force pass may re-decide it when the
+        # registry or the document's signals change.
+        "no_plausible_family",
     }
 )
 

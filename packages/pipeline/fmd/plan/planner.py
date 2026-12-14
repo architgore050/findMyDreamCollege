@@ -241,6 +241,22 @@ class DocumentPlan(_PlanModel):
         return self.model_dump(mode="json")
 
 
+@dataclass(frozen=True)
+class FamilyPlausibility:
+    """Cheap pre-conversion verdict: can any signal already name a family?
+
+    ``signal`` is the first cheap signal that fired (``source_family``,
+    ``reference_family``, ``url``, ``structure_hint``, ``text``,
+    ``text_ambiguous`` or ``text_mlt``); ``signals`` records every signal that
+    was checked, including the ones that did not fire, so a skip is auditable
+    rather than silent.
+    """
+
+    plausible: bool
+    signal: str | None
+    signals: dict[str, Any]
+
+
 def abstention_reason(plan: DocumentPlan) -> str | None:
     return plan.abstain_reason
 
@@ -578,6 +594,93 @@ class DocumentPlanner:
         )
 
     # ------------------------------------------------------------------ internals
+    def plausible_family(
+        self,
+        document: Any,
+        *,
+        source: Any | None = None,
+        family_hint: str | None = None,
+        text_sample: str | None = None,
+        anchor_text: str | None = None,
+        content_type: str | None = None,
+    ) -> FamilyPlausibility:
+        """Cheap pre-conversion check: does any signal name a target family?
+
+        Phase B used to convert every deferred document before asking whether
+        anything suggested a family, so scans of hostel rules, pay matrices and
+        grievance policies were OCR'd and then abstained. This check reads only
+        the signals that are free before conversion:
+
+        * the registry declaration for this URL (``extraction_family``, when its
+          optional URL scope matches),
+        * a stored reference family hint (discovery/inventory),
+        * the URL's own family tokens or filename shape,
+        * the born-digital T0 text, when the caller already has it: a family
+          the text names, or MLT programme vocabulary (a real MLT document is
+          worth converting even before its family rules fire).
+
+        It never converts, never writes and never marks a document
+        ``not_applicable``: no plausible family means "keep it for a future
+        signal", not "discard it".
+        """
+        url = str(getattr(document, "url", "") or "")
+        content = content_type or getattr(document, "content_type", None)
+        signals: dict[str, Any] = {}
+
+        declared = declared_family(source, url=url)
+        signals["source_family"] = declared
+        if declared:
+            return FamilyPlausibility(True, "source_family", signals)
+
+        hint = str(family_hint).strip() if family_hint else None
+        signals["reference_family"] = hint
+        if hint:
+            return FamilyPlausibility(True, "reference_family", signals)
+
+        ranked = score_families(url=url, rules=self.rules)
+        top = ranked[0] if ranked else None
+        signals["url_best_family"] = top.family if top is not None else None
+        signals["url_best_score"] = top.score if top is not None else 0.0
+        if top is not None and top.score > 0:
+            return FamilyPlausibility(True, "url", signals)
+
+        hints = self._structure_hints(url=url, content_type=content, source=source)
+        signals["structure_hints"] = list(hints)
+        if hints:
+            return FamilyPlausibility(True, "structure_hint", signals)
+
+        text = (text_sample or "").strip()
+        if not text:
+            return FamilyPlausibility(False, None, signals)
+        window = text[: self.thresholds.text_sample_chars]
+        family, score, detected, reason = detect_family(
+            text_sample=window,
+            rules=self.rules,
+            min_score=self.thresholds.phase_b_min_score,
+            margin=self.thresholds.phase_b_margin,
+            min_independent_signals=self.thresholds.min_independent_signals,
+            recurring_min=self.thresholds.recurring_min,
+            table_min_rows=self.thresholds.table_min_rows,
+        )
+        signals["text_family"] = family
+        signals["text_score"] = score
+        signals["text_reason"] = reason
+        if family is not None:
+            return FamilyPlausibility(True, "text", signals)
+        if reason == "ambiguous_family":
+            # The text named more than one candidate (or one token through
+            # several channels): there IS family evidence, it is just not
+            # decisive yet. More text may settle it; converting is plausible.
+            return FamilyPlausibility(True, "text_ambiguous", signals)
+        relevance = relevance_verdict(
+            text[: self.thresholds.relevance.sample_chars or None],
+            self.thresholds.relevance,
+        )
+        signals["text_mlt_terms"] = list(relevance.hits[:5])
+        if relevance.hits:
+            return FamilyPlausibility(True, "text_mlt", signals)
+        return FamilyPlausibility(False, None, signals)
+
     def _scope_gate(
         self,
         family: str | None,

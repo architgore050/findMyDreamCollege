@@ -726,6 +726,7 @@ class Orchestrator:
             t0_parse_cache=self._t0_parse_cache(),
             t0=self.t0,
             t1=self.t1,
+            retry_policy=self.retry_policy,
         )
         stage.run(summary=summary, limit=limit)
         allow_convert = not (from_cache or no_acquire)

@@ -338,7 +338,7 @@ def test_run_summary_reports_resolution_and_wasted_acquisition_cost() -> None:
     )
     wasted = documents.upsert(
         DocumentUpsert(
-            url="https://example.ac.in/uploads/notice-99.pdf",
+            url="https://example.ac.in/uploads/fee-notice-99.pdf",
             domain="example.ac.in",
             plan_state="planned",
             plan_reason=DEFER_CODE,
@@ -381,7 +381,7 @@ def test_phase_b_records_no_text_evidence_instead_of_silent_waste() -> None:
     """Pages fetched but unreadable are a named outcome, never a silent loss."""
     planner = _planner([EntityCandidate(entity_id=7, canonical_name=ENTITY_NAME)])
     documents = MemoryDocuments()
-    row = _defer_document(documents, "https://example.ac.in/uploads/blank-scan.pdf")
+    row = _defer_document(documents, "https://example.ac.in/uploads/fee-blank-scan.pdf")
     snapshots = _Snapshots([_Snapshot(id=1, document_id=row.id, sha256="e" * 64)])
     store = _Store({"e" * 64: b""})
 
@@ -424,7 +424,7 @@ def test_phase_b_records_no_text_evidence_instead_of_silent_waste() -> None:
 def test_phase_b_records_why_read_text_still_abstained() -> None:
     planner = _planner([EntityCandidate(entity_id=7, canonical_name=ENTITY_NAME)])
     documents = MemoryDocuments()
-    row = _defer_document(documents, "https://example.ac.in/uploads/office-order-99.pdf")
+    row = _defer_document(documents, "https://example.ac.in/uploads/fee-notice-99.pdf")
     snapshots = _Snapshots([_Snapshot(id=1, document_id=row.id, sha256="f" * 64)])
     store = _Store({"f" * 64: NOISE_TEXT.encode()})
     stage, _ = _stage(planner, documents, snapshots, store, pages=3)
@@ -553,7 +553,7 @@ def test_phase_b_family_resolved_on_text_becomes_extractable(tmp_path) -> None:
     digest = store.put(PDF_BYTES)
     document = documents.upsert(
         DocumentUpsert(
-            url="https://college.ac.in/files/report-2026.pdf",
+            url="https://college.ac.in/files/fee-report-2026.pdf",
             domain="college.ac.in",
             plan_state="planned",
             plan_reason=DEFER_CODE,
@@ -670,6 +670,174 @@ def test_plan_payload_exposes_the_deferred_state() -> None:
     assert plan.deferred is True
     assert plan.persisted_state == "planned"
     assert plan.persisted_reason == DEFER_CODE
+
+
+# --- Phase B plausibility gate: convert only what a cheap signal targets -----
+
+
+def _retry_policy(max_attempts: int = 2):
+    from fmd.orchestrate.retry import RetryPolicy
+
+    return RetryPolicy(max_attempts=max_attempts, backoff_s=0, max_backoff_s=0)
+
+
+def _gated_stage(
+    planner: DocumentPlanner,
+    documents: MemoryDocuments,
+    snapshots: _Snapshots,
+    store: _Store,
+    *,
+    sources=(),
+    retry_policy=None,
+    pages: int = 2,
+):
+    acquired: list[str] = []
+
+    def acquire(data, *, content_type=None, policy=None, snapshot_sha256=None):
+        acquired.append(snapshot_sha256 or "")
+        return SimpleNamespace(
+            text=data.decode("utf-8", errors="ignore"), page_map=[object()] * pages
+        )
+
+    stage = PlanStage(
+        planner=planner,
+        documents=documents,
+        snapshots=snapshots,
+        store=store,
+        sources=list(sources),
+        acquire=acquire,
+        text_sample_chars=4000,
+        retry_policy=retry_policy or _retry_policy(),
+    )
+    return stage, acquired
+
+
+def test_implausible_deferral_is_not_converted_and_parks_after_the_retry_bound() -> None:
+    """No source/URL/T0 family signal: no conversion, and N attempts park it."""
+    planner = _planner()
+    documents = MemoryDocuments()
+    row = _defer_document(documents, "https://example.ac.in/uploads/hostel-rules.pdf")
+    sha = "7" * 64
+    # The T0 probe succeeds and finds an empty text layer: nothing is plausible.
+    snapshots = _Snapshots(
+        [_Snapshot(id=1, document_id=row.id, sha256=sha, content_type="text/plain")]
+    )
+    stage, acquired = _gated_stage(planner, documents, snapshots, _Store({sha: b""}))
+
+    first = RunSummary(run_id="gate-1", stage="extract", started_at=utcnow())
+    stage.run(summary=first)
+
+    assert acquired == []
+    assert first.counts["plan.phase_b.skipped_not_plausible.no_plausible_family"] == 1
+    assert first.counts.get("plan.phase_b.parked", 0) == 0
+    evidence = first.metadata["phase_b"]["skipped"][0]
+    assert evidence["document_id"] == row.id
+    assert evidence["reason"] == "no_plausible_family"
+    assert evidence["signals"]["url_best_score"] == 0.0
+    assert evidence["signals"]["text_probe"] == "no_text"
+    stored = documents.get(row.id)
+    assert stored.plan_state == "planned"  # still deferred, never not_applicable
+    assert stored.plan_reason == DEFER_CODE
+
+    second = RunSummary(run_id="gate-2", stage="extract", started_at=utcnow())
+    stage.run(summary=second)
+
+    assert acquired == []
+    stored = documents.get(row.id)
+    assert stored.plan_state == "needs_review"
+    assert stored.plan_reason == "no_plausible_family"
+    assert second.counts["plan.phase_b.parked"] == 1
+    assert second.counts["plan.phase_b.parked.no_plausible_family"] == 1
+
+
+def test_source_declared_family_makes_a_conversion_plausible() -> None:
+    planner = _planner()
+    documents = MemoryDocuments()
+    row = documents.upsert(
+        DocumentUpsert(
+            url="https://example.ac.in/uploads/misc.pdf",
+            domain="example.ac.in",
+            source_id="s1",
+            plan_state="planned",
+            plan_reason=DEFER_CODE,
+        )
+    )
+    sha = "6" * 64
+    snapshots = _Snapshots(
+        [_Snapshot(id=1, document_id=row.id, sha256=sha, content_type="text/plain")]
+    )
+    source = SimpleNamespace(id="s1", extraction_family="fee_structure")
+    stage, acquired = _gated_stage(
+        planner, documents, snapshots, _Store({sha: b""}), sources=[source]
+    )
+    summary = RunSummary(run_id="source-family", stage="extract", started_at=utcnow())
+
+    stage.run(summary=summary)
+
+    assert acquired == [sha]
+    assert summary.counts["plan.phase_b.plausible"] == 1
+    assert summary.counts["plan.phase_b.pages_converted_only_when_plausible"] == 2
+
+
+def test_url_family_pattern_makes_a_conversion_plausible() -> None:
+    planner = _planner()
+    documents = MemoryDocuments()
+    row = _defer_document(documents, "https://example.ac.in/uploads/fee-order-2040.pdf")
+    sha = "5" * 64
+    snapshots = _Snapshots(
+        [_Snapshot(id=1, document_id=row.id, sha256=sha, content_type="text/plain")]
+    )
+    stage, acquired = _gated_stage(planner, documents, snapshots, _Store({sha: b""}))
+    summary = RunSummary(run_id="url-family", stage="extract", started_at=utcnow())
+
+    stage.run(summary=summary)
+
+    assert acquired == [sha]
+    assert summary.counts["plan.phase_b.pages_acquired"] == 2
+
+
+def test_t0_mlt_text_makes_a_conversion_plausible() -> None:
+    planner = _planner()
+    documents = MemoryDocuments()
+    row = _defer_document(documents, "https://example.ac.in/uploads/notice.pdf")
+    sha = "4" * 64
+    text = b"Medical Laboratory Technology admission notice"
+    snapshots = _Snapshots(
+        [_Snapshot(id=1, document_id=row.id, sha256=sha, content_type="text/plain")]
+    )
+    stage, acquired = _gated_stage(planner, documents, snapshots, _Store({sha: text}))
+    summary = RunSummary(run_id="t0-mlt", stage="extract", started_at=utcnow())
+
+    stage.run(summary=summary)
+
+    assert acquired == [sha]
+    assert summary.counts["plan.phase_b.plausible"] == 1
+
+
+def test_ambiguous_entity_still_converts_when_the_family_is_plausible() -> None:
+    planner = _planner(
+        [
+            EntityCandidate(entity_id=1, canonical_name=ENTITY_NAME, state="Delhi"),
+            EntityCandidate(entity_id=2, canonical_name=ENTITY_NAME, state="Delhi"),
+        ]
+    )
+    documents = MemoryDocuments()
+    row = _defer_document(documents, "https://example.ac.in/uploads/fee-order-2031.pdf")
+    sha = "3" * 64
+    snapshots = _Snapshots(
+        [_Snapshot(id=1, document_id=row.id, sha256=sha, content_type="text/plain")]
+    )
+    stage, acquired = _gated_stage(planner, documents, snapshots, _Store({sha: FEE_TEXT.encode()}))
+    summary = RunSummary(run_id="ambiguous-entity", stage="extract", started_at=utcnow())
+
+    stage.run(summary=summary)
+
+    assert acquired == [sha]
+    stored = documents.get(row.id)
+    assert stored.plan_state == "needs_review"
+    assert stored.plan_reason == "entity_ambiguous"
+    assert stored.extraction_family == "fee_structure"
+    assert summary.counts["plan.phase_b.resolved_family"] == 1
 
 
 # --- W5 family coverage: the abstained corpus through both phases -------------

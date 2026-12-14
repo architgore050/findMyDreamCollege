@@ -693,6 +693,7 @@ class BatchedRunner:
             t0=self.t0,
             t1=self.t1,
             allow_convert=self._allow_convert,
+            retry_policy=orchestrator.retry_policy,
         )
         if not stage.pending(limit=limit):
             return

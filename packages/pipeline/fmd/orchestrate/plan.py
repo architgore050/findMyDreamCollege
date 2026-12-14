@@ -25,6 +25,12 @@ Both stages share the same rules:
   ``awaiting_text``; it never abstains on it. Phase B goes through the real
   acquisition dispatcher (T0 → T1 → T2/T2b/T3 as configured, GPU) so a scanned
   document is OCR'd instead of being refused for having no text layer.
+* **Convert only a plausible target.** Before Phase B pays for a conversion it
+  asks the planner whether a cheap signal already names a target family
+  (registry declaration, stored reference, URL, filename shape, born-digital T0
+  text, MLT vocabulary in it). No signal means ``no_plausible_family``: the
+  document keeps its deferred plan and stays in the corpus, and the bounded
+  retry ledger parks it for review after the configured attempts.
 * **Never plan from nothing.** An evidence document with no snapshot and no
   stored reference hints is reported as ``awaiting_text``
   (``plan_state='planned'``, ``plan_reason='defer_for_text'``) — never linked
@@ -41,7 +47,13 @@ import logging
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from fmd.orchestrate.retry import RetryPolicy, clear_failure, record_failure
+from fmd.orchestrate.retry import (
+    RetryPolicy,
+    clear_failure,
+    is_exhausted,
+    park_document,
+    record_failure,
+)
 from fmd.plan import DocumentPlan, duplicate_alias_for, persist_plan
 from fmd.plan.gates import ProgrammeEvidence
 from fmd.plan.planner import DEFER_CODE
@@ -57,6 +69,19 @@ logger = logging.getLogger(__name__)
 
 #: Retry reason recorded when the planning pass could not read a snapshot.
 PLAN_ACQUIRE_FAILED = "plan_acquire_failed"
+
+#: Plan reason for a deferred document whose cheap signals (source declaration,
+#: stored reference, URL, born-digital T0 text) name no plausible family. The
+#: document is never converted on this reason and never marked
+#: ``not_applicable``: it keeps its deferred plan (and stays in the corpus)
+#: until the bounded retry budget parks it for review.
+NO_PLAUSIBLE_FAMILY = "no_plausible_family"
+
+#: Retry reason for a Phase B conversion that raised before planning.
+PHASE_B_ACQUIRE_FAILED = "phase_b_acquire_failed"
+
+#: Retry reason for a converted document no plan could be made extractable for.
+PHASE_B_UNRESOLVED = "phase_b_unresolved"
 
 #: Bound on per-document evidence kept in the run metadata: enough to act on,
 #: never the whole corpus (the DB rows carry the durable decision).
@@ -190,6 +215,13 @@ class PlanStage:
     ``fmd acquire``: a scanned document is OCR'd (T0 → T1 → T2/T2b, GPU) instead
     of being refused for lacking a born-digital text layer. ``acquire`` stays an
     injectable seam for tests; the default is :meth:`_acquire_document`.
+
+    Conversion is gated: a document is only converted when a cheap signal names
+    a plausible target family (registry declaration, stored reference, URL,
+    filename shape, born-digital T0 text, or MLT programme vocabulary in it).
+    Otherwise it is skipped with ``no_plausible_family`` and keeps its deferred
+    plan. Failed attempts are bounded by ``retry_state`` and parked for review
+    at ``config/pipeline.yaml:retry.max_attempts``.
     """
 
     def __init__(
@@ -211,6 +243,7 @@ class PlanStage:
         t2: Any = None,
         t2b: Any = None,
         allow_convert: bool = True,
+        retry_policy: RetryPolicy | None = None,
     ) -> None:
         self.planner = planner
         self.documents = documents
@@ -236,10 +269,17 @@ class PlanStage:
         # ``--from-cache`` / ``--no-acquire``: a miss is recorded, never
         # converted. Conversion is the default; there is no silent downgrade.
         self.allow_convert = bool(allow_convert)
+        # Bounded retry ledger (migration 0015), shared with the planning pass:
+        # a deferred document that keeps failing Phase B is parked instead of
+        # being re-planned forever.
+        self.retry_policy = retry_policy or RetryPolicy.load()
         self.acquire = acquire or self._acquire_document
         # sha256 -> (sample, pages, acquisition facts). An interrupted run must
         # not re-buy text.
         self._cache: dict[str, tuple[str, int, dict[str, Any]]] = {}
+        # sha256 -> (T0 text, read error): the cheap plausibility probe, shared
+        # by every snapshot of the same bytes and never a conversion.
+        self._t0_cache: dict[str, tuple[str, str | None]] = {}
         self._done: set[int] = set()
 
     def _acquire_document(
@@ -304,11 +344,30 @@ class PlanStage:
 
     # ------------------------------------------------------------------------ run
     def run(self, *, summary: Any, limit: int | None = None) -> int:
-        """Resolve deferred plans; return how many documents were re-planned."""
+        """Resolve deferred plans; return how many documents were re-planned.
+
+        A document is converted only when a cheap signal makes a target family
+        plausible (source declaration, stored reference, URL, or born-digital
+        T0 text). Otherwise it is skipped with ``no_plausible_family`` and the
+        checked signals are recorded; it keeps its deferred plan and stays in
+        the corpus. Every failed attempt goes through the bounded retry ledger,
+        so a document that keeps failing is parked ``needs_review`` at the
+        configured limit instead of being re-planned forever.
+        """
+        # Per-run dedupe: a second snapshot of the same document is never
+        # processed twice in one run, but a later run on the same stage must
+        # see the queue again (the retry bound counts attempts across runs).
+        self._done.clear()
         pending = self.pending(limit=limit)
         metrics: dict[str, Any] = {
             "deferred": len(pending),
             "acquired": 0,
+            "plausible": 0,
+            "skipped_not_plausible": {},
+            "skipped": [],
+            "parked": 0,
+            "parked_reasons": {},
+            "pages_converted_only_when_plausible": 0,
             "resolved_family": 0,
             "resolved_entity": 0,
             "abstained": 0,
@@ -331,47 +390,68 @@ class PlanStage:
 
         for document, snapshot in pending:
             sha = str(getattr(snapshot, "sha256", ""))
+            document_id = int(getattr(document, "id", 0) or 0)
+            source = self.sources_by_id.get(str(getattr(document, "source_id", "") or ""))
             cached = self._cache.get(sha)
-            try:
-                if cached is None:
+            if cached is None:
+                try:
                     data = self.store.get(sha)
+                except Exception as exc:  # missing bytes: retry later
+                    self._acquire_failed(summary, metrics, document, sha, exc)
+                    continue
+                plausible, signals = self._plausible(document, snapshot, data, sha)
+                if not plausible:
+                    reason = NO_PLAUSIBLE_FAMILY
+                    counts = metrics["skipped_not_plausible"]
+                    counts[reason] = counts.get(reason, 0) + 1
+                    self._record_skip(metrics, document, signals)
+                    self._settle_failure(
+                        document, reason=reason, park_reason=reason, metrics=metrics
+                    )
+                    self._done.add(document_id)
+                    continue
+                metrics["plausible"] += 1
+                try:
                     doc = self.acquire(
                         data,
                         content_type=getattr(snapshot, "content_type", None),
                         policy=self.policy,
                         snapshot_sha256=sha,
                     )
-                    if doc is None:
-                        # Cache-only mode with no stored parse: nothing was read,
-                        # so nothing is decided. The row stays deferred.
-                        metrics["no_parse_cache"] += 1
-                        continue
-                    sample = str(getattr(doc, "text", "") or "")[: self.sample_chars]
-                    pages = _pages(doc)
-                    self._cache[sha] = (
-                        sample,
-                        pages,
-                        {
-                            "tier": getattr(doc, "tier", None),
-                            "needs_review": bool(getattr(doc, "needs_review", False)),
-                            "review_reason": getattr(doc, "review_reason", None),
-                            "is_empty": bool(getattr(doc, "is_empty", False)),
-                            "fallback_from": getattr(doc, "fallback_from", None),
-                        },
-                    )
-                    cached = self._cache[sha]
-                    metrics["acquired"] += 1
-                    metrics["pages_acquired"] += pages
-            except Exception as exc:  # unimplemented tier / missing bytes: retry later
-                metrics["acquire_failed"] += 1
-                logger.warning("phase B could not acquire snapshot %s: %s", sha[:12], exc)
-                summary.bump("plan.phase_b.acquire_failed")
-                continue
+                except Exception as exc:  # unimplemented tier: retry later
+                    self._acquire_failed(summary, metrics, document, sha, exc)
+                    continue
+                if doc is None:
+                    # Cache-only mode with no stored parse: nothing was read,
+                    # so nothing is decided. The row stays deferred.
+                    metrics["no_parse_cache"] += 1
+                    continue
+                sample = str(getattr(doc, "text", "") or "")[: self.sample_chars]
+                pages = _pages(doc)
+                self._cache[sha] = (
+                    sample,
+                    pages,
+                    {
+                        "tier": getattr(doc, "tier", None),
+                        "needs_review": bool(getattr(doc, "needs_review", False)),
+                        "review_reason": getattr(doc, "review_reason", None),
+                        "is_empty": bool(getattr(doc, "is_empty", False)),
+                        "fallback_from": getattr(doc, "fallback_from", None),
+                    },
+                )
+                cached = self._cache[sha]
+                metrics["acquired"] += 1
+                metrics["pages_acquired"] += pages
+                if self.allow_convert:
+                    # Every converted page passed the plausibility gate above:
+                    # there is no ungated conversion path left. (Cache-only
+                    # replays are not conversions.)
+                    metrics["pages_converted_only_when_plausible"] += pages
 
             sample, pages, acquisition = cached
             plan = self.planner.plan(
                 document,
-                source=self.sources_by_id.get(str(getattr(document, "source_id", "") or "")),
+                source=source,
                 family_hint=getattr(document, "extraction_family", None),
                 entity_id_hint=getattr(document, "entity_id", None),
                 text_sample=sample,
@@ -383,7 +463,7 @@ class PlanStage:
             resolved = updated if updated is not None else document
             # Keep the loop's view current: a second snapshot of the same
             # document must see the decision, not the stale row.
-            self._done.add(int(getattr(document, "id", 0) or 0))
+            self._done.add(document_id)
             self._record(plan, metrics)
             summary.bump(f"plan.{plan.state}")
             bump_entity_hint(summary, plan)
@@ -404,23 +484,176 @@ class PlanStage:
                 document=document,
                 acquisition=acquisition,
             )
-            if resolved is not document:
-                document = resolved
+            if plan.extractable or plan.not_applicable:
+                # A terminal good decision settles the retry ledger.
+                self._settle_success(resolved)
+            else:
+                reason = plan.abstain_reason or plan.defer_reason or PHASE_B_UNRESOLVED
+                self._settle_failure(resolved, reason=reason, park_reason=reason, metrics=metrics)
 
         summary.bump("plan.phase_b.pages_acquired", metrics["pages_acquired"])
+        summary.bump(
+            "plan.phase_b.pages_converted_only_when_plausible",
+            metrics["pages_converted_only_when_plausible"],
+        )
         summary.bump("plan.phase_b.pages_extractable", metrics["pages_extractable"])
         summary.bump("plan.phase_b.pages_partial", metrics["pages_partial"])
         summary.bump("plan.phase_b.pages_wasted", metrics["pages_wasted"])
         summary.bump("plan.phase_b.no_text", metrics["no_text"])
         summary.bump("plan.phase_b.text_unmatched", metrics["text_unmatched"])
         summary.bump("plan.phase_b.no_parse_cache", metrics["no_parse_cache"])
+        summary.bump("plan.phase_b.plausible", metrics["plausible"])
+        skipped = sum(metrics["skipped_not_plausible"].values())
+        summary.bump("plan.phase_b.skipped_not_plausible", skipped)
+        for reason, count in metrics["skipped_not_plausible"].items():
+            summary.bump(f"plan.phase_b.skipped_not_plausible.{reason}", count)
+        summary.bump("plan.phase_b.parked", metrics["parked"])
+        for reason, count in metrics["parked_reasons"].items():
+            summary.bump(f"plan.phase_b.parked.{reason}", count)
         for reason, pages in metrics["waste_reasons"].items():
             summary.bump(f"plan.phase_b.wasted.{reason}", pages)
         for reason, pages in metrics["partial_reasons"].items():
             summary.bump(f"plan.phase_b.partial.{reason}", pages)
-        if metrics["deferred"] or metrics["acquired"]:
+        if metrics["deferred"] or metrics["acquired"] or metrics["parked"]:
             summary.metadata["phase_b"] = metrics
         return metrics["deferred"]
+
+    # ---------------------------------------------------- plausibility gate
+    def _acquire_failed(
+        self,
+        summary: Any,
+        metrics: dict[str, Any],
+        document: Any,
+        sha: str,
+        exc: BaseException,
+    ) -> None:
+        """Count one unreadable/unconvertible snapshot and schedule its retry."""
+        metrics["acquire_failed"] += 1
+        logger.warning("phase B could not acquire snapshot %s: %s", sha[:12], exc)
+        summary.bump("plan.phase_b.acquire_failed")
+        self._settle_failure(
+            document,
+            reason=PHASE_B_ACQUIRE_FAILED,
+            park_reason=PHASE_B_ACQUIRE_FAILED,
+            metrics=metrics,
+        )
+
+    def _plausible(
+        self, document: Any, snapshot: Any, data: bytes, sha: str
+    ) -> tuple[bool, dict[str, Any]]:
+        """Does a cheap signal name a target family before conversion?
+
+        The reference signals (source declaration, stored family hint, URL,
+        filename shape) are free; the born-digital T0 text is only read when
+        they are silent, so a document with a declared family never pays for
+        the probe. A T0 read that cannot produce text is recorded as an error
+        signal, never treated as a family: the gate does not invent evidence.
+        """
+        source = self.sources_by_id.get(str(getattr(document, "source_id", "") or ""))
+        content_type = getattr(snapshot, "content_type", None)
+        hint = getattr(document, "extraction_family", None)
+        if not self.allow_convert:
+            # Cache-only mode never converts: the gate has nothing to save,
+            # and it must not hide a cached parse behind a text signal it is
+            # not allowed to read. The cache lookup itself decides.
+            return True, {"gate": "cache_only"}
+        verdict = self.planner.plausible_family(
+            document,
+            source=source,
+            family_hint=hint,
+            text_sample=None,
+            content_type=content_type,
+        )
+        signals = dict(verdict.signals)
+        if verdict.plausible:
+            signals["plausible"] = verdict.signal
+            return True, signals
+        text, error = self._probe_text(sha, data, content_type=content_type)
+        if error is not None:
+            signals["text_probe_error"] = error
+            return False, signals
+        if not text.strip():
+            signals["text_probe"] = "no_text"
+            return False, signals
+        text_verdict = self.planner.plausible_family(
+            document,
+            source=source,
+            family_hint=hint,
+            text_sample=text,
+            content_type=content_type,
+        )
+        signals.update(text_verdict.signals)
+        if text_verdict.plausible:
+            signals["plausible"] = text_verdict.signal
+            return True, signals
+        return False, signals
+
+    def _probe_text(
+        self, sha: str, data: bytes, *, content_type: str | None
+    ) -> tuple[str, str | None]:
+        """Born-digital T0 text for the gate, cached per sha; never raises.
+
+        T0 is the text layer only: no OCR, no model, no tier escalation. When
+        it cannot be read the error is returned as a signal and the document is
+        converted only if the registry/URL evidence was plausible on its own.
+        """
+        cached = self._t0_cache.get(sha)
+        if cached is None:
+            try:
+                doc = _cheap_text(data, content_type=content_type, policy=self.policy)
+            except Exception as exc:  # unreadable bytes / tier unavailable
+                cached = ("", f"{type(exc).__name__}: {exc}"[:200])
+            else:
+                cached = (str(getattr(doc, "text", "") or ""), None)
+            self._t0_cache[sha] = cached
+        return cached
+
+    @staticmethod
+    def _record_skip(metrics: dict[str, Any], document: Any, signals: dict[str, Any]) -> None:
+        skipped = metrics["skipped"]
+        if len(skipped) >= _MAX_FAILURE_EVIDENCE:
+            return
+        skipped.append(
+            {
+                "document_id": getattr(document, "id", None),
+                "url": getattr(document, "url", None),
+                "reason": NO_PLAUSIBLE_FAMILY,
+                "signals": signals,
+            }
+        )
+
+    def _settle_success(self, document: Any) -> None:
+        """A decision settled the document: clear its planning retry row."""
+        clear_failure(self.documents, subject_id=int(document.id), stage="plan")
+
+    def _settle_failure(
+        self,
+        document: Any,
+        *,
+        reason: str,
+        park_reason: str,
+        metrics: dict[str, Any],
+    ) -> None:
+        """Record one failed Phase B attempt; park at the configured limit.
+
+        ``retry_state`` (migration 0015) is the durable attempt counter. Until
+        the budget is spent the document keeps its plan and is retried on a
+        later run; on the last attempt it is parked ``needs_review`` with the
+        stable reason -- unless a human already decided it.
+        """
+        record = record_failure(
+            self.documents,
+            subject_id=int(document.id),
+            stage="plan",
+            reason=reason,
+            policy=self.retry_policy,
+        )
+        if record is not None and not is_exhausted(record):
+            return
+        if park_document(self.documents, document, reason=park_reason):
+            metrics["parked"] += 1
+            reasons = metrics["parked_reasons"]
+            reasons[park_reason] = reasons.get(park_reason, 0) + 1
 
     @staticmethod
     def _count_pages(

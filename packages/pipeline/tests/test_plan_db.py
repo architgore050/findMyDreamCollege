@@ -36,9 +36,12 @@ from fmd.db import (
 )
 from fmd.db.repositories import InstitutionDomainSeed, InstitutionDomainsRepo
 from fmd.er import ERConfig
-from fmd.orchestrate.plan import programme_evidence_provider
+from fmd.orchestrate.ledger import RunSummary, utcnow
+from fmd.orchestrate.plan import PlanStage, programme_evidence_provider
+from fmd.orchestrate.retry import RetryPolicy
 from fmd.plan import DocumentPlanner, persist_plan
 from fmd.plan.gates import mlt_programme_verdict
+from fmd.store import SnapshotStore
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 MIGRATIONS = REPO_ROOT / "db" / "migrations"
@@ -709,3 +712,58 @@ def test_list_plan_candidates_force_excludes_other_decided_states(db) -> None:
     stale = documents.list_plan_candidates(limit=100, force=True, planner_version="1")
 
     assert [row.plan_state for row in stale] == ["needs_review"]
+
+
+# ------------------------------------------------- Phase B plausibility gate
+
+
+def test_phase_b_gate_parks_an_implausible_deferral_at_the_retry_bound(db, tmp_path) -> None:
+    """No source/URL/T0 family signal: no conversion, and N attempts park it.
+
+    Exercises the durable path (real ``retry_state`` upsert and the
+    ``needs_review`` park) rather than the in-memory mirror.
+    """
+    documents = DocumentsRepo(db)
+    snapshots = SnapshotsRepo(db)
+    store = SnapshotStore(tmp_path / "snapshots")
+    digest = store.put(b"")
+    document_id = _document(
+        db,
+        "https://example.ac.in/uploads/hostel-rules.pdf",
+        plan_state="planned",
+        plan_reason="defer_for_text",
+    )
+    snapshots.create(
+        SnapshotCreate(
+            document_id=document_id,
+            sha256=digest,
+            bytes_path=str(store.path_for(digest)),
+            content_type="text/plain",
+        )
+    )
+    stage = PlanStage(
+        planner=_planner(db),
+        documents=documents,
+        snapshots=snapshots,
+        store=store,
+        retry_policy=RetryPolicy(max_attempts=2, backoff_s=0, max_backoff_s=0),
+    )
+
+    first = RunSummary(run_id="gate-db-1", stage="extract", started_at=utcnow())
+    stage.run(summary=first)
+
+    row = documents.get(document_id)
+    assert row.plan_state == "planned"  # kept, never not_applicable
+    assert row.plan_reason == "defer_for_text"
+    assert first.counts["plan.phase_b.skipped_not_plausible.no_plausible_family"] == 1
+    assert first.counts.get("plan.phase_b.parked", 0) == 0
+    retry = documents.get_retry(document_id, stage="plan")
+    assert retry is not None and retry.attempts == 1
+
+    second = RunSummary(run_id="gate-db-2", stage="extract", started_at=utcnow())
+    stage.run(summary=second)
+
+    row = documents.get(document_id)
+    assert row.plan_state == "needs_review"
+    assert row.plan_reason == "no_plausible_family"
+    assert second.counts["plan.phase_b.parked"] == 1
