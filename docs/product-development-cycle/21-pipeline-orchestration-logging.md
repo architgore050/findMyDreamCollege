@@ -73,12 +73,14 @@ when its child exited nonzero or timed out.
 ## 3. Registry and environment policy
 
 `config/pipeline.yaml` is data, not code. It defines stage id, argv template
-(the `{limit}`, `{run_dir}` and `{repo_dir}` placeholders), `supports_limit`,
-`timeout_s`, `categories`, the `count_key` naming the stage's items-out count,
-named chains, the child `work_dir` (default `packages/pipeline`, so `uv run`
-resolves the project's `pyproject.toml`), and the child-environment policy.
-Stages are invoked with `shell=False`, so no config string can inject a
-command.
+(the `{python}`, `{limit}`, `{run_dir}` and `{repo_dir}` placeholders),
+`supports_limit`, `timeout_s`, `categories`, the `count_key` naming the stage's
+items-out count, named chains, the child `work_dir` (default
+`packages/pipeline`, the package root `{python} -m fmd.cli` imports from), and
+the child-environment policy. `{python}` is the interpreter running the
+pipeline (`sys.executable`): a stage runs in the same environment as its
+parent, so it never re-syncs or builds a second one. Stages are invoked with
+`shell=False`, so no config string can inject a command.
 
 The `gates:` block is the per-stage gate matrix: a dry-run limit, targeted
 offline pytest node ids, and `real_work` (`count_key`, `min_count`, `limit`).

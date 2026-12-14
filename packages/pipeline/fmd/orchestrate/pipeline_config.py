@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,7 +23,7 @@ import yaml
 from fmd.config import ConfigError, interpolate_env
 from fmd.paths import resolve_config_dir
 
-PLACEHOLDERS = ("limit", "run_dir", "repo_dir")
+PLACEHOLDERS = ("python", "limit", "run_dir", "repo_dir")
 
 
 class PipelineConfigError(ValueError):
@@ -406,6 +407,9 @@ def render_argv(
 ) -> list[str]:
     """Materialise a stage's argv template with runtime-only values.
 
+    ``{python}`` always resolves to ``sys.executable``: a stage runs in the
+    interpreter that launched the pipeline, never in a second environment
+    re-synced or built by a launcher.
     A ``{limit}`` token with no applicable limit is dropped together with the
     immediately preceding ``--limit`` flag, so we never emit a dangling flag.
     A ``--keep-server`` token is dropped unless the stage's ``keep_server`` is
@@ -418,6 +422,7 @@ def render_argv(
     if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0):
         raise PipelineConfigError(f"--limit must be a positive integer, got {limit!r}")
     values = {
+        "python": sys.executable,
         "limit": str(limit) if limit is not None else None,
         "run_dir": str(run_dir) if run_dir is not None else None,
         "repo_dir": str(repo_dir) if repo_dir is not None else None,

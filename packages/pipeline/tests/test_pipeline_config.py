@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -141,6 +142,27 @@ def test_render_argv_limit_override_and_placeholders(pipeline_config):
         render_argv(golden, limit=5)
     with pytest.raises(PipelineConfigError, match="no runtime value"):
         render_argv(pipeline_config.stage("coverage"), limit=5)
+
+
+def test_render_argv_python_token_is_the_running_interpreter(pipeline_config):
+    """A stage runs in the pipeline's own environment, never a re-synced one."""
+    for stage in pipeline_config.stages.values():
+        argv = render_argv(
+            stage,
+            limit=5 if stage.supports_limit else None,
+            run_dir="/run",
+            repo_dir="/repo",
+        )
+        assert argv[0] == sys.executable
+        assert "{python}" not in argv
+
+
+def test_shipped_stages_never_launch_a_second_environment(pipeline_config):
+    """Every shipped stage argv starts with {python} -m fmd.cli, no uv."""
+    for stage in pipeline_config.stages.values():
+        assert stage.argv_template[:3] == ("{python}", "-m", "fmd.cli")
+        assert "uv" not in stage.argv_template
+        assert "--all-extras" not in stage.argv_template
 
 
 def test_extract_keeps_server_for_the_llm_stages_after_it(pipeline_config):

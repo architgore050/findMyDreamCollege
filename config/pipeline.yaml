@@ -3,8 +3,12 @@
 # Data only: stage ids, argv templates, timeouts and env policy. No applicant
 # data, no institution/user values, no API keys, no paid services. Stage argv
 # templates are passed to subprocess.Popen with shell=False. The only
-# placeholders are {limit}, {run_dir} and {repo_dir}; all are substituted from
-# runtime values, never from config literals.
+# placeholders are {python}, {limit}, {run_dir} and {repo_dir}; all are
+# substituted from runtime values, never from config literals.
+#
+# {python} is the interpreter running the pipeline (sys.executable), so every
+# stage runs in the SAME environment as its parent: a stage never re-syncs,
+# rebuilds or repoints an environment of its own.
 #
 # {limit} is a standalone token. When no limit applies, the token AND its
 # preceding `--limit` flag are removed, so a stage is either given an explicit
@@ -41,8 +45,9 @@ defaults:
   idle_threshold_s: 60
   log_root: reports/pipeline-runs
   live: true
-  # Child working directory, relative to the repository root. Must contain
-  # pyproject.toml so `uv run --all-extras` resolves the project environment.
+  # Child working directory, relative to the repository root. This is the
+  # package root: `{python} -m fmd.cli` resolves `fmd` from here first, so a
+  # stage imports the checkout that launched it (worktree or main).
   work_dir: packages/pipeline
 
 # Child environment policy. `inherit` names are always copied from the parent
@@ -163,7 +168,7 @@ server_control:
 # that is treated as items-out; a missing key stays UNKNOWN (never 0).
 stages:
   crawl:
-    argv: [uv, run, --all-extras, python, -m, fmd.cli, crawl, --limit, "{limit}"]
+    argv: ["{python}", -m, fmd.cli, crawl, --limit, "{limit}"]
     supports_limit: true
     timeout_s: 2400
     timeout_per_item_s: 60
@@ -174,7 +179,7 @@ stages:
     # domains. Runs in the chain like the worker loop does, so a fresh database
     # gets the entity universe the planner links against and the domain queue
     # the next crawl consumes. Reads stored snapshots only: no network, no model.
-    argv: [uv, run, --all-extras, python, -m, fmd.cli, ingest, --limit, "{limit}"]
+    argv: ["{python}", -m, fmd.cli, ingest, --limit, "{limit}"]
     supports_limit: true
     timeout_s: 1800
     timeout_per_item_s: 10
@@ -183,7 +188,7 @@ stages:
   plan:
     # Resolve Phase A deferrals and retry planner-shaped abstentions before
     # anything consumes the extractable queue. T0 text only: no OCR, no model.
-    argv: [uv, run, --all-extras, python, -m, fmd.cli, plan, --retry-abstained, "200", --limit, "{limit}"]
+    argv: ["{python}", -m, fmd.cli, plan, --retry-abstained, "200", --limit, "{limit}"]
     supports_limit: true
     timeout_s: 1800
     timeout_per_item_s: 10
@@ -193,7 +198,7 @@ stages:
     # --device cuda: the phased window stops the server FIRST, then takes the
     # VRAM verdict. `auto` would probe free VRAM before the stop and refuse
     # while the 26B is still resident (gpu_phases.resolve_device).
-    argv: [uv, run, --all-extras, python, -m, fmd.cli, acquire, --phased, --device, cuda, --limit, "{limit}"]
+    argv: ["{python}", -m, fmd.cli, acquire, --phased, --device, cuda, --limit, "{limit}"]
     supports_limit: true
     timeout_s: 3600
     # One item is one document; the per-document conversion budget is
@@ -205,7 +210,7 @@ stages:
   extract:
     # No --batch-pages: acquire.yaml batch.pages is the single source (the CLI
     # reads it when the flag is absent).
-    argv: [uv, run, --all-extras, python, -m, fmd.cli, extract, --batched, --limit, "{limit}", --keep-server]
+    argv: ["{python}", -m, fmd.cli, extract, --batched, --limit, "{limit}", --keep-server]
     supports_limit: true
     timeout_s: 3600
     timeout_per_item_s: 180
@@ -221,7 +226,7 @@ stages:
     # After extract: reads that run's UNKNOWN field outcomes, then either queues
     # a candidate URL on the frontier or asks for a targeted re-extraction.
     # Never writes a claim value. Bounds live in config/gapfill.yaml.
-    argv: [uv, run, --all-extras, python, -m, fmd.cli, gapfill, --limit, "{limit}", --run-dir, "{run_dir}"]
+    argv: ["{python}", -m, fmd.cli, gapfill, --limit, "{limit}", --run-dir, "{run_dir}"]
     supports_limit: true
     timeout_s: 1800
     # One item is one gap: gapfill.yaml max_seconds_per_gap (300 s) plus stage
@@ -230,46 +235,46 @@ stages:
     categories: [llm, network, frontier, db]
     count_key: gaps_processed
   verify:
-    argv: [uv, run, --all-extras, python, -m, fmd.cli, verify, --limit, "{limit}"]
+    argv: ["{python}", -m, fmd.cli, verify, --limit, "{limit}"]
     supports_limit: true
     timeout_s: 1800
     timeout_per_item_s: 2
     categories: [llm]
     count_key: verified
   programmes:
-    argv: [uv, run, --all-extras, python, -m, fmd.cli, programmes, materialise, --force, --json]
+    argv: ["{python}", -m, fmd.cli, programmes, materialise, --force, --json]
     supports_limit: false
     timeout_s: 900
     categories: [db]
     count_key: programmes
   score:
-    argv: [uv, run, --all-extras, python, -m, fmd.cli, score, --force, --limit, "{limit}"]
+    argv: ["{python}", -m, fmd.cli, score, --force, --limit, "{limit}"]
     supports_limit: true
     timeout_s: 1800
     timeout_per_item_s: 1
     categories: [db]
     count_key: written
   coverage:
-    argv: [uv, run, --all-extras, python, -m, fmd.cli, coverage-report, --limit, "{limit}", --json-out, "{run_dir}/coverage.json"]
+    argv: ["{python}", -m, fmd.cli, coverage-report, --limit, "{limit}", --json-out, "{run_dir}/coverage.json"]
     supports_limit: true
     timeout_s: 900
     timeout_per_item_s: 1
     categories: [report]
     count_key: covered
   golden:
-    argv: [uv, run, --all-extras, python, -m, fmd.cli, eval, --golden, "{repo_dir}/data/golden", --fail-under, "1.0"]
+    argv: ["{python}", -m, fmd.cli, eval, --golden, "{repo_dir}/data/golden", --fail-under, "1.0"]
     supports_limit: false
     timeout_s: 900
     categories: [gate]
     count_key: pass
   failures:
-    argv: [uv, run, --all-extras, python, -m, fmd.cli, failures, --json]
+    argv: ["{python}", -m, fmd.cli, failures, --json]
     supports_limit: false
     timeout_s: 600
     categories: [report]
     count_key: total
   metrics:
-    argv: [uv, run, --all-extras, python, -m, fmd.cli, metrics, summary, --json]
+    argv: ["{python}", -m, fmd.cli, metrics, summary, --json]
     supports_limit: false
     timeout_s: 600
     categories: [report]
