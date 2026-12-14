@@ -917,6 +917,7 @@ def test_should_continue_cycle_drains_while_any_queue_has_work():
         PendingWork(frontier=True),
         PendingWork(institution_domains=True),
         PendingWork(enumeration=True),
+        PendingWork(gapfill_requests=True),
     ):
         assert should_continue_cycle(1, ok, drain=True, max_cycles=None, pending=pending) is True
     assert should_continue_cycle(1, ok, drain=True, max_cycles=None, pending=PendingWork()) is False
@@ -974,6 +975,100 @@ def test_cli_until_drained_repeats_while_pending(config_dir: Path, capsys, monke
     assert code == 0
     assert len(seen) == 2  # one run while pending, one more, then drained
     assert seen[0] != seen[1]  # each cycle is its own recorded run
+
+
+def test_cli_max_cycles_with_pending_work_is_reported(config_dir: Path, capsys, monkeypatch):
+    """A cap stop that leaves work behind warns and records it in the manifest.
+
+    The cap is an operator bound, not a stage failure: rc stays the last
+    cycle's (0 here), but the stop is never silent.
+    """
+    from fmd.orchestrate.pipeline import PendingWork
+
+    monkeypatch.setattr("fmd.orchestrate.pipeline_config.resolve_config_dir", lambda _: config_dir)
+    runs: list[Path] = []
+
+    def fake_run(config, plan, *, runner=None, tick=None, resource_probes=None):
+        plan.log_dir.mkdir(parents=True, exist_ok=True)
+        (plan.log_dir / MANIFEST_FILENAME).write_text(
+            json.dumps({"schema_version": 1, "run_id": plan.run_id, "status": "ok"}),
+            encoding="utf-8",
+        )
+        runs.append(plan.log_dir)
+        return RunResult(plan.run_id, plan.log_dir, 0, "ok", None)
+
+    monkeypatch.setattr("fmd.orchestrate.pipeline.run_pipeline", fake_run)
+    monkeypatch.setattr("fmd.cli._pending_work", lambda *a, **k: PendingWork(gapfill_requests=True))
+    code = main(
+        [
+            "--config-dir",
+            str(config_dir),
+            "pipeline",
+            "run",
+            "--chain",
+            "e2e",
+            "--max-cycles",
+            "1",
+            "--no-live",
+        ]
+    )
+    assert code == 0
+    assert len(runs) == 1
+    err = capsys.readouterr().err
+    assert "stopped at max cycles (1) with pending work" in err
+    assert "gapfill_requests=True" in err
+    manifest = json.loads((runs[0] / MANIFEST_FILENAME).read_text(encoding="utf-8"))
+    assert manifest["drain"] == {
+        "stopped": "max_cycles",
+        "max_cycles": 1,
+        "cycle": 1,
+        "pending": {
+            "extractable": False,
+            "frontier": False,
+            "institution_domains": False,
+            "enumeration": False,
+            "gapfill_requests": True,
+        },
+    }
+
+
+def test_cli_max_cycles_without_pending_work_stays_silent(config_dir: Path, capsys, monkeypatch):
+    """No pending work: the cap is a clean stop, no warning and no drain metadata."""
+    from fmd.orchestrate.pipeline import PendingWork
+
+    monkeypatch.setattr("fmd.orchestrate.pipeline_config.resolve_config_dir", lambda _: config_dir)
+    runs: list[Path] = []
+
+    def fake_run(config, plan, *, runner=None, tick=None, resource_probes=None):
+        plan.log_dir.mkdir(parents=True, exist_ok=True)
+        (plan.log_dir / MANIFEST_FILENAME).write_text(
+            json.dumps({"schema_version": 1, "run_id": plan.run_id, "status": "ok"}),
+            encoding="utf-8",
+        )
+        runs.append(plan.log_dir)
+        return RunResult(plan.run_id, plan.log_dir, 0, "ok", None)
+
+    monkeypatch.setattr("fmd.orchestrate.pipeline.run_pipeline", fake_run)
+    monkeypatch.setattr("fmd.cli._pending_work", lambda *a, **k: PendingWork())
+    code = main(
+        [
+            "--config-dir",
+            str(config_dir),
+            "pipeline",
+            "run",
+            "--chain",
+            "e2e",
+            "--max-cycles",
+            "1",
+            "--no-live",
+        ]
+    )
+    assert code == 0
+    assert len(runs) == 1
+    err = capsys.readouterr().err
+    assert "stopped at max cycles" not in err
+    manifest = json.loads((runs[0] / MANIFEST_FILENAME).read_text(encoding="utf-8"))
+    assert "drain" not in manifest
 
 
 # --------------------------------------------------------------------- live view

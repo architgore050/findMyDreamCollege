@@ -346,6 +346,22 @@ def json_dumps(payload: dict[str, Any]) -> str:
     return json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n"
 
 
+def record_drain_stop(log_dir: str | Path, payload: dict[str, Any]) -> dict[str, Any]:
+    """Merge the drain-stop verdict into a run's manifest (the run summary).
+
+    ``--until-drained`` decides to stop *after* :func:`run_pipeline` has written
+    the manifest, so a cap stop that left work behind is recorded afterwards
+    under the ``drain`` key. Keeping this here gives the manifest format one
+    owner (the CLI only supplies the payload). Read/modify/write: the existing
+    manifest fields are preserved and the write is atomic like the original.
+    """
+    path = Path(log_dir) / MANIFEST_FILENAME
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    manifest["drain"] = payload
+    _write_manifest(path, manifest)
+    return manifest
+
+
 def _tail(path: Path, chars: int = TAIL_CHARS) -> str:
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
@@ -455,16 +471,30 @@ class PendingWork:
     ``enumeration`` is the institution-site sweep's own cursor set: a partial
     BFS is pending work even before it has enqueued anything, so the loop
     cannot stop between two bounded crawl cycles.
+
+    ``gapfill_requests`` is the re-extraction queue: a request targets a
+    snapshot that was already extracted, so it is never ``extractable`` work
+    and must be watched on its own.
     """
 
     extractable: bool = False
     frontier: bool = False
     institution_domains: bool = False
     enumeration: bool = False
+    gapfill_requests: bool = False
+
+    def as_dict(self) -> dict[str, bool]:
+        return {
+            "extractable": self.extractable,
+            "frontier": self.frontier,
+            "institution_domains": self.institution_domains,
+            "enumeration": self.enumeration,
+            "gapfill_requests": self.gapfill_requests,
+        }
 
     @property
     def any(self) -> bool:
-        return self.extractable or self.frontier or self.institution_domains or self.enumeration
+        return any(self.as_dict().values())
 
 
 def probe_pending_work(database: Any, *, tool_version: str | None = None) -> PendingWork:
@@ -473,13 +503,16 @@ def probe_pending_work(database: Any, *, tool_version: str | None = None) -> Pen
     ``extractable`` is the extract queue (``SnapshotsRepo.list_extractable``,
     the same query the extract stage selects from), ``frontier`` the crawl
     frontier's claimable rows, ``institution_domains`` the institution-site
-    queue and ``enumeration`` the durable per-domain sweep cursors. Watching
-    only the extract queue was the bug: a cycle stopped with hundreds of
-    institution domains and frontier URLs still waiting.
+    queue, ``enumeration`` the durable per-domain sweep cursors and
+    ``gapfill_requests`` the pending re-extraction queue. Watching only the
+    extract queue was the bug: a cycle stopped with hundreds of institution
+    domains and frontier URLs still waiting, and a pending gap-fill request
+    never shows up there at all.
     """
     from fmd.db.repositories import (
         CrawlEnumerationRepo,
         CrawlFrontierRepo,
+        GapfillRequestsRepo,
         InstitutionDomainsRepo,
         SnapshotsRepo,
     )
@@ -491,6 +524,7 @@ def probe_pending_work(database: Any, *, tool_version: str | None = None) -> Pen
         frontier=CrawlFrontierRepo(database).has_pending(),
         institution_domains=InstitutionDomainsRepo(database).has_pending(),
         enumeration=CrawlEnumerationRepo(database).has_incomplete(),
+        gapfill_requests=GapfillRequestsRepo(database).has_pending(),
     )
 
 
@@ -507,7 +541,7 @@ def should_continue_cycle(
     A failed cycle stops the loop (fail fast). ``max_cycles`` is a hard cap.
     Single-shot (``drain=False``) never continues. Otherwise continue only
     while a queue still has pending work (extract, crawl frontier, institution
-    domains or an incomplete enumeration sweep).
+    domains, an incomplete enumeration sweep or pending gap-fill requests).
     """
     if result.exit_code != 0:
         return False
@@ -891,6 +925,7 @@ __all__ = [
     "format_plan",
     "parse_stage_limits",
     "probe_pending_work",
+    "record_drain_stop",
     "run_pipeline",
     "should_continue_cycle",
 ]

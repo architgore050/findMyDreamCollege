@@ -163,6 +163,7 @@ def test_request_queue_is_idempotent_and_settles(pg_database: Any) -> None:
     assert duplicate.queued_now is False  # already pending: nothing new queued
     assert first.queued_now is True and first.attempts == 1
     assert second.id != first.id
+    assert repo.has_pending() is True
     assert [row.id for row in repo.list_pending(10)] == [first.id, second.id]
     # No limit drains the whole queue (--limit must not cap the extract drain).
     assert [row.id for row in repo.list_pending()] == [first.id, second.id]
@@ -171,11 +172,13 @@ def test_request_queue_is_idempotent_and_settles(pg_database: Any) -> None:
     assert consumed.status == "consumed"
     assert consumed.consumed_by_extraction_id == extraction_id
     assert [row.id for row in repo.list_pending(10)] == [second.id]
+    assert repo.has_pending() is True  # the second request is still pending
 
     failed = repo.fail(second.id, "missing_parse_cache")
     assert failed.status == "failed"
     assert failed.failure_reason == "missing_parse_cache"
     assert repo.list_pending(10) == []
+    assert repo.has_pending() is False
 
     with pytest.raises(DatabaseError):
         repo.consume(first.id, extraction_id)
@@ -235,6 +238,34 @@ def test_request_is_requeued_only_within_the_attempt_bound(pg_database: Any) -> 
     # A settled row can never be settled twice.
     with pytest.raises(DatabaseError):
         repo.fail(first.id, "no_extraction")
+
+
+def test_pending_request_is_pending_work_for_the_drain(pg_database: Any) -> None:
+    """The --until-drained probe watches the re-extraction queue.
+
+    A request targets an already-extracted snapshot, so it never appears in
+    the extractable queue; without this probe a chain with nothing new would
+    stop and leave the request pending forever.
+    """
+    from fmd.orchestrate.pipeline import probe_pending_work
+
+    ids = _seed(pg_database)
+    extraction_id = _extraction(pg_database, ids["snapshot"], grade=None)
+    repo = GapfillRequestsRepo(pg_database)
+    assert probe_pending_work(pg_database).gapfill_requests is False
+
+    request = repo.create(
+        _request(
+            snapshot_id=ids["snapshot"],
+            extraction_id=extraction_id,
+            document_id=ids["document"],
+            entity_id=ids["entity"],
+        )
+    )
+    assert probe_pending_work(pg_database).gapfill_requests is True
+
+    repo.consume(request.id, extraction_id)
+    assert probe_pending_work(pg_database).gapfill_requests is False
 
 
 def test_db_context_builds_gaps_with_section_hint(pg_database: Any) -> None:
