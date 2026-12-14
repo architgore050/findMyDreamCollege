@@ -92,6 +92,13 @@ ABSTAIN_CODES = (
 
 DEFER_CODE = "defer_for_text"
 
+#: Programme-gate outcome recorded on a plan when the institution is fresh (no
+#: programme row and no live seat-matrix claim yet). The gate stays advisory
+#: instead of abstaining on the absence of the very evidence extraction exists
+#: to produce; the reason is recorded beside it so the run ledger can count it.
+PROGRAMME_GATE_ADVISORY = "advisory_fresh"
+PROGRAMME_GATE_FRESH_REASON = "no_programme_evidence_yet"
+
 #: Registry param that scopes a source's ``extraction_family`` to URL regexes.
 FAMILY_URL_PATTERNS_PARAM = "extraction_family_url_patterns"
 
@@ -432,6 +439,10 @@ class DocumentPlanner:
                 "family_undetected_text" if (sample or "").strip() else "family_undetected_no_text"
             )
 
+        # Whether the document itself passed the MLT-relevance gate. Only such a
+        # document may treat a fresh institution's missing programme evidence
+        # as "not known yet" instead of "no".
+        mlt_relevant = False
         if relevance_sample and family is not None and self.thresholds.relevance.enabled:
             # Optional MLT-relevance gate: a real document that is not about an
             # MLT programme abstains here, before any model call is spent.
@@ -447,6 +458,9 @@ class DocumentPlanner:
                     role=resolved_role,
                     signals=signals,
                 )
+            # The document itself carries an MLT signal: the programme gate may
+            # treat a fresh institution's missing evidence as "not known yet".
+            mlt_relevant = True
 
         candidate_plans: list[EntityCandidatePlan] = []
         entity_id: int | None = None
@@ -489,6 +503,9 @@ class DocumentPlanner:
             # MLT programme evidence is not worth a model call, however
             # document-shaped it is. It abstains with a recorded reason (never
             # 0/50 and never a silent drop), so the run ledger can count it.
+            # The one exception is a fresh institution with no programme
+            # evidence at all: the gate is advisory there (see below), because
+            # otherwise it would block the extraction that creates its input.
             institution = self.programme_evidence(int(entity_id))
             if institution is not None:
                 verdict = mlt_programme_verdict(
@@ -504,22 +521,33 @@ class DocumentPlanner:
                 )
                 signals.update(verdict.signals)
                 if not verdict.has_mlt:
-                    return DocumentPlan(
-                        family=family,
-                        family_source=family_source,
-                        entity_id=entity_id,
-                        entity_candidates=candidate_plans,
-                        confidence=0.0,
-                        abstain_reason="no_mlt_programme",
-                        state="abstained",
-                        role=resolved_role,
-                        document_kind=document_kind_from_structure(
-                            url=url,
-                            content_type=getattr(document, "content_type", None),
-                            source=source,
-                        ),
-                        signals=signals,
-                    )
+                    if mlt_relevant and not institution.has_programme_evidence:
+                        # Fresh institution: no programme row and no live seat
+                        # matrix claim exist yet, and extraction is the only
+                        # producer of the name claims that create them. Enforcing
+                        # the gate here would make its own input impossible, so
+                        # it stays advisory and the plan records why. As soon as
+                        # any programme evidence exists the gate is enforced
+                        # normally.
+                        signals["programme_gate"] = PROGRAMME_GATE_ADVISORY
+                        signals["programme_gate_reason"] = PROGRAMME_GATE_FRESH_REASON
+                    else:
+                        return DocumentPlan(
+                            family=family,
+                            family_source=family_source,
+                            entity_id=entity_id,
+                            entity_candidates=candidate_plans,
+                            confidence=0.0,
+                            abstain_reason="no_mlt_programme",
+                            state="abstained",
+                            role=resolved_role,
+                            document_kind=document_kind_from_structure(
+                                url=url,
+                                content_type=getattr(document, "content_type", None),
+                                source=source,
+                            ),
+                            signals=signals,
+                        )
 
         best_score = float(signals.get("best_score", family_conf))
         if resolved_phase == "a":

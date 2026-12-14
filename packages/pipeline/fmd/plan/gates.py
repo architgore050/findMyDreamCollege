@@ -23,7 +23,13 @@ Three questions are answered here, none of which the family rules may answer:
     live seat-matrix claim, and no MLT programme printed in the document) is not
     planned for extraction: it abstains with ``no_mlt_programme``. The evidence
     is supplied by the caller (the DB-backed orchestration reads the institution
-    graph), so a pure planner run stays inert.
+    graph), so a pure planner run stays inert. A *fresh* institution (no
+    programme row and no seat-matrix claim yet) is the one exception: for an
+    MLT-relevant document the gate is advisory (``programme_gate=advisory_fresh``
+    with a reason), because extraction is the only producer of the name claims
+    that create the evidence -- enforcing it there would make its own input
+    impossible. Once any programme evidence exists the gate is enforced
+    normally.
 
 All gates are pure functions over the bounded text sample, the institution
 evidence and frozen thresholds dataclasses. Vocabulary and thresholds are data:
@@ -332,6 +338,20 @@ class ProgrammeEvidence:
     institution_name: str | None = None
     programme_names: tuple[str, ...] = ()
     seat_matrix: bool = False
+
+    @property
+    def has_programme_evidence(self) -> bool:
+        """Whether the institution graph already knows a programme.
+
+        A materialised programme row or a live seat-matrix claim is evidence;
+        the institution's own name is not (a name can claim a programme the
+        institution does not run, and an empty graph must not read as a
+        negative). The planner keeps the programme gate advisory while this is
+        false: extraction is the only producer of programme names, so enforcing
+        the gate against a fresh institution would make its own input
+        impossible.
+        """
+        return bool(self.programme_names) or self.seat_matrix
 
 
 @dataclass(frozen=True)

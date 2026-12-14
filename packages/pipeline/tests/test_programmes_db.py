@@ -188,6 +188,44 @@ def test_materialisation_claims_only_evidence_and_supported(pg_database) -> None
     assert all(row["verification_status"] == "supported" for row in rows)
 
 
+def test_every_registry_name_predicate_materialises_a_programme(pg_database) -> None:
+    """All three ``name_predicates`` reach materialisation with their predicate.
+
+    The planner gate bootstraps from the first name claim, so the vocabulary the
+    extractors emit (curriculum / seats / accreditation ``programme_name``) must
+    be exactly the mapping's name predicates, and the claim must stay attached
+    to the institution's entity.
+    """
+    entities = EntitiesRepo(pg_database)
+    predicates = (
+        "curriculum.programme_name",
+        "seats.programme_name",
+        "accreditation.programme_name",
+    )
+    expected: dict[int, str] = {}
+    for predicate in predicates:
+        suffix = _suffix()
+        institution = entities.create(
+            EntityCreate(
+                kind="institution", canonical_name=f"Name Predicate {suffix}", country="IN"
+            )
+        )
+        extraction_id, text_len = _evidence(pg_database, f"name-{suffix}")
+        _claim(pg_database, institution.id, extraction_id, text_len, predicate, "B.Sc. MLT")
+        expected[institution.id] = predicate
+
+    result = materialise_from_database(pg_database, registry=None)
+
+    entries = {
+        entry.institution_id: entry for entry in result.entries if entry.institution_id in expected
+    }
+    assert set(entries) == set(expected)
+    for institution_id, predicate in expected.items():
+        entry = entries[institution_id]
+        assert entry.written is True
+        assert predicate in entry.field_sources
+
+
 def test_programme_stage_end_to_end_against_postgres(pg_database) -> None:
     entities = EntitiesRepo(pg_database)
     suffix = _suffix()

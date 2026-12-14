@@ -126,6 +126,28 @@ def bump_entity_hint(summary: Any, plan: DocumentPlan | None) -> None:
         summary.bump(f"plan.entity_hint.{source}.accepted")
 
 
+def bump_programme_gate(summary: Any, plan: DocumentPlan | None) -> None:
+    """Count the programme gate's outcome when it was advisory.
+
+    A fresh institution has no programme row yet and extraction is their only
+    producer, so the gate allows the document and records
+    ``programme_gate=advisory_fresh`` (with the reason) on the plan. The run
+    summary counters ``plan.programme_gate.<outcome>`` and
+    ``plan.programme_gate.reason.<reason>`` make that bootstrap path visible
+    instead of an unrecorded silent pass. A summary without counters is a
+    no-op, never an error.
+    """
+    if plan is None:
+        return
+    gate = plan.signals.get("programme_gate")
+    if not gate:
+        return
+    summary.bump(f"plan.programme_gate.{gate}")
+    reason = plan.signals.get("programme_gate_reason")
+    if reason:
+        summary.bump(f"plan.programme_gate.reason.{reason}")
+
+
 def seat_matrix_predicates(sources: Iterable[Any]) -> tuple[str, ...]:
     """Seat-matrix predicates declared by the institution source (registry data)."""
     from fmd.ingest.targeting import TargetWeights
@@ -467,6 +489,7 @@ class PlanStage:
             self._record(plan, metrics)
             summary.bump(f"plan.{plan.state}")
             bump_entity_hint(summary, plan)
+            bump_programme_gate(summary, plan)
             if plan.family:
                 summary.bump("plan.phase_b.resolved_family")
                 summary.bump(f"plan.family.{plan.family}")
@@ -1088,6 +1111,7 @@ class PlanningPass:
                 metrics["still_abstained"] += 1
                 summary.bump("still_abstained")
             bump_entity_hint(summary, plan)
+            bump_programme_gate(summary, plan)
             reason = getattr(plan, "abstain_reason", None) if plan is not None else None
             if reason:
                 # One breakdown for both buckets: an ambiguous entity lands in
