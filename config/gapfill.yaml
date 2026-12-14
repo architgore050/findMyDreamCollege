@@ -54,8 +54,14 @@ policy:
   on_unavailable: fail
   # Outcome kinds that count as an UNKNOWN field worth chasing.
   gap_outcomes: [abstained, unresolved]
-  # Abstain reason codes that are not a source gap. Empty chases every reason.
-  skip_reason_codes: []
+  # Abstain reason codes that are not a source gap. `not_requested` means the
+  # document kind cannot carry the field; `not_in_source` means the document
+  # was read and the value is not in it. Both are terminal for the held
+  # document: gap-fill never re-extracts them. They do not disable the family
+  # search path - if an operator wants to search elsewhere for such a field,
+  # remove the code here; the agent still refuses only the re-extraction.
+  # Empty chases every reason.
+  skip_reason_codes: [not_requested, not_in_source]
   # Only fetch/search the institution's own registrable domain.
   same_registrable_domain: true
   # Recorded in the artifact for audit; the fetch ladder owns tier order and

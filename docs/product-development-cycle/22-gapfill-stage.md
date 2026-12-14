@@ -18,8 +18,15 @@ joined with `documents`/`entities` context:
 - non-`resolved` field outcomes whose kind is in
   `policy.gap_outcomes` (`abstained`, `unresolved` by default);
 - a field that resolved in *any* window is not a gap;
-- `policy.skip_reason_codes` drops outcomes that are not source gaps
-  (`not_requested` for a document kind that cannot carry the field).
+- `policy.skip_reason_codes` drops outcomes that are not source gaps. The
+  committed registry lists `not_requested` (the document kind cannot carry the
+  field) and `not_in_source` (the document was read and the value is not in
+  it): both are terminal for the held document. A gap with a terminal reason is
+  also refused by the agent's re-extraction paths even when a stale request
+  exists - re-reading the same document can only reproduce the same abstention -
+  but it does not end the gap: the family search path stays open, so an
+  operator who wants to search elsewhere can remove the code from the registry
+  and gap-fill will still refuse only the re-extraction.
 
 For each gap (bounded by `--limit` and `budgets.max_gaps_per_run`) the agent
 loop runs at most `max_steps_per_gap` *effective* planner decisions **and** at
@@ -108,7 +115,12 @@ All bounds are registry data (`config/gapfill.yaml`): gaps per run, steps,
 seconds per gap, queries, fetches, text chars, frontier appends per gap. A
 second bound,
 `UNIQUE (snapshot_id, field)` on `gapfill_requests`, prevents a field from being
-re-requested forever across runs.
+re-requested forever across runs: `attempts` counts every queueing and a
+request re-queued `max_attempts_per_field` times without resolving is settled
+terminally as `failed` with `failure_reason = field_exhausted` (never left
+`consumed` forever). The gap-fill summary reports such rows under
+`reextract_failed`, separate from `reextract_requests` (queued) and
+`reextract_not_queued`.
 
 If the planner or search backend is unavailable, `policy.on_unavailable`
 decides: `fail` (default) marks the run failed and exits non-zero;
@@ -127,7 +139,8 @@ steps, not run failures: the planner sees the status and decides.
   fetched once and forbidden after; re-extraction only for the origin document
   (another held URL or a newly fetched page is queued); out-of-domain refusal;
   blocked page recorded; bounded page slice; query anchor (programme + field +
-  institution); no value channel.
+  institution); terminal abstain reasons refuse every re-extraction path while
+  the search path stays open; no value channel.
 - `tests/test_gapfill_stage.py`: side effects + artifact contents, dry-run
   executes nothing, `fail`/`skip` policy, missing sink is a visible failure,
   the search endpoint is recorded in the summary.
@@ -142,4 +155,6 @@ steps, not run failures: the planner sees the status and decides.
   gap-fill queue, consumes a pending request in a cycle, and drains requests
   when the document queue is empty.
 - `tests/test_gapfill_db.py`: latest-extraction query, context/section data,
-  idempotent request queue and settlement (Postgres).
+  idempotent request queue and settlement (including an exhausted request
+  settling as failed/`field_exhausted`), the stage counting it as
+  `reextract_failed` (Postgres).

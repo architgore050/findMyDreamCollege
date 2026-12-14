@@ -266,6 +266,8 @@ class GapFillAgent:
             # re-extraction, still through extract -> validate -> claim.
             if self.config.budgets.max_reextract_requests_per_gap <= 0:
                 return self._finish(gap, state, "reextract_budget_exhausted", candidates)
+            if self._terminal_reason(gap):
+                return self._finish(gap, state, "terminal_reason_no_reextract", candidates)
             record.url = url
             record.reason = "answer_in_held_document"
             return GapResult(
@@ -311,6 +313,10 @@ class GapFillAgent:
             candidates.append(last_url)
             state.appended_urls.append(last_url)
             return self._finish(gap, state, "frontier_appended_from_fetched_page", candidates)
+        if self._terminal_reason(gap):
+            # The held document was already settled for this field; only its
+            # re-extraction is refused (the search path above stays open).
+            return self._finish(gap, state, "terminal_reason_no_reextract", candidates)
         question = (decision.question or "").strip() or _default_question(gap)
         hint = (decision.hint or state.context_hint or "").strip() or None
         reason = (decision.reason or "").strip() or "planner_requested_reextract"
@@ -334,6 +340,11 @@ class GapFillAgent:
         """
         gap = state.gap
         if self.config.budgets.max_reextract_requests_per_gap <= 0:
+            return None
+        if self._terminal_reason(gap):
+            # The extractor already settled this field on this document
+            # (deliberately skipped or declared absent): re-reading it would
+            # only replay the same abstention. The search path stays open.
             return None
         if not state.context_text.strip():
             return None
@@ -403,6 +414,21 @@ class GapFillAgent:
         )
 
     # ------------------------------------------------------------------ policy
+    def _terminal_reason(self, gap: Gap) -> bool:
+        """Has the extractor already settled this field for the held document?
+
+        ``policy.skip_reason_codes`` (registry) are the abstain reasons that are
+        not a source gap: ``not_requested`` (the document kind cannot carry the
+        field) and ``not_in_source`` (the document was read and the value is not
+        in it). Re-extracting the same document for such a field can only
+        reproduce the same abstention, so no re-extraction path may request it -
+        even when a stale request row exists. This does not end the gap: the
+        family search path stays open, because the source may exist elsewhere.
+        """
+        return (
+            gap.reason_code is not None and gap.reason_code in self.config.policy.skip_reason_codes
+        )
+
     def _allowed_url(self, gap: Gap, url: str) -> bool:
         if not self.config.policy.same_registrable_domain:
             return True
