@@ -30,6 +30,7 @@ from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
+from fmd.domains import host_matches, normalise_host
 from fmd.ingest.inventory import InventoryRecord
 
 #: Option labels that are UI chrome, not colleges. A registry may override it.
@@ -97,15 +98,12 @@ class _CollegeListParser(HTMLParser):
 
 
 def _host(url: str) -> str:
-    return (urlsplit(url).hostname or "").lower().removeprefix("www.")
+    return normalise_host(urlsplit(url).hostname)
 
 
 def same_site(base_url: str, other_url: str) -> bool:
     """Whether ``other_url`` is the base host or one of its subdomains."""
-    base, other = _host(base_url), _host(other_url)
-    if not base or not other:
-        return False
-    return other == base or other.endswith("." + base)
+    return host_matches(_host(other_url), _host(base_url))
 
 
 def college_records_from_html(

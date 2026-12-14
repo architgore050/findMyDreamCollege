@@ -36,6 +36,7 @@ from fmd.db.repositories import (
     SnapshotRecord,
     SnapshotsRepo,
 )
+from fmd.domains import best_entity_match, host_matches, normalise_host
 from fmd.fetch.dedupe import (
     DEFAULT_SIMHASH_THRESHOLD,
     DedupeSettings,
@@ -64,6 +65,7 @@ from fmd.net.policy import (
 from fmd.orchestrate.adapters import call_fetch
 from fmd.orchestrate.enumeration import EnumerationStore
 from fmd.orchestrate.ledger import RunSummary
+from fmd.orchestrate.plan import bump_entity_hint
 from fmd.plan import persist_plan
 from fmd.plan.duplicates import duplicate_reason
 from fmd.plan.planner import declared_family
@@ -214,19 +216,12 @@ class _SourceStream:
 def _hostname(url: str) -> str:
     from urllib.parse import urlsplit
 
-    return (urlsplit(url).hostname or "").lower().removeprefix("www.")
+    return normalise_host(urlsplit(url).hostname)
 
 
 def _match_host(host: str, by_host: dict[str, int]) -> int | None:
-    """Exact host, or a subdomain of a seed host (``files.alpha.ac.in``)."""
-    if not host:
-        return None
-    if host in by_host:
-        return by_host[host]
-    for seed_host, entity_id in by_host.items():
-        if host.endswith("." + seed_host):
-            return entity_id
-    return None
+    """The entity of the longest known domain the host belongs to."""
+    return best_entity_match(host, by_host)
 
 
 def _covering_entity(host: str, by_host: dict[str, int]) -> int | None:
@@ -240,7 +235,7 @@ def _covering_entity(host: str, by_host: dict[str, int]) -> int | None:
     if entity_id is not None:
         return entity_id
     for seed_host, candidate in by_host.items():
-        if seed_host.endswith("." + host):
+        if host_matches(seed_host, host):
             return candidate
     return None
 
@@ -292,10 +287,7 @@ def _ref_belongs_to_domain(url: str, seed: str) -> bool:
     is the same conservative host rule the entity hints use, so a mirrored
     page on an unrelated host can never mark somebody else's domain planned.
     """
-    host, seed_host = _hostname(url), _hostname(seed)
-    if not host or not seed_host:
-        return False
-    return host == seed_host or host.endswith("." + seed_host)
+    return host_matches(_hostname(url), _hostname(seed))
 
 
 def canonical_seed(url: str) -> str:
@@ -1606,6 +1598,7 @@ class Crawler:
                 summary.bump("plan.deferred")
             if plan.abstain_reason:
                 summary.bump(f"plan.reason.{plan.abstain_reason}")
+            bump_entity_hint(summary, plan)
         return updated if updated is not None else document
 
     def _upsert_document(

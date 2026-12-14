@@ -1246,4 +1246,33 @@ def test_institution_domain_entity_hint_matches_subdomains(pg_database) -> None:
 
     assert repo.entity_for_host(domain) == entity_id
     assert repo.entity_for_host(f"files.{domain}") == entity_id
+    assert repo.entity_for_host(f"www.{domain}") == entity_id
     assert repo.entity_for_host("unknown.example.org") is None
+    # Whole labels only: a longer word or a parent domain is not this site.
+    assert repo.entity_for_host(f"evilsite-{domain}") is None
+    assert repo.entity_for_host(f"{domain}.evil.com") is None
+
+
+def test_institution_domain_entity_hint_matches_a_www_seed_host(pg_database) -> None:
+    """The queue stores the printed seed host (``www.``) while documents store
+    the registrable domain: both sides normalise to the same host."""
+    entity_id = (
+        EntitiesRepo(pg_database)
+        .create(
+            EntityCreate(
+                kind="institution", canonical_name=f"Seed Host University {_suffix()}", country="IN"
+            )
+        )
+        .id
+    )
+    repo = InstitutionDomainsRepo(pg_database)
+    domain = f"seed-{_suffix()}.ac.in"
+    repo.upsert(
+        InstitutionDomainSeed(
+            domain=f"www.{domain}", seed_url=f"https://www.{domain}/", entity_id=entity_id
+        )
+    )
+
+    assert repo.entity_for_host(domain) == entity_id
+    assert repo.entity_for_host(f"files.{domain}") == entity_id
+    assert repo.entity_for_host(f"evilsite-{domain}") is None

@@ -149,6 +149,7 @@ def test_sitemap_expands_index_and_filters_domain() -> None:
               <url><loc>https://college.ac.in/about</loc></url>
               <url><loc>https://college.ac.in/placement.pdf</loc></url>
               <url><loc>https://evil.example/report.pdf</loc></url>
+              <url><loc>https://notcollege.ac.in/report.pdf</loc></url>
             </urlset>""",
     }
     discovery = SitemapDiscovery(pages.__getitem__)

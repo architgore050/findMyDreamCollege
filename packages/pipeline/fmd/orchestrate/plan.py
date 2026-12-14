@@ -82,6 +82,25 @@ def _sample_chars(planner: Any, text_sample_chars: int) -> int:
     return max(int(text_sample_chars), int(window))
 
 
+def bump_entity_hint(summary: Any, plan: DocumentPlan | None) -> None:
+    """Count the soft entity hint (and ER's acceptance) in the run summary.
+
+    The planner records the hint's provenance in ``plan.signals``; the counter
+    is ``plan.entity_hint.<source>`` so a run shows how often the institution
+    graph - not the document text - supplied the entity, plus
+    ``plan.entity_hint.<source>.accepted`` when ER's own decision agreed with
+    it. A summary without counters is a no-op, never an error.
+    """
+    if plan is None:
+        return
+    source = plan.signals.get("entity_hint_source")
+    if not source:
+        return
+    summary.bump(f"plan.entity_hint.{source}")
+    if plan.signals.get("entity_hint_accepted"):
+        summary.bump(f"plan.entity_hint.{source}.accepted")
+
+
 def seat_matrix_predicates(sources: Iterable[Any]) -> tuple[str, ...]:
     """Seat-matrix predicates declared by the institution source (registry data)."""
     from fmd.ingest.targeting import TargetWeights
@@ -367,6 +386,7 @@ class PlanStage:
             self._done.add(int(getattr(document, "id", 0) or 0))
             self._record(plan, metrics)
             summary.bump(f"plan.{plan.state}")
+            bump_entity_hint(summary, plan)
             if plan.family:
                 summary.bump("plan.phase_b.resolved_family")
                 summary.bump(f"plan.family.{plan.family}")
@@ -834,6 +854,7 @@ class PlanningPass:
             else:
                 metrics["still_abstained"] += 1
                 summary.bump("still_abstained")
+            bump_entity_hint(summary, plan)
             reason = getattr(plan, "abstain_reason", None) if plan is not None else None
             if reason:
                 # One breakdown for both buckets: an ambiguous entity lands in

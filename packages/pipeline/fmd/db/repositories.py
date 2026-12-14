@@ -20,6 +20,7 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from fmd.db.connection import Database, DatabaseError
+from fmd.domains import best_entity_match, normalise_host, seed_variants
 from fmd.identifiers import compact_aishe_code
 
 #: SQL predicate matching the plan reasons the planner itself writes (bare
@@ -2589,24 +2590,25 @@ class InstitutionDomainsRepo:
         """The entity a URL host belongs to, or ``None`` when the host is unknown.
 
         A document may be served from a subdomain (``files.ruhsraj.org``) of the
-        registrable domain the inventory linked (``ruhsraj.org``), so the host
-        matches a stored domain when it is equal to it or under it. The longest
-        matching domain wins, so a specific institution domain always outranks
-        a broader one. Never guesses: an unknown host has no entity.
+        registrable domain the inventory linked (``ruhsraj.org``), and the
+        inventory may have stored the seed host with its ``www.`` prefix while
+        ``documents.domain`` holds the registrable domain: :mod:`fmd.domains`
+        normalises both sides and matches on whole host labels only. The
+        longest matching domain wins, so a specific institution domain always
+        outranks a broader one. Never guesses: an unknown host - or one whose
+        longest match is split between two entities - has no answer.
         """
-        host = (host or "").strip().lower().rstrip(".")
-        if not host:
+        value = normalise_host(host)
+        if not value:
             return None
         with self.db.connection() as conn:
-            row = conn.execute(
-                "SELECT entity_id FROM institution_domains "
-                "WHERE entity_id IS NOT NULL AND (%s = domain OR %s LIKE '%%.' || domain) "
-                "ORDER BY length(domain) DESC LIMIT 1",
-                (host, host),
-            ).fetchone()
-        if row is None or row["entity_id"] is None:
-            return None
-        return int(row["entity_id"])
+            rows = conn.execute(
+                "SELECT domain, entity_id FROM institution_domains "
+                "WHERE entity_id IS NOT NULL AND lower(rtrim(domain, '.')) = ANY(%s)",
+                (seed_variants(value),),
+            ).fetchall()
+        by_host = {str(row["domain"]): int(row["entity_id"]) for row in rows}
+        return best_entity_match(value, by_host)
 
     def mark(
         self,

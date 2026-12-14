@@ -324,6 +324,46 @@ def test_institution_domain_hint_steers_state_conflict(db) -> None:
     assert hinted.state == "linked"
 
 
+def test_institution_domain_hint_matches_a_www_seed_host(db) -> None:
+    """The inventory stores ``www.ruhsraj.org``; documents live at ``ruhsraj.org``.
+
+    The host comparison used to be exact-or-subdomain on the raw strings, so a
+    ``www.``-prefixed seed row never matched the registrable domain of its own
+    documents. With the shared normalisation the twin institution is
+    disambiguated by the hinted entity's state.
+    """
+    name = f"Twin Institute of Health Sciences {uuid.uuid4().hex[:6]}"
+    delhi = _entity(db, name, state="Delhi")
+    _entity(db, name, state="Kerala")
+    InstitutionDomainsRepo(db).upsert(
+        InstitutionDomainSeed(
+            domain="www.example.ac.in",
+            seed_url="https://www.example.ac.in/",
+            entity_id=delhi,
+        )
+    )
+    document_id = _document(
+        db, f"https://example.ac.in/{uuid.uuid4().hex}.pdf", domain="example.ac.in"
+    )
+    document = DocumentsRepo(db).get(document_id)
+
+    plan = DocumentPlanner(
+        entities=EntitiesRepo(db),
+        aliases=AliasesRepo(db),
+        institution_domains=InstitutionDomainsRepo(db),
+        er_config=_config(),
+    ).plan(
+        document,
+        family_hint="placement_report",
+        text_sample=f"{name}\nPlacement Report 2024-25\n",
+    )
+
+    assert plan.entity_id == delhi
+    assert plan.state == "linked"
+    assert plan.signals["entity_hint_source"] == "institution_domains"
+    assert plan.signals["entity_hint_accepted"] is True
+
+
 def test_manual_alias_resolves_even_when_another_name_scores_higher(db) -> None:
     suffix = uuid.uuid4().hex[:6]
     exact_name = f"Exact Institute {suffix}"
