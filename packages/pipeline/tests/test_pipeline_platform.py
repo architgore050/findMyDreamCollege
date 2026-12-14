@@ -173,9 +173,12 @@ def test_chain_order_named_chain_and_stage_limit_override(config_dir: Path):
         "extract",
         "gapfill",
         "verify",
+        "programmes",
         "score",
     ]
-    assert all(s.limit == 5 for s in named.stages)
+    limits = {s.id: s.limit for s in named.stages}
+    assert limits["programmes"] is None  # whole-table stage: never truncated
+    assert all(limits[s.id] == 5 for s in named.stages if s.id != "programmes")
 
     one = _plan(config_dir, stage="crawl", limit=140)
     assert [s.id for s in one.stages] == ["crawl"]
@@ -185,6 +188,11 @@ def test_chain_order_named_chain_and_stage_limit_override(config_dir: Path):
     golden = _plan(config_dir, chain="golden").stages[0]
     assert "--limit" not in golden.argv
     assert f"{REPO_ROOT}/data/golden" not in golden.argv  # registry uses its own repo root
+
+    # An EXPLICIT stage limit on a stage that cannot honour it is an error,
+    # never silently dropped.
+    with pytest.raises(PipelineConfigError, match="does not support --limit"):
+        _plan(config_dir, chain="e2e", limit=5, stage_limits={"programmes": 5})
 
 
 def test_dry_run_prints_exact_plan_and_executes_nothing(config_dir: Path, capsys, monkeypatch):
@@ -533,6 +541,47 @@ def test_ingest_stage_runs_in_the_chain_and_records_its_items_out(config_dir: Pa
     ends = [e for e in read_events(result.log_dir) if e["event"] == "stage.end"]
     ingest_end = next(e for e in ends if e["stage"] == "ingest")
     assert ingest_end["items_out"] == 3
+
+
+def test_programmes_stage_runs_in_the_chain_and_records_its_items_out(
+    config_dir: Path, tmp_path: Path
+):
+    """Materialisation executes before score and reports its own items-out.
+
+    ``score`` selects rows from ``programmes``, so a chain that skipped
+    materialisation was green-but-empty by construction: score had nothing to
+    read and still exited 0.
+    """
+    runner = FakeRunner(
+        {
+            "programmes": [
+                (
+                    "stdout",
+                    _summary("programmes", {"claims": 3, "created": 2, "programmes": 2}),
+                )
+            ],
+            "score": [("stdout", _summary("score", {"programmes": 2, "written": 2}))],
+        }
+    )
+    plan = _plan(config_dir, chain="programmes,score", limit=5, log_dir=tmp_path / "programmes-run")
+    result = run_pipeline(
+        _config(config_dir),
+        plan,
+        runner=runner,
+        resource_probes=(lambda: None, lambda _: None),
+    )
+
+    assert result.exit_code == 0 and result.status == "ok"
+    assert [call["stage"] for call in runner.calls] == ["programmes", "score"]
+    argv = runner.calls[0]["argv"]
+    assert argv[argv.index("fmd.cli") + 1 : argv.index("fmd.cli") + 3] == [
+        "programmes",
+        "materialise",
+    ]
+    ends = [e for e in read_events(result.log_dir) if e["event"] == "stage.end"]
+    programmes_end = next(e for e in ends if e["stage"] == "programmes")
+    assert programmes_end["items_out"] == 2
+    assert programmes_end["counts"]["programmes"] == 2
 
 
 def test_crawl_ref_progress_lines_emit_multiple_stage_progress_events(
@@ -1196,7 +1245,7 @@ def test_gates_dry_run_executes_no_subprocess(config_dir: Path, capsys, monkeypa
     )
     payload = json.loads(capsys.readouterr().out)
     assert code == 0
-    assert payload["ok"] is True and payload["total"] == 8
+    assert payload["ok"] is True and payload["total"] == 9
     assert all(result["check"] == "dry_run" for result in payload["results"])
 
 
@@ -1268,6 +1317,51 @@ def test_gates_real_work_fails_on_non_crawl_zero_items_out(config_dir: Path):
     failed = run_gates(config, ["acquire"], mode="real-work", events_path=FIXTURE_ACQUIRE_ZERO)
     assert failed.ok is False
     assert "zero work (parsed=0)" in failed.results[0].detail
+
+
+def _recorded_stage_run(root: Path, stage: str, counts: dict[str, int], *, name: str) -> Path:
+    """A minimal recorded run: one stage.start/stage.end pair with real counts."""
+    run_dir = root / name
+    run_dir.mkdir()
+    events = [
+        {"event": "run.start", "run_id": name, "chain": [stage], "seq": 1},
+        {"event": "stage.start", "stage": stage, "index": 1, "categories": ["db"], "seq": 2},
+        {
+            "event": "stage.end",
+            "stage": stage,
+            "index": 1,
+            "counts": counts,
+            "items_out": counts.get("programmes"),
+            "returncode": 0,
+            "seq": 3,
+        },
+        {"event": "run.end", "status": "ok", "exit_code": 0, "seq": 4},
+    ]
+    (run_dir / "events.ndjson").write_text(
+        "\n".join(json.dumps(event) for event in events) + "\n", encoding="utf-8"
+    )
+    return run_dir
+
+
+def test_gates_real_work_catches_an_empty_programme_materialisation(
+    config_dir: Path, tmp_path: Path
+):
+    """programmes=0 is a measured zero: the stage ran and materialised no row."""
+    config = _config(config_dir)
+
+    empty = _recorded_stage_run(
+        tmp_path, "programmes", {"claims": 4, "programmes": 0, "written": 0}, name="empty"
+    )
+    failed = run_gates(config, ["programmes"], mode="real-work", events_path=empty)
+    assert failed.ok is False
+    assert "zero work (programmes=0)" in failed.results[0].detail
+
+    materialised = _recorded_stage_run(
+        tmp_path, "programmes", {"claims": 4, "programmes": 2, "written": 2}, name="ok"
+    )
+    passed = run_gates(config, ["programmes"], mode="real-work", events_path=materialised)
+    assert passed.ok is True
+    assert "programmes=2" in passed.results[0].detail
 
 
 def test_resource_sampler_follows_stage_child_pid(config_dir: Path, tmp_path: Path):

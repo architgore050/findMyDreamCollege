@@ -58,9 +58,10 @@ scripts/pipeline_gates.sh --chain e2e [--real-work <run_dir>]
 ```
 
 `--stage` and `--chain` are mutually exclusive. `--limit N` applies to every
-stage with `supports_limit: true`; `--stage-limit stage=N` (repeatable)
-overrides it for that stage. A limit on a stage that does not support it is an
-error, never a silently dropped flag. The default run directory is
+stage with `supports_limit: true` (a whole-table stage such as `programmes`
+still runs completely); `--stage-limit stage=N` (repeatable) overrides it for
+that stage. An explicit limit on a stage that does not support it is an error,
+never a silently dropped flag. The default run directory is
 `reports/pipeline-runs/<run_id>`; the live view is on when stderr is a TTY and
 off with `--no-live`.
 

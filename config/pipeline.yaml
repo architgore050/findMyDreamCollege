@@ -242,7 +242,9 @@ stages:
     categories: [llm]
     count_key: verified
   programmes:
-    argv: ["{python}", -m, fmd.cli, programmes, materialise, --force, --json]
+    # No --json: the stage's final stdout line is RunSummary.as_json(), the
+    # counts line the pipeline parses for items_out (count_key: programmes).
+    argv: ["{python}", -m, fmd.cli, programmes, materialise, --force]
     supports_limit: false
     timeout_s: 900
     categories: [db]
@@ -281,7 +283,9 @@ stages:
     count_key: stages
 
 chains:
-  e2e: [crawl, ingest, plan, acquire, extract, gapfill, verify, score]
+  # `programmes` must run before `score`: score selects rows from `programmes`,
+  # so without materialisation it is green-but-empty by construction.
+  e2e: [crawl, ingest, plan, acquire, extract, gapfill, verify, programmes, score]
   e2e-full: [crawl, ingest, plan, acquire, extract, gapfill, verify, programmes, score, coverage, golden, failures, metrics]
 
 # Stage gate matrix. All numbers live here (registry data), never in code.

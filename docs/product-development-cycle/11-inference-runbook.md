@@ -1945,8 +1945,8 @@ Scoring selects from `programmes`. Before this stage that table had 0 rows, so a
 * Re-running is idempotent: `ON CONFLICT (institution_id, normalised_name)` and
   the row is replaced with the current draft (including NULLs).
 
-Invocation (W8 onwards, no script needed; the crawl path runs the same code
-via `ProgrammeStage`):
+Invocation (W8 onwards, no script needed; the `programmes` chain stage runs the
+same code via this command, and it sits immediately before `score` in `e2e`):
 
 ```bash
 export DATABASE_URL=postgresql://fmd:fmd@localhost:5433/fmd
@@ -1955,9 +1955,10 @@ uv run python -m fmd.cli programmes materialise
 uv run python -m fmd.cli score
 ```
 
-(2026-11-20, W8: materialisation is also available outside the crawl path as
+(2026-11-20, W8: materialisation is also available outside a crawl as
 `fmd programmes materialise|list|inspect` — see §12 below. The write loop
-lives in `fmd/ingest/materialise.py`; `ProgrammeStage.run` delegates to it.)
+lives in `fmd/ingest/materialise.py`; the `programmes` pipeline stage invokes
+this command and `ProgrammeStage.run` delegates to the same loop.)
 
 ### Measured on the 12-claim DB
 
@@ -3540,8 +3541,8 @@ anything despite holding seat data.
 `fmd/orchestrate/ingest.py::ProgrammeStage.run` no longer owns the write loop;
 it delegates to `materialise_stage_run()` in the new
 `fmd/ingest/materialise.py`. The same module exposes the on-demand entry
-points, so the crawl path and the CLI share one implementation and cannot
-drift:
+points, so the `programmes` pipeline stage and the CLI share one implementation
+and cannot drift:
 
 * `materialise_programmes(programmes, entities, mapping, *, dry_run, force)` —
   the reusable core; works against any repo exposing
@@ -3578,8 +3579,9 @@ uv run python -m fmd.cli programmes inspect <id>           # every field, its cl
   reports `unchanged` and issues no `UPDATE`. A row whose proving claim
   changed is rewritten and the plan reports the change per field
   (`seats (claim 2 -> 9)`). `--force` rewrites unchanged rows too (the
-  crawl-path stage keeps its historical always-rewrite semantics via
-  `materialise_stage_run`, so a vanished claim cannot linger there).
+  `programmes` chain stage passes `--force`, so a vanished claim cannot
+  linger; the in-process `ProgrammeStage.run` keeps the same semantics via
+  `materialise_stage_run`).
 * `--dry-run` builds the full plan — creates, per-field changes, refused
   aggregates, rejections — and writes nothing.
 

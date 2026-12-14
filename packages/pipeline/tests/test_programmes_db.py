@@ -35,6 +35,7 @@ pytestmark = pytest.mark.usefixtures("pg_database")
 
 CONFIG_DIR = Path(__file__).resolve().parents[3] / "config"
 
+
 def _institution(database, suffix: str, *, country: str | None = "IN") -> int:
     from fmd.db.repositories import EntityCreate
 
@@ -46,7 +47,6 @@ def _institution(database, suffix: str, *, country: str | None = "IN") -> int:
         )
     )
     return entity.id
-
 
 
 def _suffix() -> str:
@@ -242,6 +242,60 @@ def test_programme_stage_end_to_end_against_postgres(pg_database) -> None:
     stage.run(summary=again)
     assert again.counts.get("programmes_created", 0) == 0
     assert again.counts["programmes_updated"] >= 1
+
+
+def test_materialised_programme_is_consumed_by_score(pg_database) -> None:
+    """The chain contract: materialise writes a row, score reads it.
+
+    Regression for the drained e2e run that verified 944 claims but produced
+    0 programmes and 0 scores: `score` selects from `programmes`, so the row
+    must exist before scoring can see it.
+    """
+    from fmd.db.repositories import ClaimsRepo, ProgrammeFilter, ProgrammesRepo
+    from fmd.orchestrate.score import score_programmes
+
+    entities = EntitiesRepo(pg_database)
+    suffix = _suffix()
+    institution = entities.create(
+        EntityCreate(kind="institution", canonical_name=f"Score Chain {suffix}", country="IN")
+    )
+    extraction_id, text_len = _evidence(pg_database, f"score-chain-{suffix}")
+    _claim(
+        pg_database,
+        institution.id,
+        extraction_id,
+        text_len,
+        "curriculum.programme_name",
+        "B.Sc. MLT",
+    )
+
+    registry = load_registry(CONFIG_DIR, env={})
+    result = materialise_from_database(pg_database, registry, force=True)
+    assert result.written >= 1
+    repo = ProgrammesRepo(pg_database)
+    rows = repo.list(ProgrammeFilter(institution_id=institution.id, limit=10))
+    assert [row.normalised_name for row in rows] == ["bsc mlt"]
+
+    class _NoScores:
+        def latest_for_entity(self, entity_id):
+            return None
+
+    # Capture what the loop would persist instead of writing `scores`: the
+    # score row currently records the programme id where the entity id belongs
+    # (a separate pre-existing defect), and this test is about consumption.
+    saved = []
+    outcome = score_programmes(
+        registry=registry,
+        programmes=repo,
+        claims=ClaimsRepo(pg_database),
+        scores=_NoScores(),
+        limit=1000,
+        persist=lambda database, result: saved.append(result),
+    )
+    assert outcome.written >= 1
+    assert any(result.entity_id == rows[0].id for result in saved), (
+        "materialised programme was not consumed by score"
+    )
 
 
 # ------------------------------------------------------------------- W8: on-demand materialisation
@@ -503,9 +557,7 @@ def test_0010_scope_columns_and_decision_store(pg_database) -> None:
     record, created = repo.scope_decision_put(create)
     assert created and record.tier == "rule"
     record2, created2 = repo.scope_decision_put(
-        create.model_copy(
-            update={"tier": "manual", "decision": "in_scope", "decided_by": "human"}
-        )
+        create.model_copy(update={"tier": "manual", "decision": "in_scope", "decided_by": "human"})
     )
     assert not created2 and record2.decision == "in_scope"  # manual overwrite wins
     assert repo.scope_decision_get("key-" + suffix).decided_by == "human"

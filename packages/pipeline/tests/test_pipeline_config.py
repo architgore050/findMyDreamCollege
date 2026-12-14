@@ -36,6 +36,7 @@ def test_registry_loads_and_hashes(pipeline_config):
         "extract",
         "gapfill",
         "verify",
+        "programmes",
         "score",
     )
     assert pipeline_config.chain("crawl") == ("crawl",)
@@ -53,6 +54,22 @@ def test_e2e_chain_plans_before_it_extracts(pipeline_config):
     argv = render_argv(pipeline_config.stage("plan"), limit=5)
     assert "--retry-abstained" in argv  # bounded same-version retry in the chain
     assert argv[-2:] == ["--limit", "5"]
+
+
+def test_e2e_chain_materialises_programmes_before_it_scores(pipeline_config):
+    """`score` selects from `programmes`: skipping materialisation scores nothing."""
+    for name in ("e2e", "e2e-full"):
+        chain = pipeline_config.chain(name)
+        assert chain.count("programmes") == 1, f"{name} must run programmes exactly once"
+        assert chain.index("programmes") == chain.index("score") - 1, (
+            f"{name} must run programmes immediately before score"
+        )
+    stage = pipeline_config.stage("programmes")
+    assert stage.count_key == "programmes"
+    assert "--json" not in stage.argv_template  # the summary line carries the counts
+    gate = pipeline_config.gates["programmes"]
+    assert gate.real_count_key == "programmes"
+    assert gate.real_min_count == 1, "an empty materialisation must fail the gate"
 
 
 def test_e2e_chain_ingests_inventory_before_it_plans(pipeline_config):
