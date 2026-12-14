@@ -37,6 +37,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from fmd.plan.vocabulary import normalise, token_pattern
+
 
 @dataclass(frozen=True)
 class NavigationThresholds:
@@ -132,7 +134,9 @@ def navigation_verdict(
 #: Programme / medical-laboratory vocabulary. A document that names none of
 #: these is not evidence about an MLT programme, however document-shaped it is.
 #: Short acronyms are matched with a left word boundary, so ``mlt`` never fires
-#: inside an unrelated word.
+#: inside an unrelated word. Dotted abbreviations (``M.L.T.``) are joined before
+#: matching (:mod:`fmd.plan.vocabulary`); Devanagari forms are included because
+#: the corpus is India-wide and a Hindi syllabus/seat matrix is the same evidence.
 DEFAULT_MLT_TOKENS: tuple[str, ...] = (
     "medical laboratory",
     "medical lab",
@@ -141,6 +145,7 @@ DEFAULT_MLT_TOKENS: tuple[str, ...] = (
     "laboratory technician",
     "medical technology",
     "clinical laboratory",
+    "lab technology",
     "lab technician",
     "paramedical",
     "allied health",
@@ -156,6 +161,26 @@ DEFAULT_MLT_TOKENS: tuple[str, ...] = (
     "biochemistry",
     "blood bank",
     "transfusion medicine",
+    # Devanagari (Hindi) forms of the same vocabulary. Only undotted forms are
+    # listed: एम.एल.टी. and बी.एससी. एमएलटी normalise to these before matching.
+    "मेडिकल लेबोरेटरी टेक्नोलॉजी",
+    "मेडिकल लैब टेक्नोलॉजी",
+    "लेबोरेटरी टेक्नोलॉजी",
+    "लेबोरेटरी साइंस",
+    "मेडिकल टेक्नोलॉजी",
+    "क्लिनिकल लेबोरेटरी",
+    "मेडिकल लेबोरेटरी",
+    "मेडिकल लैब",
+    "लेब टेक्नीशियन",
+    "पैरामेडिकल",
+    "एमएलटी",
+    "बीएमएलटी",
+    "डीएमएलटी",
+    "पैथोलॉजी",
+    "माइक्रोबायोलॉजी",
+    "हीमेटोलॉजी",
+    "बायोकेमिस्ट्री",
+    "ब्लड बैंक",
 )
 
 
@@ -216,18 +241,12 @@ class RelevanceVerdict:
         }
 
 
-def _token_pattern(token: str) -> re.Pattern[str]:
-    # Left word boundary only: the token may be a stem (``laborator`` matches
-    # ``laboratory``) but it must not fire inside a longer word.
-    return re.compile(r"(?<![a-z0-9])" + re.escape(token.strip().lower()))
-
-
 def relevance_verdict(text: str | None, rules: RelevanceRules | None = None) -> RelevanceVerdict:
     """Match the MLT vocabulary against a sample (left-boundary, case-folded)."""
     policy = rules or RelevanceRules()
-    haystack = (text or "").lower()
+    haystack = normalise(text)
     hits = tuple(
-        token for token in policy.tokens if token.strip() and _token_pattern(token).search(haystack)
+        token for token in policy.tokens if token.strip() and token_pattern(token).search(haystack)
     )
     return RelevanceVerdict(
         enabled=policy.enabled,
@@ -251,6 +270,18 @@ DEFAULT_MLT_PROGRAMME_TOKENS: tuple[str, ...] = (
     "dmlt",
     "mls",
     "bmls",
+    # Devanagari programme names (the same normalisation as DEFAULT_MLT_TOKENS).
+    "मेडिकल लेबोरेटरी",
+    "मेडिकल लैब",
+    "लेबोरेटरी टेक्नोलॉजी",
+    "लेबोरेटरी साइंस",
+    "क्लिनिकल लेबोरेटरी",
+    "मेडिकल टेक्नोलॉजी",
+    "एमएलटी",
+    "बीएमएलटी",
+    "डीएमएलटी",
+    "एमएलएस",
+    "बीएमएलएस",
 )
 
 
@@ -342,14 +373,14 @@ def mlt_programme_verdict(
         evidence.programme_names
     )
     for name in names:
-        lowered = (name or "").lower()
+        lowered = normalise(name)
         for token in policy.tokens:
-            if token.strip() and _token_pattern(token).search(lowered):
+            if token.strip() and token_pattern(token).search(lowered):
                 hits.append(f"name:{token}")
     if document_text:
-        lowered_text = document_text.lower()
+        lowered_text = normalise(document_text)
         for token in policy.tokens:
-            if token.strip() and _token_pattern(token).search(lowered_text):
+            if token.strip() and token_pattern(token).search(lowered_text):
                 hits.append(f"document:{token}")
     unique = tuple(dict.fromkeys(hits))
     return ProgrammeVerdict(has_mlt=bool(unique), hits=unique)

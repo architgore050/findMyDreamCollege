@@ -58,6 +58,8 @@ from dataclasses import dataclass, field
 from typing import Literal
 from urllib.parse import urlsplit
 
+from fmd.plan.vocabulary import normalise, token_pattern
+
 
 @dataclass(frozen=True)
 class SignalWeights:
@@ -147,6 +149,7 @@ class ScopeRules:
         "nirf",
         "national institutional ranking framework",
         "peer team",
+        "वार्षिक रिपोर्ट",
     )
     multi_programme_identity: tuple[str, ...] = (
         "prospectus",
@@ -180,7 +183,7 @@ DEFAULT_RULES = PlanRules(
         FamilyRule(
             family="placement_report",
             url_tokens=("placement", "placements", "career", "recruit"),
-            anchor_tokens=("placement report", "placement", "career", "recruit"),
+            anchor_tokens=("placement report", "placement", "career", "recruit", "प्लेसमेंट"),
             text_tokens=(
                 "placement rate",
                 "students placed",
@@ -193,15 +196,23 @@ DEFAULT_RULES = PlanRules(
                 "number of students placed",
                 "highest salary",
                 "average salary",
+                "प्लेसमेंट",
+                "नियुक्त छात्र",
             ),
-            heading_tokens=("placement report", "placement", "placements", "campus placement"),
-            recurring_tokens=("placement", "placements"),
+            heading_tokens=(
+                "placement report",
+                "placement",
+                "placements",
+                "campus placement",
+                "प्लेसमेंट",
+            ),
+            recurring_tokens=("placement", "placements", "प्लेसमेंट"),
             extensions=(),
         ),
         FamilyRule(
             family="fee_structure",
             url_tokens=("fee", "fees", "tuition", "fee-order"),
-            anchor_tokens=("fee structure", "tuition fee", "fee order", "fee notification"),
+            anchor_tokens=("fee structure", "tuition fee", "fee order", "fee notification", "शुल्क"),
             text_tokens=(
                 "tuition fee",
                 "fee structure",
@@ -224,6 +235,14 @@ DEFAULT_RULES = PlanRules(
                 "examination fee",
                 "caution deposit",
                 "fee shall be",
+                # Devanagari fee vocabulary. Bare "फीस" is deliberately absent:
+                # it would fire inside "फीसदी" (percent) in any Hindi table.
+                "शुल्क विवरण",
+                "वार्षिक शुल्क",
+                "ट्यूशन फीस",
+                "परीक्षा शुल्क",
+                "शुल्क संरचना",
+                "शुल्क",
             ),
             heading_tokens=(
                 "fee structure",
@@ -234,8 +253,11 @@ DEFAULT_RULES = PlanRules(
                 "fees payable",
                 "fee & other details",
                 "fee and other details",
+                "शुल्क विवरण",
+                "शुल्क संरचना",
+                "शुल्क",
             ),
-            recurring_tokens=("fee", "fees", "tuition fee", "hostel fee", "mess fee"),
+            recurring_tokens=("fee", "fees", "tuition fee", "hostel fee", "mess fee", "शुल्क"),
             extensions=(),
             # Observed 2026-11-17 (RUHS): "Guidelines … Fee for recognition of
             # Institution as Research Centre for Ph.D. Course" — an
@@ -274,7 +296,14 @@ DEFAULT_RULES = PlanRules(
         FamilyRule(
             family="seat_matrix",
             url_tokens=("seat", "seats", "matrix", "intake", "cutoff", "cut-off"),
-            anchor_tokens=("seat matrix", "sanctioned intake", "intake", "cutoff"),
+            anchor_tokens=(
+                "seat matrix",
+                "sanctioned intake",
+                "intake",
+                "cutoff",
+                "सीट मैट्रिक्स",
+                "प्रवेश क्षमता",
+            ),
             text_tokens=(
                 "seat matrix",
                 "sanctioned intake",
@@ -286,6 +315,11 @@ DEFAULT_RULES = PlanRules(
                 "distribution of seats",
                 "intake statement",
                 "intake position",
+                "सीट मैट्रिक्स",
+                "प्रवेश क्षमता",
+                "सीट संख्या",
+                "सीटें",
+                "स्वीकृत क्षमता",
             ),
             heading_tokens=(
                 "seat matrix",
@@ -293,8 +327,11 @@ DEFAULT_RULES = PlanRules(
                 "intake capacity",
                 "number of seats",
                 "seat distribution",
+                "सीट मैट्रिक्स",
+                "प्रवेश क्षमता",
+                "सीट संख्या",
             ),
-            recurring_tokens=("seat", "seats", "intake"),
+            recurring_tokens=("seat", "seats", "intake", "सीट", "सीटें"),
             extensions=(),
         ),
         FamilyRule(
@@ -324,6 +361,8 @@ DEFAULT_RULES = PlanRules(
                 "self study",
                 "self appraisal",
                 "annual quality assurance",
+                "वार्षिक रिपोर्ट",
+                "मान्यता प्राप्त",
             ),
             text_tokens=(
                 "naac",
@@ -341,6 +380,10 @@ DEFAULT_RULES = PlanRules(
                 "iqac",
                 "internal quality assurance",
                 "peer team",
+                "वार्षिक रिपोर्ट",
+                "मान्यता प्राप्त",
+                "एनएएसी",
+                "राष्ट्रीय मूल्यांकन एवं प्रत्यायन परिषद",
             ),
             heading_tokens=(
                 "annual report",
@@ -353,14 +396,32 @@ DEFAULT_RULES = PlanRules(
                 "self study report",
                 "annual quality assurance report",
                 "national institutional ranking framework",
+                "वार्षिक रिपोर्ट",
+                "एनएएसी",
             ),
-            recurring_tokens=("naac", "accreditation", "accredited", "aqar", "ssr", "nirf", "iqac"),
+            recurring_tokens=(
+                "naac",
+                "accreditation",
+                "accredited",
+                "aqar",
+                "ssr",
+                "nirf",
+                "iqac",
+                "एनएएसी",
+            ),
             extensions=(),
         ),
         FamilyRule(
             family="curriculum",
             url_tokens=("syllabus", "curriculum", "syllabi", "prospectus"),
-            anchor_tokens=("syllabus", "curriculum", "prospectus", "course structure"),
+            anchor_tokens=(
+                "syllabus",
+                "curriculum",
+                "prospectus",
+                "course structure",
+                "पाठ्यक्रम",
+                "सिलेबस",
+            ),
             text_tokens=(
                 "semester",
                 "course code",
@@ -373,9 +434,20 @@ DEFAULT_RULES = PlanRules(
                 "scheme of examination",
                 "programme outcomes",
                 "course objectives",
+                "पाठ्यक्रम",
+                "सिलेबस",
+                "पाठ्यचर्या",
+                "विषय सूची",
             ),
-            heading_tokens=("curriculum", "syllabus", "course structure", "scheme of examination"),
-            recurring_tokens=("semester", "curriculum", "syllabus"),
+            heading_tokens=(
+                "curriculum",
+                "syllabus",
+                "course structure",
+                "scheme of examination",
+                "पाठ्यक्रम",
+                "सिलेबस",
+            ),
+            recurring_tokens=("semester", "curriculum", "syllabus", "पाठ्यक्रम"),
             extensions=(),
         ),
         FamilyRule(
@@ -393,43 +465,36 @@ DEFAULT_RULES = PlanRules(
                 "admission-notification",
                 "exam-schedule",
             ),
-            anchor_tokens=("notification", "entrance", "exam", "schedule"),
-            text_tokens=("entrance test", "last date", "application form", "examination"),
+            anchor_tokens=("notification", "entrance", "exam", "schedule", "परीक्षा"),
+            text_tokens=(
+                "entrance test",
+                "last date",
+                "application form",
+                "examination",
+                "परीक्षा",
+                "प्रवेश परीक्षा",
+                "परीक्षा अधिसूचना",
+                "आवेदन पत्र",
+            ),
             heading_tokens=(
                 "examination notification",
                 "admission notification",
                 "entrance examination",
                 "registration notification",
+                "परीक्षा अधिसूचना",
+                "प्रवेश परीक्षा",
+                "परीक्षा",
             ),
-            recurring_tokens=(),
+            recurring_tokens=("परीक्षा",),
             extensions=(),
         ),
     ),
 )
 
 
-def normalise(value: str | None) -> str:
-    """Lowercase and collapse separators so ``Seat-Matrix`` matches ``seat matrix``."""
-    if not value:
-        return ""
-    return " ".join(value.lower().replace("_", " ").replace("-", " ").split())
-
-
 def extension_of(url: str) -> str:
     path = urlsplit(url).path.rsplit("/", 1)[-1]
     return path.rsplit(".", 1)[-1].lower() if "." in path else ""
-
-
-def _token_pattern(token: str) -> re.Pattern[str]:
-    """A token matches at a word start, never inside a longer word.
-
-    Tokens are plain lowercase words/phrases, but substring matching would let
-    ``placement`` fire inside ``replacement`` (a fellowship syllabus was planned
-    as a placement report on exactly that). The left boundary keeps stems
-    working (``fee`` matches ``fees``, ``semester`` matches ``semesters``) while
-    refusing a match that starts mid-word. The haystack is already normalised.
-    """
-    return re.compile(r"(?<![a-z0-9])" + re.escape(token))
 
 
 def _matches(tokens: tuple[str, ...], haystack: str) -> int:
@@ -441,7 +506,7 @@ def _matched_tokens(tokens: tuple[str, ...], haystack: str) -> set[str]:
     matched: set[str] = set()
     for token in tokens:
         key = normalise(token)
-        if key and _token_pattern(key).search(haystack):
+        if key and token_pattern(key).search(haystack):
             matched.add(key)
     return matched
 
@@ -463,7 +528,7 @@ def _recurring_tokens(tokens: tuple[str, ...], haystack: str, min_count: int) ->
     return {
         normalise(token)
         for token in tokens
-        if token and len(_token_pattern(normalise(token)).findall(haystack)) >= min_count
+        if token and len(token_pattern(token).findall(haystack)) >= min_count
     }
 
 

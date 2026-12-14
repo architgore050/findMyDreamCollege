@@ -14,7 +14,7 @@ from fmd.db.repositories import DocumentUpsert
 from fmd.er import Alias, EntityCandidate, ERConfig
 from fmd.extract.schemas import FAMILIES
 from fmd.plan import DocumentPlan, DocumentPlanner, detect_family
-from fmd.plan.rules import DEFAULT_RULES, PlanRules, SignalWeights, score_families
+from fmd.plan.rules import DEFAULT_RULES, PlanRules, SignalWeights, normalise, score_families
 
 FIXTURES = Path(__file__).parent / "fixtures" / "plan"
 NEUTRAL_URL = "https://example.ac.in/notice-2025"
@@ -255,6 +255,47 @@ def test_exam_registration_notification_still_classifies() -> None:
     family, _, _, _ = detect_family(url=NEUTRAL_URL, text_sample=text)
 
     assert family == "exam_notification"
+
+
+# --- Devanagari family vocabulary ---------------------------------------------
+# The corpus is India-wide and OCR recognises Devanagari; a Hindi syllabus,
+# seat matrix, fee table or exam notice must reach the same family as its
+# English counterpart.
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("बी.एससी. एमएलटी\nपाठ्यक्रम\nसिलेबस\n", "curriculum"),
+        ("एमएलटी प्रवेश\nसीट मैट्रिक्स\nप्रवेश क्षमता\n", "seat_matrix"),
+        ("एमएलटी\nशुल्क विवरण\nवार्षिक शुल्क\n", "fee_structure"),
+        ("एमएलटी\nपरीक्षा अधिसूचना\nप्रवेश परीक्षा\n", "exam_notification"),
+    ],
+)
+def test_devanagari_family_headings_detect(text: str, expected: str) -> None:
+    family, _, _, _ = detect_family(url=NEUTRAL_URL, text_sample=text)
+
+    assert family == expected
+
+
+def test_devanagari_token_needs_a_left_boundary() -> None:
+    # "प्रशुल्क" (pricing) carries the letters of "शुल्क" (fee) but is not the
+    # word: the boundary is Unicode-aware, not ASCII-only.
+    fee = next(
+        item
+        for item in score_families(url=NEUTRAL_URL, text_sample="प्रशुल्क निर्धारण समिति")
+        if item.family == "fee_structure"
+    )
+
+    assert fee.score == 0.0
+
+
+def test_normalise_joins_dotted_acronyms() -> None:
+    # "M.L.T." and "एम.एल.टी." are the same abbreviation as "MLT"/"एमएलटी";
+    # joining dots never turns a sentence boundary into a word.
+    assert normalise("B.Sc. (M.L.T.)") == "bsc. (mlt.)"
+    assert normalise("एम.एल.टी. पाठ्यक्रम") == "एमएलटी. पाठ्यक्रम"
+    assert normalise("Seat-Matrix") == "seat matrix"
 
 
 def test_fee_veto_cancels_every_text_derived_channel() -> None:

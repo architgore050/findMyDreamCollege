@@ -14,6 +14,8 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+import yaml
 from test_orchestrate_support import MemoryDocuments
 
 from fmd.db.repositories import DocumentUpsert
@@ -30,7 +32,13 @@ from fmd.plan import (
     navigation_verdict,
     relevance_verdict,
 )
-from fmd.plan.gates import NavigationThresholds, RelevanceRules
+from fmd.plan.gates import (
+    DEFAULT_MLT_TOKENS,
+    NavigationThresholds,
+    ProgrammeEvidence,
+    RelevanceRules,
+    mlt_programme_verdict,
+)
 
 FIXTURES = Path(__file__).parent / "fixtures" / "plan"
 ENTITY_NAME = "Demo Institute of Health Sciences"
@@ -474,3 +482,78 @@ def test_relevance_window_is_configurable_and_bounds_the_read() -> None:
 
 def test_default_rules_keep_the_two_signal_floor() -> None:
     assert DEFAULT_RULES.weights.min_independent_signals == 2
+
+
+# ------------------------------------------------- Devanagari + dotted vocabulary
+# Measured on the fresh53 corpus: the relevance gate accepted "B.Sc. MLT" and
+# "DMLT" but silently rejected every Devanagari form, though T2 OCR recognises
+# Devanagari. A Hindi syllabus/seat matrix is the same evidence as its English
+# counterpart.
+
+DEVANAGARI_MLT_FORMS = (
+    "मेडिकल लेबोरेटरी टेक्नोलॉजी",
+    "एम.एल.टी.",
+    "बी.एससी. एमएलटी",
+    "डीएमएलटी",
+    "मेडिकल लैब टेक्नोलॉजी",
+    "पैरामेडिकल",
+    "मेडिकल लेबोरेटरी साइंस",
+)
+
+
+@pytest.mark.parametrize("form", DEVANAGARI_MLT_FORMS)
+def test_devanagari_mlt_forms_are_relevant(form: str) -> None:
+    verdict = relevance_verdict(form)
+
+    assert verdict.relevant is True, form
+    assert verdict.hits
+
+
+@pytest.mark.parametrize("form", ["M.L.T.", "B.Sc. (M.L.T.)", "Lab Technology"])
+def test_dotted_acronyms_and_bare_lab_technology_match(form: str) -> None:
+    assert relevance_verdict(form).relevant is True
+
+
+#: A Hindi administrative document: real words, no MLT signal. It deliberately
+#: contains "स्नातक" (graduate) and "परीक्षा" (examination): neither is relevance
+#: vocabulary, because either alone would match almost every Hindi document.
+HINDI_LEAVE_POLICY = """\
+कर्मचारी अवकाश नीति
+सभी स्थायी कर्मचारियों को वर्ष में तीस दिन का अवकाश मिलेगा।
+स्नातक स्तर के पदों पर नियुक्ति हेतु आवेदन पत्र कार्यालय में जमा करें।
+अवकाश की स्वीकृति विभागाध्यक्ष द्वारा दी जाएगी।
+"""
+
+
+def test_hindi_non_mlt_document_is_not_relevant() -> None:
+    verdict = relevance_verdict(HINDI_LEAVE_POLICY)
+
+    assert verdict.relevant is False
+    assert verdict.hits == ()
+
+
+def test_devanagari_mlt_document_passes_the_relevance_gate() -> None:
+    plan = _relevance_planner(enabled=True).plan(
+        _document(),
+        family_hint="curriculum",
+        entity_id_hint=1,
+        text_sample="बी.एससी. एमएलटी\nपाठ्यक्रम विवरण\n",
+        phase="b",
+    )
+
+    assert plan.state == "linked"
+    assert plan.signals["relevance_hits"] >= 1
+
+
+def test_devanagari_programme_name_is_programme_evidence() -> None:
+    verdict = mlt_programme_verdict(ProgrammeEvidence(programme_names=("बी.एससी. एमएलटी",)))
+
+    assert verdict.has_mlt is True
+    assert "name:एमएलटी" in verdict.hits
+
+
+def test_committed_plan_config_lists_the_default_vocabulary(config_dir: Path) -> None:
+    """config/plan.yaml is the registry copy of DEFAULT_MLT_TOKENS: no drift."""
+    plan = yaml.safe_load((config_dir / "plan.yaml").read_text(encoding="utf-8"))
+
+    assert tuple(plan["phase_b"]["relevance"]["tokens"]) == DEFAULT_MLT_TOKENS

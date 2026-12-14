@@ -30,7 +30,7 @@
 # `min_independent_signals` distinct matched tokens: one keyword is a
 # coincidence, the same word through two channels is still one signal.
 
-version: "4"
+version: "5"
 
 phase_a:
   # Minimum winning score for a family to be accepted from URL/anchor alone.
@@ -84,6 +84,53 @@ phase_b:
     enabled: true
     min_hits: 1
     sample_chars: 20000
+    # The vocabulary is data, not code: English and Devanagari (Hindi) MLT /
+    # paramedical / laboratory terms. Dotted abbreviations (M.L.T., एम.एल.टी.)
+    # are joined before matching (fmd.plan.vocabulary), so only undotted forms
+    # are listed. This list mirrors fmd.plan.gates.DEFAULT_MLT_TOKENS exactly;
+    # test_plan_gates.py fails if the two drift.
+    tokens:
+      - "medical laboratory"
+      - "medical lab"
+      - "laboratory technology"
+      - "laboratory science"
+      - "laboratory technician"
+      - "medical technology"
+      - "clinical laboratory"
+      - "lab technology"
+      - "lab technician"
+      - "paramedical"
+      - "allied health"
+      - "mlt"
+      - "bmlt"
+      - "dmlt"
+      - "mls"
+      - "pathology"
+      - "microbiology"
+      - "haematology"
+      - "hematology"
+      - "histopathology"
+      - "biochemistry"
+      - "blood bank"
+      - "transfusion medicine"
+      - "मेडिकल लेबोरेटरी टेक्नोलॉजी"
+      - "मेडिकल लैब टेक्नोलॉजी"
+      - "लेबोरेटरी टेक्नोलॉजी"
+      - "लेबोरेटरी साइंस"
+      - "मेडिकल टेक्नोलॉजी"
+      - "क्लिनिकल लेबोरेटरी"
+      - "मेडिकल लेबोरेटरी"
+      - "मेडिकल लैब"
+      - "लेब टेक्नीशियन"
+      - "पैरामेडिकल"
+      - "एमएलटी"
+      - "बीएमएलटी"
+      - "डीएमएलटी"
+      - "पैथोलॉजी"
+      - "माइक्रोबायोलॉजी"
+      - "हीमेटोलॉजी"
+      - "बायोकेमिस्ट्री"
+      - "ब्लड बैंक"
   # Institution-level programme gate: a document from an institution with no
   # MLT programme evidence (no MLT name or programme row, no live seat-matrix
   # claim, and no MLT programme printed in the document itself) is not planned
