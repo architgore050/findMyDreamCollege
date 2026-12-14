@@ -514,6 +514,19 @@ def test_dotted_acronyms_and_bare_lab_technology_match(form: str) -> None:
     assert relevance_verdict(form).relevant is True
 
 
+@pytest.mark.parametrize("form", ["B.MLS", "BMLS"])
+def test_bmls_acronym_is_relevant(form: str) -> None:
+    """``B.MLS`` normalises to ``bmls``; the left boundary keeps ``mls`` from firing inside it."""
+    verdict = relevance_verdict(form)
+
+    assert verdict.relevant is True, form
+    assert "bmls" in verdict.hits
+
+
+def test_bmls_vocabulary_does_not_make_an_unrelated_document_relevant() -> None:
+    assert relevance_verdict(ARTHROPLASTY).relevant is False
+
+
 #: A Hindi administrative document: real words, no MLT signal. It deliberately
 #: contains "स्नातक" (graduate) and "परीक्षा" (examination): neither is relevance
 #: vocabulary, because either alone would match almost every Hindi document.
