@@ -2557,6 +2557,55 @@ class InstitutionDomainsRepo:
             ).fetchall()
         return [_institution_domain(row) for row in rows]
 
+    def list_for_cycle(self, limit: int) -> list[InstitutionDomainRecord]:
+        """Queued domains for one crawl cycle, in admission order.
+
+        Highest priority first (the ingest targeting already ranks the domains
+        that most plausibly run our programme), then the least recently
+        admitted: a domain whose walk was only partially advanced goes behind
+        the ones that never had a turn, so a long site cannot monopolise every
+        cycle and the whole queued set advances. ``last_queued_at`` is refreshed
+        when a domain is admitted/promoted, never by the mere read.
+        """
+        if limit <= 0:
+            return []
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM institution_domains WHERE state = 'queued' "
+                "ORDER BY priority DESC, last_queued_at ASC NULLS FIRST, domain LIMIT %s",
+                (limit,),
+            ).fetchall()
+        return [_institution_domain(row) for row in rows]
+
+    def promote(self, limit: int, *, reason: str | None = None) -> list[str]:
+        """Move up to ``limit`` pending domains into the crawl queue.
+
+        The backlog is processed over several cycles instead of being frozen:
+        the highest-priority pending domains become ``queued`` (refreshing
+        ``last_queued_at`` so they join the admission order). Bounded by the
+        caller's registry-driven batch size; returns the promoted domains.
+        """
+        if limit <= 0:
+            return []
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                """
+                UPDATE institution_domains
+                SET state = 'queued',
+                    last_queued_at = now(),
+                    reason = COALESCE(%s, reason)
+                WHERE domain IN (
+                    SELECT domain FROM institution_domains
+                    WHERE state = 'pending'
+                    ORDER BY priority DESC, domain
+                    LIMIT %s
+                )
+                RETURNING domain
+                """,
+                (reason, limit),
+            ).fetchall()
+        return [str(row["domain"]) for row in rows]
+
     def has_pending(self) -> bool:
         """True when the queue still holds a domain a crawl could take.
 
@@ -2565,6 +2614,14 @@ class InstitutionDomainsRepo:
         and ``skipped`` are terminal for this queue (a planned domain comes
         back only through the recrawl policy, which the drain criterion does
         not wait out).
+
+        ``pending`` is included on purpose: every crawl cycle promotes a
+        bounded batch of it into ``queued`` and then consumes that batch, so
+        the ``--until-drained`` loop is waiting on a backlog that actually
+        moves, not spinning on rows no stage reads. An operator who wants a
+        shorter run bounds it with ``--max-cycles``; the remaining backlog is
+        then reported in the drain stop record instead of being pretended
+        drained.
         """
         with self.db.connection() as conn:
             row = conn.execute(

@@ -75,6 +75,8 @@ class _Target:
     institution_type: str | None
     priority: int
     has_programme: bool = False
+    #: Institution name + aliases, for registry-declared name weights.
+    names: tuple[str, ...] = ()
 
 
 class InventoryStage:
@@ -937,6 +939,7 @@ class InventoryStage:
         # whole point of discovery: crawl them before the rest of the universe.
         programme_entities = self._programme_entity_ids()
         seat_matrix_entities = self._seat_matrix_entity_ids(weights)
+        alias_names = self._alias_names_by_entity()
         targets: list[_Target] = []
         for row in candidates:
             entity = None
@@ -944,6 +947,12 @@ class InventoryStage:
                 getter = getattr(self.entities, "get", None)
                 entity = getter(row.entity_id) if getter is not None else None
             entity_id = getattr(row, "entity_id", None)
+            names: list[str] = []
+            canonical = getattr(entity, "canonical_name", None)
+            if canonical:
+                names.append(str(canonical))
+            if entity_id is not None:
+                names.extend(alias_names.get(int(entity_id), ()))
             targets.append(
                 _Target(
                     domain=row.domain,
@@ -958,9 +967,23 @@ class InventoryStage:
                             or int(entity_id) in seat_matrix_entities
                         )
                     ),
+                    names=tuple(names),
                 )
             )
         return select_targets(targets, weights=weights, naac_domains=naac)
+
+    def _alias_names_by_entity(self) -> dict[int, list[str]]:
+        """Alias text grouped by entity, for registry-declared name weights."""
+        lister = getattr(self.aliases, "list_all", None)
+        if lister is None:
+            return {}
+        grouped: dict[int, list[str]] = {}
+        for alias in lister():
+            entity_id = getattr(alias, "entity_id", None)
+            name = getattr(alias, "alias", None)
+            if entity_id is not None and name:
+                grouped.setdefault(int(entity_id), []).append(str(name))
+        return grouped
 
     def _programme_entity_ids(self) -> set[int]:
         """Institution ids with a materialised in-scope programme."""

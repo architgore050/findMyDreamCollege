@@ -486,3 +486,29 @@ looked exactly like a drained run.
 |---|---|---|---|
 | D30.1 | `--until-drained` counts pending gap-fill requests as pending work | A request is real work the extract drain can do now and it is invisible to every other queue; without it a chain with nothing new stops and leaves the request pending forever | `GapfillRequestsRepo.has_pending`, `fmd.orchestrate.pipeline.PendingWork.gapfill_requests`, `probe_pending_work` |
 | D30.2 | A `--max-cycles` stop with pending work warns and records `manifest.json:drain`; rc keeps the last cycle's exit code | The cap is an operator-set bound, not a stage failure, so it must not turn a successful run non-zero; but it must never look like a drained run | `fmd.cli._cmd_pipeline_run`, `fmd.orchestrate.pipeline.record_drain_stop` |
+
+## 21. Institution-domain queue throughput (2026-12-14)
+
+The drained e2e run (`--until-drained --max-cycles 6`, fresh DB) ended with
+`institution_domains` pending: 200 queued and 1002 pending, only 4 ever marked
+planned, while the crawl frontier itself was fully drained. The queue handed
+the adapter every queued domain, but the max-min fair share over ~30 sources
+let the institution stream pull only a handful of refs per cycle; no domain
+finished, nothing rotated, and no pending domain was promoted after the first
+ingest. Six cycles therefore advanced almost nothing and the drain loop spun on
+a backlog no stage consumed.
+
+| ID | Decision | Why | Where |
+|---|---|---|---|
+| D31.1 | One crawl cycle admits at most `params.domains_per_cycle` queued domains, ordered by priority then least recently admitted | The adapter already applies the same bound to one `fetch()` call; admitting the whole backlog hid which domains were actually worked. Refreshing `last_queued_at` on admission rotates partial walks behind domains that never had a turn, so a long site cannot monopolise every cycle | `InstitutionDomainsRepo.list_for_cycle`, `Orchestrator._queued_domains` |
+| D31.2 | `pending -> queued` promotion is a bounded batch (`promote(domains_per_cycle)`) whenever the queued set is shorter than the batch | The backlog is processed over cycles instead of being frozen behind the same rows; standalone `fmd crawl` advances it too, not only the ingest stage | `InstitutionDomainsRepo.promote`, `Orchestrator._queued_domains` |
+| D31.3 | Every admitted domain gets an outcome: `planned` (walk finished), `queued` (partial but resumable, rotated), `skipped` (zero pages read, failed), or untouched/deferred (adapter never reached it) | "Handed to the adapter" was being conflated with "crawled": a domain could sit at the queue head forever. The outcome is read from the durable cursor the checkpoint writes, not guessed from ref counts | `Crawler.cycle_attempts`, `Orchestrator._mark_domain_outcomes` |
+| D31.4 | The institution queue stream is pumped first with the whole remaining `--limit` as its quota; the discovery sources then split what it did not use | The 1-ref floor per source reserved ~1/30 of a bounded budget for the richest source. The adapter's own caps (`pages_per_cycle`, `domains_per_cycle`, per-domain caps) still bound the call, and robots/rate limits are untouched | `Crawler._consume_streams` |
+| D31.5 | `--until-drained` keeps draining while any queue has work; with promotion the institution backlog is real work, not a spin. A `--max-cycles` stop reports what remains (already recorded in `manifest.json:drain`) | Chosen semantics: the loop runs until the backlog is done or the operator's cap; it never silently treats a full queue as drained | `InstitutionDomainsRepo.has_pending`, `fmd.orchestrate.pipeline.PendingWork` |
+| D31.6 | Name/alias weights in targeting are registry data: `targeting.name_weights` maps a regex to a bonus, and a health/medical/paramedical name or alias moves its domain ahead | The population that can actually run an MLT programme is health-sciences colleges; this is evidence from ingest records already in the DB, never user data | `fmd/ingest/targeting.py:TargetWeights.name_weights`, `config/sources.yaml:institution_sites.params.targeting.name_weights` |
+
+Residual risk: `skipped` is terminal for this queue (no recheck stamp), so a
+domain that failed transiently with zero pages needs an operator or a future
+recrawl policy to return. A drain over the whole backlog is long by design;
+`--max-cycles` remains the operator bound and the manifest names the remaining
+queues.

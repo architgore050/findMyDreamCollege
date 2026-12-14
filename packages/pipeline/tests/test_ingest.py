@@ -262,13 +262,20 @@ def test_domain_from_website(value, expected) -> None:
 
 class _Target:
     def __init__(
-        self, domain, priority=0, institution_type=None, seed_url=None, has_programme=False
+        self,
+        domain,
+        priority=0,
+        institution_type=None,
+        seed_url=None,
+        has_programme=False,
+        names=(),
     ):
         self.domain = domain
         self.seed_url = seed_url or f"https://{domain}/"
         self.priority = priority
         self.institution_type = institution_type
         self.has_programme = has_programme
+        self.names = tuple(names)
 
 
 def test_targeting_prefers_type_and_known_website_then_caps() -> None:
@@ -496,6 +503,34 @@ class FakeClaims:
     def entity_ids_for_predicates(self, predicates) -> list[int]:
         assert tuple(predicates) == ("seats.intake",)
         return list(self.entity_ids)
+
+
+def test_targeting_weights_health_institution_names() -> None:
+    """Registry-declared name weights put health institutions first."""
+    weights = TargetWeights.from_params(
+        {
+            "targeting": {
+                "max_domains_per_run": 2,
+                "name_weights": {r"(?i)\b(medical|health)\b": 30},
+            }
+        }
+    )
+    rows = [
+        _Target("generic.example.ac.in", names=("Alpha University",)),
+        _Target("medical.example.ac.in", names=("Alpha Medical College",)),
+    ]
+
+    chosen = select_targets(rows, weights=weights)
+
+    assert [row.domain for row in chosen] == [
+        "medical.example.ac.in",
+        "generic.example.ac.in",
+    ]
+    score = priority_for(names=["Alpha Health Sciences University"], weights=weights)
+    assert score.priority == 30
+    assert score.reasons == (r"name:(?i)\b(medical|health)\b+30",)
+    # A name that does not match earns nothing.
+    assert priority_for(names=["Alpha University"], weights=weights).priority == 0
 
 
 def test_targeting_prefers_institutions_that_run_a_programme() -> None:
