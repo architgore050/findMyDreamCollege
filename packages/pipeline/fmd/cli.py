@@ -3407,7 +3407,8 @@ def _cmd_pipeline_run(args: argparse.Namespace, cli_argv: list[str] | None) -> i
         print(
             f"pipeline: queue not drained after cycle {cycle} "
             f"(extractable={pending.extractable} frontier={pending.frontier} "
-            f"institution_domains={pending.institution_domains}); "
+            f"institution_domains={pending.institution_domains} "
+            f"enumeration={pending.enumeration}); "
             f"starting cycle {cycle + 1}",
             file=sys.stderr,
             flush=True,

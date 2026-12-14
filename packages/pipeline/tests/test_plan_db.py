@@ -131,6 +131,7 @@ def test_0003_applies_over_0001_and_0002_and_is_idempotent(schema_database, tmp_
         "0020_gapfill_requests",
         "0021_gapfill_pipeline_stage",
         "0022_gapfill_request_attempts",
+        "0023_crawl_enumeration",
     ]
     assert run_migrations(schema_database) == []
     assert applied_migrations(schema_database) == {

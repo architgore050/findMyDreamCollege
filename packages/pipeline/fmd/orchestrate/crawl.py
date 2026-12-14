@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 import logging
 import math
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -27,6 +27,7 @@ from typing import Any
 
 from fmd.adapters.links import filter_stale_refs, registry_reject_patterns
 from fmd.db.repositories import (
+    CrawlEnumerationUpsert,
     DocumentRecord,
     DocumentsRepo,
     DocumentUpsert,
@@ -35,7 +36,6 @@ from fmd.db.repositories import (
     SnapshotRecord,
     SnapshotsRepo,
 )
-from fmd.discover.base import dedupe_refs
 from fmd.fetch.dedupe import (
     DEFAULT_SIMHASH_THRESHOLD,
     DedupeSettings,
@@ -57,10 +57,12 @@ from fmd.frontier.queue import Frontier
 from fmd.net.policy import (
     TIMEOUT_FAULT_KINDS,
     NetworkUnavailable,
+    canonical_url,
     error_fault_kind,
     get_fetch_policy,
 )
 from fmd.orchestrate.adapters import call_fetch
+from fmd.orchestrate.enumeration import EnumerationStore
 from fmd.orchestrate.ledger import RunSummary
 from fmd.plan import persist_plan
 from fmd.plan.duplicates import duplicate_reason
@@ -184,6 +186,31 @@ def allocate_source_budget(
     return allocation
 
 
+@dataclass
+class _SourceStream:
+    """One source's live ref stream while planning.
+
+    ``touched_domains`` is the non-resumable attribution (a domain counts when
+    one of its refs was enqueued); ``completed_domains`` is the durable one (a
+    domain counts only when its cursor walk finished, so a partial walk is never
+    marked planned).
+    """
+
+    source: Any
+    outcome: dict[str, Any]
+    iterator: Iterator[Any]
+    resumable: bool
+    discovered: list[str]
+    seen: set[str] = field(default_factory=set)
+    touched_domains: list[str] = field(default_factory=list)
+    completed_domains: list[str] = field(default_factory=list)
+    exhausted: bool = False
+
+    @property
+    def source_id(self) -> str:
+        return str(getattr(self.source, "id", ""))
+
+
 def _hostname(url: str) -> str:
     from urllib.parse import urlsplit
 
@@ -271,6 +298,16 @@ def _ref_belongs_to_domain(url: str, seed: str) -> bool:
     return host == seed_host or host.endswith("." + seed_host)
 
 
+def canonical_seed(url: str) -> str:
+    """The seed key an adapter walks under (same canonical form it derives).
+
+    ``InstitutionSiteAdapter._seeds`` canonicalises host case/trailing dot and
+    upgrades http to https per registry; cursor keys and institution-domain
+    attribution must use the same form or a resume silently misses.
+    """
+    return canonical_url(str(url), prefer_https=get_fetch_policy().canonicalise_https)
+
+
 def _header(result: FetchResult, name: str) -> str | None:
     value = result.headers.get(name)
     return str(value) if value else None
@@ -304,6 +341,7 @@ class Crawler:
         url_reject_patterns: Iterable[str] | None = None,
         revive_max_per_run: int | None = None,
         saturation_threshold: float | None = None,
+        enumeration: EnumerationStore | None = None,
     ) -> None:
         self.frontier = frontier
         self.fetcher = fetcher
@@ -320,6 +358,10 @@ class Crawler:
         # None ⇒ the registry's web_politeness.fetch values (config-driven).
         self.revive_max_per_run = revive_max_per_run
         self.saturation_threshold = saturation_threshold
+        # Durable enumeration cursors (migration 0023). None keeps the crawl
+        # non-resumable (dry runs, direct unit use); the orchestrator always
+        # supplies Postgres or an in-memory store.
+        self.enumeration = enumeration
         # sha256 -> (url, document_id); identities are scoped per source so a
         # mirrored listing on another host cannot suppress a real page.
         self._seen_sha: dict[str, tuple[str, int]] = {}
@@ -382,11 +424,11 @@ class Crawler:
         if limit is not None and limit <= 0:
             self._note_saturation(summary)
             return
-        # One entry per source that was planned: (source, outcome, offered refs,
-        # refs already enqueued without a budget). The budget is allocated only
-        # after every source has offered its refs, so a bulk source cannot eat
-        # the whole --limit before the others are even asked.
-        planned: list[tuple[Any, dict[str, Any], list[Any], list[Any]]] = []
+        hints = entity_hints or {}
+        # One live stream per source. Nothing is materialised: refs are pulled
+        # from each adapter and enqueued as they arrive, so a timeout or kill
+        # leaves everything already discovered in the frontier.
+        streams: list[_SourceStream] = []
         network_abort: NetworkUnavailable | None = None
         for source in sources:
             source_id = str(getattr(source, "id", ""))
@@ -403,10 +445,22 @@ class Crawler:
                 discovered = list((domains or {}).get(source_id) or ())
                 # Discovered domains are appended after registry seeds; both are
                 # bounded by the adapter's own page budget.
-                refs = call_fetch(
+                targets = [*seeds, *discovered]
+                resume = {} if dry_run else self._enumeration_resume(source_id, targets)
+                if resume:
+                    logger.info("enumeration resumed: source=%s domains=%d", source_id, len(resume))
+                completed: list[str] = []
+                checkpoint = (
+                    None
+                    if dry_run or self.enumeration is None
+                    else self._enumeration_checkpoint(source_id, completed)
+                )
+                stream = call_fetch(
                     adapter,
-                    domains=[*seeds, *discovered],
+                    domains=targets,
                     progress_sink=self.progress_sink,
+                    resume=resume,
+                    checkpoint=checkpoint,
                 )
             except NetworkUnavailable as exc:
                 # The outage budget is spent: stop asking the remaining
@@ -422,90 +476,268 @@ class Crawler:
                 summary.fail("crawl.plan", str(reason), source_id=outcome["source_id"])
                 logger.warning("source %s failed to plan: %s", outcome["source_id"], detail)
                 continue
+            streams.append(
+                _SourceStream(
+                    source=source,
+                    outcome=outcome,
+                    iterator=stream.iterator,
+                    resumable=stream.resumable and checkpoint is not None,
+                    discovered=discovered,
+                    completed_domains=completed,
+                )
+            )
 
-            unique = dedupe_refs(list(refs))
-            # Registry-driven stale/placeholder gate: dead anchors do not
-            # consume a ref slot, a fetch, or a frontier row (invariant 7).
-            unique, stale = filter_stale_refs(unique, self._url_reject_patterns())
-            if stale:
-                summary.bump("stale_skipped", len(stale))
-            unique = self._with_family_hints(unique)
-            unique = self._with_entity_hints(unique, entity_hints or {})
-            if dry_run:
-                # Nothing is written, so there is no frontier state to consult:
-                # the dry run shows what the adapter offered, bounded by the
-                # same fair-share allocation the real run uses.
-                planned.append((source, outcome, unique, []))
-                continue
+        try:
+            self._consume_streams(
+                streams,
+                summary,
+                hints=hints,
+                limit=limit,
+                dry_run=dry_run,
+                min_share=min_share,
+            )
+        except NetworkUnavailable as exc:
+            network_abort = exc
 
-            # --limit N means N refs that will actually be attempted. A terminal
-            # row (done, 404-expired, or failed in its recheck cooldown) is a
-            # no-op re-crawl: it stays visible in the counts, but it must not
-            # consume the budget or every later source is never planned.
-            fresh_refs: list[Any] = []
-            terminal_refs: list[Any] = []
-            for ref in unique:
-                existing = self.frontier.repo.get(ref.url)
-                state = getattr(existing, "state", None) if existing is not None else None
-                if state in {"done", "failed"}:
-                    summary.bump("already_done" if state == "done" else "already_failed")
-                    terminal_refs.append(ref)
-                else:
-                    fresh_refs.append(ref)
-            outcome["already_terminal"] = len(terminal_refs)
-            enqueued_refs: list[Any] = []
-            # The terminal upsert is still idempotent (state and future recheck
-            # stamp survive re-discovery) but buys no budget.
-            for ref in terminal_refs:
-                self.frontier.repo.enqueue(frontier_upsert(ref, source_id=source_id))
-                enqueued_refs.append(ref)
-                outcome["enqueued"] += 1
-                summary.bump("enqueued")
-            planned.append((source, outcome, fresh_refs, enqueued_refs))
-
-        shares = allocate_source_budget(
-            [len(fresh) for _source, _outcome, fresh, _enqueued in planned],
-            limit,
-            min_share=min_share,
-        )
-        for (source, outcome, fresh_refs, enqueued_refs), share in zip(
-            planned, shares, strict=True
-        ):
-            source_id = str(getattr(source, "id", ""))
-            discovered = list((domains or {}).get(source_id) or ())
-            chosen = fresh_refs[:share]
-            outcome["planned"] = len(chosen)
-            summary.bump("planned", len(chosen))
-            for ref in chosen:
-                if not dry_run:
-                    self.frontier.repo.enqueue(frontier_upsert(ref, source_id=source_id))
-                    outcome["enqueued"] += 1
-                    summary.bump("enqueued")
-                else:
-                    summary.planned_urls.append(ref.url)
-                enqueued_refs.append(ref)
-                self._emit_progress(summary, event="planned")
-            if dry_run:
-                summary.sources.append(outcome)
-                continue
-            # Only domains that actually produced an enqueued ref are reported.
-            # A domain whose refs were truncated by the budget must stay queued
-            # for the next run, not be silently marked planned.
-            if discovered:
-                outcome["domains"] = [
-                    domain
-                    for domain in discovered
-                    if any(
-                        _ref_belongs_to_domain(str(getattr(ref, "url", "")), domain)
-                        for ref in enqueued_refs
-                    )
-                ]
-            summary.sources.append(outcome)
+        for stream in streams:
+            if not dry_run:
+                # Durable streams report only domains whose walk completed (a
+                # partial walk must stay queued); legacy ones keep the historical
+                # "a domain counts when one of its refs was enqueued" rule.
+                stream.outcome["domains"] = (
+                    list(stream.completed_domains)
+                    if stream.resumable
+                    else list(stream.touched_domains)
+                )
+            stream.outcome["exhausted"] = stream.exhausted
+            summary.sources.append(stream.outcome)
         if network_abort is not None:
             # Refs offered before the outage are already enqueued; the stage
             # still records the abort and exits non-zero.
             raise network_abort
         self._note_saturation(summary)
+
+    def _consume_streams(
+        self,
+        streams: list[_SourceStream],
+        summary: RunSummary,
+        *,
+        hints: dict[str, int],
+        limit: int | None,
+        dry_run: bool,
+        min_share: int,
+    ) -> None:
+        """Feed source streams into the frontier under the max-min fair budget.
+
+        Before streaming, the limit was allocated after every adapter had
+        offered all its refs (:func:`allocate_source_budget`). A stream cannot
+        know its offer up front, so the same allocation is computed online:
+        every source first gets the configured floor, then the remaining budget
+        is water-filled in rounds, one equal share per still-active source. A
+        source that exhausts its stream releases its unspent share to the others
+        in the next round, so the final per-source counts equal the max-min fair
+        allocation over the offers that were eventually made - exactly what the
+        existing ``allocate_source_budget`` tests pin. The only difference is
+        *when* refs are written: each is enqueued as it is pulled, so a kill
+        persists what was already offered instead of losing the whole source.
+        """
+        active = [stream for stream in streams if not stream.exhausted]
+        if limit is None:
+            # Unbounded run: pull every stream dry. The adapter's own per-cycle
+            # caps still bound a long enumeration, and its cursor resumes it.
+            for stream in active:
+                self._pump(stream, None, summary=summary, hints=hints, dry_run=dry_run)
+            return
+        remaining = limit
+        floor = max(1, int(min_share))
+        # Floor pass, in source order: every source with work gets a chance
+        # before a bulk source may take more.
+        for stream in list(active):
+            if remaining <= 0:
+                break
+            remaining -= self._pump(
+                stream, min(floor, remaining), summary=summary, hints=hints, dry_run=dry_run
+            )
+            if stream.exhausted:
+                active.remove(stream)
+        while remaining > 0 and active:
+            share = remaining // len(active)
+            if share == 0:
+                # Fewer refs left than sources: grant one each, in source order.
+                for stream in list(active)[:remaining]:
+                    remaining -= self._pump(
+                        stream, 1, summary=summary, hints=hints, dry_run=dry_run
+                    )
+                    if stream.exhausted:
+                        active.remove(stream)
+                break
+            progressed = False
+            for stream in list(active):
+                used = self._pump(stream, share, summary=summary, hints=hints, dry_run=dry_run)
+                remaining -= used
+                progressed = progressed or used > 0
+                if stream.exhausted:
+                    active.remove(stream)
+            if not progressed:
+                break
+
+    def _pump(
+        self,
+        stream: _SourceStream,
+        quota: int | None,
+        *,
+        summary: RunSummary,
+        hints: dict[str, int],
+        dry_run: bool,
+    ) -> int:
+        """Pull up to ``quota`` budgeted refs (None = until exhausted).
+
+        Terminal frontier rows and stale URLs do not consume the quota: they
+        are visible in the counts but are no-op re-crawls, exactly as before.
+        """
+        used = 0
+        while quota is None or used < quota:
+            try:
+                ref = next(stream.iterator)
+            except StopIteration:
+                stream.exhausted = True
+                break
+            except NetworkUnavailable:
+                raise
+            except Exception as exc:  # one bad source never aborts the run
+                self._stream_error(stream, exc, summary)
+                break
+            if self._accept_ref(stream, ref, summary=summary, hints=hints, dry_run=dry_run):
+                used += 1
+        return used
+
+    def _stream_error(self, stream: _SourceStream, exc: Exception, summary: RunSummary) -> None:
+        reason = getattr(exc, "reason", None) or type(exc).__name__
+        detail = str(exc)
+        stream.outcome.update({"status": "error", "reason": reason, "detail": detail})
+        stream.exhausted = True
+        summary.fail("crawl.plan", str(reason), source_id=stream.source_id)
+        logger.warning("source %s failed to plan: %s", stream.source_id, detail)
+
+    def _accept_ref(
+        self,
+        stream: _SourceStream,
+        ref: Any,
+        *,
+        summary: RunSummary,
+        hints: dict[str, int],
+        dry_run: bool,
+    ) -> bool:
+        """Filter, hint, and enqueue one pulled ref; True when it used budget."""
+        url = str(getattr(ref, "url", "") or "").strip()
+        if not url or url in stream.seen:
+            return False
+        stream.seen.add(url)
+        # Registry-driven stale/placeholder gate: dead anchors do not consume a
+        # ref slot, a fetch, or a frontier row (invariant 7).
+        unique, stale = filter_stale_refs([ref], self._url_reject_patterns())
+        if stale:
+            summary.bump("stale_skipped", len(stale))
+        if not unique:
+            return False
+        ref = self._with_entity_hints(self._with_family_hints(unique), hints)[0]
+        if dry_run:
+            summary.bump("planned")
+            summary.planned_urls.append(ref.url)
+            self._emit_progress(summary, event="planned")
+            return True
+
+        existing = self.frontier.repo.get(ref.url)
+        state = getattr(existing, "state", None) if existing is not None else None
+        terminal = state in {"done", "failed"}
+        if terminal:
+            summary.bump("already_done" if state == "done" else "already_failed")
+            stream.outcome["already_terminal"] = stream.outcome.get("already_terminal", 0) + 1
+        # The terminal upsert is still idempotent (state and future recheck stamp
+        # survive re-discovery) but buys no budget.
+        self.frontier.repo.enqueue(frontier_upsert(ref, source_id=stream.source_id))
+        stream.outcome["enqueued"] += 1
+        summary.bump("enqueued")
+        if terminal:
+            self._note_domain_ref(stream, ref)
+            return False
+        stream.outcome["planned"] += 1
+        summary.bump("planned")
+        self._emit_progress(summary, event="planned")
+        self._note_domain_ref(stream, ref)
+        return True
+
+    def _note_domain_ref(self, stream: _SourceStream, ref: Any) -> None:
+        """Attribute an enqueued ref to the discovered domains it belongs to.
+
+        Only used for adapters without a durable cursor; a resumable source is
+        attributed by completed walk instead, so a truncated source is never
+        marked planned.
+        """
+        if stream.resumable:
+            return
+        for domain in stream.discovered:
+            if domain in stream.touched_domains:
+                continue
+            if _ref_belongs_to_domain(str(getattr(ref, "url", "")), domain):
+                stream.touched_domains.append(domain)
+
+    def _enumeration_resume(
+        self, source_id: str, seeds: Iterable[str]
+    ) -> dict[str, dict[str, Any]]:
+        """Saved cursors for seeds whose walk is incomplete (done rows restart).
+
+        A done cursor is not resumed: it belongs to a finished sweep, and the
+        domain may be queued again later by the recrawl policy, which must start
+        a fresh walk instead of skipping it.
+        """
+        if self.enumeration is None:
+            return {}
+        resume: dict[str, dict[str, Any]] = {}
+        for seed in seeds:
+            key = canonical_seed(seed)
+            row = self.enumeration.get(source_id, key)
+            if row is None or getattr(row, "state", None) == "done":
+                continue
+            cursor = getattr(row, "cursor", None)
+            if isinstance(cursor, dict) and cursor:
+                resume[key] = dict(cursor)
+        return resume
+
+    def _enumeration_checkpoint(
+        self, source_id: str, completed: list[str]
+    ) -> Callable[[str, dict[str, Any]], None]:
+        """Persist one seed's BFS state; remember the seeds that finished.
+
+        Idempotent by construction: the cursor row is an upsert keyed by
+        ``(source_id, seed_url)`` and ``completed`` is a per-run list, so a
+        re-walk after a kill cannot duplicate either.
+        """
+
+        def save(seed: str, state: dict[str, Any]) -> None:
+            if self.enumeration is None:
+                return
+            done = bool(state.get("done"))
+            self.enumeration.save(
+                CrawlEnumerationUpsert(
+                    source_id=source_id,
+                    seed_url=str(seed),
+                    state="done" if done else "in_progress",
+                    pages_read=int(state.get("pages") or 0),
+                    cursor=dict(state),
+                )
+            )
+            if done and seed not in completed:
+                completed.append(str(seed))
+                logger.info(
+                    "enumeration complete: source=%s domain=%s pages=%s yielded=%s",
+                    source_id,
+                    seed,
+                    state.get("pages"),
+                    len(state.get("yielded") or ()),
+                )
+
+        return save
 
     def _note_saturation(self, summary: RunSummary) -> None:
         """Make a vacuous scale run visible: a warning, never a failure.

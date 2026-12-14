@@ -925,6 +925,13 @@ sources:
       # while giving the evidence reserve enough room to actually fill.
       max_pages_per_domain: 50
       max_documents_per_domain: 10
+      # Durable enumeration (migration 0023). One crawl stage is bounded by
+      # these caps (0 disables a cap), and every domain's BFS cursor is saved
+      # after each walked page: the stage always finishes inside its timeout,
+      # and the next cycle resumes instead of re-fetching the same listing
+      # pages. The 5400 s stage timeout stays a safety net, not the stop.
+      pages_per_cycle: 200
+      domains_per_cycle: 20
       # Recrawl policy (migration 0016): a planned domain is due again after
       # this many days, or immediately when caps_version changes (the caps
       # above are the fingerprint's content). Domains crawled once under the

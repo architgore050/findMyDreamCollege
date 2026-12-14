@@ -867,6 +867,7 @@ def test_should_continue_cycle_drains_while_any_queue_has_work():
         PendingWork(extractable=True),
         PendingWork(frontier=True),
         PendingWork(institution_domains=True),
+        PendingWork(enumeration=True),
     ):
         assert should_continue_cycle(1, ok, drain=True, max_cycles=None, pending=pending) is True
     assert should_continue_cycle(1, ok, drain=True, max_cycles=None, pending=PendingWork()) is False

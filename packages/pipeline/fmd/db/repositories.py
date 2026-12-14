@@ -873,6 +873,24 @@ class FrontierRecord(FrontierUpsert):
     updated_at: datetime | None = None
 
 
+class CrawlEnumerationUpsert(RowModel):
+    """One resumable enumeration cursor (migration 0023).
+
+    ``cursor`` is adapter-owned JSON: the crawler stores and returns it
+    verbatim, so the shape of a BFS checkpoint is never a database contract.
+    """
+
+    source_id: str
+    seed_url: str
+    state: Literal["pending", "in_progress", "done"] = "pending"
+    pages_read: int = 0
+    cursor: dict[str, Any] = Field(default_factory=dict)
+
+
+class CrawlEnumerationRecord(CrawlEnumerationUpsert):
+    updated_at: datetime | None = None
+
+
 class DomainPolitenessRecord(RowModel):
     domain: str
     rps: float | None = None
@@ -5196,6 +5214,86 @@ class CrawlFrontierRepo:
         return _politeness(row)
 
 
+class CrawlEnumerationRepo:
+    """Durable, resumable enumeration cursors (migration 0023).
+
+    One row per ``(source_id, seed_url)``: the adapter checkpoint on every
+    walked page overwrites it (idempotent upsert), and the next cycle reads the
+    incomplete rows to continue exactly where the walk stopped. ``done`` rows are
+    kept as the record that a domain was fully swept; a later recrawl starts a
+    fresh cursor (the adapter resets a done state).
+    """
+
+    def __init__(self, database: Database) -> None:
+        self.db = database
+
+    def get(self, source_id: str, seed_url: str) -> CrawlEnumerationRecord | None:
+        with self.db.connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM crawl_enumeration WHERE source_id = %s AND seed_url = %s",
+                (source_id, seed_url),
+            ).fetchone()
+        return _enumeration(row) if row else None
+
+    def save(self, item: CrawlEnumerationUpsert) -> CrawlEnumerationRecord:
+        with self.db.connection() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO crawl_enumeration
+                    (source_id, seed_url, state, pages_read, cursor, updated_at)
+                VALUES (%s, %s, %s, %s, %s, now())
+                ON CONFLICT (source_id, seed_url) DO UPDATE SET
+                    state = EXCLUDED.state,
+                    pages_read = EXCLUDED.pages_read,
+                    cursor = EXCLUDED.cursor,
+                    updated_at = now()
+                RETURNING *
+                """,
+                (
+                    item.source_id,
+                    item.seed_url,
+                    item.state,
+                    item.pages_read,
+                    _json(item.cursor),
+                ),
+            ).fetchone()
+        assert row is not None
+        return _enumeration(row)
+
+    def list_incomplete(
+        self, source_id: str | None = None, limit: int = 500
+    ) -> list[CrawlEnumerationRecord]:
+        """Rows a crawl still has to resume, oldest update first."""
+        with self.db.connection() as conn:
+            if source_id is None:
+                rows = conn.execute(
+                    "SELECT * FROM crawl_enumeration WHERE state <> 'done' "
+                    "ORDER BY updated_at ASC, source_id, seed_url LIMIT %s",
+                    (limit,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM crawl_enumeration WHERE source_id = %s AND state <> 'done' "
+                    "ORDER BY updated_at ASC, seed_url LIMIT %s",
+                    (source_id, limit),
+                ).fetchall()
+        return [_enumeration(row) for row in rows]
+
+    def has_incomplete(self, source_id: str | None = None) -> bool:
+        with self.db.connection() as conn:
+            if source_id is None:
+                row = conn.execute(
+                    "SELECT 1 FROM crawl_enumeration WHERE state <> 'done' LIMIT 1"
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT 1 FROM crawl_enumeration "
+                    "WHERE source_id = %s AND state <> 'done' LIMIT 1",
+                    (source_id,),
+                ).fetchone()
+        return row is not None
+
+
 # --------------------------------------------------------------------------- mappers
 
 
@@ -5237,6 +5335,10 @@ def _entity(row: dict[str, Any]) -> EntityRecord:
 
 def _institution_domain(row: dict[str, Any]) -> InstitutionDomainRecord:
     return InstitutionDomainRecord.model_validate(row)
+
+
+def _enumeration(row: dict[str, Any]) -> CrawlEnumerationRecord:
+    return CrawlEnumerationRecord.model_validate(row)
 
 
 def _document(row: dict[str, Any]) -> DocumentRecord:

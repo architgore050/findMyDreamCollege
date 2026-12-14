@@ -444,15 +444,20 @@ class PendingWork:
     count: the repo queries exclude rows parked in retry/backoff, so ``any``
     going False really means "nothing left to run" and the ``--until-drained``
     loop cannot busy-spin while waiting out a cooldown.
+
+    ``enumeration`` is the institution-site sweep's own cursor set: a partial
+    BFS is pending work even before it has enqueued anything, so the loop
+    cannot stop between two bounded crawl cycles.
     """
 
     extractable: bool = False
     frontier: bool = False
     institution_domains: bool = False
+    enumeration: bool = False
 
     @property
     def any(self) -> bool:
-        return self.extractable or self.frontier or self.institution_domains
+        return self.extractable or self.frontier or self.institution_domains or self.enumeration
 
 
 def probe_pending_work(database: Any, *, tool_version: str | None = None) -> PendingWork:
@@ -460,11 +465,17 @@ def probe_pending_work(database: Any, *, tool_version: str | None = None) -> Pen
 
     ``extractable`` is the extract queue (``SnapshotsRepo.list_extractable``,
     the same query the extract stage selects from), ``frontier`` the crawl
-    frontier's claimable rows and ``institution_domains`` the institution-site
-    queue. Watching only the extract queue was the bug: a cycle stopped with
-    hundreds of institution domains and frontier URLs still waiting.
+    frontier's claimable rows, ``institution_domains`` the institution-site
+    queue and ``enumeration`` the durable per-domain sweep cursors. Watching
+    only the extract queue was the bug: a cycle stopped with hundreds of
+    institution domains and frontier URLs still waiting.
     """
-    from fmd.db.repositories import CrawlFrontierRepo, InstitutionDomainsRepo, SnapshotsRepo
+    from fmd.db.repositories import (
+        CrawlEnumerationRepo,
+        CrawlFrontierRepo,
+        InstitutionDomainsRepo,
+        SnapshotsRepo,
+    )
     from fmd.orchestrate.extract import DEFAULT_TOOL_VERSION
 
     version = tool_version if tool_version is not None else DEFAULT_TOOL_VERSION
@@ -472,6 +483,7 @@ def probe_pending_work(database: Any, *, tool_version: str | None = None) -> Pen
         extractable=bool(SnapshotsRepo(database).list_extractable(version, 1)),
         frontier=CrawlFrontierRepo(database).has_pending(),
         institution_domains=InstitutionDomainsRepo(database).has_pending(),
+        enumeration=CrawlEnumerationRepo(database).has_incomplete(),
     )
 
 
@@ -487,8 +499,8 @@ def should_continue_cycle(
 
     A failed cycle stops the loop (fail fast). ``max_cycles`` is a hard cap.
     Single-shot (``drain=False``) never continues. Otherwise continue only
-    while a queue still has pending work (extract, crawl frontier or
-    institution domains).
+    while a queue still has pending work (extract, crawl frontier, institution
+    domains or an incomplete enumeration sweep).
     """
     if result.exit_code != 0:
         return False

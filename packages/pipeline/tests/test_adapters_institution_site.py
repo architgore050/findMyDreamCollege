@@ -631,3 +631,219 @@ def test_evidence_type_family_hints_are_accreditation(adapter) -> None:
     table = adapter._evidence_table()
     assert table["naac_certificate"]["family"] == "accreditation"
     assert table["ugc_recognition"]["family"] == "accreditation"
+
+
+# ---------------------------------------------------------------- durable enumeration
+
+
+def _cursor_checkpoint(saved: dict[str, dict]) -> object:
+    def checkpoint(seed: str, state: dict) -> None:
+        saved[seed] = state
+
+    return checkpoint
+
+
+def test_fetch_resumes_from_cursor_without_refetching_walked_pages(registry) -> None:
+    """Cycle 2 continues the BFS: the seed page is fetched exactly once."""
+    source = with_params(
+        registry.sources.by_id("institution_sites"),
+        max_depth=2,
+        max_pages_per_domain=10,
+        pages_per_cycle=1,
+        domains_per_cycle=1,
+    )
+    seed = "https://mtct.ac.in/nirf/"
+    second = "https://mtct.ac.in/iqac/"
+    pdf_one = "https://mtct.ac.in/files/placement-2025.pdf"
+    pdf_two = "https://mtct.ac.in/files/aqar-2025.pdf"
+    ladder = FakeLadder(
+        {
+            seed: ok_result(
+                seed, f'<a href="{pdf_one}">Placement report</a><a href="{second}">IQAC</a>'
+            ),
+            second: ok_result(second, f'<a href="{pdf_two}">AQAR</a>'),
+        }
+    )
+    adapter = InstitutionSiteAdapter(source, ladder=ladder)
+    saved: dict[str, dict] = {}
+    checkpoint = _cursor_checkpoint(saved)
+
+    first = list(adapter.fetch(domains=[seed], checkpoint=checkpoint))
+
+    assert [ref.url for ref in first] == [pdf_one]
+    assert ladder.calls == [seed]
+    assert saved[seed]["done"] is False
+    assert saved[seed]["pages"] == 1
+
+    second_run = list(
+        adapter.fetch(domains=[seed], resume={seed: saved[seed]}, checkpoint=checkpoint)
+    )
+
+    # The already-walked seed page is not fetched again; the queued IQAC page is.
+    assert ladder.calls == [seed, second]
+    assert [ref.url for ref in second_run] == [pdf_two]
+    assert saved[seed]["done"] is True
+    assert saved[seed]["pages"] == 2
+
+
+def test_pages_per_cycle_bounds_one_call_across_seeds(registry) -> None:
+    """The page cap is shared by every seed of one call, not per seed."""
+    source = with_params(
+        registry.sources.by_id("institution_sites"),
+        max_depth=2,
+        max_pages_per_domain=10,
+        pages_per_cycle=2,
+        domains_per_cycle=0,
+    )
+    first = "https://a.ac.in/"
+    second = "https://b.ac.in/"
+    ladder = FakeLadder(
+        {
+            first: ok_result(first, '<a href="/files/one.pdf">Placement</a>'),
+            second: ok_result(second, '<a href="/files/two.pdf">Placement</a>'),
+        }
+    )
+    adapter = InstitutionSiteAdapter(source, ladder=ladder)
+    saved: dict[str, dict] = {}
+
+    list(adapter.fetch(domains=[first, second], checkpoint=_cursor_checkpoint(saved)))
+
+    assert ladder.calls == [first, second]
+    assert saved[first]["done"] is True
+    assert saved[second]["done"] is True
+
+    # A cap of one page leaves the second seed untouched (and resumable later).
+    capped = with_params(source, pages_per_cycle=1)
+    ladder_two = FakeLadder(
+        {
+            first: ok_result(first, '<a href="/files/one.pdf">Placement</a>'),
+            second: ok_result(second, '<a href="/files/two.pdf">Placement</a>'),
+        }
+    )
+    saved_two: dict[str, dict] = {}
+    list(
+        InstitutionSiteAdapter(capped, ladder=ladder_two).fetch(
+            domains=[first, second], checkpoint=_cursor_checkpoint(saved_two)
+        )
+    )
+    assert ladder_two.calls == [first]
+    assert saved_two[first]["done"] is True
+    assert second not in saved_two
+
+
+def test_domains_per_cycle_bounds_started_seeds(registry) -> None:
+    source = with_params(
+        registry.sources.by_id("institution_sites"),
+        max_depth=1,
+        max_pages_per_domain=5,
+        pages_per_cycle=10,
+        domains_per_cycle=1,
+    )
+    first = "https://a.ac.in/"
+    second = "https://b.ac.in/"
+    ladder = FakeLadder(
+        {
+            first: ok_result(first, '<a href="/files/one.pdf">Placement</a>'),
+            second: ok_result(second, '<a href="/files/two.pdf">Placement</a>'),
+        }
+    )
+
+    refs = list(InstitutionSiteAdapter(source, ladder=ladder).fetch(domains=[first, second]))
+
+    assert ladder.calls == [first]
+    assert [ref.url for ref in refs] == ["https://a.ac.in/files/one.pdf"]
+
+
+def test_cursor_under_different_caps_starts_over(registry) -> None:
+    """A saved walk is only resumed under the caps it was walked with."""
+    source = with_params(
+        registry.sources.by_id("institution_sites"),
+        max_depth=2,
+        max_pages_per_domain=10,
+        pages_per_cycle=1,
+        domains_per_cycle=1,
+    )
+    seed = "https://mtct.ac.in/nirf/"
+    ladder = FakeLadder({seed: ok_result(seed, '<a href="/files/one.pdf">Placement</a>')})
+    adapter = InstitutionSiteAdapter(source, ladder=ladder)
+    saved: dict[str, dict] = {}
+    list(adapter.fetch(domains=[seed], checkpoint=_cursor_checkpoint(saved)))
+
+    changed = with_params(source, max_pages_per_domain=5)
+    ladder_two = FakeLadder({seed: ok_result(seed, '<a href="/files/two.pdf">Placement</a>')})
+    refs = list(
+        InstitutionSiteAdapter(changed, ladder=ladder_two).fetch(
+            domains=[seed], resume={seed: saved[seed]}
+        )
+    )
+
+    assert ladder_two.calls == [seed]  # a fresh walk, not the stale cursor
+    assert [ref.url for ref in refs] == ["https://mtct.ac.in/files/two.pdf"]
+
+
+def test_document_stays_enqueued_when_the_running_selection_streams_it(registry) -> None:
+    """Each ref is yielded when its page is read, under the hard document cap."""
+    source = with_params(
+        registry.sources.by_id("institution_sites"),
+        max_depth=1,
+        max_pages_per_domain=10,
+        max_documents_per_domain=2,
+        pages_per_cycle=10,
+    )
+    seed = "https://mtct.ac.in/"
+    ladder = FakeLadder(
+        {
+            seed: ok_result(
+                seed,
+                '<a href="/files/a.pdf">Placement report</a>'
+                '<a href="/files/b.pdf">AQAR</a>'
+                '<a href="/files/c.pdf">NIRF</a>',
+            )
+        }
+    )
+    adapter = InstitutionSiteAdapter(source, ladder=ladder)
+    saved: dict[str, dict] = {}
+
+    refs = list(adapter.fetch(domains=[seed], checkpoint=_cursor_checkpoint(saved)))
+
+    assert len(refs) <= 2
+    assert saved[seed]["done"] is True
+
+
+def test_failed_page_is_retried_on_the_next_call(registry) -> None:
+    """A transient timeout is not a permanent skip: the cursor keeps it queued."""
+    source = with_params(
+        registry.sources.by_id("institution_sites"),
+        max_depth=1,
+        max_pages_per_domain=10,
+        pages_per_cycle=1,
+        domains_per_cycle=1,
+    )
+    seed = "https://mtct.ac.in/nirf/"
+    ladder = FakeLadder({seed: failed_result(seed, status=0, error="timeout")})
+    saved: dict[str, dict] = {}
+
+    with pytest.raises(SourceUnavailable):
+        list(
+            InstitutionSiteAdapter(source, ladder=ladder).fetch(
+                domains=[seed], checkpoint=_cursor_checkpoint(saved)
+            )
+        )
+
+    assert saved[seed]["done"] is False
+    # Kept for the next call: moved back into the walk queue, never dropped.
+    assert saved[seed]["queue"] == [[0, 0, seed]]
+    assert saved[seed]["retry"] == []
+
+    retry_ladder = FakeLadder(
+        {seed: ok_result(seed, '<a href="/files/placement.pdf">Placement</a>')}
+    )
+    refs = list(
+        InstitutionSiteAdapter(source, ladder=retry_ladder).fetch(
+            domains=[seed], resume={seed: saved[seed]}, checkpoint=_cursor_checkpoint(saved)
+        )
+    )
+
+    assert retry_ladder.calls == [seed]
+    assert [ref.url for ref in refs] == ["https://mtct.ac.in/files/placement.pdf"]
+    assert saved[seed]["done"] is True

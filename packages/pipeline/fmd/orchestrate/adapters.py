@@ -14,7 +14,8 @@ from __future__ import annotations
 
 import importlib
 import inspect
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 # Implemented adapters. Keep alphabetical; discovery adapters (searxng,
@@ -109,20 +110,39 @@ def build_adapter(
     )
 
 
+@dataclass(frozen=True)
+class AdapterStream:
+    """A source's ref stream plus what its adapter can persist across calls.
+
+    ``iterator`` is consumed lazily by the crawler (incremental enqueue);
+    ``resumable`` is true only when the adapter accepted both ``resume`` and
+    ``checkpoint``, i.e. its enumeration state is durable per seed.
+    """
+
+    iterator: Iterator[Any]
+    resumable: bool = False
+
+
 def call_fetch(
     adapter: Any,
     *,
     domains: Iterable[str] | None = None,
     progress_sink: Callable[[str], None] | None = None,
-) -> list[Any]:
-    """Call ``adapter.fetch()``, supplying optional keywords only when declared.
+    resume: Mapping[str, Any] | None = None,
+    checkpoint: Callable[[str, dict[str, Any]], None] | None = None,
+) -> AdapterStream:
+    """Start ``adapter.fetch()``, supplying optional keywords only when declared.
 
-    ``InstitutionSiteAdapter.fetch(domains=..., progress_sink=...)`` is the one
-    adapter that needs a target list and can stream live counters from inside a
-    long crawl; every other adapter reads its targets from the registry and
-    ignores both keywords. Mirrors the signature introspection used by
+    ``InstitutionSiteAdapter.fetch(domains=..., progress_sink=..., resume=...,
+    checkpoint=...)`` is the one adapter that needs a target list, can stream
+    live counters from inside a long crawl and can persist its per-seed walk
+    state; every other adapter reads its targets from the registry and ignores
+    those keywords. Mirrors the signature introspection used by
     :func:`_construct` so an adapter that does not declare a keyword is never
     handed it.
+
+    The return is never materialised: a long adapter crawl must be consumable
+    page by page, and the crawler enqueues each ref as it arrives.
     """
     fetch = adapter.fetch
     try:
@@ -134,4 +154,9 @@ def call_fetch(
         kwargs["domains"] = domains
     if "progress_sink" in parameters:
         kwargs["progress_sink"] = progress_sink
-    return list(fetch(**kwargs))
+    resumable = "resume" in parameters and "checkpoint" in parameters
+    if "resume" in parameters:
+        kwargs["resume"] = resume or {}
+    if "checkpoint" in parameters:
+        kwargs["checkpoint"] = checkpoint
+    return AdapterStream(iterator=iter(fetch(**kwargs)), resumable=resumable)

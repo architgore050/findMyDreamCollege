@@ -401,6 +401,8 @@ def test_pending_work_probe_watches_crawl_and_domain_queues(fresh_database) -> N
     from datetime import timedelta
 
     from fmd.db.repositories import (
+        CrawlEnumerationRepo,
+        CrawlEnumerationUpsert,
         CrawlFrontierRepo,
         DocumentsRepo,
         DocumentUpsert,
@@ -454,6 +456,20 @@ def test_pending_work_probe_watches_crawl_and_domain_queues(fresh_database) -> N
     domains.upsert(seed)
     assert probe_pending_work(database) == PendingWork(institution_domains=True)
     domains.mark([seed.domain], "planned")
+    assert probe_pending_work(database) == PendingWork()
+
+    # An incomplete enumeration sweep is pending work of its own: the crawl
+    # loop must not stop between two bounded cycles.
+    cursors = CrawlEnumerationRepo(database)
+    cursor = CrawlEnumerationUpsert(
+        source_id="institution_sites",
+        seed_url="https://example.ac.in",
+        state="in_progress",
+        cursor={"pages": 1},
+    )
+    cursors.save(cursor)
+    assert probe_pending_work(database) == PendingWork(enumeration=True)
+    cursors.save(cursor.model_copy(update={"state": "done"}))
     assert probe_pending_work(database) == PendingWork()
 
     # And the extract queue still counts: a planned snapshot is work.

@@ -439,3 +439,36 @@ and the 2-slot activation delta (this branch runs no GPU jobs), so the next GPU 
 should record the idle number. The off-domain cap means a planner that keeps
 proposing off-domain URLs still ends `planner_stalled` after the configured
 consecutive rejections; that is the intended bound, not a silent stop.
+
+## 19. Durable, resumable crawl enumeration (2026-12-14)
+
+The fresh-DB drained e2e run `20261214T082314Z-be620bb3` lost 90 minutes of
+work: cycle 2's crawl enumerated institution sites until the per-stage safety
+timeout (`timeout at stage 'crawl' after 5400s`, rc=124), and the frontier
+persisted nothing new (49 done + 2 queued rows from cycle 1). The adapter was
+still fetching (1515 -> 1542 pages in the last 30 s, 67 domains, 19,123 refs,
+68 honestly logged failures), but `Crawler.plan` collected every ref from the
+adapter before enqueuing any of them: enumeration was all-or-nothing per source.
+
+| ID | Decision | Why | Where |
+|---|---|---|---|
+| D29.1 | Refs are enqueued as the adapter streams them, not after it is exhausted | A timeout/kill now loses at most the page in flight; the frontier upsert is idempotent by URL, so a re-walk adds no duplicate rows | `fmd.orchestrate.crawl.Crawler._consume_streams`/`_pump`, `fmd.orchestrate.adapters.call_fetch` (returns a lazy `AdapterStream`) |
+| D29.2 | A per-(source, seed) BFS cursor is persisted after every walked page and resumed next cycle | The walk's priority queue, visited pages, documents and page count are durable, so a later cycle does not re-fetch the same listing pages; a done cursor is never resumed (a recrawl starts fresh) | migration 0023 `crawl_enumeration`, `CrawlEnumerationRepo`, `fmd.orchestrate.enumeration.InMemoryEnumerationStore`, `InstitutionSiteAdapter._crawl_stream` |
+| D29.3 | One `fetch()` call is bounded by `pages_per_cycle` (200) and `domains_per_cycle` (20), both registry params | The crawl stage finishes well inside its timeout; the 5400 s stage timeout stays a safety net, not the normal stop. The page budget counts attempts, so a slow host cannot stretch a cycle with timeouts | `config/sources.yaml:institution_sites.params`, `DEFAULT_PAGES_PER_CYCLE`/`DEFAULT_DOMAINS_PER_CYCLE` |
+| D29.4 | `--until-drained` counts incomplete enumeration cursors as pending work | The loop must not stop between two bounded crawl cycles while a sweep is still partial; `institution_domains` alone would miss a cursor whose queue row was moved | `fmd.orchestrate.pipeline.PendingWork.enumeration`, `probe_pending_work` |
+
+Fair-share allocation is preserved without knowing the offers up front: the
+same max-min water-filling is run online. Every source gets the configured
+floor first, then the remaining `--limit` is split in rounds over the sources
+still active; a source that exhausts its stream releases its unspent share to
+the others next round. The final counts therefore equal
+`allocate_source_budget` over the offers that were eventually made (its tests
+pin that equivalence), while refs are written as they are pulled instead of at
+the end.
+
+Residual risk: a cursor that is left incomplete for a domain no longer in the
+queue (manual DB surgery, a disabled source) keeps `--until-drained` cycling
+until `--max-cycles`. The page in flight at a kill is re-walked next cycle (its
+refs re-enqueue idempotently). A navigation page that failed is retried at the
+start of the next call from the cursor's retry queue, bounded by the per-domain
+page cap, so a permanently dead URL costs one attempt per cycle until the cap.

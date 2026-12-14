@@ -32,6 +32,14 @@ fix the ordering and the budget:
 * family hints — a seat/fee document recognised at anchor/filename level is
   carried as ``metadata["family"]``; the planner treats it as a *reference*
   hint and a registry-declared ``extraction_family`` always outranks it.
+
+Durable enumeration (migration 0023): the sweep over discovered domains is long
+and was all-or-nothing per source. ``fetch`` now streams refs page by page and
+checkpoints its per-seed BFS state (priority queue, visited pages, documents,
+page count), so a killed crawl stage loses at most the page in flight; the next
+cycle resumes from the cursor instead of re-fetching walked listing pages.
+``params.pages_per_cycle`` / ``params.domains_per_cycle`` bound one call so a
+stage finishes inside its timeout rather than being killed by it.
 """
 
 from __future__ import annotations
@@ -41,7 +49,8 @@ import json
 import logging
 import math
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import asdict, dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -81,6 +90,59 @@ def _adapter_progress_line(counts: dict[str, int]) -> str:
         "stage": "crawl",
     }
     return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
+
+#: Cursor schema version. Bump when the persisted BFS state shape changes; an
+#: older cursor is then discarded and its domain re-walks from the seed.
+CURSOR_VERSION = 1
+
+#: Pages one ``fetch()`` call may walk before returning to the crawler
+#: (``params.pages_per_cycle``, 0 = unbounded). Together with the per-domain
+#: ``max_pages_per_domain`` this bounds a crawl stage, so the stage timeout stays
+#: a safety net instead of the normal stop.
+DEFAULT_PAGES_PER_CYCLE = 200
+#: Domains one ``fetch()`` call may start (``params.domains_per_cycle``,
+#: 0 = unbounded). A domain already in progress does not restart its walk.
+DEFAULT_DOMAINS_PER_CYCLE = 20
+
+
+@dataclass
+class _PageBudget:
+    """Pages shared by every seed of one ``fetch()`` call (0 = unbounded)."""
+
+    limit: int
+    used: int = 0
+
+    def available(self) -> bool:
+        return self.limit <= 0 or self.used < self.limit
+
+    def take(self) -> None:
+        self.used += 1
+
+
+@dataclass
+class _CallStats:
+    """What one ``fetch()`` call did, for the honest abstention at its end."""
+
+    pages_read: int = 0
+    refs_yielded: int = 0
+    first_error: str | None = None
+    had_prior_yield: bool = False
+
+
+def _ref_to_cursor(ref: DocumentRef) -> dict[str, Any]:
+    return asdict(ref)
+
+
+def _ref_from_cursor(
+    row: Mapping[str, Any], *, source_id: str, discovery_method: str
+) -> DocumentRef:
+    data = dict(row)
+    data["source_id"] = data.get("source_id") or source_id
+    data["discovery_method"] = data.get("discovery_method") or discovery_method
+    metadata = data.get("metadata")
+    data["metadata"] = dict(metadata) if isinstance(metadata, dict) else {}
+    return DocumentRef(**data)
 
 
 #: Default ordering weights. They exist only to order a crawl queue, and every
@@ -661,20 +723,94 @@ class InstitutionSiteAdapter(BaseAdapter):
         ]
 
     # ------------------------------------------------------------------ crawl
-    def _crawl(
+    def _cursor_caps(self) -> dict[str, int]:
+        """The per-domain caps a cursor was walked under.
+
+        A cursor saved under different caps is not resumed: the walk's visited
+        set and page count answer a different question after a cap change, and
+        silently continuing would mix two policies in one domain record.
+        """
+        return {
+            "max_depth": self._bounded_int("max_depth", 2),
+            "max_pages_per_domain": self._bounded_int("max_pages_per_domain", 200),
+            # The document cap shapes which refs were already streamed; a
+            # changed cap makes the saved ``yielded`` set a different promise.
+            "max_documents_per_domain": self._bounded_int("max_documents_per_domain", 0),
+        }
+
+    def _cursor_state(self, saved: Any, *, seed: str) -> dict[str, Any]:
+        """Fresh BFS state, or the saved one when it is resumable as-is."""
+        caps = self._cursor_caps()
+        state: dict[str, Any] = {
+            "version": CURSOR_VERSION,
+            "seed": seed,
+            "caps": caps,
+            "queue": [[0, 0, seed]],
+            "retry": [],
+            "visited": [seed],
+            "docs": {},
+            "yielded": [],
+            "pages": 0,
+            "first_error": None,
+            "fetched_any": False,
+            "done": False,
+        }
+        if not isinstance(saved, Mapping):
+            return state
+        if saved.get("version") != CURSOR_VERSION or saved.get("caps") != caps or saved.get("done"):
+            # A done cursor belongs to a finished sweep; a recrawl starts over.
+            return state
+        for key in state:
+            if key in saved:
+                state[key] = saved[key]
+        return state
+
+    def _stream_selection(
+        self,
+        docs: dict[str, DocumentRef],
+        yielded: set[str],
+        max_documents: int,
+    ) -> Iterable[DocumentRef]:
+        """Refs worth enqueuing now, under the same order and reserve as the trim.
+
+        ``_apply_pdf_first_reserve`` normally runs once after the BFS. Streaming
+        cannot wait for that: refs must reach the frontier while the walk is
+        still running, or a kill loses them. The selection is therefore
+        recomputed after every page over what has been discovered so far, and
+        only refs that enter it are yielded. A ref yielded early that a later
+        page displaces stays enqueued (the frontier dedupes by URL); the hard
+        cap does not move: once ``max_documents`` refs were yielded, none more.
+        """
+        if max_documents and len(yielded) >= max_documents:
+            return
+        ordered = sorted(docs.values(), key=lambda ref: (-ref.priority, ref.url))
+        if max_documents:
+            ordered = self._apply_pdf_first_reserve(ordered, max_documents)
+        for ref in ordered:
+            if ref.url in yielded:
+                continue
+            if max_documents and len(yielded) >= max_documents:
+                return
+            yield ref
+
+    def _crawl_stream(
         self,
         seed: str,
         *,
+        state: dict[str, Any],
+        budget: _PageBudget,
+        stats: _CallStats,
         progress_sink: Callable[[str], None] | None = None,
-    ) -> tuple[list[DocumentRef], str | None, int]:
-        """Crawl one seed, reporting counter keys (never fetched content).
+        checkpoint: Callable[[str, dict[str, Any]], None] | None = None,
+    ) -> Iterable[DocumentRef]:
+        """Walk one seed, yielding refs as pages are read and checkpointing state.
 
-        Returns ``(refs, first_reason, pages_read)``: the reason is the first
-        fetch failure and the page count says whether anything was readable at
-        all, so the caller can never claim "nothing could be read" after a
-        successful page. ``progress_sink`` receives a counter key from
-        :data:`_ADAPTER_PROGRESS_KEYS` at each hook; the caller owns the
-        cumulative counters and the actual line emission.
+        The BFS state lives in ``state`` (a mapping the caller also persists), so
+        a resumed call skips every already-visited page: the priority queue only
+        holds pages that were not walked yet. ``checkpoint(seed, state)`` runs
+        after each fully processed page; a kill loses at most the page in flight,
+        and its refs are re-discovered on the next walk (the frontier enqueue is
+        idempotent by URL).
         """
         max_depth = self._bounded_int("max_depth", 2)
         max_pages = self._bounded_int("max_pages_per_domain", 200)
@@ -685,18 +821,46 @@ class InstitutionSiteAdapter(BaseAdapter):
         except (TypeError, ValueError):
             min_yield = 2.0
 
-        # A priority queue, not FIFO: the best-scoring navigation target is
-        # visited first, so a bounded page budget is spent on NAAC/IQAC/NIRF/
-        # placement/downloads sections before news or galleries.
-        queue: list[tuple[int, int, str]] = [(0, 0, seed)]
-        visited: set[str] = {seed}
-        docs: dict[str, DocumentRef] = {}
-        pages = 0
-        first_error: str | None = None
-        fetched_any = False
+        queue = [(int(row[0]), int(row[1]), str(row[2])) for row in state.get("queue") or ()]
+        heapq.heapify(queue)
+        visited = {str(url) for url in state.get("visited") or ()}
+        docs = {
+            str(url): _ref_from_cursor(row, source_id=self.source_id, discovery_method=self.name)
+            for url, row in (state.get("docs") or {}).items()
+        }
+        yielded = {str(url) for url in state.get("yielded") or ()}
+        # Pages that failed in an earlier call are retried next time: a transient
+        # timeout must not silently drop a page for the life of the sweep.
+        retry = [(int(row[0]), int(row[1]), str(row[2])) for row in state.get("retry") or ()]
+        pages = int(state.get("pages") or 0)
+        first_error = state.get("first_error")
+        fetched_any = bool(state.get("fetched_any"))
+        if yielded:
+            stats.had_prior_yield = True
 
-        while queue and pages < max_pages:
+        def snapshot(*, done: bool) -> dict[str, Any]:
+            state.update(
+                {
+                    "queue": [[score, depth, url] for score, depth, url in queue],
+                    "retry": [[score, depth, url] for score, depth, url in retry],
+                    "visited": sorted(visited),
+                    "docs": {url: _ref_to_cursor(ref) for url, ref in docs.items()},
+                    "yielded": sorted(yielded),
+                    "pages": pages,
+                    "first_error": first_error,
+                    "fetched_any": fetched_any,
+                    "done": done,
+                }
+            )
+            return state
+
+        yield_stopped = False
+        while queue and pages < max_pages and budget.available():
             _score, depth, url = heapq.heappop(queue)
+            # The cycle budget counts attempts, not only successes: a page that
+            # times out still costs wall time, and the stage cap exists to bound
+            # wall time.
+            budget.take()
             # Report the attempt *before* the network call so a long fetch is
             # visible in the live view while it is still in flight.
             if progress_sink is not None:
@@ -708,13 +872,18 @@ class InstitutionSiteAdapter(BaseAdapter):
                     progress_sink("adapter.failures")
                 if not fetched_any and first_error is None:
                     first_error = exc.reason
+                    stats.first_error = exc.reason
+                if all(entry_url != url for _s, _d, entry_url in retry):
+                    retry.append((_score, depth, url))
                 continue
             fetched_any = True
             pages += 1
+            stats.pages_read += 1
 
-            # Collect every document the page links, then keep the best N at the
-            # end. Stopping at N *during* the BFS would let a generic homepage
-            # PDF end the crawl before the NAAC/IQAC page is ever visited.
+            # Collect every document the page links. The running selection
+            # below streams the ones the final trim would keep; stopping at N
+            # during the BFS would let a generic homepage PDF end the crawl
+            # before the NAAC/IQAC page is ever visited.
             for ref in self.parse_listing(text, base_url=url):
                 if ref.url in docs:
                     continue
@@ -729,19 +898,35 @@ class InstitutionSiteAdapter(BaseAdapter):
                     visited.add(decision.url)
                     heapq.heappush(queue, (-decision.score, depth + 1, decision.url))
 
+            for ref in self._stream_selection(docs, yielded, max_documents):
+                yielded.add(ref.url)
+                stats.refs_yielded += 1
+                yield ref
+
             # Yield stop rule: a domain that returns almost no documents after a
             # fair sample is not worth the remaining budget (spec §4.9).
-            if pages >= yield_check_after and min_yield > 0:
-                yield_percent = 100.0 * len(docs) / pages
-                if yield_percent < min_yield:
-                    break
+            if (
+                pages >= yield_check_after
+                and min_yield > 0
+                and 100.0 * len(docs) / pages < min_yield
+            ):
+                yield_stopped = True
+                break
 
-        refs = sorted(docs.values(), key=lambda ref: (-ref.priority, ref.url))
-        if max_documents:
-            refs = self._apply_pdf_first_reserve(refs, max_documents)
-        if not fetched_any:
-            return [], first_error or "unreachable", 0
-        return refs, None, pages
+            if checkpoint is not None:
+                checkpoint(seed, snapshot(done=False))
+
+        # Failed pages go back to the front of the next walk (never the same
+        # call: that would spin on a dead host). ``done`` only when there is
+        # nothing left to walk, the per-domain cap was reached, or the yield rule
+        # stopped it. A cycle budget stop keeps the cursor resumable.
+        if not queue and retry:
+            for row in retry:
+                heapq.heappush(queue, row)
+            retry.clear()
+        done = yield_stopped or not queue or pages >= max_pages
+        if checkpoint is not None:
+            checkpoint(seed, snapshot(done=done))
 
     def _apply_pdf_first_reserve(
         self, refs: list[DocumentRef], max_documents: int
@@ -797,7 +982,21 @@ class InstitutionSiteAdapter(BaseAdapter):
         *,
         domains: Iterable[str] | None = None,
         progress_sink: Callable[[str], None] | None = None,
+        resume: Mapping[str, Any] | None = None,
+        checkpoint: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> Iterable[DocumentRef]:
+        """Stream refs, resuming each seed from its durable cursor.
+
+        ``resume`` maps a canonical seed URL (the form ``_seeds`` returns) to
+        the BFS state saved by a previous call and ``checkpoint(seed, state)``
+        persists it after every walked page. Both are optional so the adapter
+        still works standalone (tests, CLI probing): the walk then simply starts
+        from the seed and keeps nothing between calls.
+
+        One call is bounded by ``params.domains_per_cycle`` seeds and
+        ``params.pages_per_cycle`` pages (0 = unbounded), shared across seeds.
+        The caller owns the cursor store; this adapter never touches a database.
+        """
         if getattr(self.source, "abstain", False):
             raise SourceUnavailable("abstained", detail="source is marked abstain in the registry")
         seeds = self._seeds(domains)
@@ -811,6 +1010,14 @@ class InstitutionSiteAdapter(BaseAdapter):
             )
         for key in ("max_depth", "max_pages_per_domain"):
             require_param(self.param(key), name=key, source_id=self.source_id)
+
+        resume_map = {
+            str(seed): dict(state)
+            for seed, state in (resume or {}).items()
+            if isinstance(state, Mapping)
+        }
+        budget = _PageBudget(self._bounded_int("pages_per_cycle", DEFAULT_PAGES_PER_CYCLE))
+        domains_per_cycle = self._bounded_int("domains_per_cycle", DEFAULT_DOMAINS_PER_CYCLE)
 
         # One cumulative counter set for the whole fetch, shared across seeds.
         # Only integers travel to the sink; the sink owns the destination, so no
@@ -828,32 +1035,34 @@ class InstitutionSiteAdapter(BaseAdapter):
             progress_sink(_adapter_progress_line(counts))
             emitted.update(counts)
 
-        refs: list[DocumentRef] = []
-        seen: set[str] = set()
-        first_reason: str | None = None
-        pages_read = 0
-        for seed in seeds:
+        stats = _CallStats()
+        for index, seed in enumerate(seeds):
+            if domains_per_cycle and index >= domains_per_cycle:
+                break
+            if not budget.available():
+                break
             bump("adapter.domains")  # domain attempted
-            found, reason, pages = self._crawl(seed, progress_sink=bump)
-            pages_read += pages
-            if reason is not None and first_reason is None:
-                first_reason = reason
-            for ref in found:
-                if ref.url in seen:
-                    continue
-                seen.add(ref.url)
-                refs.append(ref)
-        if not refs and first_reason is not None:
+            state = self._cursor_state(resume_map.get(seed), seed=seed)
+            yield from self._crawl_stream(
+                seed,
+                state=state,
+                budget=budget,
+                stats=stats,
+                progress_sink=bump,
+                checkpoint=checkpoint,
+            )
+
+        if stats.refs_yielded == 0 and not stats.had_prior_yield and stats.first_error:
             # Say what really happened. A run that read pages on one seed and
             # failed on another must not claim nothing was readable, and one
             # that read nothing must not pretend a document filter was the
-            # problem.
-            if pages_read:
+            # problem. A resumed seed that already produced refs in an earlier
+            # cycle is not an abstention just because this tail found none.
+            if stats.pages_read:
                 detail = (
-                    f"{pages_read} institution page(s) were read but no matching "
-                    f"documents; at least one seed was unreadable ({first_reason})"
+                    f"{stats.pages_read} institution page(s) were read but no matching "
+                    f"documents; at least one seed was unreadable ({stats.first_error})"
                 )
             else:
                 detail = "no institution page could be read"
-            raise SourceUnavailable(first_reason, detail=detail)
-        return refs
+            raise SourceUnavailable(stats.first_error, detail=detail)

@@ -22,6 +22,7 @@ from fmd.db.connection import Database
 from fmd.db.repositories import (
     AliasesRepo,
     ClaimsRepo,
+    CrawlEnumerationRepo,
     DocumentsRepo,
     EntitiesRepo,
     ExtractionsRepo,
@@ -37,8 +38,14 @@ from fmd.frontier.queue import Frontier
 from fmd.net.policy import NetworkUnavailable
 from fmd.orchestrate.acquire import AcquisitionStage
 from fmd.orchestrate.adapters import build_adapter
-from fmd.orchestrate.crawl import DEFAULT_SOURCE_FAILURE_BUDGET, Crawler, entity_hints
+from fmd.orchestrate.crawl import (
+    DEFAULT_SOURCE_FAILURE_BUDGET,
+    Crawler,
+    canonical_seed,
+    entity_hints,
+)
 from fmd.orchestrate.cuda_env import with_cuda_library_path
+from fmd.orchestrate.enumeration import InMemoryEnumerationStore
 from fmd.orchestrate.extract import DEFAULT_TOOL_VERSION, Extractor, build_extract_router
 from fmd.orchestrate.ingest import INSTITUTION_ADAPTER, InventoryStage
 from fmd.orchestrate.ledger import JsonFileLedger, RunLedger, RunSummary, SqlLedger, utcnow
@@ -116,6 +123,7 @@ class Orchestrator:
         t0: Any | None = None,
         t1: Any | None = None,
         retry_policy: Any | None = None,
+        enumeration: Any | None = None,
     ) -> None:
         self.registry = registry
         self.database = database
@@ -156,6 +164,18 @@ class Orchestrator:
             institution_domains
             if institution_domains is not None
             else self._optional(InstitutionDomainsRepo)
+        )
+        # Durable enumeration cursors (migration 0023): Postgres in a DB-backed
+        # run, an in-memory store offline (a test can inject one shared instance
+        # into two orchestrators to simulate a restart).
+        self.enumeration = (
+            enumeration
+            if enumeration is not None
+            else (
+                CrawlEnumerationRepo(database)
+                if database is not None
+                else InMemoryEnumerationStore()
+            )
         )
         if frontier is None:
             if database is None:
@@ -379,6 +399,7 @@ class Orchestrator:
             planner=None if dry_run else self.planner,
             sources=selected,
             progress_sink=progress_sink,
+            enumeration=None if dry_run else self.enumeration,
         )
         network_abort: NetworkUnavailable | None = None
         try:
@@ -510,14 +531,16 @@ class Orchestrator:
         lose the tail of the queue.
         """
         enqueued_seeds = {
-            str(seed) for outcome in summary.sources for seed in outcome.get("domains", [])
+            canonical_seed(str(seed))
+            for outcome in summary.sources
+            for seed in outcome.get("domains", [])
         }
         domains = list(
             dict.fromkeys(
                 row.domain
                 for rows in queued.values()
                 for row in rows
-                if str(row.seed_url) in enqueued_seeds
+                if canonical_seed(str(row.seed_url)) in enqueued_seeds
             )
         )
         if not domains or self.institution_domains is None:
