@@ -931,6 +931,11 @@ sources:
       # and the next cycle resumes instead of re-fetching the same listing
       # pages. The 5400 s stage timeout stays a safety net, not the stop.
       pages_per_cycle: 200
+      # Queue admission too: one crawl cycle admits this many queued domains
+      # (highest priority, least recently admitted first) and promotes this many
+      # pending ones when the queued set runs low. The adapter applies the same
+      # bound to one fetch() call, so the queue advances in bounded batches
+      # instead of handing the adapter the whole backlog and never marking it.
       domains_per_cycle: 20
       # Recrawl policy (migration 0016): a planned domain is due again after
       # this many days, or immediately when caps_version changes (the caps
@@ -1171,6 +1176,13 @@ sources:
           - seats.intake
           - seats.sanctioned
           - seats.programme_name
+        # Institution-name evidence: a name or alias that reads as a health
+        # sciences institution (medical, health, paramedical, allied health,
+        # nursing) is crawled before the generic university universe. The
+        # patterns are registry data applied to the entity name and its aliases
+        # by fmd/ingest/targeting.py; nothing here is user-specific.
+        name_weights:
+          '(?i)\b(medical|health|paramedical|allied health|nursing)\b': 30
         # Share of a bounded crawl's refs reserved for the institution source
         # when bulk regulators share the same --limit. The planner already
         # orders the institution source first when it has queued domains; the

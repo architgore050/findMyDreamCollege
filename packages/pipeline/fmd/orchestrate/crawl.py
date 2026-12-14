@@ -354,6 +354,8 @@ class Crawler:
         # non-resumable (dry runs, direct unit use); the orchestrator always
         # supplies Postgres or an in-memory store.
         self.enumeration = enumeration
+        # (source_id, canonical seed) -> latest walk state of this cycle.
+        self.cycle_attempts: dict[tuple[str, str], dict[str, Any]] = {}
         # sha256 -> (url, document_id); identities are scoped per source so a
         # mirrored listing on another host cannot suppress a real page.
         self._seen_sha: dict[str, tuple[str, int]] = {}
@@ -408,6 +410,7 @@ class Crawler:
         domains: dict[str, list[str]] | None = None,
         entity_hints: dict[str, int] | None = None,
         min_share: int = 1,
+        queue_source_ids: Iterable[str] = (),
     ) -> None:
         # Record the exact identity presented to every host this run. The UA is
         # built from FMD_CONTACT_EMAIL (or an explicit FMD_USER_AGENT override);
@@ -416,6 +419,10 @@ class Crawler:
         if limit is not None and limit <= 0:
             self._note_saturation(summary)
             return
+        # Per-cycle record of what the durable institution walks did, filled by
+        # the checkpoint below and read by the orchestrator to mark each
+        # admitted domain's outcome (planned / partial / skipped / deferred).
+        self.cycle_attempts: dict[tuple[str, str], dict[str, Any]] = {}
         hints = entity_hints or {}
         # One live stream per source. Nothing is materialised: refs are pulled
         # from each adapter and enqueued as they arrive, so a timeout or kill
@@ -487,6 +494,7 @@ class Crawler:
                 limit=limit,
                 dry_run=dry_run,
                 min_share=min_share,
+                queue_source_ids={str(value) for value in queue_source_ids if value},
             )
         except NetworkUnavailable as exc:
             network_abort = exc
@@ -518,6 +526,7 @@ class Crawler:
         limit: int | None,
         dry_run: bool,
         min_share: int,
+        queue_source_ids: set[str],
     ) -> None:
         """Feed source streams into the frontier under the max-min fair budget.
 
@@ -532,6 +541,13 @@ class Crawler:
         existing ``allocate_source_budget`` tests pin. The only difference is
         *when* refs are written: each is enqueued as it is pulled, so a kill
         persists what was already offered instead of losing the whole source.
+
+        Queue consumers (the institution-domain source) are pumped first with
+        the whole remaining budget as their quota: their backlog is durable
+        work the run exists to advance, and their adapter's own registry caps
+        (``domains_per_cycle``/``pages_per_cycle``/per-domain caps) bound the
+        call. Whatever they do not use still flows to the discovery sources
+        through the normal floor + water-fill below.
         """
         active = [stream for stream in streams if not stream.exhausted]
         if limit is None:
@@ -541,6 +557,14 @@ class Crawler:
                 self._pump(stream, None, summary=summary, hints=hints, dry_run=dry_run)
             return
         remaining = limit
+        for stream in [s for s in active if s.source_id in queue_source_ids and s.discovered]:
+            if remaining <= 0:
+                break
+            remaining -= self._pump(
+                stream, remaining, summary=summary, hints=hints, dry_run=dry_run
+            )
+            if stream.exhausted:
+                active.remove(stream)
         floor = max(1, int(min_share))
         # Floor pass, in source order: every source with work gets a chance
         # before a bulk source may take more.
@@ -710,6 +734,14 @@ class Crawler:
             if self.enumeration is None:
                 return
             done = bool(state.get("done"))
+            # Latest state of this seed in this cycle: the orchestrator marks
+            # the admitted domain's outcome from it (a done walk is planned, a
+            # partial one stays queued, a zero-page failed one is skipped).
+            self.cycle_attempts[(source_id, canonical_seed(str(seed)))] = {
+                "done": done,
+                "pages": int(state.get("pages") or 0),
+                "first_error": state.get("first_error"),
+            }
             self.enumeration.save(
                 CrawlEnumerationUpsert(
                     source_id=source_id,

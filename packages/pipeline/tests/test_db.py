@@ -1227,6 +1227,39 @@ def test_institution_domains_are_requeued_on_cadence_and_on_a_cap_change(pg_data
     ] == [domain]
 
 
+def test_institution_domains_promote_in_batches_and_admit_in_rotation(pg_database) -> None:
+    """The pending backlog is promoted in bounded batches and rotates."""
+    repo = InstitutionDomainsRepo(pg_database)
+    suffix = _suffix()
+    high = f"high-{suffix}.ac.in"
+    low = f"low-{suffix}.ac.in"
+    other = f"other-{suffix}.ac.in"
+    for domain, priority in ((low, 1), (high, 9), (other, 5)):
+        repo.upsert(
+            InstitutionDomainSeed(domain=domain, seed_url=f"https://{domain}/", priority=priority)
+        )
+
+    # Highest priority first, bounded by the batch.
+    assert repo.promote(1, reason="test_promote") == [high]
+    assert repo.promote(1, reason="test_promote") == [other]
+    assert [row.domain for row in repo.list_for_cycle(10)] == [high, other]
+    assert {row.domain for row in repo.list_by_state("pending")} == {low}
+
+    # Within one priority, re-admitting a domain sends it behind the rest.
+    first = f"first-{suffix}.ac.in"
+    second = f"second-{suffix}.ac.in"
+    for domain in (first, second):
+        repo.upsert(InstitutionDomainSeed(domain=domain, seed_url=f"https://{domain}/", priority=3))
+    repo.promote(2, reason="test_promote")
+    repo.mark([first], "queued")
+    assert [row.domain for row in repo.list_for_cycle(10) if row.priority == 3] == [
+        second,
+        first,
+    ]
+    # A bounded admission never returns more than the batch.
+    assert len(repo.list_for_cycle(1)) == 1
+
+
 def test_institution_domain_entity_hint_matches_subdomains(pg_database) -> None:
     """A host belongs to the entity of its domain, exact or under it."""
     entity_id = (

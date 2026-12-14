@@ -375,7 +375,7 @@ class Orchestrator:
     ) -> RunSummary:
         summary = self._summary("crawl", dry_run=dry_run)
         selected = self._selected_sources(sources)
-        queued = {} if dry_run else self._queued_domains(selected)
+        queued = {} if dry_run else self._queued_domains(selected, summary=summary)
         # A source with queued runtime domains must be planned before sources
         # that only carry registry seeds: a small --limit otherwise consumes
         # the whole budget on earlier sources and the queued domains are never
@@ -418,6 +418,7 @@ class Orchestrator:
                 },
                 entity_hints=self._entity_hints(selected),
                 min_share=self._crawl_plan_min_share(),
+                queue_source_ids=tuple(queued),
             )
             if not dry_run:
                 crawler.drain(
@@ -431,7 +432,7 @@ class Orchestrator:
                         if getattr(source, "adapter", None) == INSTITUTION_ADAPTER
                     ],
                 )
-                self._mark_domains_planned(queued, summary)
+                self._mark_domain_outcomes(queued, summary, attempts=crawler.cycle_attempts)
         except NetworkUnavailable as exc:
             # The outage budget is exhausted with no success. Stop the crawl
             # honestly: the summary carries network_unavailable and the run
@@ -484,8 +485,19 @@ class Orchestrator:
                 }
         return self._record(summary, dry_run=dry_run)
 
-    def _queued_domains(self, selected: Iterable[Any]) -> dict[str, list[Any]]:
-        """Domains selected by ``ingest`` mapped to their institution-site source."""
+    def _queued_domains(
+        self, selected: Iterable[Any], *, summary: RunSummary | None = None
+    ) -> dict[str, list[Any]]:
+        """The bounded institution-domain batch one crawl cycle admits.
+
+        Promotion happens first: when the queued set is shorter than the batch,
+        up to the batch size of ``pending`` domains becomes ``queued`` so the
+        backlog is processed over cycles instead of being frozen behind the
+        same rows. Admission is then the highest-priority, least-recently
+        admitted batch (``InstitutionDomainsRepo.list_for_cycle``), bounded by
+        ``params.domains_per_cycle`` - the same registry bound the adapter
+        applies to one ``fetch()`` call.
+        """
         if self.institution_domains is None:
             return {}
         source_ids = [
@@ -495,11 +507,30 @@ class Orchestrator:
         ]
         if not source_ids:
             return {}
+        batch = self._institution_domains_per_cycle()
+        if batch <= 0:
+            return {}
         try:
-            rows = self.institution_domains.list_by_state("queued", limit=500)
+            queued = int(self.institution_domains.counts_by_state().get("queued", 0))
+            promoted: list[str] = []
+            if queued < batch:
+                promoted = self.institution_domains.promote(
+                    batch - queued, reason="promoted_for_crawl"
+                )
+                if promoted:
+                    logger.info(
+                        "promoted %d institution domain(s) pending -> queued (batch %d)",
+                        len(promoted),
+                        batch,
+                    )
+            rows = self.institution_domains.list_for_cycle(batch)
         except Exception as exc:  # observability must not abort a crawl
             logger.warning("could not read queued institution domains: %s", exc)
             return {}
+        if summary is not None:
+            summary.metadata.setdefault("institution_queue", {}).update(
+                {"batch": batch, "promoted": len(promoted), "admitted": len(rows)}
+            )
         return {source_id: list(rows) for source_id in source_ids} if rows else {}
 
     def _entity_hints(self, selected: Iterable[Any]) -> dict[str, int]:
@@ -522,38 +553,111 @@ class Orchestrator:
             return {}
         return entity_hints(rows, selected)
 
-    def _mark_domains_planned(self, queued: dict[str, list[Any]], summary: RunSummary) -> None:
-        """Mark only the queued domains whose refs were actually enqueued.
+    def _mark_domain_outcomes(
+        self,
+        admitted: dict[str, list[Any]],
+        summary: RunSummary,
+        *,
+        attempts: dict[tuple[str, str], dict[str, Any]] | None = None,
+    ) -> None:
+        """Give every admitted institution domain a recorded outcome.
 
-        ``Crawler.plan`` reports the discovered domains that produced a ref
-        after budget truncation. Domains that were skipped stay queued so the
-        next run can still pick them up; marking all of them would silently
-        lose the tail of the queue.
+        ``planned`` when the walk finished (all pages visited, the per-domain cap
+        reached or the yield rule stopped it): stamped with ``last_crawled_at``
+        and the cap fingerprint so the recrawl policy is the only way back.
+        ``queued`` when the walk is partial but resumable: ``last_queued_at`` is
+        refreshed so it rotates behind domains that never had a turn.
+        ``skipped`` when the walk read no page and failed: recorded with its
+        reason and taken out of the queue head instead of blocking it forever.
+        Anything the adapter never reached (page budget spent) is untouched and
+        counted as deferred.
+
+        Without a durable enumeration store the historical attribution is kept:
+        a domain counts when one of its refs was enqueued.
         """
-        enqueued_seeds = {
+        if not admitted or self.institution_domains is None:
+            return
+        attempts = attempts or {}
+        enqueued = {
             canonical_seed(str(seed))
             for outcome in summary.sources
             for seed in outcome.get("domains", [])
         }
-        domains = list(
-            dict.fromkeys(
-                row.domain
-                for rows in queued.values()
-                for row in rows
-                if canonical_seed(str(row.seed_url)) in enqueued_seeds
-            )
-        )
-        if not domains or self.institution_domains is None:
-            return
+        planned: list[str] = []
+        partial: list[str] = []
+        skipped: dict[str, list[str]] = {}
+        deferred = 0
+        for source_id, rows in admitted.items():
+            for row in rows:
+                key = canonical_seed(str(row.seed_url))
+                attempt = attempts.get((source_id, key))
+                if attempt is None:
+                    # No durable walk record: the historical attribution (a
+                    # domain counts when one of its refs was enqueued) still
+                    # holds for adapters without a resumable cursor.
+                    if key in enqueued:
+                        planned.append(row.domain)
+                    else:
+                        deferred += 1
+                elif attempt.get("done"):
+                    planned.append(row.domain)
+                elif int(attempt.get("pages") or 0) > 0:
+                    partial.append(row.domain)
+                elif attempt.get("first_error"):
+                    reason = f"adapter_no_progress:{attempt['first_error']}"
+                    skipped.setdefault(reason, []).append(row.domain)
+                else:
+                    deferred += 1
         try:
-            self.institution_domains.mark(
-                domains,
-                "planned",
-                reason="adapter_planned",
-                caps_version=self._institution_caps_version(),
-            )
+            if planned:
+                self.institution_domains.mark(
+                    planned,
+                    "planned",
+                    reason="adapter_planned",
+                    caps_version=self._institution_caps_version(),
+                )
+            if partial:
+                self.institution_domains.mark(partial, "queued")
+            for reason, domains in skipped.items():
+                self.institution_domains.mark(domains, "skipped", reason=reason)
         except Exception as exc:  # pragma: no cover - queue bookkeeping only
-            logger.warning("could not mark institution domains planned: %s", exc)
+            logger.warning("could not mark institution domain outcomes: %s", exc)
+            return
+        summary.metadata.setdefault("institution_queue", {}).update(
+            {
+                "planned": len(planned),
+                "partial": len(partial),
+                "skipped": sum(len(domains) for domains in skipped.values()),
+                "deferred": deferred,
+            }
+        )
+
+    def _institution_domains_per_cycle(self) -> int:
+        """Domains one crawl cycle admits (``params.domains_per_cycle``).
+
+        The adapter applies the same registry bound to one ``fetch()`` call; the
+        queue uses it as the admission/promotion batch. A malformed value is a
+        registry error, never a silent zero.
+        """
+        from fmd.adapters.institution_site import DEFAULT_DOMAINS_PER_CYCLE
+        from fmd.discover.base import params_from_source
+
+        for source in self._all_sources():
+            if getattr(source, "adapter", None) != INSTITUTION_ADAPTER:
+                continue
+            raw = params_from_source(source).get("domains_per_cycle", DEFAULT_DOMAINS_PER_CYCLE)
+            try:
+                value = int(raw)
+            except (TypeError, ValueError) as exc:
+                raise OrchestrationError(
+                    f"invalid domains_per_cycle {raw!r} on source {getattr(source, 'id', '?')!r}"
+                ) from exc
+            if value < 0:
+                raise OrchestrationError(
+                    f"invalid domains_per_cycle {raw!r} on source {getattr(source, 'id', '?')!r}"
+                )
+            return value
+        return 0
 
     def _institution_caps_version(self) -> str | None:
         """The institution site's declared cap fingerprint (migration 0016)."""

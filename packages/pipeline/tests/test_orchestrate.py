@@ -119,9 +119,24 @@ class FakeInstitutionDomains:
         self.states = dict(states or {row.domain: "queued" for row in rows})
         self.reasons: list[str] = []
         self.caps_version: str | None = None
+        self.turns: dict[str, int] = {}
+        self._turn = 0
 
     def list_by_state(self, state: str, limit: int = 500) -> list[Any]:
         return [row for row in self.rows if self.states.get(row.domain) == state][:limit]
+
+    def list_for_cycle(self, limit: int = 500) -> list[Any]:
+        rows = [row for row in self.rows if self.states.get(row.domain) == "queued"]
+        rows.sort(key=lambda row: (-getattr(row, "priority", 0), self.turns.get(row.domain, -1)))
+        return rows[:limit]
+
+    def promote(self, limit: int, *, reason: str | None = None) -> list[str]:
+        pending = [row for row in self.rows if self.states.get(row.domain) == "pending"]
+        pending.sort(key=lambda row: (-getattr(row, "priority", 0), row.domain))
+        promoted = [row.domain for row in pending[:limit]]
+        for domain in promoted:
+            self.states[domain] = "queued"
+        return promoted
 
     def list_entity_hints(self, limit: int = 5000) -> list[Any]:
         return [row for row in self.rows if row.entity_id is not None][:limit]
@@ -160,12 +175,17 @@ class FakeInstitutionDomains:
         self.caps_version = caps_version
         for domain in domains:
             self.states[domain] = state
+            if state == "queued":
+                self._turn += 1
+                self.turns[domain] = self._turn
 
 
-def _domain_row(domain: str, entity_id: int) -> Any:
+def _domain_row(domain: str, entity_id: int, *, priority: int = 0) -> Any:
     from types import SimpleNamespace
 
-    return SimpleNamespace(domain=domain, seed_url=f"https://{domain}/", entity_id=entity_id)
+    return SimpleNamespace(
+        domain=domain, seed_url=f"https://{domain}/", entity_id=entity_id, priority=priority
+    )
 
 
 def test_crawl_plans_queued_domain_source_before_limit_is_consumed(tmp_path, registry) -> None:
