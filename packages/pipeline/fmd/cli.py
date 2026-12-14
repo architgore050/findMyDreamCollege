@@ -1691,7 +1691,7 @@ def _cmd_coverage_report(args: argparse.Namespace, database: Any = None) -> int:
                 view["claims"] = entity_claims
                 summary = evaluate_all(view, profile)
                 result = score_programme(
-                    programme.id,
+                    programme.institution_id,
                     view,
                     profile,
                     entity_claims,

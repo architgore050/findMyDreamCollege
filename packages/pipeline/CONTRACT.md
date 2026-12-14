@@ -114,7 +114,10 @@ Cutoffs only — never weighted penalties. `unknown` is never silently `pass`.
 ## Scorer — WS-F (`fmd/score/`)
 `score_programme(entity_id, programme, profile, claims, *, config=None, cost=None,
 cost_rules=None, peer_prior=None, filter_decisions=(), insight_candidates=(),
-now=None) -> ScoreResult`. Binding persisted output is `ScoreCreate`:
+now=None) -> ScoreResult`. `entity_id` is the institution entity the programme
+belongs to (`programme.institution_id`) — never a programme row id, because
+`scores.entity_id`/`insight_sets.entity_id` reference `entities(id)`. Binding
+persisted output is `ScoreCreate`:
 `entity_id, scorer_version, weights_version, claims_hash, sub_scores, evidence_tier ∈
 well_evidenced|partial|thin|insufficient, composite|composite_lo|composite_hi|None,
 computed_at|None`; persist with `fmd.score.persist.persist_score` (writes the

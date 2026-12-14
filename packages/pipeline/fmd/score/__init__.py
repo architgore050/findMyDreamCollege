@@ -144,6 +144,11 @@ def score_programme(
 ) -> ScoreResult:
     """Score one programme from its claims.
 
+    ``entity_id`` is the id of the institution entity the programme belongs to
+    (``programme.institution_id``), never the programme row id: scores and
+    insight sets reference ``entities(id)``, and the idempotency lookups key on
+    the entity.
+
     ``cost`` is an optional :class:`fmd.cost.CostSnapshot`; when supplied it
     feeds ``affordability_roi`` without recomputation.
     """
