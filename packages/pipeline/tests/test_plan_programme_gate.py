@@ -9,10 +9,14 @@ a pure planner run (no institution graph) keeps its historical behaviour.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from fmd.db.repositories import DocumentUpsert
 from fmd.er import EntityCandidate, ERConfig
+from fmd.orchestrate.ledger import RunSummary, utcnow
+from fmd.orchestrate.plan import bump_programme_gate
 from fmd.plan import DocumentPlanner
-from fmd.plan.gates import ProgrammeEvidence, mlt_programme_verdict
+from fmd.plan.gates import ProgrammeEvidence, RelevanceRules, mlt_programme_verdict
 
 ENTITY = "Demo Institute of Health Sciences"
 TEXT = f"{ENTITY}\nPlacement Report 2024-25\nStudents placed: 96\nMedian salary: 4.2 LPA\n"
@@ -148,6 +152,85 @@ def test_document_text_naming_an_mlt_programme_is_evidence() -> None:
 
     assert plan.state == "linked"
     assert any(hit.startswith("document:") for hit in plan.signals["mlt_programme_signals"])
+
+
+# ------------------------------------------------------- fresh institution (bootstrap)
+
+
+def _relevant_planner(evidence=None, name: str = ENTITY) -> DocumentPlanner:
+    """A planner whose relevance gate is on, like the committed deployment."""
+    planner = _planner(evidence, name=name)
+    planner.thresholds = replace(planner.thresholds, relevance=RelevanceRules(enabled=True))
+    return planner
+
+
+def test_first_document_at_a_fresh_institution_is_advisory() -> None:
+    """No programme row yet: the gate is advisory, and the plan records why.
+
+    Extraction is the only producer of programme name claims, so an institution
+    with no programme evidence must not be locked out of the extraction that
+    would create it. The document is still MLT-relevant (the relevance gate
+    passed); only the institution-level evidence is missing.
+    """
+    plan = _plan(
+        _relevant_planner(lambda _entity_id: ProgrammeEvidence(institution_name=ENTITY)),
+        text=f"{ENTITY}\nAllied health sciences\nPlacement Report 2024-25\n",
+    )
+
+    assert plan.state == "linked"
+    assert plan.abstain_reason is None
+    assert plan.signals["mlt_programme"] == 0
+    assert plan.signals["programme_gate"] == "advisory_fresh"
+    assert plan.signals["programme_gate_reason"] == "no_programme_evidence_yet"
+
+
+def test_advisory_ends_once_the_institution_has_programme_evidence() -> None:
+    """A programme row that is not MLT is evidence: the gate answers normally."""
+    plan = _plan(
+        _relevant_planner(
+            lambda _entity_id: ProgrammeEvidence(
+                institution_name=ENTITY, programme_names=("B.Sc. Nursing",)
+            )
+        ),
+        text=f"{ENTITY}\nAllied health sciences\nPlacement Report 2024-25\n",
+    )
+
+    assert plan.state == "abstained"
+    assert plan.abstain_reason == "no_mlt_programme"
+    assert "programme_gate" not in plan.signals
+
+
+def test_a_live_seat_matrix_claim_also_ends_the_advisory_state() -> None:
+    evidence = ProgrammeEvidence(institution_name=ENTITY, seat_matrix=True)
+
+    assert evidence.has_programme_evidence is True
+    assert ProgrammeEvidence(institution_name=ENTITY).has_programme_evidence is False
+    assert mlt_programme_verdict(evidence).has_mlt is True
+
+
+def test_non_mlt_document_is_still_blocked_at_a_fresh_institution() -> None:
+    """Freshness never overrides the relevance gate: unrelated text abstains."""
+    plan = _plan(
+        _relevant_planner(lambda _entity_id: ProgrammeEvidence(institution_name=ENTITY)),
+        text=f"{ENTITY}\nArthroplasty surgical techniques\n",
+    )
+
+    assert plan.state == "abstained"
+    assert plan.abstain_reason == "not_mlt_relevant"
+    assert "programme_gate" not in plan.signals
+
+
+def test_advisory_outcome_is_counted_in_the_run_summary() -> None:
+    plan = _plan(
+        _relevant_planner(lambda _entity_id: ProgrammeEvidence(institution_name=ENTITY)),
+        text=f"{ENTITY}\nAllied health sciences\nPlacement Report 2024-25\n",
+    )
+    summary = RunSummary(run_id="test-advisory", stage="crawl", started_at=utcnow())
+
+    bump_programme_gate(summary, plan)
+
+    assert summary.counts["plan.programme_gate.advisory_fresh"] == 1
+    assert summary.counts["plan.programme_gate.reason.no_programme_evidence_yet"] == 1
 
 
 def test_phase_a_judges_the_url_before_acquiring_text() -> None:

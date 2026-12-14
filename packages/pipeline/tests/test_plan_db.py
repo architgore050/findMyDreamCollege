@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import shutil
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -40,7 +41,7 @@ from fmd.orchestrate.ledger import RunSummary, utcnow
 from fmd.orchestrate.plan import PlanStage, programme_evidence_provider
 from fmd.orchestrate.retry import RetryPolicy
 from fmd.plan import DocumentPlanner, persist_plan
-from fmd.plan.gates import mlt_programme_verdict
+from fmd.plan.gates import RelevanceRules, mlt_programme_verdict
 from fmd.store import SnapshotStore
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -226,6 +227,73 @@ def test_programme_evidence_provider_reads_the_institution_graph(db) -> None:
     assert provider(other).seat_matrix is False
     verdict = mlt_programme_verdict(provider(other))
     assert verdict.has_mlt is False
+
+
+def test_fresh_institution_keeps_the_programme_gate_advisory(db) -> None:
+    """Bootstrap loop: advisory while fresh, enforced after a programme row.
+
+    Extraction is the only producer of programme name claims, so the
+    institution-level gate cannot block every document of an institution that
+    has no programme row yet. The first MLT-relevant document is allowed with
+    ``programme_gate=advisory_fresh``; once a programme row exists (written by
+    materialisation from exactly such an extraction) the gate answers normally.
+    """
+    suffix = uuid.uuid4().hex[:6]
+    institution = _entity(db, f"Fresh Institute {suffix}")
+    document = DocumentsRepo(db).get(_document(db, f"https://example.ac.in/{suffix}.pdf"))
+    # MLT-relevant through the broad vocabulary ("allied health"), but it names
+    # no MLT programme: only the institution graph could supply that evidence.
+    text = "Allied health sciences\nPlacement Report 2024-25\nStudents placed: 20\n"
+
+    def planner() -> DocumentPlanner:
+        evidence = programme_evidence_provider(
+            programmes=ProgrammesRepo(db),
+            claims=ClaimsRepo(db),
+            entities=EntitiesRepo(db),
+            seat_matrix_predicates=("seats.intake",),
+        )
+        made = DocumentPlanner(
+            entities=EntitiesRepo(db),
+            aliases=AliasesRepo(db),
+            er_config=_config(),
+            programme_evidence=evidence,
+        )
+        made.thresholds = replace(made.thresholds, relevance=RelevanceRules(enabled=True))
+        return made
+
+    first = planner().plan(
+        document,
+        family_hint="placement_report",
+        entity_id_hint=institution,
+        text_sample=text,
+        phase="b",
+    )
+    assert first.state == "linked"
+    assert first.abstain_reason is None
+    assert first.signals["mlt_programme"] == 0
+    assert first.signals["programme_gate"] == "advisory_fresh"
+    assert first.signals["programme_gate_reason"] == "no_programme_evidence_yet"
+
+    # The row an advisory extraction is meant to produce (a non-MLT name keeps
+    # the verdict negative, so the gate has something to disagree with).
+    ProgrammesRepo(db).create(
+        ProgrammeCreate(
+            institution_id=institution,
+            name=f"B.Sc. Nursing {suffix}",
+            credential_level="degree",
+        )
+    )
+
+    second = planner().plan(
+        document,
+        family_hint="placement_report",
+        entity_id_hint=institution,
+        text_sample=text,
+        phase="b",
+    )
+    assert second.state == "abstained"
+    assert second.abstain_reason == "no_mlt_programme"
+    assert "programme_gate" not in second.signals
 
 
 def test_single_confident_candidate_is_persisted_on_the_document(db) -> None:

@@ -65,7 +65,7 @@ from fmd.net.policy import (
 from fmd.orchestrate.adapters import call_fetch
 from fmd.orchestrate.enumeration import EnumerationStore
 from fmd.orchestrate.ledger import RunSummary
-from fmd.orchestrate.plan import bump_entity_hint
+from fmd.orchestrate.plan import bump_entity_hint, bump_programme_gate
 from fmd.plan import persist_plan
 from fmd.plan.duplicates import duplicate_reason
 from fmd.plan.planner import declared_family
@@ -1631,6 +1631,7 @@ class Crawler:
             if plan.abstain_reason:
                 summary.bump(f"plan.reason.{plan.abstain_reason}")
             bump_entity_hint(summary, plan)
+            bump_programme_gate(summary, plan)
         return updated if updated is not None else document
 
     def _upsert_document(
