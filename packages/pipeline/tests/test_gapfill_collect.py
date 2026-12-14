@@ -77,6 +77,29 @@ def test_skip_reason_codes_are_honoured() -> None:
     assert [gap.field for gap in gaps] == ["seats"]
 
 
+def test_terminal_reason_codes_are_dropped_but_real_source_gaps_stay() -> None:
+    """not_requested/not_in_source are terminal; not_visible is still a gap."""
+    outcomes = [
+        {
+            "field": "naac_grade",
+            "outcome": "abstained",
+            "abstain": {"reason_code": "not_in_source"},
+        },
+        {"field": "fee", "outcome": "abstained", "abstain": {"reason_code": "not_requested"}},
+        {"field": "seats", "outcome": "abstained", "abstain": {"reason_code": "not_visible"}},
+        {"field": "placement", "outcome": "unresolved"},
+    ]
+    row = _row(structure_json={"family": "accreditation", "outcomes": outcomes})
+
+    gaps = gaps_from_extraction(
+        row,
+        outcomes=["abstained", "unresolved"],
+        skip_reason_codes=["not_requested", "not_in_source"],
+    )
+
+    assert [gap.field for gap in gaps] == ["seats", "placement"]
+
+
 def test_outcome_kinds_are_registry_driven() -> None:
     assert [gap.field for gap in gaps_from_extraction(_row(), outcomes=["unresolved"])] == ["seats"]
 

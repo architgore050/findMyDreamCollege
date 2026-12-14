@@ -711,6 +711,82 @@ def test_held_document_without_field_words_does_not_reextract() -> None:
     assert planner.states
 
 
+# ------------------------------------------------------- terminal abstain reasons
+
+
+def _terminal_config() -> GapfillConfig:
+    return GapfillConfig(
+        version="1",
+        budgets=GapfillBudgets(),
+        policy=GapfillPolicy(skip_reason_codes=["not_requested", "not_in_source"]),
+    )
+
+
+def test_terminal_reason_is_refused_by_the_held_document_precheck() -> None:
+    """A field the extractor settled is never re-read, even with a held doc."""
+    gap = _gap(reason_code="not_in_source")
+    planner = ScriptedPlanner([AgentDecision(action="stop", reason="done")])
+    result = _agent(planner, config=_terminal_config()).run(
+        gap,
+        context_text="... the NAAC grade is printed ...",
+        held_urls=frozenset({gap.url}),
+    )
+
+    assert result.reextract is None
+    assert result.reason == "done"
+    # The gap is not ended outright: the search path is still consulted.
+    assert planner.states
+
+
+@pytest.mark.parametrize(
+    "decision",
+    [
+        AgentDecision(action="candidate", url="https://example.ac.in/naac.pdf"),
+        AgentDecision(action="reextract", question="Which NAAC grade is printed?"),
+    ],
+)
+def test_terminal_reason_refuses_every_planner_reextract_path(decision: AgentDecision) -> None:
+    gap = _gap(reason_code="not_requested")
+    planner = ScriptedPlanner([decision])
+    result = _agent(planner, config=_terminal_config()).run(gap, held_urls=frozenset({gap.url}))
+
+    assert result.reextract is None
+    assert result.reason == "terminal_reason_no_reextract"
+    assert result.steps[-1].consumed is True
+
+
+def test_non_terminal_reason_still_reextracts_from_the_held_document() -> None:
+    gap = _gap(reason_code="not_visible")
+    planner = ScriptedPlanner([])
+    result = _agent(planner, config=_terminal_config()).run(
+        gap,
+        context_text="... the NAAC grade is printed ...",
+        held_urls=frozenset({gap.url}),
+    )
+
+    assert result.status == "reextract_requested"
+    assert result.reextract is not None
+
+
+def test_terminal_reason_still_searches_the_web_for_the_field() -> None:
+    """not_in_source is terminal for the held document, not for gap-fill."""
+    found = "https://example.ac.in/naac-2024.pdf"
+    gap = _gap(reason_code="not_in_source")
+    planner = ScriptedPlanner(
+        [
+            AgentDecision(action="search", query="Example College NAAC grade"),
+            AgentDecision(action="candidate", url=found),
+            AgentDecision(action="stop", reason="done"),
+        ]
+    )
+    searcher = FakeSearcher({"Example College NAAC grade": [found]})
+    result = _agent(planner, searcher=searcher, config=_terminal_config()).run(gap)
+
+    assert searcher.queries == ["Example College NAAC grade"]
+    assert result.frontier_urls == [found]
+    assert result.reextract is None
+
+
 # -------------------------------------------------------------------- targeting
 
 

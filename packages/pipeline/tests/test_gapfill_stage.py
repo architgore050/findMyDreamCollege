@@ -162,6 +162,25 @@ def test_consumed_reextract_is_reported_but_never_counted_as_queued(tmp_path) ->
     assert payload["counts"]["reextract_not_queued"] == 1
 
 
+def test_exhausted_request_is_counted_as_failed_not_as_pending_work(tmp_path) -> None:
+    """A row settled terminally by the sink is an outcome, not queued work."""
+    gap = _gap()
+    context = FakeGapContext([gap], held={gap.gap_id: frozenset({gap.url})})
+    planner = ScriptedPlanner([AgentDecision(action="candidate", url=gap.url)])
+    requests = FakeRequests(queued_now=False, status="failed")
+    stage, _, _ = _stage(tmp_path, planner, context, requests=requests)
+
+    summary = stage.run()
+
+    assert summary.reextract_requests == 0
+    assert summary.reextract_not_queued == 1
+    assert summary.reextract_failed == 1
+    outcome = summary.outcomes[0]
+    assert outcome["request_status"] == "failed"
+    payload = json.loads((tmp_path / "gapfill" / "summary.json").read_text())
+    assert payload["counts"]["reextract_failed"] == 1
+
+
 def test_new_url_is_queued_on_frontier_with_registry_priority(tmp_path) -> None:
     gap = _gap()
     new_url = "https://example.ac.in/naac-certificate.pdf"

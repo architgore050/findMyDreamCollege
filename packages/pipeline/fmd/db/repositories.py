@@ -4693,9 +4693,12 @@ class GapfillRequestsRepo:
         A consumed/failed row is re-queued *in place* while
         ``attempts < max_attempts`` (the registry's per-field bound), so a gap
         that survives its first focused re-extraction gets one more honest
-        attempt instead of a silent no-op. When the row is exhausted or still
-        pending, it comes back with ``queued_now=False``: the caller reports
-        that nothing was queued, never a phantom request.
+        attempt instead of a silent no-op. When the attempts are spent, a
+        still-``consumed`` row is settled terminally as ``failed`` with
+        ``failure_reason = 'field_exhausted'``: it never stays consumed forever
+        with no outcome. When the row is exhausted or still pending, it comes
+        back with ``queued_now=False``: the caller reports that nothing was
+        queued, never a phantom request.
         """
         if max_attempts < 1:
             raise ValueError(f"max_attempts must be >= 1, got {max_attempts!r}")
@@ -4745,6 +4748,24 @@ class GapfillRequestsRepo:
                     "SELECT * FROM gapfill_requests WHERE snapshot_id = %s AND field = %s",
                     (request.snapshot_id, request.field),
                 ).fetchone()
+            if (
+                row is not None
+                and row["status"] == "consumed"
+                and int(row["attempts"]) >= max_attempts
+            ):
+                # Every bounded attempt was spent and the field is still a gap:
+                # settle the row terminally instead of leaving it `consumed`
+                # forever with no recorded outcome.
+                settled = conn.execute(
+                    """
+                    UPDATE gapfill_requests
+                    SET status = 'failed', failure_reason = 'field_exhausted'
+                    WHERE id = %s AND status = 'consumed'
+                    RETURNING *
+                    """,
+                    (row["id"],),
+                ).fetchone()
+                row = settled or row
         assert row is not None
         record = GapfillRequestRecord.model_validate(row)
         return record.model_copy(update={"queued_now": queued_now})

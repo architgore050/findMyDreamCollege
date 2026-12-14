@@ -74,6 +74,10 @@ class GapfillSummary:
     #: Re-extractions the sink did NOT queue (row pending already, or its
     #: bounded attempts are spent). Reported separately, never as a request.
     reextract_not_queued: int = 0
+    #: Of those, rows the sink settled terminally as failed this run (e.g.
+    #: ``field_exhausted`` after ``max_attempts_per_field``). A failed request
+    #: is an outcome, not pending work, and is counted so it is visible.
+    reextract_failed: int = 0
     frontier_appended: int = 0
     stopped: int = 0
     skipped_unavailable: int = 0
@@ -107,6 +111,7 @@ class GapfillSummary:
                 "gaps_processed": self.gaps_processed,
                 "reextract_requests": self.reextract_requests,
                 "reextract_not_queued": self.reextract_not_queued,
+                "reextract_failed": self.reextract_failed,
                 "frontier_appended": self.frontier_appended,
                 "stopped": self.stopped,
                 "skipped_unavailable": self.skipped_unavailable,
@@ -202,6 +207,8 @@ class GapfillStage:
                     summary.reextract_requests += 1
                 else:
                     summary.reextract_not_queued += 1
+                    if result.request_status == "failed":
+                        summary.reextract_failed += 1
             if result.frontier_refs or result.frontier_urls:
                 summary.frontier_appended += len(result.frontier_refs) or len(result.frontier_urls)
             if result.status == "stopped":

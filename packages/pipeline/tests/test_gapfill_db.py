@@ -182,11 +182,12 @@ def test_request_queue_is_idempotent_and_settles(pg_database: Any) -> None:
 
 
 def test_request_is_requeued_only_within_the_attempt_bound(pg_database: Any) -> None:
-    """A settled request is re-queued while attempts remain, then left alone.
+    """A settled request is re-queued while attempts remain, then settled.
 
     One row per (snapshot, field) stays: the second request reuses the row,
     bumps ``attempts`` and returns to pending; after the bound it is returned
-    unchanged with ``queued_now=False`` (never reported as pending work).
+    with ``queued_now=False`` and settled terminally as failed/field_exhausted
+    (never reported as pending work and never left consumed forever).
     """
     ids = _seed(pg_database)
     extraction_id = _extraction(pg_database, ids["snapshot"], grade=None)
@@ -218,9 +219,18 @@ def test_request_is_requeued_only_within_the_attempt_bound(pg_database: Any) -> 
     exhausted = repo.create(_request(**base, gap_id=uuid.uuid4().hex[:16]), max_attempts=2)
     assert exhausted.id == first.id
     assert exhausted.queued_now is False
-    assert exhausted.status == "consumed"
+    # The attempt bound is spent: the row is settled terminally, never left
+    # consumed forever with no outcome.
+    assert exhausted.status == "failed"
+    assert exhausted.failure_reason == "field_exhausted"
     assert exhausted.attempts == 2
     assert repo.list_pending(10) == []
+
+    # Terminal means terminal: another request cannot revive the row.
+    again = repo.create(_request(**base, gap_id=uuid.uuid4().hex[:16]), max_attempts=2)
+    assert again.queued_now is False
+    assert again.status == "failed"
+    assert again.failure_reason == "field_exhausted"
 
     # A settled row can never be settled twice.
     with pytest.raises(DatabaseError):
