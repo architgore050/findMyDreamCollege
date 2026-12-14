@@ -103,6 +103,7 @@ def resolve_with_audit(
     transliterate: Transliterator | None = None,
     audit_sink: AuditSink | None = None,
     claims_hash_by_entity: Mapping[int, str] | None = None,
+    seed_entity_ids: Sequence[int] = (),
 ) -> ResolutionBatch:
     """Resolve mentions against a candidate universe, keeping the audit trail.
 
@@ -110,6 +111,10 @@ def resolve_with_audit(
     mention that carries an ``entity_id`` and has a candidate. Pairs without an
     entity id (a bare string mention) cannot be written to ``er_audit`` without
     inventing a subject, so they stay in memory with an explicit note.
+
+    ``seed_entity_ids`` are hinted candidates unioned into every mention's
+    blocked pairs: they are scored like any other pair, never accepted on
+    trust.
     """
     cfg = config or ERConfig()
     log = logger or LOGGER
@@ -118,7 +123,14 @@ def resolve_with_audit(
         normalise_name(mention.text, lexicon, transliterate=transliterate) for mention in mentions
     ]
     ordered_candidates = sorted(candidates, key=candidate_sort_key)
-    blocking = block(mentions, ordered_candidates, config=cfg.blocking, lexicon=lexicon, logger=log)
+    blocking = block(
+        mentions,
+        ordered_candidates,
+        config=cfg.blocking,
+        lexicon=lexicon,
+        logger=log,
+        seed_entity_ids=seed_entity_ids,
+    )
 
     if embedder is None and cfg.similarity.use_embeddings:
         from fmd.llm.embeddings import EmbeddingsUnavailable
@@ -240,6 +252,7 @@ def resolve(
     transliterate: Transliterator | None = None,
     audit_sink: AuditSink | None = None,
     claims_hash_by_entity: Mapping[int, str] | None = None,
+    seed_entity_ids: Sequence[int] = (),
 ) -> list[Resolution]:
     """Resolve mentions to entities; see :func:`resolve_with_audit` for the batch."""
     batch = resolve_with_audit(
@@ -253,6 +266,7 @@ def resolve(
         transliterate=transliterate,
         audit_sink=audit_sink,
         claims_hash_by_entity=claims_hash_by_entity,
+        seed_entity_ids=seed_entity_ids,
     )
     return batch.resolutions
 

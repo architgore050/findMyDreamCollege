@@ -14,6 +14,7 @@ from collections.abc import Callable
 from urllib.parse import urljoin, urlsplit
 
 from fmd.discover.base import DocumentRef, dedupe_refs
+from fmd.domains import host_matches
 
 logger = logging.getLogger(__name__)
 
@@ -130,7 +131,7 @@ class SitemapDiscovery:
                 parts = urlsplit(absolute)
                 if parts.scheme not in ("http", "https"):
                     continue
-                if domain and not (parts.hostname or "").endswith(domain):
+                if domain and not host_matches(parts.hostname, domain):
                     continue
                 refs.append(
                     DocumentRef(

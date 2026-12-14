@@ -7,6 +7,7 @@ deterministic blocking backend and embeddings disabled.
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -27,8 +28,8 @@ def _config() -> ERConfig:
     )
 
 
-def _document(url: str = NEUTRAL_URL) -> DocumentUpsert:
-    return DocumentUpsert(url=url, domain="example.ac.in")
+def _document(url: str = NEUTRAL_URL, *, domain: str = "example.ac.in") -> DocumentUpsert:
+    return DocumentUpsert(url=url, domain=domain)
 
 
 def _planner(
@@ -627,6 +628,129 @@ def test_plan_is_serialisable_for_the_run_ledger() -> None:
     assert payload["family"] == "placement_report"
     assert payload["state"] == "linked"
     assert payload["entity_id"] == 3
+
+
+# --- institution-domain soft hint --------------------------------------------
+
+
+class _DomainHints:
+    """The ``entity_for_host`` surface the planner reads from institution_domains."""
+
+    def __init__(self, by_host: dict[str, int], *, forbidden: bool = False) -> None:
+        self.by_host = by_host
+        self.forbidden = forbidden
+        self.calls: list[str] = []
+
+    def entity_for_host(self, host: str) -> int | None:
+        if self.forbidden:
+            raise AssertionError("the domain hint must not be consulted")
+        self.calls.append(host)
+        return self.by_host.get(host)
+
+
+class _EntityRows:
+    def __init__(self, rows: dict[int, object]) -> None:
+        self.rows = rows
+
+    def get(self, entity_id: int) -> object | None:
+        return self.rows.get(entity_id)
+
+
+def _hinted_planner(
+    candidates: list[EntityCandidate],
+    domains: _DomainHints,
+    entities: _EntityRows | None = None,
+) -> DocumentPlanner:
+    return DocumentPlanner(
+        candidates_provider=lambda: list(candidates),
+        institution_domains=domains,
+        entities=entities,
+        er_config=_config(),
+    )
+
+
+def test_institution_domain_hint_seeds_er_for_an_institution_site_document() -> None:
+    candidate = EntityCandidate(entity_id=7, canonical_name="Demo Institute of Health Sciences")
+    document = _document("https://example.ac.in/office-order.pdf")
+    text = "Institute of Health Sciences Demo\nPlacement Report 2024-25\n"
+
+    # The mention shares no blocking key with the candidate (different first
+    # token and soundex), so ER alone finds no pair at all.
+    plain = _planner([candidate]).plan(document, family_hint="placement_report", text_sample=text)
+    assert plain.entity_id is None
+    assert plain.abstain_reason == "entity_unresolved"
+
+    hinted = _hinted_planner([candidate], _DomainHints({"example.ac.in": 7})).plan(
+        document, family_hint="placement_report", text_sample=text
+    )
+    assert hinted.entity_id == 7
+    assert hinted.state == "linked"
+    assert hinted.signals["entity_hint_source"] == "institution_domains"
+    assert hinted.signals["entity_hint_id"] == 7
+    assert hinted.signals["entity_hint_accepted"] is True
+
+
+def test_institution_domain_hint_does_not_force_a_link() -> None:
+    candidate = EntityCandidate(entity_id=7, canonical_name="Demo Institute of Health Sciences")
+    plan = _hinted_planner([candidate], _DomainHints({"example.ac.in": 7})).plan(
+        _document("https://example.ac.in/office-order.pdf"),
+        family_hint="placement_report",
+        text_sample="College of Unrelated Studies\n",
+    )
+
+    assert plan.entity_id is None
+    assert plan.signals["entity_hint_source"] == "institution_domains"
+    assert "entity_hint_accepted" not in plan.signals
+
+
+def test_explicit_entity_wins_over_the_institution_domain_hint() -> None:
+    domains = _DomainHints({"example.ac.in": 7}, forbidden=True)
+    planner = _hinted_planner(
+        [EntityCandidate(entity_id=7, canonical_name="Demo Institute of Health Sciences")],
+        domains,
+    )
+
+    plan = planner.plan(
+        _document("https://example.ac.in/office-order.pdf"),
+        family_hint="placement_report",
+        entity_id_hint=99,
+        text_sample="Institute of Health Sciences Demo\n",
+    )
+
+    assert plan.entity_id == 99
+    assert plan.signals["entity_source"] == "reference"
+    assert "entity_hint_source" not in plan.signals
+    assert domains.calls == []
+
+
+def test_unknown_institution_host_leaves_er_unseeded() -> None:
+    candidate = EntityCandidate(entity_id=7, canonical_name="Demo Institute of Health Sciences")
+    domains = _DomainHints({})
+    plan = _hinted_planner([candidate], domains).plan(
+        _document("https://unknown.example.org/office-order.pdf", domain="unknown.example.org"),
+        family_hint="placement_report",
+        text_sample="Institute of Health Sciences Demo\n",
+    )
+
+    assert plan.entity_id is None
+    assert "entity_hint_source" not in plan.signals
+    assert domains.calls == ["unknown.example.org"]
+
+
+def test_institution_domain_hint_supplies_state_context_to_er() -> None:
+    name = "Twin Institute of Health Sciences"
+    delhi = EntityCandidate(entity_id=1, canonical_name=name, state="Delhi")
+    kerala = EntityCandidate(entity_id=2, canonical_name=name, state="Kerala")
+    entities = _EntityRows({1: SimpleNamespace(state="Delhi", city="Delhi")})
+
+    plan = _hinted_planner([delhi, kerala], _DomainHints({"example.ac.in": 1}), entities).plan(
+        _document("https://example.ac.in/office-order.pdf"),
+        family_hint="placement_report",
+        text_sample=f"{name}\nPlacement Report 2024-25\n",
+    )
+
+    assert plan.entity_id == 1
+    assert plan.state == "linked"
 
 
 # --- token boundaries ---------------------------------------------------------

@@ -261,6 +261,36 @@ def block_splink(
     )
 
 
+def _with_seeded_entities(
+    result: BlockingResult,
+    mentions: Sequence[Mention],
+    candidates: Sequence[EntityCandidate],
+    seed_entity_ids: Sequence[int],
+) -> BlockingResult:
+    """Add the hinted entity to every mention's blocked pairs.
+
+    A domain or inventory hint says which institution a document belongs to,
+    but it is not a link: the seeded pair is only *scored* like any other, so a
+    mention that does not resemble the hinted entity still rejects it. Blocking
+    alone can miss the pair (a short name shares no key with the canonical
+    name); that miss is the only thing the hint repairs.
+    """
+    wanted = {int(value) for value in seed_entity_ids}
+    if not wanted:
+        return result
+    positions = [
+        index
+        for index, candidate in enumerate(candidates)
+        if candidate.entity_id is not None and int(candidate.entity_id) in wanted
+    ]
+    if not positions:
+        return result
+    pairs = {key: sorted(set(value).union(positions)) for key, value in result.pairs.items()}
+    return result.model_copy(
+        update={"pairs": pairs, "empty_mentions": _empty_mentions(mentions, pairs)}
+    )
+
+
 def block(
     mentions: Sequence[Mention],
     candidates: Sequence[EntityCandidate],
@@ -268,18 +298,26 @@ def block(
     config: BlockingConfig | None = None,
     lexicon: Lexicon | None = None,
     logger: logging.Logger | None = None,
+    seed_entity_ids: Sequence[int] = (),
 ) -> BlockingResult:
-    """Run exactly the resolved backend. A missing backend fails; it never switches."""
+    """Run exactly the resolved backend. A missing backend fails; it never switches.
+
+    ``seed_entity_ids`` unions those candidates into every mention's pair list
+    (see :func:`_with_seeded_entities`); the backend itself decides nothing
+    about them.
+    """
     cfg = config or BlockingConfig()
     log = logger or LOGGER
     lex = lexicon or Lexicon.default()
     backend = resolve_backend(cfg.backend)
     log.debug("ER blocking backend: %s", backend)
     if backend == "splink":
-        return block_splink(mentions, candidates, config=cfg, lexicon=lex)
-    if backend == "duckdb":
-        return block_duckdb(mentions, candidates, config=cfg, lexicon=lex)
-    return block_deterministic(mentions, candidates, config=cfg, lexicon=lex)
+        result = block_splink(mentions, candidates, config=cfg, lexicon=lex)
+    elif backend == "duckdb":
+        result = block_duckdb(mentions, candidates, config=cfg, lexicon=lex)
+    else:
+        result = block_deterministic(mentions, candidates, config=cfg, lexicon=lex)
+    return _with_seeded_entities(result, mentions, candidates, seed_entity_ids)
 
 
 __all__ = [

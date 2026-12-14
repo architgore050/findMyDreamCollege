@@ -28,6 +28,7 @@ from fmd.db.repositories import (
     InstitutionDomainSeed,
 )
 from fmd.discover.base import params_from_source
+from fmd.domains import normalise_host
 from fmd.er.normalise import blocking_key
 from fmd.ingest.colleges import (
     DEFAULT_PLACEHOLDER_PATTERN,
@@ -210,7 +211,7 @@ class InventoryStage:
 
             # documents.domain is the registrable domain, so the ``www.`` host of
             # a registry base_url would select nothing.
-            domain = (urlsplit(str(base_url)).hostname or "").lower().removeprefix("www.")
+            domain = normalise_host(urlsplit(str(base_url)).hostname)
             if not domain:
                 continue
             source_id = str(getattr(source, "id", ""))
