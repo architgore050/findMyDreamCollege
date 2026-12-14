@@ -981,14 +981,15 @@ def _build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument(
         "--until-drained",
         action="store_true",
-        help="repeat the chain until the extract queue is drained (default: one run)",
+        help="repeat the chain until every work queue is drained (default: one run)",
     )
     run_parser.add_argument(
         "--max-cycles",
         type=int,
         default=None,
         metavar="N",
-        help="with --until-drained, stop after at most N cycles (safety cap)",
+        help="with --until-drained, stop after at most N cycles (safety cap; a cap "
+        "stop keeps the last cycle's exit code, it is not a stage failure)",
     )
 
     insights_parser = pipeline_sub.add_parser(
@@ -3353,12 +3354,18 @@ def _pending_work(database_url: str | None) -> PendingWork:
         database.close()
 
 
+def _format_pending(pending: PendingWork) -> str:
+    """One-line queue state for the drain log lines."""
+    return " ".join(f"{name}={value}" for name, value in pending.as_dict().items())
+
+
 def _cmd_pipeline_run(args: argparse.Namespace, cli_argv: list[str] | None) -> int:
     from fmd.orchestrate.pipeline import (
         PendingWork,
         build_plan,
         format_plan,
         parse_stage_limits,
+        record_drain_stop,
         run_pipeline,
         should_continue_cycle,
     )
@@ -3425,13 +3432,43 @@ def _cmd_pipeline_run(args: argparse.Namespace, cli_argv: list[str] | None) -> i
         if not should_continue_cycle(
             cycle, result, drain=drain, max_cycles=max_cycles, pending=pending
         ):
+            # A cap stop is not a stage failure: the exit code stays the last
+            # cycle's (0 when it succeeded). But a cap that left work behind is
+            # reported on stderr and in the run manifest, never silently.
+            if (
+                result.exit_code == 0
+                and max_cycles is not None
+                and cycle >= max_cycles
+                and pending.any
+            ):
+                queue = _format_pending(pending)
+                print(
+                    f"pipeline: stopped at max cycles ({max_cycles}) with pending work: "
+                    f"{queue}; the run did not drain",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                try:
+                    record_drain_stop(
+                        result.log_dir,
+                        {
+                            "stopped": "max_cycles",
+                            "max_cycles": max_cycles,
+                            "cycle": cycle,
+                            "pending": pending.as_dict(),
+                        },
+                    )
+                except (OSError, ValueError) as exc:  # reported, never hidden
+                    print(
+                        f"pipeline: could not record the drain stop in "
+                        f"{result.log_dir}: {type(exc).__name__}: {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
             break
         print(
             f"pipeline: queue not drained after cycle {cycle} "
-            f"(extractable={pending.extractable} frontier={pending.frontier} "
-            f"institution_domains={pending.institution_domains} "
-            f"enumeration={pending.enumeration}); "
-            f"starting cycle {cycle + 1}",
+            f"({_format_pending(pending)}); starting cycle {cycle + 1}",
             file=sys.stderr,
             flush=True,
         )

@@ -4789,6 +4789,21 @@ class GapfillRequestsRepo:
             rows = conn.execute(query, params).fetchall()
         return [GapfillRequestRecord.model_validate(row) for row in rows]
 
+    def has_pending(self) -> bool:
+        """True when a re-extraction request is waiting for the extract drain.
+
+        A request targets a snapshot that was already extracted, so it never
+        appears in the extractable queue; the ``--until-drained`` probe reads
+        this method to keep the chain alive until the drain has consumed it.
+        ``pending`` is the only claimable state (``consumed``/``failed`` are
+        settled), mirroring :meth:`list_pending`.
+        """
+        with self.db.connection() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM gapfill_requests WHERE status = 'pending' LIMIT 1"
+            ).fetchone()
+        return row is not None
+
     def get(self, request_id: int) -> GapfillRequestRecord | None:
         with self.db.connection() as conn:
             row = conn.execute(

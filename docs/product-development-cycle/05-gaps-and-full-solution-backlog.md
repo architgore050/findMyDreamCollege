@@ -472,3 +472,17 @@ until `--max-cycles`. The page in flight at a kill is re-walked next cycle (its
 refs re-enqueue idempotently). A navigation page that failed is retried at the
 start of the next call from the cursor's retry queue, bounded by the per-domain
 page cap, so a permanently dead URL costs one attempt per cycle until the cap.
+
+## 20. Drain criterion: pending gap-fill requests and the max-cycles cap (2026-12-14)
+
+The drained e2e run still had 20 `gapfill_requests` pending when the chain
+stopped: `PendingWork` watched extractable snapshots, the crawl frontier,
+institution domains and enumeration cursors, but a re-extraction request
+targets a snapshot that was already extracted, so it never appears in the
+extractable queue. A `--max-cycles` stop was also silent: rc=0 with work left
+looked exactly like a drained run.
+
+| ID | Decision | Why | Where |
+|---|---|---|---|
+| D30.1 | `--until-drained` counts pending gap-fill requests as pending work | A request is real work the extract drain can do now and it is invisible to every other queue; without it a chain with nothing new stops and leaves the request pending forever | `GapfillRequestsRepo.has_pending`, `fmd.orchestrate.pipeline.PendingWork.gapfill_requests`, `probe_pending_work` |
+| D30.2 | A `--max-cycles` stop with pending work warns and records `manifest.json:drain`; rc keeps the last cycle's exit code | The cap is an operator-set bound, not a stage failure, so it must not turn a successful run non-zero; but it must never look like a drained run | `fmd.cli._cmd_pipeline_run`, `fmd.orchestrate.pipeline.record_drain_stop` |
