@@ -108,6 +108,7 @@ def test_planning_pass_counts_plan_decisions_not_fetches() -> None:
     [
         ("acquire", {"selected": 2, "parsed": 2}, 2),
         ("verify", {"considered": 3, "verified": 3, "verifier_calls": 3}, 3),
+        ("programmes", {"claims": 5, "programmes": 2, "written": 2}, 2),
         ("score", {"programmes": 4, "written": 4, "skipped": 0}, 4),
         ("ingest", {"records": 5, "domains_queued": 5}, 5),
     ],

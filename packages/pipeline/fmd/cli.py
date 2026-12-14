@@ -2869,9 +2869,12 @@ def _scope_tally(drafts: Any) -> dict[str, int]:
 def _cmd_programmes_materialise(args: argparse.Namespace) -> int:
     from fmd.db.repositories import EntitiesRepo, ProgrammesRepo
     from fmd.ingest.materialise import materialise_from_database
+    from fmd.orchestrate.ledger import RunSummary, utcnow
 
     registry = load_registry(args.config_dir)
     database = _database(args)
+    summary = RunSummary(run_id=uuid.uuid4().hex, stage="programmes", started_at=utcnow())
+    summary.dry_run = bool(args.dry_run)
     try:
         # Lazily build the router: a dry run never needs a model server, so it
         # skips Tier 2 entirely and reports how many names *would* be
@@ -2898,6 +2901,23 @@ def _cmd_programmes_materialise(args: argparse.Namespace) -> int:
         scope_counts = programmes.scope_counts()
     finally:
         database.close()
+
+    # The pipeline stage parses the final RunSummary line for items_out
+    # (config/pipeline.yaml count_key: programmes); a zero-materialisation run
+    # is therefore a measured zero the real-work gate catches, never UNKNOWN.
+    summary.bump("claims", result.claims)
+    # Rows materialised, not rows rewritten: a no-op rerun still materialised
+    # them, and only an empty plan (no programme row at all) is the failure the
+    # real-work gate bounds.
+    summary.bump("programmes", len(result.entries))
+    summary.bump("written", result.written)
+    summary.bump("created", result.created)
+    summary.bump("updated", result.updated)
+    summary.bump("unchanged", result.unchanged)
+    summary.bump("rejected", len(result.rejected))
+    summary.bump("aggregates_refused", len(result.aggregates_refused))
+    summary.metadata["table"] = counts
+    summary.metadata["scope"] = scope_counts
 
     if args.json:
         payload = result.as_dict()
@@ -2957,6 +2977,8 @@ def _cmd_programmes_materialise(args: argparse.Namespace) -> int:
         print("  [rejected] " + json.dumps(rejection, default=str))
     if args.dry_run:
         print("dry run: nothing written")
+    summary.finish()
+    print(summary.as_json())
     return 0
 
 

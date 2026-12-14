@@ -1,11 +1,12 @@
 """Reusable programme materialisation: *existing* verified claims -> rows.
 
-``ProgrammeStage`` ran only inside the crawl/ingest path, so claims discovered
-after a crawl — or re-verified after a prompt/scope fix — never became
-programme rows and the tool could not rank anything despite holding seat data.
-This module owns the single implementation of the write path; both
-``ProgrammeStage`` (crawl path) and ``fmd programmes materialise`` (on demand)
-call it, so the two can never drift.
+Materialisation used to run only inside the crawl/ingest path, so claims
+discovered after a crawl — or re-verified after a prompt/scope fix — never
+became programme rows and the tool could not rank anything despite holding seat
+data. This module owns the single implementation of the write path: the
+``programmes`` pipeline stage runs ``fmd programmes materialise``, and
+``ProgrammeStage`` is the in-process wrapper; both call this module, so they
+can never drift.
 
 Contract (unchanged from the pure stage, now with an explicit plan):
 

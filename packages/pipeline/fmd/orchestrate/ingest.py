@@ -1064,11 +1064,11 @@ class ProgrammeStage:
     def run(self, *, summary: RunSummary) -> list[Any]:
         """Materialise through the shared implementation (``fmd.ingest.materialise``).
 
-        The on-demand ``fmd programmes materialise`` command runs the very same
-        code against the same claim set, so claims discovered outside the crawl
-        path become programme rows too. ``force=True`` keeps this stage's
-        historical semantics: every draft is rewritten on every run, so an
-        attribute whose claim disappeared cannot linger.
+        The ``programmes`` pipeline stage runs ``fmd programmes materialise``,
+        which calls the very same code against the same claim set, so claims
+        discovered outside a crawl become programme rows too. ``force=True``
+        keeps this stage's historical semantics: every draft is rewritten on
+        every run, so an attribute whose claim disappeared cannot linger.
         """
         from fmd.ingest.materialise import materialise_stage_run
 

@@ -163,6 +163,27 @@ def test_materialise_writes_rows_and_rerun_is_unchanged(seeded, capsys) -> None:
     assert payload["aggregates_refused"][0]["value"] == 195
 
 
+def test_materialise_prints_the_pipeline_counts_line(seeded, capsys) -> None:
+    """The final stdout line is the RunSummary the pipeline parses for items_out."""
+    import json
+
+    database = seeded["database"]
+    base = ["--database-url", _dsn(database), "--config-dir", str(CONFIG_DIR)]
+
+    assert main([*base, "programmes", "materialise"]) == 0
+    out = capsys.readouterr().out
+    summary = json.loads(out.strip().splitlines()[-1])
+    assert summary["stage"] == "programmes"
+    assert summary["counts"]["programmes"] == 1
+    assert summary["counts"]["written"] == 1
+    assert summary["effective"] == 1
+
+    # --json stays strict machine output: the whole stdout is one JSON document.
+    assert main([*base, "programmes", "materialise", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["unchanged"] == 1
+
+
 def test_list_prints_seats_claim_and_completeness(seeded, capsys) -> None:
     database = seeded["database"]
     base = ["--database-url", _dsn(database), "--config-dir", str(CONFIG_DIR)]

@@ -242,7 +242,14 @@ def build_plan(
     for index, stage_id in enumerate(ids, 1):
         spec = config.stage(stage_id)
         specs.append(spec)
-        effective_limit = stage_limits.get(stage_id, limit)
+        # A global --limit bounds the queue-consuming stages it can bound
+        # (supports_limit). A whole-table stage (programmes materialisation)
+        # must still run completely: truncating it would leave the score with
+        # a partial table. An EXPLICIT --stage-limit is never dropped: it is
+        # an error on a stage that cannot honour it (render_argv).
+        effective_limit = stage_limits.get(stage_id)
+        if effective_limit is None and limit is not None and spec.supports_limit:
+            effective_limit = limit
         argv = render_argv(spec, limit=effective_limit, run_dir=resolved_log_dir, repo_dir=repo_dir)
         planned.append(
             PlannedStage(
