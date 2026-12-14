@@ -153,6 +153,7 @@ DEFAULT_MLT_TOKENS: tuple[str, ...] = (
     "bmlt",
     "dmlt",
     "mls",
+    "bmls",
     "pathology",
     "microbiology",
     "haematology",
