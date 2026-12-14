@@ -1320,7 +1320,8 @@ class Crawler:
                 url=str(getattr(record, "url", "")),
                 content_type=content_type,
                 source=source,
-                family=getattr(record, "extraction_family", None) or declared_family(source),
+                family=getattr(record, "extraction_family", None)
+                or declared_family(source, url=str(getattr(record, "url", ""))),
                 # Discovery's declaration survives the frontier (migration
                 # 0017): a college list stays inventory even when its URL
                 # looks like an exam notification.

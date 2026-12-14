@@ -92,6 +92,14 @@ class DiscoveryParams(ConfigModel):
     report_link_pattern: str | None = None
     date_pattern: str | None = None
 
+    # Scope for ``extraction_family``: when set, the declared family applies
+    # only to document URLs matching one of the patterns. A portal that
+    # publishes many document kinds (counselling notices, fee orders,
+    # schedules) declares the family only for the URLs that carry it; every
+    # other document falls through to the planner's text detection. Empty
+    # means the declaration applies to every document of the source.
+    extraction_family_url_patterns: list[str] = Field(default_factory=list)
+
     # NABH admin-ajax request shape.
     action_hospitals: str | None = None
     action_states: str | None = None
@@ -123,6 +131,18 @@ class DiscoveryParams(ConfigModel):
         for value in values:
             if not value.strip():
                 raise ValueError("must not contain a blank entry")
+        return values
+
+    @field_validator("extraction_family_url_patterns")
+    @classmethod
+    def _valid_family_url_patterns(cls, values: list[str]) -> list[str]:
+        for value in values:
+            if not value.strip():
+                raise ValueError("must not contain a blank pattern")
+            try:
+                re.compile(value)
+            except re.error as exc:
+                raise ValueError(f"invalid extraction_family_url_pattern {value!r}: {exc}") from exc
         return values
 
 
