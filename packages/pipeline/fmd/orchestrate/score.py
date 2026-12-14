@@ -92,7 +92,7 @@ def score_programmes(
             view["claims"] = entity_claims
             summary = evaluate_all(view, profile)
             result = score_programme(
-                programme.id,
+                programme.institution_id,
                 view,
                 profile,
                 entity_claims,
@@ -103,9 +103,7 @@ def score_programmes(
         except OutOfScopeProgramme as exc:
             # The scorer's independent guard: never count this as a failure.
             outcome.out_of_scope += 1
-            outcome.lines.append(
-                f"[out-of-scope] programme={programme.id} not scored: {exc}"
-            )
+            outcome.lines.append(f"[out-of-scope] programme={programme.id} not scored: {exc}")
             continue
         except Exception as exc:  # one bad programme must not abort the run
             outcome.failures.append(

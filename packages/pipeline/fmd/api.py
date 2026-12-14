@@ -740,7 +740,7 @@ def _score_row(
     summary = evaluate_all(view, profile)
     cost = _cost_snapshot(database, registry, programme, claims, living="hostel", profile=profile)
     result = score_programme(
-        programme.id,
+        programme.institution_id,
         view,
         profile,
         claims,
@@ -1128,7 +1128,12 @@ def compare_programmes(
         from fmd.score import score_programme
 
         result = score_programme(
-            programme.id, view, {}, claims, config=config, cost_rules=registry.cost_rules
+            programme.institution_id,
+            view,
+            {},
+            claims,
+            config=config,
+            cost_rules=registry.cost_rules,
         )
         programmes[str(programme_id)] = programme
         rows[str(programme_id)] = {key: value.as_dict() for key, value in result.sub_scores.items()}
@@ -2164,7 +2169,7 @@ def scoring_rerun(
     for programme in programmes:
         claims = _claims_for(database, programme)
         scored = score_programme(
-            programme.id,
+            programme.institution_id,
             _programme_view(programme, claims),
             {},
             claims,

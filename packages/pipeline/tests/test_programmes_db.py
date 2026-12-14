@@ -280,9 +280,7 @@ def test_materialised_programme_is_consumed_by_score(pg_database) -> None:
         def latest_for_entity(self, entity_id):
             return None
 
-    # Capture what the loop would persist instead of writing `scores`: the
-    # score row currently records the programme id where the entity id belongs
-    # (a separate pre-existing defect), and this test is about consumption.
+    # Capture what the loop would persist instead of writing `scores`.
     saved = []
     outcome = score_programmes(
         registry=registry,
@@ -293,8 +291,10 @@ def test_materialised_programme_is_consumed_by_score(pg_database) -> None:
         persist=lambda database, result: saved.append(result),
     )
     assert outcome.written >= 1
-    assert any(result.entity_id == rows[0].id for result in saved), (
-        "materialised programme was not consumed by score"
+    # Score rows are keyed by the institution entity, never the programme row:
+    # `scores.entity_id` references `entities(id)`.
+    assert any(result.entity_id == rows[0].institution_id for result in saved), (
+        "score did not record the programme's institution entity"
     )
 
 
@@ -643,7 +643,7 @@ def test_0010_in_scope_filter_and_score_skip(pg_database) -> None:
         id=out_row.id, in_scope=False, scope_reason="rule_exclude:mbbs", scope_tier="rule"
     )
     with pytest.raises(OutOfScopeProgramme):
-        score_programme(out_row.id, view, {}, [], config=None)
+        score_programme(out_row.institution_id, view, {}, [], config=None)
     # ...and the orchestration loop skips and reports them.
     registry = load_registry(CONFIG_DIR, env={})
     outcome = score_programmes(
