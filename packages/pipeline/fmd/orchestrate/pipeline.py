@@ -25,7 +25,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fmd.obs.metrics import ResourceSampler, query_gpu_telemetry, query_process_usage, utcnow_iso
 from fmd.orchestrate.gpu_phases import is_vram_short_reason
@@ -43,6 +43,9 @@ from fmd.orchestrate.pipeline_runner import (
     ProcessRunner,
     SubprocessRunner,
 )
+
+if TYPE_CHECKING:
+    from fmd.orchestrate.pipeline_gates import GateResult
 
 logger = logging.getLogger(__name__)
 
@@ -360,6 +363,26 @@ def record_drain_stop(log_dir: str | Path, payload: dict[str, Any]) -> dict[str,
     manifest["drain"] = payload
     _write_manifest(path, manifest)
     return manifest
+
+
+def _real_work_gate_failures(
+    config: PipelineConfig, plan: RunPlan, stage_results: Sequence[dict[str, Any]]
+) -> list[GateResult]:
+    """Registry real-work gates that the stages which ran did not meet.
+
+    Uses the same per-stage check as ``fmd pipeline gates --real-work`` so a
+    ``pipeline run`` and a standalone gate check can never disagree. Records
+    are folded by stage id exactly like the recorded-events analysis (a
+    repeated stage is judged on its last occurrence).
+    """
+    from fmd.orchestrate.pipeline_gates import check_real_work_records
+
+    records = {str(entry["stage"]): entry for entry in stage_results}
+    return [
+        result
+        for result in check_real_work_records(config, [stage.id for stage in plan.stages], records)
+        if not result.ok
+    ]
 
 
 def _tail(path: Path, chars: int = TAIL_CHARS) -> str:
@@ -779,6 +802,12 @@ def run_pipeline(
 
             duration = round(max(time.monotonic() - stage_started, 0.0), 3)
             counts = _final_counts(accumulator, stdout_path, stderr_path)
+            if result.ok and planned.count_key and planned.count_key not in counts:
+                # A successful stage that never recorded its declared items-out
+                # key did zero of that work. Record the measured zero explicitly
+                # so a gate reads 0, never UNKNOWN, from an omitted key.
+                counts[planned.count_key] = 0
+                counts = dict(sorted(counts.items()))
             items_out = _items_out(planned, counts)
             base = {
                 "stage": planned.id,
@@ -835,6 +864,24 @@ def run_pipeline(
             previous_out = items_out
             if tick is not None:
                 tick()
+
+        if exit_code == 0:
+            # A chain that ran green but produced no real work is not a
+            # success: enforce the registry's real-work gates on the stages
+            # that actually ran, with the same checks the standalone `gates`
+            # command uses.
+            gate_failures = _real_work_gate_failures(config, plan, stage_results)
+            if gate_failures:
+                exit_code = 1
+                failure_reason = "real_work gate failed: " + "; ".join(
+                    f"stage '{failure.stage}': {failure.detail}" for failure in gate_failures
+                )
+                events.emit(
+                    "run.gate_failed",
+                    mode="real-work",
+                    detail=failure_reason,
+                    results=[failure.as_dict() for failure in gate_failures],
+                )
 
         status = "ok" if exit_code == 0 else "failed"
     except Exception as exc:  # still write an honest manifest before re-raising

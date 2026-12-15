@@ -122,6 +122,27 @@ def test_each_stage_uses_its_own_work_counter(
     assert summary.zero_effective_work is False
 
 
+@pytest.mark.parametrize(
+    ("stage", "key"),
+    [
+        ("acquire", "parsed"),
+        ("extract", "extracted"),
+        ("gapfill", "gaps_processed"),
+        ("verify", "verified"),
+        ("score", "written"),
+    ],
+)
+def test_summary_emits_an_explicit_zero_for_an_unrecorded_work_counter(
+    stage: str, key: str
+) -> None:
+    """An omitted counter is UNKNOWN to the gates; a zero must be explicit."""
+    summary = _summary(stage, {})
+
+    payload = json.loads(summary.as_json())
+
+    assert payload["counts"][key] == 0
+
+
 def test_unknown_stage_is_unknown_not_zero() -> None:
     """A stage with no work definition is UNKNOWN, never a fabricated no-op."""
     summary = _summary("some_future_stage", {"things": 3})

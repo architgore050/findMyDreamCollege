@@ -3418,6 +3418,13 @@ def _cmd_pipeline_run(args: argparse.Namespace, cli_argv: list[str] | None) -> i
         result = run_pipeline(config, plan, tick=live.tick if live is not None else None)
         if live is not None:
             live.render(final=True)
+            if result.failure_reason:
+                print(
+                    f"pipeline {result.status}: run_id={result.run_id} "
+                    f"reason={result.failure_reason} log_dir={result.log_dir}",
+                    file=sys.stderr,
+                    flush=True,
+                )
         else:
             print(
                 f"pipeline {result.status}: run_id={result.run_id} "

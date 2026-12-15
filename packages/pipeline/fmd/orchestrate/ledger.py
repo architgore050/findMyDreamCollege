@@ -128,6 +128,12 @@ class RunSummary:
         self.failed = True
 
     def as_dict(self) -> dict[str, Any]:
+        # Emit every defined work counter, including an explicit zero: a key
+        # omitted because the work never happened would be read as UNKNOWN by
+        # the real-work gates, and UNKNOWN is a value, not a measured zero.
+        counts = dict(self.counts)
+        for key in self._effective_keys() or ():
+            counts.setdefault(key, 0)
         payload: dict[str, Any] = {
             "run_id": self.run_id,
             "stage": self.stage,
@@ -136,7 +142,7 @@ class RunSummary:
             "duration_ms": self.duration_ms,
             "dry_run": self.dry_run,
             "ok": not self.failed,
-            "counts": dict(sorted(self.counts.items())),
+            "counts": dict(sorted(counts.items())),
             "effective": self.effective,
             "zero_effective_work": self.zero_effective_work,
             "failures": self.failures,

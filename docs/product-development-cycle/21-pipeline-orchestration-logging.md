@@ -92,8 +92,16 @@ without starting a stage, `--pytest` runs only the configured node ids, and
 counts, out-of-bounds counts, failed stages and zero work. Zero work is
 stage-aware: `crawl` reports `zero_effective_work` (a drained frontier) as a
 warning in the detail and judges its bounded `planned` count, while every other
-stage fails when its own `count_key` value is 0. A failed crawl (network abort,
-adapter crash) still fails the gate. A real
+stage fails when its own `count_key` value is 0 and the registry minimum is
+positive (`min_count: 0` declares that a stage may legitimately be empty). A
+failed crawl (network abort, adapter crash) still fails the gate.
+
+`fmd pipeline run` enforces the same `real_work` gates at the end of every
+chain: a chain whose stages all exit 0 but whose recorded counts miss a
+configured gate is a failed run - non-zero exit, `failure_reason` in the
+manifest and `run.end`, a `run.gate_failed` event naming each stage and count.
+A stage summary always emits its defined work counters, including an explicit
+zero, so an omitted key can never be read as UNKNOWN. A real
 run is an operator action, never part of `make test`.
 
 The child environment is an allowlist. Operational names (`DATABASE_URL`,
