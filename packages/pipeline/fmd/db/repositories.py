@@ -3434,6 +3434,23 @@ class ClaimsRepo:
             rows = conn.execute(sql, tuple(params)).fetchall()
         return [_claim(row) for row in rows]
 
+    def duplicate_entity_ids(self, predicate: str) -> list[int]:
+        """Entities holding more than one current claim for ``predicate``.
+
+        Deterministic (entity id ascending). The caller decides whether the
+        rows are really comparable: e.g. only inventory-sourced recognition
+        claims are reconciled, while a free-text claim from another source is
+        left alone.
+        """
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                "SELECT entity_id FROM claims "
+                "WHERE predicate = %s AND superseded_by IS NULL "
+                "GROUP BY entity_id HAVING count(*) > 1 ORDER BY entity_id",
+                (predicate,),
+            ).fetchall()
+        return [int(row["entity_id"]) for row in rows]
+
     def evidence_page(
         self,
         entity_id: int,

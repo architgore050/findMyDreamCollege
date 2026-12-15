@@ -56,6 +56,10 @@ from fmd.ingest.naac_directory import (
     resolve_row_entity,
 )
 from fmd.ingest.programmes import ProgrammeMapping
+from fmd.ingest.recognition import (
+    RecognitionRow,
+    decide_recognition,
+)
 from fmd.ingest.targeting import (
     TargetWeights,
     priority_band,
@@ -69,6 +73,15 @@ logger = logging.getLogger(__name__)
 DEFAULT_INVENTORY_LIMIT = 50
 #: Registry source whose adapter consumes the discovered domains.
 INSTITUTION_ADAPTER = "institution_site"
+#: The institution-level recognition predicate this stage writes and reconciles.
+RECOGNITION_PREDICATE = "accreditation.institution_recognition_status"
+#: Qualifier value that marks a claim written from a structured inventory row.
+INVENTORY_STATUS_FIELD = "status"
+#: ``verified_by`` of a reconciliation decision (machine, never a human).
+RECONCILER = "recognition_reconcile"
+#: ``verified_by`` of the human review console (``fmd.api.REVIEW_DECIDER``).
+#: A human verdict is the authority: reconciliation never retires or relabels it.
+HUMAN_DECIDER = "human"
 #: Extractor identity of the deterministic inventory ingest (marker key).
 INVENTORY_EXTRACTOR = "fmd.ingest.inventory"
 #: Parser version of that ingest. Bump it when payload reading changes: every
@@ -286,6 +299,8 @@ class InventoryStage:
             if self._ingest_document(document, summary=summary) != "already_ingested":
                 ingested += 1
         summary.bump("inventory_documents", ingested)
+
+        self._reconcile_recognition_claims(summary=summary)
 
         selected = self._select_targets(summary=summary)
         self.domains.mark(
@@ -894,8 +909,14 @@ class InventoryStage:
         finder = getattr(self.claims, "list_for_entity", None)
         if finder is None:
             return None
+        # Superseded rows count as existing: the evidence was already recorded
+        # and reconciled away, so re-ingesting the same payload must not
+        # re-create it (that would supersede a fresh duplicate on every run).
         for claim in finder(
-            entity_id, predicate="accreditation.institution_recognition_status", limit=200
+            entity_id,
+            predicate=RECOGNITION_PREDICATE,
+            include_superseded=True,
+            limit=200,
         ):
             if str(getattr(claim, "value", "")) == status:
                 return claim
@@ -918,7 +939,10 @@ class InventoryStage:
         The value already lives in the inventory JSON; the claim points into
         that exact JSON text (invariant 3) and is verified deterministically
         because the field is structured, not model-read. A re-ingest is
-        idempotent: an existing unsuperseded claim with the same value is kept.
+        idempotent: an existing claim with the same value is kept, superseded
+        or not. Duplicate rows for one institution are reconciled after the
+        document loop (:meth:`_reconcile_recognition_claims`): the strongest
+        status stays current, the rest are superseded, never deleted.
         A row whose span cannot be located is recorded as unaligned, never
         attributed to the first look-alike.
         """
@@ -970,13 +994,19 @@ class InventoryStage:
             ClaimCreate(
                 extraction_id=int(extraction["id"]),
                 entity_id=entity.id,
-                predicate="accreditation.institution_recognition_status",
+                predicate=RECOGNITION_PREDICATE,
                 value=status,
                 unit="text",
                 qualifier={
                     "source_id": source_id,
-                    "inventory_field": "status",
+                    "inventory_field": INVENTORY_STATUS_FIELD,
                     "source_url": getattr(document, "url", None),
+                    # The row identity that this claim came from: reconciliation
+                    # needs it to tell a duplicate row from an ER merge of two
+                    # same-named institutions (the entity's own state is the
+                    # last write, not each row's).
+                    "institution_name": record.name,
+                    "state": record.state,
                 },
                 quote=quote,
                 char_start=char_start,
@@ -997,6 +1027,158 @@ class InventoryStage:
                 ),
             )
         return True
+
+    # ------------------------------------------------- recognition reconcile
+    def _reconcile_recognition_claims(self, *, summary: RunSummary) -> None:
+        """Collapse an entity's duplicate inventory recognition rows to one.
+
+        The UGC payload repeats an institution with different statuses; ingest
+        is append-only, so all of them stayed current. The strongest status
+        wins (:mod:`fmd.ingest.recognition` documents the UGC-derived order),
+        the rest are retired with ``superseded_by`` and keep their spans. An
+        entity whose rows disagree on institution name or state is flagged for
+        human review instead of guessing: that shape is an ER merge, not a
+        duplicate row. Idempotent: a reconciled entity has one current row and
+        a flagged one keeps its marker, so a re-run changes nothing.
+        """
+        if self.claims is None:
+            return
+        groups = getattr(self.claims, "duplicate_entity_ids", None)
+        supersede = getattr(self.claims, "supersede", None)
+        if groups is None or supersede is None:
+            return
+        indexes: dict[int, JsonRowIndex] = {}
+        for entity_id in groups(RECOGNITION_PREDICATE):
+            rows = [
+                claim
+                for claim in self.claims.list_for_entity(
+                    entity_id, predicate=RECOGNITION_PREDICATE, limit=200
+                )
+                if _is_inventory_status_claim(claim)
+                and getattr(claim, "verified_by", None) != HUMAN_DECIDER
+            ]
+            if len(rows) < 2:
+                continue
+            decision = decide_recognition(
+                [self._recognition_row(claim, indexes=indexes) for claim in rows]
+            )
+            if decision.action == "supersede" and decision.winner_id is not None:
+                for old_id in decision.superseded_ids:
+                    supersede(old_id, decision.winner_id)
+                summary.bump("recognition_claims_reconciled")
+                summary.bump("recognition_claims_superseded", len(decision.superseded_ids))
+            elif decision.action == "needs_review":
+                summary.bump(
+                    "recognition_claims_needs_review",
+                    self._flag_recognition_review(rows, reason=decision.reason),
+                )
+
+    def _recognition_row(self, claim: Any, *, indexes: dict[int, JsonRowIndex]) -> RecognitionRow:
+        """The claim plus the inventory row identity it came from.
+
+        New claims carry the identity in their qualifier. Older rows do not, so
+        it is recovered from the extraction text: the claim span is the exact
+        status fragment and ``JsonRowIndex`` finds the object that owns it.
+        """
+        qualifier = getattr(claim, "qualifier", None) or {}
+        name = qualifier.get("institution_name")
+        state = qualifier.get("state")
+        if name is None and state is None:
+            name, state = self._identity_from_span(claim, indexes=indexes)
+        return RecognitionRow(
+            claim_id=int(claim.id),
+            status=str(getattr(claim, "value", "") or ""),
+            institution_name=name,
+            state=state,
+        )
+
+    def _identity_from_span(
+        self, claim: Any, *, indexes: dict[int, JsonRowIndex]
+    ) -> tuple[str | None, str | None]:
+        """``(name, state)`` of the inventory row around a legacy claim span."""
+        getter = getattr(self.extractions, "get", None)
+        if getter is None:
+            return None, None
+        extraction = getter(getattr(claim, "extraction_id", None))
+        if extraction is None:
+            return None, None
+        qualifier = getattr(claim, "qualifier", None) or {}
+        field_map = self._inventory_field_map(qualifier.get("source_id"))
+        if field_map is None:
+            return None, None
+        key = int(extraction.id)
+        index = indexes.get(key)
+        if index is None:
+            index = JsonRowIndex.build(str(extraction.text or ""))
+            indexes[key] = index
+        bounds = index.enclosing_object(int(claim.char_start))
+        if bounds is None:
+            return None, None
+        try:
+            row = json.loads(index.text[bounds[0] : bounds[1]])
+        except json.JSONDecodeError:
+            return None, None
+        if not isinstance(row, dict):
+            return None, None
+        state = _text(row.get(field_map.state)) if field_map.state else None
+        return _text(row.get(field_map.name)), state
+
+    def _inventory_field_map(self, source_id: str | None) -> InventoryFieldMap | None:
+        source = self._source(source_id)
+        if source is None:
+            return None
+        try:
+            return InventoryFieldMap.from_source(source)
+        except InventoryPayloadError:
+            return None
+
+    def _flag_recognition_review(self, rows: list[Any], *, reason: str | None) -> int:
+        """Route an ambiguous entity's rows to the human queue; return count.
+
+        The claim content is untouched. ``verification_status`` becomes
+        ``unverified`` (the queue state: nothing was decided) with
+        ``verified_by=recognition_reconcile`` and the previous verdict kept in
+        the notes. Rows already marked for this exact candidate set are left
+        alone, so a re-run is a no-op.
+        """
+        recorder = getattr(self.claims, "record_verification", None)
+        if recorder is None:
+            return 0
+        candidates = sorted(int(row.id) for row in rows)
+        flagged = 0
+        for claim in rows:
+            notes = dict(getattr(claim, "verification_notes", None) or {})
+            marker = notes.get(RECONCILER)
+            if (
+                isinstance(marker, dict)
+                and marker.get("decision") == "needs_review"
+                and marker.get("candidates") == candidates
+            ):
+                continue
+            previous = marker.get("previous") if isinstance(marker, dict) else None
+            if previous is None:
+                verified_at = getattr(claim, "verified_at", None)
+                previous = {
+                    "verification_status": getattr(claim, "verification_status", None),
+                    "verified_by": getattr(claim, "verified_by", None),
+                    "verified_at": verified_at.isoformat() if verified_at else None,
+                }
+            notes[RECONCILER] = {
+                "decision": "needs_review",
+                "reason": reason,
+                "candidates": candidates,
+                "previous": previous,
+            }
+            recorder(
+                claim.id,
+                ClaimVerification(
+                    status="unverified",
+                    verified_by=RECONCILER,
+                    notes=notes,
+                ),
+            )
+            flagged += 1
+        return flagged
 
     def _put_aliases(self, entity_id: int, record: Any, *, source_id: str | None) -> int:
         writer = getattr(self.aliases, "create_if_missing", None)
@@ -1270,6 +1452,17 @@ class ProgrammeStage:
         from fmd.ingest.materialise import materialise_stage_run
 
         return materialise_stage_run(self, summary=summary)
+
+
+def _is_inventory_status_claim(claim: Any) -> bool:
+    """Was this recognition claim written from a structured inventory row?"""
+    qualifier = getattr(claim, "qualifier", None) or {}
+    return str(qualifier.get("inventory_field", "")) == INVENTORY_STATUS_FIELD
+
+
+def _text(value: Any) -> str | None:
+    text = " ".join(str(value or "").split())
+    return text or None
 
 
 def _safe_counts(repo: Any) -> dict[str, int]:
