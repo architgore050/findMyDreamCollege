@@ -7,6 +7,7 @@ through injected fake T0/T1 callables, the repo is in memory.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -15,6 +16,7 @@ from test_w10_support import (
     CountingT1,
     RaisingRouter,
     SnapshotHarness,
+    report_doc,
     t0_clean_doc,
 )
 
@@ -426,6 +428,125 @@ def test_acquisition_failure_is_retried_before_parking(tmp_path) -> None:
     assert document.plan_reason == "acquisition_failed:docling_cuda_oom"
     retry = harness.documents.get_retry(document.id, stage="acquire")
     assert retry is not None and retry.attempts == 2
+
+
+def _t3_doc() -> Any:
+    """A T1-shaped parse the cache refuses for the human queue (T3)."""
+    return replace(
+        report_doc(),
+        tier="T3",
+        needs_review=True,
+        review_reason="artifacts_unavailable_offline",
+        review_detail="T2 artifacts missing under /models/t2; prefetch them first",
+    )
+
+
+def test_t3_refusal_parks_once_and_is_not_reselected(tmp_path) -> None:
+    """A refused T3 parse is parked with its review reason, never retried.
+
+    The cache refuses an incomplete parse, so acquire must not treat it as a
+    success: the document leaves every queue with the specific reason (not a
+    bare ``needs_review``) and its pages still count as converted work.
+    """
+    registry = _registry()
+    harness = _harness(tmp_path, registry, RaisingRouter())
+    harness.add_pdf_document("https://college.ac.in/scan.pdf")
+    t1 = CountingT1(_t3_doc)
+    stage = _stage(harness, registry, t1=t1)
+
+    summary = _summary()
+    stage.run(summary=summary, limit=5)
+
+    assert t1.calls == 1
+    assert harness.parse_repo.count() == 0  # nothing cached for a refusal
+    document = harness.documents.get_by_url("https://college.ac.in/scan.pdf")
+    assert document.plan_state == "needs_review"
+    assert document.plan_reason == "t3_needs_review:artifacts_unavailable_offline"
+    outcome = summary.outcomes[-1]
+    assert outcome["outcome"] == "needs_review"
+    assert outcome["reasons"] == ["artifacts_unavailable_offline"]
+    assert outcome["detail"] and "prefetch" in outcome["detail"]
+    assert outcome["parked"] is True
+    assert outcome["review"]["reasons"] == ["artifacts_unavailable_offline"]
+    assert summary.counts["needs_review"] == 1
+    assert summary.counts["needs_review_reason:artifacts_unavailable_offline"] == 1
+    assert summary.counts.get("parsed", 0) == 0  # no usable parse was produced
+    assert summary.counts["pages"] == 3  # the conversion cost is still counted
+
+    # Parked once: the next run selects nothing and converts nothing.
+    second = _summary()
+    stage.run(summary=second, limit=5)
+    assert t1.calls == 1
+    assert second.counts["selected"] == 0
+    assert harness.documents.get_by_url("https://college.ac.in/scan.pdf").plan_state == (
+        "needs_review"
+    )
+
+
+def test_orchestrator_acquire_does_not_fail_when_every_document_is_parked(tmp_path) -> None:
+    """A T3-only selection is a recorded document verdict, not a stage failure.
+
+    The exit rule must not abort the chain because a scan needs a human: the
+    pages were converted and the document is parked with its reason.
+    """
+    registry = _registry()
+    harness = _harness(tmp_path, registry, RaisingRouter())
+    harness.add_pdf_document("https://college.ac.in/scan.pdf")
+    orchestrator = _orchestrator(harness, registry, StubPayloadRouter(registry))
+    orchestrator.t1 = CountingT1(_t3_doc)
+
+    summary = orchestrator.acquire(limit=5)
+
+    assert summary.failed is False
+    assert summary.counts["needs_review"] == 1
+    assert summary.counts.get("parsed", 0) == 0
+    document = harness.documents.get_by_url("https://college.ac.in/scan.pdf")
+    assert document.plan_state == "needs_review"
+    assert document.plan_reason == "t3_needs_review:artifacts_unavailable_offline"
+
+
+def test_t3_refusal_does_not_clear_the_retry_ledger(tmp_path) -> None:
+    """A refusal is not a success: an existing acquire retry row survives it."""
+    registry = _registry()
+    harness = _harness(tmp_path, registry, RaisingRouter())
+    harness.add_pdf_document("https://college.ac.in/scan.pdf")
+    document = harness.documents.get_by_url("https://college.ac.in/scan.pdf")
+    harness.documents.record_retry(
+        document.id,
+        stage="acquire",
+        reason="acquisition_failed:docling_cuda_oom",
+        max_attempts=3,
+        backoff_s=0,
+        max_backoff_s=0,
+    )
+    stage = _stage(harness, registry, t1=CountingT1(_t3_doc))
+
+    stage.run(summary=_summary(), limit=5)
+
+    retry = harness.documents.get_retry(document.id, stage="acquire")
+    assert retry is not None and retry.attempts == 1
+
+
+def test_successful_conversion_clears_the_retry_ledger(tmp_path) -> None:
+    """A complete, stored parse settles the acquire retry row."""
+    registry = _registry()
+    harness = _harness(tmp_path, registry, RaisingRouter())
+    harness.add_pdf_document("https://college.ac.in/report.pdf")
+    document = harness.documents.get_by_url("https://college.ac.in/report.pdf")
+    harness.documents.record_retry(
+        document.id,
+        stage="acquire",
+        reason="acquisition_failed:docling_cuda_oom",
+        max_attempts=3,
+        backoff_s=0,
+        max_backoff_s=0,
+    )
+    stage = _stage(harness, registry, t1=CountingT1())
+
+    stage.run(summary=_summary(), limit=5)
+
+    assert harness.documents.get_retry(document.id, stage="acquire") is None
+    assert harness.parse_repo.count() == 1
 
 
 def test_plan_reports_cache_status_without_touching_anything(tmp_path) -> None:

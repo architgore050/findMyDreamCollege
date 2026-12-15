@@ -49,7 +49,10 @@ from fmd.orchestrate.ledger import RunSummary
 from fmd.orchestrate.retry import (
     RetryPolicy,
     clear_failure,
+    park_document,
     record_and_maybe_park,
+    record_failure,
+    review_park_reason,
 )
 from fmd.store import SnapshotNotFound, SnapshotStore
 
@@ -282,7 +285,8 @@ class AcquisitionStage:
                 # refusal by reason.
                 self._progress(item, pages=None, seconds=seconds, outcome="refused")
                 continue
-            parsed += 1
+            # The pages were really converted (and count against the budget)
+            # even when the parse was refused for review and never cached.
             pages = int(outcome.get("pages") or 0)
             if pages:
                 summary.bump("pages", pages)
@@ -292,6 +296,18 @@ class AcquisitionStage:
                 outcome.get("device") or converter_device(outcome.get("tier"), self.device)
             )
             converter_devices[device] = converter_devices.get(device, 0) + 1
+            if outcome.get("needs_review"):
+                # Parked T3: converted, but no usable parse. Not ``parsed``.
+                self._progress(
+                    item,
+                    pages=pages,
+                    seconds=seconds,
+                    outcome="needs_review",
+                    tier=outcome.get("tier"),
+                    device=device,
+                )
+                continue
+            parsed += 1
             self._progress(
                 item,
                 pages=pages,
@@ -569,14 +585,16 @@ class AcquisitionStage:
                 }
             )
             return None
-        if document is not None:
-            # Acquisition succeeded (live conversion or cache hit): settle the
-            # failure ledger so the next problem starts from a fresh budget.
-            clear_failure(self.documents, subject_id=int(document.id), stage="acquire")
         info = provenance.as_dict()
         pages = int((getattr(provenance, "info", None) or {}).get("pages") or 0)
         tier = getattr(doc, "tier", None)
         device = converter_device(tier, self.device)
+        refused = bool(getattr(doc, "is_refused", False))
+        if document is not None and not refused:
+            # Acquisition succeeded (live conversion or cache hit): settle the
+            # failure ledger so the next problem starts from a fresh budget. A
+            # refused parse is never a success and never clears the ledger.
+            clear_failure(self.documents, subject_id=int(document.id), stage="acquire")
         not_cached: dict[str, Any] | None = None
         if info.get("mode") == "cache":
             # A document that converted on a previous run of this same stage.
@@ -594,6 +612,62 @@ class AcquisitionStage:
                 # aggregates these into the run's quality stats.
                 not_cached = _not_cached_record(doc, info, cached_tiers=self._cached_tiers())
                 summary.bump(f"not_cached:{not_cached['reason']}")
+        if refused:
+            # A T3/human-queue parse (needs_review, OCR anomaly or empty text)
+            # is a verdict, not a host condition: the cache refuses it and no
+            # retry can turn it into evidence. Park it exactly once with the
+            # specific review reason (never a bare "needs_review") and leave
+            # the retry ledger untouched -- a human review clears it.
+            reasons = doc.review_reasons()
+            detail = doc.review_notes()
+            park_reason = review_park_reason(reasons)
+            parked = (
+                park_document(self.documents, document, reason=park_reason)
+                if document is not None
+                else False
+            )
+            if document is not None and not parked:
+                # A human decision outranks the automatic park (never
+                # overwritten), but the refusal must still be bounded: the
+                # ledger keeps the queue from re-converting it forever.
+                record_failure(
+                    self.documents,
+                    subject_id=int(document.id),
+                    stage="acquire",
+                    reason=park_reason,
+                    policy=self.retry_policy,
+                )
+            summary.bump("needs_review")
+            for reason in reasons:
+                summary.bump(f"needs_review_reason:{reason}")
+            metrics_emit(
+                "acquire",
+                "convert",
+                device=device,
+                documents=1,
+                pages=pages,
+                duration_ms=int((time.perf_counter() - started) * 1000),
+                ocr_engine=f"{getattr(doc, 'tool', '') or ''}/{tier or ''}",
+                status=f"needs_review:{reasons[0]}",
+            )
+            outcome: dict[str, Any] = {
+                **item.as_dict(),
+                "outcome": "needs_review",
+                "pages": pages,
+                "tier": tier,
+                "device": device,
+                "reason": reasons[0],
+                "reasons": reasons,
+                "detail": detail,
+                "parked": parked,
+                "park_reason": park_reason if parked else None,
+                "review": doc.as_review_item(),
+                "stored": False,
+            }
+            if not_cached is not None:
+                outcome["not_cached"] = not_cached
+            summary.outcomes.append(outcome)
+            return {"pages": pages, "tier": tier, "device": device, "needs_review": True}
         metrics_emit(
             "acquire",
             "convert",
@@ -605,7 +679,7 @@ class AcquisitionStage:
             ocr_engine=f"{getattr(doc, 'tool', '') or ''}/{tier or ''}",
             status="cache_hit" if info.get("mode") == "cache" else "ok",
         )
-        outcome: dict[str, Any] = {
+        outcome = {
             **item.as_dict(),
             "outcome": "cache_hit" if info.get("mode") == "cache" else "converted",
             "pages": pages,
@@ -693,6 +767,12 @@ def _not_cached_record(
         "tier_uncached": tier_uncached,
         "store_refusal": store_refusal,
         "engine_unpinned": engine_unpinned,
+        # The specific T3 cause (artifacts unavailable, Indic fallback, legacy
+        # font, sparse scan, ...) and its measured detail: a bare
+        # "needs_review" is not actionable in the human queue.
+        "review_reason": getattr(doc, "review_reason", None),
+        "review_detail": getattr(doc, "review_detail", None),
+        "anomaly_reasons": list(getattr(doc, "anomaly_reasons", ()) or ()),
     }
 
 

@@ -48,6 +48,7 @@ from fmd.orchestrate.retry import (
     park_document,
     record_and_maybe_park,
     record_failure,
+    review_park_reason,
 )
 from fmd.orchestrate.slots import SlotPhase
 
@@ -487,9 +488,15 @@ class Extractor:
                 summary.bump("t3")
                 for anomaly in reasons:
                     summary.bump(f"t3_reason:{anomaly}")
-                # T3 is a human decision, not a transient failure: never
-                # auto-retried, and any earlier retry ledger is settled.
-                self._settle_extract_retry(snapshot, document)
+                # T3 is a human verdict, not a transient failure: park it once
+                # (the queue then skips it) and never clear the retry ledger as
+                # if it succeeded. A human review clears the ledger.
+                park_reason = review_park_reason(reasons)
+                parked = park_document(self.documents, document, reason=park_reason)
+                if not parked:
+                    # A human decision outranks the park, but the T3 refusal is
+                    # still bounded by the snapshot retry ledger.
+                    self._settle_extract_retry(snapshot, document, reason=park_reason)
                 summary.outcomes.append(
                     {
                         "snapshot_id": snapshot.id,
@@ -501,6 +508,8 @@ class Extractor:
                         "detail": review.get("review_detail"),
                         "reasons": reasons,
                         "review": review,
+                        "parked": parked,
+                        "park_reason": park_reason if parked else None,
                     }
                 )
                 return

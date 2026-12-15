@@ -341,6 +341,93 @@ def test_extract_queue_honours_acquisition_backoff_and_bound(db) -> None:
     assert _selected(db) == [snapshot]  # success settles the ledger
 
 
+def test_t3_refusal_parks_document_and_drain_probe_stops(db, tmp_path) -> None:
+    """A converted-but-refused T3 parse is parked, never settled as a success.
+
+    drained9: the same document was converted by acquire and re-converted by
+    extract every cycle because the refusal cleared the retry ledger and wrote
+    no park. Now the document leaves the queue with its specific reason, the
+    pre-existing retry row is kept (not cleared as a success), and the
+    ``--until-drained`` probe stops reporting it extractable.
+    """
+    from dataclasses import replace
+
+    from test_w10_support import PDF_BYTES, CountingT0, report_doc
+
+    from fmd.acquire.parse_cache import ParseCache
+    from fmd.acquire.tiers import AcquirePolicy
+    from fmd.config import load_registry
+    from fmd.db.repositories import DocumentParsesRepo
+    from fmd.orchestrate.acquire import AcquisitionStage
+    from fmd.orchestrate.ledger import RunSummary, utcnow
+    from fmd.orchestrate.pipeline import probe_pending_work
+    from fmd.store import SnapshotStore
+
+    registry = load_registry(REPO_ROOT / "config", env={})
+    store = SnapshotStore(tmp_path / "snapshots")
+    digest = store.put(PDF_BYTES)
+    documents = DocumentsRepo(db)
+    entity = _entity(db)
+    document_id = _document(
+        db, extraction_family="placement_report", entity_id=entity, plan_state="linked"
+    )
+    SnapshotsRepo(db).create(
+        SnapshotCreate(
+            document_id=document_id,
+            sha256=digest,
+            bytes_path=f"objects/{digest[:2]}/{digest}",
+            content_type="application/pdf",
+        )
+    )
+    documents.record_retry(
+        document_id,
+        stage="acquire",
+        reason="acquisition_failed:docling_cuda_oom",
+        max_attempts=3,
+        backoff_s=0,
+        max_backoff_s=0,
+    )
+    _force_retry_due(db, kind="document", subject_id=document_id, stage="acquire")
+
+    calls = {"n": 0}
+
+    def t3(_data: bytes):
+        calls["n"] += 1
+        return replace(
+            report_doc(),
+            tier="T3",
+            needs_review=True,
+            review_reason="artifacts_unavailable_offline",
+            review_detail="T2 artifacts missing under /models/t2",
+        )
+
+    stage = AcquisitionStage(
+        snapshots=SnapshotsRepo(db),
+        documents=documents,
+        store=store,
+        parse_cache=ParseCache(DocumentParsesRepo(db), store),
+        policy=AcquirePolicy.load(acquire=registry.acquire),
+        t0=CountingT0(),
+        t1=t3,
+    )
+    assert probe_pending_work(db).extractable is True
+
+    stage.run(summary=RunSummary(run_id="t3", stage="acquire", started_at=utcnow()), limit=5)
+
+    row = documents.get(document_id)
+    assert row is not None
+    assert row.plan_state == "needs_review"
+    assert row.plan_reason == "t3_needs_review:artifacts_unavailable_offline"
+    # Not cleared as a success: the pre-existing failure row is still there.
+    retry = documents.get_retry(document_id, stage="acquire")
+    assert retry is not None and retry.attempts == 1
+    # The drain probe reads the same queue: a parked document is not work.
+    assert probe_pending_work(db).extractable is False
+    # And it is never converted again.
+    stage.run(summary=RunSummary(run_id="t3b", stage="acquire", started_at=utcnow()), limit=5)
+    assert calls["n"] == 1
+
+
 # ------------------------------------------------------------------ human override
 
 

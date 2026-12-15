@@ -118,6 +118,39 @@ class ExtractedDoc:
     def is_empty(self) -> bool:
         return not self.text.strip()
 
+    @property
+    def is_refused(self) -> bool:
+        """The parse is a refusal (T3/human queue, OCR anomaly or empty text).
+
+        Exactly the shapes the parse cache refuses to store: an incomplete or
+        refused parse is never evidence, so no retry can turn it into a cached
+        parse. It must be parked, not settled as a success.
+        """
+        return bool(self.ocr_anomaly or self.needs_review or self.is_empty)
+
+    def review_reasons(self) -> list[str]:
+        """Every stable reason this parse went to the human queue, de-duplicated.
+
+        ``review_reason`` (a non-model T3 cause) comes first, then the anomaly
+        reasons, then ``empty_text``: a document can carry more than one, and
+        the specific reason is what makes the queue actionable.
+        """
+        reasons: list[str] = []
+        if self.review_reason:
+            reasons.append(self.review_reason)
+        reasons.extend(self.anomaly_reasons)
+        if self.is_empty:
+            reasons.append("empty_text")
+        return list(dict.fromkeys(reasons)) or ["tier_escalation"]
+
+    def review_notes(self) -> str | None:
+        """Human-readable detail for the review record (measured values, why)."""
+        if self.review_detail:
+            return self.review_detail
+        if self.notes:
+            return "; ".join(self.notes)
+        return None
+
     def guard_trips_by_name(self) -> dict[str, int]:
         """Guard refusals counted by name for the run summary."""
         counts: dict[str, int] = {}
@@ -173,12 +206,8 @@ class ExtractedDoc:
         return {
             "tier": "T3",
             "tool": "human_queue",
-            "reasons": (
-                [self.review_reason]
-                if self.review_reason
-                else (list(self.anomaly_reasons) or ["tier_escalation"])
-            ),
-            "review_detail": self.review_detail,
+            "reasons": self.review_reasons(),
+            "review_detail": self.review_notes(),
             "notes": list(self.notes),
             "guard_trips": [trip.as_dict() for trip in self.guard_trips],
             "guard_trips_by_name": self.guard_trips_by_name(),

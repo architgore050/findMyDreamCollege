@@ -35,6 +35,7 @@ from fmd.extract.pipeline import (
     ExtractTarget,
     build_router,
     mock_models,
+    target_for_document,
 )
 from fmd.extract.prompts import load_prompt, user_message
 from fmd.extract.schemas import PlacementReport
@@ -1424,6 +1425,14 @@ def test_orchestrator_records_t3_with_anomaly_reasons(tmp_path, registry) -> Non
         outcomes=[FieldOutcome(field="x", predicate="p", outcome="unresolved")],
     )
     extractor = _orchestrator(tmp_path, registry, StubChunkPipeline(result=result))
+    extractor.snapshots.record_retry(
+        1,
+        stage="extract",
+        reason="chunk_failed:1",
+        max_attempts=3,
+        backoff_s=0,
+        max_backoff_s=0,
+    )
 
     summary = _run_summary()
     extractor.run(summary=summary)
@@ -1436,6 +1445,13 @@ def test_orchestrator_records_t3_with_anomaly_reasons(tmp_path, registry) -> Non
     assert summary.counts["t3_reason:decoder_loop"] == 1
     # No claims are emitted from a T3 document.
     assert summary.counts.get("claims", 0) == 0
+    # T3 is a terminal verdict: the document is parked with the specific reason
+    # and the retry ledger is left alone (a human review clears it).
+    document = extractor.documents.get(1)
+    assert document.plan_state == "needs_review"
+    assert document.plan_reason == "t3_needs_review:decoder_loop"
+    assert entry["parked"] is True
+    assert extractor.snapshots.get_retry(1, stage="extract") is not None
 
 
 def test_orchestrator_serialises_every_rejected_claim_for_incidents(tmp_path, registry) -> None:
@@ -1571,3 +1587,33 @@ def test_configured_verifier_construction_failure_propagates() -> None:
     )
     with pytest.raises(RuntimeError, match="verify prompt missing"):
         Extractor._get_verifier(fake)
+
+
+def test_target_for_document_never_extracts_a_parked_document() -> None:
+    """A needs_review plan is the human queue, even with a family + entity.
+
+    ``list_extractable`` already excludes it; this seam covers callers that
+    hand over a snapshot directly (a batch selected before acquire parked it,
+    or a gap-fill request), so extraction never re-acquires a refused document.
+    """
+    from types import SimpleNamespace
+
+    parked = SimpleNamespace(
+        extraction_family="placement_report",
+        entity_id=7,
+        plan_state="needs_review",
+        kind=None,
+    )
+    target, reason = target_for_document(parked, 1)
+    assert target is None
+    assert reason == "needs_review"
+
+    linked = SimpleNamespace(
+        extraction_family="placement_report",
+        entity_id=7,
+        plan_state="linked",
+        kind=None,
+    )
+    target, reason = target_for_document(linked, 1)
+    assert reason is None
+    assert target is not None and target.entity_id == 7
