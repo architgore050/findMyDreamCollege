@@ -24,7 +24,8 @@ from fmd.plan.duplicates import (
     is_duplicate_reason,
 )
 from fmd.plan.gates import (
-    DEFAULT_MLT_TOKENS,
+    DEFAULT_MLT_RELEVANCE_PROGRAMME_TOKENS,
+    DEFAULT_MLT_RELEVANCE_SUBJECT_TOKENS,
     NavigationThresholds,
     RelevanceRules,
     navigation_verdict,
@@ -75,7 +76,8 @@ from fmd.plan.versioning import (
 
 __all__ = [
     "DEFAULT_RULES",
-    "DEFAULT_MLT_TOKENS",
+    "DEFAULT_MLT_RELEVANCE_PROGRAMME_TOKENS",
+    "DEFAULT_MLT_RELEVANCE_SUBJECT_TOKENS",
     "DEFER_CODE",
     "DUPLICATE_REASON_PREFIX",
     "DocumentPlan",

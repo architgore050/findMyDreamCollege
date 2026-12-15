@@ -10,12 +10,15 @@ Three questions are answered here, none of which the family rules may answer:
     its URL or a discovery anchor suggested.
 
 ``relevance``
-    Does the text carry any programme/medical-laboratory signal at all? A
-    surgical syllabus or a board-of-studies member list is a real document, but
-    it is not evidence about an MLT programme: extracting it spends model calls
-    to produce UNKNOWNs. The gate is optional (``config/plan.yaml``); when it is
-    enabled and no signal is present the planner abstains with a recorded
-    reason instead of deferring to extraction.
+    Does the text name an MLT programme? A surgical syllabus, a botany
+    syllabus or a board-of-studies member list is a real document, but it is
+    not evidence about an MLT programme: extracting it spends model calls to
+    produce UNKNOWNs. Programme vocabulary is decisive; subject vocabulary
+    (microbiology, pathology, biochemistry) is recorded but never sufficient,
+    because every science syllabus teaches those subjects. The gate is optional
+    (``config/plan.yaml``); when it is enabled and no programme signal is
+    present the planner abstains with a recorded reason instead of deferring to
+    extraction.
 
 ``programme``
     Does the institution actually run an MLT programme? A document from an
@@ -137,13 +140,13 @@ def navigation_verdict(
     )
 
 
-#: Programme / medical-laboratory vocabulary. A document that names none of
-#: these is not evidence about an MLT programme, however document-shaped it is.
-#: Short acronyms are matched with a left word boundary, so ``mlt`` never fires
-#: inside an unrelated word. Dotted abbreviations (``M.L.T.``) are joined before
-#: matching (:mod:`fmd.plan.vocabulary`); Devanagari forms are included because
-#: the corpus is India-wide and a Hindi syllabus/seat matrix is the same evidence.
-DEFAULT_MLT_TOKENS: tuple[str, ...] = (
+#: Programme vocabulary for the relevance gate: a document naming one of these
+#: is evidence about an MLT programme, however it is shaped. Short acronyms are
+#: matched with a left word boundary, so ``mlt`` never fires inside an unrelated
+#: word. Dotted abbreviations (``M.L.T.``) are joined before matching
+#: (:mod:`fmd.plan.vocabulary`); Devanagari forms are included because the
+#: corpus is India-wide and a Hindi syllabus/seat matrix is the same evidence.
+DEFAULT_MLT_RELEVANCE_PROGRAMME_TOKENS: tuple[str, ...] = (
     "medical laboratory",
     "medical lab",
     "laboratory technology",
@@ -160,16 +163,8 @@ DEFAULT_MLT_TOKENS: tuple[str, ...] = (
     "dmlt",
     "mls",
     "bmls",
-    "pathology",
-    "microbiology",
-    "haematology",
-    "hematology",
-    "histopathology",
-    "biochemistry",
-    "blood bank",
-    "transfusion medicine",
-    # Devanagari (Hindi) forms of the same vocabulary. Only undotted forms are
-    # listed: एम.एल.टी. and बी.एससी. एमएलटी normalise to these before matching.
+    # Devanagari (Hindi) forms of the same programme vocabulary. Only undotted
+    # forms are listed: एम.एल.टी. and बी.एससी. एमएलटी normalise to these.
     "मेडिकल लेबोरेटरी टेक्नोलॉजी",
     "मेडिकल लैब टेक्नोलॉजी",
     "लेबोरेटरी टेक्नोलॉजी",
@@ -183,12 +178,37 @@ DEFAULT_MLT_TOKENS: tuple[str, ...] = (
     "एमएलटी",
     "बीएमएलटी",
     "डीएमएलटी",
+)
+
+#: Subject vocabulary for the relevance gate: MLT-adjacent disciplines that
+#: every science programme teaches. They are recorded as a secondary signal,
+#: never decisive: a botany or biochemistry syllabus with "microbiology" on it
+#: is not an MLT programme document.
+DEFAULT_MLT_RELEVANCE_SUBJECT_TOKENS: tuple[str, ...] = (
+    "pathology",
+    "microbiology",
+    "haematology",
+    "hematology",
+    "histopathology",
+    "biochemistry",
+    "blood bank",
+    "transfusion medicine",
+    # Devanagari (Hindi) forms of the same subject vocabulary.
     "पैथोलॉजी",
     "माइक्रोबायोलॉजी",
     "हीमेटोलॉजी",
     "बायोकेमिस्ट्री",
     "ब्लड बैंक",
 )
+
+
+def _token_tuple(value: Any, default: tuple[str, ...]) -> tuple[str, ...]:
+    """Parse a registry token list (YAML list or comma-separated string)."""
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return tuple(part.strip() for part in value.split(",") if part.strip())
+    return tuple(str(token) for token in value if str(token).strip())
 
 
 @dataclass(frozen=True)
@@ -198,7 +218,10 @@ class RelevanceRules:
     #: Off by default: the gate trades recall for the model calls it saves, so
     #: a deployment opts in explicitly.
     enabled: bool = False
-    tokens: tuple[str, ...] = DEFAULT_MLT_TOKENS
+    #: Decisive vocabulary: a document must name at least ``min_hits`` of these.
+    programme_tokens: tuple[str, ...] = DEFAULT_MLT_RELEVANCE_PROGRAMME_TOKENS
+    #: Secondary vocabulary, recorded but never sufficient on its own.
+    subject_tokens: tuple[str, ...] = DEFAULT_MLT_RELEVANCE_SUBJECT_TOKENS
     min_hits: int = 1
     #: How much text the gate may read. It is deliberately independent of the
     #: family sample window: family detection reads the cover, but a real
@@ -211,19 +234,15 @@ class RelevanceRules:
         if not values:
             return cls()
         defaults = cls()
-        raw_tokens = values.get("tokens")
-        if raw_tokens is None:
-            tokens = defaults.tokens
-        elif isinstance(raw_tokens, str):
-            tokens = tuple(part.strip() for part in raw_tokens.split(",") if part.strip())
-        else:
-            tokens = tuple(str(token) for token in raw_tokens if str(token).strip())
         enabled = values.get("enabled")
         min_hits = values.get("min_hits")
         sample_chars = values.get("sample_chars")
         return cls(
             enabled=defaults.enabled if enabled is None else bool(enabled),
-            tokens=tokens,
+            programme_tokens=_token_tuple(
+                values.get("programme_tokens"), defaults.programme_tokens
+            ),
+            subject_tokens=_token_tuple(values.get("subject_tokens"), defaults.subject_tokens),
             min_hits=defaults.min_hits if min_hits is None else int(min_hits),
             sample_chars=defaults.sample_chars
             if sample_chars is None
@@ -233,11 +252,16 @@ class RelevanceRules:
 
 @dataclass(frozen=True)
 class RelevanceVerdict:
-    """Whether a sample carries an MLT signal, with the matching terms."""
+    """Whether a sample names an MLT programme, with the matching terms.
+
+    ``hits`` are programme terms (the decisive class, counted against
+    ``min_hits``); ``subject_hits`` are discipline terms kept for the log.
+    """
 
     enabled: bool
     relevant: bool
     hits: tuple[str, ...]
+    subject_hits: tuple[str, ...] = ()
 
     @property
     def signals(self) -> dict[str, Any]:
@@ -245,20 +269,32 @@ class RelevanceVerdict:
             "relevance_enabled": int(self.enabled),
             "relevance_hits": len(self.hits),
             "relevance_terms": list(self.hits[:5]),
+            "relevance_subject_hits": len(self.subject_hits),
+            "relevance_subject_terms": list(self.subject_hits[:5]),
         }
 
 
+def _matching_tokens(tokens: tuple[str, ...], haystack: str) -> tuple[str, ...]:
+    return tuple(
+        token for token in tokens if token.strip() and token_pattern(token).search(haystack)
+    )
+
+
 def relevance_verdict(text: str | None, rules: RelevanceRules | None = None) -> RelevanceVerdict:
-    """Match the MLT vocabulary against a sample (left-boundary, case-folded)."""
+    """Decide whether a sample is about an MLT programme (left-boundary, case-folded).
+
+    Programme vocabulary is required; subject vocabulary is reported but never
+    makes a document relevant on its own.
+    """
     policy = rules or RelevanceRules()
     haystack = normalise(text)
-    hits = tuple(
-        token for token in policy.tokens if token.strip() and token_pattern(token).search(haystack)
-    )
+    hits = _matching_tokens(policy.programme_tokens, haystack)
+    subject_hits = _matching_tokens(policy.subject_tokens, haystack)
     return RelevanceVerdict(
         enabled=policy.enabled,
         relevant=len(hits) >= policy.min_hits,
         hits=hits,
+        subject_hits=subject_hits,
     )
 
 
@@ -277,7 +313,8 @@ DEFAULT_MLT_PROGRAMME_TOKENS: tuple[str, ...] = (
     "dmlt",
     "mls",
     "bmls",
-    # Devanagari programme names (the same normalisation as DEFAULT_MLT_TOKENS).
+    # Devanagari programme names (the same normalisation as the relevance
+    # vocabulary).
     "मेडिकल लेबोरेटरी",
     "मेडिकल लैब",
     "लेबोरेटरी टेक्नोलॉजी",
@@ -310,17 +347,10 @@ class ProgrammeEvidenceRules:
         if not values:
             return cls()
         defaults = cls()
-        raw_tokens = values.get("tokens")
-        if raw_tokens is None:
-            tokens = defaults.tokens
-        elif isinstance(raw_tokens, str):
-            tokens = tuple(part.strip() for part in raw_tokens.split(",") if part.strip())
-        else:
-            tokens = tuple(str(token) for token in raw_tokens if str(token).strip())
         enabled = values.get("enabled")
         return cls(
             enabled=defaults.enabled if enabled is None else bool(enabled),
-            tokens=tokens,
+            tokens=_token_tuple(values.get("tokens"), defaults.tokens),
         )
 
 
@@ -409,7 +439,8 @@ def mlt_programme_verdict(
 
 __all__ = [
     "DEFAULT_MLT_PROGRAMME_TOKENS",
-    "DEFAULT_MLT_TOKENS",
+    "DEFAULT_MLT_RELEVANCE_PROGRAMME_TOKENS",
+    "DEFAULT_MLT_RELEVANCE_SUBJECT_TOKENS",
     "NavigationThresholds",
     "NavigationVerdict",
     "ProgrammeEvidence",
