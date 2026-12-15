@@ -100,6 +100,14 @@ failed crawl (network abort, adapter crash) still fails the gate.
 chain: a chain whose stages all exit 0 but whose recorded counts miss a
 configured gate is a failed run - non-zero exit, `failure_reason` in the
 manifest and `run.end`, a `run.gate_failed` event naming each stage and count.
+With `--until-drained` or `--max-cycles` the chain repeats, so the gates are
+judged once at the end of the drain loop on the aggregate of every cycle:
+counts are summed, while each run's `limit` stays a per-run bound. A
+mid-drain empty cycle is normal and never aborts the loop; an invocation whose
+total misses a minimum fails naming the aggregate counts (and the verdict is
+recorded under `real_work_gate` in the last cycle's manifest). `verify`'s
+minimum is 0: verification runs inline in extract, so the stage only drains
+leftover unverified claims and an empty verify is a legitimate outcome.
 A stage summary always emits its defined work counters, including an explicit
 zero, so an omitted key can never be read as UNKNOWN. A real
 run is an operator action, never part of `make test`.

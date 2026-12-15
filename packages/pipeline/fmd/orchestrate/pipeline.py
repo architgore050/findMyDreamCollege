@@ -365,24 +365,47 @@ def record_drain_stop(log_dir: str | Path, payload: dict[str, Any]) -> dict[str,
     return manifest
 
 
-def _real_work_gate_failures(
-    config: PipelineConfig, plan: RunPlan, stage_results: Sequence[dict[str, Any]]
+def real_work_gate_failures(
+    config: PipelineConfig,
+    stages: Sequence[str],
+    cycle_stage_results: Sequence[Sequence[dict[str, Any]]],
 ) -> list[GateResult]:
-    """Registry real-work gates that the stages which ran did not meet.
+    """Registry real-work gates that the whole invocation did not meet.
 
-    Uses the same per-stage check as ``fmd pipeline gates --real-work`` so a
-    ``pipeline run`` and a standalone gate check can never disagree. Records
-    are folded by stage id exactly like the recorded-events analysis (a
-    repeated stage is judged on its last occurrence).
+    A drain invocation repeats the chain, so the gates are judged on the
+    aggregate of every cycle (``aggregate_stage_records``): a single empty
+    cycle must never discard the cycles that did produce data, and the run
+    still fails when the total misses a configured minimum. Uses the same
+    per-stage check as ``fmd pipeline gates --real-work`` so a ``pipeline
+    run`` and a standalone gate check can never disagree.
     """
-    from fmd.orchestrate.pipeline_gates import check_real_work_records
+    from fmd.orchestrate.pipeline_gates import aggregate_stage_records, check_real_work_records
 
-    records = {str(entry["stage"]): entry for entry in stage_results}
-    return [
-        result
-        for result in check_real_work_records(config, [stage.id for stage in plan.stages], records)
-        if not result.ok
-    ]
+    records = aggregate_stage_records(cycle_stage_results)
+    return [result for result in check_real_work_records(config, stages, records) if not result.ok]
+
+
+def format_real_work_failures(failures: Sequence[GateResult]) -> str:
+    """The one failure message shared by a single run and a drain invocation."""
+    return "real_work gate failed: " + "; ".join(
+        f"stage '{failure.stage}': {failure.detail}" for failure in failures
+    )
+
+
+def record_real_work_gate(log_dir: str | Path, payload: dict[str, Any]) -> dict[str, Any]:
+    """Merge the invocation's aggregate real-work verdict into the last manifest.
+
+    The drain loop decides the aggregate verdict after the last cycle's
+    manifest was written, exactly like :func:`record_drain_stop`. The
+    per-cycle ``status``/``exit_code`` stay what that cycle did; the
+    ``real_work_gate`` section records the verdict for the whole invocation so
+    the artifact never reads as green when the command failed.
+    """
+    path = Path(log_dir) / MANIFEST_FILENAME
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    manifest["real_work_gate"] = payload
+    _write_manifest(path, manifest)
+    return manifest
 
 
 def _tail(path: Path, chars: int = TAIL_CHARS) -> str:
@@ -632,8 +655,15 @@ def run_pipeline(
     runner: ProcessRunner | None = None,
     tick: Callable[[], None] | None = None,
     resource_probes: tuple[GpuProbe, ProcProbe] | None = None,
+    enforce_gates: bool = True,
 ) -> RunResult:
-    """Execute a plan, recording every transition. No LLM calls happen here."""
+    """Execute a plan, recording every transition. No LLM calls happen here.
+
+    ``enforce_gates`` is False only for a drain invocation: the CLI judges the
+    registry real-work gates on the aggregate of all cycles at the end of the
+    drain loop, so one empty cycle cannot abort the loop before later cycles
+    do their work.
+    """
     plan.log_dir.mkdir(parents=True, exist_ok=True)
     raw_dir = plan.log_dir / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
@@ -865,17 +895,17 @@ def run_pipeline(
             if tick is not None:
                 tick()
 
-        if exit_code == 0:
+        if exit_code == 0 and enforce_gates:
             # A chain that ran green but produced no real work is not a
             # success: enforce the registry's real-work gates on the stages
             # that actually ran, with the same checks the standalone `gates`
             # command uses.
-            gate_failures = _real_work_gate_failures(config, plan, stage_results)
+            gate_failures = real_work_gate_failures(
+                config, [stage.id for stage in plan.stages], [stage_results]
+            )
             if gate_failures:
                 exit_code = 1
-                failure_reason = "real_work gate failed: " + "; ".join(
-                    f"stage '{failure.stage}': {failure.detail}" for failure in gate_failures
-                )
+                failure_reason = format_real_work_failures(gate_failures)
                 events.emit(
                     "run.gate_failed",
                     mode="real-work",
@@ -976,9 +1006,12 @@ __all__ = [
     "build_plan",
     "classify_failure",
     "format_plan",
+    "format_real_work_failures",
     "parse_stage_limits",
     "probe_pending_work",
+    "real_work_gate_failures",
     "record_drain_stop",
+    "record_real_work_gate",
     "run_pipeline",
     "should_continue_cycle",
 ]

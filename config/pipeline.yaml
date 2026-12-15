@@ -290,8 +290,9 @@ chains:
 
 # Stage gate matrix. All numbers live here (registry data), never in code.
 # `dry_run.limit` builds an exact plan without executing a stage; `pytest` are
-# offline node ids; `real_work` asserts a bounded, non-zero count in a recorded
-# run's events.ndjson (via analyse_run + the derived effective count).
+# offline node ids; `real_work` asserts a bounded count in a recorded run's
+# events.ndjson (via analyse_run + the derived effective count). `min_count` is
+# the stage's configured minimum (0 = the stage may legitimately be empty).
 gates:
   crawl:
     dry_run: {limit: 5}
@@ -349,7 +350,12 @@ gates:
     dry_run: {limit: 5}
     pytest:
       - packages/pipeline/tests/test_verify.py::test_verdict_schema_has_no_value_field
-    real_work: {count_key: verified, min_count: 1, limit: 140}
+    # Verification runs inline in extract, so verify only drains claims that
+    # are still unverified: nothing pending is a normal empty stage (drained10
+    # verified 944 claims in extract and left verify with nothing to do). A
+    # positive minimum would fail every run whose extraction verified
+    # everything; min_count 0 declares the stage may be empty.
+    real_work: {count_key: verified, min_count: 0, limit: 140}
   programmes:
     dry_run: null
     pytest:

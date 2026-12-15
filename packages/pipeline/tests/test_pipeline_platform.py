@@ -25,7 +25,9 @@ from fmd.orchestrate.pipeline import (
     build_plan,
     classify_failure,
     format_plan,
+    format_real_work_failures,
     parse_stage_limits,
+    real_work_gate_failures,
     run_pipeline,
 )
 from fmd.orchestrate.pipeline_config import (
@@ -34,7 +36,7 @@ from fmd.orchestrate.pipeline_config import (
     load_pipeline_config,
 )
 from fmd.orchestrate.pipeline_events import read_events
-from fmd.orchestrate.pipeline_gates import run_gates
+from fmd.orchestrate.pipeline_gates import check_stage_record, run_gates
 from fmd.orchestrate.pipeline_insights import (
     PipelineInsightsError,
     analyse_run,
@@ -134,6 +136,22 @@ class FakeRunner:
             on_line("stderr", tail)
             return ProcessResult(returncode=code)
         return ProcessResult(returncode=0)
+
+
+class SequencedRunner(FakeRunner):
+    """A FakeRunner whose stage script advances one entry per executed stage.
+
+    The drain loop runs the same chain repeatedly; this lets a test make the
+    first cycle empty and a later one productive (or every cycle empty).
+    """
+
+    def __init__(self, scripts: list[dict[str, list[tuple[str, str]]]]) -> None:
+        super().__init__({})
+        self._scripts = scripts
+
+    def execute(self, **kwargs: Any) -> ProcessResult:
+        self.script = self._scripts[min(len(self.calls), len(self._scripts) - 1)]
+        return super().execute(**kwargs)
 
 
 class FakeTTY(io.StringIO):
@@ -866,6 +884,101 @@ def test_timeout_terms_and_kills_with_honest_reason(config_dir: Path, tmp_path: 
     assert failed[0]["signal"] == 15
 
 
+# ------------------------------------------------- real-work gate aggregation
+
+
+def _stage_record(stage: str, counts: dict[str, int], *, ok: bool = True) -> dict[str, Any]:
+    return {
+        "stage": stage,
+        "counts": counts,
+        "ok": ok,
+        "reason": None if ok else "child_nonzero",
+    }
+
+
+def test_aggregate_real_work_gate_passes_when_one_cycle_did_the_work(config_dir: Path):
+    """An empty mid-drain cycle must not discard the cycle that produced data."""
+    config = _config(config_dir)
+    cycles = [
+        [_stage_record("score", {"written": 0})],
+        [_stage_record("score", {"written": 3})],
+    ]
+    assert real_work_gate_failures(config, ["score"], cycles) == []
+
+
+def test_aggregate_real_work_gate_fails_when_every_cycle_is_empty(config_dir: Path):
+    config = _config(config_dir)
+    cycles = [
+        [_stage_record("score", {"written": 0})],
+        [_stage_record("score", {"written": 0})],
+    ]
+    failures = real_work_gate_failures(config, ["score"], cycles)
+    assert len(failures) == 1 and failures[0].stage == "score"
+    # The message names the aggregate count, never just the last cycle.
+    assert "aggregate of 2 runs" in failures[0].detail
+    assert "written=0 < min_count=1" in failures[0].detail
+    message = format_real_work_failures(failures)
+    assert message.startswith("real_work gate failed: stage 'score':")
+    assert "written=0" in message
+
+
+def test_aggregate_real_work_gate_keeps_the_limit_per_run(config_dir: Path):
+    """`limit` bounds one run: a legitimate multi-cycle total never trips it."""
+    config = _config(config_dir)
+    cycles = [
+        [_stage_record("crawl", {"attempted": 140, "effective": 5})],
+        [_stage_record("crawl", {"attempted": 140, "effective": 5})],
+    ]
+    assert real_work_gate_failures(config, ["crawl"], cycles) == []
+    over = [
+        [_stage_record("crawl", {"attempted": 140, "effective": 5})],
+        [_stage_record("crawl", {"attempted": 141, "effective": 5})],
+    ]
+    failures = real_work_gate_failures(config, ["crawl"], over)
+    assert len(failures) == 1
+    assert "attempted=141 > limit=140 in run 2" in failures[0].detail
+
+
+def test_aggregate_real_work_gate_keeps_a_missing_count_unknown(config_dir: Path):
+    """A run that never recorded the count is UNKNOWN, never a silent zero."""
+    config = _config(config_dir)
+    cycles = [
+        [_stage_record("score", {"written": 2})],
+        [{"stage": "score", "counts": {}, "ok": True, "reason": None}],
+    ]
+    failures = real_work_gate_failures(config, ["score"], cycles)
+    assert len(failures) == 1
+    assert "written=UNKNOWN" in failures[0].detail
+
+
+def test_verify_gate_allows_an_empty_stage_because_verification_is_inline(config_dir: Path):
+    """verify drains leftovers; extract already verifies, so empty is normal."""
+    config = _config(config_dir)
+    assert config.gates["verify"].real_min_count == 0
+    empty_verify = _stage_record("verify", {"considered": 0, "verified": 0})
+    assert check_stage_record(config, "verify", empty_verify).ok
+    # The neighbouring score gate keeps its positive minimum.
+    assert config.gates["score"].real_min_count == 1
+    assert not check_stage_record(config, "score", _stage_record("score", {"written": 0})).ok
+
+
+def test_pipeline_run_defers_real_work_gates_when_asked(config_dir: Path, tmp_path: Path):
+    """A drain cycle never fails on its own gates; the CLI judges the aggregate."""
+    runner = FakeRunner({})  # score exits 0 but prints no summary at all
+    plan = _plan(config_dir, chain="score", limit=5, log_dir=tmp_path / "gate-deferred")
+    result = run_pipeline(
+        _config(config_dir),
+        plan,
+        runner=runner,
+        resource_probes=(lambda: None, lambda _: None),
+        enforce_gates=False,
+    )
+    assert result.exit_code == 0 and result.status == "ok"
+    assert result.failure_reason is None
+    events = read_events(result.log_dir)
+    assert not [event for event in events if event["event"] == "run.gate_failed"]
+
+
 # --------------------------------------------------------------- chain teardown
 
 
@@ -991,6 +1104,136 @@ def test_chain_teardown_skipped_when_not_server_managed(config_dir: Path, tmp_pa
 # ------------------------------------------------------------------ drain loop
 
 
+class _Closable:
+    """The preflight database handle, stubbed: the drain loop is under test."""
+
+    def close(self) -> None:
+        pass
+
+
+def _passing_stage_results(config: Any, plan: Any) -> list[dict[str, Any]]:
+    """One stage record per planned stage that meets every registry gate."""
+    results: list[dict[str, Any]] = []
+    for stage in plan.stages:
+        gate = config.gates[stage.id]
+        key = gate.real_count_key
+        results.append(
+            {
+                "stage": stage.id,
+                "counts": {key: max(gate.real_min_count, 1)} if key else {},
+                "ok": True,
+                "reason": None,
+            }
+        )
+    return results
+
+
+def _prepare_drain_cli(
+    monkeypatch: pytest.MonkeyPatch,
+    config_dir: Path,
+    runner: FakeRunner,
+    pending: Any,
+    run_ids: list[str],
+) -> None:
+    """Real ``run_pipeline`` + drain loop, fake subprocess boundary and queues."""
+    monkeypatch.setattr("fmd.orchestrate.pipeline_config.resolve_config_dir", lambda _: config_dir)
+    monkeypatch.setattr("fmd.cli.ensure_schema_current", lambda *a, **k: None)
+    monkeypatch.setattr("fmd.cli._database", lambda _: _Closable())
+    monkeypatch.setattr("fmd.orchestrate.pipeline.SubprocessRunner", lambda: runner)
+    monkeypatch.setattr("fmd.orchestrate.pipeline.query_gpu_telemetry", lambda: None)
+    monkeypatch.setattr("fmd.orchestrate.pipeline.query_process_usage", lambda pid=None: None)
+    monkeypatch.setattr("fmd.orchestrate.pipeline._store_quality_stats", lambda *a, **k: None)
+    monkeypatch.setattr("fmd.cli._pending_work", lambda *a, **k: next(pending))
+    ids = iter(run_ids)
+    monkeypatch.setattr("fmd.orchestrate.pipeline._new_run_id", lambda: next(ids))
+
+
+def test_cli_drain_empty_mid_cycle_continues_and_aggregate_passes(
+    config_dir: Path, capsys, monkeypatch
+):
+    """The drained12 regression: an empty cycle must not abort the drain.
+
+    The first cycle records no score work but the queue is not drained, so the
+    loop continues; the second cycle does the work and the aggregate passes.
+    """
+    from fmd.orchestrate.pipeline import PendingWork
+
+    runner = SequencedRunner(
+        [
+            {"score": [("stdout", _summary("score", {"written": 0}))]},
+            {"score": [("stdout", _summary("score", {"written": 3}))]},
+        ]
+    )
+    _prepare_drain_cli(
+        monkeypatch,
+        config_dir,
+        runner,
+        iter([PendingWork(frontier=True), PendingWork()]),
+        ["cycle-1", "cycle-2"],
+    )
+    code = main(
+        [
+            "--config-dir",
+            str(config_dir),
+            "pipeline",
+            "run",
+            "--chain",
+            "score",
+            "--until-drained",
+            "--no-live",
+        ]
+    )
+    assert code == 0
+    assert len(runner.calls) == 2  # the empty cycle did not abort the loop
+    assert "real_work gate failed" not in capsys.readouterr().err
+
+
+def test_cli_drain_all_empty_cycles_fail_on_the_aggregate(
+    config_dir: Path, capsys, monkeypatch, tmp_path: Path
+):
+    """All-empty cycles still fail, naming the aggregate count."""
+    from fmd.orchestrate.pipeline import PendingWork
+
+    runner = SequencedRunner(
+        [
+            {"score": [("stdout", _summary("score", {"written": 0}))]},
+            {"score": [("stdout", _summary("score", {"written": 0}))]},
+        ]
+    )
+    _prepare_drain_cli(
+        monkeypatch,
+        config_dir,
+        runner,
+        iter([PendingWork(frontier=True), PendingWork(frontier=True)]),
+        ["cycle-1", "cycle-2"],
+    )
+    code = main(
+        [
+            "--config-dir",
+            str(config_dir),
+            "pipeline",
+            "run",
+            "--chain",
+            "score",
+            "--max-cycles",
+            "2",
+            "--no-live",
+        ]
+    )
+    assert code == 1
+    err = capsys.readouterr().err
+    assert "real_work gate failed" in err
+    assert "aggregate of 2 runs" in err
+    assert "written=0 < min_count=1" in err
+    manifest = json.loads(
+        (tmp_path / "reports" / "pipeline-runs" / "cycle-2" / MANIFEST_FILENAME).read_text(
+            encoding="utf-8"
+        )
+    )
+    assert manifest["real_work_gate"]["ok"] is False
+    assert manifest["real_work_gate"]["cycles"] == 2
+
+
 def test_should_continue_cycle_single_shot_never_continues():
     from fmd.orchestrate.pipeline import PendingWork, should_continue_cycle
 
@@ -1052,9 +1295,11 @@ def test_cli_until_drained_repeats_while_pending(config_dir: Path, capsys, monke
     monkeypatch.setattr("fmd.cli.ensure_schema_current", lambda *a, **k: None)
     seen: list[str] = []
 
-    def fake_run(config, plan, *, runner=None, tick=None, resource_probes=None):
+    def fake_run(config, plan, *, runner=None, tick=None, resource_probes=None, enforce_gates=True):
         seen.append(plan.run_id)
-        return RunResult(plan.run_id, plan.log_dir, 0, "ok", None)
+        return RunResult(
+            plan.run_id, plan.log_dir, 0, "ok", None, _passing_stage_results(config, plan)
+        )
 
     monkeypatch.setattr("fmd.orchestrate.pipeline.run_pipeline", fake_run)
     pending = iter([PendingWork(frontier=True), PendingWork()])
@@ -1089,14 +1334,16 @@ def test_cli_max_cycles_with_pending_work_is_reported(config_dir: Path, capsys, 
     monkeypatch.setattr("fmd.cli.ensure_schema_current", lambda *a, **k: None)
     runs: list[Path] = []
 
-    def fake_run(config, plan, *, runner=None, tick=None, resource_probes=None):
+    def fake_run(config, plan, *, runner=None, tick=None, resource_probes=None, enforce_gates=True):
         plan.log_dir.mkdir(parents=True, exist_ok=True)
         (plan.log_dir / MANIFEST_FILENAME).write_text(
             json.dumps({"schema_version": 1, "run_id": plan.run_id, "status": "ok"}),
             encoding="utf-8",
         )
         runs.append(plan.log_dir)
-        return RunResult(plan.run_id, plan.log_dir, 0, "ok", None)
+        return RunResult(
+            plan.run_id, plan.log_dir, 0, "ok", None, _passing_stage_results(config, plan)
+        )
 
     monkeypatch.setattr("fmd.orchestrate.pipeline.run_pipeline", fake_run)
     monkeypatch.setattr("fmd.cli._pending_work", lambda *a, **k: PendingWork(gapfill_requests=True))
@@ -1142,14 +1389,16 @@ def test_cli_max_cycles_without_pending_work_stays_silent(config_dir: Path, caps
     monkeypatch.setattr("fmd.cli.ensure_schema_current", lambda *a, **k: None)
     runs: list[Path] = []
 
-    def fake_run(config, plan, *, runner=None, tick=None, resource_probes=None):
+    def fake_run(config, plan, *, runner=None, tick=None, resource_probes=None, enforce_gates=True):
         plan.log_dir.mkdir(parents=True, exist_ok=True)
         (plan.log_dir / MANIFEST_FILENAME).write_text(
             json.dumps({"schema_version": 1, "run_id": plan.run_id, "status": "ok"}),
             encoding="utf-8",
         )
         runs.append(plan.log_dir)
-        return RunResult(plan.run_id, plan.log_dir, 0, "ok", None)
+        return RunResult(
+            plan.run_id, plan.log_dir, 0, "ok", None, _passing_stage_results(config, plan)
+        )
 
     monkeypatch.setattr("fmd.orchestrate.pipeline.run_pipeline", fake_run)
     monkeypatch.setattr("fmd.cli._pending_work", lambda *a, **k: PendingWork())

@@ -3368,8 +3368,11 @@ def _cmd_pipeline_run(args: argparse.Namespace, cli_argv: list[str] | None) -> i
         PendingWork,
         build_plan,
         format_plan,
+        format_real_work_failures,
         parse_stage_limits,
+        real_work_gate_failures,
         record_drain_stop,
+        record_real_work_gate,
         run_pipeline,
         should_continue_cycle,
     )
@@ -3409,6 +3412,7 @@ def _cmd_pipeline_run(args: argparse.Namespace, cli_argv: list[str] | None) -> i
 
     exit_code = 0
     cycle = 0
+    cycle_results: list[list[dict[str, Any]]] = []
     while True:
         cycle += 1
         plan = _build()
@@ -3419,7 +3423,13 @@ def _cmd_pipeline_run(args: argparse.Namespace, cli_argv: list[str] | None) -> i
                 idle_threshold_s=float(config.defaults["idle_threshold_s"]),
             )
             live.tick()
-        result = run_pipeline(config, plan, tick=live.tick if live is not None else None)
+        # A drain invocation repeats the chain: judging the real-work gates
+        # per cycle would abort on the first empty cycle and discard the
+        # cycles that do the work. The aggregate is judged after the loop.
+        result = run_pipeline(
+            config, plan, tick=live.tick if live is not None else None, enforce_gates=not drain
+        )
+        cycle_results.append(result.stage_results)
         if live is not None:
             live.render(final=True)
             if result.failure_reason:
@@ -3483,6 +3493,35 @@ def _cmd_pipeline_run(args: argparse.Namespace, cli_argv: list[str] | None) -> i
             file=sys.stderr,
             flush=True,
         )
+    if drain and exit_code == 0:
+        # Judge the registry real-work gates on the aggregate of every cycle:
+        # a non-final empty cycle is normal (a queue was drained mid-chain),
+        # and the invocation still fails when the total misses a minimum.
+        gate_failures = real_work_gate_failures(
+            config, [stage.id for stage in plan.stages], cycle_results
+        )
+        if gate_failures:
+            exit_code = 1
+            detail = format_real_work_failures(gate_failures)
+            print(f"pipeline: {detail}", file=sys.stderr, flush=True)
+            try:
+                record_real_work_gate(
+                    plan.log_dir,
+                    {
+                        "ok": False,
+                        "cycles": cycle,
+                        "exit_code": exit_code,
+                        "detail": detail,
+                        "results": [failure.as_dict() for failure in gate_failures],
+                    },
+                )
+            except (OSError, ValueError) as exc:  # reported, never hidden
+                print(
+                    f"pipeline: could not record the real-work gate verdict in "
+                    f"{plan.log_dir}: {type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
     return exit_code
 
 

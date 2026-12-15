@@ -141,6 +141,49 @@ def check_pytest(
     return results
 
 
+def aggregate_stage_records(
+    cycles: Sequence[Sequence[Mapping[str, Any]]],
+) -> dict[str, dict[str, Any]]:
+    """Fold per-cycle stage records into one aggregate record per stage id.
+
+    A drain invocation repeats the same chain, so a stage runs once per cycle.
+    Counts are summed across cycles: the aggregate is the invocation's total
+    real work, which is what a configured minimum describes. Each occurrence's
+    own counts are kept under ``occurrences`` so the per-run upper bound is
+    still judged per run (a legitimate total over many cycles may exceed it).
+    ``ok`` is true only when every occurrence succeeded; the first recorded
+    failure reason is preserved. An UNKNOWN count poisons the aggregate for
+    that key: it is reported as UNKNOWN, never silently read as zero.
+    """
+    folded: dict[str, dict[str, Any]] = {}
+    for cycle in cycles:
+        for entry in cycle:
+            stage_id = str(entry["stage"])
+            record = folded.setdefault(
+                stage_id,
+                {
+                    "stage": stage_id,
+                    "counts": {},
+                    "occurrences": [],
+                    "ok": True,
+                    "reason": None,
+                },
+            )
+            counts = entry.get("counts") or {}
+            for key, value in counts.items():
+                if key in record["counts"] and record["counts"][key] is None:
+                    continue  # already UNKNOWN: keep it poisoned
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    record["counts"][key] = record["counts"].get(key, 0) + value
+                else:
+                    record["counts"][key] = None
+            record["occurrences"].append(dict(counts))
+            if entry.get("ok") is False:
+                record["ok"] = False
+                record["reason"] = record["reason"] or entry.get("reason") or "child_nonzero"
+    return folded
+
+
 def check_stage_record(
     config: PipelineConfig, stage_id: str, record: Mapping[str, Any] | None
 ) -> GateResult:
@@ -148,11 +191,15 @@ def check_stage_record(
 
     ``record`` is the stage's folded record (``stage``, ``counts``, ``ok``,
     ``reason``) from either a recorded run's events or a live run's stage
-    results; ``None`` means the stage never ran. UNKNOWN counts fail rather
-    than being read as zero. A crawl that produced zero effective work is a
-    drained frontier: it is reported as a warning in the detail, never a
-    failure. A non-crawl stage may be empty only when its registry
-    ``min_count`` says so (0); with a positive minimum, zero work fails.
+    results; ``None`` means the stage never ran. An aggregate record from
+    :func:`aggregate_stage_records` also carries ``occurrences``: the minimum
+    is then judged on the summed counts, while the upper bound stays per
+    occurrence because ``limit`` bounds one run, not a drain of many. UNKNOWN
+    counts fail rather than being read as zero. A crawl that produced zero
+    effective work is a drained frontier: it is reported as a warning in the
+    detail, never a failure. A non-crawl stage may be empty only when its
+    registry ``min_count`` says so (0); with a positive minimum, zero work
+    fails.
     """
     gate = config.gates.get(stage_id)
     if gate is None:
@@ -160,6 +207,8 @@ def check_stage_record(
     if record is None:
         return GateResult(stage_id, "real_work", False, "stage absent from recorded run")
     counts = record.get("counts") or {}
+    occurrences = record.get("occurrences")
+    occurrence_count = len(occurrences) if isinstance(occurrences, (list, tuple)) else 0
     key = gate.real_count_key
     value = counts.get(key) if key else None
     problems: list[str] = []
@@ -168,7 +217,33 @@ def check_stage_record(
     else:
         if value < gate.real_min_count:
             problems.append(f"{key}={value} < min_count={gate.real_min_count}")
-        if gate.real_limit is not None and value > gate.real_limit:
+        if occurrence_count:
+            # A run that never recorded the gate's own count is UNKNOWN, never
+            # a silent zero in the sum.
+            missing = [
+                index
+                for index, occurrence in enumerate(occurrences, start=1)
+                if key not in occurrence
+            ]
+            if missing:
+                problems.append(
+                    f"{key}=UNKNOWN in run(s) {', '.join(str(index) for index in missing)}"
+                )
+            if gate.real_limit is not None:
+                # `limit` bounds one run: judge every occurrence on its own
+                # count, never the legitimate multi-cycle total.
+                for index, occurrence in enumerate(occurrences, start=1):
+                    occurrence_value = occurrence.get(key)
+                    if (
+                        isinstance(occurrence_value, (int, float))
+                        and not isinstance(occurrence_value, bool)
+                        and occurrence_value > gate.real_limit
+                    ):
+                        problems.append(
+                            f"{key}={occurrence_value} > limit={gate.real_limit} "
+                            f"in run {index} (unbounded run)"
+                        )
+        elif gate.real_limit is not None and value > gate.real_limit:
             problems.append(f"{key}={value} > limit={gate.real_limit} (unbounded run)")
     recorded_effective = counts.get("effective")
     if isinstance(recorded_effective, (int, float)) and not isinstance(recorded_effective, bool):
@@ -197,10 +272,11 @@ def check_stage_record(
     if record.get("ok") is False:
         problems.append(f"stage failed: {record.get('reason') or 'child_nonzero'}")
     ok = not problems
+    label = f"aggregate of {occurrence_count} runs: " if occurrence_count > 1 else ""
     detail = (
-        f"{key}={value} effective={effective if effective is not None else 'UNKNOWN'}"
+        f"{label}{key}={value} effective={effective if effective is not None else 'UNKNOWN'}"
         if ok
-        else "; ".join(problems)
+        else label + "; ".join(problems)
     )
     if ok and notes:
         detail = f"{detail}; {'; '.join(notes)}"
@@ -252,6 +328,7 @@ def run_gates(
 __all__ = [
     "GateReport",
     "GateResult",
+    "aggregate_stage_records",
     "check_dry_run",
     "check_pytest",
     "check_real_work",
