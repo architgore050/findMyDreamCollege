@@ -41,8 +41,9 @@ from fmd.extract.prompts import load_prompt, user_message
 from fmd.extract.schemas import PlacementReport
 from fmd.llm import ModelRouter, prompt_hash
 from fmd.llm.providers import ProviderError
-from fmd.orchestrate.extract import ForcedExtractPipeline
+from fmd.orchestrate.extract import Extractor, ForcedExtractPipeline
 from fmd.orchestrate.ledger import RunSummary
+from fmd.plan.gates import AdmissionPolicy, ProgrammeEvidence, RelevanceRules
 from fmd.store import SnapshotStore
 
 FIXTURES = Path(__file__).parent / "fixtures" / "extract"
@@ -1617,3 +1618,231 @@ def test_target_for_document_never_extracts_a_parked_document() -> None:
     target, reason = target_for_document(linked, 1)
     assert reason is None
     assert target is not None and target.entity_id == 7
+
+
+# ------------------------------------------------------- admission gates (extract)
+#
+# The planner's relevance/programme gates only ran on the Phase-B path. A Phase A
+# document linked from URL evidence alone (drained10 doc 119: a Ph.D. prospectus
+# with zero MLT tokens) was converted and extracted anyway. These gates run on
+# the ACQUIRED text for every document, before any model call.
+
+IRRELEVANT_TEXT = (
+    "Devi Ahilya Vishwavidyalaya\nPh.D. Coursework Prospectus 2026\n"
+    "Department of Botany\nPaper I: Microbiology and Biochemistry\n"
+)
+
+SUBJECT_ONLY_TEXT = (
+    "Botany Syllabus\nPaper I: Microbiology\nPaper II: Biochemistry\n"
+    "Paper III: Pathology and Haematology\n"
+)
+
+MLT_TEXT = (
+    "B.Sc. Medical Laboratory Technology\nSyllabus 2024-25\n"
+    "Paper I: Haematology\nPaper II: Microbiology\n"
+)
+
+#: MLT-relevant (the relevance vocabulary names it) without naming a *programme*
+#: (the narrower programme vocabulary does not): the institution gate decides.
+MLT_RELEVANT_NOT_PROGRAMME_TEXT = (
+    "Lab Technician Certificate Course\nMicrobiology and Haematology practicals\n"
+)
+
+
+def _admission_pipeline(
+    tmp_path: Path,
+    registry,
+    text: str,
+    *,
+    admission: Any = None,
+    human_reviewed: Any = None,
+):
+    store = SnapshotStore(tmp_path)
+    digest = store.put(text.encode("utf-8"))
+    extractions = FakeExtractions()
+    claims = FakeClaims()
+    payload = {name: _field(None) for name in PlacementReport.model_fields}
+    router = StubRouter(registry.models, payload)
+    pipeline = ExtractPipeline(
+        router,
+        snapshots=FakeSnapshots([_snapshot(1, digest)]),
+        extractions=extractions,
+        claims=claims,
+        store=store,
+        admission=admission or AdmissionPolicy(relevance=RelevanceRules(enabled=True)),
+        human_reviewed=human_reviewed,
+    )
+    return pipeline, router, extractions, claims
+
+
+def _admission_target() -> ExtractTarget:
+    return ExtractTarget(snapshot_id=1, entity_id=42, family="placement_report")
+
+
+def test_admission_policy_reads_the_registry_config(registry) -> None:
+    """The gates are the planner's config, not a second set of knobs."""
+    policy = AdmissionPolicy.from_config(registry.plan)
+    assert policy.relevance.enabled is True
+    assert policy.programme.enabled is True
+    # No plan config (pure unit run): relevance stays opt-in, exactly like the
+    # planner's own PhaseThresholds default.
+    assert AdmissionPolicy.from_config(None).relevance.enabled is False
+
+
+def test_extract_refuses_irrelevant_acquired_text_before_any_model_call(
+    tmp_path: Path, registry
+) -> None:
+    pipeline, router, extractions, claims = _admission_pipeline(tmp_path, registry, IRRELEVANT_TEXT)
+
+    result = pipeline.run(_admission_target())
+
+    assert result.skipped is True
+    assert result.refused == "not_mlt_relevant"
+    assert result.refusal is not None and result.refusal["relevance_hits"] == 0
+    assert router.calls == []
+    assert extractions.rows == []
+    assert claims.rows == []
+
+
+def test_extract_refuses_a_subject_only_document(tmp_path: Path, registry) -> None:
+    """Botany text full of shared subjects is not MLT evidence (invariant: subject
+    vocabulary is recorded, never decisive)."""
+    pipeline, router, extractions, _claims = _admission_pipeline(
+        tmp_path, registry, SUBJECT_ONLY_TEXT
+    )
+
+    result = pipeline.run(_admission_target())
+
+    assert result.refused == "not_mlt_relevant"
+    assert result.refusal is not None
+    assert result.refusal["relevance_hits"] == 0
+    assert result.refusal["relevance_subject_hits"] >= 1
+    assert router.calls == []
+    assert extractions.rows == []
+
+
+def test_extract_admits_mlt_text_and_calls_the_model(tmp_path: Path, registry) -> None:
+    pipeline, router, extractions, _claims = _admission_pipeline(tmp_path, registry, MLT_TEXT)
+
+    result = pipeline.run(_admission_target())
+
+    assert result.refused is None
+    assert result.extraction_id is not None
+    assert len(router.calls) == 1
+    assert len(extractions.rows) == 1
+
+
+def test_extract_programme_gate_refuses_non_mlt_institution(tmp_path: Path, registry) -> None:
+    admission = AdmissionPolicy(
+        relevance=RelevanceRules(enabled=True),
+        programme_evidence=lambda _entity_id: ProgrammeEvidence(
+            institution_name="Demo University", programme_names=("B.Sc. Nursing",)
+        ),
+    )
+    pipeline, router, extractions, _claims = _admission_pipeline(
+        tmp_path, registry, MLT_RELEVANT_NOT_PROGRAMME_TEXT, admission=admission
+    )
+
+    result = pipeline.run(_admission_target())
+
+    assert result.refused == "no_mlt_programme"
+    assert result.refusal is not None and result.refusal["mlt_programme"] == 0
+    assert router.calls == []
+    assert extractions.rows == []
+
+
+def test_extract_programme_gate_stays_advisory_for_a_fresh_institution(
+    tmp_path: Path, registry
+) -> None:
+    """No programme row yet: extraction is the only producer of that evidence."""
+    admission = AdmissionPolicy(
+        relevance=RelevanceRules(enabled=True),
+        programme_evidence=lambda _entity_id: ProgrammeEvidence(),
+    )
+    pipeline, router, extractions, _claims = _admission_pipeline(
+        tmp_path, registry, MLT_TEXT, admission=admission
+    )
+
+    result = pipeline.run(_admission_target())
+
+    assert result.refused is None
+    assert len(router.calls) == 1
+    assert len(extractions.rows) == 1
+
+
+def test_extractor_records_the_refusal_and_stops_reacquiring(tmp_path: Path, registry) -> None:
+    """A refused document is answered once, persisted, and leaves the queue."""
+    from test_orchestrate_support import (
+        MemoryClaims,
+        MemoryDocuments,
+        MemoryEntities,
+        MemoryExtractions,
+        MemorySnapshots,
+    )
+
+    from fmd.orchestrate.ledger import utcnow
+
+    documents = MemoryDocuments()
+    document = documents.upsert(
+        DocumentUpsert(
+            url="https://example.ac.in/phd-prospectus.pdf",
+            domain="example.ac.in",
+            extraction_family="curriculum",
+            entity_id=849,
+            plan_state="linked",
+        )
+    )
+    store = SnapshotStore(tmp_path)
+    digest = store.put(IRRELEVANT_TEXT.encode("utf-8"))
+    extractions = MemoryExtractions()
+    snapshots = MemorySnapshots(extractions, documents)
+    snapshots.create(
+        SnapshotCreate(document_id=document.id, sha256=digest, bytes_path=f"objects/{digest}")
+    )
+    payload = {name: _field(None) for name in PlacementReport.model_fields}
+    router = StubRouter(registry.models, payload)
+    extractor = Extractor(
+        snapshots=snapshots,
+        documents=documents,
+        extractions=extractions,
+        claims=MemoryClaims(extractions),
+        entities=MemoryEntities(),
+        store=store,
+        router=router,
+        admission=AdmissionPolicy(relevance=RelevanceRules(enabled=True)),
+        verify=False,
+    )
+    summary = RunSummary(run_id="run-refusal", stage="extract", started_at=utcnow())
+
+    extractor.run(summary=summary)
+
+    stored = documents.get(document.id)
+    assert stored is not None
+    assert stored.plan_state == "abstained"
+    assert stored.plan_reason == "not_mlt_relevant"
+    assert summary.counts["extract.refused.not_mlt_relevant"] == 1
+    assert summary.outcomes[0]["outcome"] == "refused"
+    assert summary.outcomes[0]["plan_recorded"] is True
+    assert router.calls == []
+    assert extractions.rows == []
+
+    # The persisted refusal keeps it out of the queue: no re-acquisition.
+    again = RunSummary(run_id="run-refusal-2", stage="extract", started_at=utcnow())
+    extractor.run(summary=again)
+    assert again.outcomes == []
+
+
+def test_extract_admission_gate_yields_to_a_human_decision(tmp_path: Path, registry) -> None:
+    """A person linked the document: the automatic gate never re-refuses it."""
+    pipeline, router, extractions, _claims = _admission_pipeline(
+        tmp_path,
+        registry,
+        IRRELEVANT_TEXT,
+        human_reviewed=lambda _document_id: True,
+    )
+
+    result = pipeline.run(_admission_target())
+
+    assert result.refused is None
+    assert len(router.calls) == 1
+    assert len(extractions.rows) == 1

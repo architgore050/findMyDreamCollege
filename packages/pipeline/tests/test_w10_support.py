@@ -334,6 +334,7 @@ def t0_table_doc() -> ExtractedDoc:
 
 def t0_clean_doc(
     text: str = (
+        "B.Sc. Medical Laboratory Technology\n"
         "Eligible students: 120\n"
         "Students placed: 96\n"
         "Placement rate: 80%\n"

@@ -26,6 +26,8 @@ from fmd.plan.duplicates import (
 from fmd.plan.gates import (
     DEFAULT_MLT_RELEVANCE_PROGRAMME_TOKENS,
     DEFAULT_MLT_RELEVANCE_SUBJECT_TOKENS,
+    AdmissionPolicy,
+    AdmissionVerdict,
     NavigationThresholds,
     RelevanceRules,
     navigation_verdict,
@@ -80,6 +82,8 @@ __all__ = [
     "DEFAULT_MLT_RELEVANCE_SUBJECT_TOKENS",
     "DEFER_CODE",
     "DUPLICATE_REASON_PREFIX",
+    "AdmissionPolicy",
+    "AdmissionVerdict",
     "DocumentPlan",
     "DocumentPlanner",
     "EntityCandidatePlan",

@@ -42,8 +42,8 @@ a deployment can replace them from ``config/plan.yaml`` without a code fork.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from typing import Any
 
 from fmd.plan.vocabulary import normalise, source_offset, token_pattern
@@ -457,10 +457,135 @@ def mlt_programme_verdict(
     return ProgrammeVerdict(has_mlt=bool(unique), hits=unique)
 
 
+#: Programme-gate outcome recorded when the institution is fresh (no programme
+#: row and no live seat-matrix claim yet). The gate stays advisory instead of
+#: refusing on the absence of the very evidence extraction exists to produce;
+#: the reason is recorded beside it so the run ledger can count it.
+PROGRAMME_GATE_ADVISORY = "advisory_fresh"
+PROGRAMME_GATE_FRESH_REASON = "no_programme_evidence_yet"
+
+
+@dataclass(frozen=True)
+class AdmissionVerdict:
+    """One post-acquisition admission decision, with the signals that made it.
+
+    ``reason`` is a stable refusal code (``not_mlt_relevant`` /
+    ``no_mlt_programme``) or ``None`` when the document is admitted. The signals
+    are the two gates' own (relevance hits, subject hits, first hit offset,
+    programme evidence) so a refusal is traceable from the run summary alone.
+    """
+
+    reason: str | None = None
+    signals: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def admitted(self) -> bool:
+        return self.reason is None
+
+
+def programme_gate_verdict(
+    evidence: ProgrammeEvidence | None,
+    rules: ProgrammeEvidenceRules | None = None,
+    *,
+    document_text: str | None,
+    mlt_relevant: bool,
+) -> tuple[str | None, dict[str, Any]]:
+    """Institution programme gate: refusal reason (or ``None``) and signals.
+
+    Shared by the planner (Phase A/B) and the extract-time admission gate so the
+    advisory exception exists exactly once: a *fresh* institution with no
+    programme evidence is allowed for an MLT-relevant document, because
+    extraction is the only producer of that evidence. ``None`` evidence (a
+    dangling entity, a pure run) keeps the gate inert, never a refusal.
+    """
+    policy = rules or ProgrammeEvidenceRules()
+    if evidence is None or not policy.enabled:
+        return None, {}
+    verdict = mlt_programme_verdict(evidence, policy, document_text=document_text)
+    signals = dict(verdict.signals)
+    if verdict.has_mlt:
+        return None, signals
+    if mlt_relevant and not evidence.has_programme_evidence:
+        signals["programme_gate"] = PROGRAMME_GATE_ADVISORY
+        signals["programme_gate_reason"] = PROGRAMME_GATE_FRESH_REASON
+        return None, signals
+    return "no_mlt_programme", signals
+
+
+@dataclass(frozen=True)
+class AdmissionPolicy:
+    """Text-level admission gates applied to every acquired document.
+
+    The planner's own two verdicts (:func:`relevance_verdict`,
+    :func:`mlt_programme_verdict`) re-run against the *acquired* text instead of
+    a planning sample, so a document Phase A linked from URL evidence alone is
+    still checked before any model call. This is not a second decision brain:
+    it is the same vocabulary and the same rules, fed the full text.
+
+    ``programme_evidence`` is the DB-backed institution graph (the planner's
+    provider); without it the programme gate stays inert, exactly as it does in
+    a pure planner run.
+    """
+
+    relevance: RelevanceRules = field(default_factory=RelevanceRules)
+    programme: ProgrammeEvidenceRules = field(default_factory=ProgrammeEvidenceRules)
+    programme_evidence: Callable[[int], ProgrammeEvidence | None] | None = None
+
+    @classmethod
+    def from_config(
+        cls,
+        plan_config: Any | None,
+        *,
+        programme_evidence: Callable[[int], ProgrammeEvidence | None] | None = None,
+    ) -> AdmissionPolicy:
+        """Read the gate rules from ``config/plan.yaml`` (``phase_b`` section)."""
+        phase_b = getattr(plan_config, "phase_b", None)
+        return cls(
+            relevance=RelevanceRules.from_mapping(getattr(phase_b, "relevance", None)),
+            programme=ProgrammeEvidenceRules.from_mapping(
+                getattr(phase_b, "programme_evidence", None)
+            ),
+            programme_evidence=programme_evidence,
+        )
+
+    def verdict(self, text: str | None, *, entity_id: int | None) -> AdmissionVerdict:
+        """Relevance, then programme, on the full acquired text.
+
+        Same order and same exceptions as the planner: programme vocabulary is
+        decisive for relevance (subject terms are recorded, never sufficient),
+        and a *fresh* institution with no programme evidence keeps the
+        programme gate advisory for an MLT-relevant document.
+        """
+        signals: dict[str, Any] = {}
+        mlt_relevant = False
+        if text and self.relevance.enabled:
+            relevance = relevance_verdict(text, self.relevance)
+            signals.update(relevance.signals)
+            if not relevance.relevant:
+                return AdmissionVerdict("not_mlt_relevant", signals)
+            mlt_relevant = True
+        if entity_id is not None and self.programme_evidence is not None:
+            institution = self.programme_evidence(int(entity_id))
+            reason, gate_signals = programme_gate_verdict(
+                institution,
+                self.programme,
+                document_text=text,
+                mlt_relevant=mlt_relevant,
+            )
+            signals.update(gate_signals)
+            if reason is not None:
+                return AdmissionVerdict(reason, signals)
+        return AdmissionVerdict(None, signals)
+
+
 __all__ = [
     "DEFAULT_MLT_PROGRAMME_TOKENS",
     "DEFAULT_MLT_RELEVANCE_PROGRAMME_TOKENS",
     "DEFAULT_MLT_RELEVANCE_SUBJECT_TOKENS",
+    "PROGRAMME_GATE_ADVISORY",
+    "PROGRAMME_GATE_FRESH_REASON",
+    "AdmissionPolicy",
+    "AdmissionVerdict",
     "NavigationThresholds",
     "NavigationVerdict",
     "ProgrammeEvidence",
@@ -470,5 +595,6 @@ __all__ = [
     "RelevanceVerdict",
     "mlt_programme_verdict",
     "navigation_verdict",
+    "programme_gate_verdict",
     "relevance_verdict",
 ]

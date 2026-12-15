@@ -54,6 +54,7 @@ from fmd.orchestrate.plan import PlanStage, programme_evidence_provider, seat_ma
 from fmd.orchestrate.score import score_programmes
 from fmd.paths import resolve_snapshot_dir
 from fmd.plan import DocumentPlanner
+from fmd.plan.gates import AdmissionPolicy
 from fmd.store import SnapshotStore
 
 logger = logging.getLogger(__name__)
@@ -848,6 +849,19 @@ class Orchestrator:
         stage.run(summary=summary, limit=limit)
         allow_convert = not (from_cache or no_acquire)
         extract_pool = getattr(self.registry.models, "extract", None)
+        # Admission gates on the acquired text (relevance + programme), built
+        # from the same registry and institution graph the planner reads: a
+        # document Phase A linked from URL evidence alone is re-checked before
+        # any model call.
+        admission = AdmissionPolicy.from_config(
+            self.registry.plan,
+            programme_evidence=programme_evidence_provider(
+                programmes=self.programmes,
+                claims=self.claims,
+                entities=self.entities,
+                seat_matrix_predicates=seat_matrix_predicates(self.registry.enabled_sources()),
+            ),
+        )
         extractor = Extractor(
             snapshots=self.snapshots,
             documents=self.documents,
@@ -871,6 +885,7 @@ class Orchestrator:
             window_concurrency=max(1, int(getattr(extract_pool, "window_concurrency", 1) or 1)),
             # Pending gap-fill requests run first with a targeted focus.
             gapfill_requests=self._optional(GapfillRequestsRepo),
+            admission=admission,
         )
         extractor.run(summary=summary, limit=limit, force=force)
         summary.metadata["tool_version"] = self.tool_version

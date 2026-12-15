@@ -51,6 +51,7 @@ from fmd.orchestrate.retry import (
     review_park_reason,
 )
 from fmd.orchestrate.slots import SlotPhase
+from fmd.plan.gates import AdmissionPolicy
 
 logger = logging.getLogger(__name__)
 
@@ -144,6 +145,7 @@ class Extractor:
         concurrency: int = 1,
         window_concurrency: int = 1,
         gapfill_requests: Any | None = None,
+        admission: AdmissionPolicy | None = None,
     ) -> None:
         self.snapshots = snapshots
         self.documents = documents
@@ -182,6 +184,13 @@ class Extractor:
         #: Gap-fill re-extraction queue (migration 0020). Pending requests run
         #: first, with a targeted focus, through the normal pipeline.
         self.gapfill_requests = gapfill_requests
+        #: Post-acquisition admission gates (relevance + programme) applied to
+        #: every acquired text before any model call. Built from the registry by
+        #: the orchestrator; ``None`` keeps minimal test doubles inert.
+        self.admission = admission
+        #: A human decision outranks the automatic admission gate (the repo
+        #: reads the append-only review audit; fakes may not implement it).
+        self.human_reviewed = getattr(self.documents, "has_human_review", None)
         self._counting_router: CountingRouter | None = None
         self._verifier_ready = False
         self._verifier_cost = 0.0
@@ -210,6 +219,8 @@ class Extractor:
             allow_convert=self.allow_convert,
             window_concurrency=self.window_concurrency,
             predicates=self.predicates,
+            admission=self.admission,
+            human_reviewed=self.human_reviewed if callable(self.human_reviewed) else None,
         )
 
     def run(
@@ -357,7 +368,9 @@ class Extractor:
             extraction_id = getattr(result, "extraction_id", None)
             if extraction_id is None:
                 acquire = getattr(result, "acquire", None)
-                reason = acquire.get("reason") if isinstance(acquire, dict) else None
+                reason = getattr(result, "refused", None) or (
+                    acquire.get("reason") if isinstance(acquire, dict) else None
+                )
                 self.gapfill_requests.fail(request.id, reason or "no_extraction")
                 summary.bump("gapfill_request_failed")
             else:
@@ -456,6 +469,28 @@ class Extractor:
 
         result = work.result
         if result.skipped:
+            refused = getattr(result, "refused", None)
+            if refused:
+                # The acquired text failed the admission gates (no MLT
+                # programme named, or the institution runs none): no model
+                # call, no extraction row. Record the terminal reason on the
+                # document so the queue stops re-acquiring it, and keep the
+                # gate's signals in the outcome for analysis.
+                self._settle_extract_retry(snapshot, document)
+                recorded = self._record_refusal(document, refused)
+                summary.bump(f"extract.refused.{refused}")
+                summary.outcomes.append(
+                    {
+                        "snapshot_id": snapshot.id,
+                        "document_id": snapshot.document_id,
+                        "url": getattr(document, "url", None),
+                        "outcome": "refused",
+                        "reason": refused,
+                        "signals": getattr(result, "refusal", None) or {},
+                        "plan_recorded": recorded,
+                    }
+                )
+                return
             acquire = getattr(result, "acquire", None)
             reason = acquire.get("reason") if isinstance(acquire, dict) else None
             if reason == "missing_parse_cache":
@@ -765,6 +800,32 @@ class Extractor:
                 document,
                 reason=f"{EXTRACT_RETRY_EXHAUSTED_PREFIX}{reason}",
             )
+
+    def _record_refusal(self, document: Any, reason: str) -> bool:
+        """Persist a terminal admission refusal; never overwrite a human decision.
+
+        ``plan_state='abstained'`` with the gate's own reason code is the same
+        shape the planner writes for the same verdicts, so the corpus ledger
+        reads it as an answer, not a failure. ``list_extractable`` excludes
+        these reasons (unless ``--force``), so the document is not re-acquired
+        on every run. Returns whether the row was written.
+        """
+        setter = getattr(self.documents, "set_plan", None)
+        if document is None or not callable(setter):
+            return False
+        document_id = int(getattr(document, "id", 0) or 0)
+        if callable(self.human_reviewed) and self.human_reviewed(document_id):
+            return False
+        setter(
+            document_id,
+            extraction_family=getattr(document, "extraction_family", None),
+            entity_id=getattr(document, "entity_id", None),
+            plan_state="abstained",
+            plan_confidence=0.0,
+            plan_reason=reason,
+            role=getattr(document, "role", None),
+        )
+        return True
 
     # ------------------------------------------------------------------ linkage
     def _target(self, snapshot: Any, document: Any) -> tuple[ExtractTarget | None, str | None]:

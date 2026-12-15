@@ -80,8 +80,13 @@ from fmd.orchestrate.gpu_phases import (  # noqa: F401 — re-exported (tests im
     resolve_script,
 )
 from fmd.orchestrate.ledger import RunSummary, utcnow
-from fmd.orchestrate.plan import PlanStage
+from fmd.orchestrate.plan import (
+    PlanStage,
+    programme_evidence_provider,
+    seat_matrix_predicates,
+)
 from fmd.orchestrate.slots import SlotPhase, SlotPolicy, SlotServer, plan_slot_phases
+from fmd.plan.gates import AdmissionPolicy
 
 
 @dataclass(frozen=True)
@@ -406,6 +411,20 @@ class BatchedRunner:
         document_pool, window_pool = self._extract_pools()
         optional = getattr(orchestrator, "_optional", None)
         gapfill_requests = optional(GapfillRequestsRepo) if optional is not None else None
+        registry = getattr(orchestrator, "registry", None)
+        # Same admission gates as the non-batched route: relevance + programme
+        # on the acquired text before any model call, for every document.
+        admission = AdmissionPolicy.from_config(
+            getattr(registry, "plan", None),
+            programme_evidence=programme_evidence_provider(
+                programmes=getattr(orchestrator, "programmes", None),
+                claims=getattr(orchestrator, "claims", None),
+                entities=getattr(orchestrator, "entities", None),
+                seat_matrix_predicates=(
+                    seat_matrix_predicates(registry.enabled_sources()) if registry else ()
+                ),
+            ),
+        )
         return Extractor(
             snapshots=orchestrator.snapshots,
             documents=orchestrator.documents,
@@ -428,6 +447,7 @@ class BatchedRunner:
             # Pending gap-fill re-extractions run first, exactly as in the
             # non-batched Extractor: one chain closes the gap-fill loop.
             gapfill_requests=gapfill_requests,
+            admission=admission,
         )
 
     def _drain_gapfill_requests(
