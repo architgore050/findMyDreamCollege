@@ -58,7 +58,9 @@ from fmd.orchestrate.pipeline_events import read_events
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 2
+#: Bumped when the quality-stats report gains/changes fields (v3: peak RSS,
+#: overall and per stage, so an OOM is attributable from the durable report).
+SCHEMA_VERSION = 3
 LOGS_DIRNAME = "logs"
 INCIDENTS_DIRNAME = "incidents"
 RAW_DIRNAME = "raw"
@@ -181,6 +183,28 @@ def _vram_peak(events: Iterable[dict[str, Any]]) -> float | None:
         if peak is None or value > peak:
             peak = value
     return peak
+
+
+def _rss_peak(events: Iterable[dict[str, Any]]) -> tuple[float | None, dict[str, float]]:
+    """Peak host RSS (MiB) across ``resource.sample`` events, overall and per stage.
+
+    The sampler records one sample per interval (and one final sample on stop),
+    so the peak is the best durable answer to "which stage ate the RAM" when the
+    host OOM killer takes the process. UNKNOWN (``None``) when nothing sampled.
+    """
+    peak: float | None = None
+    by_stage: dict[str, float] = {}
+    for event in events:
+        value = event.get("rss_mib")
+        if value is None:
+            continue
+        value = float(value)
+        if peak is None or value > peak:
+            peak = value
+        stage = str(event.get("stage") or "unknown")
+        if value > by_stage.get(stage, 0.0):
+            by_stage[stage] = value
+    return peak, dict(sorted(by_stage.items()))
 
 
 def _pages_per_s(pages: int | None, duration_s: float | None) -> float | None:
@@ -1434,6 +1458,7 @@ def compute_run_stats(
     pages = _aggregate_pages(summaries)
     tiers = _aggregate_tiers(summaries)
     vram_peak = _vram_peak(events)
+    rss_peak, rss_peak_by_stage = _rss_peak(events)
     crawl_insights = _crawl_insights(summaries)
     incidents = _build_incidents(
         run_id, root, summaries, not_cached, t3, unknown, failures, flags, rejections
@@ -1467,6 +1492,8 @@ def compute_run_stats(
         "tiers": tiers,
         "pages": pages,
         "vram_peak_mib": vram_peak,
+        "rss_peak_mib": rss_peak,
+        "rss_peak_mib_by_stage": rss_peak_by_stage,
         "crawl_insights": crawl_insights,
         "incidents": incidents,
         "context_failures": context_failures,

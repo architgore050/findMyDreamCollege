@@ -611,7 +611,9 @@ def _render_quality(quality: dict[str, Any], h2: str) -> list[str]:
         f"  rejected_claims={rejections.get('count')} "
         f"by_reason={rejections.get('by_reason')} by_field={rejections.get('by_field')}",
         f"  pages={pages.get('pages')} pages_per_s={pages.get('pages_per_s')} "
-        f"vram_peak_mib={quality.get('vram_peak_mib')}",
+        f"vram_peak_mib={quality.get('vram_peak_mib')} "
+        f"rss_peak_mib={quality.get('rss_peak_mib')} "
+        f"rss_by_stage={quality.get('rss_peak_mib_by_stage')}",
     ]
     crawl = quality.get("crawl_insights") or []
     if crawl:

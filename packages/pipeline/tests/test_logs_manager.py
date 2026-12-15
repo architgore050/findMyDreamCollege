@@ -71,6 +71,13 @@ def test_per_tier_pages_vram_and_pages_per_s():
     assert stats["vram_peak_mib"] == 5500.0
 
 
+def test_peak_rss_is_recorded_overall_and_per_stage():
+    """Host-RAM peak is a durable stat, attributable to its stage on an OOM."""
+    stats = compute_run_stats(FIXTURE_QUALITY)
+    assert stats["rss_peak_mib"] == 720.0
+    assert stats["rss_peak_mib_by_stage"] == {"acquire": 720.0}
+
+
 def test_crawl_phase1_insights_are_stored():
     stats = compute_run_stats(FIXTURE_QUALITY)
     kinds = {insight["kind"] for insight in stats["crawl_insights"]}

@@ -787,6 +787,8 @@ class Orchestrator:
         no_acquire: bool = False,
         dry_run: bool = False,
         record: bool = True,
+        controller: Any | None = None,
+        gpu_memory_probe: Any | None = None,
     ) -> RunSummary:
         summary = self._summary("extract", dry_run=dry_run)
         if self.router is None:
@@ -845,8 +847,28 @@ class Orchestrator:
             t1=self.t1,
             retry_policy=self.retry_policy,
         )
-        stage.run(summary=summary, limit=limit)
+        # Phase B can run in-process CUDA (scanned documents go through OCR).
+        # The one GPU cannot hold the text model and a CUDA context at once, so
+        # when server control is available the phase runs inside the same
+        # stop → convert → restart window the batched route uses; without it,
+        # the backends' own window guard refuses a resident-server conversion.
         allow_convert = not (from_cache or no_acquire)
+        manager = None
+        if allow_convert and controller is not None:
+            from fmd.orchestrate.gpu_phases import ResourcePhaseManager
+
+            manager = ResourcePhaseManager(
+                controller=controller,
+                registry=self.registry,
+                device="cuda",
+                gpu_memory_probe=gpu_memory_probe,
+            )
+        if manager is not None and stage.pending(limit=limit):
+            with manager.acquire_phase(stage="extract_plan_b") as window:
+                stage.run(summary=summary, limit=limit)
+            summary.metadata["phase_b_gpu_window"] = window.as_dict()
+        else:
+            stage.run(summary=summary, limit=limit)
         extract_pool = getattr(self.registry.models, "extract", None)
         # Admission gates on the acquired text (relevance + programme), built
         # from the same registry and institution graph the planner reads: a
@@ -1189,6 +1211,12 @@ class Orchestrator:
         runner = child_runner or subprocess.run
         child_env = with_cuda_library_path(os.environ)
         child_env["FMD_ACQUIRE_CHILD"] = "1"
+        # The parent owns an open CUDA window (server stopped, VRAM verified):
+        # the child converts inside it and must be allowed to build its CUDA
+        # context without opening a second window of its own.
+        from fmd.orchestrate.gpu_phases import CUDA_WINDOW_ENV
+
+        child_env[CUDA_WINDOW_ENV] = "1"
         raw_dir: Path | None = None
         out_path: Path | None = None
         err_path: Path | None = None
@@ -1381,6 +1409,7 @@ class Orchestrator:
             keep_server=bool(getattr(batch, "keep_server", False)),
             poll_timeout_s=int(getattr(batch, "poll_timeout_s", 180)),
             prefetch_depth=int(getattr(batch, "prefetch_documents", 4)),
+            prefetch_max_mib=int(getattr(batch, "prefetch_max_mib", 512)),
             # Same child isolation as `acquire --phased`: env is inherited, so
             # no global flags are needed for the worker's child conversion.
             child_base_argv=acquire_child_base_argv(),

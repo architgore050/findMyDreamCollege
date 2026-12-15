@@ -61,6 +61,7 @@ from __future__ import annotations
 import contextlib
 import importlib.metadata
 import logging
+import math
 import re
 import subprocess
 import time
@@ -527,6 +528,8 @@ class RapidOCRBackend:
                 "refusing before conversion; no partial claims are published (D18)",
             )
         runner = self._runner(models)
+        # One page image at a time: the renderer is a generator, so a long scan
+        # never holds every page's ndarray at once (host-RAM bound).
         pages = _render_pdf(data, dpi=self.settings.dpi, max_side_px=self.settings.max_side_px)
 
         started = self._clock()
@@ -544,11 +547,11 @@ class RapidOCRBackend:
                 raise AcquisitionFailed(
                     f"{ACQUISITION_FAILED_PREFIX}{ACQUISITION_BUDGET_EXCEEDED}",
                     f"time budget {self.settings.max_seconds:g}s exceeded at page "
-                    f"{page_no}/{len(pages)} after {elapsed:.1f}s; no partial claims are "
+                    f"{page_no}/{page_count} after {elapsed:.1f}s; no partial claims are "
                     "published (D18)",
                 )
             page_blocks, page_row = self._run_page(
-                page_no, image, runner, started=started, total_pages=len(pages)
+                page_no, image, runner, started=started, total_pages=page_count
             )
             page_rows.append(page_row)
             blocks.extend(page_blocks)
@@ -558,6 +561,9 @@ class RapidOCRBackend:
             if page_row["conjunct_risk"]:
                 conjunct_pages.append(page_no)
             scores_all.extend(page_row["kept_scores"])
+            # Drop this page's raster before the next render: the loop must
+            # never keep two page images alive (bounded in-flight work).
+            del image
 
         if not blocks:
             # Never let "the engine said nothing" read as a clean empty page:
@@ -565,7 +571,7 @@ class RapidOCRBackend:
             # it does not become a zero-text success. The counts say *why*.
             blank_pages = sum(1 for row in page_rows if row["blank"])
             raw_boxes = sum(row["boxes_raw"] for row in page_rows)
-            if blank_pages == len(pages):
+            if blank_pages == page_count:
                 why = "every page is blank (no ink at the configured DPI)"
             elif raw_boxes == 0:
                 why = (
@@ -581,8 +587,8 @@ class RapidOCRBackend:
             else:
                 why = "detected boxes produced no usable transcript"
             raise TierUnavailable(
-                f"{NO_TEXT_LAYER}: rapidocr found no text on {len(pages)} page(s) "
-                f"[pages={len(pages)} blank={blank_pages} boxes_raw={raw_boxes} "
+                f"{NO_TEXT_LAYER}: rapidocr found no text on {page_count} page(s) "
+                f"[pages={page_count} blank={blank_pages} boxes_raw={raw_boxes} "
                 f"dropped_low_confidence={dropped_total} "
                 f"min_box_confidence={self.settings.min_box_confidence:g} "
                 f"devanagari_min_box_confidence="
@@ -756,6 +762,12 @@ def build_rapidocr_runner(settings: RapidOCRSettings, device: str, models: dict[
     the runner (``_fmd_onnx_sessions``) and any non-CUDA node is a hard failure.
     """
     device = _require_cuda_device(device)
+    # Real ONNX Runtime CUDA sessions may only be built while the text model
+    # server is stopped (the phase manager owns that window): the one GPU
+    # cannot hold both (invariant 11).
+    from fmd.orchestrate.gpu_phases import require_cuda_window
+
+    require_cuda_window("rapidocr/T2")
     # The sessions are built in this process (Phase B runs the conversion in the
     # parent), where the acquire child's LD_LIBRARY_PATH is not in effect.
     _preload_cudnn()
@@ -1058,8 +1070,66 @@ def _pdf_page_count(data: bytes) -> int:
         pdf.close()
 
 
-def _render_pdf(data: bytes, *, dpi: int, max_side_px: int) -> list[Any]:
-    """Render every page to a BGR ndarray at ``dpi`` (long side capped)."""
+#: Peak bytes per rendered pixel: the RGB PIL image, the BGR ndarray and the
+#: contiguous copy can coexist for one page (3 bytes each). Conservative on
+#: purpose: refusing one page too early is recoverable, an OOM kill is not.
+RENDER_PEAK_BYTES_PER_PIXEL = 9
+
+#: Share of the measured available host memory one page render may claim. The
+#: rest is headroom for the OCR runner, the payload built from the page and any
+#: concurrently in-flight document (extract concurrency).
+RENDER_MEMORY_SHARE = 0.5
+
+
+def _require_host_memory(
+    page_no: int,
+    pixels: int,
+    *,
+    memory_probe: Callable[[], float | None],
+) -> None:
+    """Refuse a page render that cannot fit in host RAM (recorded reason).
+
+    Invariant 11 for RAM: when there is not enough memory, the answer is a
+    smaller batch or an honest per-document failure - never being OOM-killed.
+    An unmeasurable host is UNKNOWN: the kernel remains the only bound, said so
+    in the log, and no number is invented.
+    """
+    projected_mib = pixels * RENDER_PEAK_BYTES_PER_PIXEL / (1024 * 1024)
+    available = memory_probe()
+    if available is None:
+        logger.warning(
+            "host memory unmeasurable (no /proc/meminfo or cgroup limit): "
+            "page %d render (~%.0f MiB) cannot be preflighted",
+            page_no,
+            projected_mib,
+        )
+        return
+    if projected_mib > available * RENDER_MEMORY_SHARE:
+        raise AcquisitionFailed(
+            f"{ACQUISITION_FAILED_PREFIX}host_memory_exhausted",
+            f"page {page_no} needs ~{projected_mib:.0f} MiB to rasterise "
+            f"({pixels} px x {RENDER_PEAK_BYTES_PER_PIXEL} B/px) but only "
+            f"{available:.0f} MiB is available; refusing the document instead of "
+            "letting the host OOM (free memory or run a smaller batch)",
+        )
+
+
+def _render_pdf(
+    data: bytes,
+    *,
+    dpi: int,
+    max_side_px: int,
+    memory_probe: Callable[[], float | None] | None = None,
+) -> Iterator[Any]:
+    """Yield every page as a BGR ndarray at ``dpi`` (long side capped).
+
+    A generator, not a list: the OCR loop consumes one page before the next is
+    rendered, so a long scan holds one page image (~tens of MiB), not the whole
+    document (a 500-page scan at 200 dpi used to be ~12 GiB of ndarrays - the
+    host OOM killer then took the 14.3 GB python process). Before rasterising,
+    the projected peak is checked against the measured available host memory:
+    a page that cannot fit is refused with ``host_memory_exhausted`` instead.
+    """
     try:
         import numpy as np
     except ImportError as exc:
@@ -1067,22 +1137,42 @@ def _render_pdf(data: bytes, *, dpi: int, max_side_px: int) -> list[Any]:
             "T2 rendering needs pypdfium2 (and numpy): install the extraction extra with "
             "`uv sync --all-extras`"
         ) from exc
+    from fmd.obs.memory import available_memory_mib
+
+    probe = memory_probe or available_memory_mib
     pdf = _open_pdf(data)
-    images: list[Any] = []
-    scale = dpi / 72.0
-    for page in pdf:
-        bitmap = page.render(scale=scale)
-        pil = bitmap.to_pil().convert("RGB")
-        array = np.asarray(pil)[:, :, ::-1]  # RGB → BGR (cv2 convention)
-        long_side = max(array.shape[0], array.shape[1])
-        if long_side > max_side_px:
-            factor = max_side_px / long_side
-            pil = pil.resize((max(1, int(pil.width * factor)), max(1, int(pil.height * factor))))
-            array = np.asarray(pil)[:, :, ::-1]
-        images.append(np.ascontiguousarray(array))
-        page.close()
-    pdf.close()
-    return images
+    try:
+        scale = dpi / 72.0
+        for page_no, page in enumerate(pdf, start=1):
+            try:
+                width_pt, height_pt = page.get_size()
+                width_px = max(1, int(math.ceil(width_pt * scale)))
+                height_px = max(1, int(math.ceil(height_pt * scale)))
+                long_side = max(width_px, height_px)
+                if long_side > max_side_px:
+                    factor = max_side_px / long_side
+                    width_px = max(1, int(width_px * factor))
+                    height_px = max(1, int(height_px * factor))
+                _require_host_memory(page_no, width_px * height_px, memory_probe=probe)
+                bitmap = page.render(scale=scale)
+                pil = bitmap.to_pil().convert("RGB")
+                array = np.asarray(pil)[:, :, ::-1]  # RGB → BGR (cv2 convention)
+                long_side = max(array.shape[0], array.shape[1])
+                if long_side > max_side_px:
+                    factor = max_side_px / long_side
+                    pil = pil.resize(
+                        (max(1, int(pil.width * factor)), max(1, int(pil.height * factor)))
+                    )
+                    array = np.asarray(pil)[:, :, ::-1]
+                contiguous = np.ascontiguousarray(array)
+                # Release every intermediate before the consumer runs: the
+                # only page-sized object alive is the one being OCR'd.
+                del bitmap, pil, array
+                yield contiguous
+            finally:
+                page.close()
+    finally:
+        pdf.close()
 
 
 def _is_blank(image: Any) -> bool:

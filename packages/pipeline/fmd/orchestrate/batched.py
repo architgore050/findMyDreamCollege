@@ -73,6 +73,7 @@ from fmd.orchestrate.gpu_phases import (  # noqa: F401 — re-exported (tests im
     ScriptServerController,
     ServerControlError,
     ServerController,
+    is_resource_short_reason,
     is_vram_short_reason,
     pin_device_env,
     reject_server_control_off,
@@ -169,30 +170,58 @@ class PrefetchBuffer:
     (runbook §6) is untouched and every conversion still runs inside the
     server-stopped window.
 
+    Bounded twice: by ``depth`` documents and by ``max_bytes`` of buffered
+    bytes. A document that would cross the byte cap is simply not buffered
+    (``take`` misses and the acquire loop reads it live) - prefetch is an
+    optimisation, never a correctness dependency. ``submit`` also drops
+    buffered bytes that the next window no longer needs, so a long run cannot
+    accumulate every document's PDF forever.
+
     ``take`` is non-blocking: a byte set that has not landed yet simply falls
     back to a live read in the acquire loop. Correctness never depends on the
     prefetch winning the race; only the wall clock does.
     """
 
-    def __init__(self, *, store: Any, depth: int = 4, stop: threading.Event | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        store: Any,
+        depth: int = 4,
+        max_bytes: int | None = None,
+        stop: threading.Event | None = None,
+    ) -> None:
         self._store = store
         self._depth = max(int(depth), 1)
+        self._max_bytes = int(max_bytes) if max_bytes is not None else None
         self._stop = stop if stop is not None else threading.Event()
         self._queue: queue.Queue[str] = queue.Queue()
         self._submitted: set[str] = set()
         self._bytes: dict[str, bytes] = {}
+        self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         #: Observable read order (sha256 of every byte set landed off-thread).
         self.reads: list[str] = []
+        #: Bytes dropped because they would cross the cap (visible, not silent).
+        self.evicted = 0
+
+    def _buffered_bytes(self) -> int:
+        return sum(len(chunk) for chunk in self._bytes.values())
 
     def submit(self, sha256s: list[str]) -> None:
         """Queue byte reads for the given snapshots, skipping known ones."""
-        fresh: list[str] = []
-        for sha in sha256s[: self._depth]:
-            if sha in self._submitted:
-                continue
-            self._submitted.add(sha)
-            fresh.append(sha)
+        keep = set(sha256s[: self._depth])
+        with self._lock:
+            # The next window needs exactly these documents: anything buffered
+            # for an older window is dead weight (a deferred document used to
+            # stay in memory for the whole run).
+            for sha in [key for key in self._bytes if key not in keep]:
+                del self._bytes[sha]
+            fresh: list[str] = []
+            for sha in sha256s[: self._depth]:
+                if sha in self._submitted:
+                    continue
+                self._submitted.add(sha)
+                fresh.append(sha)
         if not fresh:
             return
         for sha in fresh:
@@ -218,12 +247,22 @@ class PrefetchBuffer:
                 # reads with zero observability.
                 logger.warning("prefetch read failed for %s: %s", sha[:12], exc)
                 continue
-            self._bytes[sha] = data
-            self.reads.append(sha)
+            with self._lock:
+                if (
+                    self._max_bytes is not None
+                    and self._buffered_bytes() + len(data) > self._max_bytes
+                ):
+                    # Over the byte cap: drop it (the live read still works)
+                    # but count it, so the cap is visible in the summary.
+                    self.evicted += 1
+                    continue
+                self._bytes[sha] = data
+                self.reads.append(sha)
 
     def take(self, sha256: str) -> bytes | None:
         """The prefetched bytes, or ``None`` when not ready (live read wins)."""
-        return self._bytes.pop(sha256, None)
+        with self._lock:
+            return self._bytes.pop(sha256, None)
 
     def close(self) -> None:
         """Stop the worker and join it; an interrupted run never leaks a thread."""
@@ -254,6 +293,7 @@ class BatchedRunner:
         t0: Any = None,
         t1: Any = None,
         prefetch_depth: int = 4,
+        prefetch_max_mib: int = 512,
         gpu_memory_probe: Any | None = None,
         restart_sleep: Any | None = None,
         child_base_argv: list[str] | None = None,
@@ -267,6 +307,9 @@ class BatchedRunner:
         #: off-thread, so the next server-stopped window spends its seconds on
         #: conversion, not on disk I/O.
         self.prefetch_depth = max(int(prefetch_depth), 0)
+        #: Byte ceiling for the prefetch buffer (the depth alone does not bound
+        #: memory: a few large PDFs can be GiBs).
+        self.prefetch_max_mib = max(int(prefetch_max_mib), 1)
         self._prefetch_buffer: PrefetchBuffer | None = None
         self.batch_pages = max(int(batch_pages), 1)
         self.device = device
@@ -969,7 +1012,12 @@ class BatchedRunner:
             )
         stage = self._acquisition_stage()
         self._prefetch_buffer = (
-            PrefetchBuffer(store=self._store_for_prefetch(), depth=self.prefetch_depth, stop=stop)
+            PrefetchBuffer(
+                store=self._store_for_prefetch(),
+                depth=self.prefetch_depth,
+                max_bytes=self.prefetch_max_mib * 1024 * 1024,
+                stop=stop,
+            )
             if self.prefetch_depth > 0
             else None
         )
@@ -1063,6 +1111,10 @@ class BatchedRunner:
             restore_signal()
             if self._prefetch_buffer is not None:
                 self._prefetch_buffer.close()
+                if self._prefetch_buffer.evicted:
+                    # The byte cap did its job: these documents were read live
+                    # instead of being buffered. Visible, never silent.
+                    summary.metadata["prefetch_evicted"] = self._prefetch_buffer.evicted
                 self._prefetch_buffer = None
             if self._slot_server is not None:
                 self._slot_server.close()
@@ -1300,7 +1352,7 @@ class BatchedRunner:
             if not isinstance(row, dict):
                 continue
             reason = row.get("reason")
-            if reason and is_vram_short_reason(reason):
+            if reason and is_resource_short_reason(reason):
                 return {
                     "reason": str(reason),
                     "detail": row.get("detail"),
@@ -1673,7 +1725,7 @@ class BatchedRunner:
             cycle.metadata["abort_reason"] = abort
         except AcquisitionFailed as exc:
             reason = str(getattr(exc, "reason", None) or exc)
-            if is_vram_short_reason(reason) and shrinkable:
+            if is_resource_short_reason(reason) and shrinkable:
                 # A starved card is not a document verdict: retry the cycle
                 # with fewer pages/documents, never on another device.
                 vram_short = {"reason": reason, "detail": str(exc)}

@@ -446,8 +446,11 @@ batch:
   # server (and the GPU) up, this many next-batch documents' bytes are read
   # off-thread so the next server-stopped window converts instead of doing
   # disk I/O. The worker touches the object store only — never a converter,
-  # never the model server. 0 disables it.
+  # never the model server. 0 disables it. The byte ceiling bounds the memory
+  # the count alone cannot: a document that would cross it is read live
+  # instead (counted as a prefetch eviction), never buffered.
   prefetch_documents: 4
+  prefetch_max_mib: 512
   # Automatic phase control (FMD-CLOUD-030). phased_acquire: `fmd acquire`
   # wraps its conversion pass in an automatic stop-convert-restart GPU window
   # (still zero LLM calls); without a server controller the GPU window fails

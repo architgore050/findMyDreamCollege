@@ -98,7 +98,7 @@ def test_acquire_phase_stops_pins_restarts_and_waits() -> None:
     manager = ResourcePhaseManager(
         controller=FakeController(events=events),
         device="cuda",
-        gpu_memory_probe=_memory_probe(None),  # unprobeable: keep cuda
+        gpu_memory_probe=_memory_probe(16000.0),  # server stopped: card measured free
     )
     with manager.acquire_phase(device="cuda", stage="acquire") as window:
         assert window.device == "cuda"
@@ -113,7 +113,9 @@ def test_acquire_phase_pins_both_device_envs_and_restores(monkeypatch) -> None:
     monkeypatch.delenv("FMD_DOCLING_DEVICE", raising=False)
     monkeypatch.delenv("FMD_OCR_DEVICE", raising=False)
     manager = ResourcePhaseManager(
-        controller=FakeController(events=[]), device="cuda", gpu_memory_probe=_memory_probe(None)
+        controller=FakeController(events=[]),
+        device="cuda",
+        gpu_memory_probe=_memory_probe(16000.0),
     )
     seen: dict[str, str] = {}
     with manager.acquire_phase(device="cuda") as window:
@@ -172,7 +174,7 @@ def test_fmd_server_control_off_is_a_hard_error(monkeypatch) -> None:
         ResourcePhaseManager(
             controller=FakeController(events=[]),
             device="cuda",
-            gpu_memory_probe=_memory_probe(None),
+            gpu_memory_probe=_memory_probe(16000.0),
         )
 
 
@@ -308,7 +310,7 @@ def test_explicit_cpu_never_touches_the_server() -> None:
     manager = ResourcePhaseManager(
         controller=FakeController(events=events),
         device="cuda",
-        gpu_memory_probe=_memory_probe(None),
+        gpu_memory_probe=_memory_probe(16000.0),
     )
     with manager.acquire_phase(device="cpu") as window:
         assert window.device == "cpu"
@@ -342,7 +344,7 @@ def test_start_failure_aborts_window_and_leaves_server_stopped() -> None:
     manager = ResourcePhaseManager(
         controller=FakeController(events=events, fail_start=True),
         device="cuda",
-        gpu_memory_probe=_memory_probe(None),
+        gpu_memory_probe=_memory_probe(16000.0),
         sleep_fn=lambda _: None,  # bounded retry delays are deterministic offline
     )
     with (
@@ -467,7 +469,7 @@ def test_exhausted_restart_attempts_raise_and_leave_server_stopped(tmp_path) -> 
     manager = ResourcePhaseManager(
         controller=FakeController(events=events, fail_start=True),
         device="cuda",
-        gpu_memory_probe=_memory_probe(None),
+        gpu_memory_probe=_memory_probe(16000.0),
         restart_attempts=3,
         restart_retry_delay_s=2.0,
         sleep_fn=sleeps.append,
@@ -493,7 +495,7 @@ def test_body_error_propagates_unchanged_and_skips_restart() -> None:
     manager = ResourcePhaseManager(
         controller=FakeController(events=events),
         device="cuda",
-        gpu_memory_probe=_memory_probe(None),
+        gpu_memory_probe=_memory_probe(16000.0),
     )
 
     class Boom(RuntimeError):
@@ -516,7 +518,7 @@ def test_stop_event_skips_restart() -> None:
     manager = ResourcePhaseManager(
         controller=FakeController(events=events),
         device="cuda",
-        gpu_memory_probe=_memory_probe(None),
+        gpu_memory_probe=_memory_probe(16000.0),
     )
     stop = threading.Event()
     stop.set()
@@ -543,7 +545,7 @@ def test_cleanup_stop_failure_is_recorded_not_raised(caplog) -> None:
     manager = ResourcePhaseManager(
         controller=CleanupFailsController(),
         device="cuda",
-        gpu_memory_probe=_memory_probe(None),
+        gpu_memory_probe=_memory_probe(16000.0),
     )
     stop = threading.Event()
     stop.set()
@@ -557,7 +559,7 @@ def test_caller_can_set_restart_false() -> None:
     manager = ResourcePhaseManager(
         controller=FakeController(events=events),
         device="cuda",
-        gpu_memory_probe=_memory_probe(None),
+        gpu_memory_probe=_memory_probe(16000.0),
     )
     with manager.acquire_phase(device="cuda") as window:
         window.restart = False
@@ -813,3 +815,214 @@ def test_script_controller_start_carries_the_slot_count(tmp_path, monkeypatch) -
         "start slots=9",  # no request: the ambient configuration
         "stop slots=9",
     ]
+
+
+# --------------------------------------------------- CUDA window guard / probe
+
+
+def test_unprobeable_vram_is_a_hard_error_before_the_body() -> None:
+    """Without nvidia-smi there is no proof the server released its VRAM.
+
+    Invariant 11: a card we cannot measure is not a card we can budget - the
+    window refuses (recorded reason) instead of starting a CUDA context on
+    faith (the host-OOM failure mode).
+    """
+    events: list[str] = []
+    manager = ResourcePhaseManager(
+        controller=FakeController(events=events),
+        device="cuda",
+        gpu_memory_probe=_memory_probe(None),
+    )
+    body_ran = False
+    with (
+        pytest.raises(ServerControlError, match="gpu_memory_unmeasurable"),
+        manager.acquire_phase(device="cuda"),
+    ):
+        body_ran = True
+    assert body_ran is False
+    assert events == ["stop"]  # stopped, never restarted into unknown VRAM
+
+
+def test_window_guard_is_active_only_around_the_body() -> None:
+    """The guard (proof for in-process CUDA) exists exactly during the window."""
+    from fmd.orchestrate.gpu_phases import cuda_window_active
+
+    events: list[str] = []
+    manager = ResourcePhaseManager(
+        controller=FakeController(events=events),
+        device="cuda",
+        gpu_memory_probe=_memory_probe(16000.0),
+    )
+    assert cuda_window_active() is False
+    seen: list[bool] = []
+    with manager.acquire_phase(device="cuda"):
+        seen.append(cuda_window_active())
+        seen.append(events == ["stop"])  # server stopped before the body
+    assert seen == [True, True]
+    assert cuda_window_active() is False  # left before the restart
+
+
+def test_require_cuda_window_refuses_a_resident_server(tmp_path, monkeypatch) -> None:
+    """In-process CUDA is refused while the text model server is resident."""
+    import os
+
+    from fmd.acquire.errors import AcquisitionFailed
+    from fmd.orchestrate.gpu_phases import (
+        CUDA_OUTSIDE_WINDOW,
+        CUDA_WINDOW_ENV,
+        cuda_window,
+        require_cuda_window,
+    )
+
+    monkeypatch.setenv("FMD_RUN_DIR", str(tmp_path))
+    monkeypatch.delenv(CUDA_WINDOW_ENV, raising=False)
+    (tmp_path / "llama-server.pid").write_text(str(os.getpid()), encoding="utf-8")
+
+    with pytest.raises(AcquisitionFailed) as raised:
+        require_cuda_window("rapidocr/T2")
+    assert CUDA_OUTSIDE_WINDOW in str(raised.value.reason)
+
+    # Inside a window (the server was stopped by the manager) it is allowed.
+    with cuda_window("test"):
+        require_cuda_window("rapidocr/T2")
+    # A conversion child inherits the parent's window through the env.
+    monkeypatch.setenv(CUDA_WINDOW_ENV, "1")
+    require_cuda_window("rapidocr/T2")
+
+
+def test_require_cuda_window_allows_when_no_server_is_resident(tmp_path, monkeypatch) -> None:
+    """No managed server process: nothing to time-share with, no refusal."""
+    from fmd.orchestrate.gpu_phases import CUDA_WINDOW_ENV, require_cuda_window
+
+    monkeypatch.setenv("FMD_RUN_DIR", str(tmp_path))
+    monkeypatch.delenv(CUDA_WINDOW_ENV, raising=False)
+    require_cuda_window("rapidocr/T2")  # no pid file: allowed
+
+    # A stale pid file (dead process) is not a resident server either.
+    (tmp_path / "llama-server.pid").write_text("999999999", encoding="utf-8")
+    require_cuda_window("rapidocr/T2")
+
+
+def test_real_cuda_backends_are_the_guarded_points(tmp_path, monkeypatch) -> None:
+    """T1 (Docling) and T2 (RapidOCR) refuse to build a CUDA context unwindowed.
+
+    The refusal is the first thing the real path does, before any import of
+    docling/rapidocr - so this stays an offline unit test.
+    """
+    import os
+
+    from fmd.acquire.errors import AcquisitionFailed
+    from fmd.acquire.rapidocr_backend import build_rapidocr_runner
+    from fmd.acquire.tiers import _docling_converter
+    from fmd.orchestrate.gpu_phases import CUDA_WINDOW_ENV
+
+    monkeypatch.setenv("FMD_RUN_DIR", str(tmp_path))
+    monkeypatch.delenv(CUDA_WINDOW_ENV, raising=False)
+    (tmp_path / "llama-server.pid").write_text(str(os.getpid()), encoding="utf-8")
+
+    with pytest.raises(AcquisitionFailed, match="cuda_tier_outside_window"):
+        build_rapidocr_runner(settings=None, device="cuda", models={})
+    with pytest.raises(AcquisitionFailed, match="cuda_tier_outside_window"):
+        _docling_converter(lambda **kwargs: object(), None, device="cuda")
+
+
+def test_fused_extract_phase_b_runs_inside_a_cuda_window(tmp_path) -> None:
+    """Phase B OCR in the fused route happens with the text server stopped.
+
+    The batched route always wrapped Phase B in a window; the fused
+    ``orchestrator.extract`` did not, so RapidOCR could run in-process while the
+    26B held ~14.8 GiB. With a controller injected the conversion runs inside
+    stop → convert → restart, and the restart happens before extraction.
+    """
+    from test_orchestrate_batched import PageCountT1, _pdf
+    from test_w10_support import FETCHED_AT
+
+    from fmd.db.repositories import DocumentUpsert, SnapshotCreate
+    from fmd.er import EntityCandidate, ERConfig
+    from fmd.orchestrate.gpu_phases import cuda_window_active
+    from fmd.plan import DocumentPlanner
+
+    registry = _registry()
+    harness = BatchedHarness(tmp_path, registry, batch_pages=100)
+    harness.orchestrator.planner = DocumentPlanner(
+        candidates_provider=lambda: [
+            EntityCandidate(entity_id=7, canonical_name="Institute of Medical Laboratory Sciences")
+        ],
+        er_config=ERConfig.from_mapping(
+            {"blocking": {"backend": "deterministic"}, "similarity": {"use_embeddings": False}}
+        ),
+        plan_config=registry.plan,
+    )
+
+    class WindowSpyT1(PageCountT1):
+        window_seen: list[bool]
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.window_seen = []
+
+        def __call__(self, data: bytes) -> Any:
+            self.window_seen.append(cuda_window_active())
+            return super().__call__(data)
+
+    marker = "scan"
+    harness.t1_pages[marker] = 3
+    spy = WindowSpyT1(harness.t1_pages, events=harness.events)
+    harness.orchestrator.t1 = spy
+    digest = harness.store.put(_pdf(marker))
+    document = harness.documents.upsert(
+        DocumentUpsert(
+            url="https://college.ac.in/files/seat-matrix-scan.pdf",
+            domain="college.ac.in",
+            role="evidence",
+            plan_state="planned",
+            plan_reason="defer_for_text",
+        )
+    )
+    harness.snapshots.create(
+        SnapshotCreate(
+            document_id=document.id,
+            sha256=digest,
+            bytes_path=f"objects/{digest[:2]}/{digest}",
+            content_type="application/pdf",
+            fetched_at=FETCHED_AT,
+        )
+    )
+    harness.events.clear()
+
+    summary = harness.orchestrator.extract(
+        limit=5,
+        controller=harness.controller,
+        gpu_memory_probe=harness.gpu_memory_probe,
+    )
+
+    # The converter ran while the window was open (server stopped)...
+    assert spy.window_seen == [True]
+    stop_index = harness.events.index("stop")
+    convert_index = harness.events.index(f"convert:{marker}")
+    start_index = harness.events.index("start")
+    assert stop_index < convert_index < start_index
+    # ...and the server was restarted ready before extraction.
+    assert "wait_ready" in harness.events
+    assert harness.controller.stopped is False
+    assert summary.metadata["phase_b_gpu_window"]["device"] == "cuda"
+    assert summary.counts["plan.phase_b.pages_extractable"] == 3
+
+
+def test_nested_cuda_window_is_refused() -> None:
+    """Two windows at once would restart the server while the outer one needs it
+    stopped (and the guard would then allow CUDA beside a resident server)."""
+    events: list[str] = []
+    manager = ResourcePhaseManager(
+        controller=FakeController(events=events),
+        device="cuda",
+        gpu_memory_probe=_memory_probe(16000.0),
+    )
+    with (
+        manager.acquire_phase(device="cuda"),
+        pytest.raises(ServerControlError, match="already active"),
+        manager.acquire_phase(device="cuda"),
+    ):
+        pass
+    # Outer: one stop, one restart; the refused inner never touched the server.
+    assert events == ["stop", "start", "wait_ready"]

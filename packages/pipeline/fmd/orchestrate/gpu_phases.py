@@ -60,6 +60,16 @@ LOGGER = logging.getLogger(__name__)
 
 SCRIPTED = "scripted"
 
+#: Child-process handshake: a child launched inside an already-open CUDA window
+#: inherits this env var so its own in-process CUDA work is allowed (the parent
+#: owns the stop/restart lifecycle, the child only converts).
+CUDA_WINDOW_ENV = "FMD_CUDA_WINDOW"
+
+#: Stable failure reason: in-process CUDA work was attempted while the text
+#: model server was still resident (and no window owned the card). Recorded on
+#: the document; never a CPU fallback.
+CUDA_OUTSIDE_WINDOW = "cuda_tier_outside_window"
+
 #: Device env vars pinned for the duration of an acquire phase. Docling reads
 #: ``FMD_DOCLING_DEVICE`` (tiers.docling_device); the in-process OCR runner
 #: reads ``FMD_OCR_DEVICE`` (rapidocr_backend). Both must follow the window's
@@ -125,18 +135,36 @@ class InsufficientVramError(ServerControlError):
 VRAM_SHORT_REASONS = frozenset(
     {"cuda_unavailable_vram", "insufficient_gpu_memory", "docling_cuda_oom"}
 )
+#: Stable failure reasons that mean "host RAM was short": same response as a
+#: short card - shrink the batch; at the floor, fail that document with the
+#: recorded reason (never be OOM-killed).
+HOST_MEMORY_SHORT_REASONS = frozenset({"host_memory_exhausted"})
 #: Prefixes a failure reason may carry before the stable code.
 _REASON_PREFIXES = ("acquisition_failed:", "tier_unavailable:")
 
 
-def is_vram_short_reason(reason: Any) -> bool:
-    """Does ``reason`` (prefixed or bare) name a VRAM-short failure?"""
+def _reason_code(reason: Any) -> str:
     code = str(reason or "").strip()
     for prefix in _REASON_PREFIXES:
         if code.startswith(prefix):
             code = code[len(prefix) :]
             break
-    return code.split(":", 1)[0].strip() in VRAM_SHORT_REASONS
+    return code.split(":", 1)[0].strip()
+
+
+def is_vram_short_reason(reason: Any) -> bool:
+    """Does ``reason`` (prefixed or bare) name a VRAM-short failure?"""
+    return _reason_code(reason) in VRAM_SHORT_REASONS
+
+
+def is_host_memory_short_reason(reason: Any) -> bool:
+    """Does ``reason`` (prefixed or bare) name a host-RAM-short failure?"""
+    return _reason_code(reason) in HOST_MEMORY_SHORT_REASONS
+
+
+def is_resource_short_reason(reason: Any) -> bool:
+    """Either memory was short: shrink the batch, never change device."""
+    return is_vram_short_reason(reason) or is_host_memory_short_reason(reason)
 
 
 class ServerController(Protocol):
@@ -325,6 +353,87 @@ def reject_server_control_off() -> None:
         f"FMD_SERVER_CONTROL={value.strip()!r} is no longer supported: the "
         "CPU/degraded phase mode was removed (invariant 11). Unset it; the "
         "phase manager always drives the GPU server lifecycle."
+    )
+
+
+#: Per-thread depth of an open CUDA window. A window is entered only after the
+#: text model server was stopped and its VRAM was verified free, and left
+#: before the server restarts: it is the proof in-process CUDA work can trust.
+_WINDOW_STATE = threading.local()
+
+
+@contextlib.contextmanager
+def cuda_window(name: str = "phase") -> Iterator[None]:
+    """Mark the current thread as owning the GPU for in-process CUDA work.
+
+    Entered by :meth:`ResourcePhaseManager.acquire_phase` around the yielded
+    body (after the server stop + free-VRAM verdict, before the restart), and
+    inherited by conversion children through :data:`CUDA_WINDOW_ENV`. ``name``
+    labels the window for debugging; nesting is tracked as a depth.
+    """
+    depth = int(getattr(_WINDOW_STATE, "depth", 0))
+    _WINDOW_STATE.depth = depth + 1
+    try:
+        yield
+    finally:
+        _WINDOW_STATE.depth = depth
+
+
+def cuda_window_active() -> bool:
+    """Is in-process CUDA work allowed right now (this thread or a window child)?"""
+    if int(getattr(_WINDOW_STATE, "depth", 0)) > 0:
+        return True
+    return os.environ.get(CUDA_WINDOW_ENV, "").strip() == "1"
+
+
+def text_model_server_pid(*, pid_file: str | Path | None = None) -> int | None:
+    """The live pid of the managed text model server, or ``None``.
+
+    Reads the same pid file ``scripts/serve_local.sh`` writes and the
+    :class:`ScriptServerController` stops (``$FMD_RUN_DIR/llama-server.pid``):
+    the check is the server's actual process, not a bookkeeping flag. A stale
+    pid file (dead process) reports ``None``.
+    """
+    path = (
+        Path(pid_file)
+        if pid_file is not None
+        else Path(os.environ.get("FMD_RUN_DIR", "/tmp/opencode/fmd-serve")) / "llama-server.pid"
+    )
+    try:
+        pid = int(path.read_text().strip())
+    except (OSError, ValueError):
+        return None
+    if pid <= 0 or not Path(f"/proc/{pid}").exists():
+        return None
+    return pid
+
+
+def require_cuda_window(context: str) -> None:
+    """Refuse in-process CUDA work while the text model server is resident.
+
+    Invariant 11: the 16 GB card cannot hold the 26B text model (~14.8 GiB) and
+    a converter's CUDA context at once, and there is no CPU fallback. Every
+    real CUDA context (Docling T1, RapidOCR T2) is built only inside a
+    :func:`cuda_window` (or a child that inherited one), and a window is only
+    opened after the server was stopped and its VRAM verified free. When no
+    window is active and the server process is alive, this raises the stable
+    ``acquisition_failed:cuda_tier_outside_window`` reason instead of letting
+    both residents OOM the host.
+    """
+    if cuda_window_active():
+        return
+    pid = text_model_server_pid()
+    if pid is None:
+        # No managed server process: nothing to time-share with. The device's
+        # own VRAM preflight still guards against an unmanaged consumer.
+        return
+    from fmd.acquire.errors import ACQUISITION_FAILED_PREFIX, AcquisitionFailed
+
+    raise AcquisitionFailed(
+        f"{ACQUISITION_FAILED_PREFIX}{CUDA_OUTSIDE_WINDOW}",
+        f"{context}: the text model server (pid {pid}) is resident and no CUDA "
+        "phase window is active; stop the server first (the phase manager does "
+        "this automatically) - never run both on the one GPU (invariant 11)",
     )
 
 
@@ -763,7 +872,14 @@ class ResourcePhaseManager:
             restore = pin_device_env(window.device)
             body_error: BaseException | None = None
             try:
-                yield window
+                if window.device.startswith("cuda"):
+                    # The guard is entered only after the stop + free-VRAM
+                    # verdict: real CUDA context creation (Docling, RapidOCR)
+                    # refuses to run outside it.
+                    with cuda_window(stage):
+                        yield window
+                else:
+                    yield window
             except BaseException as exc:
                 body_error = exc
                 raise
@@ -776,6 +892,15 @@ class ResourcePhaseManager:
     # ----------------------------------------------------------------- windows
     def _enter_window(self, requested: str, rec: dict[str, Any]) -> PhaseWindow:
         resolved, reason = self.resolve_device(requested)
+        if resolved.startswith("cuda") and cuda_window_active():
+            # Nesting would restart the server on the inner exit while the
+            # outer window still needs it stopped (and the guard would then
+            # allow CUDA beside a resident server). One window at a time.
+            raise ServerControlError(
+                "a CUDA phase window is already active in this process/thread: "
+                "nesting a second window would restart the text model while the "
+                "outer window still requires it stopped"
+            )
         window = PhaseWindow(requested=requested, device=resolved, reason=reason)
         if resolved == "cpu":
             # Only an explicit ``cpu`` request lands here: resolve_device
@@ -801,9 +926,28 @@ class ResourcePhaseManager:
         # run. A card that is still starved after the grace is a hard failure
         # (invariant 11) instead of OOM-ing the converter - and never a CPU
         # body. The caller may shrink the batch and retry (InsufficientVramError).
+        # An UNPROBEABLE card is a failure too: without nvidia-smi there is no
+        # proof the server released its 14.8 GiB, and starting a CUDA context
+        # on faith is exactly how the host OOM happened (invariant 11: a card
+        # we cannot measure is not a card we can budget).
         waited, free = self._await_vram(self.min_free_vram_gib)
         window.vram_wait_s = waited
-        if free is not None and free < self.min_free_vram_gib:
+        if free is None:
+            window.error = (
+                "gpu_memory_unmeasurable: the GPU memory probe (nvidia-smi) "
+                f"returned no reading after stopping the server and waiting {waited:g}s; "
+                "cannot prove the text model released its VRAM before in-process "
+                "CUDA work; the model server was left stopped"
+            )
+            window.reason = window.error
+            rec.update(window.as_dict())
+            raise InsufficientVramError(
+                window.error,
+                free_gib=None,
+                required_gib=self.min_free_vram_gib,
+                waited_s=waited,
+            )
+        if free < self.min_free_vram_gib:
             window.error = (
                 f"insufficient_gpu_memory: {free:.2f} GiB free after stopping the "
                 f"server and waiting {waited:g}s, below the "
@@ -966,6 +1110,8 @@ def _stderr_line(text: str) -> None:
 
 
 __all__ = [
+    "CUDA_OUTSIDE_WINDOW",
+    "CUDA_WINDOW_ENV",
     "DEFAULT_MIN_FREE_VRAM_GIB",
     "DEFAULT_RESTART_ATTEMPTS",
     "DEFAULT_RESTART_GRACE_S",
@@ -973,6 +1119,7 @@ __all__ = [
     "DEFAULT_RESTART_RETRY_DELAY_S",
     "DEFAULT_SERVER_MIN_FREE_VRAM_GIB",
     "DEVICE_ENV",
+    "HOST_MEMORY_SHORT_REASONS",
     "InsufficientVramError",
     "OCR_DEVICE_ENV",
     "PhaseWindow",
@@ -982,10 +1129,16 @@ __all__ = [
     "ServerControlError",
     "ServerController",
     "VRAM_SHORT_REASONS",
+    "cuda_window",
+    "cuda_window_active",
+    "is_host_memory_short_reason",
+    "is_resource_short_reason",
     "is_vram_short_reason",
     "local_base_url",
     "pin_device_env",
     "reject_server_control_off",
+    "require_cuda_window",
     "resolve_controller",
     "resolve_script",
+    "text_model_server_pid",
 ]

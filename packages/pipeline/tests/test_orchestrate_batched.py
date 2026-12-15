@@ -1118,6 +1118,42 @@ def test_prefetch_buffer_take_and_close(tmp_path) -> None:
     assert buffer.take("e" * 64) is None
 
 
+def test_prefetch_buffer_is_bounded_by_bytes_and_by_the_next_window(tmp_path) -> None:
+    """In-flight documents are capped by bytes, and stale buffered bytes go.
+
+    The depth alone does not bound memory: four large PDFs can be GiBs. A
+    document over the byte cap is not buffered (the acquire loop reads it live)
+    and the drop is counted. Bytes for a document the next window no longer
+    needs are released immediately instead of accumulating for the whole run.
+    """
+    store = SnapshotStore(tmp_path / "s")
+    sha_big = store.put(b"%PDF-1.4\n" + b"x" * 8192)
+    sha_keep = store.put(b"%PDF-1.4\nkeep\n")
+    sha_next = store.put(b"%PDF-1.4\nnext\n")
+    buffer = PrefetchBuffer(store=store, depth=4, max_bytes=4096)
+
+    buffer.submit([sha_big])
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and buffer.evicted == 0:
+        time.sleep(0.01)
+    buffer.close()
+    assert buffer.evicted == 1
+    assert buffer.take(sha_big) is None  # never buffered: live read wins
+    assert buffer.reads == []
+
+    # A document that fits is buffered...
+    buffer = PrefetchBuffer(store=store, depth=4, max_bytes=4096)
+    buffer.submit([sha_keep])
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and sha_keep not in buffer.reads:
+        time.sleep(0.01)
+    assert sha_keep in buffer.reads
+    # ...and released when the next window no longer asks for it.
+    buffer.submit([sha_next])
+    buffer.close()
+    assert buffer.take(sha_keep) is None
+
+
 # --------------------------------------------------------------------- cache flags
 # P0b G-BATCH: --batched must honour --from-cache / --no-acquire (no Docling),
 # not silently fall back to inline conversion.
@@ -1726,6 +1762,46 @@ def test_mid_window_vram_short_shrinks_and_retries_in_a_fresh_child(tmp_path) ->
     shrinks = summary.metadata["batch_shrinks"]
     assert [(row["from_pages"], row["to_pages"]) for row in shrinks] == [(100, 50)]
     assert "cuda_unavailable_vram" in str(shrinks[0]["reason"])
+    assert summary.counts["extracted"] == 2
+    assert "cpu" not in summary.metadata["converter_devices"]
+
+
+def test_host_memory_short_shrinks_and_retries_never_oom(tmp_path) -> None:
+    """A host-RAM shortfall is retried smaller, exactly like a short card.
+
+    Invariant 11 for RAM: when a document cannot fit, record the measured
+    reason and run a smaller batch - never let the kernel OOM-kill the run.
+    """
+    registry = _registry()
+    harness = BatchedHarness(tmp_path, registry, batch_pages=100)
+    harness.add_document("https://college.ac.in/a.pdf", "a", 60)
+    harness.add_document("https://college.ac.in/b.pdf", "b", 60)
+
+    class HostStarvedOnce(PageCountT1):
+        def __init__(self, inner: PageCountT1) -> None:
+            self.inner = inner
+            self.events = inner.events
+            self.failed = False
+
+        def __call__(self, data: bytes) -> Any:
+            if b"b" in data and not self.failed:
+                self.failed = True
+                from fmd.acquire.errors import AcquisitionFailed
+
+                raise AcquisitionFailed(
+                    "acquisition_failed:host_memory_exhausted",
+                    "page 1 needs ~300 MiB to rasterise but only 120 MiB is available",
+                )
+            return self.inner(data)
+
+    harness.runner.t1 = HostStarvedOnce(harness.t1)
+
+    summary = harness.runner.run(limit=5)
+
+    assert summary.failed is False
+    shrinks = summary.metadata["batch_shrinks"]
+    assert [(row["from_pages"], row["to_pages"]) for row in shrinks] == [(100, 50)]
+    assert "host_memory_exhausted" in str(shrinks[0]["reason"])
     assert summary.counts["extracted"] == 2
     assert "cpu" not in summary.metadata["converter_devices"]
 

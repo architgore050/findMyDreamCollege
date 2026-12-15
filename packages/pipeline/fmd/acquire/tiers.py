@@ -833,16 +833,22 @@ def _docling_convert_split(
 
 def _docling_converter(factory: Any, artifacts: Path | None, *, device: str) -> Any:
     """Build a converter pinned to the configured local artifacts and CUDA device."""
-    from docling.datamodel.accelerator_options import AcceleratorOptions
-    from docling.datamodel.base_models import InputFormat
-    from docling.datamodel.pipeline_options import PdfPipelineOptions
-    from docling.document_converter import PdfFormatOption
-
     if not device or not device.startswith("cuda"):
         raise AcquisitionFailed(
             f"{ACQUISITION_FAILED_PREFIX}invalid_docling_device",
             f"device {device!r} is not an allowed compute device; invariant 11 requires CUDA",
         )
+    # The one GPU cannot hold the 26B text model and Docling's CUDA context at
+    # once (16 GB card): a real converter is built only inside a phase window
+    # (server stopped, VRAM verified free). Before the docling import so the
+    # refusal is the reason, not a missing-extra error.
+    from fmd.orchestrate.gpu_phases import require_cuda_window
+
+    require_cuda_window("docling/T1")
+    from docling.datamodel.accelerator_options import AcceleratorOptions
+    from docling.datamodel.base_models import InputFormat
+    from docling.datamodel.pipeline_options import PdfPipelineOptions
+    from docling.document_converter import PdfFormatOption
 
     options = PdfPipelineOptions()
     # HOTFIX (see prompts/cloud/FMD-CLOUD-014-acquisition-bounds.md): Docling's

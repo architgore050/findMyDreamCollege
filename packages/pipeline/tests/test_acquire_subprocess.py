@@ -411,6 +411,9 @@ def test_child_captures_stdout_stderr_to_run_dir_raw(tmp_path: Path) -> None:
     assert summary.failed is False
     _, kwargs = runner.calls[0]
     assert kwargs["env"]["FMD_ACQUIRE_CHILD"] == "1"
+    # The parent's CUDA window is inherited by the conversion child (the
+    # in-process context guard otherwise refuses to build CUDA sessions).
+    assert kwargs["env"]["FMD_CUDA_WINDOW"] == "1"
     # stdout was redirected to a real file (not DEVNULL) and stderr captured.
     assert kwargs.get("stdout") is not None
     assert (run_dir / "raw").is_dir()
@@ -432,3 +435,4 @@ def test_no_raw_capture_without_run_dir(tmp_path: Path) -> None:
 
     assert kwargs.get("stdout") is subprocess.DEVNULL
     assert kwargs["env"]["FMD_ACQUIRE_CHILD"] == "1"
+    assert kwargs["env"]["FMD_CUDA_WINDOW"] == "1"

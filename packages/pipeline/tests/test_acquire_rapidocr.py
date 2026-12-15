@@ -1369,3 +1369,104 @@ def test_devanagari_page_through_the_pipeline_stays_guarded(tmp_path, monkeypatc
     _render(monkeypatch, _image())
     payload = backend.extract(b"pdf")
     assert any("शुल्क" in block["block_content"] for block in payload["blocks"])
+
+
+# ------------------------------------------------- host-RAM bounding (streaming)
+
+
+def _pdf_with_pages(count: int) -> bytes:
+    """A real ``count``-page PDF (pypdfium2-built) for the renderer tests."""
+    import pypdfium2 as pdfium
+
+    pdf = pdfium.PdfDocument.new()
+    for _ in range(count):
+        pdf.new_page(120, 80)
+    buffer = io.BytesIO()
+    pdf.save(buffer)
+    return buffer.getvalue()
+
+
+def test_render_pdf_is_a_lazy_one_page_at_a_time_generator() -> None:
+    """The renderer streams: nothing is rendered or probed before it is needed.
+
+    The old implementation returned every page's ndarray at once - a 500-page
+    scan is ~12 GiB - which is how the host OOM killer found a 14.3 GB python
+    process. A generator keeps exactly one page image alive.
+    """
+    import inspect
+
+    import fmd.acquire.rapidocr_backend as module
+
+    data = _pdf_with_pages(2)
+    probes: list[int] = []
+
+    def probe() -> float:
+        probes.append(1)
+        return 4096.0
+
+    pages = module._render_pdf(data, dpi=72, max_side_px=1000, memory_probe=probe)
+    assert inspect.isgenerator(pages)
+    assert probes == []  # no page rendered (or measured) up front
+    first = next(pages)
+    assert first.shape[:2] == (80, 120)
+    assert len(probes) == 1  # measured per page, not per document
+    pages.close()
+
+
+def test_render_pdf_refuses_a_page_that_cannot_fit() -> None:
+    """No host RAM for the raster ⇒ a recorded reason, never an OOM kill."""
+    import fmd.acquire.rapidocr_backend as module
+
+    pages = module._render_pdf(
+        _pdf_with_pages(1), dpi=72, max_side_px=1000, memory_probe=lambda: 0.01
+    )
+    with pytest.raises(AcquisitionFailed, match="host_memory_exhausted") as raised:
+        next(pages)
+    assert "available" in str(raised.value)
+    pages.close()
+
+
+def test_render_pdf_unmeasurable_host_is_unknown_not_zero(caplog) -> None:
+    """An unmeasurable host is UNKNOWN: render (kernel is the only bound), say so."""
+    import fmd.acquire.rapidocr_backend as module
+
+    with caplog.at_level("WARNING"):
+        page = next(
+            module._render_pdf(
+                _pdf_with_pages(1), dpi=72, max_side_px=1000, memory_probe=lambda: None
+            )
+        )
+    assert page.shape[:2] == (80, 120)
+    assert any("unmeasurable" in record.message for record in caplog.records)
+
+
+def test_extract_consumes_one_page_before_rendering_the_next(monkeypatch, tmp_path) -> None:
+    """Bounded in-flight pages: page N+1 is rasterised only after N was OCR'd."""
+    import fmd.acquire.rapidocr_backend as module
+
+    rendered: list[int] = []
+
+    def fake_render(data: bytes, **kwargs: Any):
+        for index in range(1, 4):
+            rendered.append(index)
+            yield _image()
+
+    class ObservingRunner(FakeRunner):
+        def __init__(self) -> None:
+            super().__init__([FakeOutput([f"page {index}"], [0.9]) for index in range(1, 4)])
+            self.rendered_at_call: list[int] = []
+
+        def __call__(self, image: Any) -> Any:
+            self.rendered_at_call.append(len(rendered))
+            return super().__call__(image)
+
+    runner = ObservingRunner()
+    backend = RapidOCRBackend(_settings(tmp_path), runner=runner)
+    monkeypatch.setattr(module, "_pdf_page_count", lambda data: 3)
+    monkeypatch.setattr(module, "_render_pdf", fake_render)
+
+    payload = backend.extract(b"pdf")
+
+    # The runner for page k saw exactly k rendered pages, never all of them.
+    assert runner.rendered_at_call == [1, 2, 3]
+    assert len(payload["pages"]) == 3

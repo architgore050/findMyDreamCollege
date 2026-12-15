@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from fmd.obs.metrics import ResourceSampler, query_gpu_telemetry, query_process_usage, utcnow_iso
-from fmd.orchestrate.gpu_phases import is_vram_short_reason
+from fmd.orchestrate.gpu_phases import is_resource_short_reason
 from fmd.orchestrate.pipeline_config import (
     PipelineConfig,
     PipelineConfigError,
@@ -493,7 +493,9 @@ def classify_failure(result: ProcessResult, tail: str, recorded_reason: str | No
     """
     if result.timed_out:
         return "timeout"
-    if recorded_reason and (is_vram_short_reason(recorded_reason) or _OOM.search(recorded_reason)):
+    if recorded_reason and (
+        is_resource_short_reason(recorded_reason) or _OOM.search(recorded_reason)
+    ):
         return "vram_oom"
     text = f"{tail} {result.signal or ''}"
     if _OOM.search(text):

@@ -799,6 +799,10 @@ class AcquireBatchConfig(ConfigModel):
     #: (object store only — never a converter or the model server). 0 disables
     #: the prefetch worker; the acquire loop then reads live as before.
     prefetch_documents: int = 4
+    #: Byte ceiling for the prefetch buffer (MiB): the document count alone
+    #: does not bound memory (4 large PDFs can be GiBs). A document that would
+    #: cross it is not buffered (read live instead) and the drop is counted.
+    prefetch_max_mib: int = 512
     #: Automatic phase control for ``fmd acquire`` (FMD-CLOUD-030): acquisition
     #: runs inside an automatic stop-convert-restart GPU window (still zero LLM
     #: calls); without a server controller it fails hard (invariant 11) - an

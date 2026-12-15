@@ -538,3 +538,49 @@ domain that failed transiently with zero pages needs an operator or a future
 recrawl policy to return. A drain over the whole backlog is long by design;
 `--max-cycles` remains the operator bound and the manifest names the remaining
 queues.
+
+## 22. GPU/host RAM residency: window guard, streaming render, RSS stats (2026-12-15)
+
+Implemented: a crash on the 16 GB RTX 5080 Laptop (kernel `NV_ERR_NO_MEMORY`, a
+python process OOM-killed at 14.3 GB RSS) traced to two questions that had no
+single answer: "is the text model actually stopped before in-process CUDA
+work?" and "what bounds one document's host RAM?".
+
+* **Window guard.** `ResourcePhaseManager.acquire_phase` now marks its body as
+  the only place in-process CUDA may run (`cuda_window`), and the real CUDA
+  context builders (`t1_extract` Docling, `build_rapidocr_runner` RapidOCR)
+  refuse outside it while the managed text-model server process is alive
+  (`require_cuda_window`, stable reason `cuda_tier_outside_window`). Conversion
+  children inherit the parent's window through `FMD_CUDA_WINDOW`. The check is
+  the server's actual pid file, not a bookkeeping flag.
+* **Strict post-stop verdict.** A window no longer opens on an unprobeable
+  card: `nvidia-smi` returning nothing after the stop is
+  `gpu_memory_unmeasurable` (was: proceed on faith). The free-VRAM floor check
+  was already measured after the stop.
+* **Fused extract.** `orchestrator.extract` accepts a controller and runs
+  Phase B inside the same stop → convert → restart window the batched route
+  uses; the CLI resolves it only when the host has a GPU and the run may
+  convert. Inline conversions during the fused extraction remain guarded
+  (deterministic refusal instead of a blind CUDA context).
+* **Host-RAM bound.** RapidOCR's PDF renderer is a generator (`_render_pdf`
+  yields one page, the OCR loop drops it before the next) instead of returning
+  every page's ndarray; before each raster it checks the projected peak against
+  the measured available memory (`MemAvailable` ∩ cgroup headroom) and refuses
+  with `host_memory_exhausted` (part of the resource-short reasons the batched
+  cycle shrinks on) rather than being OOM-killed. The prefetch buffer is capped
+  in bytes (`batch.prefetch_max_mib`, default 512) and releases stale
+  documents; drops are counted.
+* **Attribution.** Quality stats (schema 3) record `rss_peak_mib` and
+  `rss_peak_mib_by_stage` from `resource.sample` events, so an OOM is
+  attributable to a stage from the durable report.
+
+| ID | Deviation / limit | Why | Notes |
+|---|---|---|---|
+| D32.1 | The fused `extract` still converts inline during extraction (outside Phase B), now refused if the server is resident | Wrapping each inline conversion in a window would stop the server under other in-flight LLM calls (extract concurrency 2); the batched phased route is the conversion path. The refusal is recorded per document, never an OOM | `require_cuda_window`, `fmd/orchestrate/orchestrator.py:extract` |
+| D32.2 | The host-memory preflight uses a conservative 9 B/px peak estimate and half of available memory as the page budget | The transient RGB PIL image, the BGR array and its contiguous copy coexist; refusing a page early is recoverable, an OOM kill is not. Exact allocator peaks are not portable | `RENDER_PEAK_BYTES_PER_PIXEL`, `RENDER_MEMORY_SHARE` |
+| D32.3 | RSS peaks come from the 5 s sampler (and its final sample), not the kernel's exact `maxrss` | Per-child `maxrss` is not available from a parent; the sampler is the honest per-stage source. A sub-interval spike can be missed - the reason string and VRAM samples still locate the stage | `ResourceSampler.summary`, `logs_manager._rss_peak` |
+
+Residual risk: the guard trusts `$FMD_RUN_DIR/llama-server.pid`; a server
+started by hand outside `serve_local.sh` has no pid file and is caught only by
+the device VRAM preflight. The fused route's inline conversion therefore fails
+deterministically instead of converting; use `--batched` for GPU conversion.

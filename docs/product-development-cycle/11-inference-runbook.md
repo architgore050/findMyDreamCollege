@@ -1507,6 +1507,17 @@ lifecycle is now a reusable phase manager, and the phases are **automatic**:
   missing or failed child summary as a failed cycle/run (never success).
   Prefetch, cycle accounting and SIGINT handling are unchanged;
   `--no-phased` runs keep the original in-process path.
+  **Window guard + strict probe (2026-12-15, host-crash follow-up):** the
+  body of every CUDA window is marked as the only place in-process CUDA may
+  run (`cuda_window`), and the real context builders (Docling T1, RapidOCR
+  T2) refuse outside it while the managed server process is alive
+  (`require_cuda_window`, stable reason `cuda_tier_outside_window`; the check
+  is the server's pid file, not a flag). Conversion children inherit the
+  parent's window via `FMD_CUDA_WINDOW`. A window no longer opens on an
+  unprobeable card: `nvidia-smi` returning nothing after the stop is
+  `gpu_memory_unmeasurable` instead of proceeding on faith. The fused
+  `fmd extract` runs Phase B in the same window when the CLI resolved a
+  controller (GPU host, conversion allowed).
 * **The worker phases itself** — `acquire.yaml:batch.phased_extract` (default
   on): when a server controller exists and the router is a real provider (not
   replay fixtures), the worker's extract tick runs the batched phased route

@@ -1234,6 +1234,22 @@ def _cmd_extract(args: argparse.Namespace) -> int:
     orchestrator, database = _orchestrator(args)
     run_dir = _standalone_run_dir(args)
     summary_json = getattr(args, "summary_json", None)
+    # Phase B can convert scanned documents on the GPU. Hand the phase manager
+    # a server controller only when this host has a GPU and the run may convert
+    # (a dry / from-cache / no-acquire run never touches the server): on a
+    # GPU-less host the fused route keeps its pre-window behaviour. The manager
+    # then stops the text model around the Phase B conversion and restarts it
+    # before extraction (one GPU, never two residents).
+    controller = None
+    if not (args.from_cache or args.no_acquire or args.dry_run):
+        from fmd.obs.metrics import query_gpu_memory
+
+        if query_gpu_memory() is not None:
+            from fmd.orchestrate.gpu_phases import resolve_controller
+
+            batch = getattr(orchestrator.registry.acquire, "batch", None)
+            if getattr(batch, "phased_extract", True):
+                controller = resolve_controller(registry=orchestrator.registry)
     try:
         summary = orchestrator.extract(
             limit=args.limit,
@@ -1241,6 +1257,7 @@ def _cmd_extract(args: argparse.Namespace) -> int:
             from_cache=args.from_cache,
             no_acquire=args.no_acquire,
             dry_run=args.dry_run,
+            controller=controller,
         )
         # Standalone capture: summary.json + raw/ + incidents/ + quality stats +
         # the pipeline_run_quality row, best-effort before the DB closes. It
@@ -1269,6 +1286,7 @@ def _batch_settings(args: argparse.Namespace) -> dict[str, Any]:
         "keep_server": False,
         "poll_timeout_s": 180,
         "prefetch_documents": 4,
+        "prefetch_max_mib": 512,
     }
     if batch is not None:
         defaults.update(
@@ -1279,6 +1297,7 @@ def _batch_settings(args: argparse.Namespace) -> dict[str, Any]:
                 "keep_server": bool(batch.keep_server),
                 "poll_timeout_s": int(batch.poll_timeout_s),
                 "prefetch_documents": int(batch.prefetch_documents),
+                "prefetch_max_mib": int(batch.prefetch_max_mib),
             }
         )
     if getattr(args, "batch_pages", None) is not None:
@@ -1312,6 +1331,7 @@ def _cmd_extract_batched(args: argparse.Namespace) -> int:
                 keep_server=settings["keep_server"],
                 poll_timeout_s=settings["poll_timeout_s"],
                 prefetch_depth=settings["prefetch_documents"],
+                prefetch_max_mib=settings["prefetch_max_mib"],
                 server_script=settings["server_script"],
                 # --from-cache / --no-acquire: never convert inline (a missing
                 # cached parse is recorded missing_parse_cache, no Docling);

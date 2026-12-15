@@ -527,6 +527,10 @@ def _validate_cross_references(registry: Registry, errors: list[str]) -> None:
                 f"acquire.yaml: batch.prefetch_documents must be >= 0, "
                 f"got {batch.prefetch_documents}"
             )
+        if batch.prefetch_max_mib <= 0:
+            errors.append(
+                f"acquire.yaml: batch.prefetch_max_mib must be > 0, got {batch.prefetch_max_mib}"
+            )
         if batch.server_min_free_vram_gib <= 0:
             errors.append(
                 "acquire.yaml: batch.server_min_free_vram_gib must be > 0, "
