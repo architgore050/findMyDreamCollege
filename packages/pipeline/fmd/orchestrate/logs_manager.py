@@ -103,7 +103,9 @@ UNKNOWN_CONTEXT_BUCKET = "unknown"
 DEFAULT_CHARS_PER_TOKEN = 4.0
 
 #: Outcome kinds that mean this document failed to produce an extraction.
-DOCUMENT_FAILURE_OUTCOMES = frozenset({"abstained", "t3", "acquisition_failed", "failed"})
+DOCUMENT_FAILURE_OUTCOMES = frozenset(
+    {"abstained", "t3", "acquisition_failed", "refused", "failed"}
+)
 
 #: A stage summary is the last JSON object line of a ``raw/*.stdout.log``.
 _STAGE_LOG = re.compile(r"^\d+-(?P<stage>.+)\.stdout\.log$")

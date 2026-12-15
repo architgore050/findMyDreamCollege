@@ -1036,10 +1036,12 @@ its own stable codes: `models_missing: …` (names the prefetch command),
 `no_text_layer: …` (unreadable image-only page → review), and
 `acquisition_failed:acquisition_budget_exceeded` (D18: the single
 per-document time budget is exhausted, or the page count cannot fit it and the
-document is refused before conversion with pages + estimate in the reason —
-no partial claims, the document is parked, the run continues with the next
-document). `cuda_unavailable_vram` / `cuda_unavailable_no_provider` are
-hard, recorded failures: there is no CPU fallback (invariant 11).
+document is refused before conversion with pages + measured estimate + its
+measurement basis in the reason — no partial claims, the document is parked with
+its retry record, the acquire stage is not failed, and the run continues with the
+next document). `cuda_unavailable_vram` / `cuda_unavailable_no_provider` are
+hard, recorded failures that do fail the stage: there is no CPU fallback
+(invariant 11).
 
 **Measured limitation (2026-11-16).** `tiers._ocr_tier` formats an
 `httpx.HTTPStatusError`, which carries only status and URL, so the note reads

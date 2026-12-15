@@ -211,20 +211,30 @@ backends:
     # ---- budgets (D18: bounded, visible, no partial claims) ----------------
     # Per document. max_seconds is the ONLY conversion budget: there is no page
     # cap. The PDF's page count is known before any conversion, so it is checked
-    # against this budget at `seconds_per_page` FIRST: a document that clearly
-    # cannot finish fails up front, with pages + estimate in the reason,
-    # instead of at page N with all work lost. An abort is a named
-    # `acquisition_failed:acquisition_budget_exceeded`, no claims are
-    # published, and the run continues with the next document.
+    # against this budget FIRST with the measured per-page estimate
+    # (fmd.acquire.page_rate): a document that clearly cannot finish is refused
+    # up front, with pages + estimate + measurement basis in the reason,
+    # instead of at page N with all work lost. A refusal is a named
+    # `acquisition_failed:acquisition_budget_exceeded` recorded on the document;
+    # it does NOT fail the acquire stage (only infrastructure failures do), no
+    # claims are published, and the run continues with the next document (D18).
     # 1800 s: the largest parsed document on the operator host is 434 pages
     # (~700 s at the measured 0.62 pages/s); 900 s refused anything above 450
-    # pages at the pre-check estimate, only 16 pages of margin. 1800 s covers
-    # up to 900 pages at the estimate and is still a hard bound.
+    # pages at the old 2 s/page estimate, only 16 pages of margin. At the
+    # measured p90 estimate (0.74 s/page) 1800 s covers ~2400 pages and is
+    # still a hard bound.
     max_seconds: 1800
-    # Conservative per-page estimate (seconds) for that pre-conversion check.
-    # Measured on the reference host: 0.62 pages/s ≈ 1.61 s/page; this value
-    # keeps margin. It is an estimate, not a second budget.
-    seconds_per_page: 2.0
+    # Fallback per-page estimate (seconds) for that pre-conversion check, used
+    # ONLY when this host has no recorded conversions to measure. The estimate
+    # itself is measured at run time from the compute metrics (fmd.acquire.
+    # page_rate): p90 of per-document seconds/page for successful rapidocr
+    # conversions on the same device, over documents >= 20 pages.
+    # Measured 2026-12-15 on the operator host (78 rapidocr/cuda conversions,
+    # 5369 pages): p90 1.61 s/page over all documents, 0.74 over the 60
+    # documents >= 20 pages (median 0.42, pages-weighted 0.60), because model
+    # load dominates a handful of pages. 1.0 keeps ~35% margin over the p90
+    # that the measurement uses. It is an estimate, not a second budget.
+    seconds_per_page: 1.0
     # Page raster: rendered at `dpi`, downscaled when the long side exceeds
     # max_side_px (pages[].width/height report the analysed raster).
     dpi: 200

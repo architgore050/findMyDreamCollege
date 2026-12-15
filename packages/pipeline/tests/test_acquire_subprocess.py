@@ -208,6 +208,45 @@ def test_child_spawn_failure_is_recorded(tmp_path: Path) -> None:
     assert harness.events == ["stop", "start", "wait_ready"]  # window still restarts
 
 
+def test_all_refused_child_summary_does_not_fail_the_phase(tmp_path: Path) -> None:
+    """Every selected document refused by its own bounds: the stage stays ok.
+
+    A refusal is a recorded document outcome, not a broken host - the drained8c
+    failure was a child exit 1 caused only by two budget refusals.
+    """
+    harness = _cuda_harness(tmp_path)
+    runner = FakeChildRunner(
+        harness.events,
+        payload=_child_summary(
+            ok=True,
+            counts={
+                "selected": 1,
+                "parsed": 0,
+                "refused": 1,
+                "refused:acquisition_budget_exceeded": 1,
+            },
+        ),
+    )
+
+    summary = _run(harness, runner)
+
+    assert summary.failed is False
+    assert summary.counts["refused"] == 1
+    assert summary.metadata["child_returncode"] == 0
+
+
+def test_zero_parsed_without_a_refusal_still_fails_the_phase(tmp_path: Path) -> None:
+    """A selection that produced nothing and refused nothing is still failed."""
+    harness = _cuda_harness(tmp_path)
+    runner = FakeChildRunner(
+        harness.events, payload=_child_summary(ok=True, counts={"selected": 1, "parsed": 0})
+    )
+
+    summary = _run(harness, runner)
+
+    assert summary.failed is True
+
+
 # ------------------------------------------------------------------- no-child paths
 
 

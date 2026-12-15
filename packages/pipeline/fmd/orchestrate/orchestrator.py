@@ -1075,8 +1075,13 @@ class Orchestrator:
                     reason = "no_server_control"
                 summary.metadata["phase_reason"] = reason
         summary.metadata["zero_llm_calls"] = True
+        # A selection that produced nothing is a failed run - unless every
+        # unparsed document was *refused* by the document's own bounds (budget/
+        # oversize). A refusal is a recorded document outcome, not proof that
+        # the stage is broken; the real-work gate still judges parsed count.
+        refused = int(summary.counts.get("refused", 0))
         summary.failed = summary.failed or (
-            summary.counts.get("selected", 0) > 0 and summary.counts.get("parsed", 0) == 0
+            summary.counts.get("selected", 0) > refused and summary.counts.get("parsed", 0) == 0
         )
         return self._record(summary, dry_run=dry_run) if record else summary.finish()
 

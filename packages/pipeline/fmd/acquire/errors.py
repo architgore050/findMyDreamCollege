@@ -42,3 +42,24 @@ class AcquisitionFailed(TierUnavailable):
 
 #: Prefix shared by every acquisition failure reason (run ledger + document row).
 ACQUISITION_FAILED_PREFIX = "acquisition_failed:"
+
+#: Conversion-level refusal: the document cannot finish inside the configured
+#: budget. The document is refused (nothing converted, no partial claims), but
+#: the host is fine, so it is a recorded document outcome, not a stage failure.
+ACQUISITION_BUDGET_EXCEEDED = "acquisition_budget_exceeded"
+
+#: Reasons that describe one document that cannot be converted under the
+#: configured bounds (budget/oversize), as opposed to a broken host, device or
+#: engine. A refusal keeps the document's failure/retry record and the run
+#: continues; only infrastructure reasons fail the stage.
+DOCUMENT_REFUSAL_CODES = frozenset({ACQUISITION_BUDGET_EXCEEDED})
+
+
+def document_refusal_code(reason: str | None) -> str | None:
+    """The refusal code of an acquisition reason, or ``None`` for a failure.
+
+    ``reason`` is the stable code as recorded (``acquisition_failed:<code>``);
+    the prefix is tolerated but not required.
+    """
+    code = str(reason or "").removeprefix(ACQUISITION_FAILED_PREFIX)
+    return code if code in DOCUMENT_REFUSAL_CODES else None
