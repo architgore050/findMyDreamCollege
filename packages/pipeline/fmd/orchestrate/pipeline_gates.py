@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -141,74 +141,88 @@ def check_pytest(
     return results
 
 
+def check_stage_record(
+    config: PipelineConfig, stage_id: str, record: Mapping[str, Any] | None
+) -> GateResult:
+    """One real-work check for one recorded stage occurrence.
+
+    ``record`` is the stage's folded record (``stage``, ``counts``, ``ok``,
+    ``reason``) from either a recorded run's events or a live run's stage
+    results; ``None`` means the stage never ran. UNKNOWN counts fail rather
+    than being read as zero. A crawl that produced zero effective work is a
+    drained frontier: it is reported as a warning in the detail, never a
+    failure. A non-crawl stage may be empty only when its registry
+    ``min_count`` says so (0); with a positive minimum, zero work fails.
+    """
+    gate = config.gates.get(stage_id)
+    if gate is None:
+        return GateResult(stage_id, "real_work", False, "no gate in registry")
+    if record is None:
+        return GateResult(stage_id, "real_work", False, "stage absent from recorded run")
+    counts = record.get("counts") or {}
+    key = gate.real_count_key
+    value = counts.get(key) if key else None
+    problems: list[str] = []
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        problems.append(f"{key or 'count_key'}=UNKNOWN")
+    else:
+        if value < gate.real_min_count:
+            problems.append(f"{key}={value} < min_count={gate.real_min_count}")
+        if gate.real_limit is not None and value > gate.real_limit:
+            problems.append(f"{key}={value} > limit={gate.real_limit} (unbounded run)")
+    recorded_effective = counts.get("effective")
+    if isinstance(recorded_effective, (int, float)) and not isinstance(recorded_effective, bool):
+        effective: int | None = int(recorded_effective)
+    else:
+        effective_keys = [name for name in EFFECTIVE_COUNT_KEYS if name in counts]
+        effective = sum(int(counts[name]) for name in effective_keys) if effective_keys else None
+    notes: list[str] = []
+    if stage_id == CRAWL_STAGE:
+        # A drained frontier is a normal outcome: every ref was already
+        # done or no URL was due. Zero effective work is an honest warning
+        # in the detail, never a gate failure; a failed crawl is still
+        # caught by the `ok` check below.
+        if effective == 0:
+            notes.append("zero effective work (already_done/no_due only) - warning")
+    elif (
+        gate.real_min_count > 0
+        and isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and value == 0
+    ):
+        # Non-crawl stages record no crawl counters, so `effective` is always
+        # 0 for them; judge zero work on the stage's own count_key value. A
+        # registry min_count of 0 declares the stage may legitimately be empty.
+        problems.append(f"zero work ({key}={value})")
+    if record.get("ok") is False:
+        problems.append(f"stage failed: {record.get('reason') or 'child_nonzero'}")
+    ok = not problems
+    detail = (
+        f"{key}={value} effective={effective if effective is not None else 'UNKNOWN'}"
+        if ok
+        else "; ".join(problems)
+    )
+    if ok and notes:
+        detail = f"{detail}; {'; '.join(notes)}"
+    return GateResult(stage_id, "real_work", ok, detail)
+
+
+def check_real_work_records(
+    config: PipelineConfig,
+    stages: Sequence[str],
+    records: Mapping[str, Mapping[str, Any]],
+) -> list[GateResult]:
+    """Real-work checks for ``stages`` against already-folded stage records."""
+    return [check_stage_record(config, stage_id, records.get(stage_id)) for stage_id in stages]
+
+
 def check_real_work(
     config: PipelineConfig, stages: Sequence[str], *, events_path: str | Path
 ) -> list[GateResult]:
-    """Assert bounded work from a recorded run; UNKNOWN and failed stages fail.
-
-    A crawl that produced zero effective work is a drained frontier: it is
-    reported as a warning in the detail and does not fail the gate.
-    """
+    """Assert bounded work from a recorded run; UNKNOWN and failed stages fail."""
     report = analyse_run(events_path)
     records = {str(stage["stage"]): stage for stage in report["stages"]}
-    results: list[GateResult] = []
-    for stage_id in stages:
-        gate = config.gates.get(stage_id)
-        if gate is None:
-            results.append(GateResult(stage_id, "real_work", False, "no gate in registry"))
-            continue
-        record = records.get(stage_id)
-        if record is None:
-            results.append(
-                GateResult(stage_id, "real_work", False, "stage absent from recorded run")
-            )
-            continue
-        counts = record.get("counts") or {}
-        key = gate.real_count_key
-        value = counts.get(key) if key else None
-        problems: list[str] = []
-        if not isinstance(value, (int, float)) or isinstance(value, bool):
-            problems.append(f"{key or 'count_key'}=UNKNOWN")
-        else:
-            if value < gate.real_min_count:
-                problems.append(f"{key}={value} < min_count={gate.real_min_count}")
-            if gate.real_limit is not None and value > gate.real_limit:
-                problems.append(f"{key}={value} > limit={gate.real_limit} (unbounded run)")
-        recorded_effective = counts.get("effective")
-        if isinstance(recorded_effective, (int, float)) and not isinstance(
-            recorded_effective, bool
-        ):
-            effective: int | None = int(recorded_effective)
-        else:
-            effective_keys = [name for name in EFFECTIVE_COUNT_KEYS if name in counts]
-            effective = (
-                sum(int(counts[name]) for name in effective_keys) if effective_keys else None
-            )
-        notes: list[str] = []
-        if stage_id == CRAWL_STAGE:
-            # A drained frontier is a normal outcome: every ref was already
-            # done or no URL was due. Zero effective work is an honest warning
-            # in the detail, never a gate failure; a failed crawl is still
-            # caught by the `ok` check below.
-            if effective == 0:
-                notes.append("zero effective work (already_done/no_due only) - warning")
-        else:
-            # Non-crawl stages record no crawl counters, so `effective` is always
-            # 0 for them; judge zero work on the stage's own count_key value.
-            if isinstance(value, (int, float)) and not isinstance(value, bool) and value == 0:
-                problems.append(f"zero work ({key}={value})")
-        if record.get("ok") is False:
-            problems.append(f"stage failed: {record.get('reason') or 'child_nonzero'}")
-        ok = not problems
-        detail = (
-            f"{key}={value} effective={effective if effective is not None else 'UNKNOWN'}"
-            if ok
-            else "; ".join(problems)
-        )
-        if ok and notes:
-            detail = f"{detail}; {'; '.join(notes)}"
-        results.append(GateResult(stage_id, "real_work", ok, detail))
-    return results
+    return check_real_work_records(config, stages, records)
 
 
 def run_gates(
@@ -241,5 +255,7 @@ __all__ = [
     "check_dry_run",
     "check_pytest",
     "check_real_work",
+    "check_real_work_records",
+    "check_stage_record",
     "run_gates",
 ]

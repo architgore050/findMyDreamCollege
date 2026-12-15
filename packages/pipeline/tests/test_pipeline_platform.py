@@ -765,6 +765,82 @@ def test_network_aborted_crawl_still_stops_the_chain(config_dir: Path, tmp_path:
     assert run_end["status"] == "failed" and run_end["exit_code"] == 1
 
 
+def test_pipeline_run_fails_when_a_real_work_gate_is_not_met(config_dir: Path, tmp_path: Path):
+    """A green chain that wrote nothing is a failed run, never a silent success."""
+    runner = FakeRunner({})  # score exits 0 but prints no summary at all
+    plan = _plan(config_dir, chain="score", limit=5, log_dir=tmp_path / "gate-zero")
+    result = run_pipeline(
+        _config(config_dir),
+        plan,
+        runner=runner,
+        resource_probes=(lambda: None, lambda _: None),
+    )
+
+    assert result.exit_code == 1 and result.status == "failed"
+    assert "real_work gate failed" in result.failure_reason
+    assert "stage 'score'" in result.failure_reason
+    # The omitted key is a measured zero, never UNKNOWN.
+    assert "written=0 < min_count=1" in result.failure_reason
+    assert "UNKNOWN" not in result.failure_reason
+
+    manifest = json.loads((result.log_dir / MANIFEST_FILENAME).read_text(encoding="utf-8"))
+    assert manifest["status"] == "failed" and manifest["exit_code"] == 1
+    assert manifest["failure_reason"] == result.failure_reason
+    events = read_events(result.log_dir)
+    run_end = next(event for event in events if event["event"] == "run.end")
+    assert run_end["status"] == "failed"
+    assert run_end["failure_reason"] == result.failure_reason
+    gate = next(event for event in events if event["event"] == "run.gate_failed")
+    assert gate["results"][0]["stage"] == "score"
+    assert gate["results"][0]["ok"] is False
+
+
+def test_pipeline_run_succeeds_when_every_real_work_gate_is_met(config_dir: Path, tmp_path: Path):
+    runner = FakeRunner(
+        {
+            "acquire": [("stdout", _summary("acquire", {"parsed": 2}))],
+            "score": [("stdout", _summary("score", {"written": 3}))],
+        }
+    )
+    plan = _plan(config_dir, chain="acquire,score", limit=5, log_dir=tmp_path / "gate-ok")
+    result = run_pipeline(
+        _config(config_dir),
+        plan,
+        runner=runner,
+        resource_probes=(lambda: None, lambda _: None),
+    )
+
+    assert result.exit_code == 0 and result.status == "ok"
+    assert result.failure_reason is None
+    events = read_events(result.log_dir)
+    assert not [event for event in events if event["event"] == "run.gate_failed"]
+
+
+def test_pipeline_run_allows_an_empty_stage_whose_min_count_is_zero(
+    config_dir: Path, tmp_path: Path
+):
+    """The registry's min_count 0 is the only license for an empty stage."""
+    runner = FakeRunner(
+        {
+            "crawl": [("stdout", _summary("crawl", {"planned": 0}))],
+            "gapfill": [("stdout", _summary("gapfill", {"gaps_processed": 0}))],
+        }
+    )
+    plan = _plan(config_dir, chain="crawl,gapfill", limit=5, log_dir=tmp_path / "gate-empty")
+    result = run_pipeline(
+        _config(config_dir),
+        plan,
+        runner=runner,
+        resource_probes=(lambda: None, lambda _: None),
+    )
+
+    assert result.exit_code == 0 and result.status == "ok"
+    ends = [event for event in read_events(result.log_dir) if event["event"] == "stage.end"]
+    by_stage = {event["stage"]: event["counts"] for event in ends}
+    assert by_stage["crawl"]["planned"] == 0
+    assert by_stage["gapfill"]["gaps_processed"] == 0
+
+
 def test_timeout_terms_and_kills_with_honest_reason(config_dir: Path, tmp_path: Path):
     runner = FakeRunner(timeout_stage="crawl")
     plan = _plan(config_dir, chain="crawl", limit=5, log_dir=tmp_path / "timeout")
@@ -838,7 +914,13 @@ def test_keep_after_chain_true_plan_does_not_stop_server(config_dir: Path):
 
 def test_chain_teardown_stops_server_and_records_event(config_dir: Path, tmp_path: Path):
     marker = _write_stop_script(tmp_path)
-    runner = FakeRunner({"crawl": [("stdout", _summary("crawl", {"planned": 1}))]})
+    runner = FakeRunner(
+        {
+            "crawl": [("stdout", _summary("crawl", {"planned": 1}))],
+            "extract": [("stdout", _summary("extract", {"extracted": 1}))],
+            "score": [("stdout", _summary("score", {"written": 1}))],
+        }
+    )
     plan = _plan_with_server_script(
         config_dir, str(tmp_path / "serve_local.sh"), log_dir=tmp_path / "run"
     )
@@ -860,7 +942,13 @@ def test_chain_teardown_stops_server_and_records_event(config_dir: Path, tmp_pat
 def test_chain_teardown_failure_never_masks_run_result(config_dir: Path, tmp_path: Path):
     """A failing stop script is recorded but the run stays ok (best-effort)."""
     _write_stop_script(tmp_path, exit_code=7)
-    runner = FakeRunner({"crawl": [("stdout", _summary("crawl", {"planned": 1}))]})
+    runner = FakeRunner(
+        {
+            "crawl": [("stdout", _summary("crawl", {"planned": 1}))],
+            "extract": [("stdout", _summary("extract", {"extracted": 1}))],
+            "score": [("stdout", _summary("score", {"written": 1}))],
+        }
+    )
     plan = _plan_with_server_script(
         config_dir, str(tmp_path / "serve_local.sh"), log_dir=tmp_path / "run"
     )
@@ -876,7 +964,12 @@ def test_chain_teardown_failure_never_masks_run_result(config_dir: Path, tmp_pat
 def test_chain_teardown_skipped_when_not_server_managed(config_dir: Path, tmp_path: Path):
     """A chain with no server-managed stage never calls the stop script."""
     marker = _write_stop_script(tmp_path)
-    runner = FakeRunner({"crawl": [("stdout", _summary("crawl", {"planned": 1}))]})
+    runner = FakeRunner(
+        {
+            "crawl": [("stdout", _summary("crawl", {"planned": 1}))],
+            "score": [("stdout", _summary("score", {"written": 1}))],
+        }
+    )
     plan = _plan_with_server_script(
         config_dir, str(tmp_path / "serve_local.sh"), chain="crawl,score", log_dir=tmp_path / "run"
     )
@@ -1463,6 +1556,17 @@ def test_gates_real_work_catches_an_empty_programme_materialisation(
     passed = run_gates(config, ["programmes"], mode="real-work", events_path=materialised)
     assert passed.ok is True
     assert "programmes=2" in passed.results[0].detail
+
+
+def test_gates_real_work_allows_a_min_count_zero_stage_to_be_empty(
+    config_dir: Path, tmp_path: Path
+):
+    """gapfill min_count=0: an empty run is legitimate, not a failed gate."""
+    config = _config(config_dir)
+    empty = _recorded_stage_run(tmp_path, "gapfill", {"gaps_processed": 0}, name="empty-gapfill")
+    report = run_gates(config, ["gapfill"], mode="real-work", events_path=empty)
+    assert report.ok is True
+    assert "gaps_processed=0" in report.results[0].detail
 
 
 def test_resource_sampler_follows_stage_child_pid(config_dir: Path, tmp_path: Path):
