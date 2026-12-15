@@ -951,6 +951,8 @@ def test_cli_until_drained_repeats_while_pending(config_dir: Path, capsys, monke
     from fmd.orchestrate.pipeline import PendingWork
 
     monkeypatch.setattr("fmd.orchestrate.pipeline_config.resolve_config_dir", lambda _: config_dir)
+    # The drain loop is faked below; the shared dev DB's schema is not an input.
+    monkeypatch.setattr("fmd.cli.ensure_schema_current", lambda *a, **k: None)
     seen: list[str] = []
 
     def fake_run(config, plan, *, runner=None, tick=None, resource_probes=None):
@@ -986,6 +988,8 @@ def test_cli_max_cycles_with_pending_work_is_reported(config_dir: Path, capsys, 
     from fmd.orchestrate.pipeline import PendingWork
 
     monkeypatch.setattr("fmd.orchestrate.pipeline_config.resolve_config_dir", lambda _: config_dir)
+    # The drain loop is faked below; the shared dev DB's schema is not an input.
+    monkeypatch.setattr("fmd.cli.ensure_schema_current", lambda *a, **k: None)
     runs: list[Path] = []
 
     def fake_run(config, plan, *, runner=None, tick=None, resource_probes=None):
@@ -1037,6 +1041,8 @@ def test_cli_max_cycles_without_pending_work_stays_silent(config_dir: Path, caps
     from fmd.orchestrate.pipeline import PendingWork
 
     monkeypatch.setattr("fmd.orchestrate.pipeline_config.resolve_config_dir", lambda _: config_dir)
+    # The drain loop is faked below; the shared dev DB's schema is not an input.
+    monkeypatch.setattr("fmd.cli.ensure_schema_current", lambda *a, **k: None)
     runs: list[Path] = []
 
     def fake_run(config, plan, *, runner=None, tick=None, resource_probes=None):

@@ -265,6 +265,17 @@ human has reviewed them.
 | D23.3 | Pre-existing `acquisition_failed:*` parks are not auto-requeued by the migration | They were parked by the old permanent-park code and may be genuine host limits; un-parking them silently would replay known-bad work | Only the 4 producer-less `acquisition_deferred_large_scan` rows are requeued; a human can link the others and the retry ledger starts fresh |
 | D23.4 | Human review clears the ledger but is never overwritten | `review_link_entity`/`review_mark_not_applicable` delete the document's and its snapshots' retry rows; later machine failures re-park only when the budget is spent and `review_audit` has no document decision | The audit trail is the override authority, checked by `DocumentsRepo.has_human_review` |
 
+Follow-up (2026-12-15, cycle idempotency): the ledger is now honoured by every
+planning-pass candidate, not only the `--retry-abstained` set. A row in backoff
+is counted `skipped_backoff` and not read; an exhausted row is parked
+`needs_review` with its last reason (`parked_exhausted`); a non-terminal
+phase-B outcome (abstained, needs_review, awaiting text) records an attempt
+while `linked` / `not_applicable` settle it. Inventory ingest is idempotent per
+(document, extractor version, snapshot sha) through `document_ingests`
+(migration 0024): a re-run reports `skipped_already_ingested` instead of
+re-parsing the same payload, and a new snapshot or extractor version
+re-ingests.
+
 ## 12. Extract-phase VRAM: window-only conversion and per-slot context (2026-12-12)
 
 Implemented: after a phased CUDA window restarts the 26B server, the extraction of that

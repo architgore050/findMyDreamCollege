@@ -506,6 +506,25 @@ class RetryStateRecord(RowModel):
     updated_at: datetime | None = None
 
 
+class IngestMarkCreate(RowModel):
+    """One completed inventory ingest, keyed on (document, extractor).
+
+    ``extractor_version`` and ``snapshot_sha256`` are the invalidation key: a
+    new parser version or new snapshot bytes makes the marker stale, so the
+    document is ingested again. Written only after the whole document was
+    ingested (migration 0024).
+    """
+
+    document_id: int
+    extractor: str
+    extractor_version: str
+    snapshot_sha256: str
+
+
+class IngestMarkRecord(IngestMarkCreate):
+    ingested_at: datetime | None = None
+
+
 class ProgrammeCreate(RowModel):
     institution_id: int
     name: str
@@ -2398,6 +2417,44 @@ class DocumentsRepo:
         with self.db.connection() as conn:
             row = _get_retry(conn, subject_kind="document", subject_id=document_id, stage=stage)
         return RetryStateRecord.model_validate(row) if row else None
+
+    # ------------------------------------------------------------- ingest marks
+    def get_ingest_mark(self, document_id: int, *, extractor: str) -> IngestMarkRecord | None:
+        """The last completed ingest of this document by one extractor."""
+        with self.db.connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM document_ingests WHERE document_id = %s AND extractor = %s",
+                (document_id, extractor),
+            ).fetchone()
+        return IngestMarkRecord.model_validate(row) if row else None
+
+    def record_ingest_mark(self, mark: IngestMarkCreate) -> IngestMarkRecord:
+        """Remember one completed ingest (idempotent on document+extractor).
+
+        The marker is state, not evidence: a re-ingest of changed bytes or a new
+        extractor version replaces the stored sha/version instead of appending.
+        """
+        with self.db.connection() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO document_ingests
+                    (document_id, extractor, extractor_version, snapshot_sha256)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (document_id, extractor) DO UPDATE SET
+                    extractor_version = EXCLUDED.extractor_version,
+                    snapshot_sha256 = EXCLUDED.snapshot_sha256,
+                    ingested_at = now()
+                RETURNING *
+                """,
+                (
+                    int(mark.document_id),
+                    mark.extractor,
+                    mark.extractor_version,
+                    mark.snapshot_sha256,
+                ),
+            ).fetchone()
+        assert row is not None
+        return IngestMarkRecord.model_validate(row)
 
     def has_human_review(self, document_id: int) -> bool:
         """Whether a human ever decided this document (append-only audit).

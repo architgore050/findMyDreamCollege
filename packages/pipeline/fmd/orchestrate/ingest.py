@@ -6,9 +6,12 @@ forever. Here they are read once, turned into ``entities`` (institution, state,
 type, website) and a bounded, prioritised ``institution_domains`` work queue.
 
 The stage is idempotent: entities match on the ER-normalised name, aliases are
-inserted only when absent, and a domain that is already queued or planned is not
-reset by a re-ingest. Nothing here fetches: the payload bytes come from the
-snapshot store, so a re-run over the same evidence produces the same rows.
+inserted only when absent, a domain that is already queued or planned is not
+reset by a re-ingest, and a document whose latest snapshot was already ingested
+by the current extractor version is skipped entirely (``document_ingests``,
+``skipped_already_ingested``) instead of being re-parsed. Nothing here fetches:
+the payload bytes come from the snapshot store, so a re-run over the same
+evidence produces the same rows.
 """
 
 from __future__ import annotations
@@ -25,6 +28,7 @@ from fmd.db.repositories import (
     ClaimVerification,
     EntityCreate,
     ExtractionCreate,
+    IngestMarkCreate,
     InstitutionDomainSeed,
 )
 from fmd.discover.base import params_from_source
@@ -59,6 +63,15 @@ logger = logging.getLogger(__name__)
 DEFAULT_INVENTORY_LIMIT = 50
 #: Registry source whose adapter consumes the discovered domains.
 INSTITUTION_ADAPTER = "institution_site"
+#: Extractor identity of the deterministic inventory ingest (marker key).
+INVENTORY_EXTRACTOR = "fmd.ingest.inventory"
+#: Parser version of that ingest. Bump it when payload reading changes: every
+#: document is then ingested again (the marker stores the version).
+INVENTORY_EXTRACTOR_VERSION = "1.0.0"
+#: How many inventory rows one run may scan to find `limit` un-ingested ones.
+#: A re-run over already-ingested documents must not starve the rest of the
+#: queue behind the first `limit` rows.
+INVENTORY_SCAN_LIMIT = 5000
 #: Extraction tool/version for the deterministic NAAC-directory parse. It is
 #: the resume key: a re-ingest at the same version reuses the parse record.
 NAAC_DIRECTORY_TOOL = "fmd.ingest.naac_directory"
@@ -149,9 +162,10 @@ class InventoryStage:
             None,
         )
 
-    def _payload(self, document: Any) -> bytes | None:
+    def _payload(self, document: Any, snapshot: Any | None = None) -> bytes | None:
         """The latest snapshot's raw bytes (XLS/XLSX payloads are not UTF-8)."""
-        snapshot = self.snapshots.latest_for_document(document.id)
+        if snapshot is None:
+            snapshot = self.snapshots.latest_for_document(document.id)
         if snapshot is None:
             return None
         try:
@@ -163,8 +177,8 @@ class InventoryStage:
             return payload
         return str(payload).encode("utf-8")
 
-    def _text(self, document: Any) -> str | None:
-        payload = self._payload(document)
+    def _text(self, document: Any, snapshot: Any | None = None) -> str | None:
+        payload = self._payload(document, snapshot)
         return None if payload is None else payload.decode("utf-8", "replace")
 
     # --------------------------------------------------------------------- run
@@ -241,16 +255,29 @@ class InventoryStage:
         return list(self.registry.sources.sources)
 
     def run(self, *, summary: RunSummary, limit: int | None = None) -> list[str]:
-        """Ingest inventory documents; return the seed URLs selected to crawl."""
+        """Ingest inventory documents; return the seed URLs selected to crawl.
+
+        Already-ingested documents are skipped before any payload read: the
+        ``document_ingests`` marker proves the same snapshot bytes were fully
+        processed by the same extractor version. Only un-ingested documents
+        consume the ``limit`` budget, so a queue whose head is drained still
+        reaches the rest.
+        """
         if self.domains is None or self.entities is None:
             summary.bump("skipped")
             summary.metadata["ingest"] = {"reason": "no_inventory_repository"}
             return []
 
-        documents = self._inventory_documents(limit or DEFAULT_INVENTORY_LIMIT)
-        summary.bump("inventory_documents", len(documents))
+        budget = int(limit or DEFAULT_INVENTORY_LIMIT)
+        documents = self._inventory_documents(INVENTORY_SCAN_LIMIT)
+        summary.bump("inventory_documents_scanned", len(documents))
+        ingested = 0
         for document in documents:
-            self._ingest_document(document, summary=summary)
+            if ingested >= budget:
+                break
+            if self._ingest_document(document, summary=summary) != "already_ingested":
+                ingested += 1
+        summary.bump("inventory_documents", ingested)
 
         selected = self._select_targets(summary=summary)
         self.domains.mark(
@@ -261,31 +288,51 @@ class InventoryStage:
         summary.metadata["institution_domains"] = _safe_counts(self.domains)
         return [target.seed_url for target in selected]
 
-    def _ingest_document(self, document: Any, *, summary: RunSummary) -> None:
+    def _ingest_document(self, document: Any, *, summary: RunSummary) -> str:
+        """Ingest one inventory document; return ``ingested``/``already_ingested``/``skipped``.
+
+        ``already_ingested`` means the marker row holds this document's latest
+        snapshot sha and the current extractor version: the payload is not read
+        again. A new snapshot or a new extractor version re-ingests. ``skipped``
+        (no snapshot, unreadable bytes, rejected payload) writes no marker, so a
+        later run retries instead of remembering a failure as done.
+        """
         source = self._source(getattr(document, "source_id", None))
         source_id = getattr(document, "source_id", None)
         naac_config = NaacDirectoryConfig.from_source(source)
         if naac_config is not None and naac_config.matches(getattr(document, "url", "") or ""):
-            payload = self._payload(document)
-            if payload is None:
-                summary.bump("skipped")
-                summary.outcomes.append(
-                    {
-                        "document_id": getattr(document, "id", None),
-                        "url": getattr(document, "url", None),
-                        "outcome": "skipped",
-                        "reason": "no_snapshot",
-                    }
+            extractor = NAAC_DIRECTORY_TOOL
+            version = NAAC_DIRECTORY_TOOL_VERSION
+            snapshot = self.snapshots.latest_for_document(document.id)
+            if snapshot is None:
+                self._skip_document(document, summary=summary, reason="no_snapshot")
+                return "skipped"
+            if self._already_ingested(
+                document, extractor=extractor, version=version, snapshot=snapshot
+            ):
+                self._note_already_ingested(
+                    document, summary=summary, extractor=extractor, snapshot=snapshot
                 )
-                return
-            self._ingest_naac_directory(
+                return "already_ingested"
+            payload = self._payload(document, snapshot)
+            if payload is None:
+                self._skip_document(document, summary=summary, reason="no_snapshot")
+                return "skipped"
+            done = self._ingest_naac_directory(
                 document,
+                snapshot,
                 payload,
                 config=naac_config,
                 source_id=source_id,
                 summary=summary,
             )
-            return
+            return self._settle_document(
+                document,
+                snapshot,
+                extractor=extractor,
+                version=version,
+                done=done,
+            )
         college_config = college_list_config(
             params_from_source(source) if source is not None else {}
         )
@@ -293,32 +340,29 @@ class InventoryStage:
             field_map: InventoryFieldMap | None = InventoryFieldMap.from_source(source)
         except InventoryPayloadError as exc:
             if college_config is None:
-                summary.bump("skipped")
-                summary.outcomes.append(
-                    {
-                        "document_id": getattr(document, "id", None),
-                        "url": getattr(document, "url", None),
-                        "outcome": "skipped",
-                        "reason": str(exc),
-                    }
-                )
-                return
+                self._skip_document(document, summary=summary, reason=str(exc))
+                return "skipped"
             # Not a structured inventory: this source declares an HTML
             # affiliated-college list instead (health universities).
             field_map = None
 
-        text = self._text(document)
-        if text is None:
-            summary.bump("skipped")
-            summary.outcomes.append(
-                {
-                    "document_id": getattr(document, "id", None),
-                    "url": getattr(document, "url", None),
-                    "outcome": "skipped",
-                    "reason": "no_snapshot",
-                }
+        extractor = INVENTORY_EXTRACTOR
+        version = INVENTORY_EXTRACTOR_VERSION
+        snapshot = self.snapshots.latest_for_document(document.id)
+        if snapshot is None:
+            self._skip_document(document, summary=summary, reason="no_snapshot")
+            return "skipped"
+        if self._already_ingested(
+            document, extractor=extractor, version=version, snapshot=snapshot
+        ):
+            self._note_already_ingested(
+                document, summary=summary, extractor=extractor, snapshot=snapshot
             )
-            return
+            return "already_ingested"
+        text = self._text(document, snapshot)
+        if text is None:
+            self._skip_document(document, summary=summary, reason="no_snapshot")
+            return "skipped"
 
         if field_map is None:
             self._ingest_college_list(
@@ -328,7 +372,9 @@ class InventoryStage:
                 config=college_config or {},
                 summary=summary,
             )
-            return
+            return self._settle_document(
+                document, snapshot, extractor=extractor, version=version, done=True
+            )
 
         try:
             records, dropped = records_from_payload(text, field_map=field_map)
@@ -342,7 +388,7 @@ class InventoryStage:
                     "reason": str(exc),
                 }
             )
-            return
+            return "skipped"
 
         summary.bump("records", len(records))
         summary.bump("records_dropped", len(dropped))
@@ -369,6 +415,72 @@ class InventoryStage:
                 extraction=recognition_extraction,
             ):
                 summary.bump("recognition_claims")
+        return self._settle_document(
+            document, snapshot, extractor=extractor, version=version, done=True
+        )
+
+    def _skip_document(self, document: Any, *, summary: RunSummary, reason: str) -> None:
+        summary.bump("skipped")
+        summary.outcomes.append(
+            {
+                "document_id": getattr(document, "id", None),
+                "url": getattr(document, "url", None),
+                "outcome": "skipped",
+                "reason": reason,
+            }
+        )
+
+    def _already_ingested(
+        self,
+        document: Any,
+        *,
+        extractor: str,
+        version: str,
+        snapshot: Any,
+    ) -> bool:
+        """Does the marker prove these exact bytes were ingested by this parser?"""
+        mark = self.documents.get_ingest_mark(int(document.id), extractor=extractor)
+        if mark is None:
+            return False
+        return str(getattr(mark, "extractor_version", "")) == version and str(
+            getattr(mark, "snapshot_sha256", "")
+        ) == str(getattr(snapshot, "sha256", ""))
+
+    def _note_already_ingested(
+        self, document: Any, *, summary: RunSummary, extractor: str, snapshot: Any
+    ) -> None:
+        summary.bump("skipped_already_ingested")
+        summary.outcomes.append(
+            {
+                "document_id": getattr(document, "id", None),
+                "url": getattr(document, "url", None),
+                "outcome": "already_ingested",
+                "extractor": extractor,
+                "snapshot_sha256": getattr(snapshot, "sha256", None),
+            }
+        )
+
+    def _settle_document(
+        self,
+        document: Any,
+        snapshot: Any,
+        *,
+        extractor: str,
+        version: str,
+        done: bool,
+    ) -> str:
+        """Write the marker after a complete ingest; never after a failure."""
+        if not done:
+            return "skipped"
+        self.documents.record_ingest_mark(
+            IngestMarkCreate(
+                document_id=int(document.id),
+                extractor=extractor,
+                extractor_version=version,
+                snapshot_sha256=str(getattr(snapshot, "sha256", "")),
+            )
+        )
+        return "ingested"
 
     # --------------------------------------------------------- college lists
     def _ingest_college_list(
@@ -495,12 +607,13 @@ class InventoryStage:
     def _ingest_naac_directory(
         self,
         document: Any,
+        snapshot: Any,
         payload: bytes,
         *,
         config: NaacDirectoryConfig,
         source_id: str | None,
         summary: RunSummary,
-    ) -> None:
+    ) -> bool:
         """Turn directory rows into sourced claims, joined to exact entities.
 
         One extraction per parse records the whole sheet text and every
@@ -508,20 +621,9 @@ class InventoryStage:
         claim at all: misattributing a grade to a similarly named institution is
         worse than leaving it unknown. Re-ingest is idempotent (same
         entity/predicate/value is kept) and a changed value appends a new claim
-        that supersedes the old one.
+        that supersedes the old one. Returns whether the document is fully
+        ingested (a rejected payload or a missing claim repository is not).
         """
-        snapshot = self.snapshots.latest_for_document(document.id)
-        if snapshot is None:
-            summary.bump("skipped")
-            summary.outcomes.append(
-                {
-                    "document_id": getattr(document, "id", None),
-                    "url": getattr(document, "url", None),
-                    "outcome": "skipped",
-                    "reason": "no_snapshot",
-                }
-            )
-            return
         url = getattr(document, "url", None)
         try:
             parsed = parse_naac_directory(
@@ -537,14 +639,14 @@ class InventoryStage:
                     "reason": str(exc),
                 }
             )
-            return
+            return False
 
         text, rendered = render_records(parsed.records)
         summary.bump("naac_rows", len(rendered))
         summary.bump("naac_rows_dropped", len(parsed.dropped))
         if self.claims is None or self.extractions is None:
             summary.bump("naac_claims_skipped")
-            return
+            return False
 
         unaligned: list[dict[str, Any]] = []
         pending: list[tuple[Any, Any, Any]] = []  # (ClaimCreate, join, spec)
@@ -615,7 +717,7 @@ class InventoryStage:
         previous = self._naac_extraction(document.id)
         if not pending and previous is not None:
             summary.bump("naac_extraction_existing")
-            return
+            return True
         structure = {
             "source_id": source_id,
             "source_url": url,
@@ -679,6 +781,7 @@ class InventoryStage:
         summary.bump("naac_claims", len(pending))
         if superseded:
             summary.bump("naac_claims_superseded", superseded)
+        return True
 
     def _upsert_entity(self, record: Any, *, source_id: str | None) -> tuple[Any | None, bool]:
         normalised = record.normalised_name

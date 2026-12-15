@@ -26,6 +26,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -127,6 +128,30 @@ def is_exhausted(record: Any | None) -> bool:
     return maximum > 0 and attempts >= maximum
 
 
+#: The three verdicts :func:`retry_gate` can return.
+RETRY_DUE = "due"
+RETRY_BACKOFF = "backoff"
+RETRY_EXHAUSTED = "exhausted"
+
+
+def retry_gate(record: Any | None, *, now: datetime | None = None) -> str:
+    """One queued subject's retry verdict: ``due``, ``backoff`` or ``exhausted``.
+
+    A missing row is ``due``: no failure was recorded, which is never a silent
+    success. ``backoff`` means the scheduled attempt has not elapsed yet;
+    ``exhausted`` means the bounded budget is spent and the caller must park the
+    subject instead of reading it again.
+    """
+    if record is None:
+        return RETRY_DUE
+    if is_exhausted(record):
+        return RETRY_EXHAUSTED
+    next_retry_at = getattr(record, "next_retry_at", None)
+    if next_retry_at is not None and next_retry_at > (now or datetime.now(UTC)):
+        return RETRY_BACKOFF
+    return RETRY_DUE
+
+
 def park_document(documents: Any, document: Any, *, reason: str) -> bool:
     """Move a document to the honest human queue unless a human already decided.
 
@@ -189,6 +214,9 @@ def record_and_maybe_park(
 
 
 __all__ = [
+    "RETRY_BACKOFF",
+    "RETRY_DUE",
+    "RETRY_EXHAUSTED",
     "RetryConfigError",
     "RetryPolicy",
     "clear_failure",
@@ -196,4 +224,5 @@ __all__ = [
     "park_document",
     "record_and_maybe_park",
     "record_failure",
+    "retry_gate",
 ]

@@ -471,11 +471,11 @@ def test_second_run_makes_no_changes(tmp_path, registry) -> None:
     stage.run(summary=second)
 
     assert first.counts["planned"] == 2
-    # The waiting document is re-decided (it is still deferred) but nothing is
-    # written: the decision equals the stored row.
+    # The waiting document's first attempt is scheduled with backoff, so the
+    # second run honours the ledger instead of re-reading the same bytes.
     assert second.counts["plan.candidates"] == 1
-    assert second.counts["awaiting_text"] == 1
-    assert second.counts["unchanged"] == 1
+    assert second.counts["plan.skipped_backoff"] == 1
+    assert second.counts.get("awaiting_text", 0) == 0
     assert documents.set_plan_calls == writes_after_first
     assert harness.documents.get(waiting.id).plan_reason == "defer_for_text"
 
@@ -790,3 +790,97 @@ def test_retry_abstained_is_scheduled_and_bounded(tmp_path, registry) -> None:
     assert third.counts.get("plan.candidates", 0) == 0
     retry = documents.get_retry(document.id, stage="plan")
     assert retry is not None and retry.attempts == 2
+
+
+# ------------------------------------------------- retry ledger honoured by plan
+
+
+def test_plan_skips_a_document_in_backoff_even_with_retry_abstained(tmp_path, registry) -> None:
+    """A scheduled attempt is not due: the pass must not read the bytes again."""
+    harness = Harness(tmp_path, registry)
+    document = _document(
+        harness,
+        "https://college.ac.in/files/deferred.pdf",
+        plan_state="planned",
+        plan_reason="defer_for_text",
+    )
+    _seed_snapshot(harness, document, _PLACEMENT_TEXT.encode(), "text/plain")
+    documents = PassDocuments()
+    documents.rows = harness.documents.rows
+    documents.record_retry(
+        document.id,
+        stage="plan",
+        reason="defer_for_text",
+        max_attempts=5,
+        backoff_s=3600,
+        max_backoff_s=3600,
+    )
+
+    summary = _summary()
+    _pass(harness, registry, documents=documents).run(summary=summary, retry_abstained=10)
+
+    assert summary.counts["plan.skipped_backoff"] == 1
+    assert summary.counts.get("planned", 0) == 0
+    stored = harness.documents.get(document.id)
+    assert stored.plan_state == "planned"
+    assert stored.plan_reason == "defer_for_text"
+
+
+def test_plan_parks_a_document_at_the_retry_bound(tmp_path, registry) -> None:
+    """An exhausted retry row is the human queue's, never re-read forever."""
+    harness = Harness(tmp_path, registry)
+    document = _document(
+        harness,
+        "https://college.ac.in/files/stuck.pdf",
+        plan_state="planned",
+        plan_reason="defer_for_text",
+    )
+    _seed_snapshot(harness, document, _PLACEMENT_TEXT.encode(), "text/plain")
+    documents = PassDocuments()
+    documents.rows = harness.documents.rows
+    for reason in ("entity_unresolved", "entity_ambiguous"):
+        documents.record_retry(
+            document.id,
+            stage="plan",
+            reason=reason,
+            max_attempts=2,
+            backoff_s=0,
+            max_backoff_s=0,
+        )
+
+    summary = _summary()
+    _pass(harness, registry, documents=documents).run(summary=summary)
+
+    assert summary.counts["plan.parked_exhausted"] == 1
+    assert summary.counts.get("planned", 0) == 0
+    stored = harness.documents.get(document.id)
+    assert stored.plan_state == "needs_review"
+    assert stored.plan_reason == "entity_ambiguous"  # the last reason
+
+
+def test_awaiting_text_records_a_retry_row(tmp_path, registry) -> None:
+    """A phase-B deferral is an attempt: backoff now, park at the bound."""
+    harness = Harness(tmp_path, registry)
+    document = _document(
+        harness,
+        "https://college.ac.in/files/no-snapshot.pdf",
+        plan_state="planned",
+        plan_reason="defer_for_text",
+    )
+    policy = RetryPolicy(max_attempts=2, backoff_s=3600, max_backoff_s=3600)
+    documents = PassDocuments()
+    documents.rows = harness.documents.rows
+    planner_pass = _pass(harness, registry, documents=documents, retry_policy=policy)
+
+    first = _summary()
+    planner_pass.run(summary=first)
+    retry = documents.get_retry(document.id, stage="plan")
+    assert retry is not None and retry.attempts == 1
+    assert retry.last_reason == "defer_for_text"
+    assert harness.documents.get(document.id).plan_state == "planned"
+
+    # Second run: the backoff is honoured instead of re-reading the document.
+    second = _summary()
+    planner_pass.run(summary=second)
+    assert second.counts["plan.skipped_backoff"] == 1
+    assert documents.get_retry(document.id, stage="plan").attempts == 1

@@ -193,7 +193,7 @@ class FakeRegistry:
         return next((s for s in self.sources.sources if s.id == source_id), None)
 
 
-def _seed_document(documents, snapshots, store_objects, *, url: str, source_id: str) -> None:
+def _seed_document(documents, snapshots, store_objects, *, url: str, source_id: str):
     document = documents.upsert(
         DocumentUpsert(url=url, domain="ugc.example.gov.in", source_id=source_id, role="inventory")
     )
@@ -201,6 +201,7 @@ def _seed_document(documents, snapshots, store_objects, *, url: str, source_id: 
     digest = __import__("hashlib").sha256(payload).hexdigest()
     store_objects[digest] = payload
     snapshots.create(SnapshotCreate(document_id=document.id, sha256=digest, bytes_path="objects/x"))
+    return document
 
 
 def _stage(objects, documents, snapshots, entities, aliases, domains, source) -> InventoryStage:
@@ -339,11 +340,78 @@ def test_ingest_is_idempotent_and_emits_bounded_domains() -> None:
     second = RunSummary(run_id="run-2", stage="ingest", started_at=utcnow())
     stage.run(summary=second)
 
-    assert second.counts.get("entities_created", 0) == 0
-    assert second.counts["entities_matched"] == 3
+    # The marker proves this exact snapshot was fully ingested: the second run
+    # reads nothing, matches nothing and writes nothing.
+    assert second.counts["skipped_already_ingested"] == 1
+    assert second.counts["inventory_documents"] == 0
+    assert second.counts.get("records", 0) == 0
+    assert second.counts.get("entities_matched", 0) == 0
     assert len(entities.rows) == 3
     assert len(aliases.rows) == alias_count  # no duplicate aliases written
     assert len(domains.rows) == 2
+
+
+def test_ingest_reingests_when_the_snapshot_changes() -> None:
+    """A new snapshot sha invalidates the marker: changed bytes are read again."""
+    documents = MemoryDocuments()
+    entities = MemoryEntities()
+    snapshots = MemorySnapshots(documents=documents)
+    aliases = MemoryAliases()
+    domains = MemoryDomains()
+    objects: dict[str, bytes] = {}
+    source = FakeSource()
+    document = _seed_document(
+        documents,
+        snapshots,
+        objects,
+        url="https://www.ugc.gov.in/universitydetails/Getuniversity_details?unitypeID=1",
+        source_id=source.id,
+    )
+    stage = _stage(objects, documents, snapshots, entities, aliases, domains, source)
+    stage.run(summary=RunSummary(run_id="run-1", stage="ingest", started_at=utcnow()))
+
+    # Same records, different bytes: whitespace is enough to change the sha.
+    changed = (UGC_PAYLOAD + "\n").encode("utf-8")
+    digest = hashlib.sha256(changed).hexdigest()
+    objects[digest] = changed
+    snapshots.create(SnapshotCreate(document_id=document.id, sha256=digest, bytes_path="objects/y"))
+
+    second = RunSummary(run_id="run-2", stage="ingest", started_at=utcnow())
+    stage.run(summary=second)
+
+    assert second.counts.get("skipped_already_ingested", 0) == 0
+    assert second.counts["inventory_documents"] == 1
+    assert second.counts["entities_matched"] == 3
+    mark = documents.get_ingest_mark(document.id, extractor="fmd.ingest.inventory")
+    assert mark is not None and mark.snapshot_sha256 == digest
+
+
+def test_ingest_reingests_when_the_extractor_version_changes(monkeypatch) -> None:
+    """A new parser version invalidates the marker even for the same bytes."""
+    documents = MemoryDocuments()
+    entities = MemoryEntities()
+    snapshots = MemorySnapshots(documents=documents)
+    aliases = MemoryAliases()
+    domains = MemoryDomains()
+    objects: dict[str, bytes] = {}
+    source = FakeSource()
+    _seed_document(
+        documents,
+        snapshots,
+        objects,
+        url="https://www.ugc.gov.in/universitydetails/Getuniversity_details?unitypeID=1",
+        source_id=source.id,
+    )
+    stage = _stage(objects, documents, snapshots, entities, aliases, domains, source)
+    stage.run(summary=RunSummary(run_id="run-1", stage="ingest", started_at=utcnow()))
+
+    monkeypatch.setattr("fmd.orchestrate.ingest.INVENTORY_EXTRACTOR_VERSION", "2.0.0")
+    second = RunSummary(run_id="run-2", stage="ingest", started_at=utcnow())
+    stage.run(summary=second)
+
+    assert second.counts.get("skipped_already_ingested", 0) == 0
+    assert second.counts["inventory_documents"] == 1
+    assert second.counts["entities_matched"] == 3
 
 
 def test_ingest_skips_a_source_without_a_field_map() -> None:
@@ -481,8 +549,9 @@ def test_ingest_college_list_creates_entities_and_dedupes_domains() -> None:
     second = RunSummary(run_id="run-2", stage="ingest", started_at=utcnow())
     stage.run(summary=second)
 
+    assert second.counts["skipped_already_ingested"] == 1
     assert second.counts.get("entities_created", 0) == 0
-    assert second.counts["entities_matched"] == 3
+    assert second.counts.get("entities_matched", 0) == 0
     assert len(entities.rows) == 3
     assert len(aliases.rows) == alias_count
     assert len(domains.rows) == 1

@@ -7,6 +7,7 @@ record/clear/park behaviour against the in-memory repositories.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
@@ -17,10 +18,14 @@ from fmd.db.repositories import DocumentUpsert, SnapshotCreate
 from fmd.orchestrate.extract import Extractor, _chunk_retry_reason
 from fmd.orchestrate.ledger import RunSummary, utcnow
 from fmd.orchestrate.retry import (
+    RETRY_BACKOFF,
+    RETRY_DUE,
+    RETRY_EXHAUSTED,
     RetryConfigError,
     RetryPolicy,
     is_exhausted,
     park_document,
+    retry_gate,
 )
 
 
@@ -67,6 +72,33 @@ def test_is_exhausted_is_a_bound_not_a_clamp() -> None:
     row = SimpleNamespace(attempts=3, max_attempts=2)
     assert is_exhausted(row) is True
     assert is_exhausted(SimpleNamespace(attempts=1, max_attempts=2)) is False
+
+
+def test_retry_gate_is_a_three_way_verdict() -> None:
+    """No row = due; a future row = backoff; a spent row = exhausted."""
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    assert retry_gate(None, now=now) == RETRY_DUE
+    assert (
+        retry_gate(
+            SimpleNamespace(attempts=1, max_attempts=2, next_retry_at=now - timedelta(seconds=1)),
+            now=now,
+        )
+        == RETRY_DUE
+    )
+    assert (
+        retry_gate(
+            SimpleNamespace(attempts=1, max_attempts=2, next_retry_at=now + timedelta(hours=1)),
+            now=now,
+        )
+        == RETRY_BACKOFF
+    )
+    assert (
+        retry_gate(
+            SimpleNamespace(attempts=2, max_attempts=2, next_retry_at=now + timedelta(hours=1)),
+            now=now,
+        )
+        == RETRY_EXHAUSTED
+    )
 
 
 # ------------------------------------------------------------- chunk reason

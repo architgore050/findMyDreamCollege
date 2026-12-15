@@ -98,6 +98,7 @@ def test_0004_adds_roles_and_the_institution_domain_queue(schema_database, tmp_p
         "0021_gapfill_pipeline_stage",
         "0022_gapfill_request_attempts",
         "0023_crawl_enumeration",
+        "0024_document_ingests",
     ]
     assert run_migrations(schema_database) == []
 
@@ -212,15 +213,19 @@ def test_ingest_is_idempotent_and_list_extractable_is_evidence_only(db, registry
         "beta-health.example.ac.in",
     }
 
-    # A re-ingest matches by normalised name and never duplicates rows/aliases.
+    # A re-run is a no-op: the marker proves this snapshot was fully ingested,
+    # so nothing is re-parsed and no row/alias is duplicated.
     alias_count = len(AliasesRepo(db).list_for_entity(alpha.id))
     second = RunSummary(run_id="ingest-2", stage="ingest", started_at=utcnow())
     stage.run(summary=second)
-    assert second.counts.get("entities_created", 0) == 0
-    assert second.counts["entities_matched"] == 3
+    assert second.counts["skipped_already_ingested"] == 1
+    assert second.counts["inventory_documents"] == 0
+    assert second.counts.get("entities_matched", 0) == 0
     assert entities.find_normalised("institution", "alpha medical sciences").id == alpha.id
     assert len(AliasesRepo(db).list_for_entity(alpha.id)) == alias_count
     assert domains.counts_by_state() == {"queued": 2}
+    mark = documents.get_ingest_mark(inventory.id, extractor="fmd.ingest.inventory")
+    assert mark is not None and mark.snapshot_sha256 == digest
 
     # Extraction never sees inventory/navigation; only evidence is extractable.
     assert snapshots.list_extractable(None, limit=50) == []
@@ -353,13 +358,13 @@ def test_ugc_status_is_a_sourced_claim_and_aishe_is_the_join_key(db, registry, t
     assert gamma_text[gamma_claim.char_start : gamma_claim.char_end] == gamma_claim.quote
     assert gamma_text.rfind("Gamma Paramedical University", 0, gamma_claim.char_start) != -1
 
-    # Re-ingest is idempotent: no duplicate claims or extractions.
+    # Re-ingest is a no-op: the marker proves this snapshot was ingested.
     snapshot_id = snapshots.latest_for_document(inventory.id).id
     extraction_count = len(extractions.list_for_snapshot(snapshot_id))
     second = RunSummary(run_id="recognition-2", stage="ingest", started_at=utcnow())
     stage.run(summary=second)
+    assert second.counts["skipped_already_ingested"] == 1
     assert second.counts.get("recognition_claims", 0) == 0
-    assert second.counts["recognition_claims_existing"] == 3
     alpha_claims = claims.list_for_entity(
         alpha.id, predicate="accreditation.institution_recognition_status"
     )
@@ -433,6 +438,7 @@ def test_health_college_list_feeds_entities_and_institution_domains(db, registry
 
     second = RunSummary(run_id="college-2", stage="ingest", started_at=utcnow())
     stage.run(summary=second)
+    assert second.counts["skipped_already_ingested"] == 1
     assert second.counts.get("entities_created", 0) == 0
-    assert second.counts["entities_matched"] == 3
+    assert second.counts.get("entities_matched", 0) == 0
     assert domains.counts_by_state() == {"queued": 2}

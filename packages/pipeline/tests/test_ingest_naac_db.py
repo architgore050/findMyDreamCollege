@@ -181,14 +181,14 @@ def test_directory_rows_become_sourced_claims_with_exact_entity_joins(
         }
     ]
 
-    # Idempotent re-ingest: same entity/predicate/value is kept, no new
-    # extraction, no duplicate claims.
+    # Idempotent re-ingest: the marker skips the same bytes, no new extraction,
+    # no duplicate claims.
     snapshot_id = snapshots.latest_for_document(document.id).id
     extraction_count = len(extractions.list_for_snapshot(snapshot_id))
     second = _summary("naac-directory-2")
     stage.run(summary=second)
+    assert second.counts["skipped_already_ingested"] == 1
     assert second.counts.get("naac_claims", 0) == 0
-    assert second.counts["naac_claims_existing"] == 9
     assert len(extractions.list_for_snapshot(snapshot_id)) == extraction_count
     assert len(claims.list_for_entity(gamma.id, predicate="accreditation.naac_grade")) == 1
 

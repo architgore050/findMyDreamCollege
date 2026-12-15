@@ -23,6 +23,8 @@ from fmd.db.repositories import (
     ExtractionCreate,
     ExtractionRecord,
     FrontierRecord,
+    IngestMarkCreate,
+    IngestMarkRecord,
     ProgrammeFilter,
     ProgrammeRecord,
     RetryStateRecord,
@@ -165,6 +167,8 @@ class MemoryDocuments:
         self.rows: dict[str, DocumentRecord] = {}
         self._next = 1
         self.retries: dict[tuple[str, int, str], RetryStateRecord] = {}
+        #: Ingest markers keyed on (document id, extractor), like document_ingests.
+        self.ingest_marks: dict[tuple[int, str], IngestMarkRecord] = {}
         #: Documents a human ever reviewed (the real repo reads review_audit).
         self.human_reviews: set[int] = set()
         #: Snapshot rows for duplicate-identity lookups (the real repo joins
@@ -197,6 +201,14 @@ class MemoryDocuments:
 
     def get_retry(self, document_id: int, *, stage: str) -> RetryStateRecord | None:
         return self.retries.get(("document", document_id, stage))
+
+    def get_ingest_mark(self, document_id: int, *, extractor: str) -> IngestMarkRecord | None:
+        return self.ingest_marks.get((document_id, extractor))
+
+    def record_ingest_mark(self, mark: IngestMarkCreate) -> IngestMarkRecord:
+        record = IngestMarkRecord(**mark.model_dump(), ingested_at=datetime.now(UTC))
+        self.ingest_marks[(mark.document_id, mark.extractor)] = record
+        return record
 
     def has_human_review(self, document_id: int) -> bool:
         return document_id in self.human_reviews

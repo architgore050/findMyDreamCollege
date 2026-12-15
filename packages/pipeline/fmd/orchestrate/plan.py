@@ -48,11 +48,14 @@ from collections.abc import Callable, Iterable
 from typing import Any
 
 from fmd.orchestrate.retry import (
+    RETRY_BACKOFF,
+    RETRY_EXHAUSTED,
     RetryPolicy,
     clear_failure,
     is_exhausted,
     park_document,
     record_failure,
+    retry_gate,
 )
 from fmd.plan import DocumentPlan, duplicate_alias_for, persist_plan
 from fmd.plan.gates import ProgrammeEvidence
@@ -82,6 +85,10 @@ PHASE_B_ACQUIRE_FAILED = "phase_b_acquire_failed"
 
 #: Retry reason for a converted document no plan could be made extractable for.
 PHASE_B_UNRESOLVED = "phase_b_unresolved"
+
+#: Park reason when an exhausted retry row carries no last reason (a row
+#: written by an older schema). Never a silent skip: the document is parked.
+RETRY_EXHAUSTED_REASON = "retry_exhausted"
 
 #: Bound on per-document evidence kept in the run metadata: enough to act on,
 #: never the whole corpus (the DB rows carry the durable decision).
@@ -797,6 +804,13 @@ class PlanningPass:
       (readable text, entity universe) can change between runs. Human-review
       decisions stay untouched.
 
+    Every candidate (default queue, ``--force`` and ``--retry-abstained`` alike)
+    honours the ``retry_state`` ledger: a row whose backoff has not elapsed is
+    counted ``skipped_backoff`` and never read, and an exhausted row is parked
+    ``needs_review`` with its last reason (``parked_exhausted``) instead of being
+    retried forever. A non-terminal outcome (abstained, needs_review, awaiting
+    text) records an attempt; ``linked`` / ``not_applicable`` settle the row.
+
     Counters land in the run summary and, through the ledger, in
     ``pipeline_runs``. ``pipeline_runs.stage`` is a closed set without a
     ``plan`` value (migrations are out of scope), so the row is recorded under
@@ -1045,6 +1059,8 @@ class PlanningPass:
             "awaiting_text": 0,
             "acquisition_failed": 0,
             "skipped_current": 0,
+            "skipped_backoff": 0,
+            "parked_exhausted": 0,
             "unchanged": 0,
             "reasons": {},
         }
@@ -1072,18 +1088,42 @@ class PlanningPass:
                 summary.bump("plan.skipped_current")
                 continue
 
+            # The retry ledger is the durable attempt counter, honoured here for
+            # every candidate mode (default queue, --force and --retry-abstained):
+            # a row in backoff is not read again, an exhausted row is parked.
+            retry_record = self._retry_record(document)
+            verdict = retry_gate(retry_record)
+            if verdict == RETRY_EXHAUSTED:
+                reason = getattr(retry_record, "last_reason", None) or RETRY_EXHAUSTED_REASON
+                if dry_run or park_document(self.documents, document, reason=reason):
+                    metrics["parked_exhausted"] += 1
+                    summary.bump("plan.parked_exhausted")
+                    summary.bump(f"plan.parked_exhausted.{reason}")
+                continue
+            if verdict == RETRY_BACKOFF:
+                metrics["skipped_backoff"] += 1
+                summary.bump("plan.skipped_backoff")
+                continue
+
             plan, marker = self._decide(document)
             if plan is None and marker is None:
                 # Same per-document isolation as the extract-time stage: one
                 # unreadable snapshot is counted and warned, never a failed run.
                 # It is also scheduled (bounded) instead of retried every run.
                 if not dry_run:
-                    record_failure(
+                    retry_record = record_failure(
                         self.documents,
                         subject_id=int(document.id),
                         stage="plan",
                         reason=PLAN_ACQUIRE_FAILED,
                         policy=self.retry_policy,
+                    )
+                    self._park_if_exhausted(
+                        document,
+                        retry_record,
+                        reason=PLAN_ACQUIRE_FAILED,
+                        metrics=metrics,
+                        summary=summary,
                     )
                 metrics["acquisition_failed"] += 1
                 summary.bump("acquisition_failed")
@@ -1120,19 +1160,33 @@ class PlanningPass:
                 metrics["reasons"][reason] = metrics["reasons"].get(reason, 0) + 1
                 summary.bump(f"plan.reason.{reason}")
             if not dry_run:
-                # An abstention is scheduled with backoff for the next
-                # --retry-abstained run; every decision (linked, needs_review,
-                # awaiting text, not_applicable) settles the ledger.
-                if state == "abstained":
-                    record_failure(
+                # Only a terminal good decision settles the ledger: linked and
+                # not_applicable. Every other outcome (abstained, needs_review,
+                # awaiting text) is an attempt: it gets a backoff row so the
+                # next run does not re-read the same bytes, and the bounded row
+                # parks the document instead of looping forever.
+                if state in ("linked", "not_applicable"):
+                    clear_failure(self.documents, subject_id=int(document.id), stage="plan")
+                else:
+                    attempt_reason = (
+                        reason
+                        or (getattr(plan, "defer_reason", None) if plan is not None else DEFER_CODE)
+                        or state
+                    )
+                    retry_record = record_failure(
                         self.documents,
                         subject_id=int(document.id),
                         stage="plan",
-                        reason=reason or "abstained",
+                        reason=attempt_reason,
                         policy=self.retry_policy,
                     )
-                else:
-                    clear_failure(self.documents, subject_id=int(document.id), stage="plan")
+                    self._park_if_exhausted(
+                        document,
+                        retry_record,
+                        reason=attempt_reason,
+                        metrics=metrics,
+                        summary=summary,
+                    )
             if outcome == "unchanged":
                 metrics["unchanged"] += 1
                 summary.bump("unchanged")
@@ -1143,6 +1197,38 @@ class PlanningPass:
         summary.metadata["retry_abstained"] = retry
         summary.metadata["reasons"] = dict(sorted(metrics["reasons"].items()))
         return metrics
+
+    # ------------------------------------------------------------ retry ledger
+    def _retry_record(self, document: Any) -> Any | None:
+        """The document's planning retry row (``retry_state``), if any."""
+        reader = getattr(self.documents, "get_retry", None)
+        if not callable(reader):
+            return None
+        return reader(int(document.id), stage="plan")
+
+    def _stored(self, document: Any) -> Any:
+        """The row as stored now (a candidate is a snapshot from before the write)."""
+        getter = getattr(self.documents, "get", None)
+        if not callable(getter):
+            return document
+        return getter(int(document.id)) or document
+
+    def _park_if_exhausted(
+        self,
+        document: Any,
+        record: Any | None,
+        *,
+        reason: str,
+        metrics: dict[str, Any],
+        summary: Any,
+    ) -> None:
+        """Park the document once its bounded retry budget is spent."""
+        if record is None or not is_exhausted(record):
+            return
+        if park_document(self.documents, self._stored(document), reason=reason):
+            metrics["parked_exhausted"] += 1
+            summary.bump("plan.parked_exhausted")
+            summary.bump(f"plan.parked_exhausted.{reason}")
 
 
 def build_planning_pass(
