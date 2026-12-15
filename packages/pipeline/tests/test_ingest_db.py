@@ -39,6 +39,12 @@ MIGRATIONS = REPO_ROOT / "db" / "migrations"
 UGC_PAYLOAD = (
     Path(__file__).parent / "fixtures" / "ingest" / "ugc_university_details.json"
 ).read_text(encoding="utf-8")
+ESCAPED_UGC_PAYLOAD = (
+    Path(__file__).parent / "fixtures" / "ingest" / "ugc_university_details_escaped.json"
+).read_text(encoding="utf-8")
+NABH_PAYLOAD = (Path(__file__).parent / "fixtures" / "ingest" / "nabh_hospitals.json").read_text(
+    encoding="utf-8"
+)
 
 
 @pytest.fixture
@@ -442,3 +448,116 @@ def test_health_college_list_feeds_entities_and_institution_domains(db, registry
     assert second.counts.get("entities_created", 0) == 0
     assert second.counts.get("entities_matched", 0) == 0
     assert domains.counts_by_state() == {"queued": 2}
+
+
+def test_ugc_status_spans_resolve_on_the_escaped_payload(db, registry, tmp_path) -> None:
+    """The raw payload escapes `&` and pads names; every claim still resolves."""
+    seed_database(db, registry)
+    documents = DocumentsRepo(db)
+    snapshots = SnapshotsRepo(db)
+    store = SnapshotStore(tmp_path / "snapshots")
+    payload = ESCAPED_UGC_PAYLOAD.encode("utf-8")
+    digest = store.put(payload)
+    document = documents.upsert(
+        DocumentUpsert(
+            url="https://www.ugc.gov.in/universitydetails/Getuniversity_details?unitypeID=0",
+            domain="ugc.gov.in",
+            source_id="ugc_university_list",
+            role="inventory",
+        )
+    )
+    snapshots.create(
+        SnapshotCreate(
+            document_id=document.id,
+            sha256=digest,
+            bytes_path=str(store.path_for(digest)),
+        )
+    )
+    entities = EntitiesRepo(db)
+    claims = ClaimsRepo(db)
+    extractions = ExtractionsRepo(db)
+    stage = InventoryStage(
+        documents=documents,
+        snapshots=snapshots,
+        store=store,
+        entities=entities,
+        aliases=AliasesRepo(db),
+        domains=InstitutionDomainsRepo(db),
+        sources=[registry.sources.by_id("ugc_university_list")],
+        registry=registry,
+        extractions=extractions,
+        claims=claims,
+    )
+    summary = RunSummary(run_id="escaped-1", stage="ingest", started_at=utcnow())
+    stage.run(summary=summary)
+
+    assert summary.counts["recognition_claims"] == 3
+    assert summary.counts.get("recognition_unaligned", 0) == 0
+    alpha = entities.find_normalised("institution", "delta allied health sciences")
+    assert alpha is not None
+    claim = claims.list_for_entity(
+        alpha.id, predicate="accreditation.institution_recognition_status"
+    )[0]
+    extraction = extractions.get(claim.extraction_id)
+    assert extraction.text[claim.char_start : claim.char_end] == claim.quote
+    # The quote is the raw fragment (escaped ampersand), not a re-serialisation
+    # that would no longer resolve in the stored text.
+    assert "\\u0026" in claim.quote
+
+
+def test_nabh_hospital_directory_feeds_entities_without_guessed_domains(
+    db, registry, tmp_path
+) -> None:
+    """A JSON directory maps the columns it publishes; no website, no seed."""
+    seed_database(db, registry)
+    documents = DocumentsRepo(db)
+    snapshots = SnapshotsRepo(db)
+    store = SnapshotStore(tmp_path / "snapshots")
+    payload = NABH_PAYLOAD.encode("utf-8")
+    digest = store.put(payload)
+    document = documents.upsert(
+        DocumentUpsert(
+            url="https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=1",
+            domain="nabh.co",
+            source_id="nabh_hospitals",
+            role="inventory",
+        )
+    )
+    snapshots.create(
+        SnapshotCreate(
+            document_id=document.id,
+            sha256=digest,
+            bytes_path=str(store.path_for(digest)),
+        )
+    )
+    entities = EntitiesRepo(db)
+    domains = InstitutionDomainsRepo(db)
+    stage = InventoryStage(
+        documents=documents,
+        snapshots=snapshots,
+        store=store,
+        entities=entities,
+        aliases=AliasesRepo(db),
+        domains=domains,
+        sources=[registry.sources.by_id("nabh_hospitals")],
+        registry=registry,
+    )
+
+    first = RunSummary(run_id="nabh-1", stage="ingest", started_at=utcnow())
+    stage.run(summary=first)
+
+    assert first.counts["records"] == 3
+    assert first.counts["entities_created"] == 3
+    assert first.counts.get("domains_discovered", 0) == 0
+    assert entities.find_normalised("institution", "sgk hospital research centre") is not None
+    # The directory publishes no website: nothing may be queued for crawl.
+    assert domains.counts_by_state() == {}
+    metrics = first.metadata["ingest"]["sources"]["nabh_hospitals"]
+    assert metrics["parsed"] == 3
+    assert metrics["unaligned"] == 0
+    assert metrics["skipped"] == 0
+
+    second = RunSummary(run_id="nabh-2", stage="ingest", started_at=utcnow())
+    stage.run(summary=second)
+    assert second.counts["skipped_already_ingested"] == 1
+    assert second.counts.get("entities_created", 0) == 0
