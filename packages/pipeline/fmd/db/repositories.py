@@ -2547,7 +2547,10 @@ class InstitutionDomainsRepo:
                     entity_id = COALESCE(EXCLUDED.entity_id, institution_domains.entity_id),
                     discovered_by = COALESCE(EXCLUDED.discovered_by,
                                              institution_domains.discovered_by),
-                    priority = EXCLUDED.priority,
+                    -- A re-ingest knows less than the last targeting pass (it sees
+                    -- type/website only, never entity names or programmes), so it
+                    -- may raise a priority but never lower one.
+                    priority = GREATEST(institution_domains.priority, EXCLUDED.priority),
                     reason = COALESCE(EXCLUDED.reason, institution_domains.reason),
                     last_seen = now()
                 RETURNING *
@@ -2569,7 +2572,7 @@ class InstitutionDomainsRepo:
 
     def list_candidates(
         self,
-        limit: int = 500,
+        limit: int | None = 500,
         *,
         recrawl_after_days: float | None = None,
         caps_version: str | None = None,
@@ -2581,13 +2584,17 @@ class InstitutionDomainsRepo:
         under a different ``caps_version`` (the per-domain page/document caps
         changed, so the old crawl no longer answers the current question).
         Without it the historical one-shot behaviour is unchanged.
+        ``limit=None`` returns the whole backlog: the caller ranks every row
+        (name-aware targeting) and applies its own cap afterwards, so a fixed
+        window ordered by the older stored priority cannot hide a domain.
         """
+        bounded = "" if limit is None else " LIMIT %s"
         if recrawl_after_days is None:
             with self.db.connection() as conn:
                 rows = conn.execute(
                     "SELECT * FROM institution_domains WHERE state IN ('pending', 'queued') "
-                    "ORDER BY priority DESC, domain LIMIT %s",
-                    (limit,),
+                    "ORDER BY priority DESC, domain" + bounded,
+                    () if limit is None else (limit,),
                 ).fetchall()
             return [_institution_domain(row) for row in rows]
         with self.db.connection() as conn:
@@ -2599,9 +2606,13 @@ class InstitutionDomainsRepo:
                         last_crawled_at IS NULL
                         OR last_crawled_at < now() - (%s * interval '1 day')
                         OR caps_version IS DISTINCT FROM %s))
-                ORDER BY priority DESC, domain LIMIT %s
-                """,
-                (float(recrawl_after_days), caps_version, limit),
+                ORDER BY priority DESC, domain"""
+                + bounded,
+                (
+                    (float(recrawl_after_days), caps_version)
+                    if limit is None
+                    else (float(recrawl_after_days), caps_version, limit)
+                ),
             ).fetchall()
         return [_institution_domain(row) for row in rows]
 

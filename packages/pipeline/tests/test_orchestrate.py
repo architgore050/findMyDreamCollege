@@ -156,6 +156,13 @@ class FakeInstitutionDomains:
         row.priority = getattr(seed, "priority", 0)
         return row
 
+    def set_priority(self, domain: str, priority: int, *, reason: str | None = None) -> None:
+        for row in self.rows:
+            if row.domain == domain:
+                row.priority = max(getattr(row, "priority", 0), priority)
+                row.reason = reason
+                return
+
     def counts_by_state(self) -> dict[str, int]:
         counts: dict[str, int] = {}
         for row in self.rows:

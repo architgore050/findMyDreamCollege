@@ -98,6 +98,8 @@ class FakeDomain:
 class MemoryDomains:
     def __init__(self) -> None:
         self.rows: dict[str, FakeDomain] = {}
+        #: (domain, priority, reason) for every persisted targeting score.
+        self.priorities: list[tuple[str, int, str | None]] = []
 
     def upsert(self, seed) -> FakeDomain:
         existing = self.rows.get(seed.domain)
@@ -110,6 +112,12 @@ class MemoryDomains:
             )
             self.rows[seed.domain] = existing
         return existing
+
+    def set_priority(self, domain: str, priority: int, *, reason: str | None = None) -> None:
+        row = self.rows.get(domain)
+        if row is not None:
+            row.priority = max(row.priority, priority)
+        self.priorities.append((domain, priority, reason))
 
     def list_candidates(
         self,
@@ -774,6 +782,101 @@ def test_targeting_weights_health_institution_names() -> None:
     assert score.reasons == (r"name:(?i)\b(medical|health)\b+30",)
     # A name that does not match earns nothing.
     assert priority_for(names=["Alpha University"], weights=weights).priority == 0
+
+
+def test_targeting_reads_health_vocabulary_from_the_domain_label() -> None:
+    """The domain itself is name evidence: no host is hardcoded anywhere."""
+    weights = TargetWeights.from_params(
+        {
+            "targeting": {
+                "max_domains_per_run": 2,
+                "name_weights": {r"(?i)\b(medical|health)\b": 30},
+            }
+        }
+    )
+    rows = [
+        _Target("alpha.ac.in", names=("Alpha University",)),
+        _Target("medical.example.ac.in", names=("Example University",)),
+    ]
+
+    chosen = select_targets(rows, weights=weights)
+
+    assert [row.domain for row in chosen] == [
+        "medical.example.ac.in",
+        "alpha.ac.in",
+    ]
+
+
+def test_targeting_order_is_deterministic_on_equal_priority() -> None:
+    weights = TargetWeights.from_params({"targeting": {"max_domains_per_run": 3}})
+    rows = [
+        _Target("zeta.ac.in"),
+        _Target("alpha.ac.in"),
+        _Target("beta.ac.in"),
+    ]
+
+    first = select_targets(rows, weights=weights)
+    second = select_targets(list(reversed(rows)), weights=weights)
+
+    assert [row.domain for row in first] == ["alpha.ac.in", "beta.ac.in", "zeta.ac.in"]
+    assert [row.domain for row in first] == [row.domain for row in second]
+
+
+def test_targeting_persists_the_ranked_priority_the_queue_orders_on() -> None:
+    """Admission orders on the stored column, so the ranked score is persisted."""
+    entities = MemoryEntities()
+    generic = entities.create(EntityCreate(kind="institution", canonical_name="Alpha University"))
+    health = entities.create(
+        EntityCreate(kind="institution", canonical_name="Beta Medical College")
+    )
+    documents = MemoryDocuments()
+    snapshots = MemorySnapshots(documents=documents)
+    domains = MemoryDomains()
+    for entity, domain in ((generic, "alpha.ac.in"), (health, "beta.ac.in")):
+        domains.upsert(
+            type(
+                "Seed",
+                (),
+                {
+                    "domain": domain,
+                    "seed_url": f"https://{domain}/",
+                    "entity_id": entity.id,
+                    "priority": 0,
+                },
+            )()
+        )
+    source = TargetSource()
+    source.params = {
+        **source.params,
+        "targeting": {
+            **source.params["targeting"],
+            "max_domains_per_run": 2,
+            "name_weights": {r"(?i)\b(medical|health)\b": 30},
+        },
+    }
+    stage = InventoryStage(
+        documents=documents,
+        snapshots=snapshots,
+        store=FakeStore({}),
+        entities=entities,
+        aliases=MemoryAliases(),
+        domains=domains,
+        sources=[source],
+        registry=FakeRegistry([source]),
+    )
+    summary = RunSummary(run_id="run-rank", stage="ingest", started_at=utcnow())
+
+    targets = stage._select_targets(summary=summary)
+
+    assert [target.domain for target in targets] == ["beta.ac.in", "alpha.ac.in"]
+    assert domains.rows["beta.ac.in"].priority == 45  # known website 15 + name 30
+    assert domains.rows["alpha.ac.in"].priority == 15
+    assert [domain for domain, _priority, _reason in domains.priorities] == [
+        "beta.ac.in",
+        "alpha.ac.in",
+    ]
+    assert summary.counts["domains_queued.band.name"] == 1
+    assert summary.counts["domains_queued.band.generic"] == 1
 
 
 def test_targeting_prefers_institutions_that_run_a_programme() -> None:

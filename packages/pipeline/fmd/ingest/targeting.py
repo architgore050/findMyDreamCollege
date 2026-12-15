@@ -105,6 +105,47 @@ class TargetScore:
     reasons: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class RankedTarget:
+    """One scored candidate: the priority the queue must order by, plus why.
+
+    ``priority`` is the effective admission priority (the greater of the stored
+    row priority and the freshly computed score), so a caller that persists it
+    makes ``institution_domains.priority`` - the column ``promote`` and
+    ``list_for_cycle`` order on - agree with this ranking instead of reverting
+    to the older, coarser stored value.
+    """
+
+    priority: int
+    domain: str
+    candidate: Any
+    reasons: tuple[str, ...] = ()
+
+
+def priority_band(reasons: Iterable[str] | str) -> str:
+    """Coarse label for a target's reasons (metrics only; never ordering).
+
+    ``programme`` outranks ``name`` outranks ``typed`` outranks ``generic``:
+    a domain that demonstrably runs the programme is the strongest signal,
+    a health-sciences name is next, a mere institution-type bonus is weak.
+    The labels are derived from the reason strings ``priority_for`` emits, so
+    a new registry weight automatically lands in its prefix's band.
+    """
+    if isinstance(reasons, str):
+        chunks = reasons.split(";")
+        values = tuple(part.strip() for chunk in chunks for part in chunk.split(","))
+    else:
+        values = tuple(str(reason).strip() for reason in reasons)
+    values = tuple(value for value in values if value)
+    if any(value.startswith("programme") for value in values):
+        return "programme"
+    if any(value.startswith("name:") for value in values):
+        return "name"
+    if any(value.startswith("type:") for value in values):
+        return "typed"
+    return "generic"
+
+
 def priority_for(
     *,
     institution_type: str | None = None,
@@ -143,6 +184,51 @@ def priority_for(
     return TargetScore(priority=score, reasons=tuple(reasons))
 
 
+def rank_targets(
+    candidates: Iterable[Any],
+    *,
+    weights: TargetWeights | None = None,
+    naac_domains: Iterable[str] = (),
+) -> list[RankedTarget]:
+    """Every candidate scored and ordered: priority desc, then domain asc.
+
+    Deterministic by construction: equal priorities are broken by the domain
+    string, so two runs over the same rows take the same decision.
+    """
+    weights = weights or TargetWeights()
+    naac = {value.casefold() for value in naac_domains if value}
+    seen: set[str] = set()
+    scored: list[RankedTarget] = []
+    for candidate in candidates:
+        domain = str(getattr(candidate, "domain", "") or "").strip().lower()
+        if not domain or domain in seen:
+            continue
+        seen.add(domain)
+        existing = _int(getattr(candidate, "priority", 0), 0)
+        # The domain itself is name evidence: a health-sciences host label
+        # ("medical", "paramedical", "nursing") matches the same registry
+        # patterns as a canonical name, with no host hardcoded.
+        names = (*tuple(getattr(candidate, "names", ()) or ()), domain)
+        computed = priority_for(
+            institution_type=getattr(candidate, "institution_type", None),
+            has_website=bool(getattr(candidate, "seed_url", None)),
+            naac_available=domain in naac,
+            has_programme=bool(getattr(candidate, "has_programme", False)),
+            names=names,
+            weights=weights,
+        )
+        scored.append(
+            RankedTarget(
+                priority=max(existing, computed.priority),
+                domain=domain,
+                candidate=candidate,
+                reasons=computed.reasons,
+            )
+        )
+    scored.sort(key=lambda item: (-item.priority, item.domain))
+    return scored
+
+
 def select_targets(
     candidates: Iterable[Any],
     *,
@@ -158,27 +244,19 @@ def select_targets(
     runs over the same data take the same decision.
     """
     weights = weights or TargetWeights()
-    naac = {value.casefold() for value in naac_domains if value}
     cap = weights.max_domains_per_run if limit is None else max(0, limit)
-    seen: set[str] = set()
-    scored: list[tuple[int, str, Any]] = []
-    for candidate in candidates:
-        domain = str(getattr(candidate, "domain", "") or "").strip().lower()
-        if not domain or domain in seen:
-            continue
-        seen.add(domain)
-        existing = _int(getattr(candidate, "priority", 0), 0)
-        computed = priority_for(
-            institution_type=getattr(candidate, "institution_type", None),
-            has_website=bool(getattr(candidate, "seed_url", None)),
-            naac_available=domain in naac,
-            has_programme=bool(getattr(candidate, "has_programme", False)),
-            names=getattr(candidate, "names", ()) or (),
-            weights=weights,
-        )
-        scored.append((max(existing, computed.priority), domain, candidate))
-    scored.sort(key=lambda item: (-item[0], item[1]))
-    return [candidate for _priority, _domain, candidate in scored[:cap]]
+    return [
+        entry.candidate
+        for entry in rank_targets(candidates, weights=weights, naac_domains=naac_domains)[:cap]
+    ]
 
 
-__all__ = ["TargetScore", "TargetWeights", "priority_for", "select_targets"]
+__all__ = [
+    "RankedTarget",
+    "TargetScore",
+    "TargetWeights",
+    "priority_band",
+    "priority_for",
+    "rank_targets",
+    "select_targets",
+]

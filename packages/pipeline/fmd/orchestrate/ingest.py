@@ -56,7 +56,12 @@ from fmd.ingest.naac_directory import (
     resolve_row_entity,
 )
 from fmd.ingest.programmes import ProgrammeMapping
-from fmd.ingest.targeting import TargetWeights, priority_for, select_targets
+from fmd.ingest.targeting import (
+    TargetWeights,
+    priority_band,
+    priority_for,
+    rank_targets,
+)
 from fmd.orchestrate.ledger import RunSummary
 
 logger = logging.getLogger(__name__)
@@ -1075,11 +1080,15 @@ class InventoryStage:
     def _select_targets(self, *, summary: RunSummary) -> list[_Target]:
         weights = self._weights()
         recrawl_after_days, caps_version = self._recrawl_policy()
+        # No limit: the whole backlog is ranked. A fixed window ordered by the
+        # *stored* priority would cut off exactly the health-sciences domains
+        # this ranking exists to lift (they sit low in the old type-only order),
+        # so they must be in the scored set before the cap is applied.
         if recrawl_after_days is None:
-            candidates = self.domains.list_candidates(limit=1000)
+            candidates = self.domains.list_candidates(limit=None)
         else:
             candidates = self.domains.list_candidates(
-                limit=1000,
+                limit=None,
                 recrawl_after_days=recrawl_after_days,
                 caps_version=caps_version,
             )
@@ -1119,7 +1128,22 @@ class InventoryStage:
                     names=tuple(names),
                 )
             )
-        return select_targets(targets, weights=weights, naac_domains=naac)
+        ranked = rank_targets(targets, weights=weights, naac_domains=naac)
+        selected = ranked[: weights.max_domains_per_run]
+        # Persist the effective priority: admission (promote/list_for_cycle)
+        # orders on the stored column, so a score computed only in memory would
+        # be discarded the moment the batch is marked queued and the queue would
+        # fall back to the old type-only (effectively alphabetical) order.
+        for entry in selected:
+            stored = int(getattr(entry.candidate, "priority", 0) or 0)
+            if entry.priority > stored:
+                self.domains.set_priority(
+                    entry.domain,
+                    entry.priority,
+                    reason=";".join(entry.reasons) or None,
+                )
+            summary.bump(f"domains_queued.band.{priority_band(entry.reasons)}")
+        return [entry.candidate for entry in selected]
 
     def _alias_names_by_entity(self) -> dict[int, list[str]]:
         """Alias text grouped by entity, for registry-declared name weights."""

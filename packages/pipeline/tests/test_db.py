@@ -1232,6 +1232,10 @@ def test_institution_domains_are_requeued_on_cadence_and_on_a_cap_change(pg_data
     assert [row.domain for row in due] == [domain]
     assert due[0].caps_version == "v1"
     assert due[0].last_crawled_at is not None
+    # The unbounded form returns the same due row (whole backlog ranked).
+    assert [
+        row.domain for row in repo.list_candidates(None, recrawl_after_days=90, caps_version="v2")
+    ] == [domain]
 
     # The cadence alone re-queues it once the last crawl is old enough.
     with pg_database.connection() as conn:
@@ -1243,6 +1247,28 @@ def test_institution_domains_are_requeued_on_cadence_and_on_a_cap_change(pg_data
     assert [
         row.domain for row in repo.list_candidates(10, recrawl_after_days=90, caps_version="v1")
     ] == [domain]
+
+
+def test_institution_domain_priority_only_rises_and_ranks_the_backlog(pg_database) -> None:
+    """A name-aware targeting score is persisted and orders admission."""
+    repo = InstitutionDomainsRepo(pg_database)
+    suffix = _suffix()
+    generic = f"generic-{suffix}.ac.in"
+    health = f"health-{suffix}.ac.in"
+    for domain in (generic, health):
+        repo.upsert(
+            InstitutionDomainSeed(domain=domain, seed_url=f"https://{domain}/", priority=15)
+        )
+
+    # A re-ingest knows only type/website and must not lower the targeting score.
+    repo.upsert(InstitutionDomainSeed(domain=health, seed_url=f"https://{health}/", priority=5))
+    repo.set_priority(health, 85, reason="name:health+30")
+
+    rows = repo.list_candidates(None)  # no limit: the whole backlog is ranked
+    assert [row.domain for row in rows if row.domain in {generic, health}] == [health, generic]
+    assert next(row for row in rows if row.domain == health).reason == "name:health+30"
+    # Leave the shared test schema's queue as found: this test only ordered rows.
+    repo.mark([generic, health], "planned", reason="test_cleanup")
 
 
 def test_institution_domains_promote_in_batches_and_admit_in_rotation(pg_database) -> None:

@@ -338,6 +338,23 @@ DEFAULT_EVIDENCE_TYPES: dict[str, dict[str, Any]] = {
             r"(?i)(list of (?:programmes?|courses?))",
         ],
     },
+    # MLT / paramedical programme pages: the department, admission and course
+    # pages that carry the programme (and its seat matrix). Matching here both
+    # classifies such a link as navigable (its anchor often has no generic
+    # navigation signal) and lifts it to the front of the BFS queue. The
+    # vocabulary is generic health-education vocabulary - never an institution
+    # name - and a deployment can extend it from the registry.
+    "mlt_programme": {
+        "filename": [
+            r"(?i)(?:^|[/_.-])(?:b?d?mlt|b?d?mls)(?:$|[/_.-])",
+            r"(?i)(medical[-_ ]?lab|laborator(?:y|ies)[-_ ]?tech)",
+            r"(?i)(paramed|allied[-_ ]?health)",
+        ],
+        "anchor": [
+            r"(?i)(medical laboratory|lab(?:oratory)? technology|paramedical|allied health)",
+            r"(?i)\b(?:b?d?mlt|b?d?mls)\b",
+        ],
+    },
     # The AISHE code is the institution's national identifier. A page or PDF
     # that prints it is institution-level evidence, not a programme document.
     "aishe_code": {
@@ -361,6 +378,9 @@ DEFAULT_EVIDENCE_TYPE_WEIGHTS: dict[str, int] = {
     "placement_records": 45,
     "curriculum": 30,
     "programme_page": 35,
+    # A programme-bearing MLT/paramedical link outranks the institution-level
+    # report mirrors: it is the page the shortlist actually comes from.
+    "mlt_programme": 50,
     # Primary accreditation evidence outranks the annual-report mirrors.
     "naac_certificate": 55,
     "naac_directory": 55,
@@ -516,6 +536,25 @@ class InstitutionSiteAdapter(BaseAdapter):
         """
         try:
             percent = float(self.param("pdf_first_reserve_percent", 0) or 0)
+        except (TypeError, ValueError):
+            percent = 0.0
+        percent = min(max(percent, 0.0), 100.0)
+        if not max_documents or percent <= 0:
+            return 0
+        return min(max_documents, math.ceil(max_documents * percent / 100.0))
+
+    def _programme_reserve_size(self, max_documents: int) -> int:
+        """Reserved slots for programme-shaped URLs (``programme_reserve_percent``).
+
+        A programme/page URL is one the shared registry URL priority scores above
+        neutral (``mlt``, ``medical-lab``, ``paramedical``, ``admission``,
+        ``course``, ``department``, ...). These are the pages the shortlist comes
+        from, yet a domain's cap is routinely consumed by generic administrative
+        PDFs before the BFS reaches them. The reserve is a floor for them, not a
+        wall: the rest of the cap stays open to every other document.
+        """
+        try:
+            percent = float(self.param("programme_reserve_percent", 0) or 0)
         except (TypeError, ValueError):
             percent = 0.0
         percent = min(max(percent, 0.0), 100.0)
@@ -943,7 +982,7 @@ class InstitutionSiteAdapter(BaseAdapter):
     def _apply_pdf_first_reserve(
         self, refs: list[DocumentRef], max_documents: int
     ) -> list[DocumentRef]:
-        """Trim to the document cap, reserving a share for candidate evidence.
+        """Trim to the document cap, reserving shares for candidate evidence.
 
         ``pdf_first_reserve_percent`` of ``max_documents_per_domain`` may only be
         filled by evidence-typed documents (a link whose seat/fee/prospectus/
@@ -957,11 +996,23 @@ class InstitutionSiteAdapter(BaseAdapter):
         with institution-level reports still keeps at least N placement /
         curriculum documents: those slots are taken from the reserve before
         the normal order fills the cap.
+
+        ``programme_reserve_percent`` adds a second floor, for URLs the shared
+        registry URL priority scores high (MLT/paramedical/admission/course
+        paths). It is taken out of the cap *before* ordinary documents, so a
+        queue of generic administrative PDFs cannot consume the slots that a
+        later-discovered programme page needs. Non-programme documents keep
+        the remainder: priority reorders, it never starves.
         """
+        if not max_documents:
+            return refs
         reserve = self._reserve_size(max_documents)
-        if reserve <= 0:
+        programme_reserve = min(
+            self._programme_reserve_size(max_documents), max(0, max_documents - reserve)
+        )
+        if reserve <= 0 and programme_reserve <= 0:
             return refs[:max_documents]
-        other_cap = max(0, max_documents - reserve)
+        other_cap = max(0, max_documents - reserve - programme_reserve)
         guaranteed: set[str] = set()
         slot_budget = min(reserve, max_documents)
         for name, minimum in self._evidence_min_slots().items():
@@ -975,11 +1026,22 @@ class InstitutionSiteAdapter(BaseAdapter):
                     guaranteed.add(ref.url)
                     picked += 1
         kept: list[str] = list(guaranteed)
+        # Programme floor: high registry URL priority first, before the generic
+        # evidence fill, so the reserve is not re-taken by SSR/AQAR mirrors.
+        programme_kept = 0
+        for ref in refs:
+            if programme_kept >= programme_reserve or len(kept) >= max_documents:
+                break
+            if ref.url in guaranteed:
+                continue
+            if url_priority(ref.url) > 0:
+                kept.append(ref.url)
+                programme_kept += 1
         others_admitted = 0
         for ref in refs:
             if len(kept) >= max_documents:
                 break
-            if ref.url in guaranteed:
+            if ref.url in kept:
                 continue
             if ref.metadata.get("evidence_types"):
                 kept.append(ref.url)

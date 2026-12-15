@@ -35,6 +35,7 @@ from fmd.db.repositories import (
 )
 from fmd.fetch.ladder import FetchLadder
 from fmd.frontier.queue import Frontier
+from fmd.ingest.targeting import priority_band
 from fmd.net.policy import NetworkUnavailable
 from fmd.orchestrate.acquire import AcquisitionStage
 from fmd.orchestrate.adapters import build_adapter
@@ -528,9 +529,21 @@ class Orchestrator:
             logger.warning("could not read queued institution domains: %s", exc)
             return {}
         if summary is not None:
+            bands: dict[str, int] = {}
+            for row in rows:
+                band = priority_band(getattr(row, "reason", None) or "")
+                bands[band] = bands.get(band, 0) + 1
+                summary.bump(f"institution_domains.admitted.band.{band}")
             summary.metadata.setdefault("institution_queue", {}).update(
                 {"batch": batch, "promoted": len(promoted), "admitted": len(rows)}
             )
+            if bands:
+                summary.metadata["institution_queue"]["bands"] = bands
+                logger.info(
+                    "admitted %d institution domain(s) by priority band: %s",
+                    len(rows),
+                    " ".join(f"{band}={count}" for band, count in sorted(bands.items())),
+                )
         return {source_id: list(rows) for source_id in source_ids} if rows else {}
 
     def _entity_hints(self, selected: Iterable[Any]) -> dict[str, int]:
