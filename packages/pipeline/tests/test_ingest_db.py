@@ -7,6 +7,7 @@ so the test never mutates another run's data.
 from __future__ import annotations
 
 import hashlib
+import json
 import shutil
 import uuid
 from pathlib import Path
@@ -24,11 +25,16 @@ from fmd.db import (
 )
 from fmd.db.repositories import (
     AliasesRepo,
+    ClaimCreate,
     ClaimsRepo,
+    ClaimVerification,
     EntitiesRepo,
+    EntityCreate,
+    ExtractionCreate,
     ExtractionsRepo,
     InstitutionDomainsRepo,
 )
+from fmd.ingest.inventory import JsonRowIndex
 from fmd.orchestrate.ingest import InventoryStage
 from fmd.orchestrate.ledger import RunSummary, utcnow
 from fmd.seed import seed_database
@@ -44,6 +50,76 @@ ESCAPED_UGC_PAYLOAD = (
 ).read_text(encoding="utf-8")
 NABH_PAYLOAD = (Path(__file__).parent / "fixtures" / "ingest" / "nabh_hospitals.json").read_text(
     encoding="utf-8"
+)
+
+#: The UGC inventory repeats an institution with different recognition
+#: statuses. Delta: 2(f) + 2(f) & 12B. Epsilon: 2(f) + Section-III +
+#: Section-III & 12B. Zeta: one name in two states (an ER merge to review).
+RECOGNITION_DUPLICATES_PAYLOAD = json.dumps(
+    {
+        "m": "Data filled.",
+        "c": "success",
+        "List": [
+            {
+                "ID": 1,
+                "uni_name": "Delta Institute of Technology",
+                "state": "Delhi",
+                "status": "2(f)",
+                "uni_type": "State",
+                "url": "https://delta.example.ac.in",
+                "AIshe_code": "U-1001",
+            },
+            {
+                "ID": 2,
+                "uni_name": "Delta Institute of Technology",
+                "state": "Delhi",
+                "status": "2(f) & 12B",
+                "uni_type": "State",
+                "url": "https://delta.example.ac.in",
+                "AIshe_code": "U-1001",
+            },
+            {
+                "ID": 3,
+                "uni_name": "Epsilon Institute of Technology",
+                "state": "Kerala",
+                "status": "2(f)",
+                "uni_type": "Deemed",
+                "url": "https://epsilon.example.ac.in",
+            },
+            {
+                "ID": 4,
+                "uni_name": "Epsilon Institute of Technology",
+                "state": "Kerala",
+                "status": "Section-III",
+                "uni_type": "Deemed",
+                "url": "https://epsilon.example.ac.in",
+            },
+            {
+                "ID": 5,
+                "uni_name": "Epsilon Institute of Technology",
+                "state": "Kerala",
+                "status": "Section-III & 12B",
+                "uni_type": "Deemed",
+                "url": "https://epsilon.example.ac.in",
+            },
+            {
+                "ID": 6,
+                "uni_name": "Zeta Institute",
+                "state": "Assam",
+                "status": "2(f)",
+                "uni_type": "State",
+                "url": "https://zeta.example.ac.in",
+            },
+            {
+                "ID": 7,
+                "uni_name": "Zeta Institute",
+                "state": "Bihar",
+                "status": "2(f) & 12B",
+                "uni_type": "State",
+                "url": "https://zeta.example.ac.in",
+            },
+        ],
+    }
 )
 
 
@@ -376,6 +452,247 @@ def test_ugc_status_is_a_sourced_claim_and_aishe_is_the_join_key(db, registry, t
     )
     assert len(alpha_claims) == 1
     assert len(extractions.list_for_snapshot(snapshot_id)) == extraction_count
+
+
+def test_duplicate_recognition_rows_reconcile_to_one_current_claim(db, registry, tmp_path) -> None:
+    """Duplicate UGC rows: strongest status current, the rest superseded.
+
+    Append-only: a superseded row keeps its extraction span and stays
+    resolvable to URL + fetched_at + sha256. Rows that disagree on the
+    institution's state are an ER merge, so they go to review instead.
+    """
+    seed_database(db, registry)
+    documents = DocumentsRepo(db)
+    snapshots = SnapshotsRepo(db)
+    store = SnapshotStore(tmp_path / "snapshots")
+    payload = RECOGNITION_DUPLICATES_PAYLOAD.encode("utf-8")
+    digest = store.put(payload)
+    inventory = documents.upsert(
+        DocumentUpsert(
+            url="https://www.ugc.gov.in/universitydetails/Getuniversity_details?unitypeID=0",
+            domain="ugc.gov.in",
+            source_id="ugc_university_list",
+            role="inventory",
+        )
+    )
+    snapshots.create(
+        SnapshotCreate(
+            document_id=inventory.id,
+            sha256=digest,
+            bytes_path=str(store.path_for(digest)),
+        )
+    )
+
+    entities = EntitiesRepo(db)
+    claims = ClaimsRepo(db)
+    extractions = ExtractionsRepo(db)
+    stage = InventoryStage(
+        documents=documents,
+        snapshots=snapshots,
+        store=store,
+        entities=entities,
+        aliases=AliasesRepo(db),
+        domains=InstitutionDomainsRepo(db),
+        sources=[registry.sources.by_id("ugc_university_list")],
+        registry=registry,
+        extractions=extractions,
+        claims=claims,
+    )
+    summary = RunSummary(run_id="recognition-dup-1", stage="ingest", started_at=utcnow())
+    stage.run(summary=summary)
+
+    assert summary.counts["recognition_claims"] == 7
+    assert summary.counts["recognition_claims_reconciled"] == 2
+    assert summary.counts["recognition_claims_superseded"] == 3
+    assert summary.counts["recognition_claims_needs_review"] == 2
+
+    predicate = "accreditation.institution_recognition_status"
+
+    # Delta: 2(f) & 12B wins over 2(f); the loser keeps its span and provenance.
+    delta = entities.find_normalised("institution", "delta technology")
+    assert delta is not None
+    delta_current = claims.list_for_entity(delta.id, predicate=predicate)
+    assert [claim.value for claim in delta_current] == ["2(f) & 12B"]
+    delta_all = {
+        claim.value: claim
+        for claim in claims.list_for_entity(delta.id, predicate=predicate, include_superseded=True)
+    }
+    assert set(delta_all) == {"2(f)", "2(f) & 12B"}
+    loser = delta_all["2(f)"]
+    assert loser.superseded_by == delta_all["2(f) & 12B"].id
+    loser_text = extractions.get(loser.extraction_id).text
+    assert loser_text[loser.char_start : loser.char_end] == loser.quote
+    provenance = claims.evidence_with_provenance(loser.id)
+    assert provenance is not None
+    assert provenance.url.endswith("unitypeID=0")
+    assert provenance.sha256 == digest
+    assert provenance.fetched_at is not None
+
+    # Epsilon: Section-III & 12B > Section-III > 2(f).
+    epsilon = entities.find_normalised("institution", "epsilon technology")
+    assert epsilon is not None
+    epsilon_current = claims.list_for_entity(epsilon.id, predicate=predicate)
+    assert [claim.value for claim in epsilon_current] == ["Section-III & 12B"]
+    epsilon_all = claims.list_for_entity(epsilon.id, predicate=predicate, include_superseded=True)
+    assert len(epsilon_all) == 3
+    winner_id = epsilon_current[0].id
+    retired = [claim for claim in epsilon_all if claim.id != winner_id]
+    assert {claim.superseded_by for claim in retired} == {winner_id}
+    for claim in retired:
+        text = extractions.get(claim.extraction_id).text
+        assert text[claim.char_start : claim.char_end] == claim.quote
+
+    # Zeta: same name, two states -> nothing is picked, both rows queue.
+    zeta = entities.find_normalised("institution", "zeta")
+    assert zeta is not None
+    zeta_current = claims.list_for_entity(zeta.id, predicate=predicate)
+    assert len(zeta_current) == 2
+    for claim in zeta_current:
+        assert claim.superseded_by is None
+        assert claim.verification_status == "unverified"
+        assert claim.verified_by == "recognition_reconcile"
+        marker = claim.verification_notes["recognition_reconcile"]
+        assert marker["decision"] == "needs_review"
+        assert marker["reason"] == "state_conflict"
+        assert marker["previous"]["verification_status"] == "supported"
+
+    # Idempotent re-run: the marker skips the document and the reconcile pass
+    # has nothing left to change.
+    second = RunSummary(run_id="recognition-dup-2", stage="ingest", started_at=utcnow())
+    stage.run(summary=second)
+    assert second.counts["skipped_already_ingested"] == 1
+    for key in (
+        "recognition_claims",
+        "recognition_claims_reconciled",
+        "recognition_claims_superseded",
+        "recognition_claims_needs_review",
+    ):
+        assert second.counts.get(key, 0) == 0
+    assert len(claims.list_for_entity(zeta.id, predicate=predicate)) == 2
+
+
+def test_legacy_recognition_rows_recover_identity_from_their_span(db, registry, tmp_path) -> None:
+    """Rows written before the qualifier carried the row identity still review.
+
+    The inventory JSON is the provenance: the row name/state are read back from
+    the exact claim span, so two claims that disagree on state are routed to a
+    human instead of being merged by status ranking.
+    """
+    seed_database(db, registry)
+    documents = DocumentsRepo(db)
+    snapshots = SnapshotsRepo(db)
+    store = SnapshotStore(tmp_path / "snapshots")
+    payload = json.dumps(
+        {
+            "m": "Data filled.",
+            "c": "success",
+            "List": [
+                {
+                    "ID": 1,
+                    "uni_name": "Zeta Institute",
+                    "state": "Assam",
+                    "status": "2(f)",
+                    "url": "https://zeta.example.ac.in",
+                },
+                {
+                    "ID": 2,
+                    "uni_name": "Zeta Institute",
+                    "state": "Bihar",
+                    "status": "2(f) & 12B",
+                    "url": "https://zeta.example.ac.in",
+                },
+            ],
+        }
+    )
+    digest = store.put(payload.encode("utf-8"))
+    inventory = documents.upsert(
+        DocumentUpsert(
+            url="https://www.ugc.gov.in/universitydetails/Getuniversity_details?unitypeID=0",
+            domain="ugc.gov.in",
+            source_id="ugc_university_list",
+            role="inventory",
+        )
+    )
+    snapshot = snapshots.create(
+        SnapshotCreate(
+            document_id=inventory.id,
+            sha256=digest,
+            bytes_path=str(store.path_for(digest)),
+        )
+    )
+    entities = EntitiesRepo(db)
+    entity = entities.create(
+        EntityCreate(
+            kind="institution",
+            canonical_name="Zeta Institute",
+            normalised_name="zeta institute",
+            state="Assam",
+        )
+    )
+    extractions = ExtractionsRepo(db)
+    extraction = extractions.create(
+        ExtractionCreate(
+            snapshot_id=snapshot.id,
+            tool="fmd.ingest.inventory",
+            tool_version="1.0.0",
+            text=payload,
+        )
+    )
+    index = JsonRowIndex.build(payload)
+    claims = ClaimsRepo(db)
+    predicate = "accreditation.institution_recognition_status"
+    for status in ("2(f)", "2(f) & 12B"):
+        quote, start, end = index.row_member_span(
+            name_field="uni_name",
+            name="Zeta Institute",
+            value_field="status",
+            value=status,
+        )
+        claim = claims.create(
+            ClaimCreate(
+                extraction_id=extraction.id,
+                entity_id=entity.id,
+                predicate=predicate,
+                value=status,
+                unit="text",
+                # The pre-identity qualifier shape: no institution_name/state.
+                qualifier={"source_id": "ugc_university_list", "inventory_field": "status"},
+                quote=quote,
+                char_start=start,
+                char_end=end,
+                confidence=1.0,
+                method="extracted",
+            )
+        )
+        claims.record_verification(
+            claim.id,
+            ClaimVerification(status="supported", verified_by="ugc_inventory_json"),
+        )
+
+    stage = InventoryStage(
+        documents=documents,
+        snapshots=snapshots,
+        store=store,
+        entities=entities,
+        aliases=AliasesRepo(db),
+        domains=InstitutionDomainsRepo(db),
+        sources=[registry.sources.by_id("ugc_university_list")],
+        registry=registry,
+        extractions=extractions,
+        claims=claims,
+    )
+    summary = RunSummary(run_id="recognition-legacy-1", stage="ingest", started_at=utcnow())
+    stage.run(summary=summary)
+
+    assert summary.counts["recognition_claims_needs_review"] == 2
+    assert summary.counts.get("recognition_claims_superseded", 0) == 0
+    current = claims.list_for_entity(entity.id, predicate=predicate)
+    assert len(current) == 2
+    assert {claim.superseded_by for claim in current} == {None}
+    assert {claim.verified_by for claim in current} == {"recognition_reconcile"}
+    assert {claim.verification_notes["recognition_reconcile"]["reason"] for claim in current} == {
+        "state_conflict"
+    }
 
 
 def test_health_college_list_feeds_entities_and_institution_domains(db, registry, tmp_path) -> None:
