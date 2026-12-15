@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -42,7 +41,9 @@ from fmd.ingest.colleges import (
 from fmd.ingest.inventory import (
     InventoryFieldMap,
     InventoryPayloadError,
+    JsonRowIndex,
     domain_from_website,
+    inventory_not_applicable,
     records_from_payload,
     seed_url,
 )
@@ -67,7 +68,9 @@ INSTITUTION_ADAPTER = "institution_site"
 INVENTORY_EXTRACTOR = "fmd.ingest.inventory"
 #: Parser version of that ingest. Bump it when payload reading changes: every
 #: document is then ingested again (the marker stores the version).
-INVENTORY_EXTRACTOR_VERSION = "1.0.0"
+#: 1.1.0: row spans resolve escaped/collapsed JSON; college lists record why a
+#: page named no college; per-source parsed/unaligned/skipped metrics.
+INVENTORY_EXTRACTOR_VERSION = "1.1.0"
 #: How many inventory rows one run may scan to find `limit` un-ingested ones.
 #: A re-run over already-ingested documents must not starve the rest of the
 #: queue behind the first `limit` rows.
@@ -286,6 +289,7 @@ class InventoryStage:
         summary.bump("domains_queued", len(selected))
         summary.metadata["domains"] = [target.seed_url for target in selected]
         summary.metadata["institution_domains"] = _safe_counts(self.domains)
+        summary.metadata["ingest"] = {"sources": _source_metrics(summary.outcomes)}
         return [target.seed_url for target in selected]
 
     def _ingest_document(self, document: Any, *, summary: RunSummary) -> str:
@@ -339,12 +343,17 @@ class InventoryStage:
         try:
             field_map: InventoryFieldMap | None = InventoryFieldMap.from_source(source)
         except InventoryPayloadError as exc:
-            if college_config is None:
+            if college_config is not None:
+                # Not a structured inventory: this source declares an HTML
+                # affiliated-college list instead (health universities).
+                field_map = None
+            else:
+                not_applicable = inventory_not_applicable(source) if source is not None else None
+                if not_applicable is not None:
+                    self._not_ingestible(document, summary=summary, reason=not_applicable)
+                    return "skipped"
                 self._skip_document(document, summary=summary, reason=str(exc))
                 return "skipped"
-            # Not a structured inventory: this source declares an HTML
-            # affiliated-college list instead (health universities).
-            field_map = None
 
         extractor = INVENTORY_EXTRACTOR
         version = INVENTORY_EXTRACTOR_VERSION
@@ -383,6 +392,7 @@ class InventoryStage:
             summary.outcomes.append(
                 {
                     "document_id": getattr(document, "id", None),
+                    "source_id": source_id,
                     "url": getattr(document, "url", None),
                     "outcome": "rejected",
                     "reason": str(exc),
@@ -396,6 +406,8 @@ class InventoryStage:
         # claims: the text is the same payload and duplicating it per row would
         # multiply a megabyte of JSON by the institution count.
         recognition_extraction: dict[str, int | None] = {"id": None}
+        row_index = JsonRowIndex.build(text)
+        before = dict(summary.counts)
         for record in records:
             entity, created = self._upsert_entity(record, source_id=source_id)
             if entity is None:
@@ -407,14 +419,35 @@ class InventoryStage:
                 summary.bump("domains_discovered")
             if self._put_recognition_claim(
                 document,
-                text,
                 record,
                 entity,
                 source_id=source_id,
                 summary=summary,
                 extraction=recognition_extraction,
+                row_index=row_index,
+                field_map=field_map,
             ):
                 summary.bump("recognition_claims")
+        delta = {key: summary.counts.get(key, 0) - before.get(key, 0) for key in summary.counts}
+        summary.outcomes.append(
+            {
+                "document_id": getattr(document, "id", None),
+                "source_id": source_id,
+                "url": getattr(document, "url", None),
+                "outcome": "inventory",
+                "parsed": len(records),
+                "unaligned": len(dropped)
+                + delta.get("records_dropped", 0)
+                + delta.get("recognition_unaligned", 0),
+                "entities_created": delta.get("entities_created", 0),
+                "entities_matched": delta.get("entities_matched", 0),
+                "aliases": delta.get("aliases", 0),
+                "domains": delta.get("domains_discovered", 0),
+                "claims": delta.get("recognition_claims", 0),
+                "claims_existing": delta.get("recognition_claims_existing", 0),
+                "claims_unaligned": delta.get("recognition_unaligned", 0),
+            }
+        )
         return self._settle_document(
             document, snapshot, extractor=extractor, version=version, done=True
         )
@@ -424,8 +457,22 @@ class InventoryStage:
         summary.outcomes.append(
             {
                 "document_id": getattr(document, "id", None),
+                "source_id": getattr(document, "source_id", None),
                 "url": getattr(document, "url", None),
                 "outcome": "skipped",
+                "reason": reason,
+            }
+        )
+
+    def _not_ingestible(self, document: Any, *, summary: RunSummary, reason: str) -> None:
+        """Record a declared non-inventory document; never a silent skip."""
+        summary.bump("inventory_not_applicable")
+        summary.outcomes.append(
+            {
+                "document_id": getattr(document, "id", None),
+                "source_id": getattr(document, "source_id", None),
+                "url": getattr(document, "url", None),
+                "outcome": "not_applicable",
                 "reason": reason,
             }
         )
@@ -453,6 +500,7 @@ class InventoryStage:
         summary.outcomes.append(
             {
                 "document_id": getattr(document, "id", None),
+                "source_id": getattr(document, "source_id", None),
                 "url": getattr(document, "url", None),
                 "outcome": "already_ingested",
                 "extractor": extractor,
@@ -548,16 +596,27 @@ class InventoryStage:
             ):
                 summary.bump("domains_discovered")
                 domain_count += 1
-        summary.outcomes.append(
-            {
-                "document_id": getattr(document, "id", None),
-                "url": base_url,
-                "outcome": "college_list",
-                "colleges": len(records),
-                "domains": domain_count,
-                "dropped": len(dropped),
-            }
-        )
+        reasons: dict[str, int] = {}
+        for entry in dropped:
+            reason = str(entry.get("reason") or "unknown")
+            reasons[reason] = reasons.get(reason, 0) + 1
+        outcome: dict[str, Any] = {
+            "document_id": getattr(document, "id", None),
+            "source_id": getattr(document, "source_id", None),
+            "url": base_url,
+            "outcome": "college_list",
+            "parsed": len(records),
+            "colleges": len(records),
+            "domains": domain_count,
+            "unaligned": len(dropped),
+            "dropped": len(dropped),
+            "dropped_reasons": reasons,
+        }
+        if not records:
+            # An empty parse is a finding, not a success: say so, with the
+            # reasons the page offered nothing (usually in-site navigation).
+            outcome["reason"] = "no_college_rows"
+        summary.outcomes.append(outcome)
 
     # ---------------------------------------------------- NAAC directory rows
     def _entity_ids_by_name(self, normalised_name: str) -> list[int]:
@@ -837,41 +896,17 @@ class InventoryStage:
                 return claim
         return None
 
-    @staticmethod
-    def _status_span(text: str, name: str, status: str) -> tuple[str, int, int] | None:
-        """The exact JSON fragment that prints this institution's status.
-
-        The inventory payload is JSON, so the span is the ``"status": "<value>"``
-        pair (whitespace tolerated), searched inside the object that carries this
-        institution's name. Two rows often print the same status; anchoring on
-        the name is what keeps each claim pointing at its own row. A value whose
-        row cannot be located is refused rather than attributed to the first
-        occurrence.
-        """
-        pattern = re.compile(r'"status"\s*:\s*' + re.escape(json.dumps(status)))
-        name_token = json.dumps(name)
-        positions = [match.start() for match in re.finditer(re.escape(name_token), text)]
-        for position in positions:
-            following = next((pos for pos in positions if pos > position), len(text))
-            match = pattern.search(text, position, following)
-            if match is not None:
-                return match.group(0), match.start(), match.end()
-        matches = list(pattern.finditer(text))
-        if len(matches) == 1:
-            match = matches[0]
-            return match.group(0), match.start(), match.end()
-        return None
-
     def _put_recognition_claim(
         self,
         document: Any,
-        text: str,
         record: Any,
         entity: Any,
         *,
         source_id: str | None,
         summary: RunSummary,
         extraction: dict[str, int | None],
+        row_index: JsonRowIndex,
+        field_map: InventoryFieldMap,
     ) -> bool:
         """Persist UGC 2(f)/12(B) status as a sourced claim, not a dropped field.
 
@@ -879,6 +914,8 @@ class InventoryStage:
         that exact JSON text (invariant 3) and is verified deterministically
         because the field is structured, not model-read. A re-ingest is
         idempotent: an existing unsuperseded claim with the same value is kept.
+        A row whose span cannot be located is recorded as unaligned, never
+        attributed to the first look-alike.
         """
         status = (getattr(record, "status", None) or "").strip()
         if not status or entity is None:
@@ -889,14 +926,23 @@ class InventoryStage:
         if self._existing_recognition_claim(entity.id, status) is not None:
             summary.bump("recognition_claims_existing")
             return False
-        span = self._status_span(text, record.name, status)
+        span = row_index.row_member_span(
+            name_field=field_map.name,
+            name=record.name,
+            value_field=field_map.status or "status",
+            value=status,
+        )
         if span is None:
+            summary.bump("recognition_unaligned")
             summary.outcomes.append(
                 {
                     "document_id": getattr(document, "id", None),
+                    "source_id": source_id,
                     "url": getattr(document, "url", None),
-                    "outcome": "skipped",
-                    "reason": "recognition_status_span_not_found",
+                    "outcome": "recognition_unaligned",
+                    "reason": "status_span_not_found",
+                    "name": record.name,
+                    "status": status,
                 }
             )
             return False
@@ -909,8 +955,8 @@ class InventoryStage:
                 ExtractionCreate(
                     snapshot_id=snapshot.id,
                     tool="fmd.ingest.inventory",
-                    tool_version="1.0.0",
-                    text=text,
+                    tool_version=INVENTORY_EXTRACTOR_VERSION,
+                    text=row_index.text,
                     structure={"source_id": source_id, "inventory_field": "status"},
                 )
             )
@@ -1210,6 +1256,55 @@ def _safe_counts(repo: Any) -> dict[str, int]:
         return dict(counter())
     except Exception:  # pragma: no cover - observability only
         return {}
+
+
+def _source_metrics(outcomes: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Per-source parsed / unaligned / skipped metrics, derived from outcomes.
+
+    One document can produce several outcomes (a payload whose claim span did
+    not resolve is *unaligned*, not a skipped document), so each outcome
+    declares its own kind and the metrics sum them instead of counting the file
+    once under the loudest verdict. ``skip_reasons`` keeps the exact reason, so
+    "skipped: 15" is never the only thing a run says.
+    """
+    metrics: dict[str, dict[str, Any]] = {}
+    documents: dict[str, set[Any]] = {}
+    for outcome in outcomes:
+        source_id = str(outcome.get("source_id") or "unknown")
+        row = metrics.setdefault(
+            source_id,
+            {
+                "documents": 0,
+                "parsed": 0,
+                "unaligned": 0,
+                "skipped": 0,
+                "skip_reasons": {},
+                "entities_created": 0,
+                "entities_matched": 0,
+                "domains": 0,
+                "claims": 0,
+            },
+        )
+        document_id = outcome.get("document_id")
+        if document_id is not None:
+            documents.setdefault(source_id, set()).add(document_id)
+        kind = outcome.get("outcome")
+        if kind in {"inventory", "college_list"}:
+            row["parsed"] += int(outcome.get("parsed") or 0)
+            row["unaligned"] += int(outcome.get("unaligned") or 0)
+            row["entities_created"] += int(outcome.get("entities_created") or 0)
+            row["entities_matched"] += int(outcome.get("entities_matched") or 0)
+            row["domains"] += int(outcome.get("domains") or 0)
+            row["claims"] += int(outcome.get("claims") or 0)
+        elif kind == "recognition_unaligned":
+            row["unaligned"] += 1
+        elif kind in {"skipped", "not_applicable", "rejected"}:
+            row["skipped"] += 1
+            reason = str(outcome.get("reason") or kind)
+            row["skip_reasons"][reason] = row["skip_reasons"].get(reason, 0) + 1
+    for source_id, row in metrics.items():
+        row["documents"] = len(documents.get(source_id, ()))
+    return metrics
 
 
 __all__ = ["DEFAULT_INVENTORY_LIMIT", "INSTITUTION_ADAPTER", "InventoryStage", "ProgrammeStage"]

@@ -117,8 +117,9 @@ def college_records_from_html(
 
     ``kept`` is ordered by first appearance and deduplicated by case-folded
     name. ``dropped`` records a reason per refused label (``placeholder`` or
-    ``duplicate``) so a run ledger can say why a page named fewer colleges than
-    it printed.
+    ``duplicate``) and per ignored link (``in_site``: a navigation link back
+    into the university, ``non_http``), so a run ledger can say why a page
+    named fewer colleges than it printed.
     """
     parser = _CollegeListParser()
     parser.feed(text)
@@ -130,21 +131,31 @@ def college_records_from_html(
 
     websites: dict[str, str] = {}
     linked: list[str] = []
+    ignored: list[dict[str, Any]] = []
+    seen_ignored: set[tuple[str, str]] = set()
     for href, label in parser.anchors:
         if not href or not label or not college_re.search(label):
             continue
         url = urljoin(base_url, href)
         if urlsplit(url).scheme not in {"http", "https"}:
-            continue
-        if same_site(base_url, url):
+            reason = "non_http"
+        elif same_site(base_url, url):
             # The university's own page, not the college's site: an in-site
-            # "Affiliated Colleges" nav link is not a college.
+            # "Affiliated Colleges" nav link is not a college. It is recorded
+            # (once per URL) so a page that names no college explains why
+            # instead of parsing to a silent zero.
+            reason = "in_site"
+        else:
+            websites.setdefault(label.casefold(), url)
+            linked.append(label)
             continue
-        websites.setdefault(label.casefold(), url)
-        linked.append(label)
+        key = (reason, url)
+        if key not in seen_ignored:
+            seen_ignored.add(key)
+            ignored.append({"reason": reason, "name": label, "href": url})
 
     kept: list[InventoryRecord] = []
-    dropped: list[dict[str, Any]] = []
+    dropped: list[dict[str, Any]] = list(ignored)
     seen: set[str] = set()
     labels = list(parser.options) + linked
     for label in labels:

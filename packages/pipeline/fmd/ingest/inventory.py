@@ -27,7 +27,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -82,6 +82,170 @@ class InventoryFieldMap:
                 f"{getattr(source, 'id', 'source')} declares no params.inventory field map"
             )
         return cls.from_params(block)
+
+
+@dataclass(frozen=True)
+class JsonMember:
+    """One ``"field": value`` member located in a payload, with its owner row."""
+
+    key_start: int
+    value_end: int
+    value: Any
+    row: Mapping[str, Any] | None
+
+
+@dataclass(frozen=True)
+class JsonRowIndex:
+    """Position-aware view of a JSON payload: exact member spans inside a row.
+
+    ``json.loads`` returns values, not offsets, and the raw text is not the
+    decoded value: a payload may escape characters (``\\u0026`` for ``&``) or
+    carry whitespace the ingester collapses (``"A.K.S. University "`` becomes
+    ``A.K.S. University``). A claim must quote the exact fragment it came from
+    (invariant 3), so this index keeps the object spans and finds the member
+    inside the object that owns the row, never the first look-alike elsewhere.
+    """
+
+    text: str
+    objects: tuple[tuple[int, int], ...]
+    #: Per field-name scan cache: the text is scanned once per field, not once
+    #: per record (a 1,304-row UGC payload is otherwise scanned 1,304 times).
+    _members: dict[str, tuple[JsonMember, ...]] = field(
+        default_factory=dict, compare=False, repr=False
+    )
+
+    @classmethod
+    def build(cls, text: str) -> JsonRowIndex:
+        """One string-aware pass over the text records every object span."""
+        spans: list[tuple[int, int]] = []
+        stack: list[int] = []
+        in_string = False
+        escaped = False
+        for position, char in enumerate(text):
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    in_string = False
+            elif char == '"':
+                in_string = True
+            elif char == "{":
+                stack.append(position)
+            elif char == "}" and stack:
+                spans.append((stack.pop(), position + 1))
+        spans.sort()
+        return cls(text=text, objects=tuple(spans))
+
+    def enclosing_object(self, position: int) -> tuple[int, int] | None:
+        """The innermost object span containing ``position``, or ``None``."""
+        low, high = 0, len(self.objects)
+        while low < high:
+            middle = (low + high) // 2
+            if self.objects[middle][0] < position:
+                low = middle + 1
+            else:
+                high = middle
+        candidate = low - 1
+        while candidate >= 0:
+            start, end = self.objects[candidate]
+            if start < position < end:
+                return start, end
+            candidate -= 1
+        return None
+
+    def members(self, value_field: str) -> tuple[JsonMember, ...]:
+        """Every member named ``value_field``, decoded, with its owning row."""
+        cached = self._members.get(value_field)
+        if cached is not None:
+            return cached
+        pattern = re.compile(r'"' + re.escape(value_field) + r'"\s*:\s*')
+        decoder = json.JSONDecoder()
+        found: list[JsonMember] = []
+        for match in pattern.finditer(self.text):
+            try:
+                decoded, end = decoder.raw_decode(self.text, match.end())
+            except json.JSONDecodeError:
+                continue
+            row: Mapping[str, Any] | None = None
+            bounds = self.enclosing_object(match.start())
+            if bounds is not None:
+                try:
+                    parsed = json.loads(self.text[bounds[0] : bounds[1]])
+                except json.JSONDecodeError:
+                    parsed = None
+                if isinstance(parsed, Mapping):
+                    row = parsed
+            found.append(JsonMember(key_start=match.start(), value_end=end, value=decoded, row=row))
+        cached = tuple(found)
+        self._members[value_field] = cached
+        return cached
+
+    def row_member_span(
+        self,
+        *,
+        name_field: str,
+        name: str,
+        value_field: str,
+        value: str,
+    ) -> tuple[str, int, int] | None:
+        """The exact ``value_field: value`` fragment of the row named ``name``.
+
+        The row is identified by decoding the enclosing object, so the anchor
+        survives escapes and collapsed whitespace. A value that occurs once in
+        the whole payload is still returned when no row can be located; a value
+        that occurs several times without a matching row is refused rather than
+        attributed to the first occurrence.
+        """
+        wanted_name = _collapse(name)
+        wanted_value = _collapse(value)
+        matching = [
+            member
+            for member in self.members(value_field)
+            if _collapse(member.value) == wanted_value
+        ]
+        for member in matching:
+            if member.row is None:
+                continue
+            if _collapse(member.row.get(name_field)) == wanted_name:
+                return (
+                    self.text[member.key_start : member.value_end],
+                    member.key_start,
+                    member.value_end,
+                )
+        if len(matching) == 1:
+            member = matching[0]
+            return (
+                self.text[member.key_start : member.value_end],
+                member.key_start,
+                member.value_end,
+            )
+        return None
+
+
+def _collapse(value: Any) -> str:
+    return " ".join(str(value if value is not None else "").split())
+
+
+def inventory_not_applicable(source: object) -> str | None:
+    """The declared reason this source's inventory documents carry no rows.
+
+    Some sources park non-institution documents in the inventory role on
+    purpose (regulator notices, curricula): the planner then marks them
+    ``not_applicable`` instead of abstaining on a family they can never
+    satisfy. Such a source declares ``params.inventory.not_applicable`` with
+    the reason; the ingest stage records it instead of pretending a field map
+    exists. A source that later publishes a real inventory removes the
+    declaration and adds a field map.
+    """
+    params = params_from_source(source)
+    block = params.get("inventory")
+    if isinstance(block, Mapping):
+        reason = block.get("not_applicable")
+        if reason:
+            return str(reason)
+    return None
 
 
 @dataclass(frozen=True)
@@ -255,8 +419,11 @@ __all__ = [
     "InventoryFieldMap",
     "InventoryPayloadError",
     "InventoryRecord",
+    "JsonMember",
+    "JsonRowIndex",
     "document_refs",
     "domain_from_website",
+    "inventory_not_applicable",
     "parse_inventory",
     "records_from_payload",
     "seed_url",

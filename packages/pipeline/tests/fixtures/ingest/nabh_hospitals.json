@@ -1,0 +1,24 @@
+{
+  "html": "<div class=\"hp-head-row d-none d-lg-block mb-4 pe-5 ps-5\"><div class=\"d-flex w-100\"><div class=\"hp-head-col\">Name</div><div class=\"hp-head-col\">Address</div></div></div>",
+  "pagination": {"total_pages": 866, "current_page": 1, "total_results": 21637},
+  "mapData": [
+    {
+      "name": "\tSGK Hospital & Research Centre",
+      "lat": 26.9488232,
+      "lng": 75.7218711,
+      "address": "205,SUNDER VIHAR,OPP.MANGALAM AANCHAL,JAIPUR-12, Jaipur, Rajasthan, 302012"
+    },
+    {
+      "name": "Virat Hospitals\t",
+      "lat": 28.2024457,
+      "lng": 76.6149483,
+      "address": "Circular Road, Madhu Vihar, Rewari, Haryana, 123401"
+    },
+    {
+      "name": "\r\nKare Partners Heart Center\r",
+      "lat": 30.728702,
+      "lng": 76.78985150000001,
+      "address": "3314 Sector 19-D , Chandigarh , Chandigarh, 160019"
+    }
+  ]
+}

@@ -20,12 +20,15 @@ from fmd.ingest import (
     select_targets,
 )
 from fmd.ingest.colleges import college_records_from_html
-from fmd.ingest.inventory import InventoryPayloadError
+from fmd.ingest.inventory import InventoryPayloadError, JsonRowIndex
 from fmd.orchestrate.ingest import InventoryStage
 from fmd.orchestrate.ledger import RunSummary, utcnow
 
 FIXTURES = Path(__file__).parent / "fixtures" / "ingest"
 UGC_PAYLOAD = (FIXTURES / "ugc_university_details.json").read_text(encoding="utf-8")
+ESCAPED_UGC_PAYLOAD = (FIXTURES / "ugc_university_details_escaped.json").read_text(encoding="utf-8")
+NABH_PAYLOAD = (FIXTURES / "nabh_hospitals.json").read_text(encoding="utf-8")
+TNMGRMU_NAV = (FIXTURES / "tnmgrmu_academics_nav.html").read_text(encoding="utf-8")
 
 FIELD_MAP = InventoryFieldMap.from_params(
     {
@@ -239,6 +242,72 @@ def test_payload_yields_records_and_domains() -> None:
     assert records[1].acronyms  # derived acronym aliases exist
 
 
+def test_nabh_directory_maps_only_the_fields_it_publishes() -> None:
+    """The hospital directory has a name; website/state/type are UNKNOWN."""
+    field_map = InventoryFieldMap.from_params(
+        {"list_key": "mapData", "country": "IN", "fields": {"name": "name"}}
+    )
+    records, dropped = records_from_payload(NABH_PAYLOAD, field_map=field_map)
+
+    assert dropped == []
+    assert [record.name for record in records] == [
+        "SGK Hospital & Research Centre",
+        "Virat Hospitals",
+        "Kare Partners Heart Center",
+    ]
+    # No column exists for these: they must never be guessed from the address.
+    assert all(record.website is None for record in records)
+    assert all(record.state is None for record in records)
+    assert all(record.institution_type is None for record in records)
+
+
+def test_status_span_survives_escapes_and_collapsed_names() -> None:
+    """The raw payload escapes `&` and pads names: the span still resolves."""
+    records, _ = records_from_payload(ESCAPED_UGC_PAYLOAD, field_map=FIELD_MAP)
+    index = JsonRowIndex.build(ESCAPED_UGC_PAYLOAD)
+
+    starts: list[int] = []
+    for record in records:
+        span = index.row_member_span(
+            name_field="uni_name",
+            name=record.name,
+            value_field="status",
+            value=record.status,
+        )
+        assert span is not None, record.name
+        quote, start, end = span
+        assert ESCAPED_UGC_PAYLOAD[start:end] == quote
+        bounds = index.enclosing_object(start)
+        assert bounds is not None
+        row = json.loads(ESCAPED_UGC_PAYLOAD[bounds[0] : bounds[1]])
+        assert " ".join(str(row["uni_name"]).split()) == record.name
+        starts.append(start)
+    # Each row owns its own span; no two claims point at the same fragment.
+    assert len(set(starts)) == len(starts)
+    first = index.row_member_span(
+        name_field="uni_name",
+        name="Delta Institute of Allied Health Sciences",
+        value_field="status",
+        value="2(f) & 12B",
+    )
+    assert first is not None and "\\u0026" in first[0]  # verbatim raw fragment
+
+
+def test_status_span_refuses_an_ambiguous_value_without_its_row() -> None:
+    index = JsonRowIndex.build(ESCAPED_UGC_PAYLOAD)
+    # Two rows print this status: without a matching row name it is refused,
+    # never attributed to the first occurrence.
+    assert (
+        index.row_member_span(
+            name_field="uni_name",
+            name="No Such College",
+            value_field="status",
+            value="2(f) & 12B",
+        )
+        is None
+    )
+
+
 def test_html_error_shell_is_not_an_empty_inventory() -> None:
     with pytest.raises(InventoryPayloadError):
         records_from_payload("<html><body>Not found</body></html>", field_map=FIELD_MAP)
@@ -434,6 +503,46 @@ def test_ingest_skips_a_source_without_a_field_map() -> None:
     assert domains.rows == {}
 
 
+def test_ingest_records_a_declared_non_inventory_source() -> None:
+    """A source that parks notices as inventory says so; the skip is counted."""
+    reason = "regulator PDFs carry no institution rows"
+    source = type(
+        "NotApplicable",
+        (),
+        {
+            "id": "regulator_notices",
+            "adapter": "ncahp",
+            "params": {"inventory": {"not_applicable": reason}},
+        },
+    )()
+    documents = MemoryDocuments()
+    entities = MemoryEntities()
+    snapshots = MemorySnapshots(documents=documents)
+    objects: dict[str, bytes] = {}
+    _seed_bytes(
+        documents,
+        snapshots,
+        objects,
+        url="https://regulator.example.gov.in/notice.pdf",
+        source_id=source.id,
+        payload=b"%PDF-1.7 notice",
+    )
+    stage = _stage(
+        objects, documents, snapshots, entities, MemoryAliases(), MemoryDomains(), source
+    )
+
+    summary = RunSummary(run_id="run-na", stage="ingest", started_at=utcnow())
+    stage.run(summary=summary)
+
+    assert summary.counts["inventory_not_applicable"] == 1
+    assert summary.counts.get("skipped", 0) == 0
+    outcome = next(row for row in summary.outcomes if row.get("outcome") == "not_applicable")
+    assert outcome["reason"] == reason
+    metrics = summary.metadata["ingest"]["sources"][source.id]
+    assert metrics["skipped"] == 1
+    assert metrics["skip_reasons"] == {reason: 1}
+
+
 def test_pii_columns_never_enter_an_inventory_record() -> None:
     # PII columns exist in the payload but ingest reads only mapped fields.
     raw = json.loads(UGC_PAYLOAD)["List"][0]
@@ -505,9 +614,11 @@ def test_college_list_reads_options_and_only_off_host_links() -> None:
         "https://stanley.example.ac.in/dental",
         None,
     ]
-    # A placeholder and the two option/anchor repeats are dropped with a reason;
-    # the in-site "Affiliated Colleges" nav link is never a college at all.
+    # A placeholder and the two option/anchor repeats are dropped with a reason,
+    # and the in-site "Affiliated Colleges" nav link is recorded as in_site --
+    # it is never a college record, but the refusal is not silent.
     assert [entry["reason"] for entry in dropped] == [
+        "in_site",
         "placeholder",
         "duplicate",
         "duplicate",
@@ -555,6 +666,69 @@ def test_ingest_college_list_creates_entities_and_dedupes_domains() -> None:
     assert len(entities.rows) == 3
     assert len(aliases.rows) == alias_count
     assert len(domains.rows) == 1
+
+
+def test_ingest_records_why_a_college_page_named_nothing() -> None:
+    """A page with only in-site navigation is a finding, not a silent zero."""
+    documents = MemoryDocuments()
+    entities = MemoryEntities()
+    snapshots = MemorySnapshots(documents=documents)
+    domains = MemoryDomains()
+    objects: dict[str, bytes] = {}
+    source = _health_source()
+    source.params = {**source.params, "college_pattern": r"(?i)college|institut"}
+    _seed_bytes(
+        documents,
+        snapshots,
+        objects,
+        url="https://www.tnmgrmu.ac.in/academics/",
+        source_id=source.id,
+        payload=TNMGRMU_NAV.encode("utf-8"),
+    )
+    stage = _stage(objects, documents, snapshots, entities, MemoryAliases(), domains, source)
+
+    summary = RunSummary(run_id="run-nav", stage="ingest", started_at=utcnow())
+    stage.run(summary=summary)
+
+    outcome = next(row for row in summary.outcomes if row.get("outcome") == "college_list")
+    assert outcome["parsed"] == 0
+    assert outcome["reason"] == "no_college_rows"
+    assert outcome["dropped_reasons"] == {"in_site": 3}
+    metrics = summary.metadata["ingest"]["sources"][source.id]
+    assert metrics["parsed"] == 0
+    assert metrics["unaligned"] == 3
+    assert metrics["skipped"] == 0
+    assert entities.rows == []
+    assert domains.rows == {}
+
+
+def test_ingest_metadata_reports_per_source_metrics() -> None:
+    documents = MemoryDocuments()
+    entities = MemoryEntities()
+    snapshots = MemorySnapshots(documents=documents)
+    domains = MemoryDomains()
+    objects: dict[str, bytes] = {}
+    source = FakeSource()
+    _seed_document(
+        documents,
+        snapshots,
+        objects,
+        url="https://www.ugc.gov.in/universitydetails/Getuniversity_details?unitypeID=1",
+        source_id=source.id,
+    )
+    stage = _stage(objects, documents, snapshots, entities, MemoryAliases(), domains, source)
+
+    summary = RunSummary(run_id="run-metrics", stage="ingest", started_at=utcnow())
+    stage.run(summary=summary)
+
+    metrics = summary.metadata["ingest"]["sources"][source.id]
+    assert metrics["documents"] == 1
+    assert metrics["parsed"] == 3
+    # The nameless row is unaligned, not silently ignored.
+    assert metrics["unaligned"] == 1
+    assert metrics["skipped"] == 0
+    assert metrics["entities_created"] == 3
+    assert metrics["domains"] == 2
 
 
 class FakeProgrammes:

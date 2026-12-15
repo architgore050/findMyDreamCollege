@@ -241,6 +241,14 @@ sources:
       # acquired, re-planned and abstained on as family_undetected.
       document_role:
         document: inventory
+      # Not an institution inventory: these PDFs are notices, regulations,
+      # curricula and press releases (recognition orders are evidence, see
+      # evidence_url_patterns). No field map may be invented for them, so the
+      # ingest stage records this exact reason instead of a silent skip.
+      inventory:
+        not_applicable: >-
+          NCAHP regulator PDFs (notices, regulations, curricula, press releases)
+          carry no institution inventory rows; recognition orders are evidence
       # Evidence among the regulator's PDFs: recognition orders for
       # institutions, and the national draft curricula (curriculum family).
       evidence_url_patterns:
@@ -522,6 +530,16 @@ sources:
         mode: identity
         identity_fields: [acc_no, name]
         simhash_threshold: 3
+      # Inventory ingestion: the admin-ajax payload is JSON with a `mapData`
+      # list (one object per hospital: name, lat, lng, address). Only `name`
+      # maps to an institution column -- the directory publishes no website,
+      # state or type, so those stay UNKNOWN instead of being guessed from the
+      # free-text address.
+      inventory:
+        list_key: mapData
+        country: IN
+        fields:
+          name: name
     notes: >-
       Directory is a WordPress admin-ajax POST (`action=get_hospitals`) returning
       JSON with html/pagination/mapData; no nonce, cookie or CAPTCHA on this path
