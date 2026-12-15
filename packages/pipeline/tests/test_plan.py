@@ -42,8 +42,8 @@ def _planner(
     )
 
 
-def _plan_config(*, text_sample_chars: int = 4000, relevance_sample_chars: int = 20000) -> object:
-    """The plan.yaml shape the planner reads (cover sample + relevance window)."""
+def _plan_config(*, text_sample_chars: int = 4000) -> object:
+    """The plan.yaml shape the planner reads (cover sample; relevance is full-text)."""
     from types import SimpleNamespace
 
     return SimpleNamespace(
@@ -53,7 +53,7 @@ def _plan_config(*, text_sample_chars: int = 4000, relevance_sample_chars: int =
             max_headings=8,
             min_score=0.5,
             margin=0.1,
-            relevance={"enabled": True, "sample_chars": relevance_sample_chars},
+            relevance={"enabled": True},
         ),
     )
 

@@ -158,7 +158,12 @@ def test_document_text_naming_an_mlt_programme_is_evidence() -> None:
 
 
 def _relevant_planner(evidence=None, name: str = ENTITY) -> DocumentPlanner:
-    """A planner whose relevance gate is on, like the committed deployment."""
+    """A planner whose relevance gate is on, like the committed deployment.
+
+    The documents below say "Lab Technology": relevance-programme vocabulary
+    that the programme-evidence vocabulary does not treat as proof of an MLT
+    programme, which is exactly the gap the advisory branch fills.
+    """
     planner = _planner(evidence, name=name)
     planner.thresholds = replace(planner.thresholds, relevance=RelevanceRules(enabled=True))
     return planner
@@ -174,7 +179,7 @@ def test_first_document_at_a_fresh_institution_is_advisory() -> None:
     """
     plan = _plan(
         _relevant_planner(lambda _entity_id: ProgrammeEvidence(institution_name=ENTITY)),
-        text=f"{ENTITY}\nAllied health sciences\nPlacement Report 2024-25\n",
+        text=f"{ENTITY}\nLab Technology\nPlacement Report 2024-25\n",
     )
 
     assert plan.state == "linked"
@@ -192,7 +197,7 @@ def test_advisory_ends_once_the_institution_has_programme_evidence() -> None:
                 institution_name=ENTITY, programme_names=("B.Sc. Nursing",)
             )
         ),
-        text=f"{ENTITY}\nAllied health sciences\nPlacement Report 2024-25\n",
+        text=f"{ENTITY}\nLab Technology\nPlacement Report 2024-25\n",
     )
 
     assert plan.state == "abstained"
@@ -223,7 +228,7 @@ def test_non_mlt_document_is_still_blocked_at_a_fresh_institution() -> None:
 def test_advisory_outcome_is_counted_in_the_run_summary() -> None:
     plan = _plan(
         _relevant_planner(lambda _entity_id: ProgrammeEvidence(institution_name=ENTITY)),
-        text=f"{ENTITY}\nAllied health sciences\nPlacement Report 2024-25\n",
+        text=f"{ENTITY}\nLab Technology\nPlacement Report 2024-25\n",
     )
     summary = RunSummary(run_id="test-advisory", stage="crawl", started_at=utcnow())
 

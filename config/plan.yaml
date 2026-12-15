@@ -76,17 +76,16 @@ phase_b:
   # instead of spending model calls on an unrelated document. Programme tokens
   # are decisive (min_hits counts them); subject tokens are recorded as a
   # secondary signal but never make a document relevant on their own, because
-  # every science syllabus teaches microbiology, pathology or biochemistry.
-  # `sample_chars` is the gate's own read window, independent of
-  # text_sample_chars: family detection is a cover-page decision, but a real
-  # placement/curriculum document often names the programme only deeper in the
-  # body, so the gate reads past the cover sample (0 = everything supplied).
+  # every science syllabus teaches microbiology, pathology or biochemistry and
+  # a nursing/pharmacy/physiotherapy notice is "paramedical" without being MLT.
+  # The gate reads the whole supplied text (no prefix window): a real
+  # placement/curriculum document often names the programme only deep in the
+  # body. Its first hit's char offset is recorded in the plan signals.
   relevance:
     enabled: true
     min_hits: 1
-    sample_chars: 20000
     # The vocabulary is data, not code: English and Devanagari (Hindi) MLT /
-    # paramedical / laboratory terms. Dotted abbreviations (M.L.T., एम.एल.टी.)
+    # laboratory terms. Dotted abbreviations (M.L.T., एम.एल.टी.)
     # are joined before matching (fmd.plan.vocabulary), so only undotted forms
     # are listed. These lists mirror
     # fmd.plan.gates.DEFAULT_MLT_RELEVANCE_PROGRAMME_TOKENS and
@@ -102,8 +101,6 @@ phase_b:
       - "clinical laboratory"
       - "lab technology"
       - "lab technician"
-      - "paramedical"
-      - "allied health"
       - "mlt"
       - "bmlt"
       - "dmlt"
@@ -118,11 +115,12 @@ phase_b:
       - "मेडिकल लेबोरेटरी"
       - "मेडिकल लैब"
       - "लेब टेक्नीशियन"
-      - "पैरामेडिकल"
       - "एमएलटी"
       - "बीएमएलटी"
       - "डीएमएलटी"
     subject_tokens:
+      - "paramedical"
+      - "allied health"
       - "pathology"
       - "microbiology"
       - "haematology"
@@ -131,6 +129,7 @@ phase_b:
       - "biochemistry"
       - "blood bank"
       - "transfusion medicine"
+      - "पैरामेडिकल"
       - "पैथोलॉजी"
       - "माइक्रोबायोलॉजी"
       - "हीमेटोलॉजी"

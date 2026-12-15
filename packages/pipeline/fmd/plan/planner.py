@@ -131,12 +131,12 @@ class PhaseThresholds:
     def text_window_chars(self) -> int:
         """The widest text window one planning read keeps.
 
-        The cover sample, or the relevance gate's own window when that is
-        wider and enabled. Entity mentions read this same window: an
-        institution named past the cover page is still a mention.
+        The relevance gate reads everything the caller supplied, so with the
+        gate enabled there is no window (``0``) and the stages read the whole
+        text; entity mentions read the same widest window. With the gate
+        disabled the cover sample is all any planning read needs.
         """
-        extra = int(self.relevance.sample_chars or 0) if self.relevance.enabled else 0
-        return max(self.text_sample_chars, extra)
+        return 0 if self.relevance.enabled else self.text_sample_chars
 
     @classmethod
     def from_config(cls, config: Any | None, rules: PlanRules) -> PhaseThresholds:
@@ -395,14 +395,17 @@ class DocumentPlanner:
         if resolved_phase == "b":
             text = text_sample or ""
             sample = text[: self.thresholds.text_sample_chars]
-            # The relevance gate reads its own window: family detection is a
-            # cover-page decision, but programme vocabulary often appears only
-            # deeper in a real placement/curriculum document.
-            limit = self.thresholds.relevance.sample_chars
-            relevance_sample = text[:limit] if limit else text
+            # The relevance gate reads the whole supplied text: family detection
+            # is a cover-page decision, but programme vocabulary often appears
+            # only deeper in a real placement/curriculum document.
+            relevance_sample = text
             # Entity mentions read the planner's widest window: the institution
             # is often named in a header/footer past the cover sample.
-            mention_sample = text[: self.thresholds.text_window_chars]
+            mention_sample = (
+                text[: self.thresholds.text_window_chars]
+                if self.thresholds.text_window_chars
+                else text
+            )
 
         if sample:
             # A menu page read as text is navigation, whatever the URL or a
@@ -700,10 +703,7 @@ class DocumentPlanner:
             # several channels): there IS family evidence, it is just not
             # decisive yet. More text may settle it; converting is plausible.
             return FamilyPlausibility(True, "text_ambiguous", signals)
-        relevance = relevance_verdict(
-            text[: self.thresholds.relevance.sample_chars or None],
-            self.thresholds.relevance,
-        )
+        relevance = relevance_verdict(text, self.thresholds.relevance)
         signals["text_mlt_terms"] = list(relevance.hits[:5])
         if relevance.hits:
             return FamilyPlausibility(True, "text_mlt", signals)

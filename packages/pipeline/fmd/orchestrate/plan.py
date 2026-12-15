@@ -100,18 +100,21 @@ def _pages(doc: Any) -> int:
     return max(1, len(pages))
 
 
-def _sample_chars(planner: Any, text_sample_chars: int) -> int:
-    """The text window one planning read keeps.
+def _sample_chars(planner: Any, text_sample_chars: int) -> int | None:
+    """The text window one planning read keeps, or ``None`` for all of it.
 
     The planner owns the policy (``PhaseThresholds.text_window_chars``: the
-    cover sample, widened by the relevance gate when it reads further into the
-    body), so the stages ask it rather than duplicating the config. A minimal
-    planner without thresholds keeps the caller's window.
+    cover sample, or no window at all when the relevance gate reads everything),
+    so the stages ask it rather than duplicating the config. A minimal planner
+    without thresholds keeps the caller's window.
     """
     window = getattr(getattr(planner, "thresholds", None), "text_window_chars", None)
     if window is None:
         return int(text_sample_chars)
-    return max(int(text_sample_chars), int(window))
+    window = int(window)
+    if window <= 0:
+        return None
+    return max(int(text_sample_chars), window)
 
 
 def bump_entity_hint(summary: Any, plan: DocumentPlan | None) -> None:

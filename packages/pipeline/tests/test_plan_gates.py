@@ -40,6 +40,7 @@ from fmd.plan.gates import (
     RelevanceRules,
     mlt_programme_verdict,
 )
+from fmd.plan.vocabulary import _normalised_chars, normalise, source_offset
 
 FIXTURES = Path(__file__).parent / "fixtures" / "plan"
 ENTITY_NAME = "Demo Institute of Health Sciences"
@@ -544,6 +545,20 @@ _DEEP_MLT_TEXT = ("General institutional policy paragraph without programme word
 ] + "\nB.Sc. Medical Laboratory Technology\n"
 
 
+def _prospectus_with_mlt_at(offset: int) -> str:
+    """An admission-fee prospectus whose first MLT token starts exactly at ``offset``.
+
+    The shape that was dropped (drained10 doc 471): a long fee table of
+    unrelated programmes, with the M.L.T. row far past any prefix window.
+    """
+    head = "HNBGU Admission Prospectus 2026-27\nFee structure\n"
+    row = "B.A. History 1200\nB.Sc. Botany 1500\n"
+    filler = (row * (offset // len(row) + 1))[: offset - len(head) - 1]
+    text = head + filler + " " + "M.L.T. 4500\nM.Sc. (MLT) 6000\n"
+    assert text.index("M.L.T.") == offset
+    return text
+
+
 def test_relevance_reads_past_the_family_sample_window() -> None:
     plan = _relevance_planner(enabled=True).plan(
         _document(),
@@ -559,21 +574,84 @@ def test_relevance_reads_past_the_family_sample_window() -> None:
     assert plan.signals["relevance_hits"] >= 1
 
 
-def test_relevance_window_is_configurable_and_bounds_the_read() -> None:
-    planner = _relevance_planner(enabled=True)
-    planner.thresholds = replace(
-        planner.thresholds,
-        relevance=RelevanceRules(enabled=True, sample_chars=4000),
-    )
-    plan = planner.plan(
+def test_programme_token_far_past_the_old_prefix_window_is_relevant() -> None:
+    """Doc-471 shape: first MLT token at 35,473 of ~287k chars is still a hit."""
+    text = _prospectus_with_mlt_at(35_473)
+
+    verdict = relevance_verdict(text)
+
+    assert verdict.relevant is True
+    assert "mlt" in verdict.hits
+    assert verdict.first_hit_offset == 35_473
+
+
+def test_relevance_gate_reads_the_whole_supplied_text_and_records_the_offset() -> None:
+    head = "Placement Report 2024-25\n"
+    line = "General institutional policy paragraph without programme words.\n"
+    filler = (line * (35_473 // len(line) + 1))[: 35_473 - len(head) - 1]
+    text = head + filler + " " + "M.L.T. students placed\n"
+    assert text.index("M.L.T.") == 35_473
+
+    plan = _relevance_planner(enabled=True).plan(
         _document(),
         family_hint="placement_report",
         entity_id_hint=1,
-        text_sample=_DEEP_MLT_TEXT,
+        text_sample=text,
         phase="b",
     )
 
-    assert plan.abstain_reason == "not_mlt_relevant"
+    assert plan.abstain_reason != "not_mlt_relevant"
+    assert plan.signals["relevance_first_hit_offset"] == 35_473
+
+
+#: The RUHS exam-notice shape (drained10 docs 2-5): a real notice for the
+#: "Nursing, Pharmacy, Physiotherapy and Paramedical Faculty". Its only
+#: relevance word is the faculty name; that is not an MLT programme.
+PARAMEDICAL_FACULTY_NOTICE = """\
+RUHS EXAMINATION NOTICE
+Examinations for Nursing, Pharmacy, Physiotherapy and Paramedical Faculty
+All candidates of the paramedical faculty must carry their admit card.
+Examination centre: RUHS College Campus, Jaipur
+Reporting time: 9:00 AM
+"""
+
+
+def test_paramedical_faculty_notice_is_not_relevant() -> None:
+    verdict = relevance_verdict(PARAMEDICAL_FACULTY_NOTICE)
+
+    assert verdict.relevant is False
+    assert verdict.hits == ()
+    assert "paramedical" in verdict.subject_hits
+
+
+def test_devanagari_paramedical_alone_is_not_relevant() -> None:
+    verdict = relevance_verdict("पैरामेडिकल संकाय परीक्षा सूचना")
+
+    assert verdict.relevant is False
+    assert verdict.hits == ()
+    assert "पैरामेडिकल" in verdict.subject_hits
+
+
+def test_source_offset_maps_a_normalised_hit_back_to_the_text() -> None:
+    text = "  Cover\n\nM.L.T. -- seat   matrix\n"
+    position = normalise(text).index("mlt")
+
+    assert source_offset(text, position) == text.index("M.L.T.")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "  M.L.T.  ",
+        "B.Sc. (M.L.T.)\nSeat-Matrix",
+        "पैरामेडिकल   मेडिकल लेबोरेटरी",
+        "a_b - c\t\td",
+        "",
+    ],
+)
+def test_normalised_chars_reproduce_normalise(value: str) -> None:
+    """The offset walker and the fast normaliser must agree, or offsets lie."""
+    assert "".join(char for char, _ in _normalised_chars(value)) == normalise(value)
 
 
 def test_default_rules_keep_the_two_signal_floor() -> None:
@@ -592,7 +670,6 @@ DEVANAGARI_MLT_FORMS = (
     "बी.एससी. एमएलटी",
     "डीएमएलटी",
     "मेडिकल लैब टेक्नोलॉजी",
-    "पैरामेडिकल",
     "मेडिकल लेबोरेटरी साइंस",
 )
 
@@ -668,3 +745,5 @@ def test_committed_plan_config_lists_the_default_vocabulary(config_dir: Path) ->
 
     assert tuple(relevance["programme_tokens"]) == DEFAULT_MLT_RELEVANCE_PROGRAMME_TOKENS
     assert tuple(relevance["subject_tokens"]) == DEFAULT_MLT_RELEVANCE_SUBJECT_TOKENS
+    # No prefix window: the gate reads the whole supplied text.
+    assert "sample_chars" not in relevance
