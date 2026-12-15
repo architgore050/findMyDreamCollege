@@ -5084,29 +5084,59 @@ class CrawlFrontierRepo:
         limit: int = 50,
         *,
         source_ids: Iterable[str] | None = None,
+        min_share: int = 1,
     ) -> list[FrontierRecord]:
+        """Due rows in per-source rotation, then priority within a source.
+
+        Discovery is durable, so the frontier is where source fairness lives:
+        each row is ranked inside its source by priority, due time and URL, and
+        the batch is ordered by round-robin turn (``min_share`` rows per source
+        per round) before priority. Every source with due work therefore gets a
+        claim before any source gets its second one; a source that runs out
+        releases its turns to the others (max-min fair online). The reserved
+        ``source_ids`` query keeps the same rotation inside that subset.
+        """
         wanted = [str(value) for value in (source_ids or ()) if value]
+        share = max(1, int(min_share))
+        window = """
+            WITH due AS (
+                SELECT cf.*,
+                       row_number() OVER (
+                           PARTITION BY COALESCE(cf.source_id, '')
+                           ORDER BY cf.priority DESC, cf.next_allowed_at ASC, cf.url ASC
+                       ) AS source_rank
+                FROM crawl_frontier cf
+                WHERE cf.state = 'queued' AND cf.next_allowed_at <= %s
+            """
+        order = """
+            )
+            SELECT * FROM due
+            ORDER BY (source_rank - 1) / %s, priority DESC, next_allowed_at ASC, url ASC
+            LIMIT %s
+        """
         with self.db.connection() as conn:
             if wanted:
                 rows = conn.execute(
-                    """
-                    SELECT * FROM crawl_frontier
-                    WHERE state = 'queued' AND next_allowed_at <= %s
-                      AND source_id = ANY(%s)
-                    ORDER BY priority DESC, next_allowed_at ASC, url ASC LIMIT %s
-                    """,
-                    (at, wanted, limit),
+                    window + " AND cf.source_id = ANY(%s)" + order,
+                    (at, wanted, share, limit),
                 ).fetchall()
             else:
-                rows = conn.execute(
-                    """
-                    SELECT * FROM crawl_frontier
-                    WHERE state = 'queued' AND next_allowed_at <= %s
-                    ORDER BY priority DESC, next_allowed_at ASC, url ASC LIMIT %s
-                    """,
-                    (at, limit),
-                ).fetchall()
+                rows = conn.execute(window + order, (at, share, limit)).fetchall()
         return [FrontierRecord.model_validate(row) for row in rows]
+
+    def count_due_by_source(self, at: datetime) -> dict[str, int]:
+        """Due queued rows per source: what a drain left deferred."""
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT COALESCE(source_id, '') AS source_id, count(*) AS n
+                FROM crawl_frontier
+                WHERE state = 'queued' AND next_allowed_at <= %s
+                GROUP BY 1
+                """,
+                (at,),
+            ).fetchall()
+        return {str(row["source_id"]): int(row["n"]) for row in rows}
 
     def has_pending(self, at: datetime | None = None) -> bool:
         """True when the frontier holds work a crawl could do now.

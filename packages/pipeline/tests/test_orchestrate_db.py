@@ -236,6 +236,51 @@ def test_crawl_extract_end_to_end_without_ref_metadata(fresh_database, tmp_path)
     assert PipelineRunsRepo(fresh_database).list(stage="extract")[0].counts["claims"] >= 1
 
 
+def test_bounded_crawl_leaves_a_frontier_backlog_for_the_drain_probe(
+    fresh_database, registry, tmp_path
+) -> None:
+    """Discovery is durable: refs beyond --limit stay queued for the next cycle.
+
+    The institution-domain queue is empty on purpose - the frontier backlog
+    alone must keep ``--until-drained`` alive.
+    """
+    from fmd.orchestrate.pipeline import PendingWork, probe_pending_work
+
+    seed_database(fresh_database, registry)
+    urls = [f"https://fixture.ac.in/report-{index}.txt" for index in range(3)]
+    source = FakeSource(id="fixture_source", adapter="institution_site", kind="institution")
+
+    class MultiRefAdapter:
+        def fetch(self):
+            return [DocumentRef(url=url, source_id="fixture_source") for url in urls]
+
+    orchestrator = Orchestrator(
+        registry=registry,
+        database=fresh_database,
+        store=SnapshotStore(tmp_path / "snapshots"),
+        frontier=Frontier.from_database(fresh_database),
+        sources=[source],
+        adapter_factory=lambda _source: MultiRefAdapter(),
+        fetcher=FakeFetcher(
+            {
+                url: response(url, body="text", headers={"content-type": "text/plain"})
+                for url in urls
+            }
+        ),
+        ledger=JsonFileLedger(tmp_path / "ledger"),
+        run_id_factory=lambda: f"it-{uuid.uuid4().hex[:8]}",
+    )
+
+    crawl = orchestrator.crawl(limit=1)
+
+    assert crawl.counts["enqueued"] == len(urls)
+    assert crawl.counts["attempted"] == 1
+    assert crawl.metadata["drain"]["deferred_by_source"] == {"fixture_source": 2}
+    pending = probe_pending_work(fresh_database)
+    assert pending == PendingWork(frontier=True)
+    assert pending.any is True
+
+
 def test_post_replay_survives_a_frontier_roundtrip(fresh_database, tmp_path) -> None:
     """The persisted POST shape is replayable after a DB roundtrip, not just in RAM."""
     url = "https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=2"

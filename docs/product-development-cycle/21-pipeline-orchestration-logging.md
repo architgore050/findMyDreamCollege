@@ -301,24 +301,34 @@ planning bookkeeping, **not** effective work):
   and unreachable domains. An unreachable robots.txt is a loss to retry, not a
   policy answer.
 
-`--limit N` now counts refs that will actually be attempted: terminal rows
-(`done`, 404-expired, or `failed` in their recheck cooldown) are still
-upserted and reported as `already_done`/`already_failed`, but they no longer
-consume the budget and starve later sources. Failed and 404-expired rows are
-revived before planning once their recheck stamp passes, capped by
-`revive_max_per_run` so retries cannot starve new work.
+`--limit N` bounds **attempts**, not discovery (2026-12-15): every ref an
+adapter offers is enqueued into the frontier, bounded only by the adapter's own
+caps/cursors (institution `domains_per_cycle`/`pages_per_cycle`/per-domain
+caps, a payload's row count for an inventory API). Discovery used to be
+truncated to the per-cycle budget, so a cycle could stop with thousands of
+already-discovered refs never persisted - they died with the process and the
+`--until-drained` probe saw an empty frontier. Terminal rows (`done`,
+404-expired, or `failed` in their recheck cooldown) are still upserted and
+reported as `already_done`/`already_failed`; the idempotent upsert keeps their
+state and recheck stamp. Failed and 404-expired rows are revived before
+planning once their recheck stamp passes, capped by `revive_max_per_run` so
+retries cannot starve new work.
 
-The same budget is max-min fair-shared across the sources that offered refs
-(`allocate_source_budget`): every source with work gets up to
-`config/sources.yaml:crawl.plan_min_share` refs first, then the remainder is
-water-filled, so a source that cannot use its share releases it to the others.
-Before this, a fresh frontier was consumed in source order: the first bulk
-regulator offered ~50 PDFs and every later adapter was never asked, so the run
-had one regulator's corpus and no institution evidence.
+Because enqueue is unbounded, source fairness moved to claim time:
+`list_due` ranks each source's rows by priority/due time/URL and then rotates
+one source per turn (`config/sources.yaml:crawl.claim_min_share` rows per
+turn). Every source with due work gets a turn before any source gets a second
+turn, and a source that runs out releases its turns to the others - the
+max-min fair allocation, computed online over the frontier instead of over the
+plan. The drain summary records `attempted`, `metadata.drain.attempted_by_source`
+and `metadata.drain.deferred_by_source` (the due backlog the next cycle will
+attempt), so enqueued vs attempted vs deferred is readable per source and per
+cycle. The crawl real-work gate now bounds `attempted` (discovery is unbounded
+by design).
 When terminal refs are at least `saturation_threshold` of the refs seen, the
 summary records `metadata.saturated: true` with the ratio and a warning is
-logged: a mostly-replayed `--limit` run is visible and cannot be mistaken for a
-scale test (it is still not a failure).
+logged: a mostly-replayed run is visible and cannot be mistaken for a scale
+test (it is still not a failure).
 
 A 404/410 is a terminal `expire()` outcome: the frontier row becomes `done`
 with a future `next_allowed_at` (and an `expired_at` marker, migration 0018)

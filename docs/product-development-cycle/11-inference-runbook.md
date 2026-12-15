@@ -1835,10 +1835,12 @@ per run left most of the >1,300-university inventory untouched for months).
 The bounds are still hard per-domain limits and robots + per-domain rate limits
 are unchanged.
 
-The per-run document cap is the CLI argument, not config: `fmd crawl --limit 300`.
-Politeness stays at the registry/env defaults (`FMD_DEFAULT_RPS=1` per
-registrable domain, robots honoured). Raising any cap requires a fresh review of
-the previous run's `deduped`/`failed`/`abstained` counts.
+The per-run attempt cap is the CLI argument, not config: `fmd crawl --limit 300`
+(attempts - discovery persists every ref an adapter offers, bounded by the
+adapter caps above). Politeness stays at the registry/env defaults
+(`FMD_DEFAULT_RPS=1` per registrable domain, robots honoured). Raising any cap
+requires a fresh review of the previous run's `deduped`/`failed`/`abstained`
+counts.
 
 The third ladder tier is vanilla `@playwright/mcp` (`playwright_mcp`, stdio;
 defaults `npx` / `-y @playwright/mcp@latest`) since FMD-CLOUD-031 — see doc 19
@@ -2645,11 +2647,13 @@ Device honesty: a run with no conversion reports `device: "none"` and
 as `device_requested`), and an empty acquire queue no longer stops the model
 server or opens a CUDA window (`phase_reason: "no_work"`).
 
-### Crawl budget spread (2026-12-14)
+### Durable crawl discovery and claim rotation (2026-12-15)
 
-`--limit` is now max-min fair-shared across the sources that offered refs
-(`allocate_source_budget`, floor `crawl.plan_min_share` in `sources.yaml`)
-instead of being consumed in source order (see doc 21 §9).
+`--limit` bounds frontier attempts only: every ref an adapter offers is
+enqueued (bounded by the adapter's own caps), so the frontier is the durable
+queue across cycles and processes. Attempts rotate one source per turn
+(`crawl.claim_min_share` in `sources.yaml`), the online max-min fair allocation
+(see doc 21 §9).
 
 ### Tests (all offline; DB tests need a live `DATABASE_URL`)
 

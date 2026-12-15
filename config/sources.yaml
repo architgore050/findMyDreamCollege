@@ -81,15 +81,14 @@ url_priority:
     - gazette
     - notification-of-members
 
-# Bounded-crawl budget spread across sources (fresh-frontier yield, 2026-12-14).
-# A fixed --limit used to be consumed in source order: on a fresh frontier the
-# first bulk regulator offered ~50 PDFs and every later adapter was never even
-# asked, so the run had one regulator's documents and nothing else. The budget
-# is now max-min fair-shared across the sources that actually offered work:
-# `plan_min_share` refs are reserved for each of them first, and any share a
-# source cannot use flows back to the sources with more refs (never lost).
+# Claim rotation across sources (2026-12-15).
+# Discovery enqueues every ref an adapter offers, so --limit only bounds
+# attempts (claims/fetches). The frontier rotates one source per turn: every
+# source with due work gets a claim before any source gets a second one, and a
+# source that runs out releases its turns to the others (max-min fair online).
+# `claim_min_share` is how many rows one source may take per turn.
 crawl:
-  plan_min_share: 1
+  claim_min_share: 1
 
 
 sources:

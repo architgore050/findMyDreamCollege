@@ -195,8 +195,15 @@ def _domain_row(domain: str, entity_id: int, *, priority: int = 0) -> Any:
     )
 
 
-def test_crawl_plans_queued_domain_source_before_limit_is_consumed(tmp_path, registry) -> None:
-    """A late institution source must not lose the budget to earlier sources."""
+def test_crawl_enqueues_every_source_and_attempts_the_queued_domain_first(
+    tmp_path, registry
+) -> None:
+    """Discovery is durable for every source; --limit only bounds attempts.
+
+    The institution source is still planned first (its domains are queued), so
+    its ref is the first attempt, but the UGC ref is not dropped: it is
+    enqueued and waits for a later attempt.
+    """
     domains = FakeInstitutionDomains([_domain_row("alpha.ac.in", 1)])
     registry_source = FakeSource(id="ugc_registry", adapter="ugc", kind="inventory")
     institution = FakeSource(id="institution_sites")
@@ -226,14 +233,17 @@ def test_crawl_plans_queued_domain_source_before_limit_is_consumed(tmp_path, reg
     summary = harness.orchestrator.crawl(limit=1)
 
     assert summary.metadata["source_order"] == [institution.id, registry_source.id]
-    assert summary.counts["enqueued"] == 1
-    assert [row.url for row in frontier_rows(harness.frontier)] == [queued_url]
+    assert summary.counts["enqueued"] == 2
+    assert {row.url for row in frontier_rows(harness.frontier)} == {queued_url, early_url}
+    assert [request.url for request in harness.fetcher.requests] == [queued_url]
+    assert summary.metadata["drain"]["attempted_by_source"] == {institution.id: 1}
+    assert summary.metadata["drain"]["deferred_by_source"] == {registry_source.id: 1}
     assert domains.states == {"alpha.ac.in": "planned"}
     assert domains.reasons == ["adapter_planned"]
 
 
-def test_crawl_marks_only_the_queued_domains_that_were_planned(tmp_path, registry) -> None:
-    """A partial budget leaves the unplanned domains queued for the next run."""
+def test_crawl_marks_every_domain_whose_refs_were_enqueued(tmp_path, registry) -> None:
+    """Unbounded discovery is not truncated: both domains' refs are persisted."""
     domains = FakeInstitutionDomains([_domain_row("alpha.ac.in", 1), _domain_row("beta.ac.in", 2)])
     institution = FakeSource(id="institution_sites")
     first = "https://www.alpha.ac.in/files/one.txt"
@@ -261,9 +271,12 @@ def test_crawl_marks_only_the_queued_domains_that_were_planned(tmp_path, registr
 
     summary = harness.orchestrator.crawl(limit=1)
 
-    assert summary.counts["enqueued"] == 1
-    assert [outcome.get("domains") for outcome in summary.sources] == [["https://alpha.ac.in/"]]
-    assert domains.states == {"alpha.ac.in": "planned", "beta.ac.in": "queued"}
+    assert summary.counts["enqueued"] == 2
+    assert {row.url for row in frontier_rows(harness.frontier)} == {first, second}
+    assert [outcome.get("domains") for outcome in summary.sources] == [
+        ["https://alpha.ac.in/", "https://beta.ac.in/"]
+    ]
+    assert domains.states == {"alpha.ac.in": "planned", "beta.ac.in": "planned"}
 
 
 def test_crawl_happy_path_stores_snapshot_and_document(tmp_path, registry) -> None:
@@ -849,7 +862,7 @@ def test_crawl_adapter_progress_precedes_crawl_ref_lines(tmp_path, registry) -> 
     assert parsed[-1]["counts"]["stored"] == 1
 
 
-def test_crawl_limit_caps_documents(tmp_path, registry) -> None:
+def test_crawl_limit_bounds_attempts_not_discovery(tmp_path, registry) -> None:
     urls = [f"https://college.ac.in/{index}.txt" for index in range(3)]
     source = FakeSource(id="fixture")
     harness = Harness(
@@ -872,31 +885,26 @@ def test_crawl_limit_caps_documents(tmp_path, registry) -> None:
 
     summary = harness.orchestrator.crawl(limit=2)
 
-    assert summary.counts["enqueued"] == 2
+    assert summary.counts["enqueued"] == 3
+    assert summary.counts["attempted"] == 2
     assert summary.counts["stored"] == 2
+    assert len(frontier_rows(harness.frontier)) == 3
+    assert summary.metadata["drain"]["deferred_by_source"] == {"fixture": 1}
+
+    # The next cycle attempts the ref this one deferred; nothing was lost.
+    second = harness.orchestrator.crawl(limit=2)
+
+    assert second.counts["attempted"] == 1
+    assert second.counts["stored"] == 1
 
 
-def test_allocate_source_budget_is_max_min_fair() -> None:
-    """Each source with work gets a share; unclaimed share flows back."""
-    from fmd.orchestrate.crawl import allocate_source_budget
+def test_crawl_attempts_rotate_across_sources(tmp_path, registry) -> None:
+    """A bulk regulator must not monopolise attempts on a fresh frontier.
 
-    # Two equal offers split the budget evenly.
-    assert allocate_source_budget([10, 10], 10) == [5, 5]
-    # A source that cannot use its share releases it to the other one.
-    assert allocate_source_budget([100, 1], 50) == [49, 1]
-    assert allocate_source_budget([1, 9], 10) == [1, 9]
-    # Every source gets its floor before a bulk source may take more.
-    assert allocate_source_budget([100, 100, 100], 5, min_share=1) == [2, 2, 1]
-    # No limit: every offer is granted. Zero limit: nothing is.
-    assert allocate_source_budget([7, 3], None) == [7, 3]
-    assert allocate_source_budget([7, 3], 0) == [0, 0]
-    # A configured floor reserves more per source when the budget allows.
-    assert allocate_source_budget([10, 10], 10, min_share=3) == [5, 5]
-    assert allocate_source_budget([5, 5], 5, min_share=3) == [3, 2]
-
-
-def test_crawl_spreads_the_limit_across_sources(tmp_path, registry) -> None:
-    """A bulk regulator must not consume the whole --limit on a fresh frontier."""
+    Discovery persists every ref from both sources; the attempt budget is
+    rotated one source per turn, so the small source is exhausted instead of
+    never being fetched.
+    """
     from collections import Counter
 
     bulk = FakeSource(id="bulk_regulator", adapter="ncahp", kind="regulator")
@@ -922,29 +930,32 @@ def test_crawl_spreads_the_limit_across_sources(tmp_path, registry) -> None:
 
     summary = harness.orchestrator.crawl(limit=10)
 
-    planned = Counter(row.source_id for row in frontier_rows(harness.frontier))
-    # The small source keeps every ref it offered; the bulk source gets the
-    # remainder instead of the whole budget.
-    assert planned[small.id] == 3
-    assert planned[bulk.id] == 7
-    assert summary.counts["enqueued"] == 10
+    rows = Counter(row.source_id for row in frontier_rows(harness.frontier))
+    # Every offered ref is persisted; only attempts are bounded.
+    assert rows[small.id] == 3
+    assert rows[bulk.id] == 20
+    assert summary.counts["enqueued"] == 23
+    attempts = summary.metadata["drain"]["attempted_by_source"]
+    assert attempts[small.id] == 3  # exhausted first, then the bulk source
+    assert attempts[bulk.id] == 7
+    assert summary.counts["attempted"] == 10
 
 
-def test_crawl_plan_min_share_reads_the_registry(registry) -> None:
-    assert registry.sources.crawl.plan_min_share == 1
+def test_crawl_claim_min_share_reads_the_registry(registry) -> None:
+    assert registry.sources.crawl.claim_min_share == 1
 
 
-def test_crawl_plan_min_share_rejects_malformed_registry() -> None:
+def test_crawl_claim_min_share_rejects_malformed_registry() -> None:
     """Bad registry data is an error, never a silent zero share."""
     from types import SimpleNamespace
 
     from fmd.orchestrate.orchestrator import OrchestrationError, Orchestrator
 
     fake = SimpleNamespace(
-        registry=SimpleNamespace(sources=SimpleNamespace(crawl={"plan_min_share": -1}))
+        registry=SimpleNamespace(sources=SimpleNamespace(crawl={"claim_min_share": 0}))
     )
-    with pytest.raises(OrchestrationError, match="plan_min_share"):
-        Orchestrator._crawl_plan_min_share(fake)
+    with pytest.raises(OrchestrationError, match="claim_min_share"):
+        Orchestrator._crawl_claim_min_share(fake)
 
 
 def _seed_snapshot(harness: Harness, document, text: str) -> None:

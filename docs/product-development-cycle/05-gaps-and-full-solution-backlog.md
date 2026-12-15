@@ -471,14 +471,13 @@ adapter before enqueuing any of them: enumeration was all-or-nothing per source.
 | D29.3 | One `fetch()` call is bounded by `pages_per_cycle` (200) and `domains_per_cycle` (20), both registry params | The crawl stage finishes well inside its timeout; the 5400 s stage timeout stays a safety net, not the normal stop. The page budget counts attempts, so a slow host cannot stretch a cycle with timeouts | `config/sources.yaml:institution_sites.params`, `DEFAULT_PAGES_PER_CYCLE`/`DEFAULT_DOMAINS_PER_CYCLE` |
 | D29.4 | `--until-drained` counts incomplete enumeration cursors as pending work | The loop must not stop between two bounded crawl cycles while a sweep is still partial; `institution_domains` alone would miss a cursor whose queue row was moved | `fmd.orchestrate.pipeline.PendingWork.enumeration`, `probe_pending_work` |
 
-Fair-share allocation is preserved without knowing the offers up front: the
-same max-min water-filling is run online. Every source gets the configured
-floor first, then the remaining `--limit` is split in rounds over the sources
-still active; a source that exhausts its stream releases its unspent share to
-the others next round. The final counts therefore equal
-`allocate_source_budget` over the offers that were eventually made (its tests
-pin that equivalence), while refs are written as they are pulled instead of at
-the end.
+Source fairness moved to claim time (2026-12-15): since discovery is durable
+and no longer truncated to `--limit`, every offered ref is enqueued and the
+frontier rotates one source per turn when claiming (`list_due`, `min_share` =
+`config/sources.yaml:crawl.claim_min_share`). That rotation is the same
+max-min fair allocation computed online over due rows: a source that runs out
+releases its turns to the others, so a bulk source cannot monopolise attempts
+by enqueuing first. Refs are written as they are pulled instead of at the end.
 
 Residual risk: a cursor that is left incomplete for a domain no longer in the
 queue (manual DB surgery, a disabled source) keeps `--until-drained` cycling

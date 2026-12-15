@@ -79,7 +79,11 @@ def _build_parser() -> argparse.ArgumentParser:
 
     crawl_parser = subparsers.add_parser("crawl", help="run the crawl frontier (WS-O glue)")
     crawl_parser.add_argument(
-        "--limit", type=int, default=None, help="maximum documents to plan and fetch"
+        "--limit",
+        type=int,
+        default=None,
+        help="maximum frontier attempts (fetches) per run; discovery still enqueues "
+        "every ref the adapters offer",
     )
     crawl_parser.add_argument(
         "--source",

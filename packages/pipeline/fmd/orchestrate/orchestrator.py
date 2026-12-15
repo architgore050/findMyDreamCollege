@@ -413,14 +413,11 @@ class Orchestrator:
             crawler.plan(
                 selected,
                 summary=summary,
-                limit=limit,
                 dry_run=dry_run,
                 domains={
                     source_id: [row.seed_url for row in rows] for source_id, rows in queued.items()
                 },
                 entity_hints=self._entity_hints(selected),
-                min_share=self._crawl_plan_min_share(),
-                queue_source_ids=tuple(queued),
             )
             if not dry_run:
                 crawler.drain(
@@ -433,6 +430,7 @@ class Orchestrator:
                         for source in selected
                         if getattr(source, "adapter", None) == INSTITUTION_ADAPTER
                     ],
+                    min_share=self._crawl_claim_min_share(),
                 )
                 self._mark_domain_outcomes(queued, summary, attempts=crawler.cycle_attempts)
         except NetworkUnavailable as exc:
@@ -685,27 +683,28 @@ class Orchestrator:
                 return str(value)
         return None
 
-    def _crawl_plan_min_share(self) -> int:
-        """Floor every source with work gets before a bulk source may take more.
+    def _crawl_claim_min_share(self) -> int:
+        """Rows one source may claim per rotation turn before the next source.
 
-        ``crawl.plan_min_share`` in ``config/sources.yaml``: registry data. A
-        missing block or value falls back to the documented default (one ref),
-        and a negative value is a registry error, never a silent zero.
+        ``crawl.claim_min_share`` in ``config/sources.yaml``: registry data. A
+        missing block or value falls back to the documented default (one row),
+        and a value below one is a registry error, never a silent zero (a zero
+        share would let one source monopolise every attempt).
         """
         policy = getattr(self.registry.sources, "crawl", None)
         raw = (
-            policy.get("plan_min_share", 1)
+            policy.get("claim_min_share", 1)
             if isinstance(policy, dict)
-            else getattr(policy, "plan_min_share", 1)
+            else getattr(policy, "claim_min_share", 1)
         )
         try:
             value = int(raw)
         except (TypeError, ValueError) as exc:
             raise OrchestrationError(
-                f"invalid crawl.plan_min_share {raw!r} in sources.yaml"
+                f"invalid crawl.claim_min_share {raw!r} in sources.yaml"
             ) from exc
-        if value < 0:
-            raise OrchestrationError(f"invalid crawl.plan_min_share {raw!r} in sources.yaml")
+        if value < 1:
+            raise OrchestrationError(f"invalid crawl.claim_min_share {raw!r} in sources.yaml")
         return value
 
     def _institution_reserve_share(self) -> float:

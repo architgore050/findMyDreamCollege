@@ -46,7 +46,11 @@ class FrontierRepo(Protocol):
         limit: int = 50,
         *,
         source_ids: Iterable[str] | None = None,
+        min_share: int = 1,
     ) -> list[FrontierRecord]:  # pragma: no cover
+        ...
+
+    def count_due_by_source(self, at: datetime) -> dict[str, int]:  # pragma: no cover
         ...
 
     def set_next_allowed_at(
@@ -165,7 +169,14 @@ class InMemoryFrontierRepo:
         limit: int = 50,
         *,
         source_ids: Iterable[str] | None = None,
+        min_share: int = 1,
     ) -> list[FrontierRecord]:
+        """Due rows in per-source rotation (the SQL window's mirror).
+
+        Each source's rows are ranked by priority, due time and URL; the batch
+        is then filled round-robin so one source cannot monopolise it.
+        ``min_share`` is how many rows one source takes per round.
+        """
         wanted = {str(value) for value in (source_ids or ()) if value}
         due = [
             record
@@ -174,8 +185,28 @@ class InMemoryFrontierRepo:
             and record.next_allowed_at <= at
             and (not wanted or str(record.source_id or "") in wanted)
         ]
-        due.sort(key=lambda r: (-r.priority, r.next_allowed_at, r.url))
-        return due[:limit]
+        by_source: dict[str, list[FrontierRecord]] = {}
+        for record in sorted(
+            due, key=lambda r: (str(r.source_id or ""), -r.priority, r.next_allowed_at, r.url)
+        ):
+            by_source.setdefault(str(record.source_id or ""), []).append(record)
+        share = max(1, int(min_share))
+        ordered = [
+            (rank // share, -record.priority, record.next_allowed_at, record.url, record)
+            for rows in by_source.values()
+            for rank, record in enumerate(rows)
+        ]
+        ordered.sort(key=lambda item: item[:4])
+        return [item[4] for item in ordered[:limit]]
+
+    def count_due_by_source(self, at: datetime) -> dict[str, int]:
+        """Due queued rows per source: what a drain left deferred."""
+        counts: dict[str, int] = {}
+        for record in self._items.values():
+            if record.state == "queued" and record.next_allowed_at <= at:
+                key = str(record.source_id or "")
+                counts[key] = counts.get(key, 0) + 1
+        return counts
 
     def set_state(
         self,

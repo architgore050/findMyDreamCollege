@@ -362,6 +362,87 @@ def test_list_due_breaks_priority_ties_by_url() -> None:
     ]
 
 
+def test_list_due_rotates_sources_before_taking_a_second_row() -> None:
+    """A bulk source enqueued first cannot monopolise the claim batch."""
+    from fmd.db.repositories import FrontierUpsert
+
+    repo = InMemoryFrontierRepo()
+    when = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
+    for index in range(3):
+        repo.enqueue(
+            FrontierUpsert(
+                url=f"https://bulk.ac.in/{index}.pdf",
+                domain="bulk.ac.in",
+                source_id="bulk",
+                next_allowed_at=when,
+            )
+        )
+    for index in range(2):
+        repo.enqueue(
+            FrontierUpsert(
+                url=f"https://small.ac.in/{index}.pdf",
+                domain="small.ac.in",
+                source_id="small",
+                next_allowed_at=when,
+            )
+        )
+    # Parked behind a retry stamp: not work now, so it is never claimed or
+    # counted as deferred work.
+    repo.enqueue(
+        FrontierUpsert(
+            url="https://bulk.ac.in/parked.pdf",
+            domain="bulk.ac.in",
+            source_id="bulk",
+            next_allowed_at=when + timedelta(minutes=5),
+        )
+    )
+
+    assert [row.source_id for row in repo.list_due(when, limit=5)] == [
+        "bulk",
+        "small",
+        "bulk",
+        "small",
+        "bulk",
+    ]
+    # Two rows per turn before the next source: the registry knob.
+    assert [row.source_id for row in repo.list_due(when, limit=5, min_share=2)] == [
+        "bulk",
+        "bulk",
+        "small",
+        "small",
+        "bulk",
+    ]
+    assert repo.count_due_by_source(when) == {"bulk": 3, "small": 2}
+
+
+def test_list_due_priority_still_wins_inside_a_rotation_round() -> None:
+    """Rotation decides turns; priority decides order within one turn."""
+    from fmd.db.repositories import FrontierUpsert
+
+    repo = InMemoryFrontierRepo()
+    when = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
+    repo.enqueue(
+        FrontierUpsert(
+            url="https://bulk.ac.in/neutral.pdf",
+            domain="bulk.ac.in",
+            priority=0,
+            source_id="bulk",
+            next_allowed_at=when,
+        )
+    )
+    repo.enqueue(
+        FrontierUpsert(
+            url="https://small.ac.in/programme.pdf",
+            domain="small.ac.in",
+            priority=9,
+            source_id="small",
+            next_allowed_at=when,
+        )
+    )
+
+    assert [row.source_id for row in repo.list_due(when, limit=2)] == ["small", "bulk"]
+
+
 def test_low_priority_urls_are_delayed_not_starved() -> None:
     """The bounded queue drains known low-value URLs after the high-value ones."""
     from fmd.discover.base import DocumentRef

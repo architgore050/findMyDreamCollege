@@ -420,8 +420,8 @@ def test_frontier_exponential_backoff_is_capped_from_registry() -> None:
 # --limit accounting, saturation, revive cap
 
 
-def test_limit_counts_only_refs_that_will_be_attempted() -> None:
-    """Terminal rows are visible no-ops; they must not consume --limit."""
+def test_terminal_rows_are_counted_and_never_reset() -> None:
+    """Terminal rows are visible no-op re-crawls; the upsert keeps them done."""
     clock = FakeClock()
     frontier = make_frontier(clock=clock)
     done = [f"https://college.ac.in/done-{index}.pdf" for index in range(3)]
@@ -433,10 +433,11 @@ def test_limit_counts_only_refs_that_will_be_attempted() -> None:
     crawler = _crawler(frontier, adapter, FakeFetcher({}))
     summary = _summary()
 
-    crawler.plan([FakeSource(id="fixture")], summary=summary, limit=2)
+    crawler.plan([FakeSource(id="fixture")], summary=summary)
 
     assert summary.counts["already_done"] == 3
-    assert summary.counts["planned"] == 2, "--limit must mean 2 attemptable refs"
+    assert summary.counts["planned"] == 2
+    assert summary.counts["enqueued"] == 5
     assert {url for url in done + fresh if frontier.repo.get(url).state == "queued"} == set(fresh)
     # 3 terminal of 5 seen is below the 0.9 threshold: not saturated.
     assert "saturated" not in summary.metadata
@@ -466,7 +467,7 @@ def test_terminal_refs_do_not_starve_a_later_source() -> None:
     )
     summary = _summary()
 
-    crawler.plan([FakeSource(id="first"), FakeSource(id="second")], summary=summary, limit=1)
+    crawler.plan([FakeSource(id="first"), FakeSource(id="second")], summary=summary)
 
     assert summary.counts["already_done"] == 1
     assert summary.counts["planned"] == 1
@@ -486,7 +487,7 @@ def test_saturated_scale_run_is_recorded_as_a_warning_not_a_failure() -> None:
     crawler = _crawler(frontier, adapter, FakeFetcher({}), saturation_threshold=0.9)
     summary = _summary()
 
-    crawler.plan([FakeSource(id="fixture")], summary=summary, limit=5)
+    crawler.plan([FakeSource(id="fixture")], summary=summary)
 
     assert summary.counts["already_done"] == 9
     assert summary.counts["planned"] == 1

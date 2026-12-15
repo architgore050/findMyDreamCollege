@@ -437,6 +437,45 @@ def test_frontier_list_due_is_deterministic_for_equal_priority_and_due_time(pg_d
         assert [row.url for row in repo.list_due(when, limit=3)] == expected
 
 
+def test_frontier_list_due_rotates_sources(pg_database) -> None:
+    """The SQL window mirrors the in-memory rotation, per source."""
+    suffix = _suffix()
+    repo = CrawlFrontierRepo(pg_database)
+    when = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
+    for index in range(3):
+        repo.enqueue(
+            FrontierUpsert(
+                url=f"https://bulk-{suffix}.ac.in/{index}.pdf",
+                domain=f"bulk-{suffix}.ac.in",
+                source_id="bulk",
+                next_allowed_at=when,
+            )
+        )
+    for index in range(2):
+        repo.enqueue(
+            FrontierUpsert(
+                url=f"https://small-{suffix}.ac.in/{index}.pdf",
+                domain=f"small-{suffix}.ac.in",
+                source_id="small",
+                next_allowed_at=when,
+            )
+        )
+
+    try:
+        # pg_database is session-scoped and shared with the other frontier
+        # tests, so scope the claim and assert the backlog as a subset.
+        assert [
+            row.source_id for row in repo.list_due(when, limit=5, source_ids=["bulk", "small"])
+        ] == ["bulk", "small", "bulk", "small", "bulk"]
+        counts = repo.count_due_by_source(when)
+        assert (counts.get("bulk"), counts.get("small")) == (3, 2)
+    finally:
+        # Leave the shared schema as found: a due row would be pending work
+        # for every later probe.
+        for record in repo.list_due(when, limit=10, source_ids=["bulk", "small"]):
+            repo.set_state(record.url, "done")
+
+
 def test_frontier_repo_backoff_and_domain_accounting(pg_database) -> None:
     domain = f"page-{_suffix()}.ac.in"
     url = f"https://{domain}/report.pdf"

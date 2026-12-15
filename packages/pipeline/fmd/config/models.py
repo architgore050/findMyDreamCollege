@@ -211,17 +211,17 @@ class SourceExclusion(ConfigModel):
     reason: str
 
 
-class CrawlPlanPolicy(ConfigModel):
-    """How a bounded crawl splits ``--limit`` across sources (sources.yaml → crawl).
+class CrawlClaimPolicy(ConfigModel):
+    """How a bounded drain rotates claim attempts across sources (sources.yaml → crawl).
 
-    A fresh frontier is dominated by whatever bulk source runs first, so the
-    budget is max-min fair-shared instead of consumed in source order. The
-    floor is the reserve every source with work gets before any source may take
-    more; the remainder is water-filled (a source that cannot use its share
-    releases it to the others).
+    Discovery is durable, so a fresh frontier can hold thousands of rows from
+    one bulk source. Claims are rotated one source at a time: every source with
+    due work gets a turn before any source gets a second one, and a source that
+    runs out releases its turns to the others (max-min fair online).
+    ``claim_min_share`` is how many rows one source may take per turn.
     """
 
-    plan_min_share: int = Field(default=1, ge=0)
+    claim_min_share: int = Field(default=1, ge=1)
 
 
 class UrlPriorityConfig(ConfigModel):
@@ -262,8 +262,8 @@ class SourcesConfig(ConfigModel):
     #: Ordering hint for crawl work (shared by the frontier and the
     #: institution-site BFS). Registry data, not code (invariant 7).
     url_priority: UrlPriorityConfig = Field(default_factory=UrlPriorityConfig)
-    #: Bounded-crawl budget spread across sources (see :class:`CrawlPlanPolicy`).
-    crawl: CrawlPlanPolicy = Field(default_factory=CrawlPlanPolicy)
+    #: Claim rotation across sources (see :class:`CrawlClaimPolicy`).
+    crawl: CrawlClaimPolicy = Field(default_factory=CrawlClaimPolicy)
 
     @field_validator("url_reject_patterns")
     @classmethod

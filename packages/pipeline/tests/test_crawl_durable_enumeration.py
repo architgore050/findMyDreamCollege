@@ -4,8 +4,8 @@ The old planner collected every ref from an adapter before enqueuing any of
 them: a killed 90-minute institution sweep persisted nothing. These tests pin
 the streaming contract instead - refs reach the frontier as they are pulled,
 the per-seed cursor resumes where the last cycle stopped, a kill keeps what was
-already discovered, the fair-share allocation is unchanged, and re-enqueue is
-idempotent.
+already discovered, discovery is never truncated to the attempt budget, claim
+attempts rotate across sources, and re-enqueue is idempotent.
 """
 
 from __future__ import annotations
@@ -74,7 +74,7 @@ def _harness(tmp_path, registry, *, sources, adapters, urls, frontend_limit=100)
     )
 
 
-def test_refs_are_enqueued_before_the_adapter_is_exhausted(tmp_path, registry) -> None:
+def test_every_offered_ref_is_enqueued_beyond_the_attempt_limit(tmp_path, registry) -> None:
     urls = [f"https://college.ac.in/files/{index}.txt" for index in range(5)]
     seed = "https://college.ac.in/"
     source = FakeSource(id="fixture", seeds=[seed])
@@ -85,21 +85,23 @@ def test_refs_are_enqueued_before_the_adapter_is_exhausted(tmp_path, registry) -
 
     summary = harness.orchestrator.crawl(limit=2)
 
-    # Two budgeted refs were written even though the adapter still had more.
-    assert adapter.pulled < len(urls)
-    assert summary.counts["enqueued"] == 2
-    assert len(frontier_rows(harness.frontier)) == 2
+    # The adapter was consumed to exhaustion: --limit bounds attempts, not
+    # discovery. Two refs were attempted, all five are durable.
+    assert adapter.pulled == len(urls)
+    assert summary.counts["enqueued"] == len(urls)
+    assert summary.counts["attempted"] == 2
+    assert {row.url for row in frontier_rows(harness.frontier)} == set(urls)
     cursor = harness.orchestrator.enumeration.get(source.id, seed)
     assert cursor is not None
-    assert cursor.state == "in_progress"
+    assert cursor.state == "done"
 
-    harness.orchestrator.crawl(limit=2)
+    second = harness.orchestrator.crawl(limit=2)
 
-    # The second call resumed from the cursor instead of starting over.
-    assert adapter.resumed[-1]["index"] >= 1
+    # The next cycle attempts the refs the first one deferred; re-enqueue is
+    # idempotent, so the frontier still has one row per URL.
+    assert second.counts["attempted"] == 2
     rows = frontier_rows(harness.frontier)
-    assert len(rows) == len({row.url for row in rows})  # no duplicate rows
-    assert len(rows) > 2
+    assert len(rows) == len({row.url for row in rows}) == len(urls)
 
 
 def test_mid_enumeration_kill_keeps_discovered_refs(tmp_path, registry) -> None:
@@ -118,7 +120,7 @@ def test_mid_enumeration_kill_keeps_discovered_refs(tmp_path, registry) -> None:
     assert {row.url for row in frontier_rows(harness.frontier)} == set(urls[:3])
 
 
-def test_streaming_keeps_max_min_fair_allocation(tmp_path, registry) -> None:
+def test_full_discovery_then_attempts_rotate_across_sources(tmp_path, registry) -> None:
     bulk = FakeSource(id="bulk_regulator", adapter="ncahp", kind="regulator")
     small = FakeSource(id="small_registry", adapter="ugc", kind="inventory")
     bulk_urls = [f"https://bulk.example.ac.in/{index}.pdf" for index in range(20)]
@@ -136,13 +138,17 @@ def test_streaming_keeps_max_min_fair_allocation(tmp_path, registry) -> None:
         urls=[*bulk_urls, *small_urls],
     )
 
-    harness.orchestrator.crawl(limit=10)
+    summary = harness.orchestrator.crawl(limit=10)
 
-    planned = Counter(row.source_id for row in frontier_rows(harness.frontier))
-    # Same result the pre-streaming allocate_source_budget([20, 3], 10) gives:
-    # the small source keeps all three, the bulk source gets the remainder.
-    assert planned[small.id] == 3
-    assert planned[bulk.id] == 7
+    rows = Counter(row.source_id for row in frontier_rows(harness.frontier))
+    # Every ref from both streams is persisted...
+    assert rows[small.id] == 3
+    assert rows[bulk.id] == 20
+    # ...and only the attempt budget is shared: the small source is exhausted
+    # first, then the bulk source fills the remainder.
+    attempts = summary.metadata["drain"]["attempted_by_source"]
+    assert attempts[small.id] == 3
+    assert attempts[bulk.id] == 7
 
 
 def test_reenqueue_from_a_finished_cursor_is_idempotent(tmp_path, registry) -> None:
@@ -163,59 +169,3 @@ def test_reenqueue_from_a_finished_cursor_is_idempotent(tmp_path, registry) -> N
     assert len(frontier_rows(harness.frontier)) == len(urls)
     assert summary.counts["already_done"] == len(urls)
     assert summary.counts.get("planned", 0) == 0
-
-
-@pytest.mark.parametrize(
-    ("offers", "limit", "min_share"),
-    [
-        ([10, 10], 10, 1),
-        ([100, 1], 50, 1),
-        ([1, 9], 10, 1),
-        ([100, 100, 100], 5, 1),
-        ([7, 3], None, 1),
-        ([5, 5], 5, 3),
-        ([0, 4], 4, 1),
-    ],
-)
-def test_online_allocation_matches_the_max_min_fair_reference(offers, limit, min_share) -> None:
-    """Streaming cannot know the offers up front; its result must not differ.
-
-    ``allocate_source_budget`` stays the reference implementation of the
-    allocation (and its direct tests stay green); this pins that consuming the
-    streams online - floor first, then water-filling rounds, exhausted sources
-    releasing their share - lands on exactly the same per-source counts.
-    """
-    from datetime import UTC, datetime
-
-    from test_orchestrate_support import FakeSource, make_frontier
-
-    from fmd.orchestrate.crawl import Crawler, allocate_source_budget
-    from fmd.orchestrate.ledger import RunSummary
-
-    sources = [FakeSource(id=f"source_{index}") for index in range(len(offers))]
-    adapters = {
-        source.id: StreamingAdapter(
-            [
-                _ref(f"https://host{index}.example.ac.in/{item}.pdf", source_id=source.id)
-                for item in range(count)
-            ]
-        )
-        for index, (source, count) in enumerate(zip(sources, offers, strict=True))
-    }
-    crawler = Crawler(
-        frontier=make_frontier(),
-        fetcher=None,
-        store=None,
-        documents=None,
-        snapshots=None,
-        adapter_factory=lambda source: adapters[source.id],
-        sources=sources,
-    )
-    summary = RunSummary(run_id="run", stage="crawl", started_at=datetime.now(UTC))
-
-    crawler.plan(sources, summary=summary, limit=limit, min_share=min_share)
-
-    counts = Counter(row.source_id for row in frontier_rows(crawler.frontier))
-    assert [counts.get(source.id, 0) for source in sources] == allocate_source_budget(
-        offers, limit, min_share=min_share
-    )

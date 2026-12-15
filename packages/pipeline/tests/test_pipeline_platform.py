@@ -55,6 +55,10 @@ SECRET = "sk-should-never-reach-a-child"
 
 
 def _summary(stage: str, counts: dict[str, int], *, ok: bool = True) -> str:
+    # A real crawl summary always records `attempted` (the crawl real-work gate
+    # bounds it); keep the fake faithful instead of omitting the counter.
+    if stage == "crawl":
+        counts = {"attempted": counts.get("attempted", counts.get("planned", 0)), **counts}
     return json.dumps(
         {
             "run_id": "fake",
@@ -376,7 +380,7 @@ def test_progress_parser_reads_adapter_progress_counts():
 def test_progress_parser_reads_real_counts_only():
     parsed = parse_progress_line(_summary("crawl", {"planned": 12}))
     assert parsed is not None and parsed.source == "json_counts"
-    assert parsed.counts == {"planned": 12}
+    assert parsed.counts == {"attempted": 12, "planned": 12}
     zero_work_line = json.dumps(
         {
             "counts": {"planned": 10, "already_done": 10},
@@ -1222,7 +1226,7 @@ def test_insights_golden_fixture_exact_numbers():
     assert crawl["duration_s"] == 100.0 and crawl["exit_code"] == 0
     assert crawl["items_in"] is None and crawl["items_out"] == 60
     assert crawl["throughput_per_s"] == 0.6 and crawl["progress_events"] == 2
-    assert crawl["counts"] == {"fetched": 30, "planned": 60}
+    assert crawl["counts"] == {"attempted": 60, "fetched": 30, "planned": 60}
     assert acquire["duration_s"] == 300.0 and acquire["exit_code"] == 2
     assert acquire["items_in"] == 60 and acquire["items_out"] is None
     assert acquire["throughput_per_s"] is None and acquire["reason"] == "vram_oom"
@@ -1449,13 +1453,13 @@ def test_gates_real_work_reports_zero_effective_work_as_warning(config_dir: Path
     zero = run_gates(config, ["crawl"], mode="real-work", events_path=FIXTURE_ZERO_WORK)
     assert zero.ok is True
     assert zero.results[0].check == "real_work"
-    assert "planned=10" in zero.results[0].detail
+    assert "attempted=10" in zero.results[0].detail
     assert "zero effective work" in zero.results[0].detail
     assert "warning" in zero.results[0].detail
 
     passed = run_gates(config, ["crawl"], mode="real-work", events_path=FIXTURE_RUN)
     assert passed.ok is True
-    assert "planned=60" in passed.results[0].detail
+    assert "attempted=60" in passed.results[0].detail
     assert "zero effective work" not in passed.results[0].detail
 
 
@@ -1485,7 +1489,7 @@ def test_gates_real_work_fails_on_unknown_count(config_dir: Path, tmp_path: Path
         for line in (FIXTURE_ZERO_WORK / "events.ndjson").read_text(encoding="utf-8").splitlines()
     ]
     end = next(event for event in events if event["event"] == "stage.end")
-    end["counts"].pop("planned")
+    end["counts"].pop("attempted")
     run_dir = tmp_path / "unknown-run"
     run_dir.mkdir()
     (run_dir / "events.ndjson").write_text(
@@ -1494,7 +1498,7 @@ def test_gates_real_work_fails_on_unknown_count(config_dir: Path, tmp_path: Path
 
     failed = run_gates(_config(config_dir), ["crawl"], mode="real-work", events_path=run_dir)
     assert failed.ok is False
-    assert "planned=UNKNOWN" in failed.results[0].detail
+    assert "attempted=UNKNOWN" in failed.results[0].detail
 
 
 def test_gates_real_work_accepts_non_crawl_stage_with_items_out(config_dir: Path):

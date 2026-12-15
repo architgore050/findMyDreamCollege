@@ -28,12 +28,17 @@ class QueueAdapter:
         refs_by_seed: dict[str, list[Any]],
         *,
         errors: dict[str, str] | None = None,
+        page_cap: int | None = None,
     ) -> None:
         self.refs_by_seed = refs_by_seed
         self.errors = dict(errors or {})
+        #: The adapter's own per-cycle page budget (the real adapter has one):
+        #: it - not the crawl --limit - is what leaves a walk partial.
+        self.page_cap = page_cap
         self.seeds: list[str] = []
 
     def fetch(self, *, domains: Any = None, resume: Any = None, checkpoint: Any = None):
+        pages_total = 0
         for seed in list(domains or ()):
             self.seeds.append(seed)
             state = dict((resume or {}).get(seed) or {})
@@ -53,9 +58,24 @@ class QueueAdapter:
                 continue
             refs = self.refs_by_seed.get(seed, [])
             while index < len(refs):
+                if self.page_cap is not None and pages_total >= self.page_cap:
+                    # Out of pages for this call: checkpoint the partial walk
+                    # and leave the remaining seeds for the next cycle.
+                    if checkpoint is not None:
+                        checkpoint(
+                            seed,
+                            {
+                                "index": index,
+                                "pages": pages,
+                                "done": False,
+                                "first_error": None,
+                            },
+                        )
+                    return
                 ref = refs[index]
                 index += 1
                 pages += 1
+                pages_total += 1
                 yield ref
                 if checkpoint is not None:
                     checkpoint(
@@ -154,6 +174,9 @@ def test_domain_outcomes_are_planned_partial_skipped_or_deferred(tmp_path, regis
             seed_partial: [_ref(url) for url in partial_urls],
         },
         errors={seed_broken: "unreachable"},
+        # The adapter's own page budget, not the crawl --limit: done uses 2,
+        # partial gets the remaining 2 and is cut off mid-walk.
+        page_cap=4,
     )
     domains = FakeInstitutionDomains(
         [
@@ -172,9 +195,9 @@ def test_domain_outcomes_are_planned_partial_skipped_or_deferred(tmp_path, regis
         domains_per_cycle=4,
     )
 
-    # done uses 2 refs, broken checkpoints its error with none, partial fills
-    # the remaining 2: deferred is never reached.
-    summary = harness.orchestrator.crawl(limit=4)
+    # done uses 2 pages, broken checkpoints its error with none, partial fills
+    # the adapter's remaining 2: deferred is never reached.
+    summary = harness.orchestrator.crawl(limit=100)
 
     queue = summary.metadata["institution_queue"]
     assert queue["planned"] == 1
@@ -188,14 +211,19 @@ def test_domain_outcomes_are_planned_partial_skipped_or_deferred(tmp_path, regis
     assert any(reason.startswith("adapter_no_progress:") for reason in domains.reasons)
 
 
-def test_queue_source_claims_the_budget_before_bulk_discovery(tmp_path, registry) -> None:
-    """The queued institution batch is pumped first, not given a 1-ref share."""
+def test_queue_source_claims_the_first_rotating_attempt(tmp_path, registry) -> None:
+    """The queued institution batch claims first; rotation still feeds the bulk source."""
     institution = FakeSource(
         id="institution_sites",
         adapter="institution_site",
         params={"domains_per_cycle": 1},
     )
-    bulk = FakeSource(id="bulk_regulator", adapter="ncahp", kind="regulator")
+    bulk = FakeSource(
+        id="bulk_regulator",
+        adapter="ncahp",
+        kind="regulator",
+        seeds=["https://bulk.example.ac.in/"],
+    )
     seed = "https://college.ac.in/"
     institution_urls = [f"https://college.ac.in/{index}.pdf" for index in range(2)]
     bulk_urls = [f"https://bulk.example.ac.in/{index}.pdf" for index in range(5)]
@@ -219,11 +247,20 @@ def test_queue_source_claims_the_budget_before_bulk_discovery(tmp_path, registry
     )
     harness.orchestrator.institution_domains = domains
 
-    harness.orchestrator.crawl(limit=2)
+    summary = harness.orchestrator.crawl(limit=2)
 
+    # Discovery persists both sources' refs; attempts rotate one per source.
     by_source = [row.source_id for row in frontier_rows(harness.frontier)]
     assert by_source.count("institution_sites") == 2
-    assert by_source.count("bulk_regulator") == 0
+    assert by_source.count("bulk_regulator") == 5
+    assert [request.url for request in harness.fetcher.requests] == [
+        institution_urls[0],
+        bulk_urls[0],
+    ]
+    assert summary.metadata["drain"]["attempted_by_source"] == {
+        "bulk_regulator": 1,
+        "institution_sites": 1,
+    }
 
 
 def test_queue_refs_still_pass_the_registry_reject_gate(tmp_path, registry) -> None:

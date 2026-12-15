@@ -147,60 +147,6 @@ def frontier_upsert(ref: Any, *, source_id: str | None) -> FrontierUpsert:
     )
 
 
-def allocate_source_budget(
-    offers: Iterable[int],
-    limit: int | None,
-    *,
-    min_share: int = 1,
-) -> list[int]:
-    """Split a bounded crawl budget across the sources that offered work.
-
-    A fresh frontier must not be consumed by whichever source happens to run
-    first (a bulk regulator can offer thousands of PDFs and starve every other
-    adapter). ``offers`` is how many fresh refs each source has; the result is
-    how many of them this run may enqueue.
-
-    The allocation is max-min fair with a floor: every source with work first
-    receives up to ``min_share`` refs (in source order while the budget lasts),
-    then the remainder is water-filled: sources that can use less than their
-    current fair share release the difference to the others. Unclaimed budget
-    therefore always flows back instead of being lost. With no limit every
-    offer is granted; with one source it behaves exactly like the old
-    truncation.
-    """
-    counts = [max(0, int(value)) for value in offers]
-    allocation = [0] * len(counts)
-    if limit is None:
-        return counts[:]
-    remaining = max(0, int(limit))
-    if remaining == 0:
-        return allocation
-    active = [index for index, count in enumerate(counts) if count > 0]
-    floor = max(1, int(min_share))
-    for index in active:
-        if remaining <= 0:
-            break
-        granted = min(counts[index], floor, remaining)
-        allocation[index] = granted
-        remaining -= granted
-    while remaining > 0:
-        open_sources = [index for index in active if allocation[index] < counts[index]]
-        if not open_sources:
-            break
-        share = remaining // len(open_sources)
-        if share == 0:
-            # Fewer refs left than sources: grant one each, in source order.
-            for index in open_sources[:remaining]:
-                allocation[index] += 1
-            break
-        for index in open_sources:
-            granted = min(share, counts[index] - allocation[index])
-            if granted:
-                allocation[index] += granted
-                remaining -= granted
-    return allocation
-
-
 @dataclass
 class _SourceStream:
     """One source's live ref stream while planning.
@@ -418,20 +364,14 @@ class Crawler:
         sources: Iterable[Any],
         *,
         summary: RunSummary,
-        limit: int | None = None,
         dry_run: bool = False,
         domains: dict[str, list[str]] | None = None,
         entity_hints: dict[str, int] | None = None,
-        min_share: int = 1,
-        queue_source_ids: Iterable[str] = (),
     ) -> None:
         # Record the exact identity presented to every host this run. The UA is
         # built from FMD_CONTACT_EMAIL (or an explicit FMD_USER_AGENT override);
         # logging it makes a politeness audit possible from the run log alone.
         logger.info("crawl user-agent: %s", get_settings().user_agent)
-        if limit is not None and limit <= 0:
-            self._note_saturation(summary)
-            return
         # Per-cycle record of what the durable institution walks did, filled by
         # the checkpoint below and read by the orchestrator to mark each
         # admitted domain's outcome (planned / partial / skipped / deferred).
@@ -500,15 +440,7 @@ class Crawler:
             )
 
         try:
-            self._consume_streams(
-                streams,
-                summary,
-                hints=hints,
-                limit=limit,
-                dry_run=dry_run,
-                min_share=min_share,
-                queue_source_ids={str(value) for value in queue_source_ids if value},
-            )
+            self._consume_streams(streams, summary, hints=hints, dry_run=dry_run)
         except NetworkUnavailable as exc:
             network_abort = exc
 
@@ -547,109 +479,48 @@ class Crawler:
         summary: RunSummary,
         *,
         hints: dict[str, int],
-        limit: int | None,
         dry_run: bool,
-        min_share: int,
-        queue_source_ids: set[str],
     ) -> None:
-        """Feed source streams into the frontier under the max-min fair budget.
+        """Pull every source stream dry: discovery is not attempt-bounded.
 
-        Before streaming, the limit was allocated after every adapter had
-        offered all its refs (:func:`allocate_source_budget`). A stream cannot
-        know its offer up front, so the same allocation is computed online:
-        every source first gets the configured floor, then the remaining budget
-        is water-filled in rounds, one equal share per still-active source. A
-        source that exhausts its stream releases its unspent share to the others
-        in the next round, so the final per-source counts equal the max-min fair
-        allocation over the offers that were eventually made - exactly what the
-        existing ``allocate_source_budget`` tests pin. The only difference is
-        *when* refs are written: each is enqueued as it is pulled, so a kill
-        persists what was already offered instead of losing the whole source.
-
-        Queue consumers (the institution-domain source) are pumped first with
-        the whole remaining budget as their quota: their backlog is durable
-        work the run exists to advance, and their adapter's own registry caps
-        (``domains_per_cycle``/``pages_per_cycle``/per-domain caps) bound the
-        call. Whatever they do not use still flows to the discovery sources
-        through the normal floor + water-fill below.
+        ``--limit`` bounds what the drain may attempt (claim/fetch), never what
+        discovery may persist. A ref an adapter offered is work the frontier
+        must keep even when this run's attempt budget is already spent;
+        truncating discovery to the budget dropped thousands of refs with the
+        process (drained11: one cycle stopped with the adapters a fraction
+        consumed). The adapter's own caps/cursors bound a stream, and source
+        fairness is enforced at claim time: ``FrontierRepo.list_due`` rotates
+        one source per round, so a bulk source cannot monopolise attempts just
+        because it enqueued first.
         """
-        active = [stream for stream in streams if not stream.exhausted]
-        if limit is None:
-            # Unbounded run: pull every stream dry. The adapter's own per-cycle
-            # caps still bound a long enumeration, and its cursor resumes it.
-            for stream in active:
-                self._pump(stream, None, summary=summary, hints=hints, dry_run=dry_run)
-            return
-        remaining = limit
-        for stream in [s for s in active if s.source_id in queue_source_ids and s.discovered]:
-            if remaining <= 0:
-                break
-            remaining -= self._pump(
-                stream, remaining, summary=summary, hints=hints, dry_run=dry_run
-            )
-            if stream.exhausted:
-                active.remove(stream)
-        floor = max(1, int(min_share))
-        # Floor pass, in source order: every source with work gets a chance
-        # before a bulk source may take more.
-        for stream in list(active):
-            if remaining <= 0:
-                break
-            remaining -= self._pump(
-                stream, min(floor, remaining), summary=summary, hints=hints, dry_run=dry_run
-            )
-            if stream.exhausted:
-                active.remove(stream)
-        while remaining > 0 and active:
-            share = remaining // len(active)
-            if share == 0:
-                # Fewer refs left than sources: grant one each, in source order.
-                for stream in list(active)[:remaining]:
-                    remaining -= self._pump(
-                        stream, 1, summary=summary, hints=hints, dry_run=dry_run
-                    )
-                    if stream.exhausted:
-                        active.remove(stream)
-                break
-            progressed = False
-            for stream in list(active):
-                used = self._pump(stream, share, summary=summary, hints=hints, dry_run=dry_run)
-                remaining -= used
-                progressed = progressed or used > 0
-                if stream.exhausted:
-                    active.remove(stream)
-            if not progressed:
-                break
+        for stream in streams:
+            self._pump(stream, summary=summary, hints=hints, dry_run=dry_run)
 
     def _pump(
         self,
         stream: _SourceStream,
-        quota: int | None,
         *,
         summary: RunSummary,
         hints: dict[str, int],
         dry_run: bool,
-    ) -> int:
-        """Pull up to ``quota`` budgeted refs (None = until exhausted).
+    ) -> None:
+        """Pull a stream until exhausted, enqueuing each accepted ref.
 
-        Terminal frontier rows and stale URLs do not consume the quota: they
-        are visible in the counts but are no-op re-crawls, exactly as before.
+        Terminal frontier rows and stale URLs are visible in the counts but are
+        no-op re-crawls; they never stop the stream.
         """
-        used = 0
-        while quota is None or used < quota:
+        while True:
             try:
                 ref = next(stream.iterator)
             except StopIteration:
                 stream.exhausted = True
-                break
+                return
             except NetworkUnavailable:
                 raise
             except Exception as exc:  # one bad source never aborts the run
                 self._stream_error(stream, exc, summary)
-                break
-            if self._accept_ref(stream, ref, summary=summary, hints=hints, dry_run=dry_run):
-                used += 1
-        return used
+                return
+            self._accept_ref(stream, ref, summary=summary, hints=hints, dry_run=dry_run)
 
     def _stream_error(self, stream: _SourceStream, exc: Exception, summary: RunSummary) -> None:
         reason = getattr(exc, "reason", None) or type(exc).__name__
@@ -667,11 +538,17 @@ class Crawler:
         summary: RunSummary,
         hints: dict[str, int],
         dry_run: bool,
-    ) -> bool:
-        """Filter, hint, and enqueue one pulled ref; True when it used budget."""
+    ) -> None:
+        """Filter, hint, and enqueue one pulled ref.
+
+        Every accepted ref is persisted: enqueue is the durable record, not a
+        budget spend. A terminal row (``done``/``failed``) keeps its state and
+        recheck stamp through the idempotent upsert, so it is counted as an
+        already-terminal re-crawl rather than fresh work.
+        """
         url = str(getattr(ref, "url", "") or "").strip()
         if not url or url in stream.seen:
-            return False
+            return
         stream.seen.add(url)
         # Registry-driven stale/placeholder gate: dead anchors do not consume a
         # ref slot, a fetch, or a frontier row (invariant 7).
@@ -679,28 +556,24 @@ class Crawler:
         if stale:
             summary.bump("stale_skipped", len(stale))
         if not unique:
-            return False
+            return
         ref = self._with_entity_hints(self._with_family_hints(unique), hints)[0]
         if dry_run:
             summary.bump("planned")
             summary.planned_urls.append(ref.url)
             self._emit_progress(summary, event="planned")
-            return True
+            return
 
-        existing = self.frontier.repo.get(ref.url)
-        state = getattr(existing, "state", None) if existing is not None else None
+        record = self.frontier.repo.enqueue(frontier_upsert(ref, source_id=stream.source_id))
+        state = getattr(record, "state", None)
         terminal = state in {"done", "failed"}
-        if terminal:
-            summary.bump("already_done" if state == "done" else "already_failed")
-            stream.outcome["already_terminal"] = stream.outcome.get("already_terminal", 0) + 1
-        # The terminal upsert is still idempotent (state and future recheck stamp
-        # survive re-discovery) but buys no budget.
-        self.frontier.repo.enqueue(frontier_upsert(ref, source_id=stream.source_id))
         stream.outcome["enqueued"] += 1
         summary.bump("enqueued")
         if terminal:
+            summary.bump("already_done" if state == "done" else "already_failed")
+            stream.outcome["already_terminal"] = stream.outcome.get("already_terminal", 0) + 1
             self._note_domain_ref(stream, ref)
-            return False
+            return
         stream.outcome["planned"] += 1
         summary.bump("planned")
         # MLT/evidence-shaped discovery is the leading indicator: a ref in the
@@ -710,7 +583,6 @@ class Crawler:
         summary.bump(f"url_priority.discovered.{url_priority_band(url_priority(ref.url))}")
         self._emit_progress(summary, event="planned")
         self._note_domain_ref(stream, ref)
-        return True
 
     def _note_domain_ref(self, stream: _SourceStream, ref: Any) -> None:
         """Attribute an enqueued ref to the discovered domains it belongs to.
@@ -912,7 +784,17 @@ class Crawler:
         revive: bool = True,
         reserve_share: float = 0.0,
         reserved_source_ids: Iterable[str] = (),
+        min_share: int = 1,
     ) -> None:
+        """Attempt up to ``limit`` frontier rows, fairly across sources.
+
+        ``--limit`` bounds attempts only: discovery already persisted every
+        offered ref, so the frontier backlog survives the process. Claim order
+        rotates one source at a time (``list_due(..., min_share=...)``), which
+        is the max-min fair allocation online: a source that runs out releases
+        its turns instead of the batch being consumed by whichever source
+        enqueued first.
+        """
         # Failed rows are parked with a recheck stamp, not buried: wake the ones
         # whose cooldown elapsed before claiming work this run. The orchestration
         # path already revived before planning and passes revive=False.
@@ -931,18 +813,22 @@ class Crawler:
         )
         reserved_done = 0
         processed = 0
+        attempted_by_source: dict[str, int] = {}
         while limit is None or processed < limit:
             batch = []
             if reserved_done < reserve_target:
                 batch.extend(
                     self.frontier.repo.list_due(
-                        utc(), reserve_target - reserved_done, source_ids=reserved
+                        utc(),
+                        reserve_target - reserved_done,
+                        source_ids=reserved,
+                        min_share=min_share,
                     )
                 )
             seen = {record.url for record in batch}
             batch.extend(
                 record
-                for record in self.frontier.repo.list_due(utc(), 25)
+                for record in self.frontier.repo.list_due(utc(), 25, min_share=min_share)
                 if record.url not in seen
             )
             if not batch:
@@ -969,10 +855,28 @@ class Crawler:
                 self._process(record, summary=summary, source_id=source_id)
                 self._emit_progress(summary, event="drained")
                 processed += 1
+                attempted_by_source[source_id] = attempted_by_source.get(source_id, 0) + 1
                 if source_id in reserved and reserved_done < reserve_target:
                     reserved_done += 1
             if not progressed:
                 break
+        # A measured zero is recorded explicitly: the stage summary's
+        # `attempted` is what the real-work gate bounds, so an empty frontier
+        # must read 0, never UNKNOWN.
+        summary.bump("attempted", processed)
+        # Enqueued vs attempted vs deferred, per source: the plan outcome
+        # carries enqueued, this record carries the attempts, and the due
+        # backlog left in the frontier is what the next cycle will attempt.
+        deferred = self.frontier.repo.count_due_by_source(utc())
+        summary.metadata["drain"] = {
+            "attempted": processed,
+            "attempted_by_source": dict(sorted(attempted_by_source.items())),
+            "deferred_by_source": dict(sorted(deferred.items())),
+        }
+        for outcome in summary.sources:
+            source_id = str(outcome.get("source_id", ""))
+            outcome["attempted"] = attempted_by_source.get(source_id, 0)
+            outcome["deferred"] = deferred.get(source_id, 0)
         claimed = {
             band: summary.counts.get(f"url_priority.{band}", 0)
             for band in ("high", "neutral", "low")
