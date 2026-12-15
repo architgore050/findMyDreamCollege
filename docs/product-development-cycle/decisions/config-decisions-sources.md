@@ -42,7 +42,7 @@ From the live DB (`postgresql://fmd:fmd@127.0.0.1:5433/fmd`, read-only) on 2026-
 | File | Changed | Kept |
 |---|---|---|
 | `sources.yaml` | 9 values (1 id list, 6 `enabled`, 1 weight key, 1 min-slot set) | everything else |
-| `plan.yaml` | 3 values (`phase_a.min_score`, `phase_b.min_score`, `version`) | everything else |
+| `plan.yaml` | `phase_a.min_score`, `phase_b.min_score`, `version` (`"5"`), relevance vocabulary (`paramedical`/`allied health` → subject), `relevance.sample_chars` removed | everything else |
 | `weights.yaml` | 0 | all |
 | `countries.yaml` | 0 | all |
 | `exams.yaml` | 1 (`neet_ug.used_for_mlt`) | everything else |
@@ -182,13 +182,13 @@ Cross-cutting note: `format`, `trust` and `cadence_days` are seeded into the `so
 
 | Value | File | Current | Decision | Rationale | Code evidence |
 |---|---|---|---|---|---|
-| `version` | plan.yaml | `"3"` | **CHANGE → `"4"`** | The version stamps every planning decision (`plan_reason`); thresholds changed, so old decisions must be re-plannable rather than replayed under the new rules. | `fmd/plan/versioning.py:55-70` |
+| `version` | plan.yaml | `"4"` | **CHANGE → `"5"`** | The version stamps every planning decision (`plan_reason`); the relevance gate now reads the whole text and its vocabulary changed, so old decisions must be re-plannable rather than replayed under the new rules. | `fmd/plan/versioning.py:55-70` |
 | `phase_a.min_score` | plan.yaml | 0.45 | **CHANGE → 0.50** | 0.45 is exactly the anchor weight, so one anchor keyword alone was accepted as a family in Phase A (the 2-signal rule only applies once text exists). The rules' own principle is "one keyword is a coincidence". 0.50 is the smallest *two-signal* score (text 0.30 + recurring 0.20) and stays above every single channel (anchor 0.45 max), so one signal now defers for text instead of deciding. | `fmd/plan/rules.py:63-96, 990-1050`, `fmd/plan/planner.py:625-680` |
 | `phase_a.margin` | plan.yaml | 0.10 | KEEP | A thinner lead than 0.1 between two families is a tie; deferring is cheap. | `fmd/plan/planner.py:131-136`, `fmd/plan/rules.py:1020-1048` |
 | `phase_a.acquire_floor` | plan.yaml | 0.15 | KEEP | Below every signal weight (weakest 0.20), so any plausible document buys text and only a zero-signal URL abstains. Raising it would drop documents before their text is seen, against the goal. | `fmd/plan/planner.py:425-440` |
 | `phase_b.min_score` | plan.yaml | 0.45 | **CHANGE → 0.50** | Phase B already enforces `min_independent_signals: 2`, whose smallest possible score is 0.50; 0.45 was therefore unreachable as a distinct rule. Setting it to 0.50 makes the floor express the same "two signals" rule and keeps A/B symmetric. | `fmd/plan/rules.py:1020-1048` |
 | `phase_b.margin` | plan.yaml | 0.10 | KEEP | Same tie argument as Phase A. | `fmd/plan/planner.py:131-136`, `fmd/plan/rules.py:1020-1048` |
-| `phase_b.text_sample_chars` | plan.yaml | 4000 | KEEP | A cover page plus TOC; family identity is a cover decision. The relevance gate has its own 20 000 window for body-only programme names. | `fmd/plan/planner.py:312` |
+| `phase_b.text_sample_chars` | plan.yaml | 4000 | KEEP | A cover page plus TOC; family identity is a cover decision. The relevance gate reads the whole supplied text independently, so this window only bounds family detection and mentions when the gate is off. | `fmd/plan/planner.py:312` |
 | `phase_b.max_headings` | plan.yaml | 8 | KEEP | Bounds entity-mention mining (passed as `max_mentions`); 8 keeps a cover from flooding the ER call. | `fmd/plan/planner.py:370-380` |
 | `phase_b.min_independent_signals` | plan.yaml | 2 | KEEP | The core "one keyword is not a family" rule; the same token through two channels counts once (`independent_tokens` is a set union). 1 would accept coincidence, 3 would refuse real two-signal documents. | `fmd/plan/rules.py:87-91, 928-940` |
 | `phase_b.recurring_min` | plan.yaml | 3 | KEEP | Three occurrences is the smallest count that distinguishes a recurring term from repetition in one sentence. | `fmd/plan/rules.py:894-907` |
@@ -200,7 +200,8 @@ Cross-cutting note: `format`, `trust` and `cadence_days` are seeded into the `so
 | `navigation.max_data_ratio` | plan.yaml | 0.30 | KEEP | Lines with digits mark tables/lists (fee tables, board-of-studies lists), which must not be classified as menus. This guard is the reason the gate is safe. | `fmd/plan/gates.py:42-84` |
 | `relevance.enabled` | plan.yaml | true | KEEP | The gate trades recall for model calls only after a family is detected; measured 3 `not_mlt_relevant` refusals in 457 documents, so it is not over-firing. A no-MLT document spends extraction on UNKNOWNs, which is the definition of bad data. | `fmd/plan/gates.py:163-243`, `fmd/plan/planner.py:349` |
 | `relevance.min_hits` | plan.yaml | 1 | KEEP | One strong MLT token (e.g. "medical laboratory technology") is enough; requiring 2 would drop documents that name the programme once. | `fmd/plan/gates.py:163-243` |
-| `relevance.sample_chars` | plan.yaml | 20000 | KEEP | The gate reads past the 4 000-char family window because placement/curriculum documents often name the programme deep in the body; 0 would mean "everything supplied", which can be a whole PDF. 20 000 is a bounded compromise. | `fmd/plan/gates.py:163-243` |
+| `relevance.sample_chars` | plan.yaml | 20000 | **REMOVE** | A prefix window is the defect it was meant to bound: drained10 doc 471 (HNBGU prospectus) was dropped `not_mlt_relevant` though its first MLT token is at char 35,473 of 286,996. Regex over ≤1 MB is milliseconds, so the gate reads the whole supplied text and records the first hit's offset. | `fmd/plan/gates.py`, `fmd/plan/planner.py` |
+| `relevance.programme_tokens` / `subject_tokens` | plan.yaml | MLT programme names / subjects | **CHANGE** | `paramedical` (and `allied health`, `पैरामेडिकल`) moved from decisive to secondary: RUHS notices for "Nursing, Pharmacy, Physiotherapy and Paramedical Faculty" were accepted on that word alone. Only MLT-specific programme vocabulary is decisive now. | `fmd/plan/gates.py` |
 | `programme_evidence.enabled` | plan.yaml | true | KEEP | After entity resolution, a document from an institution with no MLT evidence (no name, no programme row, no seat claim, no MLT text) is not worth extraction. Zero `no_mlt_programme` abstentions so far means it is not yet over-firing; it is inert without institution evidence. | `fmd/plan/gates.py:258-355`, `fmd/plan/planner.py:395` |
 
 ---

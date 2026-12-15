@@ -34,7 +34,7 @@ Three questions are answered here, none of which the family rules may answer:
     impossible. Once any programme evidence exists the gate is enforced
     normally.
 
-All gates are pure functions over the bounded text sample, the institution
+All gates are pure functions over the supplied text, the institution
 evidence and frozen thresholds dataclasses. Vocabulary and thresholds are data:
 a deployment can replace them from ``config/plan.yaml`` without a code fork.
 """
@@ -46,7 +46,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from fmd.plan.vocabulary import normalise, token_pattern
+from fmd.plan.vocabulary import normalise, source_offset, token_pattern
 
 
 @dataclass(frozen=True)
@@ -146,6 +146,9 @@ def navigation_verdict(
 #: word. Dotted abbreviations (``M.L.T.``) are joined before matching
 #: (:mod:`fmd.plan.vocabulary`); Devanagari forms are included because the
 #: corpus is India-wide and a Hindi syllabus/seat matrix is the same evidence.
+#: Every token names the programme itself: a broad faculty word such as
+#: ``paramedical`` belongs to the subject list, because a nursing/pharmacy/
+#: physiotherapy notice is "paramedical" without being MLT evidence.
 DEFAULT_MLT_RELEVANCE_PROGRAMME_TOKENS: tuple[str, ...] = (
     "medical laboratory",
     "medical lab",
@@ -156,8 +159,6 @@ DEFAULT_MLT_RELEVANCE_PROGRAMME_TOKENS: tuple[str, ...] = (
     "clinical laboratory",
     "lab technology",
     "lab technician",
-    "paramedical",
-    "allied health",
     "mlt",
     "bmlt",
     "dmlt",
@@ -174,17 +175,19 @@ DEFAULT_MLT_RELEVANCE_PROGRAMME_TOKENS: tuple[str, ...] = (
     "मेडिकल लेबोरेटरी",
     "मेडिकल लैब",
     "लेब टेक्नीशियन",
-    "पैरामेडिकल",
     "एमएलटी",
     "बीएमएलटी",
     "डीएमएलटी",
 )
 
-#: Subject vocabulary for the relevance gate: MLT-adjacent disciplines that
-#: every science programme teaches. They are recorded as a secondary signal,
-#: never decisive: a botany or biochemistry syllabus with "microbiology" on it
-#: is not an MLT programme document.
+#: Subject vocabulary for the relevance gate: MLT-adjacent disciplines and
+#: faculty names that every health-science programme uses. They are recorded as
+#: a secondary signal, never decisive: a botany or biochemistry syllabus with
+#: "microbiology" on it is not an MLT programme document, and a nursing/
+#: pharmacy/physiotherapy notice is "paramedical" without naming MLT.
 DEFAULT_MLT_RELEVANCE_SUBJECT_TOKENS: tuple[str, ...] = (
+    "paramedical",
+    "allied health",
     "pathology",
     "microbiology",
     "haematology",
@@ -194,6 +197,7 @@ DEFAULT_MLT_RELEVANCE_SUBJECT_TOKENS: tuple[str, ...] = (
     "blood bank",
     "transfusion medicine",
     # Devanagari (Hindi) forms of the same subject vocabulary.
+    "पैरामेडिकल",
     "पैथोलॉजी",
     "माइक्रोबायोलॉजी",
     "हीमेटोलॉजी",
@@ -213,7 +217,14 @@ def _token_tuple(value: Any, default: tuple[str, ...]) -> tuple[str, ...]:
 
 @dataclass(frozen=True)
 class RelevanceRules:
-    """Optional MLT-relevance gate (``config/plan.yaml → phase_b.relevance``)."""
+    """Optional MLT-relevance gate (``config/plan.yaml → phase_b.relevance``).
+
+    The gate reads the whole text the planner supplied: family detection is a
+    cover-page decision, but a real placement/curriculum document often names
+    the programme only deep in the body, so a prefix window would drop exactly
+    the documents the gate exists to keep (drained10 doc 471: first MLT token
+    at char 35,473 of 286,996).
+    """
 
     #: Off by default: the gate trades recall for the model calls it saves, so
     #: a deployment opts in explicitly.
@@ -223,11 +234,6 @@ class RelevanceRules:
     #: Secondary vocabulary, recorded but never sufficient on its own.
     subject_tokens: tuple[str, ...] = DEFAULT_MLT_RELEVANCE_SUBJECT_TOKENS
     min_hits: int = 1
-    #: How much text the gate may read. It is deliberately independent of the
-    #: family sample window: family detection reads the cover, but a real
-    #: placement/curriculum document often names the programme only deeper in
-    #: the body. ``0`` means "everything the caller supplied".
-    sample_chars: int = 0
 
     @classmethod
     def from_mapping(cls, values: Mapping[str, Any] | None) -> RelevanceRules:
@@ -236,7 +242,6 @@ class RelevanceRules:
         defaults = cls()
         enabled = values.get("enabled")
         min_hits = values.get("min_hits")
-        sample_chars = values.get("sample_chars")
         return cls(
             enabled=defaults.enabled if enabled is None else bool(enabled),
             programme_tokens=_token_tuple(
@@ -244,9 +249,6 @@ class RelevanceRules:
             ),
             subject_tokens=_token_tuple(values.get("subject_tokens"), defaults.subject_tokens),
             min_hits=defaults.min_hits if min_hits is None else int(min_hits),
-            sample_chars=defaults.sample_chars
-            if sample_chars is None
-            else max(0, int(sample_chars)),
         )
 
 
@@ -256,12 +258,16 @@ class RelevanceVerdict:
 
     ``hits`` are programme terms (the decisive class, counted against
     ``min_hits``); ``subject_hits`` are discipline terms kept for the log.
+    ``first_hit_offset`` is the source-text offset of the earliest programme
+    hit, recorded so an acceptance (or a refusal) can be traced to a position
+    in the document rather than to an opaque boolean.
     """
 
     enabled: bool
     relevant: bool
     hits: tuple[str, ...]
     subject_hits: tuple[str, ...] = ()
+    first_hit_offset: int | None = None
 
     @property
     def signals(self) -> dict[str, Any]:
@@ -271,30 +277,44 @@ class RelevanceVerdict:
             "relevance_terms": list(self.hits[:5]),
             "relevance_subject_hits": len(self.subject_hits),
             "relevance_subject_terms": list(self.subject_hits[:5]),
+            "relevance_first_hit_offset": self.first_hit_offset,
         }
 
 
-def _matching_tokens(tokens: tuple[str, ...], haystack: str) -> tuple[str, ...]:
-    return tuple(
-        token for token in tokens if token.strip() and token_pattern(token).search(haystack)
-    )
+def _matching_tokens(tokens: tuple[str, ...], haystack: str) -> tuple[tuple[str, ...], int | None]:
+    """Matched tokens, plus the earliest match offset in ``haystack``."""
+    hits: list[str] = []
+    first: int | None = None
+    for token in tokens:
+        if not token.strip():
+            continue
+        match = token_pattern(token).search(haystack)
+        if match is None:
+            continue
+        hits.append(token)
+        if first is None or match.start() < first:
+            first = match.start()
+    return tuple(hits), first
 
 
 def relevance_verdict(text: str | None, rules: RelevanceRules | None = None) -> RelevanceVerdict:
     """Decide whether a sample is about an MLT programme (left-boundary, case-folded).
 
     Programme vocabulary is required; subject vocabulary is reported but never
-    makes a document relevant on its own.
+    makes a document relevant on its own. The whole supplied text is scanned --
+    no prefix window -- and the first programme hit's source offset is kept.
     """
     policy = rules or RelevanceRules()
-    haystack = normalise(text)
-    hits = _matching_tokens(policy.programme_tokens, haystack)
-    subject_hits = _matching_tokens(policy.subject_tokens, haystack)
+    source = text or ""
+    haystack = normalise(source)
+    hits, first = _matching_tokens(policy.programme_tokens, haystack)
+    subject_hits, _ = _matching_tokens(policy.subject_tokens, haystack)
     return RelevanceVerdict(
         enabled=policy.enabled,
         relevant=len(hits) >= policy.min_hits,
         hits=hits,
         subject_hits=subject_hits,
+        first_hit_offset=None if first is None else source_offset(source, first),
     )
 
 

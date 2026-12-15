@@ -134,17 +134,16 @@ def _stage_with_text_sample(planner: DocumentPlanner, text: str) -> list[int]:
     return seen
 
 
-def test_plan_stage_reads_wider_text_when_relevance_needs_it() -> None:
+def test_plan_stage_reads_the_full_text_when_relevance_is_on() -> None:
     from dataclasses import replace as dataclass_replace
 
     from fmd.plan.gates import RelevanceRules
 
     text = ("policy filler without programme words\n" * 400)[:6000]
     planner = _planner()
-    wide = dataclass_replace(
-        planner.thresholds, relevance=RelevanceRules(enabled=True, sample_chars=20000)
+    planner.thresholds = dataclass_replace(
+        planner.thresholds, relevance=RelevanceRules(enabled=True)
     )
-    planner.thresholds = wide
 
     seen = _stage_with_text_sample(planner, text)
 

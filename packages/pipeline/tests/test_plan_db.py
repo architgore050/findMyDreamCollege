@@ -242,9 +242,10 @@ def test_fresh_institution_keeps_the_programme_gate_advisory(db) -> None:
     suffix = uuid.uuid4().hex[:6]
     institution = _entity(db, f"Fresh Institute {suffix}")
     document = DocumentsRepo(db).get(_document(db, f"https://example.ac.in/{suffix}.pdf"))
-    # MLT-relevant through the broad vocabulary ("allied health"), but it names
-    # no MLT programme: only the institution graph could supply that evidence.
-    text = "Allied health sciences\nPlacement Report 2024-25\nStudents placed: 20\n"
+    # MLT-relevant through the relevance-only vocabulary ("lab technology"),
+    # but it names no MLT programme: only the institution graph could supply
+    # that evidence.
+    text = "Lab Technology\nPlacement Report 2024-25\nStudents placed: 20\n"
 
     def planner() -> DocumentPlanner:
         evidence = programme_evidence_provider(
