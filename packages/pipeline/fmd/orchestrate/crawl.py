@@ -25,7 +25,12 @@ from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
 
-from fmd.adapters.links import filter_stale_refs, registry_reject_patterns
+from fmd.adapters.links import (
+    filter_stale_refs,
+    registry_reject_patterns,
+    url_priority,
+    url_priority_band,
+)
 from fmd.db.repositories import (
     CrawlEnumerationUpsert,
     DocumentRecord,
@@ -124,13 +129,21 @@ def domain_for(url: str) -> str:
 
 
 def frontier_upsert(ref: Any, *, source_id: str | None) -> FrontierUpsert:
-    """Enqueue a ref with its registry source persisted as a column."""
+    """Enqueue a ref with its registry source persisted as a column.
+
+    The frontier priority is the adapter's own hint plus the shared
+    registry-driven URL priority (:func:`fmd.adapters.links.url_priority`), so
+    the claim query fetches programme-bearing URLs before neutral ones and
+    neutral ones before known non-evidence pages. Politeness is untouched: the
+    priority only reorders work the frontier was already allowed to do.
+    """
     return FrontierUpsert.from_document_ref(
         ref,
         domain=domain_for(ref.url),
         state="queued",
         next_allowed_at=utc(),
         source_id=source_id,
+        priority=int(getattr(ref, "priority", 0) or 0) + url_priority(str(ref.url)),
     )
 
 
@@ -936,6 +949,7 @@ class Crawler:
                     summary.bump("yield_stopped")
                     continue
                 progressed = True
+                summary.bump(f"url_priority.{url_priority_band(url_priority(record.url))}")
                 self._process(record, summary=summary, source_id=source_id)
                 self._emit_progress(summary, event="drained")
                 processed += 1
@@ -943,6 +957,17 @@ class Crawler:
                     reserved_done += 1
             if not progressed:
                 break
+        claimed = {
+            band: summary.counts.get(f"url_priority.{band}", 0)
+            for band in ("high", "neutral", "low")
+        }
+        if any(claimed.values()):
+            logger.info(
+                "claimed refs by URL priority: high=%d neutral=%d low=%d",
+                claimed["high"],
+                claimed["neutral"],
+                claimed["low"],
+            )
 
     def _process(self, record: Any, *, summary: RunSummary, source_id: str) -> None:
         self.frontier.repo.set_state(record.url, "in_progress")

@@ -338,3 +338,43 @@ def test_post_shape_is_not_erased_by_a_bare_duplicate_enqueue() -> None:
     duplicate = frontier.enqueue_ref(DocumentRef("https://nabh.example/admin-ajax.php?page=3"))
     assert duplicate.http_method == "POST"
     assert duplicate.http_body == {"action": "states"}
+
+
+def test_list_due_breaks_priority_ties_by_url() -> None:
+    """Equal priority and due time: the URL decides, not insertion order."""
+    from fmd.db.repositories import FrontierUpsert
+
+    repo = InMemoryFrontierRepo()
+    when = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
+    for url, priority in (
+        ("https://college.ac.in/zulu.pdf", 5),
+        ("https://college.ac.in/alpha.pdf", 5),
+        ("https://college.ac.in/mike.pdf", 0),
+    ):
+        repo.enqueue(
+            FrontierUpsert(url=url, domain="college.ac.in", priority=priority, next_allowed_at=when)
+        )
+
+    assert [row.url for row in repo.list_due(when, limit=3)] == [
+        "https://college.ac.in/alpha.pdf",
+        "https://college.ac.in/zulu.pdf",
+        "https://college.ac.in/mike.pdf",
+    ]
+
+
+def test_low_priority_urls_are_delayed_not_starved() -> None:
+    """The bounded queue drains known low-value URLs after the high-value ones."""
+    from fmd.discover.base import DocumentRef
+
+    frontier = make_frontier()
+    high = [f"https://college.ac.in/admissions/seat-{index}.pdf" for index in range(3)]
+    low = "https://college.ac.in/hostel-rules.pdf"
+    for url in [*high, low]:
+        frontier.enqueue_ref(DocumentRef(url))
+
+    claimed: list[str] = []
+    while (record := frontier.claim()) is not None:
+        claimed.append(record.url)
+
+    assert claimed[:3] == high
+    assert claimed[-1] == low

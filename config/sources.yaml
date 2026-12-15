@@ -20,6 +20,60 @@ url_reject_patterns:
   - '(?i)^https?://(?:www\.)?aiims\.edu/en/.*(?:courses|academic[-_]?programs)(?:-offered)?\.html(?:[?#]|$)'
   - '(?i)^https?://(?:www\.)?aiims\.edu/en/index\.html(?:[?#]|$)'
 
+# URL priority: the ordering hint for crawl work, shared by the crawl frontier
+# (which queued URL is claimed first, within a source and across them) and the
+# institution-site BFS (which discovered page is walked first). The per-cycle
+# budget is bounded, so fetch order decides the yield: the drained6/drained7
+# runs produced 299 documents of which only 10 carried any claim, mostly
+# hostel rules, pay matrices, council member lists, grievance/IT policies and
+# pension notices. Higher score = sooner. Tokens match whole path words, never
+# a fragment inside one: `fee` does not cover `feedback`, and every variant is
+# registry data (`seat` and `seats` are both listed; `medical-lab` matches
+# `medical_lab`). A URL matching both bands sums them, so a mixed signal
+# ("hostel fee") stays neutral. Pure registry data: no host or college is named
+# here (invariant 7).
+url_priority:
+  high_weight: 20
+  low_weight: -20
+  high_tokens:
+    - admission
+    - admissions
+    - seat
+    - seats
+    - intake
+    - syllabus
+    - syllabi
+    - curriculum
+    - curricula
+    - fee
+    - fees
+    - course
+    - courses
+    - department
+    - departments
+    - mlt
+    - bmlt
+    - dmlt
+    - medical-lab
+    - paramedical
+    - prospectus
+  low_tokens:
+    - hostel
+    - hostels
+    - grievance
+    - grievances
+    - tender
+    - tenders
+    - recruitment
+    - pension
+    - pensions
+    - election
+    - elections
+    - pay-matrix
+    - anti-ragging
+    - gazette
+    - notification-of-members
+
 # Bounded-crawl budget spread across sources (fresh-frontier yield, 2026-12-14).
 # A fixed --limit used to be consumed in source order: on a fresh frontier the
 # first bulk regulator offered ~50 PDFs and every later adapter was never even

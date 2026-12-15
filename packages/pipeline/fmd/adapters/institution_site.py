@@ -63,6 +63,7 @@ from fmd.adapters.links import (
     registry_reject_patterns,
     require_param,
     same_site,
+    url_priority,
 )
 from fmd.discover.base import DocumentRef
 from fmd.identifiers import find_nirf_institute_ids
@@ -896,7 +897,18 @@ class InstitutionSiteAdapter(BaseAdapter):
                     if decision.url in visited:
                         continue
                     visited.add(decision.url)
-                    heapq.heappush(queue, (-decision.score, depth + 1, decision.url))
+                    # The shared URL priority reorders the walk before it spends
+                    # the page budget: programme-bearing paths first, known
+                    # non-evidence pages last. The heap keeps every URL, so a
+                    # low-priority page is delayed, never starved.
+                    heapq.heappush(
+                        queue,
+                        (
+                            -(decision.score + url_priority(decision.url)),
+                            depth + 1,
+                            decision.url,
+                        ),
+                    )
 
             for ref in self._stream_selection(docs, yielded, max_documents):
                 yielded.add(ref.url)

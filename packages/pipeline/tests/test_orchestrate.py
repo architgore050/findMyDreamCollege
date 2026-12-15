@@ -1496,6 +1496,64 @@ def test_drain_reserves_a_share_for_the_institution_source(tmp_path, registry) -
     assert [request.url for request in fetcher.requests] == [institution_url, bulk_urls[0]]
 
 
+def test_frontier_upsert_adds_the_registry_url_priority() -> None:
+    """The queued priority is the adapter hint plus the shared URL score."""
+    from fmd.adapters.links import url_priority
+    from fmd.orchestrate.crawl import frontier_upsert
+
+    high = "https://college.ac.in/admissions/seat-matrix.pdf"
+    neutral = "https://college.ac.in/contact"
+    low = "https://college.ac.in/hostel-rules.pdf"
+
+    assert frontier_upsert(DocumentRef(high, priority=5), source_id="s").priority == (
+        5 + url_priority(high)
+    )
+    assert frontier_upsert(DocumentRef(neutral), source_id="s").priority == 0
+    assert frontier_upsert(DocumentRef(low), source_id="s").priority < 0
+    # The ordering the claim query sees: programme paths first, non-evidence last.
+    assert (
+        frontier_upsert(DocumentRef(high, priority=5), source_id="s").priority
+        > frontier_upsert(DocumentRef(neutral), source_id="s").priority
+        > frontier_upsert(DocumentRef(low), source_id="s").priority
+    )
+
+
+def test_drain_reports_claimed_refs_by_url_priority(tmp_path) -> None:
+    clock = FakeClock()
+    frontier = make_frontier(clock=clock)
+    urls = {
+        "high": "https://college.example.ac.in/admissions/seat-matrix.txt",
+        "neutral": "https://college.example.ac.in/contact.txt",
+        "low": "https://college.example.ac.in/hostel-rules.txt",
+    }
+    payloads = {}
+    for url in urls.values():
+        frontier.repo.enqueue(
+            FrontierUpsert(
+                url=url,
+                domain="college.example.ac.in",
+                source_id="institution_sites",
+                next_allowed_at=clock.now(),
+            )
+        )
+        payloads[url] = response(url, body="page", headers={"content-type": "text/plain"})
+    crawler = Crawler(
+        frontier=frontier,
+        fetcher=FakeFetcher(payloads),
+        store=SnapshotStore(tmp_path / "snapshots"),
+        documents=MemoryDocuments(),
+        snapshots=MemorySnapshots(),
+        adapter_factory=lambda source: None,
+    )
+    summary = RunSummary(run_id="t", stage="crawl", started_at=datetime.now(UTC))
+
+    crawler.drain(summary=summary)
+
+    assert summary.counts["url_priority.high"] == 1
+    assert summary.counts["url_priority.neutral"] == 1
+    assert summary.counts["url_priority.low"] == 1
+
+
 def test_institution_reserve_share_rejects_malformed_registry(monkeypatch) -> None:
     """Bad registry data is an error, never a silent zero reserve."""
     from types import SimpleNamespace

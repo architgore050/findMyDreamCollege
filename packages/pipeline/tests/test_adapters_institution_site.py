@@ -458,6 +458,43 @@ def test_navigation_prefers_evidence_sections(adapter) -> None:
 # -------------------------------------------------------------- live progress
 
 
+def test_navigation_walk_orders_by_url_priority_without_starving_low_value(registry) -> None:
+    """The BFS walks programme-bearing paths first; low-value pages still get a turn."""
+    source = with_params(
+        registry.sources.by_id("institution_sites"),
+        max_depth=1,
+        max_pages_per_domain=10,
+        max_documents_per_domain=0,
+        pages_per_cycle=0,
+        domains_per_cycle=0,
+        min_yield_percent=0,
+    )
+    seed = "https://mtct.ac.in/nirf/"
+    high = [
+        "https://mtct.ac.in/about/admission-notice",
+        "https://mtct.ac.in/about/department-list",
+    ]
+    low = [
+        "https://mtct.ac.in/about/grievance-cell",
+        "https://mtct.ac.in/about/hostel-rules",
+    ]
+    html = "".join(f'<a href="{url}">Page</a>' for url in [*low, *high])
+    ladder = FakeLadder(
+        {
+            seed: ok_result(seed, html),
+            **{url: ok_result(url, "<html><body>No links</body></html>") for url in [*high, *low]},
+        }
+    )
+
+    list(InstitutionSiteAdapter(source, ladder=ladder).fetch(domains=[seed]))
+
+    assert ladder.calls[0] == seed
+    # Every discovered page is still walked: priority only reorders the queue.
+    assert set(ladder.calls[1:]) == set(high + low)
+    # The two high-priority pages are walked before either low-value one.
+    assert ladder.calls[1:3] == high
+
+
 def test_fetch_emits_live_adapter_progress_during_the_crawl(registry) -> None:
     """Lines reach the sink from inside the loop, before each fetch returns."""
     source = with_params(

@@ -224,6 +224,34 @@ class CrawlPlanPolicy(ConfigModel):
     plan_min_share: int = Field(default=1, ge=0)
 
 
+class UrlPriorityConfig(ConfigModel):
+    """Ordering hint for a crawl URL (sources.yaml → url_priority).
+
+    The per-cycle crawl budget is bounded, so the order in which queued URLs
+    are claimed decides the yield. ``high_tokens`` are path fragments that mark
+    programme-bearing pages (admission, seat matrix, syllabus, fee, …);
+    ``low_tokens`` mark known non-evidence pages (hostel rules, grievances,
+    tenders, pension notices, …). Tokens match whole path words, never a
+    fragment inside one: ``fee`` does not cover ``feedback``, and variants are
+    registry data (``seat`` and ``seats`` are both listed). A URL matching both
+    bands sums them (mixed signal → neutral). Every value is registry data;
+    nothing about a host is hardcoded.
+    """
+
+    high_weight: int = 0
+    low_weight: int = 0
+    high_tokens: list[str] = Field(default_factory=list)
+    low_tokens: list[str] = Field(default_factory=list)
+
+    @field_validator("high_tokens", "low_tokens")
+    @classmethod
+    def _non_blank_tokens(cls, values: list[str]) -> list[str]:
+        for value in values:
+            if not value.strip():
+                raise ValueError("url_priority tokens must not be blank")
+        return values
+
+
 class SourcesConfig(ConfigModel):
     sources: list[Source] = Field(default_factory=list)
     exclusions: list[SourceExclusion] = Field(default_factory=list)
@@ -231,6 +259,9 @@ class SourcesConfig(ConfigModel):
     #: Regexes for discovered URLs that must never be planned (placeholders and
     #: dated stale paths). Registry data, not code (invariant 7).
     url_reject_patterns: list[str] = Field(default_factory=list)
+    #: Ordering hint for crawl work (shared by the frontier and the
+    #: institution-site BFS). Registry data, not code (invariant 7).
+    url_priority: UrlPriorityConfig = Field(default_factory=UrlPriorityConfig)
     #: Bounded-crawl budget spread across sources (see :class:`CrawlPlanPolicy`).
     crawl: CrawlPlanPolicy = Field(default_factory=CrawlPlanPolicy)
 

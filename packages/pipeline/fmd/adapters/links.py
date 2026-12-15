@@ -22,8 +22,11 @@ import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
+
+if TYPE_CHECKING:
+    from fmd.config.models import UrlPriorityConfig
 
 from fmd.adapters.base import SourceUnavailable
 from fmd.fetch.politeness import registrable_domain
@@ -101,6 +104,76 @@ def filter_stale_refs(
         url = str(getattr(ref, "url", "") or "")
         (rejected if is_rejected_url(url, patterns) else kept).append(ref)
     return kept, rejected
+
+
+_WORD_SPLIT = re.compile(r"[^a-z0-9]+")
+
+
+def _path_words(value: str) -> tuple[str, ...]:
+    """Lowercase path/token words; separators (``/ - _ .``) split them."""
+    return tuple(part for part in _WORD_SPLIT.split(value.lower()) if part)
+
+
+def _token_matches(token: str, words: tuple[str, ...]) -> bool:
+    """True when ``token`` matches a run of whole path words.
+
+    Words are compared exactly after separator/case normalisation, and a
+    multi-word token must match consecutive words (``medical-lab`` covers
+    ``medical_lab``). Variants are registry data (``seat`` and ``seats`` are
+    both listed), so nothing about a word is guessed in code: ``fee`` never
+    matches ``feedback`` and ``mlt`` never matches ``bmlt``.
+    """
+    wanted = _path_words(token)
+    if not wanted or len(wanted) > len(words):
+        return False
+    for start in range(len(words) - len(wanted) + 1):
+        run = words[start : start + len(wanted)]
+        if all(part == word for part, word in zip(wanted, run, strict=True)):
+            return True
+    return False
+
+
+def url_priority(url: str, config: UrlPriorityConfig | None = None) -> int:
+    """Registry-driven ordering hint for one URL (higher = sooner).
+
+    This is the single definition shared by the crawl frontier (the ``priority``
+    column the claim query orders on) and the institution-site BFS (the heap
+    key). ``config`` defaults to ``config/sources.yaml:url_priority``; tests may
+    pass an explicit value instead of reloading the registry.
+
+    Tokens match whole path words, never a fragment inside a word: ``seat``
+    matches only ``seat`` (``seats`` is a separate registry token), and
+    ``fee`` never covers ``feedback``. Each band contributes its weight at most
+    once; a URL matching both bands sums them, so an ambiguous URL ("hostel fee
+    structure") stays neutral.
+    """
+    if config is None:
+        from fmd.config import get_registry
+
+        config = get_registry().sources.url_priority
+    try:
+        path = urlsplit(url or "").path
+    except ValueError:
+        # A malformed URL is data, not a system failure; it carries no signal.
+        return 0
+    words = _path_words(path)
+    if not words:
+        return 0
+    score = 0
+    if any(_token_matches(token, words) for token in config.high_tokens):
+        score += int(config.high_weight)
+    if any(_token_matches(token, words) for token in config.low_tokens):
+        score += int(config.low_weight)
+    return score
+
+
+def url_priority_band(score: int) -> str:
+    """``high`` / ``neutral`` / ``low`` for one :func:`url_priority` score."""
+    if score > 0:
+        return "high"
+    if score < 0:
+        return "low"
+    return "neutral"
 
 
 def classify_link(

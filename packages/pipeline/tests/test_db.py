@@ -419,6 +419,24 @@ def test_source_registry_and_llm_audit_and_frontier(pg_database) -> None:
     assert frontier.count_by_state().get("done", 0) >= 1
 
 
+def test_frontier_list_due_is_deterministic_for_equal_priority_and_due_time(pg_database) -> None:
+    """Same priority, same due time: URL order is the tiebreak, every time."""
+    suffix = _suffix()
+    domain = f"tie-{suffix}.ac.in"
+    repo = CrawlFrontierRepo(pg_database)
+    when = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
+    urls = [f"https://{domain}/{name}-{suffix}.pdf" for name in ("zulu", "alpha", "mike")]
+    # Insert out of URL order: the query, not insertion order, must decide.
+    for url, priority in ((urls[0], 5), (urls[1], 5), (urls[2], 0)):
+        repo.enqueue(
+            FrontierUpsert(url=url, domain=domain, priority=priority, next_allowed_at=when)
+        )
+
+    expected = [urls[1], urls[0], urls[2]]
+    for _ in range(3):
+        assert [row.url for row in repo.list_due(when, limit=3)] == expected
+
+
 def test_frontier_repo_backoff_and_domain_accounting(pg_database) -> None:
     domain = f"page-{_suffix()}.ac.in"
     url = f"https://{domain}/report.pdf"

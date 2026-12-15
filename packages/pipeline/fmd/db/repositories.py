@@ -5067,7 +5067,7 @@ class CrawlFrontierRepo:
                     SELECT * FROM crawl_frontier
                     WHERE state = 'queued' AND next_allowed_at <= %s
                       AND source_id = ANY(%s)
-                    ORDER BY priority DESC, next_allowed_at ASC LIMIT %s
+                    ORDER BY priority DESC, next_allowed_at ASC, url ASC LIMIT %s
                     """,
                     (at, wanted, limit),
                 ).fetchall()
@@ -5076,7 +5076,7 @@ class CrawlFrontierRepo:
                     """
                     SELECT * FROM crawl_frontier
                     WHERE state = 'queued' AND next_allowed_at <= %s
-                    ORDER BY priority DESC, next_allowed_at ASC LIMIT %s
+                    ORDER BY priority DESC, next_allowed_at ASC, url ASC LIMIT %s
                     """,
                     (at, limit),
                 ).fetchall()

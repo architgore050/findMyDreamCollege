@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, time, timedelta
 from typing import Protocol
 
+from fmd.adapters.links import url_priority
 from fmd.db.repositories import CrawlFrontierRepo, FrontierRecord, FrontierUpsert
 from fmd.fetch.politeness import SystemClock, registrable_domain
 from fmd.frontier.state import (
@@ -173,7 +174,7 @@ class InMemoryFrontierRepo:
             and record.next_allowed_at <= at
             and (not wanted or str(record.source_id or "") in wanted)
         ]
-        due.sort(key=lambda r: (-r.priority, r.next_allowed_at))
+        due.sort(key=lambda r: (-r.priority, r.next_allowed_at, r.url))
         return due[:limit]
 
     def set_state(
@@ -379,7 +380,7 @@ class Frontier:
         comes, not just the URL.
         """
         if priority is None:
-            priority = getattr(ref, "priority", 0) or 0
+            priority = int(getattr(ref, "priority", 0) or 0) + url_priority(ref.url)
         return self.repo.enqueue(
             FrontierUpsert.from_document_ref(
                 ref,
