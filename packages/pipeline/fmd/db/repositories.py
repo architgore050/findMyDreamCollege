@@ -484,6 +484,12 @@ _PLANNER_SHAPED_REASON_SQL = (
 #: followed by the planner stamp. Aliases are never extracted.
 _DUPLICATE_REASON_PREFIX = "duplicate_of:"
 
+#: Plan reasons that are terminal extraction refusals: the text-level admission
+#: gates (:class:`fmd.plan.gates.AdmissionPolicy`) write them after reading the
+#: acquired text. The extract queue skips such documents (unless ``--force``) so
+#: a refused document is never re-acquired forever.
+_EXTRACT_REFUSAL_REASON_PREFIXES = ("not_mlt_relevant", "no_mlt_programme")
+
 
 class RetryStateRecord(RowModel):
     """One bounded retry ledger row (migration 0015).
@@ -3028,6 +3034,15 @@ class SnapshotsRepo:
         )
         params: list[Any] = [f"{_DUPLICATE_REASON_PREFIX}%"]
         if tool_version is not None:
+            # Terminal admission refusals (relevance/programme gates on the
+            # acquired text): the document was answered "no", so it is not
+            # re-acquired every run. --force still re-reads it on request.
+            sql += " AND (d.plan_reason IS NULL OR ("
+            sql += " AND ".join(
+                "d.plan_reason NOT LIKE %s" for _ in _EXTRACT_REFUSAL_REASON_PREFIXES
+            )
+            sql += "))"
+            params.extend(f"{prefix}%" for prefix in _EXTRACT_REFUSAL_REASON_PREFIXES)
             sql += (
                 # Acquisition retry gate: skip while backing off or exhausted.
                 # A row exists only after a failure (deleted on success).

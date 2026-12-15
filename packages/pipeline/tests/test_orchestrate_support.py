@@ -452,6 +452,12 @@ class MemorySnapshots:
             if (document.plan_reason or "").startswith("duplicate_of:"):
                 # Byte-identical alias: its canonical owns the bytes.
                 continue
+            if tool_version is not None and (document.plan_reason or "").startswith(
+                ("not_mlt_relevant", "no_mlt_programme")
+            ):
+                # Terminal admission refusal (mirror of the SQL): --force
+                # (tool_version None) still re-reads on request.
+                continue
             planned.append(row)
         return planned[:limit]
 

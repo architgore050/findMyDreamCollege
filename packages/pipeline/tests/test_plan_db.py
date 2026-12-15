@@ -530,6 +530,72 @@ def test_extract_queue_only_returns_planned_documents(db) -> None:
     assert [row.document_id for row in pending] == [linked.id]
 
 
+def test_extract_queue_skips_terminal_refusals_unless_forced(db) -> None:
+    """A document refused by the admission gates is answered, not retried forever.
+
+    The refusal is written as ``plan_state='abstained'`` + the gate's reason, so
+    the queue (and the acquire stage reading it) stops selecting it on every
+    run; ``--force`` still re-reads it on request. An inventory document is
+    never an extraction candidate whatever its reason says.
+    """
+    entity_id = _entity(db, f"Refusal Institute {uuid.uuid4().hex[:6]}")
+    documents = DocumentsRepo(db)
+    snapshots = SnapshotsRepo(db)
+    suffix = uuid.uuid4().hex
+
+    def _document(name: str, **fields: Any) -> Any:
+        return documents.upsert(
+            DocumentUpsert(
+                url=f"https://example.ac.in/{name}-{suffix}.pdf",
+                domain="example.ac.in",
+                **fields,
+            )
+        )
+
+    refused = _document(
+        "refused",
+        extraction_family="curriculum",
+        entity_id=entity_id,
+        plan_state="abstained",
+        plan_reason="not_mlt_relevant",
+    )
+    stamped = _document(
+        "stamped",
+        extraction_family="curriculum",
+        entity_id=entity_id,
+        plan_state="abstained",
+        plan_reason="no_mlt_programme|plan_v5",
+    )
+    inventory = _document(
+        "inventory",
+        role="inventory",
+        extraction_family="curriculum",
+        entity_id=entity_id,
+        plan_state="linked",
+    )
+    linked = _document(
+        "linked",
+        extraction_family="placement_report",
+        entity_id=entity_id,
+        plan_state="linked",
+    )
+    for index, document in enumerate((refused, stamped, inventory, linked)):
+        snapshots.create(
+            SnapshotCreate(
+                document_id=document.id,
+                sha256=format(index + 1, "x") * 64,
+                bytes_path=f"objects/{index}",
+            )
+        )
+
+    pending = snapshots.list_extractable("1.0.0", limit=10)
+    assert [row.document_id for row in pending] == [linked.id]
+
+    # --force drops the resume key and the refusal filter, never the role guard.
+    forced = snapshots.list_extractable(None, limit=10)
+    assert {row.document_id for row in forced} == {refused.id, stamped.id, linked.id}
+
+
 def test_byte_identical_documents_share_one_plan_and_one_extraction(db) -> None:
     """Three URLs, same bytes: one canonical plan, aliases kept for provenance."""
     name = f"Duplicate Institute {uuid.uuid4().hex[:6]}"

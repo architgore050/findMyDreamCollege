@@ -166,7 +166,10 @@ def test_slot_server_rejects_counts_outside_the_policy() -> None:
 
 
 def _long_parse(chars: int) -> ExtractedDoc:
-    body = ("Placement evidence line for the annual report. " * (chars // 48 + 2))[:chars]
+    body = "B.Sc. Medical Laboratory Technology. " + (
+        "Placement evidence line for the annual report. " * (chars // 48 + 2)
+    )
+    body = body[:chars]
     block = TextBlock(page_no=1, text=body, bbox=(0.0, 0.0, 595.0, 842.0), granularity="span")
     canonical = build_canonical(
         [block],

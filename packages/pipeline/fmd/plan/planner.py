@@ -35,8 +35,8 @@ from fmd.plan.gates import (
     ProgrammeEvidence,
     ProgrammeEvidenceRules,
     RelevanceRules,
-    mlt_programme_verdict,
     navigation_verdict,
+    programme_gate_verdict,
     relevance_verdict,
 )
 from fmd.plan.mentions import collect_mentions
@@ -91,13 +91,6 @@ ABSTAIN_CODES = (
 )
 
 DEFER_CODE = "defer_for_text"
-
-#: Programme-gate outcome recorded on a plan when the institution is fresh (no
-#: programme row and no live seat-matrix claim yet). The gate stays advisory
-#: instead of abstaining on the absence of the very evidence extraction exists
-#: to produce; the reason is recorded beside it so the run ledger can count it.
-PROGRAMME_GATE_ADVISORY = "advisory_fresh"
-PROGRAMME_GATE_FRESH_REASON = "no_programme_evidence_yet"
 
 #: Registry param that scopes a source's ``extraction_family`` to URL regexes.
 FAMILY_URL_PATTERNS_PARAM = "extraction_family_url_patterns"
@@ -510,47 +503,36 @@ class DocumentPlanner:
             # evidence at all: the gate is advisory there (see below), because
             # otherwise it would block the extraction that creates its input.
             institution = self.programme_evidence(int(entity_id))
-            if institution is not None:
-                verdict = mlt_programme_verdict(
-                    institution,
-                    self.thresholds.programme_evidence,
-                    # Same wide window as the relevance gate: a real document
-                    # often names the programme past the cover sample. Phase A
-                    # has no text yet, and a Phase B document can have an empty
-                    # sample (a scanned page with no OCR text); in both cases
-                    # the URL and anchor are all the evidence there is, and a
-                    # syllabus URL naming MLT must not be gated out.
-                    document_text=relevance_sample or f"{url} {anchor_text or ''}",
+            refusal, gate_signals = programme_gate_verdict(
+                institution,
+                self.thresholds.programme_evidence,
+                # Same wide window as the relevance gate: a real document
+                # often names the programme past the cover sample. Phase A
+                # has no text yet, and a Phase B document can have an empty
+                # sample (a scanned page with no OCR text); in both cases
+                # the URL and anchor are all the evidence there is, and a
+                # syllabus URL naming MLT must not be gated out.
+                document_text=relevance_sample or f"{url} {anchor_text or ''}",
+                mlt_relevant=mlt_relevant,
+            )
+            signals.update(gate_signals)
+            if refusal is not None:
+                return DocumentPlan(
+                    family=family,
+                    family_source=family_source,
+                    entity_id=entity_id,
+                    entity_candidates=candidate_plans,
+                    confidence=0.0,
+                    abstain_reason=refusal,
+                    state="abstained",
+                    role=resolved_role,
+                    document_kind=document_kind_from_structure(
+                        url=url,
+                        content_type=getattr(document, "content_type", None),
+                        source=source,
+                    ),
+                    signals=signals,
                 )
-                signals.update(verdict.signals)
-                if not verdict.has_mlt:
-                    if mlt_relevant and not institution.has_programme_evidence:
-                        # Fresh institution: no programme row and no live seat
-                        # matrix claim exist yet, and extraction is the only
-                        # producer of the name claims that create them. Enforcing
-                        # the gate here would make its own input impossible, so
-                        # it stays advisory and the plan records why. As soon as
-                        # any programme evidence exists the gate is enforced
-                        # normally.
-                        signals["programme_gate"] = PROGRAMME_GATE_ADVISORY
-                        signals["programme_gate_reason"] = PROGRAMME_GATE_FRESH_REASON
-                    else:
-                        return DocumentPlan(
-                            family=family,
-                            family_source=family_source,
-                            entity_id=entity_id,
-                            entity_candidates=candidate_plans,
-                            confidence=0.0,
-                            abstain_reason="no_mlt_programme",
-                            state="abstained",
-                            role=resolved_role,
-                            document_kind=document_kind_from_structure(
-                                url=url,
-                                content_type=getattr(document, "content_type", None),
-                                source=source,
-                            ),
-                            signals=signals,
-                        )
 
         best_score = float(signals.get("best_score", family_conf))
         if resolved_phase == "a":

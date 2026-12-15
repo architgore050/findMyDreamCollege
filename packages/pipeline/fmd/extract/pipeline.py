@@ -8,7 +8,7 @@ never computes anything. Every number it publishes has already passed
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
@@ -68,6 +68,7 @@ from fmd.extract.schemas import FamilyDocument, UnknownFamily, schema_for
 from fmd.extract.tokens import TokenCounter
 from fmd.extract.validate import Bands, FieldOutcome, Rejection, SpanRewrite, validate_document
 from fmd.llm import ModelRouter
+from fmd.plan.gates import AdmissionPolicy, AdmissionVerdict
 from fmd.store import SnapshotStore
 
 logger = logging.getLogger(__name__)
@@ -195,6 +196,13 @@ class ExtractResult:
     #: ``reason`` (``no_cache_entry``, ``missing_parse_cache``, ...) plus
     #: ``stored`` when the fresh parse was written to the cache.
     acquire: dict[str, Any] | None = None
+    #: Post-acquisition admission refusal (``not_mlt_relevant`` /
+    #: ``no_mlt_programme``): no model call, no extraction row. The orchestrator
+    #: persists it on the document so the queue stops re-acquiring it.
+    refused: str | None = None
+    #: The refusing gate's signals (relevance hits, subject hits, first offset,
+    #: programme evidence): the run-summary record keeps them for analysis.
+    refusal: dict[str, Any] | None = None
 
 
 class ExtractPipeline:
@@ -226,6 +234,8 @@ class ExtractPipeline:
         allow_convert: bool = True,
         window_concurrency: int = 1,
         predicates: Any | None = None,
+        admission: AdmissionPolicy | None = None,
+        human_reviewed: Callable[[int], bool] | None = None,
     ) -> None:
         self.router = router
         self.snapshots = snapshots
@@ -261,6 +271,14 @@ class ExtractPipeline:
         #: The section-tree repo (W8). ``None`` keeps the outline audit-only:
         #: it still rides in ``structure_json`` but is not persisted as rows.
         self.sections = sections
+        #: Post-acquisition admission gates (relevance + programme), applied to
+        #: every acquired text before any model call. ``None`` keeps the
+        #: pipeline inert (pure unit tests); the orchestrator always supplies
+        #: the registry-driven policy.
+        self.admission = admission
+        #: Human decisions outrank automatic gates: a document a person linked
+        #: is never re-refused behind their back.
+        self.human_reviewed = human_reviewed
         #: Entity repository for the exact AISHE join (migration 0016). It is
         #: only consulted when a document prints an AISHE code; a code without
         #: a wired repository fails loudly instead of skipping the join.
@@ -346,6 +364,26 @@ class ExtractPipeline:
                 skipped=True,
                 needs_review=True,
                 review=doc.as_review_item(),
+                acquire=acquire_info,
+            )
+
+        admission = self._admission_verdict(snapshot, target, doc)
+        if admission is not None and not admission.admitted:
+            # The text that was actually acquired names no MLT programme (or
+            # the institution demonstrably runs none): refuse before the model
+            # call and before any extraction row. The orchestrator records the
+            # reason on the document so the queue stops re-acquiring it.
+            logger.info(
+                "snapshot %s refused by admission gate: %s",
+                snapshot.id,
+                admission.reason,
+            )
+            return ExtractResult(
+                target=target,
+                doc=doc,
+                skipped=True,
+                refused=admission.reason,
+                refusal=admission.signals,
                 acquire=acquire_info,
             )
 
@@ -521,6 +559,33 @@ class ExtractPipeline:
         """Deterministic, resumable batch: same input order and same skips."""
         ordered = sorted(targets, key=lambda item: (item.snapshot_id, item.family))
         return [self.run(target) for target in ordered]
+
+    def _admission_verdict(
+        self, snapshot: SnapshotRecord, target: ExtractTarget, doc: ExtractedDoc
+    ) -> AdmissionVerdict | None:
+        """Relevance + programme gates on the acquired text, before any model call.
+
+        Every extraction route (queue, batched page-batch, gap-fill focus) goes
+        through :meth:`run`, so this is the one seam that sees the acquired text
+        for *every* document regardless of how its plan was produced: a Phase A
+        ``linked`` row never re-checked its URL-only decision against the text,
+        and an irrelevant prospectus was converted, extracted and mined for
+        programme rows nobody asked for.
+
+        A human decision outranks the automatic gates: a document a person
+        linked is never re-refused behind their back.
+        """
+        if self.admission is None:
+            return None
+        document_id = int(getattr(snapshot, "document_id", 0) or 0)
+        if self.human_reviewed is not None and self.human_reviewed(document_id):
+            logger.info(
+                "snapshot %s: admission gate bypassed, document %s was human-reviewed",
+                snapshot.id,
+                document_id,
+            )
+            return None
+        return self.admission.verdict(doc.text, entity_id=target.entity_id)
 
     # ------------------------------------------------------------------ chunked path
 
@@ -1551,6 +1616,21 @@ def run_extract(
     """Convenience entrypoint for ``make extract`` / the future CLI command."""
     registry = registry or get_registry()
     router = router or build_router(registry.models, mock=mock, fixtures_dir=fixtures_dir)
+    from fmd.db.repositories import ProgrammesRepo
+    from fmd.orchestrate.plan import programme_evidence_provider, seat_matrix_predicates
+
+    # Same admission gates as the orchestrator route: the acquired text is
+    # checked for MLT relevance and institution programme evidence before any
+    # model call, whatever planned this document.
+    admission = AdmissionPolicy.from_config(
+        registry.plan,
+        programme_evidence=programme_evidence_provider(
+            programmes=ProgrammesRepo(database),
+            claims=ClaimsRepo(database),
+            entities=EntitiesRepo(database),
+            seat_matrix_predicates=seat_matrix_predicates(registry.enabled_sources()),
+        ),
+    )
     pipeline = ExtractPipeline(
         router,
         snapshots=SnapshotsRepo(database),
@@ -1560,6 +1640,7 @@ def run_extract(
         sections=SectionsRepo(database),
         entities=EntitiesRepo(database),
         predicates=registry.predicates,
+        admission=admission,
         **pipeline_kwargs,
     )
     return pipeline.run_batch(targets)
