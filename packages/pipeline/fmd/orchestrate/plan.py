@@ -53,9 +53,12 @@ from fmd.orchestrate.retry import (
     RetryPolicy,
     clear_failure,
     is_exhausted,
+    is_terminal_http_status,
+    is_terminal_plan_reason,
     park_document,
     record_failure,
     retry_gate,
+    settle_terminal,
 )
 from fmd.plan import DocumentPlan, duplicate_alias_for, persist_plan
 from fmd.plan.gates import ProgrammeEvidence
@@ -368,6 +371,10 @@ class PlanStage:
             document = self.documents.get(document_id)
             if document is None or not self._is_deferred(document):
                 continue
+            if is_terminal_http_status(getattr(document, "http_status", None)):
+                # 404/410: the URL is gone. A stored snapshot cannot make the
+                # fetch succeed again; the planning pass records it rejected.
+                continue
             seen_documents.add(document_id)
             pending.append((document, snapshot))
             if limit is not None and len(pending) >= limit:
@@ -437,9 +444,17 @@ class PlanStage:
                     counts = metrics["skipped_not_plausible"]
                     counts[reason] = counts.get(reason, 0) + 1
                     self._record_skip(metrics, document, signals)
-                    self._settle_failure(
-                        document, reason=reason, park_reason=reason, metrics=metrics
-                    )
+                    if "text_probe_error" in signals:
+                        # The text could not even be read: a host condition,
+                        # bounded by the ledger like any failed attempt.
+                        self._settle_failure(
+                            document, reason=reason, park_reason=reason, metrics=metrics
+                        )
+                    else:
+                        # A resolved verdict: every cheap signal was read and
+                        # none names a target. Retrying the same bytes cannot
+                        # change it, so the document is parked once.
+                        self._settle_terminal(document, reason=reason, metrics=metrics, park=True)
                     self._done.add(document_id)
                     continue
                 metrics["plausible"] += 1
@@ -522,7 +537,16 @@ class PlanStage:
                 self._settle_success(resolved)
             else:
                 reason = plan.abstain_reason or plan.defer_reason or PHASE_B_UNRESOLVED
-                self._settle_failure(resolved, reason=reason, park_reason=reason, metrics=metrics)
+                if is_terminal_plan_reason(reason, state=plan.persisted_state):
+                    # Content verdict (refusal, ambiguity, parked): the plan row
+                    # is the decision; a backoff row would only hide it.
+                    self._settle_terminal(resolved, reason=reason, metrics=metrics)
+                else:
+                    # Missing text / unresolved hints: an attempt that may
+                    # succeed once acquisition or the entity universe changes.
+                    self._settle_failure(
+                        resolved, reason=reason, park_reason=reason, metrics=metrics
+                    )
 
         summary.bump("plan.phase_b.pages_acquired", metrics["pages_acquired"])
         summary.bump(
@@ -658,6 +682,32 @@ class PlanStage:
     def _settle_success(self, document: Any) -> None:
         """A decision settled the document: clear its planning retry row."""
         clear_failure(self.documents, subject_id=int(document.id), stage="plan")
+
+    def _settle_terminal(
+        self,
+        document: Any,
+        *,
+        reason: str,
+        metrics: dict[str, Any],
+        park: bool = False,
+    ) -> None:
+        """A terminal content verdict: record it and clear the retry row.
+
+        The persisted ``plan_state`` / ``plan_reason`` is the durable decision;
+        ``retry_state`` is reserved for host conditions that can clear. ``park``
+        moves the document to the human queue for a verdict that has no decided
+        state yet (``no_plausible_family`` keeps its deferred plan otherwise, so
+        the queue would select the same bytes again).
+        """
+        parked = settle_terminal(
+            self.documents,
+            document,
+            park_reason=reason if park else None,
+        )
+        if parked:
+            metrics["parked"] += 1
+            reasons = metrics["parked_reasons"]
+            reasons[reason] = reasons.get(reason, 0) + 1
 
     def _settle_failure(
         self,
@@ -1051,6 +1101,17 @@ class PlanningPass:
         if retry < 0:
             raise ValueError(f"retry_abstained must be non-negative, got {retry_abstained!r}")
         scan = self.SCAN_LIMIT if limit is None else max(1, int(limit))
+        if not dry_run:
+            # Dead URLs are not candidates: settle them first so their rows and
+            # retry attempts are cleaned even when no queue selects them again.
+            settler = getattr(self.documents, "settle_terminal_http", None)
+            if callable(settler):
+                settled = settler() or {}
+                rejected = int(settled.get("rejected", 0))
+                cleared = int(settled.get("retries_cleared", 0))
+                if rejected or cleared:
+                    summary.bump("plan.rejected_http", rejected)
+                    summary.bump("plan.rejected_http.retries_cleared", cleared)
         candidates = self._candidate_ids(force=force, retry_abstained=retry, limit=scan)
         metrics: dict[str, Any] = {
             "candidates": len(candidates),
@@ -1064,12 +1125,17 @@ class PlanningPass:
             "skipped_current": 0,
             "skipped_backoff": 0,
             "parked_exhausted": 0,
+            "settled_terminal": 0,
+            "rejected_http": 0,
             "unchanged": 0,
             "reasons": {},
         }
         summary.bump("plan.candidates", len(candidates))
 
         for document in candidates:
+            if is_terminal_http_status(getattr(document, "http_status", None)):
+                self._reject_terminal_http(document, metrics=metrics, summary=summary)
+                continue
             decided = getattr(document, "plan_state", None) not in (None, "planned")
             if (
                 (force or retry)
@@ -1163,19 +1229,25 @@ class PlanningPass:
                 metrics["reasons"][reason] = metrics["reasons"].get(reason, 0) + 1
                 summary.bump(f"plan.reason.{reason}")
             if not dry_run:
-                # Only a terminal good decision settles the ledger: linked and
-                # not_applicable. Every other outcome (abstained, needs_review,
-                # awaiting text) is an attempt: it gets a backoff row so the
-                # next run does not re-read the same bytes, and the bounded row
-                # parks the document instead of looping forever.
+                # A good decision (linked / not_applicable) or a terminal
+                # content verdict settles the ledger: the plan row is the
+                # answer, so no backoff slot is bought for the same bytes.
+                # Only an attempt that a host condition could change
+                # (abstained on unreadable text, awaiting text, unresolved
+                # hints, acquisition failure) gets a bounded retry row.
+                attempt_reason = (
+                    reason
+                    or (getattr(plan, "defer_reason", None) if plan is not None else DEFER_CODE)
+                    or state
+                )
                 if state in ("linked", "not_applicable"):
                     clear_failure(self.documents, subject_id=int(document.id), stage="plan")
+                elif is_terminal_plan_reason(attempt_reason, state=state):
+                    settle_terminal(self.documents, document)
+                    metrics["settled_terminal"] += 1
+                    summary.bump("plan.settled_terminal")
+                    summary.bump(f"plan.settled_terminal.{attempt_reason.split('|', 1)[0]}")
                 else:
-                    attempt_reason = (
-                        reason
-                        or (getattr(plan, "defer_reason", None) if plan is not None else DEFER_CODE)
-                        or state
-                    )
                     retry_record = record_failure(
                         self.documents,
                         subject_id=int(document.id),
@@ -1232,6 +1304,35 @@ class PlanningPass:
             metrics["parked_exhausted"] += 1
             summary.bump("plan.parked_exhausted")
             summary.bump(f"plan.parked_exhausted.{reason}")
+
+    def _reject_terminal_http(
+        self, document: Any, *, metrics: dict[str, Any], summary: Any
+    ) -> None:
+        """Record a 404/410 document as rejected: never planned, never retried.
+
+        The URL is gone, so the row keeps that verdict
+        (``plan_state='not_applicable'``, ``plan_reason='http_<status>'``) unless
+        a human already decided it, and its retry rows are cleared. Idempotent:
+        a settled document is not rewritten.
+        """
+        status = int(getattr(document, "http_status", 0) or 0)
+        reason = f"http_{status}"
+        checker = getattr(self.documents, "has_human_review", None)
+        human = bool(checker(int(document.id))) if callable(checker) else False
+        setter = getattr(self.documents, "set_plan", None)
+        if not human and callable(setter):
+            setter(
+                int(document.id),
+                extraction_family=getattr(document, "extraction_family", None),
+                entity_id=getattr(document, "entity_id", None),
+                plan_state="not_applicable",
+                plan_reason=reason,
+                role=getattr(document, "role", None),
+            )
+        settle_terminal(self.documents, document, stages=("plan", "acquire"))
+        metrics["rejected_http"] += 1
+        summary.bump("plan.rejected_http")
+        summary.bump(f"plan.rejected_http.{reason}")
 
 
 def build_planning_pass(

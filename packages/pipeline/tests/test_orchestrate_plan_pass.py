@@ -884,3 +884,113 @@ def test_awaiting_text_records_a_retry_row(tmp_path, registry) -> None:
     planner_pass.run(summary=second)
     assert second.counts["plan.skipped_backoff"] == 1
     assert documents.get_retry(document.id, stage="plan").attempts == 1
+
+
+# ------------------------------------------- terminal verdicts settle the ledger
+
+
+def test_terminal_refusal_settles_without_a_retry_row(tmp_path, registry) -> None:
+    """A content refusal is an answer: no backoff slot, and it is not re-planned."""
+    harness = Harness(tmp_path, registry)
+    document = _document(
+        harness,
+        "https://college.ac.in/files/orthopaedic-notice.pdf",
+        extraction_family="placement_report",
+        entity_id=42,
+    )
+    _seed_snapshot(
+        harness,
+        document,
+        b"Total knee arthroplasty is an orthopaedic procedure.\nRehabilitation follows surgery.\n",
+        "text/plain",
+    )
+    documents = PassDocuments()
+    documents.rows = harness.documents.rows
+    planner_pass = _pass(
+        harness,
+        registry,
+        documents=documents,
+        retry_policy=RetryPolicy(max_attempts=2, backoff_s=3600, max_backoff_s=3600),
+    )
+
+    summary = _summary()
+    planner_pass.run(summary=summary)
+
+    stored = harness.documents.get(document.id)
+    assert stored.plan_state == "abstained"
+    assert (stored.plan_reason or "").startswith("not_mlt_relevant")
+    # The verdict is recorded on the document; the ledger stays empty.
+    assert documents.get_retry(document.id, stage="plan") is None
+    assert summary.counts["plan.settled_terminal"] == 1
+
+    again = _summary()
+    planner_pass.run(summary=again)
+    assert again.counts.get("plan.candidates", 0) == 0
+
+
+def test_terminal_ambiguity_is_parked_without_a_retry_row(tmp_path, registry) -> None:
+    """ambiguous_family is a decision (needs_review), not a retryable attempt."""
+    harness = Harness(tmp_path, registry)
+    document = _document(harness, "https://college.ac.in/notice-2025")
+    _seed_snapshot(
+        harness,
+        document,
+        b"tuition fee per annum as approved\nsanctioned intake number of seats as notified\n",
+        "text/plain",
+    )
+    documents = PassDocuments()
+    documents.rows = harness.documents.rows
+    planner_pass = _pass(harness, registry, documents=documents)
+
+    summary = _summary()
+    planner_pass.run(summary=summary)
+
+    stored = harness.documents.get(document.id)
+    assert stored.plan_state == "needs_review"
+    assert (stored.plan_reason or "").startswith("ambiguous_family")
+    assert documents.get_retry(document.id, stage="plan") is None
+    assert summary.counts["plan.settled_terminal"] == 1
+
+    again = _summary()
+    planner_pass.run(summary=again)
+    assert again.counts.get("plan.candidates", 0) == 0
+
+
+def test_404_document_is_rejected_and_never_planned(tmp_path, registry) -> None:
+    """A dead URL is terminal: recorded as rejected, row dropped, never queued."""
+    harness = Harness(tmp_path, registry)
+    document = _document(
+        harness,
+        "https://college.ac.in/files/gone.pdf",
+        http_status=404,
+        plan_state="planned",
+        plan_reason="defer_for_text",
+    )
+    documents = PassDocuments()
+    documents.rows = harness.documents.rows
+    documents.record_retry(
+        document.id,
+        stage="plan",
+        reason="defer_for_text",
+        max_attempts=5,
+        backoff_s=3600,
+        max_backoff_s=3600,
+    )
+    planner_pass = _pass(harness, registry, documents=documents)
+
+    summary = _summary()
+    planner_pass.run(summary=summary)
+
+    stored = harness.documents.get(document.id)
+    assert stored.plan_state == "not_applicable"
+    assert stored.plan_reason == "http_404"
+    assert documents.get_retry(document.id, stage="plan") is None
+    assert summary.counts["plan.rejected_http"] == 1
+
+    writes = documents.set_plan_calls
+    for kwargs in ({}, {"force": True}, {"retry_abstained": 10}):
+        again = _summary()
+        planner_pass.run(summary=again, **kwargs)
+        assert again.counts.get("plan.candidates", 0) == 0
+    # Idempotent: the settled row is never rewritten.
+    assert documents.set_plan_calls == writes

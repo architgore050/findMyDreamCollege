@@ -49,6 +49,7 @@ from fmd.orchestrate.retry import (
     record_and_maybe_park,
     record_failure,
     review_park_reason,
+    settle_terminal,
 )
 from fmd.orchestrate.slots import SlotPhase
 from fmd.plan.gates import AdmissionPolicy
@@ -825,6 +826,9 @@ class Extractor:
             plan_reason=reason,
             role=getattr(document, "role", None),
         )
+        # A terminal refusal is an answer: any earlier plan or acquisition
+        # attempt row is superseded by it, never advanced into a backoff.
+        settle_terminal(self.documents, document, stages=("plan", "acquire"))
         return True
 
     # ------------------------------------------------------------------ linkage

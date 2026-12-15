@@ -853,11 +853,11 @@ def test_list_plan_candidates_force_excludes_other_decided_states(db) -> None:
 # ------------------------------------------------- Phase B plausibility gate
 
 
-def test_phase_b_gate_parks_an_implausible_deferral_at_the_retry_bound(db, tmp_path) -> None:
-    """No source/URL/T0 family signal: no conversion, and N attempts park it.
+def test_phase_b_gate_parks_an_implausible_deferral_without_a_retry_row(db, tmp_path) -> None:
+    """No source/URL/T0 family signal: no conversion, one terminal park, no retry.
 
-    Exercises the durable path (real ``retry_state`` upsert and the
-    ``needs_review`` park) rather than the in-memory mirror.
+    Exercises the durable path (real ``retry_state`` and the ``needs_review``
+    park) rather than the in-memory mirror.
     """
     documents = DocumentsRepo(db)
     snapshots = SnapshotsRepo(db)
@@ -889,17 +889,89 @@ def test_phase_b_gate_parks_an_implausible_deferral_at_the_retry_bound(db, tmp_p
     stage.run(summary=first)
 
     row = documents.get(document_id)
-    assert row.plan_state == "planned"  # kept, never not_applicable
-    assert row.plan_reason == "defer_for_text"
+    assert row.plan_state == "needs_review"
+    assert row.plan_reason == "no_plausible_family"
     assert first.counts["plan.phase_b.skipped_not_plausible.no_plausible_family"] == 1
-    assert first.counts.get("plan.phase_b.parked", 0) == 0
-    retry = documents.get_retry(document_id, stage="plan")
-    assert retry is not None and retry.attempts == 1
+    assert first.counts["plan.phase_b.parked"] == 1
+    # A resolved verdict settles the ledger: no backoff row to burn.
+    assert documents.get_retry(document_id, stage="plan") is None
 
     second = RunSummary(run_id="gate-db-2", stage="extract", started_at=utcnow())
     stage.run(summary=second)
 
-    row = documents.get(document_id)
-    assert row.plan_state == "needs_review"
-    assert row.plan_reason == "no_plausible_family"
-    assert second.counts["plan.phase_b.parked"] == 1
+    # Parked is terminal: the same bytes are never selected again.
+    assert second.counts.get("plan.deferred", 0) == 0
+    assert second.counts.get("plan.phase_b.parked", 0) == 0
+
+
+# ------------------------------------------------------ terminal HTTP documents
+
+
+def test_terminal_http_documents_leave_the_queues_and_the_retry_ledger(db) -> None:
+    """404/410 is the URL saying it is gone: rejected once, never re-planned.
+
+    The plan queues (default, --force, --retry-abstained) exclude it and the
+    retry rows of both the document and its snapshots are dropped. Idempotent.
+    """
+    documents = DocumentsRepo(db)
+    snapshots = SnapshotsRepo(db)
+    suffix = uuid.uuid4().hex
+
+    def _row(name: str, status: int, **fields: Any) -> Any:
+        return documents.upsert(
+            DocumentUpsert(
+                url=f"https://example.ac.in/{name}-{suffix}.pdf",
+                domain="example.ac.in",
+                http_status=status,
+                **fields,
+            )
+        )
+
+    gone = _row("gone", 404, plan_state="planned", plan_reason="defer_for_text")
+    absent = _row("absent", 410, plan_state="abstained", plan_reason="no_mlt_programme")
+    alive = _row("alive", 200, plan_state="planned", plan_reason="defer_for_text")
+    snapshot = snapshots.create(
+        SnapshotCreate(document_id=gone.id, sha256=suffix * 2, bytes_path="objects/gone")
+    )
+    for row in (gone, absent, alive):
+        documents.record_retry(
+            row.id,
+            stage="plan",
+            reason="defer_for_text",
+            max_attempts=5,
+            backoff_s=0,
+            max_backoff_s=0,
+        )
+    snapshots.record_retry(
+        snapshot.id,
+        stage="extract",
+        reason="chunk_failed:1",
+        max_attempts=5,
+        backoff_s=0,
+        max_backoff_s=0,
+    )
+
+    # Every queue mode skips a dead URL; a live one is still selected.
+    assert gone.id not in {row.id for row in documents.list_plan_candidates(limit=100)}
+    assert alive.id in {row.id for row in documents.list_plan_candidates(limit=100)}
+    assert absent.id not in {
+        row.id for row in documents.list_plan_candidates(limit=100, retry_abstained=True)
+    }
+    assert absent.id not in {
+        row.id for row in documents.list_plan_candidates(limit=100, force=True, planner_version="1")
+    }
+
+    settled = documents.settle_terminal_http()
+
+    assert settled == {"rejected": 2, "retries_cleared": 3}
+    assert documents.get(gone.id).plan_state == "not_applicable"
+    assert documents.get(gone.id).plan_reason == "http_404"
+    assert documents.get(absent.id).plan_reason == "http_410"
+    assert documents.get_retry(gone.id, stage="plan") is None
+    assert snapshots.get_retry(snapshot.id, stage="extract") is None
+    # The live document keeps its plan and its retry row.
+    assert documents.get(alive.id).plan_state == "planned"
+    assert documents.get_retry(alive.id, stage="plan") is not None
+
+    # Idempotent: nothing is rewritten, no row is left to clear.
+    assert documents.settle_terminal_http() == {"rejected": 0, "retries_cleared": 0}

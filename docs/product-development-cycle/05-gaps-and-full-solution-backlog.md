@@ -276,6 +276,18 @@ while `linked` / `not_applicable` settle it. Inventory ingest is idempotent per
 re-parsing the same payload, and a new snapshot or extractor version
 re-ingests.
 
+Follow-up (2026-12-15, retry is for host conditions only): a terminal content
+verdict is settled instead of retried. `not_mlt_relevant`, `no_mlt_programme`,
+a resolved `no_plausible_family` (the signals were read; a text-probe error is
+still an attempt), `ambiguous_family` and any already-parked reason
+(`needs_review`, `t3_needs_review:*`) keep their recorded
+`documents.plan_state` / `plan_reason` and clear any attempt row; only host
+conditions (missing text, acquisition failure, budget, OOM, failed chunk
+window) buy a backoff slot. HTTP 404/410 documents are terminal too: the plan
+queues exclude them, and the planning pass records them rejected
+(`not_applicable` + `http_<status>`, unless a human decided) and drops their
+document and snapshot retry rows.
+
 ## 12. Extract-phase VRAM: window-only conversion and per-slot context (2026-12-12)
 
 Implemented: after a phased CUDA window restarts the 26B server, the extraction of that
