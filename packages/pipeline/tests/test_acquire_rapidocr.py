@@ -9,6 +9,7 @@ runbook §3, not here.
 from __future__ import annotations
 
 import io
+import json
 from typing import Any
 
 import numpy as np
@@ -180,6 +181,27 @@ def _render(monkeypatch: pytest.MonkeyPatch, *images: Any) -> None:
     monkeypatch.setattr(module, "_render_pdf", lambda data, **kwargs: list(images))
 
 
+def _recorded_conversions(root: Any, rows: list[tuple[int, int]]) -> None:
+    """Write compute-metrics rows (pages, duration_ms) for the measured rate."""
+    root.mkdir(parents=True, exist_ok=True)
+    lines = [
+        json.dumps(
+            {
+                "stage": "acquire",
+                "phase": "convert",
+                "status": "ok",
+                "cache_hit": False,
+                "device": "cuda",
+                "ocr_engine": f"{ENGINE_NAME}/T2",
+                "pages": pages,
+                "duration_ms": duration_ms,
+            }
+        )
+        for pages, duration_ms in rows
+    ]
+    (root / "run.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 @pytest.fixture(autouse=True)
 def _cuda_only_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     """Every backend test runs as if on a free CUDA card.
@@ -196,6 +218,20 @@ def _cuda_only_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     # cuDNN preloading is a process-level side effect; the runner tests that
     # assert it replace this no-op, every other test stays hermetic.
     monkeypatch.setattr(cuda_env, "ensure_cudnn_loaded", lambda: None)
+
+
+@pytest.fixture(autouse=True)
+def _isolated_metrics(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """The budget estimate must never read the operator's real compute metrics.
+
+    ``measure_page_rate`` reads ``data/compute-metrics`` (or FMD_METRICS_DIR);
+    pointing it at the test's tmp dir keeps every test deterministic and lets
+    the budget tests seed exactly the recorded conversions they mean.
+    """
+    from fmd.acquire.page_rate import clear_measurement_cache
+
+    monkeypatch.setenv("FMD_METRICS_DIR", str(tmp_path / "metrics"))
+    clear_measurement_cache()
 
 
 # --------------------------------------------------------------------------- helpers / hygiene
@@ -986,6 +1022,63 @@ def test_page_estimate_aborts_before_conversion_with_stable_reason(monkeypatch, 
     assert "3 pages" in message
     assert "6s" in message and "max_seconds 5s" in message
     assert runner.calls == []  # the failure is early: no page was converted
+
+
+def test_page_estimate_uses_the_measured_rate(monkeypatch, tmp_path) -> None:
+    """A document that fits at the measured rate is converted, not refused.
+
+    100 pages were recorded at 0.3 s/page, so 100 pages cost ~30 s and fit a
+    100 s budget; the configured 2 s/page fallback alone would have refused
+    them (200 s) - the exact drained8c over-refusal.
+    """
+    _recorded_conversions(tmp_path / "metrics", [(100, 30000)] * 5)
+    runner = FakeRunner([FakeOutput([f"page {i}"], [0.9]) for i in range(100)])
+    backend = RapidOCRBackend(
+        _settings(tmp_path, max_seconds=100.0, seconds_per_page=2.0), runner=runner
+    )
+    _render(monkeypatch, *(_image() for _ in range(100)))
+
+    payload = backend.extract(b"pdf")
+
+    assert len(payload["blocks"]) == 100
+    assert len(runner.calls) == 100
+
+
+def test_page_estimate_refusal_names_the_estimate_and_its_basis(monkeypatch, tmp_path) -> None:
+    """The refusal reason carries the measured estimate and where it came from."""
+    _recorded_conversions(tmp_path / "metrics", [(100, 50000)] * 4)  # 0.5 s/page
+    runner = FakeRunner([])
+    backend = RapidOCRBackend(
+        _settings(tmp_path, max_seconds=10.0, seconds_per_page=0.1), runner=runner
+    )
+    _render(monkeypatch, *(_image() for _ in range(100)))
+
+    with pytest.raises(AcquisitionFailed) as excinfo:
+        backend.extract(b"pdf")
+
+    message = str(excinfo.value)
+    assert "acquisition_budget_exceeded" in message
+    assert "100 pages" in message
+    assert "0.50s/page" in message
+    assert "p90 of 4 recorded rapidocr/cuda conversions" in message
+    assert "max_seconds 10s" in message
+    assert runner.calls == []
+
+
+def test_page_estimate_without_history_names_the_configured_fallback(monkeypatch, tmp_path) -> None:
+    """A host with no recorded conversions says so - never a silent guess."""
+    runner = FakeRunner([])
+    backend = RapidOCRBackend(
+        _settings(tmp_path, max_seconds=5.0, seconds_per_page=2.0), runner=runner
+    )
+    _render(monkeypatch, _image(), _image(), _image())
+
+    with pytest.raises(AcquisitionFailed) as excinfo:
+        backend.extract(b"pdf")
+
+    message = str(excinfo.value)
+    assert "configured fallback 2s/page" in message
+    assert "no recorded rapidocr/cuda conversions" in message
 
 
 def test_no_page_cap_when_the_time_estimate_fits(monkeypatch, tmp_path) -> None:

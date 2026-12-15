@@ -1465,10 +1465,11 @@ class BatchedRunner:
                         ):
                             child_outcomes[int(snapshot_id)] = outcome
 
-                # Resolve in priority order. An outcome of "abstained" or
-                # "acquisition_failed" was attempted and failed ⇒ pop but do not
-                # acquire; no outcome at all means the child's page budget left
-                # that document for the next cycle ⇒ keep it at the queue head.
+                # Resolve in priority order. An outcome of "abstained",
+                # "acquisition_failed" or "refused" was attempted and failed ⇒
+                # pop but do not acquire; no outcome at all means the child's
+                # page budget left that document for the next cycle ⇒ keep it
+                # at the queue head.
                 # Child path only: the in-process path below consumes the same
                 # planned prefix itself.
                 for item, known in planned:

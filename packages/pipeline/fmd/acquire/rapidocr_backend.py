@@ -44,10 +44,13 @@ Every scanned page records the engine, runner version, model ids and block
 granularity in the payload (``engine_meta``), so a mixed-engine corpus stays
 reproducible. ``max_seconds`` is the **only** conversion budget: there is no
 page cap. Because the PDF's page count is known before any raster or OCR work,
-a document whose conservative page estimate cannot finish inside the budget is
-refused up front (``acquisition_budget_exceeded``, with pages and estimate in
-the reason) instead of being cut off at page N with all work lost; a document
-that starts runs fully. No partial claims are published.
+a document whose page estimate cannot finish inside the budget is refused up
+front (``acquisition_budget_exceeded``, with pages, estimate and the
+measurement basis in the reason) instead of being cut off at page N with all
+work lost; a document that starts runs fully. The estimate is measured from
+recorded conversions per engine/device (``fmd.acquire.page_rate``), never a
+hardcoded guess, and the registry value is only the no-history fallback. No
+partial claims are published.
 
 Tests never import onnxruntime or download models: the runner, the device
 probe and the clock are injectable.
@@ -67,10 +70,12 @@ from pathlib import Path
 from typing import Any
 
 from fmd.acquire.errors import (
+    ACQUISITION_BUDGET_EXCEEDED,
     ACQUISITION_FAILED_PREFIX,
     AcquisitionFailed,
     TierUnavailable,
 )
+from fmd.acquire.page_rate import measure_page_rate
 
 logger = logging.getLogger(__name__)
 
@@ -85,8 +90,6 @@ CUDA_PROBE_FAILED = "cuda_probe_failed"
 CUDA_SESSION_UNVERIFIABLE = "cuda_session_unverifiable"
 #: A node was assigned to a non-CUDA execution provider (invariant 11).
 CUDA_SESSION_CPU_NODES = "cuda_session_cpu_nodes"
-#: D18 abort reason, raised as ``acquisition_failed:<code>``.
-ACQUISITION_BUDGET_EXCEEDED = "acquisition_budget_exceeded"
 #: Runner install pinned here and in infra/ocr/requirements.txt; the message
 #: below is what a missing install names, so the fix is copy-pasteable.
 INSTALL_COMMAND = 'uv pip install "rapidocr>=3.10" "onnxruntime-gpu>=1.32"'
@@ -274,10 +277,13 @@ class RapidOCRSettings:
     #: The single conversion budget (seconds per document). There is no page
     #: cap: the page count is checked against this budget before conversion.
     max_seconds: float = 1800.0
-    #: Conservative per-page conversion estimate (seconds), used only for the
-    #: pre-conversion check above. Measured on the reference host: 0.62 pages/s
-    #: ≈ 1.61 s/page; the configured value keeps margin.
-    seconds_per_page: float = 2.0
+    #: Fallback per-page conversion estimate (seconds) for the pre-conversion
+    #: check, used only when no recorded conversion exists on this host. The
+    #: estimate itself is measured from recorded runs (``fmd.acquire.page_rate``:
+    #: p90 of the per-document rate, currently ~0.74 s/page for rapidocr/cuda);
+    #: this value is the conservative no-history bound and is documented in
+    #: ``config/acquire.yaml`` with the measurement it derives from.
+    seconds_per_page: float = 1.0
     dpi: int = 200
     max_side_px: int = 2400
 
@@ -358,7 +364,7 @@ class RapidOCRSettings:
             # 0 is invalid, not "absent": the budget validators must see it, so
             # only a missing key takes the default (no silent coercion).
             max_seconds=_configured(getattr(spec, "max_seconds", None), 1800.0),
-            seconds_per_page=_configured(getattr(spec, "seconds_per_page", None), 2.0),
+            seconds_per_page=_configured(getattr(spec, "seconds_per_page", None), 1.0),
             dpi=int(getattr(spec, "dpi", 200) or 200),
             max_side_px=int(getattr(spec, "max_side_px", 2400) or 2400),
         )
@@ -500,18 +506,25 @@ class RapidOCRBackend:
         models = self.resolve_models()
         # Fail EARLY: the page count is known before any raster, model load or
         # OCR work, so a document that cannot finish inside max_seconds is
-        # refused here with pages + estimate in the reason. A late abort at
-        # page N loses every converted page (D18); max_seconds is the only
-        # conversion budget, so a document that passes runs fully.
+        # refused here with pages, estimate and the measurement basis in the
+        # reason. The per-page rate is measured from recorded conversions for
+        # this engine/device; the registry value is only the no-history
+        # fallback. A late abort at page N loses every converted page (D18);
+        # max_seconds is the only conversion budget, so a document that passes
+        # runs fully.
         page_count = _pdf_page_count(data)
-        estimate = page_count * self.settings.seconds_per_page
+        rate = measure_page_rate(
+            engine=ENGINE_NAME,
+            device=self.device,
+            configured=self.settings.seconds_per_page,
+        )
+        estimate = page_count * rate.seconds_per_page
         if estimate > self.settings.max_seconds:
             raise AcquisitionFailed(
                 f"{ACQUISITION_FAILED_PREFIX}{ACQUISITION_BUDGET_EXCEEDED}",
-                f"document has {page_count} pages; at the conservative estimate "
-                f"{self.settings.seconds_per_page:g}s/page that is {estimate:.0f}s > "
-                f"max_seconds {self.settings.max_seconds:g}s — refusing before "
-                "conversion; no partial claims are published (D18)",
+                f"document has {page_count} pages; at {rate.describe()} that is "
+                f"{estimate:.0f}s > max_seconds {self.settings.max_seconds:g}s — "
+                "refusing before conversion; no partial claims are published (D18)",
             )
         runner = self._runner(models)
         pages = _render_pdf(data, dpi=self.settings.dpi, max_side_px=self.settings.max_side_px)

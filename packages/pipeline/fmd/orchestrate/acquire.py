@@ -13,9 +13,12 @@ parse written here is the parse the next ``fmd extract`` run consumes.
 
 A conversion that fails writes nothing (a cache entry represents a complete
 document only), the document is recorded with a stable reason and the run
-continues with the next one. ``AcquisitionFailed`` (device/budget aborts)
-additionally parks the document ``needs_review`` and fails the run summary —
-the runbook contract, not a new decision.
+continues with the next one. ``AcquisitionFailed`` splits by cause: a
+per-document refusal (``acquisition_budget_exceeded``: the document cannot
+finish under the configured bounds) keeps the document's failure/retry record
+but does not fail the stage, while an infrastructure failure (CUDA/device,
+runner crash) additionally parks the document ``needs_review`` and fails the
+run summary — the runbook contract, not a new decision.
 """
 
 from __future__ import annotations
@@ -27,7 +30,11 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from fmd.acquire.errors import ACQUISITION_FAILED_PREFIX, AcquisitionFailed
+from fmd.acquire.errors import (
+    ACQUISITION_FAILED_PREFIX,
+    AcquisitionFailed,
+    document_refusal_code,
+)
 from fmd.acquire.parse_cache import (
     CACHED_TIERS,
     ParseCache,
@@ -78,6 +85,10 @@ def converter_device(tier: str | None, requested: str | None) -> str:
 
 #: Stable reason recorded when the stored snapshot bytes are unreadable.
 SNAPSHOT_MISSING = "snapshot_bytes_missing"
+
+#: ``_acquire_one`` result for a recorded per-document refusal: nothing was
+#: converted, but the host is fine, so the stage stays ok and the run continues.
+REFUSED: dict[str, Any] = {"refused": True}
 
 
 @dataclass(frozen=True)
@@ -265,6 +276,12 @@ class AcquisitionStage:
             if outcome is None:
                 self._progress(item, pages=None, seconds=seconds, outcome="failed_or_abstained")
                 continue
+            if outcome.get("refused"):
+                # Recorded per-document refusal (budget/oversize): the run
+                # continues and the stage stays ok; the summary carries the
+                # refusal by reason.
+                self._progress(item, pages=None, seconds=seconds, outcome="refused")
+                continue
             parsed += 1
             pages = int(outcome.get("pages") or 0)
             if pages:
@@ -358,6 +375,8 @@ class AcquisitionStage:
 
         ``data_for(sha256)`` returns prefetched snapshot bytes (or None — the
         caller then reads live); it is consulted only on the convert path.
+        Returns the conversion outcome, ``REFUSED`` for a recorded per-document
+        refusal, or ``None`` when the document failed/abstained.
         """
         if item.cache_hit:
             # Lookup happens before conversion; a verified hit reconstructs
@@ -472,9 +491,35 @@ class AcquisitionStage:
                 t1=self.t1,
             )
         except AcquisitionFailed as exc:
-            # Device/budget abort: park the document with the stable reason and
-            # fail the run summary (runbook §6 contract). Nothing was cached.
             reason = str(getattr(exc, "reason", None) or guard_conversion_error(exc))
+            refusal = document_refusal_code(reason)
+            if refusal is not None:
+                # Per-document refusal (budget/oversize): the document keeps its
+                # failure/retry record but the stage is NOT failed - the host is
+                # fine and the run continues with the next document. Nothing was
+                # cached and no partial claims are published (D18).
+                self._mark_needs_review(document, reason)
+                summary.bump("refused")
+                summary.bump(f"refused:{refusal}")
+                metrics_emit(
+                    "acquire",
+                    "convert",
+                    device=_current_device(),
+                    documents=1,
+                    duration_ms=int((time.perf_counter() - started) * 1000),
+                    status=f"refused:{refusal}",
+                )
+                summary.outcomes.append(
+                    {
+                        **item.as_dict(),
+                        "outcome": "refused",
+                        "reason": reason,
+                        "detail": str(exc),
+                    }
+                )
+                return REFUSED
+            # Device/host failure: park the document with the stable reason and
+            # fail the run summary (runbook §6 contract). Nothing was cached.
             self._mark_needs_review(document, reason)
             summary.bump("failed")
             metrics_emit(

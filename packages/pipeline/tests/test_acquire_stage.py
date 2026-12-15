@@ -344,6 +344,56 @@ def test_acquisition_failed_parks_document_and_fails_summary(tmp_path) -> None:
     assert summary.outcomes[0]["outcome"] == "acquisition_failed"
 
 
+def test_budget_refusal_is_recorded_and_does_not_fail_the_stage(tmp_path) -> None:
+    """A document over its conversion budget is refused, not a stage failure.
+
+    The refusal keeps the document's failure/retry record (parked at the last
+    attempt with the stable reason), is counted by reason in the summary, and
+    the run continues with the next document - only infrastructure failures
+    fail the stage (drained8c: 2 refusals killed 3 green cycles).
+    """
+    registry = _registry()
+    harness = _harness(tmp_path, registry, RaisingRouter())
+    harness.add_pdf_document("https://college.ac.in/annual-report.pdf", content=_pdf("annual"))
+    harness.add_pdf_document("https://college.ac.in/syllabus.pdf", content=_pdf("syllabus"))
+
+    calls = {"n": 0}
+
+    def t0(data: bytes):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise AcquisitionFailed(
+                "acquisition_failed:acquisition_budget_exceeded",
+                "document has 1052 pages; at 0.75s/page that is 789s > max_seconds 600s",
+            )
+        return t0_clean_doc()
+
+    stage = _stage(
+        harness,
+        registry,
+        t0=t0,
+        t1=CountingT1(),
+        retry_policy=RetryPolicy(max_attempts=1, backoff_s=0, max_backoff_s=0),
+    )
+    summary = _summary()
+    stage.run(summary=summary, limit=5)
+
+    assert summary.failed is False
+    assert summary.failures == []
+    assert summary.counts["refused"] == 1
+    assert summary.counts["refused:acquisition_budget_exceeded"] == 1
+    assert summary.counts.get("failed", 0) == 0
+    assert summary.counts["parsed"] == 1  # the second document still converted
+    refused = [row for row in summary.outcomes if row["outcome"] == "refused"]
+    assert len(refused) == 1
+    assert refused[0]["reason"] == "acquisition_failed:acquisition_budget_exceeded"
+    document = harness.documents.get_by_url("https://college.ac.in/annual-report.pdf")
+    assert document.plan_state == "needs_review"
+    assert document.plan_reason == "acquisition_failed:acquisition_budget_exceeded"
+    assert summary.counts["converted"] == 1  # only the second document
+    assert all(not row.get("stored") for row in refused)  # nothing cached for it
+
+
 def test_acquisition_failure_is_retried_before_parking(tmp_path) -> None:
     """A first ``AcquisitionFailed`` schedules a retry, it does not park.
 
