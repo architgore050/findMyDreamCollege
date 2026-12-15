@@ -144,13 +144,18 @@ def target_for_document(document: Any, snapshot_id: int) -> tuple[ExtractTarget 
     is a stable string (``missing_family``, ``unresolved_entity``,
     ``needs_review``, ``unsupported_family:<name>``) so abstentions are countable.
     """
+    if getattr(document, "plan_state", None) == "needs_review":
+        # A parked document is the human queue, never extraction work. The
+        # extract queue already excludes it; enforcing the same refusal here
+        # covers callers that hand over a snapshot directly (a batched batch
+        # selected before the acquire half parked it, or a gap-fill request).
+        return None, "needs_review"
     family = getattr(document, "extraction_family", None)
     if not family:
         return None, "missing_family"
     entity_id = getattr(document, "entity_id", None)
     if entity_id is None:
-        state = getattr(document, "plan_state", None)
-        return None, "needs_review" if state == "needs_review" else "unresolved_entity"
+        return None, "unresolved_entity"
     try:
         schema_for(str(family))
     except UnknownFamily:

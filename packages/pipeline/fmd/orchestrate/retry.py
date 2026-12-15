@@ -14,6 +14,9 @@ Semantics kept by every caller:
   exhausted, so a permanently failing subject stops instead of looping;
 * after the last attempt the document is parked ``needs_review`` with the
   stable reason (the honest human queue) — unless a human already decided it;
+* a T3 refusal is terminal, not a host condition: it parks immediately with
+  the specific review reason (:func:`review_park_reason`) and is never
+  settled as a success (the ledger is left for a human to clear);
 * a human review action clears the rows, so a person always gets a fresh
   budget and their decision is never overwritten by the retry machinery.
 
@@ -24,7 +27,7 @@ Semantics kept by every caller:
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -152,6 +155,18 @@ def retry_gate(record: Any | None, *, now: datetime | None = None) -> str:
     return RETRY_DUE
 
 
+#: ``documents.plan_reason`` prefix when a T3 refusal parks a document. The
+#: specific review reason follows (never a bare tier), so the human queue says
+#: *why* the document is there.
+T3_PARK_PREFIX = "t3_needs_review:"
+
+
+def review_park_reason(reasons: Iterable[str]) -> str:
+    """Stable ``plan_reason`` for a T3 refusal: ``t3_needs_review:<reason>``."""
+    primary = next((str(reason) for reason in reasons if reason), "tier_escalation")
+    return f"{T3_PARK_PREFIX}{primary}"
+
+
 def park_document(documents: Any, document: Any, *, reason: str) -> bool:
     """Move a document to the honest human queue unless a human already decided.
 
@@ -217,6 +232,7 @@ __all__ = [
     "RETRY_BACKOFF",
     "RETRY_DUE",
     "RETRY_EXHAUSTED",
+    "T3_PARK_PREFIX",
     "RetryConfigError",
     "RetryPolicy",
     "clear_failure",
@@ -225,4 +241,5 @@ __all__ = [
     "record_and_maybe_park",
     "record_failure",
     "retry_gate",
+    "review_park_reason",
 ]

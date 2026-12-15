@@ -1077,9 +1077,10 @@ class Orchestrator:
         summary.metadata["zero_llm_calls"] = True
         # A selection that produced nothing is a failed run - unless every
         # unparsed document was *refused* by the document's own bounds (budget/
-        # oversize). A refusal is a recorded document outcome, not proof that
-        # the stage is broken; the real-work gate still judges parsed count.
-        refused = int(summary.counts.get("refused", 0))
+        # oversize) or parked for human review (T3). A refusal is a recorded
+        # document outcome, not proof that the stage is broken; the real-work
+        # gate still judges parsed count.
+        refused = int(summary.counts.get("refused", 0)) + int(summary.counts.get("needs_review", 0))
         summary.failed = summary.failed or (
             summary.counts.get("selected", 0) > refused and summary.counts.get("parsed", 0) == 0
         )

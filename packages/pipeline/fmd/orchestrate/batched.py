@@ -1460,8 +1460,18 @@ class BatchedRunner:
                         if snapshot_id is None:
                             continue
                         child_attempted.add(int(snapshot_id))
-                        if outcome.get("outcome") in {"converted", "cache_hit"} and outcome.get(
-                            "pages"
+                        # needs_review converted its pages too (and was parked):
+                        # carry it so the page budget and the not-extractable
+                        # report stay honest, while it is never extracted. A
+                        # known page count of 0 is still a known outcome.
+                        if (
+                            outcome.get("outcome")
+                            in {
+                                "converted",
+                                "cache_hit",
+                                "needs_review",
+                            }
+                            and outcome.get("pages") is not None
                         ):
                             child_outcomes[int(snapshot_id)] = outcome
 
@@ -1530,13 +1540,17 @@ class BatchedRunner:
                         data_for = (
                             (lambda sha, b=buffer: b.take(sha)) if buffer is not None else None
                         )
+                        outcomes_before = len(cycle.outcomes)
                         inline_stage.run(
                             summary=cycle,
                             selected=[item.snapshot],
                             dry_run=False,
                             data_for=data_for,
                         )
-                        row = cycle.outcomes[-1] if cycle.outcomes else {}
+                        # Only this document's own row: a document the stage
+                        # skipped (parked between queue resolution and now)
+                        # appends nothing, and the previous row is not its.
+                        row = cycle.outcomes[-1] if len(cycle.outcomes) > outcomes_before else {}
                         pages_after = row.get("pages")
                         if pages_after is None:
                             pages_after = self._pages_for(item.snapshot.sha256)
@@ -1549,7 +1563,9 @@ class BatchedRunner:
                         acquired_pages[int(item.snapshot.id)] = int(pages_after)
                         if row.get("outcome") == "cache_hit":
                             cache_hit_ids.add(int(item.snapshot.id))
-                        elif row.get("outcome") == "converted":
+                        elif row.get("outcome") in {"converted", "needs_review"}:
+                            # needs_review converted its pages too: the page
+                            # budget must see them even though no parse stored.
                             converted_ids.add(int(item.snapshot.id))
                         device = row.get("device")
                         if device:
@@ -1764,6 +1780,7 @@ class BatchedRunner:
             pages = int(acquired_pages.get(snapshot_id) or row.get("pages") or 0)
             cycle.bump(f"not_extractable:{reason}")
             cycle.bump("pages_not_extractable", pages)
+            review = row.get("review") or {}
             cycle.outcomes.append(
                 {
                     "snapshot_id": item.snapshot.id,
@@ -1773,6 +1790,11 @@ class BatchedRunner:
                     "reason": reason,
                     "pages": pages,
                     "tier": row.get("tier"),
+                    # The specific T3 cause (artifacts unavailable, Indic
+                    # fallback, legacy font, sparse scan, ...), never lost.
+                    "review_reason": not_cached.get("review_reason"),
+                    "review_detail": not_cached.get("review_detail"),
+                    "reasons": list(review.get("reasons") or []),
                 }
             )
         return extractable

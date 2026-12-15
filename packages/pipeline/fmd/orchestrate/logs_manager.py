@@ -238,6 +238,9 @@ def _not_cached_record(doc: Any, info: dict[str, Any]) -> dict[str, Any]:
         "tier_uncached": tier_uncached,
         "store_refusal": store_refusal,
         "engine_unpinned": engine_unpinned,
+        "review_reason": getattr(doc, "review_reason", None),
+        "review_detail": getattr(doc, "review_detail", None),
+        "anomaly_reasons": list(getattr(doc, "anomaly_reasons", ()) or ()),
     }
 
 
@@ -256,7 +259,12 @@ def _aggregate_not_cached(summaries: dict[str, dict[str, Any]]) -> dict[str, Any
         for outcome in (acquire or {}).get("outcomes") or []:
             if not isinstance(outcome, dict):
                 continue
-            if outcome.get("outcome") != "converted" or outcome.get("stored"):
+            # ``needs_review`` is a conversion the cache refused (T3/human
+            # queue): it still carries a not-cached record and must be counted
+            # by its exact reason, never dropped from the stats.
+            if outcome.get("outcome") not in {"converted", "needs_review"}:
+                continue
+            if outcome.get("stored"):
                 continue
             record = outcome.get("not_cached")
             if not isinstance(record, dict):
@@ -326,10 +334,22 @@ def _aggregate_t3(summaries: dict[str, dict[str, Any]]) -> dict[str, Any]:
 
     for stage_name in ("acquire", "extract_batched"):
         for outcome in (summaries.get(stage_name) or {}).get("outcomes") or []:
-            if not isinstance(outcome, dict) or outcome.get("tier") != "T3":
+            if not isinstance(outcome, dict):
+                continue
+            # A T3 parse is either explicitly ``needs_review`` (the parked
+            # outcome) or the legacy ``converted`` row whose tier is T3.
+            if outcome.get("outcome") != "needs_review" and outcome.get("tier") != "T3":
                 continue
             not_cached = outcome.get("not_cached") or {}
-            add(stage_name, outcome, [str(not_cached.get("reason") or "needs_review")])
+            review = outcome.get("review") or {}
+            reasons = [str(reason) for reason in outcome.get("reasons") or []]
+            reasons.extend(str(reason) for reason in review.get("reasons") or [])
+            reasons.extend(str(reason) for reason in not_cached.get("anomaly_reasons") or [])
+            if not_cached.get("review_reason"):
+                reasons.append(str(not_cached["review_reason"]))
+            if not reasons:
+                reasons = [str(not_cached.get("reason") or "needs_review")]
+            add(stage_name, outcome, list(dict.fromkeys(reasons)))
 
     return {
         "count": total,

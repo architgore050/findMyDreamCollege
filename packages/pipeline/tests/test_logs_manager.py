@@ -357,6 +357,61 @@ def test_capture_standalone_run_writes_raw_child_logs(tmp_path: Path):
     assert "status=converted" in (tmp_path / "raw" / "child.stderr.log").read_text()
 
 
+def test_capture_standalone_t3_keeps_the_specific_review_reason(tmp_path: Path):
+    """A parked T3 outcome is counted, and its review reason reaches the incident.
+
+    The old aggregate collapsed every refusal to a bare ``needs_review``; the
+    queue is only actionable when the cause (artifacts unavailable, Indic
+    fallback, legacy font, sparse scan) and its detail survive.
+    """
+    from fmd.orchestrate.logs_manager import capture_standalone_run
+
+    payload = _standalone_summary()
+    payload["counts"] = {
+        "selected": 1,
+        "converted": 1,
+        "cache_store_skipped": 1,
+        "needs_review": 1,
+        "needs_review_reason:artifacts_unavailable_offline": 1,
+        "pages": 126,
+    }
+    detail = "T2 artifacts missing under /models/t2; prefetch them first"
+    payload["outcomes"] = [
+        {
+            "snapshot_id": 2,
+            "document_id": 11,
+            "outcome": "needs_review",
+            "pages": 126,
+            "tier": "T3",
+            "stored": False,
+            "sha256": "bb" * 32,
+            "reasons": ["artifacts_unavailable_offline"],
+            "detail": detail,
+            "review": {
+                "reasons": ["artifacts_unavailable_offline"],
+                "review_detail": detail,
+                "tier": "T3",
+            },
+            "not_cached": {
+                "reason": "needs_review",
+                "tier": "T3",
+                "needs_review": True,
+                "review_reason": "artifacts_unavailable_offline",
+                "review_detail": detail,
+            },
+        }
+    ]
+
+    report = capture_standalone_run(tmp_path, payload)
+
+    assert report["t3"]["count"] == 1
+    assert report["t3"]["by_reason"] == {"artifacts_unavailable_offline": 1}
+    assert report["not_cached"]["count"] == 1
+    incident = next(row for row in report["incidents"] if row["kind"] == "t3")
+    assert incident["reason"] == "artifacts_unavailable_offline"
+    assert incident["outcome"]["review"]["review_detail"] == detail
+
+
 def test_events_from_summary_synthesises_minimal_stream():
     from fmd.orchestrate.logs_manager import events_from_summary
 

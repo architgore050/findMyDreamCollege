@@ -219,7 +219,7 @@ class HarnessChildRunner:
                 continue
             stage.run(summary=child, selected=[snapshot], dry_run=False)
             last = child.outcomes[-1] if child.outcomes else {}
-            if last.get("outcome") in {"converted", "cache_hit"}:
+            if last.get("outcome") in {"converted", "cache_hit", "needs_review"}:
                 total_pages += int(last.get("pages") or 0)
         child.finish()
         summary_path.write_text(child.as_json(), encoding="utf-8")
@@ -1874,7 +1874,8 @@ def test_needs_review_conversion_is_reported_not_abstained(tmp_path) -> None:
     The conversion is not preventable (T3 is only known after the parse), but
     the cache-only extraction after the window must not pretend it was a
     missing cache entry: the exact refusal reason and the pages it cost are
-    reported.
+    reported, the document is parked with that reason, and it is never
+    selected again.
     """
     harness = BatchedHarness(tmp_path, _registry())
     harness.add_document("https://college.ac.in/scan.pdf", "scan", 81)
@@ -1888,6 +1889,15 @@ def test_needs_review_conversion_is_reported_not_abstained(tmp_path) -> None:
     assert summary.counts["pages_not_extractable"] == 81
     rows = [row for row in summary.outcomes if row.get("outcome") == "not_extractable"]
     assert rows and rows[0]["tier"] == "T3" and rows[0]["pages"] == 81
+    # The specific review reason is persisted on the document, not just a tier.
+    document = harness.documents.get_by_url("https://college.ac.in/scan.pdf")
+    assert document.plan_state == "needs_review"
+    assert document.plan_reason == "t3_needs_review:ocr_self_check"
+
+    # Parked once: a second run re-selects nothing and re-converts nothing.
+    calls = list(harness.t1.calls)
+    harness.runner.run(limit=5)
+    assert harness.t1.calls == calls
 
 
 def test_cache_peek_failures_are_recorded(tmp_path, caplog) -> None:
