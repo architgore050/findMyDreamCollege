@@ -121,6 +121,20 @@ next question: **why was that data bad in the first place?**
 Never close a phase on "rejected, so fine". Trace every rejection reason.
 
 ## Rules
+- **Subagents: foreground only.** A subagent session is NOT resumed by a
+  background process. If a subagent starts a long command with `&` / harness
+  backgrounding and ends its turn, the process keeps running but the subagent is
+  never re-invoked to read the result - the work looks running and is not. Inside
+  a subagent, every long command must run in the FOREGROUND with a large
+  timeout, or be block-waited (`tail --pid=<pid> -f /dev/null`,
+  `job.sh wait <name> <timeout>`). Never end a subagent turn "waiting" for a
+  background suite. If a subagent returns early saying its suite is running in
+  the background, the orchestrator finds the pytest PID, block-waits on it, and
+  resumes the subagent with its sessionID.
+- **Detached jobs: query, never assume.** For jobs started via
+  `scripts/job.sh`, always check `job.sh status <name>` before claiming anything
+  is running; a killed job reports `DONE rc=143` or `LOST`, and a detached job
+  does not notify on completion.
 - Orchestrator by default; subagents do the work; never investigate/code directly
   unless asked.
 - NO fallbacks (invariant 11): never degrade to CPU, a weaker tier/model/engine or
