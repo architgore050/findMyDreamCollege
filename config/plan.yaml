@@ -72,10 +72,11 @@ phase_b:
     max_prose_ratio: 0.15
     max_data_ratio: 0.30
   # Optional MLT-relevance gate before extraction: when enabled, a detected
-  # family with no programme/medical-laboratory signal abstains with
-  # `not_mlt_relevant` instead of spending model calls on an unrelated
-  # document. Tokens default to fmd.plan.gates.DEFAULT_MLT_TOKENS; override
-  # them here (a deployment may widen the vocabulary).
+  # family with no MLT programme signal abstains with `not_mlt_relevant`
+  # instead of spending model calls on an unrelated document. Programme tokens
+  # are decisive (min_hits counts them); subject tokens are recorded as a
+  # secondary signal but never make a document relevant on their own, because
+  # every science syllabus teaches microbiology, pathology or biochemistry.
   # `sample_chars` is the gate's own read window, independent of
   # text_sample_chars: family detection is a cover-page decision, but a real
   # placement/curriculum document often names the programme only deeper in the
@@ -87,9 +88,11 @@ phase_b:
     # The vocabulary is data, not code: English and Devanagari (Hindi) MLT /
     # paramedical / laboratory terms. Dotted abbreviations (M.L.T., एम.एल.टी.)
     # are joined before matching (fmd.plan.vocabulary), so only undotted forms
-    # are listed. This list mirrors fmd.plan.gates.DEFAULT_MLT_TOKENS exactly;
-    # test_plan_gates.py fails if the two drift.
-    tokens:
+    # are listed. These lists mirror
+    # fmd.plan.gates.DEFAULT_MLT_RELEVANCE_PROGRAMME_TOKENS and
+    # DEFAULT_MLT_RELEVANCE_SUBJECT_TOKENS exactly; test_plan_gates.py fails if
+    # they drift.
+    programme_tokens:
       - "medical laboratory"
       - "medical lab"
       - "laboratory technology"
@@ -106,14 +109,6 @@ phase_b:
       - "dmlt"
       - "mls"
       - "bmls"
-      - "pathology"
-      - "microbiology"
-      - "haematology"
-      - "hematology"
-      - "histopathology"
-      - "biochemistry"
-      - "blood bank"
-      - "transfusion medicine"
       - "मेडिकल लेबोरेटरी टेक्नोलॉजी"
       - "मेडिकल लैब टेक्नोलॉजी"
       - "लेबोरेटरी टेक्नोलॉजी"
@@ -127,6 +122,15 @@ phase_b:
       - "एमएलटी"
       - "बीएमएलटी"
       - "डीएमएलटी"
+    subject_tokens:
+      - "pathology"
+      - "microbiology"
+      - "haematology"
+      - "hematology"
+      - "histopathology"
+      - "biochemistry"
+      - "blood bank"
+      - "transfusion medicine"
       - "पैथोलॉजी"
       - "माइक्रोबायोलॉजी"
       - "हीमेटोलॉजी"

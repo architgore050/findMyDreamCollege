@@ -33,7 +33,8 @@ from fmd.plan import (
     relevance_verdict,
 )
 from fmd.plan.gates import (
-    DEFAULT_MLT_TOKENS,
+    DEFAULT_MLT_RELEVANCE_PROGRAMME_TOKENS,
+    DEFAULT_MLT_RELEVANCE_SUBJECT_TOKENS,
     NavigationThresholds,
     ProgrammeEvidence,
     RelevanceRules,
@@ -381,7 +382,12 @@ def test_relevance_verdict_matches_programme_vocabulary() -> None:
 
 def test_relevance_vocabulary_is_configurable() -> None:
     rules = RelevanceRules.from_mapping(
-        {"enabled": True, "tokens": ["arthroplasty"], "min_hits": 1}
+        {
+            "enabled": True,
+            "programme_tokens": ["arthroplasty"],
+            "subject_tokens": ["microbiology"],
+            "min_hits": 1,
+        }
     )
 
     verdict = relevance_verdict(ARTHROPLASTY, rules)
@@ -389,6 +395,96 @@ def test_relevance_vocabulary_is_configurable() -> None:
     assert verdict.enabled is True
     assert verdict.relevant is True
     assert verdict.hits == ("arthroplasty",)
+
+
+def test_min_hits_counts_programme_tokens_not_subjects() -> None:
+    rules = RelevanceRules.from_mapping(
+        {
+            "enabled": True,
+            "programme_tokens": ["mlt"],
+            "subject_tokens": ["microbiology"],
+            "min_hits": 2,
+        }
+    )
+
+    verdict = relevance_verdict("MLT microbiology", rules)
+
+    assert verdict.hits == ("mlt",)
+    assert verdict.subject_hits == ("microbiology",)
+    assert verdict.relevant is False
+
+
+#: A botany PhD syllabus as text extraction sees it: it teaches the subjects an
+#: MLT course also teaches, but it names no MLT programme (drained9 doc 117:
+#: microbiology 6, biochemistry 9, pathology 5, medical laboratory 0).
+BOTANY_PHD_SYLLABUS = """\
+Ph.D. BOTANY
+Syllabus 2024
+Paper I: Research Methodology
+Paper II: Microbiology and Plant Pathology
+Unit 1: Microbiology - 6 credits
+Unit 2: Biochemistry - 9 credits
+Unit 3: Plant Pathology - 5 credits
+Unit 4: Plant Anatomy and Taxonomy
+"""
+
+#: A generic microbiology syllabus: subject vocabulary only, no programme name.
+MICROBIOLOGY_SYLLABUS = """\
+M.Sc. MICROBIOLOGY
+Semester I
+Paper 1: General Microbiology
+Paper 2: Biochemistry
+Paper 3: Pathology and Immunology
+"""
+
+#: The programme this product inventories, with the same subject words.
+MLT_SYLLABUS = """\
+B.Sc. Medical Laboratory Technology
+Syllabus 2024-25
+Paper I: Clinical Biochemistry
+Paper II: Haematology and Blood Bank
+Paper III: Microbiology and Pathology
+"""
+
+
+def test_mlt_syllabus_is_relevant() -> None:
+    verdict = relevance_verdict(MLT_SYLLABUS)
+
+    assert verdict.relevant is True
+    assert "medical laboratory" in verdict.hits
+
+
+def test_botany_phd_syllabus_is_not_relevant() -> None:
+    """Shared subjects do not make a botany syllabus MLT evidence."""
+    verdict = relevance_verdict(BOTANY_PHD_SYLLABUS)
+
+    assert verdict.relevant is False
+    assert verdict.hits == ()
+    assert "microbiology" in verdict.subject_hits
+    assert "biochemistry" in verdict.subject_hits
+
+
+def test_generic_microbiology_document_is_not_relevant() -> None:
+    verdict = relevance_verdict(MICROBIOLOGY_SYLLABUS)
+
+    assert verdict.relevant is False
+    assert verdict.hits == ()
+    assert "microbiology" in verdict.subject_hits
+
+
+def test_subject_only_document_abstains_and_records_the_subject_signal() -> None:
+    plan = _relevance_planner(enabled=True).plan(
+        _document(),
+        family_hint="curriculum",
+        entity_id_hint=1,
+        text_sample=BOTANY_PHD_SYLLABUS,
+        phase="b",
+    )
+
+    assert plan.state == "abstained"
+    assert plan.abstain_reason == "not_mlt_relevant"
+    assert plan.signals["relevance_hits"] == 0
+    assert plan.signals["relevance_subject_hits"] >= 1
 
 
 def test_unrelated_document_abstains_with_a_recorded_reason() -> None:
@@ -566,7 +662,9 @@ def test_devanagari_programme_name_is_programme_evidence() -> None:
 
 
 def test_committed_plan_config_lists_the_default_vocabulary(config_dir: Path) -> None:
-    """config/plan.yaml is the registry copy of DEFAULT_MLT_TOKENS: no drift."""
+    """config/plan.yaml is the registry copy of the default vocabulary: no drift."""
     plan = yaml.safe_load((config_dir / "plan.yaml").read_text(encoding="utf-8"))
+    relevance = plan["phase_b"]["relevance"]
 
-    assert tuple(plan["phase_b"]["relevance"]["tokens"]) == DEFAULT_MLT_TOKENS
+    assert tuple(relevance["programme_tokens"]) == DEFAULT_MLT_RELEVANCE_PROGRAMME_TOKENS
+    assert tuple(relevance["subject_tokens"]) == DEFAULT_MLT_RELEVANCE_SUBJECT_TOKENS
