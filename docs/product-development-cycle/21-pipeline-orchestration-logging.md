@@ -320,3 +320,25 @@ counters are inspectable in the
 stage summary JSON / `fmd pipeline insights`; no raw URL or page content enters
 the event stream. See doc 18 for the failure taxonomy and the documented
 limitations.
+
+## 8. Detached long jobs (`scripts/job.sh`)
+
+A background job tied to an agent session is SIGTERM'd (`rc=143`) when the
+session goes away, and a killed job never delivers a completion notification -
+"it is still running" becomes an assumption. `scripts/job.sh` starts a job in
+its own session (`setsid`), records `cmd/started/pid/stdout.log/stderr.log`,
+and writes a `status` file atomically on exit (including TERM/INT), so the real
+state is always queryable:
+
+```
+scripts/job.sh start <name> -- <command...>
+scripts/job.sh status <name>     # RUNNING | DONE rc=N | LOST
+scripts/job.sh wait <name> [timeout_s]
+scripts/job.sh tail <name> [lines]
+scripts/job.sh list
+scripts/job.sh stop <name>
+```
+
+A missing status file with a dead pid is reported as `LOST`, never as running.
+Always query `status` before claiming a job is alive; never infer it from
+having started one.
