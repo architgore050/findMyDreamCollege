@@ -24,8 +24,11 @@ from fmd.orchestrate.retry import (
     RetryConfigError,
     RetryPolicy,
     is_exhausted,
+    is_terminal_http_status,
+    is_terminal_plan_reason,
     park_document,
     retry_gate,
+    settle_terminal,
 )
 
 
@@ -143,6 +146,76 @@ def test_park_document_never_overwrites_a_human_decision(tmp_path, registry) -> 
     harness.documents.human_reviews.discard(document.id)
     assert park_document(harness.documents, stored, reason="boom") is True
     assert harness.documents.get(document.id).plan_state == "needs_review"
+
+
+# ------------------------------------------------------- terminal vs transient
+
+
+def test_terminal_plan_reasons_are_the_content_verdicts() -> None:
+    """A resolved content answer is terminal, stamped or not."""
+    for reason in (
+        "not_mlt_relevant",
+        "no_mlt_programme",
+        "no_plausible_family",
+        "ambiguous_family",
+    ):
+        assert is_terminal_plan_reason(reason) is True
+        assert is_terminal_plan_reason(f"{reason}|plan_v5") is True
+    # A T3 park is already in the human queue; any needs_review row is parked.
+    assert is_terminal_plan_reason("t3_needs_review:ocr_anomaly") is True
+    assert is_terminal_plan_reason("entity_ambiguous", state="needs_review") is True
+
+
+def test_transient_attempts_keep_their_retry() -> None:
+    """Host conditions (and reasons the planner may revisit) are attempts."""
+    for reason in (
+        None,
+        "",
+        "defer_for_text",
+        "family_undetected_no_text",
+        "family_undetected_text",
+        "plan_acquire_failed",
+        "phase_b_acquire_failed",
+        "acquisition_failed:cuda_unavailable_vram",
+        "chunk_failed:1",
+    ):
+        assert is_terminal_plan_reason(reason) is False
+
+
+def test_terminal_http_statuses_are_404_and_410() -> None:
+    assert is_terminal_http_status(404) is True
+    assert is_terminal_http_status(410) is True
+    for status in (None, 0, 200, 301, 403, 429, 500, 503):
+        assert is_terminal_http_status(status) is False
+
+
+def test_settle_terminal_clears_the_rows_and_keeps_the_decision(tmp_path, registry) -> None:
+    harness = Harness(tmp_path, registry)
+    document = harness.documents.upsert(
+        DocumentUpsert(
+            url="https://college.ac.in/terminal.pdf",
+            domain="college.ac.in",
+            plan_state="abstained",
+            plan_reason="not_mlt_relevant",
+        )
+    )
+    for stage in ("plan", "acquire"):
+        harness.documents.record_retry(
+            document.id,
+            stage=stage,
+            reason="defer_for_text",
+            max_attempts=5,
+            backoff_s=3600,
+            max_backoff_s=3600,
+        )
+
+    assert settle_terminal(harness.documents, document, stages=("plan", "acquire")) is False
+
+    assert harness.documents.get_retry(document.id, stage="plan") is None
+    assert harness.documents.get_retry(document.id, stage="acquire") is None
+    stored = harness.documents.get(document.id)
+    assert stored.plan_state == "abstained"
+    assert stored.plan_reason == "not_mlt_relevant"
 
 
 # --------------------------------------------------------------- extract stage

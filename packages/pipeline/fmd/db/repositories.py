@@ -2189,6 +2189,7 @@ class DocumentsRepo:
                     "SELECT * FROM documents d WHERE "
                     "d.plan_state IN ('abstained', 'needs_review') "
                     "AND (" + _PLANNER_SHAPED_REASON_SQL + ") "
+                    "AND (d.http_status IS NULL OR d.http_status NOT IN (404, 410)) "
                     "AND NOT EXISTS (SELECT 1 FROM review_audit r "
                     "  WHERE r.kind = 'document' AND r.subject_id = d.id) "
                     "AND NOT EXISTS (SELECT 1 FROM retry_state rs "
@@ -2202,7 +2203,9 @@ class DocumentsRepo:
         if not force:
             with self.db.connection() as conn:
                 rows = conn.execute(
-                    "SELECT * FROM documents WHERE plan_state IS NULL OR plan_state = 'planned' "
+                    "SELECT * FROM documents WHERE "
+                    "(plan_state IS NULL OR plan_state = 'planned') "
+                    "AND (http_status IS NULL OR http_status NOT IN (404, 410)) "
                     "ORDER BY id LIMIT %s",
                     (limit,),
                 ).fetchall()
@@ -2224,10 +2227,56 @@ class DocumentsRepo:
             rows = conn.execute(
                 "SELECT * FROM documents WHERE plan_state IN "
                 "('linked', 'needs_review', 'abstained', 'not_applicable') "
+                "AND (http_status IS NULL OR http_status NOT IN (404, 410)) "
                 "AND (" + _PLANNER_SHAPED_REASON_SQL + ")" + stale_filter + " ORDER BY id LIMIT %s",
                 tuple(params),
             ).fetchall()
         return [_document(row) for row in rows]
+
+    def settle_terminal_http(self) -> dict[str, int]:
+        """Reject 404/410 documents for good and drop their retry rows.
+
+        A 404/410 is the URL saying it is gone: no planning or retry can change
+        that answer. The row keeps the verdict (``plan_state='not_applicable'``,
+        ``plan_reason='http_404'`` / ``'http_410'``) unless a human already
+        decided it, and every retry row for the document and its snapshots is
+        deleted. Idempotent: a settled document is not rewritten and has no
+        rows left. Returns ``{"rejected": <rows written>, "retries_cleared":
+        <retry rows deleted>}``.
+        """
+        with self.db.connection() as conn:
+            updated = conn.execute(
+                """
+                UPDATE documents d SET
+                    plan_state = 'not_applicable',
+                    plan_reason = 'http_' || d.http_status::text
+                WHERE d.http_status IN (404, 410)
+                  AND NOT EXISTS (SELECT 1 FROM review_audit r
+                                  WHERE r.kind = 'document' AND r.subject_id = d.id)
+                  AND (d.plan_state IS DISTINCT FROM 'not_applicable'
+                       OR d.plan_reason IS DISTINCT FROM 'http_' || d.http_status::text)
+                RETURNING d.id
+                """
+            ).fetchall()
+            cleared = conn.execute(
+                """
+                WITH gone AS (
+                    SELECT 'document' AS subject_kind, id AS subject_id
+                    FROM documents WHERE http_status IN (404, 410)
+                    UNION ALL
+                    SELECT 'snapshot', s.id
+                    FROM snapshots s
+                    JOIN documents d ON d.id = s.document_id
+                    WHERE d.http_status IN (404, 410)
+                )
+                DELETE FROM retry_state r USING gone g
+                WHERE r.subject_kind = g.subject_kind AND r.subject_id = g.subject_id
+                """
+            )
+        return {
+            "rejected": len(updated),
+            "retries_cleared": int(getattr(cleared, "rowcount", 0) or 0),
+        }
 
     def counts_by_role(self) -> dict[str, int]:
         with self.db.connection() as conn:

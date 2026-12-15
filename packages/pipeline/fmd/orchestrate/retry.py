@@ -14,6 +14,12 @@ Semantics kept by every caller:
   exhausted, so a permanently failing subject stops instead of looping;
 * after the last attempt the document is parked ``needs_review`` with the
   stable reason (the honest human queue) — unless a human already decided it;
+* a terminal answer is settled, never retried: a content verdict
+  (:func:`is_terminal_plan_reason`), a parked document and a dead URL
+  (:func:`is_terminal_http_status`) clear any attempt row and keep their
+  recorded decision. Only host conditions that may clear on their own
+  (missing text, acquisition failure, budget, OOM, failed chunk window) get
+  a backoff row;
 * a T3 refusal is terminal, not a host condition: it parks immediately with
   the specific review reason (:func:`review_park_reason`) and is never
   settled as a success (the ledger is left for a human to clear);
@@ -86,6 +92,20 @@ class RetryPolicy:
             backoff_s=backoff_s,
             max_backoff_s=max_backoff_s,
         )
+
+
+#: HTTP statuses that are a terminal answer about the URL itself (RFC 9110:
+#: 404 Not Found, 410 Gone). The resource is gone: no planning or retry can
+#: bring it back, so the document is rejected once and never re-planned.
+TERMINAL_HTTP_STATUSES = frozenset({404, 410})
+
+
+def is_terminal_http_status(status: int | None) -> bool:
+    """True for 404/410: the URL is dead, so the document is terminal."""
+    try:
+        return status is not None and int(status) in TERMINAL_HTTP_STATUSES
+    except (TypeError, ValueError):
+        return False
 
 
 def record_failure(
@@ -167,6 +187,65 @@ def review_park_reason(reasons: Iterable[str]) -> str:
     return f"{T3_PARK_PREFIX}{primary}"
 
 
+#: Content verdicts that are a final answer about the document, not a host
+#: condition. Re-reading the same bytes cannot change them, so they settle the
+#: document instead of buying another backoff slot. Everything else in the
+#: ledger (missing text, acquisition failure, budget, OOM, failed chunk
+#: window) is an attempt that may still succeed.
+TERMINAL_PLAN_REASONS = frozenset(
+    {
+        "not_mlt_relevant",
+        "no_mlt_programme",
+        "no_plausible_family",
+        "ambiguous_family",
+    }
+)
+
+
+def is_terminal_plan_reason(reason: str | None, *, state: str | None = None) -> bool:
+    """Is a persisted planning outcome terminal (settle, never retry)?
+
+    ``needs_review`` is terminal whatever its reason: the document is parked
+    in the human queue and only a person (or an explicit ``--force`` run)
+    moves it. The codes in :data:`TERMINAL_PLAN_REASONS` are the planner's
+    answer about the document's content. The planner version stamp
+    (``<code>|plan_v1``) is stripped before matching, and a T3 park
+    (``t3_needs_review:<reason>``) is terminal because it is already parked.
+    """
+    if state == "needs_review":
+        return True
+    code = (reason or "").strip().split("|", 1)[0]
+    if not code:
+        return False
+    if code.startswith(T3_PARK_PREFIX):
+        return True
+    return code in TERMINAL_PLAN_REASONS
+
+
+def settle_terminal(
+    documents: Any,
+    document: Any,
+    *,
+    stages: Iterable[str] = ("plan",),
+    park_reason: str | None = None,
+) -> bool:
+    """Settle a terminal verdict: drop the retry rows, keep the decision.
+
+    A terminal outcome is not a host condition, so advancing a backoff row
+    would only postpone the same answer. Every given stage's row is cleared,
+    and when ``park_reason`` is set the document is moved to the human queue
+    (unless a human already decided it). Returns whether the park was written.
+    """
+    if document is None:
+        return False
+    document_id = int(getattr(document, "id", 0) or 0)
+    for stage in stages:
+        clear_failure(documents, subject_id=document_id, stage=stage)
+    if park_reason is None:
+        return False
+    return park_document(documents, document, reason=park_reason)
+
+
 def park_document(documents: Any, document: Any, *, reason: str) -> bool:
     """Move a document to the honest human queue unless a human already decided.
 
@@ -233,13 +312,18 @@ __all__ = [
     "RETRY_DUE",
     "RETRY_EXHAUSTED",
     "T3_PARK_PREFIX",
+    "TERMINAL_HTTP_STATUSES",
+    "TERMINAL_PLAN_REASONS",
     "RetryConfigError",
     "RetryPolicy",
     "clear_failure",
     "is_exhausted",
+    "is_terminal_http_status",
+    "is_terminal_plan_reason",
     "park_document",
     "record_and_maybe_park",
     "record_failure",
     "retry_gate",
     "review_park_reason",
+    "settle_terminal",
 ]

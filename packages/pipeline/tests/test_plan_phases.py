@@ -711,8 +711,8 @@ def _gated_stage(
     return stage, acquired
 
 
-def test_implausible_deferral_is_not_converted_and_parks_after_the_retry_bound() -> None:
-    """No source/URL/T0 family signal: no conversion, and N attempts park it."""
+def test_implausible_deferral_is_not_converted_and_parks_once() -> None:
+    """No source/URL/T0 family signal: no conversion, one terminal park, no retry."""
     planner = _planner()
     documents = MemoryDocuments()
     row = _defer_document(documents, "https://example.ac.in/uploads/hostel-rules.pdf")
@@ -728,25 +728,26 @@ def test_implausible_deferral_is_not_converted_and_parks_after_the_retry_bound()
 
     assert acquired == []
     assert first.counts["plan.phase_b.skipped_not_plausible.no_plausible_family"] == 1
-    assert first.counts.get("plan.phase_b.parked", 0) == 0
     evidence = first.metadata["phase_b"]["skipped"][0]
     assert evidence["document_id"] == row.id
     assert evidence["reason"] == "no_plausible_family"
     assert evidence["signals"]["url_best_score"] == 0.0
     assert evidence["signals"]["text_probe"] == "no_text"
+    # A resolved verdict is terminal: parked now, with no backoff row to burn.
     stored = documents.get(row.id)
-    assert stored.plan_state == "planned"  # still deferred, never not_applicable
-    assert stored.plan_reason == DEFER_CODE
+    assert stored.plan_state == "needs_review"
+    assert stored.plan_reason == "no_plausible_family"
+    assert documents.get_retry(row.id, stage="plan") is None
+    assert first.counts["plan.phase_b.parked"] == 1
+    assert first.counts["plan.phase_b.parked.no_plausible_family"] == 1
 
     second = RunSummary(run_id="gate-2", stage="extract", started_at=utcnow())
     stage.run(summary=second)
 
+    # Parked is out of the queue: the same bytes are never read again.
     assert acquired == []
-    stored = documents.get(row.id)
-    assert stored.plan_state == "needs_review"
-    assert stored.plan_reason == "no_plausible_family"
-    assert second.counts["plan.phase_b.parked"] == 1
-    assert second.counts["plan.phase_b.parked.no_plausible_family"] == 1
+    assert second.counts.get("plan.deferred", 0) == 0
+    assert second.counts.get("plan.phase_b.parked", 0) == 0
 
 
 def test_source_declared_family_makes_a_conversion_plausible() -> None:
