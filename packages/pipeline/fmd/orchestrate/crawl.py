@@ -529,6 +529,17 @@ class Crawler:
             # still records the abort and exits non-zero.
             raise network_abort
         self._note_saturation(summary)
+        discovered = {
+            band: summary.counts.get(f"url_priority.discovered.{band}", 0)
+            for band in ("high", "neutral", "low")
+        }
+        if any(discovered.values()):
+            logger.info(
+                "discovered refs by URL priority: high=%d neutral=%d low=%d",
+                discovered["high"],
+                discovered["neutral"],
+                discovered["low"],
+            )
 
     def _consume_streams(
         self,
@@ -692,6 +703,11 @@ class Crawler:
             return False
         stream.outcome["planned"] += 1
         summary.bump("planned")
+        # MLT/evidence-shaped discovery is the leading indicator: a ref in the
+        # registry's high URL-priority band (admission, course, mlt, medical-lab,
+        # paramedical, ...) was found and enqueued. The drain counts the same
+        # bands when they are fetched, so "discovered vs fetched" is one pair.
+        summary.bump(f"url_priority.discovered.{url_priority_band(url_priority(ref.url))}")
         self._emit_progress(summary, event="planned")
         self._note_domain_ref(stream, ref)
         return True

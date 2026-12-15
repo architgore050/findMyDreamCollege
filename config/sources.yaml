@@ -54,7 +54,14 @@ url_priority:
     - mlt
     - bmlt
     - dmlt
+    - mls
+    - bmls
+    - dmls
     - medical-lab
+    - medical-laboratory
+    - laboratory-technology
+    - allied-health
+    - health-sciences
     - paramedical
     - prospectus
   low_tokens:
@@ -1014,7 +1021,7 @@ sources:
       # above are the fingerprint's content). Domains crawled once under the
       # old 3-PDF cap are therefore revisited instead of rotting as planned.
       recrawl_after_days: 90
-      caps_version: "2026-12-p50-d10"
+      caps_version: "2026-12-p50-d10-mlt"
       yield_check_after: 25
       min_yield_percent: 2
       document_extensions: [.pdf]
@@ -1125,6 +1132,19 @@ sources:
           anchor:
             - '(?i)(programmes? offered|courses? offered|programme list|academic programmes?)'
             - '(?i)(list of (?:programmes?|courses?))'
+        # MLT / paramedical programme pages (2026-12-15): the department,
+        # admission and course pages that carry the programme and its seat
+        # matrix. The vocabulary is generic health-education vocabulary, never
+        # an institution name. Navigation-grade evidence (boost only, no
+        # family): the planner still decides from the page's own text.
+        mlt_programme:
+          filename:
+            - '(?i)(?:^|[/_.-])(?:b?d?mlt|b?d?mls)(?:$|[/_.-])'
+            - '(?i)(medical[-_ ]?lab|laborator(?:y|ies)[-_ ]?tech)'
+            - '(?i)(paramed|allied[-_ ]?health)'
+          anchor:
+            - '(?i)(medical laboratory|lab(?:oratory)? technology|paramedical|allied health)'
+            - '(?i)\b(?:b?d?mlt|b?d?mls)\b'
         # The AISHE code is the institution's national identifier.
         aishe_code:
           family: accreditation
@@ -1200,6 +1220,9 @@ sources:
         placement_records: 45
         curriculum: 30
         programme_page: 35
+        # A programme-bearing MLT/paramedical link outranks institution-level
+        # report mirrors: it is the page the shortlist actually comes from.
+        mlt_programme: 50
         # Primary accreditation evidence outranks every report mirror.
         naac_certificate: 55
         naac_directory: 55
@@ -1228,6 +1251,13 @@ sources:
       # documents can only fill the remainder, so navigation-grade documents
       # cannot consume the evidence budget of a domain.
       pdf_first_reserve_percent: 50
+      # Programme-page reserve (2026-12-15): this share of the cap is a floor
+      # for URLs the shared url_priority block scores high (mlt, medical-lab,
+      # paramedical, admission, course, department, ...). 20% of 10 = 2 slots.
+      # Without it a domain's cap was consumed by generic administrative PDFs
+      # before an MLT department/admission page could be reached (drained10:
+      # 14 of 27 domains hit exactly the cap, 0 MLT URLs discovered).
+      programme_reserve_percent: 20
       # Evidence targeting: how many inventory-discovered domains one run may
       # crawl, and how they are ranked. `naac_bonus` only applies when an
       # accreditation claim already names the domain. 200 domains/run: the
@@ -1254,7 +1284,7 @@ sources:
         # patterns are registry data applied to the entity name and its aliases
         # by fmd/ingest/targeting.py; nothing here is user-specific.
         name_weights:
-          '(?i)\b(medical|health|paramedical|allied health|nursing)\b': 30
+          '(?i)\b(medical|health|paramedical|allied health|nursing|laboratory)\b': 30
         # Share of a bounded crawl's refs reserved for the institution source
         # when bulk regulators share the same --limit. The planner already
         # orders the institution source first when it has queued domains; the
