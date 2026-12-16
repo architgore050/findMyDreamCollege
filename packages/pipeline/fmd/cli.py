@@ -272,6 +272,14 @@ def _build_parser() -> argparse.ArgumentParser:
         "which is also why it does not record a second ledger row",
     )
     acquire_parser.add_argument(
+        "--phase-b",
+        dest="phase_b",
+        action="store_true",
+        help="internal: resolve Phase A text deferrals (the Phase-B planning pass) "
+        "instead of acquiring documents; run by the batched extract's conversion "
+        "child so its CUDA context dies before the text-model restart",
+    )
+    acquire_parser.add_argument(
         "--run-dir",
         default=None,
         metavar="DIR",
@@ -1422,20 +1430,40 @@ def _cmd_acquire(args: argparse.Namespace) -> int:
     run_dir = _standalone_run_dir(args)
     try:
         with metrics_scope():
-            summary = orchestrator.acquire(
-                limit=args.limit,
-                pages=args.pages,
-                device=args.device,
-                dry_run=args.dry_run,
-                phased=phased,
-                line_sink=_stderr_line,
-                snapshot_ids=getattr(args, "snapshot_ids", None),
-                child_base_argv=_acquire_child_argv(args) if phased else None,
-                # The child writes a summary file instead: one ledger row for
-                # the phased run, with the child's counts adopted by the parent.
-                record=summary_json is None,
-                run_dir=run_dir,
-            )
+            if getattr(args, "phase_b", False):
+                # Internal Phase-B pass of the batched extract: the parent owns
+                # the CUDA window and this child must die (with its context)
+                # before the text model restarts. --pages/--snapshot-ids scope
+                # an acquisition; silently ignoring them here would lie.
+                if args.pages is not None or getattr(args, "snapshot_ids", None):
+                    raise SystemExit(
+                        "fmd acquire --phase-b resolves Phase A deferrals: "
+                        "--pages/--snapshot-ids do not apply"
+                    )
+                from fmd.orchestrate.ledger import RunSummary, utcnow
+
+                summary = RunSummary(
+                    run_id=orchestrator.run_id_factory(),
+                    stage="extract_batched",
+                    started_at=utcnow(),
+                )
+                orchestrator.resolve_phase_b(summary=summary, limit=args.limit)
+                summary.finish()
+            else:
+                summary = orchestrator.acquire(
+                    limit=args.limit,
+                    pages=args.pages,
+                    device=args.device,
+                    dry_run=args.dry_run,
+                    phased=phased,
+                    line_sink=_stderr_line,
+                    snapshot_ids=getattr(args, "snapshot_ids", None),
+                    child_base_argv=_acquire_child_argv(args) if phased else None,
+                    # The child writes a summary file instead: one ledger row for
+                    # the phased run, with the child's counts adopted by the parent.
+                    record=summary_json is None,
+                    run_dir=run_dir,
+                )
         # Persist the logs-manager artifacts (events/incidents/raw/quality) for a
         # standalone phase run, best-effort and before the DB is closed so the
         # quality row lands in the same database. Never masks the run verdict.

@@ -778,6 +778,52 @@ class Orchestrator:
             return {}
 
     # ------------------------------------------------------------------- extract
+    def phase_b_stage(self, *, allow_convert: bool = True) -> PlanStage:
+        """The one Phase-B deferral resolver, wired from this orchestrator.
+
+        The fused ``extract``, the batched route and its conversion child all
+        run *this* stage: one wiring means the in-process path and the child
+        cannot drift apart. ``allow_convert=False`` is the cache-only mode
+        (``--from-cache`` / ``--no-acquire``): a miss is recorded, never
+        converted.
+        """
+        from fmd.acquire.tiers import AcquirePolicy
+
+        return PlanStage(
+            planner=self.planner,
+            documents=self.documents,
+            snapshots=self.snapshots,
+            store=self._store(),
+            sources=self._all_sources(),
+            text_sample_chars=self.registry.plan.phase_b.text_sample_chars,
+            # Phase B buys its sample through the real acquire path (tier
+            # dispatch + parse caches), never a T0-only reader: a scanned
+            # document is OCR'd here, not refused for lacking a text layer.
+            policy=AcquirePolicy.load(acquire=self.registry.acquire),
+            parse_cache=self._parse_cache(),
+            t2_parse_cache=self._t2_parse_cache(),
+            t0_parse_cache=self._t0_parse_cache(),
+            t0=self.t0,
+            t1=self.t1,
+            allow_convert=allow_convert,
+            retry_policy=self.retry_policy,
+        )
+
+    def resolve_phase_b(
+        self,
+        *,
+        summary: RunSummary,
+        limit: int | None = None,
+        allow_convert: bool = True,
+    ) -> int:
+        """Resolve Phase A text deferrals; no GPU window of its own.
+
+        The caller owns the CUDA window (the batched route) or the child
+        process boundary (the acquire conversion child). Returns how many
+        deferred documents were re-planned.
+        """
+        return self.phase_b_stage(allow_convert=allow_convert).run(summary=summary, limit=limit)
+
     def extract(
         self,
         limit: int | None = None,
@@ -827,32 +873,13 @@ class Orchestrator:
         # Evidence documents that Phase A deferred must reach text acquisition
         # before the extract queue is read. This is the only place the sample is
         # bought; the stage's cache makes a re-run idempotent.
-        from fmd.acquire.tiers import AcquirePolicy
-
-        stage = PlanStage(
-            planner=self.planner,
-            documents=self.documents,
-            snapshots=self.snapshots,
-            store=self._store(),
-            sources=self._all_sources(),
-            text_sample_chars=self.registry.plan.phase_b.text_sample_chars,
-            # Phase B buys its sample through the real acquire path (tier
-            # dispatch + parse caches), never a T0-only reader: a scanned
-            # document is OCR'd here, not refused for lacking a text layer.
-            policy=AcquirePolicy.load(acquire=self.registry.acquire),
-            parse_cache=parse_cache,
-            t2_parse_cache=self._t2_parse_cache(),
-            t0_parse_cache=self._t0_parse_cache(),
-            t0=self.t0,
-            t1=self.t1,
-            retry_policy=self.retry_policy,
-        )
         # Phase B can run in-process CUDA (scanned documents go through OCR).
         # The one GPU cannot hold the text model and a CUDA context at once, so
         # when server control is available the phase runs inside the same
         # stop → convert → restart window the batched route uses; without it,
         # the backends' own window guard refuses a resident-server conversion.
         allow_convert = not (from_cache or no_acquire)
+        stage = self.phase_b_stage(allow_convert=allow_convert)
         manager = None
         if allow_convert and controller is not None:
             from fmd.orchestrate.gpu_phases import ResourcePhaseManager

@@ -16,10 +16,11 @@ visible one of two ways, depending on the process boundary:
 
 * a child process is launched with an ``LD_LIBRARY_PATH`` that contains a
   directory with the unversioned symlink (:func:`with_cuda_library_path`);
-* an in-process session (Phase B converts deferred documents in the parent)
-  cannot use ``LD_LIBRARY_PATH``: the dynamic loader reads it once, at process
-  start. :func:`ensure_cudnn_loaded` loads the library with ``ctypes`` first, so
-  the provider's ``dlopen`` resolves the already-loaded SONAME.
+* an in-process session (the fused extract's Phase B, or an explicit CPU /
+  no-child batched run) cannot use ``LD_LIBRARY_PATH``: the dynamic loader
+  reads it once, at process start. :func:`ensure_cudnn_loaded` loads the
+  library with ``ctypes`` first, so the provider's ``dlopen`` resolves the
+  already-loaded SONAME.
 
 This is deliberately narrow: only the cuDNN directory is added. The CUDA
 runtime/cuBLAS/cuRAND libraries are already resolvable through the system
