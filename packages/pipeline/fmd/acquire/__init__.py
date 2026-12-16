@@ -42,6 +42,14 @@ from fmd.acquire.legacy_font import (
     detect_legacy_font_indic,
     legacy_indic_evidence,
 )
+from fmd.acquire.legacy_font_probe import (
+    LEGACY_FONT_ONLY,
+    MIXED,
+    NO_TEXT_LAYER,
+    UNICODE_TEXT_LAYER,
+    LegacyFontProbe,
+    probe_legacy_fonts,
+)
 from fmd.acquire.outline import (
     OutlineNode,
     OutlinePolicy,
@@ -82,7 +90,12 @@ __all__ = [
     "ExtractedDoc",
     "GuardTrip",
     "LegacyIndicEvidence",
+    "LegacyFontProbe",
     "LEGACY_FONT_UNDECODABLE",
+    "LEGACY_FONT_ONLY",
+    "MIXED",
+    "NO_TEXT_LAYER",
+    "UNICODE_TEXT_LAYER",
     "PageGeometry",
     "PageSpan",
     "ScanProfile",
@@ -111,6 +124,7 @@ __all__ = [
     "outline_summary",
     "plan_tiers",
     "probe",
+    "probe_legacy_fonts",
     "repeated_substring_ratio",
     "run_tiers",
     "select_tier",

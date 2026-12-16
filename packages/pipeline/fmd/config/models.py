@@ -718,6 +718,18 @@ class AcquireTierThresholds(ConfigModel):
     #: the text layer, so it needs its own routing switch and evidence floor.
     legacy_indic_forces_t2: bool
     legacy_indic_min_score: int
+    #: Pre-OCR legacy-font probe: park a legacy-font-only text layer before
+    #: full conversion (same ``legacy_font_undecodable`` reason).
+    #: ``min_score`` is the fingerprint needed to park (routing uses the lower
+    #: floor), ``min_legacy_share`` the legacy-font character share needed,
+    #: ``min_unicode_share`` how much of the text Unicode fonts must render for
+    #: a "mixed" verdict, and ``legacy_font_families`` the known legacy Indic
+    #: families (a Type1 legacy font has no cmap to reason about).
+    legacy_font_probe: bool
+    legacy_font_probe_min_score: int
+    legacy_font_probe_min_legacy_share: float
+    legacy_font_probe_min_unicode_share: float
+    legacy_font_families: list[str]
     t1_table_confidence_min: float
     t2_indic_self_check_min_ratio: float
     t2_indic_self_check_min_chars: int

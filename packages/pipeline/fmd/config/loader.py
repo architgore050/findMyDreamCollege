@@ -484,7 +484,25 @@ def _validate_cross_references(registry: Registry, errors: list[str]) -> None:
     tiers = acquire.tiers
     if tiers.text_min_chars_per_page <= 0:
         errors.append("acquire.yaml: tiers.text_min_chars_per_page must be > 0")
-    for name in ("t1_table_confidence_min", "t2_indic_self_check_min_ratio"):
+    if tiers.legacy_font_probe:
+        # Parking is not routing: the probe may only park on at least the
+        # evidence that routing already requires.
+        if tiers.legacy_font_probe_min_score < tiers.legacy_indic_min_score:
+            errors.append(
+                "acquire.yaml: tiers.legacy_font_probe_min_score must be >= "
+                "legacy_indic_min_score (never park on weaker evidence than routing)"
+            )
+        if not [family for family in tiers.legacy_font_families if str(family).strip()]:
+            errors.append(
+                "acquire.yaml: tiers.legacy_font_families must name the known legacy "
+                "Indic families (a Type1 legacy font has no cmap to inspect)"
+            )
+    for name in (
+        "t1_table_confidence_min",
+        "t2_indic_self_check_min_ratio",
+        "legacy_font_probe_min_legacy_share",
+        "legacy_font_probe_min_unicode_share",
+    ):
         ratio = getattr(tiers, name)
         if not 0.0 <= ratio <= 1.0:
             errors.append(f"acquire.yaml: tiers.{name} must be within [0, 1], got {ratio}")

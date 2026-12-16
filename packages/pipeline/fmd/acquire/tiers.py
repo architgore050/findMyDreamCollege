@@ -61,6 +61,7 @@ from fmd.acquire.guards import (
     detect_anomalies,
 )
 from fmd.acquire.legacy_font import detect_legacy_font_indic
+from fmd.acquire.legacy_font_probe import LegacyFontProbe, probe_legacy_fonts
 from fmd.acquire.outline import OutlinePolicy
 from fmd.acquire.rapidocr_backend import (
     RapidOCRBackend,
@@ -313,6 +314,26 @@ class AcquirePolicy:
     @property
     def legacy_indic_min_score(self) -> int:
         return int(self.acquire.tiers.legacy_indic_min_score)
+
+    @property
+    def legacy_font_probe(self) -> bool:
+        return bool(self.acquire.tiers.legacy_font_probe)
+
+    @property
+    def legacy_font_probe_min_score(self) -> int:
+        return int(self.acquire.tiers.legacy_font_probe_min_score)
+
+    @property
+    def legacy_font_probe_min_legacy_share(self) -> float:
+        return float(self.acquire.tiers.legacy_font_probe_min_legacy_share)
+
+    @property
+    def legacy_font_probe_min_unicode_share(self) -> float:
+        return float(self.acquire.tiers.legacy_font_probe_min_unicode_share)
+
+    @property
+    def legacy_font_families(self) -> tuple[str, ...]:
+        return tuple(str(family).lower() for family in self.acquire.tiers.legacy_font_families)
 
     @property
     def devanagari_min_chars(self) -> int:
@@ -1538,11 +1559,12 @@ def run_tiers(
     t1: Any = None,
     t2: Any = None,
     t2b: Any = None,
+    legacy_probe: Any = None,
 ) -> ExtractedDoc:
     """Probe with T0, escalate only for a documented reason, fall back loudly."""
     policy = policy or AcquirePolicy.load()
     base = apply_anomaly_guard((t0 or t0_extract)(data), policy)
-    result = _escalate(data, base, policy=policy, t1=t1, t2=t2, t2b=t2b)
+    result = _escalate(data, base, policy=policy, t1=t1, t2=t2, t2b=t2b, legacy_probe=legacy_probe)
     return _record_legacy_font(result, base, policy)
 
 
@@ -1554,6 +1576,7 @@ def _escalate(
     t1: Any,
     t2: Any,
     t2b: Any,
+    legacy_probe: Any,
 ) -> ExtractedDoc:
     if base.ocr_anomaly:
         return base
@@ -1562,6 +1585,7 @@ def _escalate(
         return base
 
     t1_note: str | None = None
+    result: ExtractedDoc | None = None
     if decision.tier == "T1":
         try:
             result = (t1 or t1_extract)(data)
@@ -1613,6 +1637,30 @@ def _escalate(
             else:
                 return result
 
+    # Pre-OCR legacy-font probe: when the text layer looks legacy-font Indic,
+    # a cheap font/encoding pass decides whether every readable glyph comes
+    # from a legacy font. If so the document is parked now with the same
+    # reason the post-OCR path uses - never converted page by page first.
+    probe_source = result if result is not None else base
+    probed, probe_note = _legacy_probe_before_t2(
+        data, probe_source, policy=policy, legacy_probe=legacy_probe
+    )
+    if probed is not None and probed.parks:
+        return replace(
+            base,
+            tier="T3",
+            needs_review=True,
+            review_reason=LEGACY_FONT_UNDECODABLE,
+            review_detail=probed.detail,
+            legacy_font_indic=True,
+            legacy_font_probe=probed.as_dict(),
+            notes=base.notes
+            + (
+                probe_note or "",
+                "legacy-font-only text layer: parked before conversion",
+            ),
+        )
+
     try:
         result = (t2 or t2_extract)(data)
     except AcquisitionFailed:
@@ -1622,6 +1670,12 @@ def _escalate(
         raise
     except TierUnavailable as exc:
         return _fallback(base, "T2", exc, policy)
+    if probe_note:
+        result = replace(
+            result,
+            notes=result.notes + (probe_note,),
+            legacy_font_probe=probed.as_dict() if probed is not None else None,
+        )
     if t1_note:
         result = replace(result, notes=result.notes + (t1_note,))
     result = apply_anomaly_guard(result, policy)
@@ -1661,6 +1715,35 @@ def _escalate(
                 notes=fallback_doc.notes + (outcome.note,),
             )
     return result
+
+
+def _legacy_probe_before_t2(
+    data: bytes,
+    source: ExtractedDoc,
+    *,
+    policy: AcquirePolicy,
+    legacy_probe: Any,
+) -> tuple[LegacyFontProbe | None, str | None]:
+    """Run the font/encoding probe before an OCR conversion, if it applies.
+
+    Only a text layer that already carries the legacy-font fingerprint is
+    probed: an image-only scan has no fonts to judge and OCR is its only
+    reader. The probe is a measurement, never a gate that can fail a document:
+    when it cannot run (pdfium missing, malformed bytes) the reason is recorded
+    and the ordinary conversion path continues - a document is never parked on
+    an unmeasured verdict. ``legacy_probe`` injects the probe in tests.
+    """
+    if not policy.legacy_font_probe:
+        return None, None
+    if detect_legacy_font_indic(source.text, min_score=policy.legacy_indic_min_score) is None:
+        return None, None
+    probe = legacy_probe or probe_legacy_fonts
+    try:
+        measured = probe(data, policy=policy)
+    except Exception as exc:  # pdfium error types vary by version; never park on a failed probe
+        logger.warning("legacy-font probe unavailable: %s", exc)
+        return None, f"legacy_font_probe: unavailable ({type(exc).__name__}: {exc})"
+    return measured, f"legacy_font_probe: {measured.summary()}"
 
 
 def _record_legacy_font(

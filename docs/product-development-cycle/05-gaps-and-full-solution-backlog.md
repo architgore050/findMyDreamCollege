@@ -711,3 +711,34 @@ the institution graph (or a human link) and is parked `needs_review` at
 `retry.max_attempts`. Scanned documents without a text layer are not bounded by
 this gate. The planner version is not bumped: the change affects new plans,
 while stored decisions keep their stamp and are re-decided only by `--force`.
+
+## 27. Pre-OCR legacy-font probe: park before converting thousands of pages (2026-12-17)
+
+Deep analysis of drained13h: `legacy_font_undecodable` T3 documents burned their
+whole page count before being parked (doc 2349: 181 pages, 66.6 s of T2, then
+`needs_review`). The reason is only knowable after OCR today: the text layer is
+legacy-font Indic mojibake, so the tiers route it to OCR (the only reader of
+rendered legacy glyphs), and when the OCR transcript still carries the
+fingerprint the document is parked - after every page was converted.
+
+| ID | Cause | Fix | Where |
+|---|---|---|---|
+| D37.1 | A legacy-font-only text layer was only recognised after full OCR conversion | A cheap pre-OCR probe reads the text layer's fonts with pdfium (`FPDFText_GetFontInfo` per sampled char, font program `cmap`/`OS/2` per font) and decides the same verdict from the source bytes. `legacy_font_only` parks immediately with `legacy_font_undecodable` (same reason, same park path, document never dropped); `mixed`/`unicode_text_layer` convert and record the verdict in a note. Conservative by construction: it needs fingerprint >= `legacy_font_probe_min_score` (12, double the routing floor), legacy-font share >= 0.5, Unicode-font share < 0.05, no Devanagari, and a font with positive encoding evidence. A missing cmap (subset fonts strip it), a Mac Roman encoding or a failed probe never parks | `fmd/acquire/legacy_font_probe.py`, `fmd/acquire/tiers.py:_legacy_probe_before_t2` |
+| D37.2 | No metric said how much conversion the legacy-font path burned | The acquire summary counts `legacy_font_probe:<verdict>` and `legacy_font_probe_pages_saved` (pages of a document parked by the probe), and the outcome carries the probe dict in the review record | `fmd/orchestrate/acquire.py` |
+| D37.3 | The known-legacy family list and the probe floors were code-shaped | `legacy_font_probe`, `legacy_font_probe_min_score`, `..._min_legacy_share`, `..._min_unicode_share` and `legacy_font_families` live in `config/acquire.yaml:tiers`, validated at registry load (`min_score >= legacy_indic_min_score`, shares in [0, 1], non-empty family list) | `config/acquire.yaml`, `fmd/config/models.py`, `fmd/config/loader.py` |
+
+Measured on the local snapshot corpus (offline, no OCR): the Kruti-Dev annual
+reports (55/56 pages) and the Nudi Kannada report (247 pages) are
+`legacy_font_only`; the mixed Hindi report (Kokila/Mangal + Kruti Dev) is
+`mixed`; the English self-study report that was T3'd as legacy-font is
+`unicode_text_layer` (its fonts are Times/Helvetica). Probe cost is 0.1-0.5 s
+for typical documents, ~3 s for a 247-page scan, ~6 s for a 1,331-page one.
+
+Residual risk: the probe judges the *source* text layer, so it cannot see a
+document whose fonts are ordinary but whose text fingerprint is a false
+positive - those still convert and are still parked after OCR by
+`_record_legacy_font`. The detector's false-positive rate on English prose
+(glued punctuation, accidental `.k`/`dq` clusters) is the next defect to fix,
+not something this probe masks. A legacy font that declares a full Unicode
+repertoire in its `cmap` and `OS/2` is classified Unicode and converts (safe:
+never wrongly parked, but no pages saved).
