@@ -21,7 +21,7 @@ from fmd.ingest import (
 )
 from fmd.ingest.colleges import college_records_from_html
 from fmd.ingest.inventory import InventoryPayloadError, JsonRowIndex
-from fmd.orchestrate.ingest import InventoryStage
+from fmd.orchestrate.ingest import DEDUPE_ALIAS_EXTRACTOR, InventoryStage
 from fmd.orchestrate.ledger import RunSummary, utcnow
 
 FIXTURES = Path(__file__).parent / "fixtures" / "ingest"
@@ -489,6 +489,154 @@ def test_ingest_reingests_when_the_extractor_version_changes(monkeypatch) -> Non
     assert second.counts.get("skipped_already_ingested", 0) == 0
     assert second.counts["inventory_documents"] == 1
     assert second.counts["entities_matched"] == 3
+
+
+# --------------------------------------------------- dedupe aliases and budget
+
+
+def _seed_alias(documents, canonical_id: int, *, source_id: str, suffix: str = "mirror"):
+    return documents.upsert(
+        DocumentUpsert(
+            url=f"https://www.ugc.gov.in/universitydetails/{suffix}",
+            domain="ugc.example.gov.in",
+            source_id=source_id,
+            role="inventory",
+            dedupe_mode="simhash",
+            dedupe_basis="extracted_text",
+            dedupe_compared_document_id=canonical_id,
+        )
+    )
+
+
+def test_dedupe_alias_without_a_snapshot_does_not_starve_the_next_document() -> None:
+    """A dropped duplicate owns no bytes: it must never refill the work budget."""
+    documents = MemoryDocuments()
+    entities = MemoryEntities()
+    snapshots = MemorySnapshots(documents=documents)
+    aliases = MemoryAliases()
+    domains = MemoryDomains()
+    objects: dict[str, bytes] = {}
+    source = FakeSource()
+    canonical = _seed_document(
+        documents,
+        snapshots,
+        objects,
+        url="https://www.ugc.gov.in/universitydetails/Getuniversity_details?unitypeID=1",
+        source_id=source.id,
+    )
+    alias = _seed_alias(documents, canonical.id, source_id=source.id)
+    later = _seed_document(
+        documents,
+        snapshots,
+        objects,
+        url="https://www.ugc.gov.in/universitydetails/Getuniversity_details?unitypeID=2",
+        source_id=source.id,
+    )
+    stage = _stage(objects, documents, snapshots, entities, aliases, domains, source)
+
+    first = RunSummary(run_id="run-1", stage="ingest", started_at=utcnow())
+    stage.run(summary=first, limit=1)
+    assert first.counts["inventory_documents"] == 1  # the canonical
+
+    second = RunSummary(run_id="run-2", stage="ingest", started_at=utcnow())
+    stage.run(summary=second, limit=1)
+
+    # The alias is settled without work, so the one budget slot goes to `later`.
+    assert second.counts["skipped_dedupe_alias"] == 1
+    assert second.counts["inventory_documents"] == 1
+    assert second.counts["inventory_documents_scanned"] == 3
+    assert second.counts["records"] == 3
+    assert documents.get_ingest_mark(later.id, extractor="fmd.ingest.inventory") is not None
+    assert documents.get_ingest_mark(alias.id, extractor="fmd.ingest.inventory") is None
+
+
+def test_dedupe_alias_marker_is_terminal_and_idempotent() -> None:
+    """The alias is marked once against the canonical snapshot, then reused."""
+    documents = MemoryDocuments()
+    entities = MemoryEntities()
+    snapshots = MemorySnapshots(documents=documents)
+    aliases = MemoryAliases()
+    domains = MemoryDomains()
+    objects: dict[str, bytes] = {}
+    source = FakeSource()
+    canonical = _seed_document(
+        documents,
+        snapshots,
+        objects,
+        url="https://www.ugc.gov.in/universitydetails/Getuniversity_details?unitypeID=1",
+        source_id=source.id,
+    )
+    alias = _seed_alias(documents, canonical.id, source_id=source.id)
+    stage = _stage(objects, documents, snapshots, entities, aliases, domains, source)
+    canonical_snapshot = snapshots.latest_for_document(canonical.id)
+
+    first = RunSummary(run_id="run-1", stage="ingest", started_at=utcnow())
+    stage.run(summary=first)
+
+    mark = documents.get_ingest_mark(alias.id, extractor=DEDUPE_ALIAS_EXTRACTOR)
+    assert mark is not None
+    assert mark.snapshot_sha256 == canonical_snapshot.sha256
+    assert first.counts["skipped_dedupe_alias"] == 1
+    outcome = next(
+        row
+        for row in first.outcomes
+        if row.get("document_id") == alias.id and row.get("outcome") == "not_applicable"
+    )
+    assert outcome["reason"] == "dedupe_alias"
+    assert outcome["canonical_document_id"] == canonical.id
+
+    second = RunSummary(run_id="run-2", stage="ingest", started_at=utcnow())
+    stage.run(summary=second)
+
+    # Same marker object: the terminal row is read, not rewritten.
+    assert documents.get_ingest_mark(alias.id, extractor=DEDUPE_ALIAS_EXTRACTOR) is mark
+    assert second.counts["skipped_dedupe_alias"] == 1
+    assert second.counts["inventory_documents"] == 0
+
+
+def test_missing_snapshot_documents_do_not_starve_the_queue() -> None:
+    """Retryable skips (no bytes yet) spend no budget; nothing is marked done."""
+    documents = MemoryDocuments()
+    entities = MemoryEntities()
+    snapshots = MemorySnapshots(documents=documents)
+    aliases = MemoryAliases()
+    domains = MemoryDomains()
+    objects: dict[str, bytes] = {}
+    source = FakeSource()
+    missing = documents.upsert(
+        DocumentUpsert(
+            url="https://www.ugc.gov.in/universitydetails/missing",
+            domain="ugc.example.gov.in",
+            source_id=source.id,
+            role="inventory",
+        )
+    )
+    canonical = documents.upsert(
+        DocumentUpsert(
+            url="https://www.ugc.gov.in/universitydetails/canonical-missing",
+            domain="ugc.example.gov.in",
+            source_id=source.id,
+            role="inventory",
+        )
+    )
+    alias = _seed_alias(documents, canonical.id, source_id=source.id)
+    later = _seed_document(
+        documents,
+        snapshots,
+        objects,
+        url="https://www.ugc.gov.in/universitydetails/Getuniversity_details?unitypeID=2",
+        source_id=source.id,
+    )
+    stage = _stage(objects, documents, snapshots, entities, aliases, domains, source)
+
+    summary = RunSummary(run_id="run-missing", stage="ingest", started_at=utcnow())
+    stage.run(summary=summary, limit=1)
+
+    assert summary.counts["skipped_no_snapshot"] == 3  # missing, canonical, alias
+    assert summary.counts["inventory_documents"] == 1  # `later` still gets its turn
+    assert documents.get_ingest_mark(later.id, extractor="fmd.ingest.inventory") is not None
+    assert documents.get_ingest_mark(alias.id, extractor=DEDUPE_ALIAS_EXTRACTOR) is None
+    assert documents.get_ingest_mark(missing.id, extractor="fmd.ingest.inventory") is None
 
 
 def test_ingest_skips_a_source_without_a_field_map() -> None:
