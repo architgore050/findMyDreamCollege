@@ -584,3 +584,25 @@ Residual risk: the guard trusts `$FMD_RUN_DIR/llama-server.pid`; a server
 started by hand outside `serve_local.sh` has no pid file and is caught only by
 the device VRAM preflight. The fused route's inline conversion therefore fails
 deterministically instead of converting; use `--batched` for GPU conversion.
+
+## 23. Extraction repeats: queue dedupe, gap-fill row reuse, retry ledger (2026-12-16)
+
+Deep analysis of the drained13e run found `extractions` holding 46 rows for 24
+distinct snapshots (22 redundant). In the analyzed run: 19 rows for 5 snapshots
+- snapshot 453 (doc 1010) x5, 477 x4, 427 x4, 439 x3, 329 x3 - all with the same
+`page_range` and identical text (one md5), two of them 5 s apart. `retry_state`
+held a single extract row while the repeats had none, and 32 claims created in
+the run were superseded by the repeats.
+
+| ID | Cause | Fix | Where |
+|---|---|---|---|
+| D33.1 | The extract queue was not deduped by snapshot: one snapshot could reach the pool twice (a stale queue entry, a partial resume plus a gap-fill request), so the second pass appended another extraction and superseded the first pass's claims | `run_batch` sorts then merges targets by snapshot (`last_batch_deduped`, `ExtractResult.batch_deduped`); the orchestrator dedupes the pending queue and drops snapshots a gap-fill drain already handled (`queue_deduplicated`) | `fmd/extract/pipeline.py:run_batch`, `fmd/orchestrate/extract.py:_dedupe_by_snapshot` |
+| D33.2 | Every gap-fill request re-ran the whole document, so N gaps on one snapshot cost N full extractions/rows and the same text was re-read up to five times | Requests are grouped by snapshot and merged into one focus (`ExtractFocus.merge`); a field the held extraction already answered (resolved or terminal `not_in_source`/`not_requested`) is settled without a call; otherwise the latest matching row is reused (`reuse_extraction`), the read is limited to the hinted window/page, and known claims are filtered (no duplicate claim, no self-supersede) | `ExtractFocus.merge`, `focus_already_answered`, `ExtractPipeline.run`/`_run_chunked`, `_windows_for_focus`, `_known_claim_keys`, `ClaimsRepo.list_for_extraction` |
+| D33.3 | Partial resumes and gap-fill repeats ran with no `retry_state` entry, so the bounded retry budget never saw them | A repeat reserves one attempt first (`chunk_resume`, `gapfill_focus:<fields>`): an exhausted row parks the document with `extract_retry_exhausted:`, a row in backoff defers, and the post-run settlement never counts the same attempt twice | `Extractor._reserve_extract_attempt`, `_settle_extract_retry(recorded=True)` |
+
+Residual risk: a reused row keeps its original `structure_json` outcomes - the
+focused pass is recorded in the run summary and the gap-fill request, never
+rewritten into the append-only row. The retry budget is per snapshot and a
+successful repeat clears it, so only failing repeats accumulate toward the
+bound. Hint narrowing trusts the gap-fill hint text (`window N` / `page N`); a
+hint without a locatable range keeps the full window plan.

@@ -5,7 +5,11 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Any
 
-from test_extract_pipeline import _accreditation_payload, _accreditation_pipeline
+from test_extract_pipeline import (
+    _accreditation_payload,
+    _accreditation_pipeline,
+    _field,
+)
 from test_orchestrate import Harness
 
 from fmd.db.repositories import DocumentUpsert, SnapshotCreate
@@ -13,6 +17,7 @@ from fmd.extract.pipeline import ExtractFocus, ExtractTarget
 from fmd.extract.prompts import user_message
 from fmd.orchestrate.extract import Extractor
 from fmd.orchestrate.ledger import RunSummary, utcnow
+from fmd.orchestrate.retry import RetryPolicy
 
 
 def test_focus_is_metadata_appended_after_the_delimited_text() -> None:
@@ -72,14 +77,80 @@ def test_focus_cannot_smuggle_a_value_past_validation(tmp_path, registry) -> Non
     assert [item.field for item in result.rejections] == ["naac_grade"]
 
 
+def test_focused_reask_reuses_the_extraction_row_without_duplicating_claims(
+    tmp_path, registry
+) -> None:
+    """A focused repeat appends no extraction and no second copy of a fact."""
+    pipeline, extractions, claims = _accreditation_pipeline(
+        tmp_path, registry, _accreditation_payload(None)
+    )
+    target = ExtractTarget(snapshot_id=1, entity_id=7, family="accreditation")
+    first = pipeline.run(target)
+    rows, stored, calls = len(extractions.rows), len(claims.rows), len(pipeline.router.calls)
+    assert stored > 0
+
+    focus = ExtractFocus(
+        field="valid_until",
+        question="Until when is the grade valid?",
+        hint="page 1",
+        predicate="accreditation.valid_until",
+        gap_id="g2",
+    )
+    focused = pipeline.run(target, focus=focus, reuse_extraction=True)
+
+    assert focused.reused is True
+    assert focused.extraction_id == first.extraction_id
+    assert len(extractions.rows) == rows  # no second copy of the document
+    assert len(pipeline.router.calls) == calls + 1  # the question was asked
+    assert len(claims.rows) == stored  # the re-emitted resolved claim was known
+    assert focused.superseded == []
+    assert all(claim.superseded_by is None for claim in claims.rows)
+
+
+def test_focus_reuses_a_terminal_abstention_without_a_call(tmp_path, registry) -> None:
+    payload = _accreditation_payload(None)
+    payload["naac_grade"] = {
+        **_field(None),
+        "abstain": {"reason_code": "not_in_source", "reason_text": "no grade printed"},
+    }
+    pipeline, extractions, _claims = _accreditation_pipeline(tmp_path, registry, payload)
+    target = ExtractTarget(snapshot_id=1, entity_id=7, family="accreditation")
+    first = pipeline.run(target)
+    calls = len(pipeline.router.calls)
+
+    focused = pipeline.run(
+        target,
+        focus=ExtractFocus(
+            field="naac_grade",
+            question="Which grade is printed?",
+            predicate="accreditation.naac_grade",
+            gap_id="g1",
+        ),
+        reuse_extraction=True,
+    )
+
+    assert focused.skipped is True
+    assert focused.reused is True
+    assert focused.extraction_id == first.extraction_id
+    assert len(pipeline.router.calls) == calls  # same bytes, terminal answer: no call
+    assert len(extractions.rows) == 1
+
+
 class _StubPipeline:
     def __init__(self, result: Any) -> None:
         self.result = result
         self.focuses: list[Any] = []
+        self.targets: list[Any] = []
+        self.runs = 0
 
     def run(self, target, focus=None):
+        self.runs += 1
+        self.targets.append(target)
         self.focuses.append(focus)
         return self.result
+
+    def run_batch(self, targets):
+        return [self.run(target) for target in targets]
 
 
 class _RequestsQueue:
@@ -100,14 +171,21 @@ class _RequestsQueue:
         return SimpleNamespace(id=request_id, status="failed")
 
 
-def _request(snapshot_id: int, request_id: int = 9) -> Any:
+def _request(
+    snapshot_id: int,
+    request_id: int = 9,
+    *,
+    field: str = "naac_grade",
+    predicate: str = "accreditation.naac_grade",
+    question: str = "Which grade is printed?",
+) -> Any:
     return SimpleNamespace(
         id=request_id,
         gap_id=f"gap-{request_id}",
         snapshot_id=snapshot_id,
-        field="naac_grade",
-        predicate="accreditation.naac_grade",
-        question="Which grade is printed?",
+        field=field,
+        predicate=predicate,
+        question=question,
         hint="section 'Certificate', page 2",
     )
 
@@ -128,7 +206,13 @@ def _seed(harness: Harness) -> int:
     return snapshot.id
 
 
-def _extractor(harness: Harness, stub: _StubPipeline, queue: _RequestsQueue) -> Extractor:
+def _extractor(
+    harness: Harness,
+    stub: _StubPipeline,
+    queue: _RequestsQueue,
+    *,
+    retry_policy: RetryPolicy | None = None,
+) -> Extractor:
     return Extractor(
         snapshots=harness.snapshots,
         documents=harness.documents,
@@ -140,6 +224,7 @@ def _extractor(harness: Harness, stub: _StubPipeline, queue: _RequestsQueue) -> 
         verify=False,
         pipeline_factory=lambda _cls: stub,
         gapfill_requests=queue,
+        retry_policy=retry_policy,
     )
 
 
@@ -217,5 +302,117 @@ def test_no_requests_means_no_extra_work(tmp_path, registry) -> None:
 
     _extractor(harness, stub, queue).run(summary=summary, limit=1)
 
-    assert stub.focuses == []
+    assert [focus for focus in stub.focuses if focus is not None] == []
     assert "gapfill_requests_pending" not in summary.counts
+
+
+def test_gapfill_requests_for_one_snapshot_share_one_extraction(tmp_path, registry) -> None:
+    """N gaps on one document cost one focused read, not N whole-document reads."""
+    harness = Harness(tmp_path, registry)
+    snapshot_id = _seed(harness)
+    stub = _StubPipeline(_result())
+    queue = _RequestsQueue(
+        [
+            _request(snapshot_id, 1, field="naac_grade"),
+            _request(
+                snapshot_id,
+                2,
+                field="valid_until",
+                predicate="accreditation.valid_until",
+                question="When does the grade expire?",
+            ),
+        ]
+    )
+    summary = RunSummary(run_id="gapfill-one-read", stage="extract", started_at=utcnow())
+
+    _extractor(harness, stub, queue).run(summary=summary, limit=1)
+
+    assert len(stub.focuses) == 1
+    merged = stub.focuses[0]
+    assert "naac_grade" in merged.field and "valid_until" in merged.field
+    assert "When does the grade expire?" in merged.question
+    assert merged.gap_id == "gap-1,gap-2"
+    assert queue.consumed == [(1, 5), (2, 5)]
+    assert summary.counts["gapfill_requests_merged"] == 1
+    assert summary.counts["gapfill_requests_consumed"] == 2
+
+
+def test_duplicate_queue_entries_for_one_snapshot_extract_once(tmp_path, registry) -> None:
+    harness = Harness(tmp_path, registry)
+    snapshot_id = _seed(harness)
+    snapshot = harness.snapshots.get(snapshot_id)
+    stub = _StubPipeline(_result())
+    summary = RunSummary(run_id="queue-dedupe", stage="extract", started_at=utcnow())
+
+    _extractor(harness, stub, _RequestsQueue([])).run(
+        summary=summary, selected=[snapshot, snapshot]
+    )
+
+    assert len(stub.targets) == 1
+    assert summary.counts["queue_deduplicated"] == 1
+
+
+def _partial_result() -> Any:
+    return SimpleNamespace(
+        extraction_id=7,
+        claims=[],
+        rejections=[],
+        outcomes=[],
+        acquire=None,
+        skipped=False,
+        chunking={"mode": "chunked", "failed_windows": [1], "truncated": False},
+    )
+
+
+class _ResumePipeline(_StubPipeline):
+    """Stub whose snapshot has a partial extraction to resume."""
+
+    def pending_resume(self, target):
+        return SimpleNamespace(has_failures=True)
+
+
+def test_partial_resume_is_ledgered_before_it_runs(tmp_path, registry) -> None:
+    harness = Harness(tmp_path, registry)
+    snapshot_id = _seed(harness)
+    pipeline = _ResumePipeline(_partial_result())
+    summary = RunSummary(run_id="resume-ledger", stage="extract", started_at=utcnow())
+
+    _extractor(harness, pipeline, _RequestsQueue([])).run(
+        summary=summary, selected=[harness.snapshots.get(snapshot_id)]
+    )
+
+    assert pipeline.runs == 1
+    row = harness.snapshots.get_retry(snapshot_id, stage="extract")
+    assert row is not None
+    # One attempt recorded before the run; the failed pass does not count it again.
+    assert row.attempts == 1
+    assert row.last_reason == "chunk_resume"
+
+
+def test_partial_resume_is_refused_when_the_budget_is_spent(tmp_path, registry) -> None:
+    harness = Harness(tmp_path, registry)
+    snapshot_id = _seed(harness)
+    harness.snapshots.record_retry(
+        snapshot_id,
+        stage="extract",
+        reason="chunk_failed:1",
+        max_attempts=1,
+        backoff_s=0,
+        max_backoff_s=0,
+    )
+    pipeline = _ResumePipeline(_partial_result())
+    summary = RunSummary(run_id="resume-exhausted", stage="extract", started_at=utcnow())
+
+    _extractor(
+        harness,
+        pipeline,
+        _RequestsQueue([]),
+        retry_policy=RetryPolicy(max_attempts=1, backoff_s=0, max_backoff_s=0),
+    ).run(summary=summary, selected=[harness.snapshots.get(snapshot_id)])
+
+    assert pipeline.runs == 0
+    entry = summary.outcomes[0]
+    assert entry["outcome"] == "abstained"
+    assert entry["reason"].startswith("extract_retry_exhausted")
+    document = harness.documents.get(harness.snapshots.get(snapshot_id).document_id)
+    assert document.plan_state == "needs_review"

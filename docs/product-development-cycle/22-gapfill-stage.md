@@ -104,8 +104,14 @@ message, unless `policy.on_unavailable: skip` (then each gap records the skip).
    `ExtractPipeline` with an `ExtractFocus`; the focus is appended to the user
    turn as *metadata* (never quotable), validation/span resolution/claim
    persistence are unchanged, and the resulting claims still resolve
-   `claim → extraction → snapshot → URL + fetched_at + sha256`. The request is
-   marked `consumed` with the extraction id, or `failed` with the reason.
+   `claim → extraction → snapshot → URL + fetched_at + sha256`. Requests are
+   grouped per snapshot: one focused call answers every pending field of a
+   document, a field the held extraction already answered (resolved, or a
+   terminal `not_in_source`/`not_requested`) is settled without a call, and a
+   document that really needs a second look reuses its latest extraction row
+   (never appends a duplicate copy) limited to the hinted window/page, with
+   claims it already holds filtered out. The request is marked `consumed` with
+   the extraction id, or `failed` with the reason.
 
 There is no value field in `GapResult`/`ReextractionRequest` by construction.
 

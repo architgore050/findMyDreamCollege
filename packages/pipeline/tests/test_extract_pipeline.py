@@ -30,6 +30,7 @@ from fmd.extract.chunking import (
 )
 from fmd.extract.pipeline import (
     ExtractError,
+    ExtractFocus,
     ExtractPipeline,
     ExtractResult,
     ExtractTarget,
@@ -101,6 +102,9 @@ class FakeClaims:
             self.rows[index] = row.model_copy(update={"superseded_by": target})
             superseded.append(row.id)
         return superseded
+
+    def list_for_extraction(self, extraction_id: int) -> list[ClaimRecord]:
+        return [row for row in self.rows if row.extraction_id == extraction_id]
 
 
 class CollectingSink:
@@ -535,6 +539,45 @@ def test_batch_is_deterministic_and_sorted(tmp_path: Path, registry) -> None:
     )
 
     assert [result.target.snapshot_id for result in results] == [1, 2]
+
+
+def test_batch_merges_duplicate_targets_by_snapshot(tmp_path: Path, registry) -> None:
+    """A snapshot queued twice is extracted once: one row, one set of claims."""
+    store = SnapshotStore(tmp_path)
+    digest = store.put(b"Eligible students: 120\n")
+    router = StubRouter(registry.models, {name: _field(None) for name in PLACEMENT_FIELDS})
+    pipeline, extractions, claims = _pipeline(tmp_path, registry, router, digest)
+    target = ExtractTarget(snapshot_id=1, entity_id=42, family="placement_report")
+
+    results = pipeline.run_batch([target, target])
+
+    assert len(results) == 1
+    assert results[0].target.snapshot_id == 1
+    assert pipeline.last_batch_deduped == 1
+    assert results[0].batch_deduped == 1
+    assert len(extractions.rows) == 1
+    assert len(router.calls) == 1
+    assert all(claim.superseded_by is None for claim in claims.rows)
+
+
+def test_batch_keeps_distinct_snapshots_and_counts_nothing(tmp_path: Path, registry) -> None:
+    store = SnapshotStore(tmp_path)
+    first = store.put(b"Eligible students: 120\n")
+    second = store.put(b"Eligible students: 130\n")
+    router = StubRouter(registry.models, {name: _field(None) for name in PLACEMENT_FIELDS})
+    pipeline, _extractions, _claims = _pipeline(tmp_path, registry, router, first)
+    pipeline.snapshots = FakeSnapshots([_snapshot(1, first), _snapshot(2, second)])
+
+    results = pipeline.run_batch(
+        [
+            ExtractTarget(snapshot_id=2, entity_id=42, family="placement_report"),
+            ExtractTarget(snapshot_id=1, entity_id=42, family="placement_report"),
+        ]
+    )
+
+    assert [result.target.snapshot_id for result in results] == [1, 2]
+    assert pipeline.last_batch_deduped == 0
+    assert all(result.batch_deduped == 0 for result in results)
 
 
 def test_mock_models_repoint_every_profile_and_fill_unresolved_models(registry) -> None:
@@ -1008,6 +1051,53 @@ def test_window_failure_is_isolated_and_a_rerun_retries_only_that_window(
     }
     assert len(extractions.rows) == 2
     assert second.claims and second.claims[0].extraction_id == extractions.rows[1].id
+
+
+def test_focused_reask_reuses_the_row_and_calls_only_the_hinted_window(tmp_path, registry) -> None:
+    text = _report_text(60)
+    models = _chunk_models(registry)
+    failing = _windows_containing(text, ELIGIBLE)[0]
+    router = ChunkedScriptedRouter(
+        models,
+        payload_for=_marker_payload,
+        fail={failing: ProviderError("timeout", "simulated window timeout")},
+    )
+    pipeline, snapshots, extractions, claims, store = _chunk_pipeline(tmp_path, text, router)
+    target = ExtractTarget(snapshot_id=1, entity_id=42, family="placement_report")
+
+    first = pipeline.run(target)
+
+    assert first.chunking["failed_windows"] == [failing]
+    prior = extractions.rows[0]
+    stored = len(claims.rows)
+
+    retried = ChunkedScriptedRouter(models, payload_for=_marker_payload)
+    focused_pipeline = ExtractPipeline(
+        retried, snapshots=snapshots, extractions=extractions, claims=claims, store=store
+    )
+    second = focused_pipeline.run(
+        target,
+        focus=ExtractFocus(
+            field="eligible_count",
+            question="How many students were eligible?",
+            hint=f"window {failing}",
+            predicate="placement.eligible_count",
+            gap_id="g1",
+        ),
+        reuse_extraction=True,
+    )
+
+    # Only the hinted window is read, and no second copy of the document is
+    # appended: the focused pass is attached to the row it resumes.
+    assert [index for index, _ in retried.calls] == [failing]
+    assert second.reused is True
+    assert second.extraction_id == prior.id
+    assert len(extractions.rows) == 1
+    assert second.chunking["focused"] is True
+    assert second.chunking["focus_windows"] == [failing]
+    # The prior claims are not rewritten or superseded by the repeat.
+    assert len(claims.rows) >= stored
+    assert all(claim.superseded_by is None for claim in claims.rows)
 
 
 def test_all_windows_failing_persists_nothing_and_raises_chunk_failed(tmp_path, registry) -> None:
