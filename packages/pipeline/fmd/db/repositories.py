@@ -3350,6 +3350,19 @@ class ClaimsRepo:
             row = conn.execute("SELECT * FROM claims WHERE id = %s", (claim_id,)).fetchone()
         return _claim(row) if row else None
 
+    def list_for_extraction(self, extraction_id: int) -> list[ClaimRecord]:
+        """Every claim one extraction produced (append-only rows, id order).
+
+        The focused re-ask path reads it before writing: a reused extraction
+        must not receive a second copy of a fact it already holds.
+        """
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM claims WHERE extraction_id = %s ORDER BY id",
+                (extraction_id,),
+            ).fetchall()
+        return [_claim(row) for row in rows]
+
     # -------------------------------------------------------------- verification
     def record_verification(
         self,

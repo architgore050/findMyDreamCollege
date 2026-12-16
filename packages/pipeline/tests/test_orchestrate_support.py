@@ -524,6 +524,9 @@ class MemoryClaims:
     def list_for_entity(self, entity_id: int, **_: Any) -> list[ClaimRecord]:
         return [row for row in self.rows if row.entity_id == entity_id]
 
+    def list_for_extraction(self, extraction_id: int) -> list[ClaimRecord]:
+        return [row for row in self.rows if row.extraction_id == extraction_id]
+
     def list_unverified(self, limit: int = 500) -> list[ClaimRecord]:
         pending = [row for row in self.rows if row.verification_status == "unverified"]
         return sorted(pending, key=lambda row: row.id)[:limit]

@@ -252,6 +252,10 @@ def test_supersede_previous_retires_only_matching_old_claims(pg_database) -> Non
     assert claims.get(old_fee.id).value == old_fee.value  # linked, never mutated
     assert claims.get(old_seats.id).superseded_by is None
     assert claims.get(other_fee.id).superseded_by is None
+    # A reused extraction lists exactly its own claims (focused re-ask dedupe).
+    assert [row.id for row in claims.list_for_extraction(new.id)] == [new_fee.id]
+    assert [row.id for row in claims.list_for_extraction(old.id)] == [old_fee.id, old_seats.id]
+    assert claims.list_for_extraction(999_999) == []
 
 
 def test_programme_scores_costs_financing_exams(pg_database) -> None:

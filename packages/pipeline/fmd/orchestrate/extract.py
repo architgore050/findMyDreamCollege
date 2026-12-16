@@ -36,18 +36,22 @@ from fmd.extract.pipeline import (
     ExtractPipeline,
     ExtractTarget,
     build_router,
+    focus_already_answered,
     target_for_document,
 )
 from fmd.extract.prompts import current_prompt_refs
 from fmd.extract.validate import Rejection
 from fmd.orchestrate.ledger import RunSummary
 from fmd.orchestrate.retry import (
+    RETRY_BACKOFF,
+    RETRY_EXHAUSTED,
     RetryPolicy,
     clear_failure,
     is_exhausted,
     park_document,
     record_and_maybe_park,
     record_failure,
+    retry_gate,
     review_park_reason,
     settle_terminal,
 )
@@ -77,6 +81,9 @@ class _DocumentWork:
     reason: str | None = None
     result: Any = None
     error: BaseException | None = None
+    #: A bounded retry attempt was written to the ledger before this run; the
+    #: post-run settlement must not count the same attempt twice.
+    attempt_recorded: bool = False
 
 
 class ForcedExtractPipeline(ExtractPipeline):
@@ -260,10 +267,24 @@ class Extractor:
         verifier = self._get_verifier()
         if verifier is not None:
             verifier.start_run()
+        # One in-flight extraction per snapshot: a snapshot queued twice (a
+        # stale frontier row, a partial resume plus a gap-fill request) would
+        # otherwise be read twice and its claims superseded by its own repeat.
+        pending, deduplicated = _dedupe_by_snapshot(pending)
+        if deduplicated:
+            summary.bump("queue_deduplicated", deduplicated)
         # Targeted re-extractions first: a gap-fill request is a normal extract
         # call with a narrower focus, never a direct claim write.
+        handled: set[int] = set()
         if self.gapfill_requests is not None and not force:
-            self._consume_gapfill_requests(pipeline, summary, verifier, count_acquire=count_acquire)
+            handled = self._consume_gapfill_requests(
+                pipeline, summary, verifier, count_acquire=count_acquire
+            )
+        if handled:
+            before = len(pending)
+            pending = [snapshot for snapshot in pending if int(snapshot.id) not in handled]
+            if before != len(pending):
+                summary.bump("queue_deduplicated", before - len(pending))
         # Documents are independent units (own snapshot, own extraction row, own
         # claims), so they run in a bounded pool of ``concurrency`` against the
         # server's slots. Outcomes are consumed in queue order: counters and
@@ -320,23 +341,39 @@ class Extractor:
         verifier: Any | None,
         *,
         count_acquire: bool,
-    ) -> None:
+    ) -> set[int]:
         """Run every pending focused re-extraction, then settle each request.
 
-        ``--limit`` bounds document extraction only: the request queue is
-        drained whole (live run #4 left requests pending because the limit was
-        applied here too). A request is consumed only when the pipeline
-        persisted an extraction; a failed pass marks it failed with the reason
-        (never silently retried forever). The resulting claims are ordinary
-        claims - validated spans, supersede, verification - because this is the
-        same pipeline.
+        Requests are grouped by snapshot: one focused call answers every field
+        pending for that document, so N gaps cost one read, not N whole-document
+        re-reads. ``--limit`` bounds document extraction only: the request queue
+        is drained whole (live run #4 left requests pending because the limit was
+        applied here too).
+
+        A request the held extraction already answered (resolved, or a terminal
+        ``not_in_source``/``not_requested``) is settled against that extraction
+        with no model call. A request that needs a new look reuses the existing
+        extraction row where one exists (no duplicate row, hinted windows only)
+        and is ledgered as a bounded retry attempt first. The resulting claims
+        are ordinary claims - validated spans, supersede, verification - because
+        this is the same pipeline. Returns the snapshot ids handled here so the
+        document queue does not extract them a second time.
         """
         pending = self.gapfill_requests.list_pending()
         if not pending:
-            return
+            return set()
         summary.bump("gapfill_requests_pending", len(pending))
+        groups: dict[int, list[Any]] = {}
+        order: list[int] = []
         for request in pending:
-            snapshot = self.snapshots.get(request.snapshot_id)
+            snapshot_id = int(request.snapshot_id)
+            if snapshot_id not in groups:
+                order.append(snapshot_id)
+            groups.setdefault(snapshot_id, []).append(request)
+        handled: set[int] = set()
+        for snapshot_id in order:
+            requests = groups[snapshot_id]
+            snapshot = self.snapshots.get(snapshot_id)
             document = self.documents.get(snapshot.document_id) if snapshot is not None else None
             target, reason = (
                 self._target(snapshot, document)
@@ -344,21 +381,55 @@ class Extractor:
                 else (None, "missing_snapshot")
             )
             if target is None:
-                self.gapfill_requests.fail(request.id, reason or "unresolved_target")
-                summary.bump("gapfill_request_failed")
+                for request in requests:
+                    self.gapfill_requests.fail(request.id, reason or "unresolved_target")
+                    summary.bump("gapfill_request_failed")
                 continue
-            focus = ExtractFocus(
-                field=request.field,
-                question=request.question,
-                hint=request.hint,
-                predicate=request.predicate,
-                gap_id=request.gap_id,
+            handled.add(snapshot_id)
+            existing = self._latest_extraction(pipeline, target)
+            remaining = self._settle_answered_requests(requests, existing, summary)
+            if not remaining:
+                continue
+            focus = ExtractFocus.merge(
+                [
+                    ExtractFocus(
+                        field=request.field,
+                        question=request.question,
+                        hint=request.hint,
+                        predicate=request.predicate,
+                        gap_id=request.gap_id,
+                    )
+                    for request in remaining
+                ]
             )
+            if len(remaining) > 1:
+                summary.bump("gapfill_requests_merged", len(remaining) - 1)
+            recorded = False
+            if existing is not None:
+                refusal = self._reserve_extract_attempt(
+                    snapshot, reason=f"gapfill_focus:{focus.field}"
+                )
+                if refusal is not None:
+                    if refusal.startswith(EXTRACT_RETRY_EXHAUSTED_PREFIX):
+                        park_document(self.documents, document, reason=refusal)
+                        for request in remaining:
+                            self.gapfill_requests.fail(request.id, refusal)
+                            summary.bump("gapfill_request_failed")
+                    else:
+                        # Still backing off: the requests stay pending for the
+                        # next cycle instead of being settled as failures.
+                        summary.bump("gapfill_requests_deferred", len(remaining))
+                    continue
+                recorded = True
             try:
-                result = pipeline.run(target, focus=focus)
+                if existing is not None:
+                    result = pipeline.run(target, focus=focus, reuse_extraction=True)
+                else:
+                    result = pipeline.run(target, focus=focus)
             except Exception as exc:  # per-request isolation; reported, never hidden
-                self.gapfill_requests.fail(request.id, f"{type(exc).__name__}: {exc}")
-                summary.bump("gapfill_request_failed")
+                for request in remaining:
+                    self.gapfill_requests.fail(request.id, f"{type(exc).__name__}: {exc}")
+                    summary.bump("gapfill_request_failed")
                 self._handle_outcome(
                     summary,
                     _DocumentWork(snapshot=snapshot, document=document, target=target, error=exc),
@@ -372,17 +443,86 @@ class Extractor:
                 reason = getattr(result, "refused", None) or (
                     acquire.get("reason") if isinstance(acquire, dict) else None
                 )
-                self.gapfill_requests.fail(request.id, reason or "no_extraction")
-                summary.bump("gapfill_request_failed")
+                for request in remaining:
+                    self.gapfill_requests.fail(request.id, reason or "no_extraction")
+                    summary.bump("gapfill_request_failed")
             else:
-                self.gapfill_requests.consume(request.id, int(extraction_id))
-                summary.bump("gapfill_requests_consumed")
+                for request in remaining:
+                    self.gapfill_requests.consume(request.id, int(extraction_id))
+                    summary.bump("gapfill_requests_consumed")
             self._handle_outcome(
                 summary,
-                _DocumentWork(snapshot=snapshot, document=document, target=target, result=result),
+                _DocumentWork(
+                    snapshot=snapshot,
+                    document=document,
+                    target=target,
+                    result=result,
+                    attempt_recorded=recorded,
+                ),
                 verifier,
                 count_acquire=count_acquire,
             )
+        return handled
+
+    def _latest_extraction(self, pipeline: ExtractPipeline, target: ExtractTarget) -> Any | None:
+        """The row a focused re-ask would reuse, when the pipeline exposes it."""
+        lookup = getattr(pipeline, "latest_extraction", None)
+        return lookup(target) if callable(lookup) else None
+
+    def _settle_answered_requests(
+        self, requests: list[Any], existing: Any | None, summary: RunSummary
+    ) -> list[Any]:
+        """Settle requests the held extraction already answers; return the rest.
+
+        Reuse is the cheapest correct answer: the same bytes cannot produce a
+        different verdict for a terminal abstain or an already resolved field.
+        """
+        if existing is None:
+            return list(requests)
+        remaining: list[Any] = []
+        for request in requests:
+            focus = ExtractFocus(
+                field=request.field,
+                question=request.question,
+                hint=request.hint,
+                predicate=request.predicate,
+                gap_id=request.gap_id,
+            )
+            if focus_already_answered(getattr(existing, "structure", None), focus):
+                self.gapfill_requests.consume(request.id, int(existing.id))
+                summary.bump("gapfill_requests_consumed")
+                summary.bump("gapfill_request_reused")
+            else:
+                remaining.append(request)
+        return remaining
+
+    def _reserve_extract_attempt(self, snapshot: Any, *, reason: str) -> str | None:
+        """Ledger one bounded attempt before repeating an extraction.
+
+        A repeat (partial resume, focused re-ask) is not free: the snapshot's
+        ``retry_state`` row counts it, and a spent budget or an unelapsed
+        backoff refuses the repeat. Returns the refusal reason or ``None`` when
+        the attempt may run now. The caller owns parking a refused document
+        (main thread), so no side effect beyond the ledger happens here. A
+        repository without the ledger (minimal test fake) is inert: the
+        pre-ledger behaviour, unchanged.
+        """
+        snapshot_id = int(snapshot.id)
+        getter = getattr(self.snapshots, "get_retry", None)
+        row = getter(snapshot_id, stage="extract") if callable(getter) else None
+        gate = retry_gate(row)
+        if gate == RETRY_EXHAUSTED:
+            return f"{EXTRACT_RETRY_EXHAUSTED_PREFIX}{reason}"
+        if gate == RETRY_BACKOFF:
+            return f"extract_retry_backoff:{reason}"
+        record_failure(
+            self.snapshots,
+            subject_id=snapshot_id,
+            stage="extract",
+            reason=reason,
+            policy=self.retry_policy,
+        )
+        return None
 
     # ------------------------------------------------------------------ one document
     def _extract_one(self, pipeline: ExtractPipeline, snapshot: Any) -> _DocumentWork:
@@ -392,6 +532,16 @@ class Extractor:
         work = _DocumentWork(snapshot=snapshot, document=document, target=target, reason=reason)
         if target is None:
             return work
+        # A partial extraction resumes only under the bounded retry budget:
+        # the attempt is ledgered before any window is re-read.
+        pending_resume = getattr(pipeline, "pending_resume", None)
+        resume = pending_resume(target) if callable(pending_resume) else None
+        if resume is not None and getattr(resume, "has_failures", False):
+            refusal = self._reserve_extract_attempt(snapshot, reason="chunk_resume")
+            if refusal is not None:
+                work.reason = refusal
+                return work
+            work.attempt_recorded = True
         try:
             work.result = pipeline.run_batch([target])[0]
         except Exception as exc:  # per-document isolation; handled on the main thread
@@ -453,7 +603,9 @@ class Extractor:
                 return
             # A failed pass is retried with backoff instead of being retried
             # every run forever; the queue honours the ledger.
-            self._settle_extract_retry(snapshot, document, reason=str(reason))
+            self._settle_extract_retry(
+                snapshot, document, reason=str(reason), recorded=work.attempt_recorded
+            )
             logger.warning("extraction abstained for snapshot %s: %s", snapshot.id, exc)
             summary.bump("abstained")
             summary.outcomes.append(
@@ -468,8 +620,41 @@ class Extractor:
             )
             return
 
+        if work.reason is not None and work.result is None:
+            # The repeat was refused by the bounded retry budget (backoff or a
+            # spent ledger): no extraction ran, and the reason is the answer.
+            if work.reason.startswith(EXTRACT_RETRY_EXHAUSTED_PREFIX):
+                park_document(self.documents, document, reason=work.reason)
+            summary.bump("abstained")
+            summary.outcomes.append(
+                {
+                    "snapshot_id": snapshot.id,
+                    "document_id": snapshot.document_id,
+                    "url": getattr(document, "url", None),
+                    "outcome": "abstained",
+                    "reason": work.reason,
+                }
+            )
+            return
+
         result = work.result
         if result.skipped:
+            if getattr(result, "reused", False):
+                # The focused re-ask was answered by an extraction we already
+                # hold: no new row, no new claims, no supersession.
+                clear_failure(self.snapshots, subject_id=int(snapshot.id), stage="extract")
+                summary.bump("reused")
+                summary.outcomes.append(
+                    {
+                        "snapshot_id": snapshot.id,
+                        "document_id": snapshot.document_id,
+                        "url": getattr(document, "url", None),
+                        "outcome": "reused",
+                        "reason": "existing_extraction",
+                        "extraction_id": result.extraction_id,
+                    }
+                )
+                return
             refused = getattr(result, "refused", None)
             if refused:
                 # The acquired text failed the admission gates (no MLT
@@ -640,6 +825,15 @@ class Extractor:
                 "deduped_claims": chunking.get("deduped_claims"),
                 "resumed": chunking.get("resumed"),
             }
+            if chunking.get("focused"):
+                # A focused re-ask reused its extraction row: it is not a new
+                # extraction of the snapshot, so it is counted separately.
+                summary.bump("focused_reextractions")
+                entry["reused_extraction_id"] = chunking.get("reused_extraction_id")
+                entry["focus"] = chunking.get("focus")
+                entry["focus_windows"] = chunking.get("focus_windows")
+                entry["chunking"]["focused"] = True
+                entry["chunking"]["focus_windows"] = chunking.get("focus_windows")
         if verification is not None:
             counts = verification.counts()
             summary.bump("verified", counts["supported"])
@@ -668,7 +862,9 @@ class Extractor:
             entry["rejections"] = _rejection_records(result.rejections, result.outcomes)
         # Complete pass ⇒ settled; failed/uncovered windows ⇒ scheduled
         # retry (and a park once the bounded budget is spent).
-        self._settle_extract_retry(snapshot, document, result=result)
+        self._settle_extract_retry(
+            snapshot, document, result=result, recorded=work.attempt_recorded
+        )
         summary.outcomes.append(entry)
 
     # ------------------------------------------------------------------ provenance
@@ -771,7 +967,13 @@ class Extractor:
         )
 
     def _settle_extract_retry(
-        self, snapshot: Any, document: Any, result: Any = None, *, reason: str | None = None
+        self,
+        snapshot: Any,
+        document: Any,
+        result: Any = None,
+        *,
+        reason: str | None = None,
+        recorded: bool = False,
     ) -> None:
         """Record or clear one snapshot's chunk-window retry row.
 
@@ -781,12 +983,26 @@ class Extractor:
         a retry, a complete pass clears the row. At the bounded limit the
         document is parked ``needs_review`` with ``extract_retry_exhausted:`` so
         a permanently failing window stops instead of looping.
+
+        ``recorded`` means the attempt was already written to the ledger before
+        the run (a repeat must be bounded *before* it spends work): this settles
+        the outcome without counting the same attempt twice.
         """
         if reason is None and result is not None:
             reason = _chunk_retry_reason(result)
         snapshot_id = int(snapshot.id)
         if reason is None:
             clear_failure(self.snapshots, subject_id=snapshot_id, stage="extract")
+            return
+        if recorded:
+            getter = getattr(self.snapshots, "get_retry", None)
+            row = getter(snapshot_id, stage="extract") if callable(getter) else None
+            if is_exhausted(row):
+                park_document(
+                    self.documents,
+                    document,
+                    reason=f"{EXTRACT_RETRY_EXHAUSTED_PREFIX}{reason}",
+                )
             return
         record = record_failure(
             self.snapshots,
@@ -1001,3 +1217,23 @@ def _rejection_reason(item: Any) -> str:
         payload = item.as_dict()
         return str(payload.get("reason") or payload.get("code") or "rejected")
     return "rejected"
+
+
+def _dedupe_by_snapshot(snapshots: Iterable[Any]) -> tuple[list[Any], int]:
+    """One entry per snapshot id, first occurrence wins, with the merged count.
+
+    The snapshot is the unit of extraction: two queue entries for one snapshot
+    would run the same document twice (and supersede its own claims). Keeping
+    the first is deterministic because the queue is ordered.
+    """
+    seen: set[int] = set()
+    kept: list[Any] = []
+    dropped = 0
+    for snapshot in snapshots:
+        snapshot_id = int(snapshot.id)
+        if snapshot_id in seen:
+            dropped += 1
+            continue
+        seen.add(snapshot_id)
+        kept.append(snapshot)
+    return kept, dropped

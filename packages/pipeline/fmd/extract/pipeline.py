@@ -8,6 +8,7 @@ never computes anything. Every number it publishes has already passed
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -26,6 +27,7 @@ from fmd.db.repositories import (
     ClaimsRepo,
     EntitiesRepo,
     ExtractionCreate,
+    ExtractionRecord,
     ExtractionsRepo,
     SectionNodeCreate,
     SectionsRepo,
@@ -41,6 +43,7 @@ from fmd.extract.chunking import (
     ContextExceeded,
     TextWindow,
     chunk_failed_code,
+    claim_dedupe_keys,
     claim_keys_record,
     classify_failure,
     dedupe_claims,
@@ -105,15 +108,22 @@ class ExtractFocus:
     hint: str | None = None
     predicate: str | None = None
     gap_id: str | None = None
+    #: Per-request records when several gap-fill requests for one snapshot are
+    #: answered by a single focused call (:meth:`merge`). Excluded from
+    #: equality/hash: the merged view is what the prompt and structure use.
+    parts: tuple[dict[str, Any], ...] = field(default=(), compare=False, hash=False)
 
     def as_structure(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "gap_id": self.gap_id,
             "field": self.field,
             "predicate": self.predicate,
             "question": self.question,
             "hint": self.hint,
         }
+        if self.parts:
+            payload["parts"] = [dict(part) for part in self.parts]
+        return payload
 
     def metadata(self) -> str:
         hint = f" Page/section hint: {self.hint}." if self.hint else ""
@@ -122,6 +132,76 @@ class ExtractFocus:
             "Answer only with a verbatim quote from the document text; abstain "
             "with a reason when the document does not contain it."
         )
+
+    @property
+    def hints(self) -> tuple[str, ...]:
+        """Every hint this focus carries (one per merged request)."""
+        if self.parts:
+            return tuple(str(part["hint"]) for part in self.parts if part.get("hint") is not None)
+        return (self.hint,) if self.hint else ()
+
+    @classmethod
+    def merge(cls, focuses: Sequence[ExtractFocus]) -> ExtractFocus:
+        """One focus asking every field of a snapshot's pending requests.
+
+        One document call per snapshot is the point: N fields must not cost N
+        whole-document re-reads. Each part keeps its own gap id and hint in
+        :attr:`parts` (persisted in the extraction structure), while the
+        rendered metadata names every field and question.
+        """
+        items = list(focuses)
+        if not items:
+            raise ValueError("cannot merge an empty focus list")
+        if len(items) == 1:
+            return items[0]
+        return cls(
+            field=", ".join(item.field for item in items),
+            question=" ".join(f"[{item.field}] {item.question}" for item in items),
+            hint="; ".join(item.hint for item in items if item.hint) or None,
+            predicate=", ".join(item.predicate for item in items if item.predicate) or None,
+            gap_id=",".join(item.gap_id for item in items if item.gap_id) or None,
+            parts=tuple(item.as_structure() for item in items),
+        )
+
+
+#: Abstain reason codes that are a terminal answer about the document text.
+#: Re-reading the same bytes with a narrower question cannot change them.
+TERMINAL_ABSTAIN_REASONS = frozenset({"not_in_source", "not_requested"})
+
+
+def focus_already_answered(structure: Mapping[str, Any] | None, focus: ExtractFocus) -> bool:
+    """Can an existing extraction answer this focused re-ask without a call?
+
+    True when every focused field already has a ``resolved`` outcome, or only
+    terminal abstentions (``not_in_source`` / ``not_requested``): the text is
+    the same bytes, so another read can only reproduce the same answer. An
+    ``unresolved`` / ``ambiguous`` / reasonless abstain is not terminal - the
+    model may resolve it with the narrower question, so it is retried.
+    """
+    outcomes = (structure or {}).get("outcomes")
+    if not isinstance(outcomes, list):
+        return False
+    targets = (
+        [(part.get("field"), part.get("predicate")) for part in focus.parts]
+        if focus.parts
+        else [(focus.field, focus.predicate)]
+    )
+    for field_name, predicate in targets:
+        names = {name for name in (field_name, predicate) if name}
+        matches = [
+            item
+            for item in outcomes
+            if isinstance(item, Mapping)
+            and (item.get("field") in names or item.get("predicate") in names)
+        ]
+        if not matches:
+            return False
+        if any(item.get("outcome") == "resolved" for item in matches):
+            continue
+        reasons = {((item.get("abstain") or {}).get("reason_code")) for item in matches}
+        if not reasons <= TERMINAL_ABSTAIN_REASONS:
+            return False
+    return True
 
 
 def resume_model_for(router: Any, policy: TierPolicy) -> str | None:
@@ -204,6 +284,11 @@ class ExtractResult:
     #: The refusing gate's signals (relevance hits, subject hits, first offset,
     #: programme evidence): the run-summary record keeps them for analysis.
     refusal: dict[str, Any] | None = None
+    #: A focused re-ask settled against an existing extraction row instead of
+    #: appending another copy of the same document (gap-fill reuse).
+    reused: bool = False
+    #: Duplicate targets merged by snapshot in the enclosing :meth:`run_batch`.
+    batch_deduped: int = 0
 
 
 class ExtractPipeline:
@@ -297,19 +382,53 @@ class ExtractPipeline:
         #: GGUF vocabulary is a once-per-process cost, not a per-document one).
         self._token_counter: TokenCounter | None = None
         self._token_counter_key: tuple[Any, ...] | None = None
+        #: Duplicate targets the last :meth:`run_batch` merged by snapshot. A
+        #: snapshot has one in-flight extraction per batch; the counter keeps
+        #: the merge visible instead of silently dropping queue entries.
+        self.last_batch_deduped = 0
 
     # ------------------------------------------------------------------ public API
 
-    def run(self, target: ExtractTarget, focus: ExtractFocus | None = None) -> ExtractResult:
+    def run(
+        self,
+        target: ExtractTarget,
+        focus: ExtractFocus | None = None,
+        *,
+        reuse_extraction: bool = False,
+    ) -> ExtractResult:
         snapshot = self.snapshots.get(target.snapshot_id)
         if snapshot is None:
             raise ExtractError(f"snapshot {target.snapshot_id} does not exist")
         prompt = load_prompt(target.family)
-        # A focused re-extraction is deliberately not resumed: the whole point
-        # is a new look at the same snapshot with a narrower question. It still
-        # goes through the same prompt/schema/validation/claim path below.
+        # A gap-fill re-ask is a repeat of an extraction we already hold: it
+        # must not append another copy of the same document. With
+        # ``reuse_extraction`` the latest matching row is reused (no new
+        # ``extractions`` row), and a field the row already answered terminally
+        # is settled without a model call at all.
+        reused = (
+            self._reusable_extraction(snapshot.id, prompt.ref)
+            if focus is not None and reuse_extraction
+            else None
+        )
+        if reused is not None and focus_already_answered(reused.structure, focus):
+            logger.info(
+                "snapshot %s: focused re-ask already answered by extraction %s; reusing it",
+                snapshot.id,
+                reused.id,
+            )
+            return ExtractResult(
+                target=target,
+                extraction_id=reused.id,
+                skipped=True,
+                reused=True,
+            )
+        # A focused re-extraction bypasses the "already extracted" skip - the
+        # whole point is a narrower second look - but when it reuses a row it
+        # resumes from that row's windows so completed work is never re-called.
         already = False if focus is not None else self._already_extracted(snapshot.id, prompt.ref)
-        resume = self._chunk_resume(snapshot.id, prompt.ref) if already else None
+        resume = (
+            self._chunk_resume(snapshot.id, prompt.ref) if already or reused is not None else None
+        )
         if already and (resume is None or not resume.has_failures):
             logger.info(
                 "skipping snapshot %s (%s): already extracted at tool_version %s",
@@ -447,6 +566,7 @@ class ExtractPipeline:
                 token_counter=counter,
                 prompt_overhead=prompt_overhead,
                 focus=focus,
+                reused=reused,
             )
 
         try:
@@ -501,41 +621,54 @@ class ExtractPipeline:
         # to the entity it accredits (never a name similarity).
         aishe_join = self._resolve_aishe_join(validation.claims, snapshot=snapshot)
         claims = apply_aishe_join(validation.claims, aishe_join)
+        known = self._known_claim_keys(reused.id) if reused is not None else None
+        if known is not None:
+            # A reused row already holds the claims of the previous pass: the
+            # focused call re-quotes them, so drop what is stored before
+            # adjudication (never write a second copy of one fact).
+            claims, _dropped_known = filter_known_claims(
+                claims, known, similarity=config.dedupe_similarity
+            )
         adjudications = self._adjudicate(claims, doc.text)
 
-        extraction = self.extractions.create(
-            ExtractionCreate(
-                snapshot_id=snapshot.id,
-                tool=self.tool,
-                tool_version=self.tool_version,
-                model=model,
-                prompt_version=prompt.ref,
-                page_range=_page_range(doc),
-                text=doc.text,
-                structure={
-                    **doc.to_structure(),
-                    "family": target.family,
-                    "prompt_sha256": prompt.sha256,
-                    "rejections": [item.as_dict() for item in validation.rejections],
-                    "rewrites": [item.as_dict() for item in validation.rewrites],
-                    "outcomes": [item.as_dict() for item in validation.outcomes],
-                    "outcome_counts": validation.outcome_counts(),
-                    "flags": validation.flags(),
-                    "flags_by_reason": validation.flags_by_reason(),
-                    "adjudications": adjudications,
-                    "aishe_join": aishe_join.as_structure(),
-                    "sections": _outline_structure(doc),
-                    **({"focus": focus.as_structure()} if focus is not None else {}),
-                },
+        if reused is not None:
+            extraction = reused
+        else:
+            extraction = self.extractions.create(
+                ExtractionCreate(
+                    snapshot_id=snapshot.id,
+                    tool=self.tool,
+                    tool_version=self.tool_version,
+                    model=model,
+                    prompt_version=prompt.ref,
+                    page_range=_page_range(doc),
+                    text=doc.text,
+                    structure={
+                        **doc.to_structure(),
+                        "family": target.family,
+                        "prompt_sha256": prompt.sha256,
+                        "rejections": [item.as_dict() for item in validation.rejections],
+                        "rewrites": [item.as_dict() for item in validation.rewrites],
+                        "outcomes": [item.as_dict() for item in validation.outcomes],
+                        "outcome_counts": validation.outcome_counts(),
+                        "flags": validation.flags(),
+                        "flags_by_reason": validation.flags_by_reason(),
+                        "adjudications": adjudications,
+                        "aishe_join": aishe_join.as_structure(),
+                        "sections": _outline_structure(doc),
+                        **({"focus": focus.as_structure()} if focus is not None else {}),
+                    },
+                )
             )
-        )
         self._persist_sections(snapshot, doc)
 
+        to_store = [*claims, *derived_accreditation_claims(claims, text=doc.text)]
+        if known is not None:
+            to_store, _derived_dropped = filter_known_claims(
+                to_store, known, similarity=config.dedupe_similarity
+            )
         stored: list[Any] = []
-        for claim in [
-            *claims,
-            *derived_accreditation_claims(claims, text=doc.text),
-        ]:
+        for claim in to_store:
             adjusted = _apply_adjudications(claim, adjudications)
             adjusted = _attach_bbox_provenance(adjusted, doc)
             stored.append(
@@ -554,12 +687,36 @@ class ExtractPipeline:
             adjudications=adjudications,
             acquire=acquire_info,
             superseded=superseded,
+            reused=reused is not None,
         )
 
     def run_batch(self, targets: list[ExtractTarget]) -> list[ExtractResult]:
-        """Deterministic, resumable batch: same input order and same skips."""
+        """Deterministic, resumable batch: one in-flight extraction per snapshot.
+
+        Targets are sorted by ``(snapshot_id, family)`` and then deduped by
+        snapshot: a snapshot queued twice (a partial resume plus a gap-fill
+        re-ask, a stale queue row) is extracted once, and the merged count is
+        kept on :attr:`last_batch_deduped` (and on the first result) instead of
+        silently dropping queue entries.
+        """
         ordered = sorted(targets, key=lambda item: (item.snapshot_id, item.family))
-        return [self.run(target) for target in ordered]
+        unique: list[ExtractTarget] = []
+        seen: set[int] = set()
+        for target in ordered:
+            if target.snapshot_id in seen:
+                continue
+            seen.add(target.snapshot_id)
+            unique.append(target)
+        self.last_batch_deduped = len(ordered) - len(unique)
+        if self.last_batch_deduped:
+            logger.info(
+                "extract batch: merged %s duplicate target(s) by snapshot",
+                self.last_batch_deduped,
+            )
+        results = [self.run(target) for target in unique]
+        if results:
+            results[0].batch_deduped = self.last_batch_deduped
+        return results
 
     def _admission_verdict(
         self, snapshot: SnapshotRecord, target: ExtractTarget, doc: ExtractedDoc
@@ -607,6 +764,7 @@ class ExtractPipeline:
         token_counter: TokenCounter | None = None,
         prompt_overhead: int | None = None,
         focus: ExtractFocus | None = None,
+        reused: ExtractionRecord | None = None,
     ) -> ExtractResult:
         """The W4 chunk loop: one call per window, one extraction row per run.
 
@@ -683,6 +841,24 @@ class ExtractPipeline:
             plan.token_source,
             plan.max_window_tokens,
         )
+        # A focused re-ask that reuses an existing row is limited to the windows
+        # its hint names (window/page/section): the point is a narrower read,
+        # not another whole-document pass. The full plan stays the reference
+        # for the prior row's coverage, which is reused unchanged below.
+        prior_chunking = (reused.structure or {}).get("chunking") if reused is not None else None
+        prior_chunking = prior_chunking if isinstance(prior_chunking, Mapping) else {}
+        windows = plan.windows
+        if focus is not None and reused is not None:
+            narrowed = _windows_for_focus(windows, focus, prior_chunking.get("windows") or ())
+            if narrowed and len(narrowed) < len(windows):
+                logger.info(
+                    "snapshot %s: focused re-ask limited to %s of %s window(s) by hint %s",
+                    snapshot.id,
+                    len(narrowed),
+                    len(windows),
+                    ", ".join(focus.hints) or "none",
+                )
+                windows = narrowed
         rejections: list[Rejection] = []
         rewrites: list[SpanRewrite] = []
         outcomes: list[FieldOutcome] = []
@@ -758,8 +934,8 @@ class ExtractPipeline:
         # collection stay deterministic on this thread whatever completes
         # first. Resumed windows are not calls (their rows replay from the
         # prior run).
-        queue: list[tuple[TextWindow, int, int | None]] = [(w, 0, None) for w in plan.windows]
-        next_index = plan.windows[-1].index if plan.windows else 0
+        queue: list[tuple[TextWindow, int, int | None]] = [(w, 0, None) for w in windows]
+        next_index = windows[-1].index if windows else 0
         while queue:
             batch: list[tuple[TextWindow, int, int | None]] = []
             to_call: list[TextWindow] = []
@@ -915,12 +1091,28 @@ class ExtractPipeline:
         # windows). Keep one claim per fact, strongest copy.
         deduped, dropped_recognition = dedupe_recognition_claims(deduped)
         dropped_in_run += dropped_recognition
+        # Known keys: the resumed windows' stored claim keys plus (when the row
+        # is reused) every claim already attached to it. A focused repeat must
+        # never write a second copy of a fact just because it re-read a window.
+        known = self._known_claim_keys(reused.id) if reused is not None else None
         if resume is not None:
+            known = (
+                resume.known
+                if known is None
+                else (resume.known[0] | known[0], resume.known[1] | known[1])
+            )
+        if known is not None:
             kept, dropped_prior = filter_known_claims(
-                deduped, resume.known, similarity=config.dedupe_similarity
+                deduped, known, similarity=config.dedupe_similarity
             )
         else:
             kept, dropped_prior = deduped, 0
+        derived = derived_accreditation_claims(kept, text=doc.text)
+        if known is not None:
+            derived, derived_dropped = filter_known_claims(
+                derived, known, similarity=config.dedupe_similarity
+            )
+            dropped_prior += derived_dropped
 
         # One join per document, after dedupe: overlapping windows can repeat the
         # same printed code, but only one distinct code may identify the entity.
@@ -931,10 +1123,11 @@ class ExtractPipeline:
         attempted = [row for row in window_rows if row.get("status") in {"ok", "failed"}]
         if attempted and all(row["status"] == "failed" for row in attempted):
             codes = ", ".join(str(row["code"]) for row in failed_rows)
+            kept_row = f"; extraction {reused.id} is kept" if reused is not None else ""
             raise ChunkedExtractError(
                 len(failed_rows),
                 f"snapshot {snapshot.id}: all {len(failed_rows)} window(s) failed ({codes}); "
-                "no extraction recorded this pass",
+                f"no extraction recorded this pass{kept_row}",
             )
 
         # Honest coverage: only successful windows cover anything. A failed
@@ -988,7 +1181,7 @@ class ExtractPipeline:
             "estimated_single_pass_tokens": estimate_input_tokens(
                 prompt.text, user_message(doc.text), chars_per_token=config.chars_per_token
             ),
-            "window_count": plan.window_count,
+            "window_count": len(windows),
             "strategy": plan.strategy,
             "structural_cuts": plan.structural_cuts,
             "protected_spans": plan.protected_spans,
@@ -1014,38 +1207,68 @@ class ExtractPipeline:
             "resumed": resume is not None,
             "prior_extraction_id": resume.prior_extraction_id if resume else None,
         }
-
-        extraction = self.extractions.create(
-            ExtractionCreate(
-                snapshot_id=snapshot.id,
-                tool=self.tool,
-                tool_version=self.tool_version,
-                model=model,
-                prompt_version=prompt.ref,
-                page_range=_page_range(doc),
-                text=doc.text,
-                structure={
-                    **doc.to_structure(),
-                    "family": target.family,
-                    "prompt_sha256": prompt.sha256,
-                    "rejections": structure_rejections,
-                    "rewrites": structure_rewrites,
-                    "outcomes": structure_outcomes,
-                    "outcome_counts": _outcome_counts(structure_outcomes),
-                    "flags": structure_flags,
-                    "flags_by_reason": _flags_by_reason(structure_flags),
-                    "adjudications": adjudications,
-                    "aishe_join": aishe_join.as_structure(),
-                    "chunking": chunk_summary,
-                    "sections": _outline_structure(doc),
-                    **({"focus": focus.as_structure()} if focus is not None else {}),
-                },
+        if reused is not None:
+            # A focused re-ask reuses the row instead of appending a copy: its
+            # coverage stays the prior row's (this pass read only the hinted
+            # windows), and only a failed window can make it incomplete.
+            prior = prior_chunking
+            chunk_summary.update(
+                {
+                    "focused": True,
+                    "reused_extraction_id": reused.id,
+                    "focus": focus.as_structure() if focus is not None else None,
+                    "focus_windows": [int(window.index) for window in windows],
+                    "planned_windows": plan.window_count,
+                    "focused_covered_ranges": [list(span) for span in covered],
+                    "pages_covered": prior.get("pages_covered", pages_covered),
+                    "pages_partial": prior.get("pages_partial", pages_partial),
+                    "pages_uncovered": prior.get("pages_uncovered", pages_uncovered),
+                    "covered_ranges": prior.get("covered_ranges", [list(s) for s in covered]),
+                    "uncovered_ranges": prior.get("uncovered_ranges", [list(s) for s in uncovered]),
+                    # This pass's own failures decide retry; the prior row's
+                    # incompleteness stays visible but is the resume path's job.
+                    "truncated": bool(failed_rows),
+                    "budget_exhausted": False,
+                    "incomplete": bool(failed_rows),
+                    "prior_truncated": bool(prior.get("truncated")),
+                    "prior_incomplete": bool(prior.get("incomplete")),
+                }
             )
-        )
+
+        if reused is not None:
+            extraction = reused
+        else:
+            extraction = self.extractions.create(
+                ExtractionCreate(
+                    snapshot_id=snapshot.id,
+                    tool=self.tool,
+                    tool_version=self.tool_version,
+                    model=model,
+                    prompt_version=prompt.ref,
+                    page_range=_page_range(doc),
+                    text=doc.text,
+                    structure={
+                        **doc.to_structure(),
+                        "family": target.family,
+                        "prompt_sha256": prompt.sha256,
+                        "rejections": structure_rejections,
+                        "rewrites": structure_rewrites,
+                        "outcomes": structure_outcomes,
+                        "outcome_counts": _outcome_counts(structure_outcomes),
+                        "flags": structure_flags,
+                        "flags_by_reason": _flags_by_reason(structure_flags),
+                        "adjudications": adjudications,
+                        "aishe_join": aishe_join.as_structure(),
+                        "chunking": chunk_summary,
+                        "sections": _outline_structure(doc),
+                        **({"focus": focus.as_structure()} if focus is not None else {}),
+                    },
+                )
+            )
         self._persist_sections(snapshot, doc)
 
         stored: list[Any] = []
-        for claim in [*kept, *derived_accreditation_claims(kept, text=doc.text)]:
+        for claim in [*kept, *derived]:
             adjusted = _attach_bbox_provenance(claim, doc)
             stored.append(
                 self.claims.create(adjusted.model_copy(update={"extraction_id": extraction.id}))
@@ -1064,6 +1287,7 @@ class ExtractPipeline:
             chunking=chunk_summary,
             acquire=acquire_info,
             superseded=superseded,
+            reused=reused is not None,
         )
 
     def _resolve_token_counter(self, config: ChunkingConfig) -> TokenCounter:
@@ -1123,6 +1347,60 @@ class ExtractPipeline:
         before the parse, so the model cannot be part of the resume key.
         """
         return resume_model_for(self.router, self.policy)
+
+    def pending_resume(self, target: ExtractTarget) -> ChunkResume | None:
+        """The resume state a repeat of this snapshot would start from.
+
+        The orchestrator reads it to ledger a partial resume before it runs
+        (bounded retry budget), without re-implementing the key logic here.
+        """
+        prompt = load_prompt(target.family)
+        return self._chunk_resume(target.snapshot_id, prompt.ref)
+
+    def latest_extraction(self, target: ExtractTarget) -> ExtractionRecord | None:
+        """The latest extraction of this snapshot at the current resume key."""
+        prompt = load_prompt(target.family)
+        return self._reusable_extraction(target.snapshot_id, prompt.ref)
+
+    def _reusable_extraction(
+        self, snapshot_id: int, prompt_ref: str, model: str | None = None
+    ) -> ExtractionRecord | None:
+        """Latest extraction matching ``(tool_version, prompt_version, model)``.
+
+        Same key as :meth:`_already_extracted`; the row is what a focused
+        re-ask reuses instead of appending another copy of the document.
+        """
+        if model is None:
+            model = self.resume_model()
+        for existing in reversed(self.extractions.list_for_snapshot(snapshot_id)):
+            if existing.tool_version != self.tool_version or existing.prompt_version != prompt_ref:
+                continue
+            if model is not None and existing.model != model:
+                continue
+            return existing
+        return None
+
+    def _known_claim_keys(self, extraction_id: int) -> tuple[set, set]:
+        """Dedupe keys of every claim already attached to one extraction.
+
+        Required whenever a focused re-ask reuses a row: without it the same
+        fact would be written twice. A claims repository without the listing is
+        a configuration error, never a silent duplicate (invariant 11).
+        """
+        lister = getattr(self.claims, "list_for_extraction", None)
+        if not callable(lister):
+            raise ExtractError(
+                "claims repository does not implement list_for_extraction; "
+                "a focused re-ask would duplicate the reused extraction's claims"
+            )
+        spans: set = set()
+        contexts: set = set()
+        for claim in lister(extraction_id):
+            span_key, context_key = claim_dedupe_keys(claim)
+            spans.add(span_key)
+            if context_key is not None:
+                contexts.add(context_key)
+        return spans, contexts
 
     def _chunk_resume(self, snapshot_id: int, prompt_ref: str) -> ChunkResume | None:
         """Resume state from the latest chunked extraction at this tool version.
@@ -1315,6 +1593,60 @@ def _outline_starts(doc: ExtractedDoc) -> tuple[int, ...]:
     if canonical is None or not canonical.outline:
         return ()
     return tuple(sorted({node.char_start for node in canonical.outline}))
+
+
+#: Hints the gap-fill context builder writes: "window 7", "pages 12-14",
+#: "section '<title>', page 3". Only the first two name a locatable range.
+_WINDOW_HINT_RE = re.compile(r"\bwindow\s+(\d+)", re.IGNORECASE)
+_PAGE_HINT_RE = re.compile(r"\bpages?\s+(\d+)(?:\s*[-\u2013]\s*(\d+))?", re.IGNORECASE)
+
+
+def _windows_for_focus(
+    windows: Sequence[TextWindow],
+    focus: ExtractFocus,
+    prior_windows: Sequence[Mapping[str, Any]] = (),
+) -> list[TextWindow]:
+    """Windows a focused re-ask's hint names; empty when the hint is not locatable.
+
+    A focused re-ask reuses the prior extraction row, so narrowing the read
+    loses no coverage record: the row already owns the whole document. A
+    section title alone never narrows (it is not an offset we can trust); an
+    explicit window index or page range does. A window index is resolved to
+    the prior row's char span when that row exists, so a config change between
+    runs cannot point the re-ask at a different window.
+    """
+    prior_by_index = {
+        row.get("index"): (
+            row.get("core_start", row.get("char_start")),
+            row.get("core_end", row.get("char_end")),
+        )
+        for row in prior_windows
+        if isinstance(row, Mapping)
+    }
+    indexes: set[int] = set()
+    spans: list[tuple[int, int]] = []
+    pages: set[int] = set()
+    for hint in focus.hints:
+        for match in _WINDOW_HINT_RE.finditer(hint):
+            index = int(match.group(1))
+            span = prior_by_index.get(index)
+            if span and isinstance(span[0], int) and isinstance(span[1], int):
+                spans.append((span[0], span[1]))
+            else:
+                indexes.add(index)
+        for match in _PAGE_HINT_RE.finditer(hint):
+            start = int(match.group(1))
+            end = int(match.group(2) or start)
+            pages.update(range(start, end + 1))
+    if not indexes and not spans and not pages:
+        return []
+    return [
+        window
+        for window in windows
+        if window.index in indexes
+        or (pages and pages.intersection(window.pages or window.core_pages))
+        or any(window.core_start < end and window.core_end > start for start, end in spans)
+    ]
 
 
 def _render_outline_lines(nodes: Sequence[OutlineNode], limit: int = 200) -> list[str]:
