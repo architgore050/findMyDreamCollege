@@ -495,8 +495,8 @@ def _hinted_planner(candidates: list[EntityCandidate], domains: _DomainHints) ->
     )
 
 
-def test_plan_stage_seeds_er_with_the_institution_domain_hint() -> None:
-    """The Phase B bridge hands the host hint to ER; ER still validates it."""
+def test_plan_stage_links_the_unique_institution_domain_hint() -> None:
+    """The Phase B bridge treats a unique host mapping as reference identity."""
     candidate = EntityCandidate(entity_id=7, canonical_name=ENTITY_NAME)
     domains = _DomainHints({"example.ac.in": 7})
     documents = MemoryDocuments()
@@ -521,7 +521,8 @@ def test_plan_stage_seeds_er_with_the_institution_domain_hint() -> None:
     assert summary.counts["plan.phase_b.resolved_entity"] == 1
     assert summary.counts["plan.entity_hint.institution_domains"] == 1
     assert summary.counts["plan.entity_hint.institution_domains.accepted"] == 1
-    assert domains.calls == ["example.ac.in"]
+    # Read once by the pre-conversion entity gate and once by the plan itself.
+    assert set(domains.calls) == {"example.ac.in"}
 
 
 def test_plan_stage_explicit_entity_wins_over_the_domain_hint() -> None:
@@ -554,9 +555,13 @@ def test_plan_stage_explicit_entity_wins_over_the_domain_hint() -> None:
     assert domains.calls == []
 
 
-def test_plan_stage_records_entity_ambiguity_as_blocked_family() -> None:
-    """Two identical institutions: family resolves, entity does not, and the
-    run names the stall instead of showing resolved_family as progress."""
+def test_plan_stage_skips_conversion_when_the_entity_is_ambiguous() -> None:
+    """Two identical institutions: no conversion is bought to learn nothing.
+
+    The born-digital text already names an institution that ER cannot pin to
+    one candidate; more converted pages cannot decide it. The document keeps
+    its deferred plan and the attempt goes to the bounded retry ledger.
+    """
     twin = "Demo University of Health Sciences"
     planner = _planner(
         [
@@ -566,7 +571,7 @@ def test_plan_stage_records_entity_ambiguity_as_blocked_family() -> None:
     )
     documents = MemoryDocuments()
     row = _defer_document(documents, "https://example.ac.in/uploads/fee-order.pdf")
-    stage, _ = _stage(
+    stage, acquired = _stage(
         planner,
         documents,
         _Snapshots(
@@ -578,16 +583,18 @@ def test_plan_stage_records_entity_ambiguity_as_blocked_family() -> None:
     summary = RunSummary(run_id="ambiguous", stage="extract", started_at=utcnow())
     stage.run(summary=summary)
 
+    assert acquired == []
     stored = documents.get(row.id)
     assert stored is not None
-    assert stored.extraction_family == "fee_structure"
     assert stored.entity_id is None
-    assert stored.plan_state == "needs_review"
-    assert stored.plan_reason == "entity_ambiguous"
-    assert summary.counts["plan.phase_b.resolved_family"] == 1
-    assert summary.counts.get("plan.phase_b.resolved_entity", 0) == 0
-    assert summary.counts["plan.phase_b.family_without_entity"] == 1
-    assert summary.counts["plan.phase_b.blocked.entity_ambiguous"] == 1
+    assert stored.plan_state == "planned"
+    assert stored.plan_reason == DEFER_CODE
+    assert documents.get_retry(row.id, stage="plan") is not None
+    assert summary.counts["plan.phase_b.skipped_unresolved_entity.entity_ambiguous"] == 1
+    entry = summary.metadata["phase_b"]["skipped"][0]
+    assert entry["document_id"] == row.id
+    assert entry["reason"] == "entity_ambiguous"
+    assert entry["signals"]["entity_before_text"] == "unresolved"
 
 
 def test_phase_b_buys_the_sample_through_the_full_tier_dispatch(tmp_path) -> None:
@@ -940,13 +947,9 @@ def test_t0_mlt_text_makes_a_conversion_plausible() -> None:
     assert summary.counts["plan.phase_b.plausible"] == 1
 
 
-def test_ambiguous_entity_still_converts_when_the_family_is_plausible() -> None:
-    planner = _planner(
-        [
-            EntityCandidate(entity_id=1, canonical_name=ENTITY_NAME, state="Delhi"),
-            EntityCandidate(entity_id=2, canonical_name=ENTITY_NAME, state="Delhi"),
-        ]
-    )
+def test_unresolved_entity_on_free_text_is_not_converted() -> None:
+    """Mentions exist but no candidate can match: more pages cannot help."""
+    planner = _planner([])  # no candidate universe: nothing can link
     documents = MemoryDocuments()
     row = _defer_document(documents, "https://example.ac.in/uploads/fee-order-2031.pdf")
     sha = "3" * 64
@@ -954,16 +957,43 @@ def test_ambiguous_entity_still_converts_when_the_family_is_plausible() -> None:
         [_Snapshot(id=1, document_id=row.id, sha256=sha, content_type="text/plain")]
     )
     stage, acquired = _gated_stage(planner, documents, snapshots, _Store({sha: FEE_TEXT.encode()}))
-    summary = RunSummary(run_id="ambiguous-entity", stage="extract", started_at=utcnow())
+    summary = RunSummary(run_id="unresolved-entity", stage="extract", started_at=utcnow())
+
+    stage.run(summary=summary)
+
+    assert acquired == []
+    assert summary.counts["plan.phase_b.skipped_unresolved_entity.entity_unresolved"] == 1
+    entry = summary.metadata["phase_b"]["skipped"][0]
+    assert entry["reason"] == "entity_unresolved"
+
+
+def test_linked_document_is_still_converted() -> None:
+    """An explicit entity is authoritative: the entity gate never blocks it."""
+    planner = _planner([EntityCandidate(entity_id=7, canonical_name=ENTITY_NAME)])
+    documents = MemoryDocuments()
+    row = documents.upsert(
+        DocumentUpsert(
+            url="https://example.ac.in/uploads/fee-order-2032.pdf",
+            domain="example.ac.in",
+            entity_id=7,
+            plan_state="planned",
+            plan_reason=DEFER_CODE,
+        )
+    )
+    sha = "2" * 64
+    snapshots = _Snapshots(
+        [_Snapshot(id=1, document_id=row.id, sha256=sha, content_type="text/plain")]
+    )
+    stage, acquired = _gated_stage(planner, documents, snapshots, _Store({sha: FEE_TEXT.encode()}))
+    summary = RunSummary(run_id="linked", stage="extract", started_at=utcnow())
 
     stage.run(summary=summary)
 
     assert acquired == [sha]
     stored = documents.get(row.id)
-    assert stored.plan_state == "needs_review"
-    assert stored.plan_reason == "entity_ambiguous"
-    assert stored.extraction_family == "fee_structure"
-    assert summary.counts["plan.phase_b.resolved_family"] == 1
+    assert stored.entity_id == 7
+    assert stored.plan_state == "linked"
+    assert summary.counts["plan.phase_b.pages_extractable"] == 2
 
 
 # --- W5 family coverage: the abstained corpus through both phases -------------
