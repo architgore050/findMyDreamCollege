@@ -50,6 +50,7 @@ PLANNER_REASON_CODES = frozenset(
         "entity_unresolved",
         "entity_ambiguous",
         "not_mlt_relevant",
+        "mlt_relevance_ambiguous",
         "no_mlt_programme",
         "not_applicable",
         # Written when the bounded Phase B gate parks a deferral no cheap

@@ -38,7 +38,7 @@ from fmd.extract.pipeline import (
     target_for_document,
 )
 from fmd.extract.prompts import load_prompt, user_message
-from fmd.extract.schemas import PlacementReport
+from fmd.extract.schemas import PlacementReport, schema_for
 from fmd.llm import ModelRouter, prompt_hash
 from fmd.llm.providers import ProviderError
 from fmd.orchestrate.extract import Extractor, ForcedExtractPipeline
@@ -1656,12 +1656,13 @@ def _admission_pipeline(
     *,
     admission: Any = None,
     human_reviewed: Any = None,
+    family: str = "placement_report",
 ):
     store = SnapshotStore(tmp_path)
     digest = store.put(text.encode("utf-8"))
     extractions = FakeExtractions()
     claims = FakeClaims()
-    payload = {name: _field(None) for name in PlacementReport.model_fields}
+    payload = {name: _field(None) for name in schema_for(family).model_fields}
     router = StubRouter(registry.models, payload)
     pipeline = ExtractPipeline(
         router,
@@ -1675,8 +1676,8 @@ def _admission_pipeline(
     return pipeline, router, extractions, claims
 
 
-def _admission_target() -> ExtractTarget:
-    return ExtractTarget(snapshot_id=1, entity_id=42, family="placement_report")
+def _admission_target(family: str = "placement_report") -> ExtractTarget:
+    return ExtractTarget(snapshot_id=1, entity_id=42, family=family)
 
 
 def test_admission_policy_reads_the_registry_config(registry) -> None:
@@ -1694,7 +1695,9 @@ def test_extract_refuses_irrelevant_acquired_text_before_any_model_call(
 ) -> None:
     pipeline, router, extractions, claims = _admission_pipeline(tmp_path, registry, IRRELEVANT_TEXT)
 
-    result = pipeline.run(_admission_target())
+    # A programme-scoped family keeps the strict gate: botany text names no MLT
+    # programme and comes from no known institution.
+    result = pipeline.run(_admission_target(family="curriculum"))
 
     assert result.skipped is True
     assert result.refused == "not_mlt_relevant"
@@ -1706,12 +1709,12 @@ def test_extract_refuses_irrelevant_acquired_text_before_any_model_call(
 
 def test_extract_refuses_a_subject_only_document(tmp_path: Path, registry) -> None:
     """Botany text full of shared subjects is not MLT evidence (invariant: subject
-    vocabulary is recorded, never decisive)."""
+    vocabulary is recorded, never decisive without an institution-level context)."""
     pipeline, router, extractions, _claims = _admission_pipeline(
         tmp_path, registry, SUBJECT_ONLY_TEXT
     )
 
-    result = pipeline.run(_admission_target())
+    result = pipeline.run(_admission_target(family="curriculum"))
 
     assert result.refused == "not_mlt_relevant"
     assert result.refusal is not None
@@ -1719,6 +1722,49 @@ def test_extract_refuses_a_subject_only_document(tmp_path: Path, registry) -> No
     assert result.refusal["relevance_subject_hits"] >= 1
     assert router.calls == []
     assert extractions.rows == []
+
+
+def test_extract_admits_subject_only_text_for_an_institution_level_family(
+    tmp_path: Path, registry
+) -> None:
+    """A placement report never prints "MLT": its subject terms are sufficient."""
+    pipeline, router, extractions, _claims = _admission_pipeline(
+        tmp_path, registry, SUBJECT_ONLY_TEXT
+    )
+
+    result = pipeline.run(_admission_target(family="placement_report"))
+
+    assert result.refused is None
+    assert result.extraction_id is not None
+    assert len(router.calls) == 1
+    assert len(extractions.rows) == 1
+
+
+def test_extract_admits_a_health_institution_document_without_mlt_terms(
+    tmp_path: Path, registry
+) -> None:
+    """The institution graph is evidence: a health institution's NAAC result is
+    admitted even though it prints neither MLT nor a subject term."""
+    admission = AdmissionPolicy(
+        relevance=RelevanceRules(enabled=True),
+        programme_evidence=lambda _entity_id: ProgrammeEvidence(
+            institution_name="Rajasthan University of Health Sciences"
+        ),
+    )
+    pipeline, router, extractions, _claims = _admission_pipeline(
+        tmp_path,
+        registry,
+        "National Assessment and Accreditation Council\nGrade A++ CGPA 3.51\n",
+        admission=admission,
+        family="accreditation",
+    )
+
+    result = pipeline.run(_admission_target(family="accreditation"))
+
+    assert result.refused is None
+    assert result.extraction_id is not None
+    assert len(router.calls) == 1
+    assert len(extractions.rows) == 1
 
 
 def test_extract_admits_mlt_text_and_calls_the_model(tmp_path: Path, registry) -> None:

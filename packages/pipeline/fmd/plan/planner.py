@@ -31,6 +31,7 @@ from fmd.er.types import Alias, EntityCandidate, Mention, Resolution
 from fmd.extract.schemas import FAMILIES
 from fmd.plan.duplicates import duplicate_reason
 from fmd.plan.gates import (
+    MLT_RELEVANCE_AMBIGUOUS,
     NavigationThresholds,
     ProgrammeEvidence,
     ProgrammeEvidenceRules,
@@ -87,6 +88,7 @@ ABSTAIN_CODES = (
     "entity_unresolved",
     "entity_ambiguous",
     "not_mlt_relevant",
+    "mlt_relevance_ambiguous",
     "no_mlt_programme",
 )
 
@@ -438,19 +440,39 @@ class DocumentPlanner:
         # Whether the document itself passed the MLT-relevance gate. Only such a
         # document may treat a fresh institution's missing programme evidence
         # as "not known yet" instead of "no".
+        # Institution evidence is read before the relevance gate: a document
+        # from a known health-sciences institution may be admitted on that
+        # evidence even when it never prints an MLT programme token.
+        institution_hint = (
+            None if entity_id_hint is not None else self._institution_entity(document)
+        )
+        institution_id = entity_id_hint if entity_id_hint is not None else institution_hint
         mlt_relevant = False
         if relevance_sample and family is not None and self.thresholds.relevance.enabled:
             # Optional MLT-relevance gate: a real document that is not about an
-            # MLT programme abstains here, before any model call is spent.
-            relevance = relevance_verdict(relevance_sample, self.thresholds.relevance)
+            # MLT programme is parked for review here, before any model call is
+            # spent. Programme vocabulary is decisive; subject vocabulary is
+            # sufficient only for institution-scoped families or health-science
+            # institutions (the verdict records which class admitted it).
+            relevance = relevance_verdict(
+                relevance_sample,
+                self.thresholds.relevance,
+                family=family,
+                institution_name=self._institution_name(institution_id),
+            )
             signals.update(relevance.signals)
             if not relevance.relevant:
+                # Ambiguous (no decisive signal and no institution-scoped
+                # family) is a question for a human, not a terminal answer:
+                # park it. An institution-scoped family that matched no subject
+                # at all stays a plain, countable abstention.
+                ambiguous = relevance.ambiguous
                 return DocumentPlan(
                     family=family,
                     family_source=family_source,
                     confidence=0.0,
-                    abstain_reason="not_mlt_relevant",
-                    state="abstained",
+                    abstain_reason=MLT_RELEVANCE_AMBIGUOUS if ambiguous else "not_mlt_relevant",
+                    state="needs_review" if ambiguous else "abstained",
                     role=resolved_role,
                     signals=signals,
                 )
@@ -462,7 +484,6 @@ class DocumentPlanner:
         entity_id: int | None = None
         entity_score = 0.0
         entity_reason: str | None = None
-        institution_hint: int | None = None
 
         if entity_id_hint is not None:
             # An explicit entity (discovery/inventory reference or a stored
@@ -471,7 +492,6 @@ class DocumentPlanner:
             entity_score = 1.0
             signals["entity_source"] = "reference"
         else:
-            institution_hint = self._institution_entity(document)
             entity_id, entity_score, candidate_plans, entity_reason = self._resolve_entity(
                 document,
                 text_sample=mention_sample if resolved_phase == "b" else None,
@@ -961,6 +981,26 @@ class DocumentPlanner:
         if not host:
             return None
         return self.institution_domains.entity_for_host(str(host))
+
+    def _institution_name(self, entity_id: int | None) -> str | None:
+        """The institution's canonical name for entity/domain evidence, or ``None``.
+
+        Programme evidence already carries the entity's name in DB-backed runs;
+        the entity repository is read when only it is wired. An unknown entity
+        stays unknown - the URL never invents an institution name.
+        """
+        if entity_id is None:
+            return None
+        key = int(entity_id)
+        if self.programme_evidence is not None:
+            evidence = self.programme_evidence(key)
+            if evidence is not None and evidence.institution_name:
+                return evidence.institution_name
+        if self.entities is not None:
+            entity = self.entities.get(key)
+            if entity is not None:
+                return getattr(entity, "canonical_name", None)
+        return None
 
     def _mention_context(
         self, document: Any, entity_id: int | None

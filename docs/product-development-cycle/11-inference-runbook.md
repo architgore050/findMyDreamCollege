@@ -2550,8 +2550,16 @@ A refused single-signal winner is `ambiguous_family` with
 short label lines, almost no prose, almost no data rows) is persisted as role
 `navigation` / `not_applicable` even when a URL or anchor hint named a family.
 When `phase_b.relevance.enabled` is set, a detected family whose text names no
-MLT/medical-laboratory vocabulary abstains with `not_mlt_relevant` instead of
-spending model calls. Both gates are configured in `plan.yaml` and pinned by
+MLT/medical-laboratory vocabulary is refused or parked: MLT programme
+vocabulary is decisive; subject vocabulary (pathology, microbiology,
+paramedical) is sufficient only for institution-scoped families (NAAC/UGC
+results, admission notifications, fee/placement reports) or documents from a
+health-sciences institution (entity/domain evidence), and the plan records the
+admitting class (`relevance_signal_class` = programme/subject/institution).
+An MLT-adjacent text with no decisive signal is parked `needs_review` with
+`mlt_relevance_ambiguous`; a text with nothing at all abstains with
+`not_mlt_relevant` (both stable planner reasons, so `--force` may re-decide
+them). Both gates are configured in `plan.yaml` and pinned by
 `tests/test_plan_gates.py`.
 
 ### The intended classification (pinned by `tests/test_plan_family_coverage.py`)

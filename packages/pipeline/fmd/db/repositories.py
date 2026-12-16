@@ -474,7 +474,7 @@ _PLANNER_SHAPED_REASON_SQL = (
     "OR plan_reason IN ('family_undetected', 'family_undetected_text', "
     "'family_undetected_no_text', 'ambiguous_family', "
     "'entity_undetected', 'entity_unresolved', 'entity_ambiguous', "
-    "'not_mlt_relevant', 'no_plausible_family') "
+    "'not_mlt_relevant', 'mlt_relevance_ambiguous', 'no_plausible_family') "
     "OR plan_reason LIKE 'unsupported_family:%%' "
     "OR plan_reason LIKE 'duplicate_of:%%'"
 )

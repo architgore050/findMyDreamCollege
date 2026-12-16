@@ -586,7 +586,7 @@ class ExtractPipeline:
                 document_id,
             )
             return None
-        return self.admission.verdict(doc.text, entity_id=target.entity_id)
+        return self.admission.verdict(doc.text, entity_id=target.entity_id, family=target.family)
 
     # ------------------------------------------------------------------ chunked path
 
