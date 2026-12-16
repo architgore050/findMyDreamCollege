@@ -157,9 +157,13 @@ guards that keep an irrelevant document from spending extraction calls: a menu
 page read as text is persisted as role `navigation` / `not_applicable` even when
 a URL/anchor hint named a family; a family is declared from text only with at
 least two distinct matched tokens (`ambiguous_family` otherwise); and, when
-`phase_b.relevance.enabled` is set in `plan.yaml`, a document with no
-MLT/medical-laboratory vocabulary abstains with `not_mlt_relevant` (a stable
-planner reason, so `--force` may re-decide it).
+`phase_b.relevance.enabled` is set in `plan.yaml`, MLT programme vocabulary is
+required except for institution-scoped families or health-sciences institutions,
+where subject/institution evidence is sufficient (`relevance_signal_class`).
+An MLT-adjacent document with no decisive signal is parked `needs_review` with
+`mlt_relevance_ambiguous`; a text with nothing at all abstains with
+`not_mlt_relevant` (both stable planner reasons, so `--force` may re-decide
+them).
 
 **Layer 2 — operator (live, with a populated corpus; not wired into
 `scripts/acceptance.sh` — that script is another workstream's, so this is the

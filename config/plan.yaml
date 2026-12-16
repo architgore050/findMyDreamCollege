@@ -72,15 +72,18 @@ phase_b:
     max_prose_ratio: 0.15
     max_data_ratio: 0.30
   # Optional MLT-relevance gate before extraction: when enabled, a detected
-  # family with no MLT programme signal abstains with `not_mlt_relevant`
-  # instead of spending model calls on an unrelated document. Programme tokens
-  # are decisive (min_hits counts them); subject tokens are recorded as a
-  # secondary signal but never make a document relevant on their own, because
-  # every science syllabus teaches microbiology, pathology or biochemistry and
-  # a nursing/pharmacy/physiotherapy notice is "paramedical" without being MLT.
-  # The gate reads the whole supplied text (no prefix window): a real
-  # placement/curriculum document often names the programme only deep in the
-  # body. Its first hit's char offset is recorded in the plan signals.
+  # family with no MLT signal is parked `needs_review` with
+  # `mlt_relevance_ambiguous` instead of spending model calls on an unrelated
+  # document (a document from a non-health institution whose family is
+  # programme-scoped is the ambiguous case: neither a terminal abstain nor an
+  # extraction). Programme tokens are decisive (min_hits counts them); subject
+  # tokens are a secondary signal, sufficient only in an institution-level
+  # context (below), because every science syllabus teaches microbiology,
+  # pathology or biochemistry and a nursing/pharmacy/physiotherapy notice is
+  # "paramedical" without being MLT. The gate reads the whole supplied text (no
+  # prefix window): a real placement/curriculum document often names the
+  # programme only deep in the body. Its first hit's char offset is recorded in
+  # the plan signals.
   relevance:
     enabled: true
     min_hits: 1
@@ -135,6 +138,43 @@ phase_b:
       - "हीमेटोलॉजी"
       - "बायोकेमिस्ट्री"
       - "ब्लड बैंक"
+    # Institution-level families: their documents describe the institution as a
+    # whole (NAAC/UGC results, admission notifications, fee schedules,
+    # placement reports) and legitimately never print "MLT". A subject hit is
+    # sufficient for them. Programme-scoped families (curriculum, seat_matrix)
+    # are deliberately absent: MLT specificity matters there. Mirrors
+    # fmd.plan.gates.DEFAULT_INSTITUTION_LEVEL_FAMILIES.
+    institution_families:
+      - "accreditation"
+      - "fee_structure"
+      - "placement_report"
+      - "exam_notification"
+    # Institution-name vocabulary marking a health-sciences institution,
+    # matched against the entity graph's canonical name (domain/reference
+    # evidence), never against the document text. A document from one is
+    # admitted even with no MLT programme token. Mirrors
+    # fmd.plan.gates.DEFAULT_HEALTH_INSTITUTION_TOKENS.
+    institution_tokens:
+      - "medical"
+      - "health"
+      - "hospital"
+      - "nursing"
+      - "pharmacy"
+      - "physiotherapy"
+      - "paramedical"
+      - "allied health"
+      - "dental"
+      - "ayurved"
+      - "homeopath"
+      - "homoeopath"
+      - "unani"
+      - "siddha"
+      - "चिकित्सा"
+      - "स्वास्थ्य"
+      - "अस्पताल"
+      - "नर्सिंग"
+      - "फार्मेसी"
+      - "पैरामेडिकल"
   # Institution-level programme gate: a document from an institution with no
   # MLT programme evidence (no MLT name or programme row, no live seat-matrix
   # claim, and no MLT programme printed in the document itself) is not planned

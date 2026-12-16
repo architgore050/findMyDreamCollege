@@ -33,8 +33,11 @@ from fmd.plan import (
     relevance_verdict,
 )
 from fmd.plan.gates import (
+    DEFAULT_HEALTH_INSTITUTION_TOKENS,
+    DEFAULT_INSTITUTION_LEVEL_FAMILIES,
     DEFAULT_MLT_RELEVANCE_PROGRAMME_TOKENS,
     DEFAULT_MLT_RELEVANCE_SUBJECT_TOKENS,
+    MLT_RELEVANCE_AMBIGUOUS,
     NavigationThresholds,
     ProgrammeEvidence,
     RelevanceRules,
@@ -365,8 +368,12 @@ def test_two_distinct_tokens_declare_the_family() -> None:
 # --------------------------------------------------------------- MLT relevance
 
 
-def _relevance_planner(*, enabled: bool) -> DocumentPlanner:
-    planner = _planner()
+def _relevance_planner(*, enabled: bool, programme_evidence=None) -> DocumentPlanner:
+    planner = DocumentPlanner(
+        candidates_provider=lambda: [],
+        er_config=_config(),
+        programme_evidence=programme_evidence,
+    )
     planner.thresholds = replace(
         planner.thresholds,
         relevance=RelevanceRules(enabled=enabled),
@@ -379,6 +386,8 @@ def test_relevance_verdict_matches_programme_vocabulary() -> None:
 
     assert verdict.relevant is True
     assert "medical laboratory" in verdict.hits
+    assert verdict.signal_class == "programme"
+    assert verdict.ambiguous is False
 
 
 def test_relevance_vocabulary_is_configurable() -> None:
@@ -463,6 +472,8 @@ def test_botany_phd_syllabus_is_not_relevant() -> None:
     assert verdict.hits == ()
     assert "microbiology" in verdict.subject_hits
     assert "biochemistry" in verdict.subject_hits
+    # Ambiguous, not irrelevant: review may decide, extraction may not.
+    assert verdict.ambiguous is True
 
 
 def test_generic_microbiology_document_is_not_relevant() -> None:
@@ -471,9 +482,10 @@ def test_generic_microbiology_document_is_not_relevant() -> None:
     assert verdict.relevant is False
     assert verdict.hits == ()
     assert "microbiology" in verdict.subject_hits
+    assert verdict.ambiguous is True
 
 
-def test_subject_only_document_abstains_and_records_the_subject_signal() -> None:
+def test_subject_only_document_is_parked_for_review_and_records_the_subject_signal() -> None:
     plan = _relevance_planner(enabled=True).plan(
         _document(),
         family_hint="curriculum",
@@ -482,10 +494,104 @@ def test_subject_only_document_abstains_and_records_the_subject_signal() -> None
         phase="b",
     )
 
-    assert plan.state == "abstained"
-    assert plan.abstain_reason == "not_mlt_relevant"
+    # Not a terminal abstain: an MLT-adjacent subject without a programme token,
+    # institution-level family or health institution is a question for review.
+    assert plan.state == "needs_review"
+    assert plan.abstain_reason == MLT_RELEVANCE_AMBIGUOUS
     assert plan.signals["relevance_hits"] == 0
     assert plan.signals["relevance_subject_hits"] >= 1
+    assert plan.signals["relevance_ambiguous"] == 1
+
+
+def test_institution_level_family_admits_a_subject_only_document() -> None:
+    """A NAAC/UGC result never prints "MLT"; a subject term is enough there."""
+    verdict = relevance_verdict(BOTANY_PHD_SYLLABUS, family="accreditation")
+
+    assert verdict.relevant is True
+    assert verdict.signal_class == "subject"
+    assert verdict.hits == ()
+    assert "microbiology" in verdict.subject_hits
+
+
+def test_programme_family_keeps_the_strict_programme_token_gate() -> None:
+    """Curriculum/seat-matrix documents still need an MLT programme token."""
+    for family in ("curriculum", "seat_matrix"):
+        verdict = relevance_verdict(BOTANY_PHD_SYLLABUS, family=family)
+        assert verdict.relevant is False, family
+        assert verdict.signal_class is None, family
+        assert verdict.ambiguous is True, family
+
+
+#: A NAAC result/grade sheet: institution-level, no MLT and no subject terms.
+NAAC_RESULT_TEXT = """\
+National Assessment and Accreditation Council
+Certificate of Accreditation
+Grade A++ CGPA 3.51
+Peer Team Report
+"""
+
+
+def test_naac_result_of_a_health_institution_is_admitted() -> None:
+    verdict = relevance_verdict(
+        NAAC_RESULT_TEXT, institution_name="Rajasthan University of Health Sciences"
+    )
+
+    assert verdict.relevant is True
+    assert verdict.signal_class == "institution"
+    assert verdict.hits == ()
+    assert "health" in verdict.institution_hits
+
+
+#: RUHS Ordinance 80: paramedical/allied-health vocabulary, no MLT token.
+RUHS_ORDINANCE = """\
+RUHS Ordinance 80
+Regulations for the Paramedical and Allied Health courses
+Consent of affiliation for paramedical institutions
+"""
+
+
+def test_ruhs_ordinance_with_paramedical_is_admitted() -> None:
+    verdict = relevance_verdict(
+        RUHS_ORDINANCE,
+        family="curriculum",
+        institution_name="Rajasthan University of Health Sciences",
+    )
+
+    assert verdict.relevant is True
+    assert verdict.signal_class == "subject"
+    assert verdict.hits == ()
+    assert "paramedical" in verdict.subject_hits
+
+
+def test_naac_result_from_a_health_institution_is_planned() -> None:
+    planner = _relevance_planner(
+        enabled=True,
+        programme_evidence=lambda _entity_id: ProgrammeEvidence(
+            institution_name="Rajasthan University of Health Sciences"
+        ),
+    )
+
+    plan = planner.plan(
+        _document(),
+        family_hint="accreditation",
+        entity_id_hint=1,
+        text_sample=NAAC_RESULT_TEXT,
+        phase="b",
+    )
+
+    assert plan.state == "linked"
+    assert plan.abstain_reason is None
+    assert plan.signals["relevance_signal_class"] == "institution"
+    assert plan.signals["relevance_institution_terms"] == ["health"]
+
+
+def test_mlt_document_is_unchanged_by_the_institution_exception() -> None:
+    verdict = relevance_verdict(MLT_SYLLABUS, family="accreditation")
+
+    assert verdict.relevant is True
+    assert verdict.signal_class == "programme"
+    assert verdict.ambiguous is False
+    assert "medical laboratory" in verdict.hits
 
 
 def test_unrelated_document_abstains_with_a_recorded_reason() -> None:
@@ -745,5 +851,7 @@ def test_committed_plan_config_lists_the_default_vocabulary(config_dir: Path) ->
 
     assert tuple(relevance["programme_tokens"]) == DEFAULT_MLT_RELEVANCE_PROGRAMME_TOKENS
     assert tuple(relevance["subject_tokens"]) == DEFAULT_MLT_RELEVANCE_SUBJECT_TOKENS
+    assert tuple(relevance["institution_families"]) == DEFAULT_INSTITUTION_LEVEL_FAMILIES
+    assert tuple(relevance["institution_tokens"]) == DEFAULT_HEALTH_INSTITUTION_TOKENS
     # No prefix window: the gate reads the whole supplied text.
     assert "sample_chars" not in relevance

@@ -14,11 +14,16 @@ Three questions are answered here, none of which the family rules may answer:
     syllabus or a board-of-studies member list is a real document, but it is
     not evidence about an MLT programme: extracting it spends model calls to
     produce UNKNOWNs. Programme vocabulary is decisive; subject vocabulary
-    (microbiology, pathology, biochemistry) is recorded but never sufficient,
-    because every science syllabus teaches those subjects. The gate is optional
-    (``config/plan.yaml``); when it is enabled and no programme signal is
-    present the planner abstains with a recorded reason instead of deferring to
-    extraction.
+    (microbiology, pathology, biochemistry) is recorded but never sufficient
+    on its own, because every science syllabus teaches those subjects. Two
+    institution-level contexts make a subject signal sufficient, because such
+    documents legitimately never print "MLT": a document whose family is
+    institution-scoped (accreditation, fee, placement, exam notification) and a
+    document from a known health-sciences institution (entity/domain evidence).
+    The verdict records which class admitted it (``programme`` / ``subject`` /
+    ``institution``). The gate is optional (``config/plan.yaml``); when it is
+    enabled and nothing is present the planner parks the document for review
+    with a recorded reason instead of abstaining terminally.
 
 ``programme``
     Does the institution actually run an MLT programme? A document from an
@@ -182,9 +187,9 @@ DEFAULT_MLT_RELEVANCE_PROGRAMME_TOKENS: tuple[str, ...] = (
 
 #: Subject vocabulary for the relevance gate: MLT-adjacent disciplines and
 #: faculty names that every health-science programme uses. They are recorded as
-#: a secondary signal, never decisive: a botany or biochemistry syllabus with
-#: "microbiology" on it is not an MLT programme document, and a nursing/
-#: pharmacy/physiotherapy notice is "paramedical" without naming MLT.
+#: a secondary signal, never decisive on their own: a botany or biochemistry
+#: syllabus with "microbiology" on it is not an MLT programme document, and a
+#: nursing/pharmacy/physiotherapy notice is "paramedical" without naming MLT.
 DEFAULT_MLT_RELEVANCE_SUBJECT_TOKENS: tuple[str, ...] = (
     "paramedical",
     "allied health",
@@ -203,6 +208,50 @@ DEFAULT_MLT_RELEVANCE_SUBJECT_TOKENS: tuple[str, ...] = (
     "हीमेटोलॉजी",
     "बायोकेमिस्ट्री",
     "ब्लड बैंक",
+)
+
+#: Families that describe the institution as a whole (NAAC/UGC results,
+#: admission notifications, fee schedules, placement reports). Their documents
+#: legitimately never print "MLT": a NAAC grade sheet lists programme names it
+#: was accredited for, a placement report prints placed counts. Applying a
+#: document-level MLT-token gate to them refuses the very evidence the family
+#: exists to extract, so a subject signal is sufficient there. Programme-scoped
+#: families (curriculum, seat matrix, ...) are deliberately absent: MLT
+#: specificity matters exactly there.
+DEFAULT_INSTITUTION_LEVEL_FAMILIES: tuple[str, ...] = (
+    "accreditation",
+    "fee_structure",
+    "placement_report",
+    "exam_notification",
+)
+
+#: Institution-name vocabulary marking a health-sciences institution (a medical
+#: university, a nursing or paramedical college, a hospital). Matched against
+#: the institution's canonical name from the entity graph (domain or reference
+#: evidence), not against the document text: the claim is "this document comes
+#: from an institution where MLT can exist", never "the text mentions medicine".
+DEFAULT_HEALTH_INSTITUTION_TOKENS: tuple[str, ...] = (
+    "medical",
+    "health",
+    "hospital",
+    "nursing",
+    "pharmacy",
+    "physiotherapy",
+    "paramedical",
+    "allied health",
+    "dental",
+    "ayurved",
+    "homeopath",
+    "homoeopath",
+    "unani",
+    "siddha",
+    # Devanagari (Hindi) forms of the same institution vocabulary.
+    "चिकित्सा",
+    "स्वास्थ्य",
+    "अस्पताल",
+    "नर्सिंग",
+    "फार्मेसी",
+    "पैरामेडिकल",
 )
 
 
@@ -231,9 +280,15 @@ class RelevanceRules:
     enabled: bool = False
     #: Decisive vocabulary: a document must name at least ``min_hits`` of these.
     programme_tokens: tuple[str, ...] = DEFAULT_MLT_RELEVANCE_PROGRAMME_TOKENS
-    #: Secondary vocabulary, recorded but never sufficient on its own.
+    #: Secondary vocabulary, sufficient only in an institution-level context.
     subject_tokens: tuple[str, ...] = DEFAULT_MLT_RELEVANCE_SUBJECT_TOKENS
     min_hits: int = 1
+    #: Families whose documents describe the institution as a whole; a subject
+    #: signal is sufficient for them, never for programme-scoped families.
+    institution_families: tuple[str, ...] = DEFAULT_INSTITUTION_LEVEL_FAMILIES
+    #: Name vocabulary marking a health-sciences institution. A document from
+    #: one is admitted on institution evidence even with no programme token.
+    institution_tokens: tuple[str, ...] = DEFAULT_HEALTH_INSTITUTION_TOKENS
 
     @classmethod
     def from_mapping(cls, values: Mapping[str, Any] | None) -> RelevanceRules:
@@ -249,6 +304,12 @@ class RelevanceRules:
             ),
             subject_tokens=_token_tuple(values.get("subject_tokens"), defaults.subject_tokens),
             min_hits=defaults.min_hits if min_hits is None else int(min_hits),
+            institution_families=_token_tuple(
+                values.get("institution_families"), defaults.institution_families
+            ),
+            institution_tokens=_token_tuple(
+                values.get("institution_tokens"), defaults.institution_tokens
+            ),
         )
 
 
@@ -257,10 +318,15 @@ class RelevanceVerdict:
     """Whether a sample names an MLT programme, with the matching terms.
 
     ``hits`` are programme terms (the decisive class, counted against
-    ``min_hits``); ``subject_hits`` are discipline terms kept for the log.
-    ``first_hit_offset`` is the source-text offset of the earliest programme
-    hit, recorded so an acceptance (or a refusal) can be traced to a position
-    in the document rather than to an opaque boolean.
+    ``min_hits``); ``subject_hits`` are discipline terms and ``institution_hits``
+    are health-institution name terms, kept for the log. ``signal_class`` is the
+    class that actually admitted the document -- ``programme`` (the strict
+    gate), ``subject`` (a subject term in an institution-level context) or
+    ``institution`` (the document comes from a health-sciences institution) --
+    and is ``None`` when nothing admitted it. ``first_hit_offset`` is the
+    source-text offset of the earliest programme hit, recorded so an acceptance
+    (or a refusal) can be traced to a position in the document rather than to an
+    opaque boolean.
     """
 
     enabled: bool
@@ -268,6 +334,11 @@ class RelevanceVerdict:
     hits: tuple[str, ...]
     subject_hits: tuple[str, ...] = ()
     first_hit_offset: int | None = None
+    signal_class: str | None = None
+    institution_hits: tuple[str, ...] = ()
+    #: No decisive signal and not an institution-scoped family: a question for
+    #: review, not a terminal "irrelevant".
+    ambiguous: bool = False
 
     @property
     def signals(self) -> dict[str, Any]:
@@ -277,6 +348,10 @@ class RelevanceVerdict:
             "relevance_terms": list(self.hits[:5]),
             "relevance_subject_hits": len(self.subject_hits),
             "relevance_subject_terms": list(self.subject_hits[:5]),
+            "relevance_institution_hits": len(self.institution_hits),
+            "relevance_institution_terms": list(self.institution_hits[:5]),
+            "relevance_signal_class": self.signal_class,
+            "relevance_ambiguous": int(self.ambiguous),
             "relevance_first_hit_offset": self.first_hit_offset,
         }
 
@@ -297,25 +372,65 @@ def _matching_tokens(tokens: tuple[str, ...], haystack: str) -> tuple[tuple[str,
     return tuple(hits), first
 
 
-def relevance_verdict(text: str | None, rules: RelevanceRules | None = None) -> RelevanceVerdict:
+def relevance_verdict(
+    text: str | None,
+    rules: RelevanceRules | None = None,
+    *,
+    family: str | None = None,
+    institution_name: str | None = None,
+) -> RelevanceVerdict:
     """Decide whether a sample is about an MLT programme (left-boundary, case-folded).
 
-    Programme vocabulary is required; subject vocabulary is reported but never
-    makes a document relevant on its own. The whole supplied text is scanned --
-    no prefix window -- and the first programme hit's source offset is kept.
+    Programme vocabulary is decisive when present (``min_hits`` still applies).
+    When it is absent, a subject term is sufficient only in an institution-level
+    context: the document's family is institution-scoped
+    (``rules.institution_families``) or the document comes from a health-sciences
+    institution (``institution_name`` matches ``rules.institution_tokens``). A
+    health-sciences institution is itself sufficient (class ``institution``),
+    because such documents legitimately never print "MLT". Without any of those,
+    nothing admits the document: an institution-scoped family (which had every
+    chance to match a subject) is plainly irrelevant, everything else is
+    ``ambiguous`` -- a question for review, not a terminal answer.
+
+    The whole supplied text is scanned -- no prefix window -- and the first
+    programme hit's source offset is kept.
     """
     policy = rules or RelevanceRules()
     source = text or ""
     haystack = normalise(source)
     hits, first = _matching_tokens(policy.programme_tokens, haystack)
     subject_hits, _ = _matching_tokens(policy.subject_tokens, haystack)
+    institution_hits, _ = _matching_tokens(
+        policy.institution_tokens, normalise(institution_name or "")
+    )
+    institution_level = bool(family) and family in policy.institution_families
+    if hits:
+        # Programme vocabulary is present: the strict gate decides, and the
+        # institution-level exception never lowers ``min_hits``.
+        signal_class = "programme" if len(hits) >= policy.min_hits else None
+    elif subject_hits and (institution_level or institution_hits):
+        signal_class = "subject"
+    elif institution_hits:
+        signal_class = "institution"
+    else:
+        signal_class = None
     return RelevanceVerdict(
         enabled=policy.enabled,
-        relevant=len(hits) >= policy.min_hits,
+        relevant=signal_class is not None,
         hits=hits,
         subject_hits=subject_hits,
         first_hit_offset=None if first is None else source_offset(source, first),
+        signal_class=signal_class,
+        institution_hits=institution_hits,
+        ambiguous=signal_class is None and not institution_level,
     )
+
+
+#: Plan reason recorded when the relevance gate neither admitted the document
+#: nor may refuse it terminally: no programme token, no institution-scoped
+#: family and no health-sciences institution evidence. The planner parks the
+#: document for review with this reason (never a silent drop, never a model call).
+MLT_RELEVANCE_AMBIGUOUS = "mlt_relevance_ambiguous"
 
 
 #: MLT vocabulary narrow enough to identify a *programme* (not a topic): a
@@ -548,24 +663,37 @@ class AdmissionPolicy:
             programme_evidence=programme_evidence,
         )
 
-    def verdict(self, text: str | None, *, entity_id: int | None) -> AdmissionVerdict:
+    def verdict(
+        self, text: str | None, *, entity_id: int | None, family: str | None = None
+    ) -> AdmissionVerdict:
         """Relevance, then programme, on the full acquired text.
 
         Same order and same exceptions as the planner: programme vocabulary is
-        decisive for relevance (subject terms are recorded, never sufficient),
-        and a *fresh* institution with no programme evidence keeps the
-        programme gate advisory for an MLT-relevant document.
+        decisive for relevance, subject terms are sufficient only for an
+        institution-scoped family or a health-sciences institution (the
+        document's ``family`` and the entity graph's institution name are both
+        supplied), and a *fresh* institution with no programme evidence keeps
+        the programme gate advisory for an MLT-relevant document.
         """
         signals: dict[str, Any] = {}
+        institution = None
+        if entity_id is not None and self.programme_evidence is not None:
+            institution = self.programme_evidence(int(entity_id))
         mlt_relevant = False
         if text and self.relevance.enabled:
-            relevance = relevance_verdict(text, self.relevance)
+            relevance = relevance_verdict(
+                text,
+                self.relevance,
+                family=family,
+                institution_name=(
+                    institution.institution_name if institution is not None else None
+                ),
+            )
             signals.update(relevance.signals)
             if not relevance.relevant:
                 return AdmissionVerdict("not_mlt_relevant", signals)
             mlt_relevant = True
         if entity_id is not None and self.programme_evidence is not None:
-            institution = self.programme_evidence(int(entity_id))
             reason, gate_signals = programme_gate_verdict(
                 institution,
                 self.programme,
@@ -579,9 +707,12 @@ class AdmissionPolicy:
 
 
 __all__ = [
+    "DEFAULT_HEALTH_INSTITUTION_TOKENS",
+    "DEFAULT_INSTITUTION_LEVEL_FAMILIES",
     "DEFAULT_MLT_PROGRAMME_TOKENS",
     "DEFAULT_MLT_RELEVANCE_PROGRAMME_TOKENS",
     "DEFAULT_MLT_RELEVANCE_SUBJECT_TOKENS",
+    "MLT_RELEVANCE_AMBIGUOUS",
     "PROGRAMME_GATE_ADVISORY",
     "PROGRAMME_GATE_FRESH_REASON",
     "AdmissionPolicy",
