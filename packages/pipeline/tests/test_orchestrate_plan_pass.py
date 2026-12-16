@@ -76,13 +76,30 @@ class PassDocuments(MemoryDocuments):
         )
 
     def _retry_gated(self, document_id: int) -> bool:
-        """Mirror the SQL retry gate: not due yet or bounded budget spent."""
+        """Mirror the SQL retry gate: settled, not due yet, or budget spent."""
         from datetime import UTC, datetime
 
         record = self.retries.get(("document", document_id, "plan"))
         if record is None:
             return False
-        return record.next_retry_at > datetime.now(UTC) or record.attempts >= record.max_attempts
+        return (
+            record.terminal
+            or record.next_retry_at > datetime.now(UTC)
+            or record.attempts >= record.max_attempts
+        )
+
+    def count_plan_retry_terminal(self) -> int:
+        """Mirror of the SQL terminal-held count over the retry population."""
+        held = 0
+        for row in self.rows.values():
+            if row.plan_state not in ("abstained", "needs_review"):
+                continue
+            if not self._shaped(row.plan_reason) or row.id in self.human_reviews:
+                continue
+            record = self.retries.get(("document", row.id, "plan"))
+            if record is not None and record.terminal:
+                held += 1
+        return held
 
     def list_plan_candidates(
         self,
@@ -877,6 +894,7 @@ def test_awaiting_text_records_a_retry_row(tmp_path, registry) -> None:
     retry = documents.get_retry(document.id, stage="plan")
     assert retry is not None and retry.attempts == 1
     assert retry.last_reason == "defer_for_text"
+    assert retry.terminal is False  # a host condition keeps its backoff
     assert harness.documents.get(document.id).plan_state == "planned"
 
     # Second run: the backoff is honoured instead of re-reading the document.
@@ -889,8 +907,8 @@ def test_awaiting_text_records_a_retry_row(tmp_path, registry) -> None:
 # ------------------------------------------- terminal verdicts settle the ledger
 
 
-def test_terminal_refusal_settles_without_a_retry_row(tmp_path, registry) -> None:
-    """A content refusal is an answer: no backoff slot, and it is not re-planned."""
+def test_terminal_refusal_settles_the_ledger_and_is_not_re_decided(tmp_path, registry) -> None:
+    """A content refusal is an answer: terminal row, never re-planned."""
     harness = Harness(tmp_path, registry)
     document = _document(
         harness,
@@ -919,16 +937,21 @@ def test_terminal_refusal_settles_without_a_retry_row(tmp_path, registry) -> Non
     stored = harness.documents.get(document.id)
     assert stored.plan_state == "abstained"
     assert (stored.plan_reason or "").startswith("not_mlt_relevant")
-    # The verdict is recorded on the document; the ledger stays empty.
-    assert documents.get_retry(document.id, stage="plan") is None
+    # The verdict is recorded on the document AND kept in the ledger as
+    # terminal: deleting the row would re-arm it as "never retried".
+    retry = documents.get_retry(document.id, stage="plan")
+    assert retry is not None and retry.terminal is True
     assert summary.counts["plan.settled_terminal"] == 1
 
     again = _summary()
-    planner_pass.run(summary=again)
+    planner_pass.run(summary=again, retry_abstained=10)
     assert again.counts.get("plan.candidates", 0) == 0
+    # Held by the terminal row, not re-read: the retry bound is not consumed.
+    assert again.counts["plan.skipped_terminal"] == 1
+    assert again.counts.get("planned", 0) == 0
 
 
-def test_terminal_ambiguity_is_parked_without_a_retry_row(tmp_path, registry) -> None:
+def test_terminal_ambiguity_is_parked_with_a_terminal_row(tmp_path, registry) -> None:
     """ambiguous_family is a decision (needs_review), not a retryable attempt."""
     harness = Harness(tmp_path, registry)
     document = _document(harness, "https://college.ac.in/notice-2025")
@@ -948,12 +971,44 @@ def test_terminal_ambiguity_is_parked_without_a_retry_row(tmp_path, registry) ->
     stored = harness.documents.get(document.id)
     assert stored.plan_state == "needs_review"
     assert (stored.plan_reason or "").startswith("ambiguous_family")
-    assert documents.get_retry(document.id, stage="plan") is None
+    retry = documents.get_retry(document.id, stage="plan")
+    assert retry is not None and retry.terminal is True
     assert summary.counts["plan.settled_terminal"] == 1
 
     again = _summary()
-    planner_pass.run(summary=again)
+    planner_pass.run(summary=again, retry_abstained=10)
     assert again.counts.get("plan.candidates", 0) == 0
+    assert again.counts["plan.skipped_terminal"] == 1
+
+
+def test_force_re_decides_a_terminal_row(tmp_path, registry) -> None:
+    """--force is the only way back from a settled verdict."""
+    harness = Harness(tmp_path, registry)
+    document = _document(
+        harness,
+        "https://college.ac.in/files/settled-force.pdf",
+        plan_state="abstained",
+        plan_reason="family_undetected|plan_v0",  # stale: --force selects it
+    )
+    documents = PassDocuments()
+    documents.rows = harness.documents.rows
+    documents.settle_retry(document.id, stage="plan", reason="family_undetected")
+    planner_pass = _pass(harness, registry, documents=documents)
+
+    # Without --force the settled row is held, even in retry mode.
+    held = _summary()
+    planner_pass.run(summary=held, retry_abstained=10)
+    assert held.counts.get("plan.candidates", 0) == 0
+    assert held.counts["plan.skipped_terminal"] == 1
+
+    forced = _summary()
+    planner_pass.run(summary=forced, force=True)
+
+    assert forced.counts["plan.candidates"] == 1
+    assert forced.counts.get("planned", 0) == 1  # re-decided: awaiting text
+    # The re-decision was a host-condition outcome, so the row re-armed.
+    retry = documents.get_retry(document.id, stage="plan")
+    assert retry is not None and retry.terminal is False and retry.attempts == 1
 
 
 def test_404_document_is_rejected_and_never_planned(tmp_path, registry) -> None:
@@ -984,7 +1039,8 @@ def test_404_document_is_rejected_and_never_planned(tmp_path, registry) -> None:
     stored = harness.documents.get(document.id)
     assert stored.plan_state == "not_applicable"
     assert stored.plan_reason == "http_404"
-    assert documents.get_retry(document.id, stage="plan") is None
+    retry = documents.get_retry(document.id, stage="plan")
+    assert retry is not None and retry.terminal is True
     assert summary.counts["plan.rejected_http"] == 1
 
     writes = documents.set_plan_calls

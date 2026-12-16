@@ -712,7 +712,7 @@ def _gated_stage(
 
 
 def test_implausible_deferral_is_not_converted_and_parks_once() -> None:
-    """No source/URL/T0 family signal: no conversion, one terminal park, no retry."""
+    """No source/URL/T0 family signal: no conversion, one terminal park, no backoff."""
     planner = _planner()
     documents = MemoryDocuments()
     row = _defer_document(documents, "https://example.ac.in/uploads/hostel-rules.pdf")
@@ -733,11 +733,13 @@ def test_implausible_deferral_is_not_converted_and_parks_once() -> None:
     assert evidence["reason"] == "no_plausible_family"
     assert evidence["signals"]["url_best_score"] == 0.0
     assert evidence["signals"]["text_probe"] == "no_text"
-    # A resolved verdict is terminal: parked now, with no backoff row to burn.
+    # A resolved verdict is terminal: parked now, the ledger row kept settled
+    # (so the queue cannot re-arm it), no backoff to burn.
     stored = documents.get(row.id)
     assert stored.plan_state == "needs_review"
     assert stored.plan_reason == "no_plausible_family"
-    assert documents.get_retry(row.id, stage="plan") is None
+    retry = documents.get_retry(row.id, stage="plan")
+    assert retry is not None and retry.terminal is True
     assert first.counts["plan.phase_b.parked"] == 1
     assert first.counts["plan.phase_b.parked.no_plausible_family"] == 1
 

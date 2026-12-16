@@ -50,6 +50,7 @@ from typing import Any
 from fmd.orchestrate.retry import (
     RETRY_BACKOFF,
     RETRY_EXHAUSTED,
+    RETRY_TERMINAL,
     RetryPolicy,
     clear_failure,
     is_exhausted,
@@ -691,10 +692,11 @@ class PlanStage:
         metrics: dict[str, Any],
         park: bool = False,
     ) -> None:
-        """A terminal content verdict: record it and clear the retry row.
+        """A terminal content verdict: record it and settle its ledger row.
 
         The persisted ``plan_state`` / ``plan_reason`` is the durable decision;
-        ``retry_state`` is reserved for host conditions that can clear. ``park``
+        ``retry_state`` keeps a ``terminal`` row so the queue can tell "settled"
+        apart from "never retried" instead of re-arming the same bytes. ``park``
         moves the document to the human queue for a verdict that has no decided
         state yet (``no_plausible_family`` keeps its deferred plan otherwise, so
         the queue would select the same bytes again).
@@ -702,6 +704,7 @@ class PlanStage:
         parked = settle_terminal(
             self.documents,
             document,
+            reason=reason,
             park_reason=reason if park else None,
         )
         if parked:
@@ -855,14 +858,17 @@ class PlanningPass:
       rows with a planner-shaped reason are re-decided even at the current
       planner version: an abstention is a verdict on the inputs, and the inputs
       (readable text, entity universe) can change between runs. Human-review
-      decisions stay untouched.
+      decisions stay untouched, and a row settled by a terminal content verdict
+      is held back (``skipped_terminal``): only ``--force`` re-decides it.
 
     Every candidate (default queue, ``--force`` and ``--retry-abstained`` alike)
     honours the ``retry_state`` ledger: a row whose backoff has not elapsed is
-    counted ``skipped_backoff`` and never read, and an exhausted row is parked
-    ``needs_review`` with its last reason (``parked_exhausted``) instead of being
-    retried forever. A non-terminal outcome (abstained, needs_review, awaiting
-    text) records an attempt; ``linked`` / ``not_applicable`` settle the row.
+    counted ``skipped_backoff`` and never read, a settled (``terminal``) row is
+    counted ``skipped_terminal``, and an exhausted row is parked
+    ``needs_review`` with its last reason (``parked_exhausted``) instead of
+    being retried forever. A non-terminal outcome (abstained, needs_review,
+    awaiting text) records an attempt; ``linked`` / ``not_applicable`` clear the
+    row and a terminal content verdict keeps it, marked settled.
 
     Counters land in the run summary and, through the ledger, in
     ``pipeline_runs``. ``pipeline_runs.stage`` is a closed set without a
@@ -1124,6 +1130,7 @@ class PlanningPass:
             "acquisition_failed": 0,
             "skipped_current": 0,
             "skipped_backoff": 0,
+            "skipped_terminal": 0,
             "parked_exhausted": 0,
             "settled_terminal": 0,
             "rejected_http": 0,
@@ -1131,6 +1138,15 @@ class PlanningPass:
             "reasons": {},
         }
         summary.bump("plan.candidates", len(candidates))
+        if retry:
+            # Settled verdicts are excluded from the retry queue in SQL; surface
+            # them as their own counter so the hold is visible (and a regression
+            # to re-deciding them would show as this count dropping to zero).
+            counter = getattr(self.documents, "count_plan_retry_terminal", None)
+            held = int(counter() or 0) if callable(counter) else 0
+            if held:
+                metrics["skipped_terminal"] += held
+                summary.bump("plan.skipped_terminal", held)
 
         for document in candidates:
             if is_terminal_http_status(getattr(document, "http_status", None)):
@@ -1162,14 +1178,22 @@ class PlanningPass:
             # a row in backoff is not read again, an exhausted row is parked.
             retry_record = self._retry_record(document)
             verdict = retry_gate(retry_record)
-            if verdict == RETRY_EXHAUSTED:
+            if verdict == RETRY_TERMINAL:
+                # A settled content verdict: the retry queue already excludes
+                # it, and the default queue must not re-read it either. Only an
+                # explicit --force re-decides it (falls through the gate).
+                if not force:
+                    metrics["skipped_terminal"] += 1
+                    summary.bump("plan.skipped_terminal")
+                    continue
+            elif verdict == RETRY_EXHAUSTED:
                 reason = getattr(retry_record, "last_reason", None) or RETRY_EXHAUSTED_REASON
                 if dry_run or park_document(self.documents, document, reason=reason):
                     metrics["parked_exhausted"] += 1
                     summary.bump("plan.parked_exhausted")
                     summary.bump(f"plan.parked_exhausted.{reason}")
                 continue
-            if verdict == RETRY_BACKOFF:
+            elif verdict == RETRY_BACKOFF:
                 metrics["skipped_backoff"] += 1
                 summary.bump("plan.skipped_backoff")
                 continue
@@ -1243,7 +1267,7 @@ class PlanningPass:
                 if state in ("linked", "not_applicable"):
                     clear_failure(self.documents, subject_id=int(document.id), stage="plan")
                 elif is_terminal_plan_reason(attempt_reason, state=state):
-                    settle_terminal(self.documents, document)
+                    settle_terminal(self.documents, document, reason=attempt_reason)
                     metrics["settled_terminal"] += 1
                     summary.bump("plan.settled_terminal")
                     summary.bump(f"plan.settled_terminal.{attempt_reason.split('|', 1)[0]}")
@@ -1312,8 +1336,9 @@ class PlanningPass:
 
         The URL is gone, so the row keeps that verdict
         (``plan_state='not_applicable'``, ``plan_reason='http_<status>'``) unless
-        a human already decided it, and its retry rows are cleared. Idempotent:
-        a settled document is not rewritten.
+        a human already decided it, and its retry rows are settled (kept
+        terminal, never re-armed). Idempotent: a settled document is not
+        rewritten.
         """
         status = int(getattr(document, "http_status", 0) or 0)
         reason = f"http_{status}"

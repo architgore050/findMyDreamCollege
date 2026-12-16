@@ -327,7 +327,8 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="N",
         help="also re-decide up to N abstained/needs_review documents whose reason is "
         "planner-shaped (never a human-review decision), even at the current planner version; "
-        "a scheduled retry that is backing off or exhausted is skipped",
+        "a scheduled retry that is backing off or exhausted is skipped, and a settled "
+        "terminal verdict is only re-decided with --force",
     )
     plan_parser.add_argument(
         "--dry-run",

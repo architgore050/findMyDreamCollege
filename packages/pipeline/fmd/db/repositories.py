@@ -479,6 +479,19 @@ _PLANNER_SHAPED_REASON_SQL = (
     "OR plan_reason LIKE 'duplicate_of:%%'"
 )
 
+#: From/where shared by the ``--retry-abstained`` queue and its terminal-held
+#: count: the documents a planner-shaped abstention describes, minus human
+#: decisions and dead URLs. Callers append the retry-state predicate and the
+#: ordering/limit, so the two queries can never disagree about the population.
+_PLAN_RETRY_SELECTION_SQL = (
+    "FROM documents d WHERE "
+    "d.plan_state IN ('abstained', 'needs_review') "
+    "AND (" + _PLANNER_SHAPED_REASON_SQL + ") "
+    "AND (d.http_status IS NULL OR d.http_status NOT IN (404, 410)) "
+    "AND NOT EXISTS (SELECT 1 FROM review_audit r "
+    "  WHERE r.kind = 'document' AND r.subject_id = d.id) "
+)
+
 #: Prefix of ``documents.plan_reason`` on a byte-identical alias
 #: (:mod:`fmd.plan.duplicates`): ``duplicate_of:<canonical id>``, optionally
 #: followed by the planner stamp. Aliases are never extracted.
@@ -500,13 +513,18 @@ _EXTRACT_REFUSAL_REASON_PREFIXES = ("not_mlt_relevant", "no_mlt_programme")
 
 
 class RetryStateRecord(RowModel):
-    """One bounded retry ledger row (migration 0015).
+    """One bounded retry ledger row (migrations 0015, 0025).
 
     ``attempts`` counts failures already recorded, ``next_retry_at`` is the
     exponential-backoff gate the queue honours and ``max_attempts`` is the
     bound: at or above it the subject is no longer retried (and a document is
     parked for review by its stage). A missing row means "no failure recorded",
     never "zero attempts" or a success.
+
+    ``terminal`` marks a settled content verdict: the row stays as the durable
+    record of a decision that re-reading cannot change, and the retry queue
+    excludes it until ``--force`` (or a human review action, which deletes the
+    row). It is never set on acquire / extract rows.
     """
 
     subject_kind: RetrySubjectKind
@@ -518,6 +536,7 @@ class RetryStateRecord(RowModel):
     last_reason: str | None = None
     last_attempt_at: datetime | None = None
     updated_at: datetime | None = None
+    terminal: bool = False
 
 
 class IngestMarkCreate(RowModel):
@@ -2187,23 +2206,21 @@ class DocumentsRepo:
         rows whose reason is planner-shaped, regardless of the planner-version
         stamp (unlike ``force``, a retry asks "did the inputs change?" at the
         very same version). A retry row that is backing off or exhausted is
-        skipped (no row = never retried = due now), and a document a human
-        reviewed is never returned: the audit trail outranks any retry.
-        ``force`` wins when both are set.
+        skipped (no row = never retried = due now), a ``terminal`` row is a
+        settled verdict and is never re-armed, and a document a human reviewed
+        is never returned: the audit trail outranks any retry. ``force`` wins
+        when both are set (it is the only way back from a terminal row).
         """
         if retry_abstained and not force:
             with self.db.connection() as conn:
                 rows = conn.execute(
-                    "SELECT * FROM documents d WHERE "
-                    "d.plan_state IN ('abstained', 'needs_review') "
-                    "AND (" + _PLANNER_SHAPED_REASON_SQL + ") "
-                    "AND (d.http_status IS NULL OR d.http_status NOT IN (404, 410)) "
-                    "AND NOT EXISTS (SELECT 1 FROM review_audit r "
-                    "  WHERE r.kind = 'document' AND r.subject_id = d.id) "
-                    "AND NOT EXISTS (SELECT 1 FROM retry_state rs "
+                    "SELECT d.* "
+                    + _PLAN_RETRY_SELECTION_SQL
+                    + "AND NOT EXISTS (SELECT 1 FROM retry_state rs "
                     "  WHERE rs.subject_kind = 'document' AND rs.subject_id = d.id "
                     "  AND rs.stage = 'plan' "
-                    "  AND (rs.next_retry_at > now() OR rs.attempts >= rs.max_attempts)) "
+                    "  AND (rs.terminal OR rs.next_retry_at > now() "
+                    "       OR rs.attempts >= rs.max_attempts)) "
                     "ORDER BY d.id LIMIT %s",
                     (limit,),
                 ).fetchall()
@@ -2240,6 +2257,24 @@ class DocumentsRepo:
                 tuple(params),
             ).fetchall()
         return [_document(row) for row in rows]
+
+    def count_plan_retry_terminal(self) -> int:
+        """Planner-shaped abstentions held by a settled (terminal) verdict.
+
+        The ``--retry-abstained`` queue excludes these rows; the count makes
+        the exclusion observable as ``plan.skipped_terminal``, so a re-decision
+        regression shows up as a shrinking hold count instead of a silent
+        re-read of the same bytes every cycle.
+        """
+        with self.db.connection() as conn:
+            row = conn.execute(
+                "SELECT count(*) AS n "
+                + _PLAN_RETRY_SELECTION_SQL
+                + "AND EXISTS (SELECT 1 FROM retry_state rs "
+                "  WHERE rs.subject_kind = 'document' AND rs.subject_id = d.id "
+                "  AND rs.stage = 'plan' AND rs.terminal)"
+            ).fetchone()
+        return int(row["n"]) if row else 0
 
     def settle_terminal_http(self) -> dict[str, int]:
         """Reject 404/410 documents for good and drop their retry rows.
@@ -2468,6 +2503,29 @@ class DocumentsRepo:
                 max_attempts=max_attempts,
                 backoff_s=backoff_s,
                 max_backoff_s=max_backoff_s,
+            )
+        return RetryStateRecord.model_validate(row)
+
+    def settle_retry(
+        self, document_id: int, *, stage: RetryStage, reason: str | None = None
+    ) -> RetryStateRecord:
+        """Keep a terminal verdict in the ledger instead of deleting the row.
+
+        A content verdict is a decision, not a host condition: deleting its row
+        would re-arm the document ("no row = never retried = due now") and the
+        retry queue would re-read the same bytes every cycle. The row is
+        upserted with ``terminal = true``; the retry queue excludes it and only
+        ``--force`` (or a human review action, which deletes it) brings the
+        document back. Idempotent: settling again updates the same row and
+        never increments ``attempts``.
+        """
+        with self.db.connection() as conn:
+            row = _settle_retry(
+                conn,
+                subject_kind="document",
+                subject_id=document_id,
+                stage=stage,
+                reason=reason,
             )
         return RetryStateRecord.model_validate(row)
 
@@ -5838,6 +5896,9 @@ def _record_retry(
                 %s * power(2, retry_state.attempts), %s)),
             last_reason = EXCLUDED.last_reason,
             last_attempt_at = now(),
+            -- A new failure is a host condition again: a settled verdict is
+            -- re-armed, never silently kept terminal by the upsert.
+            terminal = false,
             updated_at = now()
         RETURNING *
         """,
@@ -5851,6 +5912,38 @@ def _record_retry(
             backoff_s,
             max_backoff_s,
         ),
+    ).fetchone()
+    assert row is not None
+    return dict(row)
+
+
+def _settle_retry(
+    conn: Any,
+    *,
+    subject_kind: RetrySubjectKind,
+    subject_id: int,
+    stage: RetryStage,
+    reason: str | None,
+) -> dict[str, Any]:
+    """Upsert a terminal verdict: one row, marked settled, no new attempt.
+
+    Idempotent by construction: a second settle updates the same row instead
+    of adding an attempt (``attempts`` is untouched), so re-deciding the same
+    verdict can never inflate the retry budget.
+    """
+    row = conn.execute(
+        """
+        INSERT INTO retry_state
+            (subject_kind, subject_id, stage, attempts, max_attempts,
+             next_retry_at, last_reason, terminal)
+        VALUES (%s, %s, %s, 0, 1, now(), %s, true)
+        ON CONFLICT (subject_kind, subject_id, stage) DO UPDATE SET
+            terminal = true,
+            last_reason = COALESCE(EXCLUDED.last_reason, retry_state.last_reason),
+            updated_at = now()
+        RETURNING *
+        """,
+        (subject_kind, subject_id, stage, reason),
     ).fetchone()
     assert row is not None
     return dict(row)
