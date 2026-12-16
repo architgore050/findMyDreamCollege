@@ -140,7 +140,14 @@ def _summary() -> RunSummary:
     return RunSummary(run_id="plan-pass-test", stage="crawl", started_at=utcnow())
 
 
-def _pass(harness: Harness, registry, *, documents: Any | None = None, **kwargs: Any):
+def _pass(
+    harness: Harness,
+    registry,
+    *,
+    documents: Any | None = None,
+    planner: Any | None = None,
+    **kwargs: Any,
+):
     if documents is None:
         # Default to the candidate-capable fake sharing the harness rows, so
         # every test exercises the same queue contract the real repo implements.
@@ -148,7 +155,7 @@ def _pass(harness: Harness, registry, *, documents: Any | None = None, **kwargs:
         documents.rows = harness.documents.rows
         documents.snapshots = harness.snapshots
     return PlanningPass(
-        planner=_planner(registry),
+        planner=planner or _planner(registry),
         documents=documents,
         snapshots=harness.snapshots,
         store=harness.store,
@@ -790,6 +797,63 @@ def test_retry_abstained_is_scheduled_and_bounded(tmp_path, registry) -> None:
     assert third.counts.get("plan.candidates", 0) == 0
     retry = documents.get_retry(document.id, stage="plan")
     assert retry is not None and retry.attempts == 2
+
+
+def test_entity_ambiguity_is_bounded_and_not_reprocessed_after_the_bound(
+    tmp_path, registry
+) -> None:
+    """A needs_review entity ambiguity consumes attempts and then stops queueing.
+
+    The plan row is already ``needs_review``; treating it as terminal cleared the
+    retry row, so every ``--retry-abstained`` cycle read the same bytes again
+    with no new information. It now goes through the bounded ledger like any
+    other unresolved hint, and the exhausted row keeps it out of the queue.
+    """
+    harness = Harness(tmp_path, registry)
+    document = _document(
+        harness,
+        "https://college.ac.in/files/ambiguous-fee-order.pdf",
+        plan_state="needs_review",
+        plan_reason="entity_ambiguous|plan_v1",
+    )
+    _seed_snapshot(harness, document, _PLACEMENT_TEXT.encode(), "text/plain")
+    twin = ENTITY_NAME
+    ambiguous = DocumentPlanner(
+        candidates_provider=lambda: [
+            EntityCandidate(entity_id=1, canonical_name=twin, state="Delhi"),
+            EntityCandidate(entity_id=2, canonical_name=twin, state="Delhi"),
+        ],
+        er_config=ERConfig.from_mapping(
+            {"blocking": {"backend": "deterministic"}, "similarity": {"use_embeddings": False}}
+        ),
+        plan_config=registry.plan,
+    )
+    policy = RetryPolicy(max_attempts=2, backoff_s=0, max_backoff_s=0)
+    documents = PassDocuments()
+    documents.rows = harness.documents.rows
+    documents.snapshots = harness.snapshots
+    planner_pass = _pass(
+        harness, registry, documents=documents, planner=ambiguous, retry_policy=policy
+    )
+
+    for attempt in (1, 2):
+        summary = _summary()
+        planner_pass.run(summary=summary, retry_abstained=10)
+        assert summary.counts["needs_review"] == 1
+        stored = harness.documents.get(document.id)
+        assert stored.plan_state == "needs_review"
+        retry = documents.get_retry(document.id, stage="plan")
+        assert retry is not None and retry.attempts == attempt
+        assert retry.last_reason.startswith("entity_ambiguous")
+
+    # The bound is spent: the row is parked with the specific reason and the
+    # queue no longer offers it, so no bytes are read again.
+    third = _summary()
+    planner_pass.run(summary=third, retry_abstained=10)
+    assert third.counts.get("plan.candidates", 0) == 0
+    stored = harness.documents.get(document.id)
+    assert stored.plan_state == "needs_review"
+    assert stored.plan_reason == "entity_ambiguous"
 
 
 # ------------------------------------------------- retry ledger honoured by plan

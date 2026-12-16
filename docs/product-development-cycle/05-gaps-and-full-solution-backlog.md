@@ -606,3 +606,32 @@ rewritten into the append-only row. The retry budget is per snapshot and a
 successful repeat clears it, so only failing repeats accumulate toward the
 bound. Hint narrowing trusts the gap-fill hint text (`window N` / `page N`); a
 hint without a locatable range keeps the full window plan.
+
+## 24. Phase B entity resolution: hint seeding and bounded entity retries (2026-12-16)
+
+Deep analysis of drained13f found Phase B resolving families but no entities:
+cycle 6 reported `plan.phase_b.plausible=26`, `resolved_family=26`,
+`resolved_entity=0`, `pages_extractable=0`, `still_abstained=26` (partial
+reasons `mlt_relevance_ambiguous`, `entity_ambiguous`, `not_mlt_relevant`), and
+`resolved_entity` fell 7 → 4 → 2 → 2 → 0 → 0 across the run. Documents carry an
+`entity_hint` from `institution_domains` (28 hints, 15 accepted in cycle 1), but
+the remaining unresolved rows were re-read every cycle with no new information.
+
+| ID | Cause | Fix | Where |
+|---|---|---|---|
+| D34.1 | A `needs_review` entity ambiguity was treated as terminal: its retry row was cleared, so `--retry-abstained` selected the same bytes on every cycle forever | Entity outcomes (`entity_ambiguous`, `entity_unresolved`) now consume the bounded `retry_state` ledger like any other unresolved hint; at `retry.max_attempts` the document stays parked `needs_review` with its specific reason and the exhausted row keeps it out of the queue | `fmd/orchestrate/plan.py:ENTITY_ATTEMPT_REASONS`, `PlanStage.run`, `PlanningPass.run` |
+| D34.2 | `resolved_family` without `resolved_entity` was reported as if it were progress (26 families, 0 entities looked like a partial win) | The stage counts `plan.phase_b.family_without_entity` and `plan.phase_b.blocked.<reason>`, and stores `blocking_reasons` in the run metadata | `PlanStage._record` |
+
+The hint itself was already a candidate seed, not a link: `DocumentPlanner`
+matches the document host against `institution_domains`, passes the entity to ER
+blocking (`seed_entity_ids`) plus its state/city context, records
+`entity_hint_source` / `entity_hint_accepted`, never forces a pair, and an
+explicit `documents.entity_id` always wins (`ae2c843`). This change adds stage
+level regression tests for that contract and closes the retry loop.
+
+Residual risk: an entity that stays ambiguous is retried up to
+`retry.max_attempts` cycles (bounded, not free); a `--force` run still widens the
+queue by planner version and can re-read it deliberately. The hint is re-derived
+from the host when ER fails, because a failed plan does not keep an
+unvalidated entity id in `documents.entity_id` (that column is authoritative
+once set).

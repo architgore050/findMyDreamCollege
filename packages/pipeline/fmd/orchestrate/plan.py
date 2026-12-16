@@ -93,6 +93,20 @@ PHASE_B_UNRESOLVED = "phase_b_unresolved"
 #: written by an older schema). Never a silent skip: the document is parked.
 RETRY_EXHAUSTED_REASON = "retry_exhausted"
 
+#: Entity-resolution failures are attempts, not terminal content verdicts. The
+#: entity universe (new aliases, merges, institution rows) can change between
+#: runs, so they consume the bounded retry ledger and park at its limit instead
+#: of clearing the row and letting ``--retry-abstained`` read the same bytes
+#: forever. ``entity_ambiguous`` is already ``needs_review``; ``entity_unresolved``
+#: is a plain abstention that the bound turns into a parked review row.
+ENTITY_ATTEMPT_REASONS = frozenset({"entity_ambiguous", "entity_unresolved"})
+
+
+def _is_entity_attempt(reason: str | None) -> bool:
+    """True when ``reason`` is an entity-resolution outcome (version stamp ignored)."""
+    return (reason or "").strip().split("|", 1)[0] in ENTITY_ATTEMPT_REASONS
+
+
 #: Bound on per-document evidence kept in the run metadata: enough to act on,
 #: never the whole corpus (the DB rows carry the durable decision).
 _MAX_FAILURE_EVIDENCE = 50
@@ -409,6 +423,11 @@ class PlanStage:
             "pages_converted_only_when_plausible": 0,
             "resolved_family": 0,
             "resolved_entity": 0,
+            # Family resolved but entity did not: the stage's blocking reason,
+            # so a run with resolved_family>0 and resolved_entity=0 cannot read
+            # as progress.
+            "family_without_entity": 0,
+            "blocking_reasons": {},
             "abstained": 0,
             "acquire_failed": 0,
             "pages_acquired": 0,
@@ -537,13 +556,17 @@ class PlanStage:
                 self._settle_success(resolved)
             else:
                 reason = plan.abstain_reason or plan.defer_reason or PHASE_B_UNRESOLVED
-                if is_terminal_plan_reason(reason, state=plan.persisted_state):
+                if is_terminal_plan_reason(reason, state=plan.persisted_state) and not (
+                    _is_entity_attempt(reason)
+                ):
                     # Content verdict (refusal, ambiguity, parked): the plan row
                     # is the decision; a backoff row would only hide it.
                     self._settle_terminal(resolved, reason=reason, metrics=metrics)
                 else:
-                    # Missing text / unresolved hints: an attempt that may
-                    # succeed once acquisition or the entity universe changes.
+                    # Missing text / unresolved hints / entity ambiguity: an
+                    # attempt that may succeed once acquisition or the entity
+                    # universe changes. The ledger parks it at its bound, so a
+                    # needs_review row cannot be re-read forever.
                     self._settle_failure(
                         resolved, reason=reason, park_reason=reason, metrics=metrics
                     )
@@ -560,6 +583,11 @@ class PlanStage:
         summary.bump("plan.phase_b.text_unmatched", metrics["text_unmatched"])
         summary.bump("plan.phase_b.no_parse_cache", metrics["no_parse_cache"])
         summary.bump("plan.phase_b.plausible", metrics["plausible"])
+        # A family resolved without an entity is a blocking outcome, counted by
+        # reason: resolved_family alone must never look like an extraction win.
+        summary.bump("plan.phase_b.family_without_entity", metrics["family_without_entity"])
+        for reason, count in metrics["blocking_reasons"].items():
+            summary.bump(f"plan.phase_b.blocked.{reason}", count)
         skipped = sum(metrics["skipped_not_plausible"].values())
         summary.bump("plan.phase_b.skipped_not_plausible", skipped)
         for reason, count in metrics["skipped_not_plausible"].items():
@@ -812,6 +840,14 @@ class PlanStage:
             metrics["resolved_family"] += 1
         if plan.entity_id is not None:
             metrics["resolved_entity"] += 1
+        elif plan.family:
+            # A family without an entity is not progress: name the blocking
+            # reason so the run shows 26/26 resolved families and 0 entities as
+            # a stall, not a success.
+            metrics["family_without_entity"] += 1
+            blocking = plan.abstain_reason or plan.defer_reason or "unknown"
+            reasons = metrics["blocking_reasons"]
+            reasons[blocking] = reasons.get(blocking, 0) + 1
         if not plan.extractable:
             metrics["abstained"] += 1
             reason = plan.abstain_reason or plan.defer_reason or "unknown"
@@ -1242,12 +1278,18 @@ class PlanningPass:
                 )
                 if state in ("linked", "not_applicable"):
                     clear_failure(self.documents, subject_id=int(document.id), stage="plan")
-                elif is_terminal_plan_reason(attempt_reason, state=state):
+                elif is_terminal_plan_reason(attempt_reason, state=state) and not (
+                    _is_entity_attempt(attempt_reason)
+                ):
                     settle_terminal(self.documents, document)
                     metrics["settled_terminal"] += 1
                     summary.bump("plan.settled_terminal")
                     summary.bump(f"plan.settled_terminal.{attempt_reason.split('|', 1)[0]}")
                 else:
+                    # Entity ambiguity consumes the same bounded ledger as any
+                    # other unresolved hint: needs_review stays the visible state,
+                    # but the exhausted row stops --retry-abstained from reading
+                    # the same bytes forever.
                     retry_record = record_failure(
                         self.documents,
                         subject_id=int(document.id),

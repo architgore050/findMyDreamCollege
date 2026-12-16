@@ -443,7 +443,7 @@ def test_phase_b_records_why_read_text_still_abstained() -> None:
 
 
 def test_phase_b_counts_pages_that_resolved_a_family_as_partial_not_wasted() -> None:
-    """A family without an entity is progress; only nothing-resolved is waste."""
+    """A family without an entity is partial pages and a named blocking reason."""
     planner = _planner([])  # no entity universe: the family resolves alone
     documents = MemoryDocuments()
     row = _defer_document(documents, "https://example.ac.in/uploads/fee-order-2030.pdf")
@@ -464,6 +464,130 @@ def test_phase_b_counts_pages_that_resolved_a_family_as_partial_not_wasted() -> 
     assert summary.counts["plan.phase_b.pages_partial"] == 5
     assert summary.counts["plan.phase_b.pages_wasted"] == 0
     assert summary.counts["plan.phase_b.resolved_family"] == 1
+    assert summary.counts.get("plan.phase_b.resolved_entity", 0) == 0
+    # The family was resolved but the entity was not: the stage says so by name
+    # instead of reporting the family as a win.
+    assert summary.counts["plan.phase_b.family_without_entity"] == 1
+    assert summary.counts["plan.phase_b.blocked.entity_unresolved"] == 1
+    assert summary.metadata["phase_b"]["blocking_reasons"] == {"entity_unresolved": 1}
+
+
+class _DomainHints:
+    """The ``entity_for_host`` surface institution_domains exposes to the planner."""
+
+    def __init__(self, by_host: dict[str, int], *, forbidden: bool = False) -> None:
+        self.by_host = by_host
+        self.forbidden = forbidden
+        self.calls: list[str] = []
+
+    def entity_for_host(self, host: str) -> int | None:
+        if self.forbidden:
+            raise AssertionError("the domain hint must not be consulted")
+        self.calls.append(host)
+        return self.by_host.get(host)
+
+
+def _hinted_planner(candidates: list[EntityCandidate], domains: _DomainHints) -> DocumentPlanner:
+    return DocumentPlanner(
+        candidates_provider=lambda: list(candidates),
+        institution_domains=domains,
+        er_config=_config(),
+    )
+
+
+def test_plan_stage_seeds_er_with_the_institution_domain_hint() -> None:
+    """The Phase B bridge hands the host hint to ER; ER still validates it."""
+    candidate = EntityCandidate(entity_id=7, canonical_name=ENTITY_NAME)
+    domains = _DomainHints({"example.ac.in": 7})
+    documents = MemoryDocuments()
+    row = _defer_document(documents, "https://example.ac.in/uploads/office-order.pdf")
+    text = "Health Sciences University Demo\nPlacement Report 2024-25\n"
+    stage, _ = _stage(
+        _hinted_planner([candidate], domains),
+        documents,
+        _Snapshots(
+            [_Snapshot(id=1, document_id=row.id, sha256="1" * 64, content_type="text/plain")]
+        ),
+        _Store({"1" * 64: text.encode()}),
+    )
+
+    summary = RunSummary(run_id="hinted", stage="extract", started_at=utcnow())
+    stage.run(summary=summary)
+
+    stored = documents.get(row.id)
+    assert stored is not None
+    assert stored.entity_id == 7
+    assert stored.plan_state == "linked"
+    assert summary.counts["plan.phase_b.resolved_entity"] == 1
+    assert summary.counts["plan.entity_hint.institution_domains"] == 1
+    assert summary.counts["plan.entity_hint.institution_domains.accepted"] == 1
+    assert domains.calls == ["example.ac.in"]
+
+
+def test_plan_stage_explicit_entity_wins_over_the_domain_hint() -> None:
+    domains = _DomainHints({"example.ac.in": 7}, forbidden=True)
+    documents = MemoryDocuments()
+    row = documents.upsert(
+        DocumentUpsert(
+            url="https://example.ac.in/uploads/fee-2025.pdf",
+            domain="example.ac.in",
+            entity_id=99,
+            plan_state="planned",
+            plan_reason=DEFER_CODE,
+        )
+    )
+    stage, _ = _stage(
+        _hinted_planner([EntityCandidate(entity_id=7, canonical_name=ENTITY_NAME)], domains),
+        documents,
+        _Snapshots([_Snapshot(id=1, document_id=row.id, sha256="2" * 64)]),
+        _Store({"2" * 64: FEE_TEXT.encode()}),
+    )
+
+    summary = RunSummary(run_id="explicit", stage="extract", started_at=utcnow())
+    stage.run(summary=summary)
+
+    stored = documents.get(row.id)
+    assert stored is not None
+    assert stored.entity_id == 99
+    assert stored.plan_state == "linked"
+    assert "plan.entity_hint.institution_domains" not in summary.counts
+    assert domains.calls == []
+
+
+def test_plan_stage_records_entity_ambiguity_as_blocked_family() -> None:
+    """Two identical institutions: family resolves, entity does not, and the
+    run names the stall instead of showing resolved_family as progress."""
+    twin = "Demo University of Health Sciences"
+    planner = _planner(
+        [
+            EntityCandidate(entity_id=1, canonical_name=twin, state="Delhi"),
+            EntityCandidate(entity_id=2, canonical_name=twin, state="Delhi"),
+        ]
+    )
+    documents = MemoryDocuments()
+    row = _defer_document(documents, "https://example.ac.in/uploads/fee-order.pdf")
+    stage, _ = _stage(
+        planner,
+        documents,
+        _Snapshots(
+            [_Snapshot(id=1, document_id=row.id, sha256="3" * 64, content_type="text/plain")]
+        ),
+        _Store({"3" * 64: FEE_TEXT.encode()}),
+    )
+
+    summary = RunSummary(run_id="ambiguous", stage="extract", started_at=utcnow())
+    stage.run(summary=summary)
+
+    stored = documents.get(row.id)
+    assert stored is not None
+    assert stored.extraction_family == "fee_structure"
+    assert stored.entity_id is None
+    assert stored.plan_state == "needs_review"
+    assert stored.plan_reason == "entity_ambiguous"
+    assert summary.counts["plan.phase_b.resolved_family"] == 1
+    assert summary.counts.get("plan.phase_b.resolved_entity", 0) == 0
+    assert summary.counts["plan.phase_b.family_without_entity"] == 1
+    assert summary.counts["plan.phase_b.blocked.entity_ambiguous"] == 1
 
 
 def test_phase_b_buys_the_sample_through_the_full_tier_dispatch(tmp_path) -> None:
