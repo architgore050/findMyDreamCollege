@@ -99,19 +99,30 @@ def collect_gaps(
     limit: int,
     outcomes: Sequence[str],
     skip_reason_codes: Iterable[str] = (),
+    excluded: Iterable[tuple[int, str]] = (),
 ) -> list[Gap]:
-    """Newest extraction first, bounded by ``limit`` gaps."""
+    """Newest extraction first, bounded by ``limit`` gaps.
+
+    ``excluded`` holds ``(snapshot_id, field)`` pairs that are terminal (a
+    failed re-extraction request): they are never collected again, and they do
+    not consume the limit, so an exhausted gap cannot hide a live one behind
+    it.
+    """
     if limit <= 0:
         return []
+    terminal = set(excluded)
     ordered = sorted(rows, key=lambda row: int(row["extraction_id"]), reverse=True)
     gaps: list[Gap] = []
     for row in ordered:
-        gaps.extend(
-            gaps_from_extraction(row, outcomes=outcomes, skip_reason_codes=skip_reason_codes)
-        )
-        if len(gaps) >= limit:
-            break
-    return gaps[:limit]
+        for gap in gaps_from_extraction(
+            row, outcomes=outcomes, skip_reason_codes=skip_reason_codes
+        ):
+            if (gap.snapshot_id, gap.field) in terminal:
+                continue
+            gaps.append(gap)
+            if len(gaps) >= limit:
+                return gaps
+    return gaps
 
 
 __all__ = ["GapSource", "collect_gaps", "gaps_from_extraction"]

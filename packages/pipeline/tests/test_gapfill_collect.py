@@ -131,3 +131,34 @@ def test_collect_gaps_is_newest_first_and_bounded() -> None:
 
     assert [gap.extraction_id for gap in gaps] == [2, 2]
     assert len(collect_gaps([old, new], limit=0, outcomes=["abstained"])) == 0
+
+
+def test_excluded_pairs_are_not_collected_and_do_not_consume_the_limit() -> None:
+    """A terminal (snapshot, field) pair is skipped before the limit applies.
+
+    The exhausted pair must not hide the live gap behind it: with limit=1 the
+    collector still returns ``seats``, not an empty run.
+    """
+    row = _row()
+
+    assert [
+        gap.field for gap in collect_gaps([row], limit=1, outcomes=["abstained", "unresolved"])
+    ] == ["fee"]
+    assert [
+        gap.field
+        for gap in collect_gaps(
+            [row],
+            limit=1,
+            outcomes=["abstained", "unresolved"],
+            excluded={(1, "fee")},
+        )
+    ] == ["seats"]
+    assert (
+        collect_gaps(
+            [row],
+            limit=5,
+            outcomes=["abstained", "unresolved"],
+            excluded={(1, "fee"), (1, "seats")},
+        )
+        == []
+    )

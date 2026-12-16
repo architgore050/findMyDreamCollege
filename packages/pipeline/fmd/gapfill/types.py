@@ -369,6 +369,19 @@ class GapResult:
         """Effective steps only; repeated-work observations are not steps."""
         return sum(1 for step in self.steps if step.consumed)
 
+    @property
+    def progressed(self) -> bool:
+        """True when the gap produced durable work this run.
+
+        A refused re-extraction (row already pending, or its bounded attempts
+        are spent) and a stop with no side effect are outcomes, never effective
+        work: counting them made an exhausted gap look processed every cycle
+        while it could never queue anything.
+        """
+        if self.frontier_refs or self.frontier_urls:
+            return True
+        return self.reextract is not None and self.reextract_queued
+
     def as_dict(self) -> dict[str, Any]:
         return {
             "gap": self.gap.as_dict(),

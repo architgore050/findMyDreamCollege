@@ -5107,6 +5107,19 @@ class GapfillRequestsRepo:
             ).fetchone()
         return row is not None
 
+    def failed_pairs(self) -> set[tuple[int, str]]:
+        """``(snapshot_id, field)`` pairs whose request is terminally failed.
+
+        A failed row is terminal for gap-fill: re-planning the same gap can
+        never queue new work, it only burns the run's gap budget. The gap
+        context excludes these pairs from collection.
+        """
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                "SELECT snapshot_id, field FROM gapfill_requests WHERE status = 'failed'"
+            ).fetchall()
+        return {(int(row["snapshot_id"]), str(row["field"])) for row in rows}
+
     def get(self, request_id: int) -> GapfillRequestRecord | None:
         with self.db.connection() as conn:
             row = conn.execute(

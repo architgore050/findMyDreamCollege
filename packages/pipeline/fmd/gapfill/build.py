@@ -109,16 +109,22 @@ class FrontierSink:
 class DbGapContext:
     """``GapContextSource`` over Postgres extractions/documents."""
 
-    def __init__(self, repo: Any) -> None:
+    def __init__(self, repo: Any, requests: Any | None = None) -> None:
         self.repo = repo
+        self.requests = requests
 
     def list_gaps(self, limit: int, config: GapfillConfig) -> list[Gap]:
         rows = self.repo.list_latest_extractions(config.budgets.max_extractions_scanned)
+        # A failed re-extraction request is terminal: the gap must not be
+        # re-planned every cycle (it would spend the whole gap budget on work
+        # that can never be queued again).
+        excluded = self.requests.failed_pairs() if self.requests is not None else set()
         return collect_gaps(
             rows,
             limit=limit,
             outcomes=config.policy.gap_outcomes,
             skip_reason_codes=config.policy.skip_reason_codes,
+            excluded=excluded,
         )
 
     def context_for(self, gap: Gap) -> tuple[str, str | None]:
@@ -213,12 +219,13 @@ def build_gapfill_stage(
         programme=programme_anchor(registry.programmes),
         predicates=predicates,
     )
+    requests = GapfillRequestsRepo(database)
     return GapfillStage(
-        gaps=DbGapContext(GapfillRepo(database)),
+        gaps=DbGapContext(GapfillRepo(database), requests=requests),
         agent=agent,
         config=config,
         artifacts=GapArtifactWriter(Path(run_dir) / "gapfill"),
-        requests=RequestSink(GapfillRequestsRepo(database)),
+        requests=RequestSink(requests),
         frontier=FrontierSink(Frontier.from_database(database)),
         search_endpoint=endpoint.as_dict() if endpoint else None,
     )

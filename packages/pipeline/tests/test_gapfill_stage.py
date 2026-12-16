@@ -157,6 +157,8 @@ def test_consumed_reextract_is_reported_but_never_counted_as_queued(tmp_path) ->
     assert outcome["request_id"] == 1
     assert outcome["request_status"] == "consumed"
     assert outcome["reextract_queued"] is False
+    # Nothing was queued: the gap is an outcome, not effective work.
+    assert summary.gaps_processed == 0
     payload = json.loads((tmp_path / "gapfill" / "summary.json").read_text())
     assert payload["counts"]["reextract_requests"] == 0
     assert payload["counts"]["reextract_not_queued"] == 1
@@ -175,10 +177,41 @@ def test_exhausted_request_is_counted_as_failed_not_as_pending_work(tmp_path) ->
     assert summary.reextract_requests == 0
     assert summary.reextract_not_queued == 1
     assert summary.reextract_failed == 1
+    # An exhausted request can never queue again: it is not effective work.
+    assert summary.gaps_processed == 0
     outcome = summary.outcomes[0]
     assert outcome["request_status"] == "failed"
     payload = json.loads((tmp_path / "gapfill" / "summary.json").read_text())
     assert payload["counts"]["reextract_failed"] == 1
+    assert payload["counts"]["gaps_processed"] == 0
+
+
+def test_pending_request_is_not_counted_as_effective_work(tmp_path) -> None:
+    """A request already pending is reported but is not new queued work."""
+    gap = _gap()
+    context = FakeGapContext([gap], held={gap.gap_id: frozenset({gap.url})})
+    planner = ScriptedPlanner([AgentDecision(action="candidate", url=gap.url)])
+    requests = FakeRequests(queued_now=False, status="pending")
+    stage, _, _ = _stage(tmp_path, planner, context, requests=requests)
+
+    summary = stage.run()
+
+    assert summary.reextract_requests == 0
+    assert summary.reextract_not_queued == 1
+    assert summary.reextract_failed == 0
+    assert summary.gaps_processed == 0
+
+
+def test_stop_without_a_side_effect_is_not_effective_work(tmp_path) -> None:
+    gap = _gap()
+    planner = ScriptedPlanner([AgentDecision(action="stop", reason="nothing_found")])
+    stage, requests, frontier = _stage(tmp_path, planner, FakeGapContext([gap]))
+
+    summary = stage.run()
+
+    assert summary.stops == {"nothing_found": 1}
+    assert summary.gaps_processed == 0
+    assert requests.created == [] and frontier.enqueued == []
 
 
 def test_new_url_is_queued_on_frontier_with_registry_priority(tmp_path) -> None:
@@ -200,6 +233,7 @@ def test_new_url_is_queued_on_frontier_with_registry_priority(tmp_path) -> None:
     assert requests.created == []
     assert frontier.enqueued == [(new_url, 10)]
     assert summary.frontier_appended == 1
+    assert summary.gaps_processed == 1
     assert summary.outcomes[0]["frontier_refs"] == [new_url]
 
 

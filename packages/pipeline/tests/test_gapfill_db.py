@@ -286,6 +286,34 @@ def test_db_context_builds_gaps_with_section_hint(pg_database: Any) -> None:
     assert any(url.endswith("/naac.pdf") for url in held), (mine[0].as_dict(), held)
 
 
+def test_db_context_skips_failed_request_pairs_but_keeps_pending(pg_database: Any) -> None:
+    """An exhausted request is terminal; a pending one is still a gap.
+
+    The drained-run defect: failed requests kept being re-planned every cycle
+    and spent the whole gap budget. A failed pair must not be collected, while
+    a pending request (work already queued for the drain) is not terminal.
+    """
+    ids = _seed(pg_database)
+    extraction_id = _extraction(pg_database, ids["snapshot"], grade=None)
+    requests = GapfillRequestsRepo(pg_database)
+    base = {
+        "snapshot_id": ids["snapshot"],
+        "extraction_id": extraction_id,
+        "document_id": ids["document"],
+        "entity_id": ids["entity"],
+    }
+    exhausted = requests.create(_request(**base))
+    requests.fail(exhausted.id, "field_exhausted")
+    pending = requests.create(_request(**base, field="fee", predicate="fee.tuition"))
+
+    context = DbGapContext(GapfillRepo(pg_database), requests=requests)
+    config = GapfillConfig(version="1", budgets=GapfillBudgets(max_extractions_scanned=5000))
+    mine = [gap for gap in context.list_gaps(100, config) if gap.snapshot_id == ids["snapshot"]]
+
+    assert pending.status == "pending"
+    assert [gap.field for gap in mine] == ["fee"]
+
+
 def test_production_sinks_persist_a_request_and_a_frontier_url(pg_database: Any) -> None:
     ids = _seed(pg_database)
     extraction_id = _extraction(pg_database, ids["snapshot"], grade=None)

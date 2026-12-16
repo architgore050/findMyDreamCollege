@@ -193,7 +193,10 @@ class GapfillStage:
                 summary.outcomes.append(self._outcome(result))
                 break
             path = self.artifacts.write_gap(result)
-            summary.gaps_processed += 1
+            # Effective work only: a refused request or a stop with no side
+            # effect is an outcome, not an item out.
+            if result.progressed:
+                summary.gaps_processed += 1
             summary.steps += result.steps_used
             summary.queries += sum(
                 1 for step in result.steps if step.action == "search" and step.consumed
