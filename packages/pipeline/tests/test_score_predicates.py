@@ -82,9 +82,12 @@ def test_unit_mismatch_is_rejected(predicate_registry) -> None:
 
     rule = predicate_registry.resolve("curriculum.internship_months")
     assert rule is not None
-    assert predicate_registry.rejects(
-        ClaimView(predicate="curriculum.internship_months", value=6, unit="months"), rule
-    ) is None
+    assert (
+        predicate_registry.rejects(
+            ClaimView(predicate="curriculum.internship_months", value=6, unit="months"), rule
+        )
+        is None
+    )
     reason = predicate_registry.rejects(
         ClaimView(predicate="curriculum.internship_months", value=6, unit="count"), rule
     )
@@ -117,7 +120,7 @@ def test_unknown_predicates_are_reported(predicate_registry) -> None:
     assert unknown == ("made.up.predicate",)
 
 
-def test_single_component_composite_is_partial_and_wide(scoring) -> None:
+def test_single_component_composite_is_partial_wide_and_withholds_the_point(scoring) -> None:
     claims = [
         {
             "predicate": "seats.intake",
@@ -135,12 +138,13 @@ def test_single_component_composite_is_partial_and_wide(scoring) -> None:
         claims,
         config=scoring,
     )
-    assert result.composite.point is not None
+    # One component is below min_components_for_composite: no point, only the
+    # wide interval. A low-weight component cannot masquerade as the composite.
+    assert result.composite.point is None
     assert result.composite.partial is True
     assert result.composite.components_used == ("admission_realism",)
     assert "outcomes" in result.composite.components_unknown
-    # one low-weight component cannot masquerade as the whole picture
-    assert result.composite.lo <= result.composite.point <= result.composite.hi
+    assert result.composite.lo <= result.composite.hi
     assert result.composite.hi - result.composite.lo > 50.0
     assert result.evidence_tier in {"partial", "thin", "insufficient"}
     assert result.unknown_predicates == ()

@@ -5,6 +5,16 @@ previously inline in the CLI: select programmes, load their claims, evaluate the
 hard filters, score, and persist only when the evidence changed. It is factored
 out so ``fmd score`` and the worker run the *same* code, and so an offline test
 can inject fake repositories.
+
+Identity is entity-keyed, not programme-keyed: ``scores.entity_id`` references
+``entities(id)`` and the evidence is loaded per institution entity, so several
+programmes of one institution share one score. One row per
+``(entity_id, claims_hash, scorer_version, weights_version)`` is written per
+run; a second programme of the same entity is skipped even under ``--force``.
+Across runs the latest non-stale row for the entity is reused when its
+``claims_hash`` and versions match. The table carries no unique constraint (the
+existing rows already contain duplicates written by forced reruns, so adding
+one would require deleting audit rows); the writer enforces the identity.
 """
 
 from __future__ import annotations
@@ -85,6 +95,10 @@ def score_programmes(
     scoped_rows = [row for row in rows if getattr(row, "in_scope", True)]
     outcome.out_of_scope = len(rows) - len(scoped_rows)
     rows = scoped_rows
+    # Identity of a persisted score row. Scores are entity-keyed, so two
+    # programmes of the same institution produce the same identity and the
+    # second must not append a duplicate row (and insight set).
+    seen: set[tuple[int, str, str, str]] = set()
     for programme in rows:
         try:
             entity_claims = claims.list_for_entity(programme.institution_id)
@@ -125,6 +139,15 @@ def score_programmes(
                 f"tier={result.evidence_tier} claims={len(entity_claims)}"
             )
             continue
+        identity = (
+            programme.institution_id,
+            result.claims_hash,
+            result.scorer_version,
+            result.weights_version,
+        )
+        if identity in seen:
+            outcome.skipped += 1
+            continue
         latest = scores.latest_for_entity(programme.institution_id)
         if (
             not force
@@ -136,6 +159,7 @@ def score_programmes(
             outcome.skipped += 1
             continue
         persist_fn(database, result)
+        seen.add(identity)
         outcome.written += 1
 
     return outcome

@@ -1,8 +1,13 @@
 # Scoring configuration. Changing anything here requires bumping `weights_version`.
+# Any change to scoring *behaviour* (scorer code, normalisation, aggregation,
+# component policy) requires bumping `scorer_version`: a score row is only
+# interpretable together with the versions that produced it, and rows sharing a
+# claims_hash + version pair must be identical. Bump even when no value in this
+# file changes.
 # Sub-scores return {point, lo, hi, n_claims, n_sources, evidence_tier}. UNKNOWN propagates as [0,100].
 
 weights_version: "2026-11-18.1"
-scorer_version: "0.3.0"
+scorer_version: "0.4.0"
 
 weights:
   outcomes: 30

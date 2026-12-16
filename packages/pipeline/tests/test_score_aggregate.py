@@ -42,24 +42,70 @@ def test_composite_with_all_known_sub_scores() -> None:
     assert result.unknown_sub_scores == ()
 
 
-def test_unknown_propagates_as_a_wide_partial_composite() -> None:
+def test_unknown_below_the_component_minimum_withholds_the_point() -> None:
     sub_scores = {
         "a": _score(80.0, 70.0, 90.0),
         "b": _score(None, 0.0, 100.0, evidence_tier="insufficient", n_claims=0, n_sources=0),
     }
     result = composite(sub_scores, {"a": 50.0, "b": 50.0})
-    # The point is the weighted mean of what is known, but the interval still
-    # carries the unknown component's full [0,100] mass.
-    assert result.point == pytest.approx(80.0)
+    # One known component is below min_components_for_composite (2): the point
+    # is withheld, but the interval still carries the unknown component's full
+    # [0,100] mass.
+    assert result.point is None
     assert result.lo_comonotonic == pytest.approx(35.0)
     assert result.hi_comonotonic == pytest.approx(95.0)
-    assert result.lo <= result.point <= result.hi
+    assert (result.lo, result.hi) == (result.lo_comonotonic, result.hi_comonotonic)
     assert result.bound == "partial_wide"
     assert result.partial is True
     assert result.components_used == ("a",)
     assert result.components_unknown == ("b",)
     assert result.unknown_sub_scores == ("b",)
     assert result.known_weight == 50.0
+    # An explicit override (registry value) of 1 publishes the point again.
+    assert composite(sub_scores, {"a": 50.0, "b": 50.0}, min_components=1).point == pytest.approx(
+        80.0
+    )
+
+
+def test_unknown_at_the_component_minimum_publishes_the_weighted_mean() -> None:
+    sub_scores = {
+        "a": _score(80.0, 70.0, 90.0),
+        "b": _score(60.0, 50.0, 70.0),
+        "c": _score(None, 0.0, 100.0, evidence_tier="insufficient", n_claims=0, n_sources=0),
+    }
+    result = composite(sub_scores, {"a": 50.0, "b": 40.0, "c": 10.0})
+    assert result.point == pytest.approx((80.0 * 50.0 + 60.0 * 40.0) / 90.0)
+    assert result.bound == "wide"
+    assert result.partial is True
+    assert result.components_used == ("a", "b")
+
+
+def test_low_weight_component_never_masquerades_as_the_composite() -> None:
+    # academic_quality carries 10/100: on its own it must not publish 100.
+    sub_scores = {
+        "outcomes": _score(None, 0.0, 100.0, evidence_tier="insufficient", n_claims=0, n_sources=0),
+        "affordability_roi": _score(
+            None, 0.0, 100.0, evidence_tier="insufficient", n_claims=0, n_sources=0
+        ),
+        "academic_quality": _score(100.0, 90.0, 100.0),
+        "financing_feasibility": _score(
+            None, 0.0, 100.0, evidence_tier="insufficient", n_claims=0, n_sources=0
+        ),
+    }
+    result = composite(
+        sub_scores,
+        {
+            "outcomes": 30.0,
+            "affordability_roi": 20.0,
+            "academic_quality": 10.0,
+            "financing_feasibility": 40.0,
+        },
+    )
+    assert result.point is None
+    assert result.bound == "partial_wide"
+    assert result.components_used == ("academic_quality",)
+    assert result.known_weight == 10.0
+    assert result.hi > 80.0
 
 
 def test_zero_components_is_unknown() -> None:

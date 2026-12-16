@@ -1,9 +1,10 @@
 """Weighted composite, interval propagation and Pareto dominance (brief §11).
 
 The composite is only shown as a point when every configured sub-score is
-known. A single ``UNKNOWN`` sub-score widens the composite interval to include
-its ``[0, 100]`` range and withholds the point, because the only alternatives
-would be 0 or 50 — both forbidden.
+known, or when at least ``min_components_for_composite`` of them are. A single
+``UNKNOWN`` sub-score widens the composite interval to include its ``[0, 100]``
+range, and below the component minimum the point is withheld entirely, because
+the only alternatives would be 0 or 50 — both forbidden.
 
 Two interval bounds are computed and both are reported:
 
@@ -105,12 +106,14 @@ def composite(
 ) -> Composite:
     """Weighted composite with independent and comonotonic interval bounds.
 
-    Evidence from a *subset* of components is published as a partial composite:
-    the point is the weighted mean of the known components, but the interval
-    carries the full unknown mass ``[0, 100]`` per missing component, so one
-    component can never masquerade as the whole picture. A composite from
-    ``min_components`` or more is still ``partial`` while any component is
-    unknown. Zero known components is ``UNKNOWN``.
+    Evidence from a *subset* of components is published as a partial composite
+    with a wide interval that carries the full unknown mass ``[0, 100]`` per
+    missing component. The point is the weighted mean of the known components
+    only when at least ``min_components`` of them are known; below that it is
+    withheld, so one low-weight component can never masquerade as the whole
+    picture (a 10%-weight component must not display as its own value, e.g.
+    100). A composite from ``min_components`` or more is still ``partial``
+    while any component is unknown. Zero known components is ``UNKNOWN``.
     """
 
     if isinstance(weights, ScoringConfig):
@@ -185,12 +188,16 @@ def composite(
     else:
         # Normalise the point over the evidence that exists; the interval is
         # plain interval arithmetic over *all* weights, so the unknown mass
-        # stays visible instead of being renormalised away.
-        point = point_sum / known_weight if known_weight > 0 else None
+        # stays visible instead of being renormalised away. The point is only
+        # published when min_components_for_composite components are known:
+        # with fewer, a single low-weight component would be displayed as the
+        # whole composite (e.g. academic_quality, weight 10, showing 100).
+        enough = len(used) >= minimum
+        point = point_sum / known_weight if enough and known_weight > 0 else None
         lo_independent = lo_comonotonic
         hi_independent = hi_comonotonic
         lo, hi = lo_comonotonic, hi_comonotonic
-        bound = "partial_wide" if len(used) < minimum else "wide"
+        bound = "wide" if enough else "partial_wide"
 
     known_scores = [
         score

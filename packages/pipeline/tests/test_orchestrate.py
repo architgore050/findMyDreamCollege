@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import itertools
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -1293,9 +1294,9 @@ def test_acquisition_oom_fails_the_run_and_marks_the_document(
     assert updated.plan_state == "needs_review"
 
 
-def _programme(institution_id: int = 1) -> ProgrammeRecord:
+def _programme(institution_id: int = 1, programme_id: int | None = None) -> ProgrammeRecord:
     return ProgrammeRecord(
-        id=institution_id,
+        id=programme_id if programme_id is not None else institution_id,
         institution_id=institution_id,
         name="BSc MLT",
         credential_level="degree",
@@ -1323,6 +1324,59 @@ def test_score_is_idempotent_and_never_persists_profile(tmp_path, registry) -> N
     assert len(scores.rows) == 1
     rendered = json.dumps([row.model_dump(mode="json") for row in scores.rows])
     assert "target_field" not in rendered
+
+
+def test_score_writes_one_row_per_entity_identity(tmp_path, registry) -> None:
+    """Two programmes of one institution share one entity-keyed score row."""
+
+    scores = MemoryScores()
+
+    def persist(_database, result) -> None:
+        scores.create(ScoreCreate(**result.to_score_create()))
+
+    harness = Harness(tmp_path, registry)
+    harness.scores = scores
+    harness.programmes = MemoryProgrammes([_programme(1, 1), _programme(1, 2)])
+    harness.orchestrator.scores = scores
+    harness.orchestrator.programmes = harness.programmes
+
+    summary = harness.orchestrator.score(profile={"target_field": "mlt"}, persist=persist)
+    assert summary.counts["written"] == 1
+    assert summary.counts["skipped"] == 1
+    assert len(scores.rows) == 1
+    assert scores.rows[0].entity_id == 1
+
+
+def test_score_version_bump_creates_a_new_row(tmp_path, registry) -> None:
+    """A behaviour change carries a new scorer_version, so its row is distinct."""
+
+    scores = MemoryScores()
+
+    def persist(_database, result) -> None:
+        scores.create(ScoreCreate(**result.to_score_create()))
+
+    harness = Harness(tmp_path, registry)
+    harness.scores = scores
+    harness.programmes = MemoryProgrammes([_programme(1)])
+    harness.orchestrator.scores = scores
+    harness.orchestrator.programmes = harness.programmes
+
+    first = harness.orchestrator.score(profile={"target_field": "mlt"}, persist=persist)
+    assert first.counts["written"] == 1
+    assert len(scores.rows) == 1
+
+    harness.orchestrator.registry = replace(
+        registry,
+        weights=registry.weights.model_copy(update={"scorer_version": "99.0.0"}),
+    )
+    second = harness.orchestrator.score(profile={"target_field": "mlt"}, persist=persist)
+    assert second.counts["written"] == 1
+    assert second.counts["skipped"] == 0
+    assert len(scores.rows) == 2
+    assert {row.scorer_version for row in scores.rows} == {
+        registry.weights.scorer_version,
+        "99.0.0",
+    }
 
 
 def test_worker_one_tick_then_shutdown(tmp_path, registry) -> None:

@@ -237,7 +237,7 @@ def test_dry_run_prints_exact_plan_and_executes_nothing(config_dir: Path, capsys
     assert "DRY RUN" in out
     assert "work_dir:" in out
     assert "fmd.cli crawl --limit 5" in out
-    assert "fmd.cli score --force --limit 5" in out
+    assert "fmd.cli score --limit 5" in out
     assert "env policy:" in out and "OPENAI_API_KEY" in out
     assert SECRET not in out
 

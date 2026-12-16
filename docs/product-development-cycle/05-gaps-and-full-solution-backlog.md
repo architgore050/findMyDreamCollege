@@ -606,3 +606,36 @@ rewritten into the append-only row. The retry budget is per snapshot and a
 successful repeat clears it, so only failing repeats accumulate toward the
 bound. Hint narrowing trusts the gap-fill hint text (`window N` / `page N`); a
 hint without a locatable range keeps the full window plan.
+
+## 24. Score version integrity: partial composite point and row identity (2026-12-16)
+
+Deep analysis of the drained13f run found `scores` rows that cannot be
+interpreted together with their versions: entity 431 held 22 rows with the SAME
+`claims_hash`, `scorer_version 0.3.0` and `weights_version 2026-11-18.1` where
+half had `composite NULL` and half `composite 100`; entity 1192 moved 50 → 70
+with an unchanged hash. A recognition-normalisation change had altered scoring
+behaviour without a version bump. Separately, scores 36/37 (IGTMSU) published
+`composite=100` from `academic_quality` alone (weight 10/100) with six
+components `insufficient`, and 37 rows covered only 2 distinct
+`(entity_id, claims_hash)` pairs.
+
+| ID | Cause | Fix | Where |
+|---|---|---|---|
+| D34.1 | Scoring behaviour changed without a version bump, so rows with identical identity could disagree | `scorer_version` 0.3.0 → 0.4.0; rule documented in the registry: **any scoring behaviour change bumps `scorer_version`**, even when no config value changes (`weights_version` tracks `weights.yaml` content only) | `config/weights.yaml` |
+| D34.2 | `min_components_for_composite` was enforced only in the no-unknown branch; the partial branch published the weighted mean of whatever was known | The partial branch withholds the point (`None`) when fewer than the minimum components are known; `lo`/`hi` still carry the full unknown mass, `bound` stays `partial_wide`. A 10%-weight component can no longer display as 100 | `fmd/score/aggregate.py:composite` |
+| D34.3 | `config/pipeline.yaml` passed `score --force`, bypassing the claims_hash + version idempotency, and the loop is programme-keyed while scores are entity-keyed: 2 programmes of one institution appended 2 identical rows per cycle | The pipeline registry no longer passes `--force`; the writer skips a second programme of the same entity for the same `(claims_hash, scorer_version, weights_version)` in one run, and reuses the latest non-stale row across runs | `config/pipeline.yaml`, `fmd/orchestrate/score.py:score_programmes` |
+
+Identity choice: scores are **entity-keyed**, not programme-keyed -
+`scores.entity_id` references `entities(id)` and evidence is loaded per
+institution entity, so several programmes of one institution share one score.
+No DB unique constraint is added: the table already contains duplicates written
+by forced reruns, so a unique index would require deleting audit rows (and
+cascading insight sets); the writer enforces the identity instead. `--force`
+remains a CLI debugging escape hatch, never a pipeline default.
+
+Residual risk: identity is enforced by the writer, not the database, so two
+concurrent `fmd score` processes could still insert the same identity. The old
+0.3.0 rows stay contradictory forever (append-only); they are distinguishable
+from 0.4.0 rows by version, and a rescore at 0.4.0 writes one new row per
+entity.
+

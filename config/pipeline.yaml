@@ -250,7 +250,11 @@ stages:
     categories: [db]
     count_key: programmes
   score:
-    argv: ["{python}", -m, fmd.cli, score, --force, --limit, "{limit}"]
+    # No --force: scores are idempotent by
+    # (entity_id, claims_hash, scorer_version, weights_version), so a rerun with
+    # unchanged evidence and versions must be a no-op instead of appending an
+    # identical row (and insight set) per programme and cycle.
+    argv: ["{python}", -m, fmd.cli, score, --limit, "{limit}"]
     supports_limit: true
     timeout_s: 1800
     timeout_per_item_s: 1
