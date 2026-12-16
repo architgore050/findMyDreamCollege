@@ -243,6 +243,53 @@ def test_configured_naac_transform_is_monotone(scoring: ScoringConfig) -> None:
     assert apply_transform(1800, hours) == 100.0
 
 
+def _recognition_claim(value: str, **extra) -> dict:
+    return {
+        "predicate": "accreditation.institution_recognition_status",
+        "value": value,
+        "unit": "text",
+        "claim_id": 1,
+        "source_id": 1,
+        **extra,
+    }
+
+
+def test_ugc_recognition_wording_is_parsed_before_the_transform(
+    scoring: ScoringConfig,
+) -> None:
+    claim = _recognition_claim("2(f) & 12B", qualifier={"raw_value": "2(f) & 12B"})
+    context = ScoreContext(config=scoring, profile={})
+    score = compute_sub_scores(ClaimIndex.build([claim]), context, profile={})["academic_quality"]
+    component = next(c for c in score.components if c.name == "institution_recognition_status")
+    assert component.score == 100.0
+    assert component.method == "config_transform:recognition_status"
+    # The raw wording is never replaced by the parsed token.
+    assert component.value == "2(f) & 12B"
+
+
+def test_naac_grade_wording_uses_the_grade_transform(scoring: ScoringConfig) -> None:
+    claim = _recognition_claim("Accredited by the NAAC with a 'B+' Grade")
+    context = ScoreContext(config=scoring, profile={})
+    score = compute_sub_scores(ClaimIndex.build([claim]), context, profile={})["academic_quality"]
+    component = next(c for c in score.components if c.name == "institution_recognition_status")
+    assert component.score == 60.0  # weights.yaml: B+ -> 60
+    assert component.method == "config_transform:naac_grade"
+
+
+def test_unreadable_recognition_wording_is_rejected_with_a_reason(
+    scoring: ScoringConfig,
+) -> None:
+    claim = _recognition_claim("नैक ने संस्थान को 'ए' ग्रेड प्रदान किया है।")
+    context = ScoreContext(config=scoring, profile={})
+    score = compute_sub_scores(ClaimIndex.build([claim]), context, profile={})["academic_quality"]
+    assert score.point is None
+    assert score.lo == 0.0 and score.hi == 100.0
+    assert any(
+        rejected["reason"] == "value cannot be scored under the configured method"
+        for rejected in score.rejected
+    )
+
+
 def test_evidence_tier_thresholds_follow_config(scoring: ScoringConfig) -> None:
     tiers = scoring.evidence_tiers
     assert evidence_tier(10, 4, 0.1, tiers) == "well_evidenced"

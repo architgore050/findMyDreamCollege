@@ -484,6 +484,14 @@ _PLANNER_SHAPED_REASON_SQL = (
 #: followed by the planner stamp. Aliases are never extracted.
 _DUPLICATE_REASON_PREFIX = "duplicate_of:"
 
+#: A pending human-adjudication request written by the recognition reconciler
+#: into ``claims.verification_notes``. Such a claim queues for review even when
+#: supported, and is never picked up for re-verification. The marker's shape is
+#: owned by ``fmd.orchestrate.ingest`` (``RECONCILER``).
+_RECOGNITION_REVIEW_SQL = (
+    "COALESCE(verification_notes->'recognition_reconcile'->>'decision', '') = 'needs_review'"
+)
+
 #: Plan reasons that are terminal extraction refusals: the text-level admission
 #: gates (:class:`fmd.plan.gates.AdmissionPolicy`) write them after reading the
 #: acquired text. The extract queue skips such documents (unless ``--force``) so
@@ -3385,21 +3393,34 @@ class ClaimsRepo:
         ]
 
     def list_unverified(self, limit: int = 500) -> list[ClaimRecord]:
-        """Pending verification queue, oldest first (deterministic)."""
+        """Pending verification queue, oldest first (deterministic).
+
+        A claim the recognition reconciler asked a human to adjudicate is not
+        pending verification: re-verifying it cannot resolve the contradiction
+        between claims and would overwrite the review request every cycle.
+        """
         with self.db.connection() as conn:
             rows = conn.execute(
                 "SELECT * FROM claims WHERE verification_status = 'unverified' "
-                "AND superseded_by IS NULL ORDER BY id LIMIT %s",
+                "AND superseded_by IS NULL "
+                f"AND NOT ({_RECOGNITION_REVIEW_SQL}) "
+                "ORDER BY id LIMIT %s",
                 (limit,),
             ).fetchall()
         return [_claim(row) for row in rows]
 
     def list_review_queue(self, limit: int = 100) -> list[ClaimRecord]:
-        """Claims a human should look at: rejected, then still-unverified."""
+        """Claims a human should look at: rejected, then still-unverified.
+
+        A supported claim carrying a pending recognition-review request also
+        queues: its content is verified but a human must still pick between
+        contradicting recognition claims.
+        """
         with self.db.connection() as conn:
             rows = conn.execute(
-                "SELECT * FROM claims WHERE verification_status <> 'supported' "
-                "AND superseded_by IS NULL "
+                "SELECT * FROM claims WHERE superseded_by IS NULL "
+                "AND (verification_status <> 'supported' "
+                f"OR {_RECOGNITION_REVIEW_SQL}) "
                 "ORDER BY CASE verification_status WHEN 'rejected' THEN 0 ELSE 1 END, id "
                 "LIMIT %s",
                 (limit,),
@@ -3411,17 +3432,21 @@ class ClaimsRepo:
 
         Everything not positively supported and not superseded queues —
         including machine-rejected rows, because a verifier can be wrong and
-        the console is the only correction path. Pagination is keyed on the
-        same ordering as the queue index (migration 0008) so pages are stable.
+        the console is the only correction path — plus a supported claim the
+        recognition reconciler flagged for adjudication (the marker lives in
+        its verification notes). Pagination is keyed on the same ordering as
+        the queue index (migration 0008) so pages are stable.
         """
         with self.db.connection() as conn:
             total = conn.execute(
-                "SELECT count(*) AS n FROM claims "
-                "WHERE verification_status <> 'supported' AND superseded_by IS NULL"
+                "SELECT count(*) AS n FROM claims WHERE superseded_by IS NULL "
+                "AND (verification_status <> 'supported' "
+                f"OR {_RECOGNITION_REVIEW_SQL})"
             ).fetchone()
             rows = conn.execute(
-                "SELECT * FROM claims "
-                "WHERE verification_status <> 'supported' AND superseded_by IS NULL "
+                "SELECT * FROM claims WHERE superseded_by IS NULL "
+                "AND (verification_status <> 'supported' "
+                f"OR {_RECOGNITION_REVIEW_SQL}) "
                 "ORDER BY confidence ASC, id ASC LIMIT %s OFFSET %s",
                 (limit, offset),
             ).fetchall()

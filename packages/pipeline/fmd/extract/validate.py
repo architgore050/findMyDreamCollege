@@ -110,6 +110,7 @@ import yaml
 from fmd.db.repositories import ClaimCreate
 from fmd.er.config import DEFAULT_LEXICON
 from fmd.extract.schemas.base import ExtractedField, FamilyDocument, FieldSpec, JsonScalar
+from fmd.recognition import GRADE_TOKEN, RECOGNITION_PREDICATES, parse_recognition_value
 
 logger = logging.getLogger(__name__)
 
@@ -453,16 +454,6 @@ _CAPTION_CURRENCY_HI = re.compile(
 )
 _PERCENT_RATIO = re.compile(r"(\d+(?:\.\d+)?)\s*(?:/|out\s+of)\s*(\d+(?:\.\d+)?)", re.I)
 _PERCENT_MARK = re.compile(r"%|\bper\s*cent\b|\bpercent(?:age)?\b", re.I)
-#: One grade token: a quality letter plus up to two ``+`` marks. The token is
-#: matched whole -- a bare ``A`` alternative before ``A+`` (or a trailing
-#: ``\b`` after ``+``, which is not a word boundary) truncates ``A+``/``A++``
-#: to ``A`` and scores the wrong band. The lookarounds reject a partial token
-#: (``A`` inside ``A++`` or ``AA``) and a dotted abbreviation (``B.Pharm``).
-#: Lowercase is accepted only when a ``+`` follows: a bare lowercase ``a`` is
-#: the English article, not a grade. Only case and whitespace are normalised.
-_GRADE = re.compile(
-    r"(?<![\w+])(?P<grade>(?:[OABCD]|[oabcd](?=[ \t]*\+))(?:[ \t]*\+){0,2})(?![\w+])(?!\.\w)"
-)
 #: Wording that marks a quote as an issuer/record rather than a nearby
 #: organisation mention: an issuing verb or a recognition/grade/validity noun.
 #: Used by the orphan-body guard: a body with no grade/status/validity record
@@ -3151,7 +3142,7 @@ def _derive(
             )
         return DerivedValue(parsed_bool)
     if kind == "grade":
-        matches = list(_GRADE.finditer(clean))
+        matches = list(GRADE_TOKEN.finditer(clean))
         if not matches:
             return DerivedValue(
                 None, reason="unparseable_value", detail=f"span {span_text!r} has no grade"
@@ -4159,6 +4150,18 @@ def _build_claim(  # noqa: PLR0913 - explicit gates are clearer than a bag of st
         qualifier["date_text"] = entry.derived.date_text
         if entry.derived.precision == "day" and isinstance(value, str) and "T" in value:
             qualifier["tz"] = "Asia/Kolkata"
+
+    if spec.predicate in RECOGNITION_PREDICATES:
+        # One vocabulary for every consumer: the printed wording stays in the
+        # qualifier (raw_value), the value becomes what the score transform can
+        # read. An unreadable wording keeps its raw value: the transform then
+        # refuses it explicitly instead of a silent zero.
+        parsed = parse_recognition_value(value)
+        if qualifier.get("recognition_polarity") == "negative" and parsed.kind == "recognised":
+            parsed = replace(parsed, kind="unrecognised", value="unrecognised")
+        if parsed.kind != "unknown":
+            qualifier.update(parsed.as_qualifier())
+            value = parsed.value
 
     confidence = entry.confidence * match.penalty
     confidence = max(0.0, min(1.0, confidence))

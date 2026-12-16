@@ -31,6 +31,7 @@ from typing import Any
 from fmd.er.normalise import normalise_name
 from fmd.programmes.normalise import strip_row_numbering
 from fmd.programmes.taxonomy import SCOPE_UNCERTAIN_REASON, ScopeDecision
+from fmd.recognition import parse_recognition_value
 
 #: Predicate vocabulary is data. The defaults mirror the committed registry so
 #: offline tests and one-off scripts work without a config dir; production
@@ -489,7 +490,10 @@ def _latest(claims: Sequence[Any], predicates: Iterable[str]) -> Any | None:
 
 
 def _normalise_recognition(value: Any, mapping: ProgrammeMapping) -> str:
-    text = _text(value).casefold()
+    # The claim value may still be the regulator's raw wording (legacy rows):
+    # parse it into the same vocabulary first, exactly like the scorer does.
+    parsed = parse_recognition_value(value)
+    text = _text(parsed.value).casefold()
     if not text:
         return "unknown"
     for status, values in mapping.recognition_values.items():

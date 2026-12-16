@@ -1693,6 +1693,32 @@ def test_ugc_act_recognition_wording_is_not_a_legislative_quote() -> None:
     assert outcome_for(result, "institution_recognition_status").outcome == "resolved"
 
 
+def test_recognition_value_is_normalised_and_raw_is_kept() -> None:
+    """The claim value is the scoring vocabulary; the wording stays in qualifier."""
+    quote = "2(f) & 12B"
+    document = Accreditation(institution_recognition_status=ExtractedField(quote=quote))
+
+    result = validate(document, quote)
+
+    claim = result.claims[0]
+    assert claim.predicate == "accreditation.institution_recognition_status"
+    assert claim.value == "recognised"
+    assert claim.qualifier["raw_value"] == quote
+    assert claim.qualifier["recognition_components"] == ["12b", "2f"]
+
+
+def test_naac_grade_sentence_records_the_grade_and_the_raw_wording() -> None:
+    quote = "Accredited by the NAAC with an 'A' Grade"
+    document = Accreditation(institution_recognition_status=ExtractedField(quote=quote))
+
+    result = validate(document, quote)
+
+    claim = result.claims[0]
+    assert claim.value == "A"
+    assert claim.qualifier["raw_value"] == quote
+    assert claim.qualifier["recognition_kind"] == "naac_grade"
+
+
 def test_body_with_a_grade_record_is_kept() -> None:
     text = "University Grants Commission\nGrade: A+"
     document = Accreditation(

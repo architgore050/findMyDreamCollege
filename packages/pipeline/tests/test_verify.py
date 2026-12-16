@@ -1262,6 +1262,101 @@ def test_claim_verification_roundtrip_never_mutates_content(registry, pg_databas
     assert claim.id in {row.id for row in claims.list_review_queue(limit=10_000)}
 
 
+def test_reconciler_review_request_is_not_reverified_and_queues_for_a_human(pg_database) -> None:
+    """A needs-review marker is a human request, not pending verification.
+
+    Re-verifying such a claim cannot resolve the contradiction between claims
+    and would overwrite the marker every cycle (the measured loop); the queue
+    must still show it, even though its content verdict stays supported.
+    """
+    from fmd.db.repositories import (
+        ClaimCreate,
+        ClaimsRepo,
+        ClaimVerification,
+        DocumentsRepo,
+        DocumentUpsert,
+        EntitiesRepo,
+        EntityCreate,
+        ExtractionCreate,
+        ExtractionsRepo,
+        SnapshotCreate,
+        SnapshotsRepo,
+    )
+
+    entities = EntitiesRepo(pg_database)
+    entity = entities.create(
+        EntityCreate(kind="institution", canonical_name="Reconcile Queue Institute")
+    )
+    document = DocumentsRepo(pg_database).upsert(
+        DocumentUpsert(url="https://reconcile.example.ac.in/ugc", domain="reconcile.example.ac.in")
+    )
+    snapshot = SnapshotsRepo(pg_database).create(
+        SnapshotCreate(
+            document_id=document.id,
+            sha256="1" * 64,
+            bytes_path="/tmp/does-not-need-to-exist",
+            content_type="text/plain",
+        )
+    )
+    text = '"status": "2(f)"'
+    extraction = ExtractionsRepo(pg_database).create(
+        ExtractionCreate(
+            snapshot_id=snapshot.id,
+            tool="fmd.ingest.inventory",
+            text=text,
+            prompt_version="inventory@v1",
+        )
+    )
+    claims = ClaimsRepo(pg_database)
+    marked = claims.create(
+        ClaimCreate(
+            extraction_id=extraction.id,
+            entity_id=entity.id,
+            predicate="accreditation.institution_recognition_status",
+            value="recognised",
+            unit="text",
+            qualifier={"raw_value": "2(f)"},
+            quote=text,
+            char_start=0,
+            char_end=len(text),
+        )
+    )
+    plain = claims.create(
+        ClaimCreate(
+            extraction_id=extraction.id,
+            entity_id=entity.id,
+            predicate="accreditation.institution_recognition_status",
+            value="recognised",
+            unit="text",
+            qualifier={"raw_value": "12B"},
+            quote=text,
+            char_start=0,
+            char_end=len(text),
+        )
+    )
+    claims.record_verification(
+        marked.id,
+        ClaimVerification(
+            status="supported",
+            verified_by="ugc_inventory_json",
+            notes={
+                "recognition_reconcile": {
+                    "decision": "needs_review",
+                    "reason": "state_conflict",
+                    "candidates": [marked.id, plain.id],
+                }
+            },
+        ),
+    )
+
+    pending = {row.id for row in claims.list_unverified(limit=10_000)}
+    assert marked.id not in pending
+    assert plain.id in pending
+    queued = {row.id for row in claims.review_queue(limit=1_000).items}
+    assert marked.id in queued
+    assert marked.id in {row.id for row in claims.list_review_queue(limit=10_000)}
+
+
 # --------------------------------------------------------------------------- measured rejections
 
 
