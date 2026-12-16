@@ -98,6 +98,13 @@ INVENTORY_EXTRACTOR_VERSION = "1.1.0"
 #: A re-run over already-ingested documents must not starve the rest of the
 #: queue behind the first `limit` rows.
 INVENTORY_SCAN_LIMIT = 5000
+#: Extractor identity of the terminal dedupe-alias marker. The crawler dropped
+#: an alias as a duplicate, so it owns no snapshot: its bytes are the canonical
+#: document's and are ingested there. The marker records that the alias is
+#: settled, so it is never re-read and never consumes the ingest budget.
+DEDUPE_ALIAS_EXTRACTOR = "fmd.ingest.dedupe_alias"
+#: Version of that marker. Bump it when alias settlement changes.
+DEDUPE_ALIAS_VERSION = "1.0.0"
 #: Extraction tool/version for the deterministic NAAC-directory parse. It is
 #: the resume key: a re-ingest at the same version reuses the parse record.
 NAAC_DIRECTORY_TOOL = "fmd.ingest.naac_directory"
@@ -285,9 +292,11 @@ class InventoryStage:
 
         Already-ingested documents are skipped before any payload read: the
         ``document_ingests`` marker proves the same snapshot bytes were fully
-        processed by the same extractor version. Only un-ingested documents
-        consume the ``limit`` budget, so a queue whose head is drained still
-        reaches the rest.
+        processed by the same extractor version. The ``limit`` budget is spent
+        only on documents that actually did work (``ingested``): a document
+        skipped as an already-ingested row, a dedupe alias with no bytes of its
+        own or a missing snapshot must not refill the budget and starve the rest
+        of the queue. The scan itself is bounded by ``INVENTORY_SCAN_LIMIT``.
         """
         if self.domains is None or self.entities is None:
             summary.bump("skipped")
@@ -297,13 +306,13 @@ class InventoryStage:
         budget = int(limit or DEFAULT_INVENTORY_LIMIT)
         documents = self._inventory_documents(INVENTORY_SCAN_LIMIT)
         summary.bump("inventory_documents_scanned", len(documents))
-        ingested = 0
+        processed = 0
         for document in documents:
-            if ingested >= budget:
+            if processed >= budget:
                 break
-            if self._ingest_document(document, summary=summary) != "already_ingested":
-                ingested += 1
-        summary.bump("inventory_documents", ingested)
+            if self._ingest_document(document, summary=summary) == "ingested":
+                processed += 1
+        summary.bump("inventory_documents", processed)
 
         self._reconcile_recognition_claims(summary=summary)
 
@@ -322,7 +331,10 @@ class InventoryStage:
 
         ``already_ingested`` means the marker row holds this document's latest
         snapshot sha and the current extractor version: the payload is not read
-        again. A new snapshot or a new extractor version re-ingests. ``skipped``
+        again. A new snapshot or a new extractor version re-ingests.
+        ``dedupe_alias`` means the crawler dropped this document as a duplicate:
+        it owns no snapshot, its content is the canonical document's, and a
+        terminal marker settles it without spending the work budget. ``skipped``
         (no snapshot, unreadable bytes, rejected payload) writes no marker, so a
         later run retries instead of remembering a failure as done.
         """
@@ -334,8 +346,7 @@ class InventoryStage:
             version = NAAC_DIRECTORY_TOOL_VERSION
             snapshot = self.snapshots.latest_for_document(document.id)
             if snapshot is None:
-                self._skip_document(document, summary=summary, reason="no_snapshot")
-                return "skipped"
+                return self._settle_without_snapshot(document, summary=summary)
             if self._already_ingested(
                 document, extractor=extractor, version=version, snapshot=snapshot
             ):
@@ -384,8 +395,7 @@ class InventoryStage:
         version = INVENTORY_EXTRACTOR_VERSION
         snapshot = self.snapshots.latest_for_document(document.id)
         if snapshot is None:
-            self._skip_document(document, summary=summary, reason="no_snapshot")
-            return "skipped"
+            return self._settle_without_snapshot(document, summary=summary)
         if self._already_ingested(
             document, extractor=extractor, version=version, snapshot=snapshot
         ):
@@ -479,6 +489,8 @@ class InventoryStage:
 
     def _skip_document(self, document: Any, *, summary: RunSummary, reason: str) -> None:
         summary.bump("skipped")
+        if reason == "no_snapshot":
+            summary.bump("skipped_no_snapshot")
         summary.outcomes.append(
             {
                 "document_id": getattr(document, "id", None),
@@ -488,6 +500,69 @@ class InventoryStage:
                 "reason": reason,
             }
         )
+
+    def _canonical_document(self, document: Any) -> Any | None:
+        """The document this one duplicates, when the crawler recorded an alias.
+
+        ``dedupe_compared_document_id`` is written by the crawl dedupe decision
+        on the dropped document. A self-reference (``unchanged_content``) is not
+        an alias: it means the document's own bytes were seen again.
+        """
+        canonical_id = getattr(document, "dedupe_compared_document_id", None)
+        document_id = getattr(document, "id", None)
+        if canonical_id is None or document_id is None:
+            return None
+        if int(canonical_id) == int(document_id):
+            return None
+        getter = getattr(self.documents, "get", None)
+        if getter is None:
+            return None
+        return getter(int(canonical_id))
+
+    def _settle_without_snapshot(self, document: Any, *, summary: RunSummary) -> str:
+        """Settle a document that owns no snapshot; never spend budget on it.
+
+        A dedupe alias was dropped by the crawler as a duplicate, so its bytes
+        belong to the canonical document and are ingested there. It gets a
+        terminal marker pointing at the canonical snapshot (idempotent on
+        document+extractor) and is counted ``skipped_dedupe_alias``. Anything
+        else stays retryable: ``skipped_no_snapshot`` writes no marker, so a
+        later fetch is ingested instead of a failure being remembered as done.
+        """
+        canonical = self._canonical_document(document)
+        snapshot = (
+            self.snapshots.latest_for_document(int(canonical.id)) if canonical is not None else None
+        )
+        if canonical is None or snapshot is None:
+            self._skip_document(document, summary=summary, reason="no_snapshot")
+            return "skipped"
+        mark = self.documents.get_ingest_mark(int(document.id), extractor=DEDUPE_ALIAS_EXTRACTOR)
+        sha = str(getattr(snapshot, "sha256", ""))
+        if (
+            mark is None
+            or str(getattr(mark, "extractor_version", "")) != DEDUPE_ALIAS_VERSION
+            or str(getattr(mark, "snapshot_sha256", "")) != sha
+        ):
+            self.documents.record_ingest_mark(
+                IngestMarkCreate(
+                    document_id=int(document.id),
+                    extractor=DEDUPE_ALIAS_EXTRACTOR,
+                    extractor_version=DEDUPE_ALIAS_VERSION,
+                    snapshot_sha256=sha,
+                )
+            )
+        summary.bump("skipped_dedupe_alias")
+        summary.outcomes.append(
+            {
+                "document_id": getattr(document, "id", None),
+                "source_id": getattr(document, "source_id", None),
+                "url": getattr(document, "url", None),
+                "outcome": "not_applicable",
+                "reason": "dedupe_alias",
+                "canonical_document_id": int(canonical.id),
+            }
+        )
+        return "dedupe_alias"
 
     def _not_ingestible(self, document: Any, *, summary: RunSummary, reason: str) -> None:
         """Record a declared non-inventory document; never a silent skip."""

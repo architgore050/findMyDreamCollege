@@ -35,7 +35,7 @@ from fmd.db.repositories import (
     InstitutionDomainsRepo,
 )
 from fmd.ingest.inventory import JsonRowIndex
-from fmd.orchestrate.ingest import InventoryStage
+from fmd.orchestrate.ingest import DEDUPE_ALIAS_EXTRACTOR, InventoryStage
 from fmd.orchestrate.ledger import RunSummary, utcnow
 from fmd.seed import seed_database
 from fmd.store import SnapshotStore
@@ -893,3 +893,93 @@ def test_nabh_hospital_directory_feeds_entities_without_guessed_domains(
     stage.run(summary=second)
     assert second.counts["skipped_already_ingested"] == 1
     assert second.counts.get("entities_created", 0) == 0
+
+
+def test_dedupe_alias_without_a_snapshot_is_terminal_and_does_not_starve(
+    db, registry, tmp_path
+) -> None:
+    """A dropped duplicate owns no bytes: it is marked once and spends no budget."""
+    seed_database(db, registry)
+    documents = DocumentsRepo(db)
+    snapshots = SnapshotsRepo(db)
+    store = SnapshotStore(tmp_path / "snapshots")
+    source = registry.sources.by_id("ugc_university_list")
+    payload = UGC_PAYLOAD.encode("utf-8")
+    digest = store.put(payload)
+
+    canonical = documents.upsert(
+        DocumentUpsert(
+            url="https://www.ugc.gov.in/universitydetails/Getuniversity_details?unitypeID=1",
+            domain="ugc.gov.in",
+            source_id="ugc_university_list",
+            role="inventory",
+        )
+    )
+    snapshots.create(
+        SnapshotCreate(
+            document_id=canonical.id, sha256=digest, bytes_path=str(store.path_for(digest))
+        )
+    )
+    alias = documents.upsert(
+        DocumentUpsert(
+            url="https://www.ugc.gov.in/universitydetails/mirror",
+            domain="ugc.gov.in",
+            source_id="ugc_university_list",
+            role="inventory",
+            dedupe_mode="simhash",
+            dedupe_basis="extracted_text",
+            dedupe_compared_document_id=canonical.id,
+        )
+    )
+    later = documents.upsert(
+        DocumentUpsert(
+            url="https://www.ugc.gov.in/universitydetails/Getuniversity_details?unitypeID=2",
+            domain="ugc.gov.in",
+            source_id="ugc_university_list",
+            role="inventory",
+        )
+    )
+    snapshots.create(
+        SnapshotCreate(document_id=later.id, sha256=digest, bytes_path=str(store.path_for(digest)))
+    )
+    stage = InventoryStage(
+        documents=documents,
+        snapshots=snapshots,
+        store=store,
+        entities=EntitiesRepo(db),
+        aliases=AliasesRepo(db),
+        domains=InstitutionDomainsRepo(db),
+        sources=[source],
+        registry=registry,
+    )
+
+    first = RunSummary(run_id="alias-1", stage="ingest", started_at=utcnow())
+    stage.run(summary=first, limit=1)
+    assert first.counts["inventory_documents"] == 1  # the canonical
+
+    second = RunSummary(run_id="alias-2", stage="ingest", started_at=utcnow())
+    stage.run(summary=second, limit=1)
+
+    # The alias is settled without work, so the slot goes to `later`.
+    assert second.counts["skipped_dedupe_alias"] == 1
+    assert second.counts["inventory_documents"] == 1
+    with db.connection() as conn:
+        marks = {
+            (row["document_id"], row["extractor"]): row["snapshot_sha256"]
+            for row in conn.execute(
+                "SELECT document_id, extractor, snapshot_sha256 FROM document_ingests"
+            ).fetchall()
+        }
+    assert marks == {
+        (canonical.id, "fmd.ingest.inventory"): digest,
+        (alias.id, DEDUPE_ALIAS_EXTRACTOR): digest,
+        (later.id, "fmd.ingest.inventory"): digest,
+    }
+
+    third = RunSummary(run_id="alias-3", stage="ingest", started_at=utcnow())
+    stage.run(summary=third, limit=1)
+    assert third.counts["inventory_documents"] == 0
+    assert third.counts["skipped_dedupe_alias"] == 1
+    with db.connection() as conn:
+        total = conn.execute("SELECT count(*) AS n FROM document_ingests").fetchone()["n"]
+    assert total == 3  # the terminal marker is reused, not appended
