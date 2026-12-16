@@ -708,12 +708,13 @@ class ResourcePhaseManager:
         server restart, so it must never raise (that would skip ``_exit_window``
         and leave the server stopped). A failure is recorded instead of hidden.
 
-        No-op for the phased ``fmd acquire --device cuda`` path: there the
-        conversion runs in a child process whose CUDA context dies on exit,
-        before this window closes and the LLM restarts. Emptying the allocator
-        is not enough on its own — a live context keeps ~2.2 GiB that makes the
-        26B + 64k KV restart OOM. This method remains for the in-process
-        (batched/unphased) paths and is harmless here.
+        No-op for the phased ``fmd acquire --device cuda`` path and the batched
+        Phase-B bridge: there the conversion runs in a child process whose CUDA
+        context dies on exit, before this window closes and the LLM restarts.
+        Emptying the allocator is not enough on its own — a live context keeps
+        ~2.2 GiB that makes the 26B + 64k KV restart OOM. This method remains for
+        the in-process paths (the fused extract, an explicit CPU run) and is
+        harmless here.
         """
         import gc
 

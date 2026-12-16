@@ -1507,6 +1507,13 @@ lifecycle is now a reusable phase manager, and the phases are **automatic**:
   missing or failed child summary as a failed cycle/run (never success).
   Prefetch, cycle accounting and SIGINT handling are unchanged;
   `--no-phased` runs keep the original in-process path.
+  **Phase-B bridge (2026-12-16):** the batched route's Phase-B deferral
+  resolution (`_plan_deferrals`) runs in that same child
+  (`fmd acquire --no-phased --phase-b`), not in the window-owning process. It
+  used to convert deferred scans in-process; the residual CUDA context then
+  failed the text-model restart at `14.98/15.00 GiB` (drained13g,
+  `vram_oom at stage 'extract'`). A CUDA window without the child mechanism now
+  fails hard instead of converting in-process (invariants 11/12).
   **Window guard + strict probe (2026-12-15, host-crash follow-up):** the
   body of every CUDA window is marked as the only place in-process CUDA may
   run (`cuda_window`), and the real context builders (Docling T1, RapidOCR

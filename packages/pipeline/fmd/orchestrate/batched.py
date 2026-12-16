@@ -82,7 +82,6 @@ from fmd.orchestrate.gpu_phases import (  # noqa: F401 — re-exported (tests im
 )
 from fmd.orchestrate.ledger import RunSummary, utcnow
 from fmd.orchestrate.plan import (
-    PlanStage,
     programme_evidence_provider,
     seat_matrix_predicates,
 )
@@ -736,28 +735,11 @@ class BatchedRunner:
         being refused by a T0-only read. No window is opened when nothing is
         pending: an empty deferral queue must not load the CUDA stack.
         """
-        from fmd.acquire.tiers import AcquirePolicy
-
         orchestrator = self.orchestrator
         planner = getattr(orchestrator, "planner", None)
         if planner is None:  # a minimal test double without a planner
             return
-        stage = PlanStage(
-            planner=planner,
-            documents=orchestrator.documents,
-            snapshots=orchestrator.snapshots,
-            store=orchestrator.store if orchestrator.store is not None else orchestrator._store(),
-            sources=orchestrator._all_sources(),
-            text_sample_chars=orchestrator.registry.plan.phase_b.text_sample_chars,
-            policy=AcquirePolicy.load(acquire=orchestrator.registry.acquire),
-            parse_cache=self._parse_cache(),
-            t2_parse_cache=self._t2_parse_cache(),
-            t0_parse_cache=self._t0_parse_cache(),
-            t0=self.t0,
-            t1=self.t1,
-            allow_convert=self._allow_convert,
-            retry_policy=orchestrator.retry_policy,
-        )
+        stage = orchestrator.phase_b_stage(allow_convert=self._allow_convert)
         if not stage.pending(limit=limit):
             return
         if not self._allow_convert:
@@ -767,13 +749,75 @@ class BatchedRunner:
             return
         manager = self._phase_manager()
         with manager.acquire_phase(device=self.device, stage="extract_batched") as window:
-            stage.run(summary=summary, limit=limit)
+            if window.device.startswith("cuda"):
+                if not self.child_base_argv:
+                    # One way (invariant 12): an in-process CUDA context keeps
+                    # its VRAM past this window (empty_cache cannot drop a live
+                    # context), so the text-model restart would OOM. Without the
+                    # child mechanism there is no Phase-B CUDA conversion.
+                    raise ServerControlError(
+                        "Phase B CUDA conversion requires the conversion child "
+                        "(child_base_argv): in-process CUDA keeps its context past "
+                        "the window and starves the text-model restart"
+                    )
+                # Same short-lived conversion child the cycle path uses, so the
+                # CUDA context dies with that process before this window
+                # restarts the text model. An in-process Docling context keeps
+                # its VRAM after empty_cache(); that residual is what failed the
+                # restart (drained13g: 14.98/15.00 GiB free).
+                self._plan_deferrals_in_child(summary, window=window, limit=limit)
+            else:
+                stage.run(summary=summary, limit=limit)
             # Restart the text model only when extraction actually has work:
             # phase B may resolve every deferral to a non-extractable plan
             # (measured: ~10 s and 13-15 GiB held for zero LLM calls). The
             # cycle path starts the server itself when its batch needs it.
             window.restart = bool(self._pending_snapshots(1))
         summary.metadata["phase_b_gpu_window"] = window.as_dict()
+
+    def _plan_deferrals_in_child(
+        self, summary: RunSummary, *, window: PhaseWindow, limit: int | None
+    ) -> None:
+        """Run the Phase-B pass in the acquire conversion child.
+
+        Reuses the one child mechanism (``fmd acquire --no-phased`` with a
+        summary file, inside the parent's CUDA window): the child resolves the
+        deferrals and exits, its CUDA context dies with it, and only then does
+        the window restart the text model. A child that cannot run is a hard
+        failure carrying the child's own cause (a VRAM reason stays a VRAM
+        reason) - never a CPU fallback or a silent continue.
+        """
+        from fmd.orchestrate.orchestrator import Orchestrator
+
+        extra = ["--phase-b"]
+        if limit is not None:
+            extra.extend(["--limit", str(limit)])
+        payload = Orchestrator._acquire_via_child(
+            summary=summary,
+            window_device=window.device,
+            child_base_argv=self.child_base_argv or [],
+            child_runner=self.child_runner,
+            line_sink=self.line_sink,
+            extra_args=extra,
+            run_dir=self.run_dir,
+            raw_prefix="phase-b-",
+        )
+        if payload is None or payload.get("ok") is False or summary.failed:
+            reasons = [
+                str(entry["reason"])
+                for entry in (payload or {}).get("failures", [])
+                if isinstance(entry, dict) and entry.get("reason")
+            ]
+            if not reasons:
+                # The child died before writing a summary: the helper recorded
+                # the reason (spawn failed / summary missing/unreadable).
+                reasons = [
+                    str(entry["reason"])
+                    for entry in summary.failures
+                    if isinstance(entry, dict) and entry.get("reason")
+                ]
+            cause = reasons[-1] if reasons else "child_summary_unavailable"
+            raise ServerControlError(f"Phase B acquisition child failed: {cause}")
 
     def run(
         self,

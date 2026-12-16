@@ -16,9 +16,18 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from test_orchestrate_batched import BatchedHarness, HarnessChildRunner, _registry
+import pytest
+from test_orchestrate_batched import (
+    BatchedHarness,
+    HarnessChildRunner,
+    _ample_gpu_probe,
+    _pdf,
+    _registry,
+)
 
+from fmd.orchestrate.gpu_phases import ServerControlError
 from fmd.orchestrate.orchestrator import acquire_child_base_argv
+from fmd.orchestrate.pipeline import ProcessResult, classify_failure
 
 
 class ControlledChildRunner(HarnessChildRunner):
@@ -32,12 +41,14 @@ class ControlledChildRunner(HarnessChildRunner):
         summary_not_ok: bool = False,
         summary_missing: bool = False,
         stderr: str = "",
+        failures: list[dict[str, Any]] | None = None,
     ) -> None:
         super().__init__(harness)
         self.returncode = returncode
         self.summary_not_ok = summary_not_ok
         self.summary_missing = summary_missing
         self.stderr = stderr
+        self.failures = failures
 
     def __call__(self, argv: list[str], **kwargs: Any) -> Any:
         super().__call__(argv, **kwargs)
@@ -47,8 +58,8 @@ class ControlledChildRunner(HarnessChildRunner):
         elif self.summary_not_ok:
             payload = json.loads(path.read_text(encoding="utf-8"))
             payload["ok"] = False
-            payload.setdefault("failures", []).append(
-                {"stage": "acquire", "reason": "docling_cuda_oom"}
+            payload.setdefault("failures", []).extend(
+                self.failures or [{"stage": "acquire", "reason": "docling_cuda_oom"}]
             )
             path.write_text(json.dumps(payload), encoding="utf-8")
         return SimpleNamespace(returncode=self.returncode, stdout="", stderr=self.stderr)
@@ -189,3 +200,214 @@ def test_child_base_argv_is_shared_mechanism() -> None:
     assert argv[argv.index("--database-url") + 1] == "postgresql://h"
     assert argv[argv.index("--config-dir") + 1] == "/cfg"
     assert "--summary-json" not in argv  # appended by the child helper
+
+
+# ---------------------------------------------------------------- Phase B child
+
+
+def _deferred_harness(
+    tmp_path: Path,
+    *,
+    body: bytes,
+    url: str,
+    content_type: str,
+    extraction_family: str | None = None,
+    entity_id: int | None = None,
+) -> tuple[BatchedHarness, Any]:
+    """A harness whose only queued document is a Phase-A text deferral."""
+    from test_w10_support import FETCHED_AT
+
+    from fmd.db.repositories import DocumentUpsert, SnapshotCreate
+
+    harness = BatchedHarness(tmp_path, _registry(), batch_pages=100)
+    digest = harness.store.put(body)
+    document = harness.documents.upsert(
+        DocumentUpsert(
+            url=url,
+            domain="college.ac.in",
+            kind="report",
+            source_id="fixture",
+            extraction_family=extraction_family,
+            entity_id=entity_id,
+            plan_state="planned",
+            plan_reason="defer_for_text",
+            role="evidence",
+        )
+    )
+    harness.snapshots.create(
+        SnapshotCreate(
+            document_id=document.id,
+            sha256=digest,
+            bytes_path=f"objects/{digest[:2]}/{digest}",
+            content_type=content_type,
+            fetched_at=FETCHED_AT,
+        )
+    )
+    return harness, document
+
+
+def _link_entity_planner(harness: BatchedHarness) -> None:
+    """A planner that resolves a scan's family and entity from its text."""
+    from fmd.er import EntityCandidate, ERConfig
+    from fmd.plan import DocumentPlanner
+
+    harness.orchestrator.planner = DocumentPlanner(
+        candidates_provider=lambda: [
+            EntityCandidate(entity_id=7, canonical_name="Institute of Medical Laboratory Sciences")
+        ],
+        er_config=ERConfig.from_mapping(
+            {"blocking": {"backend": "deterministic"}, "similarity": {"use_embeddings": False}}
+        ),
+        plan_config=harness.registry.plan,
+    )
+
+
+def test_phase_b_resolution_is_dispatched_to_the_conversion_child(tmp_path: Path) -> None:
+    """Phase B converts in the same acquire child as the cycles.
+
+    Regression (drained13g cycle 2): Phase B converted in-process, its live
+    CUDA context kept ~503 MiB after the window, and the text-model restart
+    failed at 14.98/15.00 GiB ("vram_oom at stage 'extract'").
+    """
+    harness, _document = _deferred_harness(
+        tmp_path,
+        body=_pdf("scan"),
+        url="https://college.ac.in/files/seat-matrix-scan.pdf",
+        content_type="application/pdf",
+    )
+    harness.t1_pages["scan"] = 3
+    _link_entity_planner(harness)
+    runner = ControlledChildRunner(harness)
+    harness.runner.child_runner = runner
+
+    summary = harness.runner.run(limit=5)
+
+    assert summary.counts["plan.deferred"] == 1
+    assert summary.counts["plan.phase_b.pages_extractable"] == 3
+    phase_b = [argv for argv in runner.calls if "--phase-b" in argv]
+    assert len(phase_b) == 1
+    argv = phase_b[0]
+    assert "--no-phased" in argv  # the one existing child mechanism
+    assert argv[argv.index("--device") + 1] == "cuda"
+    assert argv[argv.index("--limit") + 1] == "5"
+    assert "--snapshot-ids" not in argv  # Phase B is not an acquire scope
+    # The OCR ran inside the child, before the text-model restart.
+    child = harness.events.index("child")
+    convert = harness.events.index("convert:scan")
+    start = harness.events.index("start")
+    assert child < convert < start
+
+
+def test_phase_b_restart_waits_for_child_exit_and_vram_probe(tmp_path: Path) -> None:
+    harness, _document = _deferred_harness(
+        tmp_path,
+        body=_pdf("scan"),
+        url="https://college.ac.in/files/seat-matrix-scan.pdf",
+        content_type="application/pdf",
+    )
+    harness.t1_pages["scan"] = 3
+    _link_entity_planner(harness)
+    harness.runner.child_runner = ControlledChildRunner(harness)
+
+    def probe() -> dict[str, float]:
+        harness.events.append("probe")
+        return _ample_gpu_probe()
+
+    harness.runner._gpu_memory_probe = probe
+
+    harness.runner.run(limit=5)
+
+    child = harness.events.index("child")
+    probe_after_child = harness.events.index("probe", child)
+    assert child < harness.events.index("convert:scan") < probe_after_child
+    # Restart (and its VRAM probe) only after the child exited.
+    assert probe_after_child < harness.events.index("start") < harness.events.index("wait_ready")
+
+
+def test_phase_b_child_vram_failure_propagates_as_vram_oom(tmp_path: Path) -> None:
+    harness, _document = _deferred_harness(
+        tmp_path,
+        body=_pdf("scan"),
+        url="https://college.ac.in/files/seat-matrix-scan.pdf",
+        content_type="application/pdf",
+    )
+    harness.t1_pages["scan"] = 3
+    harness.runner.child_runner = ControlledChildRunner(
+        harness,
+        summary_not_ok=True,
+        failures=[{"stage": "acquire", "reason": "cuda_unavailable_vram"}],
+    )
+
+    with pytest.raises(ServerControlError) as excinfo:
+        harness.runner.run(limit=5)
+
+    message = str(excinfo.value)
+    assert "cuda_unavailable_vram" in message  # the cause, never a generic exit
+    assert classify_failure(ProcessResult(1), message) == "vram_oom"
+    # No in-process conversion and no restart after the failed phase.
+    assert harness.events.index("child") < harness.events.index("convert:scan")
+    assert "start" not in harness.events
+
+
+def test_phase_b_child_spawn_failure_is_hard(tmp_path: Path) -> None:
+    """A child that cannot run fails with its recorded reason, never on CPU."""
+    harness, _document = _deferred_harness(
+        tmp_path,
+        body=_pdf("scan"),
+        url="https://college.ac.in/files/seat-matrix-scan.pdf",
+        content_type="application/pdf",
+    )
+    harness.t1_pages["scan"] = 3
+
+    class RaisingChildRunner(ControlledChildRunner):
+        def __call__(self, argv: list[str], **kwargs: Any) -> Any:
+            raise OSError("no such interpreter")
+
+    harness.runner.child_runner = RaisingChildRunner(harness)
+
+    with pytest.raises(ServerControlError, match="child_spawn_failed"):
+        harness.runner.run(limit=5)
+
+    assert "convert:scan" not in harness.events
+    assert "start" not in harness.events
+
+
+def test_phase_b_cuda_window_without_child_fails_hard(tmp_path: Path) -> None:
+    """No child mechanism ⇒ no in-process CUDA fallback (invariants 11/12)."""
+    harness, _document = _deferred_harness(
+        tmp_path,
+        body=_pdf("scan"),
+        url="https://college.ac.in/files/seat-matrix-scan.pdf",
+        content_type="application/pdf",
+    )
+    harness.t1_pages["scan"] = 3
+    harness.runner.child_base_argv = None
+
+    with pytest.raises(ServerControlError, match="conversion child"):
+        harness.runner.run(limit=5)
+
+    # The window opened (server stopped) but nothing converted in-process.
+    assert "stop" in harness.events
+    assert "convert:scan" not in harness.events
+    assert "start" not in harness.events
+
+
+def test_phase_b_cpu_window_resolves_in_process(tmp_path: Path) -> None:
+    """An explicit CPU request keeps the in-process path (no CUDA context)."""
+    harness, document = _deferred_harness(
+        tmp_path,
+        body=b"Placement report 2026\nMedical Laboratory Technology\nPlacement rate: 80%\n",
+        url="https://college.ac.in/files/deferred.txt",
+        content_type="text/plain",
+        extraction_family="placement_report",
+        entity_id=42,
+    )
+    runner = ControlledChildRunner(harness)
+    harness.runner.child_runner = runner
+    harness.runner.device = "cpu"
+
+    summary = harness.runner.run(limit=5)
+
+    assert [argv for argv in runner.calls if "--phase-b" in argv] == []
+    assert summary.metadata["phase_b_gpu_window"]["device"] == "cpu"
+    assert harness.documents.get(document.id).plan_state == "linked"

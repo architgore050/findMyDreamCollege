@@ -189,6 +189,16 @@ class HarnessChildRunner:
         self.calls.append(list(argv))
         self.harness.events.append("child")
         summary_path = Path(argv[argv.index("--summary-json") + 1])
+        if "--phase-b" in argv:
+            # The Phase-B child re-enters the same resolver the parent would
+            # have run in-process: the process boundary is what changed, not
+            # the planning logic.
+            limit = int(argv[argv.index("--limit") + 1]) if "--limit" in argv else None
+            child = RunSummary(run_id="child-phase-b", stage="extract_batched", started_at=utcnow())
+            self.harness.orchestrator.resolve_phase_b(summary=child, limit=limit)
+            child.finish()
+            summary_path.write_text(child.as_json(), encoding="utf-8")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
         snapshot_ids = [
             int(part) for part in argv[argv.index("--snapshot-ids") + 1].split(",") if part.strip()
         ]

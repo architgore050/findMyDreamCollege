@@ -107,6 +107,58 @@ def test_cli_acquire_dry_run_on_empty_schema(cli_empty_database, capsys, snapsho
     assert summary["counts"]["selected"] == 0
 
 
+def test_cli_acquire_phase_b_child_writes_its_summary(
+    cli_empty_database, capsys, snapshot_root, tmp_path
+) -> None:
+    """The Phase-B child entry point: one summary file, no ledger row, no server.
+
+    This is the exact argv shape the batched extract's conversion child runs
+    (``acquire --no-phased --device cuda --phase-b --limit N --summary-json``):
+    it resolves deferrals and exits so its CUDA context dies before the
+    parent restarts the text model.
+    """
+    summary_path = tmp_path / "child-summary.json"
+    argv = [
+        "--database-url",
+        _dsn_with_schema(cli_empty_database),
+        "--config-dir",
+        str(CONFIG_DIR),
+        "acquire",
+        "--no-phased",
+        "--device",
+        "cuda",
+        "--phase-b",
+        "--limit",
+        "5",
+        "--summary-json",
+        str(summary_path),
+    ]
+    assert main(argv) == 0
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert summary["stage"] == "extract_batched"
+    assert summary["ok"] is True
+    assert summary["counts"].get("plan.deferred", 0) == 0
+    assert capsys.readouterr().out == ""  # the summary file is the only output
+
+
+def test_cli_acquire_phase_b_refuses_acquire_scope(
+    cli_empty_database, capsys, snapshot_root
+) -> None:
+    """--pages/--snapshot-ids scope an acquisition; --phase-b must not ignore them."""
+    argv = [
+        "--database-url",
+        _dsn_with_schema(cli_empty_database),
+        "--config-dir",
+        str(CONFIG_DIR),
+        "acquire",
+        "--phase-b",
+        "--pages",
+        "5",
+    ]
+    with pytest.raises(SystemExit, match="do not apply"):
+        main(argv)
+
+
 def test_cli_extract_dry_run_on_empty_schema(cli_empty_database, capsys, snapshot_root) -> None:
     argv = [
         "--database-url",
