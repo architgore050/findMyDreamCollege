@@ -482,14 +482,27 @@ def test_list_plan_candidates_retry_returns_shaped_abstentions_only(db) -> None:
     human = _doc(
         "human", plan_state="needs_review", plan_reason="resolved by human review (keep entity)"
     )
+    # A parked entity ambiguity whose bounded retry budget is spent: the
+    # exhausted row is what keeps it out of every later --retry-abstained run.
+    exhausted = _doc("exhausted", plan_state="needs_review", plan_reason="entity_ambiguous")
+    for _ in range(2):
+        documents.record_retry(
+            exhausted.id,
+            stage="plan",
+            reason="entity_ambiguous",
+            max_attempts=2,
+            backoff_s=0,
+            max_backoff_s=0,
+        )
 
     retries = documents.list_plan_candidates(limit=100, retry_abstained=True)
 
     # Same-version abstentions are retried (the inputs may have changed); human
-    # prose and non-abstained decisions are never returned.
+    # prose, non-abstained decisions and exhausted retry rows are never returned.
     assert {row.id for row in retries} == {current_stamp.id, crawl_era.id}
     assert linked.id not in {row.id for row in retries}
     assert human.id not in {row.id for row in retries}
+    assert exhausted.id not in {row.id for row in retries}
     # bounded per run
     assert len(documents.list_plan_candidates(limit=1, retry_abstained=True)) == 1
 
