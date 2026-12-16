@@ -52,6 +52,37 @@ tiers:
   # `legacy_font_undecodable` instead of feeding mojibake to the LLM.
   legacy_indic_forces_t2: true
   legacy_indic_min_score: 6
+  # Pre-OCR legacy-font probe (fmd/acquire/legacy_font_probe.py): before a
+  # legacy-looking text layer is converted page by page, a cheap pdfium
+  # font/encoding pass decides whether the document is legacy-font-ONLY. If it
+  # is, the document is parked immediately with the same
+  # `legacy_font_undecodable` reason the post-OCR path uses (never dropped).
+  # The probe is conservative: it parks only when the fingerprint is at least
+  # min_score, the legacy-font share of measured characters is at least
+  # min_legacy_share, less than min_unicode_share of them come from Unicode
+  # fonts, there is no Devanagari text, and a font carries positive legacy
+  # encoding evidence. Anything less converts (verdict `mixed` or
+  # `unicode_text_layer`) and the verdict is recorded on the parse.
+  legacy_font_probe: true
+  # Parking is not routing: it takes the stronger fingerprint (double the
+  # routing floor) before a document leaves the automated path.
+  legacy_font_probe_min_score: 12
+  legacy_font_probe_min_legacy_share: 0.5
+  legacy_font_probe_min_unicode_share: 0.05
+  # Font families that encode Indic glyphs through 8-bit (Latin) codes. Matched
+  # case-insensitively as substrings of the font's base/family name; a family
+  # here is legacy evidence on its own (Type1 legacy fonts have no cmap).
+  legacy_font_families:
+    - kruti dev
+    - krutidev
+    - devlys
+    - chanakya
+    - nudi
+    - shree
+    - shreelipi
+    - aakruti
+    - kundli
+    - priyaanka
   # T1 table output below this share of unambiguous numeric cells escalates to T2.
   t1_table_confidence_min: 0.6
   # T2 output with Devanagari must pass this ratio or T2b runs. The ratio is

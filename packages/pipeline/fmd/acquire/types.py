@@ -102,6 +102,13 @@ class ExtractedDoc:
     #: Chanakya): non-Unicode Hindi mojibake. Recorded on the parse so the
     #: routing decision and an undecodable transcript stay auditable.
     legacy_font_indic: bool = False
+    #: Pre-OCR font/encoding probe verdict (``legacy_font_only``, ``mixed``,
+    #: ``unicode_text_layer``, ``no_text_layer``) with its measured numbers.
+    #: Transient on purpose: it describes the probe over the source bytes, not
+    #: the parse, so it is not part of the cached payload; a cached parse is
+    #: reconstructed without it and the run summary aggregates it at conversion
+    #: time (``legacy_font_probe:<verdict>``, pages saved).
+    legacy_font_probe: dict[str, Any] | None = None
     #: Human-readable detail for ``review_reason``: the measured value and why
     #: the configured fallback could not run (e.g. the Indic self-check ratio
     #: and the missing endpoint). Persisted with the T3 record, never lost.
@@ -216,6 +223,7 @@ class ExtractedDoc:
             "table_confidence": self.table_confidence,
             "engine_meta": self.engine_meta,
             "legacy_font_indic": self.legacy_font_indic,
+            "legacy_font_probe": self.legacy_font_probe,
         }
 
 

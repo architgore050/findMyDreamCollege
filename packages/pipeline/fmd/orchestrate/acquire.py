@@ -589,6 +589,14 @@ class AcquisitionStage:
         pages = int((getattr(provenance, "info", None) or {}).get("pages") or 0)
         tier = getattr(doc, "tier", None)
         device = converter_device(tier, self.device)
+        # Pre-OCR legacy-font probe metrics: every verdict is counted, and a
+        # document parked before conversion reports the pages the conversion
+        # would have burned (the probe's whole purpose).
+        probe_info = getattr(doc, "legacy_font_probe", None)
+        if probe_info:
+            summary.bump(f"legacy_font_probe:{probe_info.get('verdict')}")
+            if probe_info.get("verdict") == "legacy_font_only":
+                summary.bump("legacy_font_probe_pages_saved", pages)
         refused = bool(getattr(doc, "is_refused", False))
         if document is not None and not refused:
             # Acquisition succeeded (live conversion or cache hit): settle the
