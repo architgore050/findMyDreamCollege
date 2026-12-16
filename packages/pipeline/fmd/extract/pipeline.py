@@ -69,6 +69,7 @@ from fmd.extract.tokens import TokenCounter
 from fmd.extract.validate import Bands, FieldOutcome, Rejection, SpanRewrite, validate_document
 from fmd.llm import ModelRouter
 from fmd.plan.gates import AdmissionPolicy, AdmissionVerdict
+from fmd.recognition import dedupe_recognition_claims
 from fmd.store import SnapshotStore
 
 logger = logging.getLogger(__name__)
@@ -909,6 +910,11 @@ class ExtractPipeline:
                 window_rows.append(row)
                 collected.extend(window_claims)
         deduped, dropped_in_run = dedupe_claims(collected, similarity=config.dedupe_similarity)
+        # The same institution-level recognition fact can be quoted from
+        # different spans (12B vs 2(f) & 12B, the same grade from overlapping
+        # windows). Keep one claim per fact, strongest copy.
+        deduped, dropped_recognition = dedupe_recognition_claims(deduped)
+        dropped_in_run += dropped_recognition
         if resume is not None:
             kept, dropped_prior = filter_known_claims(
                 deduped, resume.known, similarity=config.dedupe_similarity

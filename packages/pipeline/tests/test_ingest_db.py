@@ -411,7 +411,11 @@ def test_ugc_status_is_a_sourced_claim_and_aishe_is_the_join_key(db, registry, t
     )
     assert len(rows) == 1
     claim = rows[0]
-    assert claim.value == "2(f) & 12B"
+    # The value is the scoring vocabulary; the printed status stays in the
+    # qualifier for ranking, re-ingest idempotency and provenance.
+    assert claim.value == "recognised"
+    assert claim.qualifier["raw_value"] == "2(f) & 12B"
+    assert claim.qualifier["recognition_components"] == ["12b", "2f"]
     assert claim.method == "extracted"
     assert claim.verification_status == "supported"
     extraction = extractions.get(claim.extraction_id)
@@ -435,7 +439,8 @@ def test_ugc_status_is_a_sourced_claim_and_aishe_is_the_join_key(db, registry, t
     )
     assert len(gamma_rows) == 1
     gamma_claim = gamma_rows[0]
-    assert gamma_claim.value == "2(f)"
+    assert gamma_claim.value == "recognised"
+    assert gamma_claim.qualifier["raw_value"] == "2(f)"
     gamma_text = extractions.get(gamma_claim.extraction_id).text
     assert gamma_text[gamma_claim.char_start : gamma_claim.char_end] == gamma_claim.quote
     assert gamma_text.rfind("Gamma Paramedical University", 0, gamma_claim.char_start) != -1
@@ -512,9 +517,9 @@ def test_duplicate_recognition_rows_reconcile_to_one_current_claim(db, registry,
     delta = entities.find_normalised("institution", "delta technology")
     assert delta is not None
     delta_current = claims.list_for_entity(delta.id, predicate=predicate)
-    assert [claim.value for claim in delta_current] == ["2(f) & 12B"]
+    assert [claim.qualifier["raw_value"] for claim in delta_current] == ["2(f) & 12B"]
     delta_all = {
-        claim.value: claim
+        claim.qualifier["raw_value"]: claim
         for claim in claims.list_for_entity(delta.id, predicate=predicate, include_superseded=True)
     }
     assert set(delta_all) == {"2(f)", "2(f) & 12B"}
@@ -532,7 +537,7 @@ def test_duplicate_recognition_rows_reconcile_to_one_current_claim(db, registry,
     epsilon = entities.find_normalised("institution", "epsilon technology")
     assert epsilon is not None
     epsilon_current = claims.list_for_entity(epsilon.id, predicate=predicate)
-    assert [claim.value for claim in epsilon_current] == ["Section-III & 12B"]
+    assert [claim.qualifier["raw_value"] for claim in epsilon_current] == ["Section-III & 12B"]
     epsilon_all = claims.list_for_entity(epsilon.id, predicate=predicate, include_superseded=True)
     assert len(epsilon_all) == 3
     winner_id = epsilon_current[0].id
@@ -549,12 +554,18 @@ def test_duplicate_recognition_rows_reconcile_to_one_current_claim(db, registry,
     assert len(zeta_current) == 2
     for claim in zeta_current:
         assert claim.superseded_by is None
-        assert claim.verification_status == "unverified"
-        assert claim.verified_by == "recognition_reconcile"
+        # The ambiguity is between claims, so the content verdict is kept: the
+        # row stays supported (and keeps its verifier) with a review request.
+        assert claim.verification_status == "supported"
+        assert claim.verified_by == "ugc_inventory_json"
         marker = claim.verification_notes["recognition_reconcile"]
         assert marker["decision"] == "needs_review"
         assert marker["reason"] == "state_conflict"
         assert marker["previous"]["verification_status"] == "supported"
+        # The verifier never re-verifies a claim a human was asked about...
+        assert claim.id not in {row.id for row in claims.list_unverified(limit=10_000)}
+        # ...and the request is visible in the human queue.
+        assert claim.id in {row.id for row in claims.review_queue(limit=1_000).items}
 
     # Idempotent re-run: the marker skips the document and the reconcile pass
     # has nothing left to change.
@@ -689,7 +700,10 @@ def test_legacy_recognition_rows_recover_identity_from_their_span(db, registry, 
     current = claims.list_for_entity(entity.id, predicate=predicate)
     assert len(current) == 2
     assert {claim.superseded_by for claim in current} == {None}
-    assert {claim.verified_by for claim in current} == {"recognition_reconcile"}
+    # The printed status is still the evidence (the normalised value and its
+    # raw wording agree here), and the content verdict is untouched.
+    assert {claim.verified_by for claim in current} == {"ugc_inventory_json"}
+    assert {claim.verification_status for claim in current} == {"supported"}
     assert {claim.verification_notes["recognition_reconcile"]["reason"] for claim in current} == {
         "state_conflict"
     }

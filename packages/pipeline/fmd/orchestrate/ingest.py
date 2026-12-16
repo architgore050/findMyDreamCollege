@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from typing import Any
 
 from fmd.db.repositories import (
@@ -67,6 +68,10 @@ from fmd.ingest.targeting import (
     rank_targets,
 )
 from fmd.orchestrate.ledger import RunSummary
+from fmd.recognition import (
+    parse_recognition_value,
+    raw_recognition_value,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -912,13 +917,16 @@ class InventoryStage:
         # Superseded rows count as existing: the evidence was already recorded
         # and reconciled away, so re-ingesting the same payload must not
         # re-create it (that would supersede a fresh duplicate on every run).
+        # The comparison is on the PRINTED status (qualifier raw_value): the
+        # claim value is normalised, but 2(f) and 12B are different evidence
+        # even though both read as recognised -- the reconciler ranks them.
         for claim in finder(
             entity_id,
             predicate=RECOGNITION_PREDICATE,
             include_superseded=True,
             limit=200,
         ):
-            if str(getattr(claim, "value", "")) == status:
+            if raw_recognition_value(claim) == status:
                 return claim
         return None
 
@@ -990,12 +998,17 @@ class InventoryStage:
                 )
             )
             extraction["id"] = created.id
+        # The printed status is the evidence; the value is normalised into the
+        # scoring vocabulary (fmd.recognition) and the raw string stays in the
+        # qualifier so ranking, re-ingest idempotency and provenance all read
+        # the original wording.
+        parsed = parse_recognition_value(status)
         claim = self.claims.create(
             ClaimCreate(
                 extraction_id=int(extraction["id"]),
                 entity_id=entity.id,
                 predicate=RECOGNITION_PREDICATE,
-                value=status,
+                value=parsed.value if parsed.kind != "unknown" else status,
                 unit="text",
                 qualifier={
                     "source_id": source_id,
@@ -1007,6 +1020,7 @@ class InventoryStage:
                     # last write, not each row's).
                     "institution_name": record.name,
                     "state": record.state,
+                    **parsed.as_qualifier(),
                 },
                 quote=quote,
                 char_start=char_start,
@@ -1049,13 +1063,23 @@ class InventoryStage:
             return
         indexes: dict[int, JsonRowIndex] = {}
         for entity_id in groups(RECOGNITION_PREDICATE):
-            rows = [
+            current = [
                 claim
                 for claim in self.claims.list_for_entity(
                     entity_id, predicate=RECOGNITION_PREDICATE, limit=200
                 )
-                if _is_inventory_status_claim(claim)
-                and getattr(claim, "verified_by", None) != HUMAN_DECIDER
+                if getattr(claim, "verified_by", None) != HUMAN_DECIDER
+            ]
+            # Free-text recognition claims (NAAC grade sentences, the same
+            # status quoted from two documents) never reach the UGC ranker:
+            # identical normalised values are one fact, so the strongest copy
+            # stays current and the rest are superseded (invariant 8: never
+            # deleted, their spans keep resolving).
+            retired = self._dedupe_recognition_values(current, supersede, summary)
+            rows = [
+                claim
+                for claim in current
+                if claim.id not in retired and _is_inventory_status_claim(claim)
             ]
             if len(rows) < 2:
                 continue
@@ -1073,6 +1097,43 @@ class InventoryStage:
                     self._flag_recognition_review(rows, reason=decision.reason),
                 )
 
+    def _dedupe_recognition_values(
+        self, claims: list[Any], supersede: Any, summary: RunSummary
+    ) -> set[int]:
+        """Supersede claims that restate the same recognition fact; return ids.
+
+        Identity is :meth:`ParsedRecognition.identity`: the same UGC component
+        set (12B == 2(f) & 12B) or the same NAAC grade. Different values are
+        left alone -- they are a contradiction for a human, not a duplicate.
+        Inventory rows are skipped: the UGC ranker picks their winner with the
+        documented strength order. The strongest copy (confidence, then the
+        earliest claim) stays current.
+        """
+        groups: dict[tuple[str, tuple[str, str]], list[Any]] = {}
+        for claim in claims:
+            if _is_inventory_status_claim(claim) or _review_requested(claim):
+                continue
+            parsed = parse_recognition_value(raw_recognition_value(claim))
+            groups.setdefault((str(claim.predicate), parsed.identity()), []).append(claim)
+        retired: set[int] = set()
+        for rows in groups.values():
+            if len(rows) < 2:
+                continue
+            keeper = max(
+                rows,
+                key=lambda claim: (
+                    float(getattr(claim, "confidence", 0.0) or 0.0),
+                    -int(claim.id),
+                ),
+            )
+            for old in rows:
+                if old.id == keeper.id:
+                    continue
+                supersede(int(old.id), int(keeper.id))
+                retired.add(int(old.id))
+            summary.bump("recognition_claims_deduped", len(rows) - 1)
+        return retired
+
     def _recognition_row(self, claim: Any, *, indexes: dict[int, JsonRowIndex]) -> RecognitionRow:
         """The claim plus the inventory row identity it came from.
 
@@ -1087,7 +1148,9 @@ class InventoryStage:
             name, state = self._identity_from_span(claim, indexes=indexes)
         return RecognitionRow(
             claim_id=int(claim.id),
-            status=str(getattr(claim, "value", "") or ""),
+            # Rank the PRINTED status: the claim value is normalised, and
+            # "recognised" carries no 12(B)/Section-III component to rank.
+            status=raw_recognition_value(claim),
             institution_name=name,
             state=state,
         )
@@ -1135,11 +1198,13 @@ class InventoryStage:
     def _flag_recognition_review(self, rows: list[Any], *, reason: str | None) -> int:
         """Route an ambiguous entity's rows to the human queue; return count.
 
-        The claim content is untouched. ``verification_status`` becomes
-        ``unverified`` (the queue state: nothing was decided) with
-        ``verified_by=recognition_reconcile`` and the previous verdict kept in
-        the notes. Rows already marked for this exact candidate set are left
-        alone, so a re-run is a no-op.
+        The claim content and its verdict are untouched: the ambiguity is
+        *between* claims, not about one quote, so a supported claim stays
+        supported (and keeps its verifier). The request is recorded in
+        ``verification_notes[RECONCILER]``; the claim review queue surfaces it
+        and the verifier skips it (``ClaimsRepo.list_unverified``), so the same
+        rows are not re-verified every cycle. Rows already marked for this
+        exact candidate set are left alone, so a re-run is a no-op.
         """
         recorder = getattr(self.claims, "record_verification", None)
         if recorder is None:
@@ -1167,13 +1232,17 @@ class InventoryStage:
                 "decision": "needs_review",
                 "reason": reason,
                 "candidates": candidates,
+                "requested_at": datetime.now(UTC).isoformat(),
                 "previous": previous,
             }
             recorder(
                 claim.id,
                 ClaimVerification(
-                    status="unverified",
-                    verified_by=RECONCILER,
+                    status=getattr(claim, "verification_status", None) or "unverified",
+                    verified_by=getattr(claim, "verified_by", None),
+                    # Keep the content-verification timestamp; the marker's
+                    # requested_at records when review was asked for.
+                    verified_at=getattr(claim, "verified_at", None),
                     notes=notes,
                 ),
             )
@@ -1458,6 +1527,13 @@ def _is_inventory_status_claim(claim: Any) -> bool:
     """Was this recognition claim written from a structured inventory row?"""
     qualifier = getattr(claim, "qualifier", None) or {}
     return str(qualifier.get("inventory_field", "")) == INVENTORY_STATUS_FIELD
+
+
+def _review_requested(claim: Any) -> bool:
+    """Did the reconciler ask a human to adjudicate this claim?"""
+    notes = getattr(claim, "verification_notes", None) or {}
+    marker = notes.get(RECONCILER)
+    return isinstance(marker, dict) and marker.get("decision") == "needs_review"
 
 
 def _text(value: Any) -> str | None:

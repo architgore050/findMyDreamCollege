@@ -51,37 +51,19 @@ with ``superseded_by`` (AGENTS.md invariant 8).
 
 from __future__ import annotations
 
-import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
 from fmd.er.normalise import normalise_name
+from fmd.recognition import recognition_components
 
 RecognitionAction = Literal["keep", "supersede", "needs_review"]
-
-#: Component patterns tolerate the spellings the UGC payload and the
-#: accreditation documents actually print: ``2(f)``/``2f``, ``12B``/``12 (B)``,
-#: ``Section-III``/``Section III``.
-_COMPONENT_PATTERNS: dict[str, re.Pattern[str]] = {
-    "2f": re.compile(r"(?:(?<![\w.])2\s*\(\s*f\s*\)|(?<![\w.])2f(?![\w]))", re.IGNORECASE),
-    "12b": re.compile(r"(?:(?<![\w.])12\s*\(\s*b\s*\)|(?<![\w.])12b(?![\w]))", re.IGNORECASE),
-    "section3": re.compile(r"section\s*[-\u2013]?\s*(?:iii|3)\b", re.IGNORECASE),
-}
 
 
 def _text(value: object) -> str | None:
     text = " ".join(str(value or "").split())
     return text or None
-
-
-def recognition_components(status: str | None) -> frozenset[str]:
-    """Recognition components printed by ``status`` (12(B) implies 2(f))."""
-    text = " ".join(str(status or "").split())
-    parts = {name for name, pattern in _COMPONENT_PATTERNS.items() if pattern.search(text)}
-    if "12b" in parts:
-        parts.add("2f")
-    return frozenset(parts)
 
 
 def recognition_rank(status: str | None) -> tuple[int, int, int] | None:

@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from statistics import NormalDist
 from typing import Any
 
+from fmd.recognition import parse_recognition_value
 from fmd.score.config import ScoringConfig
 from fmd.score.evidence import (
     ClaimIndex,
@@ -245,9 +246,7 @@ class ComponentSpec:
 def _registry(context: ScoreContext) -> PredicateRegistry:
     registry = context.config.predicates
     if registry is None:
-        raise ValueError(
-            "scoring config has no predicate registry; load config/predicates.yaml"
-        )
+        raise ValueError("scoring config has no predicate registry; load config/predicates.yaml")
     return registry
 
 
@@ -371,8 +370,20 @@ def _component_score(
         score = _presence_value(claim)
         method = "presence"
     elif spec.kind == "transform":
-        score = apply_transform(claim.value, context.config.transforms.get(spec.transform or ""))
-        method = f"config_transform:{spec.transform}"
+        # Recognition claims carry the regulator's wording, not a vocabulary
+        # token: parse it first (fmd.recognition) and score the parsed value
+        # with the transform that can read it. The raw wording is never
+        # mutated; it stays the claim's value (and, when extraction
+        # normalised it, qualifier_json.raw_value).
+        transform = spec.transform or ""
+        value = claim.value
+        if transform == "recognition_status":
+            parsed = parse_recognition_value(value)
+            if parsed.transform is None:
+                return None
+            value, transform = parsed.value, parsed.transform
+        score = apply_transform(value, context.config.transforms.get(transform))
+        method = f"config_transform:{transform}"
     elif spec.kind == "saturating":
         score = None if raw is None else _saturating_value(raw, spec.scale)
         method = f"modelled_saturating:scale={spec.scale:g}"
