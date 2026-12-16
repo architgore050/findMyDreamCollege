@@ -136,13 +136,14 @@ def _sample_chars(planner: Any, text_sample_chars: int) -> int | None:
 
 
 def bump_entity_hint(summary: Any, plan: DocumentPlan | None) -> None:
-    """Count the soft entity hint (and ER's acceptance) in the run summary.
+    """Count the entity hint (and its acceptance) in the run summary.
 
     The planner records the hint's provenance in ``plan.signals``; the counter
     is ``plan.entity_hint.<source>`` so a run shows how often the institution
     graph - not the document text - supplied the entity, plus
-    ``plan.entity_hint.<source>.accepted`` when ER's own decision agreed with
-    it. A summary without counters is a no-op, never an error.
+    ``plan.entity_hint.<source>.accepted`` when the hint decided the entity
+    (reference provenance, or ER agreeing with it). A summary without counters
+    is a no-op, never an error.
     """
     if plan is None:
         return
@@ -266,12 +267,15 @@ class PlanStage:
     of being refused for lacking a born-digital text layer. ``acquire`` stays an
     injectable seam for tests; the default is :meth:`_acquire_document`.
 
-    Conversion is gated: a document is only converted when a cheap signal names
-    a plausible target family (registry declaration, stored reference, URL,
-    filename shape, born-digital T0 text, or MLT programme vocabulary in it).
-    Otherwise it is skipped with ``no_plausible_family`` and keeps its deferred
-    plan. Failed attempts are bounded by ``retry_state`` and parked for review
-    at ``config/pipeline.yaml:retry.max_attempts``.
+    Conversion is gated twice: a document is only converted when a cheap signal
+    names a plausible target family (registry declaration, stored reference,
+    URL, filename shape, born-digital T0 text, or MLT programme vocabulary in
+    it) **and** its entity is resolvable from reference provenance (an explicit
+    link or a unique institution-domain mapping) or from the born-digital text
+    ER reads for free. Otherwise it is skipped with ``no_plausible_family`` /
+    the entity reason and keeps its deferred plan. Failed attempts are bounded
+    by ``retry_state`` and parked for review at
+    ``config/pipeline.yaml:retry.max_attempts``.
     """
 
     def __init__(
@@ -402,11 +406,13 @@ class PlanStage:
 
         A document is converted only when a cheap signal makes a target family
         plausible (source declaration, stored reference, URL, or born-digital
-        T0 text). Otherwise it is skipped with ``no_plausible_family`` and the
-        checked signals are recorded; it keeps its deferred plan and stays in
-        the corpus. Every failed attempt goes through the bounded retry ledger,
-        so a document that keeps failing is parked ``needs_review`` at the
-        configured limit instead of being re-planned forever.
+        T0 text) and its entity is resolvable from reference provenance or from
+        the free born-digital text. Otherwise it is skipped with
+        ``no_plausible_family`` / the entity reason and the checked signals are
+        recorded; it keeps its deferred plan and stays in the corpus. Every
+        failed attempt goes through the bounded retry ledger, so a document
+        that keeps failing is parked ``needs_review`` at the configured limit
+        instead of being re-planned forever.
         """
         # Per-run dedupe: a second snapshot of the same document is never
         # processed twice in one run, but a later run on the same stage must
@@ -418,6 +424,7 @@ class PlanStage:
             "acquired": 0,
             "plausible": 0,
             "skipped_not_plausible": {},
+            "skipped_unresolved_entity": {},
             "skipped": [],
             "parked": 0,
             "parked_reasons": {},
@@ -475,6 +482,23 @@ class PlanStage:
                         # none names a target. Retrying the same bytes cannot
                         # change it, so the document is parked once.
                         self._settle_terminal(document, reason=reason, metrics=metrics, park=True)
+                    self._done.add(document_id)
+                    continue
+                entity_reason, entity_signals = self._entity_precheck(
+                    document, sha, data, content_type=getattr(snapshot, "content_type", None)
+                )
+                signals.update(entity_signals)
+                if entity_reason is not None:
+                    # The free text is in hand and the entity still cannot be
+                    # resolved: a conversion could resolve the family but never
+                    # the entity, and extraction needs both. Skip it, keep the
+                    # deferred plan, and let the bounded ledger park it.
+                    counts = metrics["skipped_unresolved_entity"]
+                    counts[entity_reason] = counts.get(entity_reason, 0) + 1
+                    self._record_skip(metrics, document, signals, reason=entity_reason)
+                    self._settle_failure(
+                        document, reason=entity_reason, park_reason=entity_reason, metrics=metrics
+                    )
                     self._done.add(document_id)
                     continue
                 metrics["plausible"] += 1
@@ -593,6 +617,10 @@ class PlanStage:
         summary.bump("plan.phase_b.skipped_not_plausible", skipped)
         for reason, count in metrics["skipped_not_plausible"].items():
             summary.bump(f"plan.phase_b.skipped_not_plausible.{reason}", count)
+        skipped_entity = sum(metrics["skipped_unresolved_entity"].values())
+        summary.bump("plan.phase_b.skipped_unresolved_entity", skipped_entity)
+        for reason, count in metrics["skipped_unresolved_entity"].items():
+            summary.bump(f"plan.phase_b.skipped_unresolved_entity.{reason}", count)
         summary.bump("plan.phase_b.parked", metrics["parked"])
         for reason, count in metrics["parked_reasons"].items():
             summary.bump(f"plan.phase_b.parked.{reason}", count)
@@ -674,6 +702,69 @@ class PlanStage:
             return True, signals
         return False, signals
 
+    def _entity_precheck(
+        self, document: Any, sha: str, data: bytes, *, content_type: str | None
+    ) -> tuple[str | None, dict[str, Any]]:
+        """Entity verdict before any page is converted: ``(skip_reason, signals)``.
+
+        ``skip_reason`` is ``None`` when the conversion may proceed.
+
+        Reference provenance settles it without text: an explicit link on the
+        document (authoritative) and a host that ``institution_domains`` maps
+        to exactly one institution (the same identity crawl stamps on
+        discovered refs).
+
+        Otherwise the born-digital text is already free (the family gate may
+        have read it), so ER gets one chance on it: if it sees institution
+        mentions but cannot pin one entity (``entity_ambiguous`` /
+        ``entity_unresolved``), converting more pages cannot settle it and the
+        caller skips the conversion with ER's reason. No institution named at
+        all (``entity_undetected``) still converts - the family/relevance
+        decision has value and the entity question keeps its own reason. When
+        no free text exists (a scan, or a text layer that cannot be read) there
+        is no evidence to judge, and the conversion proceeds as before.
+        """
+        linked = getattr(document, "entity_id", None)
+        if linked is not None:
+            entity_id = int(linked)
+            return None, {"entity_before_text": "linked", "entity_before_text_id": entity_id}
+        hint = self.planner.institution_entity(document)
+        if hint is not None:
+            entity_id = int(hint)
+            return None, {
+                "entity_before_text": "institution_domains",
+                "entity_before_text_id": entity_id,
+            }
+        text, error = self._probe_text(sha, data, content_type=content_type)
+        if error is not None:
+            return None, {"entity_before_text": "probe_error", "entity_probe_error": error}
+        if not text.strip():
+            return None, {"entity_before_text": "no_text"}
+        # The same mention window the planner reads after conversion: the
+        # configured text window, or the whole text when there is none. A
+        # narrower window here would skip documents whose institution is
+        # named past it.
+        window_chars = getattr(getattr(self.planner, "thresholds", None), "text_window_chars", None)
+        window = text[:window_chars] if window_chars else text
+        entity_id, reason = self.planner.entity_verdict(document, text_sample=window)
+        if entity_id is not None:
+            return None, {"entity_before_text": "text", "entity_before_text_id": int(entity_id)}
+        if reason in ENTITY_ATTEMPT_REASONS:
+            # Institution mentions exist but cannot be pinned to one entity:
+            # more converted pages will not disambiguate them.
+            return reason, {
+                "entity_before_text": "unresolved",
+                "entity_reason": reason,
+                "entity_text_chars": len(text),
+            }
+        # No institution was named at all (``entity_undetected``): the family /
+        # relevance decision on the real text still has value, and the entity
+        # question stays open with its own recorded reason.
+        return None, {
+            "entity_before_text": "undetected",
+            "entity_reason": reason or "entity_undetected",
+        }
+
     def _probe_text(
         self, sha: str, data: bytes, *, content_type: str | None
     ) -> tuple[str, str | None]:
@@ -695,7 +786,13 @@ class PlanStage:
         return cached
 
     @staticmethod
-    def _record_skip(metrics: dict[str, Any], document: Any, signals: dict[str, Any]) -> None:
+    def _record_skip(
+        metrics: dict[str, Any],
+        document: Any,
+        signals: dict[str, Any],
+        *,
+        reason: str = NO_PLAUSIBLE_FAMILY,
+    ) -> None:
         skipped = metrics["skipped"]
         if len(skipped) >= _MAX_FAILURE_EVIDENCE:
             return
@@ -703,7 +800,7 @@ class PlanStage:
             {
                 "document_id": getattr(document, "id", None),
                 "url": getattr(document, "url", None),
-                "reason": NO_PLAUSIBLE_FAMILY,
+                "reason": reason,
                 "signals": signals,
             }
         )

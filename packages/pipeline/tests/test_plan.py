@@ -636,7 +636,7 @@ def test_plan_is_serialisable_for_the_run_ledger() -> None:
 class _DomainHints:
     """The ``entity_for_host`` surface the planner reads from institution_domains."""
 
-    def __init__(self, by_host: dict[str, int], *, forbidden: bool = False) -> None:
+    def __init__(self, by_host: dict[str, int | None], *, forbidden: bool = False) -> None:
         self.by_host = by_host
         self.forbidden = forbidden
         self.calls: list[str] = []
@@ -669,7 +669,7 @@ def _hinted_planner(
     )
 
 
-def test_institution_domain_hint_seeds_er_for_an_institution_site_document() -> None:
+def test_institution_domain_hint_is_reference_identity_for_the_host() -> None:
     candidate = EntityCandidate(entity_id=7, canonical_name="Demo Institute of Health Sciences")
     document = _document("https://example.ac.in/office-order.pdf")
     text = "Institute of Health Sciences Demo\nPlacement Report 2024-25\n"
@@ -685,22 +685,44 @@ def test_institution_domain_hint_seeds_er_for_an_institution_site_document() -> 
     )
     assert hinted.entity_id == 7
     assert hinted.state == "linked"
+    # The unique domain mapping is reference provenance, the same identity
+    # crawl stamps on a discovered ref - not an ER acceptance.
+    assert hinted.signals["entity_source"] == "institution_domains"
     assert hinted.signals["entity_hint_source"] == "institution_domains"
     assert hinted.signals["entity_hint_id"] == 7
     assert hinted.signals["entity_hint_accepted"] is True
 
 
-def test_institution_domain_hint_does_not_force_a_link() -> None:
+def test_institution_domain_hint_wins_over_unrelated_mentions() -> None:
+    """A document naming many colleges cannot talk ER out of its host's owner."""
     candidate = EntityCandidate(entity_id=7, canonical_name="Demo Institute of Health Sciences")
     plan = _hinted_planner([candidate], _DomainHints({"example.ac.in": 7})).plan(
         _document("https://example.ac.in/office-order.pdf"),
         family_hint="placement_report",
-        text_sample="College of Unrelated Studies\n",
+        text_sample="College of Unrelated Studies\nAnother College of Arts\n",
+    )
+
+    assert plan.entity_id == 7
+    assert plan.state == "linked"
+    assert plan.signals["entity_source"] == "institution_domains"
+
+
+def test_institution_domain_tie_is_not_forced_by_the_planner() -> None:
+    """A tie reaches the planner as ``entity_for_host -> None``: ER still decides.
+
+    ``best_entity_match`` returns ``None`` for a host split between two
+    institutions (test_domains pins that); the planner must not invent one.
+    """
+    candidate = EntityCandidate(entity_id=7, canonical_name="Demo Institute of Health Sciences")
+    plan = _hinted_planner([candidate], _DomainHints({"example.ac.in": None})).plan(
+        _document("https://example.ac.in/office-order.pdf"),
+        family_hint="placement_report",
+        text_sample="Institute of Health Sciences Demo\n",
     )
 
     assert plan.entity_id is None
-    assert plan.signals["entity_hint_source"] == "institution_domains"
-    assert "entity_hint_accepted" not in plan.signals
+    assert "entity_hint_source" not in plan.signals
+    assert "entity_source" not in plan.signals
 
 
 def test_explicit_entity_wins_over_the_institution_domain_hint() -> None:

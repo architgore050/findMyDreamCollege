@@ -677,3 +677,36 @@ queue by planner version and can re-read it deliberately. The hint is re-derived
 from the host when ER fails, because a failed plan does not keep an
 unvalidated entity id in `documents.entity_id` (that column is authoritative
 once set).
+
+## 26. Phase B entity provenance: the domain hint is reference identity (2026-12-16)
+
+Deep analysis of drained13g showed Phase B still resolving families without
+entities: cycle 1 reported `plan.phase_b.plausible=26`, `resolved_family=26`,
+`family_without_entity=26`, `resolved_entity=0`, `pages_acquired=174`,
+`pages_extractable=0`, `blocked.entity_ambiguous=9`. `institution_domains`
+already held entity hints for the hosts involved (`amruhp.ac.in -> 73`,
+`www.saveetha.com -> 950`, `www.ruhsraj.org -> 866`,
+`svimstpt.ap.nic.in -> 1062`), yet `plan.entity_hint.institution_domains=8`
+with 0 accepted during extract: the hint only seeded ER blocking, and ER stays
+ambiguous when a document mentions many colleges, so 174 pages were converted
+before an entity verdict that could not change.
+
+| ID | Cause | Fix | Where |
+|---|---|---|---|
+| D36.1 | A unique `institution_domains` mapping was treated as a soft ER seed, not as the identity the host already proves | A host that maps to exactly one institution is reference provenance: the plan links it with `entity_source=institution_domains` (the same way crawl stamps `entity_id` on a discovered ref from the seed domain), records `entity_hint_source`/`entity_hint_id`/`entity_hint_accepted`, and skips ER. A tie (`entity_for_host -> None`) keeps the old ER behavior; an explicit `documents.entity_id` stays authoritative and the hint is not consulted | `fmd/plan/planner.py:DocumentPlanner.plan` |
+| D36.2 | Phase B converted pages before asking whether the entity could ever be resolved, so a document with ambiguous mentions bought OCR that could not produce an extraction | After the family gate, the entity is checked before conversion: an explicit link or unique domain hint settles it; otherwise ER reads the already-free born-digital text and the conversion is skipped with ER's reason (`entity_ambiguous` / `entity_unresolved`) when mentions cannot be pinned. The deferred plan is kept and the attempt goes through the bounded `retry_state` ledger (D35.1) | `fmd/orchestrate/plan.py:PlanStage._entity_precheck`, `DocumentPlanner.entity_verdict` |
+
+Skipped conversions are counted as `plan.phase_b.skipped_unresolved_entity.<reason>`
+and recorded with their signals in the run metadata (`phase_b.skipped`), so the
+pages are never silently dropped. `entity_undetected` still converts: no
+institution is named at all, so the family/relevance decision on the real text
+keeps its value and the entity question keeps its own reason. A scan with no
+readable born-digital text also still converts - there is no free evidence to
+judge, and the entity may resolve from the acquired text.
+
+Residual risk: for born-digital documents whose free text names several
+institutions, Phase B no longer tries the converted text; the document waits for
+the institution graph (or a human link) and is parked `needs_review` at
+`retry.max_attempts`. Scanned documents without a text layer are not bounded by
+this gate. The planner version is not bumped: the change affects new plans,
+while stored decisions keep their stamp and are re-decided only by `--force`.

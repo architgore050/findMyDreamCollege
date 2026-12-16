@@ -328,12 +328,12 @@ class DocumentPlanner:
     ) -> None:
         self.entities = entities
         self.aliases = aliases
-        #: Optional domain -> entity hint (institution_domains). When present, a
-        #: document hosted on a known institution domain carries that
-        #: institution's state/city as ER context and seeds ER blocking with it;
-        #: the hint is never a link - ER still has to accept the pair - and an
-        #: explicit entity on the document always wins. When absent, no context
-        #: is invented (a mention with unknown state keeps state=None).
+        #: Optional domain -> entity hint (institution_domains). A host that
+        #: maps to exactly one institution is reference provenance: the plan
+        #: links that entity (``entity_source=institution_domains``) the same
+        #: way crawl links a discovered ref. A tie between institutions is not
+        #: guessed: ER runs as before. An explicit entity on the document
+        #: always wins. When absent, nothing is invented.
         self.institution_domains = institution_domains
         self.rules = rules
         self.plan_config = plan_config
@@ -443,9 +443,7 @@ class DocumentPlanner:
         # Institution evidence is read before the relevance gate: a document
         # from a known health-sciences institution may be admitted on that
         # evidence even when it never prints an MLT programme token.
-        institution_hint = (
-            None if entity_id_hint is not None else self._institution_entity(document)
-        )
+        institution_hint = None if entity_id_hint is not None else self.institution_entity(document)
         institution_id = entity_id_hint if entity_id_hint is not None else institution_hint
         mlt_relevant = False
         if relevance_sample and family is not None and self.thresholds.relevance.enabled:
@@ -487,10 +485,22 @@ class DocumentPlanner:
 
         if entity_id_hint is not None:
             # An explicit entity (discovery/inventory reference or a stored
-            # decision) is authoritative: the soft domain hint is not consulted.
+            # decision) is authoritative: the domain hint is not consulted.
             entity_id = int(entity_id_hint)
             entity_score = 1.0
             signals["entity_source"] = "reference"
+        elif institution_hint is not None:
+            # The institution graph maps this document's host to exactly one
+            # institution (no tie): that is reference provenance, the same
+            # identity crawl stamps on discovered refs, not an ER guess. A
+            # document that mentions many colleges cannot talk ER out of the
+            # institution that owns the host it is served from.
+            entity_id = int(institution_hint)
+            entity_score = 1.0
+            signals["entity_source"] = "institution_domains"
+            signals["entity_hint_source"] = "institution_domains"
+            signals["entity_hint_id"] = institution_hint
+            signals["entity_hint_accepted"] = True
         else:
             entity_id, entity_score, candidate_plans, entity_reason = self._resolve_entity(
                 document,
@@ -499,15 +509,7 @@ class DocumentPlanner:
                 max_mentions=self.thresholds.max_headings
                 if resolved_phase == "b"
                 else self.max_mentions,
-                entity_hint=institution_hint,
             )
-            if institution_hint is not None:
-                # Provenance of the soft hint, and whether ER agreed with it.
-                # ``accepted`` is never set just because the hint existed.
-                signals["entity_hint_source"] = "institution_domains"
-                signals["entity_hint_id"] = institution_hint
-                if entity_id == institution_hint:
-                    signals["entity_hint_accepted"] = True
 
         if (
             family is not None
@@ -964,12 +966,13 @@ class DocumentPlanner:
             )
         return index
 
-    def _institution_entity(self, document: Any) -> int | None:
-        """The entity the document's host belongs to, from the institution graph.
+    def institution_entity(self, document: Any) -> int | None:
+        """The entity the document's host uniquely belongs to, or ``None``.
 
         The inventory established ``domain -> entity``; a document served from
         that host is the same institution even when the crawl never stamped the
-        reference onto it. ``None`` when the host is unknown - never a guess.
+        reference onto it. ``None`` when the host is unknown or its best match
+        is split between institutions - never a guess.
         :meth:`fmd.db.repositories.InstitutionDomainsRepo.entity_for_host`
         normalises the seed host (``www.``) and matches whole host labels.
         """
@@ -1002,25 +1005,24 @@ class DocumentPlanner:
                 return getattr(entity, "canonical_name", None)
         return None
 
-    def _mention_context(
-        self, document: Any, entity_id: int | None
-    ) -> tuple[str | None, str | None, str | None]:
-        """(source_id, state, city) already known about this document.
+    def entity_verdict(
+        self, document: Any, *, text_sample: str | None, anchor_text: str | None = None
+    ) -> tuple[int | None, str | None]:
+        """Resolve just the entity from text that is already free to read.
 
-        Only facts the pipeline holds are returned: the document's source id,
-        and - when the URL host is a known institution domain - that entity's
-        state/city. ``entity_id`` is the domain match the caller already made
-        (``None`` when the host is unknown); nothing is looked up twice and
-        nothing is guessed from the name or the text.
+        Phase B uses this before paying for a conversion: when the born-digital
+        text is in hand and ER still cannot name one institution, more pages
+        will not settle it. Returns ``(entity_id, reason)``: a link, or the
+        planner's entity code (``entity_ambiguous`` / ``entity_unresolved`` /
+        ``entity_undetected``).
         """
-        source_id = getattr(document, "source_id", None)
-        state = city = None
-        if entity_id is not None and self.entities is not None:
-            entity = self.entities.get(int(entity_id))
-            if entity is not None:
-                state = getattr(entity, "state", None)
-                city = getattr(entity, "city", None)
-        return source_id, state, city
+        entity_id, _score, _candidates, reason = self._resolve_entity(
+            document,
+            text_sample=text_sample,
+            anchor_text=anchor_text,
+            max_mentions=self.thresholds.max_headings,
+        )
+        return entity_id, reason
 
     def _resolve_entity(
         self,
@@ -1029,7 +1031,6 @@ class DocumentPlanner:
         text_sample: str | None,
         anchor_text: str | None,
         max_mentions: int | None = None,
-        entity_hint: int | None = None,
     ) -> tuple[int | None, float, list[EntityCandidatePlan], str | None]:
         mentions = collect_mentions(
             document,
@@ -1045,24 +1046,15 @@ class DocumentPlanner:
         if not candidates:
             return None, 0.0, [], "entity_unresolved"
 
-        source_id, state, city = self._mention_context(document, entity_hint)
+        source_id = getattr(document, "source_id", None)
         resolutions = resolve(
             [
-                Mention(
-                    text=name,
-                    doc_id=_doc_id(document),
-                    source_id=source_id,
-                    state=state,
-                    city=city,
-                )
+                Mention(text=name, doc_id=_doc_id(document), source_id=source_id)
                 for name in mentions
             ],
             candidates,
             config=self.er_config,
             router=self.router,
-            # The domain hint seeds blocking only: the hinted entity is scored
-            # like every other candidate and ER's accept band still decides.
-            seed_entity_ids=(entity_hint,) if entity_hint is not None else (),
         )
         return _summarise(resolutions)
 
