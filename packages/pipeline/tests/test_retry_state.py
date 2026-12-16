@@ -21,6 +21,7 @@ from fmd.orchestrate.retry import (
     RETRY_BACKOFF,
     RETRY_DUE,
     RETRY_EXHAUSTED,
+    RETRY_TERMINAL,
     RetryConfigError,
     RetryPolicy,
     is_exhausted,
@@ -77,10 +78,22 @@ def test_is_exhausted_is_a_bound_not_a_clamp() -> None:
     assert is_exhausted(SimpleNamespace(attempts=1, max_attempts=2)) is False
 
 
-def test_retry_gate_is_a_three_way_verdict() -> None:
-    """No row = due; a future row = backoff; a spent row = exhausted."""
+def test_retry_gate_is_a_four_way_verdict() -> None:
+    """No row = due; settled = terminal; a future row = backoff; spent = exhausted."""
     now = datetime(2026, 1, 1, tzinfo=UTC)
     assert retry_gate(None, now=now) == RETRY_DUE
+    assert (
+        retry_gate(
+            SimpleNamespace(
+                attempts=2,
+                max_attempts=2,
+                next_retry_at=now + timedelta(hours=1),
+                terminal=True,
+            ),
+            now=now,
+        )
+        == RETRY_TERMINAL
+    )
     assert (
         retry_gate(
             SimpleNamespace(attempts=1, max_attempts=2, next_retry_at=now - timedelta(seconds=1)),
@@ -189,7 +202,8 @@ def test_terminal_http_statuses_are_404_and_410() -> None:
         assert is_terminal_http_status(status) is False
 
 
-def test_settle_terminal_clears_the_rows_and_keeps_the_decision(tmp_path, registry) -> None:
+def test_settle_terminal_keeps_the_rows_as_terminal(tmp_path, registry) -> None:
+    """A settled verdict stays in the ledger, so the queue cannot re-arm it."""
     harness = Harness(tmp_path, registry)
     document = harness.documents.upsert(
         DocumentUpsert(
@@ -209,13 +223,35 @@ def test_settle_terminal_clears_the_rows_and_keeps_the_decision(tmp_path, regist
             max_backoff_s=3600,
         )
 
-    assert settle_terminal(harness.documents, document, stages=("plan", "acquire")) is False
-
-    assert harness.documents.get_retry(document.id, stage="plan") is None
-    assert harness.documents.get_retry(document.id, stage="acquire") is None
+    reason = "not_mlt_relevant"
+    assert (
+        settle_terminal(harness.documents, document, reason=reason, stages=("plan", "acquire"))
+        is False
+    )
+    for stage in ("plan", "acquire"):
+        row = harness.documents.get_retry(document.id, stage=stage)
+        assert row is not None and row.terminal is True
+        assert row.last_reason == reason
+        # Settling is not an attempt: the pre-settle budget is untouched.
+        assert row.attempts == 1
     stored = harness.documents.get(document.id)
     assert stored.plan_state == "abstained"
     assert stored.plan_reason == "not_mlt_relevant"
+
+
+def test_settle_terminal_is_idempotent(tmp_path, registry) -> None:
+    harness = Harness(tmp_path, registry)
+    document = harness.documents.upsert(
+        DocumentUpsert(url="https://college.ac.in/idempotent.pdf", domain="college.ac.in")
+    )
+
+    first = harness.documents.settle_retry(document.id, stage="plan", reason="no_mlt_programme")
+    second = harness.documents.settle_retry(document.id, stage="plan", reason=None)
+
+    assert first.terminal is True and second.terminal is True
+    assert (second.attempts, second.max_attempts) == (0, 1)
+    # A second settle keeps the recorded reason instead of nulling it.
+    assert second.last_reason == "no_mlt_programme"
 
 
 # --------------------------------------------------------------- extract stage

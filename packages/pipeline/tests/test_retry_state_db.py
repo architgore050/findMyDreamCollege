@@ -156,8 +156,10 @@ def test_0015_unparks_only_unreviewed_legacy_deferred_rows(schema_database, tmp_
     for path in sorted(MIGRATIONS.glob("*.sql")):
         # Everything after 0015 is pre-applied so 0015's data effect is what
         # this test exercises; a later migration must not be replayed here.
-        if not path.name.startswith("0015"):
-            shutil.copy(path, legacy / path.name)
+        # 0025 alters the retry_state table 0015 creates, so it runs after.
+        if path.name.startswith(("0015", "0025")):
+            continue
+        shutil.copy(path, legacy / path.name)
     run_migrations(schema_database, legacy)
 
     documents = DocumentsRepo(schema_database)
@@ -193,7 +195,12 @@ def test_0015_unparks_only_unreviewed_legacy_deferred_rows(schema_database, tmp_
             (human,),
         )
 
-    assert run_migrations(schema_database) == ["0015_retry_state"]
+    only_0015 = tmp_path / "migrations_0015"
+    only_0015.mkdir()
+    shutil.copy(MIGRATIONS / "0015_retry_state.sql", only_0015)
+    assert run_migrations(schema_database, only_0015) == ["0015_retry_state"]
+    # The one migration staged out because it builds on 0015 applies cleanly.
+    assert run_migrations(schema_database) == ["0025_retry_terminal"]
 
     parked_row = documents.get(parked)
     assert parked_row is not None
@@ -537,3 +544,64 @@ def test_plan_retry_abstained_is_scheduled_bounded_and_human_safe(db) -> None:
             (abstained,),
         )
     assert queue() == set()  # bounded
+
+
+def test_terminal_verdict_is_kept_and_excluded_from_retry(db) -> None:
+    """A settled content verdict is a decision, not "never retried"."""
+    documents = DocumentsRepo(db)
+    suffix = uuid.uuid4().hex[:6]
+    settled = _document(
+        db,
+        suffix=f"settled-{suffix}",
+        plan_state="abstained",
+        plan_reason="not_mlt_relevant|plan_v1",
+    )
+    stale = _document(
+        db,
+        suffix=f"stale-{suffix}",
+        plan_state="abstained",
+        plan_reason="not_mlt_relevant|plan_v0",
+    )
+
+    def queue() -> set[int]:
+        return {row.id for row in documents.list_plan_candidates(limit=50, retry_abstained=True)}
+
+    def forced() -> set[int]:
+        return {
+            row.id
+            for row in documents.list_plan_candidates(limit=50, force=True, planner_version="1")
+        }
+
+    first = documents.settle_retry(settled, stage="plan", reason="not_mlt_relevant")
+    second = documents.settle_retry(settled, stage="plan")
+    # Idempotent: the same row, no attempt inflation, the reason is kept.
+    assert first.terminal is True and second.terminal is True
+    assert (second.attempts, second.max_attempts) == (0, 1)
+    assert second.last_reason == "not_mlt_relevant"
+
+    # The retry queue never re-arms a settled verdict; the hold is countable.
+    assert queue() == {stale}
+    assert documents.count_plan_retry_terminal() == 1
+
+    documents.settle_retry(stale, stage="plan", reason="not_mlt_relevant")
+    assert queue() == set()
+    assert documents.count_plan_retry_terminal() == 2
+    # --force still reaches a stale settled row: it is the only way back.
+    assert stale in forced() and settled not in forced()
+
+    # A new failure is a host condition again: the row re-arms with an attempt.
+    rearmed = documents.record_retry(
+        settled,
+        stage="plan",
+        reason="missing_text",
+        max_attempts=2,
+        backoff_s=0,
+        max_backoff_s=0,
+    )
+    assert rearmed.terminal is False and rearmed.attempts == 1
+    assert settled in queue()  # backoff 0: due now
+
+    # A human decision (or a success) deletes the row for good.
+    documents.clear_retry(settled, stage="plan")
+    assert documents.get_retry(settled, stage="plan") is None
+    assert documents.count_plan_retry_terminal() == 1

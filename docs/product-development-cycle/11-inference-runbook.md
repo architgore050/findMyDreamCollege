@@ -2410,7 +2410,7 @@ should be extractable but is not —
 |---|---|
 | default | `plan_state IS NULL` (never planned) plus `plan_state = 'planned'` (Phase A deferrals, `plan_reason='defer_for_text'`) |
 | `--force` | adds *decided* rows (`linked` / `needs_review` / `abstained` / `not_applicable`) whose `plan_reason` is planner-shaped but not stamped at the current planner version |
-| `--retry-abstained N` | up to N `abstained` / `needs_review` rows with a planner-shaped reason, at **any** version stamp: an abstention is a verdict on the inputs, and readable text or the entity universe can change under an unchanged planner |
+| `--retry-abstained N` | up to N `abstained` / `needs_review` rows with a planner-shaped reason, at **any** version stamp: an abstention is a verdict on the inputs, and readable text or the entity universe can change under an unchanged planner. A row settled by a terminal content verdict is excluded (`plan.skipped_terminal`); `--force` is the only way back |
 
 Non-evidence roles (inventory / navigation) with no decision are planned to
 `not_applicable` — an answer, never an abstention. Decisions written by human
@@ -2459,6 +2459,9 @@ at the current version are skipped (`plan.skipped_current`).
 | `acquisition_failed` | T0 read raised; row untouched |
 | `unchanged` | decision identical to the stored row (idempotency proof) |
 | `plan.skipped_current` | `--force` / `--retry-abstained` skips: current-version stamp (force only) or human decision |
+| `plan.skipped_backoff` | candidate held by an unelapsed retry backoff |
+| `plan.skipped_terminal` | candidate (or held retry row) settled by a terminal content verdict: never re-decided, `--force` excepted |
+| `plan.settled_terminal` | terminal verdicts settled this run (ledger row kept, marked `terminal`) |
 
 `pipeline_runs.stage` is a closed set (`crawl/extract/score/worker/ingest`) and
 this wave must not migrate, so the run row is recorded under `stage='crawl'` —

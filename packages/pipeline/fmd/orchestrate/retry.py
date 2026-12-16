@@ -16,8 +16,9 @@ Semantics kept by every caller:
   stable reason (the honest human queue) — unless a human already decided it;
 * a terminal answer is settled, never retried: a content verdict
   (:func:`is_terminal_plan_reason`), a parked document and a dead URL
-  (:func:`is_terminal_http_status`) clear any attempt row and keep their
-  recorded decision. Only host conditions that may clear on their own
+  (:func:`is_terminal_http_status`) keep their recorded decision and leave a
+  ``terminal`` ledger row that the retry queue excludes (``--force`` is the
+  only way back). Only host conditions that may clear on their own
   (missing text, acquisition failure, budget, OOM, failed chunk window) get
   a backoff row;
 * a T3 refusal is terminal, not a host condition: it parks immediately with
@@ -151,22 +152,29 @@ def is_exhausted(record: Any | None) -> bool:
     return maximum > 0 and attempts >= maximum
 
 
-#: The three verdicts :func:`retry_gate` can return.
+#: The four verdicts :func:`retry_gate` can return.
 RETRY_DUE = "due"
 RETRY_BACKOFF = "backoff"
 RETRY_EXHAUSTED = "exhausted"
+RETRY_TERMINAL = "terminal"
 
 
 def retry_gate(record: Any | None, *, now: datetime | None = None) -> str:
-    """One queued subject's retry verdict: ``due``, ``backoff`` or ``exhausted``.
+    """One queued subject's retry verdict.
 
-    A missing row is ``due``: no failure was recorded, which is never a silent
-    success. ``backoff`` means the scheduled attempt has not elapsed yet;
-    ``exhausted`` means the bounded budget is spent and the caller must park the
-    subject instead of reading it again.
+    Returns ``due``, ``backoff``, ``exhausted`` or ``terminal``. A missing row
+    is ``due``: no failure was recorded, which is never a silent success.
+    ``backoff`` means the scheduled attempt has not elapsed yet; ``exhausted``
+    means the bounded budget is spent and the caller must park the subject
+    instead of reading it again; ``terminal`` means the subject was settled by
+    a content verdict and must not be read again unless the caller explicitly
+    forces it (the terminal check comes first: a settled row may carry a spent
+    attempt count from before it was settled).
     """
     if record is None:
         return RETRY_DUE
+    if bool(getattr(record, "terminal", False)):
+        return RETRY_TERMINAL
     if is_exhausted(record):
         return RETRY_EXHAUSTED
     next_retry_at = getattr(record, "next_retry_at", None)
@@ -226,21 +234,26 @@ def settle_terminal(
     documents: Any,
     document: Any,
     *,
+    reason: str | None = None,
     stages: Iterable[str] = ("plan",),
     park_reason: str | None = None,
 ) -> bool:
-    """Settle a terminal verdict: drop the retry rows, keep the decision.
+    """Settle a terminal verdict: mark the ledger row, keep the decision.
 
     A terminal outcome is not a host condition, so advancing a backoff row
-    would only postpone the same answer. Every given stage's row is cleared,
-    and when ``park_reason`` is set the document is moved to the human queue
-    (unless a human already decided it). Returns whether the park was written.
+    would only postpone the same answer. Deleting the row would be worse: the
+    retry queue treats "no row" as "never retried = due now", so the document
+    would be re-read every cycle. Every given stage's row is therefore kept and
+    marked ``terminal`` (:meth:`DocumentsRepo.settle_retry`), which the retry
+    queue excludes until ``--force`` or a human decision clears it. When
+    ``park_reason`` is set the document is moved to the human queue (unless a
+    human already decided it). Returns whether the park was written.
     """
     if document is None:
         return False
     document_id = int(getattr(document, "id", 0) or 0)
     for stage in stages:
-        clear_failure(documents, subject_id=document_id, stage=stage)
+        documents.settle_retry(document_id, stage=stage, reason=reason)
     if park_reason is None:
         return False
     return park_document(documents, document, reason=park_reason)
@@ -311,6 +324,7 @@ __all__ = [
     "RETRY_BACKOFF",
     "RETRY_DUE",
     "RETRY_EXHAUSTED",
+    "RETRY_TERMINAL",
     "T3_PARK_PREFIX",
     "TERMINAL_HTTP_STATUSES",
     "TERMINAL_PLAN_REASONS",

@@ -281,11 +281,21 @@ verdict is settled instead of retried. `not_mlt_relevant`, `no_mlt_programme`,
 a resolved `no_plausible_family` (the signals were read; a text-probe error is
 still an attempt), `ambiguous_family` and any already-parked reason
 (`needs_review`, `t3_needs_review:*`) keep their recorded
-`documents.plan_state` / `plan_reason` and clear any attempt row; only host
-conditions (missing text, acquisition failure, budget, OOM, failed chunk
-window) buy a backoff slot. HTTP 404/410 documents are terminal too: the plan
-queues exclude them, and the planning pass records them rejected
-(`not_applicable` + `http_<status>`, unless a human decided) and drops their
+`documents.plan_state` / `plan_reason`; only host conditions (missing text,
+acquisition failure, budget, OOM, failed chunk window) buy a backoff slot.
+
+Follow-up (2026-12-16, settled verdicts stay settled): clearing the attempt row
+on a terminal verdict re-armed it, because the retry queue reads "no row" as
+"never retried = due now" (drained13f: `plan.settled_terminal` 119–147 per
+cycle, ~808 total). `retry_state.terminal` (migration 0025) now keeps the row:
+`settle_retry` upserts it idempotently (no attempt increment), the
+`--retry-abstained` queue excludes terminal rows, `retry_gate` returns
+`terminal` before `exhausted`, and the hold is counted as
+`plan.skipped_terminal` (distinct from `plan.skipped_backoff`). `--force` is the
+only way back; a new recorded failure re-arms the row (`terminal = false`) and a
+human review action still deletes it. HTTP 404/410 documents are terminal too:
+the plan queues exclude them, and the planning pass records them rejected
+(`not_applicable` + `http_<status>`, unless a human decided) and settles their
 document and snapshot retry rows.
 
 ## 12. Extract-phase VRAM: window-only conversion and per-slot context (2026-12-12)

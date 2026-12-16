@@ -157,6 +157,8 @@ def memory_record_retry(
         last_reason=reason,
         last_attempt_at=now,
         updated_at=now,
+        # A new failure re-arms a settled verdict, exactly like the SQL upsert.
+        terminal=False,
     )
     rows[key] = record
     return record
@@ -195,6 +197,28 @@ class MemoryDocuments:
             backoff_s=backoff_s,
             max_backoff_s=max_backoff_s,
         )
+
+    def settle_retry(
+        self, document_id: int, *, stage: str, reason: str | None = None
+    ) -> RetryStateRecord:
+        """In-memory mirror of the terminal upsert (idempotent, no attempt)."""
+        key = ("document", document_id, stage)
+        prior = self.retries.get(key)
+        now = datetime.now(UTC)
+        record = RetryStateRecord(
+            subject_kind="document",
+            subject_id=document_id,
+            stage=stage,
+            attempts=prior.attempts if prior is not None else 0,
+            max_attempts=prior.max_attempts if prior is not None else 1,
+            next_retry_at=prior.next_retry_at if prior is not None else now,
+            last_reason=reason or (prior.last_reason if prior is not None else None),
+            last_attempt_at=prior.last_attempt_at if prior is not None else None,
+            updated_at=now,
+            terminal=True,
+        )
+        self.retries[key] = record
+        return record
 
     def clear_retry(self, document_id: int, *, stage: str) -> int:
         return 1 if self.retries.pop(("document", document_id, stage), None) else 0

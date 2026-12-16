@@ -137,6 +137,7 @@ def test_0003_applies_over_0001_and_0002_and_is_idempotent(schema_database, tmp_
         "0022_gapfill_request_attempts",
         "0023_crawl_enumeration",
         "0024_document_ingests",
+        "0025_retry_terminal",
     ]
     assert run_migrations(schema_database) == []
     assert applied_migrations(schema_database) == {
@@ -853,8 +854,8 @@ def test_list_plan_candidates_force_excludes_other_decided_states(db) -> None:
 # ------------------------------------------------- Phase B plausibility gate
 
 
-def test_phase_b_gate_parks_an_implausible_deferral_without_a_retry_row(db, tmp_path) -> None:
-    """No source/URL/T0 family signal: no conversion, one terminal park, no retry.
+def test_phase_b_gate_parks_an_implausible_deferral_with_a_terminal_row(db, tmp_path) -> None:
+    """No source/URL/T0 family signal: no conversion, one terminal park, no backoff.
 
     Exercises the durable path (real ``retry_state`` and the ``needs_review``
     park) rather than the in-memory mirror.
@@ -893,8 +894,10 @@ def test_phase_b_gate_parks_an_implausible_deferral_without_a_retry_row(db, tmp_
     assert row.plan_reason == "no_plausible_family"
     assert first.counts["plan.phase_b.skipped_not_plausible.no_plausible_family"] == 1
     assert first.counts["plan.phase_b.parked"] == 1
-    # A resolved verdict settles the ledger: no backoff row to burn.
-    assert documents.get_retry(document_id, stage="plan") is None
+    # A resolved verdict settles the ledger: the row stays terminal (so the
+    # queue cannot re-arm it as "never retried"), with no backoff to burn.
+    retry = documents.get_retry(document_id, stage="plan")
+    assert retry is not None and retry.terminal is True
 
     second = RunSummary(run_id="gate-db-2", stage="extract", started_at=utcnow())
     stage.run(summary=second)
