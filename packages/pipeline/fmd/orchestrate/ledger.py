@@ -44,7 +44,7 @@ EFFECTIVE_COUNT_KEYS_BY_STAGE: dict[str, tuple[str, ...]] = {
     "gapfill": ("gaps_processed",),
     "verify": ("verified",),
     "programmes": ("programmes",),
-    "score": ("written",),
+    "score": ("programmes",),
     "ingest": ("records",),
 }
 

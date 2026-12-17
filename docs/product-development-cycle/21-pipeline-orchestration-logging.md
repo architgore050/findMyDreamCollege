@@ -108,6 +108,11 @@ total misses a minimum fails naming the aggregate counts (and the verdict is
 recorded under `real_work_gate` in the last cycle's manifest). `verify`'s
 minimum is 0: verification runs inline in extract, so the stage only drains
 leftover unverified claims and an empty verify is a legitimate outcome.
+`score`'s gate counts `programmes`, the evaluated work, not `written`: a rerun
+whose evidence and versions are unchanged evaluates every programme and skips
+each as already scored (`written=0`, `skipped=N`), which is a correct no-op for
+the database but not an empty run. A run that evaluated no programme still
+fails, and a failed score stage fails on its own `ok` flag.
 A stage summary always emits its defined work counters, including an explicit
 zero, so an omitted key can never be read as UNKNOWN. A real
 run is an operator action, never part of `make test`.
@@ -161,7 +166,7 @@ final summary line always takes precedence over streamed ref lines. A value
 that never appeared is `null` (UNKNOWN), never zero. `RunSummary.effective` is
 stage-aware: `crawl` sums its fetch outcomes (`fetched`, `stored`, `deduped`,
 `not_modified`, `rejected`), every other stage sums its own work counter
-(`extracted`, `verified`, `written`, …), and a stage with no definition is
+(`extracted`, `verified`, `programmes`, …), and a stage with no definition is
 UNKNOWN (`null`), never a fabricated 0; `zero_effective_work` is true only when
 that stage's counters prove it produced nothing. Failure taxonomy:
 `child_nonzero`, `timeout`, `vram_oom`, `validation`, `network`. `network` is
