@@ -23,6 +23,7 @@ from fmd.db.repositories import (
     AliasesRepo,
     ClaimsRepo,
     CrawlEnumerationRepo,
+    CrawlEnumerationUpsert,
     DocumentsRepo,
     EntitiesRepo,
     ExtractionsRepo,
@@ -592,15 +593,17 @@ class Orchestrator:
     ) -> None:
         """Give every admitted institution domain a recorded outcome.
 
-        ``planned`` when the walk finished (all pages visited, the per-domain cap
-        reached or the yield rule stopped it): stamped with ``last_crawled_at``
-        and the cap fingerprint so the recrawl policy is the only way back.
-        ``queued`` when the walk is partial but resumable: ``last_queued_at`` is
-        refreshed so it rotates behind domains that never had a turn.
+        ``planned`` when the walk finished (queue exhausted or the yield rule
+        stopped it): stamped with ``last_crawled_at`` and the cap fingerprint so
+        the recrawl policy is the only way back.
+        ``queued`` when the walk is partial but resumable (page cap or cycle
+        budget): ``last_queued_at`` is refreshed so it rotates behind domains
+        that never had a turn.
         ``skipped`` when the walk read no page and failed: recorded with its
         reason and taken out of the queue head instead of blocking it forever.
-        Anything the adapter never reached (page budget spent) is untouched and
-        counted as deferred.
+        Its enumeration cursor is finalised as done with the same reason, so a
+        dead domain never keeps the drain alive. Anything the adapter never
+        reached (page budget spent) is untouched and counted as deferred.
 
         Without a durable enumeration store the historical attribution is kept:
         a domain counts when one of its refs was enqueued.
@@ -616,6 +619,7 @@ class Orchestrator:
         planned: list[str] = []
         partial: list[str] = []
         skipped: dict[str, list[str]] = {}
+        skipped_cursors: list[tuple[str, str, str]] = []
         deferred = 0
         for source_id, rows in admitted.items():
             for row in rows:
@@ -636,6 +640,7 @@ class Orchestrator:
                 elif attempt.get("first_error"):
                     reason = f"adapter_no_progress:{attempt['first_error']}"
                     skipped.setdefault(reason, []).append(row.domain)
+                    skipped_cursors.append((source_id, key, reason))
                 else:
                     deferred += 1
         try:
@@ -650,6 +655,7 @@ class Orchestrator:
                 self.institution_domains.mark(partial, "queued")
             for reason, domains in skipped.items():
                 self.institution_domains.mark(domains, "skipped", reason=reason)
+            self._finalise_skipped_cursors(skipped_cursors)
         except Exception as exc:  # pragma: no cover - queue bookkeeping only
             logger.warning("could not mark institution domain outcomes: %s", exc)
             return
@@ -661,6 +667,35 @@ class Orchestrator:
                 "deferred": deferred,
             }
         )
+
+    def _finalise_skipped_cursors(self, skipped: Iterable[tuple[str, str, str]]) -> None:
+        """Make a skipped domain's enumeration cursor terminal, never resumable.
+
+        A domain the adapter could not read (robots disallow, unreachable, HTTP
+        error) is marked ``skipped`` and will not be walked again until an
+        operator or the recrawl policy requeues it. Its cursor must say the
+        same: an ``in_progress`` row left behind keeps ``has_incomplete`` true
+        forever, so ``--until-drained`` keeps cycling on work that cannot
+        happen. The cursor keeps its page count and first error, with ``done``
+        and the terminal reason recorded.
+        """
+        if self.enumeration is None:
+            return
+        for source_id, seed, reason in skipped:
+            row = self.enumeration.get(source_id, seed)
+            if row is None:
+                continue
+            cursor = dict(getattr(row, "cursor", None) or {})
+            cursor.update({"done": True, "terminal_reason": reason})
+            self.enumeration.save(
+                CrawlEnumerationUpsert(
+                    source_id=source_id,
+                    seed_url=seed,
+                    state="done",
+                    pages_read=int(getattr(row, "pages_read", 0) or 0),
+                    cursor=cursor,
+                )
+            )
 
     def _institution_domains_per_cycle(self) -> int:
         """Domains one crawl cycle admits (``params.domains_per_cycle``).

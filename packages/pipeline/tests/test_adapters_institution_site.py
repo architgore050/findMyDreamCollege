@@ -971,3 +971,73 @@ def test_failed_page_is_retried_on_the_next_call(registry) -> None:
     assert retry_ladder.calls == [seed]
     assert [ref.url for ref in refs] == ["https://mtct.ac.in/files/placement.pdf"]
     assert saved[seed]["done"] is True
+
+
+def test_walk_with_an_empty_queue_is_done(registry) -> None:
+    """Nothing left to walk (no retries either) is a finished sweep."""
+    source = with_params(
+        registry.sources.by_id("institution_sites"),
+        max_depth=1,
+        max_pages_per_domain=10,
+        pages_per_cycle=10,
+        domains_per_cycle=1,
+    )
+    seed = "https://mtct.ac.in/"
+    ladder = FakeLadder({seed: ok_result(seed, "<html><body>No links</body></html>")})
+    saved: dict[str, dict] = {}
+
+    list(
+        InstitutionSiteAdapter(source, ladder=ladder).fetch(
+            domains=[seed], checkpoint=_cursor_checkpoint(saved)
+        )
+    )
+
+    assert saved[seed]["queue"] == []
+    assert saved[seed]["done"] is True
+
+
+def test_page_cap_stop_stays_resumable_and_the_resume_walks_on(registry) -> None:
+    """A cap stop is not a finished walk: the cursor keeps the queue and resumes.
+
+    The per-domain cap bounds one call. Marking the cursor done when it was
+    reached left a done row with a non-empty queue: the domain was parked by
+    the recrawl policy and the queued pages were never walked. The resumed call
+    gets a fresh cap window instead of stopping before it pops anything.
+    """
+    source = with_params(
+        registry.sources.by_id("institution_sites"),
+        max_depth=2,
+        max_pages_per_domain=1,
+        pages_per_cycle=10,
+        domains_per_cycle=1,
+    )
+    seed = "https://mtct.ac.in/"
+    second = "https://mtct.ac.in/iqac/"
+    pdf = "https://mtct.ac.in/files/aqar-2026.pdf"
+    ladder = FakeLadder(
+        {
+            seed: ok_result(seed, f'<a href="{second}">IQAC</a>'),
+            second: ok_result(second, f'<a href="{pdf}">AQAR</a>'),
+        }
+    )
+    adapter = InstitutionSiteAdapter(source, ladder=ladder)
+    saved: dict[str, dict] = {}
+
+    list(adapter.fetch(domains=[seed], checkpoint=_cursor_checkpoint(saved)))
+
+    assert saved[seed]["pages"] == 1
+    assert saved[seed]["done"] is False
+    assert saved[seed]["queue"]  # the unwalked page is still there
+
+    refs = list(
+        adapter.fetch(
+            domains=[seed],
+            resume={seed: saved[seed]},
+            checkpoint=_cursor_checkpoint(saved),
+        )
+    )
+
+    assert ladder.calls == [seed, second]
+    assert [ref.url for ref in refs] == [pdf]
+    assert saved[seed]["queue"] == []
+    assert saved[seed]["done"] is True

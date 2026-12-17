@@ -506,14 +506,20 @@ def test_pending_work_probe_watches_crawl_and_domain_queues(fresh_database) -> N
     # An incomplete enumeration sweep is pending work of its own: the crawl
     # loop must not stop between two bounded cycles.
     cursors = CrawlEnumerationRepo(database)
+    sweep_seed = "https://sweep.ac.in/"
     cursor = CrawlEnumerationUpsert(
         source_id="institution_sites",
-        seed_url="https://example.ac.in",
+        seed_url=sweep_seed,
         state="in_progress",
         cursor={"pages": 1},
     )
     cursors.save(cursor)
     assert probe_pending_work(database) == PendingWork(enumeration=True)
+    # ... but a cursor of a terminal domain is not: the domain is not walked
+    # again until a recrawl requeues it, so the stale cursor is not work.
+    sweep = domains.upsert(InstitutionDomainSeed(domain="sweep.ac.in", seed_url=sweep_seed))
+    domains.mark([sweep.domain], "skipped", reason="robots_disallow")
+    assert probe_pending_work(database) == PendingWork()
     cursors.save(cursor.model_copy(update={"state": "done"}))
     assert probe_pending_work(database) == PendingWork()
 

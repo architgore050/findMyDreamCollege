@@ -873,6 +873,12 @@ class InstitutionSiteAdapter(BaseAdapter):
         # timeout must not silently drop a page for the life of the sweep.
         retry = [(int(row[0]), int(row[1]), str(row[2])) for row in state.get("retry") or ()]
         pages = int(state.get("pages") or 0)
+        # ``max_pages_per_domain`` bounds one call's walk, not the whole sweep:
+        # ``pages`` is cumulative in the cursor for the record, while ``walked``
+        # starts at zero every call. A cap stop is therefore resumable - the
+        # next call gets a fresh cap window and keeps walking the saved queue -
+        # instead of a cursor that says "resume me" and then walks nothing.
+        walked = 0
         first_error = state.get("first_error")
         fetched_any = bool(state.get("fetched_any"))
         if yielded:
@@ -895,7 +901,7 @@ class InstitutionSiteAdapter(BaseAdapter):
             return state
 
         yield_stopped = False
-        while queue and pages < max_pages and budget.available():
+        while queue and walked < max_pages and budget.available():
             _score, depth, url = heapq.heappop(queue)
             # The cycle budget counts attempts, not only successes: a page that
             # times out still costs wall time, and the stage cap exists to bound
@@ -918,6 +924,7 @@ class InstitutionSiteAdapter(BaseAdapter):
                 continue
             fetched_any = True
             pages += 1
+            walked += 1
             stats.pages_read += 1
 
             # Collect every document the page links. The running selection
@@ -968,14 +975,16 @@ class InstitutionSiteAdapter(BaseAdapter):
                 checkpoint(seed, snapshot(done=False))
 
         # Failed pages go back to the front of the next walk (never the same
-        # call: that would spin on a dead host). ``done`` only when there is
-        # nothing left to walk, the per-domain cap was reached, or the yield rule
-        # stopped it. A cycle budget stop keeps the cursor resumable.
+        # call: that would spin on a dead host). ``done`` means the walk is
+        # finished: either nothing is left in the queue (retries included) or
+        # the yield rule stopped it for good. A page-cap or cycle-budget stop
+        # keeps the cursor resumable instead of parking a half-walked domain
+        # as done; a done cursor with a queue is resumed by nothing.
         if not queue and retry:
             for row in retry:
                 heapq.heappush(queue, row)
             retry.clear()
-        done = yield_stopped or not queue or pages >= max_pages
+        done = yield_stopped or not queue
         if checkpoint is not None:
             checkpoint(seed, snapshot(done=done))
 

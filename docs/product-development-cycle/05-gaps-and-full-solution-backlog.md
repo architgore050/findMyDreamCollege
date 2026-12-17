@@ -771,3 +771,30 @@ goes to the semantic tier and, if unresolved, stays `needs_review` -> unscored
 (never ranked). Existing rows keep their stored `credential_level` until the
 next materialise/requalify. Holding review rows out of scoring intentionally
 shrinks the ranked set until the review queue is drained.
+
+## 29. Enumeration cursors: terminal domains and a page cap that never resumed (2026-12-17)
+
+Deep analysis of drained13i: `crawl_enumeration` held 97 `done` and 50
+`in_progress` rows. 30 of the in_progress rows had `pages=0`, and at least 16 of
+those belonged to an `institution_domains` row already marked `skipped` (25
+robots_disallow, 4 unreachable, 1 http_500): the domain was dead but its cursor
+still counted as pending work. Separately, done cursors still held 1728 queue
+entries (148 more in in_progress): the adapter declared a walk done when
+`pages >= max_pages_per_domain` even with a non-empty priority queue, after
+which the recrawl policy parked the half-walked domain for 90 days.
+
+| ID | Cause | Fix | Where |
+|---|---|---|---|
+| D39.1 | A skipped domain's cursor stayed `in_progress`, so `has_incomplete` kept `--until-drained` alive on a domain nothing would walk | When a domain is marked skipped, its cursor is saved `done` with `done=true` and `terminal_reason` (the same `adapter_no_progress:<reason>` the queue records); the cursor keeps its page count and first error | `fmd/orchestrate/orchestrator.py:_mark_domain_outcomes`, `_finalise_skipped_cursors` |
+| D39.2 | `done` was set when the page cap was reached, leaving a done cursor with a non-empty queue | `done = yield_stopped or not queue`: a cap or cycle-budget stop stays `in_progress` and the domain stays `queued` (partial) | `fmd/adapters/institution_site.py:_crawl_stream` |
+| D39.3 | The page window was cumulative, so a resumed cap stop would pop nothing and stay in_progress forever | `max_pages_per_domain` bounds one call (`walked` counter) while `pages` stays cumulative in the cursor for the record. The loader already sizes the queue as "one cycle must serve every admitted domain's full per-domain cap", so the cap is a per-call window and a cap stop actually resumes | `fmd/adapters/institution_site.py:_crawl_stream`, `fmd/config/loader.py` |
+| D39.4 | `has_incomplete` counted every `state <> 'done'`, including cursors of terminal domains | The probe excludes cursors whose host matches a `planned`/`skipped` institution domain; a requeued domain counts again | `fmd/db/repositories.py:CrawlEnumerationRepo.has_incomplete` |
+
+Residual risk: the domain match in `has_incomplete` is textual (host only,
+scheme/path/case aside), so a domain whose stored `seed_url` host changed after
+the cursor was written can still count once. The cap is now per call, so a
+pathological domain can walk up to `max_pages_per_domain` every cycle until its
+BFS queue empties (each cycle is still bounded by `pages_per_cycle` and the
+per-domain politeness limits). A yield stop still leaves its queue in a done
+cursor: that is intentional (the rule declares the domain not worth more
+budget) and a done cursor is never resumed.
