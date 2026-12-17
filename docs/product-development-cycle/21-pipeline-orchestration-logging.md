@@ -358,6 +358,22 @@ stage summary JSON / `fmd pipeline insights`; no raw URL or page content enters
 the event stream. See doc 18 for the failure taxonomy and the documented
 limitations.
 
+The institution-domain queue applies the same honesty to whole domains
+(migration 0028). A turn that fails without reading a new page is recorded on
+the queue row: a transient reason (robots disallow, unreachable, blocked,
+timeout, 5xx) sets `retry_after` for `params.domain_retry_cooldown_hours` and
+the domain is **not** admitted again before it elapses, with its BFS cursor
+intact; 404/410 is terminal at once. After `params.max_domain_attempts` failed
+turns the domain is parked as `skipped` with the reason and its enumeration
+cursor is finalised as done. A partial walk that made progress is marked
+`resume_pending` and is admitted **before** a fresh domain (the per-domain
+`max_pages_per_domain` bounds it), so enumeration converges instead of being
+starved by a constant stream of new domains. The crawl summary records
+`institution_queue.domains` - per admitted domain its outcome, pages walked,
+refs found and failures by reason - plus `zero_ref` (domains that yielded
+nothing), `cooled`, `skipped` and `failure_reasons`; a domain that produces no
+evidence is therefore a visible row, not a silent "4 domains admitted".
+
 ## 8. Detached long jobs (`scripts/job.sh`)
 
 A background job tied to an agent session is SIGTERM'd (`rc=143`) when the

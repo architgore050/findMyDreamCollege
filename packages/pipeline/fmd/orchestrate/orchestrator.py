@@ -53,6 +53,7 @@ from fmd.orchestrate.extract import DEFAULT_TOOL_VERSION, Extractor, build_extra
 from fmd.orchestrate.ingest import INSTITUTION_ADAPTER, InventoryStage
 from fmd.orchestrate.ledger import JsonFileLedger, RunLedger, RunSummary, SqlLedger, utcnow
 from fmd.orchestrate.plan import PlanStage, programme_evidence_provider, seat_matrix_predicates
+from fmd.orchestrate.retry import is_terminal_http_status
 from fmd.orchestrate.score import score_programmes
 from fmd.paths import resolve_snapshot_dir
 from fmd.plan import DocumentPlanner
@@ -510,13 +511,14 @@ class Orchestrator:
     ) -> dict[str, list[Any]]:
         """The bounded institution-domain batch one crawl cycle admits.
 
-        Promotion happens first: when the queued set is shorter than the batch,
-        up to the batch size of ``pending`` domains becomes ``queued`` so the
-        backlog is processed over cycles instead of being frozen behind the
-        same rows. Admission is then the highest-priority, least-recently
-        admitted batch (``InstitutionDomainsRepo.list_for_cycle``), bounded by
-        ``params.domains_per_cycle`` - the same registry bound the adapter
-        applies to one ``fetch()`` call.
+        Admission is the highest-priority, resumable-first, least-recently
+        admitted batch of *admissible* queued domains
+        (``InstitutionDomainsRepo.list_for_cycle``): a domain cooling down
+        after a failed turn is not re-admitted before its ``retry_after``.
+        When that batch is shorter than ``params.domains_per_cycle``, pending
+        domains are promoted to fill it, so the backlog is processed over
+        cycles instead of being frozen behind cooling rows. Bounded by the same
+        registry value the adapter applies to one ``fetch()`` call.
         """
         if self.institution_domains is None:
             return {}
@@ -531,11 +533,14 @@ class Orchestrator:
         if batch <= 0:
             return {}
         try:
-            queued = int(self.institution_domains.counts_by_state().get("queued", 0))
+            # Admissible rows first (a domain cooling down after a failed turn
+            # is excluded and must not occupy the batch), then promote the
+            # pending backlog to fill whatever the batch still has room for.
+            rows = self.institution_domains.list_for_cycle(batch)
             promoted: list[str] = []
-            if queued < batch:
+            if len(rows) < batch:
                 promoted = self.institution_domains.promote(
-                    batch - queued, reason="promoted_for_crawl"
+                    batch - len(rows), reason="promoted_for_crawl"
                 )
                 if promoted:
                     logger.info(
@@ -543,7 +548,7 @@ class Orchestrator:
                         len(promoted),
                         batch,
                     )
-            rows = self.institution_domains.list_for_cycle(batch)
+                    rows = self.institution_domains.list_for_cycle(batch)
         except Exception as exc:  # observability must not abort a crawl
             logger.warning("could not read queued institution domains: %s", exc)
             return {}
@@ -597,14 +602,24 @@ class Orchestrator:
         ``planned`` when the walk finished (queue exhausted or the yield rule
         stopped it): stamped with ``last_crawled_at`` and the cap fingerprint so
         the recrawl policy is the only way back.
-        ``queued`` when the walk is partial but resumable (page cap or cycle
-        budget): ``last_queued_at`` is refreshed so it rotates behind domains
-        that never had a turn.
-        ``skipped`` when the walk read no page and failed: recorded with its
-        reason and taken out of the queue head instead of blocking it forever.
-        Its enumeration cursor is finalised as done with the same reason, so a
-        dead domain never keeps the drain alive. Anything the adapter never
-        reached (page budget spent) is untouched and counted as deferred.
+
+        ``queued`` when the walk is partial and made progress: the BFS cursor is
+        marked resumable (``resume_pending``) and the domain is admitted before a
+        fresh one next cycle; ``max_pages_per_domain`` bounds that walk.
+
+        ``queued`` with a cooldown when the turn failed without progress: the
+        domain is not re-admitted before ``retry_after`` and comes back after
+        it. After ``params.max_domain_attempts`` failed turns - or at once for a
+        404/410, an answer about the URL that retrying cannot change - it is
+        parked as ``skipped`` with its reason, and its enumeration cursor is
+        finalised as done so a dead domain never keeps the drain alive.
+
+        Anything the adapter never reached (page budget spent) is untouched
+        and counted as deferred.
+
+        Per-domain yield (pages walked, refs found, failures by reason) is
+        recorded in the crawl summary, so a domain that yields nothing is
+        visible instead of only showing as a cycle that admitted 4 domains.
 
         Without a durable enumeration store the historical attribution is kept:
         a domain counts when one of its refs was enqueued.
@@ -612,6 +627,7 @@ class Orchestrator:
         if not admitted or self.institution_domains is None:
             return
         attempts = attempts or {}
+        max_attempts, cooldown_s = self._institution_retry_policy()
         enqueued = {
             canonical_seed(str(seed))
             for outcome in summary.sources
@@ -619,48 +635,65 @@ class Orchestrator:
         }
         planned: list[str] = []
         partial: list[str] = []
-        skipped: dict[str, list[str]] = {}
-        skipped_cursors: list[tuple[str, str, str]] = []
+        # (reason, terminal) -> [(domain, source_id, seed)] for turns that failed.
+        failed: dict[tuple[str, bool], list[tuple[str, str, str]]] = {}
         failure_reasons: dict[str, int] = {}
         deferred = 0
+        metrics: list[dict[str, Any]] = []
+        zero_ref: list[str] = []
         for source_id, rows in admitted.items():
             for row in rows:
                 key = canonical_seed(str(row.seed_url))
-                attempt = attempts.get((source_id, key))
-                if attempt is None:
+                attempt = attempts.get((source_id, key)) or {}
+                metric: dict[str, Any] = {"domain": row.domain, "seed": key}
+                outcome = "deferred"
+                if not attempt:
                     # No durable walk record: the historical attribution (a
                     # domain counts when one of its refs was enqueued) still
                     # holds for adapters without a resumable cursor.
                     if key in enqueued:
                         planned.append(row.domain)
+                        outcome = "planned"
                     else:
                         deferred += 1
-                elif attempt.get("done"):
-                    if (
-                        int(attempt.get("pages") or 0) == 0
-                        and attempt.get("terminal_reason") == "no_progress"
-                    ):
-                        # The host failed every attempted page: the walk is
-                        # over, but it produced nothing. Park the domain with
-                        # its reason instead of calling it planned.
-                        reason = f"adapter_no_progress:{attempt.get('last_error') or 'unreachable'}"
-                        skipped.setdefault(reason, []).append(row.domain)
-                        skipped_cursors.append((source_id, key, reason))
-                    else:
-                        planned.append(row.domain)
-                elif int(attempt.get("pages") or 0) > 0:
-                    partial.append(row.domain)
-                elif attempt.get("first_error"):
-                    reason = f"adapter_no_progress:{attempt['first_error']}"
-                    skipped.setdefault(reason, []).append(row.domain)
-                    skipped_cursors.append((source_id, key, reason))
                 else:
-                    deferred += 1
-                if attempt is not None:
+                    metric.update(
+                        {
+                            "pages": int(attempt.get("pages_delta") or 0),
+                            "refs": int(attempt.get("refs_delta") or 0),
+                            "pages_total": int(attempt.get("pages") or 0),
+                            "refs_total": int(attempt.get("refs") or 0),
+                            "failures": dict(attempt.get("failure_reasons") or {}),
+                        }
+                    )
                     for failed_reason, count in (attempt.get("failure_reasons") or {}).items():
                         failure_reasons[failed_reason] = failure_reasons.get(
                             failed_reason, 0
                         ) + int(count)
+                    reason = _domain_failure_reason(attempt)
+                    if attempt.get("done") and attempt.get("terminal_reason") != "no_progress":
+                        planned.append(row.domain)
+                        outcome = "planned"
+                    elif not attempt.get("done") and int(attempt.get("pages_delta") or 0) > 0:
+                        partial.append(row.domain)
+                        outcome = "partial"
+                    elif reason is not None:
+                        failed.setdefault(reason, []).append((row.domain, source_id, key))
+                        outcome = "failed"
+                        metric["reason"] = reason[0]
+                    else:
+                        deferred += 1
+                metric["outcome"] = outcome
+                if (
+                    "refs_total" in metric
+                    and outcome != "deferred"
+                    and int(metric["refs_total"]) == 0
+                ):
+                    zero_ref.append(row.domain)
+                metrics.append(metric)
+        cooled: list[str] = []
+        terminal: list[str] = []
+        terminal_cursors: list[tuple[str, str, str]] = []
         try:
             if planned:
                 self.institution_domains.mark(
@@ -670,23 +703,36 @@ class Orchestrator:
                     caps_version=self._institution_caps_version(),
                 )
             if partial:
-                # A partial walk keeps the domain queued but sends it behind
-                # the domains that never had a turn; without this rotation the
-                # same batch is admitted every cycle.
-                self.institution_domains.mark(partial, "queued", admitted=True)
-            for reason, domains in skipped.items():
-                self.institution_domains.mark(domains, "skipped", reason=reason)
-                # A skipped domain is a negative event: record it as a failure
-                # so the logs manager keeps an incident artifact and the source
-                # never looks healthy while every page failed.
-                for domain in domains:
-                    summary.fail(
-                        "crawl.enumeration",
+                # Resume first next cycle: the cursor is incomplete and
+                # max_pages_per_domain bounds the walk, so continuing it is
+                # what makes enumeration converge.
+                self.institution_domains.mark(partial, "queued", admitted=True, resume=True)
+            for (reason, is_terminal), entries in failed.items():
+                by_domain = {domain: (source_id, seed) for domain, source_id, seed in entries}
+                outcome = self.institution_domains.record_turn_failure(
+                    list(by_domain),
+                    reason=reason,
+                    max_attempts=max_attempts,
+                    cooldown_s=cooldown_s,
+                    terminal=is_terminal,
+                )
+                cooled.extend(outcome.get("cooled", []))
+                for domain in outcome.get("terminal", []):
+                    terminal.append(domain)
+                    source_id, seed = by_domain[domain]
+                    terminal_cursors.append((source_id, seed, reason))
+                    # A parked domain is a negative event: record it as a
+                    # failure so the logs manager keeps an incident artifact
+                    # and the source never looks healthy while every page failed.
+                    summary.fail("crawl.enumeration", reason, source_id=source_id, domain=domain)
+                if outcome.get("cooled"):
+                    logger.warning(
+                        "institution domain(s) cooling down after a failed turn: "
+                        "reason=%s domains=%s",
                         reason,
-                        source_id=source_id,
-                        domain=domain,
+                        ",".join(outcome["cooled"]),
                     )
-            self._finalise_skipped_cursors(skipped_cursors)
+            self._finalise_skipped_cursors(terminal_cursors)
         except Exception as exc:  # pragma: no cover - queue bookkeeping only
             logger.warning("could not mark institution domain outcomes: %s", exc)
             return
@@ -694,8 +740,13 @@ class Orchestrator:
             {
                 "planned": len(planned),
                 "partial": len(partial),
-                "skipped": sum(len(domains) for domains in skipped.values()),
+                "skipped": len(terminal),
+                "cooled": len(cooled),
                 "deferred": deferred,
+                # Per-domain yield of this turn: a 0-ref domain is a visible
+                # row, not a silent cycle.
+                "domains": metrics,
+                "zero_ref": zero_ref,
             }
         )
         if failure_reasons:
@@ -758,6 +809,59 @@ class Orchestrator:
                 )
             return value
         return 0
+
+    def _institution_retry_policy(self) -> tuple[int, float]:
+        """Bounded per-domain retry: ``(max_attempts, cooldown_seconds)``.
+
+        ``params.max_domain_attempts`` and ``params.domain_retry_cooldown_hours``
+        on the institution-site source (migration 0028). A failed turn that made
+        no progress cools the domain down for the cooldown, and after
+        ``max_attempts`` failed turns it is parked. A malformed value is a
+        registry error, never a silent zero or default.
+        """
+        from fmd.adapters.institution_site import (
+            DEFAULT_DOMAIN_RETRY_COOLDOWN_HOURS,
+            DEFAULT_MAX_DOMAIN_ATTEMPTS,
+        )
+        from fmd.discover.base import params_from_source
+
+        for source in self._all_sources():
+            if getattr(source, "adapter", None) != INSTITUTION_ADAPTER:
+                continue
+            params = params_from_source(source)
+            raw_attempts = params.get("max_domain_attempts", DEFAULT_MAX_DOMAIN_ATTEMPTS)
+            try:
+                max_attempts = int(raw_attempts)
+            except (TypeError, ValueError) as exc:
+                raise OrchestrationError(
+                    f"invalid max_domain_attempts {raw_attempts!r} on source "
+                    f"{getattr(source, 'id', '?')!r}"
+                ) from exc
+            if max_attempts < 1:
+                raise OrchestrationError(
+                    f"invalid max_domain_attempts {raw_attempts!r} on source "
+                    f"{getattr(source, 'id', '?')!r}"
+                )
+            raw_cooldown = params.get(
+                "domain_retry_cooldown_hours", DEFAULT_DOMAIN_RETRY_COOLDOWN_HOURS
+            )
+            try:
+                cooldown_hours = float(raw_cooldown)
+            except (TypeError, ValueError) as exc:
+                raise OrchestrationError(
+                    f"invalid domain_retry_cooldown_hours {raw_cooldown!r} on source "
+                    f"{getattr(source, 'id', '?')!r}"
+                ) from exc
+            if cooldown_hours < 0:
+                raise OrchestrationError(
+                    f"invalid domain_retry_cooldown_hours {raw_cooldown!r} on source "
+                    f"{getattr(source, 'id', '?')!r}"
+                )
+            return max_attempts, cooldown_hours * 3600.0
+        return (
+            DEFAULT_MAX_DOMAIN_ATTEMPTS,
+            DEFAULT_DOMAIN_RETRY_COOLDOWN_HOURS * 3600.0,
+        )
 
     def _institution_caps_version(self) -> str | None:
         """The institution site's declared cap fingerprint (migration 0016)."""
@@ -1621,6 +1725,39 @@ def _process_id() -> int:
     import os
 
     return os.getpid()
+
+
+def _domain_failure_reason(attempt: dict[str, Any]) -> tuple[str, bool] | None:
+    """The reason a walk turn failed and whether retrying could help.
+
+    A finished walk with ``no_progress`` failed for good (the adapter itself
+    concluded the host is dead); a partial turn with no new page failed when the
+    cursor recorded an error, and only a 404/410 - an answer about the URL - is
+    terminal there. The token is the adapter's stable reason (``http_404``,
+    ``robots_disallow``, ``unreachable``, ...), prefixed so the queue reason
+    names its origin.
+    """
+    if attempt.get("done"):
+        if attempt.get("terminal_reason") != "no_progress":
+            return None
+        token = attempt.get("last_error") or attempt.get("first_error") or "no_progress"
+        return f"adapter_no_progress:{token}", True
+    token = attempt.get("last_error") or attempt.get("first_error")
+    if token is None:
+        return None
+    reason = f"adapter_no_progress:{token}"
+    return reason, _is_terminal_domain_reason(reason)
+
+
+def _is_terminal_domain_reason(reason: str) -> bool:
+    """404/410 is an answer about the URL: a retry cannot change it."""
+    token = reason.rsplit(":", 1)[-1]
+    if not token.startswith("http_"):
+        return False
+    try:
+        return is_terminal_http_status(int(token.removeprefix("http_")))
+    except ValueError:
+        return False
 
 
 def _install_signal_handlers(stop: threading.Event) -> Callable[[], None]:

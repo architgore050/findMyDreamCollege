@@ -126,3 +126,52 @@ def test_incomplete_probe_ignores_cursors_of_terminal_domains(pg_database) -> No
         CrawlEnumerationUpsert(source_id=source, seed_url=seed, state="done", cursor={"done": True})
     )
     assert repo.has_incomplete(source) is False
+
+
+def test_incomplete_probe_ignores_cursors_of_cooling_domains(pg_database) -> None:
+    """A cooling domain is not pending work now; it is again after the cooldown.
+
+    The queue admission and the drain probe must agree: if the cursor still
+    counted while ``retry_after`` runs, ``--until-drained`` would keep cycling
+    on a domain that cannot be admitted (migration 0028).
+    """
+    import uuid
+
+    from fmd.db.repositories import InstitutionDomainSeed, InstitutionDomainsRepo
+
+    repo = CrawlEnumerationRepo(pg_database)
+    domains = InstitutionDomainsRepo(pg_database)
+    source = f"enum_cooldown_{uuid.uuid4().hex[:8]}"
+    domain = f"cooling-{uuid.uuid4().hex[:8]}.ac.in"
+    seed = f"https://{domain}/"
+    repo.save(
+        CrawlEnumerationUpsert(
+            source_id=source,
+            seed_url=seed,
+            state="in_progress",
+            pages_read=1,
+            cursor={"queue": [[0, 1, f"{seed}iqac/"]], "done": False},
+        )
+    )
+    row = domains.upsert(InstitutionDomainSeed(domain=domain, seed_url=seed))
+    domains.mark([row.domain], "queued")
+    assert repo.has_incomplete(source) is True
+
+    domains.record_turn_failure(
+        [row.domain],
+        reason="adapter_no_progress:unreachable",
+        max_attempts=3,
+        cooldown_s=3600,
+    )
+    assert repo.has_incomplete(source) is False
+
+    with pg_database.connection() as conn:
+        conn.execute(
+            "UPDATE institution_domains SET retry_after = now() - interval '1 second' "
+            "WHERE domain = %s",
+            (row.domain,),
+        )
+    assert repo.has_incomplete(source) is True
+    # Leave the shared schema's queue as found (skipped is terminal for every
+    # probe; a planned row would come back through the recrawl policy).
+    domains.mark([row.domain], "skipped", reason="test_cleanup")

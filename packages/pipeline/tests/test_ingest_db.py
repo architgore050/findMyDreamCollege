@@ -184,6 +184,7 @@ def test_0004_adds_roles_and_the_institution_domain_queue(schema_database, tmp_p
         "0025_retry_terminal",
         "0026_programme_credential_levels",
         "0027_gapfill_gap_cooldowns",
+        "0028_institution_domain_retry",
     ]
     assert run_migrations(schema_database) == []
 

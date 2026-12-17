@@ -1053,6 +1053,16 @@ sources:
       # fetch-ladder try, so 3 is where "transient" stops being plausible; two
       # consecutive zero-page walks finish a dead host sooner than this bound.
       max_page_attempts: 3
+      # Bounded domain retry across cycles (migration 0028). A turn that fails
+      # without reading a new page cools the domain down for the cooldown and
+      # it is not re-admitted before it elapses; transient reasons (robots,
+      # unreachable, blocked, timeout) come back afterwards with their BFS
+      # cursor intact. After max_domain_attempts failed turns the domain is
+      # parked as skipped with its reason. A 404/410 parks at once: it is an
+      # answer about the URL, not a host condition. Observed (drained13t): 4
+      # blocked domains were re-admitted every cycle, 60 page attempts, 0 refs.
+      max_domain_attempts: 3
+      domain_retry_cooldown_hours: 24
       # Recrawl policy (migration 0016): a planned domain is due again after
       # this many days, or immediately when caps_version changes (the caps
       # above are the fingerprint's content). Domains crawled once under the

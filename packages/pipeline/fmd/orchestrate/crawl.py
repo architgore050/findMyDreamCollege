@@ -318,6 +318,9 @@ class Crawler:
         self.enumeration = enumeration
         # (source_id, canonical seed) -> latest walk state of this cycle.
         self.cycle_attempts: dict[tuple[str, str], dict[str, Any]] = {}
+        # (source_id, canonical seed) -> cursor totals at resume time, so a
+        # walk's per-turn yield is a delta and not a lifetime total.
+        self._resume_baseline: dict[tuple[str, str], dict[str, int]] = {}
         # sha256 -> (url, document_id); identities are scoped per source so a
         # mirrored listing on another host cannot suppress a real page.
         self._seen_sha: dict[str, tuple[str, int]] = {}
@@ -382,6 +385,7 @@ class Crawler:
         # the checkpoint below and read by the orchestrator to mark each
         # admitted domain's outcome (planned / partial / skipped / deferred).
         self.cycle_attempts: dict[tuple[str, str], dict[str, Any]] = {}
+        self._resume_baseline = {}
         hints = entity_hints or {}
         # One live stream per source. Nothing is materialised: refs are pulled
         # from each adapter and enqueued as they arrive, so a timeout or kill
@@ -628,7 +632,9 @@ class Crawler:
 
         A done cursor is not resumed: it belongs to a finished sweep, and the
         domain may be queued again later by the recrawl policy, which must start
-        a fresh walk instead of skipping it.
+        a fresh walk instead of skipping it. The cursor's page/ref totals are
+        kept as this turn's baseline so the summary reports the turn's yield,
+        not the walk's lifetime total.
         """
         if self.enumeration is None:
             return {}
@@ -641,6 +647,10 @@ class Crawler:
             cursor = getattr(row, "cursor", None)
             if isinstance(cursor, dict) and cursor:
                 resume[key] = dict(cursor)
+                self._resume_baseline[(source_id, key)] = {
+                    "pages": int(getattr(row, "pages_read", 0) or 0),
+                    "refs": len(cursor.get("yielded") or ()),
+                }
         return resume
 
     def _enumeration_checkpoint(
@@ -669,13 +679,30 @@ class Crawler:
                 key=lambda row: int(row.get("attempts") or 0),
                 default={},
             ).get("reason")
+            key = canonical_seed(str(seed))
+            baseline = self._resume_baseline.get((source_id, key), {})
+            pages = int(state.get("pages") or 0)
+            refs = len(state.get("yielded") or ())
+            # A total below the baseline means the adapter discarded the saved
+            # cursor (cap change): the walk restarted, so this turn is the walk.
+            pages_delta = pages - int(baseline.get("pages", 0))
+            if pages_delta < 0:
+                pages_delta = pages
+            refs_delta = refs - int(baseline.get("refs", 0))
+            if refs_delta < 0:
+                refs_delta = refs
             # Latest state of this seed in this cycle: the orchestrator marks
             # the admitted domain's outcome from it (a done walk is planned or
-            # skipped, a partial one stays queued, a zero-page failed one is
-            # skipped). ``terminal_reason`` separates "swept" from "host dead".
-            self.cycle_attempts[(source_id, canonical_seed(str(seed)))] = {
+            # failed, a partial one stays queued and resumes first, a zero-page
+            # failed one follows the retry policy). ``terminal_reason``
+            # separates "swept" from "host dead", and the deltas against the
+            # resume baseline are the turn's yield for the summary.
+            self.cycle_attempts[(source_id, key)] = {
                 "done": done,
-                "pages": int(state.get("pages") or 0),
+                "pages": pages,
+                "pages_delta": pages_delta,
+                "refs": refs,
+                "refs_delta": refs_delta,
                 "first_error": state.get("first_error"),
                 "terminal_reason": state.get("terminal_reason"),
                 "last_error": last_error,
@@ -686,7 +713,7 @@ class Crawler:
                     source_id=source_id,
                     seed_url=str(seed),
                     state="done" if done else "in_progress",
-                    pages_read=int(state.get("pages") or 0),
+                    pages_read=pages,
                     cursor=dict(state),
                 )
             )
