@@ -118,7 +118,11 @@ class DbGapContext:
         # A failed re-extraction request is terminal: the gap must not be
         # re-planned every cycle (it would spend the whole gap budget on work
         # that can never be queued again).
-        excluded = self.requests.failed_pairs() if self.requests is not None else set()
+        excluded = (
+            self.requests.failed_pairs(max_attempts=config.budgets.max_attempts_per_field)
+            if self.requests is not None
+            else set()
+        )
         return collect_gaps(
             rows,
             limit=limit,

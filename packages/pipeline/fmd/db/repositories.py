@@ -5109,16 +5109,26 @@ class GapfillRequestsRepo:
             ).fetchone()
         return row is not None
 
-    def failed_pairs(self) -> set[tuple[int, str]]:
-        """``(snapshot_id, field)`` pairs whose request is terminally failed.
+    def failed_pairs(self, *, max_attempts: int) -> set[tuple[int, str]]:
+        """``(snapshot_id, field)`` pairs whose request is terminal.
 
         A failed row is terminal for gap-fill: re-planning the same gap can
-        never queue new work, it only burns the run's gap budget. The gap
-        context excludes these pairs from collection.
+        never queue new work, it only burns the run's gap budget. A ``consumed``
+        row at the attempt bound is terminal too - :meth:`consume` settles it
+        ``failed``, and this clause covers the race where gap-fill reads the row
+        before that settle lands. The gap context excludes these pairs from
+        collection.
         """
+        if max_attempts < 1:
+            raise ValueError(f"max_attempts must be >= 1, got {max_attempts!r}")
         with self.db.connection() as conn:
             rows = conn.execute(
-                "SELECT snapshot_id, field FROM gapfill_requests WHERE status = 'failed'"
+                """
+                SELECT snapshot_id, field FROM gapfill_requests
+                WHERE status = 'failed'
+                   OR (status = 'consumed' AND attempts >= %s)
+                """,
+                (max_attempts,),
             ).fetchall()
         return {(int(row["snapshot_id"]), str(row["field"])) for row in rows}
 
@@ -5129,18 +5139,47 @@ class GapfillRequestsRepo:
             ).fetchone()
         return GapfillRequestRecord.model_validate(row) if row else None
 
-    def consume(self, request_id: int, extraction_id: int) -> GapfillRequestRecord:
+    def consume(
+        self,
+        request_id: int,
+        extraction_id: int,
+        *,
+        produced_value: bool,
+        max_attempts: int,
+    ) -> GapfillRequestRecord:
+        """Settle one pending request against the extraction that ran it.
+
+        A request whose focused re-extraction produced no value for the field is
+        terminal once its bounded attempts are spent: it is settled ``failed``
+        with ``failure_reason = 'field_exhausted'`` instead of staying
+        ``consumed`` forever (which let gap-fill re-plan it every cycle while it
+        could never queue work again). Below the bound it stays ``consumed`` so
+        :meth:`create` can queue the remaining attempt; a produced value always
+        settles it ``consumed``.
+        """
+        if max_attempts < 1:
+            raise ValueError(f"max_attempts must be >= 1, got {max_attempts!r}")
         with self.db.connection() as conn:
             row = conn.execute(
                 """
                 UPDATE gapfill_requests
-                SET status = 'consumed',
+                SET status = CASE WHEN %s OR attempts < %s
+                                  THEN 'consumed' ELSE 'failed' END,
+                    failure_reason = CASE WHEN %s OR attempts < %s
+                                          THEN NULL ELSE 'field_exhausted' END,
                     consumed_by_extraction_id = %s,
                     consumed_at = now()
                 WHERE id = %s AND status = 'pending'
                 RETURNING *
                 """,
-                (extraction_id, request_id),
+                (
+                    produced_value,
+                    max_attempts,
+                    produced_value,
+                    max_attempts,
+                    extraction_id,
+                    request_id,
+                ),
             ).fetchone()
         if row is None:
             raise DatabaseError(

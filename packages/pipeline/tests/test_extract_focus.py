@@ -154,17 +154,27 @@ class _StubPipeline:
 
 
 class _RequestsQueue:
-    def __init__(self, pending: list[Any]) -> None:
+    def __init__(self, pending: list[Any], *, settle_failed: bool = False) -> None:
         self.pending = pending
         self.consumed: list[tuple[int, int]] = []
+        self.produced: list[bool] = []
         self.failed: list[tuple[int, str]] = []
+        self.settle_failed = settle_failed
 
     def list_pending(self, limit: int | None = None):
         return self.pending if limit is None else self.pending[:limit]
 
-    def consume(self, request_id: int, extraction_id: int):
+    def consume(
+        self, request_id: int, extraction_id: int, *, produced_value: bool, max_attempts: int
+    ):
         self.consumed.append((request_id, extraction_id))
-        return SimpleNamespace(id=request_id, status="consumed")
+        self.produced.append(produced_value)
+        status = "failed" if self.settle_failed else "consumed"
+        return SimpleNamespace(
+            id=request_id,
+            status=status,
+            failure_reason="field_exhausted" if status == "failed" else None,
+        )
 
     def fail(self, request_id: int, reason: str):
         self.failed.append((request_id, reason))
@@ -256,6 +266,48 @@ def test_extractor_runs_pending_requests_with_focus_and_consumes_them(tmp_path, 
     assert focus.question == "Which grade is printed?"
     assert focus.hint == "section 'Certificate', page 2"
     assert focus.gap_id == "gap-9"
+
+
+def test_extractor_reports_a_value_produced_by_the_focused_read(tmp_path, registry) -> None:
+    harness = Harness(tmp_path, registry)
+    snapshot_id = _seed(harness)
+    stub = _StubPipeline(
+        SimpleNamespace(
+            extraction_id=5,
+            claims=[],
+            rejections=[],
+            outcomes=[
+                SimpleNamespace(
+                    field="naac_grade", predicate="accreditation.naac_grade", outcome="resolved"
+                )
+            ],
+            acquire=None,
+            skipped=False,
+        )
+    )
+    queue = _RequestsQueue([_request(snapshot_id)])
+    summary = RunSummary(run_id="gapfill-focus-value", stage="extract", started_at=utcnow())
+
+    _extractor(harness, stub, queue).run(summary=summary, limit=1)
+
+    assert queue.produced == [True]
+    assert summary.counts["gapfill_requests_consumed"] == 1
+
+
+def test_extractor_settles_an_exhausted_request_at_consume_time(tmp_path, registry) -> None:
+    """No value at the attempt bound: the consume settles failed, not consumed."""
+    harness = Harness(tmp_path, registry)
+    snapshot_id = _seed(harness)
+    stub = _StubPipeline(_result())
+    queue = _RequestsQueue([_request(snapshot_id)], settle_failed=True)
+    summary = RunSummary(run_id="gapfill-focus-exhausted", stage="extract", started_at=utcnow())
+
+    _extractor(harness, stub, queue).run(summary=summary, limit=1)
+
+    assert queue.produced == [False]
+    assert summary.counts["gapfill_request_failed"] == 1
+    assert summary.counts["gapfill_request_field_exhausted"] == 1
+    assert "gapfill_requests_consumed" not in summary.counts
 
 
 def test_limit_does_not_cap_the_gapfill_drain(tmp_path, registry) -> None:

@@ -1830,7 +1830,9 @@ class _GapfillQueue:
     def list_pending(self, limit: int | None = None):
         return self.pending if limit is None else self.pending[:limit]
 
-    def consume(self, request_id: int, extraction_id: int):
+    def consume(
+        self, request_id: int, extraction_id: int, *, produced_value: bool, max_attempts: int
+    ):
         self.consumed.append((request_id, extraction_id))
         return SimpleNamespace(id=request_id, status="consumed")
 

@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -41,6 +41,7 @@ from fmd.extract.pipeline import (
 )
 from fmd.extract.prompts import current_prompt_refs
 from fmd.extract.validate import Rejection
+from fmd.gapfill.config import load_gapfill_config
 from fmd.orchestrate.ledger import RunSummary
 from fmd.orchestrate.retry import (
     RETRY_BACKOFF,
@@ -153,6 +154,7 @@ class Extractor:
         concurrency: int = 1,
         window_concurrency: int = 1,
         gapfill_requests: Any | None = None,
+        gapfill_max_attempts: int | None = None,
         admission: AdmissionPolicy | None = None,
     ) -> None:
         self.snapshots = snapshots
@@ -192,6 +194,16 @@ class Extractor:
         #: Gap-fill re-extraction queue (migration 0020). Pending requests run
         #: first, with a targeted focus, through the normal pipeline.
         self.gapfill_requests = gapfill_requests
+        #: Durable attempt bound per (snapshot, field) request (config/gapfill.yaml
+        #: ``budgets.max_attempts_per_field``): a request at the bound that
+        #: produced no value is settled failed at consume time instead of
+        #: staying consumed forever. ``None`` reads the registry, like
+        #: ``RetryPolicy.load()`` above.
+        self.gapfill_max_attempts = (
+            int(gapfill_max_attempts)
+            if gapfill_max_attempts is not None
+            else load_gapfill_config().budgets.max_attempts_per_field
+        )
         #: Post-acquisition admission gates (relevance + programme) applied to
         #: every acquired text before any model call. Built from the registry by
         #: the orchestrator; ``None`` keeps minimal test doubles inert.
@@ -448,8 +460,21 @@ class Extractor:
                     summary.bump("gapfill_request_failed")
             else:
                 for request in remaining:
-                    self.gapfill_requests.consume(request.id, int(extraction_id))
-                    summary.bump("gapfill_requests_consumed")
+                    settled = self.gapfill_requests.consume(
+                        request.id,
+                        int(extraction_id),
+                        produced_value=_focus_resolved(
+                            result.outcomes,
+                            field=request.field,
+                            predicate=request.predicate,
+                        ),
+                        max_attempts=self.gapfill_max_attempts,
+                    )
+                    if settled.status == "failed":
+                        summary.bump("gapfill_request_failed")
+                        summary.bump("gapfill_request_field_exhausted")
+                    else:
+                        summary.bump("gapfill_requests_consumed")
             self._handle_outcome(
                 summary,
                 _DocumentWork(
@@ -479,6 +504,7 @@ class Extractor:
         """
         if existing is None:
             return list(requests)
+        structure = getattr(existing, "structure", None)
         remaining: list[Any] = []
         for request in requests:
             focus = ExtractFocus(
@@ -488,10 +514,23 @@ class Extractor:
                 predicate=request.predicate,
                 gap_id=request.gap_id,
             )
-            if focus_already_answered(getattr(existing, "structure", None), focus):
-                self.gapfill_requests.consume(request.id, int(existing.id))
-                summary.bump("gapfill_requests_consumed")
+            if focus_already_answered(structure, focus):
+                settled = self.gapfill_requests.consume(
+                    request.id,
+                    int(existing.id),
+                    produced_value=_focus_resolved(
+                        (structure or {}).get("outcomes") or (),
+                        field=request.field,
+                        predicate=request.predicate,
+                    ),
+                    max_attempts=self.gapfill_max_attempts,
+                )
                 summary.bump("gapfill_request_reused")
+                if settled.status == "failed":
+                    summary.bump("gapfill_request_failed")
+                    summary.bump("gapfill_request_field_exhausted")
+                else:
+                    summary.bump("gapfill_requests_consumed")
             else:
                 remaining.append(request)
         return remaining
@@ -1207,6 +1246,29 @@ def _unflagged_abstentions(result: Any) -> int:
         for item in getattr(result, "outcomes", None) or []
         if getattr(item, "outcome", None) == "abstained" and getattr(item, "abstain", None) is None
     )
+
+
+def _focus_resolved(outcomes: Iterable[Any], *, field: str, predicate: str | None) -> bool:
+    """Did the focused extraction produce a value for this field?
+
+    ``outcomes`` is a fresh ``ExtractResult.outcomes`` (FieldOutcome objects) or
+    a persisted ``structure["outcomes"]`` (mappings). Only a ``resolved``
+    outcome is a value: an abstain or a rejected claim is not. A request that
+    produced none must not stay ``consumed`` at its attempt bound.
+    """
+    names = {name for name in (field, predicate) if name}
+    for item in outcomes:
+        if isinstance(item, Mapping):
+            name = item.get("field")
+            pred = item.get("predicate")
+            outcome = item.get("outcome")
+        else:
+            name = getattr(item, "field", None)
+            pred = getattr(item, "predicate", None)
+            outcome = getattr(item, "outcome", None)
+        if outcome == "resolved" and (name in names or pred in names):
+            return True
+    return False
 
 
 def _rejection_reason(item: Any) -> str:
