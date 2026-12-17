@@ -767,6 +767,13 @@ def test_health_college_list_feeds_entities_and_institution_domains(db, registry
     assert stanley is not None
     assert stanley.country == "IN"  # registry college_list.country
     assert stanley.website_url == "https://stanley.example.ac.in/"
+    # The name prints the type and the source (TNMGRMU) is in Tamil Nadu.
+    assert stanley.institution_type == "medical"
+    assert stanley.state == "Tamil Nadu"
+    dental = entities.find_normalised("institution", "stanley dental")
+    assert dental is not None and dental.institution_type == "dental"
+    outcome = next(row for row in first.outcomes if row.get("outcome") == "college_list")
+    assert outcome["fields"] == {"institution_type": 3, "state": 3, "website": 3}
     domains = InstitutionDomainsRepo(db)
     assert domains.counts_by_state() == {"queued": 2}  # one host, two colleges
     assert {row.domain for row in domains.list_by_state("queued")} == {
@@ -882,8 +889,13 @@ def test_nabh_hospital_directory_feeds_entities_without_guessed_domains(
     assert first.counts["records"] == 3
     assert first.counts["entities_created"] == 3
     assert first.counts.get("domains_discovered", 0) == 0
-    assert entities.find_normalised("institution", "sgk hospital research centre") is not None
-    # The directory publishes no website: nothing may be queued for crawl.
+    hospital = entities.find_normalised("institution", "sgk hospital research centre")
+    assert hospital is not None
+    # The directory publishes no website, state or type: UNKNOWN stays UNKNOWN.
+    assert hospital.website_url is None
+    assert hospital.state is None
+    assert hospital.institution_type is None
+    # Nothing may be queued for crawl.
     assert domains.counts_by_state() == {}
     metrics = first.metadata["ingest"]["sources"]["nabh_hospitals"]
     assert metrics["parsed"] == 3

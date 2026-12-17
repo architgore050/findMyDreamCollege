@@ -19,7 +19,7 @@ from fmd.ingest import (
     records_from_payload,
     select_targets,
 )
-from fmd.ingest.colleges import college_records_from_html
+from fmd.ingest.colleges import college_records_from_html, per_domain_state
 from fmd.ingest.inventory import InventoryPayloadError, JsonRowIndex
 from fmd.orchestrate.ingest import DEDUPE_ALIAS_EXTRACTOR, InventoryStage
 from fmd.orchestrate.ledger import RunSummary, utcnow
@@ -748,7 +748,20 @@ def _health_source() -> FakeSource:
     source = FakeSource(source_id="state_health_universities", adapter="health_university")
     source.params = {
         "college_pattern": r"(?i)college",
-        "college_list": {"country": "IN"},
+        "college_list": {
+            "country": "IN",
+            "type_patterns": {
+                "dental": r"(?i)\bdental\b",
+                "nursing": r"(?i)\bnursing\b",
+                "medical": r"(?i)\bmedical\b",
+            },
+        },
+        # The university's own state: stamped onto its college list, never
+        # parsed out of a college name.
+        "per_domain": {
+            "tnmgrmu.ac.in": {"state": "Tamil Nadu"},
+            "ruhsraj.org": {"state": "Rajasthan"},
+        },
     }
     return source
 
@@ -781,6 +794,80 @@ def test_college_list_reads_options_and_only_off_host_links() -> None:
     ]
 
 
+TYPE_PATTERNS = {
+    "dental": r"(?i)\bdental\b",
+    "nursing": r"(?i)\bnursing\b|\bnuring\b",
+    "pharmacy": r"(?i)\bpharm\w*|\bphram\w*|\bphrm\w*",
+    "medical": r"(?i)\bmedical\b",
+}
+
+TYPED_COLLEGE_HTML = """
+<html><body>
+  <select>
+    <option>GOVT DENTAL COLLEGE, JAIPUR</option>
+    <option>COLLEGE OF NURSING, AJMER</option>
+    <option>R. R. COLLEGE OF NURING, AJMER</option>
+    <option>SMS MEDICAL COLLEGE, JAIPUR</option>
+    <option>SHRI PHARMCY COLLEGE, BIKANER</option>
+    <option>GENERAL COLLEGE, KOTA</option>
+  </select>
+</body></html>
+"""
+
+
+def test_college_list_maps_only_explicit_type_and_source_state() -> None:
+    records, _ = college_records_from_html(
+        TYPED_COLLEGE_HTML,
+        college_pattern=r"(?i)college",
+        base_url="https://ruhsraj.org/affiliated-colleges/",
+        type_patterns=TYPE_PATTERNS,
+        state="Rajasthan",
+    )
+
+    assert [record.institution_type for record in records] == [
+        "dental",
+        "nursing",
+        "nursing",  # the source's printed spelling of the same explicit word
+        "medical",
+        "pharmacy",
+        None,  # no type word printed: UNKNOWN, never a default
+    ]
+    assert {record.state for record in records} == {"Rajasthan"}
+    # An option carries no href: no website, and therefore no crawl seed.
+    assert {record.website for record in records} == {None}
+    assert {record.domain for record in records} == {None}
+
+
+def test_college_list_without_type_patterns_or_state_keeps_unknown() -> None:
+    records, _ = college_records_from_html(
+        TYPED_COLLEGE_HTML,
+        college_pattern=r"(?i)college",
+        base_url="https://ruhsraj.org/affiliated-colleges/",
+    )
+
+    assert all(record.institution_type is None for record in records)
+    assert all(record.state is None for record in records)
+    assert all(record.website is None for record in records)
+
+
+def test_per_domain_state_is_source_metadata_not_a_name_guess() -> None:
+    params = {
+        "per_domain": {
+            "ruhsraj.org": {"state": "Rajasthan"},
+            "tnmgrmu.ac.in": {"state": "Tamil Nadu"},
+            "wbuhs.ac.in": {},
+        }
+    }
+
+    assert per_domain_state(params, "https://ruhsraj.org/affiliated-colleges/") == "Rajasthan"
+    # A subdomain belongs to the same university site.
+    assert per_domain_state(params, "https://old.ruhsraj.org/notice.pdf") == "Rajasthan"
+    assert per_domain_state(params, "https://www.tnmgrmu.ac.in/affiliation/") == "Tamil Nadu"
+    # No declared state: UNKNOWN, not a neighbouring entry's state.
+    assert per_domain_state(params, "https://wbuhs.ac.in/colleges") is None
+    assert per_domain_state(params, "https://example.org/list") is None
+
+
 def test_ingest_college_list_creates_entities_and_dedupes_domains() -> None:
     documents = MemoryDocuments()
     entities = MemoryEntities()
@@ -807,10 +894,18 @@ def test_ingest_college_list_creates_entities_and_dedupes_domains() -> None:
     # Two colleges publish the same host: one queue row, not two.
     assert first.counts["domains_discovered"] == 1
     assert {row.domain for row in domains.rows.values()} == {"stanley.example.ac.in"}
-    assert any(
-        outcome.get("outcome") == "college_list" and outcome.get("domains") == 1
-        for outcome in first.outcomes
-    )
+    outcome = next(row for row in first.outcomes if row.get("outcome") == "college_list")
+    assert outcome["domains"] == 1
+    # Explicit name tokens and the source's own state are recorded; the option
+    # with no printed link keeps website UNKNOWN.
+    assert {row.institution_type for row in entities.rows} == {"medical", "dental"}
+    assert {row.state for row in entities.rows} == {"Tamil Nadu"}
+    assert outcome["fields"] == {"institution_type": 3, "state": 3, "website": 2}
+    assert first.metadata["ingest"]["sources"][source.id]["fields"] == {
+        "institution_type": 3,
+        "state": 3,
+        "website": 2,
+    }
 
     alias_count = len(aliases.rows)
     second = RunSummary(run_id="run-2", stage="ingest", started_at=utcnow())

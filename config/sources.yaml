@@ -356,6 +356,22 @@ sources:
       college_list:
         country: IN
         placeholder_pattern: '(?i)^(select|choose|all|--)'
+        # College type read from an explicit word in the printed college name
+        # (the RUHS list literally names "DENTAL COLLEGE", "COLLEGE OF
+        # NURSING", "PHARMACY COLLEGE", ...). Ordered: the first matching entry
+        # wins, so the specific types are declared before the generic medical.
+        # The patterns include the source's own printed spellings (NURING,
+        # PHARMCY, PHRAMACY, ...) because they are the same explicit word, not
+        # an inference; a name that prints no type word stays UNKNOWN, never
+        # guessed from the university or the courses it might offer.
+        type_patterns:
+          dental: '(?i)\bdental\b'
+          nursing: '(?i)\bnursing\b|\bnuring\b'
+          pharmacy: '(?i)\bpharm\w*|\bphram\w*|\bphrm\w*'
+          physiotherapy: '(?i)\bphysiotherap\w*'
+          paramedical: '(?i)\bparamedical\b'
+          public_health: '(?i)\bpublic\s+health\b'
+          medical: '(?i)\bmedical\b'
       pdf_href_pattern: '(?i)\.pdf($|\?)'
       document_text_pattern: '(?i)college|affiliat|syllabus|seat|course|prospectus'
       js_shell_markers: ['<div id="root"', '<script']
@@ -368,27 +384,36 @@ sources:
         page: inventory
         document: evidence
         structured: inventory
+      # `state` is the university's own state: affiliation is state-scoped, so
+      # the college list it publishes describes colleges in that state. The
+      # ingest stage stamps it onto every named college (never parsed from a
+      # college name, which may carry a city but not a state).
       per_domain:
         ruhsraj.org:
           mode: html
           verified: true
+          state: Rajasthan
           listing_url: https://ruhsraj.org/affiliated-colleges/
         tnmgrmu.ac.in:
           mode: sitemap
           verified: true
+          state: Tamil Nadu
           sitemap_url: https://www.tnmgrmu.ac.in/wp-sitemap-posts-page-1.xml
           sitemap_path_pattern: '(?i)affiliat|college|course|syllabus|regulation|curriculum|placement|career|internship|academic'
         wbuhs.ac.in:
           mode: html
           verified: false
+          state: West Bengal
           note: college list not located on 2026-11-16 (spec §4.1.4)
         bfuhs.ac.in:
           mode: html
           verified: false
+          state: Punjab
           note: content moved to bfuhs.ggsmch.org / examination.bfuhsonline.ac.in
         knruhs.telangana.gov.in:
           mode: nav
           verified: false
+          state: Telangana
           note: programme pages seen via wp-json; college-list entry point unconfirmed
 
   # ---------- quality ----------
