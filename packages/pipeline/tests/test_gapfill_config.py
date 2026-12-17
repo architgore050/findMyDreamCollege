@@ -42,6 +42,7 @@ def test_missing_file_fails_loudly(tmp_path: Path) -> None:
         "version: '2'\n",
         "version: '1'\nbudgets: {max_steps_per_gap: 0}\n",
         "version: '1'\nbudgets: {max_seconds_per_gap: 0}\n",
+        "version: '1'\nbudgets: {stalled_backoff_s: 10, stalled_max_backoff_s: 5}\n",
         "version: '1'\npolicy: {on_unavailable: maybe}\n",
     ],
 )
@@ -72,6 +73,13 @@ def test_observation_budget_is_registry_data() -> None:
 
     assert config.budgets.max_observations_per_gap >= 0
     assert config.budgets.max_consecutive_duplicates_per_gap >= 1
+
+
+def test_stalled_cooldown_is_registry_data() -> None:
+    config = load_gapfill_config()
+
+    assert config.budgets.stalled_max_attempts >= 1
+    assert config.budgets.stalled_max_backoff_s >= config.budgets.stalled_backoff_s >= 0
 
 
 def test_programme_anchor_comes_from_the_taxonomy_label() -> None:

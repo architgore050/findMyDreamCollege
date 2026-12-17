@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 from fmd.config.models import ConfigModel
 from fmd.paths import resolve_config_dir
@@ -47,7 +47,20 @@ class GapfillBudgets(ConfigModel):
     #: bounds one gap-fill run; this bounds the whole lifecycle so a field that
     #: keeps abstaining is retried a bounded number of times, then left alone.
     max_attempts_per_field: int = Field(default=2, ge=1)
+    #: A gap whose planning stalled with no durable output is parked with
+    #: exponential backoff instead of being re-planned every cycle; after this
+    #: many stalls the pair stays parked (migration 0027).
+    stalled_max_attempts: int = Field(default=3, ge=1)
+    #: Delay after the first stall; doubles per further stall, capped.
+    stalled_backoff_s: int = Field(default=3600, ge=0)
+    stalled_max_backoff_s: int = Field(default=86400, ge=0)
     max_extractions_scanned: int = Field(default=2000, ge=1)
+
+    @model_validator(mode="after")
+    def _stalled_backoff_order(self) -> GapfillBudgets:
+        if self.stalled_max_backoff_s < self.stalled_backoff_s:
+            raise ValueError("stalled_max_backoff_s must be >= stalled_backoff_s")
+        return self
 
 
 class GapfillPolicy(ConfigModel):

@@ -60,6 +60,21 @@ newly recorded hard negative (an off-domain URL) earns one more call;
 `budgets.max_consecutive_duplicates_per_gap` still bounds that recovery path,
 and `budgets.max_observations_per_gap` bounds the whole observation budget.
 
+A stall that produced no durable output is parked in
+`gapfill_gap_cooldowns` (migration 0027) instead of being re-planned next
+cycle: the drained run re-planned the same 15 gaps on every cycle and spent 136
+LLM calls (69% of the run) with zero output. The pair is excluded while its
+exponential backoff has not elapsed and stays excluded once
+`budgets.stalled_max_attempts` is spent; a due pair below the bound is
+collected again. A stall that appended a frontier URL (or queued a request) did
+real work and is never parked: its lead must stay chaseable. The summary counts
+parked stalls as `stalled_cooled`.
+
+Gap collection also excludes pairs that already have a `gapfill_requests` row
+that is `pending` (the work is queued; re-planning can only return the same row
+while spending a whole agent loop) or terminal (`failed`, or `consumed` at the
+attempt bound).
+
 A fetched PDF is read through the existing T0 text layer (`pdftext`, the
 approved CPU utility) so the planner can read it like any other page. A PDF
 whose bytes cannot be read (no text layer, pdftext unavailable, unsupported
@@ -136,7 +151,11 @@ terminally as `failed` with `failure_reason = field_exhausted` (never left
 field and attempts spent) and, as defence in depth, gap collection also
 excludes a `consumed` row at the bound so a reader racing the settle cannot
 re-plan it. The gap-fill summary reports such rows under `reextract_failed`,
-separate from `reextract_requests` (queued) and `reextract_not_queued`.
+separate from `reextract_requests` (queued) and `reextract_not_queued`. The
+`--until-drained` probe counts a pending request only when its target snapshot
+is not parked in extract retry/backoff: the drain could only refuse it, so the
+loop must not stay alive while the cooldown runs out (the same gate the
+extractable queue applies).
 
 If the planner or search backend is unavailable, `policy.on_unavailable`
 decides: `fail` (default) marks the run failed and exits non-zero;
@@ -159,7 +178,8 @@ steps, not run failures: the planner sees the status and decides.
   the search path stays open; no value channel.
 - `tests/test_gapfill_stage.py`: side effects + artifact contents, dry-run
   executes nothing, `fail`/`skip` policy, missing sink is a visible failure,
-  the search endpoint is recorded in the summary.
+  the search endpoint is recorded in the summary, a stalled gap with no output
+  is parked (and a stall with a frontier append is not).
 - `tests/test_gapfill_search.py`: endpoint resolution order (env → registry →
   compose localhost) and the no-endpoint case.
 - `tests/test_gapfill_collect.py` / `test_gapfill_config.py`: outcome filtering,
@@ -173,4 +193,7 @@ steps, not run failures: the planner sees the status and decides.
 - `tests/test_gapfill_db.py`: latest-extraction query, context/section data,
   idempotent request queue and settlement (including an exhausted request
   settling as failed/`field_exhausted`), the stage counting it as
-  `reextract_failed` (Postgres).
+  `reextract_failed`, pending/failed pairs excluded from collection while a
+  normal gap stays, the bounded stall cooldown (due → collected, backoff →
+  parked, bound → terminal), and the drain probe ignoring a pending request
+  whose snapshot is backing off (Postgres).

@@ -77,6 +77,16 @@ class FakeFrontier:
         return url
 
 
+class FakeCooldowns:
+    """Records the stalled gaps the stage parks."""
+
+    def __init__(self) -> None:
+        self.stalls: list[tuple[str, str]] = []
+
+    def record_stall(self, gap: Gap, *, reason: str) -> None:
+        self.stalls.append((gap.gap_id, reason))
+
+
 class FakeServerPhase:
     """Records the text-model lifecycle; can fail to start."""
 
@@ -117,6 +127,7 @@ def _stage(
     config: GapfillConfig | None = None,
     requests: FakeRequests | None = None,
     frontier: FakeFrontier | None = None,
+    cooldowns: FakeCooldowns | None = None,
     search_endpoint: dict[str, str] | None = None,
     server_phase: Any | None = None,
 ) -> tuple[GapfillStage, FakeRequests, FakeFrontier]:
@@ -135,6 +146,7 @@ def _stage(
         artifacts=GapArtifactWriter(tmp_path / "gapfill"),
         requests=requests,
         frontier=frontier,
+        cooldowns=cooldowns,
         search_endpoint=search_endpoint,
         server_phase=server_phase,
     )
@@ -246,6 +258,62 @@ def test_stop_without_a_side_effect_is_not_effective_work(tmp_path) -> None:
     assert summary.stops == {"nothing_found": 1}
     assert summary.gaps_processed == 0
     assert requests.created == [] and frontier.enqueued == []
+
+
+def test_stalled_gap_without_output_is_parked_by_the_cooldown_ledger(tmp_path) -> None:
+    """A stall that produced nothing must not be re-planned every cycle.
+
+    The drained-run defect: the same 15 gaps stalled on every cycle and spent
+    69% of the run's LLM calls. Parking the pair is the durable record that
+    stops it; the summary counts it so the waste is visible.
+    """
+    gap = _gap()
+    planner = ScriptedPlanner(
+        [
+            AgentDecision(action="candidate", url=f"https://elsewhere.example.net/{index}.pdf")
+            for index in range(6)
+        ]
+    )
+    cooldowns = FakeCooldowns()
+    stage, requests, frontier = _stage(
+        tmp_path, planner, FakeGapContext([gap]), cooldowns=cooldowns
+    )
+
+    summary = stage.run()
+
+    assert summary.stops == {"planner_stalled": 1}
+    assert summary.stalled_cooled == 1
+    assert cooldowns.stalls == [(gap.gap_id, "planner_stalled")]
+    assert requests.created == [] and frontier.enqueued == []
+    payload = json.loads((tmp_path / "gapfill" / "summary.json").read_text())
+    assert payload["counts"]["stalled_cooled"] == 1
+
+
+def test_stall_with_durable_output_is_not_parked(tmp_path) -> None:
+    """A stall that appended a frontier URL did real work: its lead must stay chaseable."""
+    gap = _gap()
+    url = "https://example.ac.in/naac-certificate.pdf"
+    planner = ScriptedPlanner(
+        [
+            AgentDecision(action="fetch", url=url),
+            AgentDecision(action="candidate", url=url),
+            AgentDecision(action="fetch", url=url),
+        ]
+    )
+    fetcher = FakeFetcher({url: _page(url, "<html><body>NAAC grade A+</body></html>")})
+    cooldowns = FakeCooldowns()
+    stage, _, frontier = _stage(
+        tmp_path, planner, FakeGapContext([gap]), fetcher=fetcher, cooldowns=cooldowns
+    )
+
+    summary = stage.run()
+
+    # The planner stalled, but a frontier URL was queued: real durable work.
+    assert summary.outcomes[0]["status"] == "frontier_appended"
+    assert summary.outcomes[0]["reason"] == "planner_stalled"
+    assert frontier.enqueued == [(url, 10)]
+    assert summary.stalled_cooled == 0
+    assert cooldowns.stalls == []
 
 
 def test_new_url_is_queued_on_frontier_with_registry_priority(tmp_path) -> None:

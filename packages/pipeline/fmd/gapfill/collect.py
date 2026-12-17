@@ -104,9 +104,11 @@ def collect_gaps(
 ) -> list[Gap]:
     """Newest extraction first, bounded by ``limit`` gaps.
 
-    ``excluded`` holds ``(snapshot_id, field)`` pairs that are terminal (a
-    failed re-extraction request): they are never collected again, and they do
-    not consume the limit, so an exhausted gap cannot hide a live one behind
+    ``excluded`` holds ``(snapshot_id, field)`` pairs that must not be
+    re-planned: a pending request (work is already queued for the drain), a
+    failed or attempt-exhausted one (terminal), or a gap still inside its
+    planning cooldown after a stall. They are never collected again, and they
+    do not consume the limit, so a parked gap cannot hide a live one behind
     it.
     """
     if limit <= 0:

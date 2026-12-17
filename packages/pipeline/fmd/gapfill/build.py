@@ -106,23 +106,51 @@ class FrontierSink:
         return str(record.url)
 
 
+class CooldownSink:
+    """``GapCooldownSink`` over the cooldown ledger, with registry bounds."""
+
+    def __init__(self, repo: Any, config: GapfillConfig) -> None:
+        self.repo = repo
+        self.config = config
+
+    def record_stall(self, gap: Gap, *, reason: str) -> None:
+        self.repo.record_stall(
+            gap.snapshot_id,
+            gap.field,
+            reason=reason,
+            max_attempts=self.config.budgets.stalled_max_attempts,
+            backoff_s=self.config.budgets.stalled_backoff_s,
+            max_backoff_s=self.config.budgets.stalled_max_backoff_s,
+        )
+
+
 class DbGapContext:
     """``GapContextSource`` over Postgres extractions/documents."""
 
-    def __init__(self, repo: Any, requests: Any | None = None) -> None:
+    def __init__(
+        self,
+        repo: Any,
+        requests: Any | None = None,
+        cooldowns: Any | None = None,
+    ) -> None:
         self.repo = repo
         self.requests = requests
+        self.cooldowns = cooldowns
 
     def list_gaps(self, limit: int, config: GapfillConfig) -> list[Gap]:
         rows = self.repo.list_latest_extractions(config.budgets.max_extractions_scanned)
-        # A failed re-extraction request is terminal: the gap must not be
-        # re-planned every cycle (it would spend the whole gap budget on work
-        # that can never be queued again).
-        excluded = (
-            self.requests.failed_pairs(max_attempts=config.budgets.max_attempts_per_field)
-            if self.requests is not None
-            else set()
-        )
+        # A pair already queued or parked must not be re-planned: the whole
+        # agent loop would run again for nothing. A pending request can only
+        # return its own row (queued_now=False), a failed/at-bound one can
+        # never queue again, and a stalled pair is inside its cooldown.
+        excluded: set[tuple[int, str]] = set()
+        if self.requests is not None:
+            excluded |= self.requests.failed_pairs(
+                max_attempts=config.budgets.max_attempts_per_field
+            )
+            excluded |= self.requests.pending_pairs()
+        if self.cooldowns is not None:
+            excluded |= self.cooldowns.cooled_pairs()
         return collect_gaps(
             rows,
             limit=limit,
@@ -181,7 +209,7 @@ def build_gapfill_stage(
     ladder: FetchLadder | None = None,
     server_phase: Any | None = None,
 ) -> GapfillStage:
-    from fmd.db.repositories import GapfillRepo, GapfillRequestsRepo
+    from fmd.db.repositories import GapfillCooldownsRepo, GapfillRepo, GapfillRequestsRepo
 
     config = config or load_gapfill_config()
     source = next(
@@ -225,19 +253,22 @@ def build_gapfill_stage(
         predicates=predicates,
     )
     requests = GapfillRequestsRepo(database)
+    cooldowns = GapfillCooldownsRepo(database)
     return GapfillStage(
-        gaps=DbGapContext(GapfillRepo(database), requests=requests),
+        gaps=DbGapContext(GapfillRepo(database), requests=requests, cooldowns=cooldowns),
         agent=agent,
         config=config,
         artifacts=GapArtifactWriter(Path(run_dir) / "gapfill"),
         requests=RequestSink(requests),
         frontier=FrontierSink(Frontier.from_database(database)),
+        cooldowns=CooldownSink(cooldowns, config),
         search_endpoint=endpoint.as_dict() if endpoint else None,
         server_phase=server_phase,
     )
 
 
 __all__ = [
+    "CooldownSink",
     "DbGapContext",
     "FrontierSink",
     "LadderFetcher",
