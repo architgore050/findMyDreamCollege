@@ -46,6 +46,7 @@ from fmd.ingest.inventory import (
     InventoryPayloadError,
     JsonRowIndex,
     domain_from_website,
+    entity_kind_for_source,
     inventory_not_applicable,
     records_from_payload,
     seed_url,
@@ -969,12 +970,17 @@ class InventoryStage:
         normalised = record.normalised_name
         if not normalised:
             return None, False
+        # The source declaration decides what a row is: a clinical directory
+        # creates hospitals, an institution inventory creates institutions.
+        # Matching is scoped to that kind, so a hospital name can never update
+        # (or merge into) an institution row, and vice versa.
+        kind = entity_kind_for_source(self._source(source_id))
         existing = None
         finder = getattr(self.entities, "find_normalised", None)
         if finder is not None:
-            existing = finder("institution", normalised)
+            existing = finder(kind, normalised)
         if existing is None:
-            existing = self.entities.find("institution", record.name)
+            existing = self.entities.find(kind, record.name)
         if existing is not None:
             update = getattr(self.entities, "update_details", None)
             if update is not None:
@@ -993,7 +999,7 @@ class InventoryStage:
         keys = blocking_key(record.name, record.state)
         created = self.entities.create(
             EntityCreate(
-                kind="institution",
+                kind=kind,
                 canonical_name=record.name,
                 country=record.country,
                 state=record.state,

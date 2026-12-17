@@ -228,6 +228,29 @@ def _collapse(value: Any) -> str:
     return " ".join(str(value if value is not None else "").split())
 
 
+#: Entity kind a source's rows denote, keyed by the registry source ``kind``.
+#: A clinical directory (NABH) lists hospitals and clinics, not degree-granting
+#: institutions: ``hospital`` keeps them out of institution alias/ER resolution
+#: while the clinical evidence stays usable. Every other inventory source (UGC,
+#: AISHE, NAAC, affiliated-college lists) names institutions.
+ENTITY_KIND_BY_SOURCE_KIND = {"clinical": "hospital"}
+
+#: Kind used when the source declares nothing more specific.
+DEFAULT_ENTITY_KIND = "institution"
+
+
+def entity_kind_for_source(source: object | None) -> str:
+    """The ``entities.kind`` an inventory source's rows create.
+
+    The registry declaration is the only input: a source's ``kind`` says what
+    it inventories (``clinical`` -> hospital), never the row's name. A hospital
+    therefore cannot be promoted into an institution by looking like one, and
+    an institution source keeps creating institutions.
+    """
+    source_kind = str(getattr(source, "kind", "") or "")
+    return ENTITY_KIND_BY_SOURCE_KIND.get(source_kind, DEFAULT_ENTITY_KIND)
+
+
 def inventory_not_applicable(source: object) -> str | None:
     """The declared reason this source's inventory documents carry no rows.
 
@@ -416,6 +439,8 @@ def document_refs(records: Iterable[InventoryRecord], *, source_id: str) -> list
 
 
 __all__ = [
+    "DEFAULT_ENTITY_KIND",
+    "ENTITY_KIND_BY_SOURCE_KIND",
     "InventoryFieldMap",
     "InventoryPayloadError",
     "InventoryRecord",
@@ -423,6 +448,7 @@ __all__ = [
     "JsonRowIndex",
     "document_refs",
     "domain_from_website",
+    "entity_kind_for_source",
     "inventory_not_applicable",
     "parse_inventory",
     "records_from_payload",

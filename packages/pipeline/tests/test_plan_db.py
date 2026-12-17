@@ -459,6 +459,46 @@ def test_manual_alias_resolves_even_when_another_name_scores_higher(db) -> None:
     assert plan.state == "linked"
 
 
+def test_hospital_entities_and_aliases_stay_out_of_institution_er(db) -> None:
+    """A hospital is not a degree-granting institution: never an ER candidate."""
+    suffix = uuid.uuid4().hex[:6]
+    institution = _entity(db, f"Institution {suffix}")
+    hospital = (
+        EntitiesRepo(db)
+        .create(
+            EntityCreate(
+                kind="hospital",
+                canonical_name=f"Hospital {suffix}",
+                country="IN",
+                state="Delhi",
+            )
+        )
+        .id
+    )
+    aliases = AliasesRepo(db)
+    aliases.create(
+        AliasCreate(
+            entity_id=institution,
+            alias=f"Institution Alias {suffix}",
+            alias_type="acronym",
+        )
+    )
+    aliases.create(
+        AliasCreate(
+            entity_id=hospital,
+            alias=f"Hospital Alias {suffix}",
+            alias_type="acronym",
+        )
+    )
+
+    candidates = _planner(db)._candidate_universe()
+
+    assert [candidate.entity_id for candidate in candidates] == [institution]
+    # Only the institution's own aliases are attached: the hospital alias text
+    # can never become an institution name match.
+    assert [alias.alias for alias in candidates[0].aliases] == [f"Institution Alias {suffix}"]
+
+
 def test_list_plan_candidates_retry_returns_shaped_abstentions_only(db) -> None:
     documents = DocumentsRepo(db)
     suffix = uuid.uuid4().hex[:6]
