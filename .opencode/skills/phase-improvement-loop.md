@@ -150,3 +150,23 @@ Never close a phase on "rejected, so fine". Trace every rejection reason.
 - Invariant 11: no silent fallback; fail fast; degraded states explicit + halting.
 - Config-driven; no user-specific logic.
 - Leave the machine clean (server stopped, GPU free) and report free GPU.
+## Every limit must earn itself (no "standard practice" knobs)
+
+A limit, cap, budget, retry bound, backoff, timeout, sample size or threshold
+may only exist because it solves a problem we actually ran into. Before adding
+or keeping one, answer in writing:
+
+1. **What problem does it solve?** Name the observed failure it prevents (an
+   OOM, a hammered host, an unbounded loop, a lost run) - not "good practice".
+2. **Why this value?** The number must come from a measurement or a stated
+   constraint (card size, politeness rate, timeout of a dependency). "200 because
+   200" is not a decision.
+3. **What does it cost the goal?** Every cap blocks work; say which work and why
+   that loss is acceptable. The goal is more good data, not a tidy number.
+
+If the code came first and the reason came later, the limit probably does not
+need to exist: remove it. If a limit is genuinely required (politeness per
+invariant 9, VRAM, a dependency timeout), keep it and record the reason in a
+decision doc next to the value. The same rule applies to every microdecision
+and macrodecision: nothing enters the repo without the problem it solves.
+Strip anything that does not solve a problem.
