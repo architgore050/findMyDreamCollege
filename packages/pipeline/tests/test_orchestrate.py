@@ -177,12 +177,16 @@ class FakeInstitutionDomains:
         *,
         reason: str | None = None,
         caps_version: str | None = None,
+        admitted: bool = False,
     ) -> None:
         self.reasons.append(reason or "")
         self.caps_version = caps_version
         for domain in domains:
+            was_queued = self.states.get(domain) == "queued"
             self.states[domain] = state
-            if state == "queued":
+            # Mirrors InstitutionDomainsRepo.mark: the admission order moves
+            # only when a domain enters the queue or finishes a crawl turn.
+            if state == "queued" and (not was_queued or admitted):
                 self._turn += 1
                 self.turns[domain] = self._turn
 

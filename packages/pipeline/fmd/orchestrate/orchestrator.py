@@ -621,6 +621,7 @@ class Orchestrator:
         partial: list[str] = []
         skipped: dict[str, list[str]] = {}
         skipped_cursors: list[tuple[str, str, str]] = []
+        failure_reasons: dict[str, int] = {}
         deferred = 0
         for source_id, rows in admitted.items():
             for row in rows:
@@ -635,7 +636,18 @@ class Orchestrator:
                     else:
                         deferred += 1
                 elif attempt.get("done"):
-                    planned.append(row.domain)
+                    if (
+                        int(attempt.get("pages") or 0) == 0
+                        and attempt.get("terminal_reason") == "no_progress"
+                    ):
+                        # The host failed every attempted page: the walk is
+                        # over, but it produced nothing. Park the domain with
+                        # its reason instead of calling it planned.
+                        reason = f"adapter_no_progress:{attempt.get('last_error') or 'unreachable'}"
+                        skipped.setdefault(reason, []).append(row.domain)
+                        skipped_cursors.append((source_id, key, reason))
+                    else:
+                        planned.append(row.domain)
                 elif int(attempt.get("pages") or 0) > 0:
                     partial.append(row.domain)
                 elif attempt.get("first_error"):
@@ -644,6 +656,11 @@ class Orchestrator:
                     skipped_cursors.append((source_id, key, reason))
                 else:
                     deferred += 1
+                if attempt is not None:
+                    for failed_reason, count in (attempt.get("failure_reasons") or {}).items():
+                        failure_reasons[failed_reason] = failure_reasons.get(
+                            failed_reason, 0
+                        ) + int(count)
         try:
             if planned:
                 self.institution_domains.mark(
@@ -653,9 +670,22 @@ class Orchestrator:
                     caps_version=self._institution_caps_version(),
                 )
             if partial:
-                self.institution_domains.mark(partial, "queued")
+                # A partial walk keeps the domain queued but sends it behind
+                # the domains that never had a turn; without this rotation the
+                # same batch is admitted every cycle.
+                self.institution_domains.mark(partial, "queued", admitted=True)
             for reason, domains in skipped.items():
                 self.institution_domains.mark(domains, "skipped", reason=reason)
+                # A skipped domain is a negative event: record it as a failure
+                # so the logs manager keeps an incident artifact and the source
+                # never looks healthy while every page failed.
+                for domain in domains:
+                    summary.fail(
+                        "crawl.enumeration",
+                        reason,
+                        source_id=source_id,
+                        domain=domain,
+                    )
             self._finalise_skipped_cursors(skipped_cursors)
         except Exception as exc:  # pragma: no cover - queue bookkeeping only
             logger.warning("could not mark institution domain outcomes: %s", exc)
@@ -668,6 +698,10 @@ class Orchestrator:
                 "deferred": deferred,
             }
         )
+        if failure_reasons:
+            summary.metadata["institution_queue"]["failure_reasons"] = dict(
+                sorted(failure_reasons.items())
+            )
 
     def _finalise_skipped_cursors(self, skipped: Iterable[tuple[str, str, str]]) -> None:
         """Make a skipped domain's enumeration cursor terminal, never resumable.

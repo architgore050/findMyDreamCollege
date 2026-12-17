@@ -657,13 +657,29 @@ class Crawler:
             if self.enumeration is None:
                 return
             done = bool(state.get("done"))
+            failure_rows = [
+                row for row in (state.get("failures") or {}).values() if isinstance(row, dict)
+            ]
+            failure_reasons: dict[str, int] = {}
+            for row in failure_rows:
+                reason = str(row.get("reason") or "unknown")
+                failure_reasons[reason] = failure_reasons.get(reason, 0) + 1
+            last_error = max(
+                failure_rows,
+                key=lambda row: int(row.get("attempts") or 0),
+                default={},
+            ).get("reason")
             # Latest state of this seed in this cycle: the orchestrator marks
-            # the admitted domain's outcome from it (a done walk is planned, a
-            # partial one stays queued, a zero-page failed one is skipped).
+            # the admitted domain's outcome from it (a done walk is planned or
+            # skipped, a partial one stays queued, a zero-page failed one is
+            # skipped). ``terminal_reason`` separates "swept" from "host dead".
             self.cycle_attempts[(source_id, canonical_seed(str(seed)))] = {
                 "done": done,
                 "pages": int(state.get("pages") or 0),
                 "first_error": state.get("first_error"),
+                "terminal_reason": state.get("terminal_reason"),
+                "last_error": last_error,
+                "failure_reasons": failure_reasons,
             }
             self.enumeration.save(
                 CrawlEnumerationUpsert(

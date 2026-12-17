@@ -28,10 +28,14 @@ class QueueAdapter:
         refs_by_seed: dict[str, list[Any]],
         *,
         errors: dict[str, str] | None = None,
+        dead: set[str] | None = None,
         page_cap: int | None = None,
     ) -> None:
         self.refs_by_seed = refs_by_seed
         self.errors = dict(errors or {})
+        #: Seeds whose walk is already finished as dead (the real adapter's
+        #: no-progress terminal: done with zero pages and a recorded reason).
+        self.dead = set(dead or ())
         #: The adapter's own per-cycle page budget (the real adapter has one):
         #: it - not the crawl --limit - is what leaves a walk partial.
         self.page_cap = page_cap
@@ -44,6 +48,27 @@ class QueueAdapter:
             state = dict((resume or {}).get(seed) or {})
             index = int(state.get("index", 0))
             pages = int(state.get("pages", 0))
+            if seed in self.dead:
+                if checkpoint is not None:
+                    checkpoint(
+                        seed,
+                        {
+                            "index": 0,
+                            "pages": 0,
+                            "done": True,
+                            "first_error": "unreachable",
+                            "terminal_reason": "no_progress",
+                            "failures": {
+                                seed: {
+                                    "url": seed,
+                                    "attempts": 3,
+                                    "reason": "unreachable",
+                                    "dropped": True,
+                                }
+                            },
+                        },
+                    )
+                continue
             if seed in self.errors:
                 if checkpoint is not None:
                     checkpoint(
@@ -312,4 +337,66 @@ def test_skipped_domain_cursor_is_finalised_terminal(tmp_path, registry) -> None
     assert cursor.cursor["done"] is True
     assert cursor.cursor["terminal_reason"] == "adapter_no_progress:unreachable"
     # No other cursor exists, so the sweep is not pending work any more.
+    assert harness.orchestrator.enumeration.has_incomplete("institution_sites") is False
+
+
+def test_a_partial_walk_rotates_to_the_next_domains(tmp_path, registry) -> None:
+    """A domain that got its turn goes behind the ones that never had one.
+
+    The ingest re-selects the same top-N queued domains every cycle; if that
+    re-mark refreshed their admission time, list_for_cycle returned the same
+    batch forever (drained13s: 4 domains, 13 cycles, 0 refs).
+    """
+    domains = FakeInstitutionDomains([_queued(f"{name}.ac.in") for name in "abcd"])
+    counts = {"a": 1, "b": 5, "c": 1, "d": 1}
+    refs = {
+        f"https://{name}.ac.in/": [
+            _ref(f"https://{name}.ac.in/{index}.pdf") for index in range(count)
+        ]
+        for name, count in counts.items()
+    }
+    adapter = QueueAdapter(refs, page_cap=3)
+    harness, _source = _harness(
+        tmp_path,
+        registry,
+        domains=domains,
+        adapter=adapter,
+        limit_urls=[ref.url for rows in refs.values() for ref in rows],
+        domains_per_cycle=2,
+    )
+
+    harness.orchestrator.crawl(limit=100)
+    first = list(adapter.seeds)
+    assert first == ["https://a.ac.in/", "https://b.ac.in/"]
+
+    harness.orchestrator.crawl(limit=100)
+    second = adapter.seeds[len(first) :]
+    # ``b`` finished its (partial) turn and rotated behind ``c``/``d``, which
+    # never had one.
+    assert second == ["https://c.ac.in/", "https://d.ac.in/"]
+
+
+def test_a_done_no_progress_walk_is_skipped_not_planned(tmp_path, registry) -> None:
+    """A finished walk that read nothing is parked with its reason and an incident."""
+    seed = "https://dead.ac.in/"
+    domains = FakeInstitutionDomains([_queued("dead.ac.in")])
+    adapter = QueueAdapter({}, dead={seed})
+    harness, _source = _harness(
+        tmp_path, registry, domains=domains, adapter=adapter, domains_per_cycle=1
+    )
+
+    summary = harness.orchestrator.crawl()
+
+    assert domains.states["dead.ac.in"] == "skipped"
+    queue = summary.metadata["institution_queue"]
+    assert queue["skipped"] == 1
+    assert queue["planned"] == 0
+    assert queue["failure_reasons"] == {"unreachable": 1}
+    assert any(
+        failure.get("reason") == "adapter_no_progress:unreachable" for failure in summary.failures
+    )
+    cursor = harness.orchestrator.enumeration.get("institution_sites", seed)
+    assert cursor is not None
+    assert cursor.state == "done"
+    assert cursor.cursor["terminal_reason"] == "adapter_no_progress:unreachable"
     assert harness.orchestrator.enumeration.has_incomplete("institution_sites") is False

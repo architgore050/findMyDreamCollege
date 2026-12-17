@@ -2866,13 +2866,27 @@ class InstitutionDomainsRepo:
         *,
         reason: str | None = None,
         caps_version: str | None = None,
+        admitted: bool = False,
     ) -> int:
         """Move domains in the queue, recording when/under what caps they were crawled.
 
         ``planned`` means "the crawl happened": it stamps ``last_crawled_at``
         and the cap fingerprint so the next ingest can decide whether the
-        domain is due again (migration 0016). ``queued`` only refreshes the
-        queue timestamp.
+        domain is due again (migration 0016).
+
+        ``last_queued_at`` is the admission order (``list_for_cycle``). It moves
+        only when a domain actually enters or leaves the queue head:
+
+        * a transition *into* ``queued`` (promotion from ``pending`` or a
+          recrawl requeue) stamps it;
+        * ``admitted=True`` stamps it for a domain that just finished its crawl
+          turn and stays queued (a partial walk goes behind the ones that never
+          had a turn).
+
+        A plain re-mark of an already-queued domain (the ingest selecting the
+        same top-N every cycle) keeps the timestamp. Refreshing it there made
+        every queued row share one timestamp again, defeating the rotation:
+        the same domains were admitted every cycle while 200 waited.
         """
         names = [domain for domain in dict.fromkeys(domains) if domain]
         if not names:
@@ -2881,12 +2895,13 @@ class InstitutionDomainsRepo:
             row = conn.execute(
                 "UPDATE institution_domains SET state = %s, "
                 "reason = COALESCE(%s, reason), "
-                "last_queued_at = CASE WHEN %s = 'queued' THEN now() ELSE last_queued_at END, "
+                "last_queued_at = CASE WHEN %s = 'queued' AND (state <> 'queued' OR %s) "
+                "                     THEN now() ELSE last_queued_at END, "
                 "last_crawled_at = CASE WHEN %s = 'planned' THEN now() ELSE last_crawled_at END, "
                 "caps_version = CASE WHEN %s = 'planned' THEN COALESCE(%s, caps_version) "
                 "                    ELSE caps_version END "
                 "WHERE domain = ANY(%s)",
-                (state, reason, state, state, state, caps_version, names),
+                (state, reason, state, admitted, state, state, caps_version, names),
             )
         return int(getattr(row, "rowcount", 0) or 0)
 
