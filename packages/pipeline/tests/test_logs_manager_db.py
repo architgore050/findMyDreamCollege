@@ -45,6 +45,51 @@ def test_quality_row_is_idempotent_upsert(pg_database, tmp_path: Path) -> None:
     assert len(rows) == 1
 
 
+def _append_cycle(run_dir: Path, *, run_id: str, pages: int) -> None:
+    """One cycle's events + its own raw/<run_id>/ stage summary."""
+    import json
+
+    raw = run_dir / "raw" / run_id
+    raw.mkdir(parents=True, exist_ok=True)
+    summary = {
+        "run_id": run_id,
+        "stage": "acquire",
+        "started_at": "2026-12-16T10:00:00+00:00",
+        "finished_at": "2026-12-16T10:00:01+00:00",
+        "duration_ms": 1000,
+        "ok": True,
+        "counts": {"parsed": 1, "pages": pages},
+        "outcomes": [],
+        "failures": [],
+    }
+    (raw / "01-acquire.stdout.log").write_text(json.dumps(summary) + "\n", encoding="utf-8")
+    events = [
+        {"event": "run.start", "run_id": run_id, "chain": ["acquire"]},
+        {"event": "stage.start", "run_id": run_id, "stage": "acquire", "index": 1},
+        {"event": "stage.end", "run_id": run_id, "stage": "acquire", "index": 1},
+        {"event": "run.end", "run_id": run_id, "status": "ok", "exit_code": 0},
+    ]
+    with (run_dir / "events.ndjson").open("a", encoding="utf-8") as handle:
+        for record in events:
+            handle.write(json.dumps(record) + "\n")
+
+
+def test_each_cycle_gets_its_own_quality_row(pg_database, tmp_path: Path) -> None:
+    """A multi-cycle drain writes one pipeline_run_quality row per run id."""
+    run_dir = tmp_path / "run"
+    _append_cycle(run_dir, run_id="cycle-db-1", pages=10)
+    _append_cycle(run_dir, run_id="cycle-db-2", pages=90)
+
+    store_run_stats(run_dir, run_id="cycle-db-1", database=pg_database)
+    store_run_stats(run_dir, run_id="cycle-db-2", database=pg_database)
+
+    repo = PipelineRunQualityRepo(pg_database)
+    assert repo.get("cycle-db-1").stats["pages"]["pages"] == 10
+    assert repo.get("cycle-db-2").stats["pages"]["pages"] == 90
+    rows = [row for row in repo.list(limit=100) if row.run_id.startswith("cycle-db-")]
+    assert len(rows) == 2
+
+
 def test_quality_stats_computed_without_db_matches_stored(pg_database, tmp_path: Path) -> None:
     run_dir = tmp_path / "run"
     shutil.copytree(FIXTURE_QUALITY, run_dir)

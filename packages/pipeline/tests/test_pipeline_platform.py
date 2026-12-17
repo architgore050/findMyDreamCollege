@@ -535,7 +535,46 @@ def test_run_success_events_manifest_and_no_secrets(config_dir: Path, tmp_path: 
     assert manifest["plan"]["env"]["allowlist"]
     assert SECRET not in (result.log_dir / MANIFEST_FILENAME).read_text(encoding="utf-8")
     assert SECRET not in (result.log_dir / "events.ndjson").read_text(encoding="utf-8")
-    assert (result.log_dir / "raw" / "01-crawl.stdout.log").is_file()
+    assert (result.log_dir / "raw" / plan.run_id / "01-crawl.stdout.log").is_file()
+
+
+def test_each_cycle_keeps_its_own_raw_logs_and_quality_report(config_dir: Path, tmp_path: Path):
+    """A drain repeats the chain in one log dir: no cycle overwrites another's logs."""
+    log_dir = tmp_path / "run"
+    config = _config(config_dir)
+    for run_id, parsed in (("cycle-1", 3), ("cycle-2", 7)):
+        runner = FakeRunner(
+            {"acquire": [("stdout", _summary("acquire", {"parsed": parsed, "pages": parsed}))]}
+        )
+        plan = build_plan(
+            config,
+            chain="acquire",
+            limit=parsed,
+            log_dir=log_dir,
+            run_id=run_id,
+            parent_env={"PATH": "/usr/bin"},
+        )
+        result = run_pipeline(
+            config,
+            plan,
+            runner=runner,
+            resource_probes=(
+                lambda: {"gpu_util_pct": 50.0, "vram_used_mib": 100.0},
+                lambda _: {"cpu_percent": 10.0},
+            ),
+        )
+        assert result.exit_code == 0
+
+    for run_id in ("cycle-1", "cycle-2"):
+        assert (log_dir / "raw" / run_id / "01-acquire.stdout.log").is_file()
+
+    latest = json.loads((log_dir / "logs" / "quality-stats.json").read_text(encoding="utf-8"))
+    first = json.loads((log_dir / "logs" / "cycle-1" / "quality-stats.json").read_text())
+    second = json.loads((log_dir / "logs" / "cycle-2" / "quality-stats.json").read_text())
+    assert latest["run_id"] == "cycle-2"
+    assert (first["run_id"], second["run_id"]) == ("cycle-1", "cycle-2")
+    assert first["pages"]["pages"] == 3
+    assert second["pages"]["pages"] == 7
 
 
 def test_ingest_stage_runs_in_the_chain_and_records_its_items_out(config_dir: Path, tmp_path: Path):

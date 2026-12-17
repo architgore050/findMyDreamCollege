@@ -19,7 +19,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-from fmd.orchestrate.pipeline_events import read_events
+from fmd.orchestrate.pipeline_events import events_for_run, read_events
 
 IDLE_UTIL_THRESHOLD_PCT = 5.0
 BOTTLENECK_SHARE = 0.5
@@ -391,16 +391,22 @@ def analyse_run(path: str | Path, *, idle_threshold_s: float = 60.0) -> dict[str
     if not events:
         raise PipelineInsightsError(f"no events in {run_dir}")
 
-    run_start = next((e for e in events if e.get("event") == "run.start"), {})
-    run_end = next((e for e in reversed(events) if e.get("event") == "run.end"), {})
+    # A log dir can hold several cycles (a drain repeats the chain). Report the
+    # latest one and scope every event-derived number to it: run.end is the
+    # last cycle's, so cycle 1's id must never label it.
+    run_starts = [event for event in events if event.get("event") == "run.start"]
+    run_start = run_starts[-1] if run_starts else {}
+    run_id = run_start.get("run_id") or (events[0].get("run_id") if events else None)
+    scoped = events_for_run(events, run_id)
+    run_end = next((e for e in reversed(scoped) if e.get("event") == "run.end"), {})
     chain = [str(s) for s in (run_start.get("chain") or [])]
     restarts = {
         "count": len(chain) - len(set(chain)),
         "stages": sorted({s for s in chain if chain.count(s) > 1}),
     }
 
-    stages = _stage_records(events)
-    gaps = _idle_gaps(stages, events=events, threshold_s=idle_threshold_s)
+    stages = _stage_records(scoped)
+    gaps = _idle_gaps(stages, events=scoped, threshold_s=idle_threshold_s)
     total_duration = _r(run_end.get("duration_s")) or sum(s["duration_s"] or 0.0 for s in stages)
     idle_total = _r(sum(g["gap_s"] for g in gaps))
 
@@ -431,7 +437,7 @@ def analyse_run(path: str | Path, *, idle_threshold_s: float = 60.0) -> dict[str
             "throughput_per_s": worst["throughput_per_s"],
         }
 
-    resources = _resources(events, stages)
+    resources = _resources(scoped, stages)
     zero_work = _zero_work_stages(stages)
     recommendations = _recommendations(
         stages=stages,
@@ -453,11 +459,11 @@ def analyse_run(path: str | Path, *, idle_threshold_s: float = 60.0) -> dict[str
         "zero_work": bool(zero_work),
     }
 
-    quality = _quality_block(run_dir)
+    quality = _quality_block(run_dir, run_id)
 
     return {
         "schema_version": 1,
-        "run_id": run_start.get("run_id") or (events[0].get("run_id") if events else None),
+        "run_id": run_id,
         "status": run_end.get("status", "unknown"),
         "exit_code": run_end.get("exit_code"),
         "started_at": run_start.get("started_at") or run_start.get("ts"),
@@ -487,18 +493,22 @@ def analyse_run(path: str | Path, *, idle_threshold_s: float = 60.0) -> dict[str
         "source": {
             "events_path": str(run_dir / "events.ndjson"),
             "events_synthesised": not (run_dir / "events.ndjson").is_file(),
-            "event_count": len(events),
+            "event_count": len(scoped),
+            "events_total": len(events),
         },
     }
 
 
-def _quality_block(run_dir: Path) -> dict[str, Any]:
+def _quality_block(run_dir: Path, run_id: str | None = None) -> dict[str, Any]:
     """The logs-manager quality stats for a run (stored, else computed on demand).
 
-    Never raises: a run without the durable stores the logs manager needs still
-    renders the event-derived report. ``available`` is False only when even the
-    on-demand computation failed, and the reason is recorded (never a silent
-    zero).
+    Reads this run's own stored report first (``logs/<run_id>/quality-stats.json``).
+    The latest report at the logs root is accepted only when it is this run's:
+    in a shared log dir it belongs to another cycle otherwise, and mixing it in
+    would relabel one cycle's numbers with another's id. Never raises: a run
+    without the durable stores the logs manager needs still renders the
+    event-derived report. ``available`` is False only when even the on-demand
+    computation failed, and the reason is recorded (never a silent zero).
     """
     from fmd.orchestrate.logs_manager import (
         LogsManagerError,
@@ -508,13 +518,17 @@ def _quality_block(run_dir: Path) -> dict[str, Any]:
 
     stored = None
     try:
-        stored = load_run_stats(run_dir)
+        stored = load_run_stats(run_dir, run_id)
+        if stored is None:
+            latest = load_run_stats(run_dir)
+            if latest is not None and (run_id is None or latest.get("run_id") == run_id):
+                stored = latest
     except LogsManagerError:
         stored = None
     if stored is not None:
         return {**stored, "available": True, "stored": True}
     try:
-        computed = compute_run_stats(run_dir)
+        computed = compute_run_stats(run_dir, run_id=run_id)
     except LogsManagerError as exc:
         return {"available": False, "stored": False, "reason": str(exc), "incidents": []}
     return {**computed, "available": True, "stored": False}

@@ -241,6 +241,196 @@ def test_load_run_stats_none_when_absent(tmp_path: Path):
     assert load_incidents(tmp_path) == []
 
 
+# ------------------------------------------------------------ multi-cycle runs
+# One log dir can hold several runs (a drain repeats the chain). Each cycle's
+# report must be scoped to its own run id and its own raw logs.
+
+
+def _append_cycle(
+    run_dir: Path,
+    *,
+    run_id: str,
+    pages: int,
+    vram: float,
+    failures: list[dict[str, Any]] | None = None,
+) -> None:
+    """Append one cycle's events + its own ``raw/<run_id>/`` stage summary."""
+    raw = run_dir / "raw" / run_id
+    raw.mkdir(parents=True, exist_ok=True)
+    summary = {
+        "run_id": run_id,
+        "stage": "acquire",
+        "started_at": "2026-12-16T10:00:00+00:00",
+        "finished_at": "2026-12-16T10:00:01+00:00",
+        "duration_ms": 1000,
+        "ok": True,
+        "counts": {"parsed": 1, "pages": pages},
+        "outcomes": [],
+        "failures": failures or [],
+    }
+    (raw / "01-acquire.stdout.log").write_text(json.dumps(summary) + "\n", encoding="utf-8")
+    events = [
+        {"event": "run.start", "run_id": run_id, "chain": ["acquire"]},
+        {"event": "stage.start", "run_id": run_id, "stage": "acquire", "index": 1},
+        {
+            "event": "resource.sample",
+            "run_id": run_id,
+            "stage": "acquire",
+            "vram_used_mib": vram,
+        },
+        {
+            "event": "stage.end",
+            "run_id": run_id,
+            "stage": "acquire",
+            "index": 1,
+            "counts": {"parsed": 1},
+        },
+        {"event": "run.end", "run_id": run_id, "status": "ok", "exit_code": 0, "duration_s": 1.0},
+    ]
+    with (run_dir / "events.ndjson").open("a", encoding="utf-8") as handle:
+        for record in events:
+            handle.write(json.dumps(record) + "\n")
+
+
+def test_two_cycles_produce_two_quality_reports_with_their_own_run_ids(tmp_path: Path):
+    run_dir = tmp_path / "run"
+    _append_cycle(run_dir, run_id="cycle-1", pages=10, vram=100.0)
+    _append_cycle(run_dir, run_id="cycle-2", pages=90, vram=900.0)
+
+    first = compute_run_stats(run_dir, run_id="cycle-1")
+    second = compute_run_stats(run_dir, run_id="cycle-2")
+    assert (first["run_id"], second["run_id"]) == ("cycle-1", "cycle-2")
+    assert first["pages"]["pages"] == 10
+    assert second["pages"]["pages"] == 90
+    assert first["vram_peak_mib"] == 100.0
+    assert second["vram_peak_mib"] == 900.0
+
+    # The last cycle's report carries the last cycle's id and events: earlier
+    # events are never relabelled or merged into it.
+    latest = compute_run_stats(run_dir)
+    assert latest["run_id"] == "cycle-2"
+    assert latest["vram_peak_mib"] == 900.0
+    assert latest["source"]["event_count"] == 5
+    assert latest["source"]["events_total"] == 10
+
+    # One durable report per run, plus the latest copy.
+    store_run_stats(run_dir, run_id="cycle-1")
+    store_run_stats(run_dir, run_id="cycle-2")
+    assert load_run_stats(run_dir, "cycle-1")["pages"]["pages"] == 10
+    assert load_run_stats(run_dir, "cycle-2")["pages"]["pages"] == 90
+    assert load_run_stats(run_dir)["run_id"] == "cycle-2"
+    assert (run_dir / "logs" / "cycle-1" / "quality-stats.json").is_file()
+    assert (run_dir / "logs" / "cycle-2" / "quality-stats.json").is_file()
+
+
+def test_an_older_cycle_never_reads_another_cycles_flat_raw(tmp_path: Path):
+    import shutil
+
+    run_dir = tmp_path / "run"
+    _append_cycle(run_dir, run_id="cycle-1", pages=10, vram=100.0)
+    _append_cycle(run_dir, run_id="cycle-2", pages=90, vram=900.0)
+    # Legacy layout: every cycle overwrote the flat raw dir; only cycle 2's
+    # summary survived there.
+    flat = run_dir / "raw"
+    (flat / "01-acquire.stdout.log").write_text(
+        (flat / "cycle-2" / "01-acquire.stdout.log").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    shutil.rmtree(flat / "cycle-1")
+    shutil.rmtree(flat / "cycle-2")
+
+    older = compute_run_stats(run_dir, run_id="cycle-1")
+    assert older["run_id"] == "cycle-1"
+    assert older["pages"]["pages"] is None  # UNKNOWN, never cycle 2's 90
+    latest = compute_run_stats(run_dir, run_id="cycle-2")
+    assert latest["pages"]["pages"] == 90  # the flat raw belongs to this run
+
+
+def test_incident_ids_keep_two_urls_of_one_source_apart(tmp_path: Path):
+    run_dir = tmp_path / "run"
+    raw = run_dir / "raw" / "cycle-1"
+    raw.mkdir(parents=True)
+    failures = [
+        {
+            "stage": "crawl.fetch",
+            "reason": "blocked",
+            "source_id": "cusb",
+            "document_id": 7,
+            "url": "https://old.cusb.ac.in/notices/anx.pdf",
+        },
+        {
+            "stage": "crawl.fetch",
+            "reason": "blocked",
+            "source_id": "cusb",
+            "document_id": 7,
+            "url": "https://old.cusb.ac.in/notices/anx_hindi.pdf",
+        },
+    ]
+    summary = {
+        "run_id": "cycle-1",
+        "stage": "crawl",
+        "counts": {"planned": 2},
+        "outcomes": [],
+        "failures": failures,
+    }
+    (raw / "01-crawl.stdout.log").write_text(json.dumps(summary) + "\n", encoding="utf-8")
+    (run_dir / "events.ndjson").write_text(
+        json.dumps({"event": "run.start", "run_id": "cycle-1", "chain": ["crawl"]})
+        + "\n"
+        + json.dumps({"event": "run.end", "run_id": "cycle-1", "status": "ok", "exit_code": 0})
+        + "\n",
+        encoding="utf-8",
+    )
+
+    stats = compute_run_stats(run_dir)
+    adapter = [item for item in stats["incidents"] if item["kind"] == "adapter_failure"]
+    assert len(adapter) == 2
+    assert len({item["incident_id"] for item in adapter}) == 2
+    # The stage log ref points into this run's own raw dir.
+    assert {item["artifact_refs"]["log_ref"] for item in adapter} == {"raw/cycle-1/"}
+
+
+def test_not_cached_incident_ids_include_the_url(tmp_path: Path):
+    run_dir = tmp_path / "run"
+    raw = run_dir / "raw" / "cycle-1"
+    raw.mkdir(parents=True)
+    outcomes = [
+        {
+            "snapshot_id": 5,
+            "document_id": 9,
+            "outcome": "converted",
+            "stored": False,
+            "url": "https://a.example/x.pdf",
+            "not_cached": {"reason": "not_pdf", "tier": "T0"},
+        },
+        {
+            "snapshot_id": 5,
+            "document_id": 9,
+            "outcome": "converted",
+            "stored": False,
+            "url": "https://a.example/x-hindi.pdf",
+            "not_cached": {"reason": "not_pdf", "tier": "T0"},
+        },
+    ]
+    summary = {
+        "run_id": "cycle-1",
+        "stage": "acquire",
+        "counts": {"converted": 2},
+        "outcomes": outcomes,
+        "failures": [],
+    }
+    (raw / "01-acquire.stdout.log").write_text(json.dumps(summary) + "\n", encoding="utf-8")
+    (run_dir / "events.ndjson").write_text(
+        json.dumps({"event": "run.start", "run_id": "cycle-1", "chain": ["acquire"]}) + "\n",
+        encoding="utf-8",
+    )
+
+    stats = compute_run_stats(run_dir)
+    ids = [item["incident_id"] for item in stats["incidents"] if item["kind"] == "not_cached"]
+    assert len(ids) == 2
+    assert len(set(ids)) == 2
+
+
 # ------------------------------------------------------------------ insights
 
 
@@ -977,7 +1167,7 @@ def test_abstain_flag_incidents_carry_quote_pages_and_model_output(tmp_path: Pat
         "reason_text": "the mess column is OCR garbage",
         "pages_examined": [3],
     }
-    assert visible["artifact_refs"]["log_ref"] == "raw/extract.stdout.log"
+    assert visible["artifact_refs"]["log_ref"] == "raw/"
     assert (
         visible["artifact_refs"]["extraction_structure_ref"] == "extractions/4/structure_json.flags"
     )
