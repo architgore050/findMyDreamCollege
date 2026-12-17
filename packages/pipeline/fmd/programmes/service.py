@@ -23,6 +23,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from fmd.db.repositories import ProgrammeScopeDecisionCreate
+from fmd.llm.serving import ServerPhase
 from fmd.programmes.classifier import (
     DecisionStore,
     EquivalenceCandidate,
@@ -106,11 +107,13 @@ class ProgrammeScoper:
         *,
         store: DecisionStore | None = None,
         router: Any | None = None,
+        server_phase: ServerPhase | None = None,
     ) -> None:
         self.taxonomy = taxonomy
         self.config = config
         self.store = store
         self.router = router
+        self.server_phase = server_phase
 
     def cache_key(self, inp: ScopeInput, normalised_name: str | None = None) -> str:
         return decision_cache_key(
@@ -161,6 +164,7 @@ class ProgrammeScoper:
                 router=self.router,
                 store=self.store,
                 countries=countries,
+                server_phase=self.server_phase,
             )
             for note in notes:
                 _log_note(note)
@@ -229,6 +233,7 @@ def build_scoper(
     *,
     store: DecisionStore | None = None,
     router: Any | None = None,
+    server_phase: ServerPhase | None = None,
 ) -> ProgrammeScoper:
     """A scoper over the registry's taxonomy (``config/programmes.yaml``).
 
@@ -236,12 +241,15 @@ def build_scoper(
     extra Tier-1 aliases, so the grouping vocabulary and the scoping
     vocabulary can never disagree. ``store`` persists semantic decisions and
     manual verdicts; ``router`` enables the Tier-2 classifier — without one,
-    undecided names stay ``uncertain`` → ``needs_review``.
+    undecided names stay ``uncertain`` → ``needs_review``; ``server_phase``
+    owns the local text model around those classifier calls.
     """
     programmes_config = registry.programmes
     extra_aliases = dict(getattr(mapping, "aliases", {}) or {}) if mapping is not None else {}
     taxonomy = Taxonomy(programmes_config, extra_aliases=extra_aliases)
-    return ProgrammeScoper(taxonomy, programmes_config, store=store, router=router)
+    return ProgrammeScoper(
+        taxonomy, programmes_config, store=store, router=router, server_phase=server_phase
+    )
 
 
 def scoper_for_database(

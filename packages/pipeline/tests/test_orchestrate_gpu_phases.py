@@ -9,7 +9,9 @@ worker's automatic phased batched route.
 
 from __future__ import annotations
 
+import contextlib
 import threading
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -21,6 +23,7 @@ from fmd.orchestrate.gpu_phases import (
     ResourcePhaseManager,
     ScriptServerController,
     ServerControlError,
+    local_serve_phase,
     pin_device_env,
     resolve_controller,
 )
@@ -209,6 +212,48 @@ def test_serve_phase_without_a_controller_is_a_visible_failure() -> None:
         manager.serve_phase(),
     ):
         pass
+
+
+def test_local_serve_phase_is_none_for_a_hosted_provider() -> None:
+    """A hosted provider needs no local server: the stage runs its calls directly."""
+    registry = SimpleNamespace(
+        models=SimpleNamespace(profiles={"verify": SimpleNamespace(provider="api")})
+    )
+    assert local_serve_phase(registry, "verify") is None
+
+
+def test_local_serve_phase_is_none_for_an_undeclared_purpose() -> None:
+    """An unknown purpose is UNKNOWN, never a guessed local server."""
+    registry = SimpleNamespace(models=SimpleNamespace(profiles={}))
+    assert local_serve_phase(registry, "verify") is None
+
+
+def test_local_serve_phase_serves_the_stage_on_the_local_provider(monkeypatch) -> None:
+    """The factory drives serve_phase lazily, labelled with the pipeline stage."""
+    events: list[tuple[str, str]] = []
+
+    class FakeManager:
+        def __init__(self, *, registry: Any, device: str) -> None:
+            events.append(("manager", device))
+
+        def serve_phase(self, *, stage: str) -> Any:
+            events.append(("serve", stage))
+            return contextlib.nullcontext()
+
+    monkeypatch.setattr("fmd.orchestrate.gpu_phases.ResourcePhaseManager", FakeManager)
+    registry = SimpleNamespace(
+        models=SimpleNamespace(
+            profiles={"programme_equivalence": SimpleNamespace(provider="local")}
+        )
+    )
+
+    factory = local_serve_phase(registry, "programme_equivalence", stage="programmes")
+
+    assert factory is not None
+    assert events == []  # nothing starts before the stage enters a work window
+    with factory():
+        pass
+    assert events == [("manager", "cuda"), ("serve", "programmes")]
 
 
 def test_cuda_without_controller_is_a_hard_error() -> None:

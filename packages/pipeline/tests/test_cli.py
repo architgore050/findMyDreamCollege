@@ -93,9 +93,7 @@ def test_llm_doctor_table_never_prints_key_values(capsys) -> None:
     assert "hard_stop=True" in out
 
 
-def test_llm_doctor_exits_non_zero_when_required_profile_is_unusable(
-    capsys, monkeypatch
-) -> None:
+def test_llm_doctor_exits_non_zero_when_required_profile_is_unusable(capsys, monkeypatch) -> None:
     monkeypatch.setenv("FMD_EXTRACT_MODEL", "")
     assert main(["--config-dir", str(CONFIG_DIR), "llm", "doctor"]) == 1
     out = capsys.readouterr().out
@@ -117,12 +115,7 @@ def test_eval_with_verify_fixtures_surfaces_verification_metrics(capsys) -> None
         "--golden",
         str(repo_root / "data" / "golden"),
         "--verify-fixtures",
-        str(
-            Path(__file__).parent
-            / "fixtures"
-            / "verify"
-            / "fabrication_v1"
-        ),
+        str(Path(__file__).parent / "fixtures" / "verify" / "fabrication_v1"),
     ]
     assert main(argv) == 0
     out = capsys.readouterr().out
@@ -189,3 +182,85 @@ def test_gapfill_failures_are_named_on_stderr(capsys, monkeypatch) -> None:
     assert code == 1
     assert "fmd gapfill: gapfill.server: ServerControlError: no GGUF weights" in captured.err
     assert '"stage":"gapfill"' in captured.out
+
+
+def test_programmes_materialise_records_a_server_start_failure(capsys, monkeypatch) -> None:
+    """A server that cannot start is recorded and named, never an empty log."""
+    import argparse
+    from types import SimpleNamespace
+
+    from fmd.orchestrate.gpu_phases import ServerControlError
+
+    class FakeDatabase:
+        def close(self) -> None:
+            pass
+
+    registry = SimpleNamespace(
+        programmes=SimpleNamespace(classifier=SimpleNamespace(purpose="programme_equivalence")),
+        models=SimpleNamespace(profiles={}),
+    )
+    monkeypatch.setattr("fmd.cli.load_registry", lambda config_dir: registry)
+    monkeypatch.setattr("fmd.cli._database", lambda args: FakeDatabase())
+    monkeypatch.setattr("fmd.cli._programme_router", lambda reg, db: object())
+
+    def explode(*args, **kwargs):
+        raise ServerControlError("server script start exited 1: no GGUF weights")
+
+    monkeypatch.setattr("fmd.ingest.materialise.materialise_from_database", explode)
+    from fmd.cli import _cmd_programmes_materialise
+
+    code = _cmd_programmes_materialise(
+        argparse.Namespace(
+            config_dir=CONFIG_DIR, dry_run=False, no_classifier=False, force=False, json=False
+        )
+    )
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "fmd programmes materialise: programmes.server: ServerControlError" in captured.err
+    assert "no GGUF weights" in captured.err
+    summary = json.loads(captured.out.strip().splitlines()[-1])
+    assert summary["ok"] is False
+    assert summary["failures"][0]["stage"] == "programmes.server"
+    assert "no GGUF weights" in summary["failures"][0]["reason"]
+
+
+def test_verify_records_a_server_start_failure(capsys, monkeypatch) -> None:
+    """The verify stage records the real start error and names it on stderr."""
+    import argparse
+
+    from fmd.config import load_registry
+    from fmd.orchestrate.gpu_phases import ServerControlError
+
+    registry = load_registry(CONFIG_DIR, env={})
+
+    class FakeDatabase:
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr("fmd.cli.load_registry", lambda config_dir: registry)
+    monkeypatch.setattr("fmd.cli._database", lambda args: FakeDatabase())
+    monkeypatch.setattr("fmd.db.repositories.ClaimsRepo", lambda database: object())
+    monkeypatch.setattr("fmd.db.repositories.ExtractionsRepo", lambda database: object())
+    monkeypatch.setattr(
+        "fmd.extract.pipeline.build_router",
+        lambda models, mock=False, fixtures_dir=None, sink=None: object(),
+    )
+    monkeypatch.setattr("fmd.verify.Verifier", lambda **kwargs: object())
+
+    def explode(**kwargs):
+        raise ServerControlError("server script start exited 1: no GGUF weights")
+
+    monkeypatch.setattr("fmd.verify.runner.verify_pending", explode)
+    from fmd.cli import _cmd_verify
+
+    code = _cmd_verify(argparse.Namespace(config_dir=CONFIG_DIR, mock=True, fixtures=None, limit=5))
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "fmd verify: verify.server: ServerControlError" in captured.err
+    assert "no GGUF weights" in captured.err
+    summary = json.loads(captured.out.strip().splitlines()[-1])
+    assert summary["ok"] is False
+    assert summary["failures"][0]["stage"] == "verify.server"
+    assert "no GGUF weights" in summary["failures"][0]["reason"]

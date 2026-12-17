@@ -661,3 +661,113 @@ def test_record_manual_decision_persists_and_applies(registry) -> None:
     assert SCOPE_UNCERTAIN_REASON not in update["review_reasons"]
     assert "possible_duplicate_programme_name:X" in update["review_reasons"]
     assert update["scope_tier"] == "manual"
+
+
+# ------------------------------------------- server ownership (drained13p)
+
+
+class RecordingPhase:
+    """One text-model server window: records start/stop, can fail to start."""
+
+    def __init__(self, events: list[str], *, error: Exception | None = None) -> None:
+        self.events = events
+        self.error = error
+
+    def __enter__(self):
+        self.events.append("server.start")
+        if self.error is not None:
+            raise self.error
+        return self
+
+    def __exit__(self, *_exc_info) -> bool:
+        self.events.append("server.stop")
+        return False
+
+
+class EventRouter(FakeRouter):
+    """A FakeRouter that records the model call in the shared event order."""
+
+    def __init__(self, *args, events: list[str], **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.events = events
+
+    def call(self, **kwargs):
+        self.events.append("llm")
+        return super().call(**kwargs)
+
+
+def test_classify_starts_the_model_server_before_the_first_call_and_stops_after(
+    registry,
+) -> None:
+    """The classifier owns the server, independent of what ran before it."""
+    candidate, key = _candidate(
+        "Bachelor of Laboratory Diagnostics",
+        evidence=('claim 1 [curriculum.lab] "clinical laboratory rotations"',),
+    )
+    events: list[str] = []
+    router = EventRouter(
+        answers={
+            key: {
+                "equivalent": "no",
+                "rationale": "not the field",
+                "evidence": ["claim 1"],
+            }
+        },
+        models=registry.models,
+        events=events,
+    )
+
+    decisions, _notes = classify(
+        [candidate],
+        taxonomy=Taxonomy(registry.programmes),
+        config=registry.programmes,
+        router=router,
+        server_phase=lambda: RecordingPhase(events),
+    )
+
+    assert events == ["server.start", "llm", "server.stop"]
+    assert decisions[key].reason == "semantic_not_equivalent"
+
+
+def test_classify_without_a_model_call_never_starts_the_server(registry) -> None:
+    """No evidence and no field signal: decided without asking, so no server."""
+    candidate, key = _candidate("Bachelor of Unrelated Studies")
+    events: list[str] = []
+    router = EventRouter(events=events, models=registry.models)
+
+    decisions, _notes = classify(
+        [candidate],
+        taxonomy=Taxonomy(registry.programmes),
+        config=registry.programmes,
+        router=router,
+        server_phase=lambda: RecordingPhase(events),
+    )
+
+    assert events == []
+    assert router.calls == []
+    assert decisions[key].reason == "semantic_no_evidence_uncertain"
+
+
+def test_classify_server_start_failure_propagates_and_no_model_call_happens(registry) -> None:
+    """A server that cannot start is the real error, never a degraded call."""
+    from fmd.orchestrate.gpu_phases import ServerControlError
+
+    candidate, _key = _candidate(
+        "Bachelor of Laboratory Diagnostics",
+        evidence=('claim 1 [curriculum.lab] "clinical laboratory rotations"',),
+    )
+    events: list[str] = []
+    router = EventRouter(events=events, models=registry.models)
+    error = ServerControlError("server script start exited 1: no GGUF weights")
+
+    with pytest.raises(ServerControlError, match="no GGUF weights"):
+        classify(
+            [candidate],
+            taxonomy=Taxonomy(registry.programmes),
+            config=registry.programmes,
+            router=router,
+            server_phase=lambda: RecordingPhase(events, error=error),
+        )
+
+    assert events == ["server.start"]
+    assert router.calls == []

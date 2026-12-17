@@ -19,6 +19,7 @@ Conservative by construction:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
 from dataclasses import dataclass
@@ -27,6 +28,7 @@ from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, Field
 
+from fmd.llm.serving import ServerPhase
 from fmd.programmes.taxonomy import ScopeDecision
 
 LOGGER = logging.getLogger(__name__)
@@ -201,6 +203,7 @@ def classify(
     router: Any | None,
     store: DecisionStore | None = None,
     countries: dict[str, str | None] | None = None,
+    server_phase: ServerPhase | None = None,
 ) -> tuple[dict[str, ScopeDecision], list[str]]:
     """Decide a batch of candidates; returns (decisions by key, notes).
 
@@ -209,6 +212,9 @@ def classify(
     ``ProgrammesConfig``; ``router`` is the provider-agnostic model router
     (may be ``None`` — every candidate then stays ``uncertain``);
     ``countries`` maps candidate key -> country for the decision record.
+    ``server_phase`` (when the provider is local) owns the text-model server
+    around the model calls: entered only when at least one candidate will
+    actually be asked, always stopped afterwards.
     """
     classifier = config.classifier
     definition = config.definition
@@ -280,54 +286,61 @@ def classify(
     for candidate in pending:
         unique.setdefault(candidate.key, candidate)
     ordered = sorted(unique.values(), key=lambda candidate: candidate.key)
-    for start in range(0, len(ordered), size):
-        bundle = ordered[start : start + size]
-        bundles += 1
-        response = _call_router(
-            bundle,
-            purpose=classifier.purpose,
-            prompt_version=classifier.prompt_version,
-            definition_text=taxonomy.definition_text(),
-            router=router,
-        )
-        by_key = {decision.key: decision for decision in response.decisions}
-        for candidate in bundle:
-            raw = by_key.get(candidate.key)
-            if raw is None:
-                verdict = EquivalenceDecision(
-                    key=candidate.key,
-                    equivalent="uncertain",
-                    rationale="model omitted this item",
-                )
-                notes.append("model omitted an item; marked uncertain")
-            else:
-                verdict = _validated(candidate, raw)
-                if verdict is not raw:
-                    notes.append(f"{candidate.key}: yes without evidence downgraded to uncertain")
-            decision = _to_scope_decision(verdict, classifier.prompt_version, model=model_id)
-            decisions[candidate.key] = decision
-            if store is not None and classifier.cache:
-                store.put(
-                    {
-                        "cache_key": candidate.key,
-                        "normalised_name": candidate.normalised_name,
-                        "raw_name": candidate.raw_name,
-                        "institution_type": candidate.institution_type,
-                        "country": (countries or {}).get(candidate.key),
-                        "decision": _decision_word(decision),
-                        "tier": "semantic",
-                        "confidence": decision.confidence,
-                        "rationale": decision.reason,
-                        "evidence": list(decision.evidence),
-                        "model": decision.model,
-                        "prompt_version": decision.prompt_version,
-                        "cached": False,
-                        "needs_review": decision.needs_review,
-                        "flags": list(decision.flags),
-                        "definition_version": definition.version,
-                        "decided_by": "classifier",
-                    }
-                )
+    # The server window opens only when a candidate will actually be asked
+    # (ordered is exactly the set that survives the cache and evidence
+    # pre-filters), and closes on every exit path.
+    phase = server_phase() if ordered and server_phase is not None else contextlib.nullcontext()
+    with phase:
+        for start in range(0, len(ordered), size):
+            bundle = ordered[start : start + size]
+            bundles += 1
+            response = _call_router(
+                bundle,
+                purpose=classifier.purpose,
+                prompt_version=classifier.prompt_version,
+                definition_text=taxonomy.definition_text(),
+                router=router,
+            )
+            by_key = {decision.key: decision for decision in response.decisions}
+            for candidate in bundle:
+                raw = by_key.get(candidate.key)
+                if raw is None:
+                    verdict = EquivalenceDecision(
+                        key=candidate.key,
+                        equivalent="uncertain",
+                        rationale="model omitted this item",
+                    )
+                    notes.append("model omitted an item; marked uncertain")
+                else:
+                    verdict = _validated(candidate, raw)
+                    if verdict is not raw:
+                        notes.append(
+                            f"{candidate.key}: yes without evidence downgraded to uncertain"
+                        )
+                decision = _to_scope_decision(verdict, classifier.prompt_version, model=model_id)
+                decisions[candidate.key] = decision
+                if store is not None and classifier.cache:
+                    store.put(
+                        {
+                            "cache_key": candidate.key,
+                            "normalised_name": candidate.normalised_name,
+                            "raw_name": candidate.raw_name,
+                            "institution_type": candidate.institution_type,
+                            "country": (countries or {}).get(candidate.key),
+                            "decision": _decision_word(decision),
+                            "tier": "semantic",
+                            "confidence": decision.confidence,
+                            "rationale": decision.reason,
+                            "evidence": list(decision.evidence),
+                            "model": decision.model,
+                            "prompt_version": decision.prompt_version,
+                            "cached": False,
+                            "needs_review": decision.needs_review,
+                            "flags": list(decision.flags),
+                            "definition_version": definition.version,
+                            "decided_by": "classifier",
+                        }
+                    )
     if bundles:
         LOGGER.info("programme equivalence: %d bundle(s), %d name(s)", bundles, len(ordered))
     return decisions, notes

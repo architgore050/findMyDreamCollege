@@ -1065,13 +1065,9 @@ class Orchestrator:
         host without the weights. The stage enters the phase only when a gap
         exists, and the phase always stops the server afterwards.
         """
-        profile = getattr(self.registry.models, "profiles", {}).get("gapfill")
-        if getattr(profile, "provider", None) != "local":
-            return None
-        from fmd.orchestrate.gpu_phases import ResourcePhaseManager
+        from fmd.orchestrate.gpu_phases import local_serve_phase
 
-        manager = ResourcePhaseManager(registry=self.registry, device="cuda")
-        return lambda: manager.serve_phase(stage="gapfill")
+        return local_serve_phase(self.registry, "gapfill")
 
     # ------------------------------------------------------------------- acquire
     def _extract_resume_model(self) -> str | None:

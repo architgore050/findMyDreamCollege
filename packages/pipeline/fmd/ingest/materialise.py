@@ -535,6 +535,7 @@ def materialise_from_database(
     *,
     scoper: Any | None = None,
     router: Any | None = None,
+    server_phase: Any | None = None,
     dry_run: bool = False,
     force: bool = False,
 ) -> MaterialiseResult:
@@ -548,13 +549,14 @@ def materialise_from_database(
     ``router`` (the provider-agnostic model router) additionally enables the
     Tier-2 semantic classifier. Without a router, names no rule decides stay
     ``uncertain`` → ``needs_review`` — conservative by construction.
+    ``server_phase`` owns the local text model around the classifier's calls.
     """
     from fmd.orchestrate.ingest import ProgrammeStage
 
     stage = ProgrammeStage.from_database(database, registry)
     mapping = stage.mapping()
     if scoper is None:
-        scoper = _scoper_for(database, registry, mapping, router=router)
+        scoper = _scoper_for(database, registry, mapping, router=router, server_phase=server_phase)
     return materialise_programmes(
         stage.programmes,
         stage.entities,
@@ -566,7 +568,12 @@ def materialise_from_database(
 
 
 def _scoper_for(
-    database: Any, registry: Any | None, mapping: ProgrammeMapping, *, router: Any | None
+    database: Any,
+    registry: Any | None,
+    mapping: ProgrammeMapping,
+    *,
+    router: Any | None,
+    server_phase: Any | None = None,
 ) -> Any | None:
     """A scoper over the registry taxonomy, or ``None`` without one.
 
@@ -584,7 +591,7 @@ def _scoper_for(
         from fmd.db.repositories import ProgrammesRepo
 
         store = RepoDecisionStore(ProgrammesRepo(database))
-    return build_scoper(registry, mapping, store=store, router=router)
+    return build_scoper(registry, mapping, store=store, router=router, server_phase=server_phase)
 
 
 def materialise_stage_run(stage: Any, *, summary: RunSummary) -> list[Any]:

@@ -5,15 +5,19 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+
+import pytest
 
 from fmd.extract.pipeline import build_router
 from fmd.verify.casefile import evaluate_fixture_dir, load_case, run_case
 from fmd.verify.metrics import verification_metrics
 from fmd.verify.policy import VerifyPolicy, cost_per_1k_claims
 from fmd.verify.prompts import PROMPTS_DIR, load_prompt, prompt_versions
+from fmd.verify.runner import verify_pending
 from fmd.verify.schemas import VerdictBundle
-from fmd.verify.types import ClaimView
+from fmd.verify.types import ClaimView, VerificationRun
 from fmd.verify.verifier import (
     Verifier,
     bounded_window,
@@ -1419,3 +1423,110 @@ def test_measured_verification_rejections_eval_reports_the_same_numbers(registry
     assert payload["correct_rejected"] == 0
     assert payload["verified_rate"] == 1.0
     assert payload["repairs"] == 3
+
+
+# ------------------------------------------------ pending-claim server window
+
+
+class _PendingClaims:
+    def __init__(self, rows: list[Any]) -> None:
+        self.rows = rows
+
+    def list_unverified(self, *, limit: int) -> list[Any]:
+        return self.rows[:limit]
+
+
+class _Extractions:
+    def __init__(self, texts: dict[int, str]) -> None:
+        self.texts = texts
+
+    def get(self, extraction_id: int) -> Any:
+        text = self.texts.get(extraction_id)
+        return None if text is None else SimpleNamespace(text=text)
+
+
+class _EventVerifier:
+    """A verifier stub that records the model call."""
+
+    prompt = SimpleNamespace(ref="verify@v1")
+    model = "test-verifier"
+
+    def __init__(self, events: list[str]) -> None:
+        self.events = events
+
+    def start_run(self) -> None:
+        pass
+
+    def verify_claims(self, claims: list[Any], *, text: str) -> VerificationRun:
+        self.events.append("llm")
+        return VerificationRun(calls=1)
+
+
+class _RecordingPhase:
+    """One text-model server window: records start/stop, can fail to start."""
+
+    def __init__(self, events: list[str], *, error: Exception | None = None) -> None:
+        self.events = events
+        self.error = error
+
+    def __enter__(self):
+        self.events.append("server.start")
+        if self.error is not None:
+            raise self.error
+        return self
+
+    def __exit__(self, *_exc_info) -> bool:
+        self.events.append("server.stop")
+        return False
+
+
+def _claim(claim_id: int, extraction_id: int) -> SimpleNamespace:
+    return SimpleNamespace(id=claim_id, extraction_id=extraction_id)
+
+
+def test_verify_pending_starts_the_server_before_the_first_call_and_stops_after() -> None:
+    """The verify stage owns the text model around its calls, then stops it."""
+    events: list[str] = []
+
+    run = verify_pending(
+        claims=_PendingClaims([_claim(1, 10)]),
+        extractions=_Extractions({10: "source text"}),
+        verifier=_EventVerifier(events),
+        server_phase=lambda: _RecordingPhase(events),
+    )
+
+    assert events == ["server.start", "llm", "server.stop"]
+    assert run.calls == 1
+
+
+def test_verify_pending_with_an_empty_queue_never_starts_the_server() -> None:
+    """Nothing pending: no model call, so no server is loaded."""
+    events: list[str] = []
+
+    run = verify_pending(
+        claims=_PendingClaims([]),
+        extractions=_Extractions({}),
+        verifier=_EventVerifier(events),
+        server_phase=lambda: _RecordingPhase(events),
+    )
+
+    assert events == []
+    assert run.calls == 0
+
+
+def test_verify_pending_server_start_failure_propagates_and_no_call_happens() -> None:
+    """A server that cannot start is the real error, never a degraded call."""
+    from fmd.orchestrate.gpu_phases import ServerControlError
+
+    events: list[str] = []
+    error = ServerControlError("server script start exited 1: no GGUF weights")
+
+    with pytest.raises(ServerControlError, match="no GGUF weights"):
+        verify_pending(
+            claims=_PendingClaims([_claim(1, 10)]),
+            extractions=_Extractions({10: "source text"}),
+            verifier=_EventVerifier(events),
+            server_phase=lambda: _RecordingPhase(events, error=error),
+        )
+
+    assert events == ["server.start"]

@@ -1788,9 +1788,41 @@ def _cmd_coverage_report(args: argparse.Namespace, database: Any = None) -> int:
     return 0
 
 
+def _local_serve_phase(registry: Any, purpose: str, *, stage: str) -> Any | None:
+    """The local text model's serve phase for an LLM stage (None when hosted).
+
+    A stage that calls the model must own the server: start before the first
+    call, stop on every exit path, independent of what the previous stage left
+    running. A hosted provider resolves to None and the call runs directly.
+    """
+    from fmd.orchestrate.gpu_phases import local_serve_phase
+
+    return local_serve_phase(registry, purpose, stage=stage)
+
+
+def _fail_stage_with_server_error(
+    summary: Any, *, command: str, stage: str, exc: BaseException
+) -> int:
+    """Record a model-server failure in the summary and name it on stderr.
+
+    The summary is the durable record (the pipeline reads its last JSON line
+    for the recorded reason); stderr is what an operator reads first. Both
+    carry the real exception chain, so a start failure is never an empty log.
+    """
+    from fmd.llm.serving import error_chain
+
+    reason = error_chain(exc)
+    summary.fail(f"{stage}.server", reason)
+    print(f"fmd {command}: {stage}.server: {reason}", file=sys.stderr)
+    summary.finish()
+    print(summary.as_json())
+    return 1
+
+
 def _cmd_verify(args: argparse.Namespace) -> int:
     from fmd.db.repositories import ClaimsRepo, ExtractionsRepo
     from fmd.extract.pipeline import build_router
+    from fmd.orchestrate.gpu_phases import ServerControlError
     from fmd.orchestrate.ledger import RunSummary, utcnow
     from fmd.verify import Verifier, VerifyPolicy
     from fmd.verify.prompts import PromptNotFound
@@ -1819,11 +1851,18 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             extractions=ExtractionsRepo(database),
             verifier=verifier,
             limit=args.limit,
+            # A mock router never contacts a server (offline tests); a local
+            # provider gets a phase that owns the server around the calls.
+            server_phase=(
+                None if args.mock else _local_serve_phase(registry, "verify", stage="verify")
+            ),
         )
         record_summary(summary, run)
     except (VerifierUnavailable, PromptNotFound) as exc:
         print(f"fmd verify: {exc}", file=sys.stderr)
         return 1
+    except ServerControlError as exc:
+        return _fail_stage_with_server_error(summary, command="verify", stage="verify", exc=exc)
     finally:
         database.close()
     summary.finish()
@@ -2910,6 +2949,20 @@ def _programme_router(registry: Any, database: Any) -> Any | None:
         return None
 
 
+def _programme_server_phase(registry: Any, router: Any | None) -> Any | None:
+    """The text-model server phase for the Tier-2 classifier, when local.
+
+    No router means no model call (names stay uncertain), so no server is
+    started. The classifier purpose resolves from ``config/programmes.yaml``;
+    a hosted provider needs no local server.
+    """
+    if router is None:
+        return None
+    classifier = getattr(getattr(registry, "programmes", None), "classifier", None)
+    purpose = getattr(classifier, "purpose", "programme_equivalence")
+    return _local_serve_phase(registry, purpose, stage="programmes")
+
+
 def _scope_tally(drafts: Any) -> dict[str, int]:
     """Dry-run scope counts: what the rules could decide and what waits.
 
@@ -2935,6 +2988,7 @@ def _scope_tally(drafts: Any) -> dict[str, int]:
 def _cmd_programmes_materialise(args: argparse.Namespace) -> int:
     from fmd.db.repositories import EntitiesRepo, ProgrammesRepo
     from fmd.ingest.materialise import materialise_from_database
+    from fmd.orchestrate.gpu_phases import ServerControlError
     from fmd.orchestrate.ledger import RunSummary, utcnow
 
     registry = load_registry(args.config_dir)
@@ -2951,6 +3005,7 @@ def _cmd_programmes_materialise(args: argparse.Namespace) -> int:
             database,
             registry,
             router=router,
+            server_phase=_programme_server_phase(registry, router),
             dry_run=args.dry_run,
             force=args.force,
         )
@@ -2965,6 +3020,10 @@ def _cmd_programmes_materialise(args: argparse.Namespace) -> int:
         programmes = ProgrammesRepo(database)
         counts = dict(programmes.counts())
         scope_counts = programmes.scope_counts()
+    except ServerControlError as exc:
+        return _fail_stage_with_server_error(
+            summary, command="programmes materialise", stage="programmes", exc=exc
+        )
     finally:
         database.close()
 

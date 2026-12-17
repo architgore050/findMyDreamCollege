@@ -57,7 +57,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -585,6 +585,30 @@ def resolve_controller(
             "acquire.yaml:batch.server_script to a real start|stop script"
         )
     return ScriptServerController(script, base_url=local_base_url(registry))
+
+
+def local_serve_phase(
+    registry: Any, purpose: str, *, stage: str | None = None
+) -> Callable[[], contextlib.AbstractContextManager[Any]] | None:
+    """The :meth:`ResourcePhaseManager.serve_phase` factory for ``purpose``.
+
+    Returns ``None`` when the purpose resolves to anything but the local
+    provider: a hosted provider needs no local server, and starting one would
+    be wrong on a host without the weights. The factory builds the manager
+    lazily, so a missing server script surfaces inside the stage (recorded with
+    its real error chain) instead of at CLI parse time. The stage enters the
+    phase only when it has model work, and the phase always stops the server
+    afterwards - no stage assumes another left it running.
+    """
+    profile = getattr(getattr(registry, "models", None), "profiles", {}).get(purpose)
+    if getattr(profile, "provider", None) != "local":
+        return None
+
+    def serve() -> contextlib.AbstractContextManager[Any]:
+        manager = ResourcePhaseManager(registry=registry, device="cuda")
+        return manager.serve_phase(stage=stage or purpose)
+
+    return serve
 
 
 class ResourcePhaseManager:
@@ -1387,6 +1411,7 @@ __all__ = [
     "is_resource_short_reason",
     "is_vram_short_reason",
     "local_base_url",
+    "local_serve_phase",
     "pin_device_env",
     "reject_server_control_off",
     "require_cuda_window",
