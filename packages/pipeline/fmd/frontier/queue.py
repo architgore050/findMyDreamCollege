@@ -1,10 +1,10 @@
 """Postgres-backed crawl frontier (brief §7, §21).
 
 The WS-A contract gives us ``CrawlFrontierRepo`` (enqueue/get/list_due/set_state/
-count_by_state). Everything else needed for a restartable crawl — per-domain
-daily budget, yield score, stop-crawl rule, quarantine — is kept in small
-protocols with in-memory implementations for tests and Postgres implementations
-in :mod:`fmd.frontier.state`. No crawler state lives only in a process.
+count_by_state). Everything else needed for a restartable crawl — yield score,
+stop-crawl rule, quarantine — is kept in small protocols with in-memory
+implementations for tests and Postgres implementations in
+:mod:`fmd.frontier.state`. No crawler state lives only in a process.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
 from fmd.adapters.links import url_priority
@@ -86,9 +86,6 @@ class CrawlStatsStore(Protocol):
     def record_page(
         self, domain: str, url: str, when: datetime, *, valuable: float, pages: int
     ) -> None:  # pragma: no cover - protocol
-        ...
-
-    def pages_today(self, domain: str, since: datetime) -> int:  # pragma: no cover
         ...
 
     def domain_yield(self, domain: str) -> tuple[int, float]:  # pragma: no cover
@@ -293,29 +290,19 @@ class InMemoryFrontierRepo:
 class InMemoryCrawlStats:
     pages: dict[str, int] = field(default_factory=dict)
     valuable: dict[str, float] = field(default_factory=dict)
-    day: dict[str, tuple[object, int]] = field(default_factory=dict)
 
     def record_page(
         self, domain: str, url: str, when: datetime, *, valuable: float, pages: int
     ) -> None:
         self.pages[domain] = self.pages.get(domain, 0) + pages
         self.valuable[domain] = self.valuable.get(domain, 0.0) + valuable
-        day_key = when.date()
-        stored_day, count = self.day.get(domain, (day_key, 0))
-        if stored_day != day_key:
-            count = 0
-        self.day[domain] = (day_key, count + pages)
-
-    def pages_today(self, domain: str, since: datetime) -> int:
-        day_key, count = self.day.get(domain, (since.date(), 0))
-        return count if day_key == since.date() else 0
 
     def domain_yield(self, domain: str) -> tuple[int, float]:
         return self.pages.get(domain, 0), self.valuable.get(domain, 0.0)
 
 
 class PostgresCrawlStats:
-    """Budget/yield derived from the existing ``crawl_frontier`` rows."""
+    """Yield derived from the existing ``crawl_frontier`` rows."""
 
     def __init__(self, database) -> None:
         self.repo = CrawlFrontierRepo(database)
@@ -327,19 +314,12 @@ class PostgresCrawlStats:
             return
         self.repo.update_yield(domain, pages, valuable / pages)
 
-    def pages_today(self, domain: str, since: datetime) -> int:
-        return self.repo.count_for_domain_since(domain, since)
-
     def domain_yield(self, domain: str) -> tuple[int, float]:
         return self.repo.yield_for_domain(domain)
 
 
-def day_start(at: datetime) -> datetime:
-    return datetime.combine(at.date(), time.min, tzinfo=UTC)
-
-
 class Frontier:
-    """Priority queue with per-domain budget, yield score and stop-crawl."""
+    """Priority queue with yield score, stop-crawl rule and quarantine."""
 
     def __init__(
         self,
@@ -348,7 +328,6 @@ class Frontier:
         stats: CrawlStatsStore | None = None,
         domain_state: DomainStateStore | None = None,
         clock: Clock | None = None,
-        max_pages_per_domain_per_day: int | None = None,
         stop_yield: float = STOP_YIELD_THRESHOLD,
         stop_after_pages: int = STOP_AFTER_PAGES,
         max_attempts: int = DEFAULT_MAX_ATTEMPTS,
@@ -357,11 +336,6 @@ class Frontier:
         self.stats = stats or InMemoryCrawlStats()
         self.domain_state = domain_state or InMemoryDomainStateStore()
         self.clock = clock or SystemClock()
-        if max_pages_per_domain_per_day is None:
-            from fmd.settings import get_settings
-
-            max_pages_per_domain_per_day = get_settings().max_pages_per_domain_per_day
-        self.max_pages_per_domain_per_day = max_pages_per_domain_per_day
         self.stop_yield = stop_yield
         self.stop_after_pages = stop_after_pages
         self.max_attempts = max_attempts
@@ -422,14 +396,7 @@ class Frontier:
             )
         )
 
-    # ------------------------------------------------------------------- budget
-    def pages_today(self, domain: str, *, at: datetime | None = None) -> int:
-        at = at or self.clock.now()
-        return self.stats.pages_today(domain, day_start(at))
-
-    def budget_remaining(self, domain: str, *, at: datetime | None = None) -> int:
-        return max(0, self.max_pages_per_domain_per_day - self.pages_today(domain, at=at))
-
+    # ------------------------------------------------------------------- yield
     def yield_score(self, domain: str) -> float:
         pages, valuable = self.stats.domain_yield(domain)
         return 0.0 if pages == 0 else min(1.0, valuable / pages)
@@ -457,8 +424,6 @@ class Frontier:
         at = at or self.clock.now()
         for record in self.repo.list_due(at, limit):
             if self._quarantined(record.domain):
-                continue
-            if self.budget_remaining(record.domain, at=at) <= 0:
                 continue
             if self.should_stop(record.domain):
                 logger.info("stop-crawl for %s: %s", record.domain, self.stop_reason(record.domain))

@@ -60,7 +60,6 @@ class Harness:
         adapters: dict[str, Any] | None = None,
         fetcher: FakeFetcher | None = None,
         router: Any = None,
-        frontend_limit: int = 10,
         retry_policy: Any = None,
     ) -> None:
         self.clock = FakeClock()
@@ -74,7 +73,7 @@ class Harness:
         self.scores = MemoryScores()
         self.store = SnapshotStore(tmp_path / "snapshots")
         self.ledger = JsonFileLedger(tmp_path / "ledger")
-        self.frontier = make_frontier(clock=self.clock, max_pages_per_domain_per_day=frontend_limit)
+        self.frontier = make_frontier(clock=self.clock)
         self.sources = sources or []
         self.adapters = adapters or {}
         self.fetcher = fetcher or FakeFetcher({})
@@ -431,8 +430,8 @@ def test_crawl_304_bumps_last_seen_without_snapshot(tmp_path, registry) -> None:
     record = frontier_rows(harness.frontier)[0]
     assert record.state == "done"
     assert record.attempts == 1
-    # A 304 costs no crawl budget.
-    assert harness.frontier.pages_today("college.ac.in") == 0
+    # A 304 credits no yield: it fetched no new page.
+    assert harness.frontier.stats.domain_yield("college.ac.in") == (0, 0)
 
 
 POST_URL = "https://nabh.co/wp-admin/admin-ajax.php?action=get_hospitals&page=2"
@@ -704,7 +703,6 @@ def test_crawl_dedupes_identical_content_across_urls(tmp_path, registry) -> None
                 second: response(second, body=body, headers={"content-type": "text/plain"}),
             }
         ),
-        frontend_limit=100,
     )
 
     summary = harness.orchestrator.crawl(limit=5)
@@ -915,7 +913,6 @@ def test_crawl_emits_cumulative_progress_for_planned_and_drained_refs(tmp_path, 
                 for url in urls
             }
         ),
-        frontend_limit=100,
     )
     lines: list[str] = []
 
@@ -1011,7 +1008,6 @@ def test_crawl_limit_bounds_attempts_not_discovery(tmp_path, registry) -> None:
                 for url in urls
             }
         ),
-        frontend_limit=100,
     )
 
     summary = harness.orchestrator.crawl(limit=2)
@@ -1056,7 +1052,6 @@ def test_crawl_attempts_rotate_across_sources(tmp_path, registry) -> None:
                 for url in [*bulk_urls, *small_urls]
             }
         ),
-        frontend_limit=100,
     )
 
     summary = harness.orchestrator.crawl(limit=10)

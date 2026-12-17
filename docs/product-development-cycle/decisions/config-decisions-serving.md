@@ -199,7 +199,7 @@ they are kept and the measurement that would decide them is named.
 | `outline` (heading 120 chars / 14 words, caps ≥2 words, numbered 10 words / 2-sequence, Devanagari 0.5 / 2 words, `max_nodes` 1000) | as file | **KEEP.** Heuristic heading bounds with a safety cap; a wrong heading is a hint, never a claim. `config/acquire.yaml:76-98`. |
 | `anomaly` (block 3× median, entropy 0.45, min block 120 chars, page 80 chars, 20 repeats, OCR block/page caps 6000/12000, repeat ratio 0.5, truncation rules) | as file | **KEEP.** These are loop detectors, not filters: a page is quarantined only with the recorded evidence, and the caps are far above a real A4 page (~4k chars). `config/acquire.yaml:100-147`. |
 | `bbox` (`page_epsilon` 1.0 pt, gate T0/T1 only) | as file | **KEEP.** PDF-point tolerance; OCR block boxes cannot be finer than a block, so gating them would be a false promise. `config/acquire.yaml:337-345`. |
-| `web_politeness` (`default_rps` 1, 200 pages/domain/day, fetch timeouts, retries, recheck windows, outage breaker) | as file | **KEEP.** Politeness beats throughput (invariant 9); 1 rps/domain and 200 pages/day are polite defaults, and the outage breaker spans ≥2 hosts so one slow host cannot abort a run. Raising them is a deliberate operator act, not a default. `config/acquire.yaml:458-544`; `fmd/fetch/politeness.py`. |
+| `web_politeness` (`default_rps` 1, fetch timeouts, retries, recheck windows, outage breaker) | as file | **KEEP.** Politeness beats throughput (invariant 9): 1 rps/domain plus robots `Crawl-delay`/`Retry-After` is the actual pacing mechanism, and the outage breaker spans ≥2 hosts so one slow host cannot abort a run. The per-domain daily page cap (200) was **REMOVED**: a round number inherited from the frontier scaffold, with no documented incident, host complaint, measurement or legal constraint behind it; at 1 rps it is ~3 minutes of pacing, and it blocked 672 queued NABH refs after 200 pages until midnight. | `config/acquire.yaml:512-597`; `fmd/fetch/politeness.py`. |
 
 ## UNKNOWNS (recorded, not guessed)
 
@@ -215,6 +215,7 @@ they are kept and the measurement that would decide them is named.
 | File | Value | Old → New |
 |---|---|---|
 | `config/acquire.yaml` | `backends.T1.min_free_vram_gib` | 1.0 → 1.5 |
+| `config/acquire.yaml` | `web_politeness.max_pages_per_domain_per_day` | 200 → removed (no documented problem; robots + 1 rps is the politeness mechanism) |
 | `config/acquire.yaml` | `backends.T2.max_seconds` | 900 → 1800 |
 | `config/acquire.yaml` | `batch.poll_timeout_s` | 600 → 180 |
 | `config/gapfill.yaml` | `budgets.max_steps_per_gap` | 8 → 40 |

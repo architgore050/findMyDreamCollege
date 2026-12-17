@@ -158,7 +158,7 @@ def test_404_expires_row_with_future_stamp_and_no_yield_credit() -> None:
     assert after.state == "done"
     assert after.next_allowed_at == clock.now() + timedelta(days=90)
     assert after.expired_at == after.next_allowed_at
-    assert frontier.pages_today("rgu.ac.in") == 0
+    assert frontier.stats.domain_yield("rgu.ac.in") == (0, 0)
     assert frontier.repo.list_due(clock.now()) == []
 
 

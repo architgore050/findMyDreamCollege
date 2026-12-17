@@ -44,36 +44,9 @@ def test_priority_order_and_domain_keying() -> None:
     assert record.state == "in_progress"
 
 
-def test_per_domain_daily_budget_exhaustion() -> None:
-    frontier = make_frontier(max_pages_per_domain_per_day=2)
-    for index in range(3):
-        frontier.enqueue(f"https://college.ac.in/page-{index}")
-
-    for _ in range(2):
-        record = frontier.claim()
-        assert record is not None
-        frontier.complete(record.url, valuable_pages=1)
-
-    assert frontier.budget_remaining("college.ac.in") == 0
-    assert frontier.claim() is None
-
-
-def test_budget_resets_next_day() -> None:
-    frontier = make_frontier(max_pages_per_domain_per_day=1)
-    frontier.enqueue("https://college.ac.in/a")
-    record = frontier.claim()
-    assert record is not None
-    frontier.complete(record.url)
-
-    assert frontier.claim() is None
-    frontier.clock.advance(24 * 60 * 60)
-    frontier.enqueue("https://college.ac.in/b")
-    assert frontier.claim() is not None
-
-
 def test_stop_crawl_below_two_percent_after_200_pages() -> None:
     stats = InMemoryCrawlStats()
-    frontier = make_frontier(stats=stats, max_pages_per_domain_per_day=1000)
+    frontier = make_frontier(stats=stats)
     stats.record_page(
         "college.ac.in",
         "https://college.ac.in/bulk",
@@ -91,7 +64,7 @@ def test_stop_crawl_below_two_percent_after_200_pages() -> None:
 
 def test_stop_crawl_not_triggered_at_good_yield() -> None:
     stats = InMemoryCrawlStats()
-    frontier = make_frontier(stats=stats, max_pages_per_domain_per_day=1000)
+    frontier = make_frontier(stats=stats)
     stats.record_page(
         "college.ac.in",
         "https://college.ac.in/bulk",

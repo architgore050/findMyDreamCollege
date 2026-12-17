@@ -1317,21 +1317,6 @@ def test_should_continue_cycle_stops_when_only_backoff_waits():
     assert should_continue_cycle(1, ok, drain=True, max_cycles=None, pending=PendingWork()) is False
 
 
-def test_should_continue_cycle_stops_when_frontier_is_budget_blocked():
-    """Budget-blocked is a stop reason, not pending work.
-
-    The rows stay queued (the daily budget resets), but another cycle now
-    could only skip them, so the loop stops instead of spinning until
-    midnight.
-    """
-    from fmd.orchestrate.pipeline import PendingWork, should_continue_cycle
-
-    ok = RunResult("r", Path("/tmp"), 0, "ok", None)
-    pending = PendingWork(frontier_budget_blocked=True)
-    assert pending.any is False
-    assert should_continue_cycle(1, ok, drain=True, max_cycles=None, pending=pending) is False
-
-
 def test_should_continue_cycle_respects_max_cycles_and_failure():
     from fmd.orchestrate.pipeline import PendingWork, should_continue_cycle
 
@@ -1431,7 +1416,6 @@ def test_cli_max_cycles_with_pending_work_is_reported(config_dir: Path, capsys, 
         "pending": {
             "extractable": False,
             "frontier": False,
-            "frontier_budget_blocked": False,
             "institution_domains": False,
             "enumeration": False,
             "gapfill_requests": True,
@@ -1480,68 +1464,6 @@ def test_cli_max_cycles_without_pending_work_stays_silent(config_dir: Path, caps
     assert "stopped at max cycles" not in err
     manifest = json.loads((runs[0] / MANIFEST_FILENAME).read_text(encoding="utf-8"))
     assert "drain" not in manifest
-
-
-def test_cli_budget_blocked_frontier_stops_the_drain_with_the_reason(
-    config_dir: Path, capsys, monkeypatch
-):
-    """A frontier blocked only by the daily page budget stops the loop.
-
-    drained13i: NABH had 200 done rows today and 672 queued; without the
-    budget-aware probe the loop re-ran cycles that could only budget-skip
-    until midnight. Not a failure and not drained: the stop is recorded.
-    """
-    from fmd.orchestrate.pipeline import PendingWork
-
-    monkeypatch.setattr("fmd.orchestrate.pipeline_config.resolve_config_dir", lambda _: config_dir)
-    # The drain loop is faked below; the shared dev DB's schema is not an input.
-    monkeypatch.setattr("fmd.cli.ensure_schema_current", lambda *a, **k: None)
-    runs: list[Path] = []
-
-    def fake_run(config, plan, *, runner=None, tick=None, resource_probes=None, enforce_gates=True):
-        plan.log_dir.mkdir(parents=True, exist_ok=True)
-        (plan.log_dir / MANIFEST_FILENAME).write_text(
-            json.dumps({"schema_version": 1, "run_id": plan.run_id, "status": "ok"}),
-            encoding="utf-8",
-        )
-        runs.append(plan.log_dir)
-        return RunResult(
-            plan.run_id, plan.log_dir, 0, "ok", None, _passing_stage_results(config, plan)
-        )
-
-    monkeypatch.setattr("fmd.orchestrate.pipeline.run_pipeline", fake_run)
-    monkeypatch.setattr(
-        "fmd.cli._pending_work", lambda *a, **k: PendingWork(frontier_budget_blocked=True)
-    )
-    code = main(
-        [
-            "--config-dir",
-            str(config_dir),
-            "pipeline",
-            "run",
-            "--chain",
-            "e2e",
-            "--until-drained",
-            "--no-live",
-        ]
-    )
-    assert code == 0
-    assert len(runs) == 1  # no second cycle: it could attempt nothing
-    err = capsys.readouterr().err
-    assert "frontier is budget-blocked" in err
-    manifest = json.loads((runs[0] / MANIFEST_FILENAME).read_text(encoding="utf-8"))
-    assert manifest["drain"] == {
-        "stopped": "frontier_budget_blocked",
-        "cycle": 1,
-        "pending": {
-            "extractable": False,
-            "frontier": False,
-            "frontier_budget_blocked": True,
-            "institution_domains": False,
-            "enumeration": False,
-            "gapfill_requests": False,
-        },
-    }
 
 
 # --------------------------------------------------------------------- live view

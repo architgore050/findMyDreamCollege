@@ -31,9 +31,6 @@ class Settings(BaseSettings):
     contact_email: str = Field(default="", validation_alias="FMD_CONTACT_EMAIL")
     user_agent: str = Field(default="", validation_alias="FMD_USER_AGENT")
     default_rps: float = Field(default=1.0, validation_alias="FMD_DEFAULT_RPS")
-    max_pages_per_domain_per_day: int = Field(
-        default=200, validation_alias="FMD_MAX_PAGES_PER_DOMAIN_PER_DAY"
-    )
     cors_origins: str = Field(default="http://localhost:3000", validation_alias="FMD_CORS_ORIGINS")
 
     @model_validator(mode="after")

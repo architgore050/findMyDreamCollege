@@ -89,8 +89,8 @@ before the tier is called, and no auth/CAPTCHA/WAF bypass is attempted.
   preflight. Install: `uv sync --extra crawl` (brings the `mcp` SDK) plus
   Node.js 20+; `npx` downloads the server on first use.
 - Politeness response to a block is registry-driven (`config/acquire.yaml`
-  `web_politeness`): keep `FMD_DEFAULT_RPS` /
-  `FMD_MAX_PAGES_PER_DOMAIN_PER_DAY` low or drop the domain — never evade.
+  `web_politeness`): keep `FMD_DEFAULT_RPS` low or drop the domain — never
+  evade.
 - Contract sources: upstream README
   <https://raw.githubusercontent.com/microsoft/playwright-mcp/main/README.md>
   (tools/options), the published npm tarball

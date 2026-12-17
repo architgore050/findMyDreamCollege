@@ -3595,22 +3595,6 @@ def _cmd_pipeline_run(args: argparse.Namespace, cli_argv: list[str] | None) -> i
                     file=sys.stderr,
                     flush=True,
                 )
-            elif result.exit_code == 0 and pending.frontier_budget_blocked:
-                # Not a failure and not drained: every due frontier row sits on
-                # a domain that spent its daily page budget, so another cycle
-                # could only budget-skip until midnight. Record the reason
-                # instead of spinning.
-                stop = {
-                    "stopped": "frontier_budget_blocked",
-                    "cycle": cycle,
-                    "pending": pending.as_dict(),
-                }
-                print(
-                    "pipeline: crawl frontier is budget-blocked (per-domain daily "
-                    "page budget spent); stopping until the budget resets",
-                    file=sys.stderr,
-                    flush=True,
-                )
             if stop is not None:
                 try:
                     record_drain_stop(result.log_dir, stop)
