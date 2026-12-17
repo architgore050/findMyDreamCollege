@@ -1395,6 +1395,90 @@ def test_institution_domain_queued_remark_keeps_admission_time(pg_database) -> N
     repo.mark(names, "planned", reason="test_cleanup")
 
 
+def test_institution_domain_failed_turns_cool_down_then_park(pg_database) -> None:
+    """A repeatedly failing domain leaves the admission batch (migration 0028).
+
+    A partial walk that failed every later page stayed queued and was
+    re-admitted every cycle. One failed turn sets a cooldown; after the attempt
+    bound the domain is parked with its reason.
+    """
+    repo = InstitutionDomainsRepo(pg_database)
+    domain = f"retry-{_suffix()}.ac.in"
+    repo.upsert(InstitutionDomainSeed(domain=domain, seed_url=f"https://{domain}/", priority=5))
+    repo.mark([domain], "queued", reason="test_queue")
+    assert domain in [row.domain for row in repo.list_for_cycle(500)]
+
+    outcome = repo.record_turn_failure(
+        [domain], reason="adapter_no_progress:unreachable", max_attempts=2, cooldown_s=3600
+    )
+    assert outcome == {"cooled": [domain], "terminal": []}
+    # Cooling: not admitted, and not a candidate for the ingest either.
+    assert domain not in [row.domain for row in repo.list_for_cycle(500)]
+    assert domain not in [row.domain for row in repo.list_candidates(None)]
+    row = next(row for row in repo.list_by_state("queued") if row.domain == domain)
+    assert row.attempts == 1 and row.retry_after is not None
+
+    # The cooldown elapses: admissible again with the attempt kept.
+    with pg_database.connection() as conn:
+        conn.execute(
+            "UPDATE institution_domains SET retry_after = now() - interval '1 second' "
+            "WHERE domain = %s",
+            (domain,),
+        )
+    assert domain in [row.domain for row in repo.list_for_cycle(500)]
+
+    # The second failed turn reaches the bound: parked, never admitted again.
+    outcome = repo.record_turn_failure(
+        [domain], reason="adapter_no_progress:unreachable", max_attempts=2, cooldown_s=3600
+    )
+    assert outcome == {"cooled": [], "terminal": [domain]}
+    assert domain not in [row.domain for row in repo.list_for_cycle(500)]
+    parked = next(row for row in repo.list_by_state("skipped") if row.domain == domain)
+    assert parked.reason == "adapter_no_progress:unreachable"
+    assert parked.retry_after is None
+
+
+def test_institution_domain_resume_pending_is_admitted_first(pg_database) -> None:
+    """An incomplete BFS cursor outranks a fresh domain in admission."""
+    repo = InstitutionDomainsRepo(pg_database)
+    suffix = _suffix()
+    fresh = f"fresh-{suffix}.ac.in"
+    resumable = f"resume-{suffix}.ac.in"
+    for domain in (fresh, resumable):
+        repo.upsert(InstitutionDomainSeed(domain=domain, seed_url=f"https://{domain}/", priority=1))
+        repo.mark([domain], "queued", reason="test_queue")
+    # ``fresh`` was admitted last: plain rotation would pick it first.
+    with pg_database.connection() as conn:
+        conn.execute(
+            "UPDATE institution_domains SET last_queued_at = now() - interval '1 hour' "
+            "WHERE domain = %s",
+            (resumable,),
+        )
+        conn.execute(
+            "UPDATE institution_domains SET last_queued_at = now() WHERE domain = %s",
+            (fresh,),
+        )
+    repo.mark([resumable], "queued", resume=True)
+    ordered = [row.domain for row in repo.list_for_cycle(500) if row.domain in {fresh, resumable}]
+    assert ordered == [resumable, fresh]
+
+    # A failed turn keeps the cursor resumable while cooling down; a finished
+    # walk clears it and resets the retry budget.
+    repo.record_turn_failure(
+        [resumable], reason="adapter_no_progress:unreachable", max_attempts=3, cooldown_s=60
+    )
+    row = next(row for row in repo.list_by_state("queued") if row.domain == resumable)
+    assert row.resume_pending is True and row.retry_after is not None
+    repo.mark([resumable], "planned", reason="adapter_planned", caps_version="v1")
+    row = next(row for row in repo.list_by_state("planned") if row.domain == resumable)
+    assert row.attempts == 0
+    assert row.retry_after is None
+    assert row.resume_pending is False
+    # Leave the shared schema's queue as found: skipped is terminal for the
+    # admission and drain probes, so the leftover rows cannot leak into them.
+    repo.mark([fresh, resumable], "skipped", reason="test_cleanup")
+
+
 def test_institution_domain_entity_hint_matches_subdomains(pg_database) -> None:
     """A host belongs to the entity of its domain, exact or under it."""
     entity_id = (

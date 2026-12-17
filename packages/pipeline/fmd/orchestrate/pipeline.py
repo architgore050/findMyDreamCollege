@@ -524,11 +524,14 @@ class PendingWork:
     BFS is pending work even before it has enqueued anything, so the loop
     cannot stop between two bounded crawl cycles.
 
-    ``institution_domains`` counts the whole backlog (pending and queued): each
-    crawl cycle promotes a bounded batch of pending domains and consumes a
-    bounded batch of queued ones, so the flag tracks work that actually moves.
-    An operator bounds the loop with ``--max-cycles``; the remaining queues are
-    then recorded in the manifest instead of being silently treated as drained.
+    ``institution_domains`` counts the admissible backlog (pending and due
+    queued): each crawl cycle promotes a bounded batch of pending domains and
+    consumes a bounded batch of queued ones, so the flag tracks work that
+    actually moves. A domain cooling down after a failed turn (``retry_after``
+    in the future, migration 0028) is excluded: the cooldown cannot be waited
+    out inside a run, so it must not keep the drain loop spinning. An operator
+    bounds the loop with ``--max-cycles``; the remaining queues are then
+    recorded in the manifest instead of being silently treated as drained.
 
     ``gapfill_requests`` is the re-extraction queue: a request targets a
     snapshot that was already extracted, so it is never ``extractable`` work

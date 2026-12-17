@@ -287,6 +287,12 @@ class InstitutionDomainRecord(InstitutionDomainSeed):
     #: planned and under which registry cap fingerprint.
     last_crawled_at: datetime | None = None
     caps_version: str | None = None
+    #: Bounded retry bookkeeping (migration 0028): failed crawl turns since the
+    #: last successful/advancing one, the cooldown stamp before the domain is
+    #: admitted again, and whether its BFS cursor is incomplete (admit first).
+    attempts: int = 0
+    retry_after: datetime | None = None
+    resume_pending: bool = False
 
 
 class SnapshotCreate(RowModel):
@@ -2710,12 +2716,17 @@ class InstitutionDomainsRepo:
         ``limit=None`` returns the whole backlog: the caller ranks every row
         (name-aware targeting) and applies its own cap afterwards, so a fixed
         window ordered by the older stored priority cannot hide a domain.
+
+        A domain cooling down after a failed turn (``retry_after`` in the
+        future, migration 0028) is not a candidate: re-selecting it would only
+        re-mark the row the admission query already refuses.
         """
         bounded = "" if limit is None else " LIMIT %s"
         if recrawl_after_days is None:
             with self.db.connection() as conn:
                 rows = conn.execute(
                     "SELECT * FROM institution_domains WHERE state IN ('pending', 'queued') "
+                    "AND (retry_after IS NULL OR retry_after <= now()) "
                     "ORDER BY priority DESC, domain" + bounded,
                     () if limit is None else (limit,),
                 ).fetchall()
@@ -2724,11 +2735,12 @@ class InstitutionDomainsRepo:
             rows = conn.execute(
                 """
                 SELECT * FROM institution_domains
-                WHERE state IN ('pending', 'queued')
+                WHERE (retry_after IS NULL OR retry_after <= now())
+                  AND (state IN ('pending', 'queued')
                    OR (state = 'planned' AND (
                         last_crawled_at IS NULL
                         OR last_crawled_at < now() - (%s * interval '1 day')
-                        OR caps_version IS DISTINCT FROM %s))
+                        OR caps_version IS DISTINCT FROM %s)))
                 ORDER BY priority DESC, domain"""
                 + bounded,
                 (
@@ -2752,18 +2764,26 @@ class InstitutionDomainsRepo:
         """Queued domains for one crawl cycle, in admission order.
 
         Highest priority first (the ingest targeting already ranks the domains
-        that most plausibly run our programme), then the least recently
-        admitted: a domain whose walk was only partially advanced goes behind
-        the ones that never had a turn, so a long site cannot monopolise every
-        cycle and the whole queued set advances. ``last_queued_at`` is refreshed
-        when a domain is admitted/promoted, never by the mere read.
+        that most plausibly run our programme), and a domain whose BFS cursor
+        is incomplete before a fresh one: a partial walk (``resume_pending``)
+        only converges if it is continued, while ``max_pages_per_domain``
+        bounds how long one domain can hold the queue.
+
+        Within those bands the least recently admitted goes first, so the
+        whole queued set advances: ``last_queued_at`` is refreshed when a domain
+        is admitted/promoted, never by the mere read. A domain cooling down
+        after a failed turn (migration 0028) is not admitted before its
+        ``retry_after``: that is what stops a blocked/404 domain from being
+        re-admitted every cycle.
         """
         if limit <= 0:
             return []
         with self.db.connection() as conn:
             rows = conn.execute(
                 "SELECT * FROM institution_domains WHERE state = 'queued' "
-                "ORDER BY priority DESC, last_queued_at ASC NULLS FIRST, domain LIMIT %s",
+                "AND (retry_after IS NULL OR retry_after <= now()) "
+                "ORDER BY resume_pending DESC, priority DESC, "
+                "last_queued_at ASC NULLS FIRST, domain LIMIT %s",
                 (limit,),
             ).fetchall()
         return [_institution_domain(row) for row in rows]
@@ -2813,10 +2833,17 @@ class InstitutionDomainsRepo:
         shorter run bounds it with ``--max-cycles``; the remaining backlog is
         then reported in the drain stop record instead of being pretended
         drained.
+
+        A domain cooling down after a failed turn (``retry_after`` in the
+        future, migration 0028) is not pending work a cycle could do now: the
+        cooldown is time-based and cannot be waited out inside a run, so the
+        drain stops instead of re-cycling on it. It is picked up by a later
+        run once the cooldown elapses.
         """
         with self.db.connection() as conn:
             row = conn.execute(
-                "SELECT 1 FROM institution_domains WHERE state IN ('pending', 'queued') LIMIT 1"
+                "SELECT 1 FROM institution_domains WHERE state IN ('pending', 'queued') "
+                "AND (retry_after IS NULL OR retry_after <= now()) LIMIT 1"
             ).fetchone()
         return row is not None
 
@@ -2867,12 +2894,15 @@ class InstitutionDomainsRepo:
         reason: str | None = None,
         caps_version: str | None = None,
         admitted: bool = False,
+        resume: bool = False,
     ) -> int:
         """Move domains in the queue, recording when/under what caps they were crawled.
 
         ``planned`` means "the crawl happened": it stamps ``last_crawled_at``
         and the cap fingerprint so the next ingest can decide whether the
-        domain is due again (migration 0016).
+        domain is due again (migration 0016). It also clears the retry
+        bookkeeping (migration 0028): a successful sweep starts the next
+        recrawl with a fresh attempt budget.
 
         ``last_queued_at`` is the admission order (``list_for_cycle``). It moves
         only when a domain actually enters or leaves the queue head:
@@ -2880,13 +2910,18 @@ class InstitutionDomainsRepo:
         * a transition *into* ``queued`` (promotion from ``pending`` or a
           recrawl requeue) stamps it;
         * ``admitted=True`` stamps it for a domain that just finished its crawl
-          turn and stays queued (a partial walk goes behind the ones that never
-          had a turn).
+          turn and stays queued.
 
         A plain re-mark of an already-queued domain (the ingest selecting the
         same top-N every cycle) keeps the timestamp. Refreshing it there made
         every queued row share one timestamp again, defeating the rotation:
         the same domains were admitted every cycle while 200 waited.
+
+        ``resume=True`` marks a partial walk whose BFS cursor must be
+        continued: it sets ``resume_pending`` (so the next admission takes it
+        before a fresh domain) and gives the continued walk a fresh attempt
+        budget, because it made progress. ``planned``/``skipped`` clear the
+        flag; a ``skipped`` row is terminal until a recrawl requeues it.
         """
         names = [domain for domain in dict.fromkeys(domains) if domain]
         if not names:
@@ -2899,11 +2934,92 @@ class InstitutionDomainsRepo:
                 "                     THEN now() ELSE last_queued_at END, "
                 "last_crawled_at = CASE WHEN %s = 'planned' THEN now() ELSE last_crawled_at END, "
                 "caps_version = CASE WHEN %s = 'planned' THEN COALESCE(%s, caps_version) "
-                "                    ELSE caps_version END "
+                "                    ELSE caps_version END, "
+                "attempts = CASE WHEN %s = 'planned' OR %s THEN 0 ELSE attempts END, "
+                "retry_after = CASE WHEN %s IN ('planned', 'skipped') OR %s THEN NULL "
+                "                   ELSE retry_after END, "
+                "resume_pending = CASE WHEN %s IN ('planned', 'skipped') THEN false "
+                "                      WHEN %s THEN true ELSE resume_pending END "
                 "WHERE domain = ANY(%s)",
-                (state, reason, state, admitted, state, state, caps_version, names),
+                (
+                    state,
+                    reason,
+                    state,
+                    admitted,
+                    state,
+                    state,
+                    caps_version,
+                    state,
+                    resume,
+                    state,
+                    resume,
+                    state,
+                    resume,
+                    names,
+                ),
             )
         return int(getattr(row, "rowcount", 0) or 0)
+
+    def record_turn_failure(
+        self,
+        domains: Iterable[str],
+        *,
+        reason: str,
+        max_attempts: int,
+        cooldown_s: float,
+        terminal: bool = False,
+    ) -> dict[str, list[str]]:
+        """Record one failed crawl turn per domain (migration 0028).
+
+        A transient failure (robots disallow, unreachable, blocked, timeout,
+        5xx) puts the domain into a cooldown: it stays ``queued`` with
+        ``retry_after`` set and is not admitted before it elapses, then comes
+        back with its cursor intact. After ``max_attempts`` failed turns - or
+        at once for a ``terminal`` reason such as 404/410, which is an answer
+        about the URL and never gets better - the domain is parked as
+        ``skipped`` with ``reason`` recorded.
+
+        Returns ``{"cooled": [...], "terminal": [...]}`` so the caller can
+        log/incident the parked domains and finalise only their cursors.
+        A domain already ``planned``/``skipped`` is left untouched (the queue
+        may have moved it meanwhile).
+        """
+        names = [domain for domain in dict.fromkeys(domains) if domain]
+        if not names:
+            return {"cooled": [], "terminal": []}
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                """
+                UPDATE institution_domains SET
+                    attempts = attempts + 1,
+                    reason = %s,
+                    state = CASE WHEN %s OR attempts + 1 >= %s
+                                 THEN 'skipped' ELSE 'queued' END,
+                    retry_after = CASE WHEN %s OR attempts + 1 >= %s
+                                       THEN NULL
+                                       ELSE now() + (%s * interval '1 second') END,
+                    resume_pending = CASE WHEN %s OR attempts + 1 >= %s
+                                          THEN false ELSE resume_pending END
+                WHERE domain = ANY(%s) AND state NOT IN ('planned', 'skipped')
+                RETURNING domain, state
+                """,
+                (
+                    reason,
+                    terminal,
+                    max_attempts,
+                    terminal,
+                    max_attempts,
+                    float(cooldown_s),
+                    terminal,
+                    max_attempts,
+                    names,
+                ),
+            ).fetchall()
+        outcome: dict[str, list[str]] = {"cooled": [], "terminal": []}
+        for row in rows:
+            bucket = "terminal" if row["state"] == "skipped" else "cooled"
+            outcome[bucket].append(str(row["domain"]))
+        return outcome
 
     def set_priority(self, domain: str, priority: int, *, reason: str | None = None) -> None:
         with self.db.connection() as conn:
@@ -5862,8 +5978,12 @@ class CrawlEnumerationRepo:
         do not count: the domain will not be walked again until a recrawl
         requeues it, so a stale ``in_progress`` row left by an older cycle is
         not pending work. Without that exclusion ``--until-drained`` never
-        drains. Seed URLs are compared by host (scheme, path and case aside):
-        the cursor key is the canonical form of the same seed the queue row
+        drains. A domain cooling down after a failed turn (``retry_after`` in
+        the future, migration 0028) does not count either: the cooldown cannot
+        be waited out inside a run, and the queue probe excludes it for the
+        same reason, so the drain stops consistently instead of spinning.
+        Seed URLs are compared by host (scheme, path and case aside): the
+        cursor key is the canonical form of the same seed the queue row
         stores.
         """
         where = [
@@ -5871,6 +5991,11 @@ class CrawlEnumerationRepo:
             "NOT EXISTS ("
             "SELECT 1 FROM institution_domains d "
             "WHERE d.state IN ('planned', 'skipped') "
+            "AND lower(rtrim(split_part(d.seed_url, '/', 3), '.')) "
+            "= lower(rtrim(split_part(ce.seed_url, '/', 3), '.')))",
+            "NOT EXISTS ("
+            "SELECT 1 FROM institution_domains d "
+            "WHERE d.state = 'queued' AND d.retry_after > now() "
             "AND lower(rtrim(split_part(d.seed_url, '/', 3), '.')) "
             "= lower(rtrim(split_part(ce.seed_url, '/', 3), '.')))",
         ]

@@ -112,7 +112,7 @@ def _ref(url: str, *, source_id: str = "fixture", **metadata: Any) -> DocumentRe
 
 
 class FakeInstitutionDomains:
-    """Institution-domain queue stand-in: hints, candidates and state marks."""
+    """Institution-domain queue stand-in: hints, candidates, retry and marks."""
 
     def __init__(self, rows: list[Any], *, states: dict[str, str] | None = None) -> None:
         self.rows = list(rows)
@@ -121,13 +121,37 @@ class FakeInstitutionDomains:
         self.caps_version: str | None = None
         self.turns: dict[str, int] = {}
         self._turn = 0
+        # Migration 0028 bookkeeping, mirroring InstitutionDomainsRepo.
+        self.attempts: dict[str, int] = {}
+        self.retry_after: dict[str, datetime] = {}
+        self.resume_pending: set[str] = set()
+        self.now = datetime(2026, 1, 1, tzinfo=UTC)
+        self.cooled: list[str] = []
+        self.parked: list[str] = []
+
+    def _admissible(self, domain: str) -> bool:
+        retry = self.retry_after.get(domain)
+        return retry is None or retry <= self.now
 
     def list_by_state(self, state: str, limit: int = 500) -> list[Any]:
         return [row for row in self.rows if self.states.get(row.domain) == state][:limit]
 
     def list_for_cycle(self, limit: int = 500) -> list[Any]:
-        rows = [row for row in self.rows if self.states.get(row.domain) == "queued"]
-        rows.sort(key=lambda row: (-getattr(row, "priority", 0), self.turns.get(row.domain, -1)))
+        rows = [
+            row
+            for row in self.rows
+            if self.states.get(row.domain) == "queued" and self._admissible(row.domain)
+        ]
+        # Mirrors the SQL: resumable cursors first, then priority, then the
+        # least recently admitted (never admitted sorts first), then domain.
+        rows.sort(
+            key=lambda row: (
+                0 if row.domain in self.resume_pending else 1,
+                -getattr(row, "priority", 0),
+                self.turns.get(row.domain, -1),
+                row.domain,
+            )
+        )
         return rows[:limit]
 
     def promote(self, limit: int, *, reason: str | None = None) -> list[str]:
@@ -136,15 +160,19 @@ class FakeInstitutionDomains:
         promoted = [row.domain for row in pending[:limit]]
         for domain in promoted:
             self.states[domain] = "queued"
+            self._turn += 1
+            self.turns[domain] = self._turn
         return promoted
 
     def list_entity_hints(self, limit: int = 5000) -> list[Any]:
         return [row for row in self.rows if row.entity_id is not None][:limit]
 
     def list_candidates(self, limit: int = 500, **_policy: Any) -> list[Any]:
-        return [row for row in self.rows if self.states.get(row.domain) in ("pending", "queued")][
-            :limit
-        ]
+        return [
+            row
+            for row in self.rows
+            if self.states.get(row.domain) in ("pending", "queued") and self._admissible(row.domain)
+        ][:limit]
 
     def upsert(self, seed: Any) -> Any:
         row = next((row for row in self.rows if row.domain == seed.domain), None)
@@ -178,6 +206,7 @@ class FakeInstitutionDomains:
         reason: str | None = None,
         caps_version: str | None = None,
         admitted: bool = False,
+        resume: bool = False,
     ) -> None:
         self.reasons.append(reason or "")
         self.caps_version = caps_version
@@ -189,6 +218,42 @@ class FakeInstitutionDomains:
             if state == "queued" and (not was_queued or admitted):
                 self._turn += 1
                 self.turns[domain] = self._turn
+            if state in ("planned", "skipped") or resume:
+                self.attempts[domain] = 0
+                self.retry_after.pop(domain, None)
+            if state in ("planned", "skipped"):
+                self.resume_pending.discard(domain)
+            elif resume:
+                self.resume_pending.add(domain)
+
+    def record_turn_failure(
+        self,
+        domains: list[str],
+        *,
+        reason: str,
+        max_attempts: int,
+        cooldown_s: float,
+        terminal: bool = False,
+    ) -> dict[str, list[str]]:
+        """Mirrors InstitutionDomainsRepo.record_turn_failure."""
+        outcome: dict[str, list[str]] = {"cooled": [], "terminal": []}
+        for domain in domains:
+            if self.states.get(domain) in ("planned", "skipped"):
+                continue
+            attempts = self.attempts.get(domain, 0) + 1
+            self.attempts[domain] = attempts
+            self.reasons.append(reason)
+            if terminal or attempts >= max_attempts:
+                self.states[domain] = "skipped"
+                self.retry_after.pop(domain, None)
+                self.resume_pending.discard(domain)
+                self.parked.append(domain)
+                outcome["terminal"].append(domain)
+            else:
+                self.retry_after[domain] = self.now + timedelta(seconds=cooldown_s)
+                self.cooled.append(domain)
+                outcome["cooled"].append(domain)
+        return outcome
 
 
 def _domain_row(domain: str, entity_id: int, *, priority: int = 0) -> Any:

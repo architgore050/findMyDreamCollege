@@ -121,6 +121,21 @@ DEFAULT_MAX_PAGE_ATTEMPTS = 3
 #: advances when the budget was still available and every attempt failed.
 MAX_EMPTY_WALKS = 2
 
+#: Failed crawl turns one domain may accumulate across cycles before the queue
+#: parks it as ``skipped`` (``params.max_domain_attempts``). A turn with no new
+#: page counts as failed; a turn that reads a page resets the count. This is the
+#: queue-level bound (migration 0028) on top of the per-URL retry above: without
+#: it a partially walked domain that fails every later page stayed queued and
+#: was re-admitted every cycle (drained13t: 4 blocked domains, 6 cycles, 0 refs).
+DEFAULT_MAX_DOMAIN_ATTEMPTS = 3
+
+#: Cooldown before a failed domain is admitted again
+#: (``params.domain_retry_cooldown_hours``). Transient failures (robots,
+#: unreachable, blocked, timeout) come back after it; a 404/410 is terminal at
+#: once. The cooldown is persisted on the queue row, so it also holds across
+#: runs instead of re-admitting the same blocked domains every cycle.
+DEFAULT_DOMAIN_RETRY_COOLDOWN_HOURS = 24.0
+
 #: Host labels that serve a development/preview copy of a site, never the
 #: institution's production evidence. Observed (drained13s): a cursor kept a
 #: ``stage.phfi.org`` URL that does not resolve, while ``phfi.org`` does.

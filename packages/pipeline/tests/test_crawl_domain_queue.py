@@ -48,6 +48,7 @@ class QueueAdapter:
             state = dict((resume or {}).get(seed) or {})
             index = int(state.get("index", 0))
             pages = int(state.get("pages", 0))
+            yielded = list(state.get("yielded") or [])
             if seed in self.dead:
                 if checkpoint is not None:
                     checkpoint(
@@ -55,6 +56,7 @@ class QueueAdapter:
                         {
                             "index": 0,
                             "pages": 0,
+                            "yielded": [],
                             "done": True,
                             "first_error": "unreachable",
                             "terminal_reason": "no_progress",
@@ -76,8 +78,16 @@ class QueueAdapter:
                         {
                             "index": 0,
                             "pages": 0,
+                            "yielded": [],
                             "done": False,
                             "first_error": self.errors[seed],
+                            "failures": {
+                                seed: {
+                                    "url": seed,
+                                    "attempts": 1,
+                                    "reason": self.errors[seed],
+                                }
+                            },
                         },
                     )
                 continue
@@ -92,6 +102,7 @@ class QueueAdapter:
                             {
                                 "index": index,
                                 "pages": pages,
+                                "yielded": yielded,
                                 "done": False,
                                 "first_error": None,
                             },
@@ -101,6 +112,7 @@ class QueueAdapter:
                 index += 1
                 pages += 1
                 pages_total += 1
+                yielded.append(ref.url)
                 yield ref
                 if checkpoint is not None:
                     checkpoint(
@@ -108,6 +120,7 @@ class QueueAdapter:
                         {
                             "index": index,
                             "pages": pages,
+                            "yielded": yielded,
                             "done": index == len(refs),
                             "first_error": None,
                         },
@@ -115,7 +128,13 @@ class QueueAdapter:
             if checkpoint is not None:
                 checkpoint(
                     seed,
-                    {"index": index, "pages": pages, "done": True, "first_error": None},
+                    {
+                        "index": index,
+                        "pages": pages,
+                        "yielded": yielded,
+                        "done": True,
+                        "first_error": None,
+                    },
                 )
 
 
@@ -198,17 +217,17 @@ def test_domain_outcomes_are_planned_partial_skipped_or_deferred(tmp_path, regis
             seed_done: [_ref(url) for url in done_urls],
             seed_partial: [_ref(url) for url in partial_urls],
         },
-        errors={seed_broken: "unreachable"},
+        errors={seed_broken: "http_404"},
         # The adapter's own page budget, not the crawl --limit: done uses 2,
         # partial gets the remaining 2 and is cut off mid-walk.
         page_cap=4,
     )
     domains = FakeInstitutionDomains(
         [
-            _queued("done.ac.in"),
-            _queued("broken.ac.in"),
-            _queued("partial.ac.in"),
-            _queued("deferred.ac.in"),
+            _queued("done.ac.in", priority=3),
+            _queued("broken.ac.in", priority=2),
+            _queued("partial.ac.in", priority=1),
+            _queued("deferred.ac.in", priority=0),
         ]
     )
     harness, _source = _harness(
@@ -312,12 +331,12 @@ def test_queue_refs_still_pass_the_registry_reject_gate(tmp_path, registry) -> N
 def test_skipped_domain_cursor_is_finalised_terminal(tmp_path, registry) -> None:
     """A dead domain's cursor is done with its reason, never left resumable.
 
-    A robots/unreachable/HTTP-error domain is marked skipped and will not be
-    walked again; an in_progress cursor left behind keeps the drain loop alive
-    on work that cannot happen.
+    A 404 is an answer about the URL: the domain is marked skipped at once,
+    will not be walked again, and an in_progress cursor left behind would keep
+    the drain loop alive on work that cannot happen.
     """
     seed = "https://broken.ac.in/"
-    adapter = QueueAdapter({}, errors={seed: "unreachable"})
+    adapter = QueueAdapter({}, errors={seed: "http_404"})
     domains = FakeInstitutionDomains([_queued("broken.ac.in")])
     harness, _source = _harness(
         tmp_path,
@@ -335,45 +354,159 @@ def test_skipped_domain_cursor_is_finalised_terminal(tmp_path, registry) -> None
     assert cursor is not None
     assert cursor.state == "done"
     assert cursor.cursor["done"] is True
-    assert cursor.cursor["terminal_reason"] == "adapter_no_progress:unreachable"
+    assert cursor.cursor["terminal_reason"] == "adapter_no_progress:http_404"
     # No other cursor exists, so the sweep is not pending work any more.
     assert harness.orchestrator.enumeration.has_incomplete("institution_sites") is False
 
 
-def test_a_partial_walk_rotates_to_the_next_domains(tmp_path, registry) -> None:
-    """A domain that got its turn goes behind the ones that never had one.
+def test_a_failed_domain_cools_down_and_returns_after_the_cooldown(tmp_path, registry) -> None:
+    """A transient failure is not re-admitted every cycle and not lost either.
 
-    The ingest re-selects the same top-N queued domains every cycle; if that
-    re-mark refreshed their admission time, list_for_cycle returned the same
-    batch forever (drained13s: 4 domains, 13 cycles, 0 refs).
+    ``unreachable`` is a host condition: the domain is queued with a cooldown,
+    skipped by admission while it runs, and resumed with its cursor when it
+    elapses. After ``max_domain_attempts`` failed turns it parks for good.
     """
-    domains = FakeInstitutionDomains([_queued(f"{name}.ac.in") for name in "abcd"])
-    counts = {"a": 1, "b": 5, "c": 1, "d": 1}
-    refs = {
-        f"https://{name}.ac.in/": [
-            _ref(f"https://{name}.ac.in/{index}.pdf") for index in range(count)
-        ]
-        for name, count in counts.items()
-    }
-    adapter = QueueAdapter(refs, page_cap=3)
+    seed = "https://flaky.ac.in/"
+    adapter = QueueAdapter({}, errors={seed: "unreachable"})
+    domains = FakeInstitutionDomains([_queued("flaky.ac.in")])
     harness, _source = _harness(
         tmp_path,
         registry,
         domains=domains,
         adapter=adapter,
-        limit_urls=[ref.url for rows in refs.values() for ref in rows],
-        domains_per_cycle=2,
+        domains_per_cycle=1,
+    )
+
+    summary = harness.orchestrator.crawl()
+    assert domains.states["flaky.ac.in"] == "queued"
+    assert summary.metadata["institution_queue"]["cooled"] == 1
+    assert summary.metadata["institution_queue"]["skipped"] == 0
+    assert domains.attempts["flaky.ac.in"] == 1
+    retry_at = domains.retry_after["flaky.ac.in"]
+
+    # Cooling: the same domain is not admitted again in the next cycle.
+    harness.orchestrator.crawl()
+    assert adapter.seeds == [seed]
+
+    # The cooldown elapses: it is admitted again, with the same cursor.
+    domains.now = retry_at
+    harness.orchestrator.crawl()
+    assert adapter.seeds == [seed, seed]
+
+    # Third failed turn: the attempt bound parks it and finalises its cursor.
+    domains.now = domains.retry_after["flaky.ac.in"]
+    harness.orchestrator.crawl()
+    assert domains.states["flaky.ac.in"] == "skipped"
+    cursor = harness.orchestrator.enumeration.get("institution_sites", seed)
+    assert cursor is not None and cursor.state == "done"
+    assert harness.orchestrator.enumeration.has_incomplete("institution_sites") is False
+
+
+def test_a_partial_cursor_is_resumed_before_a_fresh_domain(tmp_path, registry) -> None:
+    """An incomplete BFS cursor continues before a never-walked domain.
+
+    The rotation ("a domain that got its turn goes behind the ones that never
+    had one") let partial walks starve: with a bounded batch they were only
+    finished if re-admitted much later. ``max_pages_per_domain`` bounds one
+    walk, so resuming first is what makes enumeration converge.
+    """
+    domains = FakeInstitutionDomains([_queued("a.ac.in"), _queued("b.ac.in")])
+    a_urls = [f"https://a.ac.in/{index}.pdf" for index in range(5)]
+    b_urls = [f"https://b.ac.in/{index}.pdf" for index in range(2)]
+    adapter = QueueAdapter(
+        {
+            "https://a.ac.in/": [_ref(url) for url in a_urls],
+            "https://b.ac.in/": [_ref(url) for url in b_urls],
+        },
+        page_cap=2,
+    )
+    harness, _source = _harness(
+        tmp_path,
+        registry,
+        domains=domains,
+        adapter=adapter,
+        limit_urls=[*a_urls, *b_urls],
+        domains_per_cycle=1,
     )
 
     harness.orchestrator.crawl(limit=100)
-    first = list(adapter.seeds)
-    assert first == ["https://a.ac.in/", "https://b.ac.in/"]
+    # ``a`` made 2 of its 5 pages and stays resumable; ``b`` never had a turn.
+    assert adapter.seeds == ["https://a.ac.in/"]
+    assert domains.resume_pending == {"a.ac.in"}
 
     harness.orchestrator.crawl(limit=100)
-    second = adapter.seeds[len(first) :]
-    # ``b`` finished its (partial) turn and rotated behind ``c``/``d``, which
-    # never had one.
-    assert second == ["https://c.ac.in/", "https://d.ac.in/"]
+    harness.orchestrator.crawl(limit=100)
+    # ``a`` is resumed until its walk finishes (5 pages / 2 per turn) ...
+    assert adapter.seeds == ["https://a.ac.in/"] * 3
+    harness.orchestrator.crawl(limit=100)
+    # ... and only then does the fresh domain get a turn.
+    assert adapter.seeds[-1] == "https://b.ac.in/"
+    assert "a.ac.in" not in domains.resume_pending
+
+
+def test_per_domain_yield_is_in_the_crawl_summary(tmp_path, registry) -> None:
+    """A 0-ref domain is a visible row, not a silent admitted count."""
+    productive = "https://productive.ac.in/"
+    dead = "https://dead.ac.in/"
+    urls = [f"https://productive.ac.in/{index}.pdf" for index in range(2)]
+    adapter = QueueAdapter(
+        {productive: [_ref(url) for url in urls]},
+        errors={dead: "http_404"},
+    )
+    domains = FakeInstitutionDomains([_queued("productive.ac.in"), _queued("dead.ac.in")])
+    harness, _source = _harness(
+        tmp_path,
+        registry,
+        domains=domains,
+        adapter=adapter,
+        limit_urls=urls,
+        domains_per_cycle=2,
+    )
+
+    summary = harness.orchestrator.crawl(limit=100)
+
+    queue = summary.metadata["institution_queue"]
+    metrics = {entry["domain"]: entry for entry in queue["domains"]}
+    assert metrics["productive.ac.in"]["outcome"] == "planned"
+    assert metrics["productive.ac.in"]["pages"] == 2
+    assert metrics["productive.ac.in"]["refs"] == 2
+    assert metrics["dead.ac.in"]["outcome"] == "failed"
+    assert metrics["dead.ac.in"]["pages"] == 0
+    assert metrics["dead.ac.in"]["refs"] == 0
+    assert metrics["dead.ac.in"]["failures"] == {"http_404": 1}
+    assert metrics["dead.ac.in"]["reason"] == "adapter_no_progress:http_404"
+    assert queue["zero_ref"] == ["dead.ac.in"]
+    assert queue["failure_reasons"] == {"http_404": 1}
+
+
+def test_robots_disallowed_domain_cools_down_instead_of_being_bypassed(tmp_path, registry) -> None:
+    """A robots refusal stays a refusal; the queue only bounds the retry.
+
+    The fetch layer is untouched (no robots bypass, no rate-limit change): the
+    domain goes into the same cooldown as any transient failure and its reason
+    is recorded, so it stops being re-admitted every cycle without pretending
+    the site answered.
+    """
+    seed = "https://blocked.ac.in/"
+    adapter = QueueAdapter({}, errors={seed: "robots_disallow"})
+    domains = FakeInstitutionDomains([_queued("blocked.ac.in")])
+    harness, _source = _harness(
+        tmp_path,
+        registry,
+        domains=domains,
+        adapter=adapter,
+        domains_per_cycle=1,
+    )
+
+    summary = harness.orchestrator.crawl()
+
+    assert domains.states["blocked.ac.in"] == "queued"
+    assert domains.attempts["blocked.ac.in"] == 1
+    assert domains.retry_after["blocked.ac.in"] > domains.now
+    assert "adapter_no_progress:robots_disallow" in domains.reasons
+    assert summary.metadata["institution_queue"]["cooled"] == 1
+    # Nothing was fetched: a robots refusal is never turned into a request.
+    assert harness.fetcher.requests == []
 
 
 def test_a_done_no_progress_walk_is_skipped_not_planned(tmp_path, registry) -> None:
