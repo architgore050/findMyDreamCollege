@@ -245,8 +245,14 @@ the prose is templated from those numbers. No network, GPU or model access.
   `parsed`/`extracted`/… > 0 from being reported as a false zero. A drained
   crawl is a finding, not a stage failure: the crawl summary records a
   `zero_work` warning and exits 0 so the chain continues to the stages that
-  still have work; a hard crawl failure (network abort, adapter crash) still
-  exits non-zero. The command
+  still have work. Source-plan abstentions (`robots_disallow`, `unreachable`,
+  `form_replay_unverified`, `no_domain`, `no_snapshot`, a registry-marked
+  `abstained`) are recorded outcomes with their reason, counted as
+  `plan.abstained.<reason>` and summarised in a `plan_abstained` warning: a
+  zero-effective crawl made only of them stays ok. A hard crawl failure
+  (network abort, adapter crash, invalid config, contract violation) still
+  exits non-zero; durable enqueued refs, not the warning, decide whether the
+  `--until-drained` loop continues. The command
   exits 0 unless a requested `--fail-on` name is present; `--fail-on zero-work`
   catches a green no-op run.
 * **Recommendations** — prioritised P1 (child failure, idle gaps), P2
