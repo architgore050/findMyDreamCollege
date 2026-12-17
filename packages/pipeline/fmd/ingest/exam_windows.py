@@ -13,6 +13,15 @@ NULL window. This module is the write path, and it is deliberately narrow:
   and identified by the printed ``exam.name`` matched against the exam
   catalogue; a name the catalogue does not know is *skipped with a reason*,
   never guessed into an exam id;
+* the catalogue is the single authority and stays curated. It names the
+  entrance exams an applicant can actually need, so an institution-internal
+  exam, a recruitment test or another programme's counselling never widens it:
+  a window on an exam no MLT admission depends on is bad data, not coverage.
+  The crawler still extracts the evidence (claims are append-only), and every
+  refusal to project it is counted by reason so a zero is visible;
+* a non-Latin printed name is normalised with its own script intact (letters,
+  marks and digits are kept), so a Devanagari name is reported as an
+  uncatalogued exam with its normalised form, never silently as an empty name;
 * the cycle year comes from the ``exam.cycle_year`` claim (qualifier first,
   then the printed value) or from the exam name; no year means no row;
 * a month-precision date is never turned into a day: the datetime column stays
@@ -70,9 +79,20 @@ _MONTH_VALUE = re.compile(r"^\d{4}-\d{2}$")
 
 
 def _normalise_exam_name(name: str) -> str:
+    """Case-fold and strip punctuation, keeping every script's letters.
+
+    NFKC composes the text, then only letters, marks and digits survive
+    (``unicodedata.category`` L*/M*/N*). Devanagari vowel signs and viramas are
+    marks, so a Hindi exam name normalises to a non-empty string instead of
+    collapsing to "" and being misreported as an empty name. Latin names are
+    unchanged (punctuation becomes a space, runs collapse).
+    """
     text = unicodedata.normalize("NFKC", str(name or "")).casefold()
-    text = re.sub(r"[^a-z0-9]+", " ", text)
-    return re.sub(r"\s+", " ", text).strip()
+    kept = "".join(
+        character if unicodedata.category(character)[0] in {"L", "M", "N"} else " "
+        for character in text
+    )
+    return re.sub(r"\s+", " ", kept).strip()
 
 
 def match_exam(name: str, catalogue: Sequence[Any]) -> tuple[str | None, str]:
@@ -224,6 +244,20 @@ class ExamWindowResult:
         }
 
 
+def skip_counts(skipped: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+    """Skipped exam windows by reason, sorted: the stage-count keys.
+
+    ``exam_window_skipped.<reason>`` is bumped from this so a zero window count
+    is explained on the same summary line that reports it, not buried in
+    metadata.
+    """
+    counts: dict[str, int] = {}
+    for item in skipped:
+        reason = str(item.get("reason") or "unknown")
+        counts[reason] = counts.get(reason, 0) + 1
+    return dict(sorted(counts.items()))
+
+
 @dataclass
 class _Draft:
     """A window accumulated from every claim of one extraction."""
@@ -295,6 +329,21 @@ def plan_exam_windows(
             continue
         by_extraction[int(_get(claim, "extraction_id"))].append(claim)
 
+    def skip_record(extraction_id: int, name: str | None, reason: str) -> dict[str, Any]:
+        """What the planner saw for a refused extraction, including the match key.
+
+        ``normalised_exam_name`` records the text the catalogue was matched
+        against: a non-Latin name keeps its script, so a Hindi name is visible
+        as an uncatalogued exam rather than disappearing as an "empty" one.
+        """
+        normalised = _normalise_exam_name(name) if name else ""
+        return {
+            "extraction_id": extraction_id,
+            "reason": reason,
+            "exam_name": name,
+            "normalised_exam_name": normalised or None,
+        }
+
     drafts: dict[tuple[str, int], _Draft] = {}
     skipped: list[dict[str, Any]] = []
     for extraction_id in sorted(by_extraction):
@@ -314,13 +363,7 @@ def plan_exam_windows(
         )
         if exam_id is None:
             if has_window:
-                skipped.append(
-                    {
-                        "extraction_id": extraction_id,
-                        "reason": reason,
-                        "exam_name": names[0] if names else None,
-                    }
-                )
+                skipped.append(skip_record(extraction_id, names[0] if names else None, reason))
             continue
         cycle_values = [str(_get(row, "value") or "") for row in by_predicate.get(EXAM_CYCLE, [])]
         for row in by_predicate.get(EXAM_CYCLE, []):
@@ -331,11 +374,7 @@ def plan_exam_windows(
         if cycle is None:
             if has_window:
                 skipped.append(
-                    {
-                        "extraction_id": extraction_id,
-                        "reason": "no_cycle_year",
-                        "exam_name": names[0] if names else None,
-                    }
+                    skip_record(extraction_id, names[0] if names else None, "no_cycle_year")
                 )
             continue
         if not has_window:
@@ -468,4 +507,5 @@ __all__ = [
     "materialise_exam_windows",
     "materialise_exam_windows_from_database",
     "plan_exam_windows",
+    "skip_counts",
 ]

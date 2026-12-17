@@ -293,6 +293,72 @@ def test_materialise_projects_exam_windows_from_supported_claims(cli_database, c
     assert "fmd exams materialise: claims=5 windows=1 wrote=0" in out
 
 
+def test_materialise_counts_uncatalogued_exam_skips_by_reason(cli_database, capsys) -> None:
+    """A verified notification outside the catalogue is refused and counted.
+
+    A zero window count must carry its reason on the summary line, and a
+    Devanagari exam name must be reported with its normalised form instead of
+    silently collapsing to an "empty" name.
+    """
+    import json
+
+    CountriesRepo(cli_database).upsert(
+        CountrySeed(
+            code="IN",
+            name="India",
+            enabled=True,
+            currency="INR",
+            tier="v1",
+            languages=["en"],
+        )
+    )
+    ExamsRepo(cli_database).upsert(
+        ExamSeed(
+            id="mht_cet_pcb",
+            name="MHT CET (PCB)",
+            country="IN",
+            scope="state",
+            provider="State CET Cell, Maharashtra",
+        )
+    )
+    entity = EntitiesRepo(cli_database).create(
+        EntityCreate(
+            kind="institution",
+            canonical_name="Stanley College of Engineering",
+            country="IN",
+            state="Telangana",
+        )
+    )
+    _seed_claims_together(
+        cli_database,
+        entity.id,
+        [
+            ("exam.name", "MHT CET (PCB) 2027", "MHT CET (PCB) 2027"),
+            ("exam.cycle_year", "MHT CET (PCB) 2027", "MHT CET (PCB) 2027"),
+            ("exam.registration_closes", "2027-03-12", "12 March 2027"),
+        ],
+    )
+    hindi = "फिजियोथेरेपी पाठ्यक्रम (बी.पी.टी.) में रिक्त सीट्स"
+    _seed_claims_together(
+        cli_database,
+        entity.id,
+        [
+            ("exam.name", hindi, hindi),
+            ("exam.cycle_year", "2026", "2026"),
+            ("exam.registration_closes", "2026-07-31", "31 July 2026"),
+        ],
+    )
+    base = ["--database-url", _dsn(cli_database), "--config-dir", str(CONFIG_DIR)]
+
+    assert main([*base, "programmes", "materialise"]) == 0
+    out = capsys.readouterr().out
+    assert "fmd exams materialise: claims=6 windows=1 wrote=1" in out
+    assert "skipped=1 (exam_not_in_catalogue=1)" in out
+    assert "[exam skipped]" in out
+    # The detailed skip line is JSON (non-ASCII escaped) and keeps the name.
+    assert json.dumps(hindi)[1:-1] in out
+
+
 def test_list_prints_seats_claim_and_completeness(seeded, capsys) -> None:
     database = seeded["database"]
     base = ["--database-url", _dsn(database), "--config-dir", str(CONFIG_DIR)]
