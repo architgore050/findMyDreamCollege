@@ -51,12 +51,14 @@ returns other programmes' documents and is not a lead.
 
 A repeated query/URL is recorded as a cheap **observation** (incident only) and
 never consumes a step: the live ADTU run burned all 8 steps re-appending the
-same candidate URL. `budgets.max_observations_per_gap` only bounds a planner
-that repeats forever, and `budgets.max_consecutive_duplicates_per_gap` ends the
-gap with `planner_stalled` after N consecutive repeats: the duplicate is
-rendered in the planner state as an explicit hard negative ("you already tried
-X; do not repeat"), and a planner that ignores it is not given the whole
-observation budget to repeat one decision.
+same candidate URL. The duplicate is rendered in the planner state as an
+explicit hard negative ("you already tried X; do not repeat"). A rejection
+that adds no new hard negative leaves the planner state unchanged, so the gap
+ends with `planner_stalled` right there - no second planning round on the same
+state (the drained run asked three identical times per stalled gap). Only a
+newly recorded hard negative (an off-domain URL) earns one more call;
+`budgets.max_consecutive_duplicates_per_gap` still bounds that recovery path,
+and `budgets.max_observations_per_gap` bounds the whole observation budget.
 
 A fetched PDF is read through the existing T0 text layer (`pdftext`, the
 approved CPU utility) so the planner can read it like any other page. A PDF
@@ -114,7 +116,10 @@ message, unless `policy.on_unavailable: skip` (then each gap records the skip).
    document that really needs a second look reuses its latest extraction row
    (never appends a duplicate copy) limited to the hinted window/page, with
    claims it already holds filtered out. The request is marked `consumed` with
-   the extraction id, or `failed` with the reason.
+   the extraction id, or `failed` with the reason. A consume that produced no
+   value for the requested field at the attempt bound is settled `failed` with
+   `field_exhausted` immediately, so the row is terminal before gap-fill can
+   re-plan it; below the bound it stays `consumed` for the remaining attempt.
 
 There is no value field in `GapResult`/`ReextractionRequest` by construction.
 
@@ -127,9 +132,11 @@ second bound,
 re-requested forever across runs: `attempts` counts every queueing and a
 request re-queued `max_attempts_per_field` times without resolving is settled
 terminally as `failed` with `failure_reason = field_exhausted` (never left
-`consumed` forever). The gap-fill summary reports such rows under
-`reextract_failed`, separate from `reextract_requests` (queued) and
-`reextract_not_queued`.
+`consumed` forever). The settle happens at consume time (no value for the
+field and attempts spent) and, as defence in depth, gap collection also
+excludes a `consumed` row at the bound so a reader racing the settle cannot
+re-plan it. The gap-fill summary reports such rows under `reextract_failed`,
+separate from `reextract_requests` (queued) and `reextract_not_queued`.
 
 If the planner or search backend is unavailable, `policy.on_unavailable`
 decides: `fail` (default) marks the run failed and exits non-zero;

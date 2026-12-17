@@ -368,8 +368,8 @@ def test_out_of_domain_fetch_is_never_fetched_and_does_not_end_the_gap() -> None
 def test_repeated_off_domain_proposals_stall_instead_of_burning_the_budget() -> None:
     planner = ScriptedPlanner(
         [
-            AgentDecision(action="candidate", url="https://elsewhere.example.net/naac.pdf")
-            for _ in range(6)
+            AgentDecision(action="candidate", url=f"https://elsewhere.example.net/{index}.pdf")
+            for index in range(6)
         ]
     )
     result = _agent(planner, config=_config(max_observations_per_gap=8)).run(_gap())
@@ -467,20 +467,16 @@ def test_no_value_channel_on_the_result_type() -> None:
 
 def test_duplicate_candidate_does_not_consume_a_step() -> None:
     first = "https://example.ac.in/doc-1.pdf"
-    second = "https://example.ac.in/doc-2.pdf"
     planner = ScriptedPlanner(
         [
             AgentDecision(action="candidate", url=first),
             AgentDecision(action="candidate", url=first),
-            AgentDecision(action="candidate", url=second),
-            AgentDecision(action="stop", reason="done"),
         ]
     )
     result = _agent(planner, config=_config(max_steps_per_gap=3)).run(_gap())
 
-    assert result.frontier_urls == [first, second]
-    assert result.reason == "done"
-    assert result.steps_used == 3  # two appends + stop; the repeat is free
+    assert result.frontier_urls == [first]
+    assert result.steps_used == 1  # the append; the repeat is free
     duplicates = [step for step in result.steps if not step.consumed]
     assert len(duplicates) == 1
     assert duplicates[0].reason == "duplicate_candidate"
@@ -491,16 +487,13 @@ def test_duplicate_search_query_does_not_consume_a_step() -> None:
         [
             AgentDecision(action="search", query="ADTU MLT duration"),
             AgentDecision(action="search", query="  adtu   mlt duration "),
-            AgentDecision(action="search", query="ADTU MLT syllabus"),
-            AgentDecision(action="stop", reason="done"),
         ]
     )
     searcher = FakeSearcher()
     result = _agent(planner, searcher=searcher, config=_config(max_steps_per_gap=3)).run(_gap())
 
-    assert searcher.queries == ["ADTU MLT duration", "ADTU MLT syllabus"]
-    assert result.steps_used == 3
-    assert result.reason == "done"
+    assert searcher.queries == ["ADTU MLT duration"]
+    assert result.steps_used == 1
     assert [step.reason for step in result.steps if not step.consumed] == ["duplicate_query"]
 
 
@@ -510,26 +503,30 @@ def test_duplicate_fetch_does_not_refetch_or_consume_a_step() -> None:
         [
             AgentDecision(action="fetch", url=url),
             AgentDecision(action="fetch", url=f"{url}#section"),
-            AgentDecision(action="stop", reason="done"),
         ]
     )
     fetcher = FakeFetcher({url: _page(url, "<html><body>text</body></html>")})
     result = _agent(planner, fetcher=fetcher, config=_config(max_steps_per_gap=2)).run(_gap())
 
     assert fetcher.urls == [url]
-    assert result.steps_used == 2
+    assert result.steps_used == 1
     assert [step.reason for step in result.steps if not step.consumed] == ["duplicate_fetch"]
 
 
 def test_observation_budget_bounds_repeats() -> None:
-    planner = ScriptedPlanner([AgentDecision(action="search", query="same") for _ in range(5)])
+    planner = ScriptedPlanner(
+        [
+            AgentDecision(action="candidate", url=f"https://elsewhere.example.net/{index}.pdf")
+            for index in range(5)
+        ]
+    )
     result = _agent(planner, config=_config(max_steps_per_gap=4, max_observations_per_gap=2)).run(
         _gap()
     )
 
     assert result.status == "stopped"
     assert result.reason == "observation_budget_exhausted"
-    assert result.steps_used == 1
+    assert result.steps_used == 0
     assert len([step for step in result.steps if not step.consumed]) == 2
 
 
@@ -547,8 +544,24 @@ def test_consecutive_duplicates_stall_the_planner_instead_of_burning_the_budget(
     assert result.reason == "planner_stalled"
     assert fetcher.urls == [url]  # the URL is fetched once, never again
     duplicates = [step for step in result.steps if not step.consumed]
-    assert len(duplicates) == 3  # the configured consecutive cap
+    assert len(duplicates) == 1  # one repeat on unchanged state, then the gap ends
     assert {step.reason for step in duplicates} == {"duplicate_fetch"}
+    assert len(planner.states) == 2  # no second planning round on unchanged state
+
+
+def test_duplicate_decision_stops_without_a_second_planner_call() -> None:
+    """A rejection that adds no new state is terminal: no further LLM call."""
+    planner = ScriptedPlanner(
+        [
+            AgentDecision(action="search", query="ADTU MLT duration"),
+            AgentDecision(action="search", query="ADTU MLT duration"),
+        ]
+    )
+    result = _agent(planner, searcher=FakeSearcher()).run(_gap())
+
+    assert result.status == "stopped"
+    assert result.reason == "planner_stalled"
+    assert len(planner.states) == 2  # accepted call + one rejected call
 
 
 def test_planner_state_carries_duplicates_as_hard_negatives() -> None:
@@ -556,14 +569,12 @@ def test_planner_state_carries_duplicates_as_hard_negatives() -> None:
         [
             AgentDecision(action="search", query="Example College NAAC grade"),
             AgentDecision(action="search", query="  example college   naac grade "),
-            AgentDecision(action="stop", reason="done"),
         ]
     )
     result = _agent(planner).run(_gap())
 
-    assert result.reason == "done"
+    assert result.reason == "planner_stalled"
     view = planner.states[-1]
-    assert view["duplicate_streak"] == 1
     assert any(
         'already searched "Example College NAAC grade"' in line for line in view["hard_negatives"]
     )

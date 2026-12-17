@@ -129,6 +129,7 @@ class GapFillAgent:
                     seconds_used=state.elapsed_s,
                 )
             decision = self.planner.plan(state)
+            off_domain_before = len(state.off_domain_urls)
             rejected = self._rejected_reason(state, decision, candidates)
             record = StepRecord(
                 step=state.steps_used + 1,
@@ -145,6 +146,18 @@ class GapFillAgent:
                 state.duplicate_streak = duplicate_streak
                 record.reason = rejected
                 state.steps.append(record)
+                if len(state.off_domain_urls) == off_domain_before:
+                    # The rejection added nothing the planner can act on, so
+                    # another round would see the same state and repeat the
+                    # same decision (the live run did it three times per gap).
+                    # Only a newly recorded hard negative earns one more call.
+                    return self._finish(
+                        gap,
+                        state,
+                        "planner_stalled",
+                        candidates,
+                        seconds_used=self._clock() - started,
+                    )
                 if duplicate_streak >= budgets.max_consecutive_duplicates_per_gap:
                     return self._finish(
                         gap,
