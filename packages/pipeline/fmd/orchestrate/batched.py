@@ -514,6 +514,13 @@ class BatchedRunner:
         closes the gap-fill loop with or without ``--keep-server``. The
         cache-only route passes ``None`` and leaves the server exactly as the
         operator left it.
+
+        The controller is started only for a request that can actually run:
+        a pending request whose target is still backed off (or spent) is
+        refused by the extractor before any model call, so loading the text
+        model for it is pure waste - measured in drained13t: the server held
+        14.8 GiB in every extract cycle while four requests deferred on their
+        retry clock. The deferral is still recorded by the extractor run.
         """
         if self.force:
             # --force re-extracts everything and never consumes requests.
@@ -533,7 +540,13 @@ class BatchedRunner:
         waited = self._wait_for_gapfill_retries(pending)
         if waited:
             summary.metadata["gapfill_retry_wait_s"] = round(waited, 3)
-        if controller is not None:
+        claimable = [
+            request
+            for request in pending
+            if self._request_claimable(request, now=datetime.now(UTC))
+        ]
+        summary.metadata["gapfill_requests_claimable"] = len(claimable)
+        if controller is not None and claimable:
             try:
                 controller.start()
                 controller.wait_ready(self.poll_timeout_s)
@@ -580,9 +593,14 @@ class BatchedRunner:
                 earliest = due
         return earliest
 
-    def _request_retry_due(self, request: Any, *, now: datetime) -> datetime | None:
+    def _request_gates(self, request: Any) -> tuple[tuple[Any, int, str], ...]:
+        """The ``(repo, subject_id, stage)`` retry gates a request waits on.
+
+        Its snapshot's extract row and its document's acquire row: exactly the
+        two gates ``SnapshotsRepo.list_extractable`` applies.
+        """
         orchestrator = self.orchestrator
-        checks = (
+        return (
             (getattr(orchestrator, "snapshots", None), int(request.snapshot_id), "extract"),
             (
                 getattr(orchestrator, "documents", None),
@@ -590,8 +608,10 @@ class BatchedRunner:
                 "acquire",
             ),
         )
+
+    def _request_retry_due(self, request: Any, *, now: datetime) -> datetime | None:
         dues: list[datetime] = []
-        for repo, subject_id, stage in checks:
+        for repo, subject_id, stage in self._request_gates(request):
             getter = getattr(repo, "get_retry", None)
             row = getter(subject_id, stage=stage) if callable(getter) else None
             gate = retry_gate(row, now=now)
@@ -600,6 +620,22 @@ class BatchedRunner:
             if gate == RETRY_BACKOFF:
                 dues.append(row.next_retry_at)
         return max(dues) if dues else None
+
+    def _request_claimable(self, request: Any, *, now: datetime) -> bool:
+        """Can this request reach a model call now?
+
+        Both target gates must be open: a row in backoff refuses the request
+        before any model call and a spent row parks it, so neither is work the
+        text model should be loaded for. A missing row (or a terminal one)
+        stays claimable: the extractor decides that, and a needless load is
+        safer than a model call against a dead endpoint.
+        """
+        for repo, subject_id, stage in self._request_gates(request):
+            getter = getattr(repo, "get_retry", None)
+            row = getter(subject_id, stage=stage) if callable(getter) else None
+            if retry_gate(row, now=now) in (RETRY_BACKOFF, RETRY_EXHAUSTED):
+                return False
+        return True
 
     def _extract_pools(self) -> tuple[int, int]:
         """``(document, window)`` extraction pools from models.yaml ``extract``.

@@ -1996,6 +1996,65 @@ def test_batched_live_run_drains_gapfill_requests_without_keep_server(
     assert harness.controller.stopped is True
 
 
+def test_batched_empty_queue_never_starts_the_server(tmp_path) -> None:
+    """An empty document queue with no pending requests loads no model.
+
+    The run-final stop still runs (the machine must be left clean), but
+    nothing is ever started: no work means no text model.
+    """
+    harness = BatchedHarness(tmp_path, _registry())
+
+    summary = harness.runner.run(limit=5)
+
+    assert summary.counts["cycles"] == 0
+    assert "start" not in harness.events
+    assert "wait_ready" not in harness.events
+    assert harness.controller.starts == 0
+    assert harness.controller.stopped is True  # the finally left it stopped
+
+
+def test_batched_drain_with_only_backed_off_requests_does_not_start_the_server(
+    tmp_path,
+) -> None:
+    """A pending request still in retry backoff must not load the text model.
+
+    Measured in drained13t: extract held 14.8 GiB in every cycle while four
+    pending requests deferred on their retry clock - the server was started
+    before the extractor knew it had nothing to run. The deferral is still
+    recorded and the request stays pending for a later cycle.
+    """
+    harness = BatchedHarness(tmp_path, _registry())
+    _document, snapshot = harness.add_document("https://college.ac.in/a.pdf", "a", 3)
+    first = harness.runner.run(limit=5)
+    assert first.counts["extracted"] == 1
+    harness.snapshots.record_retry(
+        snapshot.id,
+        stage="extract",
+        reason="chunk_failed:1",
+        max_attempts=5,
+        backoff_s=100_000,
+        max_backoff_s=100_000,
+    )
+    # A field the held extraction does not answer: the request is not settleable
+    # for free, so the retry gate is the only thing that can refuse it.
+    request = _gapfill_request(snapshot.id)
+    request.field = "registration_closes"
+    request.predicate = "exam.registration_closes"
+    queue = _GapfillQueue([request])
+    harness.orchestrator._optional = lambda repo: queue  # type: ignore[method-assign]
+    harness.events.clear()
+
+    summary = harness.runner.run(limit=5)
+
+    assert "start" not in harness.events
+    assert "wait_ready" not in harness.events
+    assert harness.events.count("start") == 0
+    assert queue.consumed == []
+    assert summary.counts["gapfill_requests_deferred"] == 1
+    assert summary.counts.get("gapfill_requests_consumed", 0) == 0
+    assert summary.metadata["gapfill_requests_claimable"] == 0
+
+
 def test_gapfill_drain_waits_for_a_short_retry_backoff(tmp_path) -> None:
     """A retry due inside the horizon is waited for (the server stays cold).
 
