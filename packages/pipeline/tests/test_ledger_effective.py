@@ -109,7 +109,8 @@ def test_planning_pass_counts_plan_decisions_not_fetches() -> None:
         ("acquire", {"selected": 2, "parsed": 2}, 2),
         ("verify", {"considered": 3, "verified": 3, "verifier_calls": 3}, 3),
         ("programmes", {"claims": 5, "programmes": 2, "written": 2}, 2),
-        ("score", {"programmes": 4, "written": 4, "skipped": 0}, 4),
+        # An idempotent rerun evaluated 4 programmes and skipped all 4: real work.
+        ("score", {"programmes": 4, "written": 0, "skipped": 4}, 4),
         ("ingest", {"records": 5, "domains_queued": 5}, 5),
     ],
 )
@@ -129,7 +130,7 @@ def test_each_stage_uses_its_own_work_counter(
         ("extract", "extracted"),
         ("gapfill", "gaps_processed"),
         ("verify", "verified"),
-        ("score", "written"),
+        ("score", "programmes"),
     ],
 )
 def test_summary_emits_an_explicit_zero_for_an_unrecorded_work_counter(
