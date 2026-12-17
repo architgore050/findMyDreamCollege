@@ -853,9 +853,10 @@ def test_window_scope_bounds_are_window_relative() -> None:
     ]
     # PLACEMENT SUMMARY (page 1) is outside the window and must be dropped.
     window_text = window.text
-    assert window_text[
-        window_sections[0].char_start : window_sections[0].heading_char_end
-    ] == "LAB AUDIT 2025-26"
+    assert (
+        window_text[window_sections[0].char_start : window_sections[0].heading_char_end]
+        == "LAB AUDIT 2025-26"
+    )
     assert window_sections[1].char_end <= len(window_text)
 
 
@@ -922,9 +923,7 @@ def test_same_section_on_a_different_page_is_not_one_claim() -> None:
         "scope_page_no": 9,
     }
 
-    kept, dropped = dedupe_claims(
-        [_scope_claim(100, 115, page5), _scope_claim(200, 215, page9)]
-    )
+    kept, dropped = dedupe_claims([_scope_claim(100, 115, page5), _scope_claim(200, 215, page9)])
 
     assert dropped == 0
     assert len(kept) == 2
@@ -934,9 +933,7 @@ def test_page_scoped_repetition_on_different_pages_is_not_one_claim() -> None:
     page2 = {"resolution_scope": "page", "scope_page_no": 2}
     page5 = {"resolution_scope": "page", "scope_page_no": 5}
 
-    kept, dropped = dedupe_claims(
-        [_scope_claim(300, 315, page2), _scope_claim(400, 415, page5)]
-    )
+    kept, dropped = dedupe_claims([_scope_claim(300, 315, page2), _scope_claim(400, 415, page5)])
 
     assert dropped == 0
     assert len(kept) == 2
@@ -1300,3 +1297,105 @@ def test_single_institution_table_keeps_its_aggregate() -> None:
     assert claim.predicate == "seats.total"
     assert claim.value == 20
     assert "institution" not in claim.qualifier
+
+
+# ---------------------------------------------- window-scoped context parts
+# A context the model composed from several printed labels ("A, B, C") often
+# never occurs contiguously. When the whole context matches nothing, the ladder
+# may still prefer the occurrence whose surrounding window prints the most of
+# its parts - but only a unique best of at least two parts, never a tie.
+
+
+def _fee_notice() -> tuple[str, list[PageSpan]]:
+    """Two pages of a fee notice; the same amount row repeats per batch."""
+    page1 = (
+        "FEE SUBMISSION NOTICE\n"
+        "M.Sc. Nuclear Medicine\n"
+        "Second Year\n"
+        "Batch- 2024 (2024-2026)\n"
+        "Course Fee Rs. 35000/-\n"
+        "Examination Fee Rs. 2500/-\n" + "General instructions apply.\n" * 10
+    )
+    page2 = (
+        "M.Sc. Nuclear Medicine\n"
+        "First Year\n"
+        "Batch 2025-27\n"
+        "Course Fee Rs. 35000/-\n"
+        "Examination Fee Rs. 2500/-\n" + "More instructions apply.\n" * 10
+    )
+    text = page1 + page2
+    pages = [
+        PageSpan(page=1, char_start=0, char_end=len(page1)),
+        PageSpan(page=2, char_start=len(page1), char_end=len(text)),
+    ]
+    return text, pages
+
+
+def test_a_repeated_fee_row_resolves_by_the_parts_of_its_window_context() -> None:
+    text, pages = _fee_notice()
+    quote = "Course Fee Rs. 35000/-"
+    context = "M.Sc. Nuclear Medicine, Second Year, Batch- 2024 (2024-2026)"
+
+    without = resolve_quote(text, quote, pages=pages)
+    assert without.status == "ambiguous"
+    assert "2 pages hold exactly one occurrence" in without.detail
+
+    resolved = resolve_quote(text, quote, context=context, pages=pages)
+    assert resolved.status == "resolved"
+    assert resolved.disambiguation == "context_window"
+    assert resolved.tie_break == "context_parts"
+    assert resolved.scope == "row"
+    assert resolved.match is not None
+    assert resolved.match.start == text.index(quote)
+    assert resolved.context_span is not None
+
+
+def test_two_identical_amounts_on_different_pages_are_disambiguated() -> None:
+    text, pages = _fee_notice()
+    quote = "Course Fee Rs. 35000/-"
+    second = text.index(quote, len(text) // 2)
+
+    resolved = resolve_quote(
+        text,
+        quote,
+        context="M.Sc. Nuclear Medicine, First Year, Batch 2025-27",
+        pages=pages,
+    )
+
+    assert resolved.status == "resolved"
+    assert resolved.match is not None
+    assert resolved.match.start == second
+    assert resolved.tie_break == "context_parts"
+
+
+def test_context_parts_that_tie_leave_the_span_unknown() -> None:
+    text = (
+        "M.Sc. Nuclear Medicine\nSecond Year\nCourse Fee Rs. 35000/-\n"
+        "M.Sc. Nuclear Medicine\nSecond Year\nCourse Fee Rs. 35000/-\n"
+    )
+    pages = [PageSpan(page=1, char_start=0, char_end=len(text))]
+
+    resolution = resolve_quote(
+        text,
+        "Course Fee Rs. 35000/-",
+        context="M.Sc. Nuclear Medicine, Second Year, Batch 2024",
+        pages=pages,
+    )
+
+    assert resolution.status == "ambiguous"
+    assert resolution.match is None
+    assert "no page holds exactly one occurrence" in resolution.detail
+
+
+def test_one_matching_context_part_is_not_enough_to_pick_a_span() -> None:
+    text, pages = _fee_notice()
+
+    resolution = resolve_quote(
+        text,
+        "Course Fee Rs. 35000/-",
+        context="Second Year, Label Nowhere Printed",
+        pages=pages,
+    )
+
+    assert resolution.status == "ambiguous"
+    assert resolution.match is None

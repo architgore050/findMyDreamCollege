@@ -836,3 +836,32 @@ def test_planner_view_carries_anchor_registry_description_and_family() -> None:
     assert view["field_description"] == Rule.description
     assert view["family"] == "curriculum"
     assert view["programme"] == "B.Sc. Medical Laboratory Technology"
+
+
+def test_an_ambiguous_amount_gap_requests_a_focused_reextraction() -> None:
+    """A rejected amount is not terminal: the held document earns a focused retry."""
+    gap = _gap(
+        family="fee_structure",
+        field="tuition_amount",
+        predicate="fee.tuition",
+        outcome="ambiguous",
+        reason_code=None,
+        reason_text="quote matches more than one normalised occurrence",
+        window=3,
+    )
+    planner = ScriptedPlanner([])
+
+    result = _agent(planner).run(
+        gap,
+        context_text="Course Fee Rs. 35000/- is printed once per batch; the fee table repeats.",
+        context_hint="window 3",
+        held_urls=frozenset({"https://example.ac.in/naac.pdf"}),
+    )
+
+    assert result.status == "reextract_requested"
+    assert result.reason == "answer_in_held_document"
+    assert result.reextract is not None
+    assert result.reextract.field == "tuition_amount"
+    assert result.reextract.predicate == "fee.tuition"
+    # The deterministic pre-check never spends a planner step.
+    assert planner.states == []

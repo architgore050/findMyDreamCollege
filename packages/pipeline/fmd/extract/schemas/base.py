@@ -31,6 +31,7 @@ AbstainReason = Literal["not_in_source", "not_visible", "not_requested", "extrac
 
 UnitKind = Literal[
     "money",
+    "currency",
     "count",
     "hours",
     "months",

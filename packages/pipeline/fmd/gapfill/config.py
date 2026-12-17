@@ -56,8 +56,12 @@ class GapfillPolicy(ConfigModel):
     #: fail: raise when the model/search backend is unavailable (default).
     #: skip: record the reason per gap and continue with the next gap.
     on_unavailable: Literal["fail", "skip"] = "fail"
-    #: Outcome kinds that count as an UNKNOWN field worth chasing.
-    gap_outcomes: list[str] = Field(default_factory=lambda: ["abstained", "unresolved"])
+    #: Outcome kinds that count as an UNKNOWN field worth chasing. ``ambiguous``
+    #: is a rejected claim whose span could not be pinned: the document holds
+    #: the fact, so a focused re-extraction is the right next step, not silence.
+    gap_outcomes: list[str] = Field(
+        default_factory=lambda: ["abstained", "unresolved", "ambiguous"]
+    )
     #: Abstain reason codes that are NOT a source gap (e.g. ``not_requested``
     #: when the document kind cannot carry the field). Empty chases everything.
     skip_reason_codes: list[str] = Field(default_factory=list)

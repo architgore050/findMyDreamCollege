@@ -1483,6 +1483,13 @@ def _same_sentence(text: str, first: tuple[int, int], second: tuple[int, int]) -
     return _SENTENCE_END.search(text, left[1], right[0]) is None
 
 
+def _within_window(text: str, hit: tuple[int, int, str], span: tuple[int, int]) -> bool:
+    """Is ``span`` on the hit's line or inside its +/- CONTEXT_WINDOW_CHARS window?"""
+    return _same_line(text, hit[0], hit[1], span[0]) or (
+        hit[0] - CONTEXT_WINDOW_CHARS <= span[0] and span[1] <= hit[1] + CONTEXT_WINDOW_CHARS
+    )
+
+
 def _resolve_in_window(
     text: str,
     quote: str,
@@ -1508,10 +1515,7 @@ def _resolve_in_window(
     for hit in hits:
         for span in context_hits:
             same_line = _same_line(text, hit[0], hit[1], span[0])
-            if not same_line and not (
-                hit[0] - CONTEXT_WINDOW_CHARS <= span[0]
-                and span[1] <= hit[1] + CONTEXT_WINDOW_CHARS
-            ):
+            if not same_line and not _within_window(text, hit, span):
                 continue
             pairs.append(
                 (
@@ -1568,6 +1572,81 @@ def _resolve_in_window(
         context_quote=context,
         context_span=context_span,
         tie_break=tie_break,
+    )
+
+
+def _context_part_hits(text: str, context: str) -> list[tuple[str, list[tuple[int, int]]]]:
+    """The context's meaningful parts that occur in the text, with every hit.
+
+    The model often concatenates several printed labels into one ``context``
+    ("M.Sc. Nuclear Medicine, Second Year, Batch- 2024"); the whole string may
+    never occur contiguously while each part does. Parts shorter than three
+    characters and parts with no letter (a bare year) are dropped: they match
+    everywhere and would not locate anything.
+    """
+    found: list[tuple[str, list[tuple[int, int]]]] = []
+    for part in _context_parts(context):
+        if len(part) < 3 or not any(char.isalpha() for char in part):
+            continue
+        hits = _occurrences(text, part)
+        if hits:
+            found.append((part, hits))
+    return found
+
+
+def _resolve_by_context_parts(
+    text: str,
+    quote: str,
+    hits: list[tuple[int, int, str]],
+    context: str,
+    detail: str,
+) -> SpanResolution | None:
+    """Prefer the occurrence whose surrounding window prints the context's parts.
+
+    The fourth rung, reached only when the whole context matched nothing (the
+    ``context_unmatched`` case): the context is treated as absent, but the
+    labels it copied still sit beside the occurrence the model meant. Each
+    quote occurrence is scored by how many DISTINCT context parts occur on its
+    line or inside its +/- ``CONTEXT_WINDOW_CHARS`` window; a unique best score
+    of at least two parts resolves, anything less stays unresolved.
+
+    Two parts are required because one common label ("2024", "Fees") is no
+    location at all, and a tie is never broken: two occurrences with the same
+    evidence cancel out exactly like the page and section rungs.
+    """
+    parts = _context_part_hits(text, context)
+    if len(parts) < 2:
+        return None
+    scored: list[tuple[int, tuple[int, int, str], list[tuple[str, tuple[int, int]]]]] = []
+    for hit in hits:
+        matched = [
+            (part, span)
+            for part, spans in parts
+            for span in spans
+            if _within_window(text, hit, span)
+        ]
+        scored.append((len({part for part, _span in matched}), hit, matched))
+    best = max(score for score, _hit, _matched in scored)
+    winners = [item for item in scored if item[0] == best]
+    if best < 2 or len(winners) != 1:
+        return None
+    _score, (start, end, mode), matched = winners[0]
+    closest = min((span for _part, span in matched), key=lambda span: _distance((start, end), span))
+    matched_quote = text[start:end]
+    return SpanResolution(
+        "resolved",
+        SpanMatch(
+            start,
+            end,
+            matched_quote,
+            mode,  # type: ignore[arg-type]
+            1.0 if mode == "exact" else _ratio(quote, matched_quote),
+        ),
+        disambiguation="context_window",
+        scope="row",
+        context_quote=context,
+        context_span=closest,
+        tie_break="context_parts",
     )
 
 
@@ -2203,9 +2282,11 @@ def _resolve_scoped(
     Row context first (a table block, else the bounded window) — table rows
     win over any page-level match. A context that was supplied and occurs in
     the document but failed is a contradiction and is never widened past. A
-    context that matches nothing is treated as absent (``context_unmatched``)
-    and the ladder continues. Without a usable context: unique table row, page
-    scope (exact geometry), section scope (printed headings), then UNKNOWN.
+    context that matches nothing is treated as absent (``context_unmatched``):
+    first the occurrence whose window prints the most of the context's parts is
+    preferred (a unique best of at least two parts), then the ladder continues.
+    Without a usable context: unique table row, page scope (exact geometry),
+    section scope (printed headings), then UNKNOWN.
     """
     context_text = (context or "").strip()
     hits = _quote_occurrences(text, quote)
@@ -2223,6 +2304,13 @@ def _resolve_scoped(
             return window
         if _context_matches(text, context_text, tables):
             return window
+        # The whole context matched nothing: it cannot point anywhere, so it
+        # is treated as absent - but the labels it copied may still sit beside
+        # the intended occurrence. Prefer the occurrence whose window prints
+        # the most of them; a tie is never broken.
+        partial = _resolve_by_context_parts(text, quote, hits, context_text, detail)
+        if partial is not None:
+            return partial
         context_unmatched = True
         notes.append(
             f"context {context_text!r} matched nothing in the document "
@@ -2821,13 +2909,22 @@ class DerivedValue:
     polarity: bool | None = None
 
 
+def _currencies_in(text: str | None) -> list[str]:
+    """Every distinct currency code a printed fragment names, in print order."""
+    if not text:
+        return []
+    clean, _ = canonicalise(text)
+    codes: list[str] = []
+    for match in _CURRENCY_CODE.finditer(clean):
+        if match.group(1) not in codes:
+            codes.append(match.group(1))
+    return codes
+
+
 def _currency_in(text: str | None) -> str | None:
     """The currency code a printed fragment names, after canonicalisation."""
-    if not text:
-        return None
-    clean, _ = canonicalise(text)
-    match = _CURRENCY_CODE.search(clean)
-    return match.group(1) if match else None
+    codes = _currencies_in(text)
+    return codes[0] if codes else None
 
 
 #: A salary caption that declares its money in lakhs per annum: "Median salary
@@ -3154,6 +3251,16 @@ def _derive(
         # printed spacing only, exactly like the scoring transform will.
         grade = re.sub(r"\s+", "", match.group("grade")).upper()
         return DerivedValue(grade, unit="grade")
+    if kind == "currency":
+        codes = _currencies_in(span_text)
+        if len(codes) != 1:
+            detail = (
+                f"span {span_text!r} prints no currency"
+                if not codes
+                else f"span {span_text!r} prints more than one currency ({', '.join(codes)})"
+            )
+            return DerivedValue(None, reason="unparseable_unit", detail=detail)
+        return DerivedValue(codes[0], unit="currency")
     # text and untyped fields: the quote is the value, optionally narrowed.
     value = span_text.strip()
     if spec.value_pattern:
@@ -3187,6 +3294,9 @@ class _ResolvedField:
     #: predicate's scope: the claim is re-attributed, with the source recorded,
     #: never silently dropped.
     rerouted_from: str | None = None
+    #: What the span was derived from when the model supplied no quote of its
+    #: own: ``inline_amount`` (the currency printed beside an amount).
+    derived_from: str | None = None
 
     @property
     def quote(self) -> str | None:
@@ -3380,6 +3490,31 @@ def _reroute_entries(entries: list[_ResolvedField], predicate_rules: Any | None)
         resolved_predicates.add(target)
 
 
+def _inline_amount_currency(
+    fields: Sequence[tuple[str, FieldSpec, ExtractedField | None]],
+) -> str | None:
+    """The one currency printed inline by money quotes, as a span to resolve.
+
+    A fee table often prints ``Rs.`` only beside the amounts, so the currency
+    field has no standalone quote. When every money quote that prints a
+    currency agrees on exactly one code, the first such quote is the verbatim
+    span the currency field can resolve against; disagreeing codes are never
+    guessed.
+    """
+    quotes: list[tuple[str, str]] = []
+    for _name, spec, extracted in fields:
+        if spec.unit_kind != "money" or extracted is None:
+            continue
+        quote = (extracted.quote or "").strip()
+        if not quote:
+            continue
+        for code in _currencies_in(quote):
+            quotes.append((code, quote))
+    if len({code for code, _quote in quotes}) != 1:
+        return None
+    return quotes[0][1]
+
+
 def validate_document(
     document: FamilyDocument,
     text: str,
@@ -3433,19 +3568,37 @@ def validate_document(
     page_bounds = _normalise_pages(pages)
 
     resolved: list[_ResolvedField] = []
-    for name, spec, extracted in document.fields():
+    fields = list(document.fields())
+    inline_currency = _inline_amount_currency(fields)
+    for name, spec, extracted in fields:
+        derived_from: str | None = None
         if extracted is None or not (extracted.quote or "").strip():
-            # Null is a value: "the document did not say". Emit nothing, reject nothing.
-            result.outcomes.append(
-                FieldOutcome(
-                    field=name,
-                    predicate=spec.predicate,
-                    outcome="abstained",
-                    detail=(extracted.reason_if_null if extracted is not None else "") or "",
-                    abstain=_abstain_payload(name, extracted),
-                )
+            can_derive_currency = (
+                spec.unit_kind == "currency"
+                and inline_currency is not None
+                and extracted is not None
+                and extracted.abstain is not None
+                and extracted.abstain.reason_code == "extraction_failed"
             )
-            continue
+            if can_derive_currency:
+                # The model read the currency but could not copy it as a
+                # standalone quote: the table prints it only beside the
+                # amounts. The amount's verbatim span carries it, so resolve
+                # there and derive the code instead of declaring a gap.
+                extracted = ExtractedField(quote=inline_currency)
+                derived_from = "inline_amount"
+            else:
+                # Null is a value: "the document did not say". Emit nothing, reject nothing.
+                result.outcomes.append(
+                    FieldOutcome(
+                        field=name,
+                        predicate=spec.predicate,
+                        outcome="abstained",
+                        detail=(extracted.reason_if_null if extracted is not None else "") or "",
+                        abstain=_abstain_payload(name, extracted),
+                    )
+                )
+                continue
         if extracted.abstain is not None:
             # A quote is evidence and wins over metadata; the contradiction is
             # recorded rather than silently dropping either half.
@@ -3473,6 +3626,7 @@ def validate_document(
             extracted=extracted,
             resolution=resolution,
             confidence=confidence,
+            derived_from=derived_from,
         )
         if (
             resolution.status == "resolved"
@@ -3728,7 +3882,10 @@ def _outcome(entry: _ResolvedField) -> FieldOutcome:
     match = entry.resolution.match
     if entry.rejection is None:
         outcome = "resolved"
-        detail = match.mode if match is not None else ""
+        if entry.derived_from:
+            detail = f"derived_from:{entry.derived_from}"
+        else:
+            detail = match.mode if match is not None else ""
     elif entry.rejection.guard is not None:
         outcome = f"rejected_guard:{entry.rejection.guard}"
         detail = entry.rejection.detail
@@ -4034,6 +4191,10 @@ def _build_claim(  # noqa: PLR0913 - explicit gates are clearer than a bag of st
 
     qualifier: dict[str, Any] = dict(context)
     qualifier["disambiguation"] = entry.resolution.disambiguation
+    if entry.derived_from:
+        # The model supplied no quote for this field; the span is a sibling's
+        # verbatim text and the value is a deterministic parse of it.
+        qualifier["derived_from"] = entry.derived_from
     if entry.rerouted_from:
         # The fact was quoted for another predicate but belongs to this one:
         # the source predicate travels with the claim, never silently dropped.
@@ -4177,7 +4338,7 @@ def _build_claim(  # noqa: PLR0913 - explicit gates are clearer than a bag of st
         char_end=match.end,
         confidence=round(confidence, 4),
         observed_at=observed_at,
-        method="extracted",
+        method="derived" if entry.derived_from else "extracted",
     )
 
 

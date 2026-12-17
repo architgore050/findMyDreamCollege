@@ -24,6 +24,7 @@ def test_committed_registry_loads_with_bounded_defaults(config_dir: Path) -> Non
     assert config.budgets.max_seconds_per_gap > 0
     assert config.policy.on_unavailable == "fail"
     assert "abstained" in config.policy.gap_outcomes
+    assert "ambiguous" in config.policy.gap_outcomes
     # not_requested (out of scope) and not_in_source (absent from the held
     # document) are terminal abstain reasons, so they are not chased as gaps.
     assert {"not_requested", "not_in_source"} <= set(config.policy.skip_reason_codes)

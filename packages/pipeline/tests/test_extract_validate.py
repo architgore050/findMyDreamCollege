@@ -2060,3 +2060,60 @@ def test_a_quote_that_prints_the_period_keeps_it_beside_a_bare_value_cell() -> N
     claim = next(item for item in result.claims if item.predicate == "fee.tuition")
     assert claim.value == 85000
     assert claim.qualifier["period"] == "per_year"
+
+
+# ------------------------------------------------------- inline currency
+# A fee table often prints "Rs." only beside its amounts, so the currency
+# field has no standalone quote of its own. The amount's verbatim span is then
+# the currency's evidence: one agreeing code is derived from it, disagreeing
+# codes are never guessed.
+
+
+def test_inline_amount_carries_its_currency_when_no_standalone_quote_exists() -> None:
+    text = "Course Fee Rs. 35000/-\nAll fees are charged per year.\n"
+    document = FeeStructure(
+        currency=ExtractedField(
+            quote=None,
+            abstain={
+                "reason_code": "extraction_failed",
+                "reason_text": "the currency is readable only inline with the amounts",
+            },
+        ),
+        fee_period=field("All fees are charged per year"),
+        tuition_amount=field("Course Fee Rs. 35000/-"),
+    )
+
+    result = validate_document(document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED)
+
+    assert result.rejections == []
+    currency = next(claim for claim in result.claims if claim.predicate == "fee.currency")
+    assert currency.value == "INR"
+    assert currency.quote == "Course Fee Rs. 35000/-"
+    assert currency.method == "derived"
+    assert currency.qualifier["derived_from"] == "inline_amount"
+    outcome = outcome_for(result, "currency")
+    assert outcome.outcome == "resolved"
+    assert outcome.abstain is None
+    assert outcome.detail == "derived_from:inline_amount"
+    tuition = next(claim for claim in result.claims if claim.predicate == "fee.tuition")
+    assert tuition.unit == "INR"
+
+
+def test_disagreeing_inline_currencies_are_never_guessed() -> None:
+    text = "Course Fee Rs. 35000/- per year\nHostel Fee $ 500 per year\n"
+    document = FeeStructure(
+        currency=ExtractedField(quote=None),
+        tuition_amount=field("Course Fee Rs. 35000/- per year"),
+        hostel_amount=field("Hostel Fee $ 500 per year"),
+    )
+
+    result = validate_document(document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED)
+
+    assert "fee.currency" not in {claim.predicate for claim in result.claims}
+    assert outcome_for(result, "currency").outcome == "abstained"
+    units = {
+        claim.predicate: claim.unit
+        for claim in result.claims
+        if claim.predicate in {"fee.tuition", "fee.hostel"}
+    }
+    assert units == {"fee.tuition": "INR", "fee.hostel": "USD"}

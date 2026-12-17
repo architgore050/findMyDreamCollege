@@ -3,8 +3,9 @@
 The input is the *latest* extraction of each snapshot
 (``extractions.structure_json.outcomes``), joined with the document/entity
 context the planner needs. Nothing here invents a value: a non-``resolved``
-field outcome with an abstain reason is a question, and fields that resolved in
-any window of the same extraction are not gaps at all.
+field outcome is a question (an abstain with its reason, or a rejected claim
+such as ``ambiguous``), and fields that resolved in any window of the same
+extraction are not gaps at all.
 """
 
 from __future__ import annotations
