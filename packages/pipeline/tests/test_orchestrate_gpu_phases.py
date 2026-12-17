@@ -69,9 +69,9 @@ def test_release_gpu_cache_records_a_cuda_failure(monkeypatch, caplog) -> None:
 
     fake_torch = types.ModuleType("torch")
     fake_cuda = types.SimpleNamespace(
-        is_available=lambda: True,
+        # An ALREADY-initialized context is the only case the release may touch.
+        is_initialized=lambda: True,
         empty_cache=lambda: (_ for _ in ()).throw(RuntimeError("cuda context wedged")),
-        synchronize=lambda: None,
     )
     fake_torch.cuda = fake_cuda
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
@@ -81,13 +81,50 @@ def test_release_gpu_cache_records_a_cuda_failure(monkeypatch, caplog) -> None:
     assert any("cuda context wedged" in record.message for record in caplog.records)
 
 
+def test_release_gpu_cache_never_initializes_cuda(monkeypatch) -> None:
+    """The release path must never create the context it claims to release.
+
+    ``torch.cuda.is_available()`` / ``synchronize()`` initialize CUDA in a
+    process that had none; the resulting context is exactly the parent-held
+    residue that cannot be freed by ``empty_cache`` (drained13j). With no
+    initialized context, the release must touch nothing.
+    """
+    import sys
+    import types
+
+    def forbidden(name: str):
+        def call(*args, **kwargs):
+            raise AssertionError(f"gpu cache release called cuda.{name}")
+
+        return call
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.cuda = types.SimpleNamespace(
+        is_initialized=lambda: False,
+        is_available=forbidden("is_available"),
+        synchronize=forbidden("synchronize"),
+        empty_cache=forbidden("empty_cache"),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    ResourcePhaseManager._release_gpu_cache()  # must not raise
+
+
+def test_release_gpu_cache_does_not_import_torch(monkeypatch) -> None:
+    """No torch in the process: the release must not import (and so load) it."""
+    import sys
+
+    monkeypatch.delitem(sys.modules, "torch", raising=False)
+    ResourcePhaseManager._release_gpu_cache()
+    assert "torch" not in sys.modules
+
+
 def test_release_gpu_cache_without_torch_is_recorded(monkeypatch, caplog) -> None:
     import sys
 
     monkeypatch.setitem(sys.modules, "torch", None)  # `import torch` raises ImportError
     with caplog.at_level("DEBUG"):
         ResourcePhaseManager._release_gpu_cache()
-    assert any("torch not installed" in record.message for record in caplog.records)
+    assert any("torch not imported" in record.message for record in caplog.records)
 
 
 # --------------------------------------------------------------------- manager
@@ -447,6 +484,7 @@ def test_vram_grace_is_bounded_when_the_card_never_frees() -> None:
         restart_grace_s=10.0,
         restart_probe_interval_s=5.0,
         sleep_fn=sleeps.append,
+        gpu_processes_probe=lambda: [],  # no nvidia-smi in a unit test
     )
     # A permanently starved card cannot turn the grace into an unbounded wait,
     # and must never be started into a known cudaMalloc OOM.
@@ -460,6 +498,186 @@ def test_vram_grace_is_bounded_when_the_card_never_frees() -> None:
     assert window.restart_wait_s == 30.0
     assert window.restart_attempts == 3
     assert "start" not in events and "wait_ready" not in events  # never start into OOM
+
+
+# --------------------------------------------------- residual VRAM contract
+
+
+def _sequence_probe(values: list[float]):
+    readings = list(values)
+
+    class Probe:
+        calls = 0
+
+        def __call__(self):
+            value = readings[min(self.calls, len(readings) - 1)]
+            self.calls += 1
+            return {"vram_used_mib": 0.0, "vram_free_mib": value, "vram_total_mib": 16303.0}
+
+    return Probe()
+
+
+def test_window_records_baseline_and_a_clean_return() -> None:
+    """A window that hands the card back records baseline == after, residual 0."""
+    events: list[str] = []
+    manager = ResourcePhaseManager(
+        controller=FakeController(events=events),
+        device="cuda",
+        gpu_memory_probe=_memory_probe(16000.0),
+    )
+    with manager.acquire_phase(device="cuda") as window:
+        pass
+
+    assert window.vram_baseline_gib == pytest.approx(16000.0 / 1024.0)
+    assert window.vram_after_gib == pytest.approx(16000.0 / 1024.0)
+    assert window.vram_residual_gib == 0.0
+    assert window.vram_residual_tolerance_gib == 0.1
+    assert window.vram_residual_holder is None
+    assert window.ready is True
+    assert events == ["stop", "start", "wait_ready"]  # restart succeeded
+
+
+def test_restart_error_names_the_residual_holder() -> None:
+    """drained13j: a short card must say WHO holds the missing VRAM, not just a number."""
+    import os
+
+    lines: list[str] = []
+    manager = ResourcePhaseManager(
+        controller=FakeController(events=[]),
+        device="cuda",
+        # Baseline after the stop, then the card stays short of the 15 GiB floor.
+        gpu_memory_probe=_sequence_probe([16000.0, 14800.0]),
+        gpu_processes_probe=lambda: [
+            {"pid": os.getpid(), "process_name": "python", "used_mib": 612}
+        ],
+        restart_attempts=1,
+        restart_grace_s=0.0,
+        restart_probe_interval_s=5.0,
+        restart_retry_delay_s=0.0,
+        sleep_fn=lambda _: None,
+        line_sink=lines.append,
+    )
+    with (
+        pytest.raises(ServerControlError) as raised,
+        manager.acquire_phase(device="cuda") as window,
+    ):
+        pass
+
+    message = str(raised.value)
+    assert "insufficient free VRAM" in message
+    assert "14.45/15.00" in message
+    assert f"pid {os.getpid()}" in message
+    assert "python" in message and "612 MiB" in message
+    assert "this process" in message
+    assert "residual" in message and "baseline" in message
+    # The operator learns it from the run log too, not only the traceback.
+    assert any("residual VRAM" in line for line in lines)
+    assert window.vram_residual_gib is not None and window.vram_residual_gib > 0.1
+
+
+def test_parent_owned_residual_fails_even_when_the_model_would_fit() -> None:
+    """Our own CUDA context is a defect, not something to restart around."""
+    import os
+
+    manager = ResourcePhaseManager(
+        controller=FakeController(events=[]),
+        device="cuda",
+        # 15.04 GiB free: above the 15.0 floor, but 0.59 GiB below the baseline.
+        gpu_memory_probe=_sequence_probe([16000.0, 15400.0]),
+        gpu_processes_probe=lambda: [
+            {"pid": os.getpid(), "process_name": "python", "used_mib": 600}
+        ],
+        restart_attempts=1,
+        restart_grace_s=0.0,
+        restart_retry_delay_s=0.0,
+        sleep_fn=lambda _: None,
+    )
+    with (
+        pytest.raises(ServerControlError, match="did not return to its pre-window baseline"),
+        manager.acquire_phase(device="cuda"),
+    ):
+        pass
+
+
+def test_foreign_residual_is_reported_but_does_not_block_a_fitting_restart() -> None:
+    """Another process's memory is named, but it is not ours to fail the run on."""
+    lines: list[str] = []
+    events: list[str] = []
+    manager = ResourcePhaseManager(
+        controller=FakeController(events=events),
+        device="cuda",
+        # Baseline 15.62, then 15.04: above the floor, below the baseline.
+        gpu_memory_probe=_sequence_probe([16000.0, 15400.0]),
+        gpu_processes_probe=lambda: [{"pid": 424242, "process_name": "showtime", "used_mib": 220}],
+        restart_attempts=1,
+        restart_grace_s=0.0,
+        restart_retry_delay_s=0.0,
+        sleep_fn=lambda _: None,
+        line_sink=lines.append,
+    )
+    with manager.acquire_phase(device="cuda") as window:
+        pass
+
+    assert window.ready is True
+    assert events == ["stop", "start", "wait_ready"]
+    assert window.vram_residual_ours is False
+    assert window.vram_residual_holder is not None and "showtime" in window.vram_residual_holder
+    assert any("residual VRAM" in line for line in lines)
+
+
+def test_holder_probe_failure_is_named_not_raised() -> None:
+    """A broken process query is diagnostics: the restart verdict still happens."""
+
+    def broken_probe():
+        raise RuntimeError("nvidia-smi compute-apps exploded")
+
+    manager = ResourcePhaseManager(
+        controller=FakeController(events=[]),
+        device="cuda",
+        gpu_memory_probe=_sequence_probe([16000.0, 14800.0]),
+        gpu_processes_probe=broken_probe,
+        restart_attempts=1,
+        restart_grace_s=0.0,
+        restart_retry_delay_s=0.0,
+        sleep_fn=lambda _: None,
+    )
+    with (
+        pytest.raises(ServerControlError) as raised,
+        manager.acquire_phase(device="cuda") as window,
+    ):
+        pass
+
+    assert "compute-apps unavailable" in str(raised.value)
+    assert "nvidia-smi compute-apps exploded" in str(raised.value)
+    assert window.vram_residual_holder is not None
+
+
+def test_short_restart_names_holders_even_without_a_baseline_delta() -> None:
+    """A pre-existing consumer (masked by the baseline) is still named."""
+    import os
+
+    manager = ResourcePhaseManager(
+        controller=FakeController(events=[]),
+        device="cuda",
+        gpu_memory_probe=_memory_probe(14500.0),  # constant: no residual delta
+        gpu_processes_probe=lambda: [
+            {"pid": os.getpid(), "process_name": "python", "used_mib": 400}
+        ],
+        restart_attempts=1,
+        restart_grace_s=0.0,
+        restart_retry_delay_s=0.0,
+        sleep_fn=lambda _: None,
+    )
+    with (
+        pytest.raises(ServerControlError) as raised,
+        manager.acquire_phase(device="cuda"),
+    ):
+        pass
+
+    message = str(raised.value)
+    assert "14.16/15.00" in message
+    assert "GPU memory holders" in message
+    assert f"pid {os.getpid()}" in message and "this process" in message
 
 
 def test_exhausted_restart_attempts_raise_and_leave_server_stopped(tmp_path) -> None:

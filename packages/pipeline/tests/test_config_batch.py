@@ -49,6 +49,7 @@ def test_batch_and_cache_blocks_are_loaded(config_dir: Path) -> None:
     assert registry.acquire.batch.restart_grace_s == 60.0
     assert registry.acquire.batch.restart_probe_interval_s == 5.0
     assert registry.acquire.batch.restart_retry_delay_s == 5.0
+    assert registry.acquire.batch.vram_residual_tolerance_gib == 0.1
     assert registry.acquire.cache is not None
     assert registry.acquire.cache.schema_version == PARSE_SCHEMA_VERSION
 
@@ -90,6 +91,7 @@ def test_batch_poll_timeout_must_be_positive(config_dir: Path) -> None:
         ("restart_grace_s", -1, "restart_grace_s must be >= 0"),
         ("restart_probe_interval_s", 0, "restart_probe_interval_s must be > 0"),
         ("restart_retry_delay_s", -1, "restart_retry_delay_s must be >= 0"),
+        ("vram_residual_tolerance_gib", -1, "vram_residual_tolerance_gib must be >= 0"),
     ],
 )
 def test_batch_restart_policy_is_validated(

@@ -132,8 +132,13 @@ def nvidia_smi_path() -> str | None:
         return _NVIDIA_SMI
 
 
-def _smi_query(fields: list[str]) -> list[list[str]] | None:
-    """One ``nvidia-smi --query-gpu`` invocation as CSV rows (or None)."""
+def _smi_query(fields: list[str], *, query: str = "gpu") -> list[list[str]] | None:
+    """One ``nvidia-smi --query-<query>`` invocation as CSV rows.
+
+    Returns ``[]`` when the query ran but reported no rows (e.g. no compute
+    process) and ``None`` when it could not be run at all - the callers
+    distinguish "nobody" from "unprobeable".
+    """
     binary = nvidia_smi_path()
     if not binary:
         return None
@@ -141,7 +146,7 @@ def _smi_query(fields: list[str]) -> list[list[str]] | None:
         result = subprocess.run(
             [
                 binary,
-                f"--query-gpu={','.join(fields)}",
+                f"--query-{query}={','.join(fields)}",
                 "--format=csv,noheader,nounits",
             ],
             check=False,
@@ -158,7 +163,7 @@ def _smi_query(fields: list[str]) -> list[list[str]] | None:
         cells = [cell.strip() for cell in line.split(",")]
         if len(cells) == len(fields):
             rows.append(cells)
-    return rows or None
+    return rows
 
 
 def _cell_float(cell: str) -> float | None:
@@ -196,6 +201,33 @@ def query_gpu_memory() -> dict[str, float] | None:
     if used is None and free is None and total is None:
         return None
     return {"vram_used_mib": used, "vram_free_mib": free, "vram_total_mib": total}
+
+
+def query_gpu_processes() -> list[dict[str, Any]] | None:
+    """Processes holding memory on GPU 0: pid, name and MiB (or None).
+
+    Answers "who holds the VRAM" after a CUDA window closes. ``used_gpu_memory``
+    is ``N/A`` on some drivers: the holder is still named by pid/process, only
+    the byte count is None. ``None`` means the query itself was unavailable
+    (no nvidia-smi / it failed) - not "no holders" (that is ``[]``).
+    """
+    rows = _smi_query(["pid", "process_name", "used_gpu_memory"], query="compute-apps")
+    if rows is None:
+        return None
+    processes: list[dict[str, Any]] = []
+    for pid_text, name, used_text in rows:
+        try:
+            pid: int | None = int(pid_text)
+        except ValueError:
+            pid = None
+        processes.append(
+            {
+                "pid": pid,
+                "process_name": name or "?",
+                "used_mib": _cell_float(used_text),
+            }
+        )
+    return processes
 
 
 def query_process_usage(pid: int | None = None) -> dict[str, float] | None:

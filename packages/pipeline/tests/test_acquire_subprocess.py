@@ -340,10 +340,13 @@ def test_parent_never_imports_docling_or_converts_in_process(
     harness = _cuda_harness(tmp_path)
     runner = FakeChildRunner(harness.events)
     real_import = builtins.__import__
+    # The long-lived parent must never load a CUDA stack: a context built here
+    # outlives the window and cannot be released by empty_cache (drained13j).
+    cuda_modules = ("docling", "torch", "onnxruntime", "rapidocr")
 
     def guarded_import(name: str, *args: Any, **kwargs: Any) -> Any:
-        if name == "docling" or name.startswith("docling."):
-            raise AssertionError("phased parent imported Docling in-process")
+        if any(name == module or name.startswith(f"{module}.") for module in cuda_modules):
+            raise AssertionError(f"phased parent imported {name} in-process")
         return real_import(name, *args, **kwargs)
 
     def forbidden_run(*args: Any, **kwargs: Any) -> Any:

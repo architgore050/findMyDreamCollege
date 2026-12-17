@@ -31,6 +31,16 @@ the half-started server and retries — autonomously, with the attempts and
 delays recorded as compute metrics. A final failure is still an honest
 ``ServerControlError`` with no server left running.
 
+Residual contract (drained13j): a CUDA window must hand the card back at its
+pre-window baseline (free VRAM after the stop, before any CUDA work), within
+``vram_residual_tolerance_gib``. A live CUDA context or ONNX session cannot be
+released by ``empty_cache``; it is a defect of the long-lived parent, not a
+number to wait out. Every window records baseline / after / residual, and when
+the residual exceeds the tolerance the restart error names the holder
+(pid/process/bytes from nvidia-smi, plus whether it is this process) so the
+failure is actionable. The text-model floor is never lowered and there is no
+degraded path.
+
 Server control stays injected: any object with ``stop()``/``start()``
 /``wait_ready(timeout_s)`` works; :class:`ScriptServerController` shells out to
 ``scripts/serve_local.sh``. This module reuses those controllers — there is no
@@ -54,7 +64,7 @@ from typing import Any, Protocol
 
 import httpx
 
-from fmd.obs.metrics import query_gpu_memory
+from fmd.obs.metrics import query_gpu_memory, query_gpu_processes
 
 LOGGER = logging.getLogger(__name__)
 
@@ -93,6 +103,11 @@ DEFAULT_RESTART_ATTEMPTS = 3
 DEFAULT_RESTART_GRACE_S = 60.0
 DEFAULT_RESTART_PROBE_INTERVAL_S = 5.0
 DEFAULT_RESTART_RETRY_DELAY_S = 5.0
+#: How far free VRAM may sit below the pre-window baseline before the window is
+#: considered to have leaked. Driver bookkeeping moves a few MiB; a CUDA context
+#: or an ONNX session is hundreds of MiB. Registry-driven via
+#: ``acquire.yaml:batch.vram_residual_tolerance_gib``; this is the fallback.
+DEFAULT_RESIDUAL_TOLERANCE_GIB = 0.1
 
 
 class ServerControlError(RuntimeError):
@@ -458,6 +473,11 @@ def pin_device_env(device: str):
     return restore
 
 
+def _rounded(value: float | None) -> float | None:
+    """A GiB measurement rounded for the summary (None stays None)."""
+    return None if value is None else round(value, 3)
+
+
 @dataclass
 class PhaseWindow:
     """What one acquire-phase window decided and did (mutable by the caller).
@@ -480,6 +500,17 @@ class PhaseWindow:
     wait_ready_s: float | None = None
     #: Bounded wait for the converter floor after the server stop (seconds).
     vram_wait_s: float = 0.0
+    # Pre-window baseline: free VRAM (GiB) right after the stop, before any
+    # CUDA work in this window; and the measurement after the body.
+    vram_baseline_gib: float | None = None
+    vram_after_gib: float | None = None
+    #: Baseline minus after, clamped at 0: VRAM the window did not hand back.
+    vram_residual_gib: float | None = None
+    vram_residual_tolerance_gib: float | None = None
+    #: Who holds the residual when it exceeds the tolerance (pid/name/bytes),
+    #: and whether that holder is this process (a parent-held CUDA context).
+    vram_residual_holder: str | None = None
+    vram_residual_ours: bool = False
     error: str | None = None
     # Post-CUDA restart telemetry: attempts used, VRAM grace waited, retry
     # delays waited, and the last reason (no document text ever goes here).
@@ -502,6 +533,12 @@ class PhaseWindow:
             "start_s": self.start_s,
             "wait_ready_s": self.wait_ready_s,
             "vram_wait_s": round(self.vram_wait_s, 3),
+            "vram_baseline_gib": _rounded(self.vram_baseline_gib),
+            "vram_after_gib": _rounded(self.vram_after_gib),
+            "vram_residual_gib": _rounded(self.vram_residual_gib),
+            "vram_residual_tolerance_gib": self.vram_residual_tolerance_gib,
+            "vram_residual_holder": self.vram_residual_holder,
+            "vram_residual_ours": self.vram_residual_ours,
             "error": self.error,
             "restart_attempts": self.restart_attempts,
             "restart_wait_s": self.restart_wait_s,
@@ -577,6 +614,8 @@ class ResourcePhaseManager:
         restart_grace_s: float | None = None,
         restart_probe_interval_s: float | None = None,
         restart_retry_delay_s: float | None = None,
+        vram_residual_tolerance_gib: float | None = None,
+        gpu_processes_probe: Any | None = None,
         sleep_fn: Any | None = None,
     ) -> None:
         self.controller = resolve_controller(
@@ -624,6 +663,17 @@ class ResourcePhaseManager:
         self.restart_retry_delay_s = self._nonnegative(
             restart_retry_delay_s, batch, "restart_retry_delay_s", DEFAULT_RESTART_RETRY_DELAY_S
         )
+        # How far free VRAM may sit below the pre-window baseline before the
+        # window is judged to have leaked (registry-driven, recorded on every
+        # window). A leaked CUDA context is not something to wait out.
+        self.vram_residual_tolerance_gib = self._nonnegative(
+            vram_residual_tolerance_gib,
+            batch,
+            "vram_residual_tolerance_gib",
+            DEFAULT_RESIDUAL_TOLERANCE_GIB,
+        )
+        # Diagnostic seam: "who holds the GPU memory" (nvidia-smi in production).
+        self._gpu_processes_probe = gpu_processes_probe or query_gpu_processes
         self._sleep = sleep_fn or time.sleep
         self.on_restarted = on_restarted
 
@@ -702,34 +752,131 @@ class ResourcePhaseManager:
 
     @staticmethod
     def _release_gpu_cache() -> None:
-        """Drop Docling/PyTorch's cached CUDA blocks held in THIS process.
+        """Drop cached CUDA blocks in THIS process; never initialize CUDA.
 
         Cleanup, not a decision: it runs in the window's ``finally`` before the
         server restart, so it must never raise (that would skip ``_exit_window``
         and leave the server stopped). A failure is recorded instead of hidden.
 
-        No-op for the phased ``fmd acquire --device cuda`` path and the batched
-        Phase-B bridge: there the conversion runs in a child process whose CUDA
-        context dies on exit, before this window closes and the LLM restarts.
-        Emptying the allocator is not enough on its own — a live context keeps
-        ~2.2 GiB that makes the 26B + 64k KV restart OOM. This method remains for
-        the in-process paths (the fused extract, an explicit CPU run) and is
-        harmless here.
+        It must also never CREATE a CUDA context: ``torch.cuda.is_available()``
+        / ``synchronize()`` initialize one in a process that had none, and a
+        live context keeps hundreds of MiB that ``empty_cache`` cannot drop -
+        exactly the parent-held residue that failed drained13j's restart. So
+        torch is touched only when it was already imported AND its CUDA state is
+        already initialized; otherwise there is nothing this process can
+        release. Long-lived parents do their CUDA work in the short-lived
+        conversion child, whose context dies with it.
         """
         import gc
+        import sys
 
         gc.collect()
-        try:
-            import torch
-        except ImportError as exc:
-            LOGGER.debug("gpu cache release: torch not installed: %s", exc)
+        torch = sys.modules.get("torch")
+        if torch is None:
+            LOGGER.debug("gpu cache release: torch not imported in this process")
             return
         try:
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-                torch.cuda.synchronize()
+            if not torch.cuda.is_initialized():
+                # No context in this process: importing/initializing one here
+                # just to empty its cache would be the leak we are fixing.
+                return
+            torch.cuda.empty_cache()
         except Exception as exc:  # noqa: BLE001 - cleanup must not skip the restart
             LOGGER.warning("gpu cache release failed: %s: %s", type(exc).__name__, exc)
+
+    def _gpu_holders(self) -> tuple[list[dict[str, Any]] | None, str | None]:
+        """Who holds GPU memory: ``(processes, probe_error)``.
+
+        Diagnostic only: a broken process query must never mask the restart
+        verdict, so its failure is returned (and named in the error) instead of
+        raised. ``processes is None`` means unprobeable, ``[]`` means nobody.
+        """
+        try:
+            return self._gpu_processes_probe(), None
+        except Exception as exc:  # noqa: BLE001 - diagnostics, not a decision
+            return None, f"{type(exc).__name__}: {exc}"
+
+    @staticmethod
+    def _describe_holders(
+        processes: list[dict[str, Any]] | None, error: str | None
+    ) -> tuple[str, bool]:
+        """Describe the VRAM holders and whether one of them is this process."""
+        if processes is None:
+            detail = "nvidia-smi compute-apps unavailable"
+            return (f"{detail} ({error})" if error else detail), False
+        if not processes:
+            return "no process reported by nvidia-smi (driver-internal allocation)", False
+        me = os.getpid()
+        ours = False
+        parts: list[str] = []
+        for proc in processes:
+            pid = proc.get("pid")
+            name = proc.get("process_name") or "?"
+            used = proc.get("used_mib")
+            size = f"{used:.0f} MiB" if used is not None else "bytes unknown"
+            mine = pid == me
+            ours = ours or mine
+            parts.append(f"pid {pid} ({name}, {size}{', this process' if mine else ''})")
+        return "; ".join(parts), ours
+
+    def _record_vram_residual(self, window: PhaseWindow) -> None:
+        """Compare post-body free VRAM with the pre-window baseline.
+
+        Records baseline/after/residual on the window; never raises (it runs in
+        the finally that must still reach the restart). When the residual
+        exceeds the tolerance, the holder is probed and named and one line goes
+        to the run log: a live CUDA context or ONNX session cannot be waited
+        out, so the operator must see who holds it.
+        """
+        window.vram_residual_tolerance_gib = self.vram_residual_tolerance_gib
+        try:
+            after = self._free_vram_gib()
+        except Exception as exc:  # noqa: BLE001 - never mask the phase/body error
+            # A broken probe is a hard error for a VRAM verdict (invariant 11),
+            # but this is diagnostics in a finally: the restart path re-probes
+            # and raises there. Record it instead of replacing the body error.
+            LOGGER.warning("residual VRAM probe failed: %s: %s", type(exc).__name__, exc)
+            return
+        window.vram_after_gib = after
+        if window.vram_baseline_gib is None or after is None:
+            return
+        residual = max(0.0, window.vram_baseline_gib - after)
+        window.vram_residual_gib = residual
+        if residual <= self.vram_residual_tolerance_gib:
+            return
+        processes, error = self._gpu_holders()
+        holder, ours = self._describe_holders(processes, error)
+        window.vram_residual_holder = holder
+        window.vram_residual_ours = ours
+        line = (
+            f"[gpu] residual VRAM after the CUDA window: {residual:.2f} GiB above the "
+            f"{window.vram_baseline_gib:.2f} GiB baseline (tolerance "
+            f"{self.vram_residual_tolerance_gib:.2f} GiB) held by {holder}"
+        )
+        try:
+            self.line_sink(line)
+        except Exception:  # noqa: BLE001 - logging must not skip the restart
+            LOGGER.debug("residual VRAM line could not be delivered")
+
+    def _residual_detail(self, window: PhaseWindow) -> str | None:
+        """One actionable sentence for a residual over tolerance, else None."""
+        residual = window.vram_residual_gib
+        if residual is None or residual <= self.vram_residual_tolerance_gib:
+            return None
+        parts = [
+            f"pre-window baseline {window.vram_baseline_gib:.2f} GiB",
+            f"now {window.vram_after_gib:.2f} GiB",
+            f"residual {residual:.2f} GiB > tolerance {self.vram_residual_tolerance_gib:.2f} GiB",
+        ]
+        if window.vram_residual_holder:
+            parts.append(f"held by {window.vram_residual_holder}")
+        if window.vram_residual_ours:
+            parts.append(
+                "the holder is this process: a CUDA context/ONNX session in the "
+                "long-lived parent cannot be released by empty_cache - move the "
+                "CUDA work into the conversion child"
+            )
+        return "; ".join(parts)
 
     def _free_vram_gib(self) -> float | None:
         """Free VRAM (GiB) via the injected probe; None when unprobeable.
@@ -888,6 +1035,9 @@ class ResourcePhaseManager:
                 # Release this process's cached CUDA blocks before the restart
                 # probe; otherwise Docling's ~3 GiB makes the LLM allocation OOM.
                 self._release_gpu_cache()
+                # Record what the window failed to hand back (baseline vs now,
+                # plus the holder) before the restart decides what to do.
+                self._record_vram_residual(window)
                 self._exit_window(window, restore, stop_event, body_error, rec)
 
     # ----------------------------------------------------------------- windows
@@ -963,6 +1113,10 @@ class ResourcePhaseManager:
                 required_gib=self.min_free_vram_gib,
                 waited_s=waited,
             )
+        # The pre-window baseline for the residual contract: the card's free
+        # VRAM after the stop, before this window does any CUDA work. Whatever
+        # the body takes must be handed back by the time it ends.
+        window.vram_baseline_gib = free
         rec.update(window.as_dict())
         return window
 
@@ -1003,12 +1157,16 @@ class ResourcePhaseManager:
     ) -> None:
         """Restart the server with a bounded post-CUDA VRAM grace + retry.
 
-        One attempt = wait (bounded) for the text model's VRAM → ``start()`` →
-        ``wait_ready(timeout)``. A failed attempt stops the half-started server
-        (the controller ops are idempotent), waits a short bounded delay and
-        retries, up to ``restart_attempts``. The final failure still raises
-        ``ServerControlError`` and leaves no server running. Attempts, waits
-        and delays land on the window and on the compute-metrics sink.
+        One attempt = retry the cache release → wait (bounded) for the text
+        model's VRAM → ``start()`` → ``wait_ready(timeout)``. A failed attempt
+        stops the half-started server (the controller ops are idempotent), waits
+        a short bounded delay and retries, up to ``restart_attempts``. The final
+        failure still raises ``ServerControlError`` and leaves no server
+        running. Every short-VRAM error carries the measured residual against
+        the pre-window baseline and the named holder (pid/process/bytes), so a
+        context that cannot be released is actionable instead of a bare
+        number. Attempts, waits and delays land on the window and on the
+        compute-metrics sink.
         """
         controller = self.controller
         if controller is None:
@@ -1018,6 +1176,10 @@ class ResourcePhaseManager:
         stage = str((rec or {}).get("stage") or "acquire")
         for attempt in range(1, attempts + 1):
             try:
+                # Retry the release inside the retry loop: objects collected
+                # between attempts can return their allocator blocks; a live
+                # context cannot, which is why the holder is named below.
+                self._release_gpu_cache()
                 grace, vram_reason = self._await_server_vram()
                 window.restart_wait_s += grace
                 if vram_reason:
@@ -1026,12 +1188,32 @@ class ResourcePhaseManager:
                 # Only the text-model floor matters here: the converter floor
                 # was already checked when the window opened.
                 required = self.server_min_free_vram_gib
+                residual = self._residual_detail(window)
                 if free is not None and free < required:
                     # Never start into a known OOM: fail fast with the measured
-                    # number instead of burning a 600s readiness timeout.
+                    # number and the residual holder instead of burning a 600s
+                    # readiness timeout. The floor is never lowered.
+                    detail = f" (attempt {attempt}/{attempts})"
+                    if residual:
+                        detail += f"; {residual}"
+                    else:
+                        # No baseline delta to blame (the holder may predate
+                        # the window): still name who has the card.
+                        processes, error = self._gpu_holders()
+                        holder, _ = self._describe_holders(processes, error)
+                        detail += f"; GPU memory holders: {holder}"
                     raise ServerControlError(
                         f"insufficient free VRAM for the text model: "
-                        f"{free:.2f}/{required:.2f} GiB after the post-CUDA grace"
+                        f"{free:.2f}/{required:.2f} GiB after the post-CUDA grace{detail}"
+                    )
+                if residual and window.vram_residual_ours:
+                    # The card may fit the model, but a CUDA context owned by
+                    # this long-lived parent is a leak that will keep growing
+                    # across windows: fail with the named holder, never
+                    # restart around it.
+                    raise ServerControlError(
+                        f"VRAM did not return to its pre-window baseline after the "
+                        f"CUDA window: {residual}"
                     )
                 started = time.perf_counter()
                 controller.start()
@@ -1114,6 +1296,7 @@ __all__ = [
     "CUDA_OUTSIDE_WINDOW",
     "CUDA_WINDOW_ENV",
     "DEFAULT_MIN_FREE_VRAM_GIB",
+    "DEFAULT_RESIDUAL_TOLERANCE_GIB",
     "DEFAULT_RESTART_ATTEMPTS",
     "DEFAULT_RESTART_GRACE_S",
     "DEFAULT_RESTART_PROBE_INTERVAL_S",

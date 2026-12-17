@@ -606,6 +606,11 @@ def _validate_cross_references(registry: Registry, errors: list[str]) -> None:
                 "acquire.yaml: batch.restart_retry_delay_s must be >= 0, "
                 f"got {batch.restart_retry_delay_s}"
             )
+        if batch.vram_residual_tolerance_gib < 0:
+            errors.append(
+                "acquire.yaml: batch.vram_residual_tolerance_gib must be >= 0, "
+                f"got {batch.vram_residual_tolerance_gib}"
+            )
         if batch.server_script is not None and not str(batch.server_script).strip():
             errors.append(
                 "acquire.yaml: batch.server_script must be a path or unset (null); "

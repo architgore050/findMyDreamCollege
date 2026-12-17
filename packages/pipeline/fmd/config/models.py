@@ -807,6 +807,12 @@ class AcquireBatchConfig(ConfigModel):
     restart_probe_interval_s: float = 5.0
     #: Delay after a failed attempt before the next start (seconds).
     restart_retry_delay_s: float = 5.0
+    #: How far free VRAM may sit below the pre-window baseline before the
+    #: window is judged to have leaked VRAM. A driver's bookkeeping moves a
+    #: few MiB; a CUDA context or ONNX session is hundreds of MiB. The residual
+    #: is named (holder pid/process/bytes) in the restart error, never waited
+    #: out by lowering the text-model floor.
+    vram_residual_tolerance_gib: float = 0.1
     #: Double buffering (wave v1-w4): while a cycle's extraction phase keeps
     #: the GPU busy, this many next-batch documents' bytes are read off-thread
     #: (object store only — never a converter or the model server). 0 disables

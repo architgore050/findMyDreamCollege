@@ -473,6 +473,12 @@ batch:
   restart_grace_s: 60                  # max total VRAM wait per attempt
   restart_probe_interval_s: 5          # nvidia-smi poll spacing within the grace
   restart_retry_delay_s: 5             # pause after a failed readiness attempt
+  # A CUDA window must hand the card back at its pre-window baseline (free
+  # VRAM after the stop, before any CUDA work). A live context or ONNX session
+  # cannot be released by empty_cache, so a residual beyond this tolerance is
+  # named (holder pid/process/bytes) in the restart error instead of being
+  # waited out. Driver bookkeeping moves a few MiB; a context is hundreds.
+  vram_residual_tolerance_gib: 0.1
   # Double buffering (wave v1-w4): while a cycle's extraction phase keeps the
   # server (and the GPU) up, this many next-batch documents' bytes are read
   # off-thread so the next server-stopped window converts instead of doing

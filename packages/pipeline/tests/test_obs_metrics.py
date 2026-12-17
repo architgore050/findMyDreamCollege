@@ -27,6 +27,7 @@ from fmd.obs.metrics import (
     metrics_scope,
     percentile,
     query_gpu_memory,
+    query_gpu_processes,
     query_gpu_telemetry,
     query_process_usage,
     render_summary,
@@ -165,7 +166,26 @@ def test_query_helpers_absent_tools_are_none(monkeypatch) -> None:
     monkeypatch.setattr(mod, "nvidia_smi_path", lambda: None)
     assert query_gpu_telemetry() is None
     assert query_gpu_memory() is None
+    assert query_gpu_processes() is None
     assert query_process_usage(pid=999999999) is None  # no such process
+
+
+def test_query_gpu_processes_parses_holders(monkeypatch) -> None:
+    """pid/name/bytes per holder; an N/A byte count keeps the named holder."""
+    import fmd.obs.metrics as mod
+
+    monkeypatch.setattr(
+        mod,
+        "_smi_query",
+        lambda fields, *, query="gpu": [
+            ["1234", "python", "612"],
+            ["5678", "/usr/bin/showtime", "N/A"],
+        ],
+    )
+    assert mod.query_gpu_processes() == [
+        {"pid": 1234, "process_name": "python", "used_mib": 612.0},
+        {"pid": 5678, "process_name": "/usr/bin/showtime", "used_mib": None},
+    ]
 
 
 def test_summarize_and_bottleneck(tmp_path) -> None:
