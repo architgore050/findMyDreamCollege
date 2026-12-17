@@ -16,7 +16,14 @@ const maybeUnknown = <T extends z.ZodTypeAny>(schema: T) => z.union([schema, z.l
 
 // --------------------------------------------------------------------------- profile
 
-export const credentialLevelSchema = z.enum(["degree", "diploma", "lateral_entry", "certificate"]);
+export const credentialLevelSchema = z.enum([
+  "degree",
+  "diploma",
+  "lateral_entry",
+  "certificate",
+  "postgraduate",
+  "unknown",
+]);
 export type CredentialLevel = z.infer<typeof credentialLevelSchema>;
 
 export const englishTestTypeSchema = maybeUnknown(

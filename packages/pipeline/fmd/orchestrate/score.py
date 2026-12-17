@@ -48,6 +48,11 @@ class ScoreOutcome:
     #: the database for audit, never scored, never ranked. Reported so an
     #: MBBS silently vanishing from a ranked set is explainable.
     out_of_scope: int = 0
+    #: In-scope rows held out of scoring because materialisation flagged them
+    #: ``needs_review`` (defaulted credential, ambiguous attributes, possible
+    #: duplicate name, ...). Their rows and claims stay for the review queue;
+    #: they are never ranked until a human clears the flag.
+    needs_review: int = 0
     failures: list[dict[str, Any]] = field(default_factory=list)
     lines: list[str] = field(default_factory=list)
 
@@ -58,6 +63,7 @@ class ScoreOutcome:
             "unknown": self.unknown,
             "programmes": self.programmes,
             "out_of_scope": self.out_of_scope,
+            "needs_review": self.needs_review,
             "failures": self.failures,
         }
 
@@ -94,7 +100,21 @@ def score_programmes(
     # second, independent guard.
     scoped_rows = [row for row in rows if getattr(row, "in_scope", True)]
     outcome.out_of_scope = len(rows) - len(scoped_rows)
-    rows = scoped_rows
+    # needs_review gate: a row whose materialisation is unresolved (credential
+    # defaulted, attribute ambiguous, name possibly duplicated) is kept in the
+    # database and the review queue, but it is never scored or ranked until a
+    # human clears it. Scoping and review are independent: an in-scope row can
+    # still be unresolved, and a review row is not silently dropped.
+    rows = []
+    for row in scoped_rows:
+        if getattr(row, "needs_review", False):
+            outcome.needs_review += 1
+            reasons = ",".join(getattr(row, "review_reasons", None) or ()) or "needs_review"
+            outcome.lines.append(
+                f"[needs-review] programme={getattr(row, 'id', None)} not scored: {reasons}"
+            )
+            continue
+        rows.append(row)
     # Identity of a persisted score row. Scores are entity-keyed, so two
     # programmes of the same institution produce the same identity and the
     # second must not append a duplicate row (and insight set).

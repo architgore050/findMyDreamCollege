@@ -100,6 +100,17 @@ countries:
       - 'physiotherap'
       - 'pharm'            # b.pharm / d.pharm / pharmacy / pharmd
       - 'agricultur'       # agriculture / agricultural (B.Sc. (Hons) Agriculture)
+      # Postgraduate credentials are not this product's target: it ranks
+      # BACHELOR'S-level MLT/MLS programmes. A Master's/PhD/M.Phil/PG-diploma
+      # in laboratory science is a later qualification (and a Master's MLT
+      # once slipped in as `degree` because no credential rule matched it).
+      # Normalisation folds punctuation, so "M.Sc." is "m sc" and "Ph.D." is
+      # "ph d"; the optional space covers both printed and compact spellings.
+      - '\bmaster\b'          # master / master's
+      - '\bm\s?sc\b'          # M.Sc. / MSc / M Sc
+      - 'post\s?graduate'     # post graduate / postgraduate
+      - '\bm\s?phil\b'        # M.Phil. / MPhil
+      - '\bph\s?d\b'          # Ph.D. / PhD / Ph D
     # Canonicalisation applied before rule matching and before the semantic
     # cache key is computed (same normalisation as materialisation grouping).
     # Mirror of the committed `params.programme_mapping.name_aliases`

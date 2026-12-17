@@ -693,3 +693,51 @@ def test_0010_in_scope_filter_and_score_skip(pg_database) -> None:
         dry_run=True,
     )
     assert outcome.out_of_scope >= 1
+
+
+def test_0026_credential_vocabulary_accepts_postgraduate_and_unknown(pg_database) -> None:
+    """The widened CHECK keeps postgraduate/unknown rows instead of failing."""
+    repo = ProgrammesRepo(pg_database)
+    institution_id = _institution(pg_database, _suffix())
+    suffix = _suffix()
+    for index, level in enumerate(("postgraduate", "unknown")):
+        row = repo.create(
+            ProgrammeCreate(
+                institution_id=institution_id,
+                name=f"{level.title()} MLT {index}",
+                credential_level=level,
+                normalised_name=f"{level} mlt {index} {suffix}",
+            )
+        )
+        assert repo.get(row.id).credential_level == level
+
+
+def test_needs_review_programme_is_kept_but_not_scored(pg_database) -> None:
+    from fmd.db.repositories import ClaimsRepo, ScoresRepo
+    from fmd.orchestrate.score import score_programmes
+
+    repo = ProgrammesRepo(pg_database)
+    institution_id = _institution(pg_database, _suffix())
+    row = repo.create(
+        ProgrammeCreate(
+            institution_id=institution_id,
+            name="Medical Laboratory Science",
+            credential_level="unknown",
+            normalised_name="medical laboratory science " + _suffix(),
+            needs_review=True,
+            review_reasons=["credential_level_defaulted"],
+        )
+    )
+    registry = load_registry(CONFIG_DIR, env={})
+    outcome = score_programmes(
+        registry=registry,
+        programmes=repo,
+        claims=ClaimsRepo(pg_database),
+        scores=ScoresRepo(pg_database),
+        limit=100,
+        dry_run=True,
+    )
+    assert outcome.needs_review >= 1
+    # Held out of scoring, not deleted: the review queue still owns the row.
+    stored = repo.get(row.id)
+    assert stored is not None and stored.needs_review is True

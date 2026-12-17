@@ -561,7 +561,9 @@ class IngestMarkRecord(IngestMarkCreate):
 class ProgrammeCreate(RowModel):
     institution_id: int
     name: str
-    credential_level: Literal["degree", "diploma", "lateral_entry", "certificate"]
+    credential_level: Literal[
+        "degree", "diploma", "lateral_entry", "certificate", "postgraduate", "unknown"
+    ]
     duration_months: int | None = None
     internship_months: float | None = None
     affiliated_university_id: int | None = None

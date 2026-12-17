@@ -1735,7 +1735,13 @@ def _cmd_coverage_report(args: argparse.Namespace, database: Any = None) -> int:
         programmes = ProgrammesRepo(database)
         claims = ClaimsRepo(database)
         rows = programmes.list(ProgrammeFilter(limit=max(1, args.limit), offset=0))
-        scoped = [row for row in rows if getattr(row, "in_scope", True)]
+        # Same gate as the score loop: out-of-scope and unresolved (needs_review)
+        # rows are never scored, so a coverage diagnostic cannot rank them either.
+        scoped = [
+            row
+            for row in rows
+            if getattr(row, "in_scope", True) and not getattr(row, "needs_review", False)
+        ]
         report_rows: list[dict[str, Any]] = []
         skipped_errors = 0
         for programme in scoped:

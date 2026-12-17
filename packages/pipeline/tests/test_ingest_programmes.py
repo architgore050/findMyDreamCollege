@@ -6,6 +6,8 @@ cites its claim id, and an unproven name is flagged rather than merged.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from fmd.ingest.dedupe_audit import (
     audit,
     audit_from_run,
@@ -16,10 +18,13 @@ from fmd.ingest.dedupe_audit import (
 from fmd.ingest.programmes import (
     AGGREGATE_SEATS_REFUSED,
     ProgrammeMapping,
+    credential_level_for,
     names_are_similar,
     normalise_programme_name,
     programme_drafts,
 )
+
+CONFIG_DIR = Path(__file__).resolve().parents[3] / "config"
 
 
 def claim(
@@ -159,6 +164,66 @@ def test_er_normalisation_collapses_aliases_but_not_mlt_into_mls() -> None:
     assert mls.key == "bsc mls"
     # Uncertain collapse stays separate and is only flagged.
     assert names_are_similar(mlt.key, mls.key) is True
+
+
+# ------------------------------------------------------- credential evidence
+
+
+def test_credential_comes_from_the_printed_name_not_a_default() -> None:
+    """A Master's MLT is a postgraduate credential, read from "Master"."""
+    drafts, _ = programme_drafts(
+        [
+            claim(
+                1,
+                7,
+                "curriculum.programme_name",
+                "Master of Medical Laboratory Science - Medical Biochemistry",
+            )
+        ],
+        mapping(),
+    )
+    draft = drafts[0]
+    assert draft.credential_level == "postgraduate"
+    assert "credential_level_defaulted" not in draft.review_reasons
+
+
+def test_bachelor_credential_stays_degree() -> None:
+    drafts, _ = programme_drafts(
+        [claim(1, 7, "curriculum.programme_name", "B.Sc. Medical Laboratory Technology")],
+        mapping(),
+    )
+    assert drafts[0].credential_level == "degree"
+    assert "credential_level_defaulted" not in drafts[0].review_reasons
+
+
+def test_committed_registry_mapping_has_the_postgraduate_rule() -> None:
+    """The YAML authority and the Python defaults cannot drift apart."""
+    from fmd.config import load_registry
+
+    registry = load_registry(CONFIG_DIR, env={})
+    source = next(
+        item
+        for item in registry.sources.sources
+        if getattr(item, "adapter", None) == "institution_site"
+    )
+    committed = ProgrammeMapping.from_source(source)
+    assert committed.credential_default == "unknown"
+    assert credential_level_for("Master of Medical Laboratory Science", committed) == (
+        "postgraduate"
+    )
+    assert credential_level_for("B.Sc. Medical Laboratory Technology", committed) == "degree"
+
+
+def test_unknown_credential_is_flagged_not_defaulted_to_degree() -> None:
+    """No credential word ⇒ UNKNOWN + review, never a silent bachelor's."""
+    drafts, _ = programme_drafts(
+        [claim(1, 7, "curriculum.programme_name", "Medical Laboratory Science")],
+        mapping(),
+    )
+    draft = drafts[0]
+    assert draft.credential_level == "unknown"
+    assert "credential_level_defaulted" in draft.review_reasons
+    assert draft.needs_review is True
 
 
 def test_similar_names_at_one_institution_are_flagged_not_merged() -> None:

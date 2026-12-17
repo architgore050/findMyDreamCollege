@@ -102,6 +102,34 @@ def test_india_explicit_excludes(name: str) -> None:
     assert verdict.reason.startswith("rule_exclude:")
 
 
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Master of Medical Laboratory Science - Medical Biochemistry",
+        "M.Sc. Medical Laboratory Technology",
+        "MSc Medical Laboratory Science",
+        "M.Phil. in Medical Laboratory Science",
+        "Ph.D. in Medical Laboratory Science",
+        "PhD Medical Laboratory Technology",
+        "Post Graduate Diploma in Medical Laboratory Technology",
+    ],
+)
+def test_postgraduate_credentials_are_out_of_scope(name: str) -> None:
+    # The product is bachelor's-level MLT/MLS. A postgraduate name matches the
+    # laboratory-science include too, so the exclude must win.
+    verdict = _taxonomy().apply(raw_name=name, country="IN")
+    assert verdict.decided
+    assert verdict.in_scope is False
+    assert verdict.reason.startswith("rule_exclude:")
+
+
+def test_bachelor_mlt_stays_in_scope_next_to_the_postgraduate_excludes() -> None:
+    verdict = _taxonomy().apply(raw_name="B.Sc. Medical Laboratory Technology", country="IN")
+    assert verdict.decided
+    assert verdict.in_scope is True
+    assert verdict.reason.startswith("rule_include:")
+
+
 def test_exclude_beats_include() -> None:
     # A name that would match both an include ("medical laboratory") and an
     # exclude ("nursing") must land OUT — excludes are the safety net.

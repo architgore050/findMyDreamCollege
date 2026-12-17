@@ -384,6 +384,24 @@ def test_scoper_rules_decide_mbbs_without_the_model(registry) -> None:
     assert decision.reason.startswith("rule_exclude:")
 
 
+def test_scoper_rules_exclude_a_masters_mlt(registry) -> None:
+    """A postgraduate MLT name is rule-excluded, not admitted as a bachelor's."""
+    scoper = _scoper(registry, router=FakeRouter())
+    inp = ScopeInput(
+        institution_id=1,
+        raw_name="Master of Medical Laboratory Science - Medical Biochemistry",
+        normalised_name="master medical laboratory science medical biochemistry",
+        institution_kind="institution",
+        country="IN",
+    )
+    [(got, decision)] = scoper.scope_all([inp])
+    assert got is inp
+    assert decision.tier == "rule"
+    assert not decision.in_scope
+    assert decision.reason.startswith("rule_exclude:")
+    assert not decision.needs_review
+
+
 def test_scoper_manual_decision_beats_rules(registry) -> None:
     store = FakeStore()
     config = registry.programmes
