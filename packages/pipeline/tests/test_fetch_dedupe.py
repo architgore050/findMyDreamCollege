@@ -51,7 +51,6 @@ def _run(
     content_type: str,
     dedupe: dict[str, Any] | None = None,
     source_id: str = "fixture",
-    frontend_limit: int = 100,
 ) -> Harness:
     source = FakeSource(id=source_id, params={"dedupe": dedupe} if dedupe else None)
     refs = [_ref(url, source_id=source_id) for url in bodies]
@@ -67,7 +66,6 @@ def _run(
         sources=[source],
         adapters={source_id: FakeAdapter(refs)},
         fetcher=fetcher,
-        frontend_limit=frontend_limit,
     )
     harness.summary = harness.orchestrator.crawl(limit=10)
     return harness

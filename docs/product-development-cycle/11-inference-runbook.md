@@ -1865,10 +1865,10 @@ defaults `npx` / `-y @playwright/mcp@latest`) since FMD-CLOUD-031 — see doc 19
 for the exact tool contract. It has **no stealth behaviour**: a vanilla browser
 sees *more* 403/WAF blocks, not fewer, and cannot fix an IP block. Robots.txt is
 still enforced by our ladder before this tier runs, and no auth/CAPTCHA/WAF
-bypass is attempted. The response to a block is the registry knobs
-`config/acquire.yaml` → `web_politeness` (`FMD_DEFAULT_RPS` /
-`FMD_MAX_PAGES_PER_DOMAIN_PER_DAY`, both env-overridable): lower the rate/cap
-or drop the domain. Vanilla navigate text omits the HTTP status for 2xx, so
+bypass is attempted. The response to a block is the registry knob
+`config/acquire.yaml` → `web_politeness` (`FMD_DEFAULT_RPS`,
+env-overridable): lower the rate or drop the domain. Vanilla navigate text
+omits the HTTP status for 2xx, so
 the tier reads it from `browser_network_requests({"static": true})` (the
 document request matching the URL); only when that ledger has no entry is the
 fetch recorded as an honest status-0 (`mcp_browser_no_http_status`) instead of

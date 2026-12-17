@@ -516,11 +516,9 @@ class PendingWork:
     going False really means "nothing left to run" and the ``--until-drained``
     loop cannot busy-spin while waiting out a cooldown.
 
-    ``frontier_budget_blocked`` is a *stop reason*, not work: due frontier rows
-    exist, but every domain already spent its daily page budget, so another
-    cycle could attempt nothing until the budget resets. It is deliberately
-    excluded from ``any`` - the loop must stop - and reported so the stop is
-    visible (log line + manifest) instead of looking like a drained queue.
+    ``frontier`` means due frontier rows exist that a cycle could claim now;
+    rows parked in retry/rate-limit backoff are excluded by the repo query, so
+    it cannot keep the loop spinning while a cooldown runs out.
 
     ``enumeration`` is the institution-site sweep's own cursor set: a partial
     BFS is pending work even before it has enqueued anything, so the loop
@@ -539,7 +537,6 @@ class PendingWork:
 
     extractable: bool = False
     frontier: bool = False
-    frontier_budget_blocked: bool = False
     institution_domains: bool = False
     enumeration: bool = False
     gapfill_requests: bool = False
@@ -548,7 +545,6 @@ class PendingWork:
         return {
             "extractable": self.extractable,
             "frontier": self.frontier,
-            "frontier_budget_blocked": self.frontier_budget_blocked,
             "institution_domains": self.institution_domains,
             "enumeration": self.enumeration,
             "gapfill_requests": self.gapfill_requests,
@@ -556,7 +552,7 @@ class PendingWork:
 
     @property
     def any(self) -> bool:
-        """True only for work another cycle could do now (budget block is a stop)."""
+        """True only for work another cycle could do now."""
         return any(
             (
                 self.extractable,
@@ -580,10 +576,8 @@ def probe_pending_work(database: Any, *, tool_version: str | None = None) -> Pen
     domains and frontier URLs still waiting, and a pending gap-fill request
     never shows up there at all.
 
-    ``frontier`` excludes rows the per-domain daily page budget cannot serve:
-    such a backlog is reported as ``frontier_budget_blocked`` instead, so the
-    drain stops with the reason rather than re-running cycles that can only
-    budget-skip until midnight.
+    ``frontier`` is the crawl frontier's claimable rows: due queued rows or
+    parked rows whose recheck stamp elapsed, exactly what a cycle could claim.
     """
     from fmd.db.repositories import (
         CrawlEnumerationRepo,
@@ -592,21 +586,13 @@ def probe_pending_work(database: Any, *, tool_version: str | None = None) -> Pen
         InstitutionDomainsRepo,
         SnapshotsRepo,
     )
-    from fmd.frontier.queue import day_start
     from fmd.orchestrate.extract import DEFAULT_TOOL_VERSION
-    from fmd.settings import get_settings
 
     version = tool_version if tool_version is not None else DEFAULT_TOOL_VERSION
     at = datetime.now(UTC)
-    frontier_reason = CrawlFrontierRepo(database).pending_reason(
-        at,
-        since=day_start(at),
-        max_pages_per_domain=get_settings().max_pages_per_domain_per_day,
-    )
     return PendingWork(
         extractable=bool(SnapshotsRepo(database).list_extractable(version, 1)),
-        frontier=frontier_reason == "pending",
-        frontier_budget_blocked=frontier_reason == "budget_blocked",
+        frontier=CrawlFrontierRepo(database).has_pending(at),
         institution_domains=InstitutionDomainsRepo(database).has_pending(),
         enumeration=CrawlEnumerationRepo(database).has_incomplete(),
         gapfill_requests=GapfillRequestsRepo(database).has_pending(),

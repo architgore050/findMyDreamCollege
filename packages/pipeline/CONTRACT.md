@@ -193,7 +193,7 @@ list_for_institution,list,count,facets` · Scores `create,latest_for_entity,
 list_for_entity` · Exams `upsert,get,list,upsert_window,list_windows` · CostItems
 `create,list_for_programme` · FinancingOptions `create,list` · LLMCalls `record,
 list_for_purpose,spend_since` · CrawlFrontier `enqueue,get,list_due,set_state,
-count_by_state,set_next_allowed_at,bump_attempts,count_for_domain_since,
+count_by_state,set_next_allowed_at,bump_attempts,
 update_yield,yield_for_domain,record_tier,tier_stats,quarantine,is_quarantined,
 get_politeness,upsert_politeness`.
 

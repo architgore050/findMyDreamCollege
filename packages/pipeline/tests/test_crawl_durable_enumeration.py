@@ -58,7 +58,7 @@ class StreamingAdapter:
                 checkpoint(seed, {"index": index, "done": index == len(self.refs)})
 
 
-def _harness(tmp_path, registry, *, sources, adapters, urls, frontend_limit=100):
+def _harness(tmp_path, registry, *, sources, adapters, urls):
     return Harness(
         tmp_path,
         registry,
@@ -70,7 +70,6 @@ def _harness(tmp_path, registry, *, sources, adapters, urls, frontend_limit=100)
                 for url in urls
             }
         ),
-        frontend_limit=frontend_limit,
     )
 
 

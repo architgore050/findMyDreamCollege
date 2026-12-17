@@ -867,9 +867,6 @@ class Crawler:
                 if self.frontier._quarantined(record.domain):
                     summary.bump("quarantined")
                     continue
-                if self.frontier.budget_remaining(record.domain) <= 0:
-                    summary.bump("budget_exhausted")
-                    continue
                 if self.frontier.should_stop(record.domain):
                     summary.bump("yield_stopped")
                     continue

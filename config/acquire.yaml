@@ -515,10 +515,9 @@ web_politeness:
   block_evasion: false
   note: >-
     Without stealth, 403/WAF blocks are more likely. On a block signal, lower
-    default_rps and/or max_pages_per_domain_per_day, or drop the domain; do not
-    rotate fingerprints, solve CAPTCHAs or bypass authentication.
+    default_rps or drop the domain; do not rotate fingerprints, solve CAPTCHAs
+    or bypass authentication.
   default_rps: ${FMD_DEFAULT_RPS:-1}
-  max_pages_per_domain_per_day: ${FMD_MAX_PAGES_PER_DOMAIN_PER_DAY:-200}
 
   # Fetch timeouts, retry budgets and frontier backoff (scrape-yield fixes,
   # 2026-11-30). All numbers live here; Python holds no second copy. Only waits
