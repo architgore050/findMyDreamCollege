@@ -5315,8 +5315,14 @@ class CrawlFrontierRepo:
             ).fetchall()
         return {str(row["source_id"]): int(row["n"]) for row in rows}
 
-    def has_pending(self, at: datetime | None = None) -> bool:
-        """True when the frontier holds work a crawl could do now.
+    def pending_reason(
+        self,
+        at: datetime,
+        *,
+        since: datetime,
+        max_pages_per_domain: int,
+    ) -> Literal["none", "pending", "budget_blocked"]:
+        """Classify the frontier's work for the ``--until-drained`` probe.
 
         A ``queued`` row is pending only once ``next_allowed_at`` has elapsed:
         a row waiting out retry/rate-limit backoff is not work this cycle can
@@ -5325,21 +5331,53 @@ class CrawlFrontierRepo:
         expired ``done`` rows become pending again when ``revive_due`` can
         wake them. ``in_progress`` is deliberately not counted: ``list_due``
         never claims it (a stale marker is crash recovery, not drain work).
+
+        Due queued rows are then checked against the per-domain daily page
+        budget. When every due domain already spent ``max_pages_per_domain``
+        pages since ``since``, the answer is ``budget_blocked``: the drain
+        stops instead of spinning cycles that cannot make progress until the
+        budget resets. The rows are never marked failed for it - the budget
+        resets on its own and the same rows are valid work tomorrow.
+        ``since`` and ``max_pages_per_domain`` come from the same policy the
+        crawler's ``Frontier`` enforces, so the probe and the drain can never
+        disagree about what is servable.
         """
-        when = at or datetime.now(UTC)
         with self.db.connection() as conn:
             row = conn.execute(
                 """
-                SELECT 1 FROM crawl_frontier
-                WHERE (state = 'queued' AND next_allowed_at <= %s)
-                   OR (state = 'failed' AND next_allowed_at <= %s)
-                   OR (state = 'done' AND expired_at IS NOT NULL
-                       AND next_allowed_at <= %s)
-                LIMIT 1
+                WITH due AS (
+                    SELECT domain FROM crawl_frontier
+                    WHERE state = 'queued' AND next_allowed_at <= %s
+                    GROUP BY domain
+                ),
+                spent AS (
+                    SELECT cf.domain, count(*) AS n
+                    FROM crawl_frontier cf
+                    JOIN due ON due.domain = cf.domain
+                    WHERE cf.state = 'done' AND cf.updated_at >= %s
+                    GROUP BY cf.domain
+                )
+                SELECT
+                    (SELECT count(*) FROM due) AS due_domains,
+                    (SELECT count(*) FROM due
+                       LEFT JOIN spent USING (domain)
+                     WHERE COALESCE(spent.n, 0) < %s) AS claimable_domains,
+                    EXISTS (
+                        SELECT 1 FROM crawl_frontier
+                        WHERE (state = 'failed' AND next_allowed_at <= %s)
+                           OR (state = 'done' AND expired_at IS NOT NULL
+                               AND next_allowed_at <= %s)
+                    ) AS revivable
                 """,
-                (when, when, when),
+                (at, since, max_pages_per_domain, at, at),
             ).fetchone()
-        return row is not None
+        if row is None:  # pragma: no cover - an aggregate always returns one row
+            return "none"
+        if row["revivable"] or int(row["claimable_domains"]) > 0:
+            return "pending"
+        if int(row["due_domains"]) > 0:
+            return "budget_blocked"
+        return "none"
 
     def set_state(
         self,
