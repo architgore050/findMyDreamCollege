@@ -200,8 +200,12 @@ def score_programme(
     mandatory: list[Insight] = []
     mandatory.extend(from_filter_failures(filter_decisions))
     mandatory.extend(from_gaming_flags(flags))
-    recognition_claim = index.latest("accreditation.recognition_status") or index.latest(
-        "recognition_status"
+    # Most specific first: programme recognition, then the institution
+    # recognition a materialised programme row inherits from its institute.
+    recognition_claim = (
+        index.latest("accreditation.recognition_status")
+        or index.latest("recognition_status")
+        or index.latest("accreditation.institution_recognition_status")
     )
     status = (
         getattr(programme, "recognition_status", None)

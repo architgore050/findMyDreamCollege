@@ -81,16 +81,80 @@ def test_claims_become_one_programme_with_sourced_fields() -> None:
     assert draft.needs_review is False
 
 
-def test_institution_recognition_never_becomes_a_programme_status() -> None:
-    """Institution-scoped NAAC/UGC recognition is kept as evidence, not copied down."""
+def test_institution_recognition_is_inherited_with_its_claim_id() -> None:
+    """Institution-scoped NAAC/UGC recognition describes the institute it runs in.
+
+    The hard filter asks whether the institute is recognised, so every
+    programme of a recognised institution inherits the binary status; the
+    proving claim id stays in ``field_sources`` (provenance).
+    """
     claims = [
         claim(1, 1, "curriculum.programme_name", "B.Sc. MLT"),
-        claim(2, 1, "accreditation.institution_recognition_status", "recognised"),
+        claim(2, 1, "accreditation.institution_recognition_status", "2(f) & 12B"),
     ]
     drafts, rejected = programme_drafts(claims, mapping())
 
     assert rejected == []
+    assert drafts[0].recognition_status == "recognised"
+    assert drafts[0].field_sources["accreditation.institution_recognition_status"] == "2"
+    assert drafts[0].needs_review is False
+
+
+def test_institution_naac_grade_is_recognition_evidence() -> None:
+    """A NAAC grade proves accreditation; a bare grade token is still a grade."""
+    claims = [
+        claim(1, 1, "curriculum.programme_name", "B.Sc. MLT"),
+        claim(2, 1, "accreditation.naac_grade", "A+", unit="grade"),
+    ]
+    drafts, _ = programme_drafts(claims, mapping())
+
+    assert drafts[0].recognition_status == "recognised"
+    assert drafts[0].field_sources["accreditation.naac_grade"] == "2"
+
+
+def test_institution_recognition_applies_to_every_programme_of_the_institution() -> None:
+    """An institution fact has no programme qualifier, so it is never attributed away."""
+    claims = [
+        claim(1, 1, "curriculum.programme_name", "B.Sc. MLT"),
+        claim(2, 1, "seats.programme_name", "B.Sc. MLS"),
+        claim(3, 1, "accreditation.institution_recognition_status", "recognised"),
+    ]
+    drafts, _ = programme_drafts(claims, mapping())
+
+    assert len(drafts) == 2
+    assert {draft.recognition_status for draft in drafts} == {"recognised"}
+    for draft in drafts:
+        assert draft.field_sources["accreditation.institution_recognition_status"] == "3"
+
+
+def test_programme_recognition_outranks_institution_recognition() -> None:
+    claims = [
+        claim(1, 1, "curriculum.programme_name", "B.Sc. MLT"),
+        claim(2, 1, "accreditation.institution_recognition_status", "2(f)"),
+        claim(3, 1, "accreditation.recognition_status", "not recognised"),
+    ]
+    drafts, _ = programme_drafts(claims, mapping())
+
+    assert drafts[0].recognition_status == "unrecognised"
+    assert drafts[0].field_sources["accreditation.recognition_status"] == "3"
+    assert "accreditation.institution_recognition_status" not in drafts[0].field_sources
+
+
+def test_unreadable_institution_recognition_stays_unknown_and_reviewed() -> None:
+    """No recognisable wording is UNKNOWN, never a positive or a zero."""
+    claims = [
+        claim(1, 1, "curriculum.programme_name", "B.Sc. MLT"),
+        claim(
+            2,
+            1,
+            "accreditation.institution_recognition_status",
+            "Established under the State Universities Act",
+        ),
+    ]
+    drafts, _ = programme_drafts(claims, mapping())
+
     assert drafts[0].recognition_status == "unknown"
+    assert "recognition_value_ambiguous" in drafts[0].review_reasons
     assert "accreditation.institution_recognition_status" not in drafts[0].field_sources
 
 

@@ -1345,6 +1345,14 @@ sources:
         recognition_predicates:
           - accreditation.recognition_status
           - recognition.status
+        # Institution-scoped recognition inherited by every programme of the
+        # institution (the hard filter asks whether the institute is
+        # recognised). A NAAC grade is accreditation evidence: NAAC accredits
+        # only recognised institutions, and the grade itself is scored
+        # separately (academic quality).
+        institution_recognition_predicates:
+          - accreditation.institution_recognition_status
+          - accreditation.naac_grade
         credential_default: degree
         credential_rules:
           - level: certificate

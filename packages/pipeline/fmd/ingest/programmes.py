@@ -9,6 +9,9 @@ whole contract:
 * a claim is attached to the programme named by the *same institution's*
   ``*.programme_name`` claim — programme name is the grouping key;
 * every attribute records the claim id that produced it (``field_sources``);
+* institution-scoped recognition (UGC ``2(f)``/``12B``, NAAC grade) is
+  inherited by every programme of that institution: it describes the institute
+  the hard filter judges, not one programme, and the claim id is kept;
 * no claim ⇒ the column stays ``NULL`` and the map has no entry. Seats and
   duration are never backfilled from a default;
 * names are collapsed through ER normalisation plus a registry-declared alias
@@ -31,7 +34,7 @@ from typing import Any
 from fmd.er.normalise import normalise_name
 from fmd.programmes.normalise import strip_row_numbering
 from fmd.programmes.taxonomy import SCOPE_UNCERTAIN_REASON, ScopeDecision
-from fmd.recognition import parse_recognition_value
+from fmd.recognition import GRADE_TOKEN, parse_recognition_value
 
 #: Predicate vocabulary is data. The defaults mirror the committed registry so
 #: offline tests and one-off scripts work without a config dir; production
@@ -69,6 +72,17 @@ DEFAULT_PROGRAMME_MAPPING: dict[str, Any] = {
         "accreditation.affiliated_university",
     ],
     "recognition_predicates": ["accreditation.recognition_status", "recognition.status"],
+    # Institution-scoped recognition evidence. It describes the institution
+    # that runs the programme, so every programme of that institution inherits
+    # it (the hard filter asks whether the *institute* is recognised). It is
+    # read from the entity's claims, never from the programme-attributable
+    # subset: an institution fact carries no programme qualifier. A NAAC grade
+    # is accreditation evidence - NAAC accredits only recognised institutions -
+    # and the grade itself is scored separately by the naac_grade transform.
+    "institution_recognition_predicates": [
+        "accreditation.institution_recognition_status",
+        "accreditation.naac_grade",
+    ],
     "credential_default": "degree",
     "credential_rules": [
         {"level": "certificate", "terms": ["certificate"]},
@@ -196,6 +210,7 @@ class ProgrammeMapping:
     medium_predicates: tuple[str, ...]
     affiliated_university_predicates: tuple[str, ...]
     recognition_predicates: tuple[str, ...]
+    institution_recognition_predicates: tuple[str, ...]
     credential_default: str
     credential_rules: tuple[tuple[str, tuple[str, ...]], ...]
     recognition_values: Mapping[str, tuple[str, ...]]
@@ -247,6 +262,9 @@ class ProgrammeMapping:
             medium_predicates=_tuple(raw.get("medium_predicates")),
             affiliated_university_predicates=_tuple(raw.get("affiliated_university_predicates")),
             recognition_predicates=_tuple(raw.get("recognition_predicates")),
+            institution_recognition_predicates=_tuple(
+                raw.get("institution_recognition_predicates")
+            ),
             credential_default=_text(raw.get("credential_default")) or "degree",
             credential_rules=tuple(rules),
             recognition_values=recognition,
@@ -489,10 +507,28 @@ def _latest(claims: Sequence[Any], predicates: Iterable[str]) -> Any | None:
     return None
 
 
-def _normalise_recognition(value: Any, mapping: ProgrammeMapping) -> str:
-    # The claim value may still be the regulator's raw wording (legacy rows):
-    # parse it into the same vocabulary first, exactly like the scorer does.
+def _normalise_recognition(claim: Any, mapping: ProgrammeMapping) -> str:
+    """One recognition claim -> ``recognised | conditional | unrecognised | unknown``.
+
+    The claim value may still be the regulator's raw wording (legacy rows):
+    parse it into the same vocabulary first, exactly like the scorer does.
+    Institution-level evidence is read too: a NAAC grade proves accreditation,
+    and NAAC accredits only institutions that are already recognised (the grade
+    itself is academic quality, scored by its own transform, never copied into
+    this column). UNKNOWN is kept when nothing in the wording is recognisable.
+    """
+    value = _get(claim, "value")
+    predicate = str(_get(claim, "predicate", "") or "")
     parsed = parse_recognition_value(value)
+    institution_level = predicate in mapping.institution_recognition_predicates
+    if institution_level and (
+        parsed.kind == "naac_grade"
+        or (parsed.kind == "unknown" and GRADE_TOKEN.fullmatch(_text(value)))
+    ):
+        # A grade predicate prints the grade alone ("A+", "B"): there is no
+        # context word for the parser to anchor on, but on an institution
+        # grade field the token itself is the fact.
+        return "recognised"
     text = _text(parsed.value).casefold()
     if not text:
         return "unknown"
@@ -523,7 +559,10 @@ def field_for_predicate_map(mapping: ProgrammeMapping) -> dict[str, str]:
         bridge[predicate] = "medium"
     for predicate in mapping.affiliated_university_predicates:
         bridge[predicate] = "affiliated_university"
-    for predicate in mapping.recognition_predicates:
+    for predicate in (
+        *mapping.recognition_predicates,
+        *mapping.institution_recognition_predicates,
+    ):
         bridge[predicate] = "recognition_status"
     for predicate in mapping.aggregate_seats_predicates:
         bridge[predicate] = "seats_total_aggregate"
@@ -691,10 +730,15 @@ def _draft_for_name(
     )
     if affiliation:
         sources[str(_get(affiliation_claim, "predicate"))] = str(_get(affiliation_claim, "id"))
+    # Programme-scoped recognition is the most specific evidence. Institution
+    # recognition is institution-wide, so it is read from the entity's claims
+    # (not the programme-attributable subset) and inherited by every programme.
     recognition_claim = _latest(candidates, mapping.recognition_predicates)
+    if recognition_claim is None:
+        recognition_claim = _latest(entity_claims, mapping.institution_recognition_predicates)
     recognition = "unknown"
     if recognition_claim is not None:
-        recognition = _normalise_recognition(_get(recognition_claim, "value"), mapping)
+        recognition = _normalise_recognition(recognition_claim, mapping)
         if recognition == "unknown":
             reasons.append("recognition_value_ambiguous")
         else:

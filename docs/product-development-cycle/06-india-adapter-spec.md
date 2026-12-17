@@ -150,7 +150,7 @@ Legend for the per-source tables: **Entry** = the exact URL(s) to fetch first. *
 | **Auth** | None. No CAPTCHA |
 | **Format** | `api` (JSON). No documents to OCR |
 | **Cadence / staleness** | `cadence_days: 30`. No `ETag` surfaced; staleness = age of last successful snapshot with identical sha256. **Do not** infer listing changes from `updated_date` (it is null on many rows) |
-| **Trust / fraud risk** | High. Risk is not fraud but **staleness and mis-typing**: `status='Section-III'` is a deemed-university status, not a 12(B) recognition; `college`/`Type` fields are internal. A university in this list is *recognised as a university*, **not** as running an MLT programme — never let this claim set `programmes.recognition_status` |
+| **Trust / fraud risk** | High. Risk is not fraud but **staleness and mis-typing**: `status='Section-III'` is a deemed-university status, not a 12(B) recognition; `college`/`Type` fields are internal. A university in this list is *recognised as a university*, **not** as running an MLT programme — the claim may inform the programme row's institution-level `recognition_status` (inherited by every programme of the institute, claim id kept in `field_sources`), never a programme's own approval |
 | **Accept** | `Getuniversity_details?unitypeID=1` → JSON with `m="Data filled."`, `c="success"`, `len(List) ≥ 50`, and a row whose `uni_name == "Aligarh Muslim University"` and `state == "Uttar Pradesh "`. Fixture must assert **`user_password` is absent from the normalised record** |
 
 ⚠ Open: `ESTD` and `AIshe_code` are null in every sample row I saw (4 types). Assume `unknown` until a non-null is observed.
