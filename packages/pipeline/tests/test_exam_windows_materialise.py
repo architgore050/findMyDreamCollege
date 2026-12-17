@@ -16,6 +16,7 @@ from fmd.ingest.exam_windows import (
     match_exam,
     materialise_exam_windows,
     plan_exam_windows,
+    skip_counts,
 )
 
 NOW = datetime(2026, 12, 17, 10, 0, tzinfo=UTC)
@@ -109,6 +110,18 @@ def test_exam_name_matches_the_catalogue_exactly_or_by_token_prefix() -> None:
     assert match_exam("RUHS CUET-2026", CATALOGUE) == (None, "exam_not_in_catalogue")
 
 
+def test_a_devanagari_name_is_normalised_in_its_own_script() -> None:
+    hindi = "फिजियोथेरेपी पाठ्यक्रम (बी.पी.टी.) में रिक्त सीट्स"
+    # Not silently empty: the Devanagari letters and marks survive, so the
+    # catalogue is genuinely consulted and the name is reported as unknown.
+    assert match_exam(hindi, CATALOGUE) == (None, "exam_not_in_catalogue")
+    # A catalogue that carries the Hindi name matches it like any other name.
+    catalogue = [*CATALOGUE, SimpleNamespace(id="ruhs_hindi", name=hindi)]
+    assert match_exam(hindi + " 2026", catalogue) == ("ruhs_hindi", "")
+    # Only a genuinely empty (punctuation/space) name is `empty_exam_name`.
+    assert match_exam("!!!", CATALOGUE) == (None, "empty_exam_name")
+
+
 # ------------------------------------------------------------------ materialise
 
 
@@ -176,8 +189,39 @@ def test_unmatched_exam_name_is_skipped_with_a_reason() -> None:
             "extraction_id": 1,
             "reason": "exam_not_in_catalogue",
             "exam_name": "RUHS CUET-2026",
+            "normalised_exam_name": "ruhs cuet 2026",
         },
     )
+
+
+def test_a_devanagari_exam_name_is_skipped_with_its_normalised_form() -> None:
+    hindi = "फिजियोथेरेपी पाठ्यक्रम (बी.पी.टी.) में रिक्त सीट्स पर प्रवेश हेतु काउंसलिंग सूचना"
+    exams = FakeExams()
+    result = materialise_exam_windows(exams, notification(1, name=hindi), CATALOGUE)
+
+    assert result.entries == ()
+    assert exams.written == []
+    skipped = result.skipped[0]
+    assert skipped["reason"] == "exam_not_in_catalogue"
+    assert skipped["exam_name"] == hindi
+    # The match key keeps the Devanagari letters and marks: it was considered,
+    # not dropped as an "empty" name.
+    assert skipped["normalised_exam_name"]
+    assert "फिजियोथेरेपी" in skipped["normalised_exam_name"]
+
+
+def test_skip_counts_group_by_reason() -> None:
+    skipped = [
+        {"reason": "exam_not_in_catalogue"},
+        {"reason": "no_exam_name"},
+        {"reason": "exam_not_in_catalogue"},
+        {"reason": None},
+    ]
+    assert skip_counts(skipped) == {
+        "exam_not_in_catalogue": 2,
+        "no_exam_name": 1,
+        "unknown": 1,
+    }
 
 
 def test_no_cycle_year_is_skipped_with_a_reason() -> None:

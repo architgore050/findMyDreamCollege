@@ -3184,6 +3184,39 @@ Pinned by `tests/test_exam_windows_materialise.py`, the exam-window DB test in
 `tests/test_programmes_cli.py`, the overlap tests in `tests/test_verify.py` and
 the printed-date tests in `tests/test_extract_exam_dates.py`.
 
+### Catalogue scope and skip accounting (2026-12-18)
+
+A drained e2e run (`drained13t`) materialised 177 exam-window claims into 0
+windows, every cycle. The reasons existed only in the summary metadata: 30
+`exam_not_in_catalogue`, 10 `no_exam_name`, 2 `empty_exam_name` (both Hindi
+names whose normalisation dropped every non-Latin character).
+
+**Decision: the catalogue stays curated; it is not widened to the extracted
+names.** The uncatalogued names are institution-internal exams, recruitment
+tests and other programmes' counselling (RUHS Ph.D. viva, M.B.B.S. supplementary
+exam, Medical Officer recruitment, pharmacy counselling, PCPNDT assessment),
+not exams an MLT applicant needs to sit. Adding them would project admission
+windows for irrelevant events and let the hard filter gate on them - bad data,
+not coverage. The catalogue is the extractor's target: a window is projected
+only for a catalogue exam (exact or token-prefix normalised match, never a
+guess), and the evidence claims stay in the database either way.
+
+What changed is that the refusal is now first-class:
+
+- every skip is counted in the stage counts as `exam_window_skipped.<reason>`
+  (plus the total `exam_window_skipped`), not metadata only, and the summary
+  line prints the breakdown;
+- exam-name normalisation keeps letters, marks and digits of every script
+  (`unicodedata.category` L*/M*/N* after NFKC), so a Devanagari name keeps its
+  script and is reported as `exam_not_in_catalogue` with its
+  `normalised_exam_name` - `empty_exam_name` is reserved for a name that is
+  genuinely only punctuation/whitespace.
+
+Widening the catalogue remains possible later, as registry data, when an exam
+is confirmed to be an admission route an MLT applicant needs (the same bar as
+every existing entry); it is never driven by whatever the crawler happened to
+extract.
+
 ## 9. Context chunking — long documents (2026-11-18, W4)
 
 ### The problem, measured

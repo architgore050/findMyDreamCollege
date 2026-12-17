@@ -2987,7 +2987,7 @@ def _scope_tally(drafts: Any) -> dict[str, int]:
 
 def _cmd_programmes_materialise(args: argparse.Namespace) -> int:
     from fmd.db.repositories import EntitiesRepo, ProgrammesRepo
-    from fmd.ingest.exam_windows import materialise_exam_windows_from_database
+    from fmd.ingest.exam_windows import materialise_exam_windows_from_database, skip_counts
     from fmd.ingest.materialise import materialise_from_database
     from fmd.ingest.programmes import DUPLICATE_PROGRAMME_MERGED
     from fmd.orchestrate.gpu_phases import ServerControlError
@@ -3045,9 +3045,15 @@ def _cmd_programmes_materialise(args: argparse.Namespace) -> int:
     summary.bump("rejected", len(result.rejected))
     summary.bump("merged", result.merged)
     summary.bump("aggregates_refused", len(result.aggregates_refused))
+    exam_skips = skip_counts(exam_windows.skipped)
     summary.bump("exam_window_claims", exam_windows.claims)
     summary.bump("exam_windows", len(exam_windows.entries))
     summary.bump("exam_windows_written", exam_windows.written)
+    # A zero window count is only honest when it says why: every refused
+    # extraction is counted by reason in the stage counts (not metadata only).
+    summary.bump("exam_window_skipped", sum(exam_skips.values()))
+    for reason, count in exam_skips.items():
+        summary.bump(f"exam_window_skipped.{reason}", count)
     summary.metadata["table"] = counts
     summary.metadata["scope"] = scope_counts
     summary.metadata["exam_windows_skipped"] = list(exam_windows.skipped)[:50]
@@ -3070,11 +3076,12 @@ def _cmd_programmes_materialise(args: argparse.Namespace) -> int:
         f"unchanged={result.unchanged}) refused_aggregates={len(result.aggregates_refused)} "
         f"classifier={'off' if skip_classifier else 'on'}"
     )
+    skip_detail = " ".join(f"{reason}={count}" for reason, count in exam_skips.items())
     print(
         f"fmd exams materialise: claims={exam_windows.claims} windows={len(exam_windows.entries)} "
         f"{verb}={exam_windows.written} (create={exam_windows.created} "
         f"update={exam_windows.updated} unchanged={exam_windows.unchanged}) "
-        f"skipped={len(exam_windows.skipped)}"
+        f"skipped={len(exam_windows.skipped)}" + (f" ({skip_detail})" if skip_detail else "")
     )
     for skipped in exam_windows.skipped:
         print("  [exam skipped] " + json.dumps(skipped, default=str))
