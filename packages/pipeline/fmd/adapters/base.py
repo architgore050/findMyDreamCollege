@@ -43,6 +43,29 @@ class SourceUnavailable(RuntimeError):
         super().__init__(message)
 
 
+#: Plan-time reasons that are recorded abstentions, not faults: the source
+#: could not produce evidence this run for a documented reason (policy block,
+#: transport loss, human-supplied vocabulary missing, no domain to walk, no
+#: snapshot). A zero-effective crawl made only of these is a warning; every
+#: other adapter exception (crash, invalid config, contract violation) is an
+#: error and still fails the stage.
+ABSTAIN_REASONS = frozenset(
+    {
+        "abstained",
+        "robots_disallow",
+        "unreachable",
+        "form_replay_unverified",
+        "no_domain",
+        "no_snapshot",
+    }
+)
+
+
+def is_abstention(exc: BaseException) -> bool:
+    """True when ``exc`` is a source abstaining for a documented reason."""
+    return isinstance(exc, SourceUnavailable) and exc.reason in ABSTAIN_REASONS
+
+
 class _AnchorParser(HTMLParser):
     """Collect ``<a href>`` anchors and their text without a DOM dependency."""
 

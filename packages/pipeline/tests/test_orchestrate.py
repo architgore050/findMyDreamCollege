@@ -25,7 +25,7 @@ from test_orchestrate_support import (
     response,
 )
 
-from fmd.adapters.base import SourceUnavailable
+from fmd.adapters.base import SourceUnavailable, is_abstention
 from fmd.db.repositories import (
     DocumentUpsert,
     FrontierUpsert,
@@ -726,7 +726,7 @@ def test_crawl_source_error_is_isolated_and_surfaced(tmp_path, registry) -> None
         sources=[good, bad],
         adapters={
             good.id: FakeAdapter([_ref(url, family="placement_report", entity_id=1)]),
-            bad.id: FakeAdapter(error=SourceUnavailable("unreachable", detail="boom")),
+            bad.id: FakeAdapter(error=RuntimeError("boom")),
         },
         fetcher=FakeFetcher(
             {url: response(url, body="text", headers={"content-type": "text/plain"})}
@@ -740,6 +740,136 @@ def test_crawl_source_error_is_isolated_and_surfaced(tmp_path, registry) -> None
     statuses = {row["source_id"]: row["status"] for row in summary.sources}
     assert statuses == {"good": "ok", "bad": "error"}
     assert any(failure["source_id"] == "bad" for failure in summary.failures)
+
+
+def test_crawl_plan_abstention_is_recorded_not_failed(tmp_path, registry) -> None:
+    """A SourceUnavailable abstention is an outcome with a reason, not a fault."""
+    good = FakeSource(id="good")
+    abstaining = FakeSource(id="abstaining")
+    url = "https://good.ac.in/page.txt"
+    harness = Harness(
+        tmp_path,
+        registry,
+        sources=[good, abstaining],
+        adapters={
+            good.id: FakeAdapter([_ref(url, family="placement_report", entity_id=1)]),
+            abstaining.id: FakeAdapter(
+                error=SourceUnavailable("robots_disallow", detail="disallowed")
+            ),
+        },
+        fetcher=FakeFetcher(
+            {url: response(url, body="text", headers={"content-type": "text/plain"})}
+        ),
+    )
+
+    summary = harness.orchestrator.crawl(limit=5)
+
+    assert summary.failed is False
+    assert summary.counts["stored"] == 1
+    assert summary.counts["plan.abstained.robots_disallow"] == 1
+    statuses = {row["source_id"]: row["status"] for row in summary.sources}
+    assert statuses == {"good": "ok", "abstaining": "abstained"}
+    assert not any(failure.get("source_id") == "abstaining" for failure in summary.failures)
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "robots_disallow",
+        "unreachable",
+        "form_replay_unverified",
+        "no_domain",
+        "no_snapshot",
+        "abstained",
+    ],
+)
+def test_crawl_abstain_only_zero_effective_is_a_warning(tmp_path, registry, reason) -> None:
+    """Zero effective work made only of abstentions keeps the stage ok."""
+    source = FakeSource(id="fixture")
+    harness = Harness(
+        tmp_path,
+        registry,
+        sources=[source],
+        adapters={source.id: FakeAdapter(error=SourceUnavailable(reason, detail="why"))},
+    )
+
+    summary = harness.orchestrator.crawl(limit=5)
+
+    assert summary.effective == 0 and summary.zero_effective_work is True
+    assert summary.failed is False
+    assert summary.failures == []
+    assert summary.sources[0]["status"] == "abstained"
+    assert summary.sources[0]["reason"] == reason
+    assert summary.counts[f"plan.abstained.{reason}"] == 1
+    warnings = summary.metadata["warnings"]
+    assert [warning["reason"] for warning in warnings] == ["zero_work", "plan_abstained"]
+    assert warnings[1] == {
+        "outcome": "warning",
+        "reason": "plan_abstained",
+        "by_reason": {reason: 1},
+    }
+    payload = json.loads(summary.as_json())
+    assert payload["ok"] is True
+
+
+def test_crawl_adapter_crash_with_zero_effective_still_fails(tmp_path, registry) -> None:
+    source = FakeSource(id="fixture")
+    harness = Harness(
+        tmp_path,
+        registry,
+        sources=[source],
+        adapters={source.id: FakeAdapter(error=RuntimeError("boom"))},
+    )
+
+    summary = harness.orchestrator.crawl(limit=5)
+
+    assert summary.failed is True
+    assert summary.sources[0]["status"] == "error"
+    assert [failure["stage"] for failure in summary.failures] == ["crawl.plan"]
+    assert json.loads(summary.as_json())["ok"] is False
+
+
+def test_crawl_mixed_abstention_and_error_still_fails(tmp_path, registry) -> None:
+    abstaining = FakeSource(id="abstaining")
+    broken = FakeSource(id="broken")
+    harness = Harness(
+        tmp_path,
+        registry,
+        sources=[abstaining, broken],
+        adapters={
+            abstaining.id: FakeAdapter(error=SourceUnavailable("unreachable", detail="loss")),
+            broken.id: FakeAdapter(error=RuntimeError("boom")),
+        },
+    )
+
+    summary = harness.orchestrator.crawl(limit=5)
+
+    assert summary.failed is True
+    statuses = {row["source_id"]: row["status"] for row in summary.sources}
+    assert statuses == {"abstaining": "abstained", "broken": "error"}
+    assert [failure["source_id"] for failure in summary.failures] == ["broken"]
+    assert summary.counts["plan.abstained.unreachable"] == 1
+
+
+def test_plan_abstention_vocabulary_is_exactly_the_recorded_reasons() -> None:
+    """The abstain/error split is a closed vocabulary, not "any exception"."""
+    for reason in (
+        "abstained",
+        "robots_disallow",
+        "unreachable",
+        "form_replay_unverified",
+        "no_domain",
+        "no_snapshot",
+    ):
+        assert is_abstention(SourceUnavailable(reason)) is True, reason
+    # Everything else an adapter can raise stays a fault.
+    for error in (
+        SourceUnavailable("http_500"),
+        SourceUnavailable("no_listing_url"),
+        RuntimeError("boom"),
+        ValueError("bad config"),
+    ):
+        assert is_abstention(error) is False, error
 
 
 def test_crawl_dry_run_plans_urls_and_writes_nothing(tmp_path, registry) -> None:

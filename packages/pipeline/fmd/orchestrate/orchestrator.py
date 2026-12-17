@@ -465,6 +465,24 @@ class Orchestrator:
                         "no_due": summary.counts.get("no_due", 0),
                     }
                 )
+                abstained = {
+                    key.removeprefix("plan.abstained."): count
+                    for key, count in sorted(summary.counts.items())
+                    if key.startswith("plan.abstained.") and count
+                }
+                if abstained:
+                    # A source that abstained for a documented reason (robots
+                    # policy, transport loss, human-supplied vocabulary, no
+                    # domain) did not fault: record the counts under their
+                    # reasons. Durable enqueued refs, not this warning, decide
+                    # whether the run drains.
+                    summary.metadata["warnings"].append(
+                        {
+                            "outcome": "warning",
+                            "reason": "plan_abstained",
+                            "by_reason": abstained,
+                        }
+                    )
             # A single unimplemented or unreachable source is not a failed run
             # when real outcomes exist; a run with zero outcomes and recorded
             # failures is.

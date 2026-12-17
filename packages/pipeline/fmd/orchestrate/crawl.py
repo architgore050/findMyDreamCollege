@@ -25,6 +25,7 @@ from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
 
+from fmd.adapters.base import is_abstention
 from fmd.adapters.links import (
     filter_stale_refs,
     registry_reject_patterns,
@@ -421,12 +422,8 @@ class Crawler:
                 network_abort = exc
                 break
             except Exception as exc:  # one bad source never aborts the run
-                reason = getattr(exc, "reason", None) or type(exc).__name__
-                detail = str(exc)
-                outcome.update({"status": "error", "reason": reason, "detail": detail})
+                self._record_plan_exception(outcome, exc, summary=summary)
                 summary.sources.append(outcome)
-                summary.fail("crawl.plan", str(reason), source_id=outcome["source_id"])
-                logger.warning("source %s failed to plan: %s", outcome["source_id"], detail)
                 continue
             streams.append(
                 _SourceStream(
@@ -472,6 +469,30 @@ class Crawler:
                 discovered["neutral"],
                 discovered["low"],
             )
+
+    def _record_plan_exception(
+        self, outcome: dict[str, Any], exc: Exception, *, summary: RunSummary
+    ) -> None:
+        """Record one source-plan exception as an abstention or a real fault.
+
+        An abstention is an adapter saying it could not produce evidence for a
+        documented reason (robots policy, transport loss, human-supplied
+        vocabulary missing, no domain): the source outcome keeps the reason and
+        the reason is counted, but nothing is marked failed. A fault (adapter
+        crash, invalid config, contract violation) is still recorded with
+        ``RunSummary.fail`` so the zero-effective-crawl rule can fail the run.
+        """
+        reason = str(getattr(exc, "reason", None) or type(exc).__name__)
+        detail = str(exc)
+        source_id = outcome.get("source_id")
+        if is_abstention(exc):
+            outcome.update({"status": "abstained", "reason": reason, "detail": detail})
+            summary.bump(f"plan.abstained.{reason}")
+            logger.info("source %s abstained: %s", source_id, detail)
+            return
+        outcome.update({"status": "error", "reason": reason, "detail": detail})
+        summary.fail("crawl.plan", reason, source_id=source_id)
+        logger.warning("source %s failed to plan: %s", source_id, detail)
 
     def _consume_streams(
         self,
@@ -523,12 +544,8 @@ class Crawler:
             self._accept_ref(stream, ref, summary=summary, hints=hints, dry_run=dry_run)
 
     def _stream_error(self, stream: _SourceStream, exc: Exception, summary: RunSummary) -> None:
-        reason = getattr(exc, "reason", None) or type(exc).__name__
-        detail = str(exc)
-        stream.outcome.update({"status": "error", "reason": reason, "detail": detail})
         stream.exhausted = True
-        summary.fail("crawl.plan", str(reason), source_id=stream.source_id)
-        logger.warning("source %s failed to plan: %s", stream.source_id, detail)
+        self._record_plan_exception(stream.outcome, exc, summary=summary)
 
     def _accept_ref(
         self,
