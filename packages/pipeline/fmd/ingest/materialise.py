@@ -11,8 +11,10 @@ can never drift.
 Contract (unchanged from the pure stage, now with an explicit plan):
 
 * input is ``programmes.materialisation_claims()`` — only positively verified,
-  unsuperseded, non-modelled claims from ``role='evidence'`` documents whose
-  entity is an institution;
+  unsuperseded, non-modelled claims whose entity is an institution, from
+  ``role='evidence'`` documents, plus institution-scoped recognition claims
+  from ``role='inventory'`` regulator directories (an institution attribute the
+  regulator's inventory authoritatively states; see the repo query);
 * one row per ``(institution, ER-normalised programme name)``; every set
   attribute records the claim id that produced it in ``field_sources``;
 * an attribute with no claim stays ``NULL`` — nothing is invented, nothing is
@@ -425,9 +427,13 @@ def materialise_programmes(
     the pre-W9 defaults. ``dry_run`` writes nothing; ``force`` rewrites rows
     that would otherwise be left untouched.
     """
-    fetch = getattr(programmes, "materialisation_claims", None)
-    claims: list[Any] = list(fetch() or []) if callable(fetch) else []
     mapping = mapping or ProgrammeMapping.from_params(None)
+    fetch = getattr(programmes, "materialisation_claims", None)
+    claims: list[Any] = (
+        list(fetch(inventory_evidence_predicates=mapping.institution_recognition_predicates) or [])
+        if callable(fetch)
+        else []
+    )
     field_for_predicate = field_for_predicate_map(mapping)
 
     drafts, rejected = programme_drafts(

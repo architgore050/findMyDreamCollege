@@ -28,6 +28,7 @@ from fmd.db import (
 )
 from fmd.db.repositories import ClaimVerification
 from fmd.ingest.materialise import materialise_from_database
+from fmd.ingest.programmes import ProgrammeMapping
 from fmd.orchestrate.ingest import ProgrammeStage
 from fmd.orchestrate.ledger import RunSummary, utcnow
 
@@ -263,6 +264,241 @@ def test_institution_recognition_materialises_into_the_programme_row(pg_database
     assert stored.field_sources["accreditation.institution_recognition_status"] == str(
         recognition.id
     )
+
+
+def test_inventory_recognition_materialises_into_the_programme_row(pg_database) -> None:
+    """A regulator directory is inventory, yet recognition from it is inherited.
+
+    The UGC/NAAC directory row is the authoritative statement of an
+    institution's recognition; refusing it because the document role is
+    inventory is what left 23 of 24 programmes UNKNOWN.
+    """
+    entities = EntitiesRepo(pg_database)
+    suffix = _suffix()
+    institution = entities.create(
+        EntityCreate(
+            kind="institution", canonical_name=f"Inventory Recognition {suffix}", country="IN"
+        )
+    )
+    evidence_id, evidence_len = _evidence(pg_database, f"inv-rec-ev-{suffix}")
+    _claim(
+        pg_database,
+        institution.id,
+        evidence_id,
+        evidence_len,
+        "curriculum.programme_name",
+        "B.Sc. MLT",
+    )
+    inventory_id, inventory_len = _evidence(pg_database, f"inv-rec-{suffix}", role="inventory")
+    recognition = _claim(
+        pg_database,
+        institution.id,
+        inventory_id,
+        inventory_len,
+        "accreditation.institution_recognition_status",
+        "2(f) & 12B",
+    )
+
+    repo = ProgrammesRepo(pg_database)
+    mapping = ProgrammeMapping.from_params(None)
+    # The role gate is what dropped the claim: without the exemption the
+    # inventory claim is not even a materialisation candidate.
+    assert recognition.id not in {row["id"] for row in repo.materialisation_claims()}
+    assert recognition.id in {
+        row["id"]
+        for row in repo.materialisation_claims(
+            inventory_evidence_predicates=mapping.institution_recognition_predicates
+        )
+    }
+
+    materialise_from_database(pg_database, registry=None)
+
+    stored = repo.get_by_key(institution.id, "bsc mlt")
+    assert stored is not None
+    assert stored.recognition_status == "recognised"
+    assert stored.field_sources["accreditation.institution_recognition_status"] == str(
+        recognition.id
+    )
+
+
+def test_inventory_documents_still_cannot_materialise_programme_attributes(
+    pg_database,
+) -> None:
+    """Only institution recognition is exempt from the evidence-role rule."""
+    entities = EntitiesRepo(pg_database)
+    suffix = _suffix()
+    institution = entities.create(
+        EntityCreate(kind="institution", canonical_name=f"Inventory Only {suffix}", country="IN")
+    )
+    evidence_id, evidence_len = _evidence(pg_database, f"inv-only-ev-{suffix}")
+    _claim(
+        pg_database,
+        institution.id,
+        evidence_id,
+        evidence_len,
+        "curriculum.programme_name",
+        "B.Sc. MLT",
+    )
+    inventory_id, inventory_len = _evidence(pg_database, f"inv-only-{suffix}", role="inventory")
+    seats = _claim(
+        pg_database,
+        institution.id,
+        inventory_id,
+        inventory_len,
+        "seats.intake",
+        40,
+        unit="count",
+    )
+
+    mapping = ProgrammeMapping.from_params(None)
+    rows = ProgrammesRepo(pg_database).materialisation_claims(
+        inventory_evidence_predicates=mapping.institution_recognition_predicates
+    )
+    assert seats.id not in {row["id"] for row in rows}
+
+    materialise_from_database(pg_database, registry=None)
+    stored = ProgrammesRepo(pg_database).get_by_key(institution.id, "bsc mlt")
+    assert stored is not None
+    assert stored.seats is None
+    assert "seats.intake" not in stored.field_sources
+
+
+def test_inventory_recognition_must_still_be_supported_and_unsuperseded(
+    pg_database,
+) -> None:
+    entities = EntitiesRepo(pg_database)
+    suffix = _suffix()
+    institution = entities.create(
+        EntityCreate(kind="institution", canonical_name=f"Inventory Verify {suffix}", country="IN")
+    )
+    evidence_id, evidence_len = _evidence(pg_database, f"inv-ver-ev-{suffix}")
+    _claim(
+        pg_database,
+        institution.id,
+        evidence_id,
+        evidence_len,
+        "curriculum.programme_name",
+        "B.Sc. MLT",
+    )
+    inventory_id, inventory_len = _evidence(pg_database, f"inv-ver-{suffix}", role="inventory")
+    _claim(
+        pg_database,
+        institution.id,
+        inventory_id,
+        inventory_len,
+        "accreditation.institution_recognition_status",
+        "2(f)",
+        status="rejected",
+    )
+    old = _claim(
+        pg_database,
+        institution.id,
+        inventory_id,
+        inventory_len,
+        "accreditation.institution_recognition_status",
+        "2(f)",
+    )
+    new = _claim(
+        pg_database,
+        institution.id,
+        inventory_id,
+        inventory_len,
+        "accreditation.institution_recognition_status",
+        "2(f) & 12B",
+    )
+    ClaimsRepo(pg_database).supersede(old.id, new.id)
+
+    mapping = ProgrammeMapping.from_params(None)
+    rows = ProgrammesRepo(pg_database).materialisation_claims(
+        inventory_evidence_predicates=mapping.institution_recognition_predicates
+    )
+    recognition_ids = {
+        row["id"]
+        for row in rows
+        if row["predicate"] == "accreditation.institution_recognition_status"
+        and row["entity_id"] == institution.id
+    }
+    assert recognition_ids == {new.id}
+
+
+def test_regulator_inventory_recognition_lifts_the_unknown_tail(pg_database) -> None:
+    """The drained13t shape: 24 programmes, 23 recognition claims on inventory.
+
+    Before the exemption only the one claim on an evidence document reached
+    materialisation (1 of 24 programmes had a recognition status). The
+    regulator directory claims are just as sourced, so all 24 must land.
+    """
+    entities = EntitiesRepo(pg_database)
+    institutions: list[int] = []
+    for index in range(24):
+        suffix = _suffix()
+        institution = entities.create(
+            EntityCreate(kind="institution", canonical_name=f"Tail {index} {suffix}", country="IN")
+        )
+        institutions.append(institution.id)
+        evidence_id, evidence_len = _evidence(pg_database, f"tail-ev-{index}-{suffix}")
+        _claim(
+            pg_database,
+            institution.id,
+            evidence_id,
+            evidence_len,
+            "curriculum.programme_name",
+            "B.Sc. MLT",
+        )
+        if index == 0:
+            # The single programme that already had recognition: its claim sat
+            # on an evidence document.
+            _claim(
+                pg_database,
+                institution.id,
+                evidence_id,
+                evidence_len,
+                "accreditation.institution_recognition_status",
+                "2(f)",
+            )
+            continue
+        inventory_id, inventory_len = _evidence(
+            pg_database, f"tail-inv-{index}-{suffix}", role="inventory"
+        )
+        _claim(
+            pg_database,
+            institution.id,
+            inventory_id,
+            inventory_len,
+            "accreditation.institution_recognition_status",
+            "2(f) & 12B",
+        )
+
+    mapping = ProgrammeMapping.from_params(None)
+    repo = ProgrammesRepo(pg_database)
+
+    def recognition_claim_count(rows) -> int:
+        return sum(
+            1
+            for row in rows
+            if row["predicate"] == "accreditation.institution_recognition_status"
+            and row["entity_id"] in institutions
+        )
+
+    assert recognition_claim_count(repo.materialisation_claims()) == 1
+    assert (
+        recognition_claim_count(
+            repo.materialisation_claims(
+                inventory_evidence_predicates=mapping.institution_recognition_predicates
+            )
+        )
+        == 24
+    )
+
+    materialise_from_database(pg_database, registry=None)
+
+    recognised = 0
+    for institution_id in institutions:
+        rows = repo.list_for_institution(institution_id)
+        assert len(rows) == 1
+        if rows[0].recognition_status != "unknown":
+            recognised += 1
+    assert recognised == 24
 
 
 def test_programme_stage_end_to_end_against_postgres(pg_database) -> None:

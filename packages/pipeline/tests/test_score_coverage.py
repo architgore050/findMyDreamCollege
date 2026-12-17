@@ -116,6 +116,7 @@ def test_coverage_report_cli_end_to_end(pg_database, tmp_path: Path) -> None:
         EntitiesRepo,
         EntityCreate,
         ProgrammeCreate,
+        ProgrammeFilter,
         ProgrammesRepo,
     )
     from fmd.score.coverage import SUB_SCORE_IDS
@@ -147,7 +148,10 @@ def test_coverage_report_cli_end_to_end(pg_database, tmp_path: Path) -> None:
         database_url=None,  # unused: the fixture connection is injected
         config_dir=CONFIG_DIR,
         profile=None,
-        limit=50,
+        # ``pg_database`` is session-scoped: every DB test in the run shares the
+        # schema, so a fixed limit can page the seeded row out. Read the whole
+        # schema -- the assertions are about this programme, not about a cap.
+        limit=max(1, programmes.count(ProgrammeFilter())),
         json_out=out,
     )
     # the fixture's schema-scoped connection, so the seeded rows are visible
@@ -171,7 +175,10 @@ def test_sub_score_ids_mirror_the_scorer_implementations() -> None:
 
 def test_programme_coverage_reports_absent_sub_scores() -> None:
     row = programme_coverage(
-        9, 9, "Partial", {"outcomes": _sub(40.0)}  # six keys missing
+        9,
+        9,
+        "Partial",
+        {"outcomes": _sub(40.0)},  # six keys missing
     )
     assert row["sub_scores"]["clinical_training"] == {
         "status": "absent",

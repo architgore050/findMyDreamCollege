@@ -3141,9 +3141,12 @@ def _cmd_programmes_list(args: argparse.Namespace) -> int:
         )
         out_of_scope_total = programmes.count(ProgrammeFilter(in_scope=False, limit=1))
         # Eligible claims per institution: the same filtered set materialisation
-        # and scoring consume (supported, unsuperseded, non-modelled, evidence).
+        # and scoring consume (supported, unsuperseded, non-modelled, evidence;
+        # institution recognition may also come from a regulator inventory).
         claims_by_entity: dict[int, list[dict[str, Any]]] = {}
-        for claim in ProgrammesRepo(database).materialisation_claims():
+        for claim in ProgrammesRepo(database).materialisation_claims(
+            inventory_evidence_predicates=mapping.institution_recognition_predicates
+        ):
             claims_by_entity.setdefault(int(claim["entity_id"]), []).append(claim)
         names: dict[int, str] = {}
         entities = EntitiesRepo(database)

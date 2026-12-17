@@ -106,7 +106,7 @@ class FakeProgrammes:
         self.scope_updates: list[dict] = []
         self.merges: list[tuple[int, int]] = []
 
-    def materialisation_claims(self) -> list[dict]:
+    def materialisation_claims(self, *, inventory_evidence_predicates=()) -> list[dict]:
         return [dict(item) for item in self.claims]
 
     def get_by_key(self, institution_id: int, normalised_name: str):

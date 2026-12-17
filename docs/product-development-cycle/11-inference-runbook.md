@@ -1951,8 +1951,18 @@ Scoring selects from `programmes`. Before this stage that table had 0 rows, so a
 `(institution, ER-normalised programme name)`.
 
 * Input is **only** `claims.verification_status='supported'`, unsuperseded,
-  `method <> 'modelled'`, from a `documents.role='evidence'` document whose
-  entity is an institution. Navigation/inventory documents are refused in SQL.
+  `method <> 'modelled'`, whose entity is an institution, from a
+  `documents.role='evidence'` document. Navigation documents, and inventory
+  documents except for institution-scoped recognition, are refused in SQL.
+
+  The one exemption is `programme_mapping.institution_recognition_predicates`
+  (UGC `2(f)`/`12(B)`, NAAC grade) on an `inventory` document. A regulator
+  directory (the UGC university inventory, the NAAC accreditation-status
+  workbook) is stored as inventory because it describes institutions rather
+  than one programme, but it is the *authoritative* source for an institution's
+  recognition and every claim still carries an exact span in that row
+  (invariant 3). Refusing them left 23 of 24 programmes `UNKNOWN` while the
+  regulator wording was already in the database.
 * Every set attribute records its claim id in `programmes.field_sources`,
   keyed by the **predicate** that proved it
   (`{"seats.total": "5", "seats.programme_name": "4"}`). An attribute with no
@@ -3688,9 +3698,13 @@ uv run python -m fmd.cli programmes inspect <id>           # every field, its cl
 ### Semantics (unchanged contract, now explicit)
 
 * Input is still only `claims` with `verification_status='supported'`,
-  `superseded_by IS NULL`, `method <> 'modelled'` from a
-  `documents.role='evidence'` document whose entity is an institution
+  `superseded_by IS NULL`, `method <> 'modelled'` whose entity is an
+  institution, from a `documents.role='evidence'` document
   (`materialisation_claims()` filters in SQL; the pure mapper re-checks).
+  Institution-scoped recognition claims may also come from
+  `documents.role='inventory'` regulator directories: the directory is the
+  authority on the institution's recognition and the claim keeps its span
+  there. Navigation is never evidence and no other predicate is exempt.
 * One row per `(institution, ER-normalised programme name)`; every set
   attribute records its claim id in `field_sources` (keyed by predicate);
   missing attributes stay `NULL`; nothing is invented and nothing is derived

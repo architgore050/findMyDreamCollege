@@ -4099,12 +4099,26 @@ class ProgrammesRepo:
         created = bool(row.pop("inserted", False))
         return _programme(row), created
 
-    def materialisation_claims(self) -> list[dict[str, Any]]:
+    def materialisation_claims(
+        self, *, inventory_evidence_predicates: Sequence[str] = ()
+    ) -> list[dict[str, Any]]:
         """Evidence claims a programme may be materialised from.
 
         Only positively verified, unsuperseded, non-modelled claims whose
-        document is ``role='evidence'`` and whose entity is an institution.
-        A navigation/inventory payload is an index, never evidence.
+        entity is an institution, from a ``role='evidence'`` document.
+
+        The evidence-role rule has one exemption, passed by the caller as
+        ``inventory_evidence_predicates``: institution-scoped recognition
+        predicates (UGC 2(f)/12(B), NAAC grade). A regulator directory (the UGC
+        university inventory, the NAAC accreditation-status workbook) is
+        stored as ``role='inventory'`` because it describes institutions
+        rather than one programme, yet it is the *authoritative* source for an
+        institution's recognition and every claim still carries an exact span
+        in that row (invariant 3). Refusing those claims left 23 of 24
+        programmes UNKNOWN while the regulator wording sat in the database.
+        Navigation documents stay refused, and a non-recognition predicate on
+        an inventory document stays refused: an index is not programme
+        evidence.
         """
         with self.db.connection() as conn:
             rows = conn.execute(
@@ -4121,10 +4135,14 @@ class ProgrammesRepo:
                 WHERE c.verification_status = 'supported'
                   AND c.superseded_by IS NULL
                   AND c.method <> 'modelled'
-                  AND d.role = 'evidence'
+                  AND (
+                      d.role = 'evidence'
+                      OR (d.role = 'inventory' AND c.predicate = ANY(%s))
+                  )
                   AND e.kind = 'institution'
                 ORDER BY c.id
-                """
+                """,
+                (list(inventory_evidence_predicates),),
             ).fetchall()
         return [dict(row) for row in rows]
 

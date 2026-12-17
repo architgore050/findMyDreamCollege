@@ -498,7 +498,7 @@ class ProgrammeDraft:
         )
 
 
-def _eligible(claim: Any) -> bool:
+def _eligible(claim: Any, mapping: ProgrammeMapping) -> bool:
     if str(_get(claim, "verification_status", "") or "") != "supported":
         return False
     if _get(claim, "superseded_by", None) is not None:
@@ -506,7 +506,17 @@ def _eligible(claim: Any) -> bool:
     if str(_get(claim, "method", "") or "") == "modelled":
         return False
     role = _get(claim, "document_role", None)
-    return role in (None, "evidence")
+    if role in (None, "evidence"):
+        return True
+    # Institution-scoped recognition is an attribute of the institution, not
+    # programme evidence, and a regulator directory (UGC university inventory,
+    # NAAC accreditation status) is its authoritative source even though the
+    # document role is inventory. Every other filter still applies and the
+    # claim keeps its exact span in that document (invariant 3). Navigation is
+    # still refused: a page to follow is never a fact.
+    return role == "inventory" and (
+        str(_get(claim, "predicate", "") or "") in mapping.institution_recognition_predicates
+    )
 
 
 def _sort_key(claim: Any) -> tuple[float, int]:
@@ -596,13 +606,14 @@ def programme_drafts(
     """Turn supported claims into drafts plus per-group rejections.
 
     ``claims`` may be claim records or mappings. ``document_role`` is optional;
-    when present, anything other than ``evidence`` is refused so a navigation
-    or inventory document can never create a programme. ``scoper`` (the W9
+    when present, anything other than ``evidence`` is refused, except an
+    institution-scoped recognition claim from an ``inventory`` document (see
+    ``_eligible``). ``scoper`` (the W9
     three-tier service) receives each draft's raw name, institution context
     and curriculum claims and returns the scope decision applied to the draft;
     without one, drafts keep the pre-W9 defaults (in scope, no decision).
     """
-    eligible = [claim for claim in claims if _eligible(claim)]
+    eligible = [claim for claim in claims if _eligible(claim, mapping)]
     grouped: dict[int, list[Any]] = {}
     rejected: list[dict[str, Any]] = []
     # The aggregate-vs-row guard runs before grouping: an aggregate seats claim
