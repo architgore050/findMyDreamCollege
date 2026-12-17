@@ -28,6 +28,12 @@ Contract:
   broad field question; when the deterministic scope guard already decides the
   claim, no repair is spent. ``absent`` rejects immediately (the field should
   have been null);
+* a ``months`` field whose quote prints an exact year/half-year expression is
+  decided deterministically before the model: the arithmetic is converted and
+  compared with the claim value (never sent to the model), so a quote the
+  extractor already converted ("four years" -> 48) is not rejected for not
+  printing months, and a mismatch or an approximate expression is rejected
+  instead of being accepted on the model's say-so (:mod:`fmd.verify.duration`);
 * a per-run claim and spend cap from config stops work honestly: remaining
   claims are marked ``unverified``, not ``supported``.
 
@@ -47,6 +53,7 @@ from typing import Any
 
 from fmd.llm import LLMError
 from fmd.score.predicates import PredicateRegistry, PredicateRegistryError
+from fmd.verify.duration import duration_verdict
 from fmd.verify.policy import VerifyPolicy
 from fmd.verify.prompts import Prompt, load_prompt
 from fmd.verify.schemas import FieldJudgement, VerdictBundle
@@ -398,8 +405,28 @@ class Verifier:
             self._persist(run, persist=persist)
             return run
 
+        # Deterministic duration policy: an exact year/half-year quote for a
+        # months field is converted and checked against the claim value here,
+        # so it neither reaches the model (which cannot do the arithmetic) nor
+        # spends a call. Everything else goes to the model as before.
+        policy_decisions: dict[str, VerificationDecision] = {}
+        pending: list[ClaimView] = []
+        for view in views:
+            verdict = duration_verdict(view, self._rule_for(view.predicate))
+            if verdict is None:
+                pending.append(view)
+                continue
+            policy_decisions[view.key] = self._decision(
+                view,
+                status=verdict.status,
+                verdict=verdict.verdict,
+                reason=verdict.reason,
+                derived_from=verdict.derived_from,
+                verified_by="duration_policy",
+            )
+
         bundles = bundle_claims(
-            views,
+            pending,
             text,
             chars=self.policy.window_chars,
             max_fields=self.policy.bundle_fields,
@@ -428,6 +455,13 @@ class Verifier:
             for view in bundle.views:
                 decision = self._decide(view, judgements.get(view.key), bundle.window, run)
                 run.decisions.append(decision)
+
+        if policy_decisions:
+            decided = {decision.key: decision for decision in run.decisions}
+            run.decisions = [
+                policy_decisions.get(view.key) or decided.get(view.key) for view in views
+            ]
+            run.decisions = [decision for decision in run.decisions if decision is not None]
 
         self._persist(run, persist=persist)
         return run
@@ -670,6 +704,8 @@ class Verifier:
         reason: str | None = None,
         repair_attempted: bool = False,
         corrected_quote: str | None = None,
+        derived_from: str | None = None,
+        verified_by: str | None = None,
     ) -> VerificationDecision:
         return VerificationDecision(
             key=view.key,
@@ -680,9 +716,10 @@ class Verifier:
             repair_attempted=repair_attempted,
             corrected_quote=corrected_quote,
             prompt_version=self.prompt.ref,
-            verified_by=self.model,
+            verified_by=verified_by or self.model,
             expected_type=view.expected,
             row_context=bool(view.context or view.row_label or view.column_header),
+            derived_from=derived_from,
         )
 
     def _persist(self, run: VerificationRun, *, persist: bool) -> None:
@@ -708,6 +745,7 @@ class Verifier:
                         "reason": decision.reason,
                         "repair_attempted": decision.repair_attempted,
                         "corrected_quote": decision.corrected_quote,
+                        "derived_from": decision.derived_from,
                         "prompt_version": decision.prompt_version,
                         "expected_type": decision.expected_type,
                         "row_context": decision.row_context,
