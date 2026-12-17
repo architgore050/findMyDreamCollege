@@ -205,12 +205,12 @@ def test_cli_extract_batched_dry_run_prints_cycle_plan(
     assert summary["metadata"]["server_control"] == "scripted"
 
 
-def test_cli_extract_from_cache_with_no_cache_is_non_zero(
+def test_cli_extract_from_cache_with_no_cache_defers(
     cli_empty_database, capsys, snapshot_root
 ) -> None:
-    """--from-cache with a queued snapshot but nothing cached: nothing was
-    extractable ⇒ exit 1, recorded as missing_parse_cache — never a silent
-    clean pass."""
+    """--from-cache with a queued snapshot but nothing cached: the missing
+    parse is a deferral to acquire (retry row, exit 0), never a silent clean
+    pass and never a failed stage."""
     _snapshot_with_document(cli_empty_database, snapshot_root)
     argv = [
         "--database-url",
@@ -222,17 +222,20 @@ def test_cli_extract_from_cache_with_no_cache_is_non_zero(
         "--limit",
         "5",
     ]
-    assert main(argv) == 1
+    assert main(argv) == 0
     summary = json.loads(capsys.readouterr().out)
     assert summary["metadata"]["mode"] == "from_cache"
+    assert summary["counts"]["missing_parse_cache"] == 1
+    assert summary["counts"]["deferred"] == 1
+    assert summary["ok"] is True
 
 
-def test_cli_extract_batched_from_cache_with_no_cache_is_non_zero(
+def test_cli_extract_batched_from_cache_with_no_cache_defers(
     cli_empty_database, capsys, snapshot_root
 ) -> None:
     """``--batched --from-cache`` with a queued but uncached snapshot: the
-    flags are honoured (no Docling) — exit 1, missing_parse_cache, mode
-    from_cache — never a silent clean pass (P0b G-BATCH regression)."""
+    flags are honoured (no Docling) and the document is deferred (retry row,
+    exit 0) — never a silent clean pass, never a stage failure (P0b G-BATCH)."""
     _snapshot_with_document(cli_empty_database, snapshot_root)
     argv = [
         "--database-url",
@@ -247,8 +250,10 @@ def test_cli_extract_batched_from_cache_with_no_cache_is_non_zero(
         "--batch-pages",
         "100",
     ]
-    assert main(argv) == 1
+    assert main(argv) == 0
     summary = json.loads(capsys.readouterr().out)
     assert summary["metadata"]["mode"] == "from_cache"
     assert summary["counts"]["missing_parse_cache"] == 1
+    assert summary["counts"]["deferred"] == 1
     assert summary["counts"].get("converted", 0) == 0
+    assert summary["ok"] is True

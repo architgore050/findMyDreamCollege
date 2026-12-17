@@ -66,6 +66,10 @@ DEFAULT_TOOL_VERSION = "1.0.0"
 #: Plan reason written when a snapshot's chunk windows exhausted their retries.
 EXTRACT_RETRY_EXHAUSTED_PREFIX = "extract_retry_exhausted:"
 
+#: Stable reason for a queue document whose parse is not in the cache. The
+#: parse is the acquisition stage's job, so this is a deferral, never a failure.
+MISSING_PARSE_REASON = "missing_parse_cache"
+
 
 @dataclass
 class _DocumentWork:
@@ -455,9 +459,17 @@ class Extractor:
                 reason = getattr(result, "refused", None) or (
                     acquire.get("reason") if isinstance(acquire, dict) else None
                 )
-                for request in remaining:
-                    self.gapfill_requests.fail(request.id, reason or "no_extraction")
-                    summary.bump("gapfill_request_failed")
+                if reason == MISSING_PARSE_REASON:
+                    # The parse is acquire's job: keep the requests pending for
+                    # the next run instead of settling them failed. The
+                    # snapshot's bounded retry row (recorded by the outcome)
+                    # bounds the repeats; at the bound the document parks and
+                    # its requests are settled against the park.
+                    summary.bump("gapfill_requests_deferred", len(remaining))
+                else:
+                    for request in remaining:
+                        self.gapfill_requests.fail(request.id, reason or "no_extraction")
+                        summary.bump("gapfill_request_failed")
             else:
                 for request in remaining:
                     settled = self.gapfill_requests.consume(
@@ -562,6 +574,20 @@ class Extractor:
             policy=self.retry_policy,
         )
         return None
+
+    def _defer_missing_parse(
+        self, summary: RunSummary, snapshot: Any, document: Any, *, recorded: bool = False
+    ) -> None:
+        """A queue document without a cached parse is deferred to acquire."""
+        defer_missing_parse(
+            summary,
+            snapshot,
+            document,
+            snapshots=self.snapshots,
+            documents=self.documents,
+            retry_policy=self.retry_policy,
+            recorded=recorded,
+        )
 
     # ------------------------------------------------------------------ one document
     def _extract_one(self, pipeline: ExtractPipeline, snapshot: Any) -> _DocumentWork:
@@ -718,25 +744,12 @@ class Extractor:
                 return
             acquire = getattr(result, "acquire", None)
             reason = acquire.get("reason") if isinstance(acquire, dict) else None
-            if reason == "missing_parse_cache":
-                # --from-cache / --no-acquire with no cached parse: the
-                # document is recorded and the run continues. The exit rule
-                # is unchanged — non-zero only when nothing at all was
-                # extractable (abstained feeds that rule; extracted or
-                # already-extracted documents clear it).
-                summary.bump("missing_parse_cache")
-                summary.bump("abstained")
-                # The parse may appear on a later acquire run: retry with
-                # backoff, bounded like every other failed pass.
-                self._settle_extract_retry(snapshot, document, reason="missing_parse_cache")
-                summary.outcomes.append(
-                    {
-                        "snapshot_id": snapshot.id,
-                        "document_id": snapshot.document_id,
-                        "url": getattr(document, "url", None),
-                        "outcome": "abstained",
-                        "reason": "missing_parse_cache",
-                    }
+            if reason == MISSING_PARSE_REASON:
+                # No cached parse: a deferral, not a failure. The parse is the
+                # acquisition stage's job; this document is retried with
+                # backoff (bounded, parked at the limit) and never fails the run.
+                self._defer_missing_parse(
+                    summary, snapshot, document, recorded=work.attempt_recorded
                 )
                 return
             if getattr(result, "needs_review", False):
@@ -1169,6 +1182,61 @@ def _rejection_records(items: Iterable[Any], outcomes: Iterable[Any]) -> list[di
             }
         records.append(payload)
     return records
+
+
+def defer_missing_parse(
+    summary: Any,
+    snapshot: Any,
+    document: Any,
+    *,
+    snapshots: Any,
+    documents: Any,
+    retry_policy: RetryPolicy,
+    recorded: bool = False,
+    url: str | None = None,
+) -> None:
+    """Defer a document whose parse is not cached: retry, never a stage failure.
+
+    The parse belongs to the acquisition stage, so a queue document without one
+    is not a failed extraction. One bounded ``retry_state`` row (stage
+    ``extract``) is written for the snapshot - the same ledger the acquire retry
+    gate reads, so both queues skip the document while it backs off and re-admit
+    it when due. At the bound the document is parked ``needs_review`` with the
+    stable reason. Counted as ``deferred``, never ``abstained``: an
+    all-deferred run extracted nothing and failed nothing.
+
+    ``recorded`` means the attempt was already written before the run (a
+    bounded repeat): the row is read, never counted twice.
+    """
+    snapshot_id = int(snapshot.id)
+    if recorded:
+        getter = getattr(snapshots, "get_retry", None)
+        row = getter(snapshot_id, stage="extract") if callable(getter) else None
+    else:
+        row = record_failure(
+            snapshots,
+            subject_id=snapshot_id,
+            stage="extract",
+            reason=MISSING_PARSE_REASON,
+            policy=retry_policy,
+        )
+    if is_exhausted(row):
+        park_document(
+            documents,
+            document,
+            reason=f"{EXTRACT_RETRY_EXHAUSTED_PREFIX}{MISSING_PARSE_REASON}",
+        )
+    summary.bump(MISSING_PARSE_REASON)
+    summary.bump("deferred")
+    summary.outcomes.append(
+        {
+            "snapshot_id": snapshot.id,
+            "document_id": getattr(snapshot, "document_id", None),
+            "url": url if url is not None else getattr(document, "url", None),
+            "outcome": "deferred",
+            "reason": MISSING_PARSE_REASON,
+        }
+    )
 
 
 def _chunk_retry_reason(result: Any) -> str | None:

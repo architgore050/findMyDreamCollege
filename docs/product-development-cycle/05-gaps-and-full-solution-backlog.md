@@ -798,3 +798,30 @@ BFS queue empties (each cycle is still bounded by `pages_per_cycle` and the
 per-domain politeness limits). A yield stop still leaves its queue in a done
 cursor: that is intentional (the rule declares the domain not worth more
 budget) and a done cursor is never resumed.
+
+## 30. Missing parse for a queue document: defer to acquire, never fail the run (2026-12-17)
+
+Deep analysis of drained13m: cycle 2 aborted the whole chain
+(`child_nonzero at stage 'extract' (exit 1)`) while the same cycle's `acquire`
+reported `selected 0, parsed 0` (`phase_reason: no_work`). The extract summary
+held `abstained 13`, `missing_parse_cache 13`, `extracted 0`, `llm_calls 0`: the
+gap-fill drain re-asked 17 pending requests over 13 already-extracted snapshots
+whose parse the cache no longer held, and the stage's "nothing extracted"
+exit rule turned those deferrals into a failed stage. A second disagreement was
+in the queue itself: acquire selected with `tool_version` alone while extract
+selects with the full resume key `(tool_version, prompt_version, model)`, so a
+snapshot extracted under an older prompt/model stayed in extract's queue but
+left acquire's - acquire never made its parse.
+
+| ID | Cause | Fix | Where |
+|---|---|---|---|
+| D40.1 | A missing parse was counted `abstained`, so the all-deferred run tripped the "nothing extracted" failure rule | It is a deferral: one bounded `retry_state` row (stage `extract`, reason `missing_parse_cache`) per attempt, `missing_parse_cache` + `deferred` counters, an outcome with `outcome: deferred`, and a `needs_review` park with `extract_retry_exhausted:missing_parse_cache` at the bound. Deferrals never feed the failure rule | `fmd/orchestrate/extract.py:defer_missing_parse`, `Extractor._handle_outcome`, `BatchedRunner._run_cache_only` |
+| D40.2 | The gap-fill drain settled every request whose re-ask found no parse as `failed`, losing the request | With `missing_parse_cache` the requests stay pending (`gapfill_requests_deferred`) for the next acquire; the snapshot's bounded retry row bounds the repeats, and at the bound the document parks and its requests settle against the park | `fmd/orchestrate/extract.py:_consume_gapfill_requests` |
+| D40.3 | After a CUDA window, a document with no acquisition row was handed to the cache-only extractor even when the cache held no parse, producing a misleading abstain | `_extractable_after_acquire` keeps a rowless document only when the cache actually holds its parse; the rest are deferred with the same retry row | `fmd/orchestrate/batched.py:_extractable_after_acquire` |
+| D40.4 | Acquire and extract could disagree on the ready set (different resume-key fields) | The acquisition stage forwards the extractor's resume key (`prompt_versions` + `model`) to `list_extractable`, so acquire never skips a snapshot extract selects | `fmd/orchestrate/acquire.py:AcquisitionStage.plan`, `fmd/orchestrate/orchestrator.py:acquire`, `_extract_resume_model`, `fmd/orchestrate/batched.py:_acquisition_stage` |
+
+Residual risk: a genuinely broken child conversion still fails the run
+(tested): only a missing parse is a deferral. If a parse is lost while its
+extraction survives (cache policy change, object-store loss), acquire only
+re-makes it when the extract resume key re-admits the snapshot; the gap-fill
+path parks the document at the retry bound for a human instead of looping.

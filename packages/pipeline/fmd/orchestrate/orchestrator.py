@@ -34,6 +34,7 @@ from fmd.db.repositories import (
     SectionsRepo,
     SnapshotsRepo,
 )
+from fmd.extract.prompts import current_prompt_refs
 from fmd.fetch.ladder import FetchLadder
 from fmd.frontier.queue import Frontier
 from fmd.ingest.targeting import priority_band
@@ -906,6 +907,8 @@ class Orchestrator:
                 t2_parse_cache=self._t2_parse_cache(),
                 t0_parse_cache=self._t0_parse_cache(),
                 tool_version=self.tool_version,
+                prompt_versions=current_prompt_refs(),
+                model=self._extract_resume_model(),
             )
             items = stage.plan(limit=limit)
             summary.bump("selected", len(items))
@@ -1054,6 +1057,21 @@ class Orchestrator:
         return self._record(summary, dry_run=dry_run) if record else summary.finish()
 
     # ------------------------------------------------------------------- acquire
+    def _extract_resume_model(self) -> str | None:
+        """The model the extract resume key uses (``None`` when tiers vary).
+
+        Selection agreement: the acquisition queue is the extractor's queue,
+        so it must use the extractor's resume key fields. Without a router the
+        model is unknowable and stays unset (a wider queue, never a narrower
+        one than extract's).
+        """
+        if self.router is None:
+            return None
+        from fmd.acquire.tiers import AcquirePolicy
+        from fmd.extract.pipeline import resume_model_for
+
+        return resume_model_for(self.router, AcquirePolicy.load(acquire=self.registry.acquire))
+
     def acquire(
         self,
         *,
@@ -1134,6 +1152,10 @@ class Orchestrator:
             t0_parse_cache=self._t0_parse_cache(),
             policy=AcquirePolicy.load(acquire=self.registry.acquire),
             tool_version=self.tool_version,
+            # The extractor's own resume key: acquire never skips a snapshot
+            # the extract queue selects (its parse would then never be made).
+            prompt_versions=current_prompt_refs(),
+            model=self._extract_resume_model(),
             device=device,
             t0=self.t0,
             t1=self.t1,

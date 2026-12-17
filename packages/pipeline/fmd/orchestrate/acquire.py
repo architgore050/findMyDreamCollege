@@ -27,6 +27,7 @@ import contextlib
 import logging
 import os
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -140,6 +141,8 @@ class AcquisitionStage:
         t0_parse_cache: ParseCache | Any | None = None,
         progress_sink: Any | None = None,
         retry_policy: RetryPolicy | None = None,
+        prompt_versions: Sequence[str] | None = None,
+        model: str | None = None,
     ) -> None:
         self.snapshots = snapshots
         self.documents = documents
@@ -158,6 +161,11 @@ class AcquisitionStage:
         #: flushed immediately so a long run's log says what happened instead
         #: of only "still running". None ⇒ silent (tests, batched inner loop).
         self.progress_sink = progress_sink
+        #: The extractor's resume key (prompt refs + model), when the caller
+        #: knows it: selection must be the extract queue, never narrower. A
+        #: caller without a router passes None and keeps the tool-version key.
+        self.prompt_versions = prompt_versions
+        self.model = model
 
     # ------------------------------------------------------------------ selection
     def plan(
@@ -173,7 +181,10 @@ class AcquisitionStage:
             list(selected)
             if selected is not None
             else self.snapshots.list_extractable(
-                self.tool_version, limit if limit is not None else 500
+                self.tool_version,
+                limit if limit is not None else 500,
+                prompt_versions=self.prompt_versions,
+                model=self.model,
             )
         )
         items: list[AcquisitionItem] = []

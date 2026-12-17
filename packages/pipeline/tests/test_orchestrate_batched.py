@@ -1230,19 +1230,20 @@ def test_extraction_never_reconverts_inline_after_the_window(tmp_path) -> None:
     assert rows and rows[0]["reason"] == "store_refusal" and rows[0]["pages"] == 5
 
 
-def test_from_cache_uncached_records_missing_parse_no_docling(tmp_path) -> None:
-    """``--batched --from-cache`` on an uncached document: recorded
-    missing_parse_cache + abstained, zero conversion (no Docling/OCR), no
-    server control, non-zero exit (nothing extractable)."""
+def test_from_cache_uncached_defers_with_retry_no_docling(tmp_path) -> None:
+    """``--batched --from-cache`` on an uncached document: deferred to acquire
+    (missing_parse_cache + a bounded retry row), zero conversion (no
+    Docling/OCR), no server control, and no stage failure."""
     registry = _registry()
     harness = BatchedHarness(tmp_path, registry, batch_pages=100)
-    harness.add_document("https://college.ac.in/a.pdf", "a", 3)
+    document, snapshot = harness.add_document("https://college.ac.in/a.pdf", "a", 3)
     harness.runner.from_cache = True
 
     summary = harness.runner.run(limit=5)
 
     assert summary.counts["missing_parse_cache"] == 1
-    assert summary.counts["abstained"] == 1
+    assert summary.counts["deferred"] == 1
+    assert summary.counts.get("abstained", 0) == 0
     assert summary.counts.get("extracted", 0) == 0
     assert harness.t1.calls == [], "extract --from-cache must invoke no Docling"
     assert not {"stop", "start", "wait_ready"} & set(harness.controller.events), (
@@ -1250,9 +1251,11 @@ def test_from_cache_uncached_records_missing_parse_no_docling(tmp_path) -> None:
     )
     assert summary.metadata["mode"] == "from_cache"
     assert summary.metadata["server_control"] == "cache_only"
-    assert summary.failed is True  # nothing was extractable
-    abstained = [row for row in summary.outcomes if row.get("outcome") == "abstained"]
-    assert abstained and abstained[0]["reason"] == "missing_parse_cache"
+    assert summary.failed is False  # deferred, not a failed stage
+    deferred = [row for row in summary.outcomes if row.get("outcome") == "deferred"]
+    assert deferred and deferred[0]["reason"] == "missing_parse_cache"
+    retry = harness.snapshots.get_retry(snapshot.id, stage="extract")
+    assert retry is not None and retry.last_reason == "missing_parse_cache"
 
 
 def test_no_acquire_uncached_records_missing_parse_no_docling(tmp_path) -> None:
@@ -1266,6 +1269,8 @@ def test_no_acquire_uncached_records_missing_parse_no_docling(tmp_path) -> None:
     summary = harness.runner.run(limit=5)
 
     assert summary.counts["missing_parse_cache"] == 1
+    assert summary.counts["deferred"] == 1
+    assert summary.failed is False
     assert harness.t1.calls == []
     assert not {"stop", "start", "wait_ready"} & set(harness.controller.events)
     assert summary.metadata["mode"] == "no_acquire"
@@ -1629,6 +1634,52 @@ def test_batch_line_throughput_is_converted_pages_over_conversion_time(tmp_path)
     assert "pages_converted=10" in line
     assert "pages_per_min=20.0" in line  # 10 converted pages / 0.5 conversion min
     assert "device=cpu" in line
+
+
+def test_conversion_child_crash_is_still_a_failure(tmp_path) -> None:
+    """A genuine child crash fails the run; deferral logic never masks it."""
+    registry = _registry()
+    harness = BatchedHarness(tmp_path, registry, batch_pages=100)
+    harness.add_document("https://college.ac.in/a.pdf", "a", 3)
+
+    def crashing_child(argv: list[str], **kwargs: Any) -> Any:
+        return SimpleNamespace(returncode=1, stdout="", stderr="child exploded")
+
+    harness.runner.child_runner = crashing_child
+
+    summary = harness.runner.run(limit=5)
+
+    assert summary.failed is True
+    reasons = [str(row.get("reason")) for row in summary.failures]
+    assert any("child" in reason for reason in reasons), reasons
+
+
+def test_acquired_document_without_a_parse_is_deferred_not_extracted(tmp_path) -> None:
+    """After a window, extractable means the cache holds the parse.
+
+    A document with no acquisition row may still have been stored, so the
+    cache is asked; when it misses, the document is deferred with a bounded
+    retry row instead of being handed to a cache-only extractor that can only
+    abstain ``missing_parse_cache``.
+    """
+    from fmd.orchestrate.batched import WorkItem
+    from fmd.orchestrate.ledger import RunSummary, utcnow
+
+    registry = _registry()
+    harness = BatchedHarness(tmp_path, registry, batch_pages=100)
+    document, snapshot = harness.add_document("https://college.ac.in/unparsed.pdf", "u", 3)
+    item = WorkItem(
+        snapshot=snapshot, document=document, url=document.url, cache_hit=False, known_pages=None
+    )
+    cycle = RunSummary(run_id="cycle", stage="extract_batched", started_at=utcnow())
+
+    extractable = harness.runner._extractable_after_acquire([item], {}, cycle)
+
+    assert extractable == []
+    assert cycle.counts["missing_parse_cache"] == 1
+    assert cycle.counts["deferred"] == 1
+    retry = harness.snapshots.get_retry(snapshot.id, stage="extract")
+    assert retry is not None and retry.last_reason == "missing_parse_cache"
 
 
 def test_child_raw_logs_are_captured_per_cycle(tmp_path) -> None:

@@ -344,6 +344,49 @@ def test_failed_window_records_a_retry_then_parks_at_the_bound(tmp_path, registr
     assert stored.plan_reason == "extract_retry_exhausted:chunk_failed:1"
 
 
+def _missing_parse_result() -> Any:
+    """The pipeline's answer when no cached parse exists for the snapshot."""
+    return SimpleNamespace(
+        extraction_id=None,
+        claims=[],
+        rejections=[],
+        outcomes=[],
+        acquire={"reason": "missing_parse_cache"},
+        skipped=True,
+        chunking=None,
+    )
+
+
+def test_missing_parse_is_deferred_with_a_retry_then_parks_at_the_bound(tmp_path, registry) -> None:
+    """A parse-less queue document is acquire's work, never a stage failure.
+
+    One bounded extract retry row is recorded per attempt (the ledger the
+    acquire retry gate reads), the document is counted ``deferred`` not
+    ``abstained``, and at the bound it is parked needs_review with the reason.
+    """
+    harness = Harness(tmp_path, registry)
+    document, snapshot = _seed_document(harness)
+    policy = RetryPolicy(max_attempts=2, backoff_s=0, max_backoff_s=0)
+
+    summary = _run(harness, _missing_parse_result(), policy)
+
+    retry = harness.snapshots.get_retry(snapshot.id, stage="extract")
+    assert retry is not None and retry.attempts == 1
+    assert retry.last_reason == "missing_parse_cache"
+    assert summary.counts["missing_parse_cache"] == 1
+    assert summary.counts["deferred"] == 1
+    assert summary.counts.get("abstained", 0) == 0
+    assert harness.documents.get(document.id).plan_state == "linked"
+    outcome = summary.outcomes[0]
+    assert outcome["outcome"] == "deferred" and outcome["reason"] == "missing_parse_cache"
+
+    _run(harness, _missing_parse_result(), policy)
+
+    stored = harness.documents.get(document.id)
+    assert stored.plan_state == "needs_review"
+    assert stored.plan_reason == "extract_retry_exhausted:missing_parse_cache"
+
+
 def test_complete_pass_clears_the_retry(tmp_path, registry) -> None:
     harness = Harness(tmp_path, registry)
     document, snapshot = _seed_document(harness)

@@ -23,6 +23,7 @@ from test_w10_support import (
 from fmd.acquire.errors import AcquisitionFailed
 from fmd.acquire.tiers import AcquirePolicy
 from fmd.config import load_registry
+from fmd.db.repositories import ExtractionCreate
 from fmd.orchestrate.acquire import AcquisitionStage
 from fmd.orchestrate.ledger import RunSummary, utcnow
 from fmd.orchestrate.retry import RetryPolicy
@@ -204,13 +205,17 @@ def _orchestrator(harness: SnapshotHarness, registry, router):
     )
 
 
-def test_no_acquire_with_missing_parse_records_reason_and_continues(tmp_path) -> None:
-    """``--no-acquire``: missing parses are recorded; exit non-zero only when
-    nothing at all was extractable (the orchestrator's exit rule)."""
+def test_no_acquire_with_missing_parse_defers_and_continues(tmp_path) -> None:
+    """``--no-acquire``: a missing parse is a deferral to acquire, not a failure.
+
+    Each queue document without a cached parse gets a bounded extract retry row
+    (the ledger acquire's retry gate reads) and is counted ``deferred``, never
+    ``abstained``; the stage stays ok even when nothing at all was extractable.
+    """
     registry = _registry()
     t1 = CountingT1()
     harness = _harness(tmp_path, registry, StubPayloadRouter(registry))
-    # Two documents, neither acquired: both recorded as missing_parse_cache.
+    # Two documents, neither acquired: both deferred with missing_parse_cache.
     harness.add_pdf_document("https://college.ac.in/a.pdf", content=_pdf("a"))
     harness.add_pdf_document("https://college.ac.in/b.pdf", content=_pdf("b"))
     orchestrator = _orchestrator(harness, registry, StubPayloadRouter(registry))
@@ -219,17 +224,60 @@ def test_no_acquire_with_missing_parse_records_reason_and_continues(tmp_path) ->
 
     assert t1.calls == 0  # no conversion happened at all
     assert summary.counts["missing_parse_cache"] == 2
+    assert summary.counts["deferred"] == 2
+    assert summary.counts.get("abstained", 0) == 0
     assert summary.counts.get("extracted", 0) == 0
-    assert summary.failed is True  # nothing was extractable
+    assert summary.failed is False  # deferred to acquire, not a failed stage
     assert summary.metadata["mode"] == "no_acquire"
+    outcomes = [row for row in summary.outcomes if row.get("outcome") == "deferred"]
+    assert len(outcomes) == 2 and all(o["reason"] == "missing_parse_cache" for o in outcomes)
+    for row in harness.snapshots.rows:
+        retry = harness.snapshots.get_retry(row.id, stage="extract")
+        assert retry is not None and retry.last_reason == "missing_parse_cache"
 
     # Acquire one document by the stage; the other still has no parse.
     stage = _stage(harness, registry, t1=t1)
     stage.run(summary=_summary(), selected=[harness.snapshots.rows[0]])
     summary2 = orchestrator.extract(no_acquire=True, limit=5)
     assert summary2.counts["missing_parse_cache"] == 1
+    assert summary2.counts["deferred"] == 1
     assert summary2.counts["extracted"] == 1
     assert summary2.failed is False  # something was extractable
+
+
+def test_acquire_queue_is_never_narrower_than_the_extract_queue(tmp_path) -> None:
+    """Acquire selects exactly what extract selects: one resume key.
+
+    The key is (tool_version, prompt_version, model). Acquire used to pass only
+    tool_version, so a document extracted under an older prompt/model stayed in
+    extract's queue but left acquire's - acquire never made its parse and
+    extract could only abstain. The stage now forwards the extractor's key.
+    """
+    registry = _registry()
+    harness = _harness(tmp_path, registry, RaisingRouter())
+    _document, snapshot = harness.add_pdf_document("https://college.ac.in/resume.pdf")
+    harness.extractions.create(
+        ExtractionCreate(
+            snapshot_id=snapshot.id,
+            tool="test",
+            tool_version="1.0.0",
+            model="old-model",
+            prompt_version="placement_report@v1",
+            text="",
+        )
+    )
+    refs = ["placement_report@v9"]
+    # Extract's queue: a different prompt/model is not done.
+    extract_ready = harness.snapshots.list_extractable(
+        "1.0.0", 10, prompt_versions=refs, model="new-model"
+    )
+    assert [row.id for row in extract_ready] == [snapshot.id]
+    # The tool-version-only selection acquire used disagreed (it skipped it).
+    assert harness.snapshots.list_extractable("1.0.0", 10) == []
+
+    stage = _stage(harness, registry, tool_version="1.0.0", prompt_versions=refs, model="new-model")
+
+    assert [item.snapshot_id for item in stage.plan()] == [snapshot.id]
 
 
 def test_page_budget_crosses_at_document_boundaries(tmp_path) -> None:

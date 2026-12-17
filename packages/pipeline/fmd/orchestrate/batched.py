@@ -64,7 +64,7 @@ from fmd.extract.pipeline import resume_model_for, target_for_document
 from fmd.extract.prompts import current_prompt_refs
 from fmd.obs.metrics import emit as metrics_emit
 from fmd.orchestrate.acquire import AcquisitionStage
-from fmd.orchestrate.extract import DEFAULT_TOOL_VERSION, Extractor
+from fmd.orchestrate.extract import DEFAULT_TOOL_VERSION, Extractor, defer_missing_parse
 from fmd.orchestrate.gpu_phases import (  # noqa: F401 — re-exported (tests import from here)
     SCRIPTED,
     InsufficientVramError,
@@ -316,9 +316,10 @@ class BatchedRunner:
         self.poll_timeout_s = float(poll_timeout_s)
         self.tool_version = tool_version
         #: ``--from-cache`` / ``--no-acquire``: a missing cached parse is
-        #: recorded (``missing_parse_cache`` + ``abstained``), never converted
-        #: inline — the batched extractor runs with ``allow_convert=False`` so
-        #: the "guaranteed to invoke no Docling" promise holds here too.
+        #: recorded as a deferral (``missing_parse_cache`` + ``deferred`` with a
+        #: bounded retry row), never converted inline — the batched extractor
+        #: runs with ``allow_convert=False`` so the "guaranteed to invoke no
+        #: Docling" promise holds here too.
         self.from_cache = bool(from_cache)
         self.no_acquire = bool(no_acquire)
         #: ``--force``: re-extract snapshots already processed at this version.
@@ -344,6 +345,7 @@ class BatchedRunner:
         self.run_dir = Path(run_dir) if run_dir is not None else None
         self._stop: threading.Event | None = None
         self._sizing_policy_instance: Any = None
+        self._retry_policy_instance: Any = None
         self._corpus_counted = False
         self._token_counter_instance: Any = None
         #: Size-aware slot scheduling: the policy is read from
@@ -698,6 +700,10 @@ class BatchedRunner:
             t0_parse_cache=self._t0_parse_cache(),
             policy=policy,
             tool_version=self.tool_version,
+            # Exactly the extractor's resume key: acquire must never skip a
+            # snapshot the extract queue selects, or its parse is never made.
+            prompt_versions=current_prompt_refs(),
+            model=self._resume_model(),
             device=device if device is not None else self.device,
             t0=self.t0,
             t1=self.t1,
@@ -876,7 +882,8 @@ class BatchedRunner:
         operator left it — exactly like the non-batched ``extract`` — and the
         run is labelled ``server_control: cache_only`` so it is never mistaken
         for a server-managed batch. A document without a cached parse is
-        recorded ``missing_parse_cache`` + ``abstained`` (never converted).
+        deferred to acquire (``missing_parse_cache`` + a bounded retry row,
+        parked at the bound), never converted and never a stage failure.
         """
         stop = stop_event if stop_event is not None else threading.Event()
         self._stop = stop
@@ -884,16 +891,16 @@ class BatchedRunner:
         cached = [item for item in work if item.cache_hit]
         uncached = [item for item in work if not item.cache_hit]
         for item in uncached:
-            summary.bump("missing_parse_cache")
-            summary.bump("abstained")
-            summary.outcomes.append(
-                {
-                    "snapshot_id": item.snapshot.id,
-                    "document_id": item.snapshot.document_id,
-                    "url": item.url,
-                    "outcome": "abstained",
-                    "reason": "missing_parse_cache",
-                }
+            # No parse is a deferral to acquire, never a stage failure: record
+            # the bounded retry row (parked at the bound) and keep going.
+            defer_missing_parse(
+                summary,
+                item.snapshot,
+                item.document,
+                snapshots=self.orchestrator.snapshots,
+                documents=self.orchestrator.documents,
+                retry_policy=self._retry_policy(),
+                url=item.url,
             )
         if cached and not stop.is_set():
             extractor = self._extractor(allow_convert=False)
@@ -1211,6 +1218,17 @@ class BatchedRunner:
         if router is None:
             return None
         return resume_model_for(router, self._sizing_policy())
+
+    def _retry_policy(self) -> Any:
+        """The bounded retry policy (orchestrator override, else the registry)."""
+        if self._retry_policy_instance is None:
+            configured = getattr(self.orchestrator, "retry_policy", None)
+            if configured is None:
+                from fmd.orchestrate.retry import RetryPolicy
+
+                configured = RetryPolicy.load()
+            self._retry_policy_instance = configured
+        return self._retry_policy_instance
 
     def _window_decision(self, to_convert: list[Any]) -> tuple[bool, str]:
         """Does this batch justify stopping the text model for a CUDA window?
@@ -1888,7 +1906,25 @@ class BatchedRunner:
         for item in acquired:
             snapshot_id = int(item.snapshot.id)
             row = rows.get(snapshot_id)
-            if row is None or row.get("outcome") == "cache_hit" or row.get("stored"):
+            if row is None:
+                # Absence of a row is not evidence that nothing was stored, but
+                # the cache is: a document whose parse it does not hold is not
+                # extractable. Defer it to acquire instead of producing a
+                # misleading missing_parse_cache abstain.
+                if self._has_parse(item.snapshot.sha256):
+                    extractable.append(item)
+                    continue
+                defer_missing_parse(
+                    cycle,
+                    item.snapshot,
+                    item.document,
+                    snapshots=self.orchestrator.snapshots,
+                    documents=self.orchestrator.documents,
+                    retry_policy=self._retry_policy(),
+                    url=item.url,
+                )
+                continue
+            if row.get("outcome") == "cache_hit" or row.get("stored"):
                 extractable.append(item)
                 continue
             not_cached = row.get("not_cached") or {}

@@ -761,6 +761,49 @@ def test_extract_queue_uses_the_full_resume_key_and_puts_fresh_work_first(db) ->
     assert [row.id for row in forced] == [rows[2].id, rows[0].id, rows[1].id]
 
 
+def test_acquire_selection_matches_the_extract_queue_resume_key(db) -> None:
+    """The acquisition queue is the extract queue: acquire must not skip it.
+
+    With tool_version alone, a snapshot extracted under an older prompt/model
+    is excluded from acquire (which then never makes its parse) while extract
+    still selects it. The stage now forwards the same resume key, so the two
+    selections agree.
+    """
+    entity_id = _entity(db, f"Agree Institute {uuid.uuid4().hex[:6]}")
+    documents = DocumentsRepo(db)
+    snapshots = SnapshotsRepo(db)
+    document = documents.upsert(
+        DocumentUpsert(
+            url=f"https://example.ac.in/agree-{uuid.uuid4().hex}.pdf",
+            domain="example.ac.in",
+            extraction_family="placement_report",
+            entity_id=entity_id,
+            plan_state="linked",
+        )
+    )
+    snapshot = snapshots.create(
+        SnapshotCreate(document_id=document.id, sha256="d" * 64, bytes_path="objects/d")
+    )
+    ExtractionsRepo(db).create(
+        ExtractionCreate(
+            snapshot_id=snapshot.id,
+            tool="test",
+            tool_version="1.0.0",
+            model="old-model",
+            prompt_version="placement_report@v1",
+            text="",
+        )
+    )
+
+    # The old tool-version-only selection skipped real extract work.
+    assert snapshots.list_extractable("1.0.0", limit=10) == []
+    # The extractor's full key selects it, and acquire now uses that key.
+    ready = snapshots.list_extractable(
+        "1.0.0", limit=10, prompt_versions=["placement_report@v9"], model="new-model"
+    )
+    assert [row.id for row in ready] == [snapshot.id]
+
+
 # ------------------------------------------------------------------ planning-pass queue
 
 
