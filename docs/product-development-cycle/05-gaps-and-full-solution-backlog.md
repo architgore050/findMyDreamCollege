@@ -856,3 +856,26 @@ type wins by design). The state is the university's own state - an affiliated
 college outside it would be mis-stated, but affiliation is state-scoped and no
 state is ever parsed from a college name. Existing entities are filled through
 `EntitiesRepo.update_details` (COALESCE), so a re-ingest never clears a value.
+
+## 32. Programme review dead end: ambiguous attributes and MLT/MLS synonym duplicates (2026-12-18)
+
+Deep analysis of drained13t: 24 programmes, 8 in scope (all MLT/MLS names), but
+6 of the 8 in-scope rows were `needs_review` in three synonym pairs at the same
+institution (31/32, 194/195, 311/332), all carrying
+`attribute_programme_ambiguous` (added whenever one entity had several
+programme-name claims), some also `possible_duplicate_programme_name` and
+`recognition_value_ambiguous`. `review_audit` had 0 rows and the e2e chain has
+no adjudication stage, so the queue was a dead end: `score` skips
+`needs_review`, and only 2 of 8 in-scope programmes were ranked.
+
+| ID | Cause | Fix | Where |
+|---|---|---|---|
+| D42.1 | `attribute_programme_ambiguous` was raised for every institution with more than one programme name, even when each claim was attributable | A claim qualified with a programme name proves only that programme; an entity-level claim (no qualifier) is resolved from the best claim per field and its claim id stays in `field_sources`. Claims qualified to a different programme are never used | `fmd/ingest/programmes.py:_best_claim`, `_draft_for_name` |
+| D42.2 | MLT/MLS synonym names at one institution were only flagged, never adjudicated, so they could never leave review | `programme_mapping.synonym_groups` declares canonical-name groups as registry data; members at one institution fold into the best-backed draft (gaps filled from the folded member, claim ids kept) and the folded name is recorded in the run summary. Undeclared similar names still stay in review | `config/sources.yaml`, `fmd/ingest/programmes.py:_adjudicate_synonyms` |
+| D42.3 | A duplicate row materialised before the synonym group existed stayed `needs_review` forever | The materialise write path folds it into its survivor with `merge_into` (cost items moved, row deleted, claims untouched) and records the merge audit entry; a dry run plans only | `fmd/ingest/materialise.py:_fold_existing_duplicates` |
+
+Residual risk: a synonym group is a registry assertion; if an institution really
+runs both a B.Sc. MLT and a BMLS programme the fold keeps one row. The group is
+deliberately narrow (`bsc mlt`/`bsc mls`), and a different qualification (DMLT,
+M.Sc.) never joins it. Recognition values that do not parse remain
+`recognition_value_ambiguous` in review - the value is UNKNOWN, never a guess.

@@ -1454,6 +1454,17 @@ sources:
               - DMLT
               - Diploma in Medical Laboratory Technology
               - Diploma in Medical Laboratory Technician
+        # Canonical-name groups: members are the SAME programme at one
+        # institution (BMLS and B.Sc. MLT are synonyms of the bachelor's
+        # laboratory-technology credential). Materialisation keeps one row per
+        # (institution, group), folds any stale duplicate into it and records
+        # the folded name in the run summary. Only declared members merge;
+        # similar-but-undeclared names stay in review.
+        synonym_groups:
+          - key: bachelor_medical_laboratory
+            members:
+              - bsc mlt
+              - bsc mls
     notes: Placement PDFs usually live in NAAC SSR/AQAR/NIRF DCS annexures. Self-reported, promotional; treat as low trust.
 
 # Confirmed impersonators (spec §4.2.2). A trust registered under the Indian

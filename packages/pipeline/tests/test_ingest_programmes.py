@@ -17,6 +17,7 @@ from fmd.ingest.dedupe_audit import (
 )
 from fmd.ingest.programmes import (
     AGGREGATE_SEATS_REFUSED,
+    DUPLICATE_PROGRAMME_MERGED,
     ProgrammeMapping,
     credential_level_for,
     names_are_similar,
@@ -39,6 +40,7 @@ def claim(
     confidence: float = 0.9,
     document_role: str = "evidence",
     superseded_by: int | None = None,
+    qualifier: dict | None = None,
 ) -> dict:
     return {
         "id": claim_id,
@@ -51,6 +53,7 @@ def claim(
         "verification_status": status,
         "document_role": document_role,
         "superseded_by": superseded_by,
+        "qualifier": qualifier,
     }
 
 
@@ -366,6 +369,11 @@ def test_committed_registry_mapping_has_the_postgraduate_rule() -> None:
         "postgraduate"
     )
     assert credential_level_for("B.Sc. Medical Laboratory Technology", committed) == "degree"
+    # The synonym adjudication vocabulary is registry data too: the YAML and the
+    # Python defaults cannot drift apart.
+    assert committed.synonym_groups == mapping().synonym_groups
+    assert committed.synonym_group("bsc mlt") == committed.synonym_group("bsc mls")
+    assert committed.synonym_group("dmlt") is None
 
 
 def test_unknown_credential_is_flagged_not_defaulted_to_degree() -> None:
@@ -380,17 +388,138 @@ def test_unknown_credential_is_flagged_not_defaulted_to_degree() -> None:
     assert draft.needs_review is True
 
 
-def test_similar_names_at_one_institution_are_flagged_not_merged() -> None:
+def test_similar_but_undeclared_names_stay_separate_and_flagged() -> None:
+    """Not every similar pair is a synonym: only declared members merge."""
     drafts, _ = programme_drafts(
         [
-            claim(1, 7, "curriculum.programme_name", "B.Sc. MLT"),
-            claim(2, 7, "seats.programme_name", "Bachelor of Medical Laboratory Sciences"),
+            claim(1, 7, "curriculum.programme_name", "Bachelor of Laboratory Science"),
+            claim(2, 7, "curriculum.programme_name", "Bachelor of Laboratory Sciences"),
         ],
         mapping(),
     )
-    assert {draft.normalised_name for draft in drafts} == {"bsc mlt", "bsc mls"}
+    assert len(drafts) == 2
     assert all(draft.needs_review for draft in drafts)
     assert any("possible_duplicate_programme_name" in r for d in drafts for r in d.review_reasons)
+
+
+def test_declared_mlt_mls_synonyms_at_one_institution_are_one_programme() -> None:
+    """BMLS and B.Sc. MLT name the same bachelor's laboratory programme."""
+    drafts, rejected = programme_drafts(
+        [
+            claim(1, 7, "curriculum.programme_name", "B.Sc. MLT"),
+            claim(2, 7, "seats.programme_name", "Bachelor of Medical Laboratory Sciences"),
+            claim(3, 7, "seats.intake", 40, unit="count"),
+        ],
+        mapping(),
+    )
+    assert len(drafts) == 1
+    draft = drafts[0]
+    # Equal backing: the earlier name claim wins deterministically.
+    assert draft.normalised_name == "bsc mlt"
+    assert draft.seats == 40
+    assert draft.needs_review is False
+    merge = next(entry for entry in rejected if entry.get("reason") == DUPLICATE_PROGRAMME_MERGED)
+    assert merge["name"] == "Bachelor of Medical Laboratory Sciences"
+    assert merge["merged_into"] == "B.Sc. Medical Laboratory Technology"
+    assert merge["claim_id"] == 2
+
+
+def test_synonym_fold_keeps_a_members_attribute_and_its_claim() -> None:
+    """The survivor never overwrites, but a folded member's gap-filling stays."""
+    drafts, _ = programme_drafts(
+        [
+            claim(1, 7, "curriculum.programme_name", "B.Sc. MLT"),
+            claim(2, 7, "seats.programme_name", "BMLS"),
+            claim(3, 7, "seats.intake", 40, unit="count", qualifier={"programme_name": "BMLS"}),
+            claim(
+                4,
+                7,
+                "curriculum.duration_months",
+                48,
+                unit="months",
+                qualifier={"programme_name": "B.Sc. MLT"},
+            ),
+        ],
+        mapping(),
+    )
+    [draft] = drafts
+    assert draft.normalised_name == "bsc mlt"  # more backed fields
+    assert draft.duration_months == 48
+    assert draft.seats == 40
+    assert draft.field_sources["seats.intake"] == "3"
+
+
+def test_distinct_programmes_at_one_institution_are_not_merged() -> None:
+    drafts, rejected = programme_drafts(
+        [
+            claim(1, 7, "curriculum.programme_name", "B.Sc. MLT"),
+            claim(2, 7, "seats.programme_name", "DMLT"),
+        ],
+        mapping(),
+    )
+    assert {draft.normalised_name for draft in drafts} == {"bsc mlt", "dmlt"}
+    assert not any(entry.get("reason") == DUPLICATE_PROGRAMME_MERGED for entry in rejected)
+
+
+# ------------------------------------------------------- per-programme attribution
+
+
+def test_qualified_claim_proves_only_its_own_programme() -> None:
+    drafts, _ = programme_drafts(
+        [
+            claim(1, 9, "curriculum.programme_name", "B.Sc. MLT"),
+            claim(2, 9, "seats.programme_name", "DMLT"),
+            claim(3, 9, "seats.intake", 30, unit="count", qualifier={"programme_name": "DMLT"}),
+        ],
+        mapping(),
+    )
+    by_name = {draft.normalised_name: draft for draft in drafts}
+    assert by_name["dmlt"].seats == 30
+    assert by_name["bsc mlt"].seats is None
+    assert "seats.intake" not in by_name["bsc mlt"].field_sources
+
+
+def test_qualified_claim_outranks_entity_level_claim_for_the_same_field() -> None:
+    drafts, _ = programme_drafts(
+        [
+            claim(1, 9, "curriculum.programme_name", "B.Sc. MLT"),
+            claim(2, 9, "seats.programme_name", "DMLT"),
+            claim(3, 9, "seats.intake", 30, unit="count", confidence=0.5),
+            claim(
+                4,
+                9,
+                "seats.intake",
+                60,
+                unit="count",
+                confidence=0.9,
+                qualifier={"programme_name": "DMLT"},
+            ),
+        ],
+        mapping(),
+    )
+    by_name = {draft.normalised_name: draft for draft in drafts}
+    assert by_name["dmlt"].seats == 60
+    assert by_name["dmlt"].field_sources["seats.intake"] == "4"
+    assert by_name["bsc mlt"].seats == 30
+    assert by_name["bsc mlt"].field_sources["seats.intake"] == "3"
+
+
+def test_entity_level_claim_resolves_from_the_best_claim_per_field() -> None:
+    """No qualifier: the best claim proves the field, and its id is recorded."""
+    drafts, _ = programme_drafts(
+        [
+            claim(1, 9, "curriculum.programme_name", "B.Sc. MLT"),
+            claim(2, 9, "seats.programme_name", "DMLT"),
+            claim(3, 9, "seats.intake", 30, unit="count", confidence=0.5),
+            claim(4, 9, "seats.intake", 50, unit="count", confidence=0.9),
+        ],
+        mapping(),
+    )
+    assert len(drafts) == 2
+    for draft in drafts:
+        assert draft.seats == 50
+        assert draft.field_sources["seats.intake"] == "4"
+        assert "attribute_programme_ambiguous" not in draft.review_reasons
 
 
 def test_ambiguous_recognition_is_unknown_and_reviewed() -> None:

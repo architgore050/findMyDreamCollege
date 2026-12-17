@@ -2989,6 +2989,7 @@ def _cmd_programmes_materialise(args: argparse.Namespace) -> int:
     from fmd.db.repositories import EntitiesRepo, ProgrammesRepo
     from fmd.ingest.exam_windows import materialise_exam_windows_from_database
     from fmd.ingest.materialise import materialise_from_database
+    from fmd.ingest.programmes import DUPLICATE_PROGRAMME_MERGED
     from fmd.orchestrate.gpu_phases import ServerControlError
     from fmd.orchestrate.ledger import RunSummary, utcnow
 
@@ -3042,6 +3043,7 @@ def _cmd_programmes_materialise(args: argparse.Namespace) -> int:
     summary.bump("updated", result.updated)
     summary.bump("unchanged", result.unchanged)
     summary.bump("rejected", len(result.rejected))
+    summary.bump("merged", result.merged)
     summary.bump("aggregates_refused", len(result.aggregates_refused))
     summary.bump("exam_window_claims", exam_windows.claims)
     summary.bump("exam_windows", len(exam_windows.entries))
@@ -3114,7 +3116,8 @@ def _cmd_programmes_materialise(args: argparse.Namespace) -> int:
     for rejection in result.rejected:
         if rejection.get("reason") == "seats_total_aggregate_not_programme_intake":
             continue  # already reported as [refused]
-        print("  [rejected] " + json.dumps(rejection, default=str))
+        marker = "merged" if rejection.get("reason") == DUPLICATE_PROGRAMME_MERGED else "rejected"
+        print(f"  [{marker}] " + json.dumps(rejection, default=str))
     if args.dry_run:
         print("dry run: nothing written")
     summary.finish()
