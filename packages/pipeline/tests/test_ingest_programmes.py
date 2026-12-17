@@ -38,6 +38,7 @@ def claim(
     method: str = "extracted",
     confidence: float = 0.9,
     document_role: str = "evidence",
+    superseded_by: int | None = None,
 ) -> dict:
     return {
         "id": claim_id,
@@ -49,7 +50,7 @@ def claim(
         "method": method,
         "verification_status": status,
         "document_role": document_role,
-        "superseded_by": None,
+        "superseded_by": superseded_by,
     }
 
 
@@ -205,6 +206,95 @@ def test_navigation_documents_are_not_evidence() -> None:
     )
     assert drafts == []
     assert rejected == []
+
+
+def test_institution_recognition_from_a_regulator_inventory_is_inherited() -> None:
+    """A UGC/NAAC directory is inventory, but it is the authority on recognition.
+
+    The programme name is evidence; the institution's 2(f)/12(B) status is a
+    row of the regulator's inventory. It is inherited by the programme with its
+    claim id, because it describes the institution that runs the programme.
+    """
+    claims = [
+        claim(1, 1, "curriculum.programme_name", "B.Sc. MLT"),
+        claim(
+            2,
+            1,
+            "accreditation.institution_recognition_status",
+            "2(f) & 12B",
+            document_role="inventory",
+        ),
+    ]
+    drafts, _ = programme_drafts(claims, mapping())
+
+    assert len(drafts) == 1
+    assert drafts[0].recognition_status == "recognised"
+    assert drafts[0].field_sources["accreditation.institution_recognition_status"] == "2"
+
+
+def test_inventory_documents_still_carry_no_programme_evidence() -> None:
+    """Only institution recognition is exempt from the evidence-role rule."""
+    claims = [
+        claim(1, 1, "curriculum.programme_name", "B.Sc. MLT"),
+        claim(2, 1, "seats.intake", 40, unit="count", document_role="inventory"),
+        claim(3, 1, "curriculum.duration_months", 48, unit="months", document_role="inventory"),
+    ]
+    drafts, _ = programme_drafts(claims, mapping())
+
+    assert len(drafts) == 1
+    assert drafts[0].seats is None
+    assert drafts[0].duration_months is None
+    assert set(drafts[0].field_sources) == {"curriculum.programme_name"}
+
+
+def test_navigation_recognition_is_still_not_evidence() -> None:
+    claims = [
+        claim(1, 1, "curriculum.programme_name", "B.Sc. MLT"),
+        claim(
+            2,
+            1,
+            "accreditation.institution_recognition_status",
+            "2(f)",
+            document_role="navigation",
+        ),
+    ]
+    drafts, _ = programme_drafts(claims, mapping())
+
+    assert drafts[0].recognition_status == "unknown"
+    assert "accreditation.institution_recognition_status" not in drafts[0].field_sources
+
+
+def test_inventory_recognition_must_be_supported_and_unsuperseded() -> None:
+    claims = [
+        claim(1, 1, "curriculum.programme_name", "B.Sc. MLT"),
+        claim(
+            2,
+            1,
+            "accreditation.institution_recognition_status",
+            "2(f)",
+            status="rejected",
+            document_role="inventory",
+        ),
+        claim(
+            3,
+            1,
+            "accreditation.institution_recognition_status",
+            "12B",
+            document_role="inventory",
+            superseded_by=4,
+        ),
+        claim(
+            4,
+            1,
+            "accreditation.institution_recognition_status",
+            "2(f) & 12B",
+            document_role="inventory",
+        ),
+    ]
+    drafts, _ = programme_drafts(claims, mapping())
+
+    assert drafts[0].recognition_status == "recognised"
+    assert drafts[0].field_sources["accreditation.institution_recognition_status"] == "4"
 
 
 def test_unresolvable_institution_is_refused() -> None:

@@ -1541,7 +1541,9 @@ class ProgrammeStage:
 
     * unverified/rejected/superseded claims (``materialisation_claims`` filters
       them in SQL, the pure mapper re-checks);
-    * claims from navigation/inventory documents (same SQL filter);
+    * claims from navigation documents, and from inventory documents unless
+      they are institution-scoped recognition (same SQL filter: a regulator
+      directory is the authoritative source for an institution's recognition);
     * claims whose entity is not a resolvable institution;
     * any attribute without a claim (the column stays NULL).
 

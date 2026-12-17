@@ -35,7 +35,7 @@ class FakeProgrammes:
         self.claims = claims
         self.rows: dict[tuple[int, str], object] = {}
 
-    def materialisation_claims(self) -> list[dict]:
+    def materialisation_claims(self, *, inventory_evidence_predicates=()) -> list[dict]:
         return list(self.claims)
 
     def upsert(self, programme):

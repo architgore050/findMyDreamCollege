@@ -498,7 +498,10 @@ def requalify_programmes(
     claims_by_entity: dict[int, list[Any]] = {}
     fetch_claims = getattr(programmes, "materialisation_claims", None)
     if callable(fetch_claims):
-        for claim in fetch_claims() or []:
+        for claim in (
+            fetch_claims(inventory_evidence_predicates=mapping.institution_recognition_predicates)
+            or []
+        ):
             claims_by_entity.setdefault(int(_get(claim, "entity_id", 0) or 0), []).append(claim)
     if entities is not None:
         for row in rows:
