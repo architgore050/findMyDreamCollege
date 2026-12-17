@@ -2084,9 +2084,13 @@ reject — never coerce):
   `FieldSpec.period_source` (`fee.period`, `placement.salary_period`); the
   claim records that provenance as `qualifier.period_source`. A money field
   that ends up with no period anywhere is rejected `missing_period` — the old
-  silent `per_year` default on fee fields is gone. Currency behaviour is
-  unchanged: printed in the span, or inherited from the `fee.currency`
-  sibling for the fee family.
+  silent `per_year` default on fee fields is gone. Currency behaviour:
+  printed in the span, or inherited from the `fee.currency` sibling for the
+  fee family. When the table prints its currency only inline with the amounts
+  (`Course Fee Rs. 35000/-`), the `fee.currency` field is derived from the
+  amount's own verbatim span instead of abstaining for lack of a standalone
+  quote: one agreeing code becomes the claim (`method='derived'`,
+  `derived_from: inline_amount`), disagreeing codes are never guessed.
 * **`admitted_exceeds_sanctioned_intake`** — `seats.admitted` > `seats.total`
   rejects the admitted claim (same shape as `placed_exceeds_eligible`).
 * Every existing guard still fires: denominator on rates, placed ≤ eligible,
@@ -3311,6 +3315,7 @@ the claim qualifier as `resolution_scope`:
 |---|---|---|
 | a | exactly one occurrence document-wide | `document` |
 | b | exactly one occurrence inside the claim's row context (table block, else the ±`CONTEXT_WINDOW_CHARS` window) | `row` |
+| b2 | the whole context matches nothing, but exactly one occurrence's window prints a unique best of at least two context parts (a tie cancels) | `row` + `window_tie_break: context_parts` |
 | c | exactly one **page** holds exactly one occurrence | `page` + `scope_page_no` |
 | d | no page qualifies, but exactly one **section** holds exactly one occurrence | `section` + `section_heading` |
 | e | nothing qualifies | `ambiguous_span` → UNKNOWN |
@@ -3321,6 +3326,9 @@ Hard rules that make the ladder safe:
   ONE occurrence of the quote. Two qualifying instances of the same width
   cancel out — two pages or two sections with one occurrence each leave the
   claim UNKNOWN. There are no positional tie-breaks and no "closest to top".
+  The same rule governs the parts rung (b2): at least two distinct context
+  parts must sit in the occurrence's window, and two occurrences with equal
+  part evidence cancel instead of being ordered by position.
 * **Table rows still win.** The row rung (b) runs before page/section, so a
   row-scoped quote resolves at `row` even when a page-level unique match
   exists elsewhere.

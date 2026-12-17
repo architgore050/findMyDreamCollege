@@ -16,7 +16,10 @@ Input is the **latest extraction per snapshot** (`extractions.structure_json`),
 joined with `documents`/`entities` context:
 
 - non-`resolved` field outcomes whose kind is in
-  `policy.gap_outcomes` (`abstained`, `unresolved` by default);
+  `policy.gap_outcomes` (`abstained`, `unresolved`, `ambiguous` by default).
+  `ambiguous` is a rejected claim whose span could not be pinned: the fact is
+  in the document, so the gap can earn a focused re-extraction instead of
+  ending in silence;
 - a field that resolved in *any* window is not a gap;
 - `policy.skip_reason_codes` drops outcomes that are not source gaps. The
   committed registry lists `not_requested` (the document kind cannot carry the

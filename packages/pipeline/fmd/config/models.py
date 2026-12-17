@@ -345,6 +345,7 @@ class WeightsConfig(ConfigModel):
 PREDICATE_UNIT_KINDS = frozenset(
     {
         "money",
+        "currency",
         "count",
         "hours",
         "months",

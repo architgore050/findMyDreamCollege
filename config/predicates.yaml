@@ -326,7 +326,7 @@ predicates:
       The academic year the fee document's figures apply to; document-scoped,
       one year.
   fee.currency:
-    unit_kind: text
+    unit_kind: currency
     description: >-
       The currency the fee document prints its amounts in; document-level, and
       the only source a fee span may inherit its currency from.

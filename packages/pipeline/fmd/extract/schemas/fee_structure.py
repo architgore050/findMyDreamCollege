@@ -17,7 +17,7 @@ class FeeStructure(FamilyDocument):
     FAMILY = "fee_structure"
     SPECS = {
         "academic_year": FieldSpec("fee.academic_year", context=True),
-        "currency": FieldSpec("fee.currency", context=True),
+        "currency": FieldSpec("fee.currency", unit_kind="currency", context=True),
         "fee_period": FieldSpec(
             "fee.period",
             unit_kind="text",

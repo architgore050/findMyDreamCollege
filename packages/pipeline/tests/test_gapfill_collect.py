@@ -162,3 +162,26 @@ def test_excluded_pairs_are_not_collected_and_do_not_consume_the_limit() -> None
         )
         == []
     )
+
+
+def test_an_ambiguous_rejection_is_a_gap_only_when_configured() -> None:
+    outcomes = [
+        {
+            "field": "tuition_amount",
+            "predicate": "fee.tuition",
+            "outcome": "ambiguous",
+            "detail": "quote matches more than one normalised occurrence",
+            "window": 3,
+        }
+    ]
+    row = _row(structure_json={"family": "fee_structure", "outcomes": outcomes})
+
+    assert gaps_from_extraction(row, outcomes=["abstained", "unresolved"]) == []
+
+    gaps = gaps_from_extraction(row, outcomes=["abstained", "unresolved", "ambiguous"])
+    assert [gap.field for gap in gaps] == ["tuition_amount"]
+    assert gaps[0].predicate == "fee.tuition"
+    assert gaps[0].outcome == "ambiguous"
+    assert gaps[0].window == 3
+    assert gaps[0].reason_code is None
+    assert "normalised occurrence" in (gaps[0].reason_text or "")
