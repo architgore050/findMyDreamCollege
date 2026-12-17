@@ -32,7 +32,7 @@
 # unflagged derived vocabulary). A predicate not in `predicates` or `aliases`
 # is reported as unknown, never silently ignored.
 
-version: "2026-12-12.1"
+version: "2026-12-17.1"
 
 predicates:
   # ---------------------------------------------------------------- accreditation
@@ -119,8 +119,11 @@ predicates:
   curriculum.duration_months:
     unit_kind: months
     description: >-
-      The programme's total duration printed in months for THIS programme; a
-      per-programme total, not one semester's or one year's length.
+      The programme's total duration for THIS programme, printed in months or
+      as an exact year/half-year expression that converts exactly (4 years = 48
+      months, three and a half years = 42); a per-programme total, not one
+      semester's or one year's length. An approximate or ranged expression is
+      not a duration value.
   curriculum.semesters:
     unit_kind: count
     description: >-
@@ -140,8 +143,9 @@ predicates:
     unit_kind: months
     scoring: {kind: transform, transform: internship_months}
     description: >-
-      The total printed internship duration in months for THIS programme across
-      its whole curriculum; a programme total, not one semester's.
+      The total printed internship duration for THIS programme across its
+      whole curriculum, in months or as an exact year/half-year expression that
+      converts exactly; a programme total, not one semester's.
 
   # ---------------------------------------------------------------- seats
   # seats.intake vs seats.total is the W2 seat-semantics split: a seat matrix
@@ -207,12 +211,14 @@ predicates:
     unit_kind: months
     label: "Programme duration printed on a seat-matrix row"
     description: >-
-      The programme duration in months printed on the seat-matrix row or its
-      legend for THIS programme; per-row, a programme total. Never derived:
-      semesters or years are not converted to months.
+      The programme duration printed on the seat-matrix row or its legend for
+      THIS programme, in months or as an exact year/half-year expression that
+      converts exactly (4 years = 48 months); per-row, a programme total.
+      Semesters are never converted to months.
     notes: >-
       Consumed by programme materialisation into programmes.duration_months
-      when present. Never derived: semesters are not converted to months.
+      when present. Exact years convert by exact arithmetic; semesters are not
+      converted to months.
   seats.government_quota:
     unit_kind: count
     description: >-
