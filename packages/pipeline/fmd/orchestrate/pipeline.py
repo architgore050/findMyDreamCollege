@@ -698,7 +698,9 @@ def run_pipeline(
     do their work.
     """
     plan.log_dir.mkdir(parents=True, exist_ok=True)
-    raw_dir = plan.log_dir / "raw"
+    # One raw dir per run: a drain repeats the chain in the same log dir, and
+    # each cycle's stage logs must survive (and stay attributable to its run).
+    raw_dir = plan.log_dir / "raw" / plan.run_id
     raw_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = plan.log_dir / MANIFEST_FILENAME
     manifest: dict[str, Any] = {
@@ -983,10 +985,12 @@ def run_pipeline(
 
 
 def _store_quality_stats(plan: RunPlan, events: EventLog) -> None:
-    """Compute + persist the run's logs-manager quality stats (best-effort).
+    """Compute + persist one run's logs-manager quality stats (best-effort).
 
-    Writes ``<run_dir>/logs/quality-stats.json`` + ``incidents/*.json`` and, when
-    a database is reachable, a ``pipeline_run_quality`` row. Runs just before the
+    Writes ``<run_dir>/logs/<run_id>/quality-stats.json`` (never overwritten by
+    a later cycle) and the latest copy ``<run_dir>/logs/quality-stats.json`` +
+    ``incidents/*.json`` and, when a database is reachable, one
+    ``pipeline_run_quality`` row for this ``run_id``. Runs just before the
     ``run.end`` event so every durable store is complete and ``run.end`` stays the
     final record. Never raises: an observability failure must not mask the run
     verdict (invariant: cleanup and metrics are best-effort, the run result is not).
@@ -1009,7 +1013,7 @@ def _store_quality_stats(plan: RunPlan, events: EventLog) -> None:
                 )
                 database = None
         try:
-            report = store_run_stats(plan.log_dir, database=database)
+            report = store_run_stats(plan.log_dir, run_id=plan.run_id, database=database)
             events.emit(
                 "quality.stats",
                 status="ok",

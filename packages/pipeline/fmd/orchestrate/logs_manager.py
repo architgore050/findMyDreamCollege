@@ -26,14 +26,19 @@ queryable later instead of living only in an agent's head:
 
 Durable stores (all read-only here):
 
-* ``<run_dir>/events.ndjson`` — stage counts + ``resource.sample`` (VRAM).
-* ``<run_dir>/raw/NN-<stage>.stdout.log`` — the last JSON line is the stage
-  summary (counts + metadata + outcomes + failures) the child printed.
+* ``<run_dir>/events.ndjson`` — stage counts + ``resource.sample`` (VRAM). One
+  log dir may hold several runs (a drain repeats the chain), so every event is
+  scoped by its ``run_id`` and cycles are never mixed.
+* ``<run_dir>/raw/<run_id>/NN-<stage>.stdout.log`` — the last JSON line is the
+  stage summary (counts + metadata + outcomes + failures) the child printed.
+  A standalone capture (one run per dir) keeps the flat ``raw/`` layout.
 * ``data/compute-metrics/<run_id>.jsonl`` — optional supplementary metrics.
 
-Persist: ``<run_dir>/logs/quality-stats.json`` +
-``<run_dir>/logs/context-failures.jsonl`` + ``incidents/*.json`` (always), and a
-``pipeline_run_quality`` row (migration 0014) when a database is supplied.
+Persist: ``<run_dir>/logs/quality-stats.json`` (the latest report) +
+``<run_dir>/logs/<run_id>/quality-stats.json`` (one report per run, never
+overwritten) + ``<run_dir>/logs/context-failures.jsonl`` + ``incidents/*.json``
+(always), and one ``pipeline_run_quality`` row per ``run_id`` (migration 0014)
+when a database is supplied.
 ``schema_version`` 2 adds the ``context_failures`` block to the stats payload
 (additive JSONB; no migration).
 
@@ -54,7 +59,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from fmd.orchestrate.pipeline_events import read_events
+from fmd.orchestrate.pipeline_events import events_for_run, read_events
 
 logger = logging.getLogger(__name__)
 
@@ -139,37 +144,74 @@ def _read_json_lines(path: Path) -> list[dict[str, Any]]:
     return out
 
 
-def _stage_summaries(run_dir: Path) -> dict[str, dict[str, Any]]:
-    """Map stage id -> its summary (the last JSON line of ``raw/NN-<stage>.stdout.log``).
+def _read_stage_summaries(raw_dir: Path) -> dict[str, dict[str, Any]]:
+    """Stage summaries in one raw dir (last JSON line of each NN-<stage> log)."""
+    summaries: dict[str, dict[str, Any]] = {}
+    if not raw_dir.is_dir():
+        return summaries
+    for path in sorted(raw_dir.iterdir()):
+        if not path.is_file():
+            continue
+        match = _STAGE_LOG.match(path.name)
+        if match is None:
+            continue
+        records = _read_json_lines(path)
+        summary = next(
+            (r for r in reversed(records) if r.get("stage") and "counts" in r),
+            None,
+        )
+        if summary is not None:
+            summaries[match.group("stage")] = summary
+    return summaries
+
+
+def _summary_json(run_dir: Path) -> dict[str, Any] | None:
+    """The run's root ``summary.json`` payload, or None when absent/invalid."""
+    path = run_dir / SUMMARY_FILENAME
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _stage_summaries(
+    run_dir: Path, *, run_id: str | None = None, latest_run_id: str | None = None
+) -> dict[str, dict[str, Any]]:
+    """Map stage id -> its summary for ONE run (never another cycle's).
+
+    The current pipeline layout is ``raw/<run_id>/NN-<stage>.stdout.log``, so a
+    log dir shared by several cycles keeps each run's summaries separate. Flat
+    ``raw/`` is the standalone-capture (and legacy) layout and holds exactly one
+    run's logs: the run in ``summary.json`` when present, else the latest run in
+    ``events.ndjson``. It is read only for that owner; a run whose logs were
+    overwritten gets no summaries (its values stay UNKNOWN), never another
+    run's numbers.
 
     A standalone ``fmd <phase>`` run that was never captured has no ``raw/`` but
     does have a ``summary.json`` — which is exactly that stage's summary. It is
     used as a fallback so quality stats are correct even without capture.
     """
-    raw_dir = run_dir / "raw"
-    summaries: dict[str, dict[str, Any]] = {}
-    if raw_dir.is_dir():
-        for path in sorted(raw_dir.iterdir()):
-            match = _STAGE_LOG.match(path.name)
-            if match is None:
-                continue
-            records = _read_json_lines(path)
-            summary = next(
-                (r for r in reversed(records) if r.get("stage") and "counts" in r),
-                None,
-            )
-            if summary is not None:
-                summaries[match.group("stage")] = summary
-    if not summaries:
-        summary_path = run_dir / SUMMARY_FILENAME
-        if summary_path.is_file():
-            try:
-                payload = json.loads(summary_path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
-                payload = None
-            if isinstance(payload, dict) and payload.get("stage") and "counts" in payload:
-                summaries[str(payload["stage"])] = payload
-    return summaries
+    if run_id is not None:
+        summaries = _read_stage_summaries(run_dir / RAW_DIRNAME / run_id)
+        if summaries:
+            return summaries
+    payload = _summary_json(run_dir)
+    owner = (payload or {}).get("run_id") or latest_run_id
+    if run_id is None or owner is None or owner == run_id:
+        summaries = _read_stage_summaries(run_dir / RAW_DIRNAME)
+        if summaries:
+            return summaries
+    if (
+        payload is not None
+        and payload.get("stage")
+        and "counts" in payload
+        and (run_id is None or payload.get("run_id") in (None, run_id))
+    ):
+        return {str(payload["stage"]): payload}
+    return {}
 
 
 def _vram_peak(events: Iterable[dict[str, Any]]) -> float | None:
@@ -462,6 +504,7 @@ def _aggregate_flags(summaries: dict[str, dict[str, Any]]) -> dict[str, Any]:
                             "stage": stage_name,
                             "snapshot_id": outcome.get("snapshot_id"),
                             "document_id": outcome.get("document_id"),
+                            "url": outcome.get("url"),
                             "extraction_id": outcome.get("extraction_id"),
                             "field": field_name,
                             "predicate": flag.get("predicate"),
@@ -492,6 +535,7 @@ def _aggregate_flags(summaries: dict[str, dict[str, Any]]) -> dict[str, Any]:
                             "stage": stage_name,
                             "snapshot_id": outcome.get("snapshot_id"),
                             "document_id": outcome.get("document_id"),
+                            "url": outcome.get("url"),
                             "extraction_id": outcome.get("extraction_id"),
                             "reason_code": str(reason),
                             "count": int(count),
@@ -559,6 +603,7 @@ def _aggregate_rejections(summaries: dict[str, dict[str, Any]]) -> dict[str, Any
                             "stage": stage_name,
                             "snapshot_id": outcome.get("snapshot_id"),
                             "document_id": outcome.get("document_id"),
+                            "url": outcome.get("url"),
                             "extraction_id": outcome.get("extraction_id"),
                             "field": field_name,
                             "predicate": item.get("predicate"),
@@ -577,6 +622,7 @@ def _aggregate_rejections(summaries: dict[str, dict[str, Any]]) -> dict[str, Any
                         "stage": stage_name,
                         "snapshot_id": outcome.get("snapshot_id"),
                         "document_id": outcome.get("document_id"),
+                        "url": outcome.get("url"),
                         "extraction_id": outcome.get("extraction_id"),
                         "reason": str(reason),
                         "model_output": None,
@@ -1248,6 +1294,13 @@ def _build_incidents(
 ) -> list[dict[str, Any]]:
     """One incident record per negative event, with a log slice + artifact refs."""
     incidents: list[dict[str, Any]] = []
+    # The stage logs of a captured pipeline run live under raw/<run_id>/; a
+    # standalone capture keeps the flat raw/ layout.
+    raw_ref = (
+        f"{RAW_DIRNAME}/{run_id}/"
+        if run_id and (run_dir / RAW_DIRNAME / run_id).is_dir()
+        else f"{RAW_DIRNAME}/"
+    )
 
     def add(
         kind: str,
@@ -1270,7 +1323,7 @@ def _build_incidents(
                 "artifact_refs": {
                     "snapshot_bytes_path": bytes_path,
                     "snapshot_bytes_reason": bytes_reason,
-                    "log_ref": f"raw/{stage}.stdout.log",
+                    "log_ref": raw_ref,
                     **(artifact_refs or {}),
                 },
                 **extra,
@@ -1283,7 +1336,14 @@ def _build_incidents(
             "not_cached",
             stage="acquire",
             reason=str(record.get("reason") or "unknown"),
-            parts=[outcome.get("snapshot_id"), outcome.get("document_id"), record.get("reason")],
+            # The URL identifies the document: two URLs of one document (or one
+            # source) must never collapse into the same incident.
+            parts=[
+                outcome.get("snapshot_id"),
+                outcome.get("document_id"),
+                record.get("reason"),
+                outcome.get("url"),
+            ],
             extra={
                 "snapshot_id": outcome.get("snapshot_id"),
                 "document_id": outcome.get("document_id"),
@@ -1298,7 +1358,7 @@ def _build_incidents(
             "t3",
             stage="extract",
             reason=",".join(str(r) for r in record.get("reasons") or []),
-            parts=[outcome.get("snapshot_id"), outcome.get("document_id")],
+            parts=[outcome.get("snapshot_id"), outcome.get("document_id"), outcome.get("url")],
             extra={
                 "snapshot_id": outcome.get("snapshot_id"),
                 "document_id": outcome.get("document_id"),
@@ -1327,6 +1387,7 @@ def _build_incidents(
                 record.get("field"),
                 record.get("reason_code"),
                 record.get("window"),
+                record.get("url"),
             ],
             extra={
                 "snapshot_id": record.get("snapshot_id"),
@@ -1359,6 +1420,7 @@ def _build_incidents(
                 record.get("document_id"),
                 record.get("field"),
                 record.get("reason"),
+                record.get("url"),
             ],
             extra={
                 "snapshot_id": record.get("snapshot_id"),
@@ -1389,10 +1451,14 @@ def _build_incidents(
                 "adapter_failure" if summary_stage == "crawl" else "failed_doc",
                 stage=summary_stage,
                 reason=str(failure.get("reason") or "child_nonzero"),
+                # URL + reason are part of the identity: the same source and
+                # document can fail on several URLs (and for several reasons).
                 parts=[
                     failure.get("snapshot_id"),
                     failure.get("document_id"),
                     failure.get("source_id"),
+                    failure.get("url"),
+                    failure.get("reason"),
                 ],
                 extra={"failure": failure},
             )
@@ -1425,6 +1491,7 @@ def _read_events_or_synthesise(root: Path) -> list[dict[str, Any]]:
 def compute_run_stats(
     run_dir: str | Path,
     *,
+    run_id: str | None = None,
     document_context: Mapping[int, Mapping[str, Any]]
     | Callable[..., Mapping[str, Any]]
     | None = None,
@@ -1432,8 +1499,13 @@ def compute_run_stats(
 ) -> dict[str, Any]:
     """Compute the complete per-run quality-stats report from durable stores.
 
-    Pure and offline: reads ``events.ndjson``, ``raw/*.stdout.log`` and (when
-    present) compute-metrics. A value never recorded is ``None`` (UNKNOWN).
+    Pure and offline: reads ``events.ndjson``, ``raw/<run_id>/*.stdout.log`` and
+    (when present) compute-metrics. A value never recorded is ``None`` (UNKNOWN).
+
+    ``run_id`` selects the run to report on. It defaults to the latest run in
+    the dir (the last ``run.start``; a rewritten ``summary.json`` wins), so a
+    drain's final cycle is reported as itself and never relabels earlier
+    events with cycle 1's id.
 
     ``document_context`` optionally supplies each document's INPUT context
     (``content_type``, ``text``/``context_tokens``, ``pages``): a mapping keyed
@@ -1445,23 +1517,31 @@ def compute_run_stats(
     if not root.is_dir():
         raise LogsManagerError(f"no run directory at {root}")
     events = _read_events_or_synthesise(root)
-    summaries = _stage_summaries(root)
-    run_start = next((e for e in events if e.get("event") == "run.start"), {})
-    run_id = run_start.get("run_id") or (events[0].get("run_id") if events else None)
+    run_starts = [event for event in events if event.get("event") == "run.start"]
+    latest_run_id = run_starts[-1].get("run_id") if run_starts else None
+    if latest_run_id is None and events:
+        latest_run_id = events[-1].get("run_id")
+    summary_payload = _summary_json(root)
+    if summary_payload is not None and summary_payload.get("run_id"):
+        # summary.json is rewritten by the latest capture: it is the newest run.
+        latest_run_id = str(summary_payload["run_id"])
+    selected_run_id = run_id or latest_run_id or None
+    scoped_events = events_for_run(events, selected_run_id)
+    summaries = _stage_summaries(root, run_id=selected_run_id, latest_run_id=latest_run_id)
 
     not_cached = _aggregate_not_cached(summaries)
     t3 = _aggregate_t3(summaries)
     unknown = _aggregate_unknown(summaries)
     flags = _aggregate_flags(summaries)
     rejections = _aggregate_rejections(summaries)
-    failures = _aggregate_failures(summaries, events)
+    failures = _aggregate_failures(summaries, scoped_events)
     pages = _aggregate_pages(summaries)
     tiers = _aggregate_tiers(summaries)
-    vram_peak = _vram_peak(events)
-    rss_peak, rss_peak_by_stage = _rss_peak(events)
+    vram_peak = _vram_peak(scoped_events)
+    rss_peak, rss_peak_by_stage = _rss_peak(scoped_events)
     crawl_insights = _crawl_insights(summaries)
     incidents = _build_incidents(
-        run_id, root, summaries, not_cached, t3, unknown, failures, flags, rejections
+        selected_run_id, root, summaries, not_cached, t3, unknown, failures, flags, rejections
     )
     context_failures = _aggregate_context_failures(
         _per_document_records(
@@ -1482,7 +1562,7 @@ def compute_run_stats(
 
     return {
         "schema_version": SCHEMA_VERSION,
-        "run_id": run_id,
+        "run_id": selected_run_id,
         "not_cached": not_cached,
         "t3": t3,
         "unknown": unknown,
@@ -1500,8 +1580,10 @@ def compute_run_stats(
         "findings": findings,
         "source": {
             "run_dir": str(root),
+            "run_id": selected_run_id,
             "stage_summaries": sorted(summaries),
-            "event_count": len(events),
+            "event_count": len(scoped_events),
+            "events_total": len(events),
         },
     }
 
@@ -1712,7 +1794,7 @@ def capture_standalone_run(
         if not (root / "events.ndjson").is_file():
             _write_events(root, events_from_summary(summary, run_dir=root))
 
-        return store_run_stats(root, database=database)
+        return store_run_stats(root, run_id=summary.get("run_id"), database=database)
     except Exception as exc:  # never mask the run verdict
         logger.warning("could not write run artifacts under %s: %s", root, exc)
         return {}
@@ -1756,15 +1838,20 @@ def store_run_stats(
     stats: dict[str, Any] | None = None,
     *,
     database: Any = None,
+    run_id: str | None = None,
 ) -> dict[str, Any]:
     """Persist quality stats + incident artifacts; mirror to DB when supplied.
 
-    Writes ``<run_dir>/logs/quality-stats.json``, the per-document
-    ``<run_dir>/logs/context-failures.jsonl`` and one
-    ``<run_dir>/incidents/<incident_id>.json`` per incident (always), then upserts
-    a ``pipeline_run_quality`` row when ``database`` is given. With a database the
-    per-document INPUT context (content type, extraction text for token counting)
-    is looked up on demand. Returns the stats.
+    Writes the latest report to ``<run_dir>/logs/quality-stats.json`` and the
+    per-run, never-overwritten ``<run_dir>/logs/<run_id>/quality-stats.json``
+    (plus ``context-failures.jsonl`` in both places) and one
+    ``<run_dir>/incidents/<incident_id>.json`` per incident (always), then
+    upserts the ``pipeline_run_quality`` row for that ``run_id`` when
+    ``database`` is given (one row per run, so every cycle of a drain keeps its
+    own). ``run_id`` selects the run to compute; it defaults to the latest one
+    in the run dir. With a database the per-document INPUT context (content
+    type, extraction text for token counting) is looked up on demand. Returns
+    the stats.
     """
     root = Path(run_dir)
     if stats is not None:
@@ -1772,29 +1859,33 @@ def store_run_stats(
     else:
         report = compute_run_stats(
             root,
+            run_id=run_id,
             document_context=_db_document_context(database),
             token_counter=_served_gguf_token_counter(),
         )
 
-    _atomic_write_json(root / LOGS_DIRNAME / QUALITY_STATS_FILENAME, report)
-
     context_documents = (report.get("context_failures") or {}).get("documents") or []
-    _atomic_write_text(
-        root / LOGS_DIRNAME / CONTEXT_FAILURES_FILENAME,
-        "".join(
-            json.dumps(record, sort_keys=True, default=str) + "\n" for record in context_documents
-        ),
+    context_body = "".join(
+        json.dumps(record, sort_keys=True, default=str) + "\n" for record in context_documents
     )
+    _atomic_write_json(root / LOGS_DIRNAME / QUALITY_STATS_FILENAME, report)
+    _atomic_write_text(root / LOGS_DIRNAME / CONTEXT_FAILURES_FILENAME, context_body)
+
+    report_run_id = str(report.get("run_id") or "")
+    if report_run_id:
+        per_run = root / LOGS_DIRNAME / report_run_id
+        _atomic_write_json(per_run / QUALITY_STATS_FILENAME, report)
+        _atomic_write_text(per_run / CONTEXT_FAILURES_FILENAME, context_body)
 
     incidents_dir = root / INCIDENTS_DIRNAME
     for incident in report.get("incidents") or []:
         _atomic_write_json(incidents_dir / f"{incident['incident_id']}.json", incident)
 
-    if database is not None and report.get("run_id"):
+    if database is not None and report_run_id:
         from fmd.db.repositories import PipelineRunQualityRepo
 
         PipelineRunQualityRepo(database).record(
-            run_id=str(report.get("run_id")),
+            run_id=report_run_id,
             schema_version=int(report.get("schema_version") or SCHEMA_VERSION),
             stats=report,
             insights=report.get("crawl_insights") or [],
@@ -1803,9 +1894,14 @@ def store_run_stats(
     return report
 
 
-def load_run_stats(run_dir: str | Path) -> dict[str, Any] | None:
-    """Read previously stored quality stats, or ``None`` when never stored."""
-    path = Path(run_dir) / LOGS_DIRNAME / QUALITY_STATS_FILENAME
+def load_run_stats(run_dir: str | Path, run_id: str | None = None) -> dict[str, Any] | None:
+    """Read stored quality stats, or ``None`` when never stored.
+
+    ``run_id`` reads that run's own report (``logs/<run_id>/quality-stats.json``);
+    without it the latest report at ``logs/quality-stats.json`` is returned.
+    """
+    logs = Path(run_dir) / LOGS_DIRNAME
+    path = logs / run_id / QUALITY_STATS_FILENAME if run_id else logs / QUALITY_STATS_FILENAME
     if not path.is_file():
         return None
     try:

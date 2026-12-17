@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -96,10 +96,28 @@ def read_events(path: str | Path) -> list[dict[str, Any]]:
     return list(iter_events(path))
 
 
+def events_for_run(events: Iterable[dict[str, Any]], run_id: str | None) -> list[dict[str, Any]]:
+    """Events belonging to one run; an unscoped stream is returned unchanged.
+
+    Every event written by ``EventLog`` carries its ``run_id``, so a log dir
+    shared by several cycles is split exactly. A legacy record without a run id
+    (it predates the field) is kept only when no other run is recorded: it can
+    then only be this run's, and is never attributed to one of several cycles.
+    """
+    materialised = list(events)
+    if run_id is None:
+        return materialised
+    recorded = {event.get("run_id") for event in materialised if event.get("run_id") is not None}
+    if recorded <= {run_id}:
+        return [event for event in materialised if event.get("run_id") in (None, run_id)]
+    return [event for event in materialised if event.get("run_id") == run_id]
+
+
 __all__ = [
     "EVENTS_FILENAME",
     "EventLog",
     "EventLogError",
+    "events_for_run",
     "iter_events",
     "read_events",
 ]
