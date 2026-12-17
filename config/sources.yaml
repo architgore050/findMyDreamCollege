@@ -1014,7 +1014,12 @@ sources:
       # pending ones when the queued set runs low. The adapter applies the same
       # bound to one fetch() call, so the queue advances in bounded batches
       # instead of handing the adapter the whole backlog and never marking it.
-      domains_per_cycle: 20
+      # 4 is pages_per_cycle // max_pages_per_domain (200 // 50): the shared
+      # page budget of one cycle must be able to serve every admitted domain's
+      # full per-domain cap, or each domain gets a fraction and none ever
+      # finishes. The loader rejects an oversized batch; raising this means
+      # raising pages_per_cycle first.
+      domains_per_cycle: 4
       # Recrawl policy (migration 0016): a planned domain is due again after
       # this many days, or immediately when caps_version changes (the caps
       # above are the fingerprint's content). Domains crawled once under the

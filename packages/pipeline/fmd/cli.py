@@ -3511,29 +3511,44 @@ def _cmd_pipeline_run(args: argparse.Namespace, cli_argv: list[str] | None) -> i
             # A cap stop is not a stage failure: the exit code stays the last
             # cycle's (0 when it succeeded). But a cap that left work behind is
             # reported on stderr and in the run manifest, never silently.
+            stop: dict[str, Any] | None = None
             if (
                 result.exit_code == 0
                 and max_cycles is not None
                 and cycle >= max_cycles
                 and pending.any
             ):
-                queue = _format_pending(pending)
+                stop = {
+                    "stopped": "max_cycles",
+                    "max_cycles": max_cycles,
+                    "cycle": cycle,
+                    "pending": pending.as_dict(),
+                }
                 print(
                     f"pipeline: stopped at max cycles ({max_cycles}) with pending work: "
-                    f"{queue}; the run did not drain",
+                    f"{_format_pending(pending)}; the run did not drain",
                     file=sys.stderr,
                     flush=True,
                 )
+            elif result.exit_code == 0 and pending.frontier_budget_blocked:
+                # Not a failure and not drained: every due frontier row sits on
+                # a domain that spent its daily page budget, so another cycle
+                # could only budget-skip until midnight. Record the reason
+                # instead of spinning.
+                stop = {
+                    "stopped": "frontier_budget_blocked",
+                    "cycle": cycle,
+                    "pending": pending.as_dict(),
+                }
+                print(
+                    "pipeline: crawl frontier is budget-blocked (per-domain daily "
+                    "page budget spent); stopping until the budget resets",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            if stop is not None:
                 try:
-                    record_drain_stop(
-                        result.log_dir,
-                        {
-                            "stopped": "max_cycles",
-                            "max_cycles": max_cycles,
-                            "cycle": cycle,
-                            "pending": pending.as_dict(),
-                        },
-                    )
+                    record_drain_stop(result.log_dir, stop)
                 except (OSError, ValueError) as exc:  # reported, never hidden
                     print(
                         f"pipeline: could not record the drain stop in "

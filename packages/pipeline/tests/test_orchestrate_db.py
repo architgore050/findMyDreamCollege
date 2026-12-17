@@ -540,3 +540,38 @@ def test_pending_work_probe_watches_crawl_and_domain_queues(fresh_database) -> N
         )
     )
     assert probe_pending_work(database) == PendingWork(extractable=True)
+
+
+def test_pending_work_probe_is_budget_aware(fresh_database, monkeypatch) -> None:
+    """A frontier blocked only by the daily page budget is a stop, not work.
+
+    drained13i: nabh.co had 200 done rows today (the per-domain daily cap) and
+    672 queued rows; the probe kept reporting a pending frontier and the drain
+    re-ran cycles that could only budget-skip until midnight. The rows are not
+    failed for it - the budget resets - but the probe reports the distinct
+    reason so the loop stops.
+    """
+    from fmd.db.repositories import CrawlFrontierRepo, FrontierUpsert
+    from fmd.orchestrate.pipeline import PendingWork, probe_pending_work
+
+    monkeypatch.setenv("FMD_MAX_PAGES_PER_DOMAIN_PER_DAY", "2")
+    now = datetime.now(UTC)
+    domain = f"budget-{uuid.uuid4().hex[:8]}.ac.in"
+    frontier = CrawlFrontierRepo(fresh_database)
+    for index in range(2):
+        url = f"https://{domain}/done-{index}.html"
+        frontier.enqueue(FrontierUpsert(url=url, domain=domain, next_allowed_at=now))
+        frontier.set_state(url, "done")
+    queued = f"https://{domain}/next.pdf"
+    frontier.enqueue(FrontierUpsert(url=queued, domain=domain, next_allowed_at=now))
+
+    # Two done pages today == the whole daily budget: a cycle could only skip.
+    pending = probe_pending_work(fresh_database)
+    assert pending == PendingWork(frontier_budget_blocked=True)
+    assert pending.any is False
+
+    # Nothing was failed or parked: the same queued row is work again as soon
+    # as the budget allows it.
+    assert frontier.get(queued).state == "queued"
+    monkeypatch.setenv("FMD_MAX_PAGES_PER_DOMAIN_PER_DAY", "3")
+    assert probe_pending_work(fresh_database) == PendingWork(frontier=True)
