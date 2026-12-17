@@ -125,6 +125,9 @@ class PredicateRuleView:
     #: Regexes of which at least one must appear in the quote or its row /
     #: column label: the field's own scope wording.
     scope_terms: tuple[str, ...] = ()
+    #: Declared neighbouring predicates a value of this field is easily
+    #: confused with. Sorted; only predicates the registry knows.
+    overlaps: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -138,6 +141,7 @@ class PredicateRuleView:
             "aggregate": self.aggregate,
             "reject_patterns": list(self.reject_patterns),
             "scope_terms": list(self.scope_terms),
+            "overlaps_with": list(self.overlaps),
             "scoring": None
             if self.kind is None
             else {
@@ -214,6 +218,7 @@ class PredicateRegistry:
                 )
             reject_patterns = tuple(str(p) for p in (spec.get("reject_patterns") or ()) if p)
             scope_terms = tuple(str(p) for p in (spec.get("scope_terms") or ()) if p)
+            overlaps = tuple(sorted({str(p) for p in (spec.get("overlaps_with") or ()) if p}))
             for kind, patterns in (
                 ("reject_pattern", reject_patterns),
                 ("scope_term", scope_terms),
@@ -240,11 +245,18 @@ class PredicateRegistry:
                 aggregate=bool(spec.get("aggregate", False)),
                 reject_patterns=reject_patterns,
                 scope_terms=scope_terms,
+                overlaps=overlaps,
             )
         aliases_raw = raw.get("aliases") or {}
         if not isinstance(aliases_raw, Mapping):
             raise PredicateRegistryError("predicate registry `aliases` must be a mapping")
         aliases = {str(k): str(v) for k, v in aliases_raw.items()}
+        for predicate, rule in rules.items():
+            for other in rule.overlaps:
+                if other not in rules and aliases.get(other) not in rules:
+                    raise PredicateRegistryError(
+                        f"predicate {predicate!r} overlaps unknown predicate {other!r}"
+                    )
         return cls(rules, aliases, str(raw.get("version", "unversioned")))
 
     # ------------------------------------------------------------------ lookup
@@ -279,6 +291,7 @@ class PredicateRegistry:
             aggregate=rule.aggregate,
             reject_patterns=rule.reject_patterns,
             scope_terms=rule.scope_terms,
+            overlaps=rule.overlaps,
         )
 
     def rules_for(self, component: str) -> tuple[PredicateRuleView, ...]:

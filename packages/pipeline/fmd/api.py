@@ -1197,6 +1197,7 @@ def _exam_status(
     ttl_days: int,
     precision: str | None = None,
     month_value: str | None = None,
+    printed_value: Any | None = None,
 ) -> tuple[str, bool, str]:
     """The /api/exams verdict for one stored window.
 
@@ -1205,7 +1206,9 @@ def _exam_status(
     itself): stale beyond TTL ⇒ unverified, a month-precision window is
     unverified inside the printed month rather than given a fabricated day,
     and a day-precision close never shifts the printed day (date-only closes
-    stay open through the whole IST day; printed times are IST).
+    stay open through the whole IST day; printed times are IST). The stored
+    column is only a projection, so ``printed_value`` (the claim's own value)
+    is preferred for the day boundary when it is available.
     """
 
     from fmd.filters.impl import _close_instant, _month_bounds
@@ -1251,7 +1254,7 @@ def _exam_status(
             f"registration closes sometime in {month_value or start.date().isoformat()[:7]}, "
             "after now (month precision)",
         )
-    close_at = _close_instant(closes)
+    close_at = _close_instant(printed_value if printed_value is not None else closes)
     if close_at is None:
         return "unverified", False, "closing date unparseable"
     if now < close_at:
@@ -1370,9 +1373,14 @@ def exam_windows(request: ProfileRequest) -> dict[str, Any]:
 
     items: list[dict[str, Any]] = []
     deadlines: list[dict[str, Any]] = []
+    from fmd.filters.impl import _close_instant
+
     for exam in registry.exams.exams:
         rows = windows_by_exam.get(exam.id, [])
         cycles: list[dict[str, Any]] = []
+        #: The act-before instant per cycle, from the claim value when present:
+        #: a date-only close stays open through its printed IST day.
+        cycle_instants: list[datetime | None] = []
         for row in sorted(rows, key=lambda item: item.cycle_year):
             precision, date_text, claim_value = _window_claim_for(claims_by_id, row)
             status, stale, reason = _exam_status(
@@ -1382,6 +1390,12 @@ def exam_windows(request: ProfileRequest) -> dict[str, Any]:
                 ttl_days=ttl,
                 precision=precision,
                 month_value=claim_value if precision == "month" else None,
+                printed_value=claim_value,
+            )
+            cycle_instants.append(
+                _close_instant(claim_value)
+                if claim_value is not None
+                else _close_instant(row.registration_closes)
             )
             cycles.append(
                 {
@@ -1429,6 +1443,7 @@ def exam_windows(request: ProfileRequest) -> dict[str, Any]:
             ttl_days=ttl,
             precision=precision,
             month_value=month_value,
+            printed_value=claim_value if deciding is not None else None,
         )
         requires_travel = bool(exam.requires_travel and not exam.remote_options)
         blocked = requires_travel and forbids_travel
@@ -1463,14 +1478,14 @@ def exam_windows(request: ProfileRequest) -> dict[str, Any]:
         # Next actionable deadlines: every cycle that can still be acted on
         # (open, or unverified-but-future — the action there is verification).
         if not blocked:
-            for cycle in cycles:
+            for cycle, cycle_close_at in zip(cycles, cycle_instants, strict=True):
                 cycle_closes = (
                     _parse_exam_datetime(cycle["registration_closes"])
                     if cycle["registration_closes"]
                     else None
                 )
                 sort_at = _deadline_sort_instant(
-                    cycle_closes, cycle["precision"], cycle["month_value"]
+                    cycle_close_at, cycle["precision"], cycle["month_value"]
                 )
                 if sort_at is None or sort_at <= now or cycle["status"] == "closed":
                     continue

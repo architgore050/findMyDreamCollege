@@ -425,6 +425,13 @@ class PredicateRule(ConfigModel):
     #: eligible count). A count the source never calls eligible is not an
     #: eligible count, whatever the model says.
     scope_terms: list[str] = Field(default_factory=list)
+    #: Predicates that describe a neighbouring fact of the same document and
+    #: are therefore easy to confuse with this one (an exam's name vs its
+    #: scope/state/cycle). The verifier uses the group to tell "the quote is
+    #: another field's fact" apart from "the quote is no fact at all": a repair
+    #: may only move a value into a declared overlap, and only when that
+    #: sibling's schema accepts the value and the quote still resolves.
+    overlaps_with: list[str] = Field(default_factory=list)
 
     @field_validator("unit_kind")
     @classmethod

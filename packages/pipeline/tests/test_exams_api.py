@@ -8,7 +8,7 @@ are pinned without Postgres.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -275,6 +275,29 @@ def test_travel_blocked_exam_is_closed_for_a_no_travel_profile(fake_db) -> None:
     assert "travel" in mht["reason"]
     # A travel-blocked exam is not an actionable deadline.
     assert {d["exam_id"] for d in body["next_deadlines"]}.isdisjoint({"mht_cet_pcb"})
+
+
+def test_date_only_close_stays_open_through_the_printed_day() -> None:
+    """A stored date-only close is a projection: the claim fixes the boundary."""
+    from fmd.api import _exam_status
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    observed = datetime(2027, 3, 1, tzinfo=ist)
+    midnight = datetime(2027, 3, 12, tzinfo=ist)
+
+    def status(now: datetime) -> str:
+        return _exam_status(
+            now=now,
+            closes=midnight,
+            observed_at=observed,
+            ttl_days=30,
+            precision="day",
+            printed_value="2027-03-12",
+        )[0]
+
+    assert status(datetime(2027, 3, 12, 10, 0, tzinfo=ist)) == "open"
+    assert status(datetime(2027, 3, 12, 23, 59, tzinfo=ist)) == "open"
+    assert status(datetime(2027, 3, 13, 0, 0, tzinfo=ist)) == "closed"
 
 
 def test_exams_without_a_database_serve_an_honest_empty_state(monkeypatch) -> None:

@@ -2987,6 +2987,7 @@ def _scope_tally(drafts: Any) -> dict[str, int]:
 
 def _cmd_programmes_materialise(args: argparse.Namespace) -> int:
     from fmd.db.repositories import EntitiesRepo, ProgrammesRepo
+    from fmd.ingest.exam_windows import materialise_exam_windows_from_database
     from fmd.ingest.materialise import materialise_from_database
     from fmd.orchestrate.gpu_phases import ServerControlError
     from fmd.orchestrate.ledger import RunSummary, utcnow
@@ -3009,6 +3010,7 @@ def _cmd_programmes_materialise(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
             force=args.force,
         )
+        exam_windows = materialise_exam_windows_from_database(database, dry_run=args.dry_run)
         institution_names = {}
         entities = EntitiesRepo(database)
         for entry in result.entries:
@@ -3041,14 +3043,19 @@ def _cmd_programmes_materialise(args: argparse.Namespace) -> int:
     summary.bump("unchanged", result.unchanged)
     summary.bump("rejected", len(result.rejected))
     summary.bump("aggregates_refused", len(result.aggregates_refused))
+    summary.bump("exam_window_claims", exam_windows.claims)
+    summary.bump("exam_windows", len(exam_windows.entries))
+    summary.bump("exam_windows_written", exam_windows.written)
     summary.metadata["table"] = counts
     summary.metadata["scope"] = scope_counts
+    summary.metadata["exam_windows_skipped"] = list(exam_windows.skipped)[:50]
 
     if args.json:
         payload = result.as_dict()
         payload["institution_names"] = {str(key): value for key, value in institution_names.items()}
         payload["table"] = counts
         payload["scope"] = scope_counts
+        payload["exam_windows"] = exam_windows.as_dict()
         if args.dry_run:
             payload["would_scope"] = _scope_tally(result.drafts)
         print(json.dumps(payload, indent=2, default=str))
@@ -3061,6 +3068,14 @@ def _cmd_programmes_materialise(args: argparse.Namespace) -> int:
         f"unchanged={result.unchanged}) refused_aggregates={len(result.aggregates_refused)} "
         f"classifier={'off' if skip_classifier else 'on'}"
     )
+    print(
+        f"fmd exams materialise: claims={exam_windows.claims} windows={len(exam_windows.entries)} "
+        f"{verb}={exam_windows.written} (create={exam_windows.created} "
+        f"update={exam_windows.updated} unchanged={exam_windows.unchanged}) "
+        f"skipped={len(exam_windows.skipped)}"
+    )
+    for skipped in exam_windows.skipped:
+        print("  [exam skipped] " + json.dumps(skipped, default=str))
     if args.dry_run:
         tally = _scope_tally(result.drafts)
         print(

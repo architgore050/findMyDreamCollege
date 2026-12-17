@@ -14,7 +14,8 @@ Everything is registry-driven:
 Only :mod:`fmd.ingest.inventory` (pure parsing),
 :mod:`fmd.ingest.recognition` (pure recognition-claim reconciliation),
 :mod:`fmd.ingest.colleges` (affiliated-college lists),
-:mod:`fmd.ingest.naac_directory` (accreditation-status workbook rows) and
+:mod:`fmd.ingest.naac_directory` (accreditation-status workbook rows),
+:mod:`fmd.ingest.exam_windows` (verified exam claims -> exam window rows) and
 :mod:`fmd.ingest.targeting` (pure priority scoring) live here. Database writes
 are orchestrated by :mod:`fmd.orchestrate.ingest`.
 """

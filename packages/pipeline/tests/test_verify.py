@@ -933,6 +933,117 @@ def test_repair_that_fails_rejects_the_claim_with_a_reason() -> None:
     assert run.repairs == 1
 
 
+class CorrectedRouter:
+    """Scripted repair that also returns a corrected quote, recording calls."""
+
+    def __init__(
+        self, verdict: str, corrected: str | None = None, repair_verdict: str | None = None
+    ) -> None:
+        self.verdict = verdict
+        self.corrected = corrected
+        self.repair_verdict = repair_verdict
+        self.calls: list[str] = []
+
+    def call(self, purpose, schema, system, user, input_ref):
+        self.calls.append(user)
+        keys = KEY_RE.findall(user)
+        repair = "PREVIOUS VERDICT" in user
+        chosen = (self.repair_verdict or self.verdict) if repair else self.verdict
+        return VerdictBundle.model_validate(
+            {
+                "judgements": [
+                    {
+                        "key": key,
+                        "verdict": chosen,
+                        "reason": "scripted",
+                        "corrected_quote": self.corrected if repair else None,
+                    }
+                    for key in keys
+                ]
+            }
+        )
+
+
+def _exam_claim(predicate: str, value: Any, text: str, quote: str | None = None) -> ClaimView:
+    evidence = quote or text
+    start = text.index(evidence)
+    return ClaimView(
+        key="k1",
+        predicate=predicate,
+        quote=evidence,
+        char_start=start,
+        char_end=start + len(evidence),
+        claim_id=1,
+        value=value,
+    )
+
+
+def test_overlap_repair_is_not_a_blind_wrong_field_rejection(registry) -> None:
+    """The repair's wrong_field is validated against the declared overlap."""
+    text = "MHT CET (PCB) 2027 - State CET Cell, Maharashtra"
+    claim = _exam_claim("exam.scope", "Maharashtra", text, "State CET Cell, Maharashtra")
+    router = CorrectedRouter("wrong_field")
+
+    run = Verifier(router, policy=_policy(), predicates=registry.predicates).verify_claims(
+        [claim], text=text
+    )
+
+    decision = run.decisions[0]
+    assert decision.status == "rejected"
+    assert decision.reason == "verifier_wrong_field_after_repair:belongs_to_overlap"
+    assert decision.reason != "verifier_wrong_field_after_repair"
+    assert decision.belongs_to is None  # several text siblings accept it: no single move
+    # The repair question names the neighbours instead of re-asking the broad field.
+    assert "exam.state" in router.calls[1] and "exam.name" in router.calls[1]
+
+
+def test_overlap_repair_names_the_field_when_one_schema_accepts_the_value(registry) -> None:
+    text = "RUHS CUET-2026"
+    claim = _exam_claim("exam.cycle_year", "RUHS CUET-2026", text)
+    router = CorrectedRouter("wrong_field")
+
+    run = Verifier(router, policy=_policy(), predicates=registry.predicates).verify_claims(
+        [claim], text=text
+    )
+
+    decision = run.decisions[0]
+    assert decision.belongs_to == "exam.name"
+    assert decision.reason == "verifier_wrong_field_after_repair:belongs_to:exam.name"
+
+
+def test_repair_without_a_declared_overlap_keeps_the_plain_reason(registry) -> None:
+    claim = _exam_claim("seats.intake", 20, "Intake 20")
+    router = CorrectedRouter("wrong_field")
+
+    run = Verifier(router, policy=_policy(), predicates=registry.predicates).verify_claims(
+        [claim], text="Intake 20"
+    )
+
+    assert run.decisions[0].reason == "verifier_wrong_field_after_repair"
+    assert run.decisions[0].belongs_to is None
+
+
+def test_corrected_quote_is_recorded_only_when_it_resolves_in_the_window(registry) -> None:
+    text = "MHT CET (PCB) 2027 - State CET Cell, Maharashtra"
+    claim = _exam_claim("exam.scope", "Maharashtra", text, "State CET Cell, Maharashtra")
+
+    paraphrased = CorrectedRouter(
+        "wrong_field", corrected="the State CET Cell of Maharashtra", repair_verdict="supported"
+    )
+    run = Verifier(paraphrased, policy=_policy(), predicates=registry.predicates).verify_claims(
+        [claim], text=text
+    )
+    assert run.decisions[0].corrected_quote is None  # never a fabricated span
+
+    verbatim = CorrectedRouter(
+        "wrong_field", corrected="State CET Cell, Maharashtra", repair_verdict="supported"
+    )
+    run = Verifier(verbatim, policy=_policy(), predicates=registry.predicates).verify_claims(
+        [claim], text=text
+    )
+    assert run.decisions[0].corrected_quote == "State CET Cell, Maharashtra"
+
+
 # --------------------------------------------------------------------------- row context (scripted)
 
 

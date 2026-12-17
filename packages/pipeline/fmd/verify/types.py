@@ -145,6 +145,9 @@ class VerificationDecision:
     #: ("four years" for a months field). Recorded for review on the
     #: verification notes; the claim itself is never mutated.
     derived_from: str | None = None
+    #: The overlapping predicate the repair said the value belongs to, when
+    #: that move was validated (schema accepts the value, quote resolves).
+    belongs_to: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -160,6 +163,7 @@ class VerificationDecision:
             "expected_type": self.expected_type,
             "row_context": self.row_context,
             "derived_from": self.derived_from,
+            "belongs_to": self.belongs_to,
         }
 
 

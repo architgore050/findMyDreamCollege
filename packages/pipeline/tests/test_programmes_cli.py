@@ -20,11 +20,15 @@ from fmd.cli import main
 from fmd.db import (
     ClaimCreate,
     ClaimsRepo,
+    CountriesRepo,
+    CountrySeed,
     Database,
     DocumentsRepo,
     DocumentUpsert,
     EntitiesRepo,
     EntityCreate,
+    ExamSeed,
+    ExamsRepo,
     ExtractionCreate,
     ExtractionsRepo,
     SnapshotCreate,
@@ -94,6 +98,46 @@ def _seed_claim(database, entity_id: int, predicate: str, value, *, unit=None, q
         claim.id, ClaimVerification(status="supported", verified_by="cli-test")
     )
     return claim
+
+
+def _seed_claims_together(database, entity_id: int, rows: list[tuple[str, object, str]]):
+    """Several supported claims from ONE extraction (one exam notification)."""
+    suffix = uuid.uuid4().hex[:8]
+    document = DocumentsRepo(database).upsert(
+        DocumentUpsert(
+            url=f"https://example.ac.in/exam-{suffix}.pdf",
+            domain="example.ac.in",
+            kind="exam_notification",
+            role="evidence",
+        )
+    )
+    text = f"exam notification {suffix}"
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    snapshot = SnapshotsRepo(database).create(
+        SnapshotCreate(document_id=document.id, sha256=digest, bytes_path=f"o/{digest}")
+    )
+    extraction = ExtractionsRepo(database).create(
+        ExtractionCreate(snapshot_id=snapshot.id, tool="test", text=text, page_range="1")
+    )
+    claims = []
+    for predicate, value, printed in rows:
+        claim = ClaimsRepo(database).create(
+            ClaimCreate(
+                extraction_id=extraction.id,
+                entity_id=entity_id,
+                predicate=predicate,
+                value=value,
+                quote=printed,
+                char_start=0,
+                char_end=len(text),
+                confidence=0.9,
+            )
+        )
+        ClaimsRepo(database).record_verification(
+            claim.id, ClaimVerification(status="supported", verified_by="cli-test")
+        )
+        claims.append(claim)
+    return claims
 
 
 @pytest.fixture
@@ -182,6 +226,71 @@ def test_materialise_prints_the_pipeline_counts_line(seeded, capsys) -> None:
     assert main([*base, "programmes", "materialise", "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["unchanged"] == 1
+
+
+def test_materialise_projects_exam_windows_from_supported_claims(cli_database, capsys) -> None:
+    """The materialisation stage fills exam_windows from verified exam claims."""
+    from datetime import UTC
+
+    CountriesRepo(cli_database).upsert(
+        CountrySeed(
+            code="IN",
+            name="India",
+            enabled=True,
+            currency="INR",
+            tier="v1",
+            languages=["en"],
+        )
+    )
+    ExamsRepo(cli_database).upsert(
+        ExamSeed(
+            id="mht_cet_pcb",
+            name="MHT CET (PCB)",
+            country="IN",
+            scope="state",
+            provider="State CET Cell, Maharashtra",
+        )
+    )
+    entity = EntitiesRepo(cli_database).create(
+        EntityCreate(
+            kind="institution",
+            canonical_name="Stanley College of Engineering",
+            country="IN",
+            state="Telangana",
+        )
+    )
+    claims = _seed_claims_together(
+        cli_database,
+        entity.id,
+        [
+            ("exam.name", "MHT CET (PCB) 2027", "MHT CET (PCB) 2027"),
+            ("exam.cycle_year", "MHT CET (PCB) 2027", "MHT CET (PCB) 2027"),
+            ("exam.registration_opens", "2027-01-12", "12 January 2027"),
+            ("exam.registration_closes", "2027-03-12", "12 March 2027"),
+            ("exam.sitting_dates", "22 April 2027", "22 April 2027"),
+        ],
+    )
+    closes_claim = claims[3]
+    base = ["--database-url", _dsn(cli_database), "--config-dir", str(CONFIG_DIR)]
+
+    assert main([*base, "programmes", "materialise"]) == 0
+    out = capsys.readouterr().out
+    assert "fmd exams materialise: claims=5 windows=1 wrote=1" in out
+
+    rows = ExamsRepo(cli_database).list_windows("mht_cet_pcb")
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.cycle_year == 2027
+    assert row.registration_opens.astimezone(UTC).isoformat() == ("2027-01-11T18:30:00+00:00")
+    # A date-only close is the printed day at 00:00 IST.
+    assert row.registration_closes.astimezone(UTC).isoformat() == ("2027-03-11T18:30:00+00:00")
+    assert row.sitting_dates == ["22 April 2027"]
+    assert row.source_claim_id == closes_claim.id
+
+    # Idempotent: a rerun plans the same window and writes nothing.
+    assert main([*base, "programmes", "materialise"]) == 0
+    out = capsys.readouterr().out
+    assert "fmd exams materialise: claims=5 windows=1 wrote=0" in out
 
 
 def test_list_prints_seats_claim_and_completeness(seeded, capsys) -> None:

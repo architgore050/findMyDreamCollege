@@ -101,7 +101,7 @@ import unicodedata
 from bisect import bisect_right
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime, time, timedelta, timezone
+from datetime import UTC, date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
 
@@ -822,6 +822,90 @@ def _repair_candidates(quote: str) -> list[str]:
             seen.add(candidate)
             unique.append(candidate)
     return unique
+
+
+#: A printed full date in the shapes Indian notifications use: day with an
+#: optional ordinal suffix, a month name, an optional comma, a year; the
+#: numeric forms in the printed day/month/year order; ISO.
+_PRINTED_DATE = re.compile(
+    r"\b(?:\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]{3,9}\.?,?\s+\d{4}"
+    r"|\d{4}-\d{2}-\d{2}"
+    r"|\d{1,2}[/.]\d{1,2}[/.]\d{4})\b",
+    re.I,
+)
+
+
+def _printed_date(token: str) -> date | None:
+    """The day a printed date token denotes, or ``None`` (never a guess).
+
+    Only the spelling is normalised (ordinal suffix dropped, comma removed);
+    an impossible day ("31 February") is rejected by ``strptime``.
+    """
+    text = token.strip()
+    ordinal = re.match(r"^(\d{1,2})(?:st|nd|rd|th)\b", text, re.I)
+    if ordinal is not None:
+        text = f"{ordinal.group(1)}{text[ordinal.end() :]}"
+    text = re.sub(r"\s+", " ", text.replace(",", " ")).strip()
+    for fmt in ("%d %B %Y", "%d %b %Y", "%Y-%m-%d", "%d/%m/%Y", "%d.%m.%Y"):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _printed_month(token: str) -> tuple[int, int] | None:
+    """The ``(year, month)`` a printed month token denotes, or ``None``."""
+    match = _MONTH_YEAR.search(token)
+    if match is not None:
+        month = _MONTH_NUMBERS.get(match.group(1)[:3].lower())
+        if month is not None:
+            return int(match.group(2)), month
+    match = _NUMERIC_MONTH_YEAR.search(token)
+    if match is not None:
+        return int(match.group(2)), int(match.group(1))
+    return None
+
+
+def _date_repair_candidates(text: str, quote: str) -> list[str]:
+    """The document's own spelling of the date the quote names, when it differs.
+
+    A date field's evidence is the printed date itself. A quote that joins
+    fragments of interleaved table cells cannot occur verbatim, but the date it
+    names does; this returns those printed tokens verbatim from ``text`` (never
+    a normalised or completed form). The equivalence is by parsed day (or
+    month), so "18th December, 2026" and "18 December 2026" match while a
+    different date never does. Candidates keep text order.
+    """
+    wanted = next(
+        (parsed for token in _PRINTED_DATE.findall(quote) if (parsed := _printed_date(token))),
+        None,
+    )
+    if wanted is not None:
+        return list(
+            dict.fromkeys(
+                match.group(0)
+                for match in _PRINTED_DATE.finditer(text)
+                if _printed_date(match.group(0)) == wanted
+            )
+        )
+    month = next(
+        (
+            parsed
+            for match in _MONTH_YEAR.finditer(quote)
+            if (parsed := _printed_month(match.group(0)))
+        ),
+        None,
+    )
+    if month is None:
+        return []
+    return list(
+        dict.fromkeys(
+            match.group(0)
+            for match in _MONTH_YEAR.finditer(text)
+            if _printed_month(match.group(0)) == month
+        )
+    )
 
 
 # --------------------------------------------------------------------------- context
@@ -2397,6 +2481,7 @@ def resolve_quote(
     pages: Sequence[Any] | None = None,
     sections: Sequence[Any] | None = None,
     repair: bool = True,
+    value_kind: str | None = None,
 ) -> SpanResolution:
     """Resolve a quote to a unique document span, deterministically.
 
@@ -2416,6 +2501,12 @@ def resolve_quote(
     (``SectionGeometry``-like: ``heading_text``, ``char_start``, ``char_end``).
     Both affect uniqueness only: the returned offsets stay absolute document
     offsets.
+
+    ``value_kind`` is the field's declared unit kind. For a ``date`` field the
+    one repair pass additionally tries the document's own spelling of the date
+    the quote names (see :func:`_date_repair_candidates`): a quote joining
+    interleaved table-cell fragments cannot occur verbatim, but the printed date
+    it names can, and no other field kind is widened this way.
     """
     raw = (quote or "").strip()
     if not raw:
@@ -2462,31 +2553,46 @@ def resolve_quote(
         resolution = replace(resolution, detail=f"{resolution.detail}; {composed.detail}")
     if not repair:
         return resolution
-    for candidate in _repair_candidates(raw):
-        for helper in (_match_exact, _match_canonical):
-            repaired = helper(text, candidate)
-            if repaired.status == "ambiguous":
-                return _resolve_scoped(
-                    text,
-                    raw,
-                    repaired.detail,
-                    context=context,
-                    tables=tables,
-                    pages=pages,
-                    sections=sections,
-                )
-            if repaired.status == "resolved" and repaired.match is not None:
-                unique = SpanResolution(
-                    "resolved",
-                    SpanMatch(
-                        repaired.match.start,
-                        repaired.match.end,
-                        repaired.match.quote,
-                        "repaired",
-                        repaired.match.ratio,
-                    ),
-                )
-                return _finish(unique, "unique", "document", page_bounds)
+
+    def _try(candidates: list[str], *, scope_on_candidate: bool = False) -> SpanResolution | None:
+        for candidate in candidates:
+            for helper in (_match_exact, _match_canonical):
+                repaired = helper(text, candidate)
+                if repaired.status == "ambiguous":
+                    return _resolve_scoped(
+                        text,
+                        candidate if scope_on_candidate else raw,
+                        repaired.detail,
+                        context=context,
+                        tables=tables,
+                        pages=pages,
+                        sections=sections,
+                    )
+                if repaired.status == "resolved" and repaired.match is not None:
+                    unique = SpanResolution(
+                        "resolved",
+                        SpanMatch(
+                            repaired.match.start,
+                            repaired.match.end,
+                            repaired.match.quote,
+                            "repaired",
+                            repaired.match.ratio,
+                        ),
+                    )
+                    return _finish(unique, "unique", "document", page_bounds)
+        return None
+
+    attempted = _try(_repair_candidates(raw))
+    if attempted is not None:
+        return attempted
+    if value_kind == "date":
+        # A date's evidence is the printed date itself: when the quote joins
+        # fragments of interleaved table cells it cannot occur verbatim, but the
+        # document's own spelling of the same day (or month) can. Only date
+        # fields get this pass, and only a printed token is ever searched.
+        date_attempt = _try(_date_repair_candidates(text, raw), scope_on_candidate=True)
+        if date_attempt is not None:
+            return date_attempt
     return resolution
 
 
@@ -2737,15 +2843,35 @@ def _parse_date(text: str) -> str | None:
     return parsed[0] if parsed is not None else None
 
 
+#: Ordinal day suffix as notifications print it ("18th December 2026").
+_ORDINAL_DAY = re.compile(r"\b(\d{1,2})(?:st|nd|rd|th)\b", re.I)
+
+
+def _date_scan_text(text: str) -> str:
+    """``text`` with ordinal suffixes and commas blanked, length preserved.
+
+    Printed dates vary in punctuation ("18th December, 2026"), and strptime
+    cannot read the ordinal. Blanking to spaces keeps every offset valid, so a
+    pattern match still maps back to the verbatim printed token.
+    """
+    blanked = _ORDINAL_DAY.sub(
+        lambda match: match.group(1) + " " * (len(match.group(0)) - len(match.group(1))),
+        text,
+    )
+    return blanked.replace(",", " ")
+
+
 def _parse_date_token(text: str) -> tuple[str, str] | None:
     """Parse a full printed date; return ``(ISO date, printed token)``."""
 
+    scan = _date_scan_text(text)
     for fmt, pattern in _DATE_PATTERNS:
-        match = pattern.search(text)
+        match = pattern.search(scan)
         if match is None:
             continue
+        token = text[match.start(1) : match.end(1)]
         try:
-            return datetime.strptime(match.group(1), fmt).date().isoformat(), match.group(1)
+            return datetime.strptime(_date_scan_text(token), fmt).date().isoformat(), token
         except ValueError:
             continue
     return None
@@ -3615,6 +3741,7 @@ def validate_document(
             pages=pages,
             sections=sections,
             repair=repair,
+            value_kind=spec.unit_kind,
         )
         confidence = (
             extracted.confidence if extracted.confidence is not None else default_confidence

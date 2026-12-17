@@ -3092,6 +3092,52 @@ printed deadline time; month-precision with "to be notified" sitting). The
 month-precision, supersession, cycle and no-day-shift behaviours are pinned in
 `test_filters.py`; the /api/exams contract in `test_exams_api.py`.
 
+### Projection and repair policy (2026-12-17)
+
+A drained e2e run had ~300 exam claims (name/scope/cycle/opens/closes/sitting)
+while `exam_windows` stayed empty and every seeded `exams` row kept a NULL
+window: the claims were extracted and verified, but nothing projected them into
+the table /api/exams reads. Three fixes:
+
+1. **`exam_windows` is materialised.** `fmd/ingest/exam_windows.py` reads
+   supported, unsuperseded, non-modelled exam claims from evidence documents
+   (`ExamsRepo.materialisation_claims`), groups them by extraction, identifies
+   the exam by the printed `exam.name` against the seeded catalogue (exact or
+   token-prefix normalised match; an unknown or ambiguous name is *skipped with
+   a reason*, never guessed), takes the cycle from `exam.cycle_year` or the name,
+   and upserts one row per `(exam, cycle)`. It runs as part of the
+   materialisation stage (`fmd programmes materialise`), so the chain keeps
+   running it autonomously. Month-precision dates stay NULL in the datetime
+   columns (the claim's `precision`/`date_text` remain the authority) and no day
+   is ever fabricated; fields merge across extractions (a later window fills
+   only what it has) and an unchanged window is not rewritten. The stored
+   window is a projection: `/api/exams` decides a date-only close from the
+   claim value, so the printed IST day stays open through the day exactly as
+   the `exam_registration_open` filter treats it.
+2. **Repair policy is validated.** A verifier repair may no longer "move" a
+   claim blindly. `config/predicates.yaml` declares `overlaps_with` for fields
+   that describe neighbouring facts of one document (`exam.scope` /
+   `exam.state` / `exam.name` / `exam.cycle_year`); a repair verdict of
+   `wrong_field` is recorded as a named move
+   (`verifier_wrong_field_after_repair:belongs_to:<predicate>` or
+   `:belongs_to_overlap` when several text siblings accept the value) only when
+   the declared sibling's schema accepts the extracted value and the evidence
+   still resolves in the window. Otherwise the plain rejection reason stands.
+   `corrected_quote` is recorded only when it occurs in the window (the
+   window's own text, never the model's spelling). There is still exactly one
+   repair per claim: no loop.
+3. **Date spans tolerate printed forms.** `resolve_quote` gets the field's
+   value kind; for a `date` field, when the joined quote cannot occur verbatim
+   (interleaved table cells), it retries the document's own spelling of the
+   same printed day or month ("18th December, 2026" for "18 December 2026").
+   Equivalence is by parsed date, never a completed or normalised guess, and
+   the published span is the verbatim printed token. `_parse_date_token` also
+   reads ordinals and the month comma, so the token parses to day precision.
+
+Pinned by `tests/test_exam_windows_materialise.py`, the exam-window DB test in
+`tests/test_programmes_cli.py`, the overlap tests in `tests/test_verify.py` and
+the printed-date tests in `tests/test_extract_exam_dates.py`.
+
 ## 9. Context chunking — long documents (2026-11-18, W4)
 
 ### The problem, measured
