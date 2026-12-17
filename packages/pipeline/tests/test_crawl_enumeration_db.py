@@ -80,3 +80,49 @@ def test_incomplete_probe_is_source_scoped(pg_database) -> None:
     assert repo.has_incomplete("other_source") is True
     assert repo.has_incomplete("institution_sites") is False
     assert repo.has_incomplete() is True
+
+
+def test_incomplete_probe_ignores_cursors_of_terminal_domains(pg_database) -> None:
+    """A cursor of a planned/skipped domain is not pending work.
+
+    The domain is not walked again until a recrawl requeues it, so counting
+    its stale in_progress row keeps --until-drained cycling forever. The
+    source id is unique because ``pg_database`` is session-scoped.
+    """
+    import uuid
+
+    from fmd.db.repositories import InstitutionDomainSeed, InstitutionDomainsRepo
+
+    repo = CrawlEnumerationRepo(pg_database)
+    domains = InstitutionDomainsRepo(pg_database)
+    source = f"enum_terminal_{uuid.uuid4().hex[:8]}"
+    domain = f"sweep-{uuid.uuid4().hex[:8]}.ac.in"
+    seed = f"https://{domain}/"
+    repo.save(
+        CrawlEnumerationUpsert(
+            source_id=source,
+            seed_url=seed,
+            state="in_progress",
+            pages_read=1,
+            cursor={"queue": [[0, 1, f"{seed}iqac/"]], "done": False},
+        )
+    )
+    assert repo.has_incomplete(source) is True
+
+    row = domains.upsert(InstitutionDomainSeed(domain=domain, seed_url=seed))
+    domains.mark([row.domain], "planned")
+    assert repo.has_incomplete(source) is False
+
+    # Requeued for a recrawl: the same cursor is resumable work again.
+    domains.mark([row.domain], "queued")
+    assert repo.has_incomplete(source) is True
+
+    # Skipped is terminal too (robots/unreachable/HTTP error).
+    domains.mark([row.domain], "skipped", reason="robots_disallow")
+    assert repo.has_incomplete(source) is False
+
+    # And a done cursor never counts, whatever the domain state.
+    repo.save(
+        CrawlEnumerationUpsert(source_id=source, seed_url=seed, state="done", cursor={"done": True})
+    )
+    assert repo.has_incomplete(source) is False

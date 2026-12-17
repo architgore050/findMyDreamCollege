@@ -282,3 +282,34 @@ def test_queue_refs_still_pass_the_registry_reject_gate(tmp_path, registry) -> N
 
     assert summary.counts["stale_skipped"] == 1
     assert [row.url for row in frontier_rows(harness.frontier)] == [good]
+
+
+def test_skipped_domain_cursor_is_finalised_terminal(tmp_path, registry) -> None:
+    """A dead domain's cursor is done with its reason, never left resumable.
+
+    A robots/unreachable/HTTP-error domain is marked skipped and will not be
+    walked again; an in_progress cursor left behind keeps the drain loop alive
+    on work that cannot happen.
+    """
+    seed = "https://broken.ac.in/"
+    adapter = QueueAdapter({}, errors={seed: "unreachable"})
+    domains = FakeInstitutionDomains([_queued("broken.ac.in")])
+    harness, _source = _harness(
+        tmp_path,
+        registry,
+        domains=domains,
+        adapter=adapter,
+        domains_per_cycle=1,
+    )
+
+    summary = harness.orchestrator.crawl()
+
+    assert domains.states["broken.ac.in"] == "skipped"
+    assert summary.metadata["institution_queue"]["skipped"] == 1
+    cursor = harness.orchestrator.enumeration.get("institution_sites", seed)
+    assert cursor is not None
+    assert cursor.state == "done"
+    assert cursor.cursor["done"] is True
+    assert cursor.cursor["terminal_reason"] == "adapter_no_progress:unreachable"
+    # No other cursor exists, so the sweep is not pending work any more.
+    assert harness.orchestrator.enumeration.has_incomplete("institution_sites") is False

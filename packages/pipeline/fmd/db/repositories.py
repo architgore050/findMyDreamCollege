@@ -5683,8 +5683,8 @@ class CrawlEnumerationRepo:
     One row per ``(source_id, seed_url)``: the adapter checkpoint on every
     walked page overwrites it (idempotent upsert), and the next cycle reads the
     incomplete rows to continue exactly where the walk stopped. ``done`` rows are
-    kept as the record that a domain was fully swept; a later recrawl starts a
-    fresh cursor (the adapter resets a done state).
+    kept as the record that a domain was fully swept or terminally skipped; a
+    later recrawl starts a fresh cursor (the adapter resets a done state).
     """
 
     def __init__(self, database: Database) -> None:
@@ -5743,17 +5743,33 @@ class CrawlEnumerationRepo:
         return [_enumeration(row) for row in rows]
 
     def has_incomplete(self, source_id: str | None = None) -> bool:
+        """True while a cursor still has a resumable walk.
+
+        Cursors of terminal institution domains (``planned`` or ``skipped``)
+        do not count: the domain will not be walked again until a recrawl
+        requeues it, so a stale ``in_progress`` row left by an older cycle is
+        not pending work. Without that exclusion ``--until-drained`` never
+        drains. Seed URLs are compared by host (scheme, path and case aside):
+        the cursor key is the canonical form of the same seed the queue row
+        stores.
+        """
+        where = [
+            "ce.state <> 'done'",
+            "NOT EXISTS ("
+            "SELECT 1 FROM institution_domains d "
+            "WHERE d.state IN ('planned', 'skipped') "
+            "AND lower(rtrim(split_part(d.seed_url, '/', 3), '.')) "
+            "= lower(rtrim(split_part(ce.seed_url, '/', 3), '.')))",
+        ]
+        params: list[Any] = []
+        if source_id is not None:
+            where.append("ce.source_id = %s")
+            params.append(source_id)
         with self.db.connection() as conn:
-            if source_id is None:
-                row = conn.execute(
-                    "SELECT 1 FROM crawl_enumeration WHERE state <> 'done' LIMIT 1"
-                ).fetchone()
-            else:
-                row = conn.execute(
-                    "SELECT 1 FROM crawl_enumeration "
-                    "WHERE source_id = %s AND state <> 'done' LIMIT 1",
-                    (source_id,),
-                ).fetchone()
+            row = conn.execute(
+                "SELECT 1 FROM crawl_enumeration ce WHERE " + " AND ".join(where) + " LIMIT 1",
+                tuple(params),
+            ).fetchone()
         return row is not None
 
 
