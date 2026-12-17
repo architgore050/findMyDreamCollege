@@ -287,6 +287,7 @@ def test_ingest_is_idempotent_and_list_extractable_is_evidence_only(db, registry
     entities = EntitiesRepo(db)
     alpha = entities.find_normalised("institution", "alpha medical sciences")
     assert alpha is not None
+    assert alpha.kind == "institution"
     assert alpha.state == "Delhi"
     assert alpha.institution_type == "Central"
     assert alpha.website_url == "http://www.alpha-med.example.ac.in"
@@ -891,8 +892,12 @@ def test_nabh_hospital_directory_feeds_entities_without_guessed_domains(
     assert first.counts["records"] == 3
     assert first.counts["entities_created"] == 3
     assert first.counts.get("domains_discovered", 0) == 0
-    hospital = entities.find_normalised("institution", "sgk hospital research centre")
+    hospital = entities.find_normalised("hospital", "sgk hospital research centre")
     assert hospital is not None
+    assert hospital.kind == "hospital"
+    # A hospital is not a degree-granting institution: it must never appear in
+    # the institution namespace (where it would pollute ER and targeting).
+    assert entities.find_normalised("institution", "sgk hospital research centre") is None
     # The directory publishes no website, state or type: UNKNOWN stays UNKNOWN.
     assert hospital.website_url is None
     assert hospital.state is None

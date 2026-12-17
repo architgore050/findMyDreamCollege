@@ -946,7 +946,8 @@ class DocumentPlanner:
         rows = self.entities.list(kind="institution", limit=None, include_merged=False)
         if not rows:
             return []
-        alias_index = self._alias_index()
+        institution_ids = {int(row.id) for row in rows if getattr(row, "id", None) is not None}
+        alias_index = self._alias_index(institution_ids)
         candidates: list[EntityCandidate] = []
         for row in rows:
             if getattr(row, "merged_into_entity_id", None) is not None:
@@ -963,19 +964,24 @@ class DocumentPlanner:
             )
         return candidates
 
-    def _alias_index(self) -> dict[int, list[Alias]]:
-        """All live aliases grouped by entity, in one read.
+    def _alias_index(self, entity_ids: set[int] | None = None) -> dict[int, list[Alias]]:
+        """Live aliases grouped by entity, in one read, for institutions only.
 
         The candidate universe is the whole institution table, so a per-entity
         query would be one round trip per candidate for every document. The
         alias table is small (thousands of rows) and this is the same
-        non-rejected set ``list_for_entity`` exposes.
+        non-rejected set ``list_for_entity`` exposes. ``entity_ids`` is the
+        institution universe: an alias of a hospital (or any other kind) is
+        never a name an institution mention may resolve through.
         """
         if self.aliases is None:
             return {}
         index: dict[int, list[Alias]] = {}
         for row in self.aliases.list_all():
-            index.setdefault(int(row.entity_id), []).append(
+            entity_id = int(row.entity_id)
+            if entity_ids is not None and entity_id not in entity_ids:
+                continue
+            index.setdefault(entity_id, []).append(
                 Alias(
                     alias=row.alias,
                     alias_type=row.alias_type,

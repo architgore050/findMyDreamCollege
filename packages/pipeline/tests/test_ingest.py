@@ -20,7 +20,7 @@ from fmd.ingest import (
     select_targets,
 )
 from fmd.ingest.colleges import college_records_from_html, per_domain_state
-from fmd.ingest.inventory import InventoryPayloadError, JsonRowIndex
+from fmd.ingest.inventory import InventoryPayloadError, JsonRowIndex, entity_kind_for_source
 from fmd.orchestrate.ingest import DEDUPE_ALIAS_EXTRACTOR, InventoryStage
 from fmd.orchestrate.ledger import RunSummary, utcnow
 
@@ -268,6 +268,15 @@ def test_nabh_directory_maps_only_the_fields_it_publishes() -> None:
     assert all(record.website is None for record in records)
     assert all(record.state is None for record in records)
     assert all(record.institution_type is None for record in records)
+
+
+def test_entity_kind_comes_from_the_source_declaration(registry) -> None:
+    """A clinical directory names hospitals; institution inventories stay institutions."""
+    assert entity_kind_for_source(registry.sources.by_id("nabh_hospitals")) == "hospital"
+    assert entity_kind_for_source(registry.sources.by_id("ugc_university_list")) == "institution"
+    assert entity_kind_for_source(registry.sources.by_id("institution_sites")) == "institution"
+    # No source (a bare parsing test) is the institution default, never a guess.
+    assert entity_kind_for_source(None) == "institution"
 
 
 def test_status_span_survives_escapes_and_collapsed_names() -> None:
