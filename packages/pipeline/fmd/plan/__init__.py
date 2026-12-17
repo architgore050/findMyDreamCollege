@@ -58,13 +58,16 @@ from fmd.plan.roles import (
     role_for,
 )
 from fmd.plan.rules import (
+    DEFAULT_NON_PROGRAMME_SHAPES,
     DEFAULT_RULES,
     FamilyRule,
+    NonProgrammeRule,
     PlanRules,
     ScopeRules,
     SignalWeights,
     detect_family,
     document_scope,
+    non_programme_shape,
     programme_table_rows,
 )
 from fmd.plan.versioning import (
@@ -77,6 +80,7 @@ from fmd.plan.versioning import (
 )
 
 __all__ = [
+    "DEFAULT_NON_PROGRAMME_SHAPES",
     "DEFAULT_RULES",
     "DEFAULT_MLT_RELEVANCE_PROGRAMME_TOKENS",
     "DEFAULT_MLT_RELEVANCE_SUBJECT_TOKENS",
@@ -90,6 +94,7 @@ __all__ = [
     "FamilyPlausibility",
     "FamilyRule",
     "NavigationThresholds",
+    "NonProgrammeRule",
     "PERSISTED_PLAN_STATES",
     "PhaseThresholds",
     "PlanRules",
@@ -115,6 +120,7 @@ __all__ = [
     "is_duplicate_reason",
     "is_replannable_reason",
     "navigation_verdict",
+    "non_programme_shape",
     "persist_plan",
     "planner_version",
     "programme_table_rows",

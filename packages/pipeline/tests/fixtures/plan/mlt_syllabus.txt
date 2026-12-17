@@ -1,0 +1,18 @@
+Demo Institute of Health Sciences
+B.Sc. Medical Laboratory Technology (MLT)
+Syllabus and Course Structure 2025-26
+
+Semester I
+Subject                         Credits  Clinical Hours  Total Hours
+Human Anatomy and Physiology       4          60            120
+Clinical Biochemistry              3          90            150
+Haematology and Blood Banking      3          90            150
+Microbiology and Immunology        3          60            120
+
+Semester II
+Subject                         Credits  Clinical Hours  Total Hours
+Pathology and Histotechnology      3          90            150
+Medical Laboratory Instrumentation 3          60            120
+Biostatistics and Research Methods 2          30             60
+
+Internship: six months of supervised clinical laboratory training.

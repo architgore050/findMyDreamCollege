@@ -206,6 +206,9 @@ TERMINAL_PLAN_REASONS = frozenset(
         "no_mlt_programme",
         "no_plausible_family",
         "ambiguous_family",
+        # The cover named a shape no family can classify: re-reading the same
+        # bytes cannot turn hostel rules into programme evidence.
+        "not_programme_evidence",
     }
 )
 

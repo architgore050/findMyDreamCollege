@@ -2688,6 +2688,38 @@ queue across cycles and processes. Attempts rotate one source per turn
 (`crawl.claim_min_share` in `sources.yaml`), the online max-min fair allocation
 (see doc 21 §9).
 
+### Family coverage from read text (2026-12-17, drained13i)
+
+A drained e2e run planned 156 fetched documents and linked 14: 55 ended as
+`family_undetected_text`, 28 as `no_plausible_family` and 7 as
+`ambiguous_family`. Reading the 55 by hand showed two different outcomes hidden
+behind one code:
+
+* **Real programme evidence with a missing vocabulary.** B.Sc. MLT syllabus
+  tables (`Semester`, `Clinical Hours`, `Total Hours`) and academic information
+  booklets (`ACADEMIC INFORMATION BOOKLET`, `Degrees and Programs in a
+  Nutshell`) are curriculum documents; `curriculum` now carries those tokens
+  (plus `programme structure` / `course structure`) so their cover identity
+  reaches the two-independent-signal floor.
+* **Documents no family can ever classify.** Hostel rules, codes of conduct,
+  gazettes, financial statements, telephone directories, council minutes and
+  similar administrative material were being counted as detection failures.
+  Their cover now resolves to `not_programme_evidence` (a terminal content
+  verdict, never retried) with `signals['non_programme_shape']` naming the
+  shape (`hostel_rules`, `code_of_conduct`, `anti_ragging`, ...,
+  `DEFAULT_NON_PROGRAMME_SHAPES` in `fmd/plan/rules.py`).
+
+The shape is read from the cover area only (first 1200 characters): a brochure
+that mentions hostel facilities in its body is not a hostel-rules document. A
+document matching no shape keeps `family_undetected_text`, which stays the
+honest name for a rule-coverage gap. `config/plan.yaml` is now planner
+version `6` so `fmd plan --force` re-decides rows stamped by older rules.
+
+`tests/test_plan_family_coverage.py` pins an MLT syllabus and an MLT academic
+information booklet to `curriculum`, hostel rules to `not_programme_evidence`
+with the recorded shape, the cover-window discipline, and family precedence
+over a non-programme mention.
+
 ### Tests (all offline; DB tests need a live `DATABASE_URL`)
 
 `tests/test_plan.py` (channels, veto, determinism corpus-wide, ambiguity),

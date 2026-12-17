@@ -43,6 +43,7 @@ PLANNER_REASON_CODES = frozenset(
         "family_undetected",
         "family_undetected_text",
         "family_undetected_no_text",
+        "not_programme_evidence",
         "ambiguous_family",
         "institution_scope_document",
         "multi_programme_document",
