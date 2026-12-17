@@ -205,6 +205,74 @@ def test_negative_corpus_stays_family_undetected(fixture: str, url: str) -> None
     assert plan.extractable is False
 
 
+# ------------------------------------------------- MLT programme evidence (drained13i)
+
+
+@pytest.mark.parametrize(
+    ("fixture", "expected"),
+    [
+        # A B.Sc. MLT syllabus table (semesters, credits, clinical hours).
+        ("mlt_syllabus.txt", "curriculum"),
+        # A programme catalogue cover ("ACADEMIC INFORMATION BOOKLET",
+        # "Degrees and Programs in a Nutshell").
+        ("mlt_academic_booklet.txt", "curriculum"),
+    ],
+)
+def test_mlt_programme_evidence_classifies(fixture: str, expected: str) -> None:
+    """Read MLT syllabus/booklet shapes are curriculum, not undetected.
+
+    Measured 2026-12-17 (drained13i): B.Sc. allied-health syllabus tables and
+    academic information booklets were converted, read and then abstained as
+    ``family_undetected_text`` because the cover vocabulary was missing.
+    """
+    plan = _planner().plan(_document(NEUTRAL_URL), text_sample=_text(fixture), phase="b")
+
+    assert plan.family == expected
+    assert plan.family_source == "heuristic"
+    assert plan.state == "linked"
+    assert plan.abstain_reason is None
+
+
+def test_hostel_rules_are_recorded_as_non_programme_evidence() -> None:
+    """A non-programme document is an answer, not a family-detection failure."""
+    plan = _planner().plan(
+        _document("https://example.ac.in/files/Rules_Hostels_2026.pdf"),
+        text_sample=_text("hostel_rules.txt"),
+        phase="b",
+    )
+
+    assert plan.family is None
+    assert plan.state == "abstained"
+    assert plan.abstain_reason == "not_programme_evidence"
+    assert plan.signals["non_programme_shape"] == "hostel_rules"
+    assert plan.extractable is False
+
+
+def test_non_programme_identity_is_read_from_the_cover_only() -> None:
+    """A body mention does not make the document that shape."""
+    sample = (
+        f"{ENTITY}\n"
+        + ("The accounts of the Institute are enclosed herewith and audited. " * 30)
+        + "\nHOSTEL RULES\n1. Residents must carry their identity card.\n"
+    )
+
+    plan = _planner().plan(_document(NEUTRAL_URL), text_sample=sample, phase="b")
+
+    assert plan.family is None
+    assert plan.abstain_reason == "family_undetected_text"
+    assert "non_programme_shape" not in plan.signals
+
+
+def test_a_family_outranks_a_non_programme_mention() -> None:
+    """The non-programme reason only applies when no family was found."""
+    sample = _text("mlt_syllabus.txt") + "\nHOSTEL RULES\nResidents must carry an identity card.\n"
+
+    plan = _planner().plan(_document(NEUTRAL_URL), text_sample=sample, phase="b")
+
+    assert plan.family == "curriculum"
+    assert plan.abstain_reason is None
+
+
 # ------------------------------------------------------------------ precedence
 
 

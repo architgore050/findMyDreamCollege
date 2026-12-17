@@ -170,15 +170,98 @@ class ScopeRules:
 
 
 @dataclass(frozen=True)
+class NonProgrammeRule:
+    """A document shape that is genuinely not programme evidence.
+
+    ``kind`` is the stable shape code recorded in the plan signals;
+    ``tokens`` are lowercase identity phrases matched against the cover area of
+    the text sample (a body section does not make the document that shape: a
+    brochure's hostel-facilities page is not a hostel-rules document).
+    """
+
+    kind: str
+    tokens: tuple[str, ...]
+
+
+#: Shapes measured as non-programme documents (drained13i, 2026-12-17): of 55
+#: documents read and abstained as ``family_undetected_text``, many were
+#: administrative material (codes of conduct, hostel rules, financial
+#: statements, telephone directories, council minutes) that a family rule can
+#: never classify. Recording the shape is an answer about the document, not a
+#: detection failure; a document matching no shape keeps the honest
+#: ``family_undetected_text`` reason. Ordered: the first matching shape wins
+#: when a cover carries more than one identity phrase.
+DEFAULT_NON_PROGRAMME_SHAPES: tuple[NonProgrammeRule, ...] = (
+    NonProgrammeRule(
+        "hostel_rules", ("hostel rules", "hostel and mess", "mess charges", "hostel charges")
+    ),
+    NonProgrammeRule(
+        "code_of_conduct",
+        ("code of conduct", "disciplinary code", "conduct and academic integrity"),
+    ),
+    NonProgrammeRule("anti_ragging", ("anti ragging", "ragging prevention")),
+    NonProgrammeRule("grievance_redressal", ("grievance redressal", "grievance cell")),
+    NonProgrammeRule(
+        "it_policy",
+        (
+            "it and network policies",
+            "e governance policy",
+            "information technology policy",
+            "acceptable use",
+        ),
+    ),
+    NonProgrammeRule("mandatory_disclosure", ("mandatory disclosure",)),
+    NonProgrammeRule(
+        "institutional_information",
+        (
+            "information to be submitted to university grants commission",
+            "aicte file no",
+        ),
+    ),
+    NonProgrammeRule("gazette_notification", ("gazette of india", "extraordinary gazette")),
+    NonProgrammeRule("pay_matrix", ("pay matrix", "pay level", "pay commission", "pay scale")),
+    NonProgrammeRule(
+        "financial_statement",
+        (
+            "statement of income",
+            "balance sheet",
+            "statement of financial position",
+            "income and expenditure",
+            "audited financial",
+        ),
+    ),
+    NonProgrammeRule("telephone_directory", ("telephone directory", "contact directory")),
+    NonProgrammeRule(
+        "academic_council_minutes",
+        ("academic council meeting", "meeting of the academic council", "board of studies meeting"),
+    ),
+    NonProgrammeRule(
+        "admission_policy", ("admission cancellation", "fee refund policy", "refund of fees")
+    ),
+    NonProgrammeRule(
+        "student_notice",
+        ("provisionally selected", "called for interview", "admit card", "waiting list"),
+    ),
+    NonProgrammeRule("faculty_details", ("teaching staff of", "faculty details")),
+)
+
+#: Cover area (characters) a non-programme identity is read from.
+NON_PROGRAMME_COVER_CHARS = 1200
+
+
+@dataclass(frozen=True)
 class PlanRules:
     """A complete rule set; ``min_mentions`` keeps entity mining bounded."""
 
     families: tuple[FamilyRule, ...] = ()
     weights: SignalWeights = field(default_factory=SignalWeights)
     scope: ScopeRules = field(default_factory=ScopeRules)
+    #: Shapes that are not programme evidence, recorded with their kind.
+    non_programme: tuple[NonProgrammeRule, ...] = ()
 
 
 DEFAULT_RULES = PlanRules(
+    non_programme=DEFAULT_NON_PROGRAMME_SHAPES,
     families=(
         FamilyRule(
             family="placement_report",
@@ -434,6 +517,17 @@ DEFAULT_RULES = PlanRules(
                 "scheme of examination",
                 "programme outcomes",
                 "course objectives",
+                # A programme catalogue / syllabus table names its own shape.
+                # Observed 2026-12-17 (drained13i): academic information
+                # booklets and B.Sc. allied-health syllabus tables were read and
+                # discarded; the cover says "ACADEMIC INFORMATION BOOKLET" and
+                # the tables print "Clinical Hours"/"Total Hours" per semester.
+                "academic information booklet",
+                "degrees and programs",
+                "programme structure",
+                "course structure",
+                "clinical hours",
+                "total hours",
                 "पाठ्यक्रम",
                 "सिलेबस",
                 "पाठ्यचर्या",
@@ -444,6 +538,8 @@ DEFAULT_RULES = PlanRules(
                 "syllabus",
                 "course structure",
                 "scheme of examination",
+                "academic information booklet",
+                "programme structure",
                 "पाठ्यक्रम",
                 "सिलेबस",
             ),
@@ -530,6 +626,30 @@ def _recurring_tokens(tokens: tuple[str, ...], haystack: str, min_count: int) ->
         for token in tokens
         if token and len(token_pattern(token).findall(haystack)) >= min_count
     }
+
+
+def non_programme_shape(
+    text_sample: str | None,
+    *,
+    rules: PlanRules = DEFAULT_RULES,
+    cover_chars: int = NON_PROGRAMME_COVER_CHARS,
+) -> str | None:
+    """The non-programme document shape the cover names, or ``None``.
+
+    Identity is read from the cover area only (the first ``cover_chars`` of the
+    sample): a document is what it says it is on its first page, not what a
+    body section happens to mention. The shapes are data
+    (:data:`DEFAULT_NON_PROGRAMME_SHAPES`) and the returned kind is recorded on
+    the plan, so a document that no family can ever classify is an answer about
+    the document rather than a family-detection failure.
+    """
+    cover = normalise((text_sample or "")[:cover_chars])
+    if not cover:
+        return None
+    for rule in rules.non_programme:
+        if _matches(rule.tokens, cover):
+            return rule.kind
+    return None
 
 
 # --------------------------------------------------------------------- headings

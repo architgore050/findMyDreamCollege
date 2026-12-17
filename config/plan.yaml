@@ -30,7 +30,7 @@
 # `min_independent_signals` distinct matched tokens: one keyword is a
 # coincidence, the same word through two channels is still one signal.
 
-version: "5"
+version: "6"
 
 phase_a:
   # Minimum winning score for a family to be accepted from URL/anchor alone.

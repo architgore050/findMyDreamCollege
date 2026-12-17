@@ -54,6 +54,7 @@ from fmd.plan.rules import (
     PlanRules,
     detect_family,
     document_scope,
+    non_programme_shape,
     normalise,
     programme_table_rows,
     score_families,
@@ -81,6 +82,10 @@ ABSTAIN_CODES = (
     "family_undetected_text",
     # Phase B acquired pages but there was no readable (born-digital) text.
     "family_undetected_no_text",
+    # The text was read and its cover names a document shape no family can
+    # ever classify (hostel rules, code of conduct, gazette, ...). The shape
+    # itself is recorded in ``signals['non_programme_shape']``.
+    "not_programme_evidence",
     "ambiguous_family",
     "institution_scope_document",
     "multi_programme_document",
@@ -91,6 +96,11 @@ ABSTAIN_CODES = (
     "mlt_relevance_ambiguous",
     "no_mlt_programme",
 )
+
+#: Plan reason for a read document whose cover names a shape no family can
+#: classify (hostel rules, a code of conduct, a gazette, ...). The specific
+#: shape is recorded in ``signals['non_programme_shape']``.
+NOT_PROGRAMME_EVIDENCE = "not_programme_evidence"
 
 DEFER_CODE = "defer_for_text"
 
@@ -432,10 +442,19 @@ class DocumentPlanner:
             # The bare code cannot tell "there was no text to read" from "the
             # text was read and named nothing". Both are recorded honestly:
             # the first is an acquisition gap (OCR may still help), the second
-            # is a rule-coverage gap.
-            family_reason = (
-                "family_undetected_text" if (sample or "").strip() else "family_undetected_no_text"
-            )
+            # is a rule-coverage gap. A cover that names a non-programme shape
+            # (hostel rules, a code of conduct, a gazette) is neither: no
+            # family was ever expected, and the shape is the answer.
+            shape = non_programme_shape(sample, rules=self.rules)
+            if shape is not None:
+                signals["non_programme_shape"] = shape
+                family_reason = NOT_PROGRAMME_EVIDENCE
+            else:
+                family_reason = (
+                    "family_undetected_text"
+                    if (sample or "").strip()
+                    else "family_undetected_no_text"
+                )
 
         # Whether the document itself passed the MLT-relevance gate. Only such a
         # document may treat a fresh institution's missing programme evidence
