@@ -84,17 +84,24 @@ parent, so it never re-syncs or builds a second one. Stages are invoked with
 `shell=False`, so no config string can inject a command.
 
 The `gates:` block is the per-stage gate matrix: a dry-run limit, targeted
-offline pytest node ids, and `real_work` (`count_key`, `min_count`, `limit`).
-Every stage has a complete gate entry; all numbers and test ids live in the
-registry. `fmd pipeline gates` is a pure runner: `--dry-run` asserts plans
-without starting a stage, `--pytest` runs only the configured node ids, and
-`--real-work` reads `events.ndjson` through `analyse_run` and fails on UNKNOWN
-counts, out-of-bounds counts, failed stages and zero work. Zero work is
-stage-aware: `crawl` reports `zero_effective_work` (a drained frontier) as a
-warning in the detail and judges its bounded `planned` count, while every other
-stage fails when its own `count_key` value is 0 and the registry minimum is
-positive (`min_count: 0` declares that a stage may legitimately be empty). A
-failed crawl (network abort, adapter crash) still fails the gate.
+offline pytest node ids, and `real_work` (`count_key`, `min_count`, `limit`,
+and optionally `offered_key` / `offered_all`). Every stage has a complete gate
+entry; all numbers and test ids live in the registry. `fmd pipeline gates` is a
+pure runner: `--dry-run` asserts plans without starting a stage, `--pytest`
+runs only the configured node ids, and `--real-work` reads `events.ndjson`
+through `analyse_run` and fails on UNKNOWN counts, out-of-bounds counts, failed
+stages and zero work. Zero work is stage-aware: `crawl` reports
+`zero_effective_work` (a drained frontier) as a warning in the detail and
+judges its bounded `planned` count, while every other stage fails when its own
+`count_key` value is 0 and the registry minimum is positive (`min_count: 0`
+declares that a stage may legitimately be empty). A stage with an
+`offered_key` is judged on offered versus done: when the offered count is a
+measured 0 the stage was handed nothing (a drained queue), so the minimum is
+waived; UNKNOWN still fails. `acquire` offers `selected` snapshots and, with
+`offered_all`, every offered snapshot must parse (`parsed >= selected`).
+`extract` offers the queue at cycle start (`queued`) and still fails when a
+non-empty queue extracted nothing, while a queued document may legitimately
+abstain. A failed crawl (network abort, adapter crash) still fails the gate.
 
 `fmd pipeline run` enforces the same `real_work` gates at the end of every
 chain: a chain whose stages all exit 0 but whose recorded counts miss a

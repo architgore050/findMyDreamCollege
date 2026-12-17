@@ -1359,12 +1359,17 @@ class PlanningPass:
             if plan is not None and plan.state == "defer_for_text":
                 state = "awaiting_text"
             outcome = self._persist(document, plan, dry_run=dry_run)
-            metrics["planned"] += 1
-            summary.bump("planned")
             if state == "awaiting_text":
                 metrics["awaiting_text"] += 1
                 summary.bump("awaiting_text")
             elif state == "linked":
+                # `planned` is the extractable decision: the count the stage's
+                # real-work gate and ledger judge. Every other outcome has its
+                # own counter below; counting abstentions as planned hid a
+                # planning pass that decided 5 documents and made none
+                # extractable while acquire selected nothing.
+                metrics["planned"] += 1
+                summary.bump("planned")
                 metrics["linked"] += 1
                 summary.bump("linked")
             elif state == "needs_review":

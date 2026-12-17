@@ -951,6 +951,10 @@ class BatchedRunner:
         # so --force cannot re-mine the same oldest ids forever while fresh
         # documents wait behind them.
         pending = self._pending_snapshots(limit if limit is not None else 500)
+        # The queue at cycle start: the real-work gate waives its minimum when
+        # nothing was queued (a drained stage), and still fails a non-empty
+        # queue that extracted nothing.
+        summary.bump("queued", len(pending))
         cache = self._parse_cache()
         work: list[WorkItem] = []
         for snapshot in pending:

@@ -280,6 +280,10 @@ class Extractor:
                 prompt_versions=None if force else current_prompt_refs(),
                 model=None if force else (resume() if callable(resume) else None),
             )
+            # The queue at cycle start: the real-work gate waives its minimum
+            # when nothing was queued (a drained stage). A caller that hands
+            # over `selected` items already counted them (batched mode).
+            summary.bump("queued", len(pending))
         verifier = self._get_verifier()
         if verifier is not None:
             verifier.start_run()

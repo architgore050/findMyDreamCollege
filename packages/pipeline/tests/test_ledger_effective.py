@@ -92,15 +92,24 @@ def test_crawl_keeps_its_fetch_outcome_definition() -> None:
     assert fetch.zero_effective_work is False
 
 
-def test_planning_pass_counts_plan_decisions_not_fetches() -> None:
+def test_planning_pass_counts_extractable_decisions_not_fetches() -> None:
+    """`planned` is the extractable decision: a deferral has its own counter."""
     summary = _summary(
         "crawl",
-        {"planned": 2, "linked": 1, "awaiting_text": 1},
+        {"planned": 1, "linked": 1, "awaiting_text": 1},
         stage_detail="planning_pass",
     )
 
-    assert summary.effective == 2
+    assert summary.effective == 1
     assert summary.zero_effective_work is False
+
+    abstained_only = _summary(
+        "crawl",
+        {"still_abstained": 2},
+        stage_detail="planning_pass",
+    )
+    assert abstained_only.effective == 0
+    assert abstained_only.zero_effective_work is True
 
 
 @pytest.mark.parametrize(

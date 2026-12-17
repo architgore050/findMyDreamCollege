@@ -198,8 +198,12 @@ def check_stage_record(
     counts fail rather than being read as zero. A crawl that produced zero
     effective work is a drained frontier: it is reported as a warning in the
     detail, never a failure. A non-crawl stage may be empty only when its
-    registry ``min_count`` says so (0); with a positive minimum, zero work
-    fails.
+    registry ``min_count`` says so (0), or when its registry ``offered_key``
+    was recorded as a measured 0: nothing was offered, so the empty run is the
+    honest outcome (a crawl-only drain is not a gate failure). With offered
+    work recorded (> 0), the ``min_count`` still applies, and ``offered_all``
+    gates additionally require every offered item to be counted by
+    ``count_key`` (acquire: ``parsed >= selected``).
     """
     gate = config.gates.get(stage_id)
     if gate is None:
@@ -211,12 +215,26 @@ def check_stage_record(
     occurrence_count = len(occurrences) if isinstance(occurrences, (list, tuple)) else 0
     key = gate.real_count_key
     value = counts.get(key) if key else None
+    # The offered count is the work the stage was handed (acquire: selected
+    # snapshots; extract: the queue at cycle start). When it is a measured 0
+    # the stage is drained: min_count is waived, but a failed stage still
+    # fails. UNKNOWN is a value and fails like any other UNKNOWN count.
+    offered_key = gate.real_offered_key
+    offered: int | None = None
     problems: list[str] = []
+    if offered_key is not None:
+        raw_offered = counts.get(offered_key)
+        if isinstance(raw_offered, (int, float)) and not isinstance(raw_offered, bool):
+            offered = int(raw_offered)
+        else:
+            problems.append(f"{offered_key}=UNKNOWN (offered)")
     if not isinstance(value, (int, float)) or isinstance(value, bool):
         problems.append(f"{key or 'count_key'}=UNKNOWN")
     else:
-        if value < gate.real_min_count:
+        if value < gate.real_min_count and offered != 0:
             problems.append(f"{key}={value} < min_count={gate.real_min_count}")
+        if gate.real_offered_all and offered and value < offered:
+            problems.append(f"{key}={value} < {offered_key}={offered}")
         if occurrence_count:
             # A run that never recorded the gate's own count is UNKNOWN, never
             # a silent zero in the sum.
@@ -228,6 +246,20 @@ def check_stage_record(
             if missing:
                 problems.append(
                     f"{key}=UNKNOWN in run(s) {', '.join(str(index) for index in missing)}"
+                )
+            missing_offered = (
+                [
+                    index
+                    for index, occurrence in enumerate(occurrences, start=1)
+                    if offered_key not in occurrence
+                ]
+                if offered_key is not None
+                else []
+            )
+            if missing_offered:
+                problems.append(
+                    f"{offered_key}=UNKNOWN in run(s) "
+                    f"{', '.join(str(index) for index in missing_offered)}"
                 )
             if gate.real_limit is not None:
                 # `limit` bounds one run: judge every occurrence on its own
@@ -261,6 +293,7 @@ def check_stage_record(
             notes.append("zero effective work (already_done/no_due only) - warning")
     elif (
         gate.real_min_count > 0
+        and offered != 0
         and isinstance(value, (int, float))
         and not isinstance(value, bool)
         and value == 0
@@ -269,6 +302,11 @@ def check_stage_record(
         # 0 for them; judge zero work on the stage's own count_key value. A
         # registry min_count of 0 declares the stage may legitimately be empty.
         problems.append(f"zero work ({key}={value})")
+    if offered == 0 and value == 0:
+        # The stage was handed nothing: the empty run is the honest outcome,
+        # not a failed gate. This is the drained-queue signal the aggregate
+        # gate was missing (a crawl-only drain once failed on parsed=0).
+        notes.append(f"nothing offered ({offered_key}=0) - stage drained")
     if record.get("ok") is False:
         problems.append(f"stage failed: {record.get('reason') or 'child_nonzero'}")
     ok = not problems
