@@ -304,6 +304,10 @@ chains:
 # offline node ids; `real_work` asserts a bounded count in a recorded run's
 # events.ndjson (via analyse_run + the derived effective count). `min_count` is
 # the stage's configured minimum (0 = the stage may legitimately be empty).
+# `offered_key` names the count of work the stage was handed: a measured 0
+# waives `min_count` (a drained stage did nothing because there was nothing to
+# do), UNKNOWN still fails; `offered_all` additionally requires every offered
+# item to be counted by `count_key`.
 gates:
   crawl:
     dry_run: {limit: 5}
@@ -341,13 +345,21 @@ gates:
     pytest:
       - packages/pipeline/tests/test_acquire_stage.py::test_acquire_makes_zero_llm_calls
       - packages/pipeline/tests/test_acquire_stage.py::test_page_budget_crosses_at_document_boundaries
-    real_work: {count_key: parsed, min_count: 1, limit: 140}
+    # `selected` is what acquire was offered: with an empty selection the
+    # stage is a drained queue, not a failure. A selected document that did
+    # not parse is a data-quality failure (every offered snapshot is judged).
+    real_work:
+      {count_key: parsed, min_count: 1, limit: 140, offered_key: selected, offered_all: true}
   extract:
     dry_run: {limit: 5}
     pytest:
       - packages/pipeline/tests/test_extract_pipeline.py::test_mock_pipeline_persists_validated_claims_from_recorded_fixture
       - packages/pipeline/tests/test_orchestrate.py::test_extract_resumes_and_is_idempotent
-    real_work: {count_key: extracted, min_count: 1, limit: 140}
+    # `queued` is the extract queue at cycle start: an empty queue is a drained
+    # stage. A non-empty queue that extracted nothing is still a failure; a
+    # queued document may legitimately abstain, so done need not equal queued.
+    real_work:
+      {count_key: extracted, min_count: 1, limit: 140, offered_key: queued}
   gapfill:
     dry_run: {limit: 2}
     pytest:

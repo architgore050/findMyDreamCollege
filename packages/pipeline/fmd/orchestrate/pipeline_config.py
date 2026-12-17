@@ -87,6 +87,14 @@ class GateSpec:
     real_count_key: str | None
     real_min_count: int
     real_limit: int | None
+    #: Count key for the work the stage was offered (acquire: ``selected``
+    #: snapshots; extract: ``queued`` snapshots). Recorded as 0, the stage had
+    #: nothing to do and ``min_count`` is waived; UNKNOWN still fails.
+    real_offered_key: str | None = None
+    #: Every offered item must be counted by ``real_count_key`` (acquire:
+    #: ``parsed >= selected``). Off where an offered item may legitimately
+    #: abstain (extract).
+    real_offered_all: bool = False
 
 
 @dataclass(frozen=True)
@@ -352,6 +360,16 @@ def load_pipeline_config(config_dir: str | Path | None = None) -> PipelineConfig
         count_key = real.get("count_key")
         if count_key is not None and not isinstance(count_key, str):
             raise PipelineConfigError(f"gates.{stage_id}.real_work.count_key must be a string")
+        offered_key = real.get("offered_key")
+        if offered_key is not None and not isinstance(offered_key, str):
+            raise PipelineConfigError(f"gates.{stage_id}.real_work.offered_key must be a string")
+        offered_all = real.get("offered_all", False)
+        if not isinstance(offered_all, bool):
+            raise PipelineConfigError(f"gates.{stage_id}.real_work.offered_all must be a boolean")
+        if offered_all and offered_key is None:
+            raise PipelineConfigError(
+                f"gates.{stage_id}.real_work.offered_all needs an offered_key"
+            )
         gates[str(stage_id)] = GateSpec(
             stage_id=str(stage_id),
             dry_run_limit=dry_limit,
@@ -363,6 +381,8 @@ def load_pipeline_config(config_dir: str | Path | None = None) -> PipelineConfig
             real_limit=_optional_positive_int(
                 real.get("limit"), f"gates.{stage_id}.real_work.limit"
             ),
+            real_offered_key=offered_key,
+            real_offered_all=offered_all,
         )
     missing_gates = sorted(set(stages) - set(gates))
     if missing_gates:

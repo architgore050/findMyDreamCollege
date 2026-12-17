@@ -544,7 +544,16 @@ def test_each_cycle_keeps_its_own_raw_logs_and_quality_report(config_dir: Path, 
     config = _config(config_dir)
     for run_id, parsed in (("cycle-1", 3), ("cycle-2", 7)):
         runner = FakeRunner(
-            {"acquire": [("stdout", _summary("acquire", {"parsed": parsed, "pages": parsed}))]}
+            {
+                "acquire": [
+                    (
+                        "stdout",
+                        _summary(
+                            "acquire", {"parsed": parsed, "pages": parsed, "selected": parsed}
+                        ),
+                    )
+                ]
+            }
         )
         plan = build_plan(
             config,
@@ -791,7 +800,7 @@ def test_zero_work_crawl_does_not_block_the_chain(config_dir: Path, tmp_path: Pa
                     ),
                 )
             ],
-            "acquire": [("stdout", _summary("acquire", {"parsed": 3}))],
+            "acquire": [("stdout", _summary("acquire", {"parsed": 3, "selected": 3}))],
         }
     )
     plan = _plan(config_dir, chain="crawl,acquire", limit=5, log_dir=tmp_path / "drained")
@@ -863,7 +872,7 @@ def test_pipeline_run_fails_when_a_real_work_gate_is_not_met(config_dir: Path, t
 def test_pipeline_run_succeeds_when_every_real_work_gate_is_met(config_dir: Path, tmp_path: Path):
     runner = FakeRunner(
         {
-            "acquire": [("stdout", _summary("acquire", {"parsed": 2}))],
+            "acquire": [("stdout", _summary("acquire", {"parsed": 2, "selected": 2}))],
             "score": [("stdout", _summary("score", {"programmes": 3, "written": 3}))],
         }
     )
@@ -992,6 +1001,40 @@ def test_aggregate_real_work_gate_keeps_a_missing_count_unknown(config_dir: Path
     failures = real_work_gate_failures(config, ["score"], cycles)
     assert len(failures) == 1
     assert "programmes=UNKNOWN" in failures[0].detail
+
+
+def test_aggregate_real_work_gate_passes_a_crawl_only_drain(config_dir: Path):
+    """The drained13t regression: a drain that only crawled is not a failure.
+
+    Every cycle offered acquire nothing and the extract queue was empty;
+    parsed/extracted stay 0 while crawl did real work, and the aggregate gate
+    must pass instead of demanding work the data does not have.
+    """
+    config = _config(config_dir)
+    cycles = [
+        [
+            _stage_record("crawl", {"attempted": 50, "effective": 100}),
+            _stage_record("acquire", {"parsed": 0, "selected": 0}),
+            _stage_record("extract", {"extracted": 0, "queued": 0}),
+        ]
+        for _ in range(3)
+    ]
+    assert real_work_gate_failures(config, ["crawl", "acquire", "extract"], cycles) == []
+
+
+def test_aggregate_real_work_gate_fails_when_offered_work_did_nothing(config_dir: Path):
+    """A non-empty queue that produced nothing still fails, cycle after cycle."""
+    config = _config(config_dir)
+    cycles = [
+        [
+            _stage_record("acquire", {"parsed": 0, "selected": 2}),
+            _stage_record("extract", {"extracted": 0, "queued": 1}),
+        ]
+    ]
+    failures = real_work_gate_failures(config, ["acquire", "extract"], cycles)
+    assert [failure.stage for failure in failures] == ["acquire", "extract"]
+    assert "parsed=0 < selected=2" in failures[0].detail
+    assert "extracted=0 < min_count=1" in failures[1].detail
 
 
 def test_verify_gate_allows_an_empty_stage_because_verification_is_inline(config_dir: Path):
@@ -1126,7 +1169,7 @@ def test_chain_teardown_stops_server_and_records_event(config_dir: Path, tmp_pat
     runner = FakeRunner(
         {
             "crawl": [("stdout", _summary("crawl", {"planned": 1}))],
-            "extract": [("stdout", _summary("extract", {"extracted": 1}))],
+            "extract": [("stdout", _summary("extract", {"extracted": 1, "queued": 1}))],
             "score": [("stdout", _summary("score", {"programmes": 1, "written": 1}))],
         }
     )
@@ -1154,7 +1197,7 @@ def test_chain_teardown_failure_never_masks_run_result(config_dir: Path, tmp_pat
     runner = FakeRunner(
         {
             "crawl": [("stdout", _summary("crawl", {"planned": 1}))],
-            "extract": [("stdout", _summary("extract", {"extracted": 1}))],
+            "extract": [("stdout", _summary("extract", {"extracted": 1, "queued": 1}))],
             "score": [("stdout", _summary("score", {"programmes": 1, "written": 1}))],
         }
     )
@@ -1209,10 +1252,14 @@ def _passing_stage_results(config: Any, plan: Any) -> list[dict[str, Any]]:
     for stage in plan.stages:
         gate = config.gates[stage.id]
         key = gate.real_count_key
+        counts = {key: max(gate.real_min_count, 1)} if key else {}
+        if gate.real_offered_key:
+            # Offered work is the done count: nothing was left over.
+            counts[gate.real_offered_key] = max(counts.get(key, 0), 1)
         results.append(
             {
                 "stage": stage.id,
-                "counts": {key: max(gate.real_min_count, 1)} if key else {},
+                "counts": counts,
                 "ok": True,
                 "reason": None,
             }
@@ -1850,12 +1897,60 @@ def test_gates_real_work_accepts_non_crawl_stage_with_items_out(config_dir: Path
     assert "parsed=10" in passed.results[0].detail
 
 
-def test_gates_real_work_fails_on_non_crawl_zero_items_out(config_dir: Path):
-    """acquire parsed=0 fails real-work on its own count_key, not `effective`."""
+def test_gates_real_work_passes_a_drained_acquire(config_dir: Path):
+    """selected=0 is a drained queue: parsed=0 is the honest outcome.
+
+    The drained13t regression: a healthy crawl-only drain failed the aggregate
+    gate with ``acquire: parsed=0 < 1`` although acquire was offered nothing.
+    """
     config = _config(config_dir)
-    failed = run_gates(config, ["acquire"], mode="real-work", events_path=FIXTURE_ACQUIRE_ZERO)
+    drained = run_gates(config, ["acquire"], mode="real-work", events_path=FIXTURE_ACQUIRE_ZERO)
+    assert drained.ok is True
+    assert "nothing offered (selected=0)" in drained.results[0].detail
+
+
+def test_gates_real_work_fails_on_offered_but_unparsed_acquire(config_dir: Path, tmp_path: Path):
+    """acquire selected=2 parsed=0: work was offered and none of it parsed."""
+    config = _config(config_dir)
+    offered = _recorded_stage_run(
+        tmp_path, "acquire", {"parsed": 0, "selected": 2}, name="acquire-offered"
+    )
+    failed = run_gates(config, ["acquire"], mode="real-work", events_path=offered)
     assert failed.ok is False
-    assert "zero work (parsed=0)" in failed.results[0].detail
+    assert "parsed=0 < selected=2" in failed.results[0].detail
+
+
+def test_gates_real_work_passes_an_empty_extract_queue(config_dir: Path, tmp_path: Path):
+    """extract queued=0 extracted=0: nothing was offered, the stage is drained."""
+    config = _config(config_dir)
+    drained = _recorded_stage_run(
+        tmp_path, "extract", {"extracted": 0, "queued": 0}, name="extract-drained"
+    )
+    report = run_gates(config, ["extract"], mode="real-work", events_path=drained)
+    assert report.ok is True
+    assert "nothing offered (queued=0)" in report.results[0].detail
+
+
+def test_gates_real_work_fails_on_a_nonempty_extract_queue_with_zero_extracted(
+    config_dir: Path, tmp_path: Path
+):
+    """extract queued=2 extracted=0: the queue had work and none was extracted."""
+    config = _config(config_dir)
+    stuck = _recorded_stage_run(
+        tmp_path, "extract", {"extracted": 0, "queued": 2}, name="extract-stuck"
+    )
+    failed = run_gates(config, ["extract"], mode="real-work", events_path=stuck)
+    assert failed.ok is False
+    assert "extracted=0 < min_count=1" in failed.results[0].detail
+
+
+def test_gates_real_work_fails_an_extract_without_a_queue_count(config_dir: Path):
+    """An unrecorded queue is UNKNOWN, never a silent zero: the gate fails."""
+    config = _config(config_dir)
+    unknown = _stage_record("extract", {"extracted": 0})
+    result = check_stage_record(config, "extract", unknown)
+    assert result.ok is False
+    assert "queued=UNKNOWN" in result.detail
 
 
 def _recorded_stage_run(root: Path, stage: str, counts: dict[str, int], *, name: str) -> Path:

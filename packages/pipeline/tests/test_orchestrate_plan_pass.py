@@ -452,6 +452,9 @@ def test_abstained_documents_carry_a_stable_reason(tmp_path, registry) -> None:
     assert stored.plan_state == "abstained"
     assert stored.plan_reason == "family_undetected_text|plan_v1"
     assert summary.counts["still_abstained"] == 1
+    # An abstention is its own outcome, never planned (extractable) work.
+    assert summary.counts.get("planned", 0) == 0
+    assert summary.counts.get("linked", 0) == 0
     assert summary.metadata["reasons"] == {"family_undetected_text": 1}
     assert summary.counts["plan.reason.family_undetected_text"] == 1
 
@@ -494,7 +497,11 @@ def test_second_run_makes_no_changes(tmp_path, registry) -> None:
     second = _summary()
     stage.run(summary=second)
 
-    assert first.counts["planned"] == 2
+    # Only the linked document is planned (extractable); the waiting one is a
+    # deferral with its own counter, never planned work.
+    assert first.counts["planned"] == 1
+    assert first.counts["linked"] == 1
+    assert first.counts["awaiting_text"] == 1
     # The waiting document's first attempt is scheduled with backoff, so the
     # second run honours the ledger instead of re-reading the same bytes.
     assert second.counts["plan.candidates"] == 1
@@ -1069,7 +1076,10 @@ def test_force_re_decides_a_terminal_row(tmp_path, registry) -> None:
     planner_pass.run(summary=forced, force=True)
 
     assert forced.counts["plan.candidates"] == 1
-    assert forced.counts.get("planned", 0) == 1  # re-decided: awaiting text
+    # Re-decided, but not extractable: awaiting text has its own counter and
+    # is never reported as planned work.
+    assert forced.counts.get("planned", 0) == 0
+    assert forced.counts["awaiting_text"] == 1
     # The re-decision was a host-condition outcome, so the row re-armed.
     retry = documents.get_retry(document.id, stage="plan")
     assert retry is not None and retry.terminal is False and retry.attempts == 1
