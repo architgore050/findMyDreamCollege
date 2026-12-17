@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
@@ -38,6 +39,7 @@ from fmd.ingest.colleges import (
     DEFAULT_PLACEHOLDER_PATTERN,
     college_list_config,
     college_records_from_html,
+    per_domain_state,
 )
 from fmd.ingest.inventory import (
     InventoryFieldMap,
@@ -93,7 +95,9 @@ INVENTORY_EXTRACTOR = "fmd.ingest.inventory"
 #: document is then ingested again (the marker stores the version).
 #: 1.1.0: row spans resolve escaped/collapsed JSON; college lists record why a
 #: page named no college; per-source parsed/unaligned/skipped metrics.
-INVENTORY_EXTRACTOR_VERSION = "1.1.0"
+#: 1.2.0: college lists derive the college type from an explicit name token and
+#: the state from the source's per-domain metadata; field metrics per source.
+INVENTORY_EXTRACTOR_VERSION = "1.2.0"
 #: How many inventory rows one run may scan to find `limit` un-ingested ones.
 #: A re-run over already-ingested documents must not starve the rest of the
 #: queue behind the first `limit` rows.
@@ -655,11 +659,18 @@ class InventoryStage:
         )
         placeholder = str(config.get("placeholder_pattern") or DEFAULT_PLACEHOLDER_PATTERN)
         base_url = str(getattr(document, "url", "") or "")
+        type_patterns = config.get("type_patterns") or {}
+        if not isinstance(type_patterns, Mapping):
+            raise InventoryPayloadError(
+                "college_list.type_patterns must be a mapping of type -> regex"
+            )
         records, dropped = college_records_from_html(
             text,
             college_pattern=pattern,
             base_url=base_url,
             placeholder_pattern=placeholder,
+            type_patterns={str(key): str(value) for key, value in type_patterns.items()},
+            state=per_domain_state(params, base_url),
         )
         summary.bump("records", len(records))
         summary.bump("records_dropped", len(dropped))
@@ -668,16 +679,24 @@ class InventoryStage:
         institution_type = config.get("institution_type")
         domain_count = 0
         seen_domains: set[str] = set()
+        fields: dict[str, int] = {"institution_type": 0, "state": 0, "website": 0}
         for record in records:
             record = replace(
                 record,
                 country=str(country) if country else None,
-                institution_type=str(institution_type) if institution_type else None,
+                # A name-derived type is explicit evidence; the registry's
+                # blanket type is only a fallback for pages that print none.
+                institution_type=(
+                    record.institution_type or (str(institution_type) if institution_type else None)
+                ),
             )
             entity, created = self._upsert_entity(record, source_id=source_id)
             if entity is None:
                 summary.bump("records_dropped")
                 continue
+            for name in fields:
+                if getattr(record, name, None):
+                    fields[name] += 1
             summary.bump("entities_created" if created else "entities_matched")
             summary.bump("aliases", self._put_aliases(entity.id, record, source_id=source_id))
             domain = domain_from_website(record.website)
@@ -711,6 +730,10 @@ class InventoryStage:
             "unaligned": len(dropped),
             "dropped": len(dropped),
             "dropped_reasons": reasons,
+            # What the source actually supplied, field by field: a run can say
+            # "573 colleges, 540 typed, 573 stated, 0 with a website" instead of
+            # only a total. UNKNOWN fields are absent here, not counted as 0.
+            "fields": fields,
         }
         if not records:
             # An empty parse is a finding, not a success: say so, with the
@@ -1651,6 +1674,7 @@ def _source_metrics(outcomes: list[dict[str, Any]]) -> dict[str, dict[str, Any]]
                 "entities_matched": 0,
                 "domains": 0,
                 "claims": 0,
+                "fields": {},
             },
         )
         document_id = outcome.get("document_id")
@@ -1664,6 +1688,8 @@ def _source_metrics(outcomes: list[dict[str, Any]]) -> dict[str, dict[str, Any]]
             row["entities_matched"] += int(outcome.get("entities_matched") or 0)
             row["domains"] += int(outcome.get("domains") or 0)
             row["claims"] += int(outcome.get("claims") or 0)
+            for name, count in (outcome.get("fields") or {}).items():
+                row["fields"][name] = row["fields"].get(name, 0) + int(count or 0)
         elif kind == "recognition_unaligned":
             row["unaligned"] += 1
         elif kind in {"skipped", "not_applicable", "rejected"}:

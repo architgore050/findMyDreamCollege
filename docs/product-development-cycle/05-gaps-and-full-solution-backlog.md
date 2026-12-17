@@ -825,3 +825,33 @@ Residual risk: a genuinely broken child conversion still fails the run
 extraction survives (cache policy change, object-store loss), acquire only
 re-makes it when the extract resume key re-admits the snapshot; the gap-fill
 path parks the document at the retry bound for a human instead of looping.
+
+## 31. State-health college lists: type/state left UNKNOWN on every entity (2026-12-17)
+
+Deep analysis of drained13i: 569 entities created from state health-university
+college lists carried no website, `institution_type` or state, and the run
+created zero new institution domains - so every one of them was an entity with
+no attribute and no crawl seed. The payload is not silent: the RUHS list prints
+"GOVERNMENT DENTAL COLLEGE", "COLLEGE OF NURSING", "PHARMACY COLLEGE", ... and
+each publishing university is in one state. NABH stays UNKNOWN: its payload
+genuinely prints only a name (documented at `config/sources.yaml:nabh_hospitals`).
+
+| ID | Cause | Fix | Where |
+|---|---|---|---|
+| D41.1 | The college-list ingester read only the college name and an off-host link; the type word in the name and the university's state were never derived | `college_list.type_patterns` (ordered explicit tokens, including the source's own printed spellings) maps a printed name to a type; `per_domain.<host>.state` is stamped as the source's own state context. No match stays UNKNOWN (never a default). A website still comes only from a link the page prints | `fmd/ingest/colleges.py:college_records_from_html`, `college_type`, `per_domain_state`; `config/sources.yaml:state_health_universities` |
+| D41.2 | No metric said what a source supplied field by field, so 569 empty entities looked like a successful parse | The `college_list` outcome carries `fields` (`institution_type`/`state`/`website` counts), aggregated per source in the run metadata | `fmd/orchestrate/ingest.py:_ingest_college_list`, `_source_metrics` |
+
+On the stored RUHS document (573 colleges): 550 typed (296 pharmacy, 179
+nursing, 39 medical, 15 physiotherapy, 8 dental, 7 public health, 6
+paramedical), 23 genuinely untyped (e.g. "MAHATMA GANDHI ENGINEERING COLLEGE"),
+573 stated Rajasthan, 0 websites (the page links no college site).
+`INVENTORY_EXTRACTOR_VERSION` is bumped to 1.2.0 so already-marked documents
+re-ingest under the new parser.
+
+Residual risk: the type is a word match on the printed name, so a college that
+names its type only in its course list stays UNKNOWN; first-match-wins means a
+"College of Nursing" attached to a medical institute is nursing (the specific
+type wins by design). The state is the university's own state - an affiliated
+college outside it would be mis-stated, but affiliation is state-scoped and no
+state is ever parsed from a college name. Existing entities are filled through
+`EntitiesRepo.update_details` (COALESCE), so a re-ingest never clears a value.

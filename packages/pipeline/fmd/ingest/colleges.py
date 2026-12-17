@@ -15,7 +15,14 @@ This module reads only the page's structure:
   college domain and must not collapse every college onto one queue row (it is
   also not a college name: "Affiliated Colleges" is navigation);
 * no domain is ever invented from a name. A college without a published link
-  becomes an entity with ``website=None`` and no crawl seed.
+  becomes an entity with ``website=None`` and no crawl seed;
+* a college type is read only from an explicit word in the printed name
+  (``DENTAL COLLEGE``, ``COLLEGE OF NURSING``) through the registry's ordered
+  ``type_patterns``; a name with no type word stays ``UNKNOWN`` (``None``), never
+  inferred from the university or the courses it might offer;
+* the state is the source's own state context (the affiliating university is
+  in one state and affiliation is state-scoped), read from
+  ``params.per_domain.<host>.state`` metadata, never parsed out of a name.
 
 Names are whitespace-collapsed and deduplicated case-insensitively; the first
 spelling seen wins. The parser never invents a college and never reads text as
@@ -106,12 +113,53 @@ def same_site(base_url: str, other_url: str) -> bool:
     return host_matches(_host(other_url), _host(base_url))
 
 
+def college_type(name: str, type_patterns: Mapping[str, str]) -> str | None:
+    """The registry's first type whose pattern appears in ``name``, or ``None``.
+
+    ``type_patterns`` is ordered (YAML mapping order): the most specific type
+    is declared first. A name that prints no type word matches nothing and is
+    ``UNKNOWN`` - the caller never falls back to a default type.
+    """
+    for label, pattern in type_patterns.items():
+        if re.search(str(pattern), name):
+            return str(label)
+    return None
+
+
+def per_domain_state(params: Mapping[str, Any], url: str) -> str | None:
+    """The state the source declares for a document's host, or ``None``.
+
+    ``params.per_domain.<host>.state`` is metadata about the institution that
+    publishes the document (RUHS is in Rajasthan), the same per-domain block the
+    adapter reads for fetch settings. Affiliation is state-scoped, so a college
+    list published by that university describes colleges in that state. The
+    state is never read out of a college name: a name may carry a city, not a
+    state, and a guess would stamp a wrong state on an entity.
+    """
+    per_domain = params.get("per_domain") or {}
+    if not isinstance(per_domain, Mapping):
+        return None
+    host = (urlsplit(url).hostname or "").lower()
+    for key, entry in per_domain.items():
+        if not isinstance(entry, Mapping):
+            continue
+        domain = str(key).lower().lstrip(".")
+        if not domain or not host_matches(host, domain):
+            continue
+        state = entry.get("state")
+        if state:
+            return str(state)
+    return None
+
+
 def college_records_from_html(
     text: str,
     *,
     college_pattern: str,
     base_url: str,
     placeholder_pattern: str = DEFAULT_PLACEHOLDER_PATTERN,
+    type_patterns: Mapping[str, str] | None = None,
+    state: str | None = None,
 ) -> tuple[list[InventoryRecord], list[dict[str, Any]]]:
     """Parse one college-list page into ``(kept, dropped)`` records.
 
@@ -120,6 +168,10 @@ def college_records_from_html(
     ``duplicate``) and per ignored link (``in_site``: a navigation link back
     into the university, ``non_http``), so a run ledger can say why a page
     named fewer colleges than it printed.
+
+    ``type_patterns`` (registry ``college_list.type_patterns``) maps a college
+    type to an explicit pattern; ``state`` is the source's own state context.
+    Both are optional: without them the record keeps ``UNKNOWN`` fields.
     """
     parser = _CollegeListParser()
     parser.feed(text)
@@ -128,6 +180,7 @@ def college_records_from_html(
 
     college_re = re.compile(college_pattern)
     placeholder_re = re.compile(placeholder_pattern)
+    type_patterns = type_patterns or {}
 
     websites: dict[str, str] = {}
     linked: list[str] = []
@@ -169,7 +222,14 @@ def college_records_from_html(
             dropped.append({"reason": "duplicate", "name": label})
             continue
         seen.add(key)
-        kept.append(InventoryRecord(name=label, website=websites.get(key)))
+        kept.append(
+            InventoryRecord(
+                name=label,
+                website=websites.get(key),
+                institution_type=college_type(label, type_patterns),
+                state=state,
+            )
+        )
     return kept, dropped
 
 
@@ -183,5 +243,7 @@ __all__ = [
     "DEFAULT_PLACEHOLDER_PATTERN",
     "college_list_config",
     "college_records_from_html",
+    "college_type",
+    "per_domain_state",
     "same_site",
 ]
