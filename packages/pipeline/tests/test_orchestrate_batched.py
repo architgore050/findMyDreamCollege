@@ -14,6 +14,7 @@ import signal
 import sys
 import threading
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -1254,8 +1255,9 @@ def test_from_cache_uncached_defers_with_retry_no_docling(tmp_path) -> None:
     assert summary.failed is False  # deferred, not a failed stage
     deferred = [row for row in summary.outcomes if row.get("outcome") == "deferred"]
     assert deferred and deferred[0]["reason"] == "missing_parse_cache"
-    retry = harness.snapshots.get_retry(snapshot.id, stage="extract")
+    retry = harness.documents.get_retry(document.id, stage="acquire")
     assert retry is not None and retry.last_reason == "missing_parse_cache"
+    assert harness.snapshots.get_retry(snapshot.id, stage="extract") is None
 
 
 def test_no_acquire_uncached_records_missing_parse_no_docling(tmp_path) -> None:
@@ -1678,8 +1680,9 @@ def test_acquired_document_without_a_parse_is_deferred_not_extracted(tmp_path) -
     assert extractable == []
     assert cycle.counts["missing_parse_cache"] == 1
     assert cycle.counts["deferred"] == 1
-    retry = harness.snapshots.get_retry(snapshot.id, stage="extract")
+    retry = harness.documents.get_retry(document.id, stage="acquire")
     assert retry is not None and retry.last_reason == "missing_parse_cache"
+    assert harness.snapshots.get_retry(snapshot.id, stage="extract") is None
 
 
 def test_child_raw_logs_are_captured_per_cycle(tmp_path) -> None:
@@ -1991,6 +1994,77 @@ def test_batched_live_run_drains_gapfill_requests_without_keep_server(
     assert "start" in harness.controller.events
     assert "wait_ready" in harness.controller.events
     assert harness.controller.stopped is True
+
+
+def test_gapfill_drain_waits_for_a_short_retry_backoff(tmp_path) -> None:
+    """A retry due inside the horizon is waited for (the server stays cold).
+
+    The deferral is a clock, not a verdict: minutes of waiting are cheaper
+    than a whole new chain, so the drain sleeps until the retry is due. The
+    horizon (``gapfill.budgets.retry_wait_s``) keeps a multi-hour backoff from
+    holding the run.
+    """
+    harness = BatchedHarness(tmp_path, _registry())
+    _document, snapshot = harness.add_document("https://college.ac.in/a.pdf", "a", 3)
+    harness.snapshots.record_retry(
+        snapshot.id,
+        stage="extract",
+        reason="chunk_failed:1",
+        max_attempts=5,
+        backoff_s=60,
+        max_backoff_s=60,
+    )
+    waits: list[float] = []
+    harness.runner._restart_sleep = waits.append
+    request = _gapfill_request(snapshot.id)
+    now = datetime.now(UTC)
+
+    due = harness.runner._request_retry_due(request, now=now)
+    assert due is not None and due > now
+    waited = harness.runner._wait_for_gapfill_retries([request])
+
+    assert waits == [waited]
+    assert 0 < waited <= 60
+
+
+def test_gapfill_drain_does_not_wait_past_the_horizon(tmp_path) -> None:
+    """A retry beyond the horizon is left pending, with its due time recorded."""
+    harness = BatchedHarness(tmp_path, _registry())
+    _document, snapshot = harness.add_document("https://college.ac.in/a.pdf", "a", 3)
+    harness.snapshots.record_retry(
+        snapshot.id,
+        stage="extract",
+        reason="chunk_failed:1",
+        max_attempts=5,
+        backoff_s=100_000,
+        max_backoff_s=100_000,
+    )
+    waits: list[float] = []
+    harness.runner._restart_sleep = waits.append
+
+    waited = harness.runner._wait_for_gapfill_retries([_gapfill_request(snapshot.id)])
+
+    assert waited == 0.0
+    assert waits == []
+
+
+def test_gapfill_drain_does_not_wait_for_a_due_retry(tmp_path) -> None:
+    """An already-due retry needs no wait: the drain runs immediately."""
+    harness = BatchedHarness(tmp_path, _registry())
+    _document, snapshot = harness.add_document("https://college.ac.in/a.pdf", "a", 3)
+    harness.snapshots.record_retry(
+        snapshot.id,
+        stage="extract",
+        reason="chunk_failed:1",
+        max_attempts=5,
+        backoff_s=0,
+        max_backoff_s=0,
+    )
+    waits: list[float] = []
+    harness.runner._restart_sleep = waits.append
+
+    assert harness.runner._wait_for_gapfill_retries([_gapfill_request(snapshot.id)]) == 0.0
+    assert waits == []
 
 
 class ReviewT1(PageCountT1):

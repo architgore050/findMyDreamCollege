@@ -55,6 +55,15 @@ budgets:
   # Latest extractions scanned to find gaps (newest first), so a huge DB is
   # never scanned whole for one bounded run.
   max_extractions_scanned: 2000
+  # How long the extract drain may wait for a pending re-extraction whose
+  # target is still in retry backoff (retry_state on the snapshot's extract or
+  # the document's acquire row). When the backoff expires inside this horizon
+  # the request runs in the same run; a later due time stays pending for the
+  # next run with its due time recorded in the outcome. Measured: drained13t
+  # deferred 4 requests whose retry was due 9 min after the run ended; the
+  # multi-hour later attempts of a repeatedly failing document are not waited
+  # for.
+  retry_wait_s: 900
 
 policy:
   # fail: the run exits non-zero when the model/search backend is unavailable

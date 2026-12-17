@@ -156,8 +156,9 @@ def test_0015_unparks_only_unreviewed_legacy_deferred_rows(schema_database, tmp_
     for path in sorted(MIGRATIONS.glob("*.sql")):
         # Everything after 0015 is pre-applied so 0015's data effect is what
         # this test exercises; a later migration must not be replayed here.
-        # 0025 alters the retry_state table 0015 creates, so it runs after.
-        if path.name.startswith(("0015", "0025")):
+        # 0025 alters the retry_state table 0015 creates and 0029 repairs rows
+        # in it, so both run after (below).
+        if path.name.startswith(("0015", "0025", "0029")):
             continue
         shutil.copy(path, legacy / path.name)
     run_migrations(schema_database, legacy)
@@ -199,8 +200,11 @@ def test_0015_unparks_only_unreviewed_legacy_deferred_rows(schema_database, tmp_
     only_0015.mkdir()
     shutil.copy(MIGRATIONS / "0015_retry_state.sql", only_0015)
     assert run_migrations(schema_database, only_0015) == ["0015_retry_state"]
-    # The one migration staged out because it builds on 0015 applies cleanly.
-    assert run_migrations(schema_database) == ["0025_retry_terminal"]
+    # The migrations staged out because they build on 0015 apply cleanly.
+    assert run_migrations(schema_database) == [
+        "0025_retry_terminal",
+        "0029_retry_missing_parse_acquire",
+    ]
 
     parked_row = documents.get(parked)
     assert parked_row is not None
@@ -605,3 +609,94 @@ def test_terminal_verdict_is_kept_and_excluded_from_retry(db) -> None:
     documents.clear_retry(settled, stage="plan")
     assert documents.get_retry(settled, stage="plan") is None
     assert documents.count_plan_retry_terminal() == 1
+
+
+# ------------------------------------------------------------------ routing
+
+
+def test_missing_parse_retry_is_acquire_owned(db) -> None:
+    """A missing parse gates on acquire, not on extract.
+
+    The pre-routing row (stage ``extract``, reason ``missing_parse_cache``)
+    blocked BOTH queues - acquire included - for hours. Routed to the
+    document's acquire row, acquire is re-admitted when due, and a chunk-window
+    extract row still bounds extraction.
+    """
+    documents = DocumentsRepo(db)
+    snapshots = SnapshotsRepo(db)
+    document = _document(
+        db, extraction_family="accreditation", entity_id=_entity(db), plan_state="linked"
+    )
+    snapshot = _snapshot(db, document)
+
+    # The legacy row: an extract retry for a condition only acquire can fix.
+    snapshots.record_retry(
+        snapshot,
+        stage="extract",
+        reason="missing_parse_cache",
+        max_attempts=5,
+        backoff_s=3600,
+        max_backoff_s=3600,
+    )
+    assert _selected(db) == []
+
+    # Routed: no extract row, one acquire row (backing off).
+    snapshots.clear_retry(snapshot, stage="extract")
+    documents.record_retry(
+        document,
+        stage="acquire",
+        reason="missing_parse_cache",
+        max_attempts=5,
+        backoff_s=3600,
+        max_backoff_s=3600,
+    )
+    assert _selected(db) == []
+    _force_retry_due(db, kind="document", subject_id=document, stage="acquire")
+    assert _selected(db) == [snapshot]  # acquire can convert the document again
+
+    # A chunk-window row is extract's own condition and still bounds repeats.
+    snapshots.record_retry(
+        snapshot,
+        stage="extract",
+        reason="chunk_failed:1",
+        max_attempts=5,
+        backoff_s=3600,
+        max_backoff_s=3600,
+    )
+    assert _selected(db) == []
+
+
+def test_0029_clears_only_missing_parse_extract_rows(schema_database, tmp_path) -> None:
+    """The data repair moves the misrouted rows out; chunk retries survive."""
+    staged = tmp_path / "migrations_0028"
+    staged.mkdir()
+    for path in sorted(MIGRATIONS.glob("*.sql")):
+        if path.name.startswith("0029"):
+            continue
+        shutil.copy(path, staged / path.name)
+    run_migrations(schema_database, staged)
+
+    document = _document(
+        schema_database,
+        extraction_family="accreditation",
+        entity_id=_entity(schema_database),
+        plan_state="linked",
+    )
+    missing = _snapshot(schema_database, document, "a")
+    chunked = _snapshot(schema_database, document, "b")
+    snapshots = SnapshotsRepo(schema_database)
+    for snapshot, reason in ((missing, "missing_parse_cache"), (chunked, "chunk_failed:1")):
+        snapshots.record_retry(
+            snapshot,
+            stage="extract",
+            reason=reason,
+            max_attempts=5,
+            backoff_s=3600,
+            max_backoff_s=3600,
+        )
+
+    assert run_migrations(schema_database) == ["0029_retry_missing_parse_acquire"]
+
+    assert snapshots.get_retry(missing, stage="extract") is None
+    kept = snapshots.get_retry(chunked, stage="extract")
+    assert kept is not None and kept.last_reason == "chunk_failed:1"

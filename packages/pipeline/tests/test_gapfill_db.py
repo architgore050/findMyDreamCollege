@@ -334,6 +334,49 @@ def test_pending_request_in_extract_backoff_is_not_drain_work(pg_database: Any) 
     assert probe_pending_work(pg_database).gapfill_requests is False
 
 
+def test_pending_request_in_acquire_backoff_is_not_drain_work(pg_database: Any) -> None:
+    """A missing parse is acquire's retry: its backoff gates the request too.
+
+    Both queues select through ``list_extractable``, which gates on the
+    document's acquire row and the snapshot's extract row. A request whose
+    target waits on acquire must not keep ``--until-drained`` alive while that
+    row backs off, and must count as work again once it is due.
+    """
+    from fmd.orchestrate.pipeline import probe_pending_work
+
+    ids = _seed(pg_database)
+    extraction_id = _extraction(pg_database, ids["snapshot"], grade=None)
+    requests = GapfillRequestsRepo(pg_database)
+    requests.create(
+        _request(
+            snapshot_id=ids["snapshot"],
+            extraction_id=extraction_id,
+            document_id=ids["document"],
+            entity_id=ids["entity"],
+        )
+    )
+    documents = DocumentsRepo(pg_database)
+    documents.record_retry(
+        ids["document"],
+        stage="acquire",
+        reason="missing_parse_cache",
+        max_attempts=5,
+        backoff_s=3600,
+        max_backoff_s=604800,
+    )
+    assert requests.has_pending() is False
+    assert probe_pending_work(pg_database).gapfill_requests is False
+
+    with pg_database.connection() as conn:
+        conn.execute(
+            "UPDATE retry_state SET next_retry_at = now() - interval '1 minute' "
+            "WHERE subject_kind = 'document' AND subject_id = %s AND stage = 'acquire'",
+            (ids["document"],),
+        )
+    assert requests.has_pending() is True
+    assert probe_pending_work(pg_database).gapfill_requests is True
+
+
 def test_db_context_builds_gaps_with_section_hint(pg_database: Any) -> None:
     ids = _seed(pg_database)
     _extraction(pg_database, ids["snapshot"], grade=None)

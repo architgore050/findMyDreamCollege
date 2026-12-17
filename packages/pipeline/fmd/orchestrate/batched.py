@@ -46,6 +46,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -62,6 +63,7 @@ from fmd.db.repositories import GapfillRequestsRepo
 from fmd.extract.pdf import _is_pdf
 from fmd.extract.pipeline import resume_model_for, target_for_document
 from fmd.extract.prompts import current_prompt_refs
+from fmd.gapfill.config import load_gapfill_config
 from fmd.obs.metrics import emit as metrics_emit
 from fmd.orchestrate.acquire import AcquisitionStage
 from fmd.orchestrate.extract import DEFAULT_TOOL_VERSION, Extractor, defer_missing_parse
@@ -85,6 +87,7 @@ from fmd.orchestrate.plan import (
     programme_evidence_provider,
     seat_matrix_predicates,
 )
+from fmd.orchestrate.retry import RETRY_BACKOFF, RETRY_EXHAUSTED, retry_gate
 from fmd.orchestrate.slots import SlotPhase, SlotPolicy, SlotServer, plan_slot_phases
 from fmd.plan.gates import AdmissionPolicy
 
@@ -517,8 +520,19 @@ class BatchedRunner:
             return
         extractor = self._extractor(allow_convert=False)
         requests = extractor.gapfill_requests
-        if requests is None or not requests.list_pending(1):
+        if requests is None:
             return
+        pending = requests.list_pending()
+        if not pending:
+            return
+        # A request whose target is still in retry backoff cannot run yet. When
+        # the backoff expires inside the run's remaining budget, wait for it
+        # here (the server is not started until then) instead of ending the run
+        # minutes before the work becomes runnable. A later due time stays
+        # pending for the next run, recorded with its due time by the extractor.
+        waited = self._wait_for_gapfill_retries(pending)
+        if waited:
+            summary.metadata["gapfill_retry_wait_s"] = round(waited, 3)
         if controller is not None:
             try:
                 controller.start()
@@ -530,6 +544,62 @@ class BatchedRunner:
             extractor.run(summary=summary, selected=[], force=self.force, count_unplanned=False)
         except Exception as exc:  # recorded, never hidden; the run exits non-zero
             summary.fail("gapfill_drain", f"{type(exc).__name__}: {exc}")
+
+    def _wait_for_gapfill_retries(self, pending: list[Any]) -> float:
+        """Sleep until the earliest pending request's retry is due, if short.
+
+        The horizon is ``gapfill.budgets.retry_wait_s`` (registry): a retry due
+        further out is left to the next run instead of holding this one. Returns
+        the seconds waited (0 when nothing was waited for), so the decision is
+        testable and never implicit.
+        """
+        now = datetime.now(UTC)
+        due = self._earliest_gapfill_due(pending, now=now)
+        if due is None:
+            return 0.0
+        delay = (due - now).total_seconds()
+        horizon = float(load_gapfill_config().budgets.retry_wait_s)
+        if delay <= 0 or delay > horizon:
+            return 0.0
+        (self._restart_sleep or time.sleep)(delay)
+        return delay
+
+    def _earliest_gapfill_due(self, pending: list[Any], *, now: datetime) -> datetime | None:
+        """The soonest retry clock a pending request waits on, or ``None``.
+
+        Each request's target is gated by its snapshot's extract row and its
+        document's acquire row (the same two gates ``list_extractable``
+        applies); the request can run only when both are due, so a target's
+        due time is the later of the two. An exhausted row is no wait: the
+        extractor parks or fails the request instead.
+        """
+        earliest: datetime | None = None
+        for request in pending:
+            due = self._request_retry_due(request, now=now)
+            if due is not None and (earliest is None or due < earliest):
+                earliest = due
+        return earliest
+
+    def _request_retry_due(self, request: Any, *, now: datetime) -> datetime | None:
+        orchestrator = self.orchestrator
+        checks = (
+            (getattr(orchestrator, "snapshots", None), int(request.snapshot_id), "extract"),
+            (
+                getattr(orchestrator, "documents", None),
+                int(getattr(request, "document_id", 0) or 0),
+                "acquire",
+            ),
+        )
+        dues: list[datetime] = []
+        for repo, subject_id, stage in checks:
+            getter = getattr(repo, "get_retry", None)
+            row = getter(subject_id, stage=stage) if callable(getter) else None
+            gate = retry_gate(row, now=now)
+            if gate == RETRY_EXHAUSTED:
+                return None
+            if gate == RETRY_BACKOFF:
+                dues.append(row.next_retry_at)
+        return max(dues) if dues else None
 
     def _extract_pools(self) -> tuple[int, int]:
         """``(document, window)`` extraction pools from models.yaml ``extract``.

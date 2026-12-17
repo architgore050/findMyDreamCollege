@@ -5283,10 +5283,11 @@ class GapfillRequestsRepo:
         settled), mirroring :meth:`list_pending`.
 
         A pending row whose target snapshot is parked in extract retry/backoff
-        is not work this cycle: the drain could only refuse it
-        (:meth:`SnapshotsRepo.list_extractable` applies the same gate), so the
-        probe must not keep the loop alive while a cooldown runs out. The
-        predicate is exactly the extract queue's own gate.
+        or whose document is parked in acquire retry/backoff is not work this
+        cycle: the drain could only refuse it (``SnapshotsRepo.list_extractable``
+        applies the same two gates), so the probe must not keep the loop alive
+        while a cooldown runs out. The predicate is exactly the extract queue's
+        own gate.
         """
         with self.db.connection() as conn:
             row = conn.execute(
@@ -5297,6 +5298,12 @@ class GapfillRequestsRepo:
                       SELECT 1 FROM retry_state r
                       WHERE r.subject_kind = 'snapshot' AND r.subject_id = g.snapshot_id
                         AND r.stage = 'extract'
+                        AND (r.next_retry_at > now() OR r.attempts >= r.max_attempts)
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM retry_state r
+                      WHERE r.subject_kind = 'document' AND r.subject_id = g.document_id
+                        AND r.stage = 'acquire'
                         AND (r.next_retry_at > now() OR r.attempts >= r.max_attempts)
                   )
                 LIMIT 1

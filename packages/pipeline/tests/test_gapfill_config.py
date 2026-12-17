@@ -42,6 +42,7 @@ def test_missing_file_fails_loudly(tmp_path: Path) -> None:
         "version: '2'\n",
         "version: '1'\nbudgets: {max_steps_per_gap: 0}\n",
         "version: '1'\nbudgets: {max_seconds_per_gap: 0}\n",
+        "version: '1'\nbudgets: {retry_wait_s: -1}\n",
         "version: '1'\nbudgets: {stalled_backoff_s: 10, stalled_max_backoff_s: 5}\n",
         "version: '1'\npolicy: {on_unavailable: maybe}\n",
     ],
@@ -80,6 +81,12 @@ def test_stalled_cooldown_is_registry_data() -> None:
 
     assert config.budgets.stalled_max_attempts >= 1
     assert config.budgets.stalled_max_backoff_s >= config.budgets.stalled_backoff_s >= 0
+
+
+def test_retry_wait_is_registry_data(tmp_path: Path) -> None:
+    _write(tmp_path, "version: '1'\nbudgets: {retry_wait_s: 12.5}\n")
+
+    assert load_gapfill_config(tmp_path).budgets.retry_wait_s == 12.5
 
 
 def test_programme_anchor_comes_from_the_taxonomy_label() -> None:

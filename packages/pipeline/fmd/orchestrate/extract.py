@@ -437,8 +437,19 @@ class Extractor:
                             summary.bump("gapfill_request_failed")
                     else:
                         # Still backing off: the requests stay pending for the
-                        # next cycle instead of being settled as failures.
-                        summary.bump("gapfill_requests_deferred", len(remaining))
+                        # next cycle instead of being settled as failures, and
+                        # the deferral records WHY with the retry's due time -
+                        # a bare counter hides when the work can run again.
+                        row = self._retry_row(self.snapshots, snapshot_id, stage="extract")
+                        self._record_gapfill_deferral(
+                            summary,
+                            snapshot,
+                            document,
+                            remaining,
+                            reason="extract_retry_backoff",
+                            detail=refusal,
+                            due_at=getattr(row, "next_retry_at", None),
+                        )
                     continue
                 recorded = True
             try:
@@ -465,11 +476,20 @@ class Extractor:
                 )
                 if reason == MISSING_PARSE_REASON:
                     # The parse is acquire's job: keep the requests pending for
-                    # the next run instead of settling them failed. The
-                    # snapshot's bounded retry row (recorded by the outcome)
-                    # bounds the repeats; at the bound the document parks and
-                    # its requests are settled against the park.
-                    summary.bump("gapfill_requests_deferred", len(remaining))
+                    # the next run instead of settling them failed. The acquire
+                    # retry row (recorded here) bounds the repeats; at the bound
+                    # the document parks and its requests are settled against
+                    # the park. The deferral carries the due time.
+                    row = self._defer_missing_parse(summary, snapshot, document, recorded=recorded)
+                    self._record_gapfill_deferral(
+                        summary,
+                        snapshot,
+                        document,
+                        remaining,
+                        reason=MISSING_PARSE_REASON,
+                        due_at=getattr(row, "next_retry_at", None),
+                    )
+                    continue
                 else:
                     for request in remaining:
                         self.gapfill_requests.fail(request.id, reason or "no_extraction")
@@ -504,6 +524,47 @@ class Extractor:
                 count_acquire=count_acquire,
             )
         return handled
+
+    @staticmethod
+    def _retry_row(repo: Any, subject_id: int, *, stage: str) -> Any | None:
+        """One subject's retry row, or ``None`` (repository without a ledger)."""
+        getter = getattr(repo, "get_retry", None)
+        return getter(int(subject_id), stage=stage) if callable(getter) else None
+
+    def _record_gapfill_deferral(
+        self,
+        summary: RunSummary,
+        snapshot: Any,
+        document: Any,
+        requests: list[Any],
+        *,
+        reason: str,
+        detail: str | None = None,
+        due_at: Any | None = None,
+    ) -> None:
+        """Record one pending gap-fill group that could not run, with its due time.
+
+        A deferral is not a settlement: the requests stay pending, so the next
+        cycle or run can run them. But a bare counter cannot answer *when* -
+        the drained13t run deferred four requests every cycle while their
+        target's retry quietly ran out hours later. The outcome names the
+        requests, why they were deferred and the retry clock they wait on.
+        """
+        entry: dict[str, Any] = {
+            "snapshot_id": snapshot.id,
+            "document_id": snapshot.document_id,
+            "url": getattr(document, "url", None),
+            "outcome": "deferred",
+            "reason": reason,
+            "gapfill_request_ids": [int(request.id) for request in requests],
+            "fields": [request.field for request in requests],
+        }
+        if detail is not None:
+            entry["detail"] = detail
+        if due_at is not None:
+            entry["due_at"] = due_at.isoformat() if hasattr(due_at, "isoformat") else str(due_at)
+        summary.outcomes.append(entry)
+        summary.bump("gapfill_requests_deferred", len(requests))
 
     def _latest_extraction(self, pipeline: ExtractPipeline, target: ExtractTarget) -> Any | None:
         """The row a focused re-ask would reuse, when the pipeline exposes it."""
@@ -581,9 +642,9 @@ class Extractor:
 
     def _defer_missing_parse(
         self, summary: RunSummary, snapshot: Any, document: Any, *, recorded: bool = False
-    ) -> None:
+    ) -> Any | None:
         """A queue document without a cached parse is deferred to acquire."""
-        defer_missing_parse(
+        return defer_missing_parse(
             summary,
             snapshot,
             document,
@@ -1198,29 +1259,40 @@ def defer_missing_parse(
     retry_policy: RetryPolicy,
     recorded: bool = False,
     url: str | None = None,
-) -> None:
+) -> Any | None:
     """Defer a document whose parse is not cached: retry, never a stage failure.
 
     The parse belongs to the acquisition stage, so a queue document without one
-    is not a failed extraction. One bounded ``retry_state`` row (stage
-    ``extract``) is written for the snapshot - the same ledger the acquire retry
-    gate reads, so both queues skip the document while it backs off and re-admit
-    it when due. At the bound the document is parked ``needs_review`` with the
-    stable reason. Counted as ``deferred``, never ``abstained``: an
-    all-deferred run extracted nothing and failed nothing.
+    is not a failed extraction: the bounded ``retry_state`` row is written on
+    the DOCUMENT, stage ``acquire`` - the stage that can convert it, and the
+    row ``SnapshotsRepo.list_extractable`` gates both queues on. The snapshot's
+    extract row is cleared when it was reserved for this attempt
+    (``recorded``) or was written for the same condition by the pre-routing
+    code; a chunk-window row (a different reason) still bounds extraction. At
+    the bound the document is parked ``needs_review`` with the stable
+    ``acquisition_failed:missing_parse_cache`` reason. Counted as ``deferred``,
+    never ``abstained``: an all-deferred run extracted nothing and failed
+    nothing. Returns the acquire retry row (``None`` for a repository without
+    the ledger), so callers can report the due time.
 
-    ``recorded`` means the attempt was already written before the run (a
-    bounded repeat): the row is read, never counted twice.
+    ``recorded`` means an extract attempt was reserved before the run (a
+    bounded repeat). That reservation is returned here - no extraction
+    happened - and the single attempt is counted on the acquire ledger
+    instead, never in both.
     """
     snapshot_id = int(snapshot.id)
-    if recorded:
-        getter = getattr(snapshots, "get_retry", None)
-        row = getter(snapshot_id, stage="extract") if callable(getter) else None
-    else:
+    getter = getattr(snapshots, "get_retry", None)
+    extract_row = getter(snapshot_id, stage="extract") if callable(getter) else None
+    if extract_row is not None and (
+        recorded or getattr(extract_row, "last_reason", None) == MISSING_PARSE_REASON
+    ):
+        clear_failure(snapshots, subject_id=snapshot_id, stage="extract")
+    row = None
+    if document is not None:
         row = record_failure(
-            snapshots,
-            subject_id=snapshot_id,
-            stage="extract",
+            documents,
+            subject_id=int(document.id),
+            stage="acquire",
             reason=MISSING_PARSE_REASON,
             policy=retry_policy,
         )
@@ -1228,19 +1300,23 @@ def defer_missing_parse(
         park_document(
             documents,
             document,
-            reason=f"{EXTRACT_RETRY_EXHAUSTED_PREFIX}{MISSING_PARSE_REASON}",
+            reason=f"{ACQUISITION_FAILED_PREFIX}{MISSING_PARSE_REASON}",
         )
     summary.bump(MISSING_PARSE_REASON)
     summary.bump("deferred")
-    summary.outcomes.append(
-        {
-            "snapshot_id": snapshot.id,
-            "document_id": getattr(snapshot, "document_id", None),
-            "url": url if url is not None else getattr(document, "url", None),
-            "outcome": "deferred",
-            "reason": MISSING_PARSE_REASON,
-        }
-    )
+    outcome = {
+        "snapshot_id": snapshot.id,
+        "document_id": getattr(snapshot, "document_id", None),
+        "url": url if url is not None else getattr(document, "url", None),
+        "outcome": "deferred",
+        "reason": MISSING_PARSE_REASON,
+        "retry_stage": "acquire",
+    }
+    due_at = getattr(row, "next_retry_at", None)
+    if due_at is not None:
+        outcome["due_at"] = due_at.isoformat()
+    summary.outcomes.append(outcome)
+    return row
 
 
 def _chunk_retry_reason(result: Any) -> str | None:

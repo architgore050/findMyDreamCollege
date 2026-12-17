@@ -360,9 +360,11 @@ def _missing_parse_result() -> Any:
 def test_missing_parse_is_deferred_with_a_retry_then_parks_at_the_bound(tmp_path, registry) -> None:
     """A parse-less queue document is acquire's work, never a stage failure.
 
-    One bounded extract retry row is recorded per attempt (the ledger the
-    acquire retry gate reads), the document is counted ``deferred`` not
-    ``abstained``, and at the bound it is parked needs_review with the reason.
+    One bounded retry row is recorded per attempt on the DOCUMENT's acquire
+    ledger - the stage that can convert it, and the row both queues gate on -
+    never on the snapshot's extract ledger. The document is counted ``deferred``
+    not ``abstained``, the outcome carries the retry's due time, and at the
+    bound it is parked needs_review with the acquire reason.
     """
     harness = Harness(tmp_path, registry)
     document, snapshot = _seed_document(harness)
@@ -370,7 +372,8 @@ def test_missing_parse_is_deferred_with_a_retry_then_parks_at_the_bound(tmp_path
 
     summary = _run(harness, _missing_parse_result(), policy)
 
-    retry = harness.snapshots.get_retry(snapshot.id, stage="extract")
+    assert harness.snapshots.get_retry(snapshot.id, stage="extract") is None
+    retry = harness.documents.get_retry(document.id, stage="acquire")
     assert retry is not None and retry.attempts == 1
     assert retry.last_reason == "missing_parse_cache"
     assert summary.counts["missing_parse_cache"] == 1
@@ -379,12 +382,215 @@ def test_missing_parse_is_deferred_with_a_retry_then_parks_at_the_bound(tmp_path
     assert harness.documents.get(document.id).plan_state == "linked"
     outcome = summary.outcomes[0]
     assert outcome["outcome"] == "deferred" and outcome["reason"] == "missing_parse_cache"
+    assert outcome["retry_stage"] == "acquire"
+    assert outcome["due_at"] == retry.next_retry_at.isoformat()
 
     _run(harness, _missing_parse_result(), policy)
 
     stored = harness.documents.get(document.id)
     assert stored.plan_state == "needs_review"
-    assert stored.plan_reason == "extract_retry_exhausted:missing_parse_cache"
+    assert stored.plan_reason == "acquisition_failed:missing_parse_cache"
+
+
+def test_missing_parse_clears_a_legacy_extract_row_and_keeps_a_chunk_row(
+    tmp_path, registry
+) -> None:
+    """Only the missing-parse extract row moves to acquire; chunk retries stay.
+
+    Both queues share ``list_extractable``'s gates, so an extract row for a
+    condition only acquire can fix blocked the conversion that would have made
+    extraction possible. A chunk-window row is a different condition and still
+    bounds repeat extraction.
+    """
+    harness = Harness(tmp_path, registry)
+    document, snapshot = _seed_document(harness)
+    harness.snapshots.record_retry(
+        snapshot.id,
+        stage="extract",
+        reason="missing_parse_cache",
+        max_attempts=5,
+        backoff_s=3600,
+        max_backoff_s=3600,
+    )
+
+    _run(
+        harness, _missing_parse_result(), RetryPolicy(max_attempts=5, backoff_s=0, max_backoff_s=0)
+    )
+
+    assert harness.snapshots.get_retry(snapshot.id, stage="extract") is None
+    assert harness.documents.get_retry(document.id, stage="acquire") is not None
+
+    # A chunk-window row is extract's own condition: it must survive.
+    harness.snapshots.record_retry(
+        snapshot.id,
+        stage="extract",
+        reason="chunk_failed:1",
+        max_attempts=5,
+        backoff_s=3600,
+        max_backoff_s=3600,
+    )
+    _run(
+        harness, _missing_parse_result(), RetryPolicy(max_attempts=5, backoff_s=0, max_backoff_s=0)
+    )
+    chunk_row = harness.snapshots.get_retry(snapshot.id, stage="extract")
+    assert chunk_row is not None and chunk_row.last_reason == "chunk_failed:1"
+
+
+# ------------------------------------------------------- gap-fill deferrals
+
+
+class _PendingRequests:
+    """In-memory stand-in for ``GapfillRequestsRepo``."""
+
+    def __init__(self, requests: list[Any]) -> None:
+        self.pending = list(requests)
+        self.consumed: list[tuple[int, int]] = []
+
+    def list_pending(self, limit: int | None = None) -> list[Any]:
+        return self.pending[:limit] if limit is not None else list(self.pending)
+
+    def consume(
+        self, request_id: int, extraction_id: int, *, produced_value: bool, max_attempts: int
+    ) -> Any:
+        self.consumed.append((request_id, extraction_id))
+        return SimpleNamespace(id=request_id, status="consumed")
+
+    def fail(self, request_id: int, reason: str) -> Any:
+        raise AssertionError(f"unexpected gap-fill failure {request_id}: {reason}")
+
+
+class _GapfillPipeline:
+    """Focused re-ask stub: the pipeline seams the drain touches."""
+
+    def __init__(self, result: Any, *, existing: Any | None = None) -> None:
+        self.result = result
+        self.existing = existing
+        self.calls: list[tuple[int, str, bool]] = []
+
+    def latest_extraction(self, target: Any) -> Any | None:
+        return self.existing
+
+    def run(self, target: Any, *, focus: Any, reuse_extraction: bool = False) -> Any:
+        self.calls.append((int(target.snapshot_id), focus.field, reuse_extraction))
+        return self.result
+
+
+def _gapfill_request(snapshot_id: int) -> Any:
+    return SimpleNamespace(
+        id=11,
+        gap_id="gap-11",
+        snapshot_id=snapshot_id,
+        field="placement_rate",
+        predicate="placement.rate",
+        question="What placement rate is printed?",
+        hint="page 1",
+    )
+
+
+def _gapfill_extractor(
+    harness: Harness, pipeline: Any, queue: Any, policy: RetryPolicy
+) -> Extractor:
+    return Extractor(
+        snapshots=harness.snapshots,
+        documents=harness.documents,
+        extractions=harness.extractions,
+        claims=harness.claims,
+        entities=harness.entities,
+        store=harness.store,
+        router=None,
+        verify=False,
+        pipeline_factory=lambda _cls: pipeline,
+        gapfill_requests=queue,
+        retry_policy=policy,
+    )
+
+
+def test_gapfill_runs_a_request_when_its_retry_is_due(tmp_path, registry) -> None:
+    """A due extract retry is reserved once and the focused re-ask runs."""
+    harness = Harness(tmp_path, registry)
+    _document, snapshot = _seed_document(harness)
+    harness.snapshots.record_retry(
+        snapshot.id,
+        stage="extract",
+        reason="chunk_failed:1",
+        max_attempts=5,
+        backoff_s=0,
+        max_backoff_s=0,
+    )
+    queue = _PendingRequests([_gapfill_request(snapshot.id)])
+    pipeline = _GapfillPipeline(
+        _chunk_result(failed=0), existing=SimpleNamespace(id=7, structure={})
+    )
+    extractor = _gapfill_extractor(
+        harness, pipeline, queue, RetryPolicy(max_attempts=5, backoff_s=0, max_backoff_s=0)
+    )
+    summary = RunSummary(run_id="gapfill", stage="extract", started_at=utcnow())
+
+    handled = extractor._consume_gapfill_requests(pipeline, summary, None, count_acquire=False)
+
+    assert handled == {snapshot.id}
+    assert queue.consumed == [(11, 1)]
+    assert pipeline.calls == [(snapshot.id, "placement_rate", True)]
+
+
+def test_gapfill_deferral_records_the_retry_due_time(tmp_path, registry) -> None:
+    """A backed-off target defers the request WITH the due time, never a bare count."""
+    harness = Harness(tmp_path, registry)
+    _document, snapshot = _seed_document(harness)
+    row = harness.snapshots.record_retry(
+        snapshot.id,
+        stage="extract",
+        reason="chunk_failed:1",
+        max_attempts=5,
+        backoff_s=3600,
+        max_backoff_s=3600,
+    )
+    queue = _PendingRequests([_gapfill_request(snapshot.id)])
+    pipeline = _GapfillPipeline(
+        _chunk_result(failed=0), existing=SimpleNamespace(id=7, structure={})
+    )
+    extractor = _gapfill_extractor(
+        harness, pipeline, queue, RetryPolicy(max_attempts=5, backoff_s=3600, max_backoff_s=3600)
+    )
+    summary = RunSummary(run_id="gapfill", stage="extract", started_at=utcnow())
+
+    extractor._consume_gapfill_requests(pipeline, summary, None, count_acquire=False)
+
+    assert queue.consumed == []
+    assert pipeline.calls == []
+    deferral = next(row for row in summary.outcomes if row.get("reason") == "extract_retry_backoff")
+    assert deferral["due_at"] == row.next_retry_at.isoformat()
+    assert deferral["gapfill_request_ids"] == [11]
+    assert summary.counts["gapfill_requests_deferred"] == 1
+
+
+def test_gapfill_missing_parse_defers_on_the_acquire_clock(tmp_path, registry) -> None:
+    """A missing parse is acquire's condition: the deferral names its due time."""
+    harness = Harness(tmp_path, registry)
+    document, snapshot = _seed_document(harness)
+    harness.snapshots.record_retry(
+        snapshot.id,
+        stage="extract",
+        reason="missing_parse_cache",
+        max_attempts=5,
+        backoff_s=3600,
+        max_backoff_s=3600,
+    )
+    queue = _PendingRequests([_gapfill_request(snapshot.id)])
+    pipeline = _GapfillPipeline(_missing_parse_result(), existing=None)
+    extractor = _gapfill_extractor(
+        harness, pipeline, queue, RetryPolicy(max_attempts=5, backoff_s=0, max_backoff_s=0)
+    )
+    summary = RunSummary(run_id="gapfill", stage="extract", started_at=utcnow())
+
+    extractor._consume_gapfill_requests(pipeline, summary, None, count_acquire=False)
+
+    assert harness.snapshots.get_retry(snapshot.id, stage="extract") is None
+    acquire_row = harness.documents.get_retry(document.id, stage="acquire")
+    assert acquire_row is not None and acquire_row.last_reason == "missing_parse_cache"
+    deferral = next(row for row in summary.outcomes if row.get("reason") == "missing_parse_cache")
+    assert deferral["due_at"] == acquire_row.next_retry_at.isoformat()
+    assert deferral["retry_stage"] == "acquire"
 
 
 def test_complete_pass_clears_the_retry(tmp_path, registry) -> None:
