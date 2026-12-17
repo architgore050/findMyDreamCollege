@@ -5140,19 +5140,50 @@ class GapfillRequestsRepo:
         return [GapfillRequestRecord.model_validate(row) for row in rows]
 
     def has_pending(self) -> bool:
-        """True when a re-extraction request is waiting for the extract drain.
+        """True when a re-extraction request can be drained now.
 
         A request targets a snapshot that was already extracted, so it never
         appears in the extractable queue; the ``--until-drained`` probe reads
         this method to keep the chain alive until the drain has consumed it.
         ``pending`` is the only claimable state (``consumed``/``failed`` are
         settled), mirroring :meth:`list_pending`.
+
+        A pending row whose target snapshot is parked in extract retry/backoff
+        is not work this cycle: the drain could only refuse it
+        (:meth:`SnapshotsRepo.list_extractable` applies the same gate), so the
+        probe must not keep the loop alive while a cooldown runs out. The
+        predicate is exactly the extract queue's own gate.
         """
         with self.db.connection() as conn:
             row = conn.execute(
-                "SELECT 1 FROM gapfill_requests WHERE status = 'pending' LIMIT 1"
+                """
+                SELECT 1 FROM gapfill_requests g
+                WHERE g.status = 'pending'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM retry_state r
+                      WHERE r.subject_kind = 'snapshot' AND r.subject_id = g.snapshot_id
+                        AND r.stage = 'extract'
+                        AND (r.next_retry_at > now() OR r.attempts >= r.max_attempts)
+                  )
+                LIMIT 1
+                """
             ).fetchone()
         return row is not None
+
+    def pending_pairs(self) -> set[tuple[int, str]]:
+        """``(snapshot_id, field)`` pairs whose request is still pending.
+
+        A pending request is already queued for the extract drain: re-planning
+        the same gap can only return the same row (``queued_now=False``) while
+        spending a whole agent loop (search, fetch, planner calls). The gap
+        context excludes these pairs exactly like terminal ones, so a queued
+        gap is never collected twice.
+        """
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                "SELECT snapshot_id, field FROM gapfill_requests WHERE status = 'pending'"
+            ).fetchall()
+        return {(int(row["snapshot_id"]), str(row["field"])) for row in rows}
 
     def failed_pairs(self, *, max_attempts: int) -> set[tuple[int, str]]:
         """``(snapshot_id, field)`` pairs whose request is terminal.
@@ -5246,6 +5277,93 @@ class GapfillRequestsRepo:
         if row is None:
             raise DatabaseError(f"gapfill request {request_id} is not pending; cannot fail it")
         return GapfillRequestRecord.model_validate(row)
+
+
+class GapfillCooldownRecord(RowModel):
+    """One bounded planning cooldown for a ``(snapshot, field)`` gap.
+
+    ``attempts`` counts recorded stalls, ``next_retry_at`` is the exponential
+    backoff gate the gap collector honours and ``max_attempts`` is the bound:
+    at or above it the pair stays parked (the planner stalled every time it was
+    tried, so another identical call is not worth its cost).
+    """
+
+    snapshot_id: int
+    field: str
+    attempts: int
+    max_attempts: int
+    next_retry_at: datetime
+    last_reason: str | None = None
+    updated_at: datetime | None = None
+
+
+class GapfillCooldownsRepo:
+    """Cooldown ledger for gaps whose planning stalled with no durable output.
+
+    Keyed exactly like the request queue: one row per ``(snapshot, field)``.
+    A stall (``planner_stalled``: the planner kept repeating a decision the
+    state already forbade) produced nothing, so re-planning the same gap next
+    cycle spends the whole gap budget on the same dead end - the drained run
+    did it for 15 gaps on every cycle. The row parks the pair while its
+    backoff has not elapsed and keeps it parked once the attempts are spent;
+    a due row below the bound is collected again, and the next stall resumes
+    the same backoff.
+    """
+
+    def __init__(self, database: Database) -> None:
+        self.db = database
+
+    def record_stall(
+        self,
+        snapshot_id: int,
+        field: str,
+        *,
+        reason: str | None,
+        max_attempts: int,
+        backoff_s: int,
+        max_backoff_s: int,
+    ) -> GapfillCooldownRecord:
+        """Record one stalled plan; schedule the next attempt with backoff."""
+        if max_attempts < 1:
+            raise ValueError(f"max_attempts must be >= 1, got {max_attempts!r}")
+        with self.db.connection() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO gapfill_gap_cooldowns
+                    (snapshot_id, field, attempts, max_attempts, next_retry_at, last_reason)
+                VALUES (%s, %s, 1, %s, now() + make_interval(secs => %s), %s)
+                ON CONFLICT (snapshot_id, field) DO UPDATE SET
+                    attempts = gapfill_gap_cooldowns.attempts + 1,
+                    max_attempts = EXCLUDED.max_attempts,
+                    next_retry_at = now() + make_interval(secs => LEAST(
+                        %s * power(2, gapfill_gap_cooldowns.attempts), %s)),
+                    last_reason = EXCLUDED.last_reason,
+                    updated_at = now()
+                RETURNING *
+                """,
+                (snapshot_id, field, max_attempts, backoff_s, reason, backoff_s, max_backoff_s),
+            ).fetchone()
+        assert row is not None
+        return GapfillCooldownRecord.model_validate(row)
+
+    def cooled_pairs(self) -> set[tuple[int, str]]:
+        """Pairs the gap collector must not collect now (backing off or spent)."""
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT snapshot_id, field FROM gapfill_gap_cooldowns
+                WHERE next_retry_at > now() OR attempts >= max_attempts
+                """
+            ).fetchall()
+        return {(int(row["snapshot_id"]), str(row["field"])) for row in rows}
+
+    def get(self, snapshot_id: int, field: str) -> GapfillCooldownRecord | None:
+        with self.db.connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM gapfill_gap_cooldowns WHERE snapshot_id = %s AND field = %s",
+                (snapshot_id, field),
+            ).fetchone()
+        return GapfillCooldownRecord.model_validate(row) if row else None
 
 
 class CrawlFrontierRepo:

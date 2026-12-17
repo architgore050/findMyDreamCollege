@@ -532,7 +532,9 @@ class PendingWork:
 
     ``gapfill_requests`` is the re-extraction queue: a request targets a
     snapshot that was already extracted, so it is never ``extractable`` work
-    and must be watched on its own.
+    and must be watched on its own. A request whose target snapshot is parked
+    in extract retry/backoff is excluded (the drain could only refuse it), so
+    it does not keep the loop alive while the cooldown runs out.
     """
 
     extractable: bool = False

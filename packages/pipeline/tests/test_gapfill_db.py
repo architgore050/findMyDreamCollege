@@ -16,6 +16,7 @@ from fmd.db.repositories import (
     EntityCreate,
     ExtractionCreate,
     ExtractionsRepo,
+    GapfillCooldownsRepo,
     GapfillRepo,
     GapfillRequestCreate,
     GapfillRequestsRepo,
@@ -268,6 +269,71 @@ def test_pending_request_is_pending_work_for_the_drain(pg_database: Any) -> None
     assert probe_pending_work(pg_database).gapfill_requests is False
 
 
+def test_pending_request_in_extract_backoff_is_not_drain_work(pg_database: Any) -> None:
+    """A request the drain must refuse does not keep ``--until-drained`` alive.
+
+    The drained-run defect: pending requests sat with ``attempts=1`` while
+    their snapshot's retry row said ``next_retry_at`` after the run ended; the
+    probe still reported work and cycles spun until the loop cap. The probe
+    applies the same gate as the extractable queue: backing off or exhausted
+    is not work now, due is.
+    """
+    from fmd.orchestrate.pipeline import probe_pending_work
+
+    ids = _seed(pg_database)
+    extraction_id = _extraction(pg_database, ids["snapshot"], grade=None)
+    requests = GapfillRequestsRepo(pg_database)
+    request = requests.create(
+        _request(
+            snapshot_id=ids["snapshot"],
+            extraction_id=extraction_id,
+            document_id=ids["document"],
+            entity_id=ids["entity"],
+        )
+    )
+    assert request.queued_now is True
+    snapshots = SnapshotsRepo(pg_database)
+
+    snapshots.record_retry(
+        ids["snapshot"],
+        stage="extract",
+        reason="chunk_window_failed",
+        max_attempts=5,
+        backoff_s=3600,
+        max_backoff_s=604800,
+    )
+    # The backoff has not elapsed: the drain could only defer it.
+    assert requests.has_pending() is False
+    assert probe_pending_work(pg_database).gapfill_requests is False
+
+    # Due again (operator-sized zero backoff): the request is drainable work.
+    snapshots.record_retry(
+        ids["snapshot"],
+        stage="extract",
+        reason="chunk_window_failed",
+        max_attempts=5,
+        backoff_s=0,
+        max_backoff_s=0,
+    )
+    assert requests.has_pending() is True
+    assert probe_pending_work(pg_database).gapfill_requests is True
+
+    # Attempts exhausted: never drainable again, even though the stamp is past.
+    for _ in range(3):
+        snapshots.record_retry(
+            ids["snapshot"],
+            stage="extract",
+            reason="chunk_window_failed",
+            max_attempts=5,
+            backoff_s=0,
+            max_backoff_s=0,
+        )
+    row = snapshots.get_retry(ids["snapshot"], stage="extract")
+    assert row is not None and row.attempts == 5
+    assert requests.has_pending() is False
+    assert probe_pending_work(pg_database).gapfill_requests is False
+
+
 def test_db_context_builds_gaps_with_section_hint(pg_database: Any) -> None:
     ids = _seed(pg_database)
     _extraction(pg_database, ids["snapshot"], grade=None)
@@ -286,15 +352,19 @@ def test_db_context_builds_gaps_with_section_hint(pg_database: Any) -> None:
     assert any(url.endswith("/naac.pdf") for url in held), (mine[0].as_dict(), held)
 
 
-def test_db_context_skips_failed_request_pairs_but_keeps_pending(pg_database: Any) -> None:
-    """An exhausted request is terminal; a pending one is still a gap.
+def test_db_context_skips_pending_and_failed_request_pairs(pg_database: Any) -> None:
+    """A queued or terminal request pair is never re-planned.
 
-    The drained-run defect: failed requests kept being re-planned every cycle
-    and spent the whole gap budget. A failed pair must not be collected, while
-    a pending request (work already queued for the drain) is not terminal.
+    The drained-run defect: pending requests created an hour earlier were
+    re-planned on every cycle (a whole agent loop each, 69% of the run's LLM
+    calls) even though ``create`` could only return the same row. A failed pair
+    is terminal; a pending one already has work queued for the drain. Another
+    snapshot's normal gap stays unaffected.
     """
     ids = _seed(pg_database)
+    other = _seed(pg_database)
     extraction_id = _extraction(pg_database, ids["snapshot"], grade=None)
+    _extraction(pg_database, other["snapshot"], grade=None)
     requests = GapfillRequestsRepo(pg_database)
     base = {
         "snapshot_id": ids["snapshot"],
@@ -308,10 +378,78 @@ def test_db_context_skips_failed_request_pairs_but_keeps_pending(pg_database: An
 
     context = DbGapContext(GapfillRepo(pg_database), requests=requests)
     config = GapfillConfig(version="1", budgets=GapfillBudgets(max_extractions_scanned=5000))
-    mine = [gap for gap in context.list_gaps(100, config) if gap.snapshot_id == ids["snapshot"]]
+    gaps = context.list_gaps(100, config)
 
     assert pending.status == "pending"
-    assert [gap.field for gap in mine] == ["fee"]
+    # The DB schema is session-scoped: only this test's pairs count.
+    my_pairs = {pair for pair in requests.pending_pairs() if pair[0] == ids["snapshot"]}
+    assert my_pairs == {(ids["snapshot"], "fee")}
+    assert [gap.field for gap in gaps if gap.snapshot_id == ids["snapshot"]] == []
+    assert [gap.field for gap in gaps if gap.snapshot_id == other["snapshot"]] == [
+        "naac_grade",
+        "fee",
+    ]
+
+
+def test_stalled_gap_gets_a_bounded_cooldown(pg_database: Any) -> None:
+    """A stalled pair is parked while backing off and once attempts are spent.
+
+    A due row below the bound is collected normally (a transient stall must not
+    burn the gap), the backoff doubles per stall, and at the bound the pair
+    stays parked instead of being re-planned forever.
+    """
+    ids = _seed(pg_database)
+    _extraction(pg_database, ids["snapshot"], grade=None)
+    cooldowns = GapfillCooldownsRepo(pg_database)
+    context = DbGapContext(GapfillRepo(pg_database), cooldowns=cooldowns)
+    config = GapfillConfig(version="1", budgets=GapfillBudgets(max_extractions_scanned=5000))
+
+    def fields() -> list[str]:
+        return [
+            gap.field
+            for gap in context.list_gaps(100, config)
+            if gap.snapshot_id == ids["snapshot"]
+        ]
+
+    def stall(backoff_s: int, max_attempts: int = 4) -> Any:
+        return cooldowns.record_stall(
+            ids["snapshot"],
+            "naac_grade",
+            reason="planner_stalled",
+            max_attempts=max_attempts,
+            backoff_s=backoff_s,
+            max_backoff_s=86400,
+        )
+
+    def parked() -> bool:
+        return (ids["snapshot"], "naac_grade") in cooldowns.cooled_pairs()
+
+    assert fields() == ["naac_grade", "fee"]
+    first = stall(0)
+    assert first.attempts == 1
+    # Due and below the bound: collected again, never silently burned.
+    assert not parked()
+    assert fields() == ["naac_grade", "fee"]
+
+    second = stall(3600)
+    assert second.attempts == 2
+    # Backing off: the pair is parked, the unrelated fee gap is untouched.
+    assert parked()
+    assert fields() == ["fee"]
+
+    third = stall(3600)
+    assert third.attempts == 3
+    # Backoff doubles per stall (3600 * 2**2 on the third), never resets.
+    assert third.next_retry_at > second.next_retry_at
+    assert parked()
+
+    fourth = stall(0)
+    assert fourth.attempts == 4
+    # The bound is spent: a due stamp no longer revives the pair.
+    assert fourth.next_retry_at < third.next_retry_at
+    assert parked()
+    assert fields() == ["fee"]
+    assert cooldowns.get(ids["snapshot"], "naac_grade") == fourth
 
 
 def test_consume_without_a_value_at_the_bound_settles_failed(pg_database: Any) -> None:

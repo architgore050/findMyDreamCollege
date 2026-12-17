@@ -61,6 +61,13 @@ class FrontierSink(Protocol):
         ...
 
 
+class GapCooldownSink(Protocol):
+    """Durable record that a gap's planning stalled with no output."""
+
+    def record_stall(self, gap: Gap, *, reason: str) -> None:  # pragma: no cover - protocol
+        ...
+
+
 class GapfillStageError(RuntimeError):
     """The stage is misconfigured (a required sink is missing)."""
 
@@ -80,6 +87,9 @@ class GapfillSummary:
     #: is an outcome, not pending work, and is counted so it is visible.
     reextract_failed: int = 0
     frontier_appended: int = 0
+    #: Stalled gaps parked by the cooldown ledger (no durable output): they
+    #: are not re-planned until the backoff elapses (or ever, once spent).
+    stalled_cooled: int = 0
     stopped: int = 0
     skipped_unavailable: int = 0
     steps: int = 0
@@ -114,6 +124,7 @@ class GapfillSummary:
                 "reextract_not_queued": self.reextract_not_queued,
                 "reextract_failed": self.reextract_failed,
                 "frontier_appended": self.frontier_appended,
+                "stalled_cooled": self.stalled_cooled,
                 "stopped": self.stopped,
                 "skipped_unavailable": self.skipped_unavailable,
                 "steps": self.steps,
@@ -140,6 +151,7 @@ class GapfillStage:
         artifacts: GapArtifactWriter,
         requests: ReextractionSink | None = None,
         frontier: FrontierSink | None = None,
+        cooldowns: GapCooldownSink | None = None,
         search_endpoint: dict[str, str] | None = None,
         server_phase: ServerPhase | None = None,
     ) -> None:
@@ -149,6 +161,7 @@ class GapfillStage:
         self.artifacts = artifacts
         self.requests = requests
         self.frontier = frontier
+        self.cooldowns = cooldowns
         self.search_endpoint = search_endpoint
         self.server_phase = server_phase
 
@@ -203,6 +216,7 @@ class GapfillStage:
                 continue
             try:
                 self._apply(result)
+                self._cool_down_if_stalled(gap, result, summary)
             except Exception as exc:
                 summary.fail(
                     "gapfill.side_effect", str(exc), gap_id=gap.gap_id, status=result.status
@@ -239,6 +253,20 @@ class GapfillStage:
             summary.outcomes.append(outcome)
 
     # ------------------------------------------------------------------ helpers
+    def _cool_down_if_stalled(self, gap: Gap, result: GapResult, summary: GapfillSummary) -> None:
+        """Park a stalled gap so the next cycle does not re-plan it.
+
+        Only a stall with no durable output is parked: a stall that appended a
+        frontier URL (or queued a request) did real work, and suppressing its
+        follow-up would hide the lead the next cycle is supposed to chase.
+        """
+        if self.cooldowns is None:
+            return
+        if result.status != "stopped" or result.reason != "planner_stalled":
+            return
+        self.cooldowns.record_stall(gap, reason=result.reason)
+        summary.stalled_cooled += 1
+
     def _write_summary(self, summary: GapfillSummary) -> None:
         """Persist the run summary with the exact policy/budgets it ran under."""
         self.artifacts.write_summary(
@@ -291,6 +319,7 @@ class GapfillStage:
 
 __all__ = [
     "FrontierSink",
+    "GapCooldownSink",
     "GapContextSource",
     "GapfillStage",
     "GapfillStageError",

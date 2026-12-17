@@ -44,6 +44,14 @@ budgets:
   # abstention cannot be re-extracted forever. 2 = the first request plus one
   # retry after the focused pass still left the field UNKNOWN.
   max_attempts_per_field: 2
+  # A gap whose planner stalled with no durable output (planner_stalled: it
+  # kept repeating a query/URL the state already forbade) is parked instead of
+  # re-planned every cycle. Backoff after the first stall doubles per stall up
+  # to the cap; after stalled_max_attempts the pair stays parked. A due pair
+  # below the bound is collected again and the next stall resumes the backoff.
+  stalled_max_attempts: 3
+  stalled_backoff_s: 3600
+  stalled_max_backoff_s: 86400
   # Latest extractions scanned to find gaps (newest first), so a huge DB is
   # never scanned whole for one bounded run.
   max_extractions_scanned: 2000
