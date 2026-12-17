@@ -42,6 +42,7 @@ from fmd.db.repositories import (
     ReviewAuditRepo,
     ScoresRepo,
 )
+from fmd.score.aggregate import is_scoreable
 from fmd.score.config import ScoringConfig
 from fmd.settings import get_settings
 
@@ -772,6 +773,17 @@ def _all_programmes(database: Database, limit: int) -> list[Any]:
     return ProgrammesRepo(database).list(ProgrammeFilter(limit=limit, offset=0))
 
 
+def _rankable(programmes: Sequence[Any]) -> list[Any]:
+    """Keep only rows scoping and review allow into a ranked set.
+
+    Same gate as ``fmd score`` (``fmd/orchestrate/score.py``): an out-of-scope
+    row (rule-excluded, semantic ``no``, uncertain) or a row still awaiting
+    materialisation review is never scored or ranked.
+    """
+
+    return [programme for programme in programmes if is_scoreable(programme)]
+
+
 def _claims_for(database: Database, programme: Any) -> list[Any]:
     return ClaimsRepo(database).list_for_entity(programme.institution_id)
 
@@ -807,7 +819,7 @@ def rankings(
             detail={"code": "invalid_weights", "message": str(exc)},
         ) from exc
 
-    programmes = _all_programmes(database, request.limit)
+    programmes = _rankable(_all_programmes(database, request.limit))
     rows: list[dict[str, Any]] = []
     all_claims: list[Any] = []
     for programme in programmes:
@@ -1121,6 +1133,17 @@ def compare_programmes(
             raise HTTPException(
                 status_code=404,
                 detail={"code": "not_found", "message": f"programme {programme_id} not found"},
+            )
+        if not is_scoreable(programme):
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "programme_not_rankable",
+                    "message": (
+                        f"programme {programme_id} is out of scope or needs review "
+                        "and cannot be compared"
+                    ),
+                },
             )
         claims = _claims_for(database, programme)
         all_claims.extend(claims)
@@ -2176,7 +2199,7 @@ def scoring_rerun(
     from fmd.score.persist import persist_score
 
     config, version = _resolved_scoring(registry, None)
-    programmes = _all_programmes(database, 500)
+    programmes = _rankable(_all_programmes(database, 500))
     written = 0
     skipped = 0
     from fmd.score import score_programme

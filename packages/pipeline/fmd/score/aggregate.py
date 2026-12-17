@@ -33,6 +33,58 @@ Dominance = Literal["better", "worse", "not_comparable"]
 Z80 = NormalDist().inv_cdf(0.9)
 
 
+class OutOfScopeProgramme(RuntimeError):
+    """Raised when scoring is asked to work on a programme that must not be ranked.
+
+    Two independent gates make a programme unrankable: scoping (``in_scope``
+    false: rule-excluded, semantic ``no``, or ``uncertain`` awaiting review) and
+    materialisation review (``needs_review`` true: defaulted credential,
+    ambiguous attribute, possible duplicate). Both are refusals, never
+    penalties. The guard accepts a programme row or its ``model_dump`` mapping,
+    because callers pass either.
+    """
+
+
+def _programme_field(programme: Any, name: str, default: Any) -> Any:
+    """Read one field from a programme row or a programme-view mapping."""
+
+    if isinstance(programme, Mapping):
+        return programme.get(name, default)
+    return getattr(programme, name, default)
+
+
+def is_scoreable(programme: Any) -> bool:
+    """True only when scoping and review both allow scoring/ranking.
+
+    ``in_scope`` is absent on pre-W9 rows and test views, which stay scoreable;
+    ``needs_review`` defaults to false for the same reason.
+    """
+
+    return _programme_field(programme, "in_scope", True) is not False and not _programme_field(
+        programme, "needs_review", False
+    )
+
+
+def ensure_scoreable(programme: Any, entity_id: int | None = None) -> None:
+    """Refuse a programme the product must never score or rank."""
+
+    if is_scoreable(programme):
+        return
+    if _programme_field(programme, "in_scope", True) is False:
+        detail = (
+            "out of scope "
+            f"(scope_reason={_programme_field(programme, 'scope_reason', None)!r}, "
+            f"tier={_programme_field(programme, 'scope_tier', None)!r})"
+        )
+    else:
+        reasons = _programme_field(programme, "review_reasons", None) or ()
+        labels = ",".join(str(reason) for reason in reasons) or "unresolved"
+        detail = f"needs review ({labels})"
+    raise OutOfScopeProgramme(
+        f"programme {entity_id} is {detail}; unrankable programmes are never scored or ranked"
+    )
+
+
 @dataclass(frozen=True)
 class Composite:
     point: float | None
@@ -103,6 +155,7 @@ def composite(
     *,
     tiers: Mapping[str, Mapping[str, Any]] | None = None,
     min_components: int | None = None,
+    programme: Any = None,
 ) -> Composite:
     """Weighted composite with independent and comonotonic interval bounds.
 
@@ -114,8 +167,13 @@ def composite(
     picture (a 10%-weight component must not display as its own value, e.g.
     100). A composite from ``min_components`` or more is still ``partial``
     while any component is unknown. Zero known components is ``UNKNOWN``.
+
+    ``programme`` is optional: when the caller has the programme row (or its
+    mapping view) the scope/review guard runs here as well, so reaching the
+    aggregate directly cannot bypass it.
     """
 
+    ensure_scoreable(programme)
     if isinstance(weights, ScoringConfig):
         config = weights
         weight_map = config.weights

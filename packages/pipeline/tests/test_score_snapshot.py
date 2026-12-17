@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from fmd.db.repositories import ScoreCreate
-from fmd.score import score_programme
+from fmd.score import OutOfScopeProgramme, score_programme
 from fmd.score.evidence import ClaimIndex, claims_hash
 from fmd.score.flags import detect
 
@@ -147,3 +147,25 @@ def test_gaming_flags_are_detected_before_scoring(registry, data: dict) -> None:
     ]
     flags = detect(claims, registry.weights.confidence_penalties)
     assert "internship_counted_as_placement" in {flag.flag_id for flag in flags}
+
+
+def test_scope_and_review_guard_reads_mapping_fields(data: dict) -> None:
+    """Both callers pass a ``model_dump`` mapping: the guard must read it."""
+
+    out_of_scope = copy.deepcopy(data)
+    out_of_scope["programme"]["in_scope"] = False
+    out_of_scope["programme"]["scope_reason"] = "rule_exclude:mbbs"
+    out_of_scope["programme"]["scope_tier"] = "rule"
+    with pytest.raises(OutOfScopeProgramme, match="out of scope"):
+        score(out_of_scope)
+
+    needs_review = copy.deepcopy(data)
+    needs_review["programme"]["needs_review"] = True
+    needs_review["programme"]["review_reasons"] = ["credential_level_defaulted"]
+    with pytest.raises(OutOfScopeProgramme, match="needs review"):
+        score(needs_review)
+
+    rankable = copy.deepcopy(data)
+    rankable["programme"]["in_scope"] = True
+    rankable["programme"]["needs_review"] = False
+    assert score(rankable).entity_id == 101

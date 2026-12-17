@@ -12,7 +12,16 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from fmd.score.aggregate import Composite, compare, composite, dominates, pareto_matrix
+from fmd.score.aggregate import (
+    Composite,
+    OutOfScopeProgramme,
+    compare,
+    composite,
+    dominates,
+    ensure_scoreable,
+    is_scoreable,
+    pareto_matrix,
+)
 from fmd.score.config import InsightRules, ScoringConfig
 from fmd.score.evidence import ClaimIndex, claims_hash
 from fmd.score.flags import GamingFlag, confidence_penalties, detect
@@ -58,22 +67,15 @@ __all__ = [
     "composite",
     "dominance_matrix",
     "dominates",
+    "ensure_scoreable",
     "estimate",
     "from_mean_median",
     "from_mean_only",
     "from_median_iqr",
     "from_median_range",
+    "is_scoreable",
     "score_programme",
 ]
-
-
-class OutOfScopeProgramme(RuntimeError):
-    """Raised when scoring is asked to score a programme that is out of scope.
-
-    Scoping (W9) decides what the product ranks; scoring refuses the rows
-    scoping excluded. The orchestration loop skips them *before* this — the
-    exception is the second, independent guard for every other caller.
-    """
 
 
 @dataclass(frozen=True)
@@ -162,17 +164,13 @@ def score_programme(
             cost_rules = registry.cost_rules
     else:
         scoring = config
-    # W9 guard, independent of the orchestration loop: an out-of-scope
+    # W9/D38 guard, independent of the orchestration loop: an out-of-scope
     # programme (rule-excluded, semantic `no`, or `uncertain` awaiting review)
-    # must never be scored, whoever the caller is. `in_scope` is absent on
-    # pre-W9 rows and test views, which stay scoreable.
-    if getattr(programme, "in_scope", True) is False:
-        raise OutOfScopeProgramme(
-            f"programme {entity_id} is out of scope "
-            f"(scope_reason={getattr(programme, 'scope_reason', None)!r}, "
-            f"tier={getattr(programme, 'scope_tier', None)!r}); "
-            "out-of-scope programmes are never scored or ranked"
-        )
+    # or one whose materialisation still needs review must never be scored,
+    # whoever the caller is. `in_scope` is absent on pre-W9 rows and test
+    # views, which stay scoreable. Callers pass a row object *or* its
+    # `model_dump` mapping, so both shapes are read.
+    ensure_scoreable(programme, entity_id)
     index = ClaimIndex.build(claims)
 
     problems = scoring.validate()
@@ -195,7 +193,7 @@ def score_programme(
         cost_rules=cost_rules,
     )
     sub_scores = compute_sub_scores(index, context, profile=profile, cost=cost)
-    aggregate = composite(sub_scores, scoring)
+    aggregate = composite(sub_scores, scoring, programme=programme)
 
     mandatory: list[Insight] = []
     mandatory.extend(from_filter_failures(filter_decisions))

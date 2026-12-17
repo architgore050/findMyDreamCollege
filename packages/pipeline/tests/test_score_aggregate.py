@@ -2,7 +2,14 @@ from __future__ import annotations
 
 import pytest
 
-from fmd.score.aggregate import compare, composite, dominates, pareto_matrix, validate_weights
+from fmd.score.aggregate import (
+    OutOfScopeProgramme,
+    compare,
+    composite,
+    dominates,
+    pareto_matrix,
+    validate_weights,
+)
 from fmd.score.sub_scores import SubScore
 
 
@@ -65,6 +72,29 @@ def test_unknown_below_the_component_minimum_withholds_the_point() -> None:
     assert composite(sub_scores, {"a": 50.0, "b": 50.0}, min_components=1).point == pytest.approx(
         80.0
     )
+
+
+def test_composite_refuses_unrankable_programme() -> None:
+    sub_scores = {"a": _score(80.0, 70.0, 90.0), "b": _score(60.0, 50.0, 70.0)}
+    weights = {"a": 50.0, "b": 50.0}
+    with pytest.raises(OutOfScopeProgramme, match="out of scope"):
+        composite(
+            sub_scores,
+            weights,
+            programme={
+                "in_scope": False,
+                "scope_reason": "rule_exclude:mbbs",
+                "scope_tier": "rule",
+            },
+        )
+    with pytest.raises(OutOfScopeProgramme, match="needs review"):
+        composite(
+            sub_scores,
+            weights,
+            programme={"needs_review": True, "review_reasons": ["credential_level_defaulted"]},
+        )
+    allowed = composite(sub_scores, weights, programme={"in_scope": True, "needs_review": False})
+    assert allowed.point == pytest.approx(70.0)
 
 
 def test_unknown_at_the_component_minimum_publishes_the_weighted_mean() -> None:

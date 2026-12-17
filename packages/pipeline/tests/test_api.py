@@ -461,6 +461,65 @@ def test_engine_endpoints_against_real_db(pg_database, monkeypatch) -> None:
         app.dependency_overrides.clear()
 
 
+def test_rankings_refuse_unrankable_programmes(pg_database, monkeypatch) -> None:
+    """Out-of-scope and needs_review rows never enter a ranked set."""
+
+    from fmd.db.repositories import ScoresRepo
+
+    suffix = uuid.uuid4().hex[:10]
+    _institution, rankable = _seed_engine_programme(pg_database, suffix)
+    other_institution = EntitiesRepo(pg_database).create(
+        EntityCreate(
+            kind="institution",
+            canonical_name=f"Unrankable Institute {suffix}",
+            country="IN",
+            state="MH",
+        )
+    )
+    repo = ProgrammesRepo(pg_database)
+    out_of_scope = repo.create(
+        ProgrammeCreate(
+            institution_id=other_institution.id,
+            name=f"MBBS {suffix}",
+            credential_level="degree",
+            in_scope=False,
+            scope_reason="rule_exclude:mbbs",
+            scope_tier="rule",
+        )
+    )
+    needs_review = repo.create(
+        ProgrammeCreate(
+            institution_id=other_institution.id,
+            name=f"Medical Laboratory Science {suffix}",
+            credential_level="unknown",
+            needs_review=True,
+            review_reasons=["credential_level_defaulted"],
+        )
+    )
+    monkeypatch.setattr(api_module, "get_database", lambda: pg_database)
+    monkeypatch.setenv("FMD_ADMIN_TOKEN", "test-token")
+    app.dependency_overrides[api_module._database_or_503] = lambda: pg_database
+    try:
+        ranked = client.post("/api/rankings", json={"profile": {}})
+        assert ranked.status_code == 200
+        ids = {row["programme"]["id"] for row in ranked.json()["items"]}
+        assert rankable.id in ids
+        assert out_of_scope.id not in ids
+        assert needs_review.id not in ids
+
+        compared = client.get("/api/compare", params={"ids": f"{rankable.id},{out_of_scope.id}"})
+        assert compared.status_code == 422
+        assert compared.json()["error"]["code"] == "programme_not_rankable"
+
+        rerun = client.post("/api/scoring/rerun", headers={"X-Admin-Token": "test-token"})
+        assert rerun.status_code == 200
+        assert rerun.json()["total"] >= 1
+        # Neither unrankable row was scored (scores are entity-keyed).
+        assert ScoresRepo(pg_database).latest_for_entity(other_institution.id) is None
+    finally:
+        app.dependency_overrides.clear()
+
+
 def test_programme_cost_partial_profile_lists_unknown_reasons(pg_database, monkeypatch) -> None:
     suffix = uuid.uuid4().hex[:10]
     _institution, programme = _seed_engine_programme(pg_database, suffix)
