@@ -298,6 +298,38 @@ def test_predicate_registry_itself_refuses_a_missing_description() -> None:
         )
 
 
+def test_predicate_registry_refuses_a_dangling_overlap() -> None:
+    """An overlap group is a declared relation: an unknown target is an error."""
+    from fmd.score.predicates import PredicateRegistryError
+
+    with pytest.raises(PredicateRegistryError, match="overlaps unknown predicate"):
+        PredicateRegistry.from_config(
+            {
+                "version": "test",
+                "predicates": {
+                    "a.b": {"description": "A field.", "overlaps_with": ["missing.field"]},
+                },
+            }
+        )
+
+
+def test_exam_descriptors_declare_their_overlap_group(predicate_registry) -> None:
+    """The exam descriptors name the neighbours a repair must never drift into."""
+    scope = predicate_registry.resolve("exam.scope")
+    state = predicate_registry.resolve("exam.state")
+    name = predicate_registry.resolve("exam.name")
+    cycle = predicate_registry.resolve("exam.cycle_year")
+
+    assert scope is not None and set(scope.overlaps) == {"exam.state", "exam.name"}
+    assert state is not None and set(state.overlaps) == {"exam.scope", "exam.name"}
+    assert name is not None and set(name.overlaps) == {
+        "exam.scope",
+        "exam.state",
+        "exam.cycle_year",
+    }
+    assert cycle is not None and set(cycle.overlaps) == {"exam.name"}
+
+
 def test_component_collision_with_alias_is_rejected(config_dir: Path) -> None:
     _mutate(
         config_dir,

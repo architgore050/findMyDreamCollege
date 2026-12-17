@@ -402,22 +402,26 @@ predicates:
     description: >-
       The admission exam's printed name on the notification or calendar; one
       exam per claim.
+    overlaps_with: [exam.scope, exam.state, exam.cycle_year]
   exam.cycle_year:
     unit_kind: count
     description: >-
       The admissions cycle year the exam notification covers; one cycle, not a
       recurring schedule.
+    overlaps_with: [exam.name]
   exam.scope:
     unit_kind: text
     description: >-
       The scope the notification prints for the exam (national, state or
       institution); evidence for window scoping, never inferred from the
       provider's name.
+    overlaps_with: [exam.state, exam.name]
   exam.state:
     unit_kind: text
     description: >-
       The state a state-scope exam is bound to, exactly as printed on the
       notification; a state counselling exam is scope-bound.
+    overlaps_with: [exam.scope, exam.name]
   exam.registration_opens:
     unit_kind: date
     description: >-

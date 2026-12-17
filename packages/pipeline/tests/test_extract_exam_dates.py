@@ -262,3 +262,99 @@ def test_registration_close_is_not_taken_from_a_sitting_sentence() -> None:
     assert "exam.sitting_dates" in predicates
     sitting = next(c for c in result.claims if c.predicate == "exam.sitting_dates")
     assert "22 April 2027" in sitting.value
+
+
+# ------------------------------------------------- interleaved table cells
+
+# A two-column table read in linear order: the label cell and the date cell
+# alternate line by line, so the row's wording never occurs contiguously.
+INTERLEAVED_TEXT = (
+    "Rajasthan University of Health Sciences\n"
+    "Submission of online application form and fee by the\n"
+    "(III Semester)\n"
+    "18 December 2026\n"
+    "eligible candidates\n"
+    "through Lateral\n"
+    "Last date of depositing the application fees\n"
+    "22 December 2026\n"
+    "Entry\n"
+    "Last date of submitting the on-line application form at\n"
+    "22 December 2026\n"
+    "Paramedical Course website up to 5:00 PM\n"
+)
+
+
+def interleaved(**overrides) -> ExamNotification:
+    values = {
+        "exam_name": None,
+        "cycle_year": None,
+        "scope": None,
+        "state": None,
+        "registration_opens": field(
+            "Submission of online application form and fee by the eligible "
+            "candidates through Lateral Entry 18 December 2026"
+        ),
+        "registration_closes": None,
+        "exam_date": None,
+        "sitting_dates": None,
+        "requires_travel": None,
+        "fee_amount": None,
+    }
+    values.update(overrides)
+    return ExamNotification(**values)
+
+
+def test_interleaved_table_cell_still_resolves_the_printed_date() -> None:
+    """The row wording is split across lines; the printed date is not lost."""
+
+    result = validate(interleaved(), INTERLEAVED_TEXT)
+
+    assert result.rejections == []
+    opens = next(c for c in result.claims if c.predicate == "exam.registration_opens")
+    assert opens.quote == "18 December 2026"
+    assert INTERLEAVED_TEXT[opens.char_start : opens.char_end] == opens.quote
+    assert opens.value == "2026-12-18"
+    assert opens.qualifier["precision"] == "day"
+    assert opens.qualifier["date_text"] == "18 December 2026"
+
+
+def test_equivalent_printed_date_form_resolves() -> None:
+    """The document's spelling of the same day is the span; the day is equal."""
+
+    text = "Notification\n18th December, 2026\nis the last date.\n"
+
+    result = validate(interleaved(), text)
+
+    assert result.rejections == []
+    opens = next(c for c in result.claims if c.predicate == "exam.registration_opens")
+    assert opens.quote == "18th December, 2026"
+    assert opens.value == "2026-12-18"
+
+
+def test_a_different_printed_date_never_matches() -> None:
+    """Equivalence is by parsed day: the 19th is never the 18th."""
+
+    text = "Notification\n19 December 2026\nis the last date.\n"
+
+    result = validate(interleaved(), text)
+
+    assert [r.predicate for r in result.rejections] == ["exam.registration_opens"]
+    assert result.rejections[0].reason == "unresolved_span"
+
+
+def test_a_non_date_field_never_falls_back_to_a_date_token() -> None:
+    """The date-token pass is gated on the field's declared unit kind."""
+
+    result = validate(
+        interleaved(
+            exam_name=field(
+                "Submission of online application form and fee by the eligible "
+                "candidates through Lateral Entry 18 December 2026"
+            ),
+            registration_opens=None,
+        ),
+        INTERLEAVED_TEXT,
+    )
+
+    assert [r.predicate for r in result.rejections] == ["exam.name"]
+    assert result.rejections[0].reason == "unresolved_span"

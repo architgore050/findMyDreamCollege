@@ -27,7 +27,12 @@ Contract:
   derived from the registry description and scope metadata, not a repeat of the
   broad field question; when the deterministic scope guard already decides the
   claim, no repair is spent. ``absent`` rejects immediately (the field should
-  have been null);
+  have been null). A repair can never *move* a claim to another field: when it
+  answers ``wrong_field`` for a predicate with declared ``overlaps_with``
+  siblings, the move is only recorded (and named in the rejection reason) if
+  that sibling's schema accepts the value and the quote still resolves in the
+  window; otherwise the claim is rejected with the plain reason. A
+  ``corrected_quote`` is recorded only when it occurs in the window;
 * a per-run claim and spend cap from config stops work honestly: remaining
   claims are marked ``unverified``, not ``supported``.
 
@@ -547,7 +552,9 @@ class Verifier:
                     verdict="wrong_field",
                     reason=guard,
                     repair_attempted=True,
-                    corrected_quote=repair.corrected_quote or judgement.corrected_quote,
+                    corrected_quote=_resolved_corrected(
+                        repair.corrected_quote or judgement.corrected_quote, window
+                    ),
                 )
             return self._decision(
                 view,
@@ -555,7 +562,9 @@ class Verifier:
                 verdict=verdict,
                 reason="supported_after_repair",
                 repair_attempted=True,
-                corrected_quote=repair.corrected_quote or judgement.corrected_quote,
+                corrected_quote=_resolved_corrected(
+                    repair.corrected_quote or judgement.corrected_quote, window
+                ),
             )
         if repair is None:
             return self._decision(
@@ -566,16 +575,62 @@ class Verifier:
                 if run.budget_exhausted
                 else f"verifier_unavailable:{run.error or 'error'}",
                 repair_attempted=True,
-                corrected_quote=judgement.corrected_quote,
+                corrected_quote=_resolved_corrected(judgement.corrected_quote, window),
             )
+        corrected = _resolved_corrected(repair.corrected_quote or judgement.corrected_quote, window)
+        if repair.verdict == "wrong_field":
+            # The repair may only move the value to a declared overlapping
+            # field, and only when that field's schema accepts the value and
+            # the evidence still resolves. A validated move is recorded and
+            # named in the reason (the claim itself is never rewritten: the
+            # queue then shows exactly which field the value belongs to).
+            target, accepted = self._overlap_move(view, window, corrected)
+            if accepted:
+                suffix = f"belongs_to:{target}" if target else "belongs_to_overlap"
+                return self._decision(
+                    view,
+                    status="rejected",
+                    verdict=repair.verdict,
+                    reason=f"verifier_wrong_field_after_repair:{suffix}",
+                    repair_attempted=True,
+                    corrected_quote=corrected,
+                    belongs_to=target,
+                )
         return self._decision(
             view,
             status="rejected",
             verdict=repair.verdict,
-            reason=f"verifier_{verdict}_after_repair",
+            reason=f"verifier_{repair.verdict}_after_repair",
             repair_attempted=True,
-            corrected_quote=repair.corrected_quote or judgement.corrected_quote,
+            corrected_quote=corrected,
         )
+
+    def _overlap_move(
+        self, view: ClaimView, window: str, corrected: str | None
+    ) -> tuple[str | None, tuple[str, ...]]:
+        """The declared overlapping fields a repair may move this value to.
+
+        A move is validated, never trusted: the evidence must occur in the
+        window, and the target's schema must accept the extracted value. The
+        first element is the target only when exactly one sibling qualifies (a
+        value every text sibling accepts is a group, not a field); the second
+        is the qualifying group, empty when no move is possible.
+        """
+        rule = self._rule_for(view.predicate)
+        if rule is None or not rule.overlaps:
+            return None, ()
+        evidence = corrected or _resolved_corrected(view.quote, window)
+        if not evidence:
+            return None, ()
+        accepted = tuple(
+            sorted(
+                sibling_rule.predicate
+                for sibling in rule.overlaps
+                if (sibling_rule := self._rule_for(sibling)) is not None
+                and _accepts_value(sibling_rule.unit_kind, view.value)
+            )
+        )
+        return (accepted[0] if len(accepted) == 1 else None), accepted
 
     def _scope_guard(self, view: ClaimView) -> str | None:
         """Deterministic scope backstop for a model verdict.
@@ -659,6 +714,15 @@ class Verifier:
                 " total, answer wrong_field; if it prints no total at all, answer"
                 " absent."
             )
+        if rule.overlaps:
+            parts.append(
+                "Neighbouring fields of the same document are "
+                f"{', '.join(rule.overlaps)}: they are NOT this field. A quote"
+                " that states one of them is wrong_field for this field; a quote"
+                " that states THIS field is supported even if a neighbour is"
+                " mentioned too. Never answer wrong_field merely because the"
+                " value could belong to a neighbour."
+            )
         return " ".join(parts)
 
     def _decision(
@@ -670,6 +734,7 @@ class Verifier:
         reason: str | None = None,
         repair_attempted: bool = False,
         corrected_quote: str | None = None,
+        belongs_to: str | None = None,
     ) -> VerificationDecision:
         return VerificationDecision(
             key=view.key,
@@ -683,6 +748,7 @@ class Verifier:
             verified_by=self.model,
             expected_type=view.expected,
             row_context=bool(view.context or view.row_label or view.column_header),
+            belongs_to=belongs_to,
         )
 
     def _persist(self, run: VerificationRun, *, persist: bool) -> None:
@@ -708,6 +774,7 @@ class Verifier:
                         "reason": decision.reason,
                         "repair_attempted": decision.repair_attempted,
                         "corrected_quote": decision.corrected_quote,
+                        "belongs_to": decision.belongs_to,
                         "prompt_version": decision.prompt_version,
                         "expected_type": decision.expected_type,
                         "row_context": decision.row_context,
@@ -755,6 +822,47 @@ def _error_reason(exc: Exception) -> str:
         return str(reason)
     name = type(exc).__name__
     return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
+
+
+#: Kinds whose values are printed numbers.
+_NUMERIC_KINDS = frozenset({"count", "money", "percent", "ratio", "hours", "months", "years"})
+
+
+def _accepts_value(unit_kind: str | None, value: Any) -> bool:
+    """Whether a predicate's declared value kind can carry ``value``.
+
+    This is the schema-acceptance half of the repair policy: a repair may only
+    move a value into a field that could actually hold it. ``None`` declares no
+    type and accepts anything; a missing value never satisfies a typed field.
+    """
+    if unit_kind is None:
+        return True
+    if value is None:
+        return False
+    if unit_kind in _NUMERIC_KINDS:
+        return isinstance(value, int | float) and not isinstance(value, bool)
+    if unit_kind == "boolean":
+        return isinstance(value, bool)
+    if unit_kind == "date":
+        return bool(re.fullmatch(r"\d{4}-\d{2}(?:-\d{2})?(?:[T ].*)?", str(value).strip()))
+    return isinstance(value, str)
+
+
+def _resolved_corrected(quote: str | None, window: str) -> str | None:
+    """The corrected quote only when it really occurs in the window.
+
+    The repair prompt asks for a verbatim window substring, but a model can
+    paraphrase; recording a non-resolving "corrected" quote would create
+    provenance that does not exist. Whitespace differences are tolerated by
+    returning the window's own text, never the model's spelling.
+    """
+    if not quote:
+        return None
+    if quote in window:
+        return quote
+    pattern = re.compile(r"\s+".join(re.escape(part) for part in quote.split()))
+    match = pattern.search(window)
+    return match.group(0) if match is not None else None
 
 
 __all__ = [

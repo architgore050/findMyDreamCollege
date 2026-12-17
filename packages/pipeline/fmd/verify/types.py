@@ -70,8 +70,10 @@ class ClaimView:
 
     @classmethod
     def from_claim(cls, claim: Any, *, key: str | None = None) -> ClaimView:
-        get = claim.get if isinstance(claim, dict) else lambda name, default=None: getattr(
-            claim, name, default
+        get = (
+            claim.get
+            if isinstance(claim, dict)
+            else lambda name, default=None: getattr(claim, name, default)
         )
         claim_id = get("id")
         start = int(get("char_start") or 0)
@@ -139,6 +141,9 @@ class VerificationDecision:
     verified_by: str | None = None
     expected_type: str | None = None
     row_context: bool = False
+    #: The overlapping predicate the repair said the value belongs to, when
+    #: that move was validated (schema accepts the value, quote resolves).
+    belongs_to: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -153,6 +158,7 @@ class VerificationDecision:
             "verified_by": self.verified_by,
             "expected_type": self.expected_type,
             "row_context": self.row_context,
+            "belongs_to": self.belongs_to,
         }
 
 

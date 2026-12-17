@@ -4465,6 +4465,36 @@ class ExamsRepo:
     def __init__(self, database: Database) -> None:
         self.db = database
 
+    def materialisation_claims(self, predicates: Sequence[str]) -> list[dict[str, Any]]:
+        """Supported claims that may fill an exam window, with their extraction.
+
+        Only positively verified, unsuperseded, non-modelled claims from
+        ``role='evidence'`` documents: a navigation/inventory payload is an
+        index, never a published window. ``predicates`` is the caller's window
+        vocabulary (the exam family), so the repo stays generic.
+        """
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT c.id, c.extraction_id, c.entity_id, c.predicate,
+                       c.value_json AS value, c.unit, c.qualifier_json AS qualifier,
+                       c.confidence, c.observed_at, c.method, c.superseded_by,
+                       c.quote, c.verification_status
+                FROM claims c
+                JOIN extractions x ON x.id = c.extraction_id
+                JOIN snapshots s ON s.id = x.snapshot_id
+                JOIN documents d ON d.id = s.document_id
+                WHERE c.verification_status = 'supported'
+                  AND c.superseded_by IS NULL
+                  AND c.method <> 'modelled'
+                  AND d.role = 'evidence'
+                  AND c.predicate = ANY(%s)
+                ORDER BY c.id
+                """,
+                (list(predicates),),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def upsert(self, exam: ExamSeed) -> ExamRecord:
         with self.db.connection() as conn:
             row = conn.execute(
