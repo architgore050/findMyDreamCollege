@@ -1041,3 +1041,179 @@ def test_page_cap_stop_stays_resumable_and_the_resume_walks_on(registry) -> None
     assert [ref.url for ref in refs] == [pdf]
     assert saved[seed]["queue"] == []
     assert saved[seed]["done"] is True
+
+
+# ------------------------------------------------------------ failed-page bounds
+
+
+def test_a_page_that_keeps_failing_is_dropped_and_the_walk_finishes(registry) -> None:
+    """A dead URL is dropped after max_page_attempts, never retried forever.
+
+    drained13s: one failed URL per domain was pushed back into the cursor on
+    every cycle, so ``done`` was never true and the same domains held the queue
+    head for 13 cycles. The reason stays recorded after the drop.
+    """
+    source = with_params(
+        registry.sources.by_id("institution_sites"),
+        max_depth=1,
+        max_pages_per_domain=10,
+        pages_per_cycle=10,
+        domains_per_cycle=1,
+        max_page_attempts=2,
+    )
+    seed = "https://mtct.ac.in/nirf/"
+    ladder = FakeLadder({seed: failed_result(seed, status=0, error="timeout")})
+    adapter = InstitutionSiteAdapter(source, ladder=ladder)
+    saved: dict[str, dict] = {}
+
+    for _ in range(2):
+        with pytest.raises(SourceUnavailable):
+            list(
+                adapter.fetch(
+                    domains=[seed],
+                    resume={seed: saved.get(seed, {})},
+                    checkpoint=_cursor_checkpoint(saved),
+                )
+            )
+
+    assert ladder.calls == [seed, seed]
+    assert saved[seed]["done"] is True
+    assert saved[seed]["queue"] == []
+    failure = saved[seed]["failures"][seed]
+    assert failure["attempts"] == 2
+    assert failure["reason"] == "unreachable"
+    assert failure["dropped"] is True
+
+
+def test_two_zero_page_walks_finish_a_dead_host(registry) -> None:
+    """The retry bound is not the only stop: two dead walks end the domain."""
+    source = with_params(
+        registry.sources.by_id("institution_sites"),
+        max_depth=1,
+        max_pages_per_domain=10,
+        pages_per_cycle=10,
+        domains_per_cycle=1,
+        max_page_attempts=10,
+    )
+    seed = "https://mtct.ac.in/nirf/"
+    ladder = FakeLadder({seed: failed_result(seed, status=0, error="timeout")})
+    adapter = InstitutionSiteAdapter(source, ladder=ladder)
+    saved: dict[str, dict] = {}
+
+    for _ in range(2):
+        with pytest.raises(SourceUnavailable):
+            list(
+                adapter.fetch(
+                    domains=[seed],
+                    resume={seed: saved.get(seed, {})},
+                    checkpoint=_cursor_checkpoint(saved),
+                )
+            )
+
+    assert saved[seed]["done"] is True
+    assert saved[seed]["terminal_reason"] == "no_progress"
+    # The retried URL was abandoned explicitly, not left in a done queue.
+    assert saved[seed]["queue"] == []
+    assert saved[seed]["retry"] == []
+    assert saved[seed]["abandoned"] == 1
+
+
+def test_readable_pages_with_failures_and_no_refs_abstains(registry) -> None:
+    """A source that read a page but every yielded URL failed is not ok."""
+    source = with_params(
+        registry.sources.by_id("institution_sites"),
+        max_depth=2,
+        max_pages_per_domain=10,
+        pages_per_cycle=10,
+        domains_per_cycle=1,
+    )
+    seed = "https://mtct.ac.in/"
+    dead = "https://mtct.ac.in/iqac/"
+    ladder = FakeLadder(
+        {
+            seed: ok_result(seed, '<a href="/iqac/">IQAC</a>'),
+            dead: failed_result(dead, status=0, error="timeout"),
+        }
+    )
+    with pytest.raises(SourceUnavailable) as excinfo:
+        list(InstitutionSiteAdapter(source, ladder=ladder).fetch(domains=[seed]))
+
+    assert excinfo.value.reason == "unreachable"
+    detail = str(excinfo.value)
+    assert "institution page(s) were read" in detail
+    assert "no matching documents" in detail
+    assert "page(s) failed" in detail
+
+
+# ------------------------------------------------------- URL validation in the walk
+
+
+@pytest.mark.parametrize(
+    ("url", "reason"),
+    [
+        ("https://mtct.ac.in/files/aqar.pdf", None),
+        ("https://stage.mtct.ac.in/iqac/", "non_production_host"),
+        ("https://mtct.ac.in/files/https://mtct.ac.in/aqar.pdf", "malformed_embedded_url"),
+        ("https://mtct.ac.in/files/\u200bxa.pdf", "malformed_control_char"),
+        ("http://[::1/files/x.pdf", "malformed_url"),
+        ("https://mtct.ac.in.local/x.pdf", "non_production_host"),
+    ],
+)
+def test_url_problem_classifies_unfetchable_links(adapter, url: str, reason: str | None) -> None:
+    assert adapter._url_problem(url) == reason
+
+
+def test_malformed_and_non_production_links_never_enter_the_cursor(registry) -> None:
+    """A URL that cannot be fetched is not worth a queue slot, and its reason is kept."""
+    source = with_params(
+        registry.sources.by_id("institution_sites"),
+        max_depth=2,
+        max_pages_per_domain=10,
+        pages_per_cycle=10,
+        domains_per_cycle=1,
+    )
+    seed = "https://mtct.ac.in/"
+    embedded = "https://mtct.ac.in/files/\u200bhttps://mtct.ac.in/aqar.pdf"
+    stage = "https://stage.mtct.ac.in/iqac/"
+    good = "https://mtct.ac.in/iqac/"
+    ladder = FakeLadder(
+        {
+            seed: ok_result(
+                seed,
+                f'<a href="{embedded}">AQAR</a>'
+                f'<a href="{stage}">IQAC stage</a>'
+                f'<a href="{good}">IQAC</a>',
+            ),
+            good: ok_result(good, '<a href="/files/placement.pdf">Placement</a>'),
+        }
+    )
+    saved: dict[str, dict] = {}
+
+    refs = list(
+        InstitutionSiteAdapter(source, ladder=ladder).fetch(
+            domains=[seed], checkpoint=_cursor_checkpoint(saved)
+        )
+    )
+
+    assert refs
+    cursor = json.dumps(saved[seed])
+    assert "\u200b" not in cursor
+    assert "stage.mtct.ac.in" not in cursor
+    assert saved[seed]["rejected"] == {
+        "malformed_control_char": 1,
+        "non_production_host": 1,
+    }
+
+
+def test_non_production_seed_is_never_walked(registry) -> None:
+    """A ``stage.`` seed does not resolve: it is dropped before any fetch."""
+    source = registry.sources.by_id("institution_sites")
+    ladder = FakeLadder({})
+    with pytest.raises(SourceUnavailable) as excinfo:
+        list(
+            InstitutionSiteAdapter(source, ladder=ladder).fetch(
+                domains=["https://stage.mtct.ac.in/"]
+            )
+        )
+    assert excinfo.value.reason == "no_domain"
+    assert ladder.calls == []

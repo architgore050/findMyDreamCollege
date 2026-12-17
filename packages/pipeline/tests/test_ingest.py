@@ -148,6 +148,7 @@ class MemoryDomains:
         *,
         reason: str | None = None,
         caps_version: str | None = None,
+        admitted: bool = False,
     ) -> int:
         marked = 0
         for domain in domains:

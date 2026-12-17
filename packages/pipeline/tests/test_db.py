@@ -1331,19 +1331,68 @@ def test_institution_domains_promote_in_batches_and_admit_in_rotation(pg_databas
     assert [row.domain for row in repo.list_for_cycle(10)] == [high, other]
     assert {row.domain for row in repo.list_by_state("pending")} == {low}
 
-    # Within one priority, re-admitting a domain sends it behind the rest.
+    # Within one priority, finishing a crawl turn sends a domain behind the rest.
     first = f"first-{suffix}.ac.in"
     second = f"second-{suffix}.ac.in"
     for domain in (first, second):
         repo.upsert(InstitutionDomainSeed(domain=domain, seed_url=f"https://{domain}/", priority=3))
     repo.promote(2, reason="test_promote")
+    # A plain re-mark (the ingest selecting it again) is not a turn: no move.
     repo.mark([first], "queued")
+    assert [row.domain for row in repo.list_for_cycle(10) if row.priority == 3] == [
+        first,
+        second,
+    ]
+    repo.mark([first], "queued", admitted=True)
     assert [row.domain for row in repo.list_for_cycle(10) if row.priority == 3] == [
         second,
         first,
     ]
     # A bounded admission never returns more than the batch.
     assert len(repo.list_for_cycle(1)) == 1
+
+
+def test_institution_domain_queued_remark_keeps_admission_time(pg_database) -> None:
+    """Re-selecting an already-queued domain must not reset the rotation clock.
+
+    The ingest marks the same top-N queued domains every cycle. Refreshing
+    ``last_queued_at`` on that re-mark made every queued row share one timestamp
+    again, so ``list_for_cycle`` returned the same batch forever (drained13s).
+    Only entering the queue or finishing a crawl turn moves the clock.
+    """
+    repo = InstitutionDomainsRepo(pg_database)
+    suffix = _suffix()
+    names = [f"rot-{index}-{suffix}.ac.in" for index in range(3)]
+    for domain in names:
+        repo.upsert(InstitutionDomainSeed(domain=domain, seed_url=f"https://{domain}/", priority=5))
+    # Queue the three rows with a known old timestamp: ordering must come from
+    # the mark semantics, never from the shared backlog or clock resolution.
+    with pg_database.connection() as conn:
+        conn.execute(
+            "UPDATE institution_domains SET state = 'queued', "
+            "last_queued_at = now() - interval '30 days' WHERE domain = ANY(%s)",
+            (names,),
+        )
+    before = {
+        row.domain: row.last_queued_at for row in repo.list_for_cycle(50) if row.domain in names
+    }
+    assert set(before) == set(names) and all(before.values())
+
+    # The per-cycle ingest re-mark of already-queued rows is not an admission.
+    repo.mark(names[:1], "queued", reason="selected_for_crawl")
+    after = {
+        row.domain: row.last_queued_at for row in repo.list_for_cycle(50) if row.domain in names
+    }
+    assert after == before
+    assert [row.domain for row in repo.list_for_cycle(50) if row.domain in names] == names
+
+    # A finished crawl turn rotates the admitted domain to the back.
+    repo.mark(names[:1], "queued", admitted=True)
+    rotated = [row.domain for row in repo.list_for_cycle(50) if row.domain in names]
+    assert rotated == names[1:] + names[:1]
+
+    # Leave the shared schema's queue as found.
+    repo.mark(names, "planned", reason="test_cleanup")
 
 
 def test_institution_domain_entity_hint_matches_subdomains(pg_database) -> None:

@@ -50,7 +50,7 @@ import logging
 import math
 import re
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -106,6 +106,59 @@ DEFAULT_PAGES_PER_CYCLE = 200
 #: 0 = unbounded). A domain already in progress does not restart its walk.
 DEFAULT_DOMAINS_PER_CYCLE = 20
 
+#: Failed page attempts one URL may accumulate across walks before it is
+#: dropped from the BFS queue (``params.max_page_attempts``). Each attempt is a
+#: full fetch-ladder try, so three failures is the point where "transient" stops
+#: being plausible. Observed failure it prevents (drained13s): a page that failed
+#: on every cycle was pushed back into the queue forever, so the domain's walk
+#: never finished and its queue slot never rotated. The reason of every dropped
+#: page stays in the cursor's ``failures`` record.
+DEFAULT_MAX_PAGE_ATTEMPTS = 3
+
+#: Consecutive walks that read zero pages before the domain is finished as dead.
+#: Two walks prove the host is not merely slow once: a single zero-page walk can
+#: happen when the shared cycle budget runs out mid-attempt, so the counter only
+#: advances when the budget was still available and every attempt failed.
+MAX_EMPTY_WALKS = 2
+
+#: Host labels that serve a development/preview copy of a site, never the
+#: institution's production evidence. Observed (drained13s): a cursor kept a
+#: ``stage.phfi.org`` URL that does not resolve, while ``phfi.org`` does.
+NON_PRODUCTION_HOST_LABELS = frozenset(
+    {
+        "dev",
+        "develop",
+        "development",
+        "demo",
+        "local",
+        "localhost",
+        "preprod",
+        "preview",
+        "sandbox",
+        "stage",
+        "staging",
+        "test",
+        "testing",
+        "uat",
+    }
+)
+#: Host suffixes that never resolve on the public web (RFC 2606/6761 reserved).
+NON_PRODUCTION_HOST_SUFFIXES = (
+    ".local",
+    ".internal",
+    ".invalid",
+    ".test",
+    ".example",
+    ".localhost",
+)
+
+#: Characters that make a URL unfetchable: C0/C1 controls, DEL and the
+#: zero-width/bidi formatting marks a copy-pasted doubled URL carries.
+_UNSAFE_URL_CHARS = re.compile("[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]")
+#: An absolute URL inside another URL's path (``…/https://host/…``) is a
+#: copy-paste artifact, not a page: the doubled scheme is never a real path.
+_EMBEDDED_URL = re.compile(r"https?://", re.IGNORECASE)
+
 
 @dataclass
 class _PageBudget:
@@ -126,9 +179,11 @@ class _CallStats:
     """What one ``fetch()`` call did, for the honest abstention at its end."""
 
     pages_read: int = 0
+    pages_failed: int = 0
     refs_yielded: int = 0
     first_error: str | None = None
     had_prior_yield: bool = False
+    failure_reasons: dict[str, int] = field(default_factory=dict)
 
 
 def _ref_to_cursor(ref: DocumentRef) -> dict[str, Any]:
@@ -609,7 +664,13 @@ class InstitutionSiteAdapter(BaseAdapter):
             score += weights["deprioritised"]
         return score
 
-    def _decisions(self, text: str, *, base_url: str) -> list[LinkDecision]:
+    def _decisions(
+        self,
+        text: str,
+        *,
+        base_url: str,
+        rejected: dict[str, int] | None = None,
+    ) -> list[LinkDecision]:
         decisions: list[LinkDecision] = []
         seen: set[str] = set()
         reject = self._reject_patterns()
@@ -642,6 +703,14 @@ class InstitutionSiteAdapter(BaseAdapter):
                 # A single bad href must not abort discovery for the source.
                 logger.debug("Skipping malformed institution link %r: %s", href, exc)
                 continue
+            problem = self._url_problem(url)
+            if problem is not None:
+                # Never spend a queue slot on a URL that cannot be fetched:
+                # it would retry forever and hold this domain's walk open.
+                if rejected is not None:
+                    rejected[problem] = rejected.get(problem, 0) + 1
+                logger.debug("Skipping institution link %r: %s", url, problem)
+                continue
             if url in seen or not on_site:
                 continue
             seen.add(url)
@@ -657,6 +726,38 @@ class InstitutionSiteAdapter(BaseAdapter):
                 LinkDecision(url, decision.text, decision.kind, score, decision.reason)
             )
         return rank_decisions(decisions)
+
+    @staticmethod
+    def _url_problem(url: str) -> str | None:
+        """Why ``url`` must not enter the walk, or ``None`` when it may.
+
+        A URL that cannot be fetched is worse than no URL: queued once, it is
+        retried every cycle and keeps its domain's cursor open (drained13s: a
+        zero-width-space href with a second absolute URL inside the path, and a
+        ``stage.`` host that does not resolve). The reason is a stable token so
+        it can be counted in the cursor and logged without leaking the URL.
+        """
+        value = (url or "").strip()
+        if not value:
+            return "empty"
+        if _UNSAFE_URL_CHARS.search(value):
+            return "malformed_control_char"
+        try:
+            parts = urlsplit(value)
+            _ = parts.port
+        except ValueError:
+            return "malformed_url"
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            return "malformed_url"
+        if _EMBEDDED_URL.search(parts.path):
+            return "malformed_embedded_url"
+        host = parts.hostname.lower().rstrip(".")
+        labels = host.split(".")
+        if any(label in NON_PRODUCTION_HOST_LABELS for label in labels) or host.endswith(
+            NON_PRODUCTION_HOST_SUFFIXES
+        ):
+            return "non_production_host"
+        return None
 
     def _seeds(self, domains: Iterable[str] | None = None) -> list[str]:
         candidates: list[str] = list(domains or [])
@@ -677,7 +778,14 @@ class InstitutionSiteAdapter(BaseAdapter):
                 value = f"https://{value.lstrip('/')}"
             # Lowercase host, strip userinfo/trailing dot, upgrade http→https
             # per registry. This is what the robots origin is derived from.
-            seeds.append(canonical_url(value, prefer_https=prefer_https))
+            value = canonical_url(value, prefer_https=prefer_https)
+            problem = self._url_problem(value)
+            if problem is not None:
+                # A seed is the same kind of URL as a discovered one: a
+                # malformed or non-production host is never walked.
+                logger.warning("Skipping institution seed %r: %s", value, problem)
+                continue
+            seeds.append(value)
         return seeds
 
     def _classify(self, href: str, text: str) -> LinkDecision | None:
@@ -715,16 +823,26 @@ class InstitutionSiteAdapter(BaseAdapter):
         return max(0, value)
 
     # ---------------------------------------------------------------- parsing
-    def parse_listing(self, text: str, *, base_url: str | None = None) -> list[DocumentRef]:
+    def parse_listing(
+        self,
+        text: str,
+        *,
+        base_url: str | None = None,
+        rejected: dict[str, int] | None = None,
+    ) -> list[DocumentRef]:
         """Return only document refs, best-scoring first (pure, offline-testable).
 
         Each ref carries its matched evidence types and, when a seat/fee family
         was recognised at anchor/filename level, the ``family`` hint the frontier
         persists as ``extraction_family`` for the planner.
+
+        ``rejected`` optionally collects the count of dropped URLs per reason
+        (malformed, non-production host): a URL that cannot be fetched never
+        becomes a ref, and the caller keeps the reason.
         """
         base = base_url or (self._seeds() or [""])[0]
         refs: list[DocumentRef] = []
-        for decision in self._decisions(text, base_url=base):
+        for decision in self._decisions(text, base_url=base, rejected=rejected):
             if decision.kind != "document":
                 continue
             types = self._evidence_types_for(decision.url, decision.text)
@@ -751,14 +869,25 @@ class InstitutionSiteAdapter(BaseAdapter):
             refs.append(self.ref(decision.url, metadata=metadata, priority=decision.score))
         return refs
 
-    def parse_navigation(self, text: str, *, base_url: str) -> list[str]:
+    def parse_navigation(
+        self, text: str, *, base_url: str, rejected: dict[str, int] | None = None
+    ) -> list[str]:
         """Return bounded-crawl candidates on the same registrable domain."""
-        return [decision.url for decision in self._navigation_decisions(text, base_url=base_url)]
+        return [
+            decision.url
+            for decision in self._navigation_decisions(text, base_url=base_url, rejected=rejected)
+        ]
 
-    def _navigation_decisions(self, text: str, *, base_url: str) -> list[LinkDecision]:
+    def _navigation_decisions(
+        self,
+        text: str,
+        *,
+        base_url: str,
+        rejected: dict[str, int] | None = None,
+    ) -> list[LinkDecision]:
         return [
             decision
-            for decision in self._decisions(text, base_url=base_url)
+            for decision in self._decisions(text, base_url=base_url, rejected=rejected)
             if decision.kind == "navigate"
         ]
 
@@ -794,6 +923,16 @@ class InstitutionSiteAdapter(BaseAdapter):
             "first_error": None,
             "fetched_any": False,
             "done": False,
+            # Terminal reason of a finished walk: ``yield_stop``, ``queue_exhausted``
+            # or ``no_progress`` (the host failed every attempted page).
+            "terminal_reason": None,
+            # url -> {attempts, reason, dropped}: every failed page's reason is
+            # kept so the cause survives the cycle that recorded it.
+            "failures": {},
+            # Consecutive walks that read no page while the budget was available.
+            "empty_walks": 0,
+            # Discovered URLs dropped before the walk, by reason.
+            "rejected": {},
         }
         if not isinstance(saved, Mapping):
             return state
@@ -851,11 +990,21 @@ class InstitutionSiteAdapter(BaseAdapter):
         after each fully processed page; a kill loses at most the page in flight,
         and its refs are re-discovered on the next walk (the frontier enqueue is
         idempotent by URL).
+
+        A failed page is retried across calls, bounded by ``max_page_attempts``;
+        a walk that reads nothing twice in a row finishes as ``no_progress`` so a
+        dead host can never hold the domain open forever.
         """
         max_depth = self._bounded_int("max_depth", 2)
         max_pages = self._bounded_int("max_pages_per_domain", 200)
         max_documents = self._bounded_int("max_documents_per_domain", 0)
         yield_check_after = self._bounded_int("yield_check_after", 25)
+        max_attempts = self._bounded_int("max_page_attempts", DEFAULT_MAX_PAGE_ATTEMPTS)
+        if max_attempts < 1:
+            raise SourceUnavailable(
+                "invalid_registry_param",
+                detail=f"{self.source_id} params.max_page_attempts must be >= 1",
+            )
         try:
             min_yield = float(self.param("min_yield_percent", 2.0) or 2.0)
         except (TypeError, ValueError):
@@ -870,8 +1019,16 @@ class InstitutionSiteAdapter(BaseAdapter):
         }
         yielded = {str(url) for url in state.get("yielded") or ()}
         # Pages that failed in an earlier call are retried next time: a transient
-        # timeout must not silently drop a page for the life of the sweep.
+        # timeout must not silently drop a page for the life of the sweep. The
+        # retry is bounded: ``failures`` counts attempts per URL, and a page at
+        # ``max_page_attempts`` is dropped with its reason instead of being
+        # pushed back forever (which kept the walk open for good).
         retry = [(int(row[0]), int(row[1]), str(row[2])) for row in state.get("retry") or ()]
+        failures = {
+            str(url): dict(row)
+            for url, row in (state.get("failures") or {}).items()
+            if isinstance(row, Mapping)
+        }
         pages = int(state.get("pages") or 0)
         # ``max_pages_per_domain`` bounds one call's walk, not the whole sweep:
         # ``pages`` is cumulative in the cursor for the record, while ``walked``
@@ -879,12 +1036,16 @@ class InstitutionSiteAdapter(BaseAdapter):
         # next call gets a fresh cap window and keeps walking the saved queue -
         # instead of a cursor that says "resume me" and then walks nothing.
         walked = 0
+        attempted = 0
+        empty_walks = int(state.get("empty_walks") or 0)
+        abandoned = int(state.get("abandoned") or 0)
+        rejected = {str(reason): int(n) for reason, n in (state.get("rejected") or {}).items()}
         first_error = state.get("first_error")
         fetched_any = bool(state.get("fetched_any"))
         if yielded:
             stats.had_prior_yield = True
 
-        def snapshot(*, done: bool) -> dict[str, Any]:
+        def snapshot(*, done: bool, terminal_reason: str | None = None) -> dict[str, Any]:
             state.update(
                 {
                     "queue": [[score, depth, url] for score, depth, url in queue],
@@ -895,6 +1056,11 @@ class InstitutionSiteAdapter(BaseAdapter):
                     "pages": pages,
                     "first_error": first_error,
                     "fetched_any": fetched_any,
+                    "failures": {url: dict(row) for url, row in failures.items()},
+                    "empty_walks": empty_walks,
+                    "abandoned": abandoned,
+                    "rejected": dict(rejected),
+                    "terminal_reason": terminal_reason,
                     "done": done,
                 }
             )
@@ -907,6 +1073,7 @@ class InstitutionSiteAdapter(BaseAdapter):
             # times out still costs wall time, and the stage cap exists to bound
             # wall time.
             budget.take()
+            attempted += 1
             # Report the attempt *before* the network call so a long fetch is
             # visible in the live view while it is still in flight.
             if progress_sink is not None:
@@ -916,13 +1083,30 @@ class InstitutionSiteAdapter(BaseAdapter):
             except SourceUnavailable as exc:
                 if progress_sink is not None:
                     progress_sink("adapter.failures")
-                if not fetched_any and first_error is None:
+                stats.pages_failed += 1
+                stats.failure_reasons[exc.reason] = stats.failure_reasons.get(exc.reason, 0) + 1
+                if first_error is None:
+                    # Recorded even after readable pages: a source that read
+                    # something and still yielded nothing must abstain with the
+                    # real reason, not report a clean empty success.
                     first_error = exc.reason
                     stats.first_error = exc.reason
-                if all(entry_url != url for _s, _d, entry_url in retry):
+                row = failures.setdefault(url, {"url": url, "attempts": 0, "reason": exc.reason})
+                row["attempts"] = int(row.get("attempts") or 0) + 1
+                row["reason"] = exc.reason
+                if row["attempts"] >= max_attempts:
+                    row["dropped"] = True
+                    logger.info(
+                        "institution page dropped after %d attempt(s): seed=%s reason=%s",
+                        row["attempts"],
+                        seed,
+                        exc.reason,
+                    )
+                elif all(entry_url != url for _s, _d, entry_url in retry):
                     retry.append((_score, depth, url))
                 continue
             fetched_any = True
+            failures.pop(url, None)
             pages += 1
             walked += 1
             stats.pages_read += 1
@@ -931,7 +1115,7 @@ class InstitutionSiteAdapter(BaseAdapter):
             # below streams the ones the final trim would keep; stopping at N
             # during the BFS would let a generic homepage PDF end the crawl
             # before the NAAC/IQAC page is ever visited.
-            for ref in self.parse_listing(text, base_url=url):
+            for ref in self.parse_listing(text, base_url=url, rejected=rejected):
                 if ref.url in docs:
                     continue
                 docs[ref.url] = ref
@@ -939,6 +1123,9 @@ class InstitutionSiteAdapter(BaseAdapter):
                     progress_sink("adapter.refs")
 
             if depth < max_depth:
+                # ``rejected`` is counted once per page, in the listing pass
+                # above: both passes classify the same anchors, so counting in
+                # both would double every rejection.
                 for decision in self._navigation_decisions(text, base_url=url):
                     if decision.url in visited:
                         continue
@@ -975,18 +1162,36 @@ class InstitutionSiteAdapter(BaseAdapter):
                 checkpoint(seed, snapshot(done=False))
 
         # Failed pages go back to the front of the next walk (never the same
-        # call: that would spin on a dead host). ``done`` means the walk is
-        # finished: either nothing is left in the queue (retries included) or
-        # the yield rule stopped it for good. A page-cap or cycle-budget stop
-        # keeps the cursor resumable instead of parking a half-walked domain
-        # as done; a done cursor with a queue is resumed by nothing.
+        # call: that would spin on a dead host), bounded by ``max_page_attempts``.
+        # ``done`` means the walk is finished: nothing is left in the queue
+        # (retries included), the yield rule stopped it for good, or the host
+        # proved dead (``no_progress``). A page-cap or cycle-budget stop keeps
+        # the cursor resumable instead of parking a half-walked domain as done;
+        # a done cursor with a queue is resumed by nothing.
         if not queue and retry:
             for row in retry:
                 heapq.heappush(queue, row)
             retry.clear()
         done = yield_stopped or not queue
+        terminal_reason: str | None = None
+        if done and walked == 0 and attempted and failures:
+            terminal_reason = "no_progress"
+        elif done:
+            terminal_reason = "yield_stop" if yield_stopped else "queue_exhausted"
+        # Two consecutive zero-page walks finish a dead host. Without this the
+        # retry bound alone costs one cycle per queued URL while the domain
+        # stays at the queue head; the remaining queue is abandoned explicitly
+        # (counted), not silently.
+        zero_progress = attempted > 0 and walked == 0 and budget.available()
+        empty_walks = empty_walks + 1 if zero_progress else 0
+        if not done and empty_walks >= MAX_EMPTY_WALKS:
+            done = True
+            terminal_reason = "no_progress"
+            abandoned += len(queue) + len(retry)
+            queue.clear()
+            retry.clear()
         if checkpoint is not None:
-            checkpoint(seed, snapshot(done=done))
+            checkpoint(seed, snapshot(done=done, terminal_reason=terminal_reason))
 
     def _apply_pdf_first_reserve(
         self, refs: list[DocumentRef], max_documents: int
@@ -1135,17 +1340,39 @@ class InstitutionSiteAdapter(BaseAdapter):
                 checkpoint=checkpoint,
             )
 
-        if stats.refs_yielded == 0 and not stats.had_prior_yield and stats.first_error:
+        # A source that yielded nothing while pages failed is not ok, even if
+        # an earlier cycle of the same sweep yielded refs: the failures are
+        # this cycle's evidence that the source is unhealthy now. A clean tail
+        # with a prior yield stays a normal finish.
+        if stats.refs_yielded == 0 and (
+            stats.pages_failed or (not stats.had_prior_yield and stats.first_error)
+        ):
             # Say what really happened. A run that read pages on one seed and
             # failed on another must not claim nothing was readable, and one
             # that read nothing must not pretend a document filter was the
-            # problem. A resumed seed that already produced refs in an earlier
-            # cycle is not an abstention just because this tail found none.
+            # problem. Page failures count even when some pages were read: a
+            # source that yielded nothing is never a clean empty success.
+            reason = stats.first_error or "page_failures"
+            by_reason = ", ".join(
+                f"{key}={count}" for key, count in sorted(stats.failure_reasons.items())
+            )
+            failed = (
+                f"; {stats.pages_failed} page(s) failed ({by_reason})" if stats.pages_failed else ""
+            )
             if stats.pages_read:
                 detail = (
                     f"{stats.pages_read} institution page(s) were read but no matching "
-                    f"documents; at least one seed was unreadable ({stats.first_error})"
+                    f"documents; at least one seed was unreadable ({reason}){failed}"
                 )
             else:
-                detail = "no institution page could be read"
-            raise SourceUnavailable(stats.first_error, detail=detail)
+                detail = f"no institution page could be read{failed}"
+            raise SourceUnavailable(reason, detail=detail)
+        if stats.pages_failed:
+            # Refs were produced, so this is not an abstention, but the losses
+            # are not silent: the reasons are stable tokens, never URLs.
+            logger.warning(
+                "institution crawl: %d page(s) failed (%s) while %d ref(s) were yielded",
+                stats.pages_failed,
+                ", ".join(f"{key}={count}" for key, count in sorted(stats.failure_reasons.items())),
+                stats.refs_yielded,
+            )

@@ -1045,6 +1045,14 @@ sources:
       # finishes. The loader rejects an oversized batch; raising this means
       # raising pages_per_cycle first.
       domains_per_cycle: 4
+      # Bounded page retry: one discovered URL gets this many failed fetch
+      # attempts across walks before it is dropped from the cursor with its
+      # reason. Observed (drained13s): a URL that failed every cycle was pushed
+      # back into the queue forever, so its domain never finished and the same
+      # 4 domains held the queue head for 13 cycles. Each attempt is a full
+      # fetch-ladder try, so 3 is where "transient" stops being plausible; two
+      # consecutive zero-page walks finish a dead host sooner than this bound.
+      max_page_attempts: 3
       # Recrawl policy (migration 0016): a planned domain is due again after
       # this many days, or immediately when caps_version changes (the caps
       # above are the fingerprint's content). Domains crawled once under the
