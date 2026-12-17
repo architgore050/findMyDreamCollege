@@ -95,6 +95,33 @@ def test_scoring_attaches_flags_and_insights(data: dict) -> None:
     assert "internship_counted_as_placement" not in flagged
 
 
+def test_score_reads_institution_recognition_before_programme_claims(data: dict) -> None:
+    """The mandatory recognition insight cites institution evidence when that is all there is."""
+    institution_claim = {
+        "predicate": "accreditation.institution_recognition_status",
+        "value": "2(f) & 12B",
+        "unit": "text",
+        "claim_id": 777,
+    }
+    programme = {**data["programme"], "recognition_status": "recognised"}
+    result = score_programme(101, programme, data["profile"], [institution_claim], now=NOW)
+    insight = next(i for i in result.insights.mandatory if i.id == "recognition_status")
+    assert insight.claim_ids == (777,)
+
+    # A programme-level recognition is more specific and wins the lookup.
+    programme_claim = {
+        "predicate": "accreditation.recognition_status",
+        "value": "conditional",
+        "unit": "text",
+        "claim_id": 778,
+    }
+    result = score_programme(
+        101, programme, data["profile"], [institution_claim, programme_claim], now=NOW
+    )
+    insight = next(i for i in result.insights.mandatory if i.id == "recognition_status")
+    assert insight.claim_ids == (778,)
+
+
 def test_scoring_does_not_turn_missing_evidence_into_a_value(data: dict) -> None:
     empty = score_programme(101, data["programme"], data["profile"], [], now=NOW)
     assert empty.composite.point is None

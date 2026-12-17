@@ -226,6 +226,45 @@ def test_every_registry_name_predicate_materialises_a_programme(pg_database) -> 
         assert predicate in entry.field_sources
 
 
+def test_institution_recognition_materialises_into_the_programme_row(pg_database) -> None:
+    """Institution recognition is inherited with its claim id, not left UNKNOWN."""
+    entities = EntitiesRepo(pg_database)
+    suffix = _suffix()
+    institution = entities.create(
+        EntityCreate(kind="institution", canonical_name=f"Recognition {suffix}", country="IN")
+    )
+    extraction_id, text_len = _evidence(pg_database, f"rec-{suffix}")
+    _claim(
+        pg_database,
+        institution.id,
+        extraction_id,
+        text_len,
+        "curriculum.programme_name",
+        "B.Sc. MLT",
+    )
+    recognition = _claim(
+        pg_database,
+        institution.id,
+        extraction_id,
+        text_len,
+        "accreditation.institution_recognition_status",
+        "2(f) & 12B",
+    )
+
+    result = materialise_from_database(pg_database, registry=None)
+
+    entry = next(item for item in result.entries if item.institution_id == institution.id)
+    assert entry.field_sources["accreditation.institution_recognition_status"] == str(
+        recognition.id
+    )
+    stored = ProgrammesRepo(pg_database).get_by_key(institution.id, "bsc mlt")
+    assert stored is not None
+    assert stored.recognition_status == "recognised"
+    assert stored.field_sources["accreditation.institution_recognition_status"] == str(
+        recognition.id
+    )
+
+
 def test_programme_stage_end_to_end_against_postgres(pg_database) -> None:
     entities = EntitiesRepo(pg_database)
     suffix = _suffix()
