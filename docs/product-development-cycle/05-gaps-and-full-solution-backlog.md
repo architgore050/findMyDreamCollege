@@ -827,6 +827,11 @@ extraction survives (cache policy change, object-store loss), acquire only
 re-makes it when the extract resume key re-admits the snapshot; the gap-fill
 path parks the document at the retry bound for a human instead of looping.
 
+Update 2026-12-18: the retry is now owned by acquire (D41.1), which is the
+stage that can convert the document; the extract-stage row and
+`extract_retry_exhausted:missing_parse_cache` park reason above are superseded
+by the acquire row and `acquisition_failed:missing_parse_cache`.
+
 ## 31. State-health college lists: type/state left UNKNOWN on every entity (2026-12-17)
 
 Deep analysis of drained13i: 569 entities created from state health-university
@@ -879,3 +884,26 @@ runs both a B.Sc. MLT and a BMLS programme the fold keeps one row. The group is
 deliberately narrow (`bsc mlt`/`bsc mls`), and a different qualification (DMLT,
 M.Sc.) never joins it. Recognition values that do not parse remain
 `recognition_value_ambiguous` in review - the value is UNKNOWN, never a guess.
+
+## 32. Retry ownership: a missing parse is acquire's clock, and gap-fill deferrals name their due time (2026-12-18)
+
+Deep analysis of drained13t: 22 snapshots carried
+`retry_state(stage=extract, last_reason=missing_parse_cache)` at attempts 2-3/5
+with the next retry hours away, and gap-fill requests 336-339 were pending with
+parses and extractions present but deferred every cycle because their targets
+sat in that extract backoff (next retry 19:55; the run ended 19:46). Both
+queues select through `SnapshotsRepo.list_extractable`, so the extract row
+blocked acquire - the only stage that could convert the document. Deferrals
+were counted but carried no due time, so nothing said when the work would run
+again.
+
+| ID | Cause | Fix | Where |
+|---|---|---|---|
+| D41.1 | `missing_parse_cache` was recorded as an extract retry on the snapshot, blocking acquire too | It is recorded on the document's acquire row; a snapshot extract row reserved for the attempt (or written for the same condition by the old code) is cleared, while a chunk-window row still bounds extraction. At the bound the document parks `acquisition_failed:missing_parse_cache`. Migration 0029 deletes the pre-routing extract rows (their attempts were spent on a stage that never did the work; acquire starts from its own budget) | `fmd/orchestrate/extract.py:defer_missing_parse`, `db/migrations/0029_retry_missing_parse_acquire.sql` |
+| D41.2 | A gap-fill request deferred by a retry backoff was a bare counter: no due time, and the drain could end minutes before the retry was runnable | The deferral appends an outcome naming the request ids, the reason and the `due_at` from the owning retry row; the extract drain waits for a retry due within `gapfill.budgets.retry_wait_s` (900 s, measured from the 9-minute case) before starting the server, and leaves a later one pending for the next run | `fmd/orchestrate/extract.py:_record_gapfill_deferral`, `fmd/orchestrate/batched.py:BatchedRunner._wait_for_gapfill_retries`, `config/gapfill.yaml:budgets.retry_wait_s` |
+| D41.3 | The drain probe only excluded extract backoff, so an acquire-backed request would keep `--until-drained` spinning | `GapfillRequestsRepo.has_pending` applies both gates exactly like `list_extractable` (snapshot extract row and document acquire row) | `fmd/db/repositories.py:GapfillRequestsRepo.has_pending` |
+
+Residual risk: the wait is bounded by `retry_wait_s`, not by the run's own
+timeout; a retry due inside the horizon delays the drain by at most the
+horizon. A target whose retry row is exhausted still leaves its request pending
+until a human or `--force` settles it (unchanged).

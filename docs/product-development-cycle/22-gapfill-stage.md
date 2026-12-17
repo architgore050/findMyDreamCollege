@@ -153,9 +153,18 @@ excludes a `consumed` row at the bound so a reader racing the settle cannot
 re-plan it. The gap-fill summary reports such rows under `reextract_failed`,
 separate from `reextract_requests` (queued) and `reextract_not_queued`. The
 `--until-drained` probe counts a pending request only when its target snapshot
-is not parked in extract retry/backoff: the drain could only refuse it, so the
-loop must not stay alive while the cooldown runs out (the same gate the
-extractable queue applies).
+is not parked in extract retry/backoff and its document is not parked in
+acquire retry/backoff: the drain could only refuse it, so the loop must not
+stay alive while the cooldown runs out (the same two gates the extractable
+queue applies). A missing parse is acquire's condition, so it is recorded on
+the document's acquire row, never on the snapshot's extract row.
+
+A pending request that is only waiting for a retry clock is not dropped
+silently: when the backoff is due within `budgets.retry_wait_s` the extract
+drain waits for it (the server is started afterwards, not held idle) and runs
+it in the same run; a later due time stays pending for the next run, and the
+extractor records a `deferred` outcome naming the request ids, the reason and
+the `due_at`.
 
 If the planner or search backend is unavailable, `policy.on_unavailable`
 decides: `fail` (default) marks the run failed and exits non-zero;

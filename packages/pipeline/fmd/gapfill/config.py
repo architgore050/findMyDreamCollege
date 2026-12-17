@@ -55,6 +55,14 @@ class GapfillBudgets(ConfigModel):
     stalled_backoff_s: int = Field(default=3600, ge=0)
     stalled_max_backoff_s: int = Field(default=86400, ge=0)
     max_extractions_scanned: int = Field(default=2000, ge=1)
+    #: How long the extract drain may wait for a pending re-extraction whose
+    #: target snapshot/document is still in retry backoff. The backoff is a
+    #: clock, not a verdict: when it expires inside this horizon the work runs
+    #: in the same run instead of hours later. A longer due time stays pending
+    #: for the next run (recorded with its due time). 900 s covers the measured
+    #: case (drained13t: retry due 9 min after the run ended) without holding a
+    #: run for the multi-hour later attempts of a repeatedly failing document.
+    retry_wait_s: float = Field(default=900.0, ge=0)
 
     @model_validator(mode="after")
     def _stalled_backoff_order(self) -> GapfillBudgets:

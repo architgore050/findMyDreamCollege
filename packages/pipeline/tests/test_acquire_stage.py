@@ -231,9 +231,12 @@ def test_no_acquire_with_missing_parse_defers_and_continues(tmp_path) -> None:
     assert summary.metadata["mode"] == "no_acquire"
     outcomes = [row for row in summary.outcomes if row.get("outcome") == "deferred"]
     assert len(outcomes) == 2 and all(o["reason"] == "missing_parse_cache" for o in outcomes)
-    for row in harness.snapshots.rows:
-        retry = harness.snapshots.get_retry(row.id, stage="extract")
+    assert all(o["retry_stage"] == "acquire" and o.get("due_at") for o in outcomes)
+    for row in harness.documents.rows.values():
+        retry = harness.documents.get_retry(row.id, stage="acquire")
         assert retry is not None and retry.last_reason == "missing_parse_cache"
+    for row in harness.snapshots.rows:
+        assert harness.snapshots.get_retry(row.id, stage="extract") is None
 
     # Acquire one document by the stage; the other still has no parse.
     stage = _stage(harness, registry, t1=t1)
