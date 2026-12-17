@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 from test_gapfill_agent import (
     FakeFetcher,
@@ -19,6 +20,7 @@ from fmd.gapfill.artifacts import GapArtifactWriter
 from fmd.gapfill.config import GapfillConfig
 from fmd.gapfill.stage import GapfillStage
 from fmd.gapfill.types import AgentDecision, Gap, GapfillUnavailable
+from fmd.orchestrate.gpu_phases import ServerControlError
 
 
 class FakeGapContext:
@@ -75,6 +77,36 @@ class FakeFrontier:
         return url
 
 
+class FakeServerPhase:
+    """Records the text-model lifecycle; can fail to start."""
+
+    def __init__(self, events: list[str], *, error: Exception | None = None) -> None:
+        self.events = events
+        self.error = error
+
+    def __enter__(self):
+        self.events.append("server.start")
+        if self.error is not None:
+            raise self.error
+        return self
+
+    def __exit__(self, *_exc_info) -> bool:
+        self.events.append("server.stop")
+        return False
+
+
+class EventPlanner(ScriptedPlanner):
+    """A planner that records when the model is actually called."""
+
+    def __init__(self, decisions, events: list[str]) -> None:
+        super().__init__(decisions)
+        self.events = events
+
+    def plan(self, state):
+        self.events.append("llm")
+        return super().plan(state)
+
+
 def _stage(
     tmp_path: Path,
     planner: ScriptedPlanner,
@@ -86,6 +118,7 @@ def _stage(
     requests: FakeRequests | None = None,
     frontier: FakeFrontier | None = None,
     search_endpoint: dict[str, str] | None = None,
+    server_phase: Any | None = None,
 ) -> tuple[GapfillStage, FakeRequests, FakeFrontier]:
     requests = requests if requests is not None else FakeRequests()
     frontier = frontier if frontier is not None else FakeFrontier()
@@ -103,6 +136,7 @@ def _stage(
         requests=requests,
         frontier=frontier,
         search_endpoint=search_endpoint,
+        server_phase=server_phase,
     )
     return stage, requests, frontier
 
@@ -376,3 +410,101 @@ def test_missing_side_effect_sink_is_a_visible_failure(tmp_path) -> None:
 
     assert summary.failed
     assert summary.failures[0]["code"] == "gapfill.side_effect"
+
+
+def test_gaps_start_the_model_server_before_the_first_llm_call_and_stop_after(
+    tmp_path,
+) -> None:
+    """The stage owns the server: serving before any planner call, stopped after."""
+    events: list[str] = []
+    planner = EventPlanner([AgentDecision(action="stop", reason="done")], events)
+    stage, _, _ = _stage(
+        tmp_path,
+        planner,
+        FakeGapContext([_gap()]),
+        server_phase=lambda: FakeServerPhase(events),
+    )
+
+    summary = stage.run()
+
+    assert events == ["server.start", "llm", "server.stop"]
+    assert not summary.failed
+    assert summary.stops == {"done": 1}
+
+
+def test_no_gaps_never_start_the_model_server(tmp_path) -> None:
+    """No gap work: the model is never needed and the server is never touched."""
+    events: list[str] = []
+    stage, _, _ = _stage(
+        tmp_path,
+        ScriptedPlanner([]),
+        FakeGapContext([]),
+        server_phase=lambda: FakeServerPhase(events),
+    )
+
+    summary = stage.run()
+
+    assert events == []
+    assert not summary.failed
+
+
+def test_dry_run_never_starts_the_model_server(tmp_path) -> None:
+    events: list[str] = []
+    stage, _, _ = _stage(
+        tmp_path,
+        ScriptedPlanner([]),
+        FakeGapContext([_gap()]),
+        server_phase=lambda: FakeServerPhase(events),
+    )
+
+    summary = stage.run(dry_run=True)
+
+    assert summary.gaps_seen == 1
+    assert events == []
+
+
+def test_server_start_failure_is_recorded_and_the_loop_never_runs(tmp_path) -> None:
+    """A server that cannot start fails the stage with its real error chain."""
+    events: list[str] = []
+    planner = EventPlanner([], events)  # any planner call would fail the script
+    error = ServerControlError("server script start exited 1: no GGUF weights")
+    stage, _, _ = _stage(
+        tmp_path,
+        planner,
+        FakeGapContext([_gap()]),
+        server_phase=lambda: FakeServerPhase(events, error=error),
+    )
+
+    summary = stage.run()
+
+    assert summary.failed
+    failure = summary.failures[0]
+    assert failure["code"] == "gapfill.server"
+    assert "ServerControlError" in failure["reason"]
+    assert "no GGUF weights" in failure["reason"]
+    assert events == ["server.start"]
+    assert planner.states == []  # no LLM call without a serving model
+    payload = json.loads((tmp_path / "gapfill" / "summary.json").read_text())
+    assert payload["failed"] is True
+    assert payload["failures"][0]["code"] == "gapfill.server"
+
+
+def test_planner_unavailability_is_recorded_and_the_server_is_stopped(tmp_path) -> None:
+    """A stage error keeps its reason and the server is still torn down."""
+    events: list[str] = []
+    planner = EventPlanner([AgentDecision(action="search", query="naac")], events)
+    searcher = FakeSearcher(error=GapfillUnavailable("planner unavailable: connection refused"))
+    stage, _, _ = _stage(
+        tmp_path,
+        planner,
+        FakeGapContext([_gap()]),
+        searcher=searcher,
+        server_phase=lambda: FakeServerPhase(events),
+    )
+
+    summary = stage.run()
+
+    assert summary.failed
+    assert summary.failures[0]["code"] == "gapfill.unavailable"
+    assert "connection refused" in summary.failures[0]["reason"]
+    assert events == ["server.start", "llm", "server.stop"]

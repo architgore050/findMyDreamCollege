@@ -179,6 +179,7 @@ def build_gapfill_stage(
     run_dir: str | Path,
     config: GapfillConfig | None = None,
     ladder: FetchLadder | None = None,
+    server_phase: Any | None = None,
 ) -> GapfillStage:
     from fmd.db.repositories import GapfillRepo, GapfillRequestsRepo
 
@@ -232,6 +233,7 @@ def build_gapfill_stage(
         requests=RequestSink(requests),
         frontier=FrontierSink(Frontier.from_database(database)),
         search_endpoint=endpoint.as_dict() if endpoint else None,
+        server_phase=server_phase,
     )
 
 

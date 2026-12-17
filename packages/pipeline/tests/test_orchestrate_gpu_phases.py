@@ -169,6 +169,48 @@ def test_acquire_phase_pins_both_device_envs_and_restores(monkeypatch) -> None:
     assert "FMD_OCR_DEVICE" not in os.environ
 
 
+def test_serve_phase_starts_waits_and_stops_after_the_body() -> None:
+    """An LLM-only phase owns the server: up before the body, down after it."""
+    events: list[str] = []
+    manager = ResourcePhaseManager(controller=FakeController(events=events), device="cuda")
+    with manager.serve_phase(stage="gapfill") as window:
+        assert events == ["start", "wait_ready"]  # serving before the body runs
+        assert window.ready is True
+    assert events == ["start", "wait_ready", "stop"]
+
+
+def test_serve_phase_stops_the_server_after_a_body_error() -> None:
+    events: list[str] = []
+    manager = ResourcePhaseManager(controller=FakeController(events=events), device="cuda")
+    with pytest.raises(RuntimeError, match="planner exploded"), manager.serve_phase():
+        raise RuntimeError("planner exploded")
+    assert events == ["start", "wait_ready", "stop"]
+
+
+def test_serve_phase_start_failure_stops_half_started_and_carries_the_error() -> None:
+    """A start failure is the real error, the body never runs and no server stays."""
+    events: list[str] = []
+    manager = ResourcePhaseManager(
+        controller=FakeController(events=events, fail_start=True), device="cuda"
+    )
+    with (
+        pytest.raises(ServerControlError, match="simulated server start failure"),
+        manager.serve_phase(),
+    ):
+        raise AssertionError("the body must never run without a serving model")
+    assert events == ["start", "stop"]
+
+
+def test_serve_phase_without_a_controller_is_a_visible_failure() -> None:
+    """invariant 11: a needed model server without control is an error, not a skip."""
+    manager = ResourcePhaseManager(controller=None)
+    with (
+        pytest.raises(ServerControlError, match="no controller is configured"),
+        manager.serve_phase(),
+    ):
+        pass
+
+
 def test_cuda_without_controller_is_a_hard_error() -> None:
     """invariant 11: no controller is a failure, never a CPU window."""
     manager = ResourcePhaseManager(controller=None, device="cuda")

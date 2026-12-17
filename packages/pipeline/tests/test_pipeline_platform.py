@@ -772,6 +772,10 @@ def test_failure_taxonomy_uses_the_child_summary_reason(config_dir: Path, tmp_pa
     assert "vram_oom" in result.failure_reason
     failed = [e for e in read_events(result.log_dir) if e["event"] == "stage.failed"]
     assert failed and failed[0]["reason"] == "vram_oom"
+    # The child's own recorded reason is the event detail's cause, not just the
+    # coarse taxonomy: an operator reading the event sees why, not only "vram".
+    assert failed[0]["recorded_reason"] == "acquisition_failed:cuda_unavailable_vram"
+    assert "acquisition_failed:cuda_unavailable_vram" in failed[0]["detail"]
 
 
 def test_zero_work_crawl_does_not_block_the_chain(config_dir: Path, tmp_path: Path):

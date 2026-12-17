@@ -16,7 +16,10 @@ per gap (``skip``); it never silently degrades to another backend.
 
 from __future__ import annotations
 
+import contextlib
 import json
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -24,6 +27,30 @@ from fmd.gapfill.agent import GapFillAgent
 from fmd.gapfill.artifacts import GapArtifactWriter
 from fmd.gapfill.config import GapfillConfig
 from fmd.gapfill.types import Gap, GapfillUnavailable, GapResult, ReextractionRequest
+
+#: Factory for the text-model server phase around the gap loop. The stage
+#: enters it only when a gap exists; production supplies
+#: ``ResourcePhaseManager.serve_phase`` (the same serve_local.sh lifecycle the
+#: other GPU stages drive). Tests inject a fake context manager.
+ServerPhase = Callable[[], AbstractContextManager[Any]]
+
+
+def error_chain(exc: BaseException) -> str:
+    """``Type: message`` for an exception and its causes, innermost last.
+
+    A failure reason is the only durable text a run keeps: the bare message
+    often hides what actually failed (a server start whose cause is a missing
+    GGUF), so the explicit ``__cause__``/``__context__`` chain is included.
+    """
+    parts: list[str] = []
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        text = str(current).strip()
+        parts.append(f"{type(current).__name__}: {text}" if text else type(current).__name__)
+        current = current.__cause__ or current.__context__
+    return " <- ".join(parts)
 
 
 class GapContextSource(Protocol):
@@ -140,6 +167,7 @@ class GapfillStage:
         requests: ReextractionSink | None = None,
         frontier: FrontierSink | None = None,
         search_endpoint: dict[str, str] | None = None,
+        server_phase: ServerPhase | None = None,
     ) -> None:
         self.gaps = gaps
         self.agent = agent
@@ -148,6 +176,7 @@ class GapfillStage:
         self.requests = requests
         self.frontier = frontier
         self.search_endpoint = search_endpoint
+        self.server_phase = server_phase
 
     def run(self, *, limit: int | None = None, dry_run: bool = False) -> GapfillSummary:
         summary = GapfillSummary(dry_run=dry_run)
@@ -162,6 +191,18 @@ class GapfillStage:
                 )
             self._write_summary(summary)
             return summary
+        if not gaps:
+            # No gap work: the model is never needed and the server is never
+            # touched (a started server costs a full model load).
+            self._write_summary(summary)
+            return summary
+        with self._serving(summary) as serving:
+            if serving:
+                self._run_gaps(gaps, summary)
+        self._write_summary(summary)
+        return summary
+
+    def _run_gaps(self, gaps: list[Gap], summary: GapfillSummary) -> None:
         for gap in gaps:
             context_text, hint = self.gaps.context_for(gap)
             try:
@@ -219,10 +260,36 @@ class GapfillStage:
             outcome = self._outcome(result)
             outcome["artifact"] = str(path)
             summary.outcomes.append(outcome)
-        self._write_summary(summary)
-        return summary
 
     # ------------------------------------------------------------------ helpers
+    @contextlib.contextmanager
+    def _serving(self, summary: GapfillSummary) -> Iterator[bool]:
+        """Own the text-model server around the gap loop, when one is wired.
+
+        Yields ``True`` when the loop may run. A server that cannot start is a
+        failed stage carrying the real error chain - the loop never runs
+        against a model that is not serving (invariant 11: no degraded path).
+        The server is stopped on every exit path; a stop failure is recorded,
+        never allowed to mask a body error.
+        """
+        if self.server_phase is None:
+            yield True
+            return
+        phase = self.server_phase()
+        try:
+            phase.__enter__()
+        except Exception as exc:
+            summary.fail("gapfill.server", error_chain(exc))
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            try:
+                phase.__exit__(None, None, None)
+            except Exception as exc:
+                summary.fail("gapfill.server_stop", error_chain(exc))
+
     def _write_summary(self, summary: GapfillSummary) -> None:
         """Persist the run summary with the exact policy/budgets it ran under."""
         self.artifacts.write_summary(
@@ -280,4 +347,6 @@ __all__ = [
     "GapfillStageError",
     "GapfillSummary",
     "ReextractionSink",
+    "ServerPhase",
+    "error_chain",
 ]

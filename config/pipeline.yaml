@@ -152,9 +152,11 @@ env:
     - "^.*_PROXY$"
 
 # Chain-level server teardown. The extract stage keeps the model server alive
-# (keep_server: true) for the LLM stages that follow it in the chain (gapfill,
-# verify); the orchestrator stops it once, after the last stage, via this
-# script. `script` must match acquire.yaml:batch.server_script. `keep_after_chain:
+# (keep_server: true) for the LLM stage that follows it in the chain (gapfill);
+# gapfill starts the server itself when it has gaps and stops it when done, so
+# no stage assumes another left one running. The orchestrator stops it once,
+# after the last stage, via this script as the final safety net.
+# `script` must match acquire.yaml:batch.server_script. `keep_after_chain:
 # true` skips the teardown for an operator debugging session that wants the
 # server left up. Best-effort: a teardown failure is recorded (a `server.stop`
 # event) and never masks the run result. No paid service, no external
@@ -216,16 +218,19 @@ stages:
     timeout_per_item_s: 180
     categories: [gpu, llm]
     count_key: extracted
-    # keep_server: true leaves the model server running after this stage so
-    # the LLM stages that follow in the chain (gapfill, verify) can use it.
-    # The chain teardown (server_control above) stops it once at the end, so
-    # the machine is still clean. A standalone `fmd extract --batched` without
-    # --keep-server still stops the server itself.
+    # keep_server: true leaves the model server running after this stage for
+    # the LLM stage that follows in the chain (gapfill), which owns it from
+    # there: gapfill stops it when its own gap loop ends. The chain teardown
+    # (server_control above) is the final safety net, so the machine is still
+    # clean. A standalone `fmd extract --batched` without --keep-server stops
+    # the server itself.
     keep_server: true
   gapfill:
     # After extract: reads that run's UNKNOWN field outcomes, then either queues
     # a candidate URL on the frontier or asks for a targeted re-extraction.
-    # Never writes a claim value. Bounds live in config/gapfill.yaml.
+    # Never writes a claim value. Bounds live in config/gapfill.yaml. It owns
+    # the text-model server: started only when a gap exists, stopped after the
+    # loop (a standalone run leaves the machine clean).
     argv: ["{python}", -m, fmd.cli, gapfill, --limit, "{limit}", --run-dir, "{run_dir}"]
     supports_limit: true
     timeout_s: 1800

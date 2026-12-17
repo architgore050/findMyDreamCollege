@@ -1040,6 +1040,74 @@ class ResourcePhaseManager:
                 self._record_vram_residual(window)
                 self._exit_window(window, restore, stop_event, body_error, rec)
 
+    @contextlib.contextmanager
+    def serve_phase(self, *, stage: str = "gapfill") -> Iterator[PhaseWindow]:
+        """Ensure the text model server is up for an LLM phase, then stop it.
+
+        The inverse of :meth:`acquire_phase`: an LLM-only stage needs the
+        server serving for the body, not the card free for a CUDA window. It
+        drives the same controller (``scripts/serve_local.sh``): ``start``
+        (idempotent on a healthy server) then ``wait_ready``. The server is
+        always stopped on the way out, so a standalone run leaves the machine
+        clean. A start or readiness failure stops the half-started server and
+        propagates the real error (invariant 11: never a degraded body).
+        """
+        controller = self.controller
+        if controller is None:
+            raise ServerControlError(
+                "the text model server is needed but no controller is configured: "
+                "set acquire.yaml:batch.server_script (or pass a controller)"
+            )
+        sink = _active_sink()
+        if sink is not None:
+            phase_cm = sink.phase(stage, "model_server", device="cuda", control=None)
+        else:
+            phase_cm = _null_phase()
+        with phase_cm as rec:
+            window = PhaseWindow(requested="server", device="cuda")
+            window.control = SCRIPTED
+            try:
+                started = time.perf_counter()
+                controller.start()
+                window.start_s = time.perf_counter() - started
+                started = time.perf_counter()
+                controller.wait_ready(self.poll_timeout_s)
+                window.wait_ready_s = time.perf_counter() - started
+                window.ready = True
+            except BaseException as exc:
+                window.error = f"{type(exc).__name__}: {exc}"
+                rec.update(window.as_dict())
+                # Leave the box safe: a half-started server must not survive.
+                try:
+                    controller.stop()
+                except Exception as stop_exc:  # noqa: BLE001 - cleanup is recorded
+                    LOGGER.warning(
+                        "server stop after a failed start failed: %s: %s",
+                        type(stop_exc).__name__,
+                        stop_exc,
+                    )
+                raise
+            rec.update(window.as_dict())
+            body_error: BaseException | None = None
+            try:
+                yield window
+            except BaseException as exc:
+                body_error = exc
+                raise
+            finally:
+                try:
+                    started = time.perf_counter()
+                    controller.stop()
+                    window.stop_s = time.perf_counter() - started
+                    window.stopped_server = True
+                except Exception as stop_exc:  # noqa: BLE001 - cleanup is recorded
+                    window.error = f"{type(stop_exc).__name__}: {stop_exc}"
+                    LOGGER.warning("server stop after the LLM phase failed: %s", stop_exc)
+                    if body_error is None:
+                        raise
+                finally:
+                    rec.update(window.as_dict())
+
     # ----------------------------------------------------------------- windows
     def _enter_window(self, requested: str, rec: dict[str, Any]) -> PhaseWindow:
         resolved, reason = self.resolve_device(requested)

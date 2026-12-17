@@ -1039,6 +1039,7 @@ class Orchestrator:
             registry=self.registry,
             router=self.router,
             run_dir=directory,
+            server_phase=self._gapfill_server_phase(),
         )
         outcome = stage.run(limit=limit, dry_run=dry_run)
         payload = outcome.as_dict()
@@ -1055,6 +1056,22 @@ class Orchestrator:
                 **{key: value for key, value in failure.items() if key not in {"code", "reason"}},
             )
         return self._record(summary, dry_run=dry_run) if record else summary.finish()
+
+    def _gapfill_server_phase(self) -> Any | None:
+        """The text-model server phase for gapfill's planner calls, when local.
+
+        The planner purpose resolves from ``config/models.yaml``: a hosted
+        provider needs no local server, and starting one would be wrong on a
+        host without the weights. The stage enters the phase only when a gap
+        exists, and the phase always stops the server afterwards.
+        """
+        profile = getattr(self.registry.models, "profiles", {}).get("gapfill")
+        if getattr(profile, "provider", None) != "local":
+            return None
+        from fmd.orchestrate.gpu_phases import ResourcePhaseManager
+
+        manager = ResourcePhaseManager(registry=self.registry, device="cuda")
+        return lambda: manager.serve_phase(stage="gapfill")
 
     # ------------------------------------------------------------------- acquire
     def _extract_resume_model(self) -> str | None:

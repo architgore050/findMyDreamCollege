@@ -158,3 +158,34 @@ def test_extract_run_dir_defaults_to_the_summary_json_parent(tmp_path, monkeypat
 
     neither = parser.parse_args(["--config-dir", str(CONFIG_DIR), "extract"])
     assert _standalone_run_dir(neither) is None
+
+
+def test_gapfill_failures_are_named_on_stderr(capsys, monkeypatch) -> None:
+    """A failed gapfill stage never leaves an empty log: every failure is printed."""
+    import argparse
+
+    from fmd.orchestrate.ledger import RunSummary, utcnow
+
+    summary = RunSummary(run_id="run", stage="gapfill", started_at=utcnow())
+    summary.fail("gapfill", "ServerControlError: no GGUF weights", code="gapfill.server")
+    summary.finish()
+
+    class FakeOrchestrator:
+        def gapfill(self, **kwargs):
+            return summary
+
+    class FakeDatabase:
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr("fmd.cli._orchestrator", lambda args: (FakeOrchestrator(), FakeDatabase()))
+    from fmd.cli import _cmd_gapfill
+
+    code = _cmd_gapfill(
+        argparse.Namespace(limit=None, run_dir=None, dry_run=False, summary_json=None)
+    )
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "fmd gapfill: gapfill.server: ServerControlError: no GGUF weights" in captured.err
+    assert '"stage":"gapfill"' in captured.out

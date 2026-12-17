@@ -912,11 +912,18 @@ def run_pipeline(
                 recorded_reason = _recorded_failure_reason(stdout_path, stderr_path)
                 reason = classify_failure(result, tail, recorded_reason)
                 failure_reason = f"{reason} at stage '{planned.id}' (exit {result.returncode})"
+                # The child's own recorded reason is the authoritative cause
+                # (the stderr tail may be empty or truncated before it): carry
+                # it into the event detail, not only the coarse taxonomy.
+                detail = (
+                    f"{failure_reason}: {recorded_reason}" if recorded_reason else failure_reason
+                )
                 events.emit(
                     "stage.failed",
                     **base,
                     reason=reason,
-                    detail=failure_reason,
+                    detail=detail,
+                    recorded_reason=recorded_reason,
                     tail=tail[:TAIL_CHARS],
                     signal=result.signal,
                 )

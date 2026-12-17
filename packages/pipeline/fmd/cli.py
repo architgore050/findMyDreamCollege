@@ -1230,6 +1230,12 @@ def _cmd_gapfill(args: argparse.Namespace) -> int:
         )
     finally:
         database.close()
+    # A failed stage must name its cause on stderr: the stage summary is the
+    # durable record, but an operator (and the pipeline's failure tail) reads
+    # stderr first. One line per recorded failure, never an empty log.
+    for failure in summary.failures if summary.failed else ():
+        code = failure.get("code") or failure.get("stage") or "gapfill"
+        print(f"fmd gapfill: {code}: {failure.get('reason') or 'failed'}", file=sys.stderr)
     if args.summary_json:
         Path(args.summary_json).write_text(summary.as_json(), encoding="utf-8")
     else:
