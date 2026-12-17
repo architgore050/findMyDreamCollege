@@ -742,3 +742,32 @@ positive - those still convert and are still parked after OCR by
 not something this probe masks. A legacy font that declares a full Unicode
 repertoire in its `cmap` and `OS/2` is classified Unicode and converts (safe:
 never wrongly parked, but no pages saved).
+
+## 28. Programme credential scope: a Master's MLT was ranked as a bachelor's (2026-12-17)
+
+Deep analysis of drained13i: programme 312 (`Master of Medical Laboratory
+Science - Medical Biochemistry`) materialised `in_scope=true` with
+`scope_tier=rule` (`rule_include:medical\s+lab(oratory)?\s+(technolog|science)`)
+and review reasons `credential_level_defaulted`,
+`attribute_programme_ambiguous`, `possible_duplicate_programme_name`. The 9
+in-scope rows covered 5 institutions / 7 names, 7 of 9 were `needs_review`, only
+programmes 4 and 290 were review-clean - and all 9 were scored. The include
+pattern only asked "does the name say laboratory science?", and a Master's does.
+`config/sources.yaml` had no postgraduate credential term, so
+`credential_default: degree` invented a bachelor's for it;
+`config/programmes.yaml` had no postgraduate exclude; and the score loop only
+gated on `in_scope`, never on `needs_review`.
+
+| ID | Cause | Fix | Where |
+|---|---|---|---|
+| D38.1 | The credential default was `degree`, so a Master's with no matching term was stored as a bachelor's | `credential_default: unknown` and a `postgraduate` rule matched FIRST (`master`, `m sc`, `msc`, `post graduate`, `postgraduate`, `m phil`, `mphil`, `ph d`, `phd`; "Post Graduate Diploma" is both, so postgraduate wins). A name with no credential word is `unknown` + `credential_level_defaulted`, never a guessed degree | `config/sources.yaml:programme_mapping`, `fmd/ingest/programmes.py` |
+| D38.2 | The IN taxonomy matched only the field words, never the credential, so a postgraduate MLT name was admitted by the include | Exclude patterns `\bmaster\b`, `\bm\s?sc\b`, `post\s?graduate`, `\bm\s?phil\b`, `\bph\s?d\b` (normalisation folds punctuation, so M.Sc. is `m sc` and Ph.D. is `ph d`). Exclude beats include | `config/programmes.yaml:countries.IN.exclude_patterns` |
+| D38.3 | `needs_review` was a display flag only: the score loop ranked the row like any other | The loop holds review rows out before loading claims or scoring, counts them (`needs_review`), and emits one `[needs-review]` line per held row; the row and its claims stay for the review queue. The coverage diagnostic applies the same gate | `fmd/orchestrate/score.py:score_programmes`, `fmd/cli.py:_cmd_coverage_report` |
+| D38.4 | The `programmes.credential_level` CHECK and the Pydantic boundary only knew the four bachelor's-relevant values, so honest postgraduate/unknown rows could not be stored | Migration 0026 widens the CHECK to `postgraduate` and `unknown` (forward-only; existing rows untouched); `ProgrammeCreate` and the web enum accept the same vocabulary | `db/migrations/0026_programme_credential_levels.sql`, `fmd/db/repositories.py`, `apps/web/lib/types.ts` |
+
+Residual risk: a postgraduate name without one of the matched tokens (e.g.
+`Doctor of Philosophy in Medical Laboratory Science`) is not rule-excluded; it
+goes to the semantic tier and, if unresolved, stays `needs_review` -> unscored
+(never ranked). Existing rows keep their stored `credential_level` until the
+next materialise/requalify. Holding review rows out of scoring intentionally
+shrinks the ranked set until the review queue is drained.

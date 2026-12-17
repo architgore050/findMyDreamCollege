@@ -715,7 +715,10 @@ predicates:
     unit_kind: text
     description: >-
       The credential level a programme awards (degree / diploma /
-      lateral_entry / certificate); per-programme classification.
+      lateral_entry / certificate / postgraduate / unknown); per-programme
+      classification read from the printed programme name. Postgraduate names
+      are out of scope for the bachelor's-level product; unknown is a value,
+      never a guessed degree.
   eligibility_min_pcb_pct:
     unit_kind: percent
     description: >-

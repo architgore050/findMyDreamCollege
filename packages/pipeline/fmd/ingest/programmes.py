@@ -69,8 +69,25 @@ DEFAULT_PROGRAMME_MAPPING: dict[str, Any] = {
         "accreditation.affiliated_university",
     ],
     "recognition_predicates": ["accreditation.recognition_status", "recognition.status"],
-    "credential_default": "degree",
+    # A credential is only asserted from the printed name; no match is
+    # UNKNOWN, never a silent bachelor's `degree`. Postgraduate is matched
+    # first because "Post Graduate Diploma" is both.
+    "credential_default": "unknown",
     "credential_rules": [
+        {
+            "level": "postgraduate",
+            "terms": [
+                "master",
+                "m sc",
+                "msc",
+                "post graduate",
+                "postgraduate",
+                "m phil",
+                "mphil",
+                "ph d",
+                "phd",
+            ],
+        },
         {"level": "certificate", "terms": ["certificate"]},
         {"level": "diploma", "terms": ["diploma", "dmlt"]},
         {"level": "lateral_entry", "terms": ["lateral entry", "lateral"]},
@@ -247,7 +264,7 @@ class ProgrammeMapping:
             medium_predicates=_tuple(raw.get("medium_predicates")),
             affiliated_university_predicates=_tuple(raw.get("affiliated_university_predicates")),
             recognition_predicates=_tuple(raw.get("recognition_predicates")),
-            credential_default=_text(raw.get("credential_default")) or "degree",
+            credential_default=_text(raw.get("credential_default")) or "unknown",
             credential_rules=tuple(rules),
             recognition_values=recognition,
             aliases=aliases,

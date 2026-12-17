@@ -1345,8 +1345,19 @@ sources:
         recognition_predicates:
           - accreditation.recognition_status
           - recognition.status
-        credential_default: degree
+        # A credential is only asserted when the printed name carries it. The
+        # default is `unknown` (never a silent `degree`): a name with no
+        # credential word is flagged `credential_level_defaulted` and held out
+        # of scoring until a human (or a better name claim) decides. Terms are
+        # matched against the ER-normalised name, so "M.Sc." is "m sc" and
+        # "Ph.D." is "ph d".
+        credential_default: unknown
         credential_rules:
+          # Postgraduate first: "Post Graduate Diploma" is a postgraduate
+          # credential even though it also contains "diploma".
+          - level: postgraduate
+            terms: [master, "m sc", msc, "post graduate", postgraduate, "m phil",
+                    mphil, "ph d", phd]
           - level: certificate
             terms: [certificate]
           - level: diploma
