@@ -81,6 +81,20 @@ A genuine link-down fails on *every* host. All numbers live in
 historical single-host behaviour (the LLM router keeps its own single-endpoint
 guard).
 
+**Stage verdict for per-URL failures (2026-12-17).** A fetch failure whose fault
+is retryable (`failure_is_retryable`: timeouts, 408/425/429/5xx, DNS/connection
+faults, resets, truncated bodies) is a *recorded outcome*, not a stage failure:
+the frontier keeps the row's retry state/backoff (a timed-out ref gets
+`timeout_requeue_s`), the summary counts it (`failed`, `fetch_failed.<fault>`,
+`timeout_deferred`/`parked_timeout`) and the crawl exits 0. Non-retryable faults
+(TLS/certificate, 401/403 policy answers, unsupported replay, all tiers blocked)
+still fail the stage. When **every** attempt in a drain cycle failed with an
+outage kind (`OUTAGE_KINDS`) the summary records a distinct `network_unavailable`
+**warning** (`metadata.network_unavailable`, counts key `network_unavailable`): a
+dead link is surfaced, never hidden. The hard abort remains the outage breaker's
+`NetworkUnavailable` failure above, which is the component that owns "this is a
+real outage".
+
 ## 3. Inventory (16 outbound paths)
 
 | # | module / function | protocol | timeout before | retry before | failure mode | policy now |

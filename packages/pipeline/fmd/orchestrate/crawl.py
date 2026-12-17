@@ -61,10 +61,12 @@ from fmd.fetch.robots import CASE_UNREACHABLE_DISALLOW
 from fmd.fetch.types import FetchRequest, FetchResult, TierUnavailable, http_date
 from fmd.frontier.queue import Frontier
 from fmd.net.policy import (
+    OUTAGE_KINDS,
     TIMEOUT_FAULT_KINDS,
     NetworkUnavailable,
     canonical_url,
     error_fault_kind,
+    failure_is_retryable,
     get_fetch_policy,
 )
 from fmd.orchestrate.adapters import call_fetch
@@ -328,6 +330,9 @@ class Crawler:
         self._identity_owner: dict[str, tuple[str, int, str]] = {}
         self._source_failures: dict[str, int] = {}
         self._stopped_sources: set[str] = set()
+        # Per-drain transport failures of outage kinds (DNS/connect/…), reset by
+        # drain: all attempts failing this way is a network-unavailable warning.
+        self._cycle_transport_failures: dict[str, int] = {}
         # Consecutive successful pages per source, for pagination diagnostics.
         self._last_ok_sha: dict[str, str] = {}
         self._last_ok_url: dict[str, str] = {}
@@ -814,6 +819,7 @@ class Crawler:
         reserved_done = 0
         processed = 0
         attempted_by_source: dict[str, int] = {}
+        self._cycle_transport_failures = {}
         while limit is None or processed < limit:
             batch = []
             if reserved_done < reserve_target:
@@ -873,6 +879,7 @@ class Crawler:
             "attempted_by_source": dict(sorted(attempted_by_source.items())),
             "deferred_by_source": dict(sorted(deferred.items())),
         }
+        self._record_network_verdict(summary, attempted=processed)
         for outcome in summary.sources:
             source_id = str(outcome.get("source_id", ""))
             outcome["attempted"] = attempted_by_source.get(source_id, 0)
@@ -888,6 +895,40 @@ class Crawler:
                 claimed["neutral"],
                 claimed["low"],
             )
+
+    def _record_network_verdict(self, summary: RunSummary, *, attempted: int) -> None:
+        """Surface a dead link without making a flaky one abort the stage.
+
+        A per-URL failure that is retryable is a recorded outcome (the frontier
+        keeps the row's retry state), so it never fails the stage. But when
+        *every* attempt in the cycle failed with an outage kind (DNS, connect
+        timeout, connection error, unreachable), the run must not look like an
+        ordinary empty drain: it is recorded as a distinct ``network_unavailable``
+        warning. The hard abort stays with the outage breaker
+        (:class:`fmd.net.policy.NetworkGuard`), which raises
+        ``NetworkUnavailable`` only after its registry budget; a single slow
+        host is per-host backoff, exactly as in the fetch policy.
+        """
+        transport_failed = sum(self._cycle_transport_failures.values())
+        if attempted == 0 or transport_failed != attempted:
+            return
+        reasons = dict(sorted(self._cycle_transport_failures.items()))
+        entry = {
+            "outcome": "warning",
+            "reason": "network_unavailable",
+            "attempted": attempted,
+            "reasons": reasons,
+        }
+        summary.bump("network_unavailable")
+        summary.metadata["network_unavailable"] = dict(entry)
+        summary.metadata.setdefault("warnings", []).append(entry)
+        logger.warning(
+            "every attempted fetch failed for network reasons (%d/%d: %s); "
+            "rows deferred for retry, not aborting",
+            transport_failed,
+            attempted,
+            ", ".join(f"{kind}×{count}" for kind, count in reasons.items()),
+        )
 
     def _process(self, record: Any, *, summary: RunSummary, source_id: str) -> None:
         self.frontier.repo.set_state(record.url, "in_progress")
@@ -963,26 +1004,44 @@ class Crawler:
             return
         # A timed-out ref gets a registry-sized cooldown so a single long run
         # cannot re-queue it every 60 s and spend ~40 s on each retry.
-        is_timeout = error_fault_kind(result.error) in TIMEOUT_FAULT_KINDS
+        kind = error_fault_kind(result.error)
+        is_timeout = kind in TIMEOUT_FAULT_KINDS
+        retryable = failure_is_retryable(status=result.status, error=result.error)
         retry_after = get_fetch_policy().timeout_requeue_s if is_timeout else None
         updated = self.frontier.fail(
             record.url,
             blocked=result.blocked or result.quarantined,
             retry_after=retry_after,
         )
+        state = getattr(updated, "state", None)
         if is_timeout:
             # Only an actual requeue is "deferred"; a row parked for
             # failed_recheck_days is off the queue and must not be counted as if
             # the next run would retry it in 30 minutes.
-            state = getattr(updated, "state", None)
             if state == "failed":
                 summary.bump("parked_timeout")
             elif state == "queued":
                 summary.bump("timeout_deferred")
         summary.bump("failed")
-        summary.outcomes.append({"url": record.url, "outcome": "failed", "reason": reason})
-        summary.fail("crawl.fetch", reason, url=record.url, source_id=source_id or None)
+        summary.bump(f"fetch_failed.{kind or f'http_{result.status}'}")
+        entry = {
+            "url": record.url,
+            "outcome": "failed",
+            "reason": reason,
+            "retry_state": state,
+        }
+        summary.outcomes.append(entry)
         self._note_source_failure(source_id)
+        if retryable:
+            # The row kept its retry_state/backoff: this is a recorded
+            # outcome, not a stage failure. A flaky link must not abort an
+            # autonomous run; only the outage breaker may, after its budget.
+            if result.status == 0 and kind in OUTAGE_KINDS:
+                self._cycle_transport_failures[kind] = (
+                    self._cycle_transport_failures.get(kind, 0) + 1
+                )
+            return
+        summary.fail("crawl.fetch", reason, url=record.url, source_id=source_id or None)
 
     def _fetch(self, record: Any, *, summary: RunSummary | None = None) -> FetchResult:
         """Fetch with the request shape persisted on the frontier row.

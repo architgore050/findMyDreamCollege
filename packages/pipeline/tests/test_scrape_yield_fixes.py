@@ -40,6 +40,7 @@ from fmd.net.policy import (
     ca_context,
     canonical_url,
     error_fault_kind,
+    failure_is_retryable,
     fetch_policy_from_mapping,
     get_fetch_policy,
     request_with_retries,
@@ -635,6 +636,152 @@ def test_timeout_at_max_attempts_is_parked_not_deferred() -> None:
     assert after.next_allowed_at == clock.now() + timedelta(
         seconds=get_fetch_policy().failed_recheck_s
     )
+
+
+def test_deferred_timeout_keeps_the_stage_ok() -> None:
+    """A per-URL timeout that the frontier defers is a recorded outcome.
+
+    The row keeps its retry state; the stage must not abort an autonomous run
+    just because the link was flaky.
+    """
+    clock = FakeClock()
+    frontier = make_frontier(clock=clock)
+    url = "http://du.ac.in/uploads/new-web/09082021_PMRF-guidelines.pdf"
+    frontier.enqueue(url)
+    timeout = FetchResult(
+        url=url,
+        final_url=url,
+        status=0,
+        error="connect_timeout: timed out",
+    )
+    crawler = _crawler(frontier, FakeAdapter([]), FakeFetcher({url: timeout}))
+    summary = _summary()
+
+    crawler._process(frontier.repo.get(url), summary=summary, source_id="fixture")
+
+    assert summary.failed is False
+    assert summary.failures == []
+    assert summary.counts["timeout_deferred"] == 1
+    assert summary.counts["fetch_failed.connect_timeout"] == 1
+    assert summary.outcomes[-1]["reason"] == "connect_timeout: timed out"
+    assert summary.outcomes[-1]["retry_state"] == "queued"
+    after = frontier.repo.get(url)
+    assert after is not None and after.state == "queued"
+    assert after.next_allowed_at == clock.now() + timedelta(
+        seconds=get_fetch_policy().timeout_requeue_s
+    )
+
+
+def test_non_retryable_fetch_failure_still_fails_the_stage() -> None:
+    """A TLS/certificate error will not improve by retrying: it is a failure."""
+    frontier = make_frontier()
+    url = "https://college.ac.in/broken-cert"
+    frontier.enqueue(url)
+    broken = FetchResult(
+        url=url,
+        final_url=url,
+        status=0,
+        error="tls_error: certificate verify failed",
+    )
+    crawler = _crawler(frontier, FakeAdapter([]), FakeFetcher({url: broken}))
+    summary = _summary()
+
+    crawler._process(frontier.repo.get(url), summary=summary, source_id="fixture")
+
+    assert summary.failed is True
+    assert [failure["reason"] for failure in summary.failures] == [
+        "tls_error: certificate verify failed"
+    ]
+    assert summary.counts["fetch_failed.tls_error"] == 1
+    assert summary.counts.get("timeout_deferred", 0) == 0
+
+
+def test_every_attempt_failing_for_network_is_a_visible_warning(monkeypatch) -> None:
+    """All attempts failing with outage kinds is surfaced, never hidden.
+
+    It stays a warning (nothing was lost: every row is deferred for retry);
+    the outage breaker owns the hard abort after its registry budget.
+    """
+    clock = FakeClock()
+    # drain() asks for due rows with the wall clock; the frontier uses the fake
+    # one. Align them so a deferred row is really deferred in this test.
+    monkeypatch.setattr("fmd.orchestrate.crawl.utc", clock.now)
+    frontier = make_frontier(clock=clock)
+    urls = [
+        "http://du.ac.in/uploads/new-web/09082021_PMRF-guidelines.pdf",
+        "http://www.du.ac.in/du/uploads/sc_st_Grievance_1.pdf",
+    ]
+    for url in urls:
+        frontier.enqueue(url)
+    fetcher = FakeFetcher(
+        {
+            url: FetchResult(url=url, final_url=url, status=0, error="connect_timeout: timed out")
+            for url in urls
+        }
+    )
+    crawler = _crawler(frontier, FakeAdapter([]), fetcher)
+    summary = _summary()
+
+    crawler.drain(summary=summary)
+
+    assert summary.failed is False
+    assert summary.failures == []
+    assert summary.counts["network_unavailable"] == 1
+    expected = {
+        "outcome": "warning",
+        "reason": "network_unavailable",
+        "attempted": 2,
+        "reasons": {"connect_timeout": 2},
+    }
+    assert summary.metadata["network_unavailable"] == expected
+    assert expected in summary.metadata["warnings"]
+    assert summary.counts["timeout_deferred"] == 2
+    for url in urls:
+        row = frontier.repo.get(url)
+        assert row is not None and row.state == "queued"
+
+
+def test_one_answered_attempt_suppresses_the_network_warning(monkeypatch) -> None:
+    """A 5xx answer proves the link is up; only the failed URL is deferred."""
+    clock = FakeClock()
+    monkeypatch.setattr("fmd.orchestrate.crawl.utc", clock.now)
+    frontier = make_frontier(clock=clock)
+    timed_out = "https://alpha.ac.in/timeout.pdf"
+    server_error = "https://beta.ac.in/error"
+    for url in (timed_out, server_error):
+        frontier.enqueue(url)
+    fetcher = FakeFetcher(
+        {
+            timed_out: FetchResult(
+                url=timed_out, final_url=timed_out, status=0, error="connect_timeout: timed out"
+            ),
+            server_error: FetchResult(url=server_error, final_url=server_error, status=500),
+        }
+    )
+    crawler = _crawler(frontier, FakeAdapter([]), fetcher)
+    summary = _summary()
+
+    crawler.drain(summary=summary)
+
+    assert summary.failed is False
+    assert "network_unavailable" not in summary.metadata
+    assert summary.counts.get("network_unavailable", 0) == 0
+    assert summary.counts["fetch_failed.http_500"] == 1
+    assert summary.counts["timeout_deferred"] == 1
+
+
+def test_failure_retryability_comes_from_the_network_policy() -> None:
+    """Retryable is a policy table, never a guess; unknown faults are not retried."""
+    assert failure_is_retryable(status=0, error="connect_timeout: timed out")
+    assert failure_is_retryable(status=0, error="read_timeout: slow host")
+    assert failure_is_retryable(status=0, error="connection_reset: peer closed")
+    assert failure_is_retryable(status=0, error="dns_failure: name resolution")
+    assert failure_is_retryable(status=503, error=None)
+    assert failure_is_retryable(status=429, error=None)
+    assert not failure_is_retryable(status=403, error=None)
+    assert not failure_is_retryable(status=401, error=None)
+    assert not failure_is_retryable(status=0, error="tls_error: certificate verify failed")
+    assert not failure_is_retryable(status=0, error="a_fault_nobody_classified: ?")
 
 
 def test_registry_reject_patterns_propagates_config_errors(monkeypatch) -> None:

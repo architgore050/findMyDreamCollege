@@ -1447,6 +1447,35 @@ def test_crawl_stops_honestly_when_network_budget_is_exhausted(tmp_path, registr
     assert row is not None and row.state != "in_progress"
 
 
+def test_crawl_timeout_only_is_ok_and_defers_the_row(tmp_path, registry) -> None:
+    """A flaky link (per-URL connect timeout, row deferred) is not a failed run.
+
+    The frontier owns the retry; aborting here made an autonomous chain stop
+    before acquire/extract even when they had pending work.
+    """
+    from fmd.fetch.types import FetchResult
+
+    source = FakeSource(id="fixture")
+    url = "http://du.ac.in/uploads/new-web/09082021_PMRF-guidelines.pdf"
+    timeout = FetchResult(url=url, final_url=url, status=0, error="connect_timeout: timed out")
+    harness = Harness(
+        tmp_path,
+        registry,
+        sources=[source],
+        adapters={source.id: FakeAdapter([_ref(url, source_id=source.id)])},
+        fetcher=FakeFetcher({url: timeout}),
+    )
+
+    summary = harness.orchestrator.crawl(limit=1)
+
+    assert summary.failed is False
+    assert summary.failures == []
+    assert summary.counts["timeout_deferred"] == 1
+    assert summary.counts["fetch_failed.connect_timeout"] == 1
+    row = harness.frontier.repo.get(url)
+    assert row is not None and row.state == "queued"
+
+
 def test_crawl_enqueues_earlier_sources_before_a_plan_network_abort(tmp_path, registry) -> None:
     """An outage in a later adapter must not discard the refs already offered."""
     from fmd.net.policy import NetworkUnavailable

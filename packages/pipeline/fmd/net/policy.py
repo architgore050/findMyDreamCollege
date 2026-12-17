@@ -69,6 +69,28 @@ TIMEOUT_FAULT_KINDS: frozenset[str] = frozenset(
     {"connect_timeout", "read_timeout", "write_timeout", "pool_timeout", "request_timeout"}
 )
 
+#: Fault kinds a later attempt can plausibly fix: the retryable transport faults
+#: :func:`classify_exception` produces plus the retryable HTTP answers
+#: (:func:`classify_status`: 408/425/429/5xx). TLS/certificate errors, 4xx policy
+#: answers and proxy misconfiguration are deliberately absent: retrying does not
+#: fix them, so a crawl records them as failures instead of deferrals.
+RETRYABLE_FAULT_KINDS: frozenset[str] = frozenset(
+    {
+        "dns_failure",
+        "connection_error",
+        "network_unreachable",
+        "connect_timeout",
+        "read_timeout",
+        "write_timeout",
+        "pool_timeout",
+        "request_timeout",
+        "connection_reset",
+        "truncated_body",
+        "rate_limited",
+        "server_error",
+    }
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -505,6 +527,19 @@ def classify_exception(exc: BaseException) -> NetworkFault:
 def error_fault_kind(error: str | None) -> str | None:
     """The ``<kind>:`` token a tier writes into ``FetchResult.error``."""
     return (error or "").split(":", 1)[0].strip() or None
+
+
+def failure_is_retryable(*, status: int, error: str | None) -> bool:
+    """Whether a fetch failure may succeed on a later attempt.
+
+    An HTTP answer is judged by :func:`classify_status` (the one status
+    table); a status-0 transport failure by the fault kind the tier wrote into
+    ``error``. Anything unrecognised is NOT retryable: an unknown failure is
+    never quietly downgraded to "try again" (invariant 11).
+    """
+    if status:
+        return classify_status(status).retryable
+    return error_fault_kind(error) in RETRYABLE_FAULT_KINDS
 
 
 def classify_status(status: int, headers: dict[str, str] | None = None) -> NetworkFault:
