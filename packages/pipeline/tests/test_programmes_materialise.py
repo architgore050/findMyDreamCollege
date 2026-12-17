@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from fmd.db.repositories import ProgrammeRecord
+from fmd.db.repositories import ProgrammeCreate, ProgrammeRecord
 from fmd.ingest.materialise import (
     materialise_programmes,
 )
@@ -104,6 +104,13 @@ class FakeProgrammes:
         record = ProgrammeRecord(id=len(self.rows) + 1, created_at=None, **programme.model_dump())
         self.rows[key] = record
         return record, created
+
+    def merge_into(self, source_id: int, target_id: int) -> dict[str, int]:
+        for key, row in list(self.rows.items()):
+            if row.id == source_id:
+                del self.rows[key]
+                return {"cost_items_moved": 0, "rows_deleted": 1}
+        return {"cost_items_moved": 0, "rows_deleted": 0}
 
 
 INSTITUTIONS = {
@@ -342,22 +349,77 @@ def test_alias_confirmed_names_collapse_into_one_programme() -> None:
 
 
 def test_unconfirmed_similar_names_stay_separate_and_flagged() -> None:
-    """MLT vs MLS: similar, not confirmed — two rows, both needs_review."""
+    """Similar but undeclared: still two rows, both needs_review."""
     repo = _programmes(
         [
-            claim(1, 1, "seats.programme_name", "B.Sc. MLT"),
-            claim(2, 1, "curriculum.programme_name", "Bachelor of Medical Laboratory Sciences"),
+            claim(1, 1, "seats.programme_name", "Bachelor of Laboratory Science"),
+            claim(2, 1, "curriculum.programme_name", "Bachelor of Laboratory Sciences"),
         ]
     )
     result = materialise_programmes(repo, _entities(), ProgrammeMapping.from_params(None))
 
-    assert {entry.normalised_name for entry in result.entries} == {"bsc mlt", "bsc mls"}
+    assert len(result.entries) == 2
     assert all(entry.needs_review for entry in result.entries)
     assert all(
         any("possible_duplicate_programme_name" in reason for reason in entry.review_reasons)
         for entry in result.entries
     )
     assert len(repo.rows) == 2
+
+
+def test_declared_synonyms_fold_an_existing_duplicate_row() -> None:
+    """A row materialised before the synonym group existed is folded, audited."""
+    repo = _programmes(
+        [
+            claim(1, 1, "seats.programme_name", "B.Sc. MLT"),
+            claim(2, 1, "curriculum.programme_name", "Bachelor of Medical Laboratory Sciences"),
+            claim(3, 1, "seats.intake", 40, unit="count"),
+        ]
+    )
+    stale, _created = repo.upsert(
+        ProgrammeCreate(
+            institution_id=1,
+            name="Bachelor of Medical Laboratory Sciences",
+            credential_level="degree",
+            normalised_name="bsc mls",
+            needs_review=True,
+            review_reasons=["attribute_programme_ambiguous"],
+        )
+    )
+    result = materialise_programmes(repo, _entities(), ProgrammeMapping.from_params(None))
+
+    assert result.merged == 1
+    assert [(key, row.id) for key, row in repo.rows.items()] == [((1, "bsc mlt"), 2)]
+    assert stale.id not in {row.id for row in repo.rows.values()}
+    survivor = repo.rows[(1, "bsc mlt")]
+    assert survivor.needs_review is False
+    merge = next(item for item in result.rejected if item.get("merge") == "folded")
+    assert merge["merged_rows"] == {"cost_items_moved": 0, "rows_deleted": 1}
+
+
+def test_synonym_fold_is_planned_only_in_a_dry_run() -> None:
+    repo = _programmes(
+        [
+            claim(1, 1, "seats.programme_name", "B.Sc. MLT"),
+            claim(2, 1, "curriculum.programme_name", "Bachelor of Medical Laboratory Sciences"),
+        ]
+    )
+    repo.upsert(
+        ProgrammeCreate(
+            institution_id=1,
+            name="Bachelor of Medical Laboratory Sciences",
+            credential_level="degree",
+            normalised_name="bsc mls",
+            needs_review=True,
+        )
+    )
+    result = materialise_programmes(
+        repo, _entities(), ProgrammeMapping.from_params(None), dry_run=True
+    )
+
+    assert result.merged == 1
+    assert len(repo.rows) == 1  # unchanged: nothing written, nothing folded
+    assert any(item.get("merge") == "planned" for item in result.rejected)
 
 
 # ------------------------------------------------- evidence completeness (W8)

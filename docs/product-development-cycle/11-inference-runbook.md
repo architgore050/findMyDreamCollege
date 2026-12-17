@@ -1970,10 +1970,14 @@ Scoring selects from `programmes`. Before this stage that table had 0 rows, so a
 * Names go through `fmd.er.normalise.normalise_name` plus the registry alias
   table `config/sources.yaml → institution_sites.params.programme_mapping`.
   `B.Sc. MLT` and `Bachelor of Medical Laboratory Technology (BMLT)` collapse to
-  `bsc mlt`; MLT and MLS stay separate keys and are flagged
-  `needs_review` (`possible_duplicate_programme_name:…`) rather than merged.
-  Multiple names at one institution get one row each; unqualified attributes
-  are left `NULL` with `attribute_programme_ambiguous`.
+  `bsc mlt`; MLT and MLS stay separate keys, and the registry's
+  `synonym_groups` declares them one programme, so they fold into one row (the
+  folded name is audited in the run summary). Any other similar pair stays
+  separate and is flagged `needs_review`
+  (`possible_duplicate_programme_name:…`). Multiple distinct names at one
+  institution get one row each; an attribute is proved by a claim qualified
+  with that programme's name, or resolved from the best entity-level claim per
+  field, and the chosen claim id is recorded in `field_sources`.
 * Re-running is idempotent: `ON CONFLICT (institution_id, normalised_name)` and
   the row is replaced with the current draft (including NULLs).
 

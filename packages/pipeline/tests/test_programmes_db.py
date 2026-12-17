@@ -28,7 +28,7 @@ from fmd.db import (
 )
 from fmd.db.repositories import ClaimVerification
 from fmd.ingest.materialise import materialise_from_database
-from fmd.ingest.programmes import ProgrammeMapping
+from fmd.ingest.programmes import DUPLICATE_PROGRAMME_MERGED, ProgrammeMapping
 from fmd.orchestrate.ingest import ProgrammeStage
 from fmd.orchestrate.ledger import RunSummary, utcnow
 
@@ -88,6 +88,8 @@ def _claim(
     status: str = "supported",
     quote: str = "B.Sc. MLT",
     char_end: int | None = None,
+    qualifier: dict | None = None,
+    confidence: float = 0.9,
 ):
     claim = ClaimsRepo(database).create(
         ClaimCreate(
@@ -96,10 +98,11 @@ def _claim(
             predicate=predicate,
             value=value,
             unit=unit,
+            qualifier=qualifier,
             quote=quote,
             char_start=0,
             char_end=min(char_end if char_end is not None else 9, text_len),
-            confidence=0.9,
+            confidence=confidence,
         )
     )
     if status != "unverified":
@@ -673,6 +676,158 @@ def test_materialise_from_existing_claims_separates_row_from_aggregate(pg_databa
     assert len(refusals) == 1
     assert refusals[0].claim_id == str(total.id)
     assert refusals[0].reason == "seats_total_aggregate_not_programme_intake"
+
+
+def test_synonym_duplicate_folds_and_the_review_queue_shrinks(pg_database) -> None:
+    """The drained13t shape: two MLT synonym rows, both queued, one institution.
+
+    Materialisation must keep one programme, fold the stale duplicate row and
+    clear the heuristic-only review reasons - otherwise the review queue is a
+    dead end no autonomous chain can drain.
+    """
+    entities = EntitiesRepo(pg_database)
+    suffix = _suffix()
+    institution = entities.create(
+        EntityCreate(kind="institution", canonical_name=f"Synonym {suffix}", country="IN")
+    )
+    extraction_id, text_len = _evidence(pg_database, f"syn-{suffix}")
+    mlt = _claim(
+        pg_database,
+        institution.id,
+        extraction_id,
+        text_len,
+        "curriculum.programme_name",
+        "B.Sc. MLT",
+    )
+    mls = _claim(
+        pg_database,
+        institution.id,
+        extraction_id,
+        text_len,
+        "seats.programme_name",
+        "BMLS",
+    )
+    seats = _claim(
+        pg_database,
+        institution.id,
+        extraction_id,
+        text_len,
+        "seats.intake",
+        40,
+        unit="count",
+        quote="Intake 40",
+    )
+
+    repo = ProgrammesRepo(pg_database)
+    repo.upsert(
+        ProgrammeCreate(
+            institution_id=institution.id,
+            name="B.Sc. Medical Laboratory Technology",
+            credential_level="degree",
+            normalised_name="bsc mlt",
+            needs_review=True,
+            review_reasons=["attribute_programme_ambiguous"],
+        )
+    )
+    repo.upsert(
+        ProgrammeCreate(
+            institution_id=institution.id,
+            name="Bachelor of Medical Laboratory Sciences",
+            credential_level="degree",
+            normalised_name="bsc mls",
+            needs_review=True,
+            review_reasons=[
+                "attribute_programme_ambiguous",
+                "possible_duplicate_programme_name:B.Sc. Medical Laboratory Technology",
+            ],
+        )
+    )
+    assert sum(1 for row in repo.list_for_institution(institution.id) if row.needs_review) == 2
+
+    result = materialise_from_database(pg_database, registry=None)
+
+    rows = repo.list_for_institution(institution.id)
+    assert len(rows) == 1
+    survivor = rows[0]
+    assert survivor.normalised_name == "bsc mlt"
+    assert survivor.needs_review is False
+    assert survivor.review_reasons == []
+    assert survivor.seats == 40
+    assert survivor.field_sources["seats.intake"] == str(seats.id)
+    assert survivor.field_sources["curriculum.programme_name"] == str(mlt.id)
+    assert result.merged == 1
+    merge = next(
+        item for item in result.rejected if item.get("reason") == DUPLICATE_PROGRAMME_MERGED
+    )
+    assert merge["normalised_name"] == "bsc mls"
+    assert merge["merged_into_normalised_name"] == "bsc mlt"
+    assert merge["claim_id"] == mls.id
+    assert merge["merge"] == "folded"
+    assert sum(1 for row in repo.list_for_institution(institution.id) if row.needs_review) == 0
+
+
+def test_attributes_are_attributed_per_programme_from_best_claims(pg_database) -> None:
+    """Qualified claims prove their own programme; entity-level ones resolve best."""
+    entities = EntitiesRepo(pg_database)
+    suffix = _suffix()
+    institution = entities.create(
+        EntityCreate(kind="institution", canonical_name=f"Attribution {suffix}", country="IN")
+    )
+    extraction_id, text_len = _evidence(pg_database, f"attr-{suffix}")
+    _claim(
+        pg_database,
+        institution.id,
+        extraction_id,
+        text_len,
+        "curriculum.programme_name",
+        "B.Sc. MLT",
+    )
+    _claim(
+        pg_database,
+        institution.id,
+        extraction_id,
+        text_len,
+        "seats.programme_name",
+        "DMLT",
+    )
+    shared = _claim(
+        pg_database,
+        institution.id,
+        extraction_id,
+        text_len,
+        "seats.intake",
+        30,
+        unit="count",
+        quote="Intake 30",
+    )
+    qualified = _claim(
+        pg_database,
+        institution.id,
+        extraction_id,
+        text_len,
+        "curriculum.duration_months",
+        24,
+        unit="months",
+        quote="24 months",
+        qualifier={"programme_name": "DMLT"},
+    )
+
+    materialise_from_database(pg_database, registry=None)
+
+    repo = ProgrammesRepo(pg_database)
+    mlt = repo.get_by_key(institution.id, "bsc mlt")
+    diploma = repo.get_by_key(institution.id, "dmlt")
+    assert mlt is not None and diploma is not None
+    # The entity-level claim is the best one for both rows, and it is recorded.
+    for row in (mlt, diploma):
+        assert row.seats == 30
+        assert row.field_sources["seats.intake"] == str(shared.id)
+        assert row.needs_review is False
+    # The qualified claim only proves the programme it names.
+    assert diploma.duration_months == 24
+    assert diploma.field_sources["curriculum.duration_months"] == str(qualified.id)
+    assert mlt.duration_months is None
+    assert "curriculum.duration_months" not in mlt.field_sources
 
 
 def test_materialise_rerun_is_idempotent_and_dry_run_writes_nothing(pg_database) -> None:

@@ -42,6 +42,7 @@ from fmd.db.repositories import ProgrammeCreate
 from fmd.ingest.programmes import (
     AGGREGATE_SEATS_REFUSED,
     ATTRIBUTE_FIELDS,
+    DUPLICATE_PROGRAMME_MERGED,
     ProgrammeDraft,
     ProgrammeMapping,
     field_for_predicate_map,
@@ -165,6 +166,8 @@ class MaterialiseResult:
     rejected: tuple[dict[str, Any], ...] = ()
     aggregates_refused: tuple[AggregateRefusal, ...] = ()
     drafts: tuple[ProgrammeDraft, ...] = field(default=())
+    #: Synonym duplicates folded into their survivor (planned in a dry run).
+    merged: int = 0
 
     @property
     def ok(self) -> bool:
@@ -181,6 +184,7 @@ class MaterialiseResult:
             "entries": [entry.as_dict() for entry in self.entries],
             "rejected": list(self.rejected),
             "aggregates_refused": [refusal.as_dict() for refusal in self.aggregates_refused],
+            "merged": self.merged,
         }
 
 
@@ -461,6 +465,10 @@ def materialise_programmes(
     lookup_available = callable(getattr(programmes, "get_by_key", None)) or callable(
         getattr(programmes, "list_for_institution", None)
     )
+    #: (institution, normalised name) -> the row id this run wrote or found.
+    #: The synonym fold below uses it to merge a stale duplicate into its
+    #: survivor.
+    record_ids: dict[tuple[int, str], int] = {}
     for draft in drafts:
         resolved = draft.with_affiliation(resolve_university(draft.affiliated_university_name))
         payload = programme_create_from_draft(resolved)
@@ -520,6 +528,17 @@ def materialise_programmes(
                 record=record,
             )
         )
+        row_id = record_id if record_id is not None else existing_id
+        if row_id is not None:
+            record_ids[(resolved.institution_id, resolved.normalised_name)] = int(row_id)
+
+    merged = _fold_existing_duplicates(
+        programmes,
+        rejected,
+        record_ids,
+        lookup_available=lookup_available,
+        dry_run=dry_run,
+    )
 
     return MaterialiseResult(
         claims=len(claims),
@@ -532,7 +551,57 @@ def materialise_programmes(
         rejected=tuple(rejected),
         aggregates_refused=aggregates_refused,
         drafts=tuple(drafts),
+        merged=merged,
     )
+
+
+def _fold_existing_duplicates(
+    programmes: Any,
+    rejected: list[dict[str, Any]],
+    record_ids: Mapping[tuple[int, str], int],
+    *,
+    lookup_available: bool,
+    dry_run: bool,
+) -> int:
+    """Merge rows a synonym adjudication folded into a survivor.
+
+    New duplicates can no longer be written (the drafts are already folded),
+    but a row materialised before the synonym group existed is still in the
+    database and still blocks scoring as ``needs_review``. It is a derived view
+    of the same claims, so it is folded into the survivor (``merge_into`` moves
+    cost items and deletes the row; claims are untouched) and the audit entry
+    records what was deleted. A dry run reports the plan only.
+    """
+    merge_into = getattr(programmes, "merge_into", None)
+    merged = 0
+    for entry in rejected:
+        if entry.get("reason") != DUPLICATE_PROGRAMME_MERGED:
+            continue
+        duplicate = (
+            _existing_row(programmes, int(entry["entity_id"]), entry["normalised_name"])
+            if lookup_available
+            else None
+        )
+        if duplicate is None:
+            entry["merge"] = "nothing_to_fold"
+            continue
+        kept_id = record_ids.get((int(entry["entity_id"]), entry["merged_into_normalised_name"]))
+        if dry_run:
+            # The survivor may itself be a planned create: the ids do not exist
+            # yet, but the fold is exactly what a real run would do.
+            entry["merge"] = "planned"
+            merged += 1
+            continue
+        if kept_id is None or int(duplicate.id) == kept_id:
+            entry["merge"] = "nothing_to_fold"
+            continue
+        if not callable(merge_into):
+            entry["merge"] = "unsupported_by_repo"
+            continue
+        entry["merged_rows"] = merge_into(int(duplicate.id), kept_id)
+        entry["merge"] = "folded"
+        merged += 1
+    return merged
 
 
 def materialise_from_database(
@@ -638,6 +707,10 @@ def materialise_stage_run(stage: Any, *, summary: RunSummary) -> list[Any]:
             if entry.needs_review:
                 summary.bump("programmes_needs_review")
     summary.bump("programmes", result.written)
+    summary.bump("programmes_merged", result.merged)
+    summary.metadata["programme_merges"] = [
+        entry for entry in result.rejected if entry.get("reason") == DUPLICATE_PROGRAMME_MERGED
+    ][:50]
     summary.metadata["programme_aggregates_refused"] = [
         refusal.as_dict() for refusal in result.aggregates_refused
     ][:50]

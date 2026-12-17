@@ -15,9 +15,11 @@ whole contract:
 * no claim ⇒ the column stays ``NULL`` and the map has no entry. Seats and
   duration are never backfilled from a default;
 * names are collapsed through ER normalisation plus a registry-declared alias
-  table (``params.programme_mapping.name_aliases``). Two names that are merely
-  *similar* stay separate and are flagged ``needs_review`` — collapsing them
-  would merge two real programmes.
+  table (``params.programme_mapping.name_aliases``); members of a declared
+  ``synonym_groups`` group are the same programme at one institution and are
+  folded into the best-backed draft (audited, never silently dropped). Two
+  names that are merely *similar* stay separate and are flagged
+  ``needs_review`` — collapsing them would merge two real programmes.
 
 Nothing here reads the network, the database or a clock. The orchestration
 stage in :mod:`fmd.orchestrate.ingest` owns persistence.
@@ -131,8 +133,9 @@ DEFAULT_PROGRAMME_MAPPING: dict[str, Any] = {
         ],
     },
     # MLT/MLS is a domain vocabulary, not a country/field branch. Aliases are
-    # intentionally conservative: MLT and MLS share several words but are kept
-    # as different canonical programmes (uncertain collapse ⇒ review, not merge).
+    # intentionally conservative: MLT and MLS share several words, so they are
+    # distinct canonical keys; only the declared synonym group below collapses
+    # them, and any other similar pair stays in review.
     "name_aliases": [
         {
             "key": "bsc mlt",
@@ -168,6 +171,17 @@ DEFAULT_PROGRAMME_MAPPING: dict[str, Any] = {
                 "Diploma in Medical Laboratory Technology",
                 "Diploma in Medical Laboratory Technician",
             ],
+        },
+    ],
+    # Canonical-name groups: members are the SAME programme at one institution
+    # (BMLS and B.Sc. MLT are synonyms of the bachelor's laboratory-technology
+    # credential). Materialisation keeps one draft per (institution, group) and
+    # records the folded name in the plan. Only declared members ever merge;
+    # similar-but-undeclared names stay in review.
+    "synonym_groups": [
+        {
+            "key": "bachelor_medical_laboratory",
+            "members": ["bsc mlt", "bsc mls"],
         },
     ],
 }
@@ -232,6 +246,15 @@ class ProgrammeMapping:
     credential_rules: tuple[tuple[str, tuple[str, ...]], ...]
     recognition_values: Mapping[str, tuple[str, ...]]
     aliases: Mapping[str, tuple[str, str]]  # normalised alias -> (key, label)
+    #: (group key, member canonical keys): members name one programme.
+    synonym_groups: tuple[tuple[str, tuple[str, ...]], ...] = ()
+
+    def synonym_group(self, key: str) -> str | None:
+        """The declared synonym group a canonical name belongs to, if any."""
+        for group, members in self.synonym_groups:
+            if key in members:
+                return group
+        return None
 
     @classmethod
     def from_params(cls, params: Mapping[str, Any] | None) -> ProgrammeMapping:
@@ -240,7 +263,13 @@ class ProgrammeMapping:
         if isinstance(block, Mapping):
             for key, value in block.items():
                 if (
-                    key in {"name_aliases", "credential_rules", "recognition_values"}
+                    key
+                    in {
+                        "name_aliases",
+                        "credential_rules",
+                        "recognition_values",
+                        "synonym_groups",
+                    }
                     or value is not None
                 ):
                     raw[key] = value
@@ -270,6 +299,29 @@ class ProgrammeMapping:
         recognition: dict[str, tuple[str, ...]] = {}
         for status, values in (raw.get("recognition_values") or {}).items():
             recognition[str(status)] = tuple(_text(value).casefold() for value in values or ())
+        synonym_groups: list[tuple[str, tuple[str, ...]]] = []
+        grouped: set[str] = set()
+        for entry in raw.get("synonym_groups") or ():
+            if not isinstance(entry, Mapping):
+                continue
+            group = _text(entry.get("key")).casefold()
+            members = tuple(
+                dict.fromkeys(
+                    _text(member).casefold()
+                    for member in (entry.get("members") or ())
+                    if _text(member)
+                )
+            )
+            if not group or len(members) < 2:
+                continue
+            overlap = grouped.intersection(members)
+            if overlap:
+                raise ValueError(
+                    f"programme_mapping.synonym_groups: {sorted(overlap)} declared in more "
+                    "than one group"
+                )
+            grouped.update(members)
+            synonym_groups.append((group, members))
         return cls(
             name_predicates=_tuple(raw.get("name_predicates")),
             duration_month_predicates=_tuple(raw.get("duration_month_predicates")),
@@ -286,6 +338,7 @@ class ProgrammeMapping:
             credential_rules=tuple(rules),
             recognition_values=recognition,
             aliases=aliases,
+            synonym_groups=tuple(synonym_groups),
         )
 
     @classmethod
@@ -666,19 +719,31 @@ def programme_drafts(
             )
             rejected.append({"entity_id": entity_id, "reason": reason})
             continue
-        multiple = len(by_key) > 1
+        # Split once per institution: a claim qualified to a programme may only
+        # prove that programme; an entity-level claim (no qualifier) is the
+        # institution's evidence, resolved per field below.
+        qualified: dict[str, list[Any]] = {}
+        entity_level: list[Any] = []
+        for claim in entity_claims:
+            qualifier_key = _qualifier_programme_key(claim, mapping)
+            if qualifier_key is None:
+                entity_level.append(claim)
+            else:
+                qualified.setdefault(qualifier_key, []).append(claim)
         for key, name_claim in sorted(by_key.items()):
             drafts.append(
                 _draft_for_name(
                     entity_id,
                     key,
                     name_claim,
-                    entity_claims,
+                    qualified.get(key, ()),
+                    entity_level,
                     mapping,
-                    multiple=multiple,
                 )
             )
 
+    drafts, merges = _adjudicate_synonyms(drafts, mapping)
+    rejected.extend(merges)
     drafts = _flag_similar_names(drafts)
     if scoper is not None:
         drafts = _apply_scoping(drafts, grouped, resolve_institution, scoper)
@@ -695,28 +760,28 @@ def _qualifier_programme_key(claim: Any, mapping: ProgrammeMapping) -> str | Non
     return normalise_programme_name(name, mapping).key
 
 
-def _attributable(
-    claims: Sequence[Any], key: str, mapping: ProgrammeMapping, *, multiple: bool
-) -> list[Any]:
-    """Claims that may describe *this* programme.
+def _best_claim(
+    qualified: Sequence[Any], entity_level: Sequence[Any], predicates: Iterable[str]
+) -> Any | None:
+    """The best claim for one attribute of one programme.
 
-    With one programme name at an institution every claim is attributable. With
-    several, only a claim whose qualifier names the programme can be attached;
-    the rest stay NULL rather than being assigned to a guessed programme.
+    A claim qualified with this programme's name is the only claim allowed to
+    prove the attribute; when there is none, the best entity-level claim (no
+    programme qualifier) is used. Claims qualified to a *different* programme
+    are never consulted. ``field_sources`` records the chosen claim id, so a
+    shared entity-level value stays traceable to its one claim.
     """
-    if not multiple:
-        return list(claims)
-    return [claim for claim in claims if _qualifier_programme_key(claim, mapping) == key]
+    chosen = _latest(qualified, predicates)
+    return chosen if chosen is not None else _latest(entity_level, predicates)
 
 
 def _draft_for_name(
     entity_id: int,
     key: str,
     name_claim: Any,
-    entity_claims: Sequence[Any],
+    qualified_claims: Sequence[Any],
+    entity_level_claims: Sequence[Any],
     mapping: ProgrammeMapping,
-    *,
-    multiple: bool,
 ) -> ProgrammeDraft:
     raw_name = _clean(_get(name_claim, "value")) or ""
     match = normalise_programme_name(raw_name, mapping)
@@ -727,43 +792,44 @@ def _draft_for_name(
         reasons.append("credential_level_defaulted")
     credential = credential_level_for(raw_name, mapping)
 
-    candidates = _attributable(entity_claims, key, mapping, multiple=multiple)
-    if multiple:
-        reasons.append("attribute_programme_ambiguous")
-    duration = _latest(candidates, mapping.duration_month_predicates)
+    def best(predicates: Iterable[str]) -> Any | None:
+        return _best_claim(qualified_claims, entity_level_claims, predicates)
+
+    duration = best(mapping.duration_month_predicates)
     duration_months = None
     if duration is not None and _unit(duration) in {"month", "months", ""}:
         duration_months = as_int(_get(duration, "value"))
         if duration_months is not None and duration_months > 0:
             sources[str(_get(duration, "predicate"))] = str(_get(duration, "id"))
-    internship = _latest(candidates, mapping.internship_month_predicates)
+    internship = best(mapping.internship_month_predicates)
     internship_months = None
     if internship is not None and _unit(internship) in {"month", "months"}:
         internship_months = as_float(_get(internship, "value"))
         if internship_months is not None and internship_months >= 0:
             sources[str(_get(internship, "predicate"))] = str(_get(internship, "id"))
-    seats_claim = _latest(candidates, mapping.seats_predicates)
+    seats_claim = best(mapping.seats_predicates)
     seats = None
     if seats_claim is not None and _unit(seats_claim) in {"count", "seats", ""}:
         seats = as_int(_get(seats_claim, "value"))
         if seats is not None:
             sources[str(_get(seats_claim, "predicate"))] = str(_get(seats_claim, "id"))
-    medium_claim = _latest(candidates, mapping.medium_predicates)
+    medium_claim = best(mapping.medium_predicates)
     medium = _clean(_get(medium_claim, "value")) if medium_claim is not None else None
     if medium:
         sources[str(_get(medium_claim, "predicate"))] = str(_get(medium_claim, "id"))
-    affiliation_claim = _latest(candidates, mapping.affiliated_university_predicates)
+    affiliation_claim = best(mapping.affiliated_university_predicates)
     affiliation = (
         _clean(_get(affiliation_claim, "value")) if affiliation_claim is not None else None
     )
     if affiliation:
         sources[str(_get(affiliation_claim, "predicate"))] = str(_get(affiliation_claim, "id"))
     # Programme-scoped recognition is the most specific evidence. Institution
-    # recognition is institution-wide, so it is read from the entity's claims
-    # (not the programme-attributable subset) and inherited by every programme.
-    recognition_claim = _latest(candidates, mapping.recognition_predicates)
+    # recognition is institution-wide, so it is read from the entity-level
+    # claims (an institution fact carries no programme qualifier) and
+    # inherited by every programme.
+    recognition_claim = best(mapping.recognition_predicates)
     if recognition_claim is None:
-        recognition_claim = _latest(entity_claims, mapping.institution_recognition_predicates)
+        recognition_claim = _latest(entity_level_claims, mapping.institution_recognition_predicates)
     recognition = "unknown"
     if recognition_claim is not None:
         recognition = _normalise_recognition(recognition_claim, mapping)
@@ -789,6 +855,137 @@ def _draft_for_name(
         review_reasons=tuple(dict.fromkeys(reasons)),
         needs_review=bool(reasons),
     )
+
+
+#: Reason recorded when one institution's registry-declared synonym names are
+#: folded into one programme. The folded name is not lost: the audit entry
+#: carries it into the run summary and the claim stays in ``claims``.
+DUPLICATE_PROGRAMME_MERGED = "duplicate_programme_name_merged"
+
+
+def _name_claim_id(draft: ProgrammeDraft, mapping: ProgrammeMapping) -> int:
+    """The claim id that proved this draft's name (0 when unknown)."""
+    for predicate in mapping.name_predicates:
+        value = draft.field_sources.get(predicate)
+        if value:
+            try:
+                return int(value)
+            except ValueError:
+                continue
+    return 0
+
+
+def _draft_rank(draft: ProgrammeDraft, mapping: ProgrammeMapping) -> tuple[int, int]:
+    """Order one synonym group: most backed fields first, then earliest claim."""
+    return (len(draft.field_sources), -_name_claim_id(draft, mapping))
+
+
+#: Materialisation attribute -> its ``field_sources`` field name. The
+#: affiliation's source field is named after the column family, not the draft
+#: attribute.
+_FOLDABLE: tuple[tuple[str, str], ...] = (
+    ("duration_months", "duration_months"),
+    ("internship_months", "internship_months"),
+    ("seats", "seats"),
+    ("medium", "medium"),
+    ("affiliated_university_name", "affiliated_university"),
+)
+
+
+def _fold_synonym(
+    canonical: ProgrammeDraft, members: Sequence[ProgrammeDraft], mapping: ProgrammeMapping
+) -> ProgrammeDraft:
+    """Fill a survivor's gaps from its folded members; never overwrite.
+
+    They are the same programme by registry declaration, so a member's value
+    for an attribute the survivor lacks is the survivor's value too - with the
+    member's claim id kept in ``field_sources`` (provenance is never dropped).
+    A recognition status resolved from a member also clears the
+    ``recognition_value_ambiguous`` reason that the survivor no longer has.
+    """
+    bridge = field_for_predicate_map(mapping)
+    sources = dict(canonical.field_sources)
+    updates: dict[str, Any] = {}
+    for attribute, source_field in _FOLDABLE:
+        if getattr(canonical, attribute) is not None:
+            continue
+        for member in members:
+            value = getattr(member, attribute)
+            if value is None:
+                continue
+            updates[attribute] = value
+            for predicate, claim_id in member.field_sources.items():
+                if bridge.get(predicate) == source_field:
+                    sources[predicate] = claim_id
+                    break
+            break
+    if canonical.recognition_status == "unknown":
+        for member in members:
+            if member.recognition_status == "unknown":
+                continue
+            updates["recognition_status"] = member.recognition_status
+            for predicate, claim_id in member.field_sources.items():
+                if bridge.get(predicate) == "recognition_status":
+                    sources[predicate] = claim_id
+            break
+    reasons = list(canonical.review_reasons)
+    if updates.get("recognition_status", canonical.recognition_status) != "unknown":
+        reasons = [reason for reason in reasons if reason != "recognition_value_ambiguous"]
+    return replace(
+        canonical,
+        field_sources=sources,
+        review_reasons=tuple(reasons),
+        needs_review=bool(reasons),
+        **updates,
+    )
+
+
+def _adjudicate_synonyms(
+    drafts: list[ProgrammeDraft], mapping: ProgrammeMapping
+) -> tuple[list[ProgrammeDraft], list[dict[str, Any]]]:
+    """Fold registry-declared synonym names of one institution into one draft.
+
+    Only members of a declared ``programme_mapping.synonym_groups`` group merge,
+    and only within one institution: the kept draft is the one with the most
+    backed attributes (ties: earliest name claim), so the merge never loses
+    evidence. The folded draft is reported as an audit entry with its name and
+    claim id; similar-but-undeclared names stay separate and keep the
+    ``possible_duplicate_programme_name`` review flag.
+    """
+    groups: dict[tuple[int, str], list[ProgrammeDraft]] = {}
+    for draft in drafts:
+        group = mapping.synonym_group(draft.normalised_name)
+        if group is not None:
+            groups.setdefault((draft.institution_id, group), []).append(draft)
+    folded: dict[tuple[int, str], dict[str, Any]] = {}
+    survivors: dict[tuple[int, str], ProgrammeDraft] = {}
+    for (institution_id, _group), members in sorted(groups.items()):
+        if len(members) < 2:
+            continue
+        canonical = max(members, key=lambda draft: _draft_rank(draft, mapping))
+        others = [member for member in members if member is not canonical]
+        survivors[(canonical.institution_id, canonical.normalised_name)] = _fold_synonym(
+            canonical, others, mapping
+        )
+        for member in others:
+            folded[(member.institution_id, member.normalised_name)] = {
+                "entity_id": institution_id,
+                "reason": DUPLICATE_PROGRAMME_MERGED,
+                "name": member.name,
+                "normalised_name": member.normalised_name,
+                "claim_id": _name_claim_id(member, mapping),
+                "merged_into": canonical.name,
+                "merged_into_normalised_name": canonical.normalised_name,
+            }
+    kept = [
+        survivors.get((draft.institution_id, draft.normalised_name), draft)
+        for draft in drafts
+        if (draft.institution_id, draft.normalised_name) not in folded
+    ]
+    audit = sorted(
+        folded.values(), key=lambda entry: (entry["entity_id"], entry["normalised_name"])
+    )
+    return kept, audit
 
 
 def _flag_similar_names(drafts: list[ProgrammeDraft]) -> list[ProgrammeDraft]:
@@ -874,6 +1071,7 @@ __all__ = [
     "AGGREGATE_SEATS_REFUSED",
     "ATTRIBUTE_FIELDS",
     "DEFAULT_PROGRAMME_MAPPING",
+    "DUPLICATE_PROGRAMME_MERGED",
     "NameMatch",
     "ProgrammeDraft",
     "ProgrammeMapping",
