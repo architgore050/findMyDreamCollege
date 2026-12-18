@@ -18,9 +18,25 @@ the institution-domain queue.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from typing import Any
+from urllib.parse import urlsplit
 
 #: Prefix the inventory prints on a seed host that names the same site.
 _SEED_PREFIX = "www."
+
+
+def document_host(document: Any) -> str | None:
+    """The host a document row was served from: stored domain, else URL host.
+
+    ``documents.domain`` is the registrable domain the crawl visited; older or
+    hand-written rows may lack it, so the URL is the honest fallback. This is
+    the one place the rule lives: the planner's institution hint and the
+    entity-hint backfill must match the same host.
+    """
+    host = getattr(document, "domain", None)
+    if not host:
+        host = urlsplit(str(getattr(document, "url", "") or "")).hostname
+    return str(host) if host else None
 
 
 def normalise_host(host: str | None) -> str:
@@ -85,6 +101,7 @@ def best_entity_match(host: str | None, by_host: Mapping[str, int]) -> int | Non
 
 __all__ = [
     "best_entity_match",
+    "document_host",
     "host_matches",
     "label_suffixes",
     "normalise_host",

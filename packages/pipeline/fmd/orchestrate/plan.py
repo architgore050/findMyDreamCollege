@@ -48,6 +48,7 @@ import logging
 from collections.abc import Callable, Iterable
 from typing import Any
 
+from fmd.domains import best_entity_match, document_host
 from fmd.orchestrate.retry import (
     FAMILY_UNDETECTED_EXHAUSTED,
     FAMILY_UNDETECTED_TEXT,
@@ -64,9 +65,11 @@ from fmd.orchestrate.retry import (
     park_document,
     reason_code,
     reason_with_fingerprint,
+    reason_with_settlement,
     record_failure,
     retry_gate,
     settle_terminal,
+    settlement_is_stale,
 )
 from fmd.plan import DocumentPlan, duplicate_alias_for, persist_plan
 from fmd.plan.gates import ProgrammeEvidence
@@ -836,7 +839,11 @@ class PlanStage:
         parked = settle_terminal(
             self.documents,
             document,
-            reason=reason,
+            reason=reason_with_settlement(
+                reason,
+                planner_version=planner_version(getattr(self.planner, "plan_config", None)),
+                entity_hint=getattr(document, "entity_id", None),
+            ),
             park_reason=reason if park else None,
         )
         if parked:
@@ -999,7 +1006,9 @@ class PlanningPass:
       planner version: an abstention is a verdict on the inputs, and the inputs
       (readable text, entity universe) can change between runs. Human-review
       decisions stay untouched, and a row settled by a terminal content verdict
-      is held back (``skipped_terminal``): only ``--force`` re-decides it.
+      is held back (``skipped_terminal``) unless the inputs it was settled on
+      changed (entity hint appeared, planner version moved): then it is
+      re-opened exactly once and re-decided. ``--force`` re-decides anything.
 
     Every candidate (default queue, ``--force`` and ``--retry-abstained`` alike)
     honours the ``retry_state`` ledger: a row whose backoff has not elapsed is
@@ -1020,6 +1029,19 @@ class PlanningPass:
     #: Upper bound on the candidate scan when no explicit limit is given; a run
     #: is resumable, so a bounded scan cannot strand documents permanently.
     SCAN_LIMIT = 5000
+
+    #: Documents one run may scan while backfilling the entity hint. The gap
+    #: set shrinks as hints are written; hosts that stay ambiguous are re-read
+    #: next run, so the bound delays them, never strands them.
+    ENTITY_BACKFILL_SCAN_LIMIT = 20000
+
+    #: Keyset page size of the backfill scan.
+    ENTITY_BACKFILL_PAGE = 500
+
+    #: Terminal ledger rows one run may scan while looking for stale
+    #: settlements. Paged by document id, so fresh rows in front can never
+    #: starve a stale row behind them; the bound is a runaway guard only.
+    TERMINAL_REOPEN_SCAN_LIMIT = 20000
 
     def __init__(
         self,
@@ -1069,6 +1091,104 @@ class PlanningPass:
             )
             candidates.extend(row for row in retries if getattr(row, "id", None) not in seen)
         return candidates
+
+    # ---------------------------------------------------- entity-hint backfill / reopen
+    def _backfill_entity_hints(
+        self, *, metrics: dict[str, Any], summary: Any, dry_run: bool = False
+    ) -> int:
+        """Write the institution-graph entity hint onto documents missing one.
+
+        ``institution_domains`` maps a host to exactly one institution: that is
+        reference provenance, the same identity crawl stamps on discovered
+        refs (and the planner already trusts it). Persisting it on the document
+        makes it durable input for every later pass instead of a per-read
+        lookup, and it is what lets a settled verdict notice the hint arrived.
+
+        Idempotent by construction: only ``entity_id IS NULL`` rows are filled
+        (:meth:`DocumentsRepo.set_entity_hint`), so a plan, a human decision or
+        an earlier backfill is never overwritten. An ambiguous or unknown host
+        stays NULL - never a guess. Returns the number of documents filled and
+        records it as ``plan.entity_backfilled``.
+        """
+        domains = getattr(self.planner, "institution_domains", None)
+        hint_map = getattr(domains, "entity_hints", None)
+        lister = getattr(self.documents, "list_missing_entity", None)
+        setter = getattr(self.documents, "set_entity_hint", None)
+        if not all(callable(hook) for hook in (hint_map, lister, setter)):
+            # A minimal fake or a planner without the institution graph: the
+            # hint is simply not available, nothing is invented.
+            return 0
+        by_host = hint_map()
+        if not by_host:
+            return 0
+        filled = 0
+        scanned = 0
+        after_id = 0
+        while scanned < self.ENTITY_BACKFILL_SCAN_LIMIT:
+            rows = list(lister(after_id=after_id, limit=self.ENTITY_BACKFILL_PAGE))
+            if not rows:
+                break
+            for document in rows:
+                scanned += 1
+                after_id = int(document.id)
+                entity_id = best_entity_match(document_host(document), by_host)
+                if entity_id is None:
+                    continue
+                if dry_run:
+                    # A dry run reports what it would fill and writes nothing.
+                    filled += 1
+                elif setter(int(document.id), int(entity_id)):
+                    filled += 1
+        metrics["entity_backfilled"] = filled
+        # Always recorded, even zero: a missing count is UNKNOWN, not "none
+        # needed a hint", and the mechanism's coverage must be readable.
+        summary.bump("plan.entity_backfilled", filled)
+        return filled
+
+    def _reopen_stale_terminals(
+        self, *, metrics: dict[str, Any], summary: Any, dry_run: bool
+    ) -> set[int]:
+        """Re-arm terminal verdicts whose settlement inputs changed.
+
+        A settled verdict is final for the inputs it was decided on. The entity
+        hint can appear later (the backfill above) and the planner version can
+        move: the settlement fingerprint recorded in ``retry_state.last_reason``
+        is the identity of those inputs, so a mismatch means one re-decision is
+        justified. Clearing the row returns the document to the retry queue;
+        the next settlement records the new fingerprint, so the same verdict is
+        never re-opened twice for the same inputs. Human decisions and dead
+        URLs are excluded by the repository query, not here.
+
+        Returns the re-opened document ids (empty in a dry run, which writes
+        nothing and therefore cannot re-queue anything).
+        """
+        fetch = getattr(self.documents, "list_terminal_plan_retries", None)
+        if not callable(fetch):
+            return set()
+        reopened: set[int] = set()
+        scanned = 0
+        after_id = 0
+        while scanned < self.TERMINAL_REOPEN_SCAN_LIMIT:
+            rows = list(fetch(self.ENTITY_BACKFILL_PAGE, after_id=after_id))
+            if not rows:
+                break
+            for document, reason in rows:
+                scanned += 1
+                after_id = int(document.id)
+                if not settlement_is_stale(
+                    reason,
+                    planner_version=self.version,
+                    entity_hint=getattr(document, "entity_id", None),
+                ):
+                    continue
+                reopened.add(int(document.id))
+                if not dry_run:
+                    clear_failure(self.documents, subject_id=int(document.id), stage="plan")
+        metrics["terminal_reopened"] = len(reopened)
+        # Always recorded: zero is the answer "every settled verdict still
+        # matches its inputs", not silence.
+        summary.bump("plan.terminal_reopened", len(reopened))
+        return reopened if not dry_run else set()
 
     # ------------------------------------------------------------------------ text
     def _sample_text(self, snapshot: Any) -> str:
@@ -1249,20 +1369,8 @@ class PlanningPass:
         if retry < 0:
             raise ValueError(f"retry_abstained must be non-negative, got {retry_abstained!r}")
         scan = self.SCAN_LIMIT if limit is None else max(1, int(limit))
-        if not dry_run:
-            # Dead URLs are not candidates: settle them first so their rows and
-            # retry attempts are cleaned even when no queue selects them again.
-            settler = getattr(self.documents, "settle_terminal_http", None)
-            if callable(settler):
-                settled = settler() or {}
-                rejected = int(settled.get("rejected", 0))
-                cleared = int(settled.get("retries_cleared", 0))
-                if rejected or cleared:
-                    summary.bump("plan.rejected_http", rejected)
-                    summary.bump("plan.rejected_http.retries_cleared", cleared)
-        candidates = self._candidate_ids(force=force, retry_abstained=retry, limit=scan)
         metrics: dict[str, Any] = {
-            "candidates": len(candidates),
+            "candidates": 0,
             "planned": 0,
             "linked": 0,
             "needs_review": 0,
@@ -1276,9 +1384,48 @@ class PlanningPass:
             "parked_exhausted": 0,
             "settled_terminal": 0,
             "rejected_http": 0,
+            "entity_backfilled": 0,
+            "terminal_reopened": 0,
             "unchanged": 0,
             "reasons": {},
         }
+        # Reference provenance first: the hint is durable input for the
+        # decisions below (and the only way a settled verdict can learn it).
+        self._backfill_entity_hints(metrics=metrics, summary=summary, dry_run=dry_run)
+        # A retry asks "did the inputs change?": a settled verdict re-opens when
+        # its recorded settlement fingerprint no longer matches. --force already
+        # bypasses the terminal gate, so it needs no re-open.
+        reopened = (
+            self._reopen_stale_terminals(metrics=metrics, summary=summary, dry_run=dry_run)
+            if retry and not force
+            else set()
+        )
+        if not dry_run:
+            # Dead URLs are not candidates: settle them first so their rows and
+            # retry attempts are cleaned even when no queue selects them again.
+            settler = getattr(self.documents, "settle_terminal_http", None)
+            if callable(settler):
+                settled = settler() or {}
+                rejected = int(settled.get("rejected", 0))
+                cleared = int(settled.get("retries_cleared", 0))
+                if rejected or cleared:
+                    summary.bump("plan.rejected_http", rejected)
+                    summary.bump("plan.rejected_http.retries_cleared", cleared)
+        candidates = self._candidate_ids(force=force, retry_abstained=retry, limit=scan)
+        if reopened:
+            # Re-opened rows may not be in any queue (a terminal not_applicable
+            # is not an abstention); they were just re-armed, so they are
+            # appended explicitly. Dedupe keeps a row selected by both paths
+            # from being read twice.
+            known = {getattr(row, "id", None) for row in candidates}
+            getter = getattr(self.documents, "get", None)
+            for document_id in sorted(reopened):
+                if document_id in known or not callable(getter):
+                    continue
+                row = getter(document_id)
+                if row is not None:
+                    candidates.append(row)
+        metrics["candidates"] = len(candidates)
         summary.bump("plan.candidates", len(candidates))
         if retry:
             # Settled verdicts are excluded from the retry queue in SQL; surface
@@ -1423,7 +1570,22 @@ class PlanningPass:
                 elif is_terminal_plan_reason(attempt_reason, state=state) and not (
                     _is_entity_attempt(attempt_reason)
                 ):
-                    settle_terminal(self.documents, document, reason=attempt_reason)
+                    # Record the inputs this verdict depended on with it: a
+                    # later entity hint or planner version must be able to tell
+                    # that the answer is stale without re-reading the bytes.
+                    settle_terminal(
+                        self.documents,
+                        document,
+                        reason=reason_with_settlement(
+                            attempt_reason,
+                            planner_version=self.version,
+                            entity_hint=(
+                                getattr(plan, "entity_id", None)
+                                if plan is not None
+                                else getattr(document, "entity_id", None)
+                            ),
+                        ),
+                    )
                     metrics["settled_terminal"] += 1
                     summary.bump("plan.settled_terminal")
                     summary.bump(f"plan.settled_terminal.{attempt_reason.split('|', 1)[0]}")

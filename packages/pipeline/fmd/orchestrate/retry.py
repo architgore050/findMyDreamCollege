@@ -17,7 +17,8 @@ Semantics kept by every caller:
 * a terminal answer is settled, never retried: a content verdict
   (:func:`is_terminal_plan_reason`), a parked document and a dead URL
   (:func:`is_terminal_http_status`) keep their recorded decision and leave a
-  ``terminal`` ledger row that the retry queue excludes (``--force`` is the
+  ``terminal`` ledger row that the retry queue excludes (``--force``, or the
+  planning pass re-opening a verdict whose settlement inputs changed, is the
   only way back). Only host conditions that may clear on their own
   (missing text, acquisition failure, budget, OOM, failed chunk window) get
   a backoff row;
@@ -272,6 +273,48 @@ def reason_code(reason: str | None) -> str | None:
     return value.split(FINGERPRINT_SEPARATOR, 1)[0] or None
 
 
+def settlement_fingerprint(planner_version: str, *, entity_hint: int | None = None) -> str:
+    """Identity of the inputs a *terminal* verdict depended on.
+
+    A terminal verdict is only final for the inputs that produced it. Two of
+    them can change without a new byte being read: the entity hint (the
+    institution graph may learn the document's host after the verdict) and the
+    planner version (the rules may have changed). The text digest is
+    deliberately absent: it is not knowable before reading the document again,
+    and a changed text is already covered by the digest in
+    :func:`attempt_fingerprint`.
+    """
+    entity = "none" if entity_hint is None else str(int(entity_hint))
+    return f"plan_v{planner_version}:ent_{entity}"
+
+
+def reason_with_settlement(
+    reason: str, *, planner_version: str, entity_hint: int | None = None
+) -> str:
+    """Attach the settlement fingerprint to a terminal verdict's ledger reason."""
+    fingerprint = settlement_fingerprint(planner_version, entity_hint=entity_hint)
+    return f"{reason}{FINGERPRINT_SEPARATOR}{fingerprint}"
+
+
+def settlement_is_stale(
+    reason: str | None, *, planner_version: str, entity_hint: int | None = None
+) -> bool:
+    """Did an input behind a settled verdict change since it was recorded?
+
+    ``reason`` is the ledger's ``last_reason``. A recorded fingerprint is
+    compared exactly (entity hint and planner version): equal means the same
+    inputs, so re-reading cannot help; different means one re-decision is
+    justified. A verdict settled before fingerprints existed carries none:
+    it is assumed to have been decided without an entity, so only a newly
+    available hint re-opens it (a version alone cannot prove staleness for a
+    row that never recorded which version decided it).
+    """
+    stored = fingerprint_of(reason)
+    if stored is None:
+        return entity_hint is not None
+    return stored != settlement_fingerprint(planner_version, entity_hint=entity_hint)
+
+
 def is_terminal_plan_reason(reason: str | None, *, state: str | None = None) -> bool:
     """Is a persisted planning outcome terminal (settle, never retry)?
 
@@ -307,9 +350,11 @@ def settle_terminal(
     retry queue treats "no row" as "never retried = due now", so the document
     would be re-read every cycle. Every given stage's row is therefore kept and
     marked ``terminal`` (:meth:`DocumentsRepo.settle_retry`), which the retry
-    queue excludes until ``--force`` or a human decision clears it. When
-    ``park_reason`` is set the document is moved to the human queue (unless a
-    human already decided it). Returns whether the park was written.
+    queue excludes until ``--force``, a human decision, or a planning-pass
+    re-open (a changed settlement input: entity hint or planner version)
+    clears it. When ``park_reason`` is set the document is moved to the human
+    queue (unless a human already decided it). Returns whether the park was
+    written.
     """
     if document is None:
         return False
@@ -404,9 +449,12 @@ __all__ = [
     "park_document",
     "reason_code",
     "reason_with_fingerprint",
+    "reason_with_settlement",
     "record_and_maybe_park",
     "record_failure",
     "retry_gate",
     "review_park_reason",
     "settle_terminal",
+    "settlement_fingerprint",
+    "settlement_is_stale",
 ]

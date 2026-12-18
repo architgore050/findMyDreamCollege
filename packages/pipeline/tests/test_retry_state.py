@@ -32,8 +32,11 @@ from fmd.orchestrate.retry import (
     park_document,
     reason_code,
     reason_with_fingerprint,
+    reason_with_settlement,
     retry_gate,
     settle_terminal,
+    settlement_fingerprint,
+    settlement_is_stale,
 )
 
 
@@ -70,6 +73,24 @@ def test_attempt_fingerprint_identifies_one_planning_input() -> None:
     assert fingerprint_of("family_undetected_text") is None
     assert reason_code("family_undetected_text") == "family_undetected_text"
     assert reason_code(None) is None
+
+
+def test_settlement_fingerprint_bounds_terminal_reopen() -> None:
+    """A settled verdict is stale only when a settlement input changed."""
+    reason = reason_with_settlement("not_mlt_relevant", planner_version="6", entity_hint=7)
+
+    assert reason_code(reason) == "not_mlt_relevant"
+    assert fingerprint_of(reason) == settlement_fingerprint("6", entity_hint=7)
+    # Same inputs: the verdict stands, however many times it is asked.
+    assert not settlement_is_stale(reason, planner_version="6", entity_hint=7)
+    # Either input moving justifies exactly one re-decision.
+    assert settlement_is_stale(reason, planner_version="7", entity_hint=7)
+    assert settlement_is_stale(reason, planner_version="6", entity_hint=8)
+    assert settlement_is_stale(reason, planner_version="6", entity_hint=None)
+    # A pre-fingerprint verdict: only a newly available hint re-opens it (the
+    # version it was decided at was never recorded).
+    assert not settlement_is_stale("not_mlt_relevant", planner_version="6", entity_hint=None)
+    assert settlement_is_stale("not_mlt_relevant", planner_version="6", entity_hint=7)
 
 
 @pytest.mark.parametrize(

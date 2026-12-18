@@ -20,11 +20,11 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
-from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from fmd.discover.base import params_from_source
+from fmd.domains import document_host
 from fmd.er.config import ERConfig
 from fmd.er.service import resolve
 from fmd.er.types import Alias, EntityCandidate, Mention, Resolution
@@ -490,6 +490,11 @@ class DocumentPlanner:
                 return DocumentPlan(
                     family=family,
                     family_source=family_source,
+                    # The refusal is about relevance, not identity: the entity
+                    # the document was served from stays recorded (it is
+                    # durable reference provenance, and a later pass must not
+                    # lose it just because this gate said no).
+                    entity_id=institution_id,
                     confidence=0.0,
                     abstain_reason=MLT_RELEVANCE_AMBIGUOUS if ambiguous else "not_mlt_relevant",
                     state="needs_review" if ambiguous else "abstained",
@@ -1006,9 +1011,7 @@ class DocumentPlanner:
         """
         if self.institution_domains is None:
             return None
-        host = getattr(document, "domain", None)
-        if not host:
-            host = urlsplit(str(getattr(document, "url", "") or "")).hostname
+        host = document_host(document)
         if not host:
             return None
         return self.institution_domains.entity_for_host(str(host))
