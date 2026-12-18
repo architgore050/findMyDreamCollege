@@ -758,7 +758,7 @@ per document group instead of keeping one server geometry for the whole run:
 | document | runs as |
 |---|---|
 | prompt + reserve fits `-c / max_slots` | parallel phase, up to `max_slots` generations |
-| needs fewer slots | waits for the small ones; the server restarts at the highest slot count that fits (down to `min_slots`), then is restored |
+| needs fewer slots | waits for the small ones; the server restarts at the highest slot count that fits (down to `min_slots`) |
 | needs more than `-c / min_slots` | the existing chunking path processes it part by part (never skipped) |
 
 `-c` never changes; only `-np` does, through the same server controller
@@ -771,6 +771,21 @@ conversion mode: conversion stays in the phased window with the server
 stopped, because with the model resident there is no room for Docling
 (measured ~1.1-1.25 GiB free at 64k, Docling needs ~1.0-1.3 GiB, and 487 MiB at
 `-np 4`).
+
+**Decision update (2026-12-18, drained13ab): the geometry is kept across
+batch cycles.** A slot change is a FULL 26B reload (`stop -> start(-np) ->
+wait_ready`, 1.0 s + 0.01 s + 8-10 s measured). The old code restored to
+`max_slots` at the end of every cycle, so a run alternated 2->1 (for a large
+document) and 1->2 (the restore) every cycle - 47 reloads over the 26 cycles
+of drained13ab, with the same weights in and out. Now: the count is kept
+between cycles; a phase that fits the current geometry runs on it (a document
+that fits `max_slots` also fits any lower count - per-slot context only
+grows); the count rises only when the rest of the queue can use it without a
+later drop; and the single restore is the run's finally (skipped for an
+interrupted run that stops the server, always done for a kept server). The
+run summary carries `slot_restart_cost` (count + total stop/start/wait_ready
+seconds), so the price of a geometry decision is readable from the ledger
+alone.
 
 ### 2.8.4 Thermals — 10 continuous minutes at the winning config
 

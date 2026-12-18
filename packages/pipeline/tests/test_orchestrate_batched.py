@@ -148,6 +148,9 @@ class FakeController:
         self.fail_start = fail_start
         self.stopped = True
         self.starts = 0
+        #: The slot count of every start, in order: ``None`` is the phase
+        #: manager's own restart (ambient geometry), an int is a slot change.
+        self.start_slots: list[int | None] = []
 
     def stop(self) -> None:
         self.events.append("stop")
@@ -157,6 +160,7 @@ class FakeController:
         self.events.append("start")
         self.slots = slots
         self.starts += 1
+        self.start_slots.append(slots)
         if self.fail_start:
             raise ServerControlError("simulated server start failure")
         self.stopped = False

@@ -30,7 +30,7 @@ import contextlib
 import os
 import time
 from collections.abc import MutableMapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 #: The server's slot count, read by ``scripts/serve_local.sh`` (``-np``) and by
@@ -169,17 +169,56 @@ def plan_slot_phases(
     return phases
 
 
+def served_slot_phases(
+    phases: Sequence[SlotPhase],
+    current_slots: int,
+) -> list[SlotPhase]:
+    """The phases in run order, each carrying the slot count actually served.
+
+    ``plan_slot_phases`` groups documents by the *most* parallelism each can
+    use; this decides what to serve given the geometry the server already has,
+    so one run never restarts the 26B just to undo that restart:
+
+    * a document that does not fit the current count forces one reduction to
+      the highest count that does;
+    * a count is raised only when the rest of the queue can use it without a
+      later drop - an increase a later phase would undo is churn, not
+      parallelism;
+    * otherwise the current geometry is kept: a document that fits ``max``
+      also fits any lower count (per-slot context only grows).
+
+    Order is preserved exactly - the queue's priority is not the scheduler's
+    to change - and each returned phase reports the served count because the
+    extractor derives its worker cap from it.
+    """
+    served = int(current_slots)
+    ordered: list[SlotPhase] = []
+    for index, phase in enumerate(phases):
+        if phase.slots < served:
+            served = int(phase.slots)
+        else:
+            # The highest count every remaining phase can use: raising past
+            # it would be undone by the next document that needs less.
+            useful = min(later.slots for later in phases[index:])
+            if useful > served:
+                served = int(useful)
+        ordered.append(replace(phase, slots=served))
+    return ordered
+
+
 @dataclass
 class SlotServer:
-    """The served ``-np`` across one extraction phase, driven and recorded.
+    """The served ``-np`` across one batched run, driven and recorded.
 
     Reconfiguring is stop -> start(slots) -> wait_ready through the injected
     :class:`~fmd.orchestrate.gpu_phases.ServerController` (in production
     ``scripts/serve_local.sh``, which reads ``FMD_PARALLEL_SLOTS`` for ``-np``).
     There is no in-place resize: llama.cpp fixes ``-np`` at start, so the
-    process is restarted. ``FMD_PARALLEL_SLOTS`` is pinned for the phase
-    because the chunker reads the same variable to budget one request against
-    one slot; :meth:`close` restores the exact previous value.
+    process is restarted - which is why the geometry is kept between batch
+    cycles and only changed when a document truly needs a different count.
+    ``FMD_PARALLEL_SLOTS`` is pinned for the run because the chunker reads the
+    same variable to budget one request against one slot; :meth:`close`
+    restores the exact previous value.
     """
 
     controller: Any
@@ -276,4 +315,5 @@ __all__ = [
     "SlotPolicy",
     "SlotServer",
     "plan_slot_phases",
+    "served_slot_phases",
 ]

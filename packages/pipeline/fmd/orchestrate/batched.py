@@ -88,7 +88,13 @@ from fmd.orchestrate.plan import (
     seat_matrix_predicates,
 )
 from fmd.orchestrate.retry import RETRY_BACKOFF, RETRY_EXHAUSTED, retry_gate
-from fmd.orchestrate.slots import SlotPhase, SlotPolicy, SlotServer, plan_slot_phases
+from fmd.orchestrate.slots import (
+    SlotPhase,
+    SlotPolicy,
+    SlotServer,
+    plan_slot_phases,
+    served_slot_phases,
+)
 from fmd.plan.gates import AdmissionPolicy
 
 
@@ -732,9 +738,11 @@ class BatchedRunner:
         The generator is consumed by the extractor: a phase's stop -> start at
         a different ``-np`` happens exactly when that group is about to run, so
         the server is only ever reconfigured between groups, never while a
-        generation is in flight. Every reconfiguration is recorded on the
-        cycle (and one line on the run log); the restore after the last phase
-        is the caller's finally.
+        generation is in flight. The geometry is kept across cycles (a change is
+        a full 26B reload): ``served_slot_phases`` caps each phase at a count
+        the rest of the queue can use, so one cycle changes the count at most
+        once per real requirement change. The restore is the run's finally,
+        never a cycle's.
         """
         server = self._slot_server
         if server is None:
@@ -742,7 +750,7 @@ class BatchedRunner:
         reserve = self._reserve_tokens()
         counter = self._token_counter()
         sizes = [self._prompt_size_of(item) for item in acquired]
-        phases = plan_slot_phases(
+        planned = plan_slot_phases(
             [item.snapshot for item in acquired],
             sizes,
             server.policy,
@@ -759,7 +767,7 @@ class BatchedRunner:
                 "reserve_tokens": reserve,
             },
         )
-        for phase in phases:
+        for phase in served_slot_phases(planned, server.current_slots):
             change = server.ensure(phase.slots)
             if change is not None:
                 cycle.metadata.setdefault("slot_restarts", []).append(change)
@@ -771,31 +779,57 @@ class BatchedRunner:
             cycle.metadata.setdefault("slot_phases", []).append(phase.as_dict())
             yield phase
 
-    def _restore_slots(self, cycle: RunSummary, *, stop: threading.Event | None = None) -> None:
-        """Return the served slots to ``max_slots`` after extraction.
+    def _restore_slots(self, summary: RunSummary, *, interrupted: bool = False) -> None:
+        """Return the served slots to ``max_slots`` at the end of the batched run.
 
-        An interrupted run that will stop the server anyway skips the restart
-        (nothing survives to use it), while a kept server is always restored.
+        Called once from ``_run_cycles``'s finally, never per cycle: between
+        cycles the next conversion window stops the server anyway, so a restore
+        there is a full 26B reload with the same weights in and out. An
+        interrupted run that will stop the server skips the restart (nothing
+        survives to use it), while a kept server is always restored.
         ``SlotServer.close`` restores the environment either way. A failed
-        restore is recorded and aborts the run - the server state is unknown,
+        restore is recorded and fails the run - the server state is unknown,
         so continuing would be a lie.
         """
         server = self._slot_server
         if server is None:
             return
-        interrupted = stop is not None and stop.is_set()
         # An interrupted run that will stop the server anyway skips the restart;
         # a kept server is always restored so its geometry matches the env.
         restart = self.keep_server or not interrupted
         try:
             change = server.restore(restart=restart)
         except Exception as exc:
-            cycle.fail("server_control", f"slot restore failed: {exc}")
-            cycle.metadata["abort"] = True
-            cycle.metadata["abort_reason"] = "slot_restore_failed"
+            summary.fail("server_control", f"slot restore failed: {exc}")
             return
         if change is not None:
-            cycle.metadata.setdefault("slot_restarts", []).append(change)
+            summary.metadata.setdefault("slot_restarts", []).append(change)
+            self.line_sink(
+                f"[slots] restart slots={change['from_slots']}->{change['to_slots']} "
+                f"stop_s={change['stop_s']} start_s={change['start_s']} "
+                f"wait_ready_s={change['wait_ready_s']}"
+            )
+
+    def _record_slot_restart_cost(self, summary: RunSummary) -> None:
+        """Per-run slot reload accounting: count and total stop/start/wait_ready.
+
+        Every entry of ``slot_restarts`` already carries its own seconds; the
+        totals make the price of one geometry decision readable from the run
+        summary alone (a reload is ~8-10 s of a stopped text model).
+        """
+        restarts = summary.metadata.get("slot_restarts") or []
+        if not restarts:
+            return
+        totals: dict[str, Any] = {"count": len(restarts)}
+        for key in ("stop_s", "start_s", "wait_ready_s"):
+            totals[key] = round(sum(float(entry.get(key) or 0.0) for entry in restarts), 3)
+        totals["total_s"] = round(totals["stop_s"] + totals["start_s"] + totals["wait_ready_s"], 3)
+        summary.metadata["slot_restart_cost"] = totals
+        self.line_sink(
+            f"[slots] restarts={totals['count']} total_s={totals['total_s']} "
+            f"stop_s={totals['stop_s']} start_s={totals['start_s']} "
+            f"wait_ready_s={totals['wait_ready_s']}"
+        )
 
     def _acquisition_stage(self, *, device: str | None = None) -> AcquisitionStage:
         orchestrator = self.orchestrator
@@ -1300,6 +1334,9 @@ class BatchedRunner:
             if not stop.is_set() and not summary.failed:
                 self._drain_gapfill_requests(summary, controller=controller)
         finally:
+            # Snapshot the interruption BEFORE tearing down: PrefetchBuffer.close
+            # sets the same event to end its worker, which is not a run interrupt.
+            interrupted = stop.is_set()
             restore_signal()
             if self._prefetch_buffer is not None:
                 self._prefetch_buffer.close()
@@ -1309,6 +1346,10 @@ class BatchedRunner:
                     summary.metadata["prefetch_evicted"] = self._prefetch_buffer.evicted
                 self._prefetch_buffer = None
             if self._slot_server is not None:
+                # ONE restore per run, after every conversion window: the
+                # geometry is kept between cycles because a change is a full
+                # 26B reload and the next window stops the server anyway.
+                self._restore_slots(summary, interrupted=interrupted)
                 self._slot_server.close()
                 self._slot_server = None
             if not self.keep_server:
@@ -1316,6 +1357,7 @@ class BatchedRunner:
                     controller.stop()
                 except Exception as exc:
                     summary.fail("server_control", f"final stop failed: {exc}")
+        self._record_slot_restart_cost(summary)
         summary.bump("cycles", cycle_index)
         summary.metadata["batch_pages"] = self.batch_pages
         # What the converters ACTUALLY used this run (T0 is CPU-only), next to
@@ -1923,17 +1965,14 @@ class BatchedRunner:
                     # parse again. The whole-corpus unplanned tally is counted once
                     # per run, never once per cycle.
                     count_unplanned = not self._corpus_counted
-                    try:
-                        extractor.run(
-                            summary=cycle,
-                            selected=snapshots,
-                            force=self.force,
-                            count_acquire=False,
-                            count_unplanned=count_unplanned,
-                            phases=self._slot_phases(extractable, cycle),
-                        )
-                    finally:
-                        self._restore_slots(cycle, stop=stop)
+                    extractor.run(
+                        summary=cycle,
+                        selected=snapshots,
+                        force=self.force,
+                        count_acquire=False,
+                        count_unplanned=count_unplanned,
+                        phases=self._slot_phases(extractable, cycle),
+                    )
                     if count_unplanned:
                         self._corpus_counted = True
         except InsufficientVramError as exc:

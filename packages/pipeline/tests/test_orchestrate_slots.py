@@ -7,6 +7,8 @@ Docling import is involved.
 
 from __future__ import annotations
 
+import os
+import threading
 from typing import Any
 
 import pytest
@@ -16,6 +18,7 @@ from test_w10_support import CountingT0
 from fmd.acquire.canonical import PageGeometry, TextBlock, build_canonical
 from fmd.acquire.types import ExtractedDoc, PageSpan
 from fmd.orchestrate.acquire import AcquisitionStage
+from fmd.orchestrate.batched import WorkItem
 from fmd.orchestrate.ledger import RunSummary, utcnow
 from fmd.orchestrate.slots import (
     SLOTS_ENV,
@@ -23,6 +26,7 @@ from fmd.orchestrate.slots import (
     SlotPolicy,
     SlotServer,
     plan_slot_phases,
+    served_slot_phases,
 )
 
 POLICY = SlotPolicy(total_context=65536, max_slots=2, min_slots=1)
@@ -338,3 +342,179 @@ def test_prompt_size_reads_the_cached_parse_text(tmp_path) -> None:
     # Reserve = output + prompt headroom, the same rule the pipeline applies
     # (config/models.yaml: bulk_extract max_tokens + chunking.prompt_headroom).
     assert harness.runner._reserve_tokens() == 4096 + 4096
+
+
+# ------------------------------------------------- geometry kept across cycles
+# A slot change is a FULL 26B server reload (stop -> start(-np) -> wait_ready,
+# ~8-10 s measured in drained13ab). The geometry is therefore kept across batch
+# cycles and changed only when a phase truly needs a different count; the
+# restore is the run's, never a cycle's.
+
+
+def _restarts(summary: RunSummary) -> list[tuple[int, int]]:
+    return [
+        (int(entry["from_slots"]), int(entry["to_slots"]))
+        for entry in summary.metadata.get("slot_restarts", [])
+    ]
+
+
+def test_served_slot_phases_never_makes_a_change_it_would_undo() -> None:
+    mixed = [SlotPhase(slots=2, items=("small",)), SlotPhase(slots=1, items=("large",))]
+    # At 1, the small document runs on the existing geometry: raising for it
+    # only to drop again for the large one is two reloads for one batch.
+    assert [(p.slots, p.items) for p in served_slot_phases(mixed, 1)] == [
+        (1, ("small",)),
+        (1, ("large",)),
+    ]
+    # A queue that can use 2 to the end does raise (once, and never undone).
+    assert [p.slots for p in served_slot_phases([SlotPhase(slots=2, items=("small",))], 1)] == [2]
+    # From 2 the large document forces one drop; the order never changes.
+    assert [(p.slots, p.items) for p in served_slot_phases(mixed, 2)] == [
+        (2, ("small",)),
+        (1, ("large",)),
+    ]
+    # Already at the served geometry: every phase is a no-op.
+    assert [p.slots for p in served_slot_phases([SlotPhase(slots=2), SlotPhase(slots=2)], 2)] == [
+        2,
+        2,
+    ]
+
+
+def test_mixed_phases_at_one_slot_do_not_reload_up(tmp_path) -> None:
+    """The core churn fix: a batch needing 1 must not raise the geometry a
+    later document of the same batch drops again - it runs on the existing 1."""
+    harness = BatchedHarness(tmp_path, _registry(), batch_pages=100)
+    _doc, small = harness.add_document("https://college.ac.in/small.pdf", "small", 1)
+    _doc, large = harness.add_document("https://college.ac.in/large.pdf", "large", 1)
+    controller = RecordingController()
+    harness.runner._slot_server = SlotServer(controller, POLICY, env={SLOTS_ENV: "2"})
+    assert harness.runner._slot_server.ensure(1) is not None
+    controller.events.clear()
+    sizes = {int(small.id): 2_000, int(large.id): 40_000}
+    harness.runner._prompt_size_of = lambda item: sizes[int(item.snapshot.id)]
+    items = [
+        WorkItem(
+            snapshot=small,
+            document=harness.documents.get(small.document_id),
+            url=None,
+            cache_hit=True,
+            known_pages=1,
+        ),
+        WorkItem(
+            snapshot=large,
+            document=harness.documents.get(large.document_id),
+            url=None,
+            cache_hit=True,
+            known_pages=1,
+        ),
+    ]
+    cycle = RunSummary(run_id="cycle", stage="extract_batched", started_at=utcnow())
+
+    phases = list(harness.runner._slot_phases(items, cycle))
+
+    assert [phase.slots for phase in phases] == [1, 1]
+    assert controller.events == []  # neither document needed a reload
+    assert "slot_restarts" not in cycle.metadata
+
+
+def test_consecutive_one_slot_cycles_reload_once(tmp_path) -> None:
+    """Two cycles both needing 1 slot: cycle 2 is a no-op, one restore at end."""
+    harness = BatchedHarness(tmp_path, _registry(), batch_pages=1)
+    _doc, first = harness.add_document("https://college.ac.in/a.pdf", "a", 1)
+    _doc, second = harness.add_document("https://college.ac.in/b.pdf", "b", 1)
+    _cache_long(harness, first, 80_000)
+    _cache_long(harness, second, 80_000)
+
+    summary = harness.runner.run(limit=5)
+
+    assert summary.failed is False
+    assert summary.counts["extracted"] == 2
+    assert summary.counts["cycles"] == 2
+    # cycle 1 drains 2 -> 1; cycle 2 needs the same geometry (no reload); the
+    # run-end restore is the only way back up.
+    assert _restarts(summary) == [(2, 1), (1, 2)]
+    cost = summary.metadata["slot_restart_cost"]
+    assert cost["count"] == 2
+    assert cost["total_s"] == round(cost["stop_s"] + cost["start_s"] + cost["wait_ready_s"], 3)
+
+
+def test_a_two_slot_cycle_after_a_drain_reloads_once(tmp_path) -> None:
+    harness = BatchedHarness(tmp_path, _registry(), batch_pages=1)
+    _doc, large = harness.add_document("https://college.ac.in/large.pdf", "large", 1)
+    _doc, small = harness.add_document("https://college.ac.in/small.pdf", "small", 1)
+    _cache_long(harness, large, 80_000)
+    _cache_long(harness, small, 2_000)
+
+    summary = harness.runner.run(limit=5)
+
+    assert summary.failed is False
+    # cycle 1: 2 -> 1 for the large document; cycle 2: one 1 -> 2 for the
+    # small phase (nothing later would undo it), no run-end reload.
+    assert _restarts(summary) == [(2, 1), (1, 2)]
+    assert [phase["slots"] for phase in summary.metadata["slot_phases"]] == [1, 2]
+
+
+def test_run_end_restores_a_kept_server(tmp_path) -> None:
+    harness = BatchedHarness(tmp_path, _registry(), batch_pages=100)
+    _doc, snapshot = harness.add_document("https://college.ac.in/a.pdf", "a", 1)
+    _cache_long(harness, snapshot, 80_000)
+    harness.runner.keep_server = True
+
+    summary = harness.runner.run(limit=5)
+
+    assert _restarts(summary) == [(2, 1), (1, 2)]
+    assert harness.controller.start_slots[-1] == 2  # the restore is the last start
+    assert harness.controller.stopped is False  # the kept server is left ready
+
+
+class LongParseT1:
+    """T1 whose stored parse is long: a *converted* document is then sized
+    exactly like a cached one, so its slot phase is a reduced one."""
+
+    def __init__(self, inner: Any, chars: int) -> None:
+        self.inner = inner
+        self.chars = chars
+
+    def __call__(self, data: bytes) -> Any:
+        self.inner(data)
+        return _long_parse(self.chars)
+
+
+def test_no_slot_restore_before_the_next_conversion_window(tmp_path) -> None:
+    """A restore between cycles would reload the 26B right before the next
+    window stops it: the geometry is kept, the window owns its own restart."""
+    harness = BatchedHarness(tmp_path, _registry(), batch_pages=1)
+    harness.add_document("https://college.ac.in/a.pdf", "a", 1)
+    harness.add_document("https://college.ac.in/b.pdf", "b", 1)
+    harness.runner.t1 = LongParseT1(harness.t1, 80_000)
+    harness.t1 = harness.runner.t1
+
+    summary = harness.runner.run(limit=5)
+
+    assert summary.failed is False
+    # cycle 1: the window's own restart (None) then the drain to 1; cycle 2:
+    # the window's restart (None) and no slot change; run end: one restore.
+    assert harness.controller.start_slots == [None, 1, None, 2]
+
+
+def test_interrupted_run_skips_the_run_end_restore(tmp_path, monkeypatch) -> None:
+    """Interrupted semantics are unchanged: a run that stops the server does not
+    reload it; the env is still restored by close()."""
+    monkeypatch.setenv(SLOTS_ENV, "2")
+    harness = BatchedHarness(tmp_path, _registry(), batch_pages=100)
+    _doc, snapshot = harness.add_document("https://college.ac.in/a.pdf", "a", 1)
+    _cache_long(harness, snapshot, 80_000)
+    stop = threading.Event()
+    original = harness.router.call
+
+    def trip(*args: Any, **kwargs: Any) -> Any:
+        stop.set()
+        return original(*args, **kwargs)
+
+    harness.router.call = trip  # type: ignore[method-assign]
+
+    summary = harness.runner.run(limit=5, stop_event=stop)
+
+    assert _restarts(summary) == [(2, 1)]  # no 1 -> 2 restore
+    assert os.environ[SLOTS_ENV] == "2"  # close() restored the exact value
+    assert harness.controller.stopped is True
