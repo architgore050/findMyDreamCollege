@@ -1858,15 +1858,18 @@ registry data and belongs in the run ledger with the numbers it produced.
 | key | value | meaning |
 |---|---|---|
 | `max_pages_per_domain` | `50` | navigation pages fetched per institution domain |
-| `max_documents_per_domain` | `10` | evidence PDFs kept per domain |
 | `targeting.max_domains_per_run` | `200` | inventory-discovered domains planned in one ingest |
 
-Raised 2026-12 from `20` / `3` / `50`: a review of the 50-domain run showed the
+No per-domain document cap: every linked document is enqueued and the
+frontier's URL priority decides what is fetched first (2026-12-18; the old cap
+of 10 truncated 8 of 24 domains in one run while the reserve duplicated the
+priority mechanism).
+
+Raised 2026-12 from `20` / `50`: a review of the 50-domain run showed the
 caps, not the sites, were the binding constraint (evidence sits past the first
-navigation ring; most domains publish more than three useful PDFs; 50 domains
-per run left most of the >1,300-university inventory untouched for months).
-The bounds are still hard per-domain limits and robots + per-domain rate limits
-are unchanged.
+navigation ring; 50 domains per run left most of the >1,300-university
+inventory untouched for months). The bounds are still hard per-domain limits
+and robots + per-domain rate limits are unchanged.
 
 The per-run attempt cap is the CLI argument, not config: `fmd crawl --limit 300`
 (attempts - discovery persists every ref an adapter offers, bounded by the

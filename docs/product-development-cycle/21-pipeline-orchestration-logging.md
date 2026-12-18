@@ -349,8 +349,8 @@ planning bookkeeping, **not** effective work):
 
 `--limit N` bounds **attempts**, not discovery (2026-12-15): every ref an
 adapter offers is enqueued into the frontier, bounded only by the adapter's own
-caps/cursors (institution `domains_per_cycle`/`pages_per_cycle`/per-domain
-caps, a payload's row count for an inventory API). Discovery used to be
+caps/cursors (institution `pages_per_cycle`/per-domain caps, a payload's row
+count for an inventory API). Discovery used to be
 truncated to the per-cycle budget, so a cycle could stop with thousands of
 already-discovered refs never persisted - they died with the process and the
 `--until-drained` probe saw an empty frontier. Terminal rows (`done`,

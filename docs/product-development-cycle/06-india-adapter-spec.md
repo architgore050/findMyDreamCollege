@@ -459,10 +459,11 @@ This is the highest-variance adapter and the main source of `outcomes` evidence.
 The measured 50-domain bulk-ramp crawl linked 47 documents as accreditation 27 /
 placement 10 / curriculum 9 / **seat_matrix 1 / fee_structure 0** — the
 per-domain document cap (`max_documents_per_domain: 3`) was spent on
-SSR/AQAR/NIRF mirrors because fee and seat vocabulary never scored. Three
-registry-driven mechanisms in `fmd/adapters/institution_site.py` fix the
-ordering and the budget; every value lives in `config/sources.yaml →
-institution_sites.params` and is overridable per deployment.
+SSR/AQAR/NIRF mirrors because fee and seat vocabulary never scored. The
+registry-driven mechanisms below fix the ordering; every value lives in
+`config/sources.yaml → institution_sites.params` and is overridable per
+deployment. The document cap itself was removed on 2026-12-18 (see §4.9.1a):
+the ordering is only needed because the frontier keeps everything.
 
 1. **Evidence-type boost table** (`evidence_types` + `evidence_type_weights`).
    Each entry matches at filename (link URL) and anchor level; weights are
@@ -482,23 +483,14 @@ institution_sites.params` and is overridable per deployment.
    Ph.D. Course` (RUHS, 2026-11-17) — an administrative order whose URL token
    "fee" is an institution-paid charge, never a student fee structure. Two
    layers veto it: per-type `negative` patterns in the evidence-type table (no
-   boost, no reserved slot, no family hint on that link), and
+   boost, no family hint on that link), and
    `FamilyRule.negative_{url,anchor,text}_tokens` in `fmd/plan/rules.py`
    (a match cancels the vote of the channel it appears in, recorded as
    `*_vetoed` in the planner signals). Pinned by tests in
    `tests/test_plan.py`, `tests/test_plan_phases.py` (the committed
    `fee_structure_cover.txt` — the real cover text — now abstains instead of
    planning `fee_structure`) and `tests/test_adapters_institution_site.py`.
-3. **PDF-first budget reserve** (`pdf_first_reserve_percent: 50`). A share of
-   `max_documents_per_domain` may only be filled by *evidence-typed* documents
-   (a non-vetoed evidence-type match). News, tender, gallery, staff-circular
-   and untitled documents can only fill the unreserved remainder, so
-   navigation-grade documents cannot consume a domain's evidence budget. With
-   3 slots at 50 %, non-evidence documents are capped at 1; unused reserved
-   capacity is never handed to non-evidence documents. (Navigation pages never
-   enter the document queue — the practical consumers the reserve gates are
-   the non-evidence *documents* a domain publishes.)
-4. **Family hints at anchor/filename level.** `seat_matrix` and
+3. **Family hints at anchor/filename level.** `seat_matrix` and
    `fee_structure` entries declare `family:` plus a `hint:` pattern subset (the
    strong phrases — "fee structure", "seat matrix", "sanctioned intake" — not
    the bare boost vocabulary). When a hint pattern matches and the veto does
@@ -507,7 +499,7 @@ institution_sites.params` and is overridable per deployment.
    hint. A registry-declared `extraction_family` always outranks it, and a
    heuristic Phase-B text can still outrank a *heuristic* family — the hint
    precedence is unchanged from the planner contract.
-5. **Classification note (W5, 2026-11-19 — family coverage).** The planner now
+4. **Classification note (W5, 2026-11-19 — family coverage).** The planner now
    classifies the rich documents this section targets (annual reports,
    prospectuses, NIRF/AQAR/SSR mirrors) from their own shapes; adapters need no
    change. Two planner-side mechanisms complement the adapter hints above:
@@ -527,6 +519,19 @@ institution_sites.params` and is overridable per deployment.
    schedules and the "Fee for recognition … Research Centre" order never
    classify. Details and the replan command: runbook §"Family coverage from
    document shapes".
+
+#### 4.9.1a Per-domain document cap removed (2026-12-18)
+
+`max_documents_per_domain` (10) and the reserve mechanisms built on it
+(`pdf_first_reserve_percent`, `programme_reserve_percent`,
+`evidence_min_slots`) are gone. The cap did not protect politeness (pages are
+bounded by `max_pages_per_domain`, robots and per-domain rate limits are
+untouched) and it duplicated the frontier's job: the frontier persists every
+ref and orders it by URL priority, so the global `--limit` is the fetch budget.
+In the drained13aa run, 8 of 24 domains stopped at exactly 10 documents while
+5 yielded none, and the cap was the binding constraint on good data. The
+evidence-type weights and family hints above still order what is fetched
+first; nothing is excluded at discovery.
 
 Acceptance fixtures: `tests/fixtures/adapters/institution_site_evidence_listing_snippet.html`
 (seat/fee PDFs outrank news and galleries; the administrative-order URL gets no

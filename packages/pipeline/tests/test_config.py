@@ -147,29 +147,6 @@ def test_invalid_family_url_scope_pattern_is_rejected(config_dir: Path) -> None:
     assert "sources.yaml" in message
 
 
-def test_institution_admission_batch_must_fit_the_page_budget(config_dir: Path) -> None:
-    """domains_per_cycle x max_pages_per_domain must fit pages_per_cycle.
-
-    An admitted domain can spend its whole per-domain cap, so a batch larger
-    than the shared page budget can serve gives every domain a fraction: none
-    finishes its walk and the institution queue starves.
-    """
-    path = config_dir / "sources.yaml"
-    payload = _read(path)
-    params = _discovery_source(payload, "institution_sites")["params"]
-    params["pages_per_cycle"] = 200
-    params["max_pages_per_domain"] = 50
-    params["domains_per_cycle"] = 20
-    _write(path, payload)
-    with pytest.raises(ConfigError) as excinfo:
-        load_registry(config_dir, env={})
-    message = str(excinfo.value)
-    assert "domains_per_cycle=20" in message
-    assert "pages_per_cycle=200" in message
-    assert "domains_per_cycle <= 4" in message
-    assert "institution_sites" in message
-
-
 def test_discovery_params_are_registry_data(registry) -> None:
     searxng = registry.sources.by_id("searxng")
     crawl = registry.sources.by_id("common_crawl_index")

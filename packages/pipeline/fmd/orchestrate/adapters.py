@@ -130,16 +130,18 @@ def call_fetch(
     progress_sink: Callable[[str], None] | None = None,
     resume: Mapping[str, Any] | None = None,
     checkpoint: Callable[[str, dict[str, Any]], None] | None = None,
+    domain_provider: Callable[[], Any] | None = None,
 ) -> AdapterStream:
     """Start ``adapter.fetch()``, supplying optional keywords only when declared.
 
     ``InstitutionSiteAdapter.fetch(domains=..., progress_sink=..., resume=...,
-    checkpoint=...)`` is the one adapter that needs a target list, can stream
-    live counters from inside a long crawl and can persist its per-seed walk
-    state; every other adapter reads its targets from the registry and ignores
-    those keywords. Mirrors the signature introspection used by
-    :func:`_construct` so an adapter that does not declare a keyword is never
-    handed it.
+    checkpoint=..., domain_provider=...)`` is the one adapter that needs a
+    target list, can stream live counters from inside a long crawl, can persist
+    its per-seed walk state and can pull the next queued domain while its page
+    budget still has room; every other adapter reads its targets from the
+    registry and ignores those keywords. Mirrors the signature introspection
+    used by :func:`_construct` so an adapter that does not declare a keyword is
+    never handed it.
 
     The return is never materialised: a long adapter crawl must be consumable
     page by page, and the crawler enqueues each ref as it arrives.
@@ -159,4 +161,6 @@ def call_fetch(
         kwargs["resume"] = resume or {}
     if "checkpoint" in parameters:
         kwargs["checkpoint"] = checkpoint
+    if "domain_provider" in parameters:
+        kwargs["domain_provider"] = domain_provider
     return AdapterStream(iterator=iter(fetch(**kwargs)), resumable=resumable)

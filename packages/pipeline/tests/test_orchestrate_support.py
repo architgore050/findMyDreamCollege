@@ -84,10 +84,20 @@ class FakeAdapter:
         self.error = error
         self.calls = 0
 
-    def fetch(self, *, domains: Iterable[str] | None = None) -> list[DocumentRef]:
+    def fetch(
+        self,
+        *,
+        domains: Iterable[str] | None = None,
+        domain_provider: Any = None,
+    ) -> list[DocumentRef]:
         self.calls += 1
         if self.error is not None:
             raise self.error
+        if domain_provider is not None:
+            # A discovery-only stand-in has no per-seed walk: it takes every
+            # domain the caller admits while its budget lasts.
+            while domain_provider() is not None:
+                pass
         return list(self.refs)
 
 

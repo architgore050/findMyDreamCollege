@@ -375,6 +375,7 @@ class Crawler:
         summary: RunSummary,
         dry_run: bool = False,
         domains: dict[str, list[str]] | None = None,
+        domain_provider: dict[str, Callable[[], Any]] | None = None,
         entity_hints: dict[str, int] | None = None,
     ) -> None:
         # Record the exact identity presented to every host this run. The UA is
@@ -417,12 +418,38 @@ class Crawler:
                     if dry_run or self.enumeration is None
                     else self._enumeration_checkpoint(source_id, completed)
                 )
+                # Demand-driven admission: the adapter asks for the next queued
+                # domain only while its shared page budget has room, so a domain
+                # that finishes early frees its share for the next one. The
+                # provider owns the queue query; this wrapper only attaches the
+                # saved cursor so a mid-cycle domain resumes instead of
+                # restarting.
+                admit = (domain_provider or {}).get(source_id)
+
+                def more_domains(
+                    admit: Callable[[], Any] = admit,
+                    source_id: str = source_id,
+                    discovered: list[str] = discovered,
+                ) -> tuple[str, dict[str, Any]] | None:
+                    if admit is None:
+                        return None
+                    row = admit()
+                    if row is None:
+                        return None
+                    seed = canonical_seed(str(row.seed_url))
+                    if seed not in discovered:
+                        # Admitted mid-stream: the attribution of a ref to its
+                        # domain must know it, exactly like the initial batch.
+                        discovered.append(seed)
+                    return seed, self._enumeration_resume(source_id, [seed]).get(seed, {})
+
                 stream = call_fetch(
                     adapter,
                     domains=targets,
                     progress_sink=self.progress_sink,
                     resume=resume,
                     checkpoint=checkpoint,
+                    domain_provider=(more_domains if admit is not None else None),
                 )
             except NetworkUnavailable as exc:
                 # The outage budget is spent: stop asking the remaining
