@@ -86,6 +86,9 @@ ABSTAIN_CODES = (
     # ever classify (hostel rules, code of conduct, gazette, ...). The shape
     # itself is recorded in ``signals['non_programme_shape']``.
     "not_programme_evidence",
+    # The text was read and named no family, and the bounded attempts at the
+    # same text digest and planner version are spent (orchestrate.retry).
+    "family_undetected_exhausted",
     "ambiguous_family",
     "institution_scope_document",
     "multi_programme_document",
