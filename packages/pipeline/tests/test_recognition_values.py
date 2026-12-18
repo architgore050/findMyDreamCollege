@@ -50,6 +50,26 @@ def test_naac_grade_wording_routes_to_the_grade_transform() -> None:
     assert parse_recognition_value("NAAC A++").value == "A++"
 
 
+def test_statutory_recognition_wordings_are_read() -> None:
+    # "Deemed to be university" is the s.3 UGC status (the same fact as
+    # Section-III); "Section 12 B" is the UGC central-assistance component.
+    deemed = parse_recognition_value("DEEMED TO BE UNIVERSITY U/S 3 OF UGC ACT, 1956")
+    assert deemed.kind == "recognised"
+    assert deemed.value == "recognised"
+    assert deemed.transform == "recognition_status"
+    assert deemed.components == {"section3"}
+
+    for wording, components in {
+        "Section 12 B": {"2f", "12b"},
+        "12 B": {"2f", "12b"},
+        "Deemed University": {"section3"},
+        "Deemed-to-be-University": {"section3"},
+    }.items():
+        parsed = parse_recognition_value(wording)
+        assert parsed.kind == "recognised", wording
+        assert parsed.components == components, wording
+
+
 def test_unreadable_wording_is_unknown_never_a_zero() -> None:
     hindi = "नैक ने जैन विश्वभारती संस्थान को 'ए' ग्रेड प्रदान किया है।"
     for wording in (
