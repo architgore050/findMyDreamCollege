@@ -54,12 +54,17 @@ RECOGNITION_PREDICATES = frozenset(
 RecognitionKind = Literal["recognised", "conditional", "unrecognised", "naac_grade", "unknown"]
 
 #: Component patterns tolerate the spellings the UGC payload and the
-#: accreditation documents actually print: ``2(f)``/``2f``, ``12B``/``12 (B)``,
-#: ``Section-III``/``Section III``.
+#: accreditation documents actually print: ``2(f)``/``2f``,
+#: ``12B``/``12 (B)``/``12 B``, ``Section-III``/``Section III`` and the
+#: statutory name of the s.3 status, ``deemed to be university``.
 _COMPONENT_PATTERNS: dict[str, re.Pattern[str]] = {
     "2f": re.compile(r"(?:(?<![\w.])2\s*\(\s*f\s*\)|(?<![\w.])2f(?![\w]))", re.IGNORECASE),
-    "12b": re.compile(r"(?:(?<![\w.])12\s*\(\s*b\s*\)|(?<![\w.])12b(?![\w]))", re.IGNORECASE),
-    "section3": re.compile(r"section\s*[-\u2013]?\s*(?:iii|3)\b", re.IGNORECASE),
+    "12b": re.compile(r"(?:(?<![\w.])12\s*(?:\(\s*b\s*\)|b)(?![\w]))", re.IGNORECASE),
+    "section3": re.compile(
+        r"section\s*[-\u2013]?\s*(?:iii|3)\b"
+        r"|deemed[\s-]+(?:to[\s-]+be[\s-]+)?universit(?:y|ies)",
+        re.IGNORECASE,
+    ),
 }
 
 #: One grade token: a quality letter plus up to two ``+`` marks. The token is

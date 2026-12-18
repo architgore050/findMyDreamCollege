@@ -167,6 +167,53 @@ def test_unreadable_institution_recognition_stays_unknown_and_reviewed() -> None
     assert "accreditation.institution_recognition_status" not in drafts[0].field_sources
 
 
+def test_unreadable_newer_recognition_does_not_shadow_a_readable_older_one() -> None:
+    """Recognition wording accumulates: the newest readable claim proves the field.
+
+    Claims 4 and 5 are newer than the 2(f) claim 3 but unreadable; a
+    latest-wins choice would turn a recognised institution into UNKNOWN and
+    block its programmes from scoring.
+    """
+    claims = [
+        claim(1, 7, "curriculum.programme_name", "B.Sc. MLT"),
+        claim(2, 7, "accreditation.institution_recognition_status", "Section-III & 12B"),
+        claim(3, 7, "accreditation.institution_recognition_status", "2(f)"),
+        claim(4, 7, "accreditation.institution_recognition_status", "NAAC accredited"),
+        claim(
+            5,
+            7,
+            "accreditation.institution_recognition_status",
+            "Established under the State Universities Act",
+        ),
+    ]
+    drafts, _ = programme_drafts(claims, mapping())
+    draft = drafts[0]
+
+    assert draft.recognition_status == "recognised"
+    assert draft.field_sources["accreditation.institution_recognition_status"] == "3"
+    assert "recognition_value_ambiguous" not in draft.review_reasons
+    assert draft.needs_review is False
+
+
+def test_all_unreadable_recognition_claims_stay_unknown_and_reviewed() -> None:
+    claims = [
+        claim(1, 7, "curriculum.programme_name", "B.Sc. MLT"),
+        claim(
+            2,
+            7,
+            "accreditation.institution_recognition_status",
+            "Established under the State Universities Act",
+        ),
+        claim(3, 7, "accreditation.institution_recognition_status", "NAAC accredited"),
+    ]
+    drafts, _ = programme_drafts(claims, mapping())
+    draft = drafts[0]
+
+    assert draft.recognition_status == "unknown"
+    assert "recognition_value_ambiguous" in draft.review_reasons
+    assert "accreditation.institution_recognition_status" not in draft.field_sources
+
+
 def test_missing_attributes_stay_null_and_are_not_invented() -> None:
     """A programme may be only a name and an institution; nothing is backfilled."""
     drafts, _ = programme_drafts(

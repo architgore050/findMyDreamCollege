@@ -618,6 +618,37 @@ def _normalise_recognition(claim: Any, mapping: ProgrammeMapping) -> str:
     return "unknown"
 
 
+def _best_recognition_claim(
+    claims: Sequence[Any], predicates: Iterable[str], mapping: ProgrammeMapping
+) -> Any | None:
+    """The best recognition claim that yields a KNOWN status, newest first.
+
+    Recognition wording accumulates: a newer regulator sentence can be
+    unreadable ("Established under the State Universities Act") while an older
+    ``2(f)``/``Section-III`` claim still proves recognition. Taking only the
+    latest claim lets the unreadable one shadow the readable one and turns a
+    recognised institution into UNKNOWN. Walk the same preference order as
+    ``_latest`` (highest confidence, then highest claim id) and take the first
+    claim that normalises to a known status; when none is readable, the best
+    claim is kept so UNKNOWN is recorded with its reason, never dropped.
+    """
+    fallback: Any | None = None
+    for predicate in predicates:
+        matches = sorted(
+            (claim for claim in claims if _get(claim, "predicate") == predicate),
+            key=_sort_key,
+            reverse=True,
+        )
+        if not matches:
+            continue
+        if fallback is None:
+            fallback = matches[0]
+        for claim in matches:
+            if _normalise_recognition(claim, mapping) != "unknown":
+                return claim
+    return fallback
+
+
 def field_for_predicate_map(mapping: ProgrammeMapping) -> dict[str, str]:
     """Published attribute field -> the predicate kinds that may prove it.
 
@@ -826,10 +857,20 @@ def _draft_for_name(
     # Programme-scoped recognition is the most specific evidence. Institution
     # recognition is institution-wide, so it is read from the entity-level
     # claims (an institution fact carries no programme qualifier) and
-    # inherited by every programme.
-    recognition_claim = best(mapping.recognition_predicates)
+    # inherited by every programme. Within one pool the newest claim that is
+    # actually readable wins: one unreadable wording never shadows a proven
+    # recognition.
+    recognition_claim = _best_recognition_claim(
+        qualified_claims, mapping.recognition_predicates, mapping
+    )
     if recognition_claim is None:
-        recognition_claim = _latest(entity_level_claims, mapping.institution_recognition_predicates)
+        recognition_claim = _best_recognition_claim(
+            entity_level_claims, mapping.recognition_predicates, mapping
+        )
+    if recognition_claim is None:
+        recognition_claim = _best_recognition_claim(
+            entity_level_claims, mapping.institution_recognition_predicates, mapping
+        )
     recognition = "unknown"
     if recognition_claim is not None:
         recognition = _normalise_recognition(recognition_claim, mapping)

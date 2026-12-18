@@ -907,3 +907,26 @@ Residual risk: the wait is bounded by `retry_wait_s`, not by the run's own
 timeout; a retry due inside the horizon delays the drain by at most the
 horizon. A target whose retry row is exhausted still leaves its request pending
 until a human or `--force` settles it (unchanged).
+
+## 33. Recognition shadowing: an unreadable newest claim hid a proven UGC status (2026-12-18)
+
+Deep analysis of drained13aa: entity 714 (Meenakshi) held claim 724
+"Section-III & 12B" (parses to recognised), claim 1773 "recognised", and the
+newest claim 1790 "DEEMED TO BE UNIVERSITY U/S 3 OF UGC ACT, 1956". Selection
+was latest-wins and only the chosen claim was normalised, so claim 1790 - whose
+wording the parser did not know - shadowed both readable claims:
+programmes 194/195 materialised `recognition_status = unknown` with
+`recognition_value_ambiguous` and were blocked from scoring. Overall 1,263 of
+1,298 recognition claims were parseable (1,100 UGC 2(f), 96 Section-III,
+67 12B, 5 NAAC); 29 were not.
+
+| ID | Cause | Fix | Where |
+|---|---|---|---|
+| D43.1 | One unreadable newer wording shadowed every older readable recognition claim | Recognition walks claims in the existing preference order (confidence, then id) and takes the first that normalises to a KNOWN status; the proving claim id stays in `field_sources`. When none is readable the best claim is kept so UNKNOWN is still recorded with its reason | `fmd/ingest/programmes.py:_best_recognition_claim`, `_draft_for_name` |
+| D43.2 | `parse_recognition_value` did not know the statutory names "deemed to be university" (s.3 UGC Act) or "Section 12 B" | The component patterns read "deemed (to be) university" as section3 and "12 B"/"12(B)"/"12B" as 12b. Unknown wording is still UNKNOWN, never guessed | `fmd/recognition.py:_COMPONENT_PATTERNS` |
+
+Residual risk: the claim walk only covers programme materialisation; the score
+insight still reads `index.latest(...)` and may quote the unreadable claim while
+the programme row carries the resolved status. A wording outside the component
+vocabulary ("institution of national importance", a bare "Accredited") stays
+UNKNOWN with its review reason.
