@@ -1514,6 +1514,21 @@ lifecycle is now a reusable phase manager, and the phases are **automatic**:
   failed the text-model restart at `14.98/15.00 GiB` (drained13g,
   `vram_oom at stage 'extract'`). A CUDA window without the child mechanism now
   fails hard instead of converting in-process (invariants 11/12).
+  **Window-ordering proof (2026-12-18, drained13w):** every conversion child
+  (Phase-B and each cycle) is entered through
+  `ResourcePhaseManager.conversion_child`: immediately before the child, the
+  text model server's live pid must be gone and `nvidia-smi` must report the
+  converter floor free, or the child is **never started** and the failure names
+  the measured free VRAM plus the holder (pid/process/bytes). The window records
+  a timeline (`server_stopped`, `vram_verified`, `child_start`, `child_end`,
+  `server_restart`, `server_ready`) that lands in the run summary, so an overlap
+  is provable instead of inferred from log interleaving.
+  `SlotServer.ensure/restore` refuse to reconfigure slots inside an active CUDA
+  window (a slot change is a full text-model restart), and focused gap-fill
+  re-reads are cache-only: a missing parse is deferred to acquire, never
+  converted beside the resident text model (the run measured
+  `cuda_unavailable_vram` at 1.04 GiB free for 4 requests, the 26B holding
+  ~14.8 GiB).
   **Window guard + strict probe (2026-12-15, host-crash follow-up):** the
   body of every CUDA window is marked as the only place in-process CUDA may
   run (`cuda_window`), and the real context builders (Docling T1, RapidOCR

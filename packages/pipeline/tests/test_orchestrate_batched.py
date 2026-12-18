@@ -237,6 +237,40 @@ class HarnessChildRunner:
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
 
+class WindowSpyChildRunner(HarnessChildRunner):
+    """Spy: records the server state the child was started in, per child kind.
+
+    A CUDA conversion child may only run inside the stop → child → restart
+    ordering the parent owns: when it starts the text model must be stopped,
+    and no start/wait_ready (a restart, a slot change) may happen before it
+    exits.
+    """
+
+    def __init__(self, harness: BatchedHarness) -> None:
+        super().__init__(harness)
+        #: (kind, server stopped at child start, server events during the child)
+        self.records: list[tuple[str, bool, list[str]]] = []
+
+    def __call__(self, argv: list[str], **kwargs: Any) -> Any:
+        kind = "phase_b" if "--phase-b" in argv else "cycle"
+        stopped_at_start = self.harness.controller.stopped
+        before = len(self.harness.events)
+        try:
+            return super().__call__(argv, **kwargs)
+        finally:
+            during = [
+                event
+                for event in self.harness.events[before:]
+                if event in ("start", "wait_ready", "stop")
+            ]
+            self.records.append((kind, stopped_at_start, during))
+
+    def record_for(self, kind: str) -> tuple[str, bool, list[str]]:
+        matches = [record for record in self.records if record[0] == kind]
+        assert matches, f"no {kind} child ran"
+        return matches[0]
+
+
 class BatchedHarness:
     """Full orchestrator + runner with recorded events and per-doc pages."""
 
@@ -291,6 +325,9 @@ class BatchedHarness:
             # by HarnessChildRunner with the same fake tiers and caches).
             child_base_argv=[sys.executable, "-m", "fmd.cli", "acquire", "--no-phased"],
             child_runner=self.child_runner,
+            # Hermetic residency check: the harness's FakeController is the
+            # only server, so the real pid file on the host must never leak in.
+            server_pid_probe=lambda: None,
         )
 
     def add_document(self, url: str, marker: str, pages: int, *, store_bytes: bytes | None = None):
@@ -532,6 +569,71 @@ def test_phase_b_ocrs_a_textless_deferral_inside_a_window(tmp_path) -> None:
     assert f"convert:{marker}" in harness.events
     assert summary.metadata["phase_b_gpu_window"]["device"] == "cuda"
     assert summary.counts["plan.phase_b.pages_extractable"] == 3
+
+
+def test_phase_b_child_never_overlaps_a_server_or_slot_event(tmp_path) -> None:
+    """Spy proof of the residency contract for the Phase-B conversion child.
+
+    The child must start with the text model already stopped, no restart/slot
+    change may happen before it exits, and the window timeline must show the
+    child between the verified-free stop and the restart.
+    """
+    from test_w10_support import FETCHED_AT
+
+    from fmd.db.repositories import DocumentUpsert, SnapshotCreate
+    from fmd.er import EntityCandidate, ERConfig
+    from fmd.plan import DocumentPlanner
+
+    registry = _registry()
+    harness = BatchedHarness(tmp_path, registry, batch_pages=100)
+    harness.orchestrator.planner = DocumentPlanner(
+        candidates_provider=lambda: [
+            EntityCandidate(entity_id=7, canonical_name="Institute of Medical Laboratory Sciences")
+        ],
+        er_config=ERConfig.from_mapping(
+            {"blocking": {"backend": "deterministic"}, "similarity": {"use_embeddings": False}}
+        ),
+        plan_config=registry.plan,
+    )
+    marker = "scan"
+    harness.t1_pages[marker] = 3
+    digest = harness.store.put(_pdf(marker))
+    document = harness.documents.upsert(
+        DocumentUpsert(
+            url="https://college.ac.in/files/seat-matrix-scan.pdf",
+            domain="college.ac.in",
+            role="evidence",
+            plan_state="planned",
+            plan_reason="defer_for_text",
+        )
+    )
+    harness.snapshots.create(
+        SnapshotCreate(
+            document_id=document.id,
+            sha256=digest,
+            bytes_path=f"objects/{digest[:2]}/{digest}",
+            content_type="application/pdf",
+            fetched_at=FETCHED_AT,
+        )
+    )
+    spy = WindowSpyChildRunner(harness)
+    harness.runner.child_runner = spy
+
+    summary = harness.runner.run(limit=5)
+
+    _kind, stopped_at_start, during = spy.record_for("phase_b")
+    assert stopped_at_start is True  # never started beside the resident 26B
+    assert during == []  # no restart / slot change while the child ran
+    window = summary.metadata["phase_b_gpu_window"]
+    names = [entry["event"] for entry in window["timeline"]]
+    assert names.index("server_stopped") < names.index("vram_verified")
+    assert names.index("vram_verified") < names.index("child_start")
+    assert names.index("child_start") < names.index("child_end")
+    assert names.index("child_end") < names.index("server_restart")
+    assert names.index("server_restart") < names.index("server_ready")
+    assert window["vram_at_child_start_gib"] is not None
+    assert window["vram_at_child_start_gib"] >= 1.5  # the card was actually free
+    assert window["child_seconds"] is not None
 
 
 def test_140_page_document_converts_in_full_and_extracts_in_same_cycle(tmp_path) -> None:

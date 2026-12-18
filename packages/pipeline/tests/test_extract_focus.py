@@ -468,3 +468,37 @@ def test_partial_resume_is_refused_when_the_budget_is_spent(tmp_path, registry) 
     assert entry["reason"].startswith("extract_retry_exhausted")
     document = harness.documents.get(harness.snapshots.get(snapshot_id).document_id)
     assert document.plan_state == "needs_review"
+
+
+def test_gapfill_focused_read_never_converts_beside_the_resident_server(
+    tmp_path, registry, monkeypatch
+) -> None:
+    """drained13w: focused re-reads are cache-only, never a CUDA conversion.
+
+    The gap-fill consume runs inside the same extractor that serves the
+    resident text model. A converting focused read put Docling/OCR beside the
+    26B on the one GPU (measured: cuda_unavailable_vram at 1.04 GiB free for 4
+    requests), so the focused pipeline is built with allow_convert=False: a
+    missing parse is recorded and deferred to acquire, never converted here.
+    """
+    harness = Harness(tmp_path, registry)
+    snapshot_id = _seed(harness)
+    stub = _StubPipeline(_result())
+    queue = _RequestsQueue([_request(snapshot_id)])
+    extractor = _extractor(harness, stub, queue)
+    built: list[bool | None] = []
+    real = extractor._pipeline
+
+    def spy(*, force: bool, allow_convert: bool | None = None):
+        built.append(allow_convert)
+        return real(force=force, allow_convert=allow_convert)
+
+    monkeypatch.setattr(extractor, "_pipeline", spy)
+    summary = RunSummary(run_id="gapfill-no-convert", stage="extract", started_at=utcnow())
+
+    extractor.run(summary=summary, limit=1)
+
+    # The run's own pipeline keeps the run setting; the focused gap-fill
+    # pipeline is explicitly cache-only.
+    assert built == [None, False]
+    assert queue.consumed == [(9, 5)]

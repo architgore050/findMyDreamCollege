@@ -519,6 +519,23 @@ class PhaseWindow:
     restart_delay_s: float = 0.0
     restart_reason: str | None = None
     notes: list[str] = field(default_factory=list)
+    #: Ordered proof of what this window did, in seconds since it opened:
+    #: ``server_stopped`` -> ``vram_verified`` -> ``child_start`` ->
+    #: ``child_end`` -> ``server_restart`` -> ``server_ready``. A restart or
+    #: slot change between ``child_start`` and ``child_end`` would appear here,
+    #: so an overlap is provable from the run summary instead of inferred.
+    timeline: list[dict[str, Any]] = field(default_factory=list)
+    #: Free VRAM (GiB) measured immediately before the conversion child started
+    #: (the proof the child did not start on a card the server still held), and
+    #: how long the child owned the card.
+    vram_at_child_start_gib: float | None = None
+    child_seconds: float | None = None
+    #: Monotonic origin for :attr:`timeline`; never emitted.
+    opened_at: float = field(default_factory=time.monotonic)
+
+    def record(self, event: str, *, seconds: float, **detail: Any) -> None:
+        """Append one timeline entry (seconds since the window opened)."""
+        self.timeline.append({"event": event, "t_s": round(seconds, 3), **detail})
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -544,6 +561,9 @@ class PhaseWindow:
             "restart_wait_s": self.restart_wait_s,
             "restart_delay_s": self.restart_delay_s,
             "restart_reason": self.restart_reason,
+            "timeline": list(self.timeline),
+            "vram_at_child_start_gib": _rounded(self.vram_at_child_start_gib),
+            "child_seconds": None if self.child_seconds is None else round(self.child_seconds, 3),
         }
 
 
@@ -641,6 +661,7 @@ class ResourcePhaseManager:
         vram_residual_tolerance_gib: float | None = None,
         gpu_processes_probe: Any | None = None,
         sleep_fn: Any | None = None,
+        server_pid_probe: Any | None = None,
     ) -> None:
         self.controller = resolve_controller(
             controller=controller, server_script=server_script, registry=registry
@@ -698,6 +719,10 @@ class ResourcePhaseManager:
         )
         # Diagnostic seam: "who holds the GPU memory" (nvidia-smi in production).
         self._gpu_processes_probe = gpu_processes_probe or query_gpu_processes
+        # Residency seam: the live pid of the managed text model server. The
+        # default reads the same pid file the controller stops; tests inject a
+        # fake so they never depend on the host's server state.
+        self._server_pid_probe = server_pid_probe or text_model_server_pid
         self._sleep = sleep_fn or time.sleep
         self.on_restarted = on_restarted
 
@@ -706,6 +731,11 @@ class ResourcePhaseManager:
     def _configured_batch(registry: Any) -> Any | None:
         """The batch config block, when a registry is available."""
         return getattr(getattr(registry, "acquire", None), "batch", None)
+
+    @staticmethod
+    def _mark(window: PhaseWindow, event: str, **detail: Any) -> None:
+        """Append one entry to the window's timeline (seconds since it opened)."""
+        window.record(event, seconds=time.monotonic() - window.opened_at, **detail)
 
     @staticmethod
     def _policy_number(
@@ -1065,6 +1095,71 @@ class ResourcePhaseManager:
                 self._exit_window(window, restore, stop_event, body_error, rec)
 
     @contextlib.contextmanager
+    def conversion_child(self, window: PhaseWindow, *, context: str) -> Iterator[None]:
+        """Run a CUDA conversion child only while this window provably owns the card.
+
+        The window already stopped the text model and verified the card before
+        yielding, but the child is the point of no return: it builds a real CUDA
+        context and cannot share the one GPU with a resident 26B. So the two
+        residency facts are re-checked immediately before it starts:
+
+        * the managed text model server has no live process (its pid file is
+          gone - the same process fact the controller stops, not a flag);
+        * ``nvidia-smi`` reports at least the converter floor free.
+
+        When either fails the child is **never started**: the error names the
+        measured free VRAM and the holder (pid/process/bytes) so the operator
+        can free the card, and the window's own finally still restarts the
+        server. ``child_start``/``child_end`` (with the free VRAM at start and
+        the child's duration) land on the window timeline, so an overlap with a
+        restart or a slot change is provable from the run summary.
+        """
+        if not cuda_window_active():
+            raise ServerControlError(
+                f"{context}: the conversion child is CUDA work and runs only "
+                "inside a phase window (the text model server stopped and the "
+                "card verified free)"
+            )
+        pid = self._server_pid_probe()
+        if pid is not None:
+            raise ServerControlError(
+                f"{context}: refusing to start the conversion child while the "
+                f"text model server (pid {pid}) is resident; the server must "
+                "stay stopped for the whole CUDA window (invariant 11)"
+            )
+        free = self._free_vram_gib()
+        if free is None:
+            raise ServerControlError(
+                f"{context}: refusing to start the conversion child: free VRAM "
+                "could not be measured (nvidia-smi returned no reading); a card "
+                "we cannot measure is not a card we can budget (invariant 11)"
+            )
+        if free < self.min_free_vram_gib:
+            processes, error = self._gpu_holders()
+            holder, _ours = self._describe_holders(processes, error)
+            residual_detail = ""
+            if window.vram_baseline_gib is not None:
+                residual = max(0.0, window.vram_baseline_gib - free)
+                if residual > self.vram_residual_tolerance_gib:
+                    residual_detail = (
+                        f"; residual {residual:.2f} GiB above the "
+                        f"{window.vram_baseline_gib:.2f} GiB pre-window baseline"
+                    )
+            raise ServerControlError(
+                f"{context}: refusing to start the conversion child: "
+                f"{free:.2f} GiB free < converter floor "
+                f"{self.min_free_vram_gib:.2f} GiB, held by {holder}{residual_detail}"
+            )
+        window.vram_at_child_start_gib = free
+        self._mark(window, "child_start", vram_free_gib=_rounded(free), context=context)
+        started = time.perf_counter()
+        try:
+            yield
+        finally:
+            window.child_seconds = time.perf_counter() - started
+            self._mark(window, "child_end", child_seconds=round(window.child_seconds, 3))
+
+    @contextlib.contextmanager
     def serve_phase(self, *, stage: str = "gapfill") -> Iterator[PhaseWindow]:
         """Ensure the text model server is up for an LLM phase, then stop it.
 
@@ -1161,6 +1256,7 @@ class ResourcePhaseManager:
         window.stop_s = time.perf_counter() - started
         window.stopped_server = True
         window.control = SCRIPTED
+        self._mark(window, "server_stopped", stop_s=round(window.stop_s, 3))
         # The stop was the whole point: wait (bounded) for the released VRAM,
         # then probe. With a resident 26B the card always looks starved before
         # the stop; after it, the driver may still be draining the process, so
@@ -1209,6 +1305,12 @@ class ResourcePhaseManager:
         # VRAM after the stop, before this window does any CUDA work. Whatever
         # the body takes must be handed back by the time it ends.
         window.vram_baseline_gib = free
+        self._mark(
+            window,
+            "vram_verified",
+            vram_free_gib=_rounded(free),
+            required_gib=self.min_free_vram_gib,
+        )
         rec.update(window.as_dict())
         return window
 
@@ -1308,6 +1410,13 @@ class ResourcePhaseManager:
                         f"CUDA window: {residual}"
                     )
                 started = time.perf_counter()
+                free_before_start = self._free_vram_gib()
+                self._mark(
+                    window,
+                    "server_restart",
+                    attempt=attempt,
+                    vram_free_gib=_rounded(free_before_start),
+                )
                 controller.start()
                 window.start_s = time.perf_counter() - started
                 if self.on_restarted is not None:
@@ -1317,6 +1426,12 @@ class ResourcePhaseManager:
                 window.wait_ready_s = time.perf_counter() - started
                 window.ready = True
                 window.restart_attempts = attempt
+                self._mark(
+                    window,
+                    "server_ready",
+                    attempt=attempt,
+                    wait_ready_s=round(window.wait_ready_s, 3),
+                )
                 self._emit_restart_metric(window, stage=stage, ok=True)
                 return
             except Exception as exc:
@@ -1325,6 +1440,12 @@ class ResourcePhaseManager:
                 window.error = str(exc)
                 window.restart_attempts = attempt
                 window.restart_reason = f"attempt {attempt}/{attempts}: {type(exc).__name__}: {exc}"
+                self._mark(
+                    window,
+                    "restart_failed",
+                    attempt=attempt,
+                    reason=f"{type(exc).__name__}: {exc}"[:300],
+                )
                 # Leave the box safe: a half-started server must not survive a
                 # failed attempt (or the final, propagated failure).
                 try:

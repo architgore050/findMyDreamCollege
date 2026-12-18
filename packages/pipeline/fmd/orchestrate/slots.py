@@ -216,6 +216,19 @@ class SlotServer:
             )
         if count == self.current_slots:
             return None
+        # A slot change is stop -> start(slots) -> wait_ready: a full server
+        # restart. Inside an open CUDA window the text model must stay stopped
+        # (the window owns the card for a conversion child), so reconfiguring
+        # here would put the 26B back beside a live CUDA context - the exact
+        # overlap drained13w hit. Refuse by name; the change can run after.
+        from fmd.orchestrate.gpu_phases import ServerControlError, cuda_window_active
+
+        if cuda_window_active():
+            raise ServerControlError(
+                f"slot reconfiguration {self.current_slots}->{count} refused inside "
+                "an active CUDA window: the text model server must stay stopped "
+                "for the whole window (restart slots only after the CUDA work)"
+            )
         previous_env = self.env.get(SLOTS_ENV)
         record: dict[str, Any] = {"from_slots": self.current_slots, "to_slots": count}
         started = self._clock()

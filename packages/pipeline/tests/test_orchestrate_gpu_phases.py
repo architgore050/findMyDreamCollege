@@ -20,6 +20,7 @@ from test_orchestrate_batched import BatchedHarness, _registry
 from fmd.obs.metrics import metrics_scope
 from fmd.orchestrate.gpu_phases import (
     SCRIPTED,
+    PhaseWindow,
     ResourcePhaseManager,
     ScriptServerController,
     ServerControlError,
@@ -765,6 +766,130 @@ def test_short_restart_names_holders_even_without_a_baseline_delta() -> None:
     assert "14.16/15.00" in message
     assert "GPU memory holders" in message
     assert f"pid {os.getpid()}" in message and "this process" in message
+
+
+def test_conversion_child_runs_only_while_the_window_owns_the_card() -> None:
+    """The child starts after the stop and no restart precedes its exit.
+
+    The window timeline is the proof: ``server_stopped`` and ``vram_verified``
+    precede ``child_start``; ``child_end`` precedes ``server_restart``; and the
+    child's own view of the controller holds no start/wait_ready at all.
+    """
+    events: list[str] = []
+    manager = ResourcePhaseManager(
+        controller=FakeController(events=events),
+        device="cuda",
+        gpu_memory_probe=_memory_probe(16000.0),
+        server_pid_probe=lambda: None,
+    )
+    seen: list[list[str]] = []
+    with manager.acquire_phase(device="cuda", stage="phase_b") as window:
+        assert events == ["stop"]
+        with manager.conversion_child(window, context="phase_b"):
+            seen.append(list(events))  # child's view: stopped, nothing restarted yet
+        assert events == ["stop"]  # still nothing restarted before the child ended
+    assert seen == [["stop"]]
+    assert events == ["stop", "start", "wait_ready"]
+    assert [entry["event"] for entry in window.timeline] == [
+        "server_stopped",
+        "vram_verified",
+        "child_start",
+        "child_end",
+        "server_restart",
+        "server_ready",
+    ]
+    assert window.vram_at_child_start_gib == pytest.approx(16000.0 / 1024.0)
+    assert window.child_seconds is not None and window.child_seconds >= 0.0
+    # The proof travels with the run summary record, not only the live window.
+    payload = window.as_dict()
+    assert payload["timeline"][2]["event"] == "child_start"
+    assert payload["timeline"][2]["vram_free_gib"] == pytest.approx(15.625, abs=0.001)
+    assert payload["child_seconds"] is not None
+
+
+def test_conversion_child_refuses_a_card_held_by_a_named_process() -> None:
+    """drained13w: a card still held fails the window by name, never starts the child."""
+    manager = ResourcePhaseManager(
+        controller=FakeController(events=[]),
+        device="cuda",
+        # Window opens at 15.62 GiB, then the card is nearly full at child time.
+        gpu_memory_probe=_sequence_probe([16000.0, 1040.0]),
+        gpu_processes_probe=lambda: [
+            {"pid": 4321, "process_name": "llama-server", "used_mib": 14000}
+        ],
+        server_pid_probe=lambda: None,
+        restart_attempts=1,
+        restart_grace_s=0.0,
+        restart_retry_delay_s=0.0,
+        sleep_fn=lambda _: None,
+    )
+    ran = False
+    with (
+        pytest.raises(ServerControlError) as raised,
+        manager.acquire_phase(device="cuda") as window,
+        manager.conversion_child(window, context="phase_b"),
+    ):
+        ran = True
+    assert ran is False
+    message = str(raised.value)
+    assert "refusing to start the conversion child" in message
+    assert "pid 4321" in message
+    assert "llama-server" in message and "14000 MiB" in message
+    assert "residual" in message and "pre-window baseline" in message
+    assert [entry["event"] for entry in window.timeline] == [
+        "server_stopped",
+        "vram_verified",
+    ]
+
+
+def test_conversion_child_refuses_a_resident_text_server() -> None:
+    """The server must be gone for the whole window: a live pid is named."""
+    manager = ResourcePhaseManager(
+        controller=FakeController(events=[]),
+        device="cuda",
+        gpu_memory_probe=_memory_probe(16000.0),
+        server_pid_probe=lambda: 4321,
+    )
+    ran = False
+    with (
+        pytest.raises(ServerControlError, match="pid 4321"),
+        manager.acquire_phase(device="cuda") as window,
+        manager.conversion_child(window, context="phase_b"),
+    ):
+        ran = True
+    assert ran is False
+
+
+def test_conversion_child_refuses_unmeasurable_vram() -> None:
+    """No nvidia-smi reading: no proof the card is free, so no child."""
+    manager = ResourcePhaseManager(
+        controller=FakeController(events=[]),
+        device="cuda",
+        gpu_memory_probe=_sequence_probe([16000.0, None]),
+        server_pid_probe=lambda: None,
+    )
+    with (
+        pytest.raises(ServerControlError, match="could not be measured"),
+        manager.acquire_phase(device="cuda") as window,
+        manager.conversion_child(window, context="phase_b"),
+    ):
+        pass
+
+
+def test_conversion_child_requires_an_active_window() -> None:
+    """CUDA work outside a window is refused before any probe or child."""
+    manager = ResourcePhaseManager(
+        controller=FakeController(events=[]),
+        device="cuda",
+        gpu_memory_probe=_memory_probe(16000.0),
+        server_pid_probe=lambda: None,
+    )
+    window = PhaseWindow(requested="cuda", device="cuda")
+    with (
+        pytest.raises(ServerControlError, match="only inside a phase window"),
+        manager.conversion_child(window, context="phase_b"),
+    ):
+        pass
 
 
 def test_exhausted_restart_attempts_raise_and_leave_server_stopped(tmp_path) -> None:

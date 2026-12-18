@@ -221,7 +221,7 @@ class Extractor:
         self._verifier_exhausted = False
         self._verifier_error: str | None = None
 
-    def _pipeline(self, *, force: bool) -> ExtractPipeline:
+    def _pipeline(self, *, force: bool, allow_convert: bool | None = None) -> ExtractPipeline:
         cls = ForcedExtractPipeline if force else ExtractPipeline
         if self.pipeline_factory is not None:
             return self.pipeline_factory(cls)
@@ -240,7 +240,7 @@ class Extractor:
             t0_parse_cache=self.t0_parse_cache,
             t0=self.t0,
             t1=self.t1,
-            allow_convert=self.allow_convert,
+            allow_convert=self.allow_convert if allow_convert is None else allow_convert,
             window_concurrency=self.window_concurrency,
             predicates=self.predicates,
             admission=self.admission,
@@ -370,6 +370,15 @@ class Extractor:
         is drained whole (live run #4 left requests pending because the limit was
         applied here too).
 
+        Cache-only by contract: the origin document was extracted before, so its
+        parse is stored; a missing parse is deferred to acquire, never converted
+        here. Conversion is CUDA work and the text model is resident whenever
+        this runs (it is the same extractor), so a converting focused read would
+        put Docling/OCR beside the 26B on the one GPU - measured in drained13w as
+        ``cuda_unavailable_vram`` at 1.04 GiB free for 4 requests. The focused
+        pipeline is therefore built with ``allow_convert=False`` regardless of
+        the run's setting.
+
         A request the held extraction already answered (resolved, or a terminal
         ``not_in_source``/``not_requested``) is settled against that extraction
         with no model call. A request that needs a new look reuses the existing
@@ -379,6 +388,11 @@ class Extractor:
         this is the same pipeline. Returns the snapshot ids handled here so the
         document queue does not extract them a second time.
         """
+        if self.allow_convert:
+            # Same factory as the run (test doubles included), but a focused
+            # re-read must never start a CUDA conversion beside the resident
+            # text model: a miss is recorded and deferred, not converted.
+            pipeline = self._pipeline(force=False, allow_convert=False)
         pending = self.gapfill_requests.list_pending()
         if not pending:
             return set()

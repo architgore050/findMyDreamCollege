@@ -159,6 +159,39 @@ def test_slot_server_rejects_counts_outside_the_policy() -> None:
         server.ensure(0)
 
 
+def test_slot_change_is_refused_inside_a_cuda_window() -> None:
+    """No slot reconfiguration may run inside a CUDA window.
+
+    A slot change is stop -> start(slots) -> wait_ready: a full text-model
+    restart. Inside an open window the server must stay stopped for the CUDA
+    conversion child (drained13w overlapped the two), so the change is refused
+    by name and the controller is untouched; after the window it runs.
+    """
+    from fmd.orchestrate.gpu_phases import (
+        ServerControlError,
+        cuda_window,
+    )
+
+    controller = RecordingController()
+    env = {SLOTS_ENV: "2"}
+    server = SlotServer(controller, POLICY, env=env)
+    # A drain to one slot outside any window is legal and happens first.
+    assert server.ensure(1) is not None
+    assert controller.events == ["stop", ("start", 1), "wait_ready"]
+    controller.events.clear()
+    with cuda_window("conversion"):
+        with pytest.raises(ServerControlError, match="inside an active CUDA window"):
+            server.ensure(2)
+        with pytest.raises(ServerControlError, match="inside an active CUDA window"):
+            server.restore()
+    assert controller.events == []  # no stop/start inside the window
+    assert env[SLOTS_ENV] == "1"
+    assert server.current_slots == 1
+    change = server.ensure(2)  # the same change is legal once the window closes
+    assert change is not None and change["to_slots"] == 2
+    assert controller.events == ["stop", ("start", 2), "wait_ready"]
+
+
 # ------------------------------------------------------------------ end to end
 # Cached parses make the prompt size measurable before extraction, exactly as in
 # a production cycle after the acquisition window. Sizes are real: the served

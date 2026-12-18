@@ -302,6 +302,7 @@ class BatchedRunner:
         child_runner: Callable[..., Any] | None = None,
         run_dir: str | Path | None = None,
         prompt_size_of: Callable[[WorkItem], int | None] | None = None,
+        server_pid_probe: Any | None = None,
     ) -> None:
         self.orchestrator = orchestrator
         #: Double buffering (wave v1-w4): while one cycle's extraction phase
@@ -346,6 +347,10 @@ class BatchedRunner:
         #: conversion child stdout/stderr are captured under ``raw/``. ``None``
         #: keeps the old behaviour (child output discarded / inherited).
         self.run_dir = Path(run_dir) if run_dir is not None else None
+        #: Residency seam for the phase manager: the live pid of the managed
+        #: text model server (default reads the same pid file the controller
+        #: stops). Tests inject a fake so they never depend on host state.
+        self._server_pid_probe = server_pid_probe
         self._stop: threading.Event | None = None
         self._sizing_policy_instance: Any = None
         self._retry_policy_instance: Any = None
@@ -832,6 +837,7 @@ class BatchedRunner:
             gpu_memory_probe=self._gpu_memory_probe,
             sleep_fn=self._restart_sleep,
             on_restarted=on_restarted,
+            server_pid_probe=self._server_pid_probe,
         )
 
     # ------------------------------------------------------------------ public
@@ -877,7 +883,14 @@ class BatchedRunner:
                 # restarts the text model. An in-process Docling context keeps
                 # its VRAM after empty_cache(); that residual is what failed the
                 # restart (drained13g: 14.98/15.00 GiB free).
-                self._plan_deferrals_in_child(summary, window=window, limit=limit)
+                # The gate re-checks residency immediately before the child
+                # (server pid gone, nvidia-smi floor free) and records
+                # child_start/child_end on the window timeline: an overlap with
+                # a restart or slot change is then provable, and a card that is
+                # still held fails with the holder named instead of starting
+                # the child into a guaranteed OOM.
+                with manager.conversion_child(window, context="phase_b"):
+                    self._plan_deferrals_in_child(summary, window=window, limit=limit)
             else:
                 stage.run(summary=summary, limit=limit)
             # Restart the text model only when extraction actually has work:
@@ -1575,6 +1588,7 @@ class BatchedRunner:
             stage="extract_batched",
             started_at=utcnow(),
         )
+        cycle.metadata["cycle"] = cycle_index
         started = time.perf_counter()
         remaining_before = len(remaining)
         abort: str | None = None
@@ -1667,24 +1681,30 @@ class BatchedRunner:
                         "--pages",
                         str(budget),
                     ]
-                    payload = Orchestrator._acquire_via_child(
-                        summary=cycle,
-                        window_device=window.device,
-                        child_base_argv=self.child_base_argv or [],
-                        child_runner=self.child_runner,
-                        # The cycle's own `[batch] cycle=` line is the one that
-                        # matters; the child streams progress to stderr.
-                        line_sink=None,
-                        extra_args=extra,
-                        run_dir=self.run_dir,
-                        # One file pair per attempt: a retry never overwrites the
-                        # captured logs of the attempt that hit VRAM pressure.
-                        raw_prefix=(
-                            f"cycle-{cycle_index}-"
-                            if attempt <= 1
-                            else f"cycle-{cycle_index}-retry-{attempt}-"
-                        ),
-                    )
+                    # Same residency gate as the Phase-B child: re-check the
+                    # server is stopped and the card is free right before the
+                    # CUDA context is built, and record the child on the
+                    # window timeline.
+                    with manager.conversion_child(window, context="cycle"):
+                        payload = Orchestrator._acquire_via_child(
+                            summary=cycle,
+                            window_device=window.device,
+                            child_base_argv=self.child_base_argv or [],
+                            child_runner=self.child_runner,
+                            # The cycle's own `[batch] cycle=` line is the one that
+                            # matters; the child streams progress to stderr.
+                            line_sink=None,
+                            extra_args=extra,
+                            run_dir=self.run_dir,
+                            # One file pair per attempt: a retry never overwrites
+                            # the captured logs of the attempt that hit VRAM
+                            # pressure.
+                            raw_prefix=(
+                                f"cycle-{cycle_index}-"
+                                if attempt <= 1
+                                else f"cycle-{cycle_index}-retry-{attempt}-"
+                            ),
+                        )
                     vram_short = self._vram_short_from_rows(
                         (payload or {}).get("outcomes", []), vram_short
                     )
@@ -1822,6 +1842,18 @@ class BatchedRunner:
                 # out mid-window", never "the document is bad".
                 vram_short = self._vram_short_from_rows(cycle.outcomes, vram_short)
                 conversion_seconds = time.perf_counter() - conversion_started
+            # The window's timeline is per-cycle evidence (stop time, verified
+            # free VRAM, child start/end, restart): keep it on the cycle so an
+            # overlap is provable, never inferred from log interleaving.
+            cycle.metadata.setdefault("gpu_window", {}).update(
+                {
+                    "timeline": list(window.timeline),
+                    "vram_baseline_gib": window.vram_baseline_gib,
+                    "vram_after_gib": window.vram_after_gib,
+                    "vram_at_child_start_gib": window.vram_at_child_start_gib,
+                    "child_seconds": window.child_seconds,
+                }
+            )
             if not open_window and abort is None:
                 escalated = sorted(
                     {
@@ -2113,6 +2145,28 @@ def _merge(master: RunSummary, cycle: RunSummary) -> None:
     for key in ("slot_restarts", "slot_phases"):
         if key in cycle.metadata:
             master.metadata.setdefault(key, []).extend(cycle.metadata[key])
+    # CUDA-window timelines are per-cycle proof (stop, verified VRAM, child
+    # start/end, restart): accumulate them so the run summary alone can prove
+    # no restart or slot change overlapped a conversion child.
+    gpu_window = cycle.metadata.get("gpu_window")
+    if isinstance(gpu_window, dict) and gpu_window.get("timeline"):
+        master.metadata.setdefault("gpu_window_timelines", []).append(
+            {
+                "cycle": cycle.metadata.get("cycle"),
+                **{
+                    key: gpu_window.get(key)
+                    for key in (
+                        "opened",
+                        "device",
+                        "vram_baseline_gib",
+                        "vram_after_gib",
+                        "vram_at_child_start_gib",
+                        "child_seconds",
+                        "timeline",
+                    )
+                },
+            }
+        )
     if cycle.failed:
         master.failed = True
 
