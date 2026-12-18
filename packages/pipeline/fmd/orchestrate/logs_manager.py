@@ -1462,6 +1462,19 @@ def _build_incidents(
                 ],
                 extra={"failure": failure},
             )
+        # A parked institution domain is a bounded, cooled-down source outcome
+        # (a warning in the summary, never a stage failure): keep one incident
+        # artifact per domain so the failure stays analyzable.
+        for failure in (summary.get("metadata") or {}).get("adapter_failures") or []:
+            if not isinstance(failure, dict):
+                continue
+            add(
+                "adapter_failure",
+                stage=str(failure.get("stage") or summary_stage),
+                reason=str(failure.get("reason") or "adapter_failure"),
+                parts=[failure.get("source_id"), failure.get("domain"), failure.get("reason")],
+                extra={"failure": failure},
+            )
     return incidents
 
 

@@ -848,6 +848,13 @@ def test_crawl_plan_abstention_is_recorded_not_failed(tmp_path, registry) -> Non
         "no_domain",
         "no_snapshot",
         "abstained",
+        # A genuinely unavailable source is still an abstention: a dead host
+        # (404/500), a missing listing URL or a run of failed pages records its
+        # reason on the source outcome instead of failing the stage.
+        "http_404",
+        "http_500",
+        "no_listing_url",
+        "page_failures",
     ],
 )
 def test_crawl_abstain_only_zero_effective_is_a_warning(tmp_path, registry, reason) -> None:
@@ -918,8 +925,8 @@ def test_crawl_mixed_abstention_and_error_still_fails(tmp_path, registry) -> Non
     assert summary.counts["plan.abstained.unreachable"] == 1
 
 
-def test_plan_abstention_vocabulary_is_exactly_the_recorded_reasons() -> None:
-    """The abstain/error split is a closed vocabulary, not "any exception"."""
+def test_abstention_is_source_unavailable_and_nothing_else() -> None:
+    """SourceUnavailable is an abstention whatever its reason; a crash is not."""
     for reason in (
         "abstained",
         "robots_disallow",
@@ -927,14 +934,18 @@ def test_plan_abstention_vocabulary_is_exactly_the_recorded_reasons() -> None:
         "form_replay_unverified",
         "no_domain",
         "no_snapshot",
+        "http_404",
+        "http_500",
+        "no_listing_url",
+        "page_failures",
     ):
         assert is_abstention(SourceUnavailable(reason)) is True, reason
-    # Everything else an adapter can raise stays a fault.
+    # Everything that is not the adapter's own unavailability declaration
+    # (crash, invalid config, contract violation) stays a fault.
     for error in (
-        SourceUnavailable("http_500"),
-        SourceUnavailable("no_listing_url"),
         RuntimeError("boom"),
         ValueError("bad config"),
+        KeyError("missing"),
     ):
         assert is_abstention(error) is False, error
 

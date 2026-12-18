@@ -390,6 +390,55 @@ def test_incident_ids_keep_two_urls_of_one_source_apart(tmp_path: Path):
     assert {item["artifact_refs"]["log_ref"] for item in adapter} == {"raw/cycle-1/"}
 
 
+def test_parked_domain_metadata_keeps_an_adapter_failure_incident(tmp_path: Path):
+    """A warning-only domain failure is still an incident artifact, not a failure."""
+    run_dir = tmp_path / "run"
+    raw = run_dir / "raw" / "cycle-1"
+    raw.mkdir(parents=True)
+    summary = {
+        "run_id": "cycle-1",
+        "stage": "crawl",
+        "counts": {"planned": 1},
+        "outcomes": [],
+        "failures": [],
+        "metadata": {
+            "adapter_failures": [
+                {
+                    "stage": "crawl.enumeration",
+                    "source_id": "institution_sites",
+                    "domain": "www.cmi.ac.in",
+                    "reason": "adapter_no_progress:http_404",
+                }
+            ],
+            "warnings": [
+                {
+                    "outcome": "warning",
+                    "reason": "adapter_failure",
+                    "stage": "crawl.enumeration",
+                    "by_reason": {"adapter_no_progress:http_404": 1},
+                    "domains": ["www.cmi.ac.in"],
+                }
+            ],
+        },
+    }
+    (raw / "01-crawl.stdout.log").write_text(json.dumps(summary) + "\n", encoding="utf-8")
+    (run_dir / "events.ndjson").write_text(
+        json.dumps({"event": "run.start", "run_id": "cycle-1", "chain": ["crawl"]})
+        + "\n"
+        + json.dumps({"event": "run.end", "run_id": "cycle-1", "status": "ok", "exit_code": 0})
+        + "\n",
+        encoding="utf-8",
+    )
+
+    stats = compute_run_stats(run_dir)
+    adapter = [item for item in stats["incidents"] if item["kind"] == "adapter_failure"]
+    assert len(adapter) == 1
+    assert adapter[0]["reason"] == "adapter_no_progress:http_404"
+    assert adapter[0]["stage"] == "crawl.enumeration"
+    assert adapter[0]["failure"]["domain"] == "www.cmi.ac.in"
+    assert adapter[0]["artifact_refs"]["log_ref"] == "raw/cycle-1/"
+
+
 def test_not_cached_incident_ids_include_the_url(tmp_path: Path):
     run_dir = tmp_path / "run"
     raw = run_dir / "raw" / "cycle-1"

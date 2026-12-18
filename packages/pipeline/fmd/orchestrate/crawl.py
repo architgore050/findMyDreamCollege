@@ -484,12 +484,13 @@ class Crawler:
     ) -> None:
         """Record one source-plan exception as an abstention or a real fault.
 
-        An abstention is an adapter saying it could not produce evidence for a
-        documented reason (robots policy, transport loss, human-supplied
-        vocabulary missing, no domain): the source outcome keeps the reason and
-        the reason is counted, but nothing is marked failed. A fault (adapter
-        crash, invalid config, contract violation) is still recorded with
-        ``RunSummary.fail`` so the zero-effective-crawl rule can fail the run.
+        An abstention is an adapter raising ``SourceUnavailable``: it could not
+        produce evidence this run (dead host, robots policy, transport loss,
+        human-supplied vocabulary missing, no domain). The source outcome keeps
+        the reason and the reason is counted, but nothing is marked failed. A
+        fault (adapter crash, invalid config, contract violation) is still
+        recorded with ``RunSummary.fail`` so the zero-effective-crawl rule can
+        fail the run.
         """
         reason = str(getattr(exc, "reason", None) or type(exc).__name__)
         detail = str(exc)

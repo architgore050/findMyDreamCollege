@@ -712,6 +712,11 @@ class Orchestrator:
         cooled: list[str] = []
         terminal: list[str] = []
         terminal_cursors: list[tuple[str, str, str]] = []
+        # Parked domains, per source and reason: a bounded failure the queue
+        # cooled down/parked is a recorded source outcome, never a stage
+        # failure. The list also feeds the logs manager's incident artifacts.
+        adapter_failures: list[dict[str, Any]] = []
+        source_failures: dict[str, dict[str, list[str]]] = {}
         try:
             if planned:
                 self.institution_domains.mark(
@@ -739,10 +744,19 @@ class Orchestrator:
                     terminal.append(domain)
                     source_id, seed = by_domain[domain]
                     terminal_cursors.append((source_id, seed, reason))
-                    # A parked domain is a negative event: record it as a
-                    # failure so the logs manager keeps an incident artifact
-                    # and the source never looks healthy while every page failed.
-                    summary.fail("crawl.enumeration", reason, source_id=source_id, domain=domain)
+                    # A parked domain is a negative event, recorded as a
+                    # source outcome with an incident artifact - never as a
+                    # stage failure: the queue bounded its retries and cooled
+                    # it down before parking it, so the run continues.
+                    adapter_failures.append(
+                        {
+                            "stage": "crawl.enumeration",
+                            "source_id": source_id,
+                            "domain": domain,
+                            "reason": reason,
+                        }
+                    )
+                    source_failures.setdefault(source_id, {}).setdefault(reason, []).append(domain)
                 if outcome.get("cooled"):
                     logger.warning(
                         "institution domain(s) cooling down after a failed turn: "
@@ -771,6 +785,47 @@ class Orchestrator:
             summary.metadata["institution_queue"]["failure_reasons"] = dict(
                 sorted(failure_reasons.items())
             )
+        if adapter_failures:
+            self._note_adapter_failures(summary, adapter_failures, source_failures)
+
+    def _note_adapter_failures(
+        self,
+        summary: RunSummary,
+        adapter_failures: list[dict[str, Any]],
+        source_failures: dict[str, dict[str, list[str]]],
+    ) -> None:
+        """Record parked domains as source outcomes + warnings, not failures.
+
+        Each record names the domain, its source and the stable failure reason
+        so the logs manager can keep one incident artifact per parked domain.
+        The warning aggregates them by reason; the source outcome carries the
+        same numbers next to the rest of that source's plan result.
+        """
+        summary.metadata["adapter_failures"] = adapter_failures
+        by_reason: dict[str, int] = {}
+        for record in adapter_failures:
+            reason = str(record["reason"])
+            by_reason[reason] = by_reason.get(reason, 0) + 1
+        summary.metadata.setdefault("warnings", []).append(
+            {
+                "outcome": "warning",
+                "reason": "adapter_failure",
+                "stage": "crawl.enumeration",
+                "by_reason": dict(sorted(by_reason.items())),
+                "domains": sorted({str(record["domain"]) for record in adapter_failures}),
+            }
+        )
+        for outcome in summary.sources:
+            source_id = str(outcome.get("source_id") or "")
+            reasons = source_failures.get(source_id)
+            if not reasons:
+                continue
+            outcome["skipped_domains"] = sorted(
+                domain for domains in reasons.values() for domain in domains
+            )
+            outcome["domain_failure_reasons"] = {
+                reason: len(domains) for reason, domains in sorted(reasons.items())
+            }
 
     def _finalise_skipped_cursors(self, skipped: Iterable[tuple[str, str, str]]) -> None:
         """Make a skipped domain's enumeration cursor terminal, never resumable.

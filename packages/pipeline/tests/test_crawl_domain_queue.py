@@ -9,6 +9,7 @@ the per-domain outcome and the queue source's first claim on the crawl budget.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from test_orchestrate import FakeInstitutionDomains, Harness, _domain_row, _ref
@@ -525,11 +526,69 @@ def test_a_done_no_progress_walk_is_skipped_not_planned(tmp_path, registry) -> N
     assert queue["skipped"] == 1
     assert queue["planned"] == 0
     assert queue["failure_reasons"] == {"unreachable": 1}
-    assert any(
-        failure.get("reason") == "adapter_no_progress:unreachable" for failure in summary.failures
-    )
+    # The parked domain is recorded evidence, not a stage failure: the run
+    # stays ok and the reason lives in the source outcome + warning + the
+    # incident list the logs manager turns into artifacts.
+    assert summary.failed is False
+    assert json.loads(summary.as_json())["ok"] is True
+    assert summary.failures == []
+    assert summary.metadata["adapter_failures"] == [
+        {
+            "stage": "crawl.enumeration",
+            "source_id": "institution_sites",
+            "domain": "dead.ac.in",
+            "reason": "adapter_no_progress:unreachable",
+        }
+    ]
+    assert [
+        warning
+        for warning in summary.metadata["warnings"]
+        if warning["reason"] == "adapter_failure"
+    ] == [
+        {
+            "outcome": "warning",
+            "reason": "adapter_failure",
+            "stage": "crawl.enumeration",
+            "by_reason": {"adapter_no_progress:unreachable": 1},
+            "domains": ["dead.ac.in"],
+        }
+    ]
+    source = next(row for row in summary.sources if row["source_id"] == "institution_sites")
+    assert source["skipped_domains"] == ["dead.ac.in"]
+    assert source["domain_failure_reasons"] == {"adapter_no_progress:unreachable": 1}
     cursor = harness.orchestrator.enumeration.get("institution_sites", seed)
     assert cursor is not None
     assert cursor.state == "done"
     assert cursor.cursor["terminal_reason"] == "adapter_no_progress:unreachable"
     assert harness.orchestrator.enumeration.has_incomplete("institution_sites") is False
+
+
+def test_one_404_domain_is_a_warning_not_a_stage_failure(tmp_path, registry) -> None:
+    """A 404 domain is parked at once; it never kills the autonomous run."""
+    seed = "https://gone.ac.in/"
+    adapter = QueueAdapter({}, errors={seed: "http_404"})
+    domains = FakeInstitutionDomains([_queued("gone.ac.in")])
+    harness, _source = _harness(
+        tmp_path, registry, domains=domains, adapter=adapter, domains_per_cycle=1
+    )
+
+    summary = harness.orchestrator.crawl()
+
+    assert domains.states["gone.ac.in"] == "skipped"
+    assert summary.failed is False
+    payload = json.loads(summary.as_json())
+    assert payload["ok"] is True
+    assert payload["failures"] == []
+    queue = summary.metadata["institution_queue"]
+    assert queue["skipped"] == 1
+    assert queue["failure_reasons"] == {"http_404": 1}
+    assert summary.metadata["adapter_failures"] == [
+        {
+            "stage": "crawl.enumeration",
+            "source_id": "institution_sites",
+            "domain": "gone.ac.in",
+            "reason": "adapter_no_progress:http_404",
+        }
+    ]
+    warnings = [w for w in summary.metadata.get("warnings", []) if w["reason"] == "adapter_failure"]
+    assert warnings and warnings[0]["by_reason"] == {"adapter_no_progress:http_404": 1}
