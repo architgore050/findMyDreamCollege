@@ -60,8 +60,12 @@ from fmd.acquire.guards import (
     born_digital_length_warnings,
     detect_anomalies,
 )
-from fmd.acquire.legacy_font import detect_legacy_font_indic
-from fmd.acquire.legacy_font_probe import LegacyFontProbe, probe_legacy_fonts
+from fmd.acquire.legacy_font import detect_legacy_font_indic, legacy_indic_evidence
+from fmd.acquire.legacy_font_probe import (
+    LegacyFontProbe,
+    probe_legacy_fonts,
+    slice_pdf_pages,
+)
 from fmd.acquire.outline import OutlinePolicy
 from fmd.acquire.rapidocr_backend import (
     RapidOCRBackend,
@@ -330,6 +334,14 @@ class AcquirePolicy:
     @property
     def legacy_font_probe_min_unicode_share(self) -> float:
         return float(self.acquire.tiers.legacy_font_probe_min_unicode_share)
+
+    @property
+    def legacy_font_sample(self) -> bool:
+        return bool(self.acquire.tiers.legacy_font_sample)
+
+    @property
+    def legacy_font_sample_pages(self) -> int:
+        return int(self.acquire.tiers.legacy_font_sample_pages)
 
     @property
     def legacy_font_families(self) -> tuple[str, ...]:
@@ -1660,6 +1672,21 @@ def _escalate(
                 "legacy-font-only text layer: parked before conversion",
             ),
         )
+    # The probe did not park, but the text layer still carries the legacy
+    # fingerprint: decode a few spread pages and apply the SAME post-OCR
+    # refusal decision to the sample before converting the whole document.
+    # A heuristic-only park is not calibratable (decodable documents carry
+    # fingerprints as strong as the parked ones), so the sample measures the
+    # decode instead of guessing it.
+    sample_park, sample_info, sample_note = _legacy_sample_before_t2(
+        data,
+        base,
+        policy=policy,
+        t2=t2,
+        probed=probed,
+    )
+    if sample_park is not None:
+        return sample_park
 
     try:
         result = (t2 or t2_extract)(data)
@@ -1670,11 +1697,16 @@ def _escalate(
         raise
     except TierUnavailable as exc:
         return _fallback(base, "T2", exc, policy)
-    if probe_note:
+    probe_record: dict[str, Any] | None = None
+    if probed is not None:
+        probe_record = dict(probed.as_dict())
+        if sample_info is not None:
+            probe_record["sample"] = sample_info
+    if probe_note or sample_note:
         result = replace(
             result,
-            notes=result.notes + (probe_note,),
-            legacy_font_probe=probed.as_dict() if probed is not None else None,
+            notes=result.notes + tuple(note for note in (probe_note, sample_note) if note),
+            legacy_font_probe=probe_record,
         )
     if t1_note:
         result = replace(result, notes=result.notes + (t1_note,))
@@ -1744,6 +1776,94 @@ def _legacy_probe_before_t2(
         logger.warning("legacy-font probe unavailable: %s", exc)
         return None, f"legacy_font_probe: unavailable ({type(exc).__name__}: {exc})"
     return measured, f"legacy_font_probe: {measured.summary()}"
+
+
+def _legacy_sample_before_t2(
+    data: bytes,
+    base: ExtractedDoc,
+    *,
+    policy: AcquirePolicy,
+    t2: Any,
+    probed: LegacyFontProbe | None,
+) -> tuple[ExtractedDoc | None, dict[str, Any] | None, str | None]:
+    """Decode a few spread pages and apply the same refusal decision to them.
+
+    The font probe cannot see a document whose fonts are ordinary Unicode but
+    whose text layer is legacy-font mojibake, and the Indic heuristic alone
+    cannot decide it either: measured over the stored parse corpus, documents
+    that OCR decoded carry pre-OCR fingerprints as strong as the parked ones
+    (score up to 31, 1,603 glued punctuation) and the font probe would already
+    park three documents whose OCR produced Devanagari. So the pre-OCR refusal
+    is measured, not guessed: OCR ``legacy_font_sample_pages`` pages spread over
+    the text-bearing ones and let :func:`_record_legacy_font` - the exact
+    post-OCR decision - judge the sample.
+
+    Only a sample that still carries the fingerprint with no Devanagari parks.
+    A sample that cannot run, comes back empty or anomalous, or decodes never
+    parks: a late park is acceptable, a wrongly parked document is not.
+    """
+    if not policy.legacy_font_sample or probed is None or not probed.sample_pages:
+        return None, None, None
+    if len(probed.sample_pages) >= probed.pages:
+        # Nothing to save: the sample would be the whole document.
+        return None, None, None
+    pages = list(probed.sample_pages)
+    try:
+        sample_data = slice_pdf_pages(data, [page - 1 for page in pages])
+    except Exception as exc:  # pdfium error types vary by version; never park on a failed sample
+        logger.warning("legacy-font sample unavailable: %s", exc)
+        return None, None, f"legacy_font_sample: unavailable ({type(exc).__name__}: {exc})"
+    try:
+        sample = (t2 or t2_extract)(sample_data)
+    except AcquisitionFailed:
+        # A budget abort or device failure is the same condition the full
+        # conversion would hit; keep the D18 semantics, never a silent park.
+        raise
+    except TierUnavailable as exc:
+        # The full path will hit the same unavailability and record its own
+        # fallback. A sample never turns it into a park.
+        return None, None, f"legacy_font_sample: unavailable ({exc})"
+    sample = apply_anomaly_guard(sample, policy)
+    evidence = legacy_indic_evidence(sample.text)
+    info: dict[str, Any] = {
+        "pages": pages,
+        "verdict": "undecodable",
+        "score": evidence.score,
+        "glued_punctuation": evidence.glued_punctuation,
+        "ligatures": evidence.ligatures,
+        "devanagari_chars": _devanagari_evidence(sample.text)[0],
+    }
+    if sample.is_empty or sample.needs_review or sample.ocr_anomaly:
+        info["verdict"] = "no_verdict"
+        return (
+            None,
+            info,
+            (f"legacy_font_sample: pages {pages} gave no verdict (empty or anomalous sample)"),
+        )
+    checked = _record_legacy_font(sample, base, policy)
+    if checked.needs_review and checked.review_reason == LEGACY_FONT_UNDECODABLE:
+        detail = (
+            f"legacy_font_sample: pages {pages} still legacy-font Hindi after "
+            f"{sample.tier} ({sample.tool}); {evidence.summary()}"
+        )
+        parked = replace(
+            checked,
+            # The refusal is for the whole document: carry the document's page
+            # geometry (the sample's 3 pages would understate what is parked).
+            pages=base.pages or checked.pages,
+            page_map=base.page_map or checked.page_map,
+            review_detail=detail,
+            legacy_font_probe={**probed.as_dict(), "sample": info},
+            notes=checked.notes
+            + (
+                f"legacy_font_sample: pages {pages} {evidence.summary()}",
+                "legacy-font Hindi could not be decoded from the sample; "
+                "parked before full conversion",
+            ),
+        )
+        return parked, info, f"legacy_font_sample: undecodable ({evidence.summary()})"
+    info["verdict"] = "decoded"
+    return None, info, f"legacy_font_sample: pages {pages} decoded ({evidence.summary()})"
 
 
 def _record_legacy_font(

@@ -69,6 +69,22 @@ tiers:
   legacy_font_probe_min_score: 12
   legacy_font_probe_min_legacy_share: 0.5
   legacy_font_probe_min_unicode_share: 0.05
+  # Pre-OCR decode sample. The probe only judges the fonts, so a text layer
+  # that is legacy-font mojibake rendered in ordinary Unicode fonts passes it
+  # (9 documents / 1,502 pages in drained13aa converted fully and were parked
+  # afterwards). A text-only threshold cannot decide this: measured over the
+  # stored parse corpus, documents that OCR decoded carry pre-OCR fingerprints
+  # as strong as the parked ones (score up to 31, 1,603 glued punctuation), and
+  # the font probe would already park three documents whose OCR produced
+  # Devanagari. So the check is a measurement, not a guess: OCR this many pages
+  # spread over the text-bearing ones and apply the same post-OCR refusal
+  # decision to the sample. Only a sample that still carries the fingerprint
+  # with no Devanagari parks; an empty, anomalous, unavailable or decoded
+  # sample never does (a late park is acceptable, a wrongly parked document is
+  # not). Raise the page count to make the verdict more certain, lower it to
+  # spend less GPU on documents that convert anyway.
+  legacy_font_sample: true
+  legacy_font_sample_pages: 3
   # Font families that encode Indic glyphs through 8-bit (Latin) codes. Matched
   # case-insensitively as substrings of the font's base/family name; a family
   # here is legacy evidence on its own (Type1 legacy fonts have no cmap).

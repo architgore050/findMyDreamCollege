@@ -506,6 +506,16 @@ def _validate_cross_references(registry: Registry, errors: list[str]) -> None:
         ratio = getattr(tiers, name)
         if not 0.0 <= ratio <= 1.0:
             errors.append(f"acquire.yaml: tiers.{name} must be within [0, 1], got {ratio}")
+    if tiers.legacy_font_sample and tiers.legacy_font_sample_pages < 1:
+        errors.append(
+            "acquire.yaml: tiers.legacy_font_sample_pages must be >= 1 when "
+            "legacy_font_sample is on (a sample needs at least one page)"
+        )
+    if tiers.legacy_font_sample and not tiers.legacy_font_probe:
+        errors.append(
+            "acquire.yaml: tiers.legacy_font_sample requires legacy_font_probe "
+            "(the sample pages are selected by the probe)"
+        )
     if not 0.0 <= tiers.adjudication_sample_rate <= 1.0:
         errors.append("acquire.yaml: tiers.adjudication_sample_rate must be within [0, 1]")
     anomaly = acquire.anomaly

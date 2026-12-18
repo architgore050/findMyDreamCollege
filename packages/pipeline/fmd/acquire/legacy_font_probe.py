@@ -46,6 +46,7 @@ uses.
 from __future__ import annotations
 
 import ctypes
+import io
 import struct
 from dataclasses import dataclass
 from typing import Any
@@ -138,6 +139,10 @@ class LegacyFontProbe:
     legacy_char_share: float
     fonts: tuple[FontVerdict, ...]
     detail: str
+    #: 1-based pages a pre-OCR decode sample would read: spread evenly over the
+    #: pages that carry text. Empty when the sample is disabled or the layer
+    #: has no text.
+    sample_pages: tuple[int, ...] = ()
 
     @property
     def parks(self) -> bool:
@@ -153,6 +158,7 @@ class LegacyFontProbe:
             "legacy_char_share": round(self.legacy_char_share, 3),
             "fonts": [font.as_dict() for font in self.fonts],
             "detail": self.detail,
+            "sample_pages": list(self.sample_pages),
         }
 
     def summary(self) -> str:
@@ -349,6 +355,57 @@ def _text_chars(text: str) -> int:
     return sum(1 for char in text if not char.isspace())
 
 
+def select_sample_pages(page_chars: list[int], *, max_pages: int) -> tuple[int, ...]:
+    """1-based pages to decode for the pre-OCR sample, spread over the text.
+
+    Pages without text cannot be judged by a text sample, so only text-bearing
+    pages are candidates. The picks are evenly spaced across the document
+    (both ends included) instead of clustered on the densest pages: a sample
+    must represent the document, and a decodable section anywhere in it has to
+    be able to veto the park.
+    """
+    candidates = [index for index, chars in enumerate(page_chars) if chars > 0]
+    if not candidates or max_pages <= 0:
+        return ()
+    if len(candidates) <= max_pages:
+        return tuple(index + 1 for index in candidates)
+    if max_pages == 1:
+        # One page: the one carrying the most text, not an arbitrary edge.
+        return (max(candidates, key=lambda index: page_chars[index]) + 1,)
+    picks = [
+        candidates[round(slot * (len(candidates) - 1) / (max_pages - 1))]
+        for slot in range(max_pages)
+    ]
+    return tuple(dict.fromkeys(index + 1 for index in picks))
+
+
+def slice_pdf_pages(data: bytes, pages: list[int]) -> bytes:
+    """A PDF holding only ``pages`` (0-based), with their fonts and resources.
+
+    Used to feed the pre-OCR sample to the ordinary OCR tier without touching
+    the rest of the document: the pages are imported into a new pdfium
+    document, so the sample is the same rendered glyphs the full conversion
+    would see.
+    """
+    import pypdfium2 as pdfium  # lazy: the extract extra owns the PDF reader
+
+    source = pdfium.PdfDocument(data)
+    try:
+        valid = [page for page in pages if 0 <= page < len(source)]
+        if len(valid) != len(pages) or not valid:
+            raise ValueError("the sample names a page that does not exist in the document")
+        target = pdfium.PdfDocument.new()
+        try:
+            target.import_pages(source, pages=valid)
+            buffer = io.BytesIO()
+            target.save(buffer)
+            return buffer.getvalue()
+        finally:
+            target.close()
+    finally:
+        source.close()
+
+
 def probe_legacy_fonts(data: bytes, *, policy: Any) -> LegacyFontProbe:
     """Measure the text layer's fonts and decide whether to park before OCR.
 
@@ -364,6 +421,7 @@ def probe_legacy_fonts(data: bytes, *, policy: Any) -> LegacyFontProbe:
     try:
         pages = len(pdf)
         texts: list[str] = []
+        page_chars: list[int] = []
         font_class: dict[str, FontVerdict] = {}
         tally: dict[str, int] = {}
         for page_index in range(pages):
@@ -372,6 +430,7 @@ def probe_legacy_fonts(data: bytes, *, policy: Any) -> LegacyFontProbe:
                 textpage = page.get_textpage()
                 try:
                     count = textpage.count_chars()
+                    page_chars.append(count)
                     if count:
                         texts.append(textpage.get_text_range(0, count))
                     for index in range(0, count, _CHAR_STRIDE):
@@ -474,6 +533,11 @@ def probe_legacy_fonts(data: bytes, *, policy: Any) -> LegacyFontProbe:
         legacy_char_share=legacy_share,
         fonts=tuple(font_class.values()),
         detail=detail,
+        sample_pages=(
+            select_sample_pages(page_chars, max_pages=int(policy.legacy_font_sample_pages))
+            if policy.legacy_font_sample
+            else ()
+        ),
     )
 
 
@@ -508,4 +572,6 @@ __all__ = [
     "classify_font",
     "font_facts",
     "probe_legacy_fonts",
+    "select_sample_pages",
+    "slice_pdf_pages",
 ]

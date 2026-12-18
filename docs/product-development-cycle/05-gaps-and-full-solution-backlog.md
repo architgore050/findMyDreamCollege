@@ -727,6 +727,7 @@ fingerprint the document is parked - after every page was converted.
 | D37.1 | A legacy-font-only text layer was only recognised after full OCR conversion | A cheap pre-OCR probe reads the text layer's fonts with pdfium (`FPDFText_GetFontInfo` per sampled char, font program `cmap`/`OS/2` per font) and decides the same verdict from the source bytes. `legacy_font_only` parks immediately with `legacy_font_undecodable` (same reason, same park path, document never dropped); `mixed`/`unicode_text_layer` convert and record the verdict in a note. Conservative by construction: it needs fingerprint >= `legacy_font_probe_min_score` (12, double the routing floor), legacy-font share >= 0.5, Unicode-font share < 0.05, no Devanagari, and a font with positive encoding evidence. A missing cmap (subset fonts strip it), a Mac Roman encoding or a failed probe never parks | `fmd/acquire/legacy_font_probe.py`, `fmd/acquire/tiers.py:_legacy_probe_before_t2` |
 | D37.2 | No metric said how much conversion the legacy-font path burned | The acquire summary counts `legacy_font_probe:<verdict>` and `legacy_font_probe_pages_saved` (pages of a document parked by the probe), and the outcome carries the probe dict in the review record | `fmd/orchestrate/acquire.py` |
 | D37.3 | The known-legacy family list and the probe floors were code-shaped | `legacy_font_probe`, `legacy_font_probe_min_score`, `..._min_legacy_share`, `..._min_unicode_share` and `legacy_font_families` live in `config/acquire.yaml:tiers`, validated at registry load (`min_score >= legacy_indic_min_score`, shares in [0, 1], non-empty family list) | `config/acquire.yaml`, `fmd/config/models.py`, `fmd/config/loader.py` |
+| D37.4 | The probe judges fonts only, so a legacy-font-mojibake text layer rendered in ordinary Unicode fonts passed it and burned the full conversion (drained13aa: 9 documents / 1,502 pages, all `legacy_font_probe:unicode_text_layer` or `mixed`, parked `legacy_font_undecodable` after OCR). A text-only threshold cannot decide this: over the stored parse corpus, documents whose OCR decoded carry pre-OCR fingerprints as strong as the parked ones (score 6-31, glued punctuation up to 1,603, e.g. 7179ce7f score 31 decoded 35,147 Devanagari chars) | A measured pre-OCR decode sample, not a guessed threshold: `_legacy_sample_before_t2` OCRs `legacy_font_sample_pages` (default 3) evenly spread over the text-bearing pages and feeds the slice through the SAME `_record_legacy_font` refusal the post-OCR path uses. Only a sample that still carries the fingerprint with no Devanagari parks; an empty, anomalous, unavailable or decoded sample never does. The incident carries the check (`legacy_font_sample`), the sampled pages and the numbers (score, glued punctuation, ligatures, Devanagari), and the acquire summary counts `legacy_font_sample:<verdict>`, `legacy_font_sample_pages` and net `legacy_font_sample_pages_saved` | `fmd/acquire/legacy_font_probe.py` (`select_sample_pages`, `slice_pdf_pages`), `fmd/acquire/tiers.py:_legacy_sample_before_t2`, `fmd/orchestrate/acquire.py`, `config/acquire.yaml` |
 
 Measured on the local snapshot corpus (offline, no OCR): the Kruti-Dev annual
 reports (55/56 pages) and the Nudi Kannada report (247 pages) are
@@ -737,12 +738,23 @@ for typical documents, ~3 s for a 247-page scan, ~6 s for a 1,331-page one.
 
 Residual risk: the probe judges the *source* text layer, so it cannot see a
 document whose fonts are ordinary but whose text fingerprint is a false
-positive - those still convert and are still parked after OCR by
-`_record_legacy_font`. The detector's false-positive rate on English prose
-(glued punctuation, accidental `.k`/`dq` clusters) is the next defect to fix,
-not something this probe masks. A legacy font that declares a full Unicode
-repertoire in its `cmap` and `OS/2` is classified Unicode and converts (safe:
-never wrongly parked, but no pages saved).
+positive - those still convert (the sample above now decides them) and are still
+parked after OCR by `_record_legacy_font`. The detector's false-positive rate on
+English prose (glued punctuation, accidental `.k`/`dq` clusters) is the next
+defect to fix, not something this probe masks. A legacy font that declares a
+full Unicode repertoire in its `cmap` and `OS/2` is classified Unicode and
+converts (safe: never wrongly parked, but no pages saved).
+
+The font probe's own premise is not supported by the stored corpus either:
+re-running it offline over the source PDFs of 44 stored parses, 3 documents it
+classifies `legacy_font_only` were all decoded by OCR into real Devanagari
+(20,235-35,147 chars: true Kruti Dev / Chanakya pages). A legacy-font-only text
+layer is therefore a *candidate* for OCR, not proof that OCR will fail; the
+sample would decide those too, but they are parked by the probe today. The
+sample's own residual risk is sample noise: 3 spread pages may miss a decodable
+section of a large document, so the rule requires the whole sample to stay
+mojibake and any Devanagari to veto the park - raise
+`legacy_font_sample_pages` to shrink that risk.
 
 ## 28. Programme credential scope: a Master's MLT was ranked as a bachelor's (2026-12-17)
 

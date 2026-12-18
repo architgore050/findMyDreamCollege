@@ -741,6 +741,12 @@ class AcquireTierThresholds(ConfigModel):
     legacy_font_probe_min_legacy_share: float
     legacy_font_probe_min_unicode_share: float
     legacy_font_families: list[str]
+    #: Pre-OCR decode sample: when the probe is inconclusive but the text layer
+    #: carries the legacy fingerprint, OCR ``legacy_font_sample_pages`` spread
+    #: pages and apply the same post-OCR refusal decision to the sample. Only a
+    #: sample that still carries the fingerprint with no Devanagari parks.
+    legacy_font_sample: bool
+    legacy_font_sample_pages: int
     t1_table_confidence_min: float
     t2_indic_self_check_min_ratio: float
     t2_indic_self_check_min_chars: int
