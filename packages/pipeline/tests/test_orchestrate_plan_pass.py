@@ -21,7 +21,7 @@ from fmd.er import EntityCandidate, ERConfig
 from fmd.extract.pipeline import build_router
 from fmd.orchestrate.ledger import RunSummary, utcnow
 from fmd.orchestrate.plan import PlanningPass
-from fmd.orchestrate.retry import RetryPolicy
+from fmd.orchestrate.retry import RetryPolicy, reason_code
 from fmd.plan import DocumentPlanner
 
 ENTITY_NAME = "Fixture Institute of Medical Sciences"
@@ -141,7 +141,21 @@ class PassDocuments(MemoryDocuments):
         return queue[:limit]
 
 
-def _planner(registry) -> DocumentPlanner:
+class _DomainHints:
+    """Minimal institution_domains stand-in: the batch host -> entity map.
+
+    Only the one method the backfill reads; the host-matching rule itself
+    (``fmd.domains.best_entity_match``) is the production implementation.
+    """
+
+    def __init__(self, by_host: dict[str, int]) -> None:
+        self.by_host = by_host
+
+    def entity_hints(self) -> dict[str, int]:
+        return dict(self.by_host)
+
+
+def _planner(registry, *, institution_domains: Any | None = None) -> DocumentPlanner:
     return DocumentPlanner(
         candidates_provider=lambda: [
             EntityCandidate(entity_id=42, canonical_name=ENTITY_NAME, state="Delhi")
@@ -150,6 +164,7 @@ def _planner(registry) -> DocumentPlanner:
             {"blocking": {"backend": "deterministic"}, "similarity": {"use_embeddings": False}}
         ),
         plan_config=registry.plan,
+        institution_domains=institution_domains,
     )
 
 
@@ -822,7 +837,7 @@ def test_retry_abstained_is_scheduled_and_bounded(tmp_path, registry) -> None:
     planner_pass.run(summary=second, retry_abstained=True)
     retry = documents.get_retry(document.id, stage="plan")
     assert retry is not None and retry.attempts == 1 and retry.terminal is True
-    assert retry.last_reason == "family_undetected_exhausted"
+    assert reason_code(retry.last_reason) == "family_undetected_exhausted"
     stored = harness.documents.get(document.id)
     assert (stored.plan_reason or "").startswith("family_undetected_exhausted")
 
@@ -863,7 +878,7 @@ def test_changed_text_digest_starts_a_fresh_family_undetected_series(tmp_path, r
     planner_pass.run(summary=_summary(), retry_abstained=True)
     retry = documents.get_retry(document.id, stage="plan")
     assert retry is not None and retry.terminal is True
-    assert retry.last_reason == "family_undetected_exhausted"
+    assert reason_code(retry.last_reason) == "family_undetected_exhausted"
 
 
 def test_a_new_planner_version_reopens_a_settled_family_undetected_row(tmp_path, registry) -> None:
@@ -1223,3 +1238,118 @@ def test_404_document_is_rejected_and_never_planned(tmp_path, registry) -> None:
         assert again.counts.get("plan.candidates", 0) == 0
     # Idempotent: the settled row is never rewritten.
     assert documents.set_plan_calls == writes
+
+
+# --------------------------------------- entity hint backfill and terminal reopen
+
+
+def test_missing_entity_is_backfilled_from_an_unambiguous_host(tmp_path, registry) -> None:
+    """The institution graph's host answer becomes durable document input."""
+    harness = Harness(tmp_path, registry)
+    document = _document(harness, "https://college.ac.in/files/hint.pdf")
+    planner = _planner(registry, institution_domains=_DomainHints({"www.college.ac.in": 42}))
+
+    summary = _summary()
+    _pass(harness, registry, planner=planner).run(summary=summary)
+
+    assert harness.documents.get(document.id).entity_id == 42
+    assert summary.counts["plan.entity_backfilled"] == 1
+
+    # Idempotent: the hint is an input, not a per-run counter.
+    again = _summary()
+    _pass(harness, registry, planner=planner).run(summary=again)
+    assert again.counts.get("plan.entity_backfilled", 0) == 0
+
+
+def test_ambiguous_host_is_never_backfilled(tmp_path, registry) -> None:
+    """Two entities on the same normalised host: no guess, entity stays NULL."""
+    harness = Harness(tmp_path, registry)
+    document = _document(harness, "https://college.ac.in/files/tied.pdf")
+    planner = _planner(
+        registry,
+        institution_domains=_DomainHints({"college.ac.in": 1, "www.college.ac.in": 2}),
+    )
+
+    summary = _summary()
+    _pass(harness, registry, planner=planner).run(summary=summary)
+
+    assert harness.documents.get(document.id).entity_id is None
+    assert summary.counts.get("plan.entity_backfilled", 0) == 0
+
+
+def test_terminal_verdict_reopens_once_when_an_entity_hint_arrives(tmp_path, registry) -> None:
+    """A settled verdict re-decides when the entity it never had appears.
+
+    The old row carries no settlement fingerprint (it predates one), so the
+    newly available hint is the improvement that justifies one re-decision.
+    The re-settled verdict records the input: the same hint does not re-open it.
+    """
+    harness = Harness(tmp_path, registry)
+    document = _document(
+        harness,
+        "https://college.ac.in/files/orthopaedic-notice.pdf",
+        extraction_family="placement_report",
+    )
+    _seed_snapshot(
+        harness,
+        document,
+        b"Total knee arthroplasty is an orthopaedic procedure.\nRehabilitation follows surgery.\n",
+        "text/plain",
+    )
+    documents = PassDocuments()
+    documents.rows = harness.documents.rows
+    documents.snapshots = harness.snapshots
+    documents.settle_retry(document.id, stage="plan", reason="not_mlt_relevant")
+    planner = _planner(registry, institution_domains=_DomainHints({"college.ac.in": 42}))
+    planner_pass = _pass(harness, registry, documents=documents, planner=planner)
+
+    first = _summary()
+    planner_pass.run(summary=first, retry_abstained=10)
+
+    stored = harness.documents.get(document.id)
+    assert stored.entity_id == 42
+    assert (stored.plan_reason or "").startswith("not_mlt_relevant")
+    retry = documents.get_retry(document.id, stage="plan")
+    assert retry is not None and retry.terminal is True
+    assert "ent_42" in (retry.last_reason or "")
+    assert first.counts["plan.entity_backfilled"] == 1
+    assert first.counts["plan.terminal_reopened"] == 1
+
+    # The verdict was re-settled on the new input: no second re-open.
+    second = _summary()
+    planner_pass.run(summary=second, retry_abstained=10)
+    assert second.counts.get("plan.terminal_reopened", 0) == 0
+    assert second.counts["plan.skipped_terminal"] == 1
+
+
+def test_a_new_planner_version_reopens_a_settled_verdict_once(tmp_path, registry) -> None:
+    """The settlement fingerprint carries the planner version, not only the hint."""
+    harness = Harness(tmp_path, registry)
+    document = _document(
+        harness,
+        "https://college.ac.in/files/orthopaedic-versioned.pdf",
+        extraction_family="placement_report",
+    )
+    _seed_snapshot(
+        harness,
+        document,
+        b"Total knee arthroplasty is an orthopaedic procedure.\nRehabilitation follows surgery.\n",
+        "text/plain",
+    )
+    documents = PassDocuments()
+    documents.rows = harness.documents.rows
+    documents.snapshots = harness.snapshots
+
+    old = _pass(harness, registry, documents=documents, version="1")
+    old.run(summary=_summary())
+    retry = documents.get_retry(document.id, stage="plan")
+    assert retry is not None and retry.terminal is True
+
+    new = _pass(harness, registry, documents=documents, version="2")
+    bumped = _summary()
+    new.run(summary=bumped, retry_abstained=10)
+    assert bumped.counts["plan.terminal_reopened"] == 1
+
+    again = _summary()
+    new.run(summary=again, retry_abstained=10)
+    assert again.counts.get("plan.terminal_reopened", 0) == 0

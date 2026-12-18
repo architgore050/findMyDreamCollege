@@ -35,7 +35,12 @@ from fmd.db import (
     discover_migrations,
     run_migrations,
 )
-from fmd.db.repositories import InstitutionDomainSeed, InstitutionDomainsRepo
+from fmd.db.repositories import (
+    InstitutionDomainSeed,
+    InstitutionDomainsRepo,
+    ReviewAuditCreate,
+    ReviewAuditRepo,
+)
 from fmd.er import ERConfig
 from fmd.orchestrate.ledger import RunSummary, utcnow
 from fmd.orchestrate.plan import PlanStage, programme_evidence_provider
@@ -441,6 +446,55 @@ def test_institution_domain_hint_matches_a_www_seed_host(db) -> None:
     assert plan.state == "linked"
     assert plan.signals["entity_hint_source"] == "institution_domains"
     assert plan.signals["entity_hint_accepted"] is True
+
+
+def test_entity_hint_backfill_and_terminal_scan_read_the_institution_graph(db) -> None:
+    """The durable hint fill and the terminal-verdict scan, on real SQL.
+
+    The planning pass writes the institution graph's answer onto the document
+    (never over a stored entity) and reviews settled verdicts by the reason
+    they were settled on. Human decisions and dead URLs must never surface.
+    """
+    documents = DocumentsRepo(db)
+    domains = InstitutionDomainsRepo(db)
+    suffix = uuid.uuid4().hex
+    domain = f"hint-{suffix}.ac.in"
+    entity = _entity(db, f"Hint Institute {suffix}")
+    other = _entity(db, f"Other Institute {suffix}")
+    domains.upsert(
+        InstitutionDomainSeed(
+            domain=f"www.{domain}",
+            seed_url=f"https://www.{domain}/",
+            entity_id=entity,
+        )
+    )
+    gap = _document(db, f"https://{domain}/gap.pdf", domain=domain)
+    decided = _document(db, f"https://{domain}/decided.pdf", domain=domain, entity_id=other)
+
+    # The batch host map keeps the www. spelling; matching normalises it.
+    assert domains.entity_hints()[f"www.{domain}"] == entity
+    assert [row.id for row in documents.list_missing_entity()] == [gap]
+    assert documents.set_entity_hint(gap, entity) is True
+    # A stored entity is an answer: the hint never overwrites it.
+    assert documents.set_entity_hint(gap, other) is False
+    assert documents.get(gap).entity_id == entity
+    assert documents.get(decided).entity_id == other
+
+    documents.settle_retry(gap, stage="plan", reason="not_mlt_relevant")
+    documents.settle_retry(decided, stage="plan", reason="plan_v5")
+    gone = _document(db, f"https://{domain}/gone.pdf", domain=domain, http_status=404)
+    documents.settle_retry(gone, stage="plan", reason="http_404")
+    reviewed = _document(db, f"https://{domain}/reviewed.pdf", domain=domain)
+    documents.settle_retry(reviewed, stage="plan", reason="not_mlt_relevant")
+    ReviewAuditRepo(db).record(
+        ReviewAuditCreate(kind="document", subject_id=reviewed, action="link_entity")
+    )
+
+    scanned = documents.list_terminal_plan_retries()
+    assert [(row.id, reason) for row, reason in scanned] == [
+        (gap, "not_mlt_relevant"),
+        (decided, "plan_v5"),
+    ]
 
 
 def test_manual_alias_resolves_even_when_another_name_scores_higher(db) -> None:

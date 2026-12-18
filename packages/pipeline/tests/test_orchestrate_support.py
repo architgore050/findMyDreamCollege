@@ -346,6 +346,44 @@ class MemoryDocuments:
             counts[role] = counts.get(role, 0) + 1
         return counts
 
+    def list_missing_entity(self, *, after_id: int = 0, limit: int = 500) -> list[DocumentRecord]:
+        """Mirror of the entity-hint backfill scan (evidence rows, keyset on id)."""
+        rows = sorted(self.rows.values(), key=lambda row: row.id)
+        return [
+            row
+            for row in rows
+            if row.entity_id is None
+            and (row.role or "evidence") == "evidence"
+            and row.id > after_id
+        ][:limit]
+
+    def set_entity_hint(self, document_id: int, entity_id: int) -> bool:
+        """Mirror of the conditional fill: never overwrites a stored entity."""
+        record = self.get(document_id)
+        if record is None or record.entity_id is not None:
+            return False
+        self.rows[record.url] = record.model_copy(update={"entity_id": int(entity_id)})
+        return True
+
+    def list_terminal_plan_retries(
+        self, limit: int = 5000, *, after_id: int = 0
+    ) -> list[tuple[Any, str | None]]:
+        """Mirror of the terminal-verdict scan (human decisions, non-evidence, dead URLs out)."""
+        rows = sorted(self.rows.values(), key=lambda row: row.id)
+        result: list[tuple[Any, str | None]] = []
+        for row in rows:
+            if row.id <= after_id:
+                continue
+            record = self.retries.get(("document", row.id, "plan"))
+            if record is None or not record.terminal:
+                continue
+            if row.id in self.human_reviews or row.http_status in (404, 410):
+                continue
+            if (row.role or "evidence") != "evidence":
+                continue
+            result.append((row, record.last_reason))
+        return result[:limit]
+
 
 class MemorySnapshots:
     def __init__(

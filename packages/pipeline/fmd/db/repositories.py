@@ -2123,6 +2123,40 @@ class DocumentsRepo:
             ).fetchone()
         return _document(row) if row else None
 
+    def set_entity_hint(self, document_id: int, entity_id: int) -> bool:
+        """Fill a NULL entity from reference provenance; never overwrite a decision.
+
+        ``institution_domains`` maps the document's host to exactly one
+        institution, which is the same identity crawl stamps on discovered refs.
+        The write is deliberately conditional: a stored entity (from a plan, a
+        human decision or an earlier backfill) is an answer, not a gap, and this
+        hint only fills gaps. Returns whether a row was written, so the caller's
+        counter is the real number of filled documents (idempotent across runs).
+        """
+        with self.db.connection() as conn:
+            row = conn.execute(
+                "UPDATE documents SET entity_id = %s "
+                "WHERE id = %s AND entity_id IS NULL RETURNING id",
+                (int(entity_id), int(document_id)),
+            ).fetchone()
+        return row is not None
+
+    def list_missing_entity(self, *, after_id: int = 0, limit: int = 500) -> list[DocumentRecord]:
+        """Evidence documents with no entity yet, oldest first (hint backfill).
+
+        Keyset-paged on ``id`` so the caller can walk the whole gap set while
+        writing to it: a filled row leaves the set and the cursor never skips a
+        row. Non-evidence roles are not extraction candidates and are excluded.
+        """
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM documents "
+                "WHERE entity_id IS NULL AND COALESCE(role, 'evidence') = 'evidence' "
+                "AND id > %s ORDER BY id LIMIT %s",
+                (int(after_id), int(limit)),
+            ).fetchall()
+        return [_document(row) for row in rows]
+
     def count_unplanned(self) -> dict[str, int]:
         """Documents extraction will not read, bucketed by *honest* reason.
 
@@ -2218,9 +2252,11 @@ class DocumentsRepo:
         stamp (unlike ``force``, a retry asks "did the inputs change?" at the
         very same version). A retry row that is backing off or exhausted is
         skipped (no row = never retried = due now), a ``terminal`` row is a
-        settled verdict and is never re-armed, and a document a human reviewed
-        is never returned: the audit trail outranks any retry. ``force`` wins
-        when both are set (it is the only way back from a terminal row).
+        settled verdict and is never re-armed here (the planning pass re-opens
+        one itself, after clearing its row, when a settlement input changed),
+        and a document a human reviewed is never returned: the audit trail
+        outranks any retry. ``force`` wins when both are set (it is the only
+        way back from a terminal row).
         """
         if retry_abstained and not force:
             with self.db.connection() as conn:
@@ -2286,6 +2322,39 @@ class DocumentsRepo:
                 "  AND rs.stage = 'plan' AND rs.terminal)"
             ).fetchone()
         return int(row["n"]) if row else 0
+
+    def list_terminal_plan_retries(
+        self, limit: int = 5000, *, after_id: int = 0
+    ) -> list[tuple[DocumentRecord, str | None]]:
+        """Terminal planning verdicts with the reason they were settled on.
+
+        The planning pass re-opens a settled verdict only when an input it
+        depended on changed (the entity hint appeared, the planner version
+        moved); that input identity is carried in ``retry_state.last_reason``
+        (see :mod:`fmd.orchestrate.retry`). Rows a human decided, non-evidence
+        roles (never extraction candidates) and dead URLs are excluded here: a
+        person's decision is final and a 404/410 is settled by the URL itself,
+        never by a planner.
+
+        Returns ``(document, last_reason)`` pairs oldest first, keyset-paged on
+        document id (``after_id``) and bounded by ``limit`` so one pass can scan
+        the ledger in pages without ever looping unboundedly.
+        """
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                "SELECT d.*, rs.last_reason AS retry_reason "
+                "FROM retry_state rs "
+                "JOIN documents d ON d.id = rs.subject_id "
+                "WHERE rs.subject_kind = 'document' AND rs.stage = 'plan' "
+                "AND rs.terminal AND d.id > %s "
+                "AND COALESCE(d.role, 'evidence') = 'evidence' "
+                "AND (d.http_status IS NULL OR d.http_status NOT IN (404, 410)) "
+                "AND NOT EXISTS (SELECT 1 FROM review_audit r "
+                "  WHERE r.kind = 'document' AND r.subject_id = d.id) "
+                "ORDER BY d.id LIMIT %s",
+                (int(after_id), int(limit)),
+            ).fetchall()
+        return [(_document(row), row.get("retry_reason")) for row in rows]
 
     def settle_terminal_http(self) -> dict[str, int]:
         """Reject 404/410 documents for good and drop their retry rows.
@@ -2526,9 +2595,10 @@ class DocumentsRepo:
         would re-arm the document ("no row = never retried = due now") and the
         retry queue would re-read the same bytes every cycle. The row is
         upserted with ``terminal = true``; the retry queue excludes it and only
-        ``--force`` (or a human review action, which deletes it) brings the
-        document back. Idempotent: settling again updates the same row and
-        never increments ``attempts``.
+        ``--force`` (or a human review action, which deletes it, or the
+        planning pass re-opening a stale settlement) brings the document back.
+        Idempotent: settling again updates the same row and never increments
+        ``attempts``.
         """
         with self.db.connection() as conn:
             row = _settle_retry(
@@ -2881,6 +2951,19 @@ class InstitutionDomainsRepo:
             ).fetchall()
         by_host = {str(row["domain"]): int(row["entity_id"]) for row in rows}
         return best_entity_match(value, by_host)
+
+    def entity_hints(self) -> dict[str, int]:
+        """Every stored domain spelling that names an entity, as one mapping.
+
+        The batch form of :meth:`entity_for_host` for callers that resolve many
+        documents: one read, then :func:`fmd.domains.best_entity_match` per
+        host. The matching rule stays in one place; this only loads its input.
+        """
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                "SELECT domain, entity_id FROM institution_domains WHERE entity_id IS NOT NULL"
+            ).fetchall()
+        return {str(row["domain"]): int(row["entity_id"]) for row in rows}
 
     def mark(
         self,
