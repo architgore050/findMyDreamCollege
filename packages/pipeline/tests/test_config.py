@@ -83,6 +83,18 @@ def test_legacy_font_probe_must_not_park_on_weaker_evidence_than_routing(
     assert "legacy_font_probe_min_score" in str(excinfo.value)
 
 
+def test_legacy_font_sample_needs_at_least_one_page(config_dir: Path) -> None:
+    path = config_dir / "acquire.yaml"
+    payload = _read(path)
+    payload["tiers"]["legacy_font_sample_pages"] = 0
+    _write(path, payload)
+
+    with pytest.raises(ConfigError) as excinfo:
+        load_registry(config_dir, env={})
+
+    assert "legacy_font_sample_pages" in str(excinfo.value)
+
+
 def test_unknown_adapter_is_rejected(config_dir: Path) -> None:
     path = config_dir / "sources.yaml"
     payload = _read(path)

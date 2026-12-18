@@ -608,6 +608,15 @@ class AcquisitionStage:
             summary.bump(f"legacy_font_probe:{probe_info.get('verdict')}")
             if probe_info.get("verdict") == "legacy_font_only":
                 summary.bump("legacy_font_probe_pages_saved", pages)
+            sample = probe_info.get("sample") or {}
+            if sample:
+                sample_pages = len(sample.get("pages") or [])
+                summary.bump(f"legacy_font_sample:{sample.get('verdict')}")
+                summary.bump("legacy_font_sample_pages", sample_pages)
+                if sample.get("verdict") == "undecodable":
+                    # Net of the pages the sample spent: the full conversion
+                    # did not run, the sample did.
+                    summary.bump("legacy_font_sample_pages_saved", max(pages - sample_pages, 0))
         refused = bool(getattr(doc, "is_refused", False))
         if document is not None and not refused:
             # Acquisition succeeded (live conversion or cache hit): settle the

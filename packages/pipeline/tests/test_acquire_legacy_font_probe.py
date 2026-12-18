@@ -13,6 +13,7 @@ import struct
 import pytest
 from pdf_builder import Page, build_pdf
 
+from fmd.acquire.errors import TierUnavailable
 from fmd.acquire.legacy_font_probe import (
     LEGACY,
     LEGACY_FONT_ONLY,
@@ -26,12 +27,24 @@ from fmd.acquire.legacy_font_probe import (
     classify_font,
     font_facts,
     probe_legacy_fonts,
+    select_sample_pages,
 )
 from fmd.acquire.tiers import AcquirePolicy, ExtractedDoc, run_tiers, t0_extract
 
 #: Kruti-Dev-style Hindi: ¼/½ brackets, Indic ligature clusters, glued
 #: punctuation and a k-dominated alphabet. WinAnsi bytes, so octal escapes.
 LEGACY_TEXT = b"\274v{kjs ,d gtkj :Ik;s\275 vkSj dqN ugha"
+
+#: The same fingerprint as decoded text (what an OCR that cannot read the
+#: rendered glyphs returns).
+LEGACY_MOJIBAKE = "\u00bcv{kjs ,d gtkj :Ik;s\u00bd vkSj dqN ugha"
+
+#: Real Devanagari: what a successful OCR decode looks like.
+DECODED_HINDI = (
+    "\u0915\u0941\u0932 \u0936\u0941\u0932\u094d\u0915 \u092a\u093e\u0902\u091a "
+    "\u0939\u091c\u093e\u0930 \u0930\u0941\u092a\u092f\u0947 "
+    "\u092a\u094d\u0930\u0924\u093f \u0935\u0930\u094d\u0937"
+)
 
 #: Ordinary English with the glued punctuation that trips the text heuristic.
 ENGLISH_WITH_GLUED_PUNCTUATION = (
@@ -71,6 +84,21 @@ def _no_text_pdf() -> bytes:
 
 def _stub_doc(text: str, *, tier: str = "T2") -> ExtractedDoc:
     return ExtractedDoc(text=text, page_map=[], tables=[], tier=tier, tool="stub")
+
+
+def _lookalike_pages(count: int) -> bytes:
+    """Fingerprint-triggering English in Unicode fonts, one page per entry."""
+    return build_pdf([Page("Helvetica", ENGLISH_WITH_GLUED_PUNCTUATION)] * count)
+
+
+def _pdf_page_count(data: bytes) -> int:
+    import pypdfium2 as pdfium
+
+    pdf = pdfium.PdfDocument(data)
+    try:
+        return len(pdf)
+    finally:
+        pdf.close()
 
 
 # ------------------------------------------------------------- font facts
@@ -341,7 +369,208 @@ def test_an_unreadable_probe_never_parks() -> None:
     assert any("legacy_font_probe: unavailable" in note for note in doc.notes)
 
 
+# --------------------------------------------------- pre-OCR decode sample
+
+
+def test_sample_pages_spread_over_the_text_bearing_pages() -> None:
+    assert select_sample_pages([10, 0, 10, 0, 10, 0, 10], max_pages=3) == (1, 5, 7)
+    assert select_sample_pages([0, 0], max_pages=3) == ()
+    assert select_sample_pages([5, 0, 7], max_pages=2) == (1, 3)
+    assert select_sample_pages([5, 9, 7], max_pages=1) == (2,)
+    assert select_sample_pages([1, 2, 3], max_pages=5) == (1, 2, 3)
+
+
+@pytest.mark.skipif(
+    __import__("importlib").util.find_spec("pdftext") is None,
+    reason="pdftext is not installed; run `uv sync --all-extras`",
+)
+def test_an_undecodable_sample_parks_before_the_full_conversion() -> None:
+    calls: list[bytes] = []
+
+    def t2(data: bytes) -> ExtractedDoc:
+        calls.append(data)
+        return _stub_doc(LEGACY_MOJIBAKE)
+
+    doc = run_tiers(_lookalike_pages(5), policy=_policy(), t2=t2)
+
+    assert len(calls) == 1, "only the sample may be converted, never the document"
+    assert _pdf_page_count(calls[0]) == _policy().legacy_font_sample_pages
+    assert doc.tier == "T3"
+    assert doc.needs_review is True
+    assert doc.review_reason == "legacy_font_undecodable"
+    assert doc.legacy_font_indic is True
+    assert doc.legacy_font_probe is not None
+    sample = doc.legacy_font_probe["sample"]
+    assert sample["verdict"] == "undecodable"
+    assert sample["pages"] == [1, 3, 5]
+    assert sample["glued_punctuation"] >= 1
+    assert "legacy_font_sample" in (doc.review_detail or "")
+    assert "score=" in (doc.review_detail or "")
+    assert "glued_punctuation=" in (doc.review_detail or "")
+    assert any("legacy_font_sample" in note for note in doc.notes)
+    review = doc.as_review_item()
+    assert review["reasons"] == ["legacy_font_undecodable"]
+    assert review["legacy_font_probe"]["sample"]["score"] == sample["score"]
+
+
+@pytest.mark.skipif(
+    __import__("importlib").util.find_spec("pdftext") is None,
+    reason="pdftext is not installed; run `uv sync --all-extras`",
+)
+def test_a_decodable_sample_is_not_parked() -> None:
+    calls: list[bytes] = []
+
+    def t2(data: bytes) -> ExtractedDoc:
+        calls.append(data)
+        if len(calls) == 1:
+            return _stub_doc(DECODED_HINDI)
+        return _stub_doc("full document text")
+
+    doc = run_tiers(_lookalike_pages(5), policy=_policy(), t2=t2)
+
+    assert len(calls) == 2, "the full conversion still runs after a decoded sample"
+    assert doc.tier == "T2"
+    assert doc.needs_review is False
+    assert doc.legacy_font_probe is not None
+    assert doc.legacy_font_probe["sample"]["verdict"] == "decoded"
+
+
+@pytest.mark.skipif(
+    __import__("importlib").util.find_spec("pdftext") is None,
+    reason="pdftext is not installed; run `uv sync --all-extras`",
+)
+def test_an_empty_sample_never_parks() -> None:
+    calls: list[bytes] = []
+
+    def t2(data: bytes) -> ExtractedDoc:
+        calls.append(data)
+        return _stub_doc("") if len(calls) == 1 else _stub_doc("full document text")
+
+    doc = run_tiers(_lookalike_pages(5), policy=_policy(), t2=t2)
+
+    assert len(calls) == 2
+    assert doc.needs_review is False
+    assert doc.legacy_font_probe is not None
+    assert doc.legacy_font_probe["sample"]["verdict"] == "no_verdict"
+
+
+@pytest.mark.skipif(
+    __import__("importlib").util.find_spec("pdftext") is None,
+    reason="pdftext is not installed; run `uv sync --all-extras`",
+)
+def test_an_anomalous_sample_never_parks() -> None:
+    calls: list[bytes] = []
+
+    def t2(data: bytes) -> ExtractedDoc:
+        calls.append(data)
+        if len(calls) == 1:
+            return ExtractedDoc(
+                text=LEGACY_MOJIBAKE,
+                page_map=[],
+                tables=[],
+                tier="T2",
+                tool="stub",
+                needs_review=True,
+                review_reason="test_anomaly",
+            )
+        return _stub_doc("full document text")
+
+    doc = run_tiers(_lookalike_pages(5), policy=_policy(), t2=t2)
+
+    assert len(calls) == 2
+    assert doc.needs_review is False
+
+
+@pytest.mark.skipif(
+    __import__("importlib").util.find_spec("pdftext") is None,
+    reason="pdftext is not installed; run `uv sync --all-extras`",
+)
+def test_an_unavailable_sample_continues_to_the_full_conversion() -> None:
+    calls: list[bytes] = []
+
+    def t2(data: bytes) -> ExtractedDoc:
+        calls.append(data)
+        if len(calls) == 1:
+            raise TierUnavailable("sample OCR unavailable")
+        return _stub_doc("full document text")
+
+    doc = run_tiers(_lookalike_pages(5), policy=_policy(), t2=t2)
+
+    assert len(calls) == 2
+    assert doc.needs_review is False
+    assert any("legacy_font_sample: unavailable" in note for note in doc.notes)
+
+
+@pytest.mark.skipif(
+    __import__("importlib").util.find_spec("pdftext") is None,
+    reason="pdftext is not installed; run `uv sync --all-extras`",
+)
+def test_an_image_only_scan_is_not_sampled() -> None:
+    calls: list[bytes] = []
+
+    def t2(_data: bytes) -> ExtractedDoc:
+        calls.append(_data)
+        return _stub_doc("ocr text")
+
+    doc = run_tiers(build_pdf([Page("Helvetica", b"")] * 5), policy=_policy(), t2=t2)
+
+    assert len(calls) == 1
+    assert doc.legacy_font_probe is None
+
+
 # ---------------------------------------------------- acquisition stage (DB-ish)
+
+
+@pytest.mark.skipif(
+    __import__("importlib").util.find_spec("pdftext") is None,
+    reason="pdftext is not installed; run `uv sync --all-extras`",
+)
+def test_acquire_stage_counts_the_sample_verdict_and_net_pages(tmp_path, monkeypatch) -> None:
+    """An inconclusive probe + an undecodable sample parks and reports the net.
+
+    The document is fingerprint-triggering English in Unicode fonts (so the
+    font probe cannot park it), and the injected OCR returns the fingerprint:
+    the sample is the only check that can refuse it before the full conversion.
+    """
+    from pathlib import Path
+
+    from test_w10_support import RaisingRouter, SnapshotHarness
+
+    from fmd.config import load_registry
+    from fmd.orchestrate.acquire import AcquisitionStage
+    from fmd.orchestrate.ledger import RunSummary, utcnow
+
+    registry = load_registry(Path(__file__).resolve().parents[3] / "config", env={})
+    harness = SnapshotHarness(tmp_path / "harness", registry, router=RaisingRouter())
+    harness.add_pdf_document("https://college.ac.in/lookalike.pdf", content=_lookalike_pages(5))
+
+    def no_full_t2(data: bytes, **_kwargs: object) -> ExtractedDoc:
+        assert _pdf_page_count(data) == 3, "only the sample pages may be converted"
+        return _stub_doc(LEGACY_MOJIBAKE)
+
+    monkeypatch.setattr("fmd.acquire.tiers.t2_extract", no_full_t2)
+    stage = AcquisitionStage(
+        snapshots=harness.snapshots,
+        documents=harness.documents,
+        store=harness.store,
+        parse_cache=harness.parse_cache,
+        policy=AcquirePolicy.load(acquire=registry.acquire),
+        t0=t0_extract,
+        t1=lambda _data: (_ for _ in ()).throw(AssertionError("T1 must not run")),
+    )
+
+    summary = RunSummary(run_id="test", stage="acquire", started_at=utcnow())
+    stage.run(summary=summary, limit=5)
+
+    document = harness.documents.get_by_url("https://college.ac.in/lookalike.pdf")
+    assert document.plan_state == "needs_review"
+    assert document.plan_reason == "t3_needs_review:legacy_font_undecodable"
+    assert summary.counts["legacy_font_probe:unicode_text_layer"] == 1
+    assert summary.counts["legacy_font_sample:undecodable"] == 1
+    assert summary.counts["legacy_font_sample_pages"] == 3
+    assert summary.counts["legacy_font_sample_pages_saved"] == 5 - 3
+    outcome = summary.outcomes[-1]
+    assert outcome["review"]["legacy_font_probe"]["sample"]["verdict"] == "undecodable"
 
 
 @pytest.mark.skipif(
