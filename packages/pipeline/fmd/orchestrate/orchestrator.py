@@ -530,8 +530,6 @@ class Orchestrator:
                 domain_provider=providers,
                 entity_hints=self._entity_hints(selected),
             )
-            if admission is not None:
-                admission.record_summary()
             if not dry_run:
                 crawler.drain(
                     summary=summary,
@@ -556,6 +554,11 @@ class Orchestrator:
             # exits non-zero instead of failing every remaining ref one by one.
             network_abort = exc
             logger.warning("crawl stopped by network outage: %s", exc)
+        finally:
+            if admission is not None:
+                # The admission record is complete once the walk stream ends -
+                # also when it ended in an outage.
+                admission.record_summary()
 
         self._record_probe_verdict(summary)
 
