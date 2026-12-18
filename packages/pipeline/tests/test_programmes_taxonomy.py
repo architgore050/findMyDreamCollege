@@ -223,14 +223,16 @@ def test_normalisation_collapse_case_and_whitespace() -> None:
 
 
 def test_semantic_cache_key_is_name_and_institution_type_scoped() -> None:
-    base = decision_cache_key("b sc mlt", "institution:IN", "mlt-definition-v1")
-    assert base == decision_cache_key("b sc mlt", "institution:IN", "mlt-definition-v1")
-    assert base != decision_cache_key("b sc mls", "institution:IN", "mlt-definition-v1")
+    base = decision_cache_key("b sc mlt", "institution:IN", "mlt-definition-v1", "v1")
+    assert base == decision_cache_key("b sc mlt", "institution:IN", "mlt-definition-v1", "v1")
+    assert base != decision_cache_key("b sc mls", "institution:IN", "mlt-definition-v1", "v1")
     # A new definition version invalidates every cached decision.
-    assert base != decision_cache_key("b sc mlt", "institution:IN", "mlt-definition-v2")
+    assert base != decision_cache_key("b sc mlt", "institution:IN", "mlt-definition-v2", "v1")
+    # A new prompt version does too: the key must say why a re-ask is justified.
+    assert base != decision_cache_key("b sc mlt", "institution:IN", "mlt-definition-v1", "v2")
     # Institution identity is deliberately NOT in the key: two institutions
     # naming a programme identically share one decision (the learning loop).
-    assert base != decision_cache_key("b sc mlt", "institution:AU", "mlt-definition-v1")
+    assert base != decision_cache_key("b sc mlt", "institution:AU", "mlt-definition-v1", "v1")
 
 
 def test_field_signal_prefilter() -> None:

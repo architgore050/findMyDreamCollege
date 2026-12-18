@@ -16,6 +16,7 @@ conservative-by-construction ones from 14 §B2:
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -78,8 +79,28 @@ class FakeStore:
     def get(self, cache_key: str):
         return self.rows.get(cache_key)
 
+    def get_manual(self, normalised_name: str, institution_type: str | None):
+        manual = [
+            row
+            for row in self.rows.values()
+            if row.normalised_name == normalised_name
+            and row.institution_type == institution_type
+            and row.tier == "manual"
+        ]
+        return max(manual, key=lambda row: getattr(row, "id", 0), default=None)
+
+    def attempts(self, normalised_name: str, institution_type: str | None) -> int:
+        spent = [
+            row.attempts
+            for row in self.rows.values()
+            if row.normalised_name == normalised_name
+            and row.institution_type == institution_type
+            and row.decided_by == "classifier"
+        ]
+        return max(spent, default=0)
+
     def put(self, payload: dict):
-        record = SimpleNamespace(**payload)
+        record = SimpleNamespace(**{"attempts": 1, "id": len(self.rows) + 1, **payload})
         self.rows[payload["cache_key"]] = record
         return record
 
@@ -87,7 +108,12 @@ class FakeStore:
 def _candidate(name: str, *, country: str | None = "AU", evidence: tuple[str, ...] = ()) -> tuple:
     config = load_registry(CONFIG_PATH, env={}).programmes
     normalised = " ".join(name.casefold().split())
-    key = decision_cache_key(normalised, f"institution:{country or ''}", config.definition.version)
+    key = decision_cache_key(
+        normalised,
+        f"institution:{country or ''}",
+        config.definition.version,
+        config.classifier.prompt_version,
+    )
     candidate = EquivalenceCandidate(
         key=key,
         normalised_name=normalised,
@@ -303,6 +329,218 @@ def test_cached_semantic_decision_makes_zero_provider_calls(registry) -> None:
     assert decision.prompt_version == "v1"
 
 
+def test_uncertain_answer_is_memoised_and_not_reasked(registry) -> None:
+    """A stored `uncertain` is an answer: the identical question is not retried.
+
+    drained13aa re-asked one identical prompt 26 times because cached-uncertain
+    rows were deliberately re-asked; every answer was `uncertain`.
+    """
+    evidence = ('claim 7 [curriculum.lab] "clinical laboratory diagnostics"',)
+    candidate, key = _candidate("Molecular Diagnostics and Research Laboratory", evidence=evidence)
+    router = FakeRouter(
+        default={
+            "equivalent": "uncertain",
+            "confidence": 0.2,
+            "rationale": "cannot tell from the name",
+            "evidence": [],
+        }
+    )
+    store = FakeStore()
+    taxonomy = Taxonomy(registry.programmes)
+    first, _notes = classify(
+        [candidate],
+        taxonomy=taxonomy,
+        config=registry.programmes,
+        router=router,
+        store=store,
+    )
+    assert first[key].needs_review and not first[key].cached
+    assert len(router.calls) == 1
+    second, notes = classify(
+        [candidate],
+        taxonomy=taxonomy,
+        config=registry.programmes,
+        router=router,
+        store=store,
+    )
+    # Not re-collected into a model call; the parked answer is replayed.
+    assert len(router.calls) == 1
+    assert second[key].cached and second[key].needs_review
+    assert second[key].reason == "semantic_uncertain"
+    assert notes == []
+
+
+def test_changed_prompt_version_reasks(registry) -> None:
+    """A prompt bump changes the cache key, so the question is genuinely new."""
+    config = registry.programmes
+    candidate, _key = _candidate(
+        "Molecular Diagnostics and Research Laboratory",
+        evidence=('claim 7 [curriculum.lab] "clinical laboratory diagnostics"',),
+    )
+    router = FakeRouter(
+        default={"equivalent": "uncertain", "rationale": "cannot tell", "evidence": []}
+    )
+    store = FakeStore()
+    classify(
+        [candidate],
+        taxonomy=Taxonomy(config),
+        config=config,
+        router=router,
+        store=store,
+    )
+    assert len(router.calls) == 1
+    bumped = config.model_copy(
+        update={"classifier": config.classifier.model_copy(update={"prompt_version": "v2"})}
+    )
+    rekeyed = replace(
+        candidate,
+        key=decision_cache_key(
+            candidate.normalised_name,
+            candidate.institution_type,
+            config.definition.version,
+            "v2",
+        ),
+    )
+    decisions, _notes = classify(
+        [rekeyed],
+        taxonomy=Taxonomy(bumped),
+        config=bumped,
+        router=router,
+        store=store,
+    )
+    assert len(router.calls) == 2
+    assert decisions[rekeyed.key].needs_review
+
+
+def test_changed_definition_version_reasks(registry) -> None:
+    """A definition bump is the other justified re-ask (the key names it)."""
+    config = registry.programmes
+    candidate, _key = _candidate(
+        "Molecular Diagnostics and Research Laboratory",
+        evidence=('claim 7 [curriculum.lab] "clinical laboratory diagnostics"',),
+    )
+    router = FakeRouter(
+        default={"equivalent": "uncertain", "rationale": "cannot tell", "evidence": []}
+    )
+    store = FakeStore()
+    classify(
+        [candidate],
+        taxonomy=Taxonomy(config),
+        config=config,
+        router=router,
+        store=store,
+    )
+    bumped = config.model_copy(
+        update={"definition": config.definition.model_copy(update={"version": "mlt-definition-v2"})}
+    )
+    rekeyed = replace(
+        candidate,
+        key=decision_cache_key(
+            candidate.normalised_name,
+            candidate.institution_type,
+            "mlt-definition-v2",
+            config.classifier.prompt_version,
+        ),
+    )
+    classify(
+        [rekeyed],
+        taxonomy=Taxonomy(bumped),
+        config=bumped,
+        router=router,
+        store=store,
+    )
+    assert len(router.calls) == 2
+
+
+def test_attempt_cap_parks_terminally(registry) -> None:
+    """After max_attempts the name is parked: no further call, specific reason."""
+    config = registry.programmes.model_copy(
+        update={"classifier": registry.programmes.classifier.model_copy(update={"max_attempts": 1})}
+    )
+    candidate, _key = _candidate(
+        "Molecular Diagnostics and Research Laboratory",
+        evidence=('claim 7 [curriculum.lab] "clinical laboratory diagnostics"',),
+    )
+    router = FakeRouter(
+        default={"equivalent": "uncertain", "rationale": "cannot tell", "evidence": []}
+    )
+    store = FakeStore()
+    classify([candidate], taxonomy=Taxonomy(config), config=config, router=router, store=store)
+    assert len(router.calls) == 1
+    # A prompt bump is a justified re-ask, but this name has spent its attempt.
+    bumped = config.model_copy(
+        update={"classifier": config.classifier.model_copy(update={"prompt_version": "v2"})}
+    )
+    rekeyed = replace(
+        candidate,
+        key=decision_cache_key(
+            candidate.normalised_name,
+            candidate.institution_type,
+            config.definition.version,
+            "v2",
+        ),
+    )
+    decisions, notes = classify(
+        [rekeyed],
+        taxonomy=Taxonomy(bumped),
+        config=bumped,
+        router=router,
+        store=store,
+    )
+    decision = decisions[rekeyed.key]
+    assert len(router.calls) == 1  # capped: the model is not asked again
+    assert decision.reason == "semantic_uncertain_attempts_exhausted"
+    assert decision.needs_review and not decision.in_scope
+    assert "attempts_exhausted" in decision.flags
+    assert any("parked" in note for note in notes)
+    # The terminal decision is persisted under the new key: a later run
+    # replays it instead of asking.
+    assert store.get(rekeyed.key).needs_review is True
+    classify([rekeyed], taxonomy=Taxonomy(bumped), config=bumped, router=router, store=store)
+    assert len(router.calls) == 1
+
+
+def test_manual_decision_survives_a_prompt_version_bump(registry) -> None:
+    """A human verdict is looked up by name, not only by versioned cache key."""
+    config = registry.programmes
+    candidate, key = _candidate("Bachelor of Laboratory Practice")
+    old_key = decision_cache_key(
+        candidate.normalised_name,
+        candidate.institution_type,
+        config.definition.version,
+        "v0",
+    )
+    store = FakeStore()
+    store.rows[old_key] = SimpleNamespace(
+        cache_key=old_key,
+        normalised_name=candidate.normalised_name,
+        institution_type=candidate.institution_type,
+        decision="in_scope",
+        tier="manual",
+        confidence=None,
+        rationale="human checked the syllabus",
+        evidence=["syllabus"],
+        model=None,
+        prompt_version=None,
+        cached=False,
+        needs_review=False,
+        flags=[],
+        decided_by="human",
+        attempts=1,
+    )
+    router = FakeRouter()
+    decisions, _notes = classify(
+        [candidate],
+        taxonomy=Taxonomy(config),
+        config=config,
+        router=router,
+        store=store,
+    )
+    assert decisions[key].tier == "manual"
+    assert decisions[key].in_scope
+    assert router.calls == []
+
+
 def test_manual_decision_wins_over_classifier(registry) -> None:
     candidate, key = _candidate("Bachelor of Laboratory Practice")
     store = FakeStore()
@@ -339,7 +577,12 @@ def test_one_call_per_new_name_not_per_row(registry) -> None:
     taxonomy = Taxonomy(config)
     router = FakeRouter(default={"equivalent": "no", "confidence": 0.7, "evidence": ["claim 1"]})
     normalised = "bachelor of laboratory practice"
-    key = decision_cache_key(normalised, "institution:AU", config.definition.version)
+    key = decision_cache_key(
+        normalised,
+        "institution:AU",
+        config.definition.version,
+        config.classifier.prompt_version,
+    )
     candidates = [
         EquivalenceCandidate(
             key=key,
@@ -406,10 +649,15 @@ def test_scoper_manual_decision_beats_rules(registry) -> None:
     store = FakeStore()
     config = registry.programmes
     key = decision_cache_key(
-        "b sc medical laboratory technology", "institution:IN", config.definition.version
+        "b sc medical laboratory technology",
+        "institution:IN",
+        config.definition.version,
+        config.classifier.prompt_version,
     )
     store.rows[key] = SimpleNamespace(
         cache_key=key,
+        normalised_name="b sc medical laboratory technology",
+        institution_type="institution:IN",
         decision="in_scope",
         tier="manual",
         confidence=None,
@@ -421,6 +669,7 @@ def test_scoper_manual_decision_beats_rules(registry) -> None:
         needs_review=False,
         flags=[],
         decided_by="human",
+        attempts=1,
     )
     scoper = _scoper(registry, store=store, router=FakeRouter())
     inp = ScopeInput(
@@ -610,6 +859,26 @@ def test_record_manual_decision_persists_and_applies(registry) -> None:
 
         def scope_decision_get(self, key):
             return self.decisions.get(key)
+
+        def scope_decision_get_manual(self, normalised_name, institution_type):
+            manual = [
+                row
+                for row in self.decisions.values()
+                if row.normalised_name == normalised_name
+                and row.institution_type == institution_type
+                and row.tier == "manual"
+            ]
+            return max(manual, key=lambda row: getattr(row, "id", 0), default=None)
+
+        def scope_decision_attempts(self, normalised_name, institution_type):
+            spent = [
+                row.attempts
+                for row in self.decisions.values()
+                if row.normalised_name == normalised_name
+                and row.institution_type == institution_type
+                and row.decided_by == "classifier"
+            ]
+            return max(spent, default=0)
 
         def scope_decision_put(self, create):
             record = SimpleNamespace(**create.model_dump())

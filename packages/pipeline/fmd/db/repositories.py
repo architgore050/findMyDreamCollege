@@ -645,9 +645,11 @@ class ProgrammeScopeDecisionCreate(RowModel):
     """One durable scoping decision (classifier cache + manual learning loop).
 
     ``cache_key`` is the sha256 over (normalised name, institution type,
-    definition version): one model call per new *name*, not per row. Human
-    decisions use the same key space with ``decided_by='human'`` and
-    ``tier='manual'`` so Tier 1 consumes them before any classifier call.
+    definition version, prompt version): one model call per new *name*, not
+    per row. Human decisions use the same key space with ``decided_by='human'``
+    and ``tier='manual'`` so Tier 1 consumes them before any classifier call.
+    ``attempts`` is the model-call ordinal for the name (across cache-key
+    versions); a name at ``classifier.max_attempts`` is parked terminally.
     """
 
     cache_key: str
@@ -667,6 +669,7 @@ class ProgrammeScopeDecisionCreate(RowModel):
     flags: list[str] = []
     definition_version: str
     decided_by: Literal["classifier", "human"] = "classifier"
+    attempts: int = 1
     note: str | None = None
 
 
@@ -4371,6 +4374,48 @@ class ProgrammesRepo:
             ).fetchone()
         return _scope_decision(row) if row else None
 
+    def scope_decision_get_manual(
+        self, normalised_name: str, institution_type: str | None
+    ) -> ProgrammeScopeDecision | None:
+        """The latest human decision for a name, across cache-key versions.
+
+        A prompt or definition bump changes the cache key; the human verdict
+        must not be lost with it (manual > semantic is the precedence).
+        """
+        with self.db.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM programme_scope_decisions
+                WHERE normalised_name = %s
+                  AND institution_type IS NOT DISTINCT FROM %s
+                  AND tier = 'manual'
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (normalised_name, institution_type),
+            ).fetchone()
+        return _scope_decision(row) if row else None
+
+    def scope_decision_attempts(self, normalised_name: str, institution_type: str | None) -> int:
+        """Model calls already spent on a name, across cache-key versions.
+
+        The bounded-attempt cap reads this before asking: an ``uncertain``
+        answer survives every key version, so without the cross-version count
+        a prompt bump would resurrect the endless retry.
+        """
+        with self.db.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT COALESCE(max(attempts), 0) AS n
+                FROM programme_scope_decisions
+                WHERE normalised_name = %s
+                  AND institution_type IS NOT DISTINCT FROM %s
+                  AND decided_by = 'classifier'
+                """,
+                (normalised_name, institution_type),
+            ).fetchone()
+        return int(row["n"]) if row else 0
+
     def scope_decision_put(
         self, decision: ProgrammeScopeDecisionCreate
     ) -> tuple[ProgrammeScopeDecision, bool]:
@@ -4379,7 +4424,9 @@ class ProgrammesRepo:
         A human decision overwrites the classifier's for the same key — manual
         always wins — but the previous row's *content* is preserved in the
         caller's audit trail (the CLI prints it); the table keeps one row per
-        key so lookups stay exact. Returns ``(record, created)``.
+        key so lookups stay exact. ``attempts`` is monotonic (a manual
+        overwrite never resets the classifier calls already spent on the
+        name). Returns ``(record, created)``.
         """
         with self.db.connection() as conn:
             row = conn.execute(
@@ -4387,8 +4434,8 @@ class ProgrammesRepo:
                 INSERT INTO programme_scope_decisions
                     (cache_key, normalised_name, raw_name, institution_type, country,
                      decision, tier, confidence, rationale, evidence, model, prompt_version,
-                     cached, needs_review, flags, definition_version, decided_by, note)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                     cached, needs_review, flags, definition_version, decided_by, attempts, note)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (cache_key) DO UPDATE SET
                     normalised_name = EXCLUDED.normalised_name,
                     raw_name = EXCLUDED.raw_name,
@@ -4406,6 +4453,7 @@ class ProgrammesRepo:
                     flags = EXCLUDED.flags,
                     definition_version = EXCLUDED.definition_version,
                     decided_by = EXCLUDED.decided_by,
+                    attempts = GREATEST(programme_scope_decisions.attempts, EXCLUDED.attempts),
                     note = EXCLUDED.note
                 RETURNING *, (xmax = 0) AS inserted
                 """,
@@ -4427,6 +4475,7 @@ class ProgrammesRepo:
                     _json(decision.flags),
                     decision.definition_version,
                     decision.decided_by,
+                    decision.attempts,
                     decision.note,
                 ),
             ).fetchone()

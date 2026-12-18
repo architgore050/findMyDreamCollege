@@ -1033,6 +1033,51 @@ def test_0010_scope_columns_and_decision_store(pg_database) -> None:
     assert counts["in_scope"] >= 0 and "out_of_scope" in counts
 
 
+def test_scope_decision_attempts_and_manual_across_versions(pg_database) -> None:
+    """0030: attempts are cross-version and monotonic; manual is found by name."""
+    from fmd.db.repositories import ProgrammeScopeDecisionCreate
+
+    suffix = _suffix()
+    repo = ProgrammesRepo(pg_database)
+    name = f"molecular diagnostics {suffix}"
+    first = ProgrammeScopeDecisionCreate(
+        cache_key="old-" + suffix,
+        normalised_name=name,
+        institution_type="institution:IN",
+        decision="uncertain",
+        tier="semantic",
+        needs_review=True,
+        definition_version="mlt-definition-v1",
+        prompt_version="v1",
+        attempts=1,
+    )
+    repo.scope_decision_put(first)
+    assert repo.scope_decision_attempts(name, "institution:IN") == 1
+    second = first.model_copy(
+        update={"cache_key": "new-" + suffix, "prompt_version": "v2", "attempts": 2}
+    )
+    repo.scope_decision_put(second)
+    assert repo.scope_decision_attempts(name, "institution:IN") == 2
+    # A stale re-put never lowers the spent-attempt count.
+    repo.scope_decision_put(second.model_copy(update={"attempts": 1}))
+    assert repo.scope_decision_get("new-" + suffix).attempts == 2
+    # A human decision stored under an older key is still found by name...
+    manual = first.model_copy(
+        update={
+            "cache_key": "manual-" + suffix,
+            "tier": "manual",
+            "decision": "in_scope",
+            "decided_by": "human",
+            "needs_review": False,
+        }
+    )
+    repo.scope_decision_put(manual)
+    found = repo.scope_decision_get_manual(name, "institution:IN")
+    assert found is not None and found.decided_by == "human"
+    # ...and it is not a classifier attempt.
+    assert repo.scope_decision_attempts(name, "institution:IN") == 2
+
+
 def test_0010_update_scope_and_merge_into(pg_database) -> None:
     repo = ProgrammesRepo(pg_database)
     institution_id = _institution(pg_database, _suffix())
