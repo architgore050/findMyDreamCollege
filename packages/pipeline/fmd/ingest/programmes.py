@@ -159,6 +159,7 @@ DEFAULT_PROGRAMME_MAPPING: dict[str, Any] = {
                 "Bachelor of Medical Laboratory Sciences(B.MLS)",
                 "B.Sc. Medical Laboratory Science",
                 "BSc Medical Laboratory Science",
+                "B.Sc. MLS",
                 "B.MLS",
                 "BMLS",
             ],
@@ -273,19 +274,7 @@ class ProgrammeMapping:
                     or value is not None
                 ):
                     raw[key] = value
-        aliases: dict[str, tuple[str, str]] = {}
-        for entry in raw.get("name_aliases") or ():
-            if not isinstance(entry, Mapping):
-                continue
-            key = _text(entry.get("key")).casefold()
-            label = _text(entry.get("label")) or key
-            if not key:
-                continue
-            names = [entry.get("label"), *(entry.get("aliases") or ())]
-            for name in names:
-                normalised = normalise_name(_text(name)).text if _text(name) else ""
-                if normalised:
-                    aliases.setdefault(normalised, (key, label))
+        aliases = _alias_index(raw.get("name_aliases") or ())
         rules: list[tuple[str, tuple[str, ...]]] = []
         for rule in raw.get("credential_rules") or ():
             if not isinstance(rule, Mapping):
@@ -356,6 +345,93 @@ def _tuple(value: Any) -> tuple[str, ...]:
 
 # --------------------------------------------------------------------- naming
 
+_PARENTHETICAL = re.compile(r"\(([^()]*)\)")
+
+
+def _fold_plural(token: str) -> str:
+    """One deterministic singular form of a token, for alias lookup only.
+
+    Programme names print the same credential as "Science" or "Sciences"; the
+    alias table declares one spelling and the fold lets the other reach it.
+    The fold is never used as a grouping key by itself, so a wrong stem can
+    only fail to match an alias, never merge two names.
+    """
+    if len(token) <= 3:
+        return token
+    if token.endswith("ies") and len(token) > 4:
+        return token[:-3] + "y"
+    if token.endswith(("ches", "shes", "xes", "zes", "ses")):
+        return token[:-2]
+    if token.endswith("s") and not token.endswith(("ss", "us", "is")):
+        return token[:-1]
+    return token
+
+
+def _folded_key(key: str) -> str:
+    return " ".join(_fold_plural(token) for token in key.split())
+
+
+def _alias_index(entries: Iterable[Any]) -> dict[str, tuple[str, str]]:
+    """normalised spelling (and its singular fold) -> ``(canonical key, label)``.
+
+    A folded spelling that would name two different canonical keys is ambiguous
+    and is dropped: variant matching may never merge two declared programmes.
+    """
+    candidates: dict[str, dict[str, str]] = {}
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            continue
+        key = _text(entry.get("key")).casefold()
+        label = _text(entry.get("label")) or key
+        if not key:
+            continue
+        for name in [entry.get("label"), *(entry.get("aliases") or ())]:
+            if not _text(name):
+                continue
+            normalised = normalise_name(_text(name)).text
+            for variant in dict.fromkeys((normalised, _folded_key(normalised))):
+                if variant:
+                    candidates.setdefault(variant, {}).setdefault(key, label)
+    index: dict[str, tuple[str, str]] = {}
+    for variant, by_key in candidates.items():
+        if len(by_key) == 1:
+            key, label = next(iter(by_key.items()))
+            index[variant] = (key, label)
+    return index
+
+
+def _alias_match(key: str, aliases: Mapping[str, tuple[str, str]]) -> tuple[str, str] | None:
+    """Resolve a normalised name through the alias table and its plural fold."""
+    for variant in dict.fromkeys((key, _folded_key(key))):
+        match = aliases.get(variant)
+        if match is not None:
+            return match
+    return None
+
+
+def _parenthetical_alias(name: str, mapping: ProgrammeMapping) -> tuple[str, str] | None:
+    """Resolve a credential abbreviation printed in parentheses.
+
+    ``"Bachelor of Medical Laboratory Science (B.MLS)"`` states its credential
+    twice; the abbreviation is registry vocabulary exactly like the long form.
+    It is only trusted when the surrounding name does not assert a different
+    credential (a Master's name is never relabelled a bachelor's by ``(B.MLS)``).
+    """
+    outer_level = credential_level_for(name, mapping)
+    for content in _PARENTHETICAL.findall(name):
+        match = _alias_match(normalise_name(content).text, mapping.aliases)
+        if match is None:
+            continue
+        inner_level = credential_level_for(match[0], mapping)
+        if (
+            outer_level != mapping.credential_default
+            and inner_level != mapping.credential_default
+            and outer_level != inner_level
+        ):
+            continue
+        return match
+    return None
+
 
 def normalise_programme_name(name: str, mapping: ProgrammeMapping) -> NameMatch:
     """ER-normalise a programme name, then resolve it through the alias table.
@@ -363,11 +439,15 @@ def normalise_programme_name(name: str, mapping: ProgrammeMapping) -> NameMatch:
     Leading row numbering (``"3. B.Sc. MLT"``) is stripped *before*
     normalisation: it is page furniture, not part of the name, and keeping it
     split one programme into two rows (the W9 defect measured on the operator
-    DB).
+    DB). Exact aliases win; otherwise the singular fold and a parenthetical
+    credential abbreviation are tried, in that order.
     """
     raw = _text(name)
-    normalised = normalise_name(strip_row_numbering(raw)).text
-    alias = mapping.aliases.get(normalised)
+    cleaned = strip_row_numbering(raw)
+    normalised = normalise_name(cleaned).text
+    alias = _alias_match(normalised, mapping.aliases)
+    if alias is None:
+        alias = _parenthetical_alias(cleaned, mapping)
     if alias is not None:
         key, label = alias
         return NameMatch(raw=raw, key=key, label=label, matched_alias=True)
@@ -378,8 +458,23 @@ def _tokens(key: str) -> frozenset[str]:
     return frozenset(token for token in key.split() if token)
 
 
-def names_are_similar(a: str, b: str) -> bool:
+def _credential_tokens(mapping: ProgrammeMapping) -> frozenset[str]:
+    """Tokens that name a credential rather than a subject (registry-derived)."""
+    tokens: set[str] = set()
+    for _level, terms in mapping.credential_rules:
+        for term in terms:
+            tokens.update(normalise_name(term).text.split())
+    return frozenset(tokens)
+
+
+def names_are_similar(a: str, b: str, mapping: ProgrammeMapping) -> bool:
     """True when two *different* keys might name the same programme.
+
+    Credential level is a first-class comparison: a bachelor's and a master's
+    (or a B.Sc. and an M.Sc.) are different programmes however many words they
+    share. Within one credential level only shared *subject* tokens count as
+    evidence - two PG diplomas in different subjects are distinct programmes,
+    not a duplicate.
 
     Deliberately conservative: it never merges, it only raises ``needs_review``.
     Equal keys are handled before this is called.
@@ -387,6 +482,16 @@ def names_are_similar(a: str, b: str) -> bool:
     left, right = _tokens(a), _tokens(b)
     if not left or not right:
         return False
+    level_a = credential_level_for(a, mapping)
+    level_b = credential_level_for(b, mapping)
+    unknown = mapping.credential_default
+    if level_a != unknown and level_b != unknown and level_a != level_b:
+        return False
+    credentials = _credential_tokens(mapping)
+    if not (left - credentials) & (right - credentials):
+        # No shared subject word: only a near-identical spelling (MLT/MLS)
+        # remains uncertainty worth a human look.
+        return SequenceMatcher(None, a, b).ratio() >= 0.8
     shared = left & right
     if len(shared) >= 3:
         return True
@@ -775,7 +880,7 @@ def programme_drafts(
 
     drafts, merges = _adjudicate_synonyms(drafts, mapping)
     rejected.extend(merges)
-    drafts = _flag_similar_names(drafts)
+    drafts = _flag_similar_names(drafts, mapping)
     if scoper is not None:
         drafts = _apply_scoping(drafts, grouped, resolve_institution, scoper)
     return drafts, rejected
@@ -1000,7 +1105,7 @@ def _adjudicate_synonyms(
             groups.setdefault((draft.institution_id, group), []).append(draft)
     folded: dict[tuple[int, str], dict[str, Any]] = {}
     survivors: dict[tuple[int, str], ProgrammeDraft] = {}
-    for (institution_id, _group), members in sorted(groups.items()):
+    for (institution_id, group), members in sorted(groups.items()):
         if len(members) < 2:
             continue
         canonical = max(members, key=lambda draft: _draft_rank(draft, mapping))
@@ -1012,6 +1117,7 @@ def _adjudicate_synonyms(
             folded[(member.institution_id, member.normalised_name)] = {
                 "entity_id": institution_id,
                 "reason": DUPLICATE_PROGRAMME_MERGED,
+                "synonym_group": group,
                 "name": member.name,
                 "normalised_name": member.normalised_name,
                 "claim_id": _name_claim_id(member, mapping),
@@ -1029,7 +1135,9 @@ def _adjudicate_synonyms(
     return kept, audit
 
 
-def _flag_similar_names(drafts: list[ProgrammeDraft]) -> list[ProgrammeDraft]:
+def _flag_similar_names(
+    drafts: list[ProgrammeDraft], mapping: ProgrammeMapping
+) -> list[ProgrammeDraft]:
     """Mark (never merge) same-institution names that may be one programme."""
     by_institution: dict[int, list[ProgrammeDraft]] = {}
     for draft in drafts:
@@ -1040,7 +1148,7 @@ def _flag_similar_names(drafts: list[ProgrammeDraft]) -> list[ProgrammeDraft]:
         for other in by_institution.get(draft.institution_id, ()):
             if other is draft or other.normalised_name == draft.normalised_name:
                 continue
-            if names_are_similar(draft.normalised_name, other.normalised_name):
+            if names_are_similar(draft.normalised_name, other.normalised_name, mapping):
                 reason = f"possible_duplicate_programme_name:{other.name}"
                 break
         if reason is None:

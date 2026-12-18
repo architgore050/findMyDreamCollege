@@ -1984,12 +1984,18 @@ Scoring selects from `programmes`. Before this stage that table had 0 rows, so a
   claim stays `NULL`; no seats/duration is ever defaulted.
 * Names go through `fmd.er.normalise.normalise_name` plus the registry alias
   table `config/sources.yaml → institution_sites.params.programme_mapping`.
-  `B.Sc. MLT` and `Bachelor of Medical Laboratory Technology (BMLT)` collapse to
-  `bsc mlt`; MLT and MLS stay separate keys, and the registry's
+  The alias table is matched exactly, through the singular fold of each
+  declared spelling, and through a parenthetical credential abbreviation
+  (`(B.MLS)`); a parenthetical never relabels a name that asserts a different
+  credential. `B.Sc. MLT` and `Bachelor of Medical Laboratory Technology (BMLT)`
+  collapse to `bsc mlt`; MLT and MLS stay separate keys, and the registry's
   `synonym_groups` declares them one programme, so they fold into one row (the
-  folded name is audited in the run summary). Any other similar pair stays
-  separate and is flagged `needs_review`
-  (`possible_duplicate_programme_name:…`). Multiple distinct names at one
+  folded name and its group are audited in the run summary). Any other similar
+  pair stays separate and is flagged `needs_review`
+  (`possible_duplicate_programme_name:…`) only when the two names share a
+  credential level (or one is UNKNOWN) and share subject words or are
+  near-identical: a bachelor's and a master's, or two PG diplomas in different
+  subjects, are not duplicates. Multiple distinct names at one
   institution get one row each; an attribute is proved by a claim qualified
   with that programme's name, or resolved from the best entity-level claim per
   field, and the chosen claim id is recorded in `field_sources`.
