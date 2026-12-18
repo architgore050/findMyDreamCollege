@@ -129,6 +129,30 @@ def test_timeout_scale_is_config_driven(config_dir: Path):
     assert acquire.timeout_for(10) == acquire.timeout_s + 70
 
 
+def test_registry_rejects_the_removed_offered_all_gate_key(config_dir: Path):
+    """offered_all is replaced by done_keys: one way, never a silently ignored key."""
+    path = config_dir / "pipeline.yaml"
+    text = path.read_text(encoding="utf-8")
+    path.write_text(
+        text.replace("done_keys: [parsed, refused, needs_review, failed]", "offered_all: true", 1),
+        encoding="utf-8",
+    )
+    with pytest.raises(PipelineConfigError, match="replaced by done_keys"):
+        load_pipeline_config(config_dir)
+
+
+def test_registry_rejects_done_keys_without_an_offered_key(config_dir: Path):
+    """Done keys account for offered work: without an offered key they are meaningless."""
+    path = config_dir / "pipeline.yaml"
+    text = path.read_text(encoding="utf-8")
+    path.write_text(
+        text.replace("offered_key: selected,\n       done_keys", "done_keys", 1),
+        encoding="utf-8",
+    )
+    with pytest.raises(PipelineConfigError, match="done_keys needs an offered_key"):
+        load_pipeline_config(config_dir)
+
+
 def test_registry_rejects_unknown_stage_and_missing_file(config_dir: Path):
     config = load_pipeline_config(config_dir)
     with pytest.raises(PipelineConfigError, match="unknown stage"):

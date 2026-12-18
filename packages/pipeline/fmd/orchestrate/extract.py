@@ -280,10 +280,6 @@ class Extractor:
                 prompt_versions=None if force else current_prompt_refs(),
                 model=None if force else (resume() if callable(resume) else None),
             )
-            # The queue at cycle start: the real-work gate waives its minimum
-            # when nothing was queued (a drained stage). A caller that hands
-            # over `selected` items already counted them (batched mode).
-            summary.bump("queued", len(pending))
         verifier = self._get_verifier()
         if verifier is not None:
             verifier.start_run()
@@ -305,6 +301,13 @@ class Extractor:
             pending = [snapshot for snapshot in pending if int(snapshot.id) not in handled]
             if before != len(pending):
                 summary.bump("queue_deduplicated", before - len(pending))
+        if selected is None:
+            # The documents handed to the extraction loop, after dedupe and
+            # gap-fill handling: the real-work gate waives its minimum when
+            # nothing was queued (a drained stage) and judges every queued
+            # document against its recorded outcome. A caller that hands over
+            # `selected` items already counted them (batched mode).
+            summary.bump("queued", len(pending))
         # Documents are independent units (own snapshot, own extraction row, own
         # claims), so they run in a bounded pool of ``concurrency`` against the
         # server's slots. Outcomes are consumed in queue order: counters and
@@ -808,6 +811,7 @@ class Extractor:
                 # gate's signals in the outcome for analysis.
                 self._settle_extract_retry(snapshot, document)
                 recorded = self._record_refusal(document, refused)
+                summary.bump("refused")
                 summary.bump(f"extract.refused.{refused}")
                 summary.outcomes.append(
                     {

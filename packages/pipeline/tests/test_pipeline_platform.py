@@ -1033,8 +1033,54 @@ def test_aggregate_real_work_gate_fails_when_offered_work_did_nothing(config_dir
     ]
     failures = real_work_gate_failures(config, ["acquire", "extract"], cycles)
     assert [failure.stage for failure in failures] == ["acquire", "extract"]
-    assert "parsed=0 < selected=2" in failures[0].detail
-    assert "extracted=0 < min_count=1" in failures[1].detail
+    assert "done=0 < selected=2" in failures[0].detail
+    assert "done=0 < queued=1" in failures[1].detail
+
+
+def test_aggregate_real_work_gate_accepts_parked_and_refused_outcomes(config_dir: Path):
+    """Every selected document with a recorded outcome is accounted for.
+
+    The drained13y regression: six cycles selected 23 snapshots, parsed 13 and
+    parked 10 T3 legacy-font documents. The gate counted only `parsed` and
+    failed the invocation although no selected document was lost.
+    """
+    config = _config(config_dir)
+    cycles = [
+        [
+            _stage_record(
+                "acquire",
+                {
+                    "selected": 4,
+                    "parsed": 2,
+                    "converted": 4,
+                    "needs_review": 1,
+                    "needs_review_reason:legacy_font_undecodable": 1,
+                    "refused": 1,
+                },
+            )
+        ]
+        for _ in range(6)
+    ]
+    assert real_work_gate_failures(config, ["acquire"], cycles) == []
+
+
+def test_aggregate_real_work_gate_fails_a_selected_document_with_no_outcome(config_dir: Path):
+    """Selected work with no recorded outcome is a silent loss and fails."""
+    config = _config(config_dir)
+    cycles = [[_stage_record("acquire", {"selected": 2, "parsed": 1})]]
+    failures = real_work_gate_failures(config, ["acquire"], cycles)
+    assert len(failures) == 1
+    assert "done=1 < selected=2" in failures[0].detail
+    assert "needs_review=0" in failures[0].detail
+
+
+def test_aggregate_real_work_gate_keeps_an_unknown_done_count_unknown(config_dir: Path):
+    """A done key recorded as UNKNOWN fails; it is never read as zero."""
+    config = _config(config_dir)
+    cycles = [[_stage_record("acquire", {"selected": 1, "parsed": 0, "needs_review": None})]]
+    failures = real_work_gate_failures(config, ["acquire"], cycles)
+    assert len(failures) == 1
+    assert "needs_review=UNKNOWN (done)" in failures[0].detail
 
 
 def test_verify_gate_allows_an_empty_stage_because_verification_is_inline(config_dir: Path):
@@ -1917,7 +1963,7 @@ def test_gates_real_work_fails_on_offered_but_unparsed_acquire(config_dir: Path,
     )
     failed = run_gates(config, ["acquire"], mode="real-work", events_path=offered)
     assert failed.ok is False
-    assert "parsed=0 < selected=2" in failed.results[0].detail
+    assert "done=0 < selected=2" in failed.results[0].detail
 
 
 def test_gates_real_work_passes_an_empty_extract_queue(config_dir: Path, tmp_path: Path):
@@ -1941,7 +1987,20 @@ def test_gates_real_work_fails_on_a_nonempty_extract_queue_with_zero_extracted(
     )
     failed = run_gates(config, ["extract"], mode="real-work", events_path=stuck)
     assert failed.ok is False
-    assert "extracted=0 < min_count=1" in failed.results[0].detail
+    assert "done=0 < queued=2" in failed.results[0].detail
+
+
+def test_gates_real_work_accepts_a_refused_extract(config_dir: Path, tmp_path: Path):
+    """A queued document refused with a recorded reason is not a silent loss."""
+    config = _config(config_dir)
+    refused = _recorded_stage_run(
+        tmp_path,
+        "extract",
+        {"queued": 2, "extracted": 1, "refused": 1},
+        name="extract-refused",
+    )
+    report = run_gates(config, ["extract"], mode="real-work", events_path=refused)
+    assert report.ok is True
 
 
 def test_gates_real_work_fails_an_extract_without_a_queue_count(config_dir: Path):

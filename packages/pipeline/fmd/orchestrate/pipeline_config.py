@@ -91,10 +91,12 @@ class GateSpec:
     #: snapshots; extract: ``queued`` snapshots). Recorded as 0, the stage had
     #: nothing to do and ``min_count`` is waived; UNKNOWN still fails.
     real_offered_key: str | None = None
-    #: Every offered item must be counted by ``real_count_key`` (acquire:
-    #: ``parsed >= selected``). Off where an offered item may legitimately
-    #: abstain (extract).
-    real_offered_all: bool = False
+    #: Counters that each account for one offered item reaching a recorded
+    #: outcome (acquire: parsed/refused/needs_review/failed; extract:
+    #: extracted/refused/t3/...). With done keys configured, every offered item
+    #: must be accounted for by their sum and ``min_count`` applies to that sum:
+    #: a documented park or refusal is an outcome, a silent loss is not.
+    real_done_keys: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -363,13 +365,19 @@ def load_pipeline_config(config_dir: str | Path | None = None) -> PipelineConfig
         offered_key = real.get("offered_key")
         if offered_key is not None and not isinstance(offered_key, str):
             raise PipelineConfigError(f"gates.{stage_id}.real_work.offered_key must be a string")
-        offered_all = real.get("offered_all", False)
-        if not isinstance(offered_all, bool):
-            raise PipelineConfigError(f"gates.{stage_id}.real_work.offered_all must be a boolean")
-        if offered_all and offered_key is None:
+        if "offered_all" in real:
             raise PipelineConfigError(
-                f"gates.{stage_id}.real_work.offered_all needs an offered_key"
+                f"gates.{stage_id}.real_work.offered_all was replaced by done_keys"
             )
+        done_keys = real.get("done_keys", [])
+        if not isinstance(done_keys, (list, tuple)) or not all(
+            isinstance(done_key, str) and done_key for done_key in done_keys
+        ):
+            raise PipelineConfigError(
+                f"gates.{stage_id}.real_work.done_keys must be a list of count-key strings"
+            )
+        if done_keys and offered_key is None:
+            raise PipelineConfigError(f"gates.{stage_id}.real_work.done_keys needs an offered_key")
         gates[str(stage_id)] = GateSpec(
             stage_id=str(stage_id),
             dry_run_limit=dry_limit,
@@ -382,7 +390,7 @@ def load_pipeline_config(config_dir: str | Path | None = None) -> PipelineConfig
                 real.get("limit"), f"gates.{stage_id}.real_work.limit"
             ),
             real_offered_key=offered_key,
-            real_offered_all=offered_all,
+            real_done_keys=tuple(done_keys),
         )
     missing_gates = sorted(set(stages) - set(gates))
     if missing_gates:

@@ -85,7 +85,7 @@ parent, so it never re-syncs or builds a second one. Stages are invoked with
 
 The `gates:` block is the per-stage gate matrix: a dry-run limit, targeted
 offline pytest node ids, and `real_work` (`count_key`, `min_count`, `limit`,
-and optionally `offered_key` / `offered_all`). Every stage has a complete gate
+and optionally `offered_key` / `done_keys`). Every stage has a complete gate
 entry; all numbers and test ids live in the registry. `fmd pipeline gates` is a
 pure runner: `--dry-run` asserts plans without starting a stage, `--pytest`
 runs only the configured node ids, and `--real-work` reads `events.ndjson`
@@ -97,11 +97,16 @@ judges its bounded `planned` count, while every other stage fails when its own
 declares that a stage may legitimately be empty). A stage with an
 `offered_key` is judged on offered versus done: when the offered count is a
 measured 0 the stage was handed nothing (a drained queue), so the minimum is
-waived; UNKNOWN still fails. `acquire` offers `selected` snapshots and, with
-`offered_all`, every offered snapshot must parse (`parsed >= selected`).
-`extract` offers the queue at cycle start (`queued`) and still fails when a
-non-empty queue extracted nothing, while a queued document may legitimately
-abstain. A failed crawl (network abort, adapter crash) still fails the gate.
+waived; UNKNOWN still fails. `acquire` offers `selected` snapshots and declares
+`done_keys: [parsed, refused, needs_review, failed]`: every selected snapshot
+must be accounted for by one of them, so a documented refusal or T3 park is a
+recorded outcome, not a lost document, and `min_count` applies to that done
+total. `extract` offers the queue at cycle start (`queued`) and declares its
+own outcome keys (`extracted`, `refused`, `t3`, `skipped`, `reused`,
+`deferred`, `abstained`, `acquisition_failed`): a refused document with a
+recorded reason is accounted for, while a queued document with no outcome at
+all is a silent loss and fails. A failed crawl (network abort, adapter crash)
+still fails the gate.
 
 `fmd pipeline run` enforces the same `real_work` gates at the end of every
 chain: a chain whose stages all exit 0 but whose recorded counts miss a

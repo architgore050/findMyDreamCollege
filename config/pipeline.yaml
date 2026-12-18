@@ -306,8 +306,8 @@ chains:
 # the stage's configured minimum (0 = the stage may legitimately be empty).
 # `offered_key` names the count of work the stage was handed: a measured 0
 # waives `min_count` (a drained stage did nothing because there was nothing to
-# do), UNKNOWN still fails; `offered_all` additionally requires every offered
-# item to be counted by `count_key`.
+# do), UNKNOWN still fails; `done_keys` names every recorded per-item outcome,
+# so every offered item must be accounted for by one of them.
 gates:
   crawl:
     dry_run: {limit: 5}
@@ -346,20 +346,26 @@ gates:
       - packages/pipeline/tests/test_acquire_stage.py::test_acquire_makes_zero_llm_calls
       - packages/pipeline/tests/test_acquire_stage.py::test_page_budget_crosses_at_document_boundaries
     # `selected` is what acquire was offered: with an empty selection the
-    # stage is a drained queue, not a failure. A selected document that did
-    # not parse is a data-quality failure (every offered snapshot is judged).
+    # stage is a drained queue, not a failure. `done_keys` names every recorded
+    # per-document outcome (parse, refusal, T3 park, failure): every selected
+    # document must be accounted for by one of them, so a documented park is
+    # not a silent loss and only an unrecorded selection fails the gate.
     real_work:
-      {count_key: parsed, min_count: 1, limit: 140, offered_key: selected, offered_all: true}
+      {count_key: parsed, min_count: 1, limit: 140, offered_key: selected,
+       done_keys: [parsed, refused, needs_review, failed]}
   extract:
     dry_run: {limit: 5}
     pytest:
       - packages/pipeline/tests/test_extract_pipeline.py::test_mock_pipeline_persists_validated_claims_from_recorded_fixture
       - packages/pipeline/tests/test_orchestrate.py::test_extract_resumes_and_is_idempotent
     # `queued` is the extract queue at cycle start: an empty queue is a drained
-    # stage. A non-empty queue that extracted nothing is still a failure; a
-    # queued document may legitimately abstain, so done need not equal queued.
+    # stage. `done_keys` names every recorded per-document outcome: a refusal
+    # with a reason (or a T3 park, deferral, abstain) is accounted for, so only
+    # a queued document with no recorded outcome fails the offered check.
     real_work:
-      {count_key: extracted, min_count: 1, limit: 140, offered_key: queued}
+      {count_key: extracted, min_count: 1, limit: 140, offered_key: queued,
+       done_keys: [extracted, refused, t3, skipped, reused, deferred, abstained,
+                   acquisition_failed]}
   gapfill:
     dry_run: {limit: 2}
     pytest:

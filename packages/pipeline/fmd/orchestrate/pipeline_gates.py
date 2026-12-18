@@ -184,6 +184,37 @@ def aggregate_stage_records(
     return folded
 
 
+def _counter_total(counts: Mapping[str, Any], keys: Sequence[str]) -> tuple[int | None, list[str]]:
+    """Sum registry counters; a recorded non-number is UNKNOWN, never zero.
+
+    An absent key is a measured zero: these are event counters, bumped only
+    when the event happens (unlike a stage's items-out counter, which is
+    emitted even at zero). A key recorded as UNKNOWN (``None`` or any
+    non-number) poisons the total, so it can never be silently read as zero.
+    """
+    total = 0
+    unknown: list[str] = []
+    for key in keys:
+        if key not in counts:
+            continue
+        raw = counts[key]
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            total += int(raw)
+        else:
+            unknown.append(key)
+    return (None if unknown else total), unknown
+
+
+def _counter_breakdown(counts: Mapping[str, Any], keys: Sequence[str]) -> str:
+    """``key=value`` for every counter, with UNKNOWN rendered explicitly."""
+    parts: list[str] = []
+    for key in keys:
+        raw = counts.get(key, 0)
+        rendered = raw if isinstance(raw, (int, float)) and not isinstance(raw, bool) else "UNKNOWN"
+        parts.append(f"{key}={rendered}")
+    return " ".join(parts)
+
+
 def check_stage_record(
     config: PipelineConfig, stage_id: str, record: Mapping[str, Any] | None
 ) -> GateResult:
@@ -200,10 +231,14 @@ def check_stage_record(
     detail, never a failure. A non-crawl stage may be empty only when its
     registry ``min_count`` says so (0), or when its registry ``offered_key``
     was recorded as a measured 0: nothing was offered, so the empty run is the
-    honest outcome (a crawl-only drain is not a gate failure). With offered
-    work recorded (> 0), the ``min_count`` still applies, and ``offered_all``
-    gates additionally require every offered item to be counted by
-    ``count_key`` (acquire: ``parsed >= selected``).
+    honest outcome (a crawl-only drain is not a gate failure).
+
+    With registry ``done_keys``, every offered item must be accounted for by
+    one of them (acquire: ``parsed + refused + needs_review + failed >=
+    selected``): a documented refusal or park is an outcome, not a loss.
+    ``min_count`` then applies to that done total, and only a selected item
+    with no recorded outcome is a failure. UNKNOWN is still a value: an
+    unrecorded offered or done count fails.
     """
     gate = config.gates.get(stage_id)
     if gate is None:
@@ -220,6 +255,7 @@ def check_stage_record(
     # the stage is drained: min_count is waived, but a failed stage still
     # fails. UNKNOWN is a value and fails like any other UNKNOWN count.
     offered_key = gate.real_offered_key
+    done_keys = gate.real_done_keys
     offered: int | None = None
     problems: list[str] = []
     if offered_key is not None:
@@ -228,13 +264,31 @@ def check_stage_record(
             offered = int(raw_offered)
         else:
             problems.append(f"{offered_key}=UNKNOWN (offered)")
-    if not isinstance(value, (int, float)) or isinstance(value, bool):
+    done: int | None = None
+    if done_keys:
+        done, unknown_done = _counter_total(counts, done_keys)
+        problems.extend(f"{done_key}=UNKNOWN (done)" for done_key in unknown_done)
+    value_is_number = isinstance(value, (int, float)) and not isinstance(value, bool)
+    if not value_is_number:
         problems.append(f"{key or 'count_key'}=UNKNOWN")
-    else:
-        if value < gate.real_min_count and offered != 0:
-            problems.append(f"{key}={value} < min_count={gate.real_min_count}")
-        if gate.real_offered_all and offered and value < offered:
-            problems.append(f"{key}={value} < {offered_key}={offered}")
+    # The stage's real work: with done keys, any recorded outcome (parse,
+    # refusal, park, failure) counts; otherwise its own items-out counter.
+    work: int | None = (
+        done if done_keys and done is not None else (int(value) if value_is_number else None)
+    )
+    if work is not None:
+        if done_keys and offered and work < offered:
+            # The offered-vs-done check is the specific diagnosis: one entry
+            # per done key shows exactly where the selected items went.
+            problems.append(
+                f"done={work} < {offered_key}={offered} ({_counter_breakdown(counts, done_keys)})"
+            )
+        elif work < gate.real_min_count and offered != 0:
+            suffix = f" ({_counter_breakdown(counts, done_keys)})" if done_keys else ""
+            problems.append(
+                f"{'done' if done_keys else key}={work} < min_count={gate.real_min_count}{suffix}"
+            )
+    if value_is_number:
         if occurrence_count:
             # A run that never recorded the gate's own count is UNKNOWN, never
             # a silent zero in the sum.
@@ -291,18 +345,12 @@ def check_stage_record(
         # caught by the `ok` check below.
         if effective == 0:
             notes.append("zero effective work (already_done/no_due only) - warning")
-    elif (
-        gate.real_min_count > 0
-        and offered != 0
-        and isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and value == 0
-    ):
+    elif gate.real_min_count > 0 and offered != 0 and work is not None and work == 0:
         # Non-crawl stages record no crawl counters, so `effective` is always
-        # 0 for them; judge zero work on the stage's own count_key value. A
+        # 0 for them; judge zero work on the stage's own work measure. A
         # registry min_count of 0 declares the stage may legitimately be empty.
-        problems.append(f"zero work ({key}={value})")
-    if offered == 0 and value == 0:
+        problems.append(f"zero work ({'done' if done_keys else key}=0)")
+    if offered == 0 and work == 0:
         # The stage was handed nothing: the empty run is the honest outcome,
         # not a failed gate. This is the drained-queue signal the aggregate
         # gate was missing (a crawl-only drain once failed on parsed=0).
@@ -311,11 +359,15 @@ def check_stage_record(
         problems.append(f"stage failed: {record.get('reason') or 'child_nonzero'}")
     ok = not problems
     label = f"aggregate of {occurrence_count} runs: " if occurrence_count > 1 else ""
-    detail = (
-        f"{label}{key}={value} effective={effective if effective is not None else 'UNKNOWN'}"
-        if ok
-        else label + "; ".join(problems)
-    )
+    if ok:
+        measured = f"{key}={value}"
+        if done_keys:
+            measured += f" done={done if done is not None else 'UNKNOWN'}"
+            if offered is not None:
+                measured += f"/{offered_key}={offered}"
+        detail = f"{label}{measured} effective={effective if effective is not None else 'UNKNOWN'}"
+    else:
+        detail = label + "; ".join(problems)
     if ok and notes:
         detail = f"{detail}; {'; '.join(notes)}"
     return GateResult(stage_id, "real_work", ok, detail)
