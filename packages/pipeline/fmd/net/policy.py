@@ -19,8 +19,10 @@ retries                 bounded transport retries (registry ``max_attempts``),
 backoff                 full-jitter exponential, base → max (registry)
 ``Retry-After``         numeric seconds *and* HTTP-date, capped at 300 s
 outage breaker          3 consecutive transport failures across ≥2 distinct
-                        domains → outage state: back off, probe, recover on
-                        any success, abort only after ``outage_budget_s``
+                        domains → connectivity probe first: a healthy probe
+                        means per-host failures (keep crawling); else outage
+                        state: back off, probe, recover on any success, abort
+                        only after ``outage_budget_s``
                         (one slow host is per-host backoff, not an outage)
 ======================  =====================================================
 
@@ -272,6 +274,13 @@ class FetchPolicy:
     #: real fetches, so politeness and per-domain limits still apply.
     outage_probe_interval_s: float = 30.0
     outage_probe_max_interval_s: float = 300.0
+    #: Known-good endpoints asked before the breaker declares the network down.
+    #: Individual crawled hosts die or block while the link is fine; without a
+    #: probe the breaker can only guess. Empty restores the historical
+    #: abort-on-trip behaviour (documented in config/acquire.yaml).
+    outage_probe_urls: tuple[str, ...] = ()
+    #: Wall-clock ceiling for the whole probe (all URLs share the budget).
+    outage_probe_timeout_s: float = 5.0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "host_timeouts", dict(self.host_timeouts or {}))
@@ -376,6 +385,9 @@ def fetch_policy_from_mapping(value: Any) -> FetchPolicy:
         outage_min_hosts = max(1, int(outage.get("min_hosts", 2)))
     except (TypeError, ValueError):
         outage_min_hosts = 2
+    probe_urls = outage.get("probe_urls") or ()
+    if isinstance(probe_urls, str):
+        probe_urls = (probe_urls,)
     try:
         revive_max = max(0, int(raw.get("revive_max_per_run", 25)))
     except (TypeError, ValueError):
@@ -407,6 +419,8 @@ def fetch_policy_from_mapping(value: Any) -> FetchPolicy:
         outage_budget_s=_non_negative(outage.get("budget_s"), 600.0),
         outage_probe_interval_s=_positive(outage.get("probe_interval_s"), 30.0),
         outage_probe_max_interval_s=_positive(outage.get("probe_max_interval_s"), 300.0),
+        outage_probe_urls=tuple(str(url).strip() for url in probe_urls if str(url).strip()),
+        outage_probe_timeout_s=_positive(outage.get("probe_timeout_s"), 5.0),
     )
 
 
@@ -599,6 +613,122 @@ def backoff_delay(
     return max(0.0, rng() * ceiling)
 
 
+@dataclass(frozen=True)
+class ProbeAttempt:
+    """One connectivity-probe request: what was asked and what came back."""
+
+    url: str
+    ok: bool
+    latency_s: float
+    detail: str = ""
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "url": self.url,
+            "ok": self.ok,
+            "latency_s": round(self.latency_s, 3),
+            "detail": self.detail,
+        }
+
+
+@dataclass(frozen=True)
+class ProbeReport:
+    """Outcome of one connectivity probe: the attempts and the verdict.
+
+    ``ok`` is true as soon as one configured URL produced an HTTP answer (any
+    status: an answer proves the link is up; the probe host's own health is not
+    what is being tested). Every attempt is kept so the crawl summary can show
+    exactly which URL was asked, whether it answered, and how long it took.
+    """
+
+    ok: bool
+    attempts: tuple[ProbeAttempt, ...] = ()
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"ok": self.ok, "attempts": [attempt.as_dict() for attempt in self.attempts]}
+
+
+def probe_detail(report: ProbeReport) -> str:
+    """One-line human description of a probe report (for logs and reasons)."""
+    if not report.attempts:
+        return "no probe URL attempted"
+    attempt = next((item for item in report.attempts if item.ok), report.attempts[-1])
+    verdict = "answered" if attempt.ok else "failed"
+    detail = attempt.detail or "no detail"
+    return f"{attempt.url} {verdict} in {attempt.latency_s * 1000:.0f}ms ({detail})"
+
+
+def _probe_client(timeouts: Timeouts) -> httpx.Client:
+    """Probe client: pooled-policy timeouts, system trust, no registry CA bundle.
+
+    The registry CA bundle is for crawled hosts with incomplete chains; a
+    known-good probe endpoint must verify against the system roots.
+    """
+    return make_client(timeouts=timeouts, http2=False)
+
+
+def build_connectivity_probe(
+    urls: Iterable[str],
+    *,
+    timeout_s: float = 5.0,
+    client_factory: Callable[[Timeouts], httpx.Client] | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> Callable[[], ProbeReport] | None:
+    """Build the outage-verification probe from registry probe URLs.
+
+    The probe asks each configured URL in order and stops at the first HTTP
+    answer. It exists because "several crawled hosts failed" is not evidence
+    that the *network* is down: individual hosts are routinely dead or
+    blocking while the link is fine, and aborting the crawl for them throws
+    away all the work that could still succeed.
+
+    The whole probe is bounded by ``timeout_s``: each attempt receives the
+    remaining wall-clock budget as its httpx timeout, so a hanging probe can
+    never stall the crawl longer than the configured ceiling. ``None`` when no
+    URL is configured: callers keep the historical abort-on-trip behaviour.
+    """
+    targets = tuple(str(url).strip() for url in urls if str(url).strip())
+    if not targets:
+        return None
+    factory = client_factory or _probe_client
+
+    def probe() -> ProbeReport:
+        attempts: list[ProbeAttempt] = []
+        deadline = clock() + timeout_s
+        for url in targets:
+            remaining = deadline - clock()
+            if remaining <= 0:
+                attempts.append(ProbeAttempt(url, False, 0.0, "probe deadline exhausted"))
+                continue
+            started = clock()
+            try:
+                client = factory(
+                    Timeouts(
+                        connect=remaining,
+                        read=remaining,
+                        write=remaining,
+                        pool=remaining,
+                        total=remaining,
+                    )
+                )
+                try:
+                    response = client.get(url)
+                finally:
+                    client.close()
+            except (httpx.HTTPError, OSError) as exc:
+                attempts.append(
+                    ProbeAttempt(url, False, clock() - started, f"{type(exc).__name__}: {exc}")
+                )
+                continue
+            attempts.append(
+                ProbeAttempt(url, True, clock() - started, f"http_{response.status_code}")
+            )
+            return ProbeReport(True, tuple(attempts))
+        return ProbeReport(False, tuple(attempts))
+
+    return probe
+
+
 class NetworkGuard:
     """Run-level outage breaker with a bounded, recoverable outage budget.
 
@@ -610,6 +740,15 @@ class NetworkGuard:
     Requiring several distinct hosts keeps a genuine link-down (which fails on
     every host) distinct from one dead host.
 
+    When a connectivity ``probe`` is configured, the breaker verifies before it
+    believes itself: at the moment it would trip, and again before it would
+    abort, it asks known-good endpoints whether the link answers. A healthy
+    probe means the failures are per-host (dead or blocking sites): the streak
+    is dropped and the crawl continues with the frontier's normal retry. Only a
+    probe that also fails leads to the outage state or to
+    :class:`NetworkUnavailable`. Without a probe the historical behaviour is
+    kept (documented in ``config/acquire.yaml``).
+
     Once in outage the guard is a state machine, not an immediate abort:
 
     * **outage** - :meth:`check` sleeps until the next probe (exponential
@@ -617,9 +756,10 @@ class NetworkGuard:
       fetch through. A failed probe schedules the next one; a successful fetch
       (:meth:`record_success`, called on any HTTP answer) closes the outage and
       resets the streak, so a flapping link resumes work instead of aborting.
-    * **aborted** - ``outage_budget_s`` elapsed with no success.
-      :meth:`check` raises :class:`NetworkUnavailable`: the stage stops
-      honestly instead of failing every remaining item.
+    * **aborted** - ``outage_budget_s`` elapsed with no success and the
+      connectivity probe failed too. :meth:`check` raises
+      :class:`NetworkUnavailable`: the stage stops honestly instead of failing
+      every remaining item.
 
     ``outage_budget_s=0`` restores the historical abort-on-trip behaviour
     (used by the single-endpoint LLM router). The fetch ladder builds its
@@ -636,6 +776,7 @@ class NetworkGuard:
         outage_budget_s: float = 0.0,
         probe_interval_s: float = 30.0,
         max_probe_interval_s: float = 300.0,
+        probe: Callable[[], ProbeReport] | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleeper: Callable[[float], None] = time.sleep,
         rng: Callable[[], float] = random.random,
@@ -646,6 +787,12 @@ class NetworkGuard:
         self.outage_budget_s = max(0.0, float(outage_budget_s))
         self.probe_interval_s = max(0.001, float(probe_interval_s))
         self.max_probe_interval_s = max(self.probe_interval_s, float(max_probe_interval_s))
+        #: Connectivity verification (None = historical abort-on-trip).
+        self.probe = probe
+        self._probe_lock = threading.Lock()
+        self._probe_at: float | None = None
+        self._probe_report: ProbeReport | None = None
+        self._probe_history: list[dict[str, Any]] = []
         self._clock = clock
         self._lock = threading.Lock()
         self._sleeper = sleeper
@@ -660,6 +807,36 @@ class NetworkGuard:
         self._next_probe_at = 0.0
         self._probes = 0
         self._recoveries = 0
+
+    # ------------------------------------------------------ connectivity probe
+    def _verify_network(self, now: float) -> ProbeReport | None:
+        """Run (or reuse) the connectivity probe; record every probe outcome.
+
+        A probe younger than ``probe_interval_s`` is reused: a budget that
+        expires right after a trip-time probe must not probe twice in a row.
+        The probe is bounded by its own ``timeout_s`` (see
+        :func:`build_connectivity_probe`), so holding the guard while it runs
+        can never stall a crawl for longer than that ceiling.
+        """
+        if self.probe is None:
+            return None
+        with self._probe_lock:
+            if (
+                self._probe_report is not None
+                and self._probe_at is not None
+                and now - self._probe_at < self.probe_interval_s
+            ):
+                return self._probe_report
+            report = self.probe()
+            self._probe_at = now
+            self._probe_report = report
+            self._probe_history.append({"at_s": round(now, 3), **report.as_dict()})
+            return report
+
+    def probe_history(self) -> list[dict[str, Any]]:
+        """Recorded probe outcomes: each attempt's url, ok and latency."""
+        with self._probe_lock:
+            return list(self._probe_history)
 
     def check(self) -> None:
         """Let one probe through, or raise once the outage budget is spent.
@@ -707,17 +884,28 @@ class NetworkGuard:
             if self._aborted:
                 return
             self._events.clear()
+            # A real answer outranks a cached negative probe: a new suspicion
+            # within the probe interval must probe again, not trust it.
+            with self._probe_lock:
+                if self._probe_report is not None and not self._probe_report.ok:
+                    self._probe_at = None
+                    self._probe_report = None
             if not self._outage:
                 return
-            elapsed = self._clock() - (self._outage_started_at or self._clock())
-            self._recoveries += 1
-            self._outage = False
-            self._outage_started_at = None
-            self._next_probe_at = 0.0
-            self._probes = 0
-            self.tripped = False
-            self.reason = None
-            logger.info("network recovered after %.1fs of outage; resuming", elapsed)
+            self._recover(self._clock(), "a fetch succeeded")
+
+    def _recover(self, now: float, detail: str) -> None:
+        """Leave the outage state and reset the streak, logging why."""
+        elapsed = now - (self._outage_started_at if self._outage_started_at is not None else now)
+        self._recoveries += 1
+        self._outage = False
+        self._outage_started_at = None
+        self._next_probe_at = 0.0
+        self._probes = 0
+        self.tripped = False
+        self.reason = None
+        self._events.clear()
+        logger.warning("network outage cleared after %.1fs (%s); resuming", elapsed, detail)
 
     def record_failure(self, target: str, fault: NetworkFault) -> None:
         if self._aborted or fault.kind not in OUTAGE_KINDS:
@@ -738,9 +926,31 @@ class NetworkGuard:
             if len(hosts) < self.min_hosts:
                 return
             kinds = sorted({kind for _, _, kind in self._events})
+            failures = len(self._events)
+            report = self._verify_network(now)
+            if report is not None and report.ok:
+                # The link answered a known-good endpoint: these failures are
+                # per-host (dead or blocking sites), which the frontier retry
+                # and per-host backoff already own. Never enter the outage state.
+                self._events.clear()
+                logger.warning(
+                    "network outage suspected (%d failures across %d domains: %s) but "
+                    "the connectivity probe succeeded (%s); treating them as per-host",
+                    failures,
+                    len(hosts),
+                    ", ".join(kinds),
+                    probe_detail(report),
+                )
+                return
+            probe_note = (
+                f" Connectivity probe failed too ({probe_detail(report)})."
+                if report is not None
+                else ""
+            )
             self.reason = (
                 f"{self.threshold} consecutive transport failures ({', '.join(kinds)}) "
-                f"across {len(hosts)} distinct domains ({', '.join(hosts[:5])}). "
+                f"across {len(hosts)} distinct domains ({', '.join(hosts[:5])})."
+                f"{probe_note} "
                 "The network looks down; backing off and probing for up to "
                 f"{self.outage_budget_s:g}s before aborting this stage."
             )
@@ -759,13 +969,29 @@ class NetworkGuard:
         self._next_probe_at = now + delay
 
     def _abort(self, now: float) -> None:
+        """Abort the stage - unless the connectivity probe proves the link is up.
+
+        A budget can expire while the network is perfectly fine (every failed
+        host was simply dead). The probe is the last word: if it answers, the
+        outage was per-host, so recover and let the crawl continue; only a
+        failing probe (or no probe at all) raises :class:`NetworkUnavailable`.
+        """
+        report = self._verify_network(now)
+        if report is not None and report.ok:
+            self._recover(now, f"connectivity probe succeeded ({probe_detail(report)})")
+            return
         elapsed = now - (self._outage_started_at if self._outage_started_at is not None else now)
         self._aborted = True
         self._outage = False
         self.tripped = True
         base = self.reason or "the network is unavailable"
+        probe_note = (
+            f" Connectivity probe failed too ({probe_detail(report)})."
+            if report is not None
+            else ""
+        )
         self.reason = (
-            f"{base} No successful fetch in {elapsed:.0f}s "
+            f"{base}{probe_note} No successful fetch in {elapsed:.0f}s "
             f"(budget {self.outage_budget_s:g}s); aborting this stage."
         )
         raise NetworkUnavailable(self.reason)
@@ -780,11 +1006,21 @@ class NetworkGuard:
             self._outage_started_at = None
             self._next_probe_at = 0.0
             self._probes = 0
+            with self._probe_lock:
+                # The recorded history is evidence and survives a reset; only
+                # the reuse cache is invalidated so the next suspicion probes.
+                self._probe_at = None
+                self._probe_report = None
 
     def state(self) -> dict[str, Any]:
         with self._lock:
             now = self._clock()
             started = self._outage_started_at
+            with self._probe_lock:
+                probe_state = (
+                    self._probe_report.as_dict() if self._probe_report is not None else None
+                )
+                probe_checks = len(self._probe_history)
             return {
                 "tripped": self.tripped,
                 "aborted": self._aborted,
@@ -798,6 +1034,8 @@ class NetworkGuard:
                 "recoveries": self._recoveries,
                 "failures": len(self._events),
                 "distinct_hosts": len({target for _, target, _ in self._events}),
+                "connectivity_probe": probe_state,
+                "connectivity_probes": probe_checks,
                 "reason": self.reason,
             }
 
@@ -812,9 +1050,10 @@ def build_guard(
     """Build the run-level outage breaker from the registry fetch policy.
 
     The fetch ladder shares one guard across every tier; the LLM router keeps
-    its own single-endpoint guard (``min_hosts=1``, no outage budget). All
-    thresholds are registry data (``config/acquire.yaml``
-    ``web_politeness.fetch.outage``).
+    its own single-endpoint guard (``min_hosts=1``, no outage budget, no
+    probe). All thresholds are registry data (``config/acquire.yaml``
+    ``web_politeness.fetch.outage``), including the connectivity probe URLs
+    that decide whether a suspected outage is real.
     """
     resolved = policy or get_fetch_policy()
     return NetworkGuard(
@@ -824,6 +1063,9 @@ def build_guard(
         outage_budget_s=resolved.outage_budget_s,
         probe_interval_s=resolved.outage_probe_interval_s,
         max_probe_interval_s=resolved.outage_probe_max_interval_s,
+        probe=build_connectivity_probe(
+            resolved.outage_probe_urls, timeout_s=resolved.outage_probe_timeout_s
+        ),
         clock=clock,
         sleeper=sleeper,
         rng=rng,

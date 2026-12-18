@@ -585,6 +585,18 @@ web_politeness:
     # on the first successful fetch. It aborts (honest network_unavailable)
     # only after budget_s with no success: a flapping office link survives,
     # a truly dead one still fails fast enough.
+    #
+    # Before the breaker believes an outage, it verifies connectivity against
+    # `probe_urls`: individual crawled hosts are routinely dead or blocking
+    # while the link is fine (drained13v: du.ac.in/telangana.gov.in connect
+    # timeouts, google.com 200 from the same host). Any HTTP answer from a probe
+    # URL counts as "up" - the probe tests the link, not the endpoint. A healthy
+    # probe drops the failure streak and the crawl continues (frontier retry +
+    # per-host backoff own the dead hosts); only a failing probe keeps the
+    # outage state and can end in an abort. The probe shares `probe_timeout_s`
+    # as its whole wall-clock budget (5 s: the 4 s connect timeout plus
+    # overhead). With `probe_urls: []` the historical abort-on-trip behaviour is
+    # kept (no probe, no verification).
     outage:
       threshold: 3
       min_hosts: 2
@@ -592,6 +604,10 @@ web_politeness:
       budget_s: 600
       probe_interval_s: 30
       probe_max_interval_s: 300
+      probe_urls:
+        - https://www.google.com/generate_204
+        - https://1.1.1.1/
+      probe_timeout_s: 5
     # Optional per-host overrides (hostname or eTLD+1 suffix). Verified slow
     # hosts only; add with a dated reason, never to raise concurrency.
     hosts: {}

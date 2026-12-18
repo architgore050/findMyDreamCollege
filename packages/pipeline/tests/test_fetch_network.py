@@ -30,9 +30,12 @@ from fmd.net.policy import (
     NetworkFault,
     NetworkGuard,
     NetworkUnavailable,
+    ProbeAttempt,
+    ProbeReport,
     RetryPolicy,
     Timeouts,
     backoff_delay,
+    build_connectivity_probe,
     build_guard,
     classify_browser_error,
     classify_exception,
@@ -567,6 +570,191 @@ def test_probe_backoff_grows_exponentially_and_caps() -> None:
     assert waits == [10.0, 20.0, 40.0, 40.0, 40.0]
 
 
+# ------------------------------------------- connectivity probe (is it us?)
+
+
+def _probe_ok() -> ProbeReport:
+    return ProbeReport(True, (ProbeAttempt("https://probe.example/", True, 0.01, "http_204"),))
+
+
+def _probe_failed() -> ProbeReport:
+    return ProbeReport(
+        False, (ProbeAttempt("https://probe.example/", False, 5.0, "ConnectTimeout: timed out"),)
+    )
+
+
+def test_healthy_probe_keeps_per_host_failures_from_aborting() -> None:
+    """Dead crawled hosts are per-host failures while a known-good endpoint answers.
+
+    drained13v: du.ac.in and telangana.gov.in timed out while google.com
+    answered from the same host - the network was up and the crawl aborted.
+    """
+    clock = Clock()
+    calls = {"n": 0}
+
+    def probe() -> ProbeReport:
+        calls["n"] += 1
+        return _probe_ok()
+
+    # budget 0 would abort the moment the breaker trips without a probe.
+    guard = _outage_guard(clock, outage_budget_s=0.0, probe=probe)
+    fault = NetworkFault("connect_timeout", "connect_timeout", True, "connect timed out")
+    guard.record_failure("du.ac.in", fault)
+    guard.record_failure("telangana.gov.in", fault)
+
+    assert guard.state()["tripped"] is False
+    assert guard.state()["outage"] is False
+    guard.check()  # must not raise: the probe proved the link is up
+    assert calls["n"] == 1
+    assert guard.state()["connectivity_probes"] == 1
+    assert guard.probe_history()[-1]["attempts"][0] == {
+        "url": "https://probe.example/",
+        "ok": True,
+        "latency_s": 0.01,
+        "detail": "http_204",
+    }
+
+
+def test_probe_result_is_reused_within_the_probe_interval() -> None:
+    """A second suspicion right after a probe must not probe again (no hammer)."""
+    clock = Clock()
+    calls = {"n": 0}
+
+    def probe() -> ProbeReport:
+        calls["n"] += 1
+        return _probe_ok()
+
+    guard = _outage_guard(clock, outage_budget_s=0.0, probe=probe)
+    fault = NetworkFault("connect_timeout", "connect_timeout", True, "connect timed out")
+    for _ in range(2):
+        guard.record_failure("a.example", fault)
+        guard.record_failure("b.example", fault)
+    assert calls["n"] == 1
+
+
+def test_fetch_success_invalidates_a_failed_probe() -> None:
+    """A real answer outranks a cached negative probe: the next suspicion probes."""
+    clock = Clock()
+    reports = [_probe_failed(), _probe_ok()]
+    guard = _outage_guard(clock, outage_budget_s=0.0, probe=lambda: reports.pop(0))
+    guard.record_failure("a.example", _dns_fault())
+    guard.record_failure("b.example", _dns_fault())  # probe fails -> outage
+    assert guard.state()["outage"] is True
+
+    guard.record_success()  # a fetch answered -> outage closed, negative probe dropped
+    guard.record_failure("a.example", _dns_fault())
+    guard.record_failure("b.example", _dns_fault())  # probes again (ok this time)
+
+    assert guard.state()["tripped"] is False
+    assert guard.state()["connectivity_probes"] == 2
+
+
+def test_failing_probe_aborts_the_stage() -> None:
+    """When the probe fails too, the outage is real and the stage stops honestly."""
+    clock = Clock()
+    calls = {"n": 0}
+
+    def probe() -> ProbeReport:
+        calls["n"] += 1
+        return _probe_failed()
+
+    guard = _outage_guard(clock, outage_budget_s=0.0, probe=probe)
+    guard.record_failure("a.example", _dns_fault())
+    guard.record_failure("b.example", _dns_fault())
+
+    with pytest.raises(NetworkUnavailable) as excinfo:
+        guard.check()
+    assert "Connectivity probe failed too" in str(excinfo.value)
+    # The trip-time probe is reused by the abort right after it: one request.
+    assert calls["n"] == 1
+    assert guard.state()["aborted"] is True
+
+
+def test_no_probe_keeps_abort_on_trip() -> None:
+    """No configured probe = historical behaviour, documented in acquire.yaml."""
+    clock = Clock()
+    guard = _outage_guard(clock, outage_budget_s=0.0)
+    assert guard.probe is None
+    guard.record_failure("a.example", _dns_fault())
+    guard.record_failure("b.example", _dns_fault())
+    with pytest.raises(NetworkUnavailable):
+        guard.check()
+    assert guard.probe_history() == []
+
+
+def test_probe_timeout_is_bounded() -> None:
+    seen: list[Timeouts] = []
+
+    def factory(timeouts: Timeouts) -> httpx.Client:
+        seen.append(timeouts)
+        return make_client(transport=httpx.MockTransport(_read_timeout_handler), timeouts=timeouts)
+
+    probe = build_connectivity_probe(
+        ["https://probe.example/"], timeout_s=2.5, client_factory=factory
+    )
+    assert probe is not None
+    report = probe()
+
+    assert report.ok is False
+    assert report.attempts[0].url == "https://probe.example/"
+    assert report.attempts[0].ok is False
+    assert seen and seen[0].total == pytest.approx(2.5)
+    assert max(seen[0].connect, seen[0].read, seen[0].write, seen[0].pool) <= 2.5
+
+
+def test_probe_never_exceeds_its_wall_clock_budget() -> None:
+    now = {"t": 0.0}
+    requested: list[float | None] = []
+
+    def factory(timeouts: Timeouts) -> httpx.Client:
+        requested.append(timeouts.total)
+        now["t"] += 6.0  # one hanging attempt already costs more than the budget
+        return make_client(transport=httpx.MockTransport(_read_timeout_handler), timeouts=timeouts)
+
+    probe = build_connectivity_probe(
+        ["https://a.example/", "https://b.example/"],
+        timeout_s=5.0,
+        client_factory=factory,
+        clock=lambda: now["t"],
+    )
+    assert probe is not None
+    report = probe()
+
+    assert report.ok is False
+    assert requested == [5.0]  # no time left: the second URL is never requested
+    assert [attempt.url for attempt in report.attempts] == [
+        "https://a.example/",
+        "https://b.example/",
+    ]
+    assert report.attempts[1].detail == "probe deadline exhausted"
+
+
+def test_probe_falls_through_to_the_next_url_and_any_answer_counts() -> None:
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(str(request.url))
+        if "first" in str(request.url):
+            raise httpx.ConnectError("no route to host", request=request)
+        return httpx.Response(503)
+
+    probe = build_connectivity_probe(
+        ["https://first.example/", "https://second.example/"],
+        timeout_s=3.0,
+        client_factory=lambda timeouts: make_client(
+            transport=httpx.MockTransport(handler), timeouts=timeouts
+        ),
+    )
+    assert probe is not None
+    report = probe()
+
+    assert requests == ["https://first.example/", "https://second.example/"]
+    # Any HTTP answer (even 503) proves the link is up; the endpoint's own
+    # health is not what the probe is testing.
+    assert report.ok is True
+    assert [attempt.ok for attempt in report.attempts] == [False, True]
+
+
 def test_http_404_is_not_a_network_outage() -> None:
     guard = NetworkGuard(threshold=1, min_hosts=1)
     client = make_client(transport=httpx.MockTransport(lambda request: httpx.Response(404)))
@@ -647,6 +835,36 @@ def test_outage_budget_is_registry_driven() -> None:
     assert default_guard.probe_interval_s == 30.0
     # 0 is meaningful: abort as soon as the outage is detected.
     assert fetch_policy_from_mapping({"outage": {"budget_s": 0}}).outage_budget_s == 0.0
+
+
+def test_connectivity_probe_is_registry_driven() -> None:
+    policy = fetch_policy_from_mapping(
+        {
+            "outage": {
+                "probe_urls": ["https://probe.example/", " https://backup.example/ ", ""],
+                "probe_timeout_s": 2.5,
+            }
+        }
+    )
+    assert policy.outage_probe_urls == ("https://probe.example/", "https://backup.example/")
+    assert policy.outage_probe_timeout_s == 2.5
+    # A scalar URL is accepted; absent means no probe (historical behaviour).
+    assert fetch_policy_from_mapping(
+        {"outage": {"probe_urls": "https://probe.example/"}}
+    ).outage_probe_urls == ("https://probe.example/",)
+    assert fetch_policy_from_mapping({}).outage_probe_urls == ()
+    assert fetch_policy_from_mapping({}).outage_probe_timeout_s == 5.0
+
+
+def test_build_guard_attaches_the_registry_probe() -> None:
+    # No probe configured: the guard keeps abort-on-trip behaviour.
+    assert build_guard(fetch_policy_from_mapping({})).probe is None
+    guard = build_guard(
+        fetch_policy_from_mapping(
+            {"outage": {"probe_urls": ["https://probe.example/"], "probe_timeout_s": 1.5}}
+        )
+    )
+    assert guard.probe is not None
 
 
 def test_single_slow_host_does_not_abort_the_ladder() -> None:

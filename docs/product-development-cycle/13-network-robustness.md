@@ -69,6 +69,22 @@ per remaining ref. `outage_budget_s=0` keeps the immediate-abort behaviour for
 the single-endpoint LLM router. All values live in `config/acquire.yaml`
 `web_politeness.fetch.outage`.
 
+**Connectivity probe before an outage verdict (2026-12-18).** A run of
+transport failures across hosts is *not* proof the network is down: individual
+hosts are routinely dead or blocking while the link is fine (drained13v:
+`du.ac.in` and `telangana.gov.in` connect timeouts while `google.com` answered
+200 from the same host). Before the breaker enters the outage state, and again
+before it raises `network_unavailable` when the budget ends, it asks the
+registry-configured `probe_urls` (`config/acquire.yaml`; default
+`https://www.google.com/generate_204` and `https://1.1.1.1/`) over HTTP. Any HTTP
+answer counts as up: the probe tests the link, not the endpoint's health. A
+healthy probe drops the failure streak and the crawl continues - the frontier's
+retry and per-host backoff own the dead hosts - and the probe outcome (url, ok,
+latency per attempt) is recorded in `summary.metadata.network_probe`. Only a
+failing probe keeps the outage state and can end in an abort. The whole probe is
+bounded by `probe_timeout_s` (5 s, the connect budget plus overhead). With
+`probe_urls: []` the previous abort-on-trip behaviour is kept.
+
 **Single-host isolation (2026-12-02).** The outage state is scoped to *distinct
 registrable domains*, not raw event count: `threshold` (default 3) consecutive
 transport failures within `window_s` (default 120 s) count only when they span

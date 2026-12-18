@@ -443,6 +443,8 @@ class Orchestrator:
             network_abort = exc
             logger.warning("crawl stopped by network outage: %s", exc)
 
+        self._record_probe_verdict(summary)
+
         if network_abort is not None:
             summary.metadata["network_abort"] = str(
                 getattr(network_abort, "reason", None) or "network_unavailable"
@@ -505,6 +507,22 @@ class Orchestrator:
                     "unreachable_domains": list(robots.unreachable_domains()),
                 }
         return self._record(summary, dry_run=dry_run)
+
+    def _record_probe_verdict(self, summary: RunSummary) -> None:
+        """Record the connectivity probe's outcome in the crawl summary.
+
+        The probe decides whether a suspected outage is real, so its evidence
+        (which URL answered or failed, latency) belongs next to the run's
+        counts - a continued crawl and an aborted one are both explainable
+        afterwards without the log.
+        """
+        guard = getattr(self.fetcher, "guard", None)
+        history = (
+            guard.probe_history() if guard is not None and hasattr(guard, "probe_history") else []
+        )
+        if not history:
+            return
+        summary.metadata["network_probe"] = {"checks": len(history), "last": history[-1]}
 
     def _queued_domains(
         self, selected: Iterable[Any], *, summary: RunSummary | None = None

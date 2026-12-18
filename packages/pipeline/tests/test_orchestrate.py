@@ -1670,6 +1670,71 @@ def test_crawl_timeout_only_is_ok_and_defers_the_row(tmp_path, registry) -> None
     assert row is not None and row.state == "queued"
 
 
+def test_crawl_defers_dead_hosts_when_the_probe_proves_the_network_is_up(
+    tmp_path, registry
+) -> None:
+    """Several dead hosts are not a network outage when a known-good endpoint answers.
+
+    The crawl must keep going (rows deferred by the frontier's retry) instead of
+    aborting the whole stage; the probe evidence is recorded in the summary.
+    """
+    import httpx
+
+    from fmd.fetch.ladder import FetchLadder, HttpxFetcher
+    from fmd.fetch.politeness import PolitenessManager
+    from fmd.fetch.robots import RobotsCache
+    from fmd.net.policy import NetworkGuard, ProbeAttempt, ProbeReport
+    from fmd.net.policy import RetryPolicy as FetchRetryPolicy
+
+    source = FakeSource(id="fixture")
+    urls = ["https://alpha.example/page", "https://beta.example/page"]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectTimeout("connect timed out", request=request)
+
+    tier = HttpxFetcher(
+        transport=httpx.MockTransport(handler),
+        retry=FetchRetryPolicy(max_attempts=1),
+        sleeper=lambda _seconds: None,
+    )
+    guard = NetworkGuard(
+        threshold=2,
+        min_hosts=2,
+        outage_budget_s=0.0,  # would abort on trip without a probe
+        probe=lambda: ProbeReport(
+            True, (ProbeAttempt("https://probe.example/", True, 0.01, "http_204"),)
+        ),
+        sleeper=lambda _seconds: None,
+    )
+    ladder = FetchLadder(
+        fetchers=[tier],
+        robots=RobotsCache(fetch=lambda url: (404, "")),
+        politeness=PolitenessManager(jitter=0.0),
+        guard=guard,
+        sleeper=lambda _seconds: None,
+    )
+    harness = Harness(
+        tmp_path,
+        registry,
+        sources=[source],
+        adapters={source.id: FakeAdapter([_ref(url, source_id=source.id) for url in urls])},
+        fetcher=ladder,
+    )
+
+    summary = harness.orchestrator.crawl(limit=5)
+
+    assert summary.failed is False
+    assert "network_abort" not in summary.metadata
+    assert summary.metadata["network_probe"]["last"]["ok"] is True
+    assert summary.metadata["network_probe"]["last"]["attempts"][0]["url"] == (
+        "https://probe.example/"
+    )
+    # The dead rows kept their retry state instead of being buried.
+    for url in urls:
+        row = harness.frontier.repo.get(url)
+        assert row is not None and row.state == "queued"
+
+
 def test_crawl_enqueues_earlier_sources_before_a_plan_network_abort(tmp_path, registry) -> None:
     """An outage in a later adapter must not discard the refs already offered."""
     from fmd.net.policy import NetworkUnavailable

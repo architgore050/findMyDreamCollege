@@ -179,9 +179,10 @@ that stage's counters prove it produced nothing. Failure taxonomy:
 `child_nonzero`, `timeout`, `vram_oom`, `validation`, `network`. `network` is
 reserved for a genuine multi-host outage: the crawl's outage breaker only raises
 `network_unavailable` when transport failures span ≥2 distinct registrable
-domains (`config/acquire.yaml` `web_politeness.fetch.outage`), so a single slow
-host no longer surfaces as a `network` stage failure (see
-`13-network-robustness.md` §1).
+domains (`config/acquire.yaml` `web_politeness.fetch.outage`) *and* the
+connectivity probe to a known-good endpoint fails too, so a single slow host (or
+several dead hosts on a working link) no longer surfaces as a `network` stage
+failure (see `13-network-robustness.md` §2).
 
 Acquisition never silently downgrades a device (AGENTS.md invariant 11). When
 the T2 OCR device is requested as `cuda` but onnxruntime has no
