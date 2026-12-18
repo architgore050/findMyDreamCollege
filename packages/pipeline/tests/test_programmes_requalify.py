@@ -20,7 +20,7 @@ import pytest
 from fmd.config import load_registry
 from fmd.db.repositories import ProgrammeRecord
 from fmd.ingest.materialise import materialise_programmes
-from fmd.ingest.programmes import ProgrammeMapping
+from fmd.ingest.programmes import ProgrammeMapping, normalise_programme_name
 from fmd.programmes.classifier import decision_cache_key
 from fmd.programmes.service import build_scoper, requalify_programmes
 from fmd.programmes.taxonomy import SCOPE_UNCERTAIN_REASON
@@ -152,8 +152,28 @@ class FakeStore:
     def get(self, cache_key: str):
         return self.rows.get(cache_key)
 
+    def get_manual(self, normalised_name: str, institution_type: str | None):
+        manual = [
+            row
+            for row in self.rows.values()
+            if row.normalised_name == normalised_name
+            and row.institution_type == institution_type
+            and row.tier == "manual"
+        ]
+        return max(manual, key=lambda row: row.id, default=None)
+
+    def attempts(self, normalised_name: str, institution_type: str | None) -> int:
+        spent = [
+            row.attempts
+            for row in self.rows.values()
+            if row.normalised_name == normalised_name
+            and row.institution_type == institution_type
+            and row.decided_by == "classifier"
+        ]
+        return max(spent, default=0)
+
     def put(self, payload: dict):
-        record = SimpleNamespace(**payload)
+        record = SimpleNamespace(**{"attempts": 1, "id": len(self.rows) + 1, **payload})
         self.rows[payload["cache_key"]] = record
         return record
 
@@ -359,10 +379,15 @@ def test_requalify_applies_manual_decisions_over_the_classifier(registry) -> Non
     store = FakeStore()
     config = registry.programmes
     key = decision_cache_key(
-        "b sc medical laboratory technology", "institution:IN", config.definition.version
+        "b sc medical laboratory technology",
+        "institution:IN",
+        config.definition.version,
+        config.classifier.prompt_version,
     )
     store.rows[key] = SimpleNamespace(
         cache_key=key,
+        normalised_name="b sc medical laboratory technology",
+        institution_type="institution:IN",
         decision="in_scope",
         tier="manual",
         confidence=None,
@@ -374,6 +399,7 @@ def test_requalify_applies_manual_decisions_over_the_classifier(registry) -> Non
         needs_review=False,
         flags=[],
         decided_by="human",
+        attempts=1,
     )
     scoper = build_scoper(registry, store=store)
     result = requalify_programmes(repo, FakeEntities(), ProgrammeMapping.from_params(None), scoper)
@@ -397,6 +423,66 @@ def test_requalify_uncertain_rows_stay_out_and_queued(registry) -> None:
     assert row.needs_review is True
     assert SCOPE_UNCERTAIN_REASON in row.review_reasons
     assert row.scope_reason == "semantic_unavailable_uncertain"
+
+
+def test_requalify_needs_review_row_is_not_reasked(registry) -> None:
+    """A cached `uncertain` replays: the review row is not collected for a call."""
+    rows = [
+        _row(
+            21,
+            4,
+            "Molecular Diagnostics and Research Laboratory",
+            "molecular diagnostics and research laboratory",
+            in_scope=False,
+            scope_tier="semantic",
+            scope_reason="semantic_uncertain",
+            needs_review=True,
+            review_reasons=[SCOPE_UNCERTAIN_REASON],
+        )
+    ]
+    repo = FakeProgrammes([], rows)
+    store = FakeStore()
+    config = registry.programmes
+    match = normalise_programme_name(
+        "Molecular Diagnostics and Research Laboratory", ProgrammeMapping.from_params(None)
+    )
+    key = decision_cache_key(
+        match.key,
+        "institution:AU",
+        config.definition.version,
+        config.classifier.prompt_version,
+    )
+    store.rows[key] = SimpleNamespace(
+        cache_key=key,
+        normalised_name=match.key,
+        institution_type="institution:AU",
+        decision="uncertain",
+        tier="semantic",
+        confidence=0.2,
+        rationale="semantic_uncertain",
+        evidence=[],
+        model="gemma-test",
+        prompt_version="v1",
+        cached=False,
+        needs_review=True,
+        flags=[],
+        decided_by="classifier",
+        attempts=1,
+    )
+
+    class MustNotCall:
+        calls = 0
+
+        def call(self, **_kwargs):
+            MustNotCall.calls += 1
+            raise AssertionError("a parked needs_review row was re-asked")
+
+    scoper = build_scoper(registry, store=store, router=MustNotCall())
+    requalify_programmes(repo, FakeEntities(), ProgrammeMapping.from_params(None), scoper)
+    assert MustNotCall.calls == 0
+    [row] = repo.list_all()
+    assert row.needs_review is True
+    assert SCOPE_UNCERTAIN_REASON in row.review_reasons
 
 
 def test_requalify_empty_table_is_a_noop(registry) -> None:

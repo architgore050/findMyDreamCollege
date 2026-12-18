@@ -486,14 +486,17 @@ class ProgrammeDefinition(ConfigModel):
 
 
 class ProgrammeClassifierConfig(ConfigModel):
-    """Tier-2 semantic classifier settings (router purpose, batching, cache)."""
+    """Tier-2 semantic classifier settings (router purpose, batching, attempts)."""
 
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     purpose: str
     prompt_version: str
     bundle_size: int = 20
-    cache: bool = True
+    #: Model calls allowed per programme name before the decision is terminal
+    #: `uncertain` for a human. Attempts only grow when the cache key changes
+    #: (definition or prompt version), i.e. on a justified re-ask.
+    max_attempts: int = 3
 
     @field_validator("purpose", "prompt_version")
     @classmethod
@@ -502,11 +505,11 @@ class ProgrammeClassifierConfig(ConfigModel):
             raise ValueError("must be non-empty")
         return value
 
-    @field_validator("bundle_size")
+    @field_validator("bundle_size", "max_attempts")
     @classmethod
-    def _positive_bundle(cls, value: int) -> int:
+    def _positive(cls, value: int) -> int:
         if value < 1:
-            raise ValueError("bundle_size must be >= 1")
+            raise ValueError("must be >= 1")
         return value
 
 

@@ -12,9 +12,15 @@ Conservative by construction:
 * a model ``yes`` that cites no evidence is downgraded to ``uncertain``;
 * a model failure (provider error, outage, missing fixture) propagates: an
   unavailable classifier is a run failure, never a silent ``uncertain`` row;
-* decisions are batched and cached by sha256 over (normalised name,
-  institution type, definition version): one call per new name, not per row.
-  Model, prompt version and cache flag are recorded per decision for audit.
+* decisions are batched and memoised by sha256 over (normalised name,
+  institution type, definition version, prompt version): one call per new
+  name, not per row, and an ``uncertain`` answer is an answer too — it is
+  replayed, never re-asked, until one of those inputs changes. Model, prompt
+  version and cache flag are recorded per decision for audit;
+* attempts per name are bounded (``classifier.max_attempts``): a name that
+  stays ``uncertain`` across every justified re-ask is parked terminally with
+  ``semantic_uncertain_attempts_exhausted`` for a human, instead of retrying
+  forever. A human verdict (Tier 3) is consumed across cache-key versions.
 """
 
 from __future__ import annotations
@@ -54,6 +60,14 @@ _NAME_SIGNALS: tuple[str, ...] = (
 #: Generic words removed from the definition's domain tokens before they
 #: become signals (they appear in every programme name).
 _SIGNAL_STOPWORDS = frozenset({"clinical", "science", "sciences", "medicine", "working", "domains"})
+
+#: Terminal reason for a name whose bounded classifier attempts are spent:
+#: the row stays ``needs_review`` until a human decides. Specific on purpose so
+#: the review queue can tell it apart from a fresh ``semantic_uncertain``.
+SEMANTIC_UNCERTAIN_EXHAUSTED = "semantic_uncertain_attempts_exhausted"
+
+#: Flag carried by the terminal decision (persisted in the decision row).
+ATTEMPTS_EXHAUSTED_FLAG = "attempts_exhausted"
 
 
 class EquivalenceDecision(BaseModel):
@@ -104,6 +118,20 @@ class DecisionStore(Protocol):
 
     def get(self, cache_key: str) -> DecisionRecordProtocol | None: ...
 
+    def get_manual(
+        self, normalised_name: str, institution_type: str | None
+    ) -> DecisionRecordProtocol | None:
+        """The latest human decision for a name, whatever its cache-key version.
+
+        A human verdict outranks the classifier and is not invalidated by a
+        prompt or definition bump (which changes the cache key).
+        """
+        ...
+
+    def attempts(self, normalised_name: str, institution_type: str | None) -> int:
+        """Model calls already spent on this name (across cache-key versions)."""
+        ...
+
     def put(self, decision: Any) -> DecisionRecordProtocol | None: ...
 
 
@@ -125,6 +153,7 @@ def decision_cache_key(
     normalised_name: str,
     institution_type: str | None,
     definition_version: str,
+    prompt_version: str,
 ) -> str:
     """Stable semantic cache key (one call per new *name*, not per row).
 
@@ -134,8 +163,15 @@ def decision_cache_key(
     of the key — two institutions naming a programme identically share one
     decision, which is what makes the cache a learning loop instead of a
     per-row memo.
+
+    ``definition_version`` and ``prompt_version`` are in the key because they
+    are the only inputs that justify re-asking: a stored answer (``uncertain``
+    included) is replayed until one of them changes, and a changed key *says*
+    which input changed. ``uncertain`` is a memoised answer, not a retry token.
     """
-    payload = "\x00".join([normalised_name, institution_type or "", definition_version])
+    payload = "\x00".join(
+        [normalised_name, institution_type or "", definition_version, prompt_version]
+    )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -224,16 +260,28 @@ def classify(
         return decisions, notes
 
     pending: list[EquivalenceCandidate] = []
+    #: Model calls already spent on a candidate's name, carried across the
+    #: cache-key versions of the bounded-attempt cap.
+    prior_attempts: dict[str, int] = {}
     for candidate in candidates:
         record = store.get(candidate.key) if store is not None else None
         if record is not None:
             if record.tier == "manual":
                 decisions[candidate.key] = _manual_decision(candidate.key, record)
                 continue
-            if record.decision != "uncertain" or record.cached:
-                # A stored semantic decision (fresh or replayed) is reused
-                # with cached=True so audits can tell calls from lookups.
-                decisions[candidate.key] = _cached_decision(candidate.key, record)
+            # A stored semantic decision is the memoised answer for this
+            # (name, institution type, definition, prompt) question. That
+            # includes `uncertain`: re-asking the identical question cannot
+            # produce a different answer, and doing it every cycle is the
+            # endless retry the attempt cap exists to stop.
+            decisions[candidate.key] = _cached_decision(candidate.key, record)
+            continue
+        if store is not None:
+            # A human verdict is not invalidated by a prompt/definition bump
+            # (which changes the cache key), so it is looked up by name too.
+            manual = store.get_manual(candidate.normalised_name, candidate.institution_type)
+            if manual is not None:
+                decisions[candidate.key] = _manual_decision(candidate.key, manual)
                 continue
         if not candidate.evidence and not has_field_signal(
             " ".join(
@@ -258,6 +306,33 @@ def classify(
                 flags=("no_citable_evidence",),
             )
             continue
+        prior = (
+            store.attempts(candidate.normalised_name, candidate.institution_type)
+            if store is not None
+            else 0
+        )
+        if prior >= classifier.max_attempts:
+            decision = _exhausted_decision(classifier.prompt_version)
+            decisions[candidate.key] = decision
+            notes.append(
+                f"{candidate.normalised_name}: {prior} attempt(s) spent; "
+                "parked for review (semantic_uncertain_attempts_exhausted)"
+            )
+            if store is not None:
+                _store_decision(
+                    store,
+                    candidate,
+                    decision,
+                    definition_version=definition.version,
+                    country=(countries or {}).get(candidate.key),
+                    attempts=prior,
+                    note=(
+                        f"classifier uncertain after {prior} attempt(s); "
+                        "decide manually with `fmd programmes decide`"
+                    ),
+                )
+            continue
+        prior_attempts[candidate.key] = prior
         pending.append(candidate)
 
     if router is None:
@@ -319,31 +394,71 @@ def classify(
                         )
                 decision = _to_scope_decision(verdict, classifier.prompt_version, model=model_id)
                 decisions[candidate.key] = decision
-                if store is not None and classifier.cache:
-                    store.put(
-                        {
-                            "cache_key": candidate.key,
-                            "normalised_name": candidate.normalised_name,
-                            "raw_name": candidate.raw_name,
-                            "institution_type": candidate.institution_type,
-                            "country": (countries or {}).get(candidate.key),
-                            "decision": _decision_word(decision),
-                            "tier": "semantic",
-                            "confidence": decision.confidence,
-                            "rationale": decision.reason,
-                            "evidence": list(decision.evidence),
-                            "model": decision.model,
-                            "prompt_version": decision.prompt_version,
-                            "cached": False,
-                            "needs_review": decision.needs_review,
-                            "flags": list(decision.flags),
-                            "definition_version": definition.version,
-                            "decided_by": "classifier",
-                        }
+                if store is not None:
+                    _store_decision(
+                        store,
+                        candidate,
+                        decision,
+                        definition_version=definition.version,
+                        country=(countries or {}).get(candidate.key),
+                        attempts=prior_attempts.get(candidate.key, 0) + 1,
                     )
     if bundles:
         LOGGER.info("programme equivalence: %d bundle(s), %d name(s)", bundles, len(ordered))
     return decisions, notes
+
+
+def _exhausted_decision(prompt_version: str) -> ScopeDecision:
+    """The terminal answer once the bounded attempts are spent.
+
+    Specific reason + flag: the row is parked for a human, not silently
+    retried under the next prompt/definition version.
+    """
+    return ScopeDecision(
+        in_scope=False,
+        tier="semantic",
+        reason=SEMANTIC_UNCERTAIN_EXHAUSTED,
+        needs_review=True,
+        model=None,
+        prompt_version=prompt_version,
+        flags=(ATTEMPTS_EXHAUSTED_FLAG,),
+    )
+
+
+def _store_decision(
+    store: DecisionStore,
+    candidate: EquivalenceCandidate,
+    decision: ScopeDecision,
+    *,
+    definition_version: str,
+    country: str | None,
+    attempts: int,
+    note: str | None = None,
+) -> None:
+    """Persist one semantic answer (call or terminal park) with its attempt count."""
+    store.put(
+        {
+            "cache_key": candidate.key,
+            "normalised_name": candidate.normalised_name,
+            "raw_name": candidate.raw_name,
+            "institution_type": candidate.institution_type,
+            "country": country,
+            "decision": _decision_word(decision),
+            "tier": "semantic",
+            "confidence": decision.confidence,
+            "rationale": decision.reason,
+            "evidence": list(decision.evidence),
+            "model": decision.model,
+            "prompt_version": decision.prompt_version,
+            "cached": False,
+            "needs_review": decision.needs_review,
+            "flags": list(decision.flags),
+            "definition_version": definition_version,
+            "decided_by": "classifier",
+            "attempts": attempts,
+            "note": note,
+        }
+    )
 
 
 def _validated(candidate: EquivalenceCandidate, raw: EquivalenceDecision) -> EquivalenceDecision:
@@ -514,11 +629,13 @@ def _cached_decision(key: str, record: DecisionRecordProtocol) -> ScopeDecision:
 
 
 __all__ = [
+    "ATTEMPTS_EXHAUSTED_FLAG",
     "DecisionStore",
     "EquivalenceCandidate",
     "EquivalenceDecision",
     "EquivalenceItem",
     "EquivalenceResponse",
+    "SEMANTIC_UNCERTAIN_EXHAUSTED",
     "build_prompt",
     "classify",
     "decision_cache_key",

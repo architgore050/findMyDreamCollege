@@ -3915,10 +3915,16 @@ the name. Two defects: no target-field scoping, and no name normalisation.
   Conservative by construction: no evidence and no field signal ⇒ `uncertain`
   without a call; a `yes` citing nothing is downgraded to `uncertain`; any
   provider failure degrades to `uncertain` → `needs_review`, never ranked.
-  Batched (bundle_size from config), cached by sha256 over (normalised name,
-  institution type, definition version) — one call per new name, not per row —
-  persisted in `programme_scope_decisions` with model, prompt version and cache
-  flag per decision.
+  Batched (bundle_size from config), memoised by sha256 over (normalised name,
+  institution type, definition version, prompt version) — one call per new
+  name, not per row. `uncertain` is memoised like any answer: the identical
+  question is replayed, never re-asked. Only a definition/prompt version bump
+  changes the key (the key says why a re-ask is justified), and
+  `classifier.max_attempts` bounds those re-asks: the decision is then parked
+  terminally as `semantic_uncertain_attempts_exhausted` for a human.
+  Persisted in `programme_scope_decisions` with model, prompt version, attempt
+  count and cache flag per decision; a human verdict is looked up by name as
+  well as by key, so it survives a version bump.
 * **Tier 3 (`fmd/programmes/service.py`)** — `fmd programmes decide <id>
   --equivalent|--not-equivalent --note` writes a `manual` decision
   (`decided_by='human'`) under the same cache key; Tier 1 consumes it before

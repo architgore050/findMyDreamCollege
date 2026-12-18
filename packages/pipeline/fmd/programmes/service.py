@@ -120,6 +120,7 @@ class ProgrammeScoper:
             normalised_name or inp.normalised_name,
             inp.institution_type(),
             self.config.definition.version,
+            self.config.classifier.prompt_version,
         )
 
     def scope_all(self, inputs: Sequence[ScopeInput]) -> list[tuple[ScopeInput, ScopeDecision]]:
@@ -221,6 +222,12 @@ class RepoDecisionStore:
     def get(self, cache_key: str) -> Any | None:
         return self.repo.scope_decision_get(cache_key)
 
+    def get_manual(self, normalised_name: str, institution_type: str | None) -> Any | None:
+        return self.repo.scope_decision_get_manual(normalised_name, institution_type)
+
+    def attempts(self, normalised_name: str, institution_type: str | None) -> int:
+        return self.repo.scope_decision_attempts(normalised_name, institution_type)
+
     def put(self, payload: Mapping[str, Any]) -> Any | None:
         create = ProgrammeScopeDecisionCreate.model_validate(dict(payload))
         record, _created = self.repo.scope_decision_put(create)
@@ -318,6 +325,8 @@ def record_manual_decision(
     accumulates knowledge instead of re-asking. The programme row is updated
     immediately; the scope-uncertain review reason is cleared while any other
     review reasons (name collisions, unresolved affiliation) are preserved.
+    The verdict is also found by name when a prompt/definition bump changes the
+    cache key, so a human decision is never invalidated by a version change.
     """
     row = programmes.get(programme_id)
     if row is None:
@@ -331,11 +340,16 @@ def record_manual_decision(
             entity_kind = getattr(entity, "kind", None)
     normalised, _matched = taxonomy.resolve_alias(row.name, country)
     institution_type = f"{entity_kind or 'institution'}:{country or ''}"
-    key = decision_cache_key(normalised, institution_type, config.definition.version)
+    key = decision_cache_key(
+        normalised,
+        institution_type,
+        config.definition.version,
+        config.classifier.prompt_version,
+    )
     store = RepoDecisionStore(programmes) if hasattr(programmes, "scope_decision_put") else None
     previous = None
     if store is not None:
-        existing = store.get(key)
+        existing = store.get(key) or store.get_manual(normalised, institution_type)
         if existing is not None:
             previous = {
                 "decision": existing.decision,
@@ -364,6 +378,7 @@ def record_manual_decision(
                 "flags": [],
                 "definition_version": config.definition.version,
                 "decided_by": decided_by,
+                "attempts": 1,
                 "note": note or None,
             }
         )

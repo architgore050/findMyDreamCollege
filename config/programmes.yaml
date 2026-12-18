@@ -56,7 +56,15 @@ classifier:
   purpose: programme_equivalence
   prompt_version: v1            # paired with fmd/programmes/prompts/equivalence/v1.md
   bundle_size: 20               # unique names per model call (one call per new name, not per row)
-  cache: true                   # decisions cached by (normalised name, institution type, definition version)
+  #: Bounded attempts per name before the decision is terminal `uncertain`
+  #: for a human (`semantic_uncertain_attempts_exhausted`). An answer is
+  #: memoised by (normalised name, institution type, definition version,
+  #: prompt version) and `uncertain` is an answer: it is never re-asked for
+  #: the same key. A definition/prompt version bump changes the key and is
+  #: therefore the only justified re-ask; 3 allows the first ask plus two
+  #: such re-asks, after which more asking cannot converge (the drained13aa
+  #: run re-asked one identical prompt 26 times and got `uncertain` every time).
+  max_attempts: 3
   #: A `yes` that cites no evidence is downgraded to `uncertain` before it can
   #: enter the pool. Fixed by contract (14 §B2 guardrails), not tunable here.
 
