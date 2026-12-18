@@ -626,6 +626,14 @@ def test_ugc_recognition_vetoes_an_administrative_recognition_fee(adapter) -> No
     assert "ugc_recognition" not in types
 
 
+def test_fee_refund_policy_is_not_a_fee_structure_candidate(adapter) -> None:
+    types = adapter._evidence_types_for(
+        "https://demoihs.ac.in/files/fee/Fee-Refund-Policy-2026.pdf", "Fee Refund Policy"
+    )
+
+    assert "fee_structure" not in types
+
+
 def test_evidence_type_family_hints_are_accreditation(adapter) -> None:
     table = adapter._evidence_table()
     assert table["naac_certificate"]["family"] == "accreditation"

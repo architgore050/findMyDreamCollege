@@ -2988,6 +2988,13 @@ def _scope_tally(drafts: Any) -> dict[str, int]:
 
 def _cmd_programmes_materialise(args: argparse.Namespace) -> int:
     from fmd.db.repositories import EntitiesRepo, ProgrammesRepo
+    from fmd.ingest.cost_items import (
+        extraction_skip_counts,
+        materialise_cost_items_from_database,
+    )
+    from fmd.ingest.cost_items import (
+        skip_counts as cost_skip_counts,
+    )
     from fmd.ingest.exam_windows import materialise_exam_windows_from_database, skip_counts
     from fmd.ingest.materialise import materialise_from_database
     from fmd.ingest.programmes import DUPLICATE_PROGRAMME_MERGED
@@ -3013,6 +3020,7 @@ def _cmd_programmes_materialise(args: argparse.Namespace) -> int:
             force=args.force,
         )
         exam_windows = materialise_exam_windows_from_database(database, dry_run=args.dry_run)
+        cost_items = materialise_cost_items_from_database(database, dry_run=args.dry_run)
         institution_names = {}
         entities = EntitiesRepo(database)
         for entry in result.entries:
@@ -3055,9 +3063,31 @@ def _cmd_programmes_materialise(args: argparse.Namespace) -> int:
     summary.bump("exam_window_skipped", sum(exam_skips.values()))
     for reason, count in exam_skips.items():
         summary.bump(f"exam_window_skipped.{reason}", count)
+    cost_skips = cost_skip_counts(cost_items.skipped)
+    summary.bump("fee_claims", cost_items.claims)
+    summary.bump("fee_context_claims", cost_items.context_claims)
+    summary.bump("cost_items", len(cost_items.entries))
+    summary.bump("cost_items_written", cost_items.written)
+    summary.bump("cost_items_created", cost_items.created)
+    summary.bump("cost_items_updated", cost_items.updated)
+    summary.bump("cost_items_unchanged", cost_items.unchanged)
+    summary.bump("cost_items_removed", cost_items.removed)
+    # Same discipline as the exam windows: a zero is only honest when the
+    # stage counts say why every fee claim produced nothing.
+    summary.bump("cost_item_skipped", sum(cost_skips.values()))
+    for reason, count in cost_skips.items():
+        summary.bump(f"cost_item_skipped.{reason}", count)
+    # A fee field refused before it became a claim (bare number, no period,
+    # repeated quote) is still a reason a cost item does not exist.
+    extraction_skips = extraction_skip_counts(cost_items.extraction_skipped)
+    summary.bump("fee_extraction_skipped", sum(extraction_skips.values()))
+    for reason, count in extraction_skips.items():
+        summary.bump(f"fee_extraction_skipped.{reason}", count)
     summary.metadata["table"] = counts
     summary.metadata["scope"] = scope_counts
     summary.metadata["exam_windows_skipped"] = list(exam_windows.skipped)[:50]
+    summary.metadata["cost_items_skipped"] = list(cost_items.skipped)[:50]
+    summary.metadata["fee_extraction_skipped"] = list(cost_items.extraction_skipped)[:50]
 
     if args.json:
         payload = result.as_dict()
@@ -3065,6 +3095,7 @@ def _cmd_programmes_materialise(args: argparse.Namespace) -> int:
         payload["table"] = counts
         payload["scope"] = scope_counts
         payload["exam_windows"] = exam_windows.as_dict()
+        payload["cost_items"] = cost_items.as_dict()
         if args.dry_run:
             payload["would_scope"] = _scope_tally(result.drafts)
         print(json.dumps(payload, indent=2, default=str))
@@ -3086,6 +3117,19 @@ def _cmd_programmes_materialise(args: argparse.Namespace) -> int:
     )
     for skipped in exam_windows.skipped:
         print("  [exam skipped] " + json.dumps(skipped, default=str))
+    cost_detail = " ".join(f"{reason}={count}" for reason, count in cost_skips.items())
+    extraction_detail = " ".join(f"{reason}={count}" for reason, count in extraction_skips.items())
+    print(
+        f"fmd cost items materialise: fee_claims={cost_items.claims} "
+        f"context_claims={cost_items.context_claims} items={len(cost_items.entries)} "
+        f"{verb}={cost_items.written} (create={cost_items.created} "
+        f"update={cost_items.updated} unchanged={cost_items.unchanged}) "
+        f"removed={cost_items.removed} skipped={len(cost_items.skipped)}"
+        + (f" ({cost_detail})" if cost_detail else "")
+        + (f" extraction_skipped: {extraction_detail}" if extraction_detail else "")
+    )
+    for skipped in cost_items.skipped:
+        print("  [cost skipped] " + json.dumps(skipped, default=str))
     if args.dry_run:
         tally = _scope_tally(result.drafts)
         print(

@@ -77,6 +77,53 @@ def test_skip_reason_codes_are_honoured() -> None:
     assert [gap.field for gap in gaps] == ["seats"]
 
 
+def test_an_image_only_fee_table_is_a_gapfill_gap() -> None:
+    """A fee table the text layer could not read is a gap, not a terminal skip.
+
+    The existing gap-fill collector already covers the fee family: an
+    unreadable (image-only) table is ``unresolved``/``not_visible`` and can earn
+    a focused re-extraction, while a read document that simply does not print
+    the fee stays terminal (``not_in_source``).
+    """
+    row = _row(
+        structure_json={
+            "family": "fee_structure",
+            "outcomes": [
+                {
+                    "field": "tuition_amount",
+                    "predicate": "fee.tuition",
+                    "outcome": "unresolved",
+                    "detail": "the fee table is an image",
+                    "window": 0,
+                },
+                {
+                    "field": "hostel_amount",
+                    "predicate": "fee.hostel",
+                    "outcome": "abstained",
+                    "abstain": {"reason_code": "not_visible", "reason_text": "scanned table"},
+                    "window": 0,
+                },
+                {
+                    "field": "mess_amount",
+                    "predicate": "fee.mess",
+                    "outcome": "abstained",
+                    "abstain": {"reason_code": "not_in_source"},
+                    "window": 0,
+                },
+            ],
+        }
+    )
+
+    gaps = gaps_from_extraction(
+        row,
+        outcomes=["abstained", "unresolved"],
+        skip_reason_codes=["not_requested", "not_in_source"],
+    )
+
+    assert [gap.predicate for gap in gaps] == ["fee.tuition", "fee.hostel"]
+    assert gaps[1].reason_code == "not_visible"
+
+
 def test_terminal_reason_codes_are_dropped_but_real_source_gaps_stay() -> None:
     """not_requested/not_in_source are terminal; not_visible is still a gap."""
     outcomes = [

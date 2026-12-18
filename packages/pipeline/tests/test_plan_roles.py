@@ -112,6 +112,9 @@ def test_filename_shapes_hint_their_family(filename: str, expected: tuple[str, .
         "Recruitment-Notice.pdf",
         # the known administrative-fee case: carries "fee", never a fee structure
         "Guidelines-Fee-for-recognition-of-Institution-as-Research-Centre-for-Ph.D-Course.pdf",
+        # a refund policy discusses fees, it does not print a fee structure
+        "Fee-Refund-Policy-2026.pdf",
+        "Refund-of-Fees.pdf",
     ],
 )
 def test_administrative_filenames_never_hint(filename: str) -> None:

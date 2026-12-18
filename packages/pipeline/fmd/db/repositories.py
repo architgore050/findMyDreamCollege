@@ -4898,6 +4898,124 @@ class CostItemsRepo:
             ).fetchall()
         return [CostItemRecord.model_validate(row) for row in rows]
 
+    def claims_for_materialisation(self, predicates: Sequence[str]) -> list[dict[str, Any]]:
+        """Every stored claim of the fee vocabulary, with its document context.
+
+        Deliberately unfiltered by verification status: a rejected, superseded
+        or modelled fee claim is part of the accounting (it is reported by
+        reason), never silently absent. The caller applies the eligibility
+        rule, exactly as the pure planner documents.
+        """
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT c.id, c.extraction_id, c.entity_id, c.predicate,
+                       c.value_json AS value, c.unit, c.qualifier_json AS qualifier,
+                       c.confidence, c.observed_at, c.method, c.superseded_by,
+                       c.quote, c.verification_status, c.verification_notes,
+                       d.role AS document_role
+                FROM claims c
+                JOIN extractions x ON x.id = c.extraction_id
+                JOIN snapshots s ON s.id = x.snapshot_id
+                JOIN documents d ON d.id = s.document_id
+                WHERE c.predicate = ANY(%s)
+                ORDER BY c.id
+                """,
+                (list(predicates),),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def extraction_outcome_counts(
+        self, predicates: Sequence[str], families: Sequence[str]
+    ) -> list[dict[str, Any]]:
+        """Non-resolved extraction outcomes of the fee vocabulary, by reason.
+
+        A fee field that no window resolved is the pre-claim reason a cost row
+        cannot exist (a bare number with no currency, a missing period, a quote
+        that occurs twice). Counting it beside the claim reasons keeps
+        ``cost_items 0`` explainable even when the rejection happened before a
+        claim was written. A field resolved in ANY window of the same latest
+        extraction is excluded: it did produce a claim, which the claim
+        accounting already covers.
+        """
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                """
+                WITH latest AS (
+                    SELECT DISTINCT ON (snapshot_id) id, structure_json
+                    FROM extractions
+                    WHERE structure_json->>'family' = ANY(%s)
+                    ORDER BY snapshot_id, id DESC
+                ), outcomes AS (
+                    SELECT latest.id AS extraction_id,
+                           o->>'field' AS field,
+                           o->>'predicate' AS predicate,
+                           o->>'outcome' AS outcome,
+                           o->>'detail' AS detail,
+                           bool_or(o->>'outcome' = 'resolved')
+                               OVER (PARTITION BY latest.id, o->>'field') AS resolved_any
+                    FROM latest, jsonb_array_elements(latest.structure_json->'outcomes') o
+                    WHERE o->>'predicate' = ANY(%s)
+                )
+                SELECT predicate, outcome, detail, count(*) AS count
+                FROM outcomes
+                WHERE NOT resolved_any
+                GROUP BY predicate, outcome, detail
+                ORDER BY predicate, outcome, count(*) DESC, detail
+                """,
+                (list(families), list(predicates)),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def list_for_source(self, source_claim_id: int) -> list[CostItemRecord]:
+        """The rows one claim produced (the idempotency key is the claim)."""
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM cost_items WHERE source_claim_id = %s ORDER BY id",
+                (source_claim_id,),
+            ).fetchall()
+        return [CostItemRecord.model_validate(row) for row in rows]
+
+    def replace_for_source(self, source_claim_id: int, items: Sequence[CostItemCreate]) -> int:
+        """Replace every row a claim produced, atomically. Returns rows written.
+
+        One claim can target several programmes; a target that disappeared must
+        not linger, so the old set is deleted in the same transaction as the new
+        one is inserted.
+        """
+        with self.db.connection() as conn:
+            conn.execute("DELETE FROM cost_items WHERE source_claim_id = %s", (source_claim_id,))
+            for item in items:
+                conn.execute(
+                    """
+                    INSERT INTO cost_items
+                        (programme_id, category, label, amount, currency, period, basis,
+                         source_claim_id, confidence)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        item.programme_id,
+                        item.category,
+                        item.label,
+                        item.amount,
+                        item.currency,
+                        item.period,
+                        item.basis,
+                        item.source_claim_id,
+                        item.confidence,
+                    ),
+                )
+        return len(items)
+
+    def delete_for_source(self, source_claim_id: int) -> int:
+        """Delete the rows one claim produced. Returns the number removed."""
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                "DELETE FROM cost_items WHERE source_claim_id = %s RETURNING id",
+                (source_claim_id,),
+            ).fetchall()
+        return len(rows)
+
 
 class FinancingOptionsRepo:
     def __init__(self, database: Database) -> None:

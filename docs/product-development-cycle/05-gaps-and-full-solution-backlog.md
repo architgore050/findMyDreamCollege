@@ -932,3 +932,35 @@ insight still reads `index.latest(...)` and may quote the unreadable claim while
 the programme row carries the resolved status. A wording outside the component
 vocabulary ("institution of national importance", a bare "Accredited") stays
 UNKNOWN with its review reason.
+
+## 34. Fee claims: complete tuples only and refund policies out of the fee family (2026-12-18)
+
+Deep analysis of drained13aa: the corpus held 62 `fee_structure`-family
+documents (39 without entity) and fee claims (`fee.tuition`, `exam.fee`,
+`fee.period`, `fee.currency`, `fee.academic_year`), yet `cost_items` and
+`financing_options` were empty. The fee extraction outcomes were dominated by
+refusals that each carried a real reason: `unparseable_unit` (the parsed value
+cell was a bare number while the same row printed "rupees"), `missing_period`
+(a document-level period sibling that stated no period), `ambiguous` (one quote
+printed twice, or a row context that did not match), and `unresolved` (the quote
+was not found after normalisation). Separately, documents titled "Fee Refund
+Policy" / "Refund of Fees" were planned as `fee_structure` because the family
+vocabulary matched the word "fee" - a source fault, not a fee table.
+
+| ID | Cause | Fix | Where |
+|---|---|---|---|
+| D44.1 | Verified fee claims had no write path to `cost_items`: the repository could only read the table, so a complete extracted fee was invisible to the API and the TCOA model | `fmd/ingest/cost_items.py` materialises a cost row only from a complete sourced tuple (amount + currency + period, + academic year in `basis` when printed). The `fmd programmes materialise` stage runs it beside the exam windows, replaces a claim's old rows atomically, and removes a row whose claim lost its support | `fmd/ingest/cost_items.py`, `fmd/db/repositories.py:CostItemsRepo`, `fmd/cli.py:_cmd_programmes_materialise` |
+| D44.2 | A refund policy inherited the fee family from its title and was acquired as fee-structure evidence | Refund wording is a negative for the fee family in every channel (URL, anchor, text phrases only - a refundable deposit line is still a fee structure), in filename family hints, and in the institution-site fee evidence type (default and `config/sources.yaml`) | `fmd/plan/rules.py`, `fmd/plan/roles.py`, `fmd/adapters/institution_site.py`, `config/sources.yaml` |
+| D44.3 | A table row printed "rupees" once but the parsed value cell held a bare number, so the claim was rejected as `unparseable_unit` even though its own row declared the currency; a document-level "rupees"/academic year printed twice was also rejected as ambiguous | When the span and value cell carry none, the resolved row quote is borrowed only if it names exactly one currency (`currency_source=row`); two currencies stay ambiguous and reject. `fee.currency` and `fee.academic_year` are `value_neutral` (currency is now an eligible non-numeric kind), so repeated occurrences that parse alike resolve through the scope ladder and record `disambiguation=value_neutral`; two different years still reject | `fmd/extract/validate.py:_money_derived`, `_VALUE_NEUTRAL_KINDS`, `fmd/extract/schemas/fee_structure.py` |
+| D44.4 | `cost_items 0` was unexplained: partial tuples, totals, exam fees and rejected claims left no trace in the stage counts | Every examined fee claim lands in exactly one bucket - a cost item, a context claim, or `cost_item_skipped.<reason>` (claim rejection reason, missing currency/period, non-representable period, aggregate total, no/ambiguous programme, wrong document role). Pre-claim extraction refusals (a bare number, a missing period, a repeated quote) are counted separately as `fee_extraction_skipped.<reason>` from the latest extraction of each snapshot, excluding any field a window resolved. Rows are refused, never defaulted or annualised | `fmd/ingest/cost_items.py:plan_cost_items`, `skip_counts`, `extraction_skip_counts`, `fmd/db/repositories.py:CostItemsRepo.extraction_outcome_counts` |
+
+Residual risk: a semester fee is a printed period the `cost_items` CHECK does
+not have (`one_time | per_year | per_month`), so it is refused with
+`period_not_representable.per_semester` rather than annualised; a fee document
+from an institution with several programmes is `ambiguous_programme` until the
+family can attribute a programme name; and extraction-level refusals that never
+became claims are still counted by the logs manager, not by cost
+materialisation. Image-only fee tables remain covered by the existing gap-fill
+collector (an unreadable table is `unresolved`/`not_visible`, a read document
+that does not print the fee is `not_in_source`), pinned in
+`tests/test_gapfill_collect.py`.

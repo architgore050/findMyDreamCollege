@@ -448,6 +448,10 @@ DEFAULT_RULES = PlanRules(
             # administrative order whose URL token "fee" is an institution-paid
             # charge, never a student fee structure. Any of these phrases
             # cancels the fee vote of the channel it appears in.
+            # A refund policy is about returning fees, not about charging
+            # them: it prints no fee table and must never inherit the fee
+            # family from the word "fee" in its title. Measured 2026-12-18 in
+            # the drained13aa corpus (Fee Refund Policy, Refund of Fees).
             negative_url_tokens=(
                 "fee for recognition",
                 "recognition of institution",
@@ -457,6 +461,7 @@ DEFAULT_RULES = PlanRules(
                 "inspection fee",
                 "revaluation fee",
                 "re-evaluation fee",
+                "refund",
             ),
             negative_anchor_tokens=(
                 "fee for recognition",
@@ -465,6 +470,7 @@ DEFAULT_RULES = PlanRules(
                 "research center",
                 "affiliation fee",
                 "inspection fee",
+                "refund",
             ),
             negative_text_tokens=(
                 "fee for recognition",
@@ -475,6 +481,12 @@ DEFAULT_RULES = PlanRules(
                 "inspection fee",
                 "revaluation fee",
                 "re-evaluation fee",
+                # Full phrases, not the bare word: a fee structure may state
+                # that a deposit is refundable without being a refund policy.
+                "fee refund",
+                "refund of fee",
+                "refund of fees",
+                "refund policy",
             ),
         ),
         FamilyRule(

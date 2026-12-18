@@ -240,6 +240,15 @@ ADMIN_FEE_NEGATIVE_PATTERNS: tuple[str, ...] = (
     r"(?i)re-?valuation fee",
 )
 
+#: Refund-policy context for the fee type only. A refund policy discusses fees
+#: but prints no fee table, so it must not be ordered as fee-structure evidence
+#: (nor carry its family hint). Seat evidence is unaffected.
+FEE_REFUND_NEGATIVE_PATTERNS: tuple[str, ...] = (
+    r"(?i)fee[-_ ]?refund",
+    r"(?i)refund[-_ ]?of[-_ ]?fees?",
+    r"(?i)refund[-_ ]?policy",
+)
+
 #: Default evidence-type boost table (``params.evidence_types`` overrides or
 #: extends it per type). ``filename`` patterns match the link URL, ``anchor``
 #: patterns the anchor text, ``hint`` the strong phrases that justify carrying a
@@ -279,7 +288,7 @@ DEFAULT_EVIDENCE_TYPES: dict[str, dict[str, Any]] = {
             r"(?i)(fee[-_ ]?structure|fee[-_ ]?schedule)",
             r"(?i)(tuition[-_ ]?fee|hostel[-_ ]?fee|mess[-_ ]?fee)",
         ],
-        "negative": list(ADMIN_FEE_NEGATIVE_PATTERNS),
+        "negative": list(ADMIN_FEE_NEGATIVE_PATTERNS) + list(FEE_REFUND_NEGATIVE_PATTERNS),
     },
     # Certificate/recognition evidence (W-accreditation 2026-12): a NAAC
     # certificate or a UGC 2(f)/12(B) approval letter is primary accreditation
