@@ -1639,12 +1639,14 @@ class Orchestrator:
             force=force,
             persist=persist or self.score_persist,
         )
+        summary.bump("selected", outcome.selected)
         summary.bump("programmes", outcome.programmes)
         summary.bump("written", outcome.written)
         summary.bump("skipped", outcome.skipped)
         summary.bump("unknown", outcome.unknown)
         summary.bump("out_of_scope", outcome.out_of_scope)
         summary.bump("needs_review", outcome.needs_review)
+        summary.bump("failed", outcome.failed)
         for failure in outcome.failures:
             summary.fail("score", str(failure.get("reason")), **failure)
         summary.outcomes.extend({"line": line} for line in outcome.lines)

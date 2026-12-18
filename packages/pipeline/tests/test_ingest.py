@@ -430,6 +430,9 @@ def test_ingest_is_idempotent_and_emits_bounded_domains() -> None:
     # The marker proves this exact snapshot was fully ingested: the second run
     # reads nothing, matches nothing and writes nothing.
     assert second.counts["skipped_already_ingested"] == 1
+    # The run visited the document (offered work) and settled it with a
+    # recorded outcome: the real-work gate reads this as a drained inventory.
+    assert second.counts["inventory_considered"] == 1
     assert second.counts["inventory_documents"] == 0
     assert second.counts.get("records", 0) == 0
     assert second.counts.get("entities_matched", 0) == 0

@@ -44,6 +44,10 @@ class ScoreOutcome:
     skipped: int = 0
     unknown: int = 0
     programmes: int = 0
+    #: Programme rows selected for this run, before the scope and review gates.
+    #: Zero is a drained table, not a failed run; recorded so the real-work gate
+    #: can tell "nothing offered" from "offered and lost".
+    selected: int = 0
     #: Programmes the W9 scoping tiers excluded (``in_scope=false``): kept in
     #: the database for audit, never scored, never ranked. Reported so an
     #: MBBS silently vanishing from a ranked set is explainable.
@@ -53,6 +57,9 @@ class ScoreOutcome:
     #: duplicate name, ...). Their rows and claims stay for the review queue;
     #: they are never ranked until a human clears the flag.
     needs_review: int = 0
+    #: Selected rows whose scoring raised. A recorded outcome of the selection
+    #: (the detail is in `failures`), never a silent loss.
+    failed: int = 0
     failures: list[dict[str, Any]] = field(default_factory=list)
     lines: list[str] = field(default_factory=list)
 
@@ -62,8 +69,10 @@ class ScoreOutcome:
             "skipped": self.skipped,
             "unknown": self.unknown,
             "programmes": self.programmes,
+            "selected": self.selected,
             "out_of_scope": self.out_of_scope,
             "needs_review": self.needs_review,
+            "failed": self.failed,
             "failures": self.failures,
         }
 
@@ -93,6 +102,7 @@ def score_programmes(
     profile = profile or {}
     outcome = ScoreOutcome()
     rows = programmes.list(ProgrammeFilter(limit=max(1, limit), offset=0))
+    outcome.selected = len(rows)
     # W9 scoping gate: out-of-scope programmes (rule-excluded MBBS/Agriculture,
     # semantic `no`, and `uncertain` rows awaiting review) are skipped before
     # any scoring work and counted, so an out-of-scope row can never enter a
@@ -140,6 +150,7 @@ def score_programmes(
             outcome.lines.append(f"[out-of-scope] programme={programme.id} not scored: {exc}")
             continue
         except Exception as exc:  # one bad programme must not abort the run
+            outcome.failed += 1
             outcome.failures.append(
                 {
                     "programme_id": getattr(programme, "id", None),

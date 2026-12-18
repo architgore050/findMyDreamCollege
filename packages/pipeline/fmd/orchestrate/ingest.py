@@ -301,7 +301,9 @@ class InventoryStage:
         only on documents that actually did work (``ingested``): a document
         skipped as an already-ingested row, a dedupe alias with no bytes of its
         own or a missing snapshot must not refill the budget and starve the rest
-        of the queue. The scan itself is bounded by ``INVENTORY_SCAN_LIMIT``.
+        of the queue. ``inventory_considered`` counts what the run visited (the
+        real-work gate's offered count), ``inventory_documents`` what it
+        ingested. The scan itself is bounded by ``INVENTORY_SCAN_LIMIT``.
         """
         if self.domains is None or self.entities is None:
             summary.bump("skipped")
@@ -312,11 +314,18 @@ class InventoryStage:
         documents = self._inventory_documents(INVENTORY_SCAN_LIMIT)
         summary.bump("inventory_documents_scanned", len(documents))
         processed = 0
+        considered = 0
         for document in documents:
             if processed >= budget:
                 break
+            considered += 1
             if self._ingest_document(document, summary=summary) == "ingested":
                 processed += 1
+        # Offered work is what the run actually visited: the budget stops the
+        # loop, so a capped run never reports unvisited documents as offered.
+        # Recorded even at 0 so the real-work gate reads a measured zero, not
+        # UNKNOWN.
+        summary.bump("inventory_considered", considered)
         summary.bump("inventory_documents", processed)
 
         self._reconcile_recognition_claims(summary=summary)

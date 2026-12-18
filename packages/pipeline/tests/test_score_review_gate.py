@@ -70,8 +70,26 @@ def test_needs_review_programme_is_held_out_of_the_score_loop(registry) -> None:
 
     assert outcome.needs_review == 1
     assert outcome.programmes == 1
+    # Both rows were selected; one was held for review, one scored.
+    assert outcome.selected == 2
+    assert outcome.failed == 0
     # The review row never reached the claims lookup or the score writer.
     assert claims.seen == [42]
     assert [result.entity_id for result in saved] == [42]
     assert any(line.startswith("[needs-review] programme=7") for line in outcome.lines)
     assert outcome.as_dict()["needs_review"] == 1
+    assert outcome.as_dict()["selected"] == 2
+
+
+def test_empty_programme_table_is_a_drained_run(registry) -> None:
+    """Nothing selected is a measured 0 (drained), never UNKNOWN."""
+    outcome = score_programmes(
+        registry=registry,
+        programmes=_Programmes([]),
+        claims=_Claims(),
+        scores=_Scores(),
+        persist=lambda _database, result: None,
+    )
+    assert outcome.selected == 0
+    assert outcome.programmes == 0
+    assert outcome.failed == 0

@@ -328,9 +328,18 @@ gates:
       - packages/pipeline/tests/test_orchestrate.py::test_ingest_stage_creates_entities_and_domains_from_inventory
       - packages/pipeline/tests/test_orchestrate.py::test_domain_entity_hints_include_non_queued_institution_domains
       - packages/pipeline/tests/test_plan.py::test_entity_mention_past_the_cover_sample_is_found
-    # On a recorded run the gate asserts the stage actually read inventory
-    # documents and never exceeded the bounded per-run document cap.
-    real_work: {count_key: inventory_documents, min_count: 1, limit: 10000}
+    # A drained inventory is normal: every document is already ingested, a
+    # dedupe alias or declared not-applicable. `inventory_considered` counts the
+    # documents the run actually visited (the work budget stops the loop, so a
+    # capped run never looks like a loss) and done_keys give each visited
+    # document one recorded outcome. Offered work with no recorded outcome is
+    # still a silent no-op and fails; the limit bounds one run's document cap.
+    real_work:
+      {count_key: inventory_documents, min_count: 1, limit: 10000,
+       offered_key: inventory_considered,
+       done_keys: [inventory_documents, skipped_already_ingested,
+                   skipped_dedupe_alias, inventory_not_applicable, skipped,
+                   rejected]}
   plan:
     dry_run: {limit: 5}
     pytest:
@@ -339,6 +348,10 @@ gates:
       - packages/pipeline/tests/test_orchestrate_plan_pass.py::test_retry_abstained_replans_planner_shaped_rows
       - packages/pipeline/tests/test_orchestrate_plan_pass.py::test_retry_abstained_never_touches_human_decisions
       - packages/pipeline/tests/test_orchestrate_batched.py::test_batched_route_resolves_deferrals_before_the_queue
+    # Planning may legitimately be empty: every candidate can be terminal,
+    # parked with a reason or in backoff, and each outcome is recorded in the
+    # stage counts. min_count 0 is the honest bound; a failed stage still fails
+    # on its own `ok` flag.
     real_work: {count_key: planned, min_count: 0, limit: 10000}
   acquire:
     dry_run: {limit: 1}
@@ -390,7 +403,10 @@ gates:
     pytest:
       - packages/pipeline/tests/test_programmes_stage.py::test_stage_writes_programme_and_reports_counts
       - packages/pipeline/tests/test_programmes_stage.py::test_reingest_is_idempotent_and_does_not_duplicate
-    real_work: {count_key: programmes, min_count: 1, limit: 1000}
+    # `claims` is the work materialisation was offered. An empty corpus offers
+    # nothing, so programmes=0 is then the honest drain; claims offered with no
+    # programme materialised is a silent no-op and still fails.
+    real_work: {count_key: programmes, min_count: 1, limit: 1000, offered_key: claims}
   score:
     dry_run: {limit: 5}
     pytest:
@@ -401,7 +417,13 @@ gates:
     # idempotent rerun (written=0, skipped=N) look like a no-op and failed the
     # run; a run that evaluated nothing still fails (programmes=0), and a
     # failed stage still fails on its own `ok` flag.
-    real_work: {count_key: programmes, min_count: 1, limit: 140}
+    # `selected` is every row the scorer selected, before the scope/review
+    # gates: nothing selected is a drained table. done_keys account for each
+    # selected row (evaluated, excluded by scope, held for review, or failed
+    # with a recorded reason), so a documented exclusion is not a silent loss.
+    real_work:
+      {count_key: programmes, min_count: 1, limit: 140, offered_key: selected,
+       done_keys: [programmes, out_of_scope, needs_review, failed]}
   coverage:
     dry_run: {limit: 5}
     pytest:

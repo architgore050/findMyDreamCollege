@@ -592,7 +592,17 @@ def test_ingest_stage_runs_in_the_chain_and_records_its_items_out(config_dir: Pa
         {
             "crawl": [("stdout", _summary("crawl", {"planned": 1}))],
             "ingest": [
-                ("stdout", _summary("ingest", {"inventory_documents": 3, "entities_created": 2}))
+                (
+                    "stdout",
+                    _summary(
+                        "ingest",
+                        {
+                            "inventory_considered": 3,
+                            "inventory_documents": 3,
+                            "entities_created": 2,
+                        },
+                    ),
+                )
             ],
         }
     )
@@ -630,7 +640,9 @@ def test_programmes_stage_runs_in_the_chain_and_records_its_items_out(
                     _summary("programmes", {"claims": 3, "created": 2, "programmes": 2}),
                 )
             ],
-            "score": [("stdout", _summary("score", {"programmes": 2, "written": 2}))],
+            "score": [
+                ("stdout", _summary("score", {"selected": 2, "programmes": 2, "written": 2}))
+            ],
         }
     )
     plan = _plan(config_dir, chain="programmes,score", limit=5, log_dir=tmp_path / "programmes-run")
@@ -853,9 +865,11 @@ def test_pipeline_run_fails_when_a_real_work_gate_is_not_met(config_dir: Path, t
     assert result.exit_code == 1 and result.status == "failed"
     assert "real_work gate failed" in result.failure_reason
     assert "stage 'score'" in result.failure_reason
-    # The omitted key is a measured zero, never UNKNOWN.
-    assert "programmes=0 < min_count=1" in result.failure_reason
-    assert "UNKNOWN" not in result.failure_reason
+    # The omitted items-out key is a measured zero, never UNKNOWN.
+    assert "done=0 < min_count=1 (programmes=0" in result.failure_reason
+    # The offered count has no default: a run that never recorded it is
+    # UNKNOWN, and UNKNOWN is a value that fails.
+    assert "selected=UNKNOWN (offered)" in result.failure_reason
 
     manifest = json.loads((result.log_dir / MANIFEST_FILENAME).read_text(encoding="utf-8"))
     assert manifest["status"] == "failed" and manifest["exit_code"] == 1
@@ -873,7 +887,9 @@ def test_pipeline_run_succeeds_when_every_real_work_gate_is_met(config_dir: Path
     runner = FakeRunner(
         {
             "acquire": [("stdout", _summary("acquire", {"parsed": 2, "selected": 2}))],
-            "score": [("stdout", _summary("score", {"programmes": 3, "written": 3}))],
+            "score": [
+                ("stdout", _summary("score", {"selected": 3, "programmes": 3, "written": 3}))
+            ],
         }
     )
     plan = _plan(config_dir, chain="acquire,score", limit=5, log_dir=tmp_path / "gate-ok")
@@ -952,26 +968,29 @@ def test_aggregate_real_work_gate_passes_when_one_cycle_did_the_work(config_dir:
     """An empty mid-drain cycle must not discard the cycle that produced data."""
     config = _config(config_dir)
     cycles = [
-        [_stage_record("score", {"programmes": 0, "written": 0})],
-        [_stage_record("score", {"programmes": 3, "written": 3})],
+        [_stage_record("score", {"selected": 0, "programmes": 0, "written": 0})],
+        [_stage_record("score", {"selected": 3, "programmes": 3, "written": 3})],
     ]
     assert real_work_gate_failures(config, ["score"], cycles) == []
 
 
-def test_aggregate_real_work_gate_fails_when_every_cycle_is_empty(config_dir: Path):
+def test_aggregate_real_work_gate_fails_when_every_cycle_was_offered_work_and_did_nothing(
+    config_dir: Path,
+):
+    """Offered programmes in every cycle and none evaluated is still a failure."""
     config = _config(config_dir)
     cycles = [
-        [_stage_record("score", {"programmes": 0, "written": 0})],
-        [_stage_record("score", {"programmes": 0, "written": 0})],
+        [_stage_record("score", {"selected": 2, "programmes": 0, "written": 0})],
+        [_stage_record("score", {"selected": 2, "programmes": 0, "written": 0})],
     ]
     failures = real_work_gate_failures(config, ["score"], cycles)
     assert len(failures) == 1 and failures[0].stage == "score"
     # The message names the aggregate count, never just the last cycle.
     assert "aggregate of 2 runs" in failures[0].detail
-    assert "programmes=0 < min_count=1" in failures[0].detail
+    assert "done=0 < selected=4" in failures[0].detail
     message = format_real_work_failures(failures)
     assert message.startswith("real_work gate failed: stage 'score':")
-    assert "programmes=0" in message
+    assert "selected=4" in message
 
 
 def test_aggregate_real_work_gate_keeps_the_limit_per_run(config_dir: Path):
@@ -1020,6 +1039,52 @@ def test_aggregate_real_work_gate_passes_a_crawl_only_drain(config_dir: Path):
         for _ in range(3)
     ]
     assert real_work_gate_failures(config, ["crawl", "acquire", "extract"], cycles) == []
+
+
+def test_aggregate_real_work_gate_passes_the_drained13z_chain(config_dir: Path):
+    """Crawl did the work; every downstream stage was offered nothing.
+
+    The drained13z regression: the invocation's ingest gate failed on
+    inventory_documents=0 although the inventory queue was drained (every
+    document already ingested, a dedupe alias or not applicable). With
+    offered-key semantics the aggregate passes: ingest considered documents
+    with recorded outcomes, acquire/extract were offered nothing, and score
+    selected nothing.
+    """
+    config = _config(config_dir)
+    cycles = [
+        [
+            _stage_record("crawl", {"attempted": 50, "effective": 100}),
+            _stage_record(
+                "ingest",
+                {
+                    "inventory_considered": 1006,
+                    "inventory_documents": 0,
+                    "skipped_already_ingested": 898,
+                    "skipped_dedupe_alias": 98,
+                    "inventory_not_applicable": 10,
+                },
+            ),
+            _stage_record("acquire", {"parsed": 0, "selected": 0}),
+            _stage_record("extract", {"extracted": 0, "queued": 0}),
+            _stage_record("gapfill", {"gaps_processed": 0, "gaps_seen": 0}),
+            _stage_record("verify", {"verified": 0, "considered": 0}),
+            _stage_record("programmes", {"claims": 0, "programmes": 0}),
+            _stage_record("score", {"selected": 0, "programmes": 0}),
+        ]
+        for _ in range(3)
+    ]
+    stages = [
+        "crawl",
+        "ingest",
+        "acquire",
+        "extract",
+        "gapfill",
+        "verify",
+        "programmes",
+        "score",
+    ]
+    assert real_work_gate_failures(config, stages, cycles) == []
 
 
 def test_aggregate_real_work_gate_fails_when_offered_work_did_nothing(config_dir: Path):
@@ -1092,7 +1157,7 @@ def test_verify_gate_allows_an_empty_stage_because_verification_is_inline(config
     # The neighbouring score gate keeps its positive minimum.
     assert config.gates["score"].real_min_count == 1
     assert not check_stage_record(
-        config, "score", _stage_record("score", {"programmes": 0, "written": 0})
+        config, "score", _stage_record("score", {"selected": 2, "programmes": 0, "written": 0})
     ).ok
 
 
@@ -1106,29 +1171,36 @@ def test_score_gate_accepts_an_idempotent_all_skipped_run(config_dir: Path):
     """
     config = _config(config_dir)
     all_skipped = [
-        [_stage_record("score", {"programmes": 2, "skipped": 2, "written": 0})] for _ in range(6)
+        [_stage_record("score", {"selected": 2, "programmes": 2, "skipped": 2, "written": 0})]
+        for _ in range(6)
     ]
     assert real_work_gate_failures(config, ["score"], all_skipped) == []
 
     nothing_evaluated = [
-        [_stage_record("score", {"programmes": 0, "skipped": 0, "written": 0})] for _ in range(6)
+        [_stage_record("score", {"selected": 2, "programmes": 0, "skipped": 0, "written": 0})]
+        for _ in range(6)
     ]
     failures = real_work_gate_failures(config, ["score"], nothing_evaluated)
     assert len(failures) == 1
-    assert "programmes=0 < min_count=1" in failures[0].detail
+    assert "done=0 < selected=12" in failures[0].detail
 
 
 @pytest.mark.parametrize(
     ("counts", "ok", "expected", "detail"),
     [
         # Idempotent rerun: every programme evaluated, none appended.
-        ({"programmes": 2, "skipped": 2, "written": 0}, True, True, "programmes=2"),
+        ({"selected": 2, "programmes": 2, "skipped": 2, "written": 0}, True, True, "programmes=2"),
         # Nothing evaluated: the green exit is not work.
-        ({"programmes": 0, "skipped": 0, "written": 0}, True, False, "zero work"),
+        ({"selected": 2, "programmes": 0, "skipped": 0, "written": 0}, True, False, "zero work"),
         # New rows written.
-        ({"programmes": 1, "skipped": 0, "written": 1}, True, True, "programmes=1"),
+        ({"selected": 1, "programmes": 1, "skipped": 0, "written": 1}, True, True, "programmes=1"),
         # An error is never excused by evaluated programmes.
-        ({"programmes": 2, "skipped": 2, "written": 0}, False, False, "stage failed"),
+        (
+            {"selected": 2, "programmes": 2, "skipped": 2, "written": 0},
+            False,
+            False,
+            "stage failed",
+        ),
     ],
 )
 def test_score_gate_judges_evaluated_programmes(
@@ -1216,7 +1288,9 @@ def test_chain_teardown_stops_server_and_records_event(config_dir: Path, tmp_pat
         {
             "crawl": [("stdout", _summary("crawl", {"planned": 1}))],
             "extract": [("stdout", _summary("extract", {"extracted": 1, "queued": 1}))],
-            "score": [("stdout", _summary("score", {"programmes": 1, "written": 1}))],
+            "score": [
+                ("stdout", _summary("score", {"selected": 1, "programmes": 1, "written": 1}))
+            ],
         }
     )
     plan = _plan_with_server_script(
@@ -1244,7 +1318,9 @@ def test_chain_teardown_failure_never_masks_run_result(config_dir: Path, tmp_pat
         {
             "crawl": [("stdout", _summary("crawl", {"planned": 1}))],
             "extract": [("stdout", _summary("extract", {"extracted": 1, "queued": 1}))],
-            "score": [("stdout", _summary("score", {"programmes": 1, "written": 1}))],
+            "score": [
+                ("stdout", _summary("score", {"selected": 1, "programmes": 1, "written": 1}))
+            ],
         }
     )
     plan = _plan_with_server_script(
@@ -1265,7 +1341,9 @@ def test_chain_teardown_skipped_when_not_server_managed(config_dir: Path, tmp_pa
     runner = FakeRunner(
         {
             "crawl": [("stdout", _summary("crawl", {"planned": 1}))],
-            "score": [("stdout", _summary("score", {"programmes": 1, "written": 1}))],
+            "score": [
+                ("stdout", _summary("score", {"selected": 1, "programmes": 1, "written": 1}))
+            ],
         }
     )
     plan = _plan_with_server_script(
@@ -1345,8 +1423,16 @@ def test_cli_drain_empty_mid_cycle_continues_and_aggregate_passes(
 
     runner = SequencedRunner(
         [
-            {"score": [("stdout", _summary("score", {"programmes": 0, "written": 0}))]},
-            {"score": [("stdout", _summary("score", {"programmes": 3, "written": 3}))]},
+            {
+                "score": [
+                    ("stdout", _summary("score", {"selected": 0, "programmes": 0, "written": 0}))
+                ]
+            },
+            {
+                "score": [
+                    ("stdout", _summary("score", {"selected": 3, "programmes": 3, "written": 3}))
+                ]
+            },
         ]
     )
     _prepare_drain_cli(
@@ -1373,16 +1459,24 @@ def test_cli_drain_empty_mid_cycle_continues_and_aggregate_passes(
     assert "real_work gate failed" not in capsys.readouterr().err
 
 
-def test_cli_drain_all_empty_cycles_fail_on_the_aggregate(
+def test_cli_drain_all_offered_cycles_without_work_fail_on_the_aggregate(
     config_dir: Path, capsys, monkeypatch, tmp_path: Path
 ):
-    """All-empty cycles still fail, naming the aggregate count."""
+    """Cycles that were offered programmes and evaluated none still fail."""
     from fmd.orchestrate.pipeline import PendingWork
 
     runner = SequencedRunner(
         [
-            {"score": [("stdout", _summary("score", {"programmes": 0, "written": 0}))]},
-            {"score": [("stdout", _summary("score", {"programmes": 0, "written": 0}))]},
+            {
+                "score": [
+                    ("stdout", _summary("score", {"selected": 2, "programmes": 0, "written": 0}))
+                ]
+            },
+            {
+                "score": [
+                    ("stdout", _summary("score", {"selected": 2, "programmes": 0, "written": 0}))
+                ]
+            },
         ]
     )
     _prepare_drain_cli(
@@ -1409,7 +1503,7 @@ def test_cli_drain_all_empty_cycles_fail_on_the_aggregate(
     err = capsys.readouterr().err
     assert "real_work gate failed" in err
     assert "aggregate of 2 runs" in err
-    assert "programmes=0 < min_count=1" in err
+    assert "done=0 < selected=4" in err
     manifest = json.loads(
         (tmp_path / "reports" / "pipeline-runs" / "cycle-2" / MANIFEST_FILENAME).read_text(
             encoding="utf-8"
@@ -2066,6 +2160,108 @@ def test_gates_real_work_allows_a_min_count_zero_stage_to_be_empty(
     report = run_gates(config, ["gapfill"], mode="real-work", events_path=empty)
     assert report.ok is True
     assert "gaps_processed=0" in report.results[0].detail
+
+
+def test_ingest_gate_passes_a_drained_inventory(config_dir: Path, tmp_path: Path):
+    """The drained13z shape: 0 ingested because every document is settled.
+
+    ``inventory_considered`` is the offered count and every visited document
+    has a recorded outcome: already ingested, a dedupe alias or declared
+    not-applicable. A drained inventory is terminal, not a failed gate.
+    """
+    config = _config(config_dir)
+    drained = _recorded_stage_run(
+        tmp_path,
+        "ingest",
+        {
+            "inventory_considered": 6,
+            "inventory_documents_scanned": 6,
+            "inventory_documents": 0,
+            "skipped_already_ingested": 4,
+            "skipped_dedupe_alias": 1,
+            "inventory_not_applicable": 1,
+        },
+        name="ingest-drained",
+    )
+    report = run_gates(config, ["ingest"], mode="real-work", events_path=drained)
+    assert report.ok is True
+    assert "done=6/inventory_considered=6" in report.results[0].detail
+
+
+def test_ingest_gate_passes_an_empty_inventory_queue(config_dir: Path, tmp_path: Path):
+    """No inventory document at all: a measured 0 offered waives min_count."""
+    config = _config(config_dir)
+    empty = _recorded_stage_run(
+        tmp_path,
+        "ingest",
+        {"inventory_considered": 0, "inventory_documents": 0},
+        name="ingest-empty",
+    )
+    report = run_gates(config, ["ingest"], mode="real-work", events_path=empty)
+    assert report.ok is True
+    assert "nothing offered (inventory_considered=0)" in report.results[0].detail
+
+
+def test_ingest_gate_fails_a_visited_document_with_no_recorded_outcome(
+    config_dir: Path, tmp_path: Path
+):
+    """Offered inventory work that recorded no outcome is a silent no-op."""
+    config = _config(config_dir)
+    noop = _recorded_stage_run(
+        tmp_path,
+        "ingest",
+        {"inventory_considered": 5, "inventory_documents_scanned": 5, "inventory_documents": 0},
+        name="ingest-noop",
+    )
+    failed = run_gates(config, ["ingest"], mode="real-work", events_path=noop)
+    assert failed.ok is False
+    assert "done=0 < inventory_considered=5" in failed.results[0].detail
+
+
+def test_programmes_gate_allows_an_empty_corpus(config_dir: Path, tmp_path: Path):
+    """No claim was offered: programmes=0 is the honest materialisation."""
+    config = _config(config_dir)
+    empty = _recorded_stage_run(
+        tmp_path, "programmes", {"claims": 0, "programmes": 0, "written": 0}, name="no-claims"
+    )
+    report = run_gates(config, ["programmes"], mode="real-work", events_path=empty)
+    assert report.ok is True
+    assert "nothing offered (claims=0)" in report.results[0].detail
+
+
+def test_score_gate_passes_a_drained_table(config_dir: Path, tmp_path: Path):
+    """Nothing selected is a drained programmes table, not a failed score run."""
+    config = _config(config_dir)
+    drained = _recorded_stage_run(
+        tmp_path, "score", {"selected": 0, "programmes": 0, "written": 0}, name="score-drained"
+    )
+    report = run_gates(config, ["score"], mode="real-work", events_path=drained)
+    assert report.ok is True
+    assert "nothing offered (selected=0)" in report.results[0].detail
+
+
+def test_score_gate_passes_documented_exclusions(config_dir: Path, tmp_path: Path):
+    """Selected rows excluded by scope or held for review are outcomes."""
+    config = _config(config_dir)
+    excluded = _recorded_stage_run(
+        tmp_path,
+        "score",
+        {"selected": 3, "programmes": 0, "out_of_scope": 2, "needs_review": 1},
+        name="score-excluded",
+    )
+    report = run_gates(config, ["score"], mode="real-work", events_path=excluded)
+    assert report.ok is True
+
+
+def test_score_gate_fails_a_selected_programme_with_no_outcome(config_dir: Path, tmp_path: Path):
+    """A selected row that is neither scored, excluded, reviewed nor failed is lost."""
+    config = _config(config_dir)
+    lost = _recorded_stage_run(
+        tmp_path, "score", {"selected": 2, "programmes": 0}, name="score-lost"
+    )
+    failed = run_gates(config, ["score"], mode="real-work", events_path=lost)
+    assert failed.ok is False
+    assert "done=0 < selected=2" in failed.results[0].detail
 
 
 def test_resource_sampler_follows_stage_child_pid(config_dir: Path, tmp_path: Path):

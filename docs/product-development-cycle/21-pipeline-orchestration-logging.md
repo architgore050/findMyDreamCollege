@@ -92,9 +92,11 @@ runs only the configured node ids, and `--real-work` reads `events.ndjson`
 through `analyse_run` and fails on UNKNOWN counts, out-of-bounds counts, failed
 stages and zero work. Zero work is stage-aware: `crawl` reports
 `zero_effective_work` (a drained frontier) as a warning in the detail and
-judges its bounded `planned` count, while every other stage fails when its own
+judges its bounded `attempted` count, while every other stage fails when its own
 `count_key` value is 0 and the registry minimum is positive (`min_count: 0`
-declares that a stage may legitimately be empty). A stage with an
+declares that a stage may legitimately be empty: `plan` when every candidate is
+terminal, parked or in backoff, `gapfill` when there is no UNKNOWN field, and
+`verify` when extract already verified everything). A stage with an
 `offered_key` is judged on offered versus done: when the offered count is a
 measured 0 the stage was handed nothing (a drained queue), so the minimum is
 waived; UNKNOWN still fails. `acquire` offers `selected` snapshots and declares
@@ -105,8 +107,16 @@ total. `extract` offers the queue at cycle start (`queued`) and declares its
 own outcome keys (`extracted`, `refused`, `t3`, `skipped`, `reused`,
 `deferred`, `abstained`, `acquisition_failed`): a refused document with a
 recorded reason is accounted for, while a queued document with no outcome at
-all is a silent loss and fails. A failed crawl (network abort, adapter crash)
-still fails the gate.
+all is a silent loss and fails. `ingest` offers `inventory_considered`, the
+documents the run actually visited (the work budget stops the loop, so a capped
+run never reports unvisited documents as losses), and declares `done_keys:
+[inventory_documents, skipped_already_ingested, skipped_dedupe_alias,
+inventory_not_applicable, skipped, rejected]`: a drained inventory (every
+document already ingested, a dedupe alias or declared not-applicable) is a
+terminal state, while a visited document with no recorded outcome fails.
+`programmes` offers `claims`: an empty corpus materialises nothing, while
+claims offered with no programme materialised is a silent no-op and fails.
+A failed crawl (network abort, adapter crash) still fails the gate.
 
 `fmd pipeline run` enforces the same `real_work` gates at the end of every
 chain: a chain whose stages all exit 0 but whose recorded counts miss a
@@ -123,7 +133,11 @@ leftover unverified claims and an empty verify is a legitimate outcome.
 `score`'s gate counts `programmes`, the evaluated work, not `written`: a rerun
 whose evidence and versions are unchanged evaluates every programme and skips
 each as already scored (`written=0`, `skipped=N`), which is a correct no-op for
-the database but not an empty run. A run that evaluated no programme still
+the database but not an empty run. It offers `selected`, every programme row the
+scorer selected before its scope and review gates, and declares `done_keys:
+[programmes, out_of_scope, needs_review, failed]`: a drained table selects
+nothing and passes, a documented exclusion is an outcome, and an unaccounted
+selected row fails. A run that selected programmes and evaluated none still
 fails, and a failed score stage fails on its own `ok` flag.
 A stage summary always emits its defined work counters, including an explicit
 zero, so an omitted key can never be read as UNKNOWN. A real
