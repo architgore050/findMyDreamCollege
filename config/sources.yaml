@@ -1022,12 +1022,13 @@ sources:
       max_depth: 2
       # Bulk-ramp pass (2026-11-17) was deliberately tiny (20 pages / 3 PDFs).
       # The 2026-12 review of the 50-domain run showed the caps, not the sites,
-      # were the binding constraint: evidence sits past the first nav ring and
-      # most domains publish more than 3 useful PDFs. 50 pages / 10 PDFs keeps
-      # a hard per-domain bound (robots + per-domain rate limits unchanged)
-      # while giving the evidence reserve enough room to actually fill.
+      # were the binding constraint: evidence sits past the first nav ring.
+      # 50 pages keeps a hard per-domain bound (robots + per-domain rate limits
+      # unchanged). No per-domain document cap: every discovered document is
+      # enqueued and the frontier's URL priority decides what is fetched first
+      # (2026-12-18: the old cap of 10 truncated 8 of 24 domains exactly, and
+      # its reserve duplicated the priority mechanism).
       max_pages_per_domain: 50
-      max_documents_per_domain: 10
       # Durable enumeration (migration 0023). One crawl stage is bounded by
       # this cap (0 disables it), and every domain's BFS cursor is saved after
       # each walked page: the stage always finishes inside its timeout, and the
@@ -1061,7 +1062,7 @@ sources:
       # above are the fingerprint's content). Domains crawled once under the
       # old 3-PDF cap are therefore revisited instead of rotting as planned.
       recrawl_after_days: 90
-      caps_version: "2026-12-p50-d10-mlt"
+      caps_version: "2026-12-p50-nodoc"
       yield_check_after: 25
       min_yield_percent: 2
       document_extensions: [.pdf]
@@ -1268,36 +1269,6 @@ sources:
         naac_directory: 55
         ugc_recognition: 45
         aishe_code: 35
-      # Minimum kept slots per evidence type inside the PDF-first reserve: a
-      # domain whose queue is full of institution reports still fetches at
-      # least one placement and one curriculum document when it links them.
-      evidence_min_slots:
-        # One guaranteed slot per programme-scoped core type. The reserve is
-        # half of max_documents_per_domain (5 of 10), so five entries fill it
-        # exactly. seat_matrix and fee_structure were missing even though they
-        # are the programme-level evidence (existence/intake and cost); a
-        # NAAC-directory or UGC-letter mirror (weight 55/45) could take every
-        # reserved slot ahead of them (measured 2026-11: seat 1, fee 0).
-        # placement_records is covered by placement (records outrank a policy
-        # note inside the family by weight 45 > 30).
-        seat_matrix: 1
-        fee_structure: 1
-        placement: 1
-        curriculum: 1
-        naac_certificate: 1
-      # PDF-first budget reserve (W1 2026-11-18): this share of
-      # max_documents_per_domain may only be filled by evidence-typed documents
-      # (a non-vetoed evidence_types match). News, tender, gallery and untitled
-      # documents can only fill the remainder, so navigation-grade documents
-      # cannot consume the evidence budget of a domain.
-      pdf_first_reserve_percent: 50
-      # Programme-page reserve (2026-12-15): this share of the cap is a floor
-      # for URLs the shared url_priority block scores high (mlt, medical-lab,
-      # paramedical, admission, course, department, ...). 20% of 10 = 2 slots.
-      # Without it a domain's cap was consumed by generic administrative PDFs
-      # before an MLT department/admission page could be reached (drained10:
-      # 14 of 27 domains hit exactly the cap, 0 MLT URLs discovered).
-      programme_reserve_percent: 20
       # Evidence targeting: how many inventory-discovered domains one run may
       # crawl, and how they are ranked. `naac_bonus` only applies when an
       # accreditation claim already names the domain. 200 domains/run: the

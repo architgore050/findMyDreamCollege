@@ -12,26 +12,27 @@ domain. Login walls, ``javascript:`` anchors, archives and images are hard
 skips. robots is enforced by the fetch ladder; a robots refusal is an
 abstention, never an empty success.
 
-Evidence targeting (2026-11-18 W1): the scarce budget is the per-domain
-document cap, and the measured 50-domain run spent it on accreditation PDFs
-while fee/seat-matrix documents scored zero. Three registry-driven mechanisms
-fix the ordering and the budget:
+Evidence targeting (2026-11-18 W1): evidence documents are ordered by a
+registry-driven boost table, not dropped by an arbitrary per-domain document
+cap. The measured 50-domain run spent its budget on accreditation PDFs while
+fee/seat-matrix documents scored zero; the mechanisms are:
 
 * ``evidence_types`` / ``evidence_type_weights`` — a data-driven boost table
   (filename + anchor level) for seat/intake/sanctioned, fee/tuition/hostel/mess,
   prospectus/admission brochure, placement/career, syllabus/curriculum,
   annual report/AQAR/SSR and NIRF links, overridable per deployment. An
   administrative fee URL ("Fee for recognition of Institution as Research
-  Centre …") is vetoed by the type's ``negative`` patterns: no boost, no slot
-  in the reserved budget, no family.
-* ``pdf_first_reserve_percent`` — a share of ``max_documents_per_domain`` is
-  reserved for candidate evidence documents, so news/tender/gallery documents
-  can only fill the unreserved remainder. ``evidence_min_slots`` guarantees a
-  minimum share of that reserve for placement/curriculum documents, so a queue
-  crowded with institution-level reports cannot bury them.
+  Centre …") is vetoed by the type's ``negative`` patterns: no boost, no
+  family.
 * family hints — a seat/fee document recognised at anchor/filename level is
   carried as ``metadata["family"]``; the planner treats it as a *reference*
   hint and a registry-declared ``extraction_family`` always outranks it.
+
+Every discovered document is kept (2026-12-18): the frontier is the durable
+budget and its URL priority decides what is fetched first. The old
+``max_documents_per_domain`` cap and the reserve that chose within it were
+measured to truncate real yield (8 of 24 domains stopped at exactly 10) and
+duplicated the frontier's priority mechanism.
 
 Durable enumeration (migration 0023): the sweep over discovered domains is long
 and was all-or-nothing per source. ``fetch`` now streams refs page by page and
@@ -49,7 +50,6 @@ from __future__ import annotations
 import heapq
 import json
 import logging
-import math
 import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field
@@ -457,17 +457,6 @@ DEFAULT_EVIDENCE_TYPE_WEIGHTS: dict[str, int] = {
     "aishe_code": 35,
 }
 
-#: Minimum kept slots per evidence type inside the PDF-first reserve
-#: (``params.evidence_min_slots`` overrides). Without this, a domain whose queue
-#: is full of SSR/AQAR/NIRF mirrors spends the whole document cap on them and a
-#: placement or curriculum document ranked lower is never fetched.
-DEFAULT_EVIDENCE_MIN_SLOTS: dict[str, int] = {
-    "placement": 1,
-    "placement_records": 1,
-    "curriculum": 1,
-    "naac_certificate": 1,
-}
-
 
 class InstitutionSiteAdapter(BaseAdapter):
     name = "institution_site"
@@ -530,18 +519,6 @@ class InstitutionSiteAdapter(BaseAdapter):
                     continue
         return weights
 
-    def _evidence_min_slots(self) -> dict[str, int]:
-        """Minimum kept slots per evidence type (``params.evidence_min_slots``)."""
-        raw = self.param("evidence_min_slots") or {}
-        slots = dict(DEFAULT_EVIDENCE_MIN_SLOTS)
-        if isinstance(raw, dict):
-            for key, value in raw.items():
-                try:
-                    slots[str(key)] = max(0, int(value))
-                except (TypeError, ValueError):
-                    continue
-        return slots
-
     def _evidence_types_for(self, url: str, text: str) -> tuple[str, ...]:
         """Evidence types matching this link, in table order, vetoes applied.
 
@@ -594,42 +571,6 @@ class InstitutionSiteAdapter(BaseAdapter):
             if self._matches(spec["hint"], f"{lowered} {label}"):
                 return str(spec["family"])
         return None
-
-    def _reserve_size(self, max_documents: int) -> int:
-        """Reserved document slots for candidate evidence, from config percent.
-
-        ``pdf_first_reserve_percent`` (default 0 = off) is a share of
-        ``max_documents_per_domain``; the reserve is the rounded-up share. The
-        reserve only gates non-evidence documents, so ``0`` documents found
-        never blocks a domain from filling its cap with what it has.
-        """
-        try:
-            percent = float(self.param("pdf_first_reserve_percent", 0) or 0)
-        except (TypeError, ValueError):
-            percent = 0.0
-        percent = min(max(percent, 0.0), 100.0)
-        if not max_documents or percent <= 0:
-            return 0
-        return min(max_documents, math.ceil(max_documents * percent / 100.0))
-
-    def _programme_reserve_size(self, max_documents: int) -> int:
-        """Reserved slots for programme-shaped URLs (``programme_reserve_percent``).
-
-        A programme/page URL is one the shared registry URL priority scores above
-        neutral (``mlt``, ``medical-lab``, ``paramedical``, ``admission``,
-        ``course``, ``department``, ...). These are the pages the shortlist comes
-        from, yet a domain's cap is routinely consumed by generic administrative
-        PDFs before the BFS reaches them. The reserve is a floor for them, not a
-        wall: the rest of the cap stays open to every other document.
-        """
-        try:
-            percent = float(self.param("programme_reserve_percent", 0) or 0)
-        except (TypeError, ValueError):
-            percent = 0.0
-        percent = min(max(percent, 0.0), 100.0)
-        if not max_documents or percent <= 0:
-            return 0
-        return min(max_documents, math.ceil(max_documents * percent / 100.0))
 
     def _deprioritise_patterns(self) -> list[re.Pattern[str]]:
         values = self.param("deprioritise_patterns") or ()
@@ -916,9 +857,6 @@ class InstitutionSiteAdapter(BaseAdapter):
         return {
             "max_depth": self._bounded_int("max_depth", 2),
             "max_pages_per_domain": self._bounded_int("max_pages_per_domain", 200),
-            # The document cap shapes which refs were already streamed; a
-            # changed cap makes the saved ``yielded`` set a different promise.
-            "max_documents_per_domain": self._bounded_int("max_documents_per_domain", 0),
         }
 
     def _cursor_state(self, saved: Any, *, seed: str) -> dict[str, Any]:
@@ -962,29 +900,17 @@ class InstitutionSiteAdapter(BaseAdapter):
         self,
         docs: dict[str, DocumentRef],
         yielded: set[str],
-        max_documents: int,
     ) -> Iterable[DocumentRef]:
-        """Refs worth enqueuing now, under the same order and reserve as the trim.
+        """Refs not yet yielded, best priority first.
 
-        ``_apply_pdf_first_reserve`` normally runs once after the BFS. Streaming
-        cannot wait for that: refs must reach the frontier while the walk is
-        still running, or a kill loses them. The selection is therefore
-        recomputed after every page over what has been discovered so far, and
-        only refs that enter it are yielded. A ref yielded early that a later
-        page displaces stays enqueued (the frontier dedupes by URL); the hard
-        cap does not move: once ``max_documents`` refs were yielded, none more.
+        Every discovered document is kept: the frontier is the durable budget
+        and its URL priority decides what is fetched first, so dropping a
+        document here would only lose evidence the priority order could have
+        ranked (drained13aa: 8 of 24 domains stopped at the document cap).
         """
-        if max_documents and len(yielded) >= max_documents:
-            return
-        ordered = sorted(docs.values(), key=lambda ref: (-ref.priority, ref.url))
-        if max_documents:
-            ordered = self._apply_pdf_first_reserve(ordered, max_documents)
-        for ref in ordered:
-            if ref.url in yielded:
-                continue
-            if max_documents and len(yielded) >= max_documents:
-                return
-            yield ref
+        for ref in sorted(docs.values(), key=lambda ref: (-ref.priority, ref.url)):
+            if ref.url not in yielded:
+                yield ref
 
     def _crawl_stream(
         self,
@@ -1011,7 +937,6 @@ class InstitutionSiteAdapter(BaseAdapter):
         """
         max_depth = self._bounded_int("max_depth", 2)
         max_pages = self._bounded_int("max_pages_per_domain", 200)
-        max_documents = self._bounded_int("max_documents_per_domain", 0)
         yield_check_after = self._bounded_int("yield_check_after", 25)
         max_attempts = self._bounded_int("max_page_attempts", DEFAULT_MAX_PAGE_ATTEMPTS)
         if max_attempts < 1:
@@ -1157,7 +1082,7 @@ class InstitutionSiteAdapter(BaseAdapter):
                         ),
                     )
 
-            for ref in self._stream_selection(docs, yielded, max_documents):
+            for ref in self._stream_selection(docs, yielded):
                 yielded.add(ref.url)
                 stats.refs_yielded += 1
                 yield ref
@@ -1206,78 +1131,6 @@ class InstitutionSiteAdapter(BaseAdapter):
             retry.clear()
         if checkpoint is not None:
             checkpoint(seed, snapshot(done=done, terminal_reason=terminal_reason))
-
-    def _apply_pdf_first_reserve(
-        self, refs: list[DocumentRef], max_documents: int
-    ) -> list[DocumentRef]:
-        """Trim to the document cap, reserving shares for candidate evidence.
-
-        ``pdf_first_reserve_percent`` of ``max_documents_per_domain`` may only be
-        filled by evidence-typed documents (a link whose seat/fee/prospectus/
-        placement/curriculum/NIRF vocabulary matched, vetoes applied). News,
-        tender, gallery and untitled documents can only fill the unreserved
-        remainder — they never consume the reserve. Evidence documents keep
-        normal order; unused reserved capacity simply goes unfilled by
-        non-evidence documents.
-
-        ``evidence_min_slots`` guarantees that a domain whose queue is crowded
-        with institution-level reports still keeps at least N placement /
-        curriculum documents: those slots are taken from the reserve before
-        the normal order fills the cap.
-
-        ``programme_reserve_percent`` adds a second floor, for URLs the shared
-        registry URL priority scores high (MLT/paramedical/admission/course
-        paths). It is taken out of the cap *before* ordinary documents, so a
-        queue of generic administrative PDFs cannot consume the slots that a
-        later-discovered programme page needs. Non-programme documents keep
-        the remainder: priority reorders, it never starves.
-        """
-        if not max_documents:
-            return refs
-        reserve = self._reserve_size(max_documents)
-        programme_reserve = min(
-            self._programme_reserve_size(max_documents), max(0, max_documents - reserve)
-        )
-        if reserve <= 0 and programme_reserve <= 0:
-            return refs[:max_documents]
-        other_cap = max(0, max_documents - reserve - programme_reserve)
-        guaranteed: set[str] = set()
-        slot_budget = min(reserve, max_documents)
-        for name, minimum in self._evidence_min_slots().items():
-            picked = 0
-            for ref in refs:
-                if picked >= minimum or len(guaranteed) >= slot_budget:
-                    break
-                if ref.url in guaranteed:
-                    continue
-                if name in (ref.metadata.get("evidence_types") or ()):
-                    guaranteed.add(ref.url)
-                    picked += 1
-        kept: list[str] = list(guaranteed)
-        # Programme floor: high registry URL priority first, before the generic
-        # evidence fill, so the reserve is not re-taken by SSR/AQAR mirrors.
-        programme_kept = 0
-        for ref in refs:
-            if programme_kept >= programme_reserve or len(kept) >= max_documents:
-                break
-            if ref.url in guaranteed:
-                continue
-            if url_priority(ref.url) > 0:
-                kept.append(ref.url)
-                programme_kept += 1
-        others_admitted = 0
-        for ref in refs:
-            if len(kept) >= max_documents:
-                break
-            if ref.url in kept:
-                continue
-            if ref.metadata.get("evidence_types"):
-                kept.append(ref.url)
-            elif others_admitted < other_cap:
-                kept.append(ref.url)
-                others_admitted += 1
-        keep = set(kept)
-        return [ref for ref in refs if ref.url in keep]
 
     def fetch(
         self,

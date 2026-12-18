@@ -331,48 +331,28 @@ def test_default_evidence_table_applies_without_registry_params(registry) -> Non
     assert refs[0].metadata["family"] == "fee_structure"
 
 
-def test_pdf_first_reserve_keeps_evidence_documents_within_the_cap(registry) -> None:
+def test_every_linked_document_is_kept_and_ordered_by_priority(registry) -> None:
+    """No arbitrary per-domain document cap: the frontier's priority decides."""
     source = with_params(
         registry.sources.by_id("institution_sites"),
-        max_documents_per_domain=3,
-        pdf_first_reserve_percent=50,
+        max_depth=0,
+        max_pages_per_domain=10,
+        pages_per_cycle=10,
     )
-    ladder = FakeLadder({DEMO_SEED: ok_result(DEMO_SEED, fixture_text(EVIDENCE_LISTING))})
-    refs = list(InstitutionSiteAdapter(source, ladder=ladder).fetch(domains=[DEMO_SEED]))
-
-    assert len(refs) == 3  # the document cap is respected
-    # The reserved share (ceil(3 * 50%) = 2 slots) held only evidence-typed
-    # documents, and the best evidence filled the whole cap here. The placement
-    # slot is guaranteed: the AQAR/NIRF mirrors would otherwise outrank it.
-    assert all(ref.metadata.get("evidence_types") for ref in refs)
-    assert {ref.url.rsplit("/", 1)[-1] for ref in refs} == {
-        "Fee-Structure-2025-26.pdf",
-        "Seat-Matrix-2025-26.pdf",
-        "Placement-Report-2024-25.pdf",
-    }
-
-
-def test_pdf_first_reserve_guarantees_placement_and_curriculum_slots(registry) -> None:
-    source = with_params(
-        registry.sources.by_id("institution_sites"),
-        max_documents_per_domain=4,
-        pdf_first_reserve_percent=50,
-    )
-    # Four fee documents outrank the placement/curriculum pair; without the
-    # minimum slots the whole cap would be spent on them.
-    html = "".join(
-        f'<a href="/files/fee/Fee-Structure-{year}.pdf">Fee Structure {year}</a>'
-        for year in range(2021, 2025)
-    ) + (
-        '<a href="/files/placement/Placement-Report-2024-25.pdf">Placement Report</a>'
-        '<a href="/files/syllabus/BSc-MLT-Syllabus.pdf">B.Sc. MLT Syllabus</a>'
+    html = (
+        "".join(
+            f'<a href="/files/news/notice-{index}.pdf">Notice {index}</a>' for index in range(12)
+        )
+        + '<a href="/files/fee/Fee-Structure-2026.pdf">Fee Structure</a>'
     )
     ladder = FakeLadder({DEMO_SEED: ok_result(DEMO_SEED, html)})
+
     refs = list(InstitutionSiteAdapter(source, ladder=ladder).fetch(domains=[DEMO_SEED]))
 
-    assert len(refs) == 4
-    names = {ref.url.rsplit("/", 1)[-1] for ref in refs}
-    assert {"Placement-Report-2024-25.pdf", "BSc-MLT-Syllabus.pdf"} <= names
+    # All thirteen documents linked from one page are kept ...
+    assert len(refs) == 13
+    # ... and the evidence document is ordered first even though it was last.
+    assert refs[0].url.endswith("Fee-Structure-2026.pdf")
 
 
 def test_curriculum_and_placement_evidence_carry_their_families(adapter) -> None:
@@ -399,112 +379,11 @@ def test_replacement_is_not_a_placement_document(adapter) -> None:
     assert "family" not in ref.metadata
 
 
-def test_pdf_first_reserve_caps_non_evidence_documents(registry) -> None:
-    source = with_params(
-        registry.sources.by_id("institution_sites"),
-        max_documents_per_domain=3,
-        pdf_first_reserve_percent=50,
-        programme_reserve_percent=0,
-    )
-    html = "".join(f'<a href="/files/news/doc-{i}.pdf">News update {i}</a>' for i in range(5))
-    ladder = FakeLadder({DEMO_SEED: ok_result(DEMO_SEED, html)})
-    refs = list(InstitutionSiteAdapter(source, ladder=ladder).fetch(domains=[DEMO_SEED]))
-
-    # ceil(3 * 50%) = 2 slots are reserved for evidence; news documents may only
-    # fill the remaining one.
-    assert len(refs) == 1
-    assert all(not ref.metadata.get("evidence_types") for ref in refs)
-
-
-def test_pdf_first_reserve_zero_disables_the_reserve(registry) -> None:
-    source = with_params(
-        registry.sources.by_id("institution_sites"),
-        max_documents_per_domain=3,
-        pdf_first_reserve_percent=0,
-        programme_reserve_percent=0,
-    )
-    html = "".join(f'<a href="/files/news/doc-{i}.pdf">News update {i}</a>' for i in range(5))
-    ladder = FakeLadder({DEMO_SEED: ok_result(DEMO_SEED, html)})
-    refs = list(InstitutionSiteAdapter(source, ladder=ladder).fetch(domains=[DEMO_SEED]))
-
-    assert len(refs) == 3  # plain top-N behaviour, no reserve
-
-
-def test_pdf_first_reserve_never_exceeds_the_document_cap(registry) -> None:
-    source = with_params(
-        registry.sources.by_id("institution_sites"),
-        max_documents_per_domain=2,
-        pdf_first_reserve_percent=100,
-    )
-    ladder = FakeLadder({DEMO_SEED: ok_result(DEMO_SEED, fixture_text(EVIDENCE_LISTING))})
-    refs = list(InstitutionSiteAdapter(source, ladder=ladder).fetch(domains=[DEMO_SEED]))
-
-    assert len(refs) == 2
-    assert all(ref.metadata.get("evidence_types") for ref in refs)
-
-
-def test_programme_reserve_keeps_mlt_urls_within_the_cap(registry) -> None:
-    """MLT-shaped URLs get reserved slots; ordinary documents keep the rest."""
-    source = with_params(
-        registry.sources.by_id("institution_sites"),
-        max_documents_per_domain=5,
-        pdf_first_reserve_percent=0,
-        programme_reserve_percent=40,
-    )
-    html = "".join(f'<a href="/files/news/notice-{i}.pdf">Notice {i}</a>' for i in range(6)) + (
-        '<a href="/department-of-medical-laboratory-technology/admission.pdf">Admission</a>'
-        '<a href="/mlt/bsc-mlt-syllabus.pdf">B.Sc. MLT Syllabus</a>'
-    )
-    ladder = FakeLadder({DEMO_SEED: ok_result(DEMO_SEED, html)})
-    refs = list(InstitutionSiteAdapter(source, ladder=ladder).fetch(domains=[DEMO_SEED]))
-
-    assert len(refs) == 5  # the hard document cap is unchanged
-    names = [ref.url.rsplit("/", 1)[-1] for ref in refs]
-    assert "admission.pdf" in names
-    assert "bsc-mlt-syllabus.pdf" in names
-    # The two reserved slots did not starve the ordinary documents.
-    assert sum(name.startswith("notice-") for name in names) == 3
-
-
-def test_programme_reserve_reaches_an_mlt_url_discovered_after_the_cap_filled(
-    registry,
-) -> None:
-    """Streaming must not let early generic PDFs close the programme reserve."""
-    source = with_params(
-        registry.sources.by_id("institution_sites"),
-        max_depth=2,
-        max_pages_per_domain=10,
-        max_documents_per_domain=3,
-        pages_per_cycle=0,
-        min_yield_percent=0,
-        pdf_first_reserve_percent=0,
-        programme_reserve_percent=30,
-    )
-    seed = "https://mtct.ac.in/"
-    index = "https://mtct.ac.in/academics/departments/"
-    mlt = "https://mtct.ac.in/mlt/admission.pdf"
-    notices = [f"https://mtct.ac.in/files/news/notice-{i}.pdf" for i in range(4)]
-    seed_html = "".join(f'<a href="{url}">Notice {i}</a>' for i, url in enumerate(notices))
-    seed_html += f'<a href="{index}">Academic Programmes</a>'
-    index_html = f'<a href="{mlt}">B.Sc. MLT Admission</a>'
-    ladder = FakeLadder(
-        {
-            seed: ok_result(seed, seed_html),
-            index: ok_result(index, index_html),
-        }
-    )
-    refs = list(InstitutionSiteAdapter(source, ladder=ladder).fetch(domains=[seed]))
-
-    assert len(refs) == 3
-    assert mlt in {ref.url for ref in refs}
-
-
 def test_navigation_walks_an_mlt_department_page_before_a_generic_page(registry) -> None:
     source = with_params(
         registry.sources.by_id("institution_sites"),
         max_depth=1,
         max_pages_per_domain=10,
-        max_documents_per_domain=0,
         pages_per_cycle=0,
         min_yield_percent=0,
     )
@@ -549,7 +428,6 @@ def test_navigation_walk_orders_by_url_priority_without_starving_low_value(regis
         registry.sources.by_id("institution_sites"),
         max_depth=1,
         max_pages_per_domain=10,
-        max_documents_per_domain=0,
         pages_per_cycle=0,
         min_yield_percent=0,
     )
@@ -965,35 +843,6 @@ def test_cursor_under_different_caps_starts_over(registry) -> None:
 
     assert ladder_two.calls == [seed]  # a fresh walk, not the stale cursor
     assert [ref.url for ref in refs] == ["https://mtct.ac.in/files/two.pdf"]
-
-
-def test_document_stays_enqueued_when_the_running_selection_streams_it(registry) -> None:
-    """Each ref is yielded when its page is read, under the hard document cap."""
-    source = with_params(
-        registry.sources.by_id("institution_sites"),
-        max_depth=1,
-        max_pages_per_domain=10,
-        max_documents_per_domain=2,
-        pages_per_cycle=10,
-    )
-    seed = "https://mtct.ac.in/"
-    ladder = FakeLadder(
-        {
-            seed: ok_result(
-                seed,
-                '<a href="/files/a.pdf">Placement report</a>'
-                '<a href="/files/b.pdf">AQAR</a>'
-                '<a href="/files/c.pdf">NIRF</a>',
-            )
-        }
-    )
-    adapter = InstitutionSiteAdapter(source, ladder=ladder)
-    saved: dict[str, dict] = {}
-
-    refs = list(adapter.fetch(domains=[seed], checkpoint=_cursor_checkpoint(saved)))
-
-    assert len(refs) <= 2
-    assert saved[seed]["done"] is True
 
 
 def test_failed_page_is_retried_on_the_next_call(registry) -> None:
