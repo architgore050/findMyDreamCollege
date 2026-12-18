@@ -48,11 +48,22 @@ class FakeGapContext:
 
 
 class FakeRequests:
-    def __init__(self, *, queued_now: bool = True, status: str | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        queued_now: bool = True,
+        status: str | None = None,
+        failure_reason: str | None = None,
+    ) -> None:
         self.created = []
         self.queued_now = queued_now
         self.status = status or ("pending" if queued_now else "consumed")
         self.attempts = 0
+        self.failure_reason = (
+            failure_reason
+            if failure_reason is not None
+            else ("field_exhausted" if self.status == "failed" else None)
+        )
 
     def create(self, request, *, max_attempts: int = 1):
         from types import SimpleNamespace
@@ -65,6 +76,7 @@ class FakeRequests:
             status=self.status,
             attempts=self.attempts,
             queued_now=self.queued_now,
+            failure_reason=self.failure_reason,
         )
 
 
@@ -130,6 +142,7 @@ def _stage(
     cooldowns: FakeCooldowns | None = None,
     search_endpoint: dict[str, str] | None = None,
     server_phase: Any | None = None,
+    request_census: Any | None = None,
 ) -> tuple[GapfillStage, FakeRequests, FakeFrontier]:
     requests = requests if requests is not None else FakeRequests()
     frontier = frontier if frontier is not None else FakeFrontier()
@@ -149,6 +162,7 @@ def _stage(
         cooldowns=cooldowns,
         search_endpoint=search_endpoint,
         server_phase=server_phase,
+        request_census=request_census,
     )
     return stage, requests, frontier
 
@@ -227,9 +241,79 @@ def test_exhausted_request_is_counted_as_failed_not_as_pending_work(tmp_path) ->
     assert summary.gaps_processed == 0
     outcome = summary.outcomes[0]
     assert outcome["request_status"] == "failed"
+    assert summary.reextract_failures_by_reason == {"field_exhausted": 1}
     payload = json.loads((tmp_path / "gapfill" / "summary.json").read_text())
     assert payload["counts"]["reextract_failed"] == 1
+    assert payload["reextract_failures_by_reason"] == {"field_exhausted": 1}
     assert payload["counts"]["gaps_processed"] == 0
+
+
+def test_summary_accumulates_across_cycles(tmp_path) -> None:
+    """A drain repeats the chain in one run dir: the summary must not reset."""
+    gap = _gap()
+    planner = ScriptedPlanner(
+        [
+            AgentDecision(action="stop", reason="first"),
+            AgentDecision(action="stop", reason="second"),
+        ]
+    )
+    stage, _, _ = _stage(tmp_path, planner, FakeGapContext([gap]))
+
+    stage.run()
+    stage.run()
+
+    payload = json.loads((tmp_path / "gapfill" / "summary.json").read_text())
+    assert payload["cycles"] == 2
+    assert len(payload["cycle_counts"]) == 2
+    assert payload["counts"]["gaps_seen"] == 2
+    assert payload["counts"]["stopped"] == 2
+    assert payload["stops"] == {"first": 1, "second": 1}
+    assert [item["reason"] for item in payload["outcomes"]] == ["first", "second"]
+    assert not payload["failed"]
+
+
+def test_a_dry_run_never_replaces_the_accumulated_summary(tmp_path) -> None:
+    """A dry run executes nothing: it must not erase the run's real work."""
+    gap = _gap()
+    planner = ScriptedPlanner([AgentDecision(action="stop", reason="done")])
+    stage, _, _ = _stage(tmp_path, planner, FakeGapContext([gap]))
+
+    stage.run()
+    before = (tmp_path / "gapfill" / "summary.json").read_text()
+    stage.run(dry_run=True)
+
+    assert (tmp_path / "gapfill" / "summary.json").read_text() == before
+
+
+def test_request_queue_census_is_recorded_in_the_summary(tmp_path) -> None:
+    stage, _, _ = _stage(
+        tmp_path,
+        ScriptedPlanner([]),
+        FakeGapContext([]),
+        request_census=lambda: {"failed:field_exhausted": 98, "pending": 1},
+    )
+
+    stage.run()
+
+    payload = json.loads((tmp_path / "gapfill" / "summary.json").read_text())
+    assert payload["request_queue"] == {"failed:field_exhausted": 98, "pending": 1}
+
+
+def test_empty_search_is_counted_in_the_summary(tmp_path) -> None:
+    gap = _gap()
+    planner = ScriptedPlanner(
+        [
+            AgentDecision(action="search", query="nothing here"),
+            AgentDecision(action="stop", reason="done"),
+        ]
+    )
+    stage, _, _ = _stage(tmp_path, planner, FakeGapContext([gap]))
+
+    summary = stage.run()
+
+    assert summary.empty_searches == 1
+    payload = json.loads((tmp_path / "gapfill" / "summary.json").read_text())
+    assert payload["counts"]["empty_searches"] == 1
 
 
 def test_pending_request_is_not_counted_as_effective_work(tmp_path) -> None:

@@ -700,3 +700,58 @@ def test_0029_clears_only_missing_parse_extract_rows(schema_database, tmp_path) 
     assert snapshots.get_retry(missing, stage="extract") is None
     kept = snapshots.get_retry(chunked, stage="extract")
     assert kept is not None and kept.last_reason == "chunk_failed:1"
+
+
+def test_0031_reopens_requests_failed_by_missing_parse(schema_database, tmp_path) -> None:
+    """A request failed for a missing parse is acquire's work, not an answer.
+
+    The routing fix keeps new requests pending; rows written before it stayed
+    terminally failed forever. The repair re-opens exactly those, with one
+    honest attempt, and leaves a genuinely exhausted request alone.
+    """
+    staged = tmp_path / "migrations_0030"
+    staged.mkdir()
+    for path in sorted(MIGRATIONS.glob("*.sql")):
+        if path.name.startswith("0031"):
+            continue
+        shutil.copy(path, staged / path.name)
+    run_migrations(schema_database, staged)
+
+    document = _document(schema_database)
+    snapshot = _snapshot(schema_database, document)
+    extraction = _extraction(schema_database, snapshot)
+
+    def insert(gap_id: str, field: str, status: str, reason: str | None, attempts: int) -> None:
+        with schema_database.connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO gapfill_requests
+                    (gap_id, snapshot_id, extraction_id, document_id, family, field,
+                     question, status, failure_reason, attempts)
+                VALUES (%s, %s, %s, %s, 'accreditation', %s, 'Where?', %s, %s, %s)
+                """,
+                (gap_id, snapshot, extraction, document, field, status, reason, attempts),
+            )
+
+    insert("stale-parse", "naac_grade", "failed", "missing_parse_cache", 2)
+    insert("really-exhausted", "fee", "failed", "field_exhausted", 2)
+    insert("waiting", "duration", "pending", None, 1)
+
+    assert run_migrations(schema_database) == ["0031_gapfill_missing_parse_repair"]
+
+    with schema_database.connection() as conn:
+        rows = {
+            row["gap_id"]: dict(row)
+            for row in conn.execute(
+                "SELECT gap_id, status, failure_reason, attempts FROM gapfill_requests"
+            ).fetchall()
+        }
+    assert rows["stale-parse"] == {
+        "gap_id": "stale-parse",
+        "status": "pending",
+        "failure_reason": None,
+        "attempts": 1,
+    }
+    assert rows["really-exhausted"]["status"] == "failed"
+    assert rows["really-exhausted"]["failure_reason"] == "field_exhausted"
+    assert rows["waiting"]["status"] == "pending"

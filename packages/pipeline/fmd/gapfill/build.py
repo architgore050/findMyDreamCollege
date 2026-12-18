@@ -264,6 +264,7 @@ def build_gapfill_stage(
         cooldowns=CooldownSink(cooldowns, config),
         search_endpoint=endpoint.as_dict() if endpoint else None,
         server_phase=server_phase,
+        request_census=requests.census,
     )
 
 

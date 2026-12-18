@@ -60,6 +60,18 @@ newly recorded hard negative (an off-domain URL) earns one more call;
 `budgets.max_consecutive_duplicates_per_gap` still bounds that recovery path,
 and `budgets.max_observations_per_gap` bounds the whole observation budget.
 
+A search that returns zero results is an explicit outcome, never an invisible
+step: its incident step carries `reason: no_results`, the summary counts it as
+`empty_searches`, and the planner sees a dedicated hard negative ("your search
+X returned ZERO results - reformulate it from the QUERY ANCHOR or try another
+source; never repeat it"). If the planner still repeats that query, the agent
+does not re-send it and does not end the gap on one empty search: it issues the
+next anchored variant itself - the QUERY ANCHOR, then the anchor restricted to
+the institution's registrable domain (`site:<domain>`) - each variant at most
+once. When the ladder is spent the gap stops (`planner_stalled`) instead of
+looping on one query. A repeated query that *did* return results keeps the
+strict behaviour above (immediate stall).
+
 A stall that produced no durable output is parked in
 `gapfill_gap_cooldowns` (migration 0027) instead of being re-planned next
 cycle: the drained run re-planned the same 15 gaps on every cycle and spent 136
@@ -101,6 +113,16 @@ emits the `gapfill_requests` row the live run never produced.
 Every decision, query, URL, HTTP status, tier, bounded page-text slice and model
 output is recorded per gap as an incident:
 `<run_dir>/gapfill/incidents/<gap_id>.json`, plus `summary.json`.
+
+`summary.json` is **cumulative for the run**, not per cycle: a drain repeats the
+chain in the same run dir, and each cycle merges into the file instead of
+overwriting it (counters and stop reasons summed, outcomes/failures appended,
+`cycles` + `cycle_counts` kept; the last drained run's only doing gap was
+invisible because the next cycle wrote zeros). The request-queue census
+(`request_queue`, keyed `<status>` or `<status>:<failure_reason>`) is the latest
+snapshot, and failed requests are also counted by reason
+(`reextract_failures_by_reason`). A dry run never replaces a real run's
+accumulated summary.
 
 ## Search endpoint resolution
 
@@ -157,7 +179,11 @@ is not parked in extract retry/backoff and its document is not parked in
 acquire retry/backoff: the drain could only refuse it, so the loop must not
 stay alive while the cooldown runs out (the same two gates the extractable
 queue applies). A missing parse is acquire's condition, so it is recorded on
-the document's acquire row, never on the snapshot's extract row.
+the document's acquire row, never on the snapshot's extract row; requests that
+the pre-routing code settled `failed` for it are re-opened by migration
+`0031_gapfill_missing_parse_repair` (one honest attempt, like `0029` for the
+retry ledger), because the parse may have been acquired since and a failed row
+is never planned again.
 
 A pending request that is only waiting for a retry clock is not dropped
 silently: when the backoff is due within `budgets.retry_wait_s` the extract
@@ -179,16 +205,22 @@ steps, not run failures: the planner sees the status and decides.
   frontier append; multiple candidates bounded; step/query/fetch budgets;
   repeated query/URL are observations that do not consume a step; observation
   bound; consecutive duplicates end in `planner_stalled` and appear as hard
-  negatives in the planner state; PDF text through T0; an unreadable PDF is
-  fetched once and forbidden after; re-extraction only for the origin document
-  (another held URL or a newly fetched page is queued); out-of-domain refusal;
-  blocked page recorded; bounded page slice; query anchor (programme + field +
-  institution); terminal abstain reasons refuse every re-extraction path while
-  the search path stays open; no value channel.
+  negatives in the planner state; an empty search is an explicit `no_results`
+  outcome with a ZERO-results hard negative, the repeated query is never
+  re-sent (the anchor, then anchor+`site:`, is issued instead), and the ladder
+  is finite; PDF text through T0; an unreadable PDF is fetched once and
+  forbidden after; re-extraction only for the origin document (another held URL
+  or a newly fetched page is queued); out-of-domain refusal; blocked page
+  recorded; bounded page slice; query anchor (programme + field + institution);
+  terminal abstain reasons refuse every re-extraction path while the search
+  path stays open; no value channel.
 - `tests/test_gapfill_stage.py`: side effects + artifact contents, dry-run
   executes nothing, `fail`/`skip` policy, missing sink is a visible failure,
   the search endpoint is recorded in the summary, a stalled gap with no output
-  is parked (and a stall with a frontier append is not).
+  is parked (and a stall with a frontier append is not), the summary accumulates
+  across cycles (counts, stops, outcomes, `cycle_counts`) while a dry run never
+  replaces it, the request census is recorded, failed requests are counted by
+  reason, and an empty search is counted.
 - `tests/test_gapfill_search.py`: endpoint resolution order (env → registry →
   compose localhost) and the no-endpoint case.
 - `tests/test_gapfill_collect.py` / `test_gapfill_config.py`: outcome filtering,

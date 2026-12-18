@@ -209,6 +209,9 @@ class GapState:
     allowed_domain: str = ""
     #: Candidate URLs already queued on the frontier this gap.
     appended_urls: list[str] = field(default_factory=list)
+    #: Queries that returned zero results. A repeat is refused and the agent
+    #: reformulates from the anchor instead of re-sending it.
+    empty_queries: list[str] = field(default_factory=list)
     #: Consecutive duplicate observations. The agent stops at
     #: ``max_consecutive_duplicates_per_gap`` instead of burning the whole
     #: observation budget on one repeated decision.
@@ -255,7 +258,14 @@ class GapState:
             for url, domain in self.off_domain_urls.items()
         )
         lines.extend(
-            f'you already searched "{query}" - do not repeat this query' for query in self.queries
+            f'you already searched "{query}" - do not repeat this query'
+            for query in self.queries
+            if query not in self.empty_queries
+        )
+        lines.extend(
+            f'your search "{query}" returned ZERO results - reformulate it from the '
+            "QUERY ANCHOR or try another source; never repeat it"
+            for query in self.empty_queries
         )
         seen: set[str] = set()
         for visit in self.visits:
@@ -288,6 +298,7 @@ class GapState:
             "allowed_domain": self.allowed_domain,
             "held_urls": sorted(self.held_urls),
             "queries": list(self.queries),
+            "empty_queries": list(self.empty_queries),
             "search_results": list(self.search_results),
             "visited": [visit.as_dict() for visit in self.visits],
             "observations": [
@@ -360,6 +371,9 @@ class GapResult:
     reextract_queued: bool = False
     request_status: str | None = None
     request_attempts: int | None = None
+    #: Why a request was settled failed (``field_exhausted``,
+    #: ``missing_parse_cache``, ...) so the summary counts failures by reason.
+    request_failure_reason: str | None = None
     frontier_refs: list[str] = field(default_factory=list)
     #: Wall time the agent spent on this gap (the time budget's audit trail).
     seconds_used: float = 0.0
@@ -395,6 +409,7 @@ class GapResult:
             "reextract_queued": self.reextract_queued,
             "request_status": self.request_status,
             "request_attempts": self.request_attempts,
+            "request_failure_reason": self.request_failure_reason,
             "seconds_used": round(self.seconds_used, 3),
         }
 

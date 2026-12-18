@@ -187,6 +187,7 @@ def test_0004_adds_roles_and_the_institution_domain_queue(schema_database, tmp_p
         "0028_institution_domain_retry",
         "0029_retry_missing_parse_acquire",
         "0030_programme_scope_attempts",
+        "0031_gapfill_missing_parse_repair",
     ]
     assert run_migrations(schema_database) == []
 

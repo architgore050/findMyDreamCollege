@@ -5436,6 +5436,31 @@ class GapfillRequestsRepo:
             ).fetchone()
         return row is not None
 
+    def census(self) -> dict[str, int]:
+        """Request rows by state, as ``"<status>"`` or ``"<status>:<reason>"``.
+
+        The gap-fill summary records it at the end of every cycle so a run's
+        queue state is readable without querying Postgres: how many requests
+        are still pending, and why the terminal ones are terminal
+        (``failed:field_exhausted``, ``failed:missing_parse_cache``, ...).
+        """
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT status, failure_reason, count(*) AS count
+                FROM gapfill_requests
+                GROUP BY status, failure_reason
+                ORDER BY status, failure_reason
+                """
+            ).fetchall()
+        census: dict[str, int] = {}
+        for row in rows:
+            key = str(row["status"])
+            if row["failure_reason"]:
+                key = f"{key}:{row['failure_reason']}"
+            census[key] = int(row["count"])
+        return census
+
     def pending_pairs(self) -> set[tuple[int, str]]:
         """``(snapshot_id, field)`` pairs whose request is still pending.
 

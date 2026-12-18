@@ -17,6 +17,7 @@ per gap (``skip``); it never silently degrades to another backend.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -86,6 +87,14 @@ class GapfillSummary:
     #: ``field_exhausted`` after ``max_attempts_per_field``). A failed request
     #: is an outcome, not pending work, and is counted so it is visible.
     reextract_failed: int = 0
+    #: Failed requests by the sink's own failure reason (``field_exhausted``,
+    #: ``missing_parse_cache``, ...): a bare total cannot say why a field is
+    #: terminal.
+    reextract_failures_by_reason: dict[str, int] = field(default_factory=dict)
+    #: Searches that returned zero results. They are explicit outcomes (the
+    #: planner gets them as hard negatives and the agent reformulates), counted
+    #: here so an empty search is never invisible in the summary.
+    empty_searches: int = 0
     frontier_appended: int = 0
     #: Stalled gaps parked by the cooldown ledger (no durable output): they
     #: are not re-planned until the backoff elapses (or ever, once spent).
@@ -123,6 +132,7 @@ class GapfillSummary:
                 "reextract_requests": self.reextract_requests,
                 "reextract_not_queued": self.reextract_not_queued,
                 "reextract_failed": self.reextract_failed,
+                "empty_searches": self.empty_searches,
                 "frontier_appended": self.frontier_appended,
                 "stalled_cooled": self.stalled_cooled,
                 "stopped": self.stopped,
@@ -133,6 +143,7 @@ class GapfillSummary:
                 "observations": self.observations,
             },
             "stops": dict(sorted(self.stops.items())),
+            "reextract_failures_by_reason": dict(sorted(self.reextract_failures_by_reason.items())),
             "outcomes": list(self.outcomes),
             "failures": list(self.failures),
         }
@@ -154,6 +165,7 @@ class GapfillStage:
         cooldowns: GapCooldownSink | None = None,
         search_endpoint: dict[str, str] | None = None,
         server_phase: ServerPhase | None = None,
+        request_census: Callable[[], dict[str, int]] | None = None,
     ) -> None:
         self.gaps = gaps
         self.agent = agent
@@ -164,6 +176,7 @@ class GapfillStage:
         self.cooldowns = cooldowns
         self.search_endpoint = search_endpoint
         self.server_phase = server_phase
+        self.request_census = request_census
 
     def run(self, *, limit: int | None = None, dry_run: bool = False) -> GapfillSummary:
         summary = GapfillSummary(dry_run=dry_run)
@@ -233,6 +246,11 @@ class GapfillStage:
             summary.queries += sum(
                 1 for step in result.steps if step.action == "search" and step.consumed
             )
+            summary.empty_searches += sum(
+                1
+                for step in result.steps
+                if step.action == "search" and step.consumed and step.reason == "no_results"
+            )
             summary.fetches += sum(
                 1 for step in result.steps if step.action == "fetch" and step.consumed
             )
@@ -244,6 +262,10 @@ class GapfillStage:
                     summary.reextract_not_queued += 1
                     if result.request_status == "failed":
                         summary.reextract_failed += 1
+                        reason = result.request_failure_reason or "failed"
+                        summary.reextract_failures_by_reason[reason] = (
+                            summary.reextract_failures_by_reason.get(reason, 0) + 1
+                        )
             if result.frontier_refs or result.frontier_urls:
                 summary.frontier_appended += len(result.frontier_refs) or len(result.frontier_urls)
             if result.status == "stopped":
@@ -268,16 +290,34 @@ class GapfillStage:
         summary.stalled_cooled += 1
 
     def _write_summary(self, summary: GapfillSummary) -> None:
-        """Persist the run summary with the exact policy/budgets it ran under."""
-        self.artifacts.write_summary(
-            {
-                **summary.as_dict(),
-                "runner": "gapfill",
-                "search_endpoint": self.search_endpoint,
-                "policy": self.config.policy.model_dump(),
-                "budgets": self.config.budgets.model_dump(),
-            }
-        )
+        """Persist the run's CUMULATIVE summary, merged across cycles.
+
+        A drain repeats the chain in one run dir, so every cycle writes the same
+        file. Overwriting it left only the last cycle readable (drained13aa: all
+        zeros after the gap that did work). Counters and stop reasons are
+        summed, outcomes/failures appended, and the request-queue census is the
+        latest snapshot (a state, not a delta). Policy/budgets/endpoint are the
+        latest cycle's values: they are run constants, recorded for audit. The
+        merge is scoped to the run dir, which is one pipeline invocation.
+        """
+        payload = {
+            **summary.as_dict(),
+            "runner": "gapfill",
+            "search_endpoint": self.search_endpoint,
+            "policy": self.config.policy.model_dump(),
+            "budgets": self.config.budgets.model_dump(),
+            "request_queue": self.request_census() if self.request_census is not None else None,
+        }
+        payload["cycles"] = 1
+        payload["cycle_counts"] = [payload["counts"]]
+        existing = self.artifacts.read_summary()
+        if existing is not None and not existing.get("dry_run"):
+            if summary.dry_run:
+                # A dry run executes nothing: its plan must not replace the
+                # run's real cumulative work (it is still returned to the caller).
+                return
+            payload = _merge_cycle_summaries(existing, payload)
+        self.artifacts.write_summary(payload)
 
     def _apply(self, result: GapResult) -> None:
         if result.reextract is not None:
@@ -291,6 +331,10 @@ class GapfillStage:
             result.reextract_queued = bool(record.queued_now)
             result.request_status = str(record.status)
             result.request_attempts = int(record.attempts)
+            failure_reason = getattr(record, "failure_reason", None)
+            result.request_failure_reason = (
+                str(failure_reason) if failure_reason is not None else None
+            )
         if result.frontier_urls:
             if self.frontier is None:
                 raise GapfillStageError("a candidate URL needs a frontier sink")
@@ -313,8 +357,47 @@ class GapfillStage:
             "reextract_queued": result.reextract_queued,
             "request_status": result.request_status,
             "request_attempts": result.request_attempts,
+            "request_failure_reason": result.request_failure_reason,
             "frontier_refs": list(result.frontier_refs),
         }
+
+
+def _sum_counters(existing: Any, current: Any) -> dict[str, Any]:
+    """Add two counter maps key by key; nested maps (by-reason) merge too."""
+    merged: dict[str, Any] = {}
+    for source in (existing or {}, current or {}):
+        for key, value in source.items():
+            key = str(key)
+            if isinstance(value, dict):
+                merged[key] = _sum_counters(merged.get(key), value)
+            else:
+                merged[key] = int(merged.get(key, 0)) + int(value)
+    return dict(sorted(merged.items()))
+
+
+def _merge_cycle_summaries(existing: dict[str, Any], current: dict[str, Any]) -> dict[str, Any]:
+    """Accumulate one cycle's gap-fill summary onto the run's earlier cycles.
+
+    Only additive work is merged. The queue census, policy, budgets and search
+    endpoint are states of the latest cycle, so the current payload keeps them.
+    """
+    merged = dict(current)
+    merged["counts"] = _sum_counters(existing.get("counts"), current.get("counts"))
+    merged["stops"] = _sum_counters(existing.get("stops"), current.get("stops"))
+    merged["reextract_failures_by_reason"] = _sum_counters(
+        existing.get("reextract_failures_by_reason"),
+        current.get("reextract_failures_by_reason"),
+    )
+    merged["outcomes"] = [*(existing.get("outcomes") or []), *(current.get("outcomes") or [])]
+    merged["failures"] = [*(existing.get("failures") or []), *(current.get("failures") or [])]
+    merged["failed"] = bool(existing.get("failed")) or bool(current.get("failed"))
+    prior_cycles = existing.get("cycle_counts")
+    if not isinstance(prior_cycles, list):
+        # A summary from before the merge existed held one cycle's counts.
+        prior_cycles = [existing.get("counts") or {}]
+    merged["cycle_counts"] = [*prior_cycles, current.get("counts") or {}]
+    merged["cycles"] = len(merged["cycle_counts"])
+    return merged
 
 
 __all__ = [
