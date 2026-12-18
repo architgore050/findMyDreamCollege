@@ -483,16 +483,17 @@ def test_duplicate_candidate_does_not_consume_a_step() -> None:
 
 
 def test_duplicate_search_query_does_not_consume_a_step() -> None:
+    query = "ADTU MLT duration"
     planner = ScriptedPlanner(
         [
-            AgentDecision(action="search", query="ADTU MLT duration"),
+            AgentDecision(action="search", query=query),
             AgentDecision(action="search", query="  adtu   mlt duration "),
         ]
     )
-    searcher = FakeSearcher()
+    searcher = FakeSearcher({query: ["https://example.ac.in/found.pdf"]})
     result = _agent(planner, searcher=searcher, config=_config(max_steps_per_gap=3)).run(_gap())
 
-    assert searcher.queries == ["ADTU MLT duration"]
+    assert searcher.queries == [query]
     assert result.steps_used == 1
     assert [step.reason for step in result.steps if not step.consumed] == ["duplicate_query"]
 
@@ -551,13 +552,16 @@ def test_consecutive_duplicates_stall_the_planner_instead_of_burning_the_budget(
 
 def test_duplicate_decision_stops_without_a_second_planner_call() -> None:
     """A rejection that adds no new state is terminal: no further LLM call."""
+    query = "ADTU MLT duration"
     planner = ScriptedPlanner(
         [
-            AgentDecision(action="search", query="ADTU MLT duration"),
-            AgentDecision(action="search", query="ADTU MLT duration"),
+            AgentDecision(action="search", query=query),
+            AgentDecision(action="search", query=query),
         ]
     )
-    result = _agent(planner, searcher=FakeSearcher()).run(_gap())
+    result = _agent(planner, searcher=FakeSearcher({query: ["https://example.ac.in/a.pdf"]})).run(
+        _gap()
+    )
 
     assert result.status == "stopped"
     assert result.reason == "planner_stalled"
@@ -565,19 +569,67 @@ def test_duplicate_decision_stops_without_a_second_planner_call() -> None:
 
 
 def test_planner_state_carries_duplicates_as_hard_negatives() -> None:
+    query = "Example College NAAC grade"
     planner = ScriptedPlanner(
         [
-            AgentDecision(action="search", query="Example College NAAC grade"),
+            AgentDecision(action="search", query=query),
             AgentDecision(action="search", query="  example college   naac grade "),
         ]
     )
-    result = _agent(planner).run(_gap())
+    searcher = FakeSearcher({query: ["https://example.ac.in/naac.pdf"]})
+    result = _agent(planner, searcher=searcher).run(_gap())
 
     assert result.reason == "planner_stalled"
     view = planner.states[-1]
-    assert any(
-        'already searched "Example College NAAC grade"' in line for line in view["hard_negatives"]
+    assert any(f'already searched "{query}"' in line for line in view["hard_negatives"])
+
+
+def test_empty_search_is_an_explicit_outcome_and_the_next_query_differs() -> None:
+    """One empty search must not end the gap: it is recorded and reformulated."""
+    empty = "no such document query"
+    anchor = anchor_query(
+        programme=None, field="naac grade", institution="Example College of Allied Health"
     )
+    planner = ScriptedPlanner(
+        [
+            AgentDecision(action="search", query=empty),
+            AgentDecision(action="search", query=empty),  # ignored repeat
+            AgentDecision(action="stop", reason="done"),
+        ]
+    )
+    searcher = FakeSearcher({anchor: ["https://example.ac.in/naac.pdf"]})
+    result = _agent(planner, searcher=searcher).run(_gap())
+
+    # The identical query is never sent twice; the anchored variant is.
+    assert searcher.queries == [empty, anchor]
+    assert result.reason == "done"
+    first = result.steps[0]
+    assert first.reason == "no_results" and first.results == []
+    # The planner saw the zero result as an explicit hard negative.
+    assert any(
+        f'your search "{empty}" returned ZERO results' in line
+        for line in planner.states[1]["hard_negatives"]
+    )
+    reformulated = result.steps[2]
+    assert reformulated.consumed
+    assert reformulated.query == anchor
+    assert reformulated.decision["reason"] == "reformulated_after_empty_results"
+
+
+def test_identical_query_is_never_re_sent() -> None:
+    """The reformulation ladder is finite and every issued query is distinct."""
+    empty = "no such document query"
+    planner = ScriptedPlanner([AgentDecision(action="search", query=empty) for _ in range(8)])
+    searcher = FakeSearcher()
+    result = _agent(planner, searcher=searcher).run(_gap())
+
+    assert searcher.queries[0] == empty
+    assert len(searcher.queries) == len(set(searcher.queries))
+    # anchor, then anchor + site:<domain>: the ladder is spent, so the gap
+    # stops instead of looping on one query.
+    assert len(searcher.queries) == 3
+    assert result.status == "stopped"
+    assert result.reason == "planner_stalled"
 
 
 # ----------------------------------------------------------------------- PDFs

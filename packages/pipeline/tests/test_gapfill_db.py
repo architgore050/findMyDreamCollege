@@ -241,6 +241,35 @@ def test_request_is_requeued_only_within_the_attempt_bound(pg_database: Any) -> 
         repo.fail(first.id, "no_extraction")
 
 
+def test_census_reports_every_state_and_failure_reason(pg_database: Any) -> None:
+    """The run summary must show why requests are terminal, not just a total."""
+    ids = _seed(pg_database)
+    extraction_id = _extraction(pg_database, ids["snapshot"], grade=None)
+    repo = GapfillRequestsRepo(pg_database)
+    base = {
+        "snapshot_id": ids["snapshot"],
+        "extraction_id": extraction_id,
+        "document_id": ids["document"],
+        "entity_id": ids["entity"],
+    }
+
+    # The fixture schema is shared by the whole module: compare the delta.
+    before = repo.census()
+    first = repo.create(_request(**base, field="naac_grade"), max_attempts=2)
+    assert repo.census().get("pending", 0) == before.get("pending", 0) + 1
+    repo.consume(first.id, extraction_id, produced_value=True, max_attempts=2)
+    after_consume = repo.census()
+    assert after_consume.get("consumed", 0) == before.get("consumed", 0) + 1
+    assert after_consume.get("pending", 0) == before.get("pending", 0)
+    second = repo.create(_request(**base, field="fee"), max_attempts=2)
+    repo.fail(second.id, "missing_parse_cache")
+    final = repo.census()
+    assert final.get("failed:missing_parse_cache", 0) == (
+        before.get("failed:missing_parse_cache", 0) + 1
+    )
+    assert final.get("pending", 0) == before.get("pending", 0)
+
+
 def test_pending_request_is_pending_work_for_the_drain(pg_database: Any) -> None:
     """The --until-drained probe watches the re-extraction queue.
 

@@ -146,6 +146,38 @@ class GapFillAgent:
                 state.duplicate_streak = duplicate_streak
                 record.reason = rejected
                 state.steps.append(record)
+                reformulated = (
+                    self._reformulate_query(state)
+                    if rejected == "duplicate_query"
+                    and _normalise_text(decision.query or "")
+                    in {_normalise_text(query) for query in state.empty_queries}
+                    else None
+                )
+                if reformulated is not None:
+                    # The repeated query already returned nothing: re-sending
+                    # it cannot change the answer. The agent issues the next
+                    # anchored variant itself (each variant once), so an empty
+                    # search never ends the gap with the planner looping on the
+                    # same query.
+                    follow = AgentDecision(
+                        action="search",
+                        query=reformulated,
+                        reason="reformulated_after_empty_results",
+                    )
+                    follow_record = StepRecord(
+                        step=state.steps_used + 1,
+                        action="search",
+                        decision=follow.as_dict(),
+                    )
+                    state.steps.append(follow_record)
+                    stop = self._search(state, follow_record, follow)
+                    if stop is not None:
+                        return self._finish(
+                            gap, state, stop, candidates, seconds_used=self._clock() - started
+                        )
+                    duplicate_streak = 0
+                    state.duplicate_streak = 0
+                    continue
                 if len(state.off_domain_urls) == off_domain_before:
                     # The rejection added nothing the planner can act on, so
                     # another round would see the same state and repeat the
@@ -215,6 +247,13 @@ class GapFillAgent:
         results = [url for url in self.searcher.search(query) if _is_http_url(url)]
         record.results = results
         state.search_results.extend(url for url in results if url not in state.search_results)
+        if not results:
+            # A zero-result search is an explicit outcome, not an invisible
+            # step: the artifact says why the step produced nothing and the
+            # planner gets it as a hard negative (never a query to repeat).
+            record.reason = "no_results"
+            if query not in state.empty_queries:
+                state.empty_queries.append(query)
         return None
 
     def _fetch(self, state: GapState, record: StepRecord, decision: AgentDecision) -> str | None:
@@ -384,6 +423,35 @@ class GapFillAgent:
                 hint=(state.context_hint or "").strip() or None,
             ),
         )
+
+    def _reformulate_query(self, state: GapState) -> str | None:
+        """The next query after the planner repeated a zero-result one.
+
+        Two anchored variants, each issued at most once: the QUERY ANCHOR
+        itself, then the same anchor restricted to the institution's
+        registrable domain (the domain policy already limits this gap to that
+        site). Both are built from registry/entity data, never a generic word.
+        A variant already in ``state.queries`` is skipped, so an identical
+        query is never re-sent; ``None`` means the ladder is spent.
+        """
+        anchor = (state.query_anchor or "").strip()
+        if not anchor:
+            anchor = " ".join(
+                part
+                for part in (state.field_label, state.gap.entity_name or state.gap.domain)
+                if part
+            ).strip()
+        if not anchor:
+            return None
+        variants = [anchor]
+        domain = state.allowed_domain.strip()
+        if domain:
+            variants.append(f"{anchor} site:{domain}")
+        tried = {_normalise_text(query) for query in state.queries}
+        for variant in variants:
+            if _normalise_text(variant) not in tried:
+                return variant
+        return None
 
     def _request(self, state: GapState, *, question: str, hint: str | None) -> ReextractionRequest:
         gap = state.gap
