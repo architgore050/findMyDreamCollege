@@ -125,7 +125,7 @@ def test_institution_recognition_applies_to_every_programme_of_the_institution()
     """An institution fact has no programme qualifier, so it is never attributed away."""
     claims = [
         claim(1, 1, "curriculum.programme_name", "B.Sc. MLT"),
-        claim(2, 1, "seats.programme_name", "B.Sc. MLS"),
+        claim(2, 1, "seats.programme_name", "DMLT"),
         claim(3, 1, "accreditation.institution_recognition_status", "recognised"),
     ]
     drafts, _ = programme_drafts(claims, mapping())
@@ -367,7 +367,7 @@ def test_er_normalisation_collapses_aliases_but_not_mlt_into_mls() -> None:
     assert mlt.matched_alias and long_form.matched_alias
     assert mls.key == "bsc mls"
     # Uncertain collapse stays separate and is only flagged.
-    assert names_are_similar(mlt.key, mls.key) is True
+    assert names_are_similar(mlt.key, mls.key, m) is True
 
 
 # ------------------------------------------------------- credential evidence
@@ -506,6 +506,114 @@ def test_distinct_programmes_at_one_institution_are_not_merged() -> None:
     )
     assert {draft.normalised_name for draft in drafts} == {"bsc mlt", "dmlt"}
     assert not any(entry.get("reason") == DUPLICATE_PROGRAMME_MERGED for entry in rejected)
+
+
+def test_singular_plural_and_parenthetical_spellings_reach_the_synonym_group() -> None:
+    """One declared programme, however the document spells it."""
+    m = mapping()
+    for spelling in (
+        "Bachelor of Medical Laboratory Science",
+        "Bachelor of Medical Laboratory Science (B.MLS)",
+        "B.Sc. MLS",
+        "BMLS",
+    ):
+        assert normalise_programme_name(spelling, m).key == "bsc mls", spelling
+
+    drafts, rejected = programme_drafts(
+        [
+            claim(
+                1,
+                7,
+                "curriculum.programme_name",
+                "B.Sc. Medical Laboratory Technology (B.Sc. MLT)",
+            ),
+            claim(
+                2,
+                7,
+                "seats.programme_name",
+                "Bachelor of Medical Laboratory Science (B.MLS)",
+            ),
+        ],
+        m,
+    )
+    assert len(drafts) == 1
+    merges = [entry for entry in rejected if entry.get("reason") == DUPLICATE_PROGRAMME_MERGED]
+    assert len(merges) == 1
+    assert merges[0]["synonym_group"] == "bachelor_medical_laboratory"
+    assert merges[0]["normalised_name"] == "bsc mls"
+    assert merges[0]["merged_into_normalised_name"] == "bsc mlt"
+
+
+def test_a_masters_degree_is_never_a_duplicate_of_a_bachelors() -> None:
+    drafts, _ = programme_drafts(
+        [
+            claim(1, 7, "curriculum.programme_name", "BMLS"),
+            claim(
+                2,
+                7,
+                "curriculum.programme_name",
+                "Master of Medical Laboratory Science - Medical Biochemistry",
+            ),
+        ],
+        mapping(),
+    )
+    assert len(drafts) == 2
+    assert not any(
+        "possible_duplicate_programme_name" in reason
+        for draft in drafts
+        for reason in draft.review_reasons
+    )
+
+
+def test_bsc_and_msc_mlt_are_not_duplicates() -> None:
+    drafts, _ = programme_drafts(
+        [
+            claim(1, 7, "curriculum.programme_name", "B.Sc. - Medical Lab Technology"),
+            claim(2, 7, "curriculum.programme_name", "MSc- Medical Lab Technology"),
+        ],
+        mapping(),
+    )
+    assert len(drafts) == 2
+    assert all(not draft.needs_review for draft in drafts)
+
+
+def test_pg_diplomas_in_different_subjects_are_not_duplicates() -> None:
+    drafts, _ = programme_drafts(
+        [
+            claim(
+                1,
+                7,
+                "curriculum.programme_name",
+                "Post Graduate Diploma in Analytical Chemistry (PGDAC)",
+            ),
+            claim(
+                2,
+                7,
+                "curriculum.programme_name",
+                "Post Graduate Diploma in Geriatric Medicine (PGDGM)",
+            ),
+        ],
+        mapping(),
+    )
+    assert len(drafts) == 2
+    assert all(not draft.needs_review for draft in drafts)
+
+
+def test_unknown_credential_against_a_known_one_stays_ambiguous() -> None:
+    """An unstated credential is UNKNOWN, not a licence to drop the pair."""
+    drafts, _ = programme_drafts(
+        [
+            claim(1, 7, "curriculum.programme_name", "Medical lab Technology"),
+            claim(2, 7, "curriculum.programme_name", "B.Sc.Medical Lab Technology"),
+        ],
+        mapping(),
+    )
+    assert len(drafts) == 2
+    assert all(draft.needs_review for draft in drafts)
+    assert all(
+        any("possible_duplicate_programme_name" in reason for reason in draft.review_reasons)
+        for draft in drafts
+    )
 
 
 # ------------------------------------------------------- per-programme attribution
