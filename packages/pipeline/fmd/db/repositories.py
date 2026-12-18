@@ -2821,32 +2821,25 @@ class InstitutionDomainsRepo:
         return [str(row["domain"]) for row in rows]
 
     def has_pending(self) -> bool:
-        """True when the queue still holds a domain a crawl could take.
+        """True when admission could take a domain now - the same queries it uses.
 
-        ``pending`` and ``queued`` are exactly the states
-        :meth:`list_candidates` selects without a recrawl policy; ``planned``
-        and ``skipped`` are terminal for this queue (a planned domain comes
-        back only through the recrawl policy, which the drain criterion does
-        not wait out).
+        Admission is :meth:`list_for_cycle` (queued, not cooling) and, when that
+        is empty, :meth:`promote` of the pending backlog. The probe asks exactly
+        those questions (without mutating anything) so it can never disagree
+        with what a cycle would admit: a queued domain cooling down after a
+        failed turn is not pending work a cycle could do now, and a pending row
+        is, because admission promotes it rather than ignoring it.
 
-        ``pending`` is included on purpose: every crawl cycle promotes a
-        bounded batch of it into ``queued`` and then consumes that batch, so
-        the ``--until-drained`` loop is waiting on a backlog that actually
-        moves, not spinning on rows no stage reads. An operator who wants a
-        shorter run bounds it with ``--max-cycles``; the remaining backlog is
-        then reported in the drain stop record instead of being pretended
-        drained.
-
-        A domain cooling down after a failed turn (``retry_after`` in the
-        future, migration 0028) is not pending work a cycle could do now: the
-        cooldown is time-based and cannot be waited out inside a run, so the
-        drain stops instead of re-cycling on it. It is picked up by a later
-        run once the cooldown elapses.
+        An operator who wants a shorter run bounds it with ``--max-cycles``; the
+        remaining backlog is then reported in the drain stop record instead of
+        being pretended drained.
         """
+        if self.list_for_cycle(1):
+            return True
+        # Mirrors promote(): every pending row is promotable, in its order.
         with self.db.connection() as conn:
             row = conn.execute(
-                "SELECT 1 FROM institution_domains WHERE state IN ('pending', 'queued') "
-                "AND (retry_after IS NULL OR retry_after <= now()) LIMIT 1"
+                "SELECT 1 FROM institution_domains WHERE state = 'pending' LIMIT 1"
             ).fetchone()
         return row is not None
 

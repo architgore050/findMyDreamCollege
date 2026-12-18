@@ -548,6 +548,36 @@ def test_pending_work_probe_watches_crawl_and_domain_queues(fresh_database) -> N
     assert probe_pending_work(database) == PendingWork(extractable=True)
 
 
+def test_institution_drain_probe_agrees_with_admission(fresh_database) -> None:
+    """The probe asks the same questions admission does, never 'rows exist'."""
+    from fmd.db.repositories import InstitutionDomainSeed, InstitutionDomainsRepo
+
+    domains = InstitutionDomainsRepo(fresh_database)
+    row = domains.upsert(
+        InstitutionDomainSeed(
+            domain=f"parity-{uuid.uuid4().hex[:8]}.ac.in", seed_url="https://parity.ac.in"
+        )
+    )
+    # Pending is not in list_for_cycle, but admission promotes it: still work.
+    assert domains.list_for_cycle(1) == []
+    assert domains.has_pending() is True
+    domains.promote(1)
+    assert domains.has_pending() is True
+    # A queued domain cooling down after a failed turn is not work now.
+    domains.record_turn_failure([row.domain], reason="unreachable", max_attempts=3, cooldown_s=3600)
+    assert domains.list_for_cycle(1) == []
+    assert domains.has_pending() is False
+    # A pending row behind it is promotable, so the probe reports work again.
+    other = domains.upsert(
+        InstitutionDomainSeed(
+            domain=f"parity-{uuid.uuid4().hex[:8]}.ac.in", seed_url="https://other.ac.in"
+        )
+    )
+    assert domains.has_pending() is True
+    domains.mark([other.domain], "planned")
+    assert domains.has_pending() is False
+
+
 def test_pending_work_probe_counts_due_frontier_rows(fresh_database) -> None:
     """A due frontier row is work however many pages the domain already fetched.
 

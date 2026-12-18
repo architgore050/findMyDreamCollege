@@ -1029,22 +1029,15 @@ sources:
       max_pages_per_domain: 50
       max_documents_per_domain: 10
       # Durable enumeration (migration 0023). One crawl stage is bounded by
-      # these caps (0 disables a cap), and every domain's BFS cursor is saved
-      # after each walked page: the stage always finishes inside its timeout,
-      # and the next cycle resumes instead of re-fetching the same listing
-      # pages. The 5400 s stage timeout stays a safety net, not the stop.
+      # this cap (0 disables it), and every domain's BFS cursor is saved after
+      # each walked page: the stage always finishes inside its timeout, and the
+      # next cycle resumes instead of re-fetching the same listing pages. The
+      # 5400 s stage timeout stays a safety net, not the stop. Admission is
+      # demand-driven from this same budget: the next queued domain is started
+      # only while pages remain, so a domain that finishes early frees its share
+      # instead of leaving the cycle half-empty (drained13aa: 4 domains, 83 of
+      # 200 pages used). max_pages_per_domain still bounds one domain.
       pages_per_cycle: 200
-      # Queue admission too: one crawl cycle admits this many queued domains
-      # (highest priority, least recently admitted first) and promotes this many
-      # pending ones when the queued set runs low. The adapter applies the same
-      # bound to one fetch() call, so the queue advances in bounded batches
-      # instead of handing the adapter the whole backlog and never marking it.
-      # 4 is pages_per_cycle // max_pages_per_domain (200 // 50): the shared
-      # page budget of one cycle must be able to serve every admitted domain's
-      # full per-domain cap, or each domain gets a fraction and none ever
-      # finishes. The loader rejects an oversized batch; raising this means
-      # raising pages_per_cycle first.
-      domains_per_cycle: 4
       # Bounded page retry: one discovered URL gets this many failed fetch
       # attempts across walks before it is dropped from the cursor with its
       # reason. Observed (drained13s): a URL that failed every cycle was pushed

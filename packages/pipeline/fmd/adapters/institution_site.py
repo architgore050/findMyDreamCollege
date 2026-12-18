@@ -38,8 +38,10 @@ and was all-or-nothing per source. ``fetch`` now streams refs page by page and
 checkpoints its per-seed BFS state (priority queue, visited pages, documents,
 page count), so a killed crawl stage loses at most the page in flight; the next
 cycle resumes from the cursor instead of re-fetching walked listing pages.
-``params.pages_per_cycle`` / ``params.domains_per_cycle`` bound one call so a
-stage finishes inside its timeout rather than being killed by it.
+``params.pages_per_cycle`` bounds one call so a stage finishes inside its
+timeout rather than being killed by it. Seeds are pulled on demand: while the
+shared page budget has room, the caller's ``domain_provider`` admits the next
+queued domain, so a domain that finishes early frees its share for the next one.
 """
 
 from __future__ import annotations
@@ -102,9 +104,6 @@ CURSOR_VERSION = 1
 #: ``max_pages_per_domain`` this bounds a crawl stage, so the stage timeout stays
 #: a safety net instead of the normal stop.
 DEFAULT_PAGES_PER_CYCLE = 200
-#: Domains one ``fetch()`` call may start (``params.domains_per_cycle``,
-#: 0 = unbounded). A domain already in progress does not restart its walk.
-DEFAULT_DOMAINS_PER_CYCLE = 20
 
 #: Failed page attempts one URL may accumulate across walks before it is
 #: dropped from the BFS queue (``params.max_page_attempts``). Each attempt is a
@@ -1287,6 +1286,7 @@ class InstitutionSiteAdapter(BaseAdapter):
         progress_sink: Callable[[str], None] | None = None,
         resume: Mapping[str, Any] | None = None,
         checkpoint: Callable[[str, dict[str, Any]], None] | None = None,
+        domain_provider: Callable[[], tuple[str, Mapping[str, Any]] | None] | None = None,
     ) -> Iterable[DocumentRef]:
         """Stream refs, resuming each seed from its durable cursor.
 
@@ -1296,14 +1296,21 @@ class InstitutionSiteAdapter(BaseAdapter):
         still works standalone (tests, CLI probing): the walk then simply starts
         from the seed and keeps nothing between calls.
 
-        One call is bounded by ``params.domains_per_cycle`` seeds and
-        ``params.pages_per_cycle`` pages (0 = unbounded), shared across seeds.
-        The caller owns the cursor store; this adapter never touches a database.
+        ``domain_provider`` is the caller's admission hook: while the shared
+        page budget has room it is asked for the next ``(seed, resume_state)``
+        and the walk continues with that domain. It returns ``None`` when the
+        backlog is exhausted. A seed is never walked twice in one call, so a
+        provider that repeats one cannot double-spend the budget on it.
+
+        One call is bounded by ``params.pages_per_cycle`` pages (0 =
+        unbounded), shared across seeds, and by ``max_pages_per_domain`` per
+        seed. The caller owns the cursor store; this adapter never touches a
+        database.
         """
         if getattr(self.source, "abstain", False):
             raise SourceUnavailable("abstained", detail="source is marked abstain in the registry")
         seeds = self._seeds(domains)
-        if not seeds:
+        if not seeds and domain_provider is None:
             raise SourceUnavailable(
                 "no_domain",
                 detail=(
@@ -1320,7 +1327,6 @@ class InstitutionSiteAdapter(BaseAdapter):
             if isinstance(state, Mapping)
         }
         budget = _PageBudget(self._bounded_int("pages_per_cycle", DEFAULT_PAGES_PER_CYCLE))
-        domains_per_cycle = self._bounded_int("domains_per_cycle", DEFAULT_DOMAINS_PER_CYCLE)
 
         # One cumulative counter set for the whole fetch, shared across seeds.
         # Only integers travel to the sink; the sink owns the destination, so no
@@ -1339,16 +1345,28 @@ class InstitutionSiteAdapter(BaseAdapter):
             emitted.update(counts)
 
         stats = _CallStats()
-        for index, seed in enumerate(seeds):
-            if domains_per_cycle and index >= domains_per_cycle:
-                break
-            if not budget.available():
-                break
+        walked: set[str] = set()
+        seed_iter = iter(seeds)
+        prefer_https = get_fetch_policy().canonicalise_https
+        while budget.available():
+            seed = next(seed_iter, None)
+            state: Mapping[str, Any] | None = None
+            if seed is None:
+                if domain_provider is None:
+                    break
+                provided = domain_provider()
+                if provided is None:
+                    break
+                seed, state = provided
+            seed = canonical_url(str(seed), prefer_https=prefer_https)
+            if seed in walked:
+                continue
+            walked.add(seed)
             bump("adapter.domains")  # domain attempted
-            state = self._cursor_state(resume_map.get(seed), seed=seed)
+            saved = resume_map.get(seed) if state is None else state
             yield from self._crawl_stream(
                 seed,
-                state=state,
+                state=self._cursor_state(saved, seed=seed),
                 budget=budget,
                 stats=stats,
                 progress_sink=bump,

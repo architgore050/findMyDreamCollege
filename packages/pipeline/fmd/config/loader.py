@@ -234,21 +234,6 @@ def _source_urls(source: Any) -> list[str]:
     return urls
 
 
-def _int_param(params: Any, key: str) -> int | None:
-    """One adapter param as an int, or None when absent/non-numeric.
-
-    Non-numeric values are left to the adapter's own ``invalid_registry_param``
-    failure; this helper only feeds the cross-field admission-budget check.
-    """
-    raw = getattr(params, key, None)
-    if raw is None or isinstance(raw, bool):
-        return None
-    try:
-        return int(raw)
-    except (TypeError, ValueError):
-        return None
-
-
 def _validate_cross_references(registry: Registry, errors: list[str]) -> None:
     countries = registry.countries
     sources = registry.sources
@@ -299,25 +284,6 @@ def _validate_cross_references(registry: Registry, errors: list[str]) -> None:
             )
         if source.enabled and source.adapter is None:
             errors.append(f"{where}: enabled sources need an adapter implementation")
-        if source.params is not None:
-            # Admission must fit the shared page budget of one crawl cycle.
-            # An admitted domain can consume up to max_pages_per_domain pages,
-            # so admitting more domains than pages_per_cycle can serve gives
-            # every domain a fraction of its cap: none ever finishes its walk
-            # and the queue starves instead of draining.
-            pages = _int_param(source.params, "pages_per_cycle")
-            domains = _int_param(source.params, "domains_per_cycle")
-            per_domain = _int_param(source.params, "max_pages_per_domain")
-            if pages and domains and per_domain and domains * per_domain > pages:
-                errors.append(
-                    f"{where}: domains_per_cycle={domains} x "
-                    f"max_pages_per_domain={per_domain} exceeds "
-                    f"pages_per_cycle={pages}. One cycle's shared page budget must "
-                    "serve every admitted domain or none of them finishes. Set "
-                    f"domains_per_cycle <= {pages // per_domain} "
-                    "(pages_per_cycle // max_pages_per_domain), or raise "
-                    "pages_per_cycle deliberately."
-                )
         if source.kind == "discovery":
             if source.params is None:
                 errors.append(

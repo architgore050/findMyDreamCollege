@@ -476,7 +476,6 @@ def test_programme_reserve_reaches_an_mlt_url_discovered_after_the_cap_filled(
         max_pages_per_domain=10,
         max_documents_per_domain=3,
         pages_per_cycle=0,
-        domains_per_cycle=0,
         min_yield_percent=0,
         pdf_first_reserve_percent=0,
         programme_reserve_percent=30,
@@ -507,7 +506,6 @@ def test_navigation_walks_an_mlt_department_page_before_a_generic_page(registry)
         max_pages_per_domain=10,
         max_documents_per_domain=0,
         pages_per_cycle=0,
-        domains_per_cycle=0,
         min_yield_percent=0,
     )
     seed = "https://mtct.ac.in/"
@@ -553,7 +551,6 @@ def test_navigation_walk_orders_by_url_priority_without_starving_low_value(regis
         max_pages_per_domain=10,
         max_documents_per_domain=0,
         pages_per_cycle=0,
-        domains_per_cycle=0,
         min_yield_percent=0,
     )
     seed = "https://mtct.ac.in/nirf/"
@@ -774,7 +771,6 @@ def test_fetch_resumes_from_cursor_without_refetching_walked_pages(registry) -> 
         max_depth=2,
         max_pages_per_domain=10,
         pages_per_cycle=1,
-        domains_per_cycle=1,
     )
     seed = "https://mtct.ac.in/nirf/"
     second = "https://mtct.ac.in/iqac/"
@@ -817,7 +813,6 @@ def test_pages_per_cycle_bounds_one_call_across_seeds(registry) -> None:
         max_depth=2,
         max_pages_per_domain=10,
         pages_per_cycle=2,
-        domains_per_cycle=0,
     )
     first = "https://a.ac.in/"
     second = "https://b.ac.in/"
@@ -855,13 +850,13 @@ def test_pages_per_cycle_bounds_one_call_across_seeds(registry) -> None:
     assert second not in saved_two
 
 
-def test_domains_per_cycle_bounds_started_seeds(registry) -> None:
+def test_finished_domain_frees_its_slot_for_the_next_in_one_call(registry) -> None:
+    """Admission is demand-driven: a short walk leaves budget for the next domain."""
     source = with_params(
         registry.sources.by_id("institution_sites"),
         max_depth=1,
         max_pages_per_domain=5,
         pages_per_cycle=10,
-        domains_per_cycle=1,
     )
     first = "https://a.ac.in/"
     second = "https://b.ac.in/"
@@ -871,11 +866,79 @@ def test_domains_per_cycle_bounds_started_seeds(registry) -> None:
             second: ok_result(second, '<a href="/files/two.pdf">Placement</a>'),
         }
     )
+    offered = iter([(second, {})])
 
-    refs = list(InstitutionSiteAdapter(source, ladder=ladder).fetch(domains=[first, second]))
+    refs = list(
+        InstitutionSiteAdapter(source, ladder=ladder).fetch(
+            domains=[first], domain_provider=lambda: next(offered, None)
+        )
+    )
 
-    assert ladder.calls == [first]
-    assert [ref.url for ref in refs] == ["https://a.ac.in/files/one.pdf"]
+    # The first walk used one of ten pages and finished; the rest admitted the
+    # next queued domain in the same call instead of ending the cycle early.
+    assert ladder.calls == [first, second]
+    assert [ref.url for ref in refs] == [
+        "https://a.ac.in/files/one.pdf",
+        "https://b.ac.in/files/two.pdf",
+    ]
+
+
+def test_slow_domain_is_still_bounded_when_more_domains_wait(registry) -> None:
+    """max_pages_per_domain still bounds one domain; the rest get the budget."""
+    source = with_params(
+        registry.sources.by_id("institution_sites"),
+        max_depth=5,
+        max_pages_per_domain=2,
+        pages_per_cycle=10,
+    )
+    first = "https://a.ac.in/"
+    second = "https://b.ac.in/"
+    ladder = FakeLadder(
+        {
+            # An endless navigation chain: only the per-domain cap stops it.
+            first: ok_result(first, '<a href="/about-1">About</a>'),
+            f"{first}about-1": ok_result(f"{first}about-1", '<a href="/about-2">About</a>'),
+            f"{first}about-2": ok_result(f"{first}about-2", '<a href="/about-3">About</a>'),
+            second: ok_result(second, '<a href="/files/two.pdf">Placement</a>'),
+        }
+    )
+    offered = iter([(second, {})])
+
+    list(
+        InstitutionSiteAdapter(source, ladder=ladder).fetch(
+            domains=[first], domain_provider=lambda: next(offered, None)
+        )
+    )
+
+    # Exactly two pages for the first domain, then the next domain is admitted.
+    assert ladder.calls == [first, f"{first}about-1", second]
+
+
+def test_provider_seed_is_never_walked_twice(registry) -> None:
+    """A repeated seed is skipped without spending its page budget again."""
+    source = with_params(
+        registry.sources.by_id("institution_sites"),
+        max_depth=1,
+        max_pages_per_domain=5,
+        pages_per_cycle=10,
+    )
+    first = "https://a.ac.in/"
+    second = "https://b.ac.in/"
+    ladder = FakeLadder(
+        {
+            first: ok_result(first, '<a href="/files/one.pdf">Placement</a>'),
+            second: ok_result(second, '<a href="/files/two.pdf">Placement</a>'),
+        }
+    )
+    offered = iter([(first, {}), (second, {})])
+
+    list(
+        InstitutionSiteAdapter(source, ladder=ladder).fetch(
+            domains=[first], domain_provider=lambda: next(offered, None)
+        )
+    )
+
+    assert ladder.calls == [first, second]
 
 
 def test_cursor_under_different_caps_starts_over(registry) -> None:
@@ -885,7 +948,6 @@ def test_cursor_under_different_caps_starts_over(registry) -> None:
         max_depth=2,
         max_pages_per_domain=10,
         pages_per_cycle=1,
-        domains_per_cycle=1,
     )
     seed = "https://mtct.ac.in/nirf/"
     ladder = FakeLadder({seed: ok_result(seed, '<a href="/files/one.pdf">Placement</a>')})
@@ -941,7 +1003,6 @@ def test_failed_page_is_retried_on_the_next_call(registry) -> None:
         max_depth=1,
         max_pages_per_domain=10,
         pages_per_cycle=1,
-        domains_per_cycle=1,
     )
     seed = "https://mtct.ac.in/nirf/"
     ladder = FakeLadder({seed: failed_result(seed, status=0, error="timeout")})
@@ -980,7 +1041,6 @@ def test_walk_with_an_empty_queue_is_done(registry) -> None:
         max_depth=1,
         max_pages_per_domain=10,
         pages_per_cycle=10,
-        domains_per_cycle=1,
     )
     seed = "https://mtct.ac.in/"
     ladder = FakeLadder({seed: ok_result(seed, "<html><body>No links</body></html>")})
@@ -1009,7 +1069,6 @@ def test_page_cap_stop_stays_resumable_and_the_resume_walks_on(registry) -> None
         max_depth=2,
         max_pages_per_domain=1,
         pages_per_cycle=10,
-        domains_per_cycle=1,
     )
     seed = "https://mtct.ac.in/"
     second = "https://mtct.ac.in/iqac/"
@@ -1058,7 +1117,6 @@ def test_a_page_that_keeps_failing_is_dropped_and_the_walk_finishes(registry) ->
         max_depth=1,
         max_pages_per_domain=10,
         pages_per_cycle=10,
-        domains_per_cycle=1,
         max_page_attempts=2,
     )
     seed = "https://mtct.ac.in/nirf/"
@@ -1092,7 +1150,6 @@ def test_two_zero_page_walks_finish_a_dead_host(registry) -> None:
         max_depth=1,
         max_pages_per_domain=10,
         pages_per_cycle=10,
-        domains_per_cycle=1,
         max_page_attempts=10,
     )
     seed = "https://mtct.ac.in/nirf/"
@@ -1125,7 +1182,6 @@ def test_readable_pages_with_failures_and_no_refs_abstains(registry) -> None:
         max_depth=2,
         max_pages_per_domain=10,
         pages_per_cycle=10,
-        domains_per_cycle=1,
     )
     seed = "https://mtct.ac.in/"
     dead = "https://mtct.ac.in/iqac/"
@@ -1170,7 +1226,6 @@ def test_malformed_and_non_production_links_never_enter_the_cursor(registry) -> 
         max_depth=2,
         max_pages_per_domain=10,
         pages_per_cycle=10,
-        domains_per_cycle=1,
     )
     seed = "https://mtct.ac.in/"
     embedded = "https://mtct.ac.in/files/\u200bhttps://mtct.ac.in/aqar.pdf"

@@ -94,6 +94,104 @@ class OrchestrationError(RuntimeError):
     """The orchestrator cannot start with the given inputs."""
 
 
+class _InstitutionAdmission:
+    """Demand-driven admission of institution domains for one crawl cycle.
+
+    The adapter pulls a domain only while its shared page budget has room, so a
+    domain that finishes early frees its share for the next queued one instead of
+    leaving the cycle half-empty. Admission is the same query in both cases:
+    :meth:`InstitutionDomainsRepo.list_for_cycle` for queued domains, and
+    :meth:`InstitutionDomainsRepo.promote` when the queued set runs dry. Rows
+    admitted this cycle stay ``queued`` in the database until the crawl marks
+    their outcome, so the already-admitted set is filtered out here - a domain
+    is never admitted (or walked) twice in one cycle.
+    """
+
+    def __init__(
+        self,
+        repo: InstitutionDomainsRepo,
+        source_ids: Iterable[str],
+        *,
+        summary: RunSummary | None = None,
+    ) -> None:
+        self._repo = repo
+        self._source_ids = list(source_ids)
+        self._summary = summary
+        self._admitted: list[Any] = []
+        self._seen: set[str] = set()
+        self._promoted = 0
+        self._bands: dict[str, int] = {}
+
+    @property
+    def by_source(self) -> dict[str, list[Any]]:
+        """Every admitted row, attributed to each institution source id."""
+        if not self._admitted:
+            return {}
+        return {source_id: list(self._admitted) for source_id in self._source_ids}
+
+    def take(self, count: int = 1) -> list[Any]:
+        """Admit up to ``count`` fresh domains (promoting the pending backlog)."""
+        if count <= 0:
+            return []
+        rows = self._next(count)
+        for row in rows:
+            band = priority_band(getattr(row, "reason", None) or "")
+            self._bands[band] = self._bands.get(band, 0) + 1
+            if self._summary is not None:
+                self._summary.bump(f"institution_domains.admitted.band.{band}")
+        self._admitted.extend(rows)
+        self._seen.update(str(row.domain) for row in rows)
+        return rows
+
+    def take_one(self) -> Any | None:
+        """Admit the next fresh domain, or ``None`` when the backlog is spent."""
+        try:
+            rows = self.take(1)
+        except Exception as exc:  # a queue read error stops admission, never the walk
+            logger.warning("could not read queued institution domains: %s", exc)
+            return None
+        return rows[0] if rows else None
+
+    def _next(self, count: int) -> list[Any]:
+        fresh: list[Any] = []
+        taken = {str(row.domain) for row in fresh}
+        while len(fresh) < count:
+            wanted = count - len(fresh)
+            # Ask for enough rows to look past the ones already admitted this
+            # cycle (their state is only marked after the crawl) and dedupe.
+            rows = [
+                row
+                for row in self._repo.list_for_cycle(len(self._seen) + wanted)
+                if str(row.domain) not in self._seen and str(row.domain) not in taken
+            ]
+            for row in rows[:wanted]:
+                fresh.append(row)
+                taken.add(str(row.domain))
+            if len(fresh) >= count:
+                break
+            promoted = self._repo.promote(count - len(fresh), reason="promoted_for_crawl")
+            if not promoted:
+                break
+            self._promoted += len(promoted)
+        return fresh
+
+    def record_summary(self) -> None:
+        """Persist what the cycle admitted (called after the walk stream ends)."""
+        if self._summary is None:
+            return
+        queue = self._summary.metadata.setdefault("institution_queue", {})
+        queue.update({"admitted": len(self._admitted), "promoted": self._promoted})
+        if self._bands:
+            queue["bands"] = dict(self._bands)
+            logger.info(
+                "admitted %d institution domain(s) by priority band: %s",
+                len(self._admitted),
+                " ".join(f"{band}={count}" for band, count in sorted(self._bands.items())),
+            )
+        if self._promoted:
+            logger.info("promoted %d institution domain(s) pending -> queued", self._promoted)
+
+
 class Orchestrator:
     def __init__(
         self,
@@ -380,7 +478,16 @@ class Orchestrator:
     ) -> RunSummary:
         summary = self._summary("crawl", dry_run=dry_run)
         selected = self._selected_sources(sources)
-        queued = {} if dry_run else self._queued_domains(selected, summary=summary)
+        admission = None if dry_run else self._institution_admission(selected, summary=summary)
+        queued: dict[str, list[Any]] = {}
+        providers: dict[str, Callable[[], Any]] | None = None
+        if admission is not None:
+            # One domain starts the stream and puts the institution source first
+            # in the plan order; the adapter pulls the rest on demand while its
+            # shared page budget has room.
+            admission.take_one()
+            queued = admission.by_source
+            providers = dict.fromkeys(queued, admission.take_one)
         # A source with queued runtime domains must be planned before sources
         # that only carry registry seeds: a small --limit otherwise consumes
         # the whole budget on earlier sources and the queued domains are never
@@ -420,8 +527,11 @@ class Orchestrator:
                 domains={
                     source_id: [row.seed_url for row in rows] for source_id, rows in queued.items()
                 },
+                domain_provider=providers,
                 entity_hints=self._entity_hints(selected),
             )
+            if admission is not None:
+                admission.record_summary()
             if not dry_run:
                 crawler.drain(
                     summary=summary,
@@ -435,7 +545,11 @@ class Orchestrator:
                     ],
                     min_share=self._crawl_claim_min_share(),
                 )
-                self._mark_domain_outcomes(queued, summary, attempts=crawler.cycle_attempts)
+                self._mark_domain_outcomes(
+                    admission.by_source if admission else {},
+                    summary,
+                    attempts=crawler.cycle_attempts,
+                )
         except NetworkUnavailable as exc:
             # The outage budget is exhausted with no success. Stop the crawl
             # honestly: the summary carries network_unavailable and the run
@@ -524,69 +638,33 @@ class Orchestrator:
             return
         summary.metadata["network_probe"] = {"checks": len(history), "last": history[-1]}
 
-    def _queued_domains(
+    def _institution_admission(
         self, selected: Iterable[Any], *, summary: RunSummary | None = None
-    ) -> dict[str, list[Any]]:
-        """The bounded institution-domain batch one crawl cycle admits.
+    ) -> _InstitutionAdmission | None:
+        """Demand-driven institution-domain admission for one crawl cycle.
 
         Admission is the highest-priority, resumable-first, least-recently
         admitted batch of *admissible* queued domains
         (``InstitutionDomainsRepo.list_for_cycle``): a domain cooling down
         after a failed turn is not re-admitted before its ``retry_after``.
-        When that batch is shorter than ``params.domains_per_cycle``, pending
-        domains are promoted to fill it, so the backlog is processed over
-        cycles instead of being frozen behind cooling rows. Bounded by the same
-        registry value the adapter applies to one ``fetch()`` call.
+        When the queued set runs dry, pending domains are promoted, so the
+        backlog is processed over cycles instead of being frozen behind
+        cooling rows.
+
+        The adapter pulls one domain at a time while its shared page budget
+        has room: the budget - not a fixed domain count - bounds a cycle, and a
+        domain that finishes early frees its share for the next one.
         """
         if self.institution_domains is None:
-            return {}
+            return None
         source_ids = [
             str(getattr(source, "id", ""))
             for source in selected
             if getattr(source, "adapter", None) == INSTITUTION_ADAPTER
         ]
         if not source_ids:
-            return {}
-        batch = self._institution_domains_per_cycle()
-        if batch <= 0:
-            return {}
-        try:
-            # Admissible rows first (a domain cooling down after a failed turn
-            # is excluded and must not occupy the batch), then promote the
-            # pending backlog to fill whatever the batch still has room for.
-            rows = self.institution_domains.list_for_cycle(batch)
-            promoted: list[str] = []
-            if len(rows) < batch:
-                promoted = self.institution_domains.promote(
-                    batch - len(rows), reason="promoted_for_crawl"
-                )
-                if promoted:
-                    logger.info(
-                        "promoted %d institution domain(s) pending -> queued (batch %d)",
-                        len(promoted),
-                        batch,
-                    )
-                    rows = self.institution_domains.list_for_cycle(batch)
-        except Exception as exc:  # observability must not abort a crawl
-            logger.warning("could not read queued institution domains: %s", exc)
-            return {}
-        if summary is not None:
-            bands: dict[str, int] = {}
-            for row in rows:
-                band = priority_band(getattr(row, "reason", None) or "")
-                bands[band] = bands.get(band, 0) + 1
-                summary.bump(f"institution_domains.admitted.band.{band}")
-            summary.metadata.setdefault("institution_queue", {}).update(
-                {"batch": batch, "promoted": len(promoted), "admitted": len(rows)}
-            )
-            if bands:
-                summary.metadata["institution_queue"]["bands"] = bands
-                logger.info(
-                    "admitted %d institution domain(s) by priority band: %s",
-                    len(rows),
-                    " ".join(f"{band}={count}" for band, count in sorted(bands.items())),
-                )
-        return {source_id: list(rows) for source_id in source_ids} if rows else {}
+            return None
+        return _InstitutionAdmission(self.institution_domains, source_ids, summary=summary)
 
     def _entity_hints(self, selected: Iterable[Any]) -> dict[str, int]:
         """Domain -> entity hints from the whole institution graph.
@@ -637,7 +715,7 @@ class Orchestrator:
 
         Per-domain yield (pages walked, refs found, failures by reason) is
         recorded in the crawl summary, so a domain that yields nothing is
-        visible instead of only showing as a cycle that admitted 4 domains.
+        visible instead of only showing as a cycle count.
 
         Without a durable enumeration store the historical attribution is kept:
         a domain counts when one of its refs was enqueued.
@@ -855,33 +933,6 @@ class Orchestrator:
                     cursor=cursor,
                 )
             )
-
-    def _institution_domains_per_cycle(self) -> int:
-        """Domains one crawl cycle admits (``params.domains_per_cycle``).
-
-        The adapter applies the same registry bound to one ``fetch()`` call; the
-        queue uses it as the admission/promotion batch. A malformed value is a
-        registry error, never a silent zero.
-        """
-        from fmd.adapters.institution_site import DEFAULT_DOMAINS_PER_CYCLE
-        from fmd.discover.base import params_from_source
-
-        for source in self._all_sources():
-            if getattr(source, "adapter", None) != INSTITUTION_ADAPTER:
-                continue
-            raw = params_from_source(source).get("domains_per_cycle", DEFAULT_DOMAINS_PER_CYCLE)
-            try:
-                value = int(raw)
-            except (TypeError, ValueError) as exc:
-                raise OrchestrationError(
-                    f"invalid domains_per_cycle {raw!r} on source {getattr(source, 'id', '?')!r}"
-                ) from exc
-            if value < 0:
-                raise OrchestrationError(
-                    f"invalid domains_per_cycle {raw!r} on source {getattr(source, 'id', '?')!r}"
-                )
-            return value
-        return 0
 
     def _institution_retry_policy(self) -> tuple[int, float]:
         """Bounded per-domain retry: ``(max_attempts, cooldown_seconds)``.
