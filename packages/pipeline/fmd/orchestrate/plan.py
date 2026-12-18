@@ -43,20 +43,27 @@ Both stages share the same rules:
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from collections.abc import Callable, Iterable
 from typing import Any
 
 from fmd.orchestrate.retry import (
+    FAMILY_UNDETECTED_EXHAUSTED,
+    FAMILY_UNDETECTED_TEXT,
     RETRY_BACKOFF,
     RETRY_EXHAUSTED,
     RETRY_TERMINAL,
     RetryPolicy,
+    attempt_fingerprint,
     clear_failure,
+    fingerprint_of,
     is_exhausted,
     is_terminal_http_status,
     is_terminal_plan_reason,
     park_document,
+    reason_code,
+    reason_with_fingerprint,
     record_failure,
     retry_gate,
     settle_terminal,
@@ -1143,18 +1150,20 @@ class PlanningPass:
                     None,
                 )
             return None, "awaiting_text"
-        return (
-            self.planner.plan(
-                document,
-                source=source,
-                family_hint=family_hint,
-                entity_id_hint=entity_hint,
-                text_sample=text,
-                role=role,
-                phase="b",
-            ),
-            None,
+        plan = self.planner.plan(
+            document,
+            source=source,
+            family_hint=family_hint,
+            entity_id_hint=entity_hint,
+            text_sample=text,
+            role=role,
+            phase="b",
         )
+        # Identity of the input this decision was made from. The bounded-retry
+        # bound reads it: the same digest at the same planner version cannot
+        # produce a different answer by being read again.
+        plan.signals["text_sha256"] = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        return plan, None
 
     def _persist(self, document: Any, plan: DocumentPlan | None, *, dry_run: bool) -> str:
         """Write the decision when it differs from the stored row.
@@ -1320,7 +1329,10 @@ class PlanningPass:
                     summary.bump("plan.skipped_terminal")
                     continue
             elif verdict == RETRY_EXHAUSTED:
-                reason = getattr(retry_record, "last_reason", None) or RETRY_EXHAUSTED_REASON
+                reason = (
+                    reason_code(getattr(retry_record, "last_reason", None))
+                    or RETRY_EXHAUSTED_REASON
+                )
                 if dry_run or park_document(self.documents, document, reason=reason):
                     metrics["parked_exhausted"] += 1
                     summary.bump("plan.parked_exhausted")
@@ -1356,6 +1368,10 @@ class PlanningPass:
                 continue
 
             state = plan.state if plan is not None else "awaiting_text"
+            if plan is not None:
+                # Same bytes at the same planner version have already answered:
+                # settle instead of buying another backoff slot forever.
+                plan = self._bound_family_undetected(document, plan, dry_run=dry_run)
             if plan is not None and plan.state == "defer_for_text":
                 state = "awaiting_text"
             outcome = self._persist(document, plan, dry_run=dry_run)
@@ -1420,7 +1436,7 @@ class PlanningPass:
                         self.documents,
                         subject_id=int(document.id),
                         stage="plan",
-                        reason=attempt_reason,
+                        reason=self._retry_attempt_reason(attempt_reason, plan),
                         policy=self.retry_policy,
                     )
                     self._park_if_exhausted(
@@ -1448,6 +1464,54 @@ class PlanningPass:
         if not callable(reader):
             return None
         return reader(int(document.id), stage="plan")
+
+    def _bound_family_undetected(
+        self, document: Any, plan: DocumentPlan, *, dry_run: bool
+    ) -> DocumentPlan:
+        """Settle a readable no-family document after its bounded attempts.
+
+        ``family_undetected_text`` is an attempt, not a verdict: the text may be
+        replaced or the planner may be versioned. But re-reading the *same* text
+        digest with the *same* planner version cannot produce a different
+        answer, so after ``retry.family_undetected_max_attempts`` such attempts
+        the reason becomes the terminal ``family_undetected_exhausted``. A
+        changed digest (new text) or a new planner version starts a fresh
+        bounded series; a settled row (only reachable through ``--force``) is
+        re-opened the same way. No family is invented by this bound.
+        """
+        if plan.abstain_reason != FAMILY_UNDETECTED_TEXT:
+            return plan
+        fingerprint = attempt_fingerprint(
+            str(plan.signals.get("text_sha256") or "") or None, self.version
+        )
+        record = self._retry_record(document)
+        if record is not None and (
+            bool(getattr(record, "terminal", False))
+            or fingerprint_of(getattr(record, "last_reason", None)) != fingerprint
+        ):
+            # The stored attempts describe other bytes (or a settled verdict):
+            # they are not this series' budget.
+            if not dry_run:
+                clear_failure(self.documents, subject_id=int(document.id), stage="plan")
+            record = None
+        spent = int(getattr(record, "attempts", 0) or 0) if record is not None else 0
+        if spent + 1 >= int(self.retry_policy.family_undetected_max_attempts):
+            return plan.model_copy(update={"abstain_reason": FAMILY_UNDETECTED_EXHAUSTED})
+        return plan
+
+    def _retry_attempt_reason(self, reason: str, plan: DocumentPlan | None) -> str:
+        """The reason written to the ledger: the code plus its input fingerprint.
+
+        Only ``family_undetected_text`` is fingerprinted: it is the one attempt
+        whose bound is keyed on "same text digest, same planner version".
+        """
+        if reason != FAMILY_UNDETECTED_TEXT or plan is None:
+            return reason
+        return reason_with_fingerprint(
+            reason,
+            text_digest=str(plan.signals.get("text_sha256") or "") or None,
+            planner_version=self.version,
+        )
 
     def _stored(self, document: Any) -> Any:
         """The row as stored now (a candidate is a snapshot from before the write)."""

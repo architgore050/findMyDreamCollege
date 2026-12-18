@@ -59,12 +59,17 @@ class RetryPolicy:
 
     ``backoff_s`` is the delay after the first failure and doubles per attempt,
     capped at ``max_backoff_s``. ``max_attempts`` is the total number of tries
-    before the subject is parked or left to a human.
+    before the subject is parked or left to a human. ``family_undetected_max_attempts``
+    is the tighter bound for a readable document whose text named no family:
+    after that many attempts at the same text digest and planner version the
+    document is settled as ``family_undetected_exhausted`` instead of buying
+    more backoff slots for bytes that already answered.
     """
 
     max_attempts: int
     backoff_s: int
     max_backoff_s: int
+    family_undetected_max_attempts: int = 2
 
     @classmethod
     def load(cls, config_dir: str | Path | None = None) -> RetryPolicy:
@@ -78,6 +83,7 @@ class RetryPolicy:
             max_attempts = int(section["max_attempts"])
             backoff_s = int(section["backoff_s"])
             max_backoff_s = int(section["max_backoff_s"])
+            family_undetected_max_attempts = int(section.get("family_undetected_max_attempts", 2))
         except (KeyError, TypeError, ValueError) as exc:
             raise RetryConfigError(
                 f"{path}: retry needs integer max_attempts, backoff_s and max_backoff_s"
@@ -88,10 +94,13 @@ class RetryPolicy:
             raise RetryConfigError(f"{path}: retry backoff values must be >= 0")
         if max_backoff_s < backoff_s:
             raise RetryConfigError(f"{path}: retry.max_backoff_s must be >= retry.backoff_s")
+        if family_undetected_max_attempts < 1:
+            raise RetryConfigError(f"{path}: retry.family_undetected_max_attempts must be >= 1")
         return cls(
             max_attempts=max_attempts,
             backoff_s=backoff_s,
             max_backoff_s=max_backoff_s,
+            family_undetected_max_attempts=family_undetected_max_attempts,
         )
 
 
@@ -209,8 +218,58 @@ TERMINAL_PLAN_REASONS = frozenset(
         # The cover named a shape no family can classify: re-reading the same
         # bytes cannot turn hostel rules into programme evidence.
         "not_programme_evidence",
+        # A readable document whose text named no family kept being re-read at
+        # the same text digest and planner version: its bounded budget is spent
+        # and the answer is recorded, not retried.
+        "family_undetected_exhausted",
     }
 )
+
+#: A readable document whose text named no family. Distinct from
+#: ``family_undetected_no_text`` (nothing readable) and from
+#: ``not_programme_evidence`` (the cover named an administrative shape).
+FAMILY_UNDETECTED_TEXT = "family_undetected_text"
+
+#: Terminal verdict for :data:`FAMILY_UNDETECTED_TEXT` once its bounded
+#: attempts at the same text digest and planner version are spent.
+FAMILY_UNDETECTED_EXHAUSTED = "family_undetected_exhausted"
+
+#: Separator carrying the no-new-information fingerprint on a retry reason:
+#: ``family_undetected_text|fp:<text digest>:plan_v<version>``. The ledger's
+#: ``last_reason`` is the one free-text column (migration 0015), so the
+#: fingerprint lives there; :func:`reason_code` recovers the stable code.
+FINGERPRINT_SEPARATOR = "|fp:"
+
+
+def attempt_fingerprint(text_digest: str | None, planner_version: str) -> str:
+    """Identity of one planning input: the text read and the planner version.
+
+    Same fingerprint on two attempts means the planner was handed the same
+    bytes at the same version, so another read cannot produce new information.
+    """
+    digest = (text_digest or "no-text")[:12]
+    return f"{digest}:plan_v{planner_version}"
+
+
+def reason_with_fingerprint(reason: str, *, text_digest: str | None, planner_version: str) -> str:
+    """Attach the input fingerprint to a retry reason (see :data:`FINGERPRINT_SEPARATOR`)."""
+    return f"{reason}{FINGERPRINT_SEPARATOR}{attempt_fingerprint(text_digest, planner_version)}"
+
+
+def fingerprint_of(reason: str | None) -> str | None:
+    """The fingerprint recorded on a retry reason, or ``None`` for a bare code."""
+    value = reason or ""
+    if FINGERPRINT_SEPARATOR not in value:
+        return None
+    return value.rpartition(FINGERPRINT_SEPARATOR)[2] or None
+
+
+def reason_code(reason: str | None) -> str | None:
+    """The stable code of a retry reason, fingerprint stripped."""
+    value = (reason or "").strip()
+    if not value:
+        return None
+    return value.split(FINGERPRINT_SEPARATOR, 1)[0] or None
 
 
 def is_terminal_plan_reason(reason: str | None, *, state: str | None = None) -> bool:
@@ -324,6 +383,9 @@ def record_and_maybe_park(
 
 
 __all__ = [
+    "FAMILY_UNDETECTED_EXHAUSTED",
+    "FAMILY_UNDETECTED_TEXT",
+    "FINGERPRINT_SEPARATOR",
     "RETRY_BACKOFF",
     "RETRY_DUE",
     "RETRY_EXHAUSTED",
@@ -333,11 +395,15 @@ __all__ = [
     "TERMINAL_PLAN_REASONS",
     "RetryConfigError",
     "RetryPolicy",
+    "attempt_fingerprint",
     "clear_failure",
+    "fingerprint_of",
     "is_exhausted",
     "is_terminal_http_status",
     "is_terminal_plan_reason",
     "park_document",
+    "reason_code",
+    "reason_with_fingerprint",
     "record_and_maybe_park",
     "record_failure",
     "retry_gate",

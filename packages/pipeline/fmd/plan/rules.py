@@ -218,7 +218,18 @@ DEFAULT_NON_PROGRAMME_SHAPES: tuple[NonProgrammeRule, ...] = (
             "aicte file no",
         ),
     ),
-    NonProgrammeRule("gazette_notification", ("gazette of india", "extraordinary gazette")),
+    NonProgrammeRule(
+        "gazette_notification",
+        (
+            "gazette of india",
+            "extraordinary gazette",
+            "gazette extraordinary",
+            "government gazette",
+            # Every gazette prints this line under its masthead; a document
+            # that carries it is an official publication, not programme text.
+            "published by authority",
+        ),
+    ),
     NonProgrammeRule("pay_matrix", ("pay matrix", "pay level", "pay commission", "pay scale")),
     NonProgrammeRule(
         "financial_statement",
@@ -236,13 +247,103 @@ DEFAULT_NON_PROGRAMME_SHAPES: tuple[NonProgrammeRule, ...] = (
         ("academic council meeting", "meeting of the academic council", "board of studies meeting"),
     ),
     NonProgrammeRule(
-        "admission_policy", ("admission cancellation", "fee refund policy", "refund of fees")
+        "admission_policy",
+        (
+            "admission cancellation",
+            "fee refund policy",
+            "refund of fees",
+            "refund of fee",
+            "refund policy",
+        ),
     ),
     NonProgrammeRule(
         "student_notice",
         ("provisionally selected", "called for interview", "admit card", "waiting list"),
     ),
     NonProgrammeRule("faculty_details", ("teaching staff of", "faculty details")),
+    # The administrative classes measured in the drained13aa corpus
+    # (2026-12-18): of 196 documents read and abstained as
+    # ``family_undetected_text``, the covers were overwhelmingly statutes,
+    # rules, notifications, forms and allotment lists that no family rule can
+    # ever classify. The tokens are cover-identity phrases taken from the
+    # documents' own titles ("THE ASSAM GAZETTE", "In exercise of the powers
+    # conferred", "PROVISIONAL ALLOTMENT LIST", "ADMISSION CANCELLATION AND FEE
+    # REFUND POLICY"), never institution names. Appended after the existing
+    # shapes so a document already named by a narrower shape keeps that kind.
+    NonProgrammeRule(
+        "application_form",
+        (
+            # Identity of a form, not a document that merely lists one section
+            # ("Guidelines, Application Form, Fee & Other details" is an
+            # administrative guidelines document, decided by its fee veto).
+            "application form for",
+            "application for the post",
+            "admission form",
+            "declaration form",
+            "hostel application form",
+            "application online",
+            "booking form",
+        ),
+    ),
+    NonProgrammeRule(
+        "statutory_act",
+        (
+            "an act to",
+            "be it enacted by parliament",
+            "arrangement of sections",
+            "the right to information act",
+        ),
+    ),
+    NonProgrammeRule(
+        "statutory_rules",
+        (
+            # "hereby makes the following rules" / "... regulations"
+            "the following rules",
+            "the following regulations",
+            "rules and regulations",
+            "academic rules",
+            "academic regulations",
+            "ph.d. regulations",
+            "bye laws",
+            "byelaws",
+        ),
+    ),
+    NonProgrammeRule(
+        "government_notification",
+        (
+            # The boilerplate every statutory notification opens with.
+            "in exercise of the powers conferred",
+            # Government eOffice documents carry this footer in their header.
+            "generated from eoffice",
+            "national commission for allied and healthcare professions",
+            "national commission for allied and health care professions",
+            "state allied and healthcare council",
+            "is pleased to",
+            "office memorandum",
+            "government order",
+            "proceedings of the",
+        ),
+    ),
+    NonProgrammeRule(
+        "seat_allocation",
+        (
+            "seat allocation",
+            "seat allotment",
+            "allotment list",
+            "provisional allotment",
+            "merit list",
+            "vacancy seat",
+            "vacant seat",
+        ),
+    ),
+    NonProgrammeRule(
+        "handbook",
+        ("handbook", "user guide", "userguide", "guidebook", "guidelines for students"),
+    ),
+    NonProgrammeRule(
+        "contact_page",
+        ("contact us", "contact details", "reach us", "address for correspondence"),
+    ),
 )
 
 #: Cover area (characters) a non-programme identity is read from.

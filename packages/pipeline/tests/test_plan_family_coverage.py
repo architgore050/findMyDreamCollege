@@ -273,6 +273,86 @@ def test_a_family_outranks_a_non_programme_mention() -> None:
     assert plan.abstain_reason is None
 
 
+# ------------------------------------------------- administrative document shapes
+# Cover snippets taken from the documents measured in drained13aa (2026-12-18):
+# acts, rules, notifications, forms, allotment lists, handbooks and contact
+# pages that were read and re-read every cycle as ``family_undetected_text``.
+
+
+@pytest.mark.parametrize(
+    ("cover", "expected"),
+    [
+        (
+            "THE CENTRAL UNIVERSITIES (AMENDMENT) ACT, 2022\n"
+            "An Act further to amend the Central Universities Act, 2009.\n"
+            "BE it enacted by Parliament in the Seventy-third Year of the Republic of India",
+            "statutory_act",
+        ),
+        (
+            "GOVERNMENT OF KERALA\nNOTIFICATION\n"
+            "In exercise of the powers conferred by sub-section (1) of Section 68, "
+            "the Government hereby makes the following rules, namely:-",
+            "statutory_rules",
+        ),
+        (
+            "GOVERNMENT OF ODISHA\nHEALTH & FAMILY WELFARE DEPARTMENT\nNOTIFICATION\n"
+            "In exercise of the powers conferred by section 22 of the National Commission "
+            "for Allied and Healthcare Professions Act, 2021",
+            "government_notification",
+        ),
+        (
+            "THE ASSAM GAZETTE\nEXTRAORDINARY\nPUBLISHED BY AUTHORITY",
+            "gazette_notification",
+        ),
+        (
+            "NATIONAL SPORTS UNIVERSITY\nApplication Form for Ph.D. Supervisor approval",
+            "application_form",
+        ),
+        (
+            "ATAL MEDICAL & RESEARCH UNIVERSITY, H.P.\nNOTICE\n"
+            "Provisional Seat Allocation of BAMS/BHMS 3rd round counselling 2026",
+            "seat_allocation",
+        ),
+        (
+            "A Handbook on Basics of Cyber Hygiene for Higher Education Institutions\n"
+            "University Grants Commission",
+            "handbook",
+        ),
+        (
+            "SRI CHANDRASEKHARENDRA SARASWATHI VISWA MAHAVIDYALAYA\n"
+            "ENATHUR, KANCHIPURAM\nContact us :",
+            "contact_page",
+        ),
+        (
+            "AMRITA INSTITUTE OF MEDICAL SCIENCES, KOCHI\n"
+            "ADMISSION CANCELLATION AND FEE REFUND POLICY 2026-2027",
+            "admission_policy",
+        ),
+    ],
+)
+def test_administrative_document_shapes_are_not_programme_evidence(
+    cover: str, expected: str
+) -> None:
+    """A statute, form or allotment list is an answer about the document."""
+    plan = _planner().plan(_document(NEUTRAL_URL), text_sample=cover, phase="b")
+
+    assert plan.family is None
+    assert plan.state == "abstained"
+    assert plan.abstain_reason == "not_programme_evidence"
+    assert plan.signals["non_programme_shape"] == expected
+
+
+def test_mlt_prospectus_with_a_contact_footer_still_gets_a_family() -> None:
+    """A real programme document is decided by its family before any shape."""
+    sample = _text("mlt_syllabus.txt") + "\nCONTACT US\nadmissions@example.ac.in\n"
+
+    plan = _planner().plan(_document(NEUTRAL_URL), text_sample=sample, phase="b")
+
+    assert plan.family == "curriculum"
+    assert plan.abstain_reason is None
+    assert "non_programme_shape" not in plan.signals
+
+
 # ------------------------------------------------------------------ precedence
 
 

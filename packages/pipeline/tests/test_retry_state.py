@@ -24,10 +24,14 @@ from fmd.orchestrate.retry import (
     RETRY_TERMINAL,
     RetryConfigError,
     RetryPolicy,
+    attempt_fingerprint,
+    fingerprint_of,
     is_exhausted,
     is_terminal_http_status,
     is_terminal_plan_reason,
     park_document,
+    reason_code,
+    reason_with_fingerprint,
     retry_gate,
     settle_terminal,
 )
@@ -46,6 +50,26 @@ def test_retry_policy_reads_the_registry() -> None:
     policy = RetryPolicy.load()
     assert policy.max_attempts >= 1
     assert policy.max_backoff_s >= policy.backoff_s >= 0
+    assert policy.family_undetected_max_attempts >= 1
+
+
+def test_attempt_fingerprint_identifies_one_planning_input() -> None:
+    """The retry fingerprint is the text digest plus the planner version."""
+    reason = reason_with_fingerprint(
+        "family_undetected_text", text_digest="a" * 64, planner_version="6"
+    )
+
+    assert reason.startswith("family_undetected_text|fp:")
+    assert reason_code(reason) == "family_undetected_text"
+    assert fingerprint_of(reason) == attempt_fingerprint("a" * 64, "6")
+    # Same text at a new planner version, or new text at the same version, is
+    # a different input: neither inherits the other's bounded budget.
+    assert fingerprint_of(reason) != attempt_fingerprint("a" * 64, "7")
+    assert fingerprint_of(reason) != attempt_fingerprint("b" * 64, "6")
+    # A bare legacy reason carries no fingerprint (treated as a fresh series).
+    assert fingerprint_of("family_undetected_text") is None
+    assert reason_code("family_undetected_text") == "family_undetected_text"
+    assert reason_code(None) is None
 
 
 @pytest.mark.parametrize(
@@ -54,6 +78,8 @@ def test_retry_policy_reads_the_registry() -> None:
         "stages: {}\n",  # missing section
         "retry: {max_attempts: 0, backoff_s: 1, max_backoff_s: 2}\n",  # zero attempts
         "retry: {max_attempts: 2, backoff_s: 10, max_backoff_s: 5}\n",  # cap < base
+        "retry: {max_attempts: 2, backoff_s: 1, max_backoff_s: 2, "
+        "family_undetected_max_attempts: 0}\n",  # zero family bound
     ],
 )
 def test_retry_policy_rejects_missing_or_invalid_values(tmp_path, pipeline_yaml: str) -> None:

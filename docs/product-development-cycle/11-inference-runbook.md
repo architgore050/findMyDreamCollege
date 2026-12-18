@@ -2749,6 +2749,35 @@ information booklet to `curriculum`, hostel rules to `not_programme_evidence`
 with the recorded shape, the cover-window discipline, and family precedence
 over a non-programme mention.
 
+### Administrative shapes and bounded no-family retries (2026-12-18, drained13aa)
+
+A drained e2e run left 196 documents as `family_undetected_text` (146 stamped
+`plan_v6`), 119 as `no_plausible_family` and 32 as `ambiguous_family`, while the
+shape registry caught only 31 as `not_programme_evidence`. The retry ledger had
+89 plan rows at 3/5 attempts, 62 at 4/5 and 42 at 1/5: the same documents were
+re-read every cycle with no new information.
+
+* **More shapes, from the documents' own covers.** `DEFAULT_NON_PROGRAMME_SHAPES`
+  now also names the observed administrative classes: `statutory_act`,
+  `statutory_rules`, `government_notification` (including eOffice headers and
+  state allied-health-council notifications), `application_form`,
+  `seat_allocation`, `handbook` and `contact_page`, the gazette shape gains
+  `government gazette` / `published by authority`, and `admission_policy`
+  covers refund policies. Identity is still read from the cover only, so a
+  programme document with a contact footer keeps its family.
+* **A no-family bound keyed on the input.** `family_undetected_text` attempts
+  now record a fingerprint of the text digest and planner version in
+  `retry_state.last_reason`. After `retry.family_undetected_max_attempts`
+  (`config/pipeline.yaml`, default 2) at the same fingerprint, the reason
+  becomes the terminal `family_undetected_exhausted` instead of buying another
+  backoff slot. A changed text digest (new snapshot) or a new planner version
+  (`fmd plan --force`) starts a fresh bounded series. No family is invented by
+  the bound.
+
+`tests/test_orchestrate_plan_pass.py` pins the cap, the digest reset and the
+version re-open; `tests/test_plan_family_coverage.py` pins every new shape and
+an MLT prospectus with a contact footer still classifying as `curriculum`.
+
 ### Tests (all offline; DB tests need a live `DATABASE_URL`)
 
 `tests/test_plan.py` (channels, veto, determinism corpus-wide, ambiguity),

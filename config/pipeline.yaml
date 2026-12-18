@@ -26,6 +26,10 @@ retry:
   max_attempts: 5
   backoff_s: 21600        # 6 hours after the first failure
   max_backoff_s: 604800   # 7 days cap
+  # Tighter bound for a readable document whose text named no family: after
+  # this many attempts at the same text digest and planner version it is
+  # settled as family_undetected_exhausted instead of re-read every cycle.
+  family_undetected_max_attempts: 2
 
 defaults:
   # Per-stage timeout. A stage is TERM'd, then KILL'd after this grace period.

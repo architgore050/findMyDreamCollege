@@ -163,6 +163,7 @@ def _pass(
     *,
     documents: Any | None = None,
     planner: Any | None = None,
+    version: str = VERSION,
     **kwargs: Any,
 ):
     if documents is None:
@@ -177,7 +178,7 @@ def _pass(
         snapshots=harness.snapshots,
         store=harness.store,
         text_sample_chars=registry.plan.phase_b.text_sample_chars,
-        version=VERSION,
+        version=version,
         **kwargs,
     )
 
@@ -788,7 +789,12 @@ def test_pass_run_summary_is_ledger_shaped(tmp_path, registry) -> None:
 
 
 def test_retry_abstained_is_scheduled_and_bounded(tmp_path, registry) -> None:
-    """An abstention gets a backoff row; --retry-abstained consumes it, bounded."""
+    """A no-family abstention gets one backoff row, then a terminal verdict.
+
+    The same text digest at the same planner version cannot decide differently,
+    so the second attempt settles ``family_undetected_exhausted`` instead of
+    buying another slot for the same bytes.
+    """
     harness = Harness(tmp_path, registry)
     document = _document(harness, "https://college.ac.in/files/notes.pdf")
     _seed_snapshot(
@@ -808,19 +814,112 @@ def test_retry_abstained_is_scheduled_and_bounded(tmp_path, registry) -> None:
     assert stored.plan_state == "abstained"
     retry = documents.get_retry(document.id, stage="plan")
     assert retry is not None and retry.attempts == 1
+    assert retry.terminal is False
 
-    # backoff 0 ⇒ due immediately; the retry run re-decides and consumes it.
+    # backoff 0 ⇒ due immediately; the retry run re-decides, finds the same
+    # text digest at the same version, and settles the reason as terminal.
     second = _summary()
     planner_pass.run(summary=second, retry_abstained=True)
     retry = documents.get_retry(document.id, stage="plan")
-    assert retry is not None and retry.attempts == 2
+    assert retry is not None and retry.attempts == 1 and retry.terminal is True
+    assert retry.last_reason == "family_undetected_exhausted"
+    stored = harness.documents.get(document.id)
+    assert (stored.plan_reason or "").startswith("family_undetected_exhausted")
 
-    # Bounded: an exhausted row is no longer a candidate, it does not loop.
+    # Bounded: a terminal row is no longer a candidate, it does not loop.
     third = _summary()
     planner_pass.run(summary=third, retry_abstained=True)
     assert third.counts.get("plan.candidates", 0) == 0
     retry = documents.get_retry(document.id, stage="plan")
-    assert retry is not None and retry.attempts == 2
+    assert retry is not None and retry.attempts == 1 and retry.terminal is True
+
+
+def test_changed_text_digest_starts_a_fresh_family_undetected_series(tmp_path, registry) -> None:
+    """New text is new information: the exhausted bound does not carry over."""
+    harness = Harness(tmp_path, registry)
+    document = _document(harness, "https://college.ac.in/files/opaque.pdf")
+    _seed_snapshot(harness, document, b"Lorem ipsum dolor sit amet.\n", "text/plain")
+    policy = RetryPolicy(max_attempts=5, backoff_s=0, max_backoff_s=0)
+    documents = PassDocuments()
+    documents.rows = harness.documents.rows
+    documents.snapshots = harness.snapshots
+    planner_pass = _pass(harness, registry, documents=documents, retry_policy=policy)
+
+    planner_pass.run(summary=_summary())
+    retry = documents.get_retry(document.id, stage="plan")
+    assert retry is not None and retry.attempts == 1 and not retry.terminal
+
+    # The document is re-acquired: a new snapshot with different text.
+    _seed_snapshot(
+        harness, document, b"Consectetur adipiscing elit, sed do eiusmod.\n", "text/plain"
+    )
+    planner_pass.run(summary=_summary(), retry_abstained=True)
+    retry = documents.get_retry(document.id, stage="plan")
+    # The stored attempt described other bytes: the series restarted at one
+    # instead of settling on the old digest.
+    assert retry is not None and retry.attempts == 1 and retry.terminal is False
+    assert "|fp:" in (retry.last_reason or "")
+
+    planner_pass.run(summary=_summary(), retry_abstained=True)
+    retry = documents.get_retry(document.id, stage="plan")
+    assert retry is not None and retry.terminal is True
+    assert retry.last_reason == "family_undetected_exhausted"
+
+
+def test_a_new_planner_version_reopens_a_settled_family_undetected_row(tmp_path, registry) -> None:
+    """A settled no-family row is re-decided by --force at a new planner version."""
+    harness = Harness(tmp_path, registry)
+    document = _document(harness, "https://college.ac.in/files/opaque-versioned.pdf")
+    _seed_snapshot(harness, document, b"Lorem ipsum dolor sit amet.\n", "text/plain")
+    policy = RetryPolicy(max_attempts=5, backoff_s=0, max_backoff_s=0)
+    documents = PassDocuments()
+    documents.rows = harness.documents.rows
+    documents.snapshots = harness.snapshots
+
+    old = _pass(harness, registry, documents=documents, retry_policy=policy, version="1")
+    old.run(summary=_summary())
+    old.run(summary=_summary(), retry_abstained=True)
+    retry = documents.get_retry(document.id, stage="plan")
+    assert retry is not None and retry.terminal is True
+    assert (harness.documents.get(document.id).plan_reason or "").endswith("plan_v1")
+
+    # The planner changed: force re-decides the same bytes at the new version
+    # with a fresh bounded series (a terminal row never silently blocks it).
+    new = _pass(harness, registry, documents=documents, retry_policy=policy, version="2")
+    summary = _summary()
+    new.run(summary=summary, force=True)
+    stored = harness.documents.get(document.id)
+    assert (stored.plan_reason or "").startswith("family_undetected_text")
+    assert (stored.plan_reason or "").endswith("plan_v2")
+    retry = documents.get_retry(document.id, stage="plan")
+    assert retry is not None and retry.attempts == 1 and retry.terminal is False
+
+
+def test_administrative_shape_settles_the_ledger_on_the_first_read(tmp_path, registry) -> None:
+    """A document whose cover names an administrative shape is never retried."""
+    harness = Harness(tmp_path, registry)
+    document = _document(harness, "https://college.ac.in/files/Rules_Hostels_2026.pdf")
+    _seed_snapshot(
+        harness,
+        document,
+        b"HOSTEL RULES\n1. Residents must carry their identity card.\n",
+        "text/plain",
+    )
+    documents = PassDocuments()
+    documents.rows = harness.documents.rows
+    documents.snapshots = harness.snapshots
+    planner_pass = _pass(harness, registry, documents=documents)
+
+    planner_pass.run(summary=_summary())
+    stored = harness.documents.get(document.id)
+    assert (stored.plan_reason or "").startswith("not_programme_evidence")
+    retry = documents.get_retry(document.id, stage="plan")
+    assert retry is not None and retry.terminal is True
+
+    again = _summary()
+    planner_pass.run(summary=again, retry_abstained=True)
+    assert again.counts.get("plan.candidates", 0) == 0
+    assert again.counts["plan.skipped_terminal"] == 1
 
 
 def test_entity_ambiguity_is_bounded_and_not_reprocessed_after_the_bound(
