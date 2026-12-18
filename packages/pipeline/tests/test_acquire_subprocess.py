@@ -21,6 +21,8 @@ from test_orchestrate_batched import BatchedHarness, _registry
 from fmd.cli import _acquire_child_argv
 from fmd.orchestrate.acquire import AcquisitionStage
 from fmd.orchestrate.gpu_phases import SCRIPTED, ServerControlError
+from fmd.orchestrate.ledger import RunSummary, utcnow
+from fmd.orchestrate.orchestrator import _CHILD_SUMMARY_EMBED_CAP, Orchestrator
 
 CHILD_BASE_ARGV = [sys.executable, "-m", "fmd.cli", "acquire", "--no-phased"]
 
@@ -245,6 +247,154 @@ def test_zero_parsed_without_a_refusal_still_fails_the_phase(tmp_path: Path) -> 
     summary = _run(harness, runner)
 
     assert summary.failed is True
+    entry = next(f for f in summary.failures if f.get("reason") == "zero_parsed_selection")
+    assert entry["selected"] == 1
+    assert entry["parsed"] == 0
+
+
+def test_all_deferred_child_summary_is_a_deferral_not_a_failure(tmp_path: Path) -> None:
+    """A child that converted one document and deferred the rest is an outcome.
+
+    drained13ab cycle 26: the conversion child selected five documents,
+    converted one to T3 needs_review (105 pages, crossing the 100-page budget)
+    and deferred four. Its zero-parse selection then failed the child with an
+    EMPTY failures list, and the chain died on child_nonzero_exit.
+    """
+    harness = _cuda_harness(tmp_path)
+    runner = FakeChildRunner(
+        harness.events,
+        payload=_child_summary(
+            ok=True,
+            counts={"selected": 5, "parsed": 0, "needs_review": 1, "deferred": 4},
+        ),
+    )
+
+    summary = _run(harness, runner)
+
+    assert summary.failed is False
+    assert summary.failures == []
+    assert summary.counts["deferred"] == 4
+    assert summary.counts["needs_review"] == 1
+
+
+def test_parked_needs_review_child_summary_is_an_outcome(tmp_path: Path) -> None:
+    harness = _cuda_harness(tmp_path)
+    runner = FakeChildRunner(
+        harness.events,
+        payload=_child_summary(ok=True, counts={"selected": 1, "parsed": 0, "needs_review": 1}),
+    )
+
+    summary = _run(harness, runner)
+
+    assert summary.failed is False
+    assert summary.failures == []
+
+
+def test_child_nonzero_exit_adopts_the_childs_own_failures(tmp_path: Path) -> None:
+    harness = _cuda_harness(tmp_path)
+    child_failure = {
+        "stage": "acquire",
+        "reason": "zero_parsed_selection",
+        "selected": 2,
+        "parsed": 0,
+    }
+    runner = FakeChildRunner(
+        harness.events,
+        returncode=1,
+        payload=_child_summary(ok=False, failures=[child_failure]),
+    )
+
+    summary = _run(harness, runner)
+
+    assert summary.failed is True
+    reasons = [entry.get("reason") for entry in summary.failures]
+    assert reasons.count("child_nonzero_exit") == 1
+    assert reasons.count("child_summary_reports_failure") == 1
+    assert "zero_parsed_selection" in reasons  # the child's own cause is kept
+
+
+def test_failed_child_without_failure_entries_records_its_counts(tmp_path: Path) -> None:
+    harness = _cuda_harness(tmp_path)
+    runner = FakeChildRunner(
+        harness.events,
+        returncode=1,
+        payload=_child_summary(
+            ok=False,
+            failures=[],
+            counts={"selected": 5, "parsed": 0, "needs_review": 1, "deferred": 4},
+        ),
+    )
+
+    summary = _run(harness, runner)
+
+    named = [f for f in summary.failures if f.get("reason") == "child_summary_reports_failure"]
+    assert len(named) == 1
+    assert named[0]["returncode"] == 1
+    assert named[0]["child_counts"]["deferred"] == 4
+    assert named[0]["child_counts"]["needs_review"] == 1
+    assert named[0]["child_counts"]["selected"] == 5
+
+
+def test_parent_keeps_its_own_child_returncode_over_adopted_metadata(tmp_path: Path) -> None:
+    harness = _cuda_harness(tmp_path)
+    runner = FakeChildRunner(
+        harness.events,
+        returncode=0,
+        payload=_child_summary(ok=True, metadata={"child_returncode": 9}),
+    )
+
+    summary = _run(harness, runner)
+
+    assert summary.failed is False
+    # The code this parent observed, never a stale one adopted from the payload.
+    assert summary.metadata["child_returncode"] == 0
+
+
+# ------------------------------------------------- acquire verdict (named failures)
+
+
+def _verdict_summary(**counts: int) -> RunSummary:
+    summary = RunSummary(run_id="verdict", stage="acquire", started_at=utcnow())
+    summary.counts.update(counts)
+    return summary
+
+
+def test_settle_acquire_verdict_names_zero_parsed_selection() -> None:
+    summary = _verdict_summary(selected=2, parsed=0, abstained=2)
+
+    Orchestrator._settle_acquire_verdict(summary)
+
+    assert summary.failed is True
+    assert len(summary.failures) == 1
+    entry = summary.failures[0]
+    assert entry["reason"] == "zero_parsed_selection"
+    assert entry["selected"] == 2
+    assert entry["parsed"] == 0
+    assert entry["abstained"] == 2
+    assert entry["deferred"] == 0
+    assert entry["needs_review"] == 0
+
+
+def test_settle_acquire_verdict_deferred_and_parked_are_outcomes() -> None:
+    for counts in (
+        {"selected": 5, "parsed": 0, "deferred": 4, "needs_review": 1},
+        {"selected": 3, "parsed": 0, "deferred": 3},
+        {"selected": 2, "parsed": 0, "refused": 2},
+        {"selected": 1, "parsed": 1},
+    ):
+        summary = _verdict_summary(**counts)
+        Orchestrator._settle_acquire_verdict(summary)
+        assert summary.failed is False, counts
+        assert summary.failures == [], counts
+
+
+def test_settle_acquire_verdict_keeps_an_existing_named_failure() -> None:
+    summary = _verdict_summary(selected=1, parsed=0)
+    summary.fail("acquire", "docling_cuda_oom")
+
+    Orchestrator._settle_acquire_verdict(summary)
+
+    assert [entry["reason"] for entry in summary.failures] == ["docling_cuda_oom"]
 
 
 # ------------------------------------------------------------------- no-child paths
@@ -439,3 +589,88 @@ def test_no_raw_capture_without_run_dir(tmp_path: Path) -> None:
     assert kwargs.get("stdout") is subprocess.DEVNULL
     assert kwargs["env"]["FMD_ACQUIRE_CHILD"] == "1"
     assert kwargs["env"]["FMD_CUDA_WINDOW"] == "1"
+
+
+# --------------------------------------- failed child summary (never discarded)
+
+
+def test_failed_child_summary_is_kept_as_a_raw_artifact(tmp_path: Path) -> None:
+    harness = _cuda_harness(tmp_path)
+    run_dir = tmp_path / "run"
+    payload = _child_summary(ok=False, counts={"selected": 2, "parsed": 0})
+    runner = FakeChildRunner(harness.events, returncode=1, payload=payload)
+
+    summary = _run(harness, runner, run_dir=run_dir)
+
+    artifact = run_dir / "raw" / "child-summary.json"
+    assert summary.metadata["child_summary_artifact"] == str(artifact)
+    kept = json.loads(artifact.read_text(encoding="utf-8"))
+    assert kept["ok"] is False
+    assert kept["failures"] == payload["failures"]
+    assert kept["counts"] == payload["counts"]
+
+
+def test_failed_child_summary_is_embedded_without_a_run_dir(tmp_path: Path) -> None:
+    harness = _cuda_harness(tmp_path)
+    payload = _child_summary(ok=False)
+    runner = FakeChildRunner(harness.events, returncode=1, payload=payload)
+
+    summary = _run(harness, runner)
+
+    assert "child_summary_artifact" not in summary.metadata
+    embedded = summary.metadata["child_summary"]
+    assert embedded["ok"] is False
+    assert embedded["failures"] == payload["failures"]
+    assert embedded["counts"] == payload["counts"]
+    assert summary.metadata["child_summary_bytes"] > 0
+
+
+def test_embedded_child_summary_is_bounded_and_reports_what_it_dropped(
+    tmp_path: Path,
+) -> None:
+    harness = _cuda_harness(tmp_path)
+    payload = _child_summary(
+        ok=False,
+        outcomes=[{"snapshot_id": index, "review": "x" * 20000} for index in range(3)],
+    )
+    runner = FakeChildRunner(harness.events, returncode=1, payload=payload)
+
+    summary = _run(harness, runner)
+
+    embedded = summary.metadata["child_summary"]
+    size = len(json.dumps(embedded, sort_keys=True).encode("utf-8"))
+    assert size <= _CHILD_SUMMARY_EMBED_CAP + 1024
+    assert embedded["_truncated"]["outcomes_total"] == 3
+    assert embedded["_truncated"]["outcomes_kept"] == 0
+    assert embedded["_truncated"]["full_bytes"] > _CHILD_SUMMARY_EMBED_CAP
+    # The diagnostic core always survives.
+    assert embedded["failures"] == payload["failures"]
+    assert embedded["counts"] == payload["counts"]
+
+
+def test_nonzero_child_exit_keeps_the_summary_even_when_it_says_ok(tmp_path: Path) -> None:
+    harness = _cuda_harness(tmp_path)
+    runner = FakeChildRunner(harness.events, returncode=2, payload=_child_summary(ok=True))
+
+    summary = _run(harness, runner)
+
+    assert summary.failed is True
+    assert summary.metadata["child_returncode"] == 2
+    assert summary.metadata["child_summary"]["ok"] is True
+
+
+def test_unreadable_child_summary_is_kept_verbatim(tmp_path: Path) -> None:
+    class GarbageRunner(FakeChildRunner):
+        def __call__(self, argv: list[str], **kwargs: Any) -> Any:
+            self.calls.append((list(argv), kwargs))
+            self.events.append("child")
+            Path(argv[argv.index("--summary-json") + 1]).write_text("{not json", encoding="utf-8")
+            return SimpleNamespace(returncode=1, stdout="", stderr="")
+
+    harness = _cuda_harness(tmp_path)
+    run_dir = tmp_path / "run"
+
+    summary = _run(harness, GarbageRunner(harness.events), run_dir=run_dir)
+
+    assert any(f.get("reason") == "child_summary_unreadable" for f in summary.failures)
+    assert (run_dir / "raw" / "child-summary.json").read_text(encoding="utf-8") == "{not json"

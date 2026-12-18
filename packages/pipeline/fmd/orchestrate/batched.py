@@ -1274,6 +1274,24 @@ class BatchedRunner:
                         cycle=cycle_index,
                     )
                     break
+                if not stop.is_set() and int(cycle_summary.counts.get("selected", 0)) == 0:
+                    # Nothing was consumed: the child deferred its whole
+                    # selection on the page budget. A deferral is an outcome,
+                    # not a failure, but retrying the same queue would spin
+                    # forever - leave the documents queued for the next run.
+                    stalled = {
+                        "cycle": cycle_index,
+                        "queued": len(remaining),
+                        "deferred": int(cycle_summary.counts.get("deferred", 0)),
+                        "needs_review": int(cycle_summary.counts.get("needs_review", 0)),
+                        "reason": "no_documents_consumed",
+                    }
+                    summary.metadata["stalled_cycle"] = stalled
+                    self.line_sink(
+                        f"[batch] cycle={cycle_index} consumed no documents "
+                        f"(deferred={stalled['deferred']}); {len(remaining)} left queued"
+                    )
+                    break
             # A pending gap-fill re-extraction is real work even when the
             # document queue was empty. Drain it on every non-interrupted run,
             # not only when --keep-server left the text model up: the drain
@@ -2140,6 +2158,12 @@ def _merge(master: RunSummary, cycle: RunSummary) -> None:
     # records are per-phase evidence: accumulate them across cycles so the run
     # summary alone shows every server reconfiguration and document group.
     for key in ("corpus_unplanned", "slot_sizing"):
+        if key in cycle.metadata:
+            master.metadata[key] = cycle.metadata[key]
+    # A failed conversion child's kept summary (artifact path, or the bounded
+    # embed when the run has no directory) is incident evidence: the cycle that
+    # produced it is merged into the run summary, so it must survive the merge.
+    for key in ("child_summary", "child_summary_bytes", "child_summary_artifact"):
         if key in cycle.metadata:
             master.metadata[key] = cycle.metadata[key]
     for key in ("slot_restarts", "slot_phases"):

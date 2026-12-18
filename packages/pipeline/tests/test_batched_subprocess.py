@@ -132,6 +132,63 @@ def test_child_ok_false_fails_cycle_honestly(tmp_path: Path) -> None:
     assert summary.counts.get("extracted", 0) == 0
 
 
+def test_failed_child_summary_reaches_the_run_summary(tmp_path: Path) -> None:
+    """The failed child's kept summary survives the cycle -> run summary merge."""
+    harness = _harness(tmp_path)
+    harness.runner.child_runner = ControlledChildRunner(harness, returncode=2)
+
+    summary = harness.runner.run(limit=5)
+
+    assert summary.failed is True
+    assert summary.metadata["child_summary_bytes"] > 0
+    assert summary.metadata["child_summary"]["stage"] == "acquire"
+    assert "child_summary_artifact" not in summary.metadata
+
+
+def test_failed_child_summary_is_written_under_the_run_dir(tmp_path: Path) -> None:
+    harness = _harness(tmp_path)
+    harness.runner.run_dir = tmp_path / "run"
+    harness.runner.child_runner = ControlledChildRunner(harness, returncode=2)
+
+    summary = harness.runner.run(limit=5)
+
+    artifact = tmp_path / "run" / "raw" / "cycle-1-child-summary.json"
+    assert artifact.is_file()
+    assert summary.metadata["child_summary_artifact"] == str(artifact)
+    assert json.loads(artifact.read_text(encoding="utf-8"))["stage"] == "acquire"
+
+
+class DeferredChildRunner(HarnessChildRunner):
+    """A conversion child whose whole selection was deferred by its budget."""
+
+    def __call__(self, argv: list[str], **kwargs: Any) -> Any:
+        completed = super().__call__(argv, **kwargs)
+        path = Path(argv[argv.index("--summary-json") + 1])
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload["counts"] = {"selected": 5, "parsed": 0, "deferred": 4, "needs_review": 1}
+        payload["outcomes"] = []
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        return completed
+
+
+def test_all_deferred_child_is_an_outcome_and_does_not_spin(tmp_path: Path) -> None:
+    """A cycle that consumed nothing is a deferral, not a failure or a loop.
+
+    Once an all-deferred child summary is ok, retrying the same queue forever
+    would hang the run: the documents stay queued for the next run instead.
+    """
+    harness = _harness(tmp_path)
+    runner = DeferredChildRunner(harness)
+    harness.runner.child_runner = runner
+
+    summary = harness.runner.run(limit=5)
+
+    assert summary.failed is False
+    assert summary.metadata["stalled_cycle"]["deferred"] == 4
+    assert summary.metadata["stalled_cycle"]["reason"] == "no_documents_consumed"
+    assert len(runner.calls) == 1  # one cycle, never the same queue again
+
+
 def test_parent_never_imports_docling_or_converts_in_process(
     tmp_path: Path, monkeypatch: Any
 ) -> None:

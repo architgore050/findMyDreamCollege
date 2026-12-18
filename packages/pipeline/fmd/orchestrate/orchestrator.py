@@ -66,6 +66,28 @@ logger = logging.getLogger(__name__)
 #: only refs planned this run consume a hint, so the whole graph fits.
 _ENTITY_HINT_LIMIT = 5000
 
+#: Cap for embedding a failed conversion child's summary in the parent summary
+#: when there is no run directory to keep it as an artifact. The summary is the
+#: only record of the child's named failures and counters, but most of its bulk
+#: is per-document review blobs (measured on the drained13ab acquire summary:
+#: 440,544 bytes full, 1,054 bytes for the diagnostic core). Fields are added in
+#: a fixed priority order until this cap is reached, and the ``_truncated``
+#: record says exactly what was left out.
+_CHILD_SUMMARY_EMBED_CAP = 16 * 1024
+
+#: Priority of the fields kept from a failed child summary, most diagnostic
+#: first: the verdict and its named failures, then the counters, then context.
+_CHILD_SUMMARY_CORE_KEYS = (
+    "ok",
+    "stage",
+    "run_id",
+    "failures",
+    "counts",
+    "effective",
+    "zero_effective_work",
+    "metadata",
+)
+
 
 def acquire_child_base_argv(
     *, database_url: str | None = None, config_dir: str | None = None
@@ -1504,16 +1526,37 @@ class Orchestrator:
                     reason = "no_server_control"
                 summary.metadata["phase_reason"] = reason
         summary.metadata["zero_llm_calls"] = True
-        # A selection that produced nothing is a failed run - unless every
-        # unparsed document was *refused* by the document's own bounds (budget/
-        # oversize) or parked for human review (T3). A refusal is a recorded
-        # document outcome, not proof that the stage is broken; the real-work
-        # gate still judges parsed count.
-        refused = int(summary.counts.get("refused", 0)) + int(summary.counts.get("needs_review", 0))
-        summary.failed = summary.failed or (
-            summary.counts.get("selected", 0) > refused and summary.counts.get("parsed", 0) == 0
-        )
+        self._settle_acquire_verdict(summary)
         return self._record(summary, dry_run=dry_run) if record else summary.finish()
+
+    @staticmethod
+    def _settle_acquire_verdict(summary: RunSummary) -> None:
+        """Fail a selection that parsed nothing and lost documents, by name.
+
+        A refusal (document bounds), a T3 park (``needs_review``) and a
+        page-budget deferral are recorded document OUTCOMES: the document was
+        judged, not lost. Only documents with no recorded outcome at all make a
+        zero-parse selection a failure. The failure is named with its counts so
+        the reason can never be a bare ``ok: false`` with an empty failure list;
+        the real-work gate still judges the parsed count.
+        """
+        selected = int(summary.counts.get("selected", 0))
+        parsed = int(summary.counts.get("parsed", 0))
+        refused = int(summary.counts.get("refused", 0))
+        needs_review = int(summary.counts.get("needs_review", 0))
+        deferred = int(summary.counts.get("deferred", 0))
+        if summary.failed or parsed > 0 or selected <= refused + needs_review + deferred:
+            return
+        summary.fail(
+            "acquire",
+            "zero_parsed_selection",
+            selected=selected,
+            parsed=parsed,
+            refused=refused,
+            needs_review=needs_review,
+            deferred=deferred,
+            abstained=int(summary.counts.get("abstained", 0)),
+        )
 
     # ------------------------------------------------- phased CUDA child runner
 
@@ -1530,15 +1573,19 @@ class Orchestrator:
             if value:
                 setattr(summary, key, value)
         # Keep failures the parent already recorded (e.g. a nonzero child exit)
-        # and append the child's own ones — never silently drop either.
+        # and append the child's own ones — never silently drop either. The
+        # failed flag follows the adopted failures (they are already named), so
+        # a summary can never carry failures while claiming ok.
         child_failures = payload.get("failures")
         if child_failures:
             summary.failures.extend(child_failures)
+            summary.failed = True
         metadata = payload.get("metadata")
         if isinstance(metadata, dict):
             summary.metadata.update(metadata)
-        if payload.get("ok") is False:
-            summary.failed = True
+        # A child that reported ok:false WITHOUT a failure entry is not marked
+        # by a bare flag here: the caller names it (child_summary_reports_failure)
+        # with the child's counters, so the verdict is never unexplained.
 
     @staticmethod
     def _child_scope_args(*, pages: int | None, snapshot_ids: str | None) -> list[str] | None:
@@ -1556,6 +1603,85 @@ class Orchestrator:
         if snapshot_ids:
             args.extend(["--snapshot-ids", str(snapshot_ids)])
         return args or None
+
+    @staticmethod
+    def _json_size(value: Any) -> int:
+        """UTF-8 size of ``value`` as JSON (the unit the embed cap is in)."""
+        import json
+
+        return len(json.dumps(value, sort_keys=True, default=str).encode("utf-8"))
+
+    @staticmethod
+    def _bounded_child_summary(
+        payload: dict[str, Any], cap: int = _CHILD_SUMMARY_EMBED_CAP
+    ) -> dict[str, Any]:
+        """A failed child summary reduced to fit ``cap`` bytes of JSON.
+
+        Fields are taken in :data:`_CHILD_SUMMARY_CORE_KEYS` order while they
+        fit, then per-document outcomes one by one. Nothing is dropped
+        silently: ``_truncated`` names the omitted fields, how many outcomes
+        were kept and the size of the full payload.
+        """
+        bounded: dict[str, Any] = {}
+        omitted: list[str] = []
+        for key in _CHILD_SUMMARY_CORE_KEYS:
+            if key not in payload:
+                continue
+            candidate = {**bounded, key: payload[key]}
+            if Orchestrator._json_size(candidate) > cap:
+                omitted.append(key)
+                continue
+            bounded = candidate
+        outcomes = payload.get("outcomes")
+        outcomes = outcomes if isinstance(outcomes, list) else []
+        kept: list[Any] = []
+        for outcome in outcomes:
+            candidate = {**bounded, "outcomes": [*kept, outcome]}
+            if Orchestrator._json_size(candidate) > cap:
+                break
+            kept.append(outcome)
+        if kept:
+            bounded["outcomes"] = kept
+        if omitted or len(kept) < len(outcomes):
+            bounded["_truncated"] = {
+                "omitted": omitted,
+                "outcomes_kept": len(kept),
+                "outcomes_total": len(outcomes),
+                "full_bytes": Orchestrator._json_size(payload),
+                "cap_bytes": cap,
+            }
+        return bounded
+
+    @staticmethod
+    def _keep_child_summary(
+        summary: RunSummary,
+        text: str,
+        payload: dict[str, Any] | None,
+        *,
+        raw_dir: Any = None,
+        raw_prefix: str = "",
+    ) -> None:
+        """Keep a failed child's own summary instead of discarding it.
+
+        The child writes it inside a TemporaryDirectory; once the parent
+        returns, its named failures and counters exist nowhere else. With a run
+        directory it becomes a raw artifact next to the child's captured logs;
+        without one, a bounded copy is embedded in the parent summary metadata
+        (the run summary is the only durable record there). ``payload`` is
+        ``None`` when the text is not a JSON object: the exact bytes are still
+        kept, because an unreadable summary is itself the incident.
+        """
+        if raw_dir is not None:
+            artifact = raw_dir / f"{raw_prefix}child-summary.json"
+            artifact.write_text(text, encoding="utf-8")
+            summary.metadata["child_summary_artifact"] = str(artifact)
+            return
+        encoded = text.encode("utf-8")
+        summary.metadata["child_summary_bytes"] = len(encoded)
+        if payload is not None:
+            summary.metadata["child_summary"] = Orchestrator._bounded_child_summary(payload)
+        else:
+            summary.metadata["child_summary_unreadable_head"] = text[:_CHILD_SUMMARY_EMBED_CAP]
 
     @staticmethod
     def _acquire_via_child(
@@ -1580,8 +1706,11 @@ class Orchestrator:
         one JSON line. When ``run_dir`` is given, the child's stdout/stderr are
         also captured verbatim under ``<run_dir>/raw/`` (the logs manager's raw
         child-log store) and the child is marked ``FMD_ACQUIRE_CHILD=1`` so it
-        never tries to capture a run directory of its own. Returns the child's
-        summary dict, or ``None`` on failure.
+        never tries to capture a run directory of its own. A failed child's
+        summary is kept too (``<prefix>child-summary.json``, or bounded in the
+        parent metadata without a run directory): it is the only record of the
+        child's own named failures. Returns the child's summary dict, or
+        ``None`` on failure.
         """
         import json
         import subprocess
@@ -1645,30 +1774,66 @@ class Orchestrator:
                     line_sink(line)
 
             returncode = getattr(completed, "returncode", None)
-            summary.metadata["child_returncode"] = returncode
             if returncode != 0:
                 # The child's stderr (traceback included) already streamed to
                 # the parent's log; record the honest exit code in the summary.
                 summary.fail("acquire", "child_nonzero_exit", returncode=returncode)
             if not summary_path.is_file():
+                summary.metadata["child_returncode"] = returncode
                 summary.fail("acquire", "child_summary_missing", returncode=returncode)
                 return None
+            summary_text = summary_path.read_text(encoding="utf-8", errors="replace")
             try:
-                payload = json.loads(summary_path.read_text(encoding="utf-8"))
+                payload = json.loads(summary_text)
             except Exception as exc:
+                summary.metadata["child_returncode"] = returncode
                 summary.fail(
                     "acquire",
                     "child_summary_unreadable",
                     detail=f"{type(exc).__name__}: {exc}",
                 )
+                Orchestrator._keep_child_summary(
+                    summary, summary_text, None, raw_dir=raw_dir, raw_prefix=raw_prefix
+                )
                 return None
             if not isinstance(payload, dict):
+                summary.metadata["child_returncode"] = returncode
                 summary.fail("acquire", "child_summary_invalid", detail="not a JSON object")
+                Orchestrator._keep_child_summary(
+                    summary, summary_text, None, raw_dir=raw_dir, raw_prefix=raw_prefix
+                )
                 return None
             Orchestrator._adopt_child_summary(summary, payload)
-            # A zero exit with a failed child summary is still a failed run.
-            if payload.get("ok") is False:
-                summary.fail("acquire", "child_summary_reports_failure", returncode=returncode)
+            # The parent's own boundary record wins over anything the child
+            # adopted: the exit code observed here is the one this verdict is
+            # about (a stale child_returncode from the payload would otherwise
+            # leave ok:true next to a nonzero code).
+            summary.metadata["child_returncode"] = returncode
+            # A zero exit with a failed child summary is still a failed run;
+            # failures without ok:false are inconsistent and treated the same.
+            child_reasons = [
+                str(entry.get("reason"))
+                for entry in payload.get("failures") or []
+                if isinstance(entry, dict) and entry.get("reason")
+            ]
+            if payload.get("ok") is False or child_reasons:
+                summary.fail(
+                    "acquire",
+                    "child_summary_reports_failure",
+                    returncode=returncode,
+                    child_reasons=child_reasons or None,
+                    # A child that failed without naming a reason is only
+                    # diagnosable from its counters: keep them on the entry.
+                    child_counts=(None if child_reasons else dict(payload.get("counts") or {})),
+                )
+            if returncode != 0 or payload.get("ok") is False or child_reasons:
+                # Never discard a negative incident's payload: the child wrote
+                # its summary inside a TemporaryDirectory that is about to be
+                # deleted, so keep it as a raw artifact (or, with no run
+                # directory, embedded and bounded in the parent summary).
+                Orchestrator._keep_child_summary(
+                    summary, summary_text, payload, raw_dir=raw_dir, raw_prefix=raw_prefix
+                )
             return payload
 
     # --------------------------------------------------------------------- score
