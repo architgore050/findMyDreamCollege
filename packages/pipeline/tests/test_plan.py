@@ -318,6 +318,26 @@ def test_fee_veto_cancels_every_text_derived_channel() -> None:
     assert fee.signals["title"] == 0
 
 
+def test_fee_refund_policy_is_not_a_fee_structure() -> None:
+    """A refund policy discusses fees but never prints a fee structure."""
+    url = "https://example.ac.in/uploads/Fee-Refund-Policy-2026.pdf"
+    text = (
+        "FEE REFUND POLICY\n"
+        "Refund of fees is governed by the following rules. A student who "
+        "withdraws may claim a refund of fees within the semester.\n"
+    )
+
+    family, _, _, _ = detect_family(url=url, text_sample=text)
+
+    fee = next(
+        item for item in score_families(url=url, text_sample=text) if item.family == "fee_structure"
+    )
+    assert family is None
+    assert fee.score == 0.0
+    assert fee.signals["url_vetoed"] >= 1
+    assert fee.signals["text_vetoed"] >= 1
+
+
 def test_ambiguous_text_above_the_floor_returns_ambiguous_family() -> None:
     # Two families tie above the floor with no cover identity: never a guess.
     text = "tuition fee per annum as approved\nsanctioned intake number of seats as notified"

@@ -3116,6 +3116,7 @@ def _money_derived(
     default_currency: str | None,
     default_currency_from: str | None,
     cell_currency: str | None = None,
+    row_text: str | None = None,
 ) -> DerivedValue:
     """Parse a money span: currency, one unambiguous amount, magnitude, period."""
     currency_match = _CURRENCY_CODE.search(clean)
@@ -3125,6 +3126,12 @@ def _money_derived(
         # The row's value cell prints the currency while the quote (a sub-span
         # or a bare number) does not: the cell is the printed declaration.
         currency, currency_from = cell_currency, "value_cell"
+    elif row_text is not None and len(_currencies_in(row_text)) == 1:
+        # The resolved row prints exactly one currency while the parsed value
+        # cell does not: the row is still the printed declaration ("rupees
+        # thirty thousand per annum ..."). Two currencies in one row are
+        # ambiguous and never borrowed.
+        currency, currency_from = _currencies_in(row_text)[0], "row"
     else:
         currency, currency_from = _borrow_currency(
             column_header=column_header,
@@ -3269,6 +3276,7 @@ def _derive(
     column_header: str | None = None,
     caption: _MoneyCaption | None = None,
     cell_currency: str | None = None,
+    row_text: str | None = None,
 ) -> DerivedValue:
     """Derive ``value``/``unit`` from the resolved span with a typed parser."""
     kind = spec.unit_kind
@@ -3283,6 +3291,7 @@ def _derive(
             default_currency=default_currency,
             default_currency_from=default_currency_from,
             cell_currency=cell_currency,
+            row_text=row_text,
         )
     if kind in {"count", "hours", "months", "years"}:
         digit = _NUMBER.search(clean)
@@ -3481,10 +3490,11 @@ def _caption_money_for(
 
 
 #: Kinds whose value is occurrence-independent when every occurrence parses
-#: alike: the span *is* the value. Numbers never qualify - the same digits mean
-#: different things in different rows/columns - so a numeric field keeps
-#: rejecting even when its occurrences coincide.
-_VALUE_NEUTRAL_KINDS = frozenset({"text"})
+#: alike: the span *is* the value. A currency is one code per document and a
+#: text context is one phrase, so both qualify. Numbers never do - the same
+#: digits mean different things in different rows/columns - so a numeric field
+#: keeps rejecting even when its occurrences coincide.
+_VALUE_NEUTRAL_KINDS = frozenset({"text", "currency"})
 
 
 def _value_neutral_resolution(
@@ -3934,6 +3944,10 @@ def validate_document(
                 if entry.resolution.row is not None and entry.spec.unit_kind == "money"
                 else None
             ),
+            # The resolved row quote is printed evidence too: a table row that
+            # says "rupees" once before a bare value cell still declares its
+            # currency (borrowed only when the row names exactly one).
+            row_text=entry.resolution.match.quote,
         )
         if entry.derived.reason is not None:
             entry.rejection = Rejection(

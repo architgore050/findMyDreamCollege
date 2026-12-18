@@ -1123,7 +1123,7 @@ sources:
           hint:
             - '(?i)(fee[-_ ]?structure|fee[-_ ]?schedule|tuition[-_ ]?fee|hostel[-_ ]?fee|mess[-_ ]?fee)'
           negative:
-            - '(?i)(fee for recognition|recognition of institution|research cent(re|er)|affiliation fee|inspection fee|re-?valuation fee)'
+            - '(?i)(fee for recognition|recognition of institution|research cent(re|er)|affiliation fee|inspection fee|re-?valuation fee|fee[-_ ]?refund|refund[-_ ]?of[-_ ]?fees?|refund[-_ ]?policy)'
         prospectus:
           filename:
             - '(?i)(prospectus|admission[-_ ]?brochure)'

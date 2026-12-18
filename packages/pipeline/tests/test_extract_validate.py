@@ -493,6 +493,79 @@ def test_fee_money_claims_carry_period_and_currency() -> None:
     assert values["fee.total_first_year"].unit == "INR"
 
 
+def test_money_currency_is_borrowed_from_the_resolved_row_quote() -> None:
+    """A bare value cell inherits the currency its own row prints once."""
+    from fmd.extract.schemas.base import FieldSpec
+    from fmd.extract.validate import _derive
+
+    spec = FieldSpec(
+        "fee.tuition",
+        unit_required=True,
+        unit_kind="money",
+        period_required=True,
+        period_source="fee_period",
+    )
+
+    derived = _derive(
+        spec,
+        "thirty thousand per annum",
+        row_text="rupees thirty thousand per annum for government college(s)",
+    )
+
+    assert (derived.value, derived.unit, derived.period) == (30000, "INR", "per_year")
+    assert derived.currency_from == "row"
+
+
+def test_two_currencies_in_one_row_are_never_borrowed() -> None:
+    from fmd.extract.schemas.base import FieldSpec
+    from fmd.extract.validate import _derive
+
+    spec = FieldSpec("fee.tuition", unit_required=True, unit_kind="money")
+
+    derived = _derive(
+        spec,
+        "thirty thousand per annum",
+        row_text="rupees thirty thousand or USD forty thousand per annum",
+    )
+
+    assert derived.reason == "unparseable_unit"
+
+
+def test_repeated_document_currency_resolves_as_value_neutral() -> None:
+    """One currency printed twice on a page is one value, not an ambiguity."""
+    text = "Fee structure\nTuition: rupees 85000 per year\nHostel: rupees 30000 per year\n"
+    pages = [PageSpan(page=1, char_start=0, char_end=len(text))]
+    document = FeeStructure(
+        currency=field("rupees"),
+        tuition_amount=field("rupees 85000 per year"),
+    )
+
+    result = validate_document(
+        document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED, pages=pages
+    )
+
+    currency = next(claim for claim in result.claims if claim.predicate == "fee.currency")
+    assert currency.value == "INR"
+    assert currency.qualifier["disambiguation"] == "value_neutral"
+
+
+def test_repeated_document_academic_year_resolves_as_value_neutral() -> None:
+    text = "Fee structure 2026-27\nTuition: 85000 per year for 2026-27\n"
+    pages = [PageSpan(page=1, char_start=0, char_end=len(text))]
+    document = FeeStructure(
+        academic_year=field("2026-27"),
+        tuition_amount=field("85000 per year"),
+    )
+
+    result = validate_document(
+        document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED, pages=pages
+    )
+
+    year = next(claim for claim in result.claims if claim.predicate == "fee.academic_year")
+    assert year.value == "2026-27"
+    assert year.qualifier["disambiguation"] == "value_neutral"
+
+
 # ------------------------------------------------------------------ wave-2 money guards
 
 

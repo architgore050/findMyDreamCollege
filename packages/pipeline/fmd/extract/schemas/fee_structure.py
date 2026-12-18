@@ -16,8 +16,16 @@ _FEE_PERIOD_PATTERN = r"\b(year|semester|month)\b"
 class FeeStructure(FamilyDocument):
     FAMILY = "fee_structure"
     SPECS = {
-        "academic_year": FieldSpec("fee.academic_year", context=True),
-        "currency": FieldSpec("fee.currency", unit_kind="currency", context=True),
+        # Document-level context: the same printed year/currency repeated in
+        # the text is one value, so an ambiguous occurrence resolves by the
+        # scope ladder (recorded as value_neutral) instead of being rejected.
+        # A document that prints two DIFFERENT years still stays ambiguous.
+        "academic_year": FieldSpec(
+            "fee.academic_year", unit_kind="text", context=True, value_neutral=True
+        ),
+        "currency": FieldSpec(
+            "fee.currency", unit_kind="currency", context=True, value_neutral=True
+        ),
         "fee_period": FieldSpec(
             "fee.period",
             unit_kind="text",

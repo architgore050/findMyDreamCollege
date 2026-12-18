@@ -177,6 +177,8 @@ DEFAULT_FAMILY_HINT_NEGATIVES: dict[str, tuple[str, ...]] = {
         r"research[-_ ]?cent(re|er)",
         r"affiliation[-_ ]?fee",
         r"inspection[-_ ]?fee",
+        # A refund policy returns fees; it never prints a fee structure.
+        r"refund",
     )
 }
 
