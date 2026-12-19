@@ -25,14 +25,17 @@ from test_w10_support import (
     stub_payload,
 )
 
+from fmd.acquire.guards import GuardTrip
 from fmd.acquire.parse_cache import (
     MISS_CORRUPT,
     MISS_NO_ENTRY,
     MISS_OBJECT_MISSING,
     MISS_SCHEMA_MISMATCH,
     PARSE_SCHEMA_VERSION,
+    CacheHit,
     ParseCache,
     acquire_document,
+    cacheable,
     parse_key,
     parse_policy_digest,
     reconstruct_parse,
@@ -410,3 +413,48 @@ def test_reconstruct_without_cache_roundtrip_is_stable(tmp_path) -> None:
     assert reconstructed.canonical.sections == doc.canonical.sections
     assert reconstructed.table_confidence == doc.table_confidence
     assert reconstructed.bbox_granularity == doc.bbox_granularity
+
+
+def _truncated_trip(page_no: int = 2) -> GuardTrip:
+    return GuardTrip(
+        guard="page_truncated",
+        measured=3,
+        threshold=80,
+        granularity="page",
+        reason="page carries almost no kept text",
+        page_no=page_no,
+    )
+
+
+def test_quarantined_pages_do_not_make_the_parse_uncacheable(tmp_path) -> None:
+    """Some pages dropped is not an unusable document: store it, keep the record."""
+    policy = _policy()
+    trip = _truncated_trip()
+    doc = replace(
+        report_doc(),
+        anomalous_pages=(2,),
+        anomaly_reasons=(trip.reason,),
+        guard_trips=(trip,),
+    )
+    assert cacheable(doc) is True
+
+    cache, store, repo = _cache(tmp_path)
+    stored = cache.store_parse("ab" * 32, doc, policy)
+
+    assert isinstance(stored, CacheHit)
+    assert repo.count() == 1
+    replayed = reconstruct_parse(store.get(stored.object_sha256), policy)
+    assert replayed.anomalous_pages == (2,)
+    assert replayed.guard_trips == (trip,)
+    assert replayed.anomaly_reasons == (trip.reason,)
+    assert replayed.ocr_anomaly is False
+    assert replayed.needs_review is False
+
+
+def test_unusable_document_is_not_cacheable() -> None:
+    """An all-pages-bad park is a refusal: there is no complete parse to replay."""
+    parked = replace(report_doc(), tier="T3", ocr_anomaly=True, needs_review=True)
+    assert cacheable(parked) is False
+
+    anomalous = replace(report_doc(), ocr_anomaly=True)
+    assert cacheable(anomalous) is False

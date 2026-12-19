@@ -78,6 +78,87 @@ def test_peak_rss_is_recorded_overall_and_per_stage():
     assert stats["rss_peak_mib_by_stage"] == {"acquire": 720.0}
 
 
+def test_page_quarantine_counts_and_shares_are_quality_stats(tmp_path: Path):
+    """Quarantined pages are counted with their share, never mistaken for none."""
+    run_dir = tmp_path / "run"
+    raw = run_dir / "raw" / "cycle-1"
+    raw.mkdir(parents=True)
+    outcomes = [
+        {
+            "snapshot_id": 2765,
+            "document_id": 5943,
+            "url": "https://college.ac.in/x.pdf",
+            "outcome": "converted",
+            "tier": "T2",
+            "stored": True,
+            "quarantine": {
+                "pages": [3, 11],
+                "count": 2,
+                "total_pages": 4,
+                "share": 0.5,
+                "by_guard": {"page_truncated": 2},
+            },
+        },
+        {
+            # Older summary: no structured record, only the T3 review payload.
+            "snapshot_id": 7,
+            "document_id": 8,
+            "outcome": "needs_review",
+            "tier": "T3",
+            "review": {
+                "anomalous_pages": [5],
+                "page_count": 10,
+                "guard_trips_by_name": {"page_truncated": 1},
+            },
+        },
+    ]
+    summary = {
+        "run_id": "cycle-1",
+        "stage": "acquire",
+        "counts": {"converted": 2},
+        "outcomes": outcomes,
+        "failures": [],
+    }
+    (raw / "01-acquire.stdout.log").write_text(json.dumps(summary) + "\n", encoding="utf-8")
+    (run_dir / "events.ndjson").write_text(
+        json.dumps(
+            {
+                "event": "run.start",
+                "run_id": "cycle-1",
+                "chain": ["acquire"],
+                "ts": "2026-12-19T00:00:00Z",
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "event": "run.end",
+                "run_id": "cycle-1",
+                "status": "ok",
+                "exit_code": 0,
+                "duration_s": 1.0,
+                "ts": "2026-12-19T00:00:01Z",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    stats = compute_run_stats(run_dir)
+
+    quarantine = stats["page_quarantine"]
+    assert quarantine["documents"] == 2
+    assert quarantine["pages"] == 3
+    assert quarantine["by_guard"] == {"page_truncated": 3}
+    assert quarantine["share"] == {"mean": 0.3, "max": 0.5}
+    assert stats["findings"]["page_quarantine"] is True
+    assert [record["document_id"] for record in quarantine["records"]] == [5943, 8]
+
+    report = analyse_run(run_dir)
+    text = render_insights(report)
+    assert "page_quarantine documents=2 pages=3" in text
+
+
 def test_crawl_phase1_insights_are_stored():
     stats = compute_run_stats(FIXTURE_QUALITY)
     kinds = {insight["kind"] for insight in stats["crawl_insights"]}

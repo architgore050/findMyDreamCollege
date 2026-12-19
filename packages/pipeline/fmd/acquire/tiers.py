@@ -1435,9 +1435,9 @@ def apply_anomaly_guard(doc: ExtractedDoc, policy: AcquirePolicy) -> ExtractedDo
 
     A ``page_truncated`` trip is page-scoped: the affected pages are
     quarantined (their blocks are dropped, the rest of the document is kept and
-    recorded) unless they are too large a share of the document, in which case
-    the whole document goes to T3. Block-level decoder loops still refuse the
-    document outright.
+    recorded) however large a share of the document they are. Only a document
+    with no readable page left goes to T3. Block-level decoder loops still
+    refuse the document outright.
     """
     if doc.ocr_anomaly:
         return doc
@@ -1515,26 +1515,32 @@ def _int_or_none(value: Any) -> int | None:
 def _quarantine_truncated_pages(
     doc: ExtractedDoc, report: AnomalyReport, policy: AcquirePolicy
 ) -> ExtractedDoc | None:
-    """Drop the tripped pages' blocks and keep the document, or ``None`` for T3.
+    """Drop the tripped pages' blocks and keep the document, or ``None``.
 
-    ``None`` means the page-scoped repair is not viable: too large a share of
-    the document tripped (a systemic decode failure) or nothing readable is
-    left. The caller then parks the whole document in T3 with the full record.
+    A page-level truncation is a decode limit on that page, not a verdict on
+    the document: the remaining pages stay extractable and the share is only
+    recorded, never a cutoff (a document truncated on most pages still carries
+    evidence on the rest). ``None`` means the document is genuinely unusable -
+    not one page's worth of readable text survived - and the caller parks it in
+    T3 with the full record.
     """
     flagged = sorted({trip.page_no for trip in report.page_trips if trip.page_no is not None})
-    total_pages = len(doc.pages or doc.page_map) or 1
-    share = len(flagged) / total_pages
-    max_share = float(policy.anomaly.ocr_truncated_page_max_share)
-    if not flagged or share > max_share:
+    known_pages = {page.page_no for page in (doc.pages or doc.page_map)} | set(flagged)
+    total_pages = len(known_pages) or 1
+    if not flagged:
         return None
+    share = len(flagged) / total_pages
     quarantined = set(flagged)
     kept = tuple(block for block in doc.blocks if block.page_no not in quarantined)
     canonical = build_canonical(kept, doc.pages, outline_policy=_outline_policy(policy))
-    if not canonical.text.strip():
+    # No page's worth of readable text survived: the document is unusable, not
+    # merely missing some pages, so it goes to the human queue.
+    if len(canonical.text.strip()) < int(policy.anomaly.ocr_truncated_page_min_chars):
         return None
     note = (
-        f"page_truncated: quarantined pages {flagged} "
-        f"({share:.1%} of {total_pages} pages <= {max_share:.0%}); document continues"
+        f"page_truncated: quarantined {len(flagged)} of {total_pages} pages "
+        f"({share:.1%}) with their measured limits; document continues with "
+        f"{total_pages - len(flagged)} pages"
     )
     return replace(
         doc,

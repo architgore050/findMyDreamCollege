@@ -394,24 +394,82 @@ def test_page_truncated_is_page_scoped_and_the_document_continues() -> None:
     assert guarded.guard_trips_by_name() == {"page_truncated": 1}
     assert all(block.page_no != 5 for block in guarded.blocks)
     assert len(guarded.blocks) == 9
-    assert "quarantined pages [5]" in guarded.notes[-1]
+    assert "quarantined 1 of 10 pages (10.0%)" in guarded.notes[-1]
     assert guarded.to_structure()["anomalous_pages"] == [5]
 
 
-def test_page_truncated_over_the_share_limit_routes_to_t3() -> None:
+def test_38_of_134_truncated_pages_keeps_the_96_good_pages() -> None:
+    """The measured case: 38/134 pages hit a decode limit, the document is kept."""
+    total = 134
+    flagged = [page for page in range(2, total) if page % 3 == 0][:38]
+    blocks = [
+        TextBlock(
+            page_no=page,
+            text="Fee" if page in flagged else _varied_text(400),
+            bbox=(10, 10, 500, 20),
+        )
+        for page in range(1, total + 1)
+    ]
+    meta = {"pages": [_page_meta(page, raw=6, kept=1, dropped=5) for page in flagged]}
+
+    guarded = apply_anomaly_guard(
+        _doc(blocks, page_numbers=list(range(1, total + 1)), engine_meta=meta), _policy()
+    )
+
+    assert guarded.tier == OCR_TIER
+    assert guarded.ocr_anomaly is False
+    assert guarded.needs_review is False
+    assert len(guarded.anomalous_pages) == 38
+    assert guarded.anomalous_pages == tuple(flagged)
+    assert guarded.guard_trips_by_name() == {"page_truncated": 38}
+    kept_pages = {block.page_no for block in guarded.blocks}
+    assert len(kept_pages) == 96
+    assert kept_pages.isdisjoint(flagged)
+    # The share is recorded, not used as a cutoff: 38/134 = 28.4%.
+    assert "quarantined 38 of 134 pages (28.4%)" in guarded.notes[-1]
+    assert guarded.to_structure()["anomalous_pages"] == flagged
+
+
+def test_truncation_on_most_pages_still_keeps_the_document() -> None:
+    """A large share is a real document limit, not a reason to throw it away."""
     blocks = [
         TextBlock(page_no=1, text=_varied_text(400), bbox=(10, 10, 500, 20)),
         TextBlock(page_no=2, text="Fee", bbox=(10, 10, 500, 20)),
-        TextBlock(page_no=3, text=_varied_text(400), bbox=(10, 10, 500, 20)),
+        TextBlock(page_no=3, text="Fee", bbox=(10, 10, 500, 20)),
     ]
-    meta = {"pages": [_page_meta(2, raw=6, kept=1, dropped=5)]}
+    meta = {
+        "pages": [
+            _page_meta(2, raw=6, kept=1, dropped=5),
+            _page_meta(3, raw=6, kept=1, dropped=5),
+        ]
+    }
+
+    guarded = apply_anomaly_guard(_doc(blocks, engine_meta=meta), _policy())
+
+    assert guarded.tier == OCR_TIER
+    assert guarded.ocr_anomaly is False
+    assert guarded.needs_review is False
+    assert guarded.anomalous_pages == (2, 3)
+    assert [block.page_no for block in guarded.blocks] == [1]
+    assert "quarantined 2 of 3 pages (66.7%)" in guarded.notes[-1]
+
+
+def test_all_pages_truncated_parks_the_document() -> None:
+    """Nothing readable survives the quarantine: the document goes to T3."""
+    blocks = [TextBlock(page_no=page, text="Fee", bbox=(10, 10, 500, 20)) for page in (1, 2, 3)]
+    meta = {
+        "pages": [
+            _page_meta(2, raw=6, kept=1, dropped=5),
+            _page_meta(3, raw=6, kept=1, dropped=5),
+        ]
+    }
 
     guarded = apply_anomaly_guard(_doc(blocks, engine_meta=meta), _policy())
 
     assert guarded.tier == "T3"
     assert guarded.ocr_anomaly is True
     assert guarded.needs_review is True
-    assert guarded.guard_trips_by_name() == {"page_truncated": 1}
+    assert guarded.guard_trips_by_name() == {"page_truncated": 2}
 
 
 def test_block_loop_still_refuses_even_when_a_page_is_truncated() -> None:

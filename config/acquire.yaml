@@ -188,10 +188,11 @@ anomaly:
   # preceded by substantial text) is evidence the decode stopped early.
   ocr_truncated_tail_min_pages: 3
   # OCR only: a page_truncated trip quarantines only the affected page(s) and
-  # the document continues. Above this share of tripped pages the failure is
-  # systemic (a broken decode, not a sparse figure page) and the document goes
-  # to T3.
-  ocr_truncated_page_max_share: 0.25
+  # the document continues with the good pages, whatever the share - a
+  # document truncated on most pages still carries evidence on the rest. The
+  # count and share are recorded per document in the run summary and quality
+  # stats. Only a document whose every page tripped (or that has no readable
+  # text left) is parked in T3.
 
 backends:
   T0:

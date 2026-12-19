@@ -713,6 +713,60 @@ def test_not_cached_reason_tier_uncached_without_a_t0_cache(tmp_path) -> None:
     assert summary.metadata["converter_devices"] == {"cpu": 1}
 
 
+def test_quarantined_pages_are_recorded_and_the_parse_is_cached(tmp_path) -> None:
+    """A document with some pages quarantined is usable: store it, count it."""
+    from fmd.acquire.guards import GuardTrip
+
+    registry = _registry()
+    harness = _harness(tmp_path, registry, RaisingRouter())
+    harness.add_pdf_document("https://college.ac.in/report.pdf")
+    trip = GuardTrip(
+        guard="page_truncated",
+        measured=3,
+        threshold=80,
+        granularity="page",
+        reason="page carries almost no kept text",
+        page_no=2,
+    )
+
+    def quarantined_doc():
+        return replace(
+            report_doc(),
+            anomalous_pages=(2,),
+            anomaly_reasons=(trip.reason,),
+            guard_trips=(trip,),
+        )
+
+    stage = _stage(harness, registry, t1=CountingT1(doc_factory=quarantined_doc))
+
+    summary = _summary()
+    stage.run(summary=summary, limit=5)
+
+    # The parse is stored (the good pages are evidence), never skipped as a T3.
+    assert summary.counts["cache_stores"] == 1
+    assert summary.counts.get("cache_store_skipped", 0) == 0
+    assert summary.counts["documents_with_quarantined_pages"] == 1
+    assert summary.counts["pages_quarantined"] == 1
+    assert summary.counts["quarantined_guard:page_truncated"] == 1
+    outcome = summary.outcomes[-1]
+    assert outcome["stored"] is True
+    assert outcome["quarantine"] == {
+        "pages": [2],
+        "count": 1,
+        "total_pages": 3,
+        "share": 0.3333,
+        "by_guard": {"page_truncated": 1},
+    }
+    assert harness.parse_repo.count() == 1
+
+    # The next run replays the cached parse: the quarantine record survives.
+    replay = _summary()
+    stage.run(summary=replay, limit=5)
+    assert replay.counts["cache_hits"] == 1
+    assert replay.counts["pages_quarantined"] == 1
+    assert replay.outcomes[-1]["quarantine"]["pages"] == [2]
+
+
 def test_prefetch_failure_is_recorded(caplog) -> None:
     """A broken prefetch falls back to a live read, and says why."""
     import logging

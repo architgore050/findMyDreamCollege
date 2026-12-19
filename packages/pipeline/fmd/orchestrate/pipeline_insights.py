@@ -629,6 +629,14 @@ def _render_quality(quality: dict[str, Any], h2: str) -> list[str]:
         f"rss_peak_mib={quality.get('rss_peak_mib')} "
         f"rss_by_stage={quality.get('rss_peak_mib_by_stage')}",
     ]
+    quarantine = quality.get("page_quarantine") or {}
+    if quarantine.get("documents"):
+        share = quarantine.get("share") or {}
+        lines.append(
+            f"  page_quarantine documents={quarantine.get('documents')} "
+            f"pages={quarantine.get('pages')} by_guard={quarantine.get('by_guard')} "
+            f"share_mean={share.get('mean')} share_max={share.get('max')}"
+        )
     crawl = quality.get("crawl_insights") or []
     if crawl:
         lines.append(f"  crawl_insights={len(crawl)}")

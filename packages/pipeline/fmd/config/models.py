@@ -766,7 +766,6 @@ class AcquireAnomalyThresholds(ConfigModel):
     ocr_truncated_page_min_pages: int
     ocr_truncated_page_min_drop_ratio: float
     ocr_truncated_tail_min_pages: int
-    ocr_truncated_page_max_share: float
 
 
 class AcquireBackend(ConfigModel):

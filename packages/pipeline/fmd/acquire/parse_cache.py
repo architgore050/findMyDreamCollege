@@ -65,6 +65,7 @@ from pydantic import BaseModel
 
 from fmd.acquire.canonical import PageGeometry, TextBlock, build_canonical
 from fmd.acquire.errors import AcquisitionFailed, TierUnavailable
+from fmd.acquire.guards import GuardTrip
 from fmd.acquire.outline import OutlinePolicy
 from fmd.acquire.tables import CellHeaderLink
 from fmd.acquire.types import ExtractedDoc, PageSpan, Table
@@ -304,6 +305,12 @@ def serialize_parse(doc: ExtractedDoc) -> bytes:
         "table_confidence": doc.table_confidence,
         "legacy_font_indic": doc.legacy_font_indic,
         "engine_meta": doc.engine_meta,
+        # Pages a guard quarantined (e.g. ``page_truncated``) while the
+        # document was kept: the parse is usable, but the record of what was
+        # dropped must survive the cache or the replay looks complete.
+        "anomalous_pages": list(doc.anomalous_pages),
+        "anomaly_reasons": list(doc.anomaly_reasons),
+        "guard_trips": [trip.as_dict() for trip in doc.guard_trips],
         "pages": [
             {
                 "page_no": page.page_no,
@@ -389,12 +396,31 @@ def reconstruct_parse(payload: bytes | str | dict[str, Any], policy: Any) -> Ext
         table_confidence=min(confidences) if confidences else None,
         legacy_font_indic=bool(data.get("legacy_font_indic")),
         engine_meta=data.get("engine_meta"),
+        # Optional in the payload: parses stored before page quarantine existed
+        # carry none and reconstruct clean (the fields default to empty).
+        anomalous_pages=tuple(int(page) for page in data.get("anomalous_pages") or ()),
+        anomaly_reasons=tuple(str(reason) for reason in data.get("anomaly_reasons") or ()),
+        guard_trips=tuple(_guard_trip_from_payload(raw) for raw in data.get("guard_trips") or ()),
     )
 
 
 def _outline_policy(policy: Any) -> OutlinePolicy:
     acquire = getattr(policy, "acquire", None) if policy is not None else None
     return OutlinePolicy.from_acquire(acquire)
+
+
+def _guard_trip_from_payload(raw: Any) -> GuardTrip:
+    if not isinstance(raw, dict):
+        raise ParseCacheError(MISS_CORRUPT, "guard trip entry is not an object")
+    return GuardTrip(
+        guard=str(raw.get("guard") or "unknown"),
+        measured=float(raw.get("measured") or 0.0),
+        threshold=float(raw.get("threshold") or 0.0),
+        granularity=str(raw.get("granularity") or "page"),
+        reason=str(raw.get("reason") or ""),
+        page_no=(int(raw["page_no"]) if raw.get("page_no") is not None else None),
+        block_index=(int(raw["block_index"]) if raw.get("block_index") is not None else None),
+    )
 
 
 def _block_from_payload(raw: Any) -> TextBlock:
@@ -753,7 +779,10 @@ def cacheable(doc: ExtractedDoc) -> bool:
 
     True for a T0/T1/T2 parse that is not a fallback and is neither flagged for
     review nor empty. T3 (the human queue) is always ``needs_review`` and has no
-    parse to replay, so it stays uncached.
+    parse to replay, so it stays uncached. A parse with quarantined pages is
+    cacheable: the document was kept and only those pages dropped, and the
+    quarantine record travels in the payload - the cache decision distinguishes
+    "document unusable" (refused) from "some pages quarantined" (usable).
     """
     return (
         doc.tier in CACHED_TIERS

@@ -419,6 +419,7 @@ class AcquisitionStage:
                     hit_info = provenance.as_dict()
                     summary.bump("cache_hits")
                     device = converter_device(cache.tier, self.device)
+                    quarantine = self._record_quarantine(summary, doc)
                     metrics_emit(
                         "acquire",
                         "cache_hit",
@@ -430,16 +431,17 @@ class AcquisitionStage:
                         ocr_engine=str(getattr(cache, "tier", "") or ""),
                         status="ok",
                     )
-                    summary.outcomes.append(
-                        {
-                            **item.as_dict(),
-                            "outcome": "cache_hit",
-                            "pages": hit_info.get("pages"),
-                            "key_digest": hit_info.get("key_digest"),
-                            "tier": cache.tier,
-                            "device": device,
-                        }
-                    )
+                    hit_outcome: dict[str, Any] = {
+                        **item.as_dict(),
+                        "outcome": "cache_hit",
+                        "pages": hit_info.get("pages"),
+                        "key_digest": hit_info.get("key_digest"),
+                        "tier": cache.tier,
+                        "device": device,
+                    }
+                    if quarantine is not None:
+                        hit_outcome["quarantine"] = quarantine
+                    summary.outcomes.append(hit_outcome)
                     # A cached parse settles a prior acquisition failure too.
                     clear_failure(self.documents, subject_id=int(item.document_id), stage="acquire")
                     return {
@@ -600,6 +602,11 @@ class AcquisitionStage:
         pages = int((getattr(provenance, "info", None) or {}).get("pages") or 0)
         tier = getattr(doc, "tier", None)
         device = converter_device(tier, self.device)
+        # Pages a guard quarantined while the document was kept (a per-page
+        # decode limit, not a document verdict): counted with the share so the
+        # loss is visible in the summary and the run's quality stats, and
+        # carried on the outcome for the logs manager.
+        quarantine = self._record_quarantine(summary, doc)
         # Pre-OCR legacy-font probe metrics: every verdict is counted, and a
         # document parked before conversion reports the pages the conversion
         # would have burned (the probe's whole purpose).
@@ -694,6 +701,8 @@ class AcquisitionStage:
             }
             if not_cached is not None:
                 outcome["not_cached"] = not_cached
+            if quarantine is not None:
+                outcome["quarantine"] = quarantine
             summary.outcomes.append(outcome)
             return {"pages": pages, "tier": tier, "device": device, "needs_review": True}
         metrics_emit(
@@ -718,8 +727,27 @@ class AcquisitionStage:
         }
         if not_cached is not None:
             outcome["not_cached"] = not_cached
+        if quarantine is not None:
+            outcome["quarantine"] = quarantine
         summary.outcomes.append(outcome)
         return {"pages": pages, "tier": tier, "device": device}
+
+    @staticmethod
+    def _record_quarantine(summary: RunSummary, doc: Any) -> dict[str, Any] | None:
+        """Count quarantined pages for one document; return the structured record.
+
+        Runs for live conversions and cache hits alike: a replayed parse
+        carries the quarantine record in its payload, so a later run cannot
+        look like a complete document.
+        """
+        record = page_quarantine_record(doc)
+        if record is None:
+            return None
+        summary.bump("documents_with_quarantined_pages")
+        summary.bump("pages_quarantined", int(record["count"]))
+        for guard, count in record["by_guard"].items():
+            summary.bump(f"quarantined_guard:{guard}", int(count))
+        return record
 
     def _target(self, snapshot: Any, document: Any) -> tuple[Any | None, str | None]:
         if document is None:
@@ -801,6 +829,36 @@ def _not_cached_record(
         "review_reason": getattr(doc, "review_reason", None),
         "review_detail": getattr(doc, "review_detail", None),
         "anomaly_reasons": list(getattr(doc, "anomaly_reasons", ()) or ()),
+    }
+
+
+def page_quarantine_record(doc: Any) -> dict[str, Any] | None:
+    """Structured record of pages a guard quarantined in a kept document.
+
+    A quarantined page hit a per-page decode limit; the document itself was
+    kept (and is cacheable). The record carries the page numbers, the measured
+    count and share, and the guard that tripped each page, so the logs manager
+    can aggregate it into the run's quality stats. ``None`` when no page was
+    quarantined.
+    """
+    pages = tuple(getattr(doc, "anomalous_pages", ()) or ())
+    if not pages:
+        return None
+    quarantined = {int(page) for page in pages}
+    page_numbers = set(quarantined)
+    page_numbers |= {page.page_no for page in (getattr(doc, "pages", ()) or ())}
+    page_numbers |= {span.page for span in (getattr(doc, "page_map", ()) or ())}
+    total = len(page_numbers)
+    by_guard: dict[str, int] = {}
+    for trip in getattr(doc, "guard_trips", ()) or ():
+        if getattr(trip, "page_no", None) in quarantined:
+            by_guard[trip.guard] = by_guard.get(trip.guard, 0) + 1
+    return {
+        "pages": sorted(int(page) for page in pages),
+        "count": len(pages),
+        "total_pages": total,
+        "share": round(len(pages) / total, 4) if total else None,
+        "by_guard": dict(sorted(by_guard.items())),
     }
 
 

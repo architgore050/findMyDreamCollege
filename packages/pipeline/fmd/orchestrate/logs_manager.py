@@ -64,8 +64,10 @@ from fmd.orchestrate.pipeline_events import events_for_run, read_events
 logger = logging.getLogger(__name__)
 
 #: Bumped when the quality-stats report gains/changes fields (v3: peak RSS,
-#: overall and per stage, so an OOM is attributable from the durable report).
-SCHEMA_VERSION = 3
+#: overall and per stage, so an OOM is attributable from the durable report;
+#: v4: page-quarantine counts and shares, so pages a guard dropped are never
+#: mistaken for a complete document).
+SCHEMA_VERSION = 4
 LOGS_DIRNAME = "logs"
 INCIDENTS_DIRNAME = "incidents"
 RAW_DIRNAME = "raw"
@@ -660,6 +662,75 @@ def _aggregate_tiers(summaries: dict[str, dict[str, Any]]) -> dict[str, int]:
             seen.add(key)
             tiers[str(tier)] = tiers.get(str(tier), 0) + 1
     return {tier: tiers[tier] for tier in TIER_ORDER if tier in tiers}
+
+
+def _aggregate_page_quarantine(summaries: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Pages a guard quarantined while the document was kept (or parked).
+
+    A quarantine is a quality signal, not a silent drop: the converter hit a
+    per-page limit (``page_truncated``) and the document continued without
+    those pages - or was parked when no page was usable. Counts and shares come
+    from the structured ``quarantine`` record the acquire stage writes per
+    document; an older summary without it is read from the T3 review record
+    (``anomalous_pages`` / ``page_count``) so past runs stay analyzable.
+    """
+    documents = 0
+    pages = 0
+    by_guard: dict[str, int] = {}
+    shares: list[float] = []
+    records: list[dict[str, Any]] = []
+    for stage_name in ("acquire", "extract_batched"):
+        for outcome in (summaries.get(stage_name) or {}).get("outcomes") or []:
+            if not isinstance(outcome, dict):
+                continue
+            record = outcome.get("quarantine")
+            if not isinstance(record, dict):
+                review = outcome.get("review") or {}
+                anomalous = review.get("anomalous_pages") or []
+                if not anomalous:
+                    continue
+                total = int(review.get("page_count") or 0)
+                record = {
+                    "pages": list(anomalous),
+                    "count": len(anomalous),
+                    "total_pages": total,
+                    "share": round(len(anomalous) / total, 4) if total else None,
+                    "by_guard": review.get("guard_trips_by_name") or {},
+                }
+            count = int(record.get("count") or 0)
+            if count <= 0:
+                continue
+            documents += 1
+            pages += count
+            for guard, trips in (record.get("by_guard") or {}).items():
+                by_guard[str(guard)] = by_guard.get(str(guard), 0) + int(trips)
+            share = record.get("share")
+            if isinstance(share, (int, float)) and not isinstance(share, bool):
+                shares.append(float(share))
+            records.append(
+                {
+                    "stage": stage_name,
+                    "snapshot_id": outcome.get("snapshot_id"),
+                    "document_id": outcome.get("document_id"),
+                    "url": outcome.get("url"),
+                    "outcome": outcome.get("outcome"),
+                    "tier": outcome.get("tier"),
+                    "pages_quarantined": count,
+                    "total_pages": record.get("total_pages"),
+                    "share": share,
+                    "by_guard": record.get("by_guard") or {},
+                }
+            )
+    return {
+        "documents": documents,
+        "pages": pages,
+        "by_guard": dict(sorted(by_guard.items())),
+        "share": {
+            "mean": round(sum(shares) / len(shares), 4) if shares else None,
+            "max": round(max(shares), 4) if shares else None,
+        },
+        "records": records,
+    }
 
 
 def _stage_duration_s(summary: dict[str, Any] | None) -> float | None:
@@ -1550,6 +1621,7 @@ def compute_run_stats(
     failures = _aggregate_failures(summaries, scoped_events)
     pages = _aggregate_pages(summaries)
     tiers = _aggregate_tiers(summaries)
+    page_quarantine = _aggregate_page_quarantine(summaries)
     vram_peak = _vram_peak(scoped_events)
     rss_peak, rss_peak_by_stage = _rss_peak(scoped_events)
     crawl_insights = _crawl_insights(summaries)
@@ -1567,6 +1639,7 @@ def compute_run_stats(
     findings = {
         "not_cached": not_cached["count"] > 0,
         "t3": t3["count"] > 0,
+        "page_quarantine": page_quarantine["documents"] > 0,
         "unknown": bool(unknown.get("count")),
         "abstain_flags": flags["count"] > 0,
         "rejected_claims": rejections["count"] > 0,
@@ -1578,6 +1651,7 @@ def compute_run_stats(
         "run_id": selected_run_id,
         "not_cached": not_cached,
         "t3": t3,
+        "page_quarantine": page_quarantine,
         "unknown": unknown,
         "abstain_flags": flags,
         "rejected_claims": rejections,
