@@ -2168,21 +2168,35 @@ class DocumentsRepo:
         return [_document(row) for row in rows]
 
     def count_unplanned(self) -> dict[str, int]:
-        """Documents extraction will not read, bucketed by *honest* reason.
+        """Documents extraction will not read, partitioned by *honest* outcome.
 
         Inventory and navigation documents were never extraction candidates, so
         they are counted as ``not_applicable`` — not as a family-detection
         failure. A byte-identical alias is ``duplicate``: it has a family and an
         entity (shared with its canonical) but extraction deliberately skips it.
-        Only evidence documents can be ``missing_family``, ``needs_review`` or
-        ``unresolved_entity``.
+
+        The remaining evidence buckets are split by whether a later planning run
+        can still change the answer. ``missing_family``, ``needs_review`` and
+        ``unresolved_entity`` are the actionable backlog. A document whose
+        planning retry row is settled (``terminal``) or spent
+        (``attempts >= max_attempts``) is an answer the automatic path will not
+        revisit: it is counted ``settled``, or ``parked`` when its plan state is
+        the human queue's ``needs_review``. That split is what keeps the
+        unplanned tally from growing by one forever for every document the
+        planner has already finished with (drained13ad: 1,041 unplanned, 1,095
+        settled rows held out of the retry queue).
         """
         with self.db.connection() as conn:
             rows = conn.execute(
-                "SELECT role, plan_state, plan_reason, extraction_family, entity_id, "
-                "count(*) AS n "
-                "FROM documents GROUP BY role, plan_state, plan_reason, "
-                "extraction_family, entity_id"
+                "SELECT d.role, d.plan_state, d.plan_reason, d.extraction_family, "
+                "d.entity_id, rs.terminal AS retry_terminal, "
+                "COALESCE(rs.attempts, 0) AS retry_attempts, "
+                "COALESCE(rs.max_attempts, 0) AS retry_max_attempts, count(*) AS n "
+                "FROM documents d "
+                "LEFT JOIN retry_state rs ON rs.subject_kind = 'document' "
+                "AND rs.subject_id = d.id AND rs.stage = 'plan' "
+                "GROUP BY d.role, d.plan_state, d.plan_reason, d.extraction_family, "
+                "d.entity_id, rs.terminal, rs.attempts, rs.max_attempts"
             ).fetchall()
         counts: dict[str, int] = {}
         for row in rows:
@@ -2192,14 +2206,32 @@ class DocumentsRepo:
                 reason = "not_applicable"
             elif (row["plan_reason"] or "").startswith(_DUPLICATE_REASON_PREFIX):
                 reason = "duplicate"
-            elif row["extraction_family"] is None:
-                reason = "missing_family"
-            elif row["plan_state"] == "needs_review":
-                reason = "needs_review"
-            elif row["entity_id"] is None:
-                reason = "unresolved_entity"
             else:
-                continue
+                family = row["extraction_family"]
+                entity = row["entity_id"]
+                state = row["plan_state"]
+                settled = bool(row["retry_terminal"]) or (
+                    int(row["retry_max_attempts"]) > 0
+                    and int(row["retry_attempts"]) >= int(row["retry_max_attempts"])
+                )
+                if family is not None and entity is not None and state != "needs_review":
+                    # The extract queue can still read it (it applies its own
+                    # admission-refusal exclusion), so it is not unplanned.
+                    continue
+                if state == "needs_review":
+                    # The human queue is the consumer: parked means counted
+                    # there, never silently re-read or left in the backlog.
+                    reason = "parked" if settled else "needs_review"
+                elif settled:
+                    reason = "settled"
+                elif family is None:
+                    reason = "missing_family"
+                elif entity is None:
+                    reason = "unresolved_entity"
+                else:
+                    # Family and entity known but the document is held (an
+                    # admission refusal): a recorded answer, not backlog.
+                    reason = "settled"
             counts[reason] = counts.get(reason, 0) + total
         return counts
 

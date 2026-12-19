@@ -453,3 +453,55 @@ def test_document_kind_is_tagged_from_the_file_name() -> None:
         )
         is None
     )
+
+
+def test_settled_and_parked_documents_leave_the_actionable_unplanned_tally() -> None:
+    """A finished verdict is counted apart, so the backlog stops growing.
+
+    Without the split every terminal park added one row to ``corpus_unplanned``
+    forever (drained13ad: 1,041 unplanned while 1,095 rows were already settled
+    and held out of the retry queue).
+    """
+    documents = MemoryDocuments()
+    extractions = MemoryExtractions()
+    snapshots = MemorySnapshots(extractions, documents)
+    documents.upsert(
+        DocumentUpsert(url="https://college.ac.in/pending.pdf", domain="college.ac.in")
+    )
+    settled = documents.upsert(
+        DocumentUpsert(url="https://college.ac.in/settled.pdf", domain="college.ac.in")
+    )
+    parked = documents.upsert(
+        DocumentUpsert(
+            url="https://college.ac.in/parked.pdf",
+            domain="college.ac.in",
+            plan_state="needs_review",
+            plan_reason="entity_ambiguous",
+        )
+    )
+    for document, reason in (
+        (settled, "family_undetected_exhausted"),
+        (parked, "entity_ambiguous"),
+    ):
+        documents.record_retry(
+            document.id, stage="plan", reason=reason, max_attempts=1, backoff_s=0, max_backoff_s=0
+        )
+        documents.settle_retry(document.id, stage="plan", reason=reason)
+
+    summary = RunSummary(run_id="run-settled", stage="extract", started_at=utcnow())
+    Extractor(
+        snapshots=snapshots,
+        documents=documents,
+        extractions=extractions,
+        claims=None,
+        entities=_FakeEntities(),
+        store=None,
+        router=None,
+    )._count_unplanned(summary)
+
+    # Only the still-pending document is backlog; the settled verdict and the
+    # parked review row are answers with their own counters.
+    assert summary.counts["corpus_unplanned"] == 1
+    assert summary.metadata["corpus_unplanned"] == {"missing_family": 1}
+    assert summary.counts["corpus_settled"] == 1
+    assert summary.counts["corpus_parked"] == 1
