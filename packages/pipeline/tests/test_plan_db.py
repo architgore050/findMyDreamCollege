@@ -15,6 +15,7 @@ from typing import Any
 import psycopg
 import pytest
 
+from fmd.config import load_registry
 from fmd.db import (
     AliasCreate,
     AliasesRepo,
@@ -47,6 +48,7 @@ from fmd.orchestrate.plan import PlanningPass, PlanStage, programme_evidence_pro
 from fmd.orchestrate.retry import RetryPolicy
 from fmd.plan import DocumentPlanner, persist_plan
 from fmd.plan.gates import RelevanceRules, mlt_programme_verdict
+from fmd.plan.versioning import planner_version
 from fmd.store import SnapshotStore
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -1239,3 +1241,78 @@ def test_linked_document_stays_extractable_after_the_limbo_split(db, tmp_path) -
     counts = documents.count_unplanned()
     assert counts.get("missing_family", 0) == 0
     assert counts.get("settled", 0) == 0
+
+
+# ------------------------------------------- ambiguous MLT relevance is bounded
+
+#: A generic microbiology syllabus: MLT-adjacent subjects, no MLT programme
+#: token and no institution context.
+_AMBIGUOUS_RELEVANCE_TEXT = (
+    "M.Sc. MICROBIOLOGY\nSemester I\nPaper 1: General Microbiology\n"
+    "Paper 2: Biochemistry\nPaper 3: Pathology and Immunology\n"
+)
+
+
+def test_ambiguous_mlt_relevance_keeps_a_bounded_attempt_not_a_terminal_refusal(
+    db, tmp_path
+) -> None:
+    """The durable ledger records a question, not a refusal, for UNKNOWN relevance.
+
+    ``needs_review`` used to settle the row terminal on first sight (the
+    ``is_terminal_plan_reason`` needs_review shortcut), silently discarding a
+    document that might be MLT evidence. On real SQL it now keeps a bounded,
+    fingerprinted attempt carrying the deciding signal, stays in the human
+    queue, and remains re-selectable while its budget lasts.
+    """
+    registry = load_registry(REPO_ROOT / "config", env={})
+    documents = DocumentsRepo(db)
+    snapshots = SnapshotsRepo(db)
+    store = SnapshotStore(tmp_path / "snapshots")
+    document_id = _document(
+        db,
+        f"https://example.ac.in/msc-microbiology-{uuid.uuid4().hex}.pdf",
+        extraction_family="curriculum",
+    )
+    digest = store.put(_AMBIGUOUS_RELEVANCE_TEXT.encode())
+    snapshots.create(
+        SnapshotCreate(
+            document_id=document_id,
+            sha256=digest,
+            bytes_path=str(store.path_for(digest)),
+            content_type="text/plain",
+        )
+    )
+    planner = DocumentPlanner(
+        entities=EntitiesRepo(db),
+        aliases=AliasesRepo(db),
+        er_config=_config(),
+        plan_config=registry.plan,
+    )
+    version = planner_version(registry.plan)
+    planner_pass = PlanningPass(
+        planner=planner,
+        documents=documents,
+        snapshots=snapshots,
+        store=store,
+        text_sample_chars=registry.plan.phase_b.text_sample_chars,
+        version=version,
+        retry_policy=RetryPolicy(max_attempts=2, backoff_s=0, max_backoff_s=0),
+    )
+
+    summary = RunSummary(run_id="ambiguous-db", stage="crawl", started_at=utcnow())
+    planner_pass.run(summary=summary)
+
+    row = documents.get(document_id)
+    assert row.plan_state == "needs_review"
+    assert (row.plan_reason or "").startswith("mlt_relevance_ambiguous")
+    retry = documents.get_retry(document_id, stage="plan")
+    assert retry is not None and retry.terminal is False and retry.attempts == 1
+    assert (retry.last_reason or "").startswith("mlt_relevance_ambiguous|fp:")
+    assert ":fam_curriculum" in retry.last_reason
+    assert "subj1_pathology" in retry.last_reason
+    assert summary.counts["plan.retry.mlt_relevance_ambiguous"] == 1
+    assert summary.counts.get("plan.settled_terminal.mlt_relevance_ambiguous", 0) == 0
+    # Still in play: the retry queue offers it while the bound has budget.
+    assert document_id in {
+        row.id for row in documents.list_plan_candidates(limit=10, retry_abstained=True)
+    }

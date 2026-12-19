@@ -160,6 +160,54 @@ def test_plan_stage_keeps_the_bounded_sample_when_relevance_is_off() -> None:
     assert seen == [4000]
 
 
+def test_plan_stage_bounds_ambiguous_relevance_instead_of_settling_it() -> None:
+    """UNKNOWN relevance is a question at extract time too: bounded, not terminal.
+
+    The planner parks the document ``needs_review``; the ledger records a
+    fingerprinted attempt carrying the deciding signal instead of settling it as
+    a content verdict on first sight, so a changed text or signal can re-open it.
+    """
+    from dataclasses import replace as dataclass_replace
+
+    from fmd.plan.gates import RelevanceRules
+
+    text = (
+        "M.Sc. MICROBIOLOGY\nSemester I\nPaper 1: General Microbiology\n"
+        "Paper 2: Biochemistry\nPaper 3: Pathology and Immunology\n"
+    )
+    documents = MemoryDocuments()
+    document = documents.upsert(
+        DocumentUpsert(
+            url="https://example.ac.in/files/msc-microbiology.pdf",
+            domain="example.ac.in",
+            extraction_family="curriculum",
+            plan_state="planned",
+            plan_reason=DEFER_CODE,
+        )
+    )
+    sha = "c" * 64
+    planner = _planner()
+    planner.thresholds = dataclass_replace(
+        planner.thresholds, relevance=RelevanceRules(enabled=True)
+    )
+    stage, _ = _stage(
+        planner,
+        documents,
+        _Snapshots([_Snapshot(1, document.id, sha)]),
+        _Store({sha: text.encode()}),
+    )
+
+    stage.run(summary=RunSummary(run_id="ambiguous-stage", stage="extract", started_at=utcnow()))
+
+    stored = documents.get(document.id)
+    assert stored.plan_state == "needs_review"
+    assert (stored.plan_reason or "").startswith("mlt_relevance_ambiguous")
+    retry = documents.get_retry(document.id, stage="plan")
+    assert retry is not None and retry.attempts == 1 and retry.terminal is False
+    assert (retry.last_reason or "").startswith("mlt_relevance_ambiguous|fp:")
+    assert ":fam_curriculum" in retry.last_reason
+
+
 def test_ambiguous_url_defers_then_text_plans_family_and_entity() -> None:
     url = "https://example.ac.in/uploads/fee-2025.pdf"
     document = _document(url)

@@ -38,6 +38,9 @@ PLANNER_CODES = {
     "entity_undetected",
     "entity_unresolved",
     "entity_ambiguous",
+    # Mirrors _PLANNER_SHAPED_REASON_SQL: an ambiguity parked in the human
+    # queue is planner-shaped, bare or stamped.
+    "mlt_relevance_ambiguous",
 }
 
 
@@ -997,6 +1000,191 @@ def test_entity_ambiguity_is_bounded_and_not_reprocessed_after_the_bound(
     stored = harness.documents.get(document.id)
     assert stored.plan_state == "needs_review"
     assert stored.plan_reason == "entity_ambiguous"
+
+
+#: A generic microbiology syllabus: a real document with MLT-adjacent subject
+#: vocabulary but no MLT programme token and no institution context.
+_AMBIGUOUS_RELEVANCE_TEXT = (
+    "M.Sc. MICROBIOLOGY\nSemester I\nPaper 1: General Microbiology\n"
+    "Paper 2: Biochemistry\nPaper 3: Pathology and Immunology\n"
+)
+
+
+def test_ambiguous_mlt_relevance_is_not_terminal_refused(tmp_path, registry) -> None:
+    """UNKNOWN relevance is a question: bounded attempt, never a settled refusal.
+
+    The planner already parks it ``needs_review``; the ledger used to settle it
+    terminal on first sight (``needs_review`` is terminal whatever its reason),
+    which silently discarded a document that might be MLT evidence. It now
+    consumes the bounded ledger like an unresolved entity hint, and its reason
+    records the deciding signal (family, subject near-misses) so the next look
+    knows what was read.
+    """
+    harness = Harness(tmp_path, registry)
+    document = _document(
+        harness,
+        "https://college.ac.in/files/msc-microbiology.pdf",
+        extraction_family="curriculum",
+    )
+    _seed_snapshot(harness, document, _AMBIGUOUS_RELEVANCE_TEXT.encode(), "text/plain")
+    documents = PassDocuments()
+    documents.rows = harness.documents.rows
+    documents.snapshots = harness.snapshots
+    planner_pass = _pass(
+        harness,
+        registry,
+        documents=documents,
+        retry_policy=RetryPolicy(max_attempts=2, backoff_s=0, max_backoff_s=0),
+    )
+
+    summary = _summary()
+    planner_pass.run(summary=summary)
+
+    stored = harness.documents.get(document.id)
+    assert stored.plan_state == "needs_review"
+    assert (stored.plan_reason or "").startswith("mlt_relevance_ambiguous")
+    retry = documents.get_retry(document.id, stage="plan")
+    assert retry is not None and retry.attempts == 1 and retry.terminal is False
+    # The deciding signal travels with the bound: detected family plus the
+    # subject near-misses that were present but not decisive.
+    assert (retry.last_reason or "").startswith("mlt_relevance_ambiguous|fp:")
+    assert ":fam_curriculum" in retry.last_reason
+    assert ":subj_3" in retry.last_reason
+    assert "subj1_pathology" in retry.last_reason
+    # Counted by reason, and never counted as a settled content verdict.
+    assert summary.counts["plan.reason.mlt_relevance_ambiguous"] == 1
+    assert summary.counts["plan.retry.mlt_relevance_ambiguous"] == 1
+    assert "plan.settled_terminal.mlt_relevance_ambiguous" not in summary.counts
+
+
+def test_legacy_ambiguous_settlement_is_reopened_once_then_held(tmp_path, registry) -> None:
+    """A terminal ambiguity written before the signal existed gets one re-read.
+
+    The old settlement proved only a planner version and an entity hint; it
+    cannot say which question it answered, so it is not a verdict to keep. The
+    bounded series then re-settles it with the deciding signal, and that
+    settlement is held.
+    """
+    harness = Harness(tmp_path, registry)
+    document = _document(
+        harness,
+        "https://college.ac.in/files/msc-microbiology-legacy.pdf",
+        extraction_family="curriculum",
+        plan_state="needs_review",
+        plan_reason="mlt_relevance_ambiguous|plan_v1",
+    )
+    _seed_snapshot(harness, document, _AMBIGUOUS_RELEVANCE_TEXT.encode(), "text/plain")
+    documents = PassDocuments()
+    documents.rows = harness.documents.rows
+    documents.snapshots = harness.snapshots
+    # The pre-fix settlement: terminal, and it records no deciding signal.
+    documents.settle_retry(
+        document.id, stage="plan", reason="mlt_relevance_ambiguous|fp:plan_v1:ent_none"
+    )
+    planner_pass = _pass(
+        harness,
+        registry,
+        documents=documents,
+        retry_policy=RetryPolicy(max_attempts=2, backoff_s=0, max_backoff_s=0),
+    )
+
+    first = _summary()
+    planner_pass.run(summary=first, retry_abstained=10)
+    assert first.counts["plan.terminal_reopened"] == 1
+    retry = documents.get_retry(document.id, stage="plan")
+    assert retry is not None and retry.attempts == 1 and retry.terminal is False
+
+    # The series is spent: parked and settled with the signal it answered with.
+    planner_pass.run(summary=_summary(), retry_abstained=10)
+    retry = documents.get_retry(document.id, stage="plan")
+    assert retry is not None and retry.terminal is True
+    assert ":amb_" in (retry.last_reason or "")
+
+    # A settlement that names its signal is final for the same inputs.
+    held = _summary()
+    planner_pass.run(summary=held, retry_abstained=10)
+    assert held.counts.get("plan.terminal_reopened", 0) == 0
+    assert held.counts["plan.skipped_terminal"] == 1
+
+
+def test_changed_relevance_signal_starts_a_fresh_ambiguous_series(tmp_path, registry) -> None:
+    """A changed deciding signal is new information: the bound restarts.
+
+    The stored attempt describes the previous text/signal; inheriting it would
+    settle the document on a question it no longer asks.
+    """
+    harness = Harness(tmp_path, registry)
+    document = _document(
+        harness,
+        "https://college.ac.in/files/msc-microbiology-2.pdf",
+        extraction_family="curriculum",
+    )
+    _seed_snapshot(harness, document, _AMBIGUOUS_RELEVANCE_TEXT.encode(), "text/plain")
+    documents = PassDocuments()
+    documents.rows = harness.documents.rows
+    documents.snapshots = harness.snapshots
+    planner_pass = _pass(
+        harness,
+        registry,
+        documents=documents,
+        retry_policy=RetryPolicy(max_attempts=5, backoff_s=0, max_backoff_s=0),
+    )
+
+    planner_pass.run(summary=_summary())
+    first = documents.get_retry(document.id, stage="plan")
+    assert first is not None and first.attempts == 1 and not first.terminal
+
+    # A better parse arrives: still ambiguous, but with more subject evidence.
+    _seed_snapshot(
+        harness,
+        document,
+        (_AMBIGUOUS_RELEVANCE_TEXT + "Paper 4: Haematology and Blood Bank\n").encode(),
+        "text/plain",
+    )
+    planner_pass.run(summary=_summary(), retry_abstained=10)
+
+    second = documents.get_retry(document.id, stage="plan")
+    assert second is not None and second.attempts == 1 and second.terminal is False
+    assert second.last_reason != first.last_reason
+    # haematology + blood bank joined the near misses: 3 -> 5 subject hits.
+    assert ":subj_5" in second.last_reason
+
+
+def test_definite_relevance_refusal_stays_terminal(tmp_path, registry) -> None:
+    """A plain refusal is an answer: it settles on the first read."""
+    harness = Harness(tmp_path, registry)
+    document = _document(
+        harness,
+        "https://college.ac.in/files/naac-grade-sheet.pdf",
+        extraction_family="accreditation",
+    )
+    _seed_snapshot(
+        harness,
+        document,
+        b"National Assessment and Accreditation Council\n"
+        b"Certificate of Accreditation\nGrade A++ CGPA 3.51\n",
+        "text/plain",
+    )
+    documents = PassDocuments()
+    documents.rows = harness.documents.rows
+    documents.snapshots = harness.snapshots
+    planner_pass = _pass(harness, registry, documents=documents)
+
+    summary = _summary()
+    planner_pass.run(summary=summary)
+
+    stored = harness.documents.get(document.id)
+    assert stored.plan_state == "abstained"
+    assert (stored.plan_reason or "").startswith("not_mlt_relevant")
+    retry = documents.get_retry(document.id, stage="plan")
+    assert retry is not None and retry.terminal is True
+    assert summary.counts["plan.settled_terminal.not_mlt_relevant"] == 1
+    assert summary.counts.get("plan.retry.not_mlt_relevant", 0) == 0
+    # The bounded-attempt set is exactly the questions, not the refusals.
+    from fmd.orchestrate.plan import BOUNDED_ATTEMPT_REASONS
+
+    assert "mlt_relevance_ambiguous" in BOUNDED_ATTEMPT_REASONS
+    assert "not_mlt_relevant" not in BOUNDED_ATTEMPT_REASONS
 
 
 # ------------------------------------------------- retry ledger honoured by plan

@@ -161,9 +161,10 @@ least two distinct matched tokens (`ambiguous_family` otherwise); and, when
 required except for institution-scoped families or health-sciences institutions,
 where subject/institution evidence is sufficient (`relevance_signal_class`).
 An MLT-adjacent document with no decisive signal is parked `needs_review` with
-`mlt_relevance_ambiguous`; a text with nothing at all abstains with
-`not_mlt_relevant` (both stable planner reasons, so `--force` may re-decide
-them).
+`mlt_relevance_ambiguous` and consumes the bounded retry ledger (a
+fingerprinted attempt, never a settled content verdict); a text with nothing at
+all abstains with `not_mlt_relevant` (both stable planner reasons, so `--force`
+may re-decide them).
 
 **Layer 2 — operator (live, with a populated corpus; not wired into
 `scripts/acceptance.sh` — that script is another workstream's, so this is the

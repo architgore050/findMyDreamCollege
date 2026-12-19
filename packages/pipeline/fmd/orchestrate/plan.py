@@ -56,7 +56,6 @@ from fmd.orchestrate.retry import (
     RETRY_EXHAUSTED,
     RETRY_TERMINAL,
     RetryPolicy,
-    attempt_fingerprint,
     clear_failure,
     fingerprint_of,
     is_admission_refusal,
@@ -73,7 +72,7 @@ from fmd.orchestrate.retry import (
     settlement_is_stale,
 )
 from fmd.plan import DocumentPlan, duplicate_alias_for, persist_plan
-from fmd.plan.gates import ProgrammeEvidence
+from fmd.plan.gates import MLT_RELEVANCE_AMBIGUOUS, ProgrammeEvidence
 from fmd.plan.planner import DEFER_CODE
 from fmd.plan.roles import ROLE_EVIDENCE, is_extractable_role
 from fmd.plan.versioning import (
@@ -113,10 +112,30 @@ RETRY_EXHAUSTED_REASON = "retry_exhausted"
 #: is a plain abstention that the bound turns into a parked review row.
 ENTITY_ATTEMPT_REASONS = frozenset({"entity_ambiguous", "entity_unresolved"})
 
+#: Reasons whose ``needs_review`` is a question, not an answer: the document is
+#: parked in the human queue AND consumes the bounded retry ledger instead of
+#: being settled as a content verdict on first sight. MLT-relevance ambiguity
+#: joins the entity attempts: the gate found no decisive programme/institution
+#: signal, which is UNKNOWN, not a negative (invariant 5). Settling it as
+#: terminal silenced the document forever while its text, planner version or
+#: institution hint could still change.
+BOUNDED_ATTEMPT_REASONS = ENTITY_ATTEMPT_REASONS | frozenset({MLT_RELEVANCE_AMBIGUOUS})
+
+
+def _plan_code(reason: str | None) -> str | None:
+    """The stable planner code of a persisted reason (version stamp ignored)."""
+    code = (reason or "").strip().split("|", 1)[0]
+    return code or None
+
 
 def _is_entity_attempt(reason: str | None) -> bool:
     """True when ``reason`` is an entity-resolution outcome (version stamp ignored)."""
-    return (reason or "").strip().split("|", 1)[0] in ENTITY_ATTEMPT_REASONS
+    return _plan_code(reason) in ENTITY_ATTEMPT_REASONS
+
+
+def _is_bounded_attempt(reason: str | None) -> bool:
+    """True when ``reason`` consumes the bounded ledger (version stamp ignored)."""
+    return _plan_code(reason) in BOUNDED_ATTEMPT_REASONS
 
 
 #: Bound on per-document evidence kept in the run metadata: enough to act on,
@@ -146,6 +165,106 @@ def _sample_chars(planner: Any, text_sample_chars: int) -> int | None:
     return max(int(text_sample_chars), window)
 
 
+def _reason_token(value: str) -> str:
+    """One vocabulary term made safe for the ``|``/``:`` fingerprint grammar."""
+    words = str(value).replace("|", "_").replace(":", "_").split()
+    return "_".join(words)[:48] or "none"
+
+
+def _relevance_attempt_signal(plan: DocumentPlan) -> str:
+    """Compact identity of an ambiguous MLT-relevance verdict's evidence.
+
+    The gate already records what it saw (the detected family, subject and
+    institution near-misses) in the plan signals. The retry reason carries the
+    same evidence so an operator - and the next run analysis - can see *why*
+    the document was ambiguous without re-reading it: which family it was
+    planned as and which MLT-adjacent tokens were present but not decisive.
+    """
+    signals = plan.signals
+    parts = [
+        f"fam_{plan.family or 'none'}",
+        f"subj_{int(signals.get('relevance_subject_hits', 0) or 0)}",
+    ]
+    subjects = tuple(str(term) for term in signals.get("relevance_subject_terms") or () if term)
+    if subjects:
+        parts.append(f"subj1_{_reason_token(subjects[0])}")
+    parts.append(f"inst_{int(signals.get('relevance_institution_hits', 0) or 0)}")
+    institutions = tuple(
+        str(term) for term in signals.get("relevance_institution_terms") or () if term
+    )
+    if institutions:
+        parts.append(f"inst1_{_reason_token(institutions[0])}")
+    return ":".join(parts)
+
+
+def bounded_attempt_reason(reason: str, plan: DocumentPlan | None, *, version: str) -> str:
+    """The retry-ledger reason for one bounded plan attempt.
+
+    ``family_undetected_text`` and ``mlt_relevance_ambiguous`` are bounded on
+    the identity of their inputs: the text digest, the planner version and -
+    for relevance - the gate's own deciding signal. The stored fingerprint is
+    what tells "the same bytes answered again" (spend no more) from "a new text
+    or rule set now asks a different question" (start a fresh series).
+    """
+    if plan is None:
+        return reason
+    digest = str(plan.signals.get("text_sha256") or "") or None
+    if reason == FAMILY_UNDETECTED_TEXT:
+        return reason_with_fingerprint(reason, text_digest=digest, planner_version=version)
+    if reason == MLT_RELEVANCE_AMBIGUOUS:
+        return reason_with_fingerprint(
+            reason,
+            text_digest=digest,
+            planner_version=version,
+            signal=_relevance_attempt_signal(plan),
+        )
+    return reason
+
+
+def _settlement_signal(reason: str, plan: DocumentPlan | None) -> str | None:
+    """The deciding signal recorded on a bounded attempt's terminal settlement.
+
+    Only MLT-relevance ambiguity has one: its settlement must prove it answered
+    the question the gate asked, because a settlement without it cannot be
+    trusted as final and is re-read once. ``None`` keeps every other
+    settlement's fingerprint shape unchanged.
+    """
+    if plan is None or _plan_code(reason) != MLT_RELEVANCE_AMBIGUOUS:
+        return None
+    return f"amb_{_relevance_attempt_signal(plan)}"
+
+
+def rearm_changed_attempt(
+    documents: Any,
+    document: Any,
+    plan: DocumentPlan,
+    *,
+    version: str,
+    dry_run: bool = False,
+) -> Any | None:
+    """Return the attempt row if it describes the inputs just read, else clear it.
+
+    ``None`` means the series starts fresh: there was no row, or a row recorded
+    for other bytes (or an already settled verdict) was cleared. The bound is
+    per input identity, so attempts from a different identity must never
+    consume this series' budget - the same contract
+    :func:`bound_family_undetected` relies on.
+    """
+    reader = getattr(documents, "get_retry", None)
+    record = reader(int(document.id), stage="plan") if callable(reader) else None
+    if record is None:
+        return None
+    expected = fingerprint_of(
+        bounded_attempt_reason(plan.abstain_reason or "", plan, version=version)
+    )
+    stored = fingerprint_of(getattr(record, "last_reason", None))
+    if bool(getattr(record, "terminal", False)) or stored != expected:
+        if not dry_run:
+            clear_failure(documents, subject_id=int(document.id), stage="plan")
+        return None
+    return record
+
+
 def bound_family_undetected(
     documents: Any,
     document: Any,
@@ -172,18 +291,7 @@ def bound_family_undetected(
     """
     if plan.abstain_reason != FAMILY_UNDETECTED_TEXT:
         return plan
-    reader = getattr(documents, "get_retry", None)
-    record = reader(int(document.id), stage="plan") if callable(reader) else None
-    fingerprint = attempt_fingerprint(str(plan.signals.get("text_sha256") or "") or None, version)
-    if record is not None and (
-        bool(getattr(record, "terminal", False))
-        or fingerprint_of(getattr(record, "last_reason", None)) != fingerprint
-    ):
-        # The stored attempts describe other bytes (or a settled verdict):
-        # they are not this series' budget.
-        if not dry_run:
-            clear_failure(documents, subject_id=int(document.id), stage="plan")
-        record = None
+    record = rearm_changed_attempt(documents, document, plan, version=version, dry_run=dry_run)
     spent = int(getattr(record, "attempts", 0) or 0) if record is not None else 0
     if spent + 1 >= int(retry_policy.family_undetected_max_attempts):
         return plan.model_copy(update={"abstain_reason": FAMILY_UNDETECTED_EXHAUSTED})
@@ -605,6 +713,11 @@ class PlanStage:
                 role=getattr(document, "role", None) or ROLE_EVIDENCE,
                 phase="b",
             )
+            # Identity of the text this decision was made from: the bounded
+            # attempts below are keyed on it, so a different sample is a fresh
+            # series, never the previous one's spent budget.
+            plan.signals["text_sha256"] = hashlib.sha256(sample.encode("utf-8")).hexdigest()
+            version = planner_version(getattr(self.planner, "plan_config", None))
             # Same bounded answer as the planning pass: a readable document
             # whose text named no family is settled terminal after its bounded
             # attempts instead of holding a backoff slot forever.
@@ -612,9 +725,13 @@ class PlanStage:
                 self.documents,
                 document,
                 plan,
-                version=planner_version(getattr(self.planner, "plan_config", None)),
+                version=version,
                 retry_policy=self.retry_policy,
             )
+            if plan.abstain_reason == MLT_RELEVANCE_AMBIGUOUS:
+                # Ambiguity is a question, not a verdict: a text/signal change
+                # starts a fresh series instead of inheriting spent attempts.
+                rearm_changed_attempt(self.documents, document, plan, version=version)
             updated = persist_plan(self.documents, document, plan)
             resolved = updated if updated is not None else document
             # Keep the loop's view current: a second snapshot of the same
@@ -647,18 +764,18 @@ class PlanStage:
             else:
                 reason = plan.abstain_reason or plan.defer_reason or PHASE_B_UNRESOLVED
                 if is_terminal_plan_reason(reason, state=plan.persisted_state) and not (
-                    _is_entity_attempt(reason)
+                    _is_bounded_attempt(reason)
                 ):
                     # Content verdict (refusal, ambiguity, parked): the plan row
                     # is the decision; a backoff row would only hide it.
                     self._settle_terminal(resolved, reason=reason, metrics=metrics)
                 else:
-                    # Missing text / unresolved hints / entity ambiguity: an
-                    # attempt that may succeed once acquisition or the entity
-                    # universe changes. The ledger parks it at its bound, so a
-                    # needs_review row cannot be re-read forever.
+                    # Missing text / unresolved hints / bounded ambiguity: an
+                    # attempt that may succeed once acquisition, the entity
+                    # universe or the text changes. The ledger parks it at its
+                    # bound, so a needs_review row cannot be re-read forever.
                     self._settle_failure(
-                        resolved, reason=reason, park_reason=reason, metrics=metrics
+                        resolved, reason=reason, park_reason=reason, metrics=metrics, plan=plan
                     )
 
         summary.bump("plan.phase_b.pages_acquired", metrics["pages_acquired"])
@@ -913,19 +1030,24 @@ class PlanStage:
         reason: str,
         park_reason: str,
         metrics: dict[str, Any],
+        plan: DocumentPlan | None = None,
     ) -> None:
         """Record one failed Phase B attempt; park at the configured limit.
 
         ``retry_state`` (migration 0015) is the durable attempt counter. Until
         the budget is spent the document keeps its plan and is retried on a
         later run; on the last attempt it is parked ``needs_review`` with the
-        stable reason -- unless a human already decided it.
+        stable reason -- unless a human already decided it. A bounded text
+        attempt (no family, ambiguous relevance) is recorded with the identity
+        of its inputs, so a different text or deciding signal starts a fresh
+        series instead of inheriting spent attempts.
         """
+        version = planner_version(getattr(self.planner, "plan_config", None))
         record = record_failure(
             self.documents,
             subject_id=int(document.id),
             stage="plan",
-            reason=reason,
+            reason=bounded_attempt_reason(reason, plan, version=version),
             policy=self.retry_policy,
         )
         if record is not None and not is_exhausted(record):
@@ -945,8 +1067,9 @@ class PlanStage:
             document,
             reason=reason_with_settlement(
                 park_reason,
-                planner_version=planner_version(getattr(self.planner, "plan_config", None)),
+                planner_version=version,
                 entity_hint=getattr(document, "entity_id", None),
+                signal=_settlement_signal(park_reason, plan),
             ),
         )
 
@@ -1254,11 +1377,20 @@ class PlanningPass:
                 scanned += 1
                 after_id = int(document.id)
                 terminal_refusal = is_admission_refusal(getattr(document, "plan_reason", None))
+                # An ambiguity settlement is a bounded question, not a refusal:
+                # it is compared on the pre-read inputs only, and a legacy
+                # settlement that never recorded its deciding signal is re-read
+                # once (a terminal row that cannot say what it decided is not a
+                # verdict to keep).
+                terminal_ambiguous = (
+                    _plan_code(getattr(document, "plan_reason", None)) == MLT_RELEVANCE_AMBIGUOUS
+                )
                 if not settlement_is_stale(
                     reason,
                     planner_version=self.version,
                     entity_hint=getattr(document, "entity_id", None),
                     terminal_refusal=terminal_refusal,
+                    terminal_ambiguous=terminal_ambiguous,
                 ):
                     if terminal_refusal:
                         settled_refusals += 1
@@ -1642,6 +1774,13 @@ class PlanningPass:
                     retry_policy=self.retry_policy,
                     dry_run=dry_run,
                 )
+                if plan.abstain_reason == MLT_RELEVANCE_AMBIGUOUS:
+                    # Ambiguity is a question, not a verdict: a text/signal
+                    # change starts a fresh series instead of inheriting spent
+                    # attempts from other bytes.
+                    rearm_changed_attempt(
+                        self.documents, document, plan, version=self.version, dry_run=dry_run
+                    )
             if plan is not None and plan.state == "defer_for_text":
                 state = "awaiting_text"
             outcome = self._persist(document, plan, dry_run=dry_run)
@@ -1698,7 +1837,7 @@ class PlanningPass:
                 if state in ("linked", "not_applicable"):
                     clear_failure(self.documents, subject_id=int(document.id), stage="plan")
                 elif is_terminal_plan_reason(attempt_reason, state=state) and not (
-                    _is_entity_attempt(attempt_reason)
+                    _is_bounded_attempt(attempt_reason)
                 ):
                     # Record the inputs this verdict depended on with it: a
                     # later entity hint or planner version must be able to tell
@@ -1720,15 +1859,18 @@ class PlanningPass:
                     summary.bump("plan.settled_terminal")
                     summary.bump(f"plan.settled_terminal.{attempt_reason.split('|', 1)[0]}")
                 else:
-                    # Entity ambiguity consumes the same bounded ledger as any
-                    # other unresolved hint: needs_review stays the visible state,
-                    # but the exhausted row stops --retry-abstained from reading
-                    # the same bytes forever.
+                    # Entity ambiguity or undecided MLT relevance consumes the
+                    # same bounded ledger as any other unresolved hint:
+                    # needs_review stays the visible state, but the exhausted
+                    # row stops --retry-abstained from reading the same bytes
+                    # forever. The reason records what was read and seen.
+                    retry_reason = self._retry_attempt_reason(attempt_reason, plan)
+                    summary.bump(f"plan.retry.{attempt_reason.split('|', 1)[0]}")
                     retry_record = record_failure(
                         self.documents,
                         subject_id=int(document.id),
                         stage="plan",
-                        reason=self._retry_attempt_reason(attempt_reason, plan),
+                        reason=retry_reason,
                         policy=self.retry_policy,
                     )
                     self._park_if_exhausted(
@@ -1737,6 +1879,7 @@ class PlanningPass:
                         reason=attempt_reason,
                         metrics=metrics,
                         summary=summary,
+                        plan=plan,
                     )
             if outcome == "unchanged":
                 metrics["unchanged"] += 1
@@ -1770,16 +1913,11 @@ class PlanningPass:
     def _retry_attempt_reason(self, reason: str, plan: DocumentPlan | None) -> str:
         """The reason written to the ledger: the code plus its input fingerprint.
 
-        Only ``family_undetected_text`` is fingerprinted: it is the one attempt
-        whose bound is keyed on "same text digest, same planner version".
+        Bounded text attempts (``family_undetected_text`` and undecided MLT
+        relevance) are keyed on "same text digest, same planner version, same
+        deciding signal"; any other reason is stored bare.
         """
-        if reason != FAMILY_UNDETECTED_TEXT or plan is None:
-            return reason
-        return reason_with_fingerprint(
-            reason,
-            text_digest=str(plan.signals.get("text_sha256") or "") or None,
-            planner_version=self.version,
-        )
+        return bounded_attempt_reason(reason, plan, version=self.version)
 
     def _stored(self, document: Any) -> Any:
         """The row as stored now (a candidate is a snapshot from before the write)."""
@@ -1796,13 +1934,16 @@ class PlanningPass:
         reason: str,
         metrics: dict[str, Any],
         summary: Any,
+        plan: DocumentPlan | None = None,
     ) -> None:
         """Park the document once its bounded retry budget is spent.
 
         The park is also the terminal settlement: a spent row that stays
         non-terminal is never re-opened when its inputs change, which is the
         limbo this closes. The settlement carries the inputs (planner version,
-        entity hint) so a later change can justify one re-decision.
+        entity hint) so a later change can justify one re-decision - plus, for
+        an ambiguity, the deciding signal, so the row proves which question it
+        answered instead of being re-read as a legacy settlement forever.
         """
         if record is None or not is_exhausted(record):
             return
@@ -1818,6 +1959,7 @@ class PlanningPass:
                 reason,
                 planner_version=self.version,
                 entity_hint=getattr(stored, "entity_id", None),
+                signal=_settlement_signal(reason, plan),
             ),
         )
 

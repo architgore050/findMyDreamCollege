@@ -1076,3 +1076,40 @@ exists (the same best-only principle as materialisation, no double counting). A
 `accreditation.naac_grade` claim whose value is wordy prose is still not parsed by the grade
 transform (unchanged). A wording outside the parser's component vocabulary stays UNKNOWN with
 its per-claim rejection reason.
+
+## 37. Ambiguous MLT relevance was settled as a terminal refusal (2026-12-19)
+
+Deep analysis of drained13ad: the planning pass settled `mlt_relevance_ambiguous` as a
+terminal content verdict on first sight - `plan.settled_terminal.mlt_relevance_ambiguous`
+was 6, 4 and 15 in three consecutive plan runs (the artifacts' five plan logs show
+1/6/4/2/15), and 197 documents carried `plan_reason='mlt_relevance_ambiguous|plan_v6'` in
+the DB at analysis time. But the planner already parks an ambiguous relevance verdict as
+`needs_review` (`DocumentPlan(state='needs_review')`): the ledger then treated that
+question as an answer because `is_terminal_plan_reason` returns True for *any*
+`needs_review` state. The settlement fingerprint holds only the planner version and the
+entity hint, so a better parse or a changed deciding signal could never re-open it:
+invariant 5 says UNKNOWN is a value, and a filtered-out document is a question, not a
+success.
+
+Why the route is the human queue with a bounded attempt, not a "second look" with a
+bigger window: the relevance gate already reads the whole text the planner is given
+(`PhaseThresholds.text_window_chars` is 0 when the gate is enabled and the planning pass
+slices to `None`), so a wider window resolves none of them. The only extra context is the
+institution name, which is already passed when the entity is known (and the settlement
+already re-opens on a new entity hint). Re-reading identical inputs cannot decide an
+ambiguous verdict; a changed text, planner version or hint can.
+
+| ID | Cause | Fix | Where |
+|---|---|---|---|
+| D47.1 | `needs_review` was terminal whatever its reason, so an ambiguous relevance verdict was settled on first sight and never re-read | `mlt_relevance_ambiguous` joins the bounded-attempt reasons (with the entity attempts): it stays parked `needs_review` but consumes the retry ledger instead of a terminal settlement | `fmd/orchestrate/plan.py:BOUNDED_ATTEMPT_REASONS`, `PlanStage.run`, `PlanningPass.run` |
+| D47.2 | The attempt reason did not record what decided the verdict, so neither the bound nor an operator could tell two different questions apart | The fingerprinted reason carries the text digest, the planner version and the deciding signal (`fam_<family>:subj_<n>[:subj1_<term>]:inst_<n>[:inst1_<term>]`), i.e. the detected family and the MLT-adjacent near misses | `fmd/orchestrate/plan.py:bounded_attempt_reason`, `_relevance_attempt_signal`; `fmd/orchestrate/retry.py:attempt_fingerprint` |
+| D47.3 | A stored attempt from other bytes/signals was inherited by the next read, so a better parse spent the old series' budget | `rearm_changed_attempt` clears the row when its fingerprint differs (shared with `family_undetected_text`): a changed text or deciding signal starts a fresh bounded series | `fmd/orchestrate/plan.py:rearm_changed_attempt`, `bound_family_undetected` |
+| D47.4 | Nothing in the run summary separated "ambiguity retried" from "ambiguity settled", so the defect only showed as settled counts | `plan.retry.<reason>` counts every bounded attempt; `plan.settled_terminal.<reason>` stays for the real settlements and `plan.reason.<reason>` keeps the taxonomy | `fmd/orchestrate/plan.py:PlanningPass.run` |
+| D47.5 | Rows already settled before this change would have stayed discarded forever: their settlement fingerprint never recorded a deciding signal, so no input could prove it stale | An ambiguity settlement is compared on the pre-read inputs only (planner version, entity hint); one that carries no deciding signal is re-read exactly once and re-settled with it. Bounded by the same attempt series, so it cannot loop | `fmd/orchestrate/retry.py:settlement_is_stale`, `fmd/orchestrate/plan.py:_reopen_stale_terminals`, `_park_if_exhausted` |
+
+Residual risk: after `retry.max_attempts` the row is still settled terminal (the document stays
+in the human queue, and `--force`, a moved planner version or a newly learned entity hint can
+re-open it). A changed text alone does not re-open a settled row - the same contract as
+`family_undetected_text` - because the digest is not knowable before reading again. The deciding
+signal lives in `retry_state.last_reason`; `documents.plan_reason` keeps the stable code the SQL
+filters and the review queue depend on.

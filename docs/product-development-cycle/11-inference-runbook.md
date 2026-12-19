@@ -2624,10 +2624,13 @@ results, admission notifications, fee/placement reports) or documents from a
 health-sciences institution (entity/domain evidence), and the plan records the
 admitting class (`relevance_signal_class` = programme/subject/institution).
 An MLT-adjacent text with no decisive signal is parked `needs_review` with
-`mlt_relevance_ambiguous`; a text with nothing at all abstains with
-`not_mlt_relevant` (both stable planner reasons, so `--force` may re-decide
-them). Both gates are configured in `plan.yaml` and pinned by
-`tests/test_plan_gates.py`.
+`mlt_relevance_ambiguous` and consumes the bounded retry ledger (its attempt
+reason fingerprints the text, the planner version and the deciding signal:
+family, subject/institution near-miss counts and first terms) instead of being
+settled as a content verdict - ambiguity is UNKNOWN, not a negative. A text
+with nothing at all abstains with `not_mlt_relevant` (both stable planner
+reasons, so `--force` may re-decide them). Both gates are configured in
+`plan.yaml` and pinned by `tests/test_plan_gates.py`.
 
 ### The intended classification (pinned by `tests/test_plan_family_coverage.py`)
 

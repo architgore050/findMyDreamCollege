@@ -19,9 +19,11 @@ Semantics kept by every caller:
   (:func:`is_terminal_http_status`) keep their recorded decision and leave a
   ``terminal`` ledger row that the retry queue excludes (``--force``, or the
   planning pass re-opening a verdict whose settlement inputs changed, is the
-  only way back). Only host conditions that may clear on their own
-  (missing text, acquisition failure, budget, OOM, failed chunk window) get
-  a backoff row;
+  only way back). A bounded ambiguity settlement also records the deciding
+  signal it answered with: one written without it cannot prove which question
+  it decided and is re-read exactly once (:func:`settlement_is_stale`). Only
+  host conditions that may clear on their own (missing text, acquisition
+  failure, budget, OOM, failed chunk window) get a backoff row;
 * a T3 refusal is terminal, not a host condition: it parks immediately with
   the specific review reason (:func:`review_park_reason`) and is never
   settled as a success (the ledger is left for a human to clear);
@@ -249,19 +251,36 @@ ADMISSION_REFUSAL_REASONS = ("not_mlt_relevant", "no_mlt_programme")
 FINGERPRINT_SEPARATOR = "|fp:"
 
 
-def attempt_fingerprint(text_digest: str | None, planner_version: str) -> str:
+def attempt_fingerprint(
+    text_digest: str | None, planner_version: str, *, signal: str | None = None
+) -> str:
     """Identity of one planning input: the text read and the planner version.
 
     Same fingerprint on two attempts means the planner was handed the same
     bytes at the same version, so another read cannot produce new information.
+    ``signal`` extends that identity with the evidence the decision itself
+    recorded (for the MLT-relevance gate: the detected family and the
+    near-miss subject/institution terms). A different signal means the text or
+    the rules now say something else, so the bound must restart rather than
+    spend the previous series' budget.
     """
     digest = (text_digest or "no-text")[:12]
-    return f"{digest}:plan_v{planner_version}"
+    base = f"{digest}:plan_v{planner_version}"
+    return f"{base}:{signal}" if signal else base
 
 
-def reason_with_fingerprint(reason: str, *, text_digest: str | None, planner_version: str) -> str:
+def reason_with_fingerprint(
+    reason: str,
+    *,
+    text_digest: str | None,
+    planner_version: str,
+    signal: str | None = None,
+) -> str:
     """Attach the input fingerprint to a retry reason (see :data:`FINGERPRINT_SEPARATOR`)."""
-    return f"{reason}{FINGERPRINT_SEPARATOR}{attempt_fingerprint(text_digest, planner_version)}"
+    return (
+        f"{reason}{FINGERPRINT_SEPARATOR}"
+        f"{attempt_fingerprint(text_digest, planner_version, signal=signal)}"
+    )
 
 
 def fingerprint_of(reason: str | None) -> str | None:
@@ -280,7 +299,12 @@ def reason_code(reason: str | None) -> str | None:
     return value.split(FINGERPRINT_SEPARATOR, 1)[0] or None
 
 
-def settlement_fingerprint(planner_version: str, *, entity_hint: int | None = None) -> str:
+def settlement_fingerprint(
+    planner_version: str,
+    *,
+    entity_hint: int | None = None,
+    signal: str | None = None,
+) -> str:
     """Identity of the inputs a *terminal* verdict depended on.
 
     A terminal verdict is only final for the inputs that produced it. Two of
@@ -290,9 +314,14 @@ def settlement_fingerprint(planner_version: str, *, entity_hint: int | None = No
     deliberately absent: it is not knowable before reading the document again,
     and a changed text is already covered by the digest in
     :func:`attempt_fingerprint`.
+
+    ``signal`` is the bounded attempt's own deciding evidence, recorded for the
+    operator (and to prove a settlement knows which question it answered); it is
+    never part of the staleness comparison itself.
     """
     entity = "none" if entity_hint is None else str(int(entity_hint))
-    return f"plan_v{planner_version}:ent_{entity}"
+    base = f"plan_v{planner_version}:ent_{entity}"
+    return f"{base}:{signal}" if signal else base
 
 
 def settlement_planner_version(reason: str | None) -> str | None:
@@ -311,10 +340,14 @@ def settlement_planner_version(reason: str | None) -> str | None:
 
 
 def reason_with_settlement(
-    reason: str, *, planner_version: str, entity_hint: int | None = None
+    reason: str,
+    *,
+    planner_version: str,
+    entity_hint: int | None = None,
+    signal: str | None = None,
 ) -> str:
     """Attach the settlement fingerprint to a terminal verdict's ledger reason."""
-    fingerprint = settlement_fingerprint(planner_version, entity_hint=entity_hint)
+    fingerprint = settlement_fingerprint(planner_version, entity_hint=entity_hint, signal=signal)
     return f"{reason}{FINGERPRINT_SEPARATOR}{fingerprint}"
 
 
@@ -324,6 +357,7 @@ def settlement_is_stale(
     planner_version: str,
     entity_hint: int | None = None,
     terminal_refusal: bool = False,
+    terminal_ambiguous: bool = False,
 ) -> bool:
     """Did an input behind a settled verdict change since it was recorded?
 
@@ -342,8 +376,24 @@ def settlement_is_stale(
     pre-fingerprint row stays settled (nothing recorded that a re-read could
     improve), and a row fingerprinted to an *attempt* on other bytes is never
     trusted as a settlement of these inputs.
+
+    ``terminal_ambiguous`` marks a bounded ambiguity settlement
+    (``mlt_relevance_ambiguous``). It has no deciding token, so only the
+    pre-read inputs (planner version, entity hint) are compared - the recorded
+    signal is evidence for the operator, not a staleness key. A settlement that
+    predates the signal cannot prove which question it answered and is re-read
+    exactly once; the next settlement records the signal and is held.
     """
     stored = fingerprint_of(reason)
+    if terminal_ambiguous:
+        if stored is None:
+            return False
+        parts = stored.split(":")
+        if len(parts) < 3:
+            return True
+        return ":".join(parts[:2]) != settlement_fingerprint(
+            planner_version, entity_hint=entity_hint
+        )
     if terminal_refusal:
         if stored is None:
             return False
@@ -368,9 +418,11 @@ def is_terminal_plan_reason(reason: str | None, *, state: str | None = None) -> 
 
     ``needs_review`` is terminal whatever its reason: the document is parked
     in the human queue and only a person (or an explicit ``--force`` run)
-    moves it. The codes in :data:`TERMINAL_PLAN_REASONS` are the planner's
-    answer about the document's content. The planner version stamp
-    (``<code>|plan_v1``) is stripped before matching, and a T3 park
+    moves it. Callers that own the bounded ledger exclude the reasons they
+    retry (an unresolved hint) before asking, so a terminal row is only written
+    once that bound is spent. The codes in :data:`TERMINAL_PLAN_REASONS` are
+    the planner's answer about the document's content. The planner version
+    stamp (``<code>|plan_v1``) is stripped before matching, and a T3 park
     (``t3_needs_review:<reason>``) is terminal because it is already parked.
     """
     if state == "needs_review":

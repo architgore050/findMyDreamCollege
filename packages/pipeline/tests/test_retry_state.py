@@ -38,6 +38,7 @@ from fmd.orchestrate.retry import (
     settle_terminal,
     settlement_fingerprint,
     settlement_is_stale,
+    settlement_planner_version,
 )
 from fmd.plan.versioning import planner_version
 
@@ -77,6 +78,35 @@ def test_attempt_fingerprint_identifies_one_planning_input() -> None:
     assert reason_code(None) is None
 
 
+def test_attempt_fingerprint_carries_the_deciding_signal() -> None:
+    """The identity extends to the evidence a decision recorded.
+
+    Two reads of the same bytes at the same version that saw different signals
+    (a family, subject near-misses) are not the same question: the bound must
+    restart instead of spending the previous series' budget.
+    """
+    first = reason_with_fingerprint(
+        "mlt_relevance_ambiguous",
+        text_digest="a" * 64,
+        planner_version="6",
+        signal="fam_curriculum:subj_3:inst_0",
+    )
+    second = reason_with_fingerprint(
+        "mlt_relevance_ambiguous",
+        text_digest="a" * 64,
+        planner_version="6",
+        signal="fam_curriculum:subj_5:inst_0",
+    )
+
+    assert reason_code(first) == "mlt_relevance_ambiguous"
+    assert fingerprint_of(first) == attempt_fingerprint(
+        "a" * 64, "6", signal="fam_curriculum:subj_3:inst_0"
+    )
+    assert fingerprint_of(first) != fingerprint_of(second)
+    # The signal never masquerades as a settlement (which starts with plan_v).
+    assert settlement_planner_version(first) is None
+
+
 def test_settlement_fingerprint_bounds_terminal_reopen() -> None:
     """A settled verdict is stale only when a settlement input changed."""
     reason = reason_with_settlement("not_mlt_relevant", planner_version="6", entity_hint=7)
@@ -93,6 +123,38 @@ def test_settlement_fingerprint_bounds_terminal_reopen() -> None:
     # version it was decided at was never recorded).
     assert not settlement_is_stale("not_mlt_relevant", planner_version="6", entity_hint=None)
     assert settlement_is_stale("not_mlt_relevant", planner_version="6", entity_hint=7)
+
+
+def test_ambiguous_settlement_is_reopened_once_until_it_records_its_signal() -> None:
+    """A bounded ambiguity settlement is final only once it names its evidence."""
+    legacy = reason_with_settlement(
+        "mlt_relevance_ambiguous", planner_version="6", entity_hint=None
+    )
+    # No deciding signal recorded: one re-read, whatever the inputs say.
+    assert settlement_is_stale(
+        legacy, planner_version="6", entity_hint=None, terminal_ambiguous=True
+    )
+    recorded = reason_with_settlement(
+        "mlt_relevance_ambiguous",
+        planner_version="6",
+        entity_hint=7,
+        signal="amb_fam_curriculum:subj_3:inst_0",
+    )
+    # With the signal recorded only the pre-read inputs re-open it.
+    assert not settlement_is_stale(
+        recorded, planner_version="6", entity_hint=7, terminal_ambiguous=True
+    )
+    assert settlement_is_stale(
+        recorded, planner_version="6", entity_hint=8, terminal_ambiguous=True
+    )
+    assert settlement_is_stale(
+        recorded, planner_version="7", entity_hint=7, terminal_ambiguous=True
+    )
+    # A row fingerprinted to an attempt on other bytes is never trusted.
+    attempt = reason_with_fingerprint(
+        "mlt_relevance_ambiguous", text_digest="b" * 64, planner_version="6"
+    )
+    assert settlement_is_stale(attempt, planner_version="6", entity_hint=7, terminal_ambiguous=True)
 
 
 def test_terminal_refusal_is_not_reopened_by_an_entity_hint() -> None:
