@@ -1021,3 +1021,29 @@ Residual risk: the score is still entity-keyed and shared by every scoreable pro
 institution; a gated programme's page now shows no score, while its claims/evidence panels still
 show entity evidence (that is evidence, not a score). No other read surface joins a stored score
 to a programme.
+
+## 36. Recognition fall-through in the scorer: a grade claim shadowed a readable status (2026-12-19)
+
+Deep analysis of drained13ad: the recognition walk added to programme materialisation (§33,
+D43.1) was never mirrored in scoring. Entity 279's latest
+`accreditation.institution_recognition_status` claim is 2234 ("A++",
+`qualifier.recognition_kind='naac_grade'`) while an older "Section-III & 12B" claim under the
+same predicate was never tried: the academic-quality collector read only the latest claim, so
+claim 2234 was recorded as `value cannot be scored under the configured method` and no
+component was produced. 15 entities in the run had a latest status claim that is not scorable
+as recognition (bare A, A+, A++, B, Five Star...), including scored entities 279, 714, 778
+and 834. This closes the residual risk recorded under §33 for the score insight as well.
+
+| ID | Cause | Fix | Where |
+|---|---|---|---|
+| D46.1 | Scoring took only the newest recognition claim, so an unreadable or grade-valued newest claim hid older readable status claims under the same predicate | The recognition walk (`choose_recognition_claim`) lives in `fmd/recognition.py` and both materialisation and scoring call it: a real status outranks a NAAC grade whatever the recency, an unreadable claim never ends the walk, and the fallback stays the best claim so UNKNOWN keeps a real claim id. `recognition_rank` is the one classifier (status 0, grade 1, unreadable None) | `fmd/recognition.py:choose_recognition_claim`, `recognition_rank`; `fmd/ingest/programmes.py:_best_recognition_claim`; `fmd/score/sub_scores.py:_recognition_claim_for_rule` |
+| D46.2 | A bare grade in a recognition slot had no transform: the parser needs a context word, so "A++" read as UNKNOWN while `recognition_grade` already knew it | `_component_score` routes grade-valued recognition wording to the `naac_grade` transform; it is never scored as a status (a grade is quality evidence, not recognition) | `fmd/score/sub_scores.py:_component_score` |
+| D46.3 | Every unusable claim of the predicate was collapsed into one rejection (the latest only) | Each claim the registry refuses, or that reads as no configured value, keeps its own `rejected` entry with predicate, claim id and reason; the entity's academic quality is built from the best readable claim | `fmd/score/sub_scores.py:_recognition_claim_for_rule` |
+| D46.4 | The mandatory recognition insight still used `index.latest(...)` per predicate and could cite the shadowing claim | The insight uses the same walk over the predicate pools (programme scope first, then institution scope) | `fmd/score/__init__.py:score_programme`, `fmd/score/sub_scores.py:best_recognition_claim` |
+
+Residual risk: a readable grade that loses to a readable status is not recorded as rejected -
+it is valid evidence, not rejected - so its own grade transform is not applied when a status
+exists (the same best-only principle as materialisation, no double counting). A
+`accreditation.naac_grade` claim whose value is wordy prose is still not parsed by the grade
+transform (unchanged). A wording outside the parser's component vocabulary stays UNKNOWN with
+its per-claim rejection reason.

@@ -19,7 +19,12 @@ from dataclasses import dataclass, field
 from statistics import NormalDist
 from typing import Any
 
-from fmd.recognition import parse_recognition_value
+from fmd.recognition import (
+    choose_recognition_claim,
+    parse_recognition_value,
+    recognition_grade,
+    recognition_rank,
+)
 from fmd.score.config import ScoringConfig
 from fmd.score.evidence import (
     ClaimIndex,
@@ -274,6 +279,15 @@ def _specs_for(registry: PredicateRegistry, component: str) -> tuple[ComponentSp
     return tuple(specs)
 
 
+def _claim_order(claim: ClaimView) -> tuple[str, str]:
+    """Recency order: observed date, then claim id (the latest-claim order)."""
+
+    return (
+        claim.observed_at.isoformat() if claim.observed_at else "",
+        str(claim.claim_id),
+    )
+
+
 def _latest_for_rule(
     registry: PredicateRegistry, index: ClaimIndex, rule: PredicateRuleView
 ) -> ClaimView | None:
@@ -283,13 +297,75 @@ def _latest_for_rule(
     candidates = [claim for name in names for claim in index.all(name)]
     if not candidates:
         return None
-    candidates.sort(
-        key=lambda claim: (
-            claim.observed_at.isoformat() if claim.observed_at else "",
-            str(claim.claim_id),
-        )
+    return max(candidates, key=_claim_order)
+
+
+def _recognition_claim_for_rule(
+    registry: PredicateRegistry,
+    index: ClaimIndex,
+    rule: PredicateRuleView,
+    rejected: list[dict[str, str]],
+) -> ClaimView | None:
+    """Best readable claim for one recognition rule; every unusable claim is recorded.
+
+    Recognition wording accumulates: the newest claim can be unreadable while
+    an older one still proves the status, so the walk never stops at the first
+    claim. Each claim the registry refuses, or that reads as no configured
+    value, keeps its own ``rejected`` entry; the entity is scored from the best
+    readable claim (a real status outranks a NAAC grade, see
+    :func:`fmd.recognition.choose_recognition_claim`).
+    """
+
+    names = (rule.predicate, *registry.aliases_for(rule.predicate))
+    claims = [claim for name in names for claim in index.all(name)]
+    if not claims:
+        return None
+
+    def rank(claim: ClaimView) -> int | None:
+        if registry.rejects(claim, rule) is not None:
+            return None
+        return recognition_rank(claim.value)
+
+    best, _ = choose_recognition_claim(
+        ((claims, names),),
+        predicate_of=lambda claim: claim.predicate,
+        order=_claim_order,
+        rank=rank,
     )
-    return candidates[-1]
+    for claim in claims:
+        reason = registry.rejects(claim, rule)
+        if reason is None and rank(claim) is None:
+            reason = "value cannot be scored under the configured method"
+        if reason is not None:
+            rejected.append(
+                {
+                    "predicate": claim.predicate,
+                    "claim_id": str(claim.claim_id),
+                    "reason": reason,
+                }
+            )
+    return best
+
+
+def best_recognition_claim(index: ClaimIndex, pools: Sequence[Sequence[str]]) -> ClaimView | None:
+    """Best readable recognition claim across predicate pools, in priority order.
+
+    Pools are predicate-name groups ordered most specific first (programme
+    recognition before institution recognition). The first readable claim wins;
+    when every claim is unreadable the first pool's best claim is kept so the
+    caller still names a real claim id instead of None.
+    """
+
+    grouped = tuple(
+        ([claim for name in names for claim in index.all(name)], tuple(names)) for names in pools
+    )
+    best, fallback = choose_recognition_claim(
+        grouped,
+        predicate_of=lambda claim: claim.predicate,
+        order=_claim_order,
+        rank=lambda claim: recognition_rank(claim.value),
+    )
+    return best if best is not None else fallback
 
 
 def _profile_get(profile: Any, path: str, default: Any = None) -> Any:
@@ -378,10 +454,17 @@ def _component_score(
         transform = spec.transform or ""
         value = claim.value
         if transform == "recognition_status":
-            parsed = parse_recognition_value(value)
-            if parsed.transform is None:
-                return None
-            value, transform = parsed.value, parsed.transform
+            # A bare grade token has no context word for the parser but is
+            # still the NAAC grade fact: it is scored by the grade map, never
+            # as a status (a grade is quality evidence, not recognition).
+            grade = recognition_grade(value)
+            if grade is not None:
+                value, transform = grade, "naac_grade"
+            else:
+                parsed = parse_recognition_value(value)
+                if parsed.transform is None:
+                    return None
+                value, transform = parsed.value, parsed.transform
         score = apply_transform(value, context.config.transforms.get(transform))
         method = f"config_transform:{transform}"
     elif spec.kind == "saturating":
@@ -438,7 +521,10 @@ def _collect(
         rule = registry.resolve(spec.predicate)
         if rule is None:  # pragma: no cover - registry validated at load time
             continue
-        found = _latest_for_rule(registry, index, rule)
+        if spec.kind == "transform" and spec.transform == "recognition_status":
+            found = _recognition_claim_for_rule(registry, index, rule, rejected)
+        else:
+            found = _latest_for_rule(registry, index, rule)
         if found is None:
             continue
         reason = registry.rejects(found, rule)

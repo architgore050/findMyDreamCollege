@@ -284,7 +284,7 @@ def test_all_pools_unreadable_returns_the_fallback_claim_id() -> None:
     ]
 
     readable, fallback = _best_recognition_claim(
-        ((pool, mapping().institution_recognition_predicates),), mapping()
+        ((pool, mapping().institution_recognition_predicates),)
     )
 
     assert readable is None

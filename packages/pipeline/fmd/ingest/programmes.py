@@ -36,7 +36,13 @@ from typing import Any
 from fmd.er.normalise import normalise_name
 from fmd.programmes.normalise import strip_row_numbering
 from fmd.programmes.taxonomy import SCOPE_UNCERTAIN_REASON, ScopeDecision
-from fmd.recognition import parse_recognition_value, recognition_grade, recognition_predicate
+from fmd.recognition import (
+    choose_recognition_claim,
+    parse_recognition_value,
+    recognition_grade,
+    recognition_predicate,
+    recognition_rank,
+)
 
 #: Predicate vocabulary is data. The defaults mirror the committed registry so
 #: offline tests and one-off scripts work without a config dir; production
@@ -718,46 +724,22 @@ def _normalise_recognition(claim: Any, mapping: ProgrammeMapping) -> str:
 
 
 def _best_recognition_claim(
-    pools: Sequence[tuple[Sequence[Any], Iterable[str]]], mapping: ProgrammeMapping
+    pools: Sequence[tuple[Sequence[Any], Iterable[str]]],
 ) -> tuple[Any | None, Any | None]:
     """(best readable claim, best unreadable claim) across recognition pools.
 
     ``pools`` are ``(claims, predicates)`` pairs in priority order
-    (programme-scoped wording before institution-wide). Recognition wording
-    accumulates and a pool can be unreadable while a later pool still proves
-    recognition, so an unreadable pool never ends the walk: it contributes its
-    best claim as the fallback and the next pool is tried.
-
-    Within and across pools a real recognition status outranks a NAAC grade:
-    a grade is quality evidence, not a recognition status, and must never
-    shadow the UGC ``2(f)``/``12B``/Section-III status an institution also
-    prints. A grade is still readable when nothing better exists.
-
-    The fallback keeps the highest-priority pool's best claim (confidence,
-    then id) so an all-unreadable result is UNKNOWN with a reason that still
-    names a real claim id, never a bare None.
+    (programme-scoped wording before institution-wide). The walk itself lives in
+    :func:`fmd.recognition.choose_recognition_claim`, shared with scoring: an
+    unreadable claim never ends the walk and a NAAC grade never outranks a
+    recognition status.
     """
-    fallback: Any | None = None
-    grade: Any | None = None
-    for claims, predicates in pools:
-        for predicate in predicates:
-            matches = sorted(
-                (claim for claim in claims if _get(claim, "predicate") == predicate),
-                key=_sort_key,
-                reverse=True,
-            )
-            if not matches:
-                continue
-            if fallback is None:
-                fallback = matches[0]
-            for claim in matches:
-                if recognition_grade(_get(claim, "value")) is not None:
-                    if grade is None:
-                        grade = claim
-                    continue
-                if _normalise_recognition(claim, mapping) != "unknown":
-                    return claim, fallback
-    return grade, fallback
+    return choose_recognition_claim(
+        pools,
+        predicate_of=lambda claim: str(_get(claim, "predicate", "")),
+        order=_sort_key,
+        rank=lambda claim: recognition_rank(_get(claim, "value")),
+    )
 
 
 def field_for_predicate_map(mapping: ProgrammeMapping) -> dict[str, str]:
@@ -975,8 +957,7 @@ def _draft_for_name(
             (qualified_claims, mapping.recognition_predicates),
             (entity_level_claims, mapping.recognition_predicates),
             (entity_level_claims, mapping.institution_recognition_predicates),
-        ),
-        mapping,
+        )
     )
     # Nothing readable in any pool: keep the fallback claim so UNKNOWN is
     # recorded with its reason and the claim id behind it.
