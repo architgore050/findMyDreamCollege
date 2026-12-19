@@ -1000,3 +1000,24 @@ programme of an institution. A later forced upsert replaces the survivor's
 until the next `--force` rewrite (the claim itself is never deleted; only the
 row's provenance map entry is dropped). Institutions with no current row are
 left untouched by design.
+
+## 35. Score read paths: a gated programme never inherits its entity's score (2026-12-19)
+
+Deep analysis of drained13ac: scores are entity-keyed, but the programme detail read path served
+`ScoresRepo.latest_for_entity(programme.institution_id)` without checking the programme's own
+gate. 22 programmes sat at scored institutions and 9 of them were `needs_review` or out of scope
+yet carried a score they were explicitly gated from - e.g. programme 1661 "M.SC MEDICAL LABORATORY
+TECHNOLOGY" (postgraduate, needs_review), 312 "Master of Medical Laboratory Science - Medical
+Biochemistry", 194/195 at institution 714, and institution 1107's composite 69.28 served for its
+M.Sc MLT. The scoring stage refuses these rows (scope guard), but the read API served the entity
+score anyway.
+
+| ID | Cause | Fix | Where |
+|---|---|---|---|
+| D45.1 | The detail read path joined the entity score to every programme without applying the programme's own gate | `_latest_score(database, programme)` returns `None` unless `is_scoreable(programme)` (in scope, not needs_review) and only then reads `latest_for_entity`; the detail and admin rerun paths both use it | `fmd/api.py:_latest_score`, `get_programme`, `scoring_rerun` |
+| D45.2 | Rankings and compare already gated, but nothing proved the detail path did | DB test seeds one institution with a clean, a needs_review and an out-of-scope programme plus one stored score: detail serves it only for the clean row, the filters payload carries no score, compare answers 422 and rankings exclude both gated rows | `tests/test_api.py:test_gated_programme_detail_never_serves_the_entity_score` |
+
+Residual risk: the score is still entity-keyed and shared by every scoreable programme of an
+institution; a gated programme's page now shows no score, while its claims/evidence panels still
+show entity evidence (that is evidence, not a score). No other read surface joins a stored score
+to a programme.
