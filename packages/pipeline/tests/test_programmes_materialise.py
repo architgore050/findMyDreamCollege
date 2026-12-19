@@ -19,6 +19,7 @@ from fmd.ingest.materialise import (
 from fmd.ingest.programmes import (
     AGGREGATE_SEATS_REFUSED,
     ATTRIBUTE_FIELDS,
+    DUPLICATE_PROGRAMME_MERGED,
     ProgrammeMapping,
     field_for_predicate_map,
     programme_drafts,
@@ -414,6 +415,8 @@ def test_declared_synonyms_fold_an_existing_duplicate_row() -> None:
     survivor = repo.rows[(1, "bsc mlt")]
     assert survivor.needs_review is False
     merge = next(item for item in result.rejected if item.get("merge") == "folded")
+    assert merge["folded_rows"][0]["basis"] == "exact_normalised_name"
+    assert merge["folded_rows"][0]["programme_id"] == stale.id
     assert merge["merged_rows"] == {
         "cost_items_moved": 0,
         "field_sources_inherited": 0,
@@ -444,6 +447,153 @@ def test_synonym_fold_is_planned_only_in_a_dry_run() -> None:
     assert result.merged == 1
     assert len(repo.rows) == 1  # unchanged: nothing written, nothing folded
     assert any(item.get("merge") == "planned" for item in result.rejected)
+
+
+def test_duplicate_fold_resolves_a_stored_row_by_its_old_key() -> None:
+    """drained13: the adjudicated duplicate is stored under a previous key."""
+    repo = _programmes(
+        [
+            claim(1, 1, "seats.programme_name", "B.Sc. MLT"),
+            claim(2, 1, "curriculum.programme_name", "Bachelor of Medical Laboratory Sciences"),
+        ]
+    )
+    old, _created = repo.upsert(
+        ProgrammeCreate(
+            institution_id=1,
+            name="Bachelorof Medical Laboratory Science",
+            credential_level="degree",
+            normalised_name="bachelorof medical laboratory science",
+            needs_review=True,
+            review_reasons=["possible_duplicate_programme_name"],
+        )
+    )
+    repo.upsert(
+        ProgrammeCreate(
+            institution_id=1,
+            name="B.Sc. Medical Laboratory Technology",
+            credential_level="degree",
+            normalised_name="bsc mlt",
+            needs_review=True,
+            review_reasons=["possible_duplicate_programme_name"],
+        )
+    )
+
+    result = materialise_programmes(repo, _entities(), ProgrammeMapping.from_params(None))
+
+    assert result.merged == 1
+    assert old.id not in {row.id for row in repo.rows.values()}
+    assert repo.rows[(1, "bsc mlt")].needs_review is False
+    merge = next(
+        item for item in result.rejected if item.get("reason") == DUPLICATE_PROGRAMME_MERGED
+    )
+    assert merge["merge"] == "folded"
+    assert merge["folded_rows"] == [
+        {
+            "programme_id": old.id,
+            "normalised_name": "bachelorof medical laboratory science",
+            "basis": "name_similarity",
+            "merged_rows": {
+                "cost_items_moved": 0,
+                "field_sources_inherited": 0,
+                "rows_deleted": 1,
+            },
+        }
+    ]
+
+
+def test_duplicate_fold_never_touches_an_unrelated_row() -> None:
+    repo = _programmes(
+        [
+            claim(1, 1, "seats.programme_name", "B.Sc. MLT"),
+            claim(2, 1, "curriculum.programme_name", "Bachelor of Medical Laboratory Sciences"),
+        ]
+    )
+    repo.upsert(
+        ProgrammeCreate(
+            institution_id=1,
+            name="Bachelorof Medical Laboratory Science",
+            credential_level="degree",
+            normalised_name="bachelorof medical laboratory science",
+            needs_review=True,
+        )
+    )
+    unrelated, _created = repo.upsert(
+        ProgrammeCreate(
+            institution_id=1,
+            name="B.Sc. Nursing",
+            credential_level="degree",
+            normalised_name="bsc nursing",
+            needs_review=True,
+        )
+    )
+
+    result = materialise_programmes(repo, _entities(), ProgrammeMapping.from_params(None))
+
+    assert unrelated.id in {row.id for row in repo.rows.values()}
+    assert result.merged == 1  # the real duplicate, not the unrelated row
+    audit = next(item for item in result.reconciliations if item["programme_id"] == unrelated.id)
+    assert audit["merge"] == "no_identity_match"
+
+
+def test_duplicate_fold_is_idempotent() -> None:
+    repo = _programmes(
+        [
+            claim(1, 1, "seats.programme_name", "B.Sc. MLT"),
+            claim(2, 1, "curriculum.programme_name", "Bachelor of Medical Laboratory Sciences"),
+        ]
+    )
+    repo.upsert(
+        ProgrammeCreate(
+            institution_id=1,
+            name="Bachelorof Medical Laboratory Science",
+            credential_level="degree",
+            normalised_name="bachelorof medical laboratory science",
+            needs_review=True,
+        )
+    )
+
+    first = materialise_programmes(repo, _entities(), ProgrammeMapping.from_params(None))
+    second = materialise_programmes(repo, _entities(), ProgrammeMapping.from_params(None))
+
+    assert first.merged == 1
+    assert second.merged == 0
+    assert second.reconciliations == ()
+    assert len(repo.rows) == 1
+
+
+def test_old_spelling_draft_is_folded_into_the_declared_group() -> None:
+    """A typo'd key joins the group at plan time, so its row is not recreated."""
+    repo = _programmes(
+        [
+            claim(1, 1, "curriculum.programme_name", "Bachelorof Medical Laboratory Science"),
+            claim(2, 1, "seats.programme_name", "B.Sc. MLT"),
+            claim(3, 1, "curriculum.programme_name", "Bachelor of Medical Laboratory Sciences"),
+        ]
+    )
+    repo.upsert(
+        ProgrammeCreate(
+            institution_id=1,
+            name="Bachelorof Medical Laboratory Science",
+            credential_level="degree",
+            normalised_name="bachelorof medical laboratory science",
+            needs_review=True,
+        )
+    )
+
+    result = materialise_programmes(repo, _entities(), ProgrammeMapping.from_params(None))
+
+    assert len(result.entries) == 1
+    assert result.entries[0].normalised_name == "bsc mlt"
+    merge = next(
+        item
+        for item in result.rejected
+        if item.get("reason") == DUPLICATE_PROGRAMME_MERGED
+        and item.get("normalised_name") == "bachelorof medical laboratory science"
+    )
+    assert merge["basis"] == "name_similarity"
+    assert merge["folded_rows"][0]["basis"] == "exact_normalised_name"
+    assert result.merged == 1
+    assert len(repo.rows) == 1
 
 
 # ------------------------------------- stale-key reconciliation (rename drift)
@@ -544,6 +694,25 @@ def test_stale_reconciliation_is_planned_only_in_a_dry_run() -> None:
     assert result.merged == 1
     assert result.reconciliations[0]["merge"] == "planned"
     assert len(repo.rows) == 1  # nothing folded in a dry run
+
+
+def test_stale_row_is_never_folded_into_a_different_credential() -> None:
+    """drained13: a master's MLS row was folded into a bachelor's MLT row."""
+    repo = _programmes([claim(1, 1, "seats.programme_name", "B.Sc. MLT")])
+    stale = _stale_row(
+        repo,
+        name="Master of Medical Laboratory Science - Medical Biochemistry",
+        normalised_name="master medical laboratory science medical biochemistry",
+        credential_level="postgraduate",
+        review_reasons=["possible_duplicate_programme_name"],
+    )
+
+    result = materialise_programmes(repo, _entities(), ProgrammeMapping.from_params(None))
+
+    assert result.merged == 0
+    assert stale.id in {row.id for row in repo.rows.values()}
+    audit = next(item for item in result.reconciliations if item["programme_id"] == stale.id)
+    assert audit["merge"] == "no_identity_match"
 
 
 # ------------------------------------------------- evidence completeness (W8)

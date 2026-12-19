@@ -30,7 +30,7 @@ from fmd.db import (
     SnapshotsRepo,
 )
 from fmd.db.repositories import ClaimVerification
-from fmd.ingest.materialise import materialise_from_database
+from fmd.ingest.materialise import materialise_from_database, materialise_programmes
 from fmd.ingest.programmes import DUPLICATE_PROGRAMME_MERGED, ProgrammeMapping
 from fmd.orchestrate.ingest import ProgrammeStage
 from fmd.orchestrate.ledger import RunSummary, utcnow
@@ -57,6 +57,28 @@ def _suffix() -> str:
     return uuid.uuid4().hex[:8]
 
 
+class _InstitutionProgrammes(ProgrammesRepo):
+    """ProgrammesRepo whose claim feed is limited to one institution.
+
+    ``materialise_programmes`` reads every claim in the schema; the DB test
+    schema is shared by the whole session, so the feed is narrowed rather than
+    letting one test materialise another test's rows.
+    """
+
+    def __init__(self, database, institution_id: int) -> None:
+        super().__init__(database)
+        self._institution_id = institution_id
+
+    def materialisation_claims(self, *, inventory_evidence_predicates=()):  # type: ignore[override]
+        return [
+            row
+            for row in super().materialisation_claims(
+                inventory_evidence_predicates=inventory_evidence_predicates
+            )
+            if row["entity_id"] == self._institution_id
+        ]
+
+
 def _evidence(
     database, suffix: str, *, role: str = "evidence", page_range: str | None = None
 ) -> tuple[int, int]:
@@ -75,6 +97,26 @@ def _evidence(
     )
     extraction = ExtractionsRepo(database).create(
         ExtractionCreate(snapshot_id=snapshot.id, tool="test", text=text, page_range=page_range)
+    )
+    return extraction.id, len(text)
+
+
+def _evidence_with_text(database, suffix: str, text: str) -> tuple[int, int]:
+    """An evidence extraction whose text the claims' quotes actually resolve in."""
+    document = DocumentsRepo(database).upsert(
+        DocumentUpsert(
+            url=f"https://example.ac.in/{suffix}-text.pdf",
+            domain="example.ac.in",
+            kind="curriculum",
+            role="evidence",
+        )
+    )
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    snapshot = SnapshotsRepo(database).create(
+        SnapshotCreate(document_id=document.id, sha256=digest, bytes_path=f"o/{digest}")
+    )
+    extraction = ExtractionsRepo(database).create(
+        ExtractionCreate(snapshot_id=snapshot.id, tool="test", text=text)
     )
     return extraction.id, len(text)
 
@@ -1222,6 +1264,85 @@ def test_0010_update_scope_and_merge_into(pg_database) -> None:
     assert [item.id for item in CostItemsRepo(pg_database).list_for_programme(survivor.id)] == [
         cost.id
     ]
+
+
+def test_materialise_folds_an_old_key_duplicate_and_shrinks_review(pg_database) -> None:
+    """drained13 shape: bsc mls and bsc mlt are one programme, stored twice.
+
+    The stored duplicate carries an older key than the adjudicated one, so an
+    exact-key fold misses it forever. Materialisation must resolve it by the
+    adjudicated synonym identity, delete it, and leave the survivor clean.
+    """
+    suffix = _suffix()
+    institution_id = _institution(pg_database, suffix)
+    extraction_id, text_len = _evidence(pg_database, suffix)
+    mls = "Bachelor of Medical Laboratory Sciences"
+    mls_extraction, mls_len = _evidence_with_text(
+        pg_database, suffix, f"{mls} is offered at this institute."
+    )
+    _claim(
+        pg_database,
+        institution_id,
+        extraction_id,
+        text_len,
+        "seats.programme_name",
+        "B.Sc. MLT",
+        quote="B.Sc. MLT",
+        char_end=9,
+    )
+    _claim(
+        pg_database,
+        institution_id,
+        mls_extraction,
+        mls_len,
+        "curriculum.programme_name",
+        mls,
+        quote=mls,
+        char_end=len(mls),
+    )
+    repo = _InstitutionProgrammes(pg_database, institution_id)
+    old = repo.create(
+        ProgrammeCreate(
+            institution_id=institution_id,
+            name="Bachelorof Medical Laboratory Science",
+            credential_level="degree",
+            normalised_name="bachelorof medical laboratory science",
+            needs_review=True,
+            review_reasons=["possible_duplicate_programme_name"],
+        )
+    )
+    repo.create(
+        ProgrammeCreate(
+            institution_id=institution_id,
+            name="B.Sc. Medical Laboratory Technology",
+            credential_level="degree",
+            normalised_name="bsc mlt",
+            needs_review=True,
+            review_reasons=["possible_duplicate_programme_name"],
+        )
+    )
+    assert len(repo.list_for_institution(institution_id)) == 2
+    assert sum(row.needs_review for row in repo.list_for_institution(institution_id)) == 2
+
+    entities = EntitiesRepo(pg_database)
+    mapping = ProgrammeMapping.from_params(None)
+    result = materialise_programmes(repo, entities, mapping)
+
+    rows = repo.list_for_institution(institution_id)
+    assert [row.normalised_name for row in rows] == ["bsc mlt"]
+    assert rows[0].needs_review is False  # one programme, no review flag left
+    assert repo.get(old.id) is None
+    assert result.merged == 1
+    merge = next(
+        item for item in result.rejected if item.get("reason") == DUPLICATE_PROGRAMME_MERGED
+    )
+    assert merge["merge"] == "folded"
+    assert merge["folded_rows"][0]["programme_id"] == old.id
+    assert merge["folded_rows"][0]["basis"] == "name_similarity"
+
+    again = materialise_programmes(repo, entities, mapping)
+    assert again.merged == 0
+    assert len(repo.list_for_institution(institution_id)) == 1
 
 
 def test_0010_in_scope_filter_and_score_skip(pg_database) -> None:

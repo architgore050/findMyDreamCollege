@@ -526,6 +526,59 @@ def credential_was_defaulted(name: str, mapping: ProgrammeMapping) -> bool:
     )
 
 
+#: Name ratio at which a spelling the alias table cannot resolve still counts
+#: as a declared synonym member. It is measured, not conventional: the older
+#: keys of the drained13 programme rows score 0.959 and 0.972 against their
+#: group's aliases, while the closest *undeclared* programme name
+#: ("Bachelor of Laboratory Sciences" vs the medical-laboratory group) scores
+#: 0.875. Below 0.9 a different programme would start merging into the group.
+SYNONYM_SPELLING_MIN_RATIO = 0.9
+
+
+def _group_spellings(group: str, mapping: ProgrammeMapping) -> tuple[str, ...]:
+    """Every normalised spelling the registry declares for one synonym group."""
+    members = next((members for key, members in mapping.synonym_groups if key == group), ())
+    spellings: set[str] = set(members)
+    for spelling, (key, _label) in mapping.aliases.items():
+        if key in members:
+            spellings.add(spelling)
+    for spelling in tuple(spellings):
+        spellings.add(_folded_key(spelling))
+    return tuple(sorted(spelling for spelling in spellings if spelling))
+
+
+def synonym_identity(name: str, mapping: ProgrammeMapping) -> tuple[str, str] | None:
+    """``(synonym group, basis)`` for a programme name or normalised key.
+
+    The declared synonym groups are the identity vocabulary: a name is first
+    ER-normalised and resolved through the alias table
+    (``basis="declared_member"``). An older spelling the table no longer knows
+    - a typo, a previous normalisation, a re-keyed row - is still recognised
+    when it is close enough to one of the group's declared spellings
+    (``basis="name_similarity"``). Similarity is only ever consulted *inside*
+    a declared group, never to invent one, and a different known credential
+    level (master's vs bachelor's) is never folded.
+    """
+    match = normalise_programme_name(name, mapping)
+    group = mapping.synonym_group(match.key)
+    if group is not None:
+        return group, "declared_member"
+    level = credential_level_for(match.key, mapping)
+    best: tuple[float, str] | None = None
+    for candidate_group, _members in mapping.synonym_groups:
+        for spelling in _group_spellings(candidate_group, mapping):
+            other = credential_level_for(spelling, mapping)
+            default = mapping.credential_default
+            if level != other and default not in (level, other):
+                continue
+            ratio = SequenceMatcher(None, match.key, spelling).ratio()
+            if ratio < SYNONYM_SPELLING_MIN_RATIO:
+                continue
+            if best is None or ratio > best[0]:
+                best = (ratio, candidate_group)
+    return (best[1], "name_similarity") if best is not None else None
+
+
 # ------------------------------------------------------------------- values
 
 
@@ -1034,9 +1087,17 @@ def _name_claim_id(draft: ProgrammeDraft, mapping: ProgrammeMapping) -> int:
     return 0
 
 
-def _draft_rank(draft: ProgrammeDraft, mapping: ProgrammeMapping) -> tuple[int, int]:
-    """Order one synonym group: most backed fields first, then earliest claim."""
-    return (len(draft.field_sources), -_name_claim_id(draft, mapping))
+def _draft_rank(draft: ProgrammeDraft, mapping: ProgrammeMapping) -> tuple[int, int, int]:
+    """Order one synonym group: registry spelling, most backed fields, then claim.
+
+    A draft whose key is a declared member outranks one that only joined the
+    group through spelling similarity, even when the older spelling carries
+    more attributes: the survivor's name is registry vocabulary, and
+    :func:`_fold_synonym` copies the loser's evidence onto it.
+    """
+    identity = synonym_identity(draft.normalised_name, mapping)
+    declared = 1 if identity is not None and identity[1] == "declared_member" else 0
+    return (declared, len(draft.field_sources), -_name_claim_id(draft, mapping))
 
 
 #: Materialisation attribute -> its ``field_sources`` field name. The
@@ -1113,9 +1174,9 @@ def _adjudicate_synonyms(
     """
     groups: dict[tuple[int, str], list[ProgrammeDraft]] = {}
     for draft in drafts:
-        group = mapping.synonym_group(draft.normalised_name)
-        if group is not None:
-            groups.setdefault((draft.institution_id, group), []).append(draft)
+        identity = synonym_identity(draft.normalised_name, mapping)
+        if identity is not None:
+            groups.setdefault((draft.institution_id, identity[0]), []).append(draft)
     folded: dict[tuple[int, str], dict[str, Any]] = {}
     survivors: dict[tuple[int, str], ProgrammeDraft] = {}
     for (institution_id, group), members in sorted(groups.items()):
@@ -1127,10 +1188,12 @@ def _adjudicate_synonyms(
             canonical, others, mapping
         )
         for member in others:
+            identity = synonym_identity(member.normalised_name, mapping)
             folded[(member.institution_id, member.normalised_name)] = {
                 "entity_id": institution_id,
                 "reason": DUPLICATE_PROGRAMME_MERGED,
                 "synonym_group": group,
+                "basis": identity[1] if identity is not None else "declared_member",
                 "name": member.name,
                 "normalised_name": member.normalised_name,
                 "claim_id": _name_claim_id(member, mapping),
@@ -1234,6 +1297,7 @@ __all__ = [
     "ATTRIBUTE_FIELDS",
     "DEFAULT_PROGRAMME_MAPPING",
     "DUPLICATE_PROGRAMME_MERGED",
+    "SYNONYM_SPELLING_MIN_RATIO",
     "NameMatch",
     "ProgrammeDraft",
     "ProgrammeMapping",
@@ -1245,4 +1309,5 @@ __all__ = [
     "names_are_similar",
     "normalise_programme_name",
     "programme_drafts",
+    "synonym_identity",
 ]

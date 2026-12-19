@@ -53,13 +53,23 @@ from fmd.ingest.programmes import (
     ProgrammeDraft,
     ProgrammeMapping,
     field_for_predicate_map,
+    names_are_similar,
     programme_drafts,
+    synonym_identity,
 )
 from fmd.orchestrate.ledger import RunSummary
 
 #: Reason recorded when a stored row's normalised name is no longer in the
 #: plan's current set and it is folded into the most similar current row.
 STALE_PROGRAMME_MERGED = "stale_programme_name_merged"
+
+#: Why a stored row was folded: its key was exactly the adjudicated duplicate's
+#: key, both keys resolve into one declared synonym group, or an older spelling
+#: was close enough to that group's aliases. Recorded on every fold so the
+#: audit says what identity evidence justified deleting the row.
+BASIS_EXACT_NAME = "exact_normalised_name"
+BASIS_SYNONYM_GROUP = "synonym_group"
+BASIS_NAME_SIMILARITY = "name_similarity"
 
 
 @dataclass(frozen=True)
@@ -556,6 +566,7 @@ def materialise_programmes(
         programmes,
         rejected,
         record_ids,
+        mapping=mapping,
         lookup_available=lookup_available,
         dry_run=dry_run,
         folded_ids=folded_ids,
@@ -564,6 +575,7 @@ def materialise_programmes(
         programmes,
         entries,
         record_ids,
+        mapping=mapping,
         lookup_available=lookup_available,
         dry_run=dry_run,
         skip_ids=folded_ids,
@@ -590,6 +602,7 @@ def _fold_existing_duplicates(
     rejected: list[dict[str, Any]],
     record_ids: Mapping[tuple[int, str], int],
     *,
+    mapping: ProgrammeMapping,
     lookup_available: bool,
     dry_run: bool,
     folded_ids: set[int] | None = None,
@@ -601,58 +614,156 @@ def _fold_existing_duplicates(
     database and still blocks scoring as ``needs_review``. It is a derived view
     of the same claims, so it is folded into the survivor (``merge_into`` moves
     cost items and deletes the row; claims are untouched) and the audit entry
-    records what was deleted. A dry run reports the plan only.
+    records what was deleted and on what identity basis.
+
+    The stored row is resolved by identity, not only by exact key: the
+    adjudicator may have decided ``bsc mls`` is ``bsc mlt`` while the row was
+    materialised as ``bachelorof medical laboratory science`` (drained13). The
+    row's key or name must resolve into the adjudicated synonym group; an
+    unrelated row, or one the plan still writes, is never a source. A dry run
+    reports the plan only.
     """
     merge_into = getattr(programmes, "merge_into", None)
+    lister = getattr(programmes, "list_for_institution", None)
+    current_ids = set(record_ids.values())
     merged = 0
     for entry in rejected:
         if entry.get("reason") != DUPLICATE_PROGRAMME_MERGED:
             continue
-        duplicate = (
-            _existing_row(programmes, int(entry["entity_id"]), entry["normalised_name"])
-            if lookup_available
-            else None
-        )
-        if duplicate is None:
+        institution_id = int(entry["entity_id"])
+        kept_id = record_ids.get((institution_id, entry["merged_into_normalised_name"]))
+        candidates: list[tuple[Any, str]] = []
+        if lookup_available:
+            duplicate = _existing_row(programmes, institution_id, entry["normalised_name"])
+            if duplicate is not None and int(duplicate.id) not in current_ids:
+                candidates.append((duplicate, BASIS_EXACT_NAME))
+            if callable(lister):
+                seen = {int(row.id) for row, _basis in candidates}
+                for row in lister(institution_id):
+                    row_id = int(row.id)
+                    if row_id in seen or row_id in current_ids:
+                        continue
+                    if kept_id is not None and row_id == kept_id:
+                        continue
+                    basis = _duplicate_basis(row, entry, mapping)
+                    if basis is not None:
+                        candidates.append((row, basis))
+        if not candidates:
             entry["merge"] = "nothing_to_fold"
             continue
-        kept_id = record_ids.get((int(entry["entity_id"]), entry["merged_into_normalised_name"]))
         if dry_run:
             # The survivor may itself be a planned create: the ids do not exist
             # yet, but the fold is exactly what a real run would do.
             entry["merge"] = "planned"
-            merged += 1
+            entry["folded_rows"] = [
+                {
+                    "programme_id": int(row.id),
+                    "normalised_name": getattr(row, "normalised_name", None),
+                    "basis": basis,
+                    "merge": "planned",
+                }
+                for row, basis in candidates
+            ]
+            merged += len(candidates)
             if folded_ids is not None:
-                folded_ids.add(int(duplicate.id))
+                folded_ids.update(int(row.id) for row, _basis in candidates)
             continue
-        if kept_id is None or int(duplicate.id) == kept_id:
+        if kept_id is None:
             entry["merge"] = "nothing_to_fold"
             continue
         if not callable(merge_into):
             entry["merge"] = "unsupported_by_repo"
             continue
-        entry["merged_rows"] = merge_into(int(duplicate.id), kept_id)
+        folded_rows: list[dict[str, Any]] = []
+        totals = {"cost_items_moved": 0, "field_sources_inherited": 0, "rows_deleted": 0}
+        for row, basis in candidates:
+            if int(row.id) == kept_id:
+                continue
+            stats = merge_into(int(row.id), kept_id)
+            folded_rows.append(
+                {
+                    "programme_id": int(row.id),
+                    "normalised_name": getattr(row, "normalised_name", None),
+                    "basis": basis,
+                    "merged_rows": stats,
+                }
+            )
+            for key in totals:
+                totals[key] += int(stats.get(key, 0))
+            if folded_ids is not None:
+                folded_ids.add(int(row.id))
+        if not folded_rows:
+            entry["merge"] = "nothing_to_fold"
+            continue
         entry["merge"] = "folded"
-        merged += 1
-        if folded_ids is not None:
-            folded_ids.add(int(duplicate.id))
+        entry["merged_rows"] = totals
+        entry["folded_rows"] = folded_rows
+        merged += len(folded_rows)
     return merged
 
 
-def _canonical_entry(stale_name: str, entries: Sequence[ProgrammePlanEntry]) -> ProgrammePlanEntry:
-    """The current row a stale key most likely renamed into.
+def _duplicate_basis(row: Any, entry: Mapping[str, Any], mapping: ProgrammeMapping) -> str | None:
+    """Why a stored row is the adjudicated duplicate, or ``None``.
 
-    Name similarity is the only discriminating signal the plan holds:
-    ``field_sources`` overlap is not (entity-level claims are shared by every
-    programme of one institution). Deterministic: highest ratio, then key.
+    The row's current key is tried first, then the printed name (an older row
+    may carry a key from a previous normalisation while its name still resolves
+    through the alias table). Only membership of the entry's declared synonym
+    group counts - the same identity the adjudicator used.
     """
-    return min(
-        entries,
-        key=lambda entry: (
-            -SequenceMatcher(None, stale_name, entry.normalised_name).ratio(),
-            entry.normalised_name,
-        ),
-    )
+    group = entry.get("synonym_group")
+    if not group:
+        return None
+    for value in (getattr(row, "normalised_name", None), getattr(row, "name", None)):
+        if not value:
+            continue
+        identity = synonym_identity(str(value), mapping)
+        if identity is None or identity[0] != group:
+            continue
+        return BASIS_SYNONYM_GROUP if identity[1] == "declared_member" else BASIS_NAME_SIMILARITY
+    return None
+
+
+def _identity_basis(left: str, right: str, mapping: ProgrammeMapping) -> str | None:
+    """The identity evidence that two keys are one programme, or ``None``."""
+    if left == right:
+        return BASIS_EXACT_NAME
+    left_identity = synonym_identity(left, mapping)
+    right_identity = synonym_identity(right, mapping)
+    if (
+        left_identity is not None
+        and right_identity is not None
+        and left_identity[0] == right_identity[0]
+    ):
+        if "declared_member" in (left_identity[1], right_identity[1]):
+            return BASIS_SYNONYM_GROUP
+        return BASIS_NAME_SIMILARITY
+    if names_are_similar(left, right, mapping):
+        return BASIS_NAME_SIMILARITY
+    return None
+
+
+def _canonical_entry(
+    stale_name: str, entries: Sequence[ProgrammePlanEntry], mapping: ProgrammeMapping
+) -> tuple[ProgrammePlanEntry, str] | None:
+    """The current row a stale key most likely renamed into, and why.
+
+    Identity is the guard, not raw spelling similarity: a row is only a
+    candidate when the two keys name the same programme (one synonym group, or
+    a conservative name match). Pure similarity folded a bachelor's MLT row
+    into a master's MLS row in drained13. Deterministic: highest ratio, then
+    key. ``None`` means the stale row has no identity match and is left alone.
+    """
+    candidates: list[tuple[float, str, ProgrammePlanEntry, str]] = []
+    for entry in entries:
+        basis = _identity_basis(stale_name, entry.normalised_name, mapping)
+        if basis is None:
+            continue
+        ratio = SequenceMatcher(None, stale_name, entry.normalised_name).ratio()
+        candidates.append((ratio, entry.normalised_name, entry, basis))
+    if not candidates:
+        return None
+    _ratio, _key, entry, basis = min(candidates, key=lambda item: (-item[0], item[1]))
+    return entry, basis
 
 
 def _reconcile_stale_rows(
@@ -660,6 +771,7 @@ def _reconcile_stale_rows(
     entries: Sequence[ProgrammePlanEntry],
     record_ids: Mapping[tuple[int, str], int],
     *,
+    mapping: ProgrammeMapping,
     lookup_available: bool,
     dry_run: bool,
     skip_ids: set[int] | None = None,
@@ -670,10 +782,11 @@ def _reconcile_stale_rows(
     re-aliased or re-normalised, the old key's row stays behind and blocks
     scoring as ``needs_review`` forever while a second row for the same
     programme is current. Per institution, every stored key outside the plan's
-    current set is merged into the most similar current entry: ``merge_into``
-    moves cost items and inherits field sources, claims are untouched, and the
-    audit entry records what happened. A current row is never a source, and a
-    second pass finds nothing (the stale keys are gone).
+    current set is matched by identity to a current entry and merged into it:
+    ``merge_into`` moves cost items and inherits field sources, claims are
+    untouched, and the audit entry records what happened and why. A current
+    row is never a source, an unrelated row is never folded, and a second pass
+    finds nothing (the stale keys are gone).
     """
     if not lookup_available or not entries:
         return 0, []
@@ -696,7 +809,20 @@ def _reconcile_stale_rows(
             stale_name = str(getattr(row, "normalised_name", "") or "")
             if stale_name in current_keys:
                 continue
-            survivor = _canonical_entry(stale_name, peers)
+            match = _canonical_entry(stale_name, peers, mapping)
+            if match is None:
+                audit.append(
+                    {
+                        "institution_id": institution_id,
+                        "reason": STALE_PROGRAMME_MERGED,
+                        "programme_id": row_id,
+                        "name": row.name,
+                        "normalised_name": stale_name,
+                        "merge": "no_identity_match",
+                    }
+                )
+                continue
+            survivor, basis = match
             target_id = record_ids.get((institution_id, survivor.normalised_name))
             entry: dict[str, Any] = {
                 "institution_id": institution_id,
@@ -707,6 +833,7 @@ def _reconcile_stale_rows(
                 "merged_into_id": target_id,
                 "merged_into": survivor.name,
                 "merged_into_normalised_name": survivor.normalised_name,
+                "basis": basis,
             }
             if dry_run:
                 entry["merge"] = "planned"
