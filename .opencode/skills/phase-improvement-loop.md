@@ -170,3 +170,21 @@ invariant 9, VRAM, a dependency timeout), keep it and record the reason in a
 decision doc next to the value. The same rule applies to every microdecision
 and macrodecision: nothing enters the repo without the problem it solves.
 Strip anything that does not solve a problem.
+
+## Waiting for long jobs: foreground block-wait, never a background waiter
+
+Background waiters (a `background: true` shell that sleeps until a unit exits)
+have failed us consistently: they are lost across compactions, never resume the
+agent, and the job then sits unattended. Do this instead:
+
+- The JOB runs detached and durable (`systemd-run --user --collect`, or
+  `scripts/run_logged.sh` under `nohup`) so a harness timeout never kills it.
+- The WAIT is one foreground shell command with a timeout sized to the job
+  (hours if needed), looping on the job state:
+  `while systemctl --user is-active --quiet <unit>; do sleep 60; done; <report>`.
+- If the harness interrupts the wait (a user message, a tool timeout), re-check
+  the job state and start another foreground wait. Never fall back to a
+  background waiter.
+- Subagents that run suites must run them in the foreground or be resumed by
+  session id after a block-wait (`tail --pid=<pytest> -f /dev/null`); they are
+  never resumed by a background process.
