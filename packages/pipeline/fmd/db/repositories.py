@@ -6022,8 +6022,10 @@ class CrawlFrontierRepo:
         and counting it would busy-loop the ``--until-drained`` chain. The same
         stamp decides the parked rows: ``failed`` rows and 404/410 expired
         ``done`` rows count again when ``revive_due`` can wake them.
-        ``in_progress`` is deliberately not counted: ``list_due`` never claims
-        it (a stale marker is crash recovery, not drain work).
+        ``in_progress`` is a durable claim. It counts as pending because a
+        later cycle requeues it (crash recovery, :meth:`requeue_in_progress`):
+        a claim left by a killed crawl is exactly the work the drain loop must
+        still run, not a row to forget.
         """
         with self.db.connection() as conn:
             row = conn.execute(
@@ -6031,6 +6033,7 @@ class CrawlFrontierRepo:
                 SELECT EXISTS (
                     SELECT 1 FROM crawl_frontier
                     WHERE (state = 'queued' AND next_allowed_at <= %s)
+                       OR state = 'in_progress'
                        OR (state = 'failed' AND next_allowed_at <= %s)
                        OR (state = 'done' AND expired_at IS NOT NULL
                            AND next_allowed_at <= %s)
@@ -6061,6 +6064,22 @@ class CrawlFrontierRepo:
                 (state, tier_used, attempts, url),
             ).fetchone()
         return FrontierRecord.model_validate(row) if row else None
+
+    def requeue_in_progress(self) -> int:
+        """Release claims a dead crawl left behind (crash recovery).
+
+        A claim is committed before its fetch, so a crash leaves it behind.
+        Stages run one process at a time; anything still ``in_progress`` when a
+        drain starts is therefore resumable work, never a live fetch.
+        """
+        with self.db.connection() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE crawl_frontier SET state = 'queued', updated_at = now()
+                WHERE state = 'in_progress'
+                """
+            )
+            return int(cursor.rowcount or 0)
 
     def expire(self, url: str, when: datetime, tier: str | None = None) -> FrontierRecord | None:
         """Park a 404/410 row: ``done`` + a re-check stamp + the expired marker.

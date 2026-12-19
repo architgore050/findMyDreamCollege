@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 from dataclasses import dataclass
 from typing import Any
 
@@ -405,11 +406,14 @@ class FirecrawlLocalFetcher:
     ) -> None:
         self._client = client
         self.guard = guard
+        #: Parallel cross-domain fetches share this tier: one lazy client.
+        self._client_lock = threading.Lock()
 
     def _get_client(self) -> FirecrawlLocalClient:
-        if self._client is None:
-            self._client = FirecrawlLocalClient.from_env()
-        return self._client
+        with self._client_lock:
+            if self._client is None:
+                self._client = FirecrawlLocalClient.from_env()
+            return self._client
 
     def fetch(self, request: FetchRequest) -> FetchResult:
         method = str(request.method or "GET").upper()

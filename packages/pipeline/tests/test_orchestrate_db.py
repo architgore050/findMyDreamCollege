@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -8,7 +9,7 @@ from urllib.parse import quote
 
 import psycopg
 import pytest
-from test_orchestrate_support import FakeFetcher, FakeSource, response
+from test_orchestrate_support import FakeFetcher, FakeSource, ProbeFetcher, response
 
 from fmd.cli import main
 from fmd.config import load_registry
@@ -336,6 +337,75 @@ def test_post_replay_survives_a_frontier_roundtrip(fresh_database, tmp_path) -> 
     assert document.http_method == "POST"
     assert document.http_body == body
     assert document.request_headers == headers
+
+
+def test_in_progress_claim_is_resumed_by_the_next_drain(fresh_database, tmp_path) -> None:
+    """A crash between claim and outcome is recoverable, not a lost row.
+
+    The claim is committed before the fetch (double-fetch guard), so a killed
+    process leaves ``in_progress`` rows. The next drain must requeue them,
+    fetch each exactly once, and finish them.
+    """
+    frontier = Frontier.from_database(fresh_database)
+    url = "https://fixture.ac.in/office/resume.txt"
+    frontier.enqueue_ref(DocumentRef(url=url, source_id="fixture_source"))
+    frontier.repo.set_state(url, "in_progress")
+    # The drain loop must see this row as pending work, not as a dead marker.
+    assert frontier.repo.has_pending(datetime.now(UTC)) is True
+
+    fetcher = FakeFetcher(
+        {url: response(url, body=b"body", headers={"content-type": "text/plain"})}
+    )
+    crawler = Crawler(
+        frontier=frontier,
+        fetcher=fetcher,
+        store=SnapshotStore(tmp_path / "snapshots"),
+        documents=DocumentsRepo(fresh_database),
+        snapshots=SnapshotsRepo(fresh_database),
+        adapter_factory=lambda _source: None,
+        crawl_concurrency=2,
+    )
+    summary = RunSummary(run_id="db-resume", stage="crawl", started_at=datetime.now(UTC))
+
+    crawler.drain(summary=summary)
+
+    assert summary.counts["recovered_in_progress"] == 1
+    assert len(fetcher.requests) == 1
+    row = frontier.repo.get(url)
+    assert row is not None and row.state == "done"
+
+
+def test_distinct_domains_fetch_concurrently_on_the_database_frontier(
+    fresh_database, tmp_path
+) -> None:
+    """The durable frontier does not serialise independent domains.
+
+    The barrier only passes when both hosts are inside fetch together; a
+    serial drain would break it after the bounded wait.
+    """
+    frontier = Frontier.from_database(fresh_database)
+    urls = ["https://alpha.ac.in/a.txt", "https://beta.ac.in/b.txt"]
+    for url in urls:
+        frontier.enqueue_ref(DocumentRef(url=url, source_id="fixture_source"))
+    fetcher = ProbeFetcher(gate=threading.Barrier(2, timeout=5))
+    crawler = Crawler(
+        frontier=frontier,
+        fetcher=fetcher,
+        store=SnapshotStore(tmp_path / "snapshots"),
+        documents=DocumentsRepo(fresh_database),
+        snapshots=SnapshotsRepo(fresh_database),
+        adapter_factory=lambda _source: None,
+        crawl_concurrency=2,
+    )
+    summary = RunSummary(run_id="db-parallel", stage="crawl", started_at=datetime.now(UTC))
+
+    crawler.drain(summary=summary)
+
+    assert fetcher.max_total == 2
+    assert summary.counts["stored"] == 2
+    for url in urls:
+        row = frontier.repo.get(url)
+        assert row is not None and row.state == "done"
 
 
 def test_identical_bytes_under_two_urls_share_one_snapshot_in_the_database(

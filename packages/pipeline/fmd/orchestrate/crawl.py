@@ -19,7 +19,10 @@ from __future__ import annotations
 import json
 import logging
 import math
+import threading
+from collections import deque
 from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -175,6 +178,21 @@ class _SourceStream:
         return str(getattr(self.source, "id", ""))
 
 
+@dataclass
+class _Attempt:
+    """One claimed frontier row whose fetch runs in the crawl worker pool.
+
+    Kept in submission order: the fetch is concurrent, but every side effect
+    (frontier state, counters, dedupe memory) is applied on the calling thread
+    in this order, so the run summary cannot depend on which host answers first.
+    """
+
+    record: Any
+    request: ReplayRequest
+    source_id: str
+    future: Future[FetchResult]
+
+
 def _hostname(url: str) -> str:
     from urllib.parse import urlsplit
 
@@ -296,6 +314,7 @@ class Crawler:
         revive_max_per_run: int | None = None,
         saturation_threshold: float | None = None,
         enumeration: EnumerationStore | None = None,
+        crawl_concurrency: int | None = None,
     ) -> None:
         self.frontier = frontier
         self.fetcher = fetcher
@@ -316,6 +335,10 @@ class Crawler:
         # non-resumable (dry runs, direct unit use); the orchestrator always
         # supplies Postgres or an in-memory store.
         self.enumeration = enumeration
+        # None ⇒ registry web_politeness.crawl.max_in_flight. Width across
+        # DISTINCT domains only: politeness is per domain, so one fetch per
+        # domain is the parallelism that pays.
+        self.crawl_concurrency = crawl_concurrency
         # (source_id, canonical seed) -> latest walk state of this cycle.
         self.cycle_attempts: dict[tuple[str, str], dict[str, Any]] = {}
         # (source_id, canonical seed) -> cursor totals at resume time, so a
@@ -340,6 +363,12 @@ class Crawler:
         # Consecutive successful pages per source, for pagination diagnostics.
         self._last_ok_sha: dict[str, str] = {}
         self._last_ok_url: dict[str, str] = {}
+        # Real concurrency observed by the worker pool (reset per drain): the
+        # scheduler may submit ahead of the pool, so only this counts running
+        # fetches - the summary records it to prove the width was used.
+        self._fetch_probe_lock = threading.Lock()
+        self._running_fetches = 0
+        self._peak_fetches = 0
 
     def _emit_progress(self, summary: RunSummary, *, event: str) -> None:
         """One cumulative line per real ref, for the pipeline's progress parser.
@@ -887,12 +916,30 @@ class Crawler:
         is the max-min fair allocation online: a source that runs out releases
         its turns instead of the batch being consumed by whichever source
         enqueued first.
+
+        The unit of parallelism is the registrable DOMAIN, because politeness
+        is: robots rules, the token bucket and Crawl-delay all key on it. At
+        most one fetch per domain is in flight; distinct domains run in
+        parallel on a bounded pool (``crawl_concurrency``, registry
+        ``web_politeness.crawl.max_in_flight``). A row is claimed
+        (``in_progress``, committed) before its fetch starts, and outcomes are
+        applied on this thread in submission order, so frontier state and the
+        summary counts do not depend on which host answers first.
         """
         # Failed rows are parked with a recheck stamp, not buried: wake the ones
         # whose cooldown elapsed before claiming work this run. The orchestration
         # path already revived before planning and passes revive=False.
         if revive:
             self.revive(summary=summary)
+        # A crash between claim and outcome leaves its row in_progress. Stages
+        # run one process at a time, so any such row at the start of a drain is
+        # dead work: put it back in the queue instead of losing it forever.
+        recovered = self.frontier.recover_in_progress()
+        if recovered:
+            summary.bump("recovered_in_progress", recovered)
+            logger.warning(
+                "requeued %d in-progress frontier row(s) left by a crashed crawl", recovered
+            )
         # The queue the budget was derived from, read before anything is
         # claimed: a drain's budget is the due backlog at cycle start, so
         # attempted vs budget vs what discovery added is visible in the summary.
@@ -913,50 +960,115 @@ class Crawler:
         reserved_done = 0
         processed = 0
         attempted_by_source: dict[str, int] = {}
+        domains_attempted: set[str] = set()
+        peak_submitted = 0
+        self._running_fetches = 0
+        self._peak_fetches = 0
         self._cycle_transport_failures = {}
-        while limit is None or processed < limit:
-            batch = []
-            if reserved_done < reserve_target:
-                batch.extend(
-                    self.frontier.repo.list_due(
-                        utc(),
-                        reserve_target - reserved_done,
-                        source_ids=reserved,
-                        min_share=min_share,
+
+        workers = self._crawl_concurrency()
+        # Two queued fetches per worker: outcomes are applied in submission
+        # order, so while a slow host's result is awaited the pool must still
+        # have work it can start.
+        backlog = workers * 2
+        pending: deque[Any] = deque()
+        known: set[str] = set()
+        attempts: deque[_Attempt] = deque()
+        busy_domains: set[str] = set()
+        abort: NetworkUnavailable | None = None
+        executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="fmd-crawl")
+        try:
+            while True:
+                while (
+                    abort is None
+                    and len(attempts) < backlog
+                    and (limit is None or processed + len(attempts) < limit)
+                ):
+                    record = self._take_dispatchable(pending, busy_domains)
+                    if record is None:
+                        fresh = self._list_more(
+                            known=known,
+                            reserved=reserved,
+                            reserved_done=reserved_done,
+                            reserve_target=reserve_target,
+                            min_share=min_share,
+                            workers=workers,
+                        )
+                        if not fresh:
+                            break
+                        for item in fresh:
+                            known.add(item.url)
+                            pending.append(item)
+                        continue
+                    source_id = str(getattr(record, "source_id", None) or "")
+                    if source_id in self._stopped_sources:
+                        continue
+                    if self.frontier._quarantined(record.domain):
+                        summary.bump("quarantined")
+                        continue
+                    if self.frontier.should_stop(record.domain):
+                        summary.bump("yield_stopped")
+                        continue
+                    # Durable claim BEFORE the fetch: a crash from here on
+                    # leaves in_progress rows the next drain requeues, never a
+                    # row fetched twice because nobody remembered it started.
+                    self._claim(record)
+                    try:
+                        request = self._request_for(record)
+                    except Exception as exc:  # malformed persisted request shape
+                        self._abstain_attempt(record, exc, summary=summary)
+                        processed += 1
+                        self._emit_progress(summary, event="drained")
+                        continue
+                    self._note_request(summary, request)
+                    attempts.append(
+                        _Attempt(
+                            record=record,
+                            request=request,
+                            source_id=source_id,
+                            future=executor.submit(self._fetch_probed, request),
+                        )
                     )
-                )
-            seen = {record.url for record in batch}
-            batch.extend(
-                record
-                for record in self.frontier.repo.list_due(utc(), 25, min_share=min_share)
-                if record.url not in seen
-            )
-            if not batch:
-                summary.bump("no_due")
-                break
-            progressed = False
-            for record in batch:
-                if limit is not None and processed >= limit:
+                    busy_domains.add(record.domain)
+                    domains_attempted.add(record.domain)
+                    peak_submitted = max(peak_submitted, len(attempts))
+                    summary.bump(f"url_priority.{url_priority_band(url_priority(record.url))}")
+                    if source_id in reserved and reserved_done < reserve_target:
+                        reserved_done += 1
+                if not attempts:
+                    if processed == 0 and not known:
+                        summary.bump("no_due")
                     break
-                source_id = str(getattr(record, "source_id", None) or "")
-                if source_id in self._stopped_sources:
-                    continue
-                if self.frontier._quarantined(record.domain):
-                    summary.bump("quarantined")
-                    continue
-                if self.frontier.should_stop(record.domain):
-                    summary.bump("yield_stopped")
-                    continue
-                progressed = True
-                summary.bump(f"url_priority.{url_priority_band(url_priority(record.url))}")
-                self._process(record, summary=summary, source_id=source_id)
-                self._emit_progress(summary, event="drained")
+                # Apply in submission order, never completion order: counters,
+                # dedupe memory and frontier state must not depend on timing.
+                attempt = attempts.popleft()
+                busy_domains.discard(attempt.record.domain)
+                try:
+                    result = attempt.future.result()
+                except NetworkUnavailable as exc:
+                    self._abort_attempt(
+                        attempt.record, exc, summary=summary, source_id=attempt.source_id
+                    )
+                    if abort is None:
+                        abort = exc
+                except Exception as exc:  # transport/trap: an abstention with a reason
+                    self._abstain_attempt(attempt.record, exc, summary=summary)
+                else:
+                    self._apply(
+                        attempt.record, result, summary=summary, source_id=attempt.source_id
+                    )
+                known.discard(attempt.record.url)
                 processed += 1
-                attempted_by_source[source_id] = attempted_by_source.get(source_id, 0) + 1
-                if source_id in reserved and reserved_done < reserve_target:
-                    reserved_done += 1
-            if not progressed:
-                break
+                attempted_by_source[attempt.source_id] = (
+                    attempted_by_source.get(attempt.source_id, 0) + 1
+                )
+                self._emit_progress(summary, event="drained")
+        finally:
+            executor.shutdown(wait=True)
+        if abort is not None:
+            # Every other in-flight fetch was still applied above (no work is
+            # lost), then the first outage reason stops the stage.
+            raise abort
         # A measured zero is recorded explicitly: the stage summary's
         # `attempted` is what the real-work gate bounds, so an empty frontier
         # must read 0, never UNKNOWN.
@@ -978,6 +1090,15 @@ class Crawler:
             "done_after": int(counts_after.get("done", 0)),
             "attempted_by_source": dict(sorted(attempted_by_source.items())),
             "deferred_by_source": dict(sorted(deferred.items())),
+            # Politeness is per domain, so the effective width is
+            # min(max_in_flight, distinct domains attempted). Recording both
+            # makes the concurrency choice auditable per cycle.
+            "concurrency": {
+                "max_in_flight": workers,
+                "distinct_domains": len(domains_attempted),
+                "peak_submitted": peak_submitted,
+                "peak_running": self._peak_fetches,
+            },
         }
         self._record_network_verdict(summary, attempted=processed)
         for outcome in summary.sources:
@@ -995,6 +1116,71 @@ class Crawler:
                 claimed["neutral"],
                 claimed["low"],
             )
+
+    def _crawl_concurrency(self) -> int:
+        """Fetch width across distinct domains (registry-driven cap)."""
+        if self.crawl_concurrency is not None:
+            return max(1, int(self.crawl_concurrency))
+        return max(1, int(get_fetch_policy().crawl_max_in_flight))
+
+    @staticmethod
+    def _take_dispatchable(pending: deque[Any], busy: set[str]) -> Any | None:
+        """First listed row whose domain has no fetch in flight.
+
+        Order of the remaining rows is preserved, so claim order stays the
+        frontier's priority order within a domain and across domains.
+        """
+        for index, record in enumerate(pending):
+            if record.domain in busy:
+                continue
+            del pending[index]
+            return record
+        return None
+
+    def _list_more(
+        self,
+        *,
+        known: set[str],
+        reserved: set[str],
+        reserved_done: int,
+        reserve_target: int,
+        min_share: int,
+        workers: int,
+    ) -> list[Any]:
+        """List frontier rows not seen yet this drain.
+
+        The general query asks for ``len(known)`` extra rows: rows already
+        pending (or skipped by policy) stay queued and would otherwise fill
+        the batch, hiding other domains further down the same ordering. With
+        ``limit = len(known) + N`` at least N rows outside ``known`` come back
+        whenever that many due rows exist at all.
+        """
+        batch: list[Any] = []
+        if reserved_done < reserve_target:
+            batch.extend(
+                self.frontier.repo.list_due(
+                    utc(),
+                    reserve_target - reserved_done,
+                    source_ids=reserved,
+                    min_share=min_share,
+                )
+            )
+        seen = {record.url for record in batch}
+        batch.extend(
+            record
+            for record in self.frontier.repo.list_due(
+                utc(), max(25, workers) + len(known), min_share=min_share
+            )
+            if record.url not in seen
+        )
+        fresh: list[Any] = []
+        taken = set(known)
+        for record in batch:
+            if record.url in taken:
+                continue
+            taken.add(record.url)
+            fresh.append(record)
+        return fresh
 
     def _record_network_verdict(self, summary: RunSummary, *, attempted: int) -> None:
         """Surface a dead link without making a flaky one abort the stage.
@@ -1031,26 +1217,56 @@ class Crawler:
         )
 
     def _process(self, record: Any, *, summary: RunSummary, source_id: str) -> None:
-        self.frontier.repo.set_state(record.url, "in_progress")
+        """Serial one-row path (direct callers and single-row tests).
+
+        ``drain`` runs the same claim/fetch/apply steps through its worker
+        pool; keeping this method means one row can still be exercised
+        without a scheduler.
+        """
+        self._claim(record)
         try:
             result = self._fetch(record, summary=summary)
         except NetworkUnavailable as exc:
-            # The guard's outage budget is exhausted: requeue this ref and stop
-            # the stage with the honest reason (invariant 11: no degraded mode).
-            reason = str(getattr(exc, "reason", None) or "network_unavailable")
-            self.frontier.fail(record.url)
-            summary.bump("network_aborted")
-            summary.fail("crawl.network", reason, url=record.url, source_id=source_id or None)
+            self._abort_attempt(record, exc, summary=summary, source_id=source_id)
             raise
         except Exception as exc:  # transport/trap: an abstention with a reason
-            reason = getattr(exc, "reason", None) or type(exc).__name__
-            summary.bump("abstained")
-            summary.outcomes.append(
-                {"url": record.url, "outcome": "abstained", "reason": str(reason)}
-            )
-            self.frontier.fail(record.url)
+            self._abstain_attempt(record, exc, summary=summary)
             return
+        self._apply(record, result, summary=summary, source_id=source_id)
 
+    def _claim(self, record: Any) -> None:
+        """Durable claim: ``in_progress`` is committed before any fetch.
+
+        ``drain`` requeues leftover in-progress rows on its next start, so the
+        marker is both a double-fetch guard and the crash-recovery record.
+        """
+        self.frontier.repo.set_state(record.url, "in_progress")
+
+    @staticmethod
+    def _note_request(summary: RunSummary, request: FetchRequest) -> None:
+        methods = summary.metadata.setdefault("request_methods", {})
+        methods[request.method] = methods.get(request.method, 0) + 1
+
+    def _abstain_attempt(self, record: Any, exc: Exception, *, summary: RunSummary) -> None:
+        reason = getattr(exc, "reason", None) or type(exc).__name__
+        summary.bump("abstained")
+        summary.outcomes.append({"url": record.url, "outcome": "abstained", "reason": str(reason)})
+        self.frontier.fail(record.url)
+
+    def _abort_attempt(
+        self, record: Any, exc: NetworkUnavailable, *, summary: RunSummary, source_id: str
+    ) -> None:
+        # The guard's outage budget is exhausted: requeue this ref and stop
+        # the stage with the honest reason (invariant 11: no degraded mode).
+        reason = str(getattr(exc, "reason", None) or "network_unavailable")
+        self.frontier.fail(record.url)
+        summary.bump("network_aborted")
+        summary.fail("crawl.network", reason, url=record.url, source_id=source_id or None)
+
+    def _apply(
+        self, record: Any, result: FetchResult, *, summary: RunSummary, source_id: str
+    ) -> None:
+        """Apply one fetch outcome to the frontier and the run summary."""
         if result.not_modified:
             self._handle_not_modified(record, result, summary=summary)
             return
@@ -1143,6 +1359,22 @@ class Crawler:
             return
         summary.fail("crawl.fetch", reason, url=record.url, source_id=source_id or None)
 
+    def _fetch_probed(self, request: FetchRequest) -> FetchResult:
+        """Fetch one request, recording how many fetches ran at once.
+
+        The scheduler submits ahead of the pool (ordered application), so the
+        number of claimed rows is not the number actually running; this probe
+        is the measured width the drain summary reports.
+        """
+        with self._fetch_probe_lock:
+            self._running_fetches += 1
+            self._peak_fetches = max(self._peak_fetches, self._running_fetches)
+        try:
+            return self.fetcher.fetch(request)
+        finally:
+            with self._fetch_probe_lock:
+                self._running_fetches -= 1
+
     def _fetch(self, record: Any, *, summary: RunSummary | None = None) -> FetchResult:
         """Fetch with the request shape persisted on the frontier row.
 
@@ -1153,8 +1385,7 @@ class Crawler:
         """
         request = self._request_for(record)
         if summary is not None:
-            methods = summary.metadata.setdefault("request_methods", {})
-            methods[request.method] = methods.get(request.method, 0) + 1
+            self._note_request(summary, request)
         return self.fetcher.fetch(request)
 
     def _request_for(self, record: Any) -> ReplayRequest:

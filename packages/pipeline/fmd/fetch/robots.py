@@ -39,6 +39,7 @@ does not re-fetch every robots file.
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -185,6 +186,10 @@ class RobotsCache:
         policy = get_fetch_policy()
         self.timeouts = timeouts or policy.robots_timeouts
         self.escalate_transport = policy.robots_escalate_transport
+        #: The crawl drain asks robots for distinct domains in parallel (one
+        #: fetch per domain): cache entries are per host, but the decision
+        #: counters and the lazy tier list are shared, so they take a lock.
+        self._lock = threading.RLock()
         self._policies: dict[str, _CachedPolicy] = {}
         self._raw: dict[str, str] = {}
         self._cases: dict[str, str] = {}
@@ -198,12 +203,13 @@ class RobotsCache:
         }
 
     def _ladder_fetchers(self) -> list[TierFetcher]:
-        if self._fetchers is None:
-            # Imported lazily: `fmd.fetch.ladder` imports this module.
-            from fmd.fetch.ladder import default_fetchers
+        with self._lock:
+            if self._fetchers is None:
+                # Imported lazily: `fmd.fetch.ladder` imports this module.
+                from fmd.fetch.ladder import default_fetchers
 
-            self._fetchers = default_fetchers()
-        return self._fetchers
+                self._fetchers = default_fetchers()
+            return self._fetchers
 
     def _fetch_robots(self, url: str) -> tuple[int, str]:
         """Fetch one robots.txt, escalating on the same block signals as pages.
@@ -460,20 +466,21 @@ class RobotsCache:
         return decision
 
     def _record(self, domain: str, decision: RobotsDecision) -> None:
-        if decision.reason == "disallowed_by_robots":
-            self._counts["blocked_by_robots"] += 1
-            self._cases[domain] = "disallowed_by_robots"
-            self._blocked_domains.add(domain)
-        elif decision.reason == CASE_UNAVAILABLE_ALLOW:
-            self._counts[CASE_UNAVAILABLE_ALLOW] += 1
-            self._cases[domain] = CASE_UNAVAILABLE_ALLOW
-        elif not decision.allowed:
-            self._counts[CASE_UNREACHABLE_DISALLOW] += 1
-            self._cases[domain] = CASE_UNREACHABLE_DISALLOW
-            self._unreachable_domains.add(domain)
-        else:
-            self._counts["allowed"] += 1
-            self._cases[domain] = "allowed"
+        with self._lock:
+            if decision.reason == "disallowed_by_robots":
+                self._counts["blocked_by_robots"] += 1
+                self._cases[domain] = "disallowed_by_robots"
+                self._blocked_domains.add(domain)
+            elif decision.reason == CASE_UNAVAILABLE_ALLOW:
+                self._counts[CASE_UNAVAILABLE_ALLOW] += 1
+                self._cases[domain] = CASE_UNAVAILABLE_ALLOW
+            elif not decision.allowed:
+                self._counts[CASE_UNREACHABLE_DISALLOW] += 1
+                self._cases[domain] = CASE_UNREACHABLE_DISALLOW
+                self._unreachable_domains.add(domain)
+            else:
+                self._counts["allowed"] += 1
+                self._cases[domain] = "allowed"
         self._log(decision)
 
     @staticmethod

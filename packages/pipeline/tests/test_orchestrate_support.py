@@ -34,6 +34,7 @@ from fmd.db.repositories import (
     SnapshotRecord,
 )
 from fmd.discover.base import DocumentRef
+from fmd.fetch.politeness import registrable_domain
 from fmd.fetch.types import FetchRequest, FetchResult
 from fmd.frontier.queue import Frontier, InMemoryCrawlStats, InMemoryFrontierRepo
 from fmd.frontier.state import InMemoryDomainStateStore
@@ -119,6 +120,45 @@ class FakeFetcher:
         if isinstance(value, bytes):
             return FetchResult(url=req.url, final_url=req.url, status=200, body=value)
         return value
+
+
+class ProbeFetcher:
+    """Thread-safe fetch spy: overlap per domain and overall, in call order.
+
+    The crawl drain runs distinct domains in parallel, so a test must be able
+    to prove real overlap: with a ``gate`` barrier the fetches only pass when
+    the expected ones are in flight together, and ``max_running`` records the
+    observed per-domain overlap either way.
+    """
+
+    def __init__(self, *, gate: threading.Barrier | None = None) -> None:
+        self.gate = gate
+        self._lock = threading.Lock()
+        self.calls: list[str] = []
+        self.running: dict[str, int] = {}
+        self.max_running: dict[str, int] = {}
+        self.max_total = 0
+        self._total = 0
+
+    def fetch(self, request: FetchRequest) -> FetchResult:
+        domain = registrable_domain(request.url)
+        with self._lock:
+            self.calls.append(request.url)
+            self.running[domain] = self.running.get(domain, 0) + 1
+            self.max_running[domain] = max(self.max_running.get(domain, 0), self.running[domain])
+            self._total += 1
+            self.max_total = max(self.max_total, self._total)
+        try:
+            if self.gate is not None:
+                # Bounded: a serial run breaks the barrier instead of hanging.
+                self.gate.wait(timeout=5)
+            return response(
+                request.url, body=f"body {request.url}", headers={"content-type": "text/plain"}
+            )
+        finally:
+            with self._lock:
+                self.running[domain] -= 1
+                self._total -= 1
 
 
 def response(

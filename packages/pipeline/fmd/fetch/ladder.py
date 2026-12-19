@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
@@ -184,6 +185,9 @@ class HttpxFetcher:
         #: an incomplete-chain host gets its own verify context, every other
         #: host keeps the default. The key is the resolved bundle path ("" = none).
         self._clients: dict[str, Any] = {}
+        #: The crawl drain fetches distinct domains in parallel, so the
+        #: get-or-create above must not race into two pools for one bundle.
+        self._clients_lock = threading.Lock()
         policy = get_fetch_policy()
         if timeout is None:
             self.timeouts = policy.timeouts
@@ -206,17 +210,18 @@ class HttpxFetcher:
             return self._client
         policy = get_fetch_policy()
         bundle = policy.bundle_for(url) or policy.ca_bundle or ""
-        client = self._clients.get(bundle)
-        if client is None:
-            from fmd.settings import get_settings
+        with self._clients_lock:
+            client = self._clients.get(bundle)
+            if client is None:
+                from fmd.settings import get_settings
 
-            client = make_client(
-                timeouts=self.timeouts,
-                transport=self.transport,
-                headers={"User-Agent": get_settings().user_agent},
-                verify=policy.verify_for(url),
-            )
-            self._clients[bundle] = client
+                client = make_client(
+                    timeouts=self.timeouts,
+                    transport=self.transport,
+                    headers={"User-Agent": get_settings().user_agent},
+                    verify=policy.verify_for(url),
+                )
+                self._clients[bundle] = client
         return client
 
     def fetch(self, request: FetchRequest) -> FetchResult:
