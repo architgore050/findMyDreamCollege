@@ -26,7 +26,7 @@ from fmd.paths import find_repo_root
 from fmd.seed import SeedError, seed_database
 
 if TYPE_CHECKING:
-    from fmd.orchestrate.pipeline import PendingWork
+    from fmd.orchestrate.pipeline import DrainProbe, PendingWork
 
 logger = logging.getLogger(__name__)
 
@@ -974,7 +974,9 @@ def _build_parser() -> argparse.ArgumentParser:
         "--limit",
         type=int,
         default=None,
-        help="global item count applied to every stage that supports it",
+        help="global item count applied to every stage that supports it; in "
+        "--until-drained mode the crawl attempt budget is derived from the due "
+        "frontier instead (an explicit --stage-limit crawl=N still wins)",
     )
     run_parser.add_argument(
         "--stage-limit",
@@ -995,7 +997,10 @@ def _build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument(
         "--until-drained",
         action="store_true",
-        help="repeat the chain until every work queue is drained (default: one run)",
+        help="repeat the chain until every work queue is drained (default: one run); "
+        "each cycle's crawl attempt budget is the due frontier backlog, so the "
+        "queue is consumed rather than grown (--limit keeps bounding the other "
+        "stages; an explicit --stage-limit crawl=N overrides the derived budget)",
     )
     run_parser.add_argument(
         "--max-cycles",
@@ -3530,16 +3535,17 @@ def _cmd_programmes(args: argparse.Namespace) -> int:
     return 2
 
 
-def _pending_work(database_url: str | None) -> PendingWork:
+def _drain_probe(database_url: str | None) -> DrainProbe:
     """Every queue the ``--until-drained`` loop still has to drain.
 
     The extract queue alone was not the whole chain: crawl frontier rows and
-    institution domains are work too (the richest source). ``probe_pending_work``
-    excludes rows parked in retry/backoff, so a loop waiting out a cooldown does
-    not spin. Raises (never silently degrades) when no database is reachable,
-    matching the fail-fast invariant.
+    institution domains are work too (the richest source). ``probe_drain``
+    excludes rows parked in retry/backoff, so a loop waiting out a cooldown
+    does not spin, and carries the due frontier count the crawl attempt budget
+    is derived from. Raises (never silently degrades) when no database is
+    reachable, matching the fail-fast invariant.
     """
-    from fmd.orchestrate.pipeline import probe_pending_work
+    from fmd.orchestrate.pipeline import probe_drain
     from fmd.orchestrate.pipeline_config import PipelineConfigError
 
     url = database_url or os.environ.get("DATABASE_URL")
@@ -3549,7 +3555,7 @@ def _pending_work(database_url: str | None) -> PendingWork:
         )
     database = Database(url)
     try:
-        return probe_pending_work(database)
+        return probe_drain(database)
     finally:
         database.close()
 
@@ -3563,6 +3569,7 @@ def _cmd_pipeline_run(args: argparse.Namespace, cli_argv: list[str] | None) -> i
     from fmd.orchestrate.pipeline import (
         PendingWork,
         build_plan,
+        drain_crawl_budget,
         format_plan,
         format_real_work_failures,
         parse_stage_limits,
@@ -3583,13 +3590,13 @@ def _cmd_pipeline_run(args: argparse.Namespace, cli_argv: list[str] | None) -> i
         return 2
     drain = bool(getattr(args, "until_drained", False)) or max_cycles is not None
 
-    def _build() -> Any:
+    def _build(limits: dict[str, int] | None = None) -> Any:
         return build_plan(
             config,
             stage=args.stage,
             chain=args.chain,
             limit=args.limit,
-            stage_limits=stage_limits,
+            stage_limits=limits if limits is not None else stage_limits,
             log_dir=args.log_dir,
             cli_argv=cli_argv or ["fmd", "pipeline", "run"],
         )
@@ -3609,9 +3616,23 @@ def _cmd_pipeline_run(args: argparse.Namespace, cli_argv: list[str] | None) -> i
     exit_code = 0
     cycle = 0
     cycle_results: list[list[dict[str, Any]]] = []
+    # One probe before the first cycle: a drain derives the crawl attempt
+    # budget from the due frontier backlog (drain_crawl_budget), so a cycle
+    # consumes the queue instead of growing it while --limit starves the
+    # drain. The probe after each cycle is reused by the next cycle's budget.
+    probe = _drain_probe(getattr(args, "database_url", None)) if drain else None
+    # The largest crawl budget this invocation planned: the aggregate
+    # real-work gate bounds each cycle's attempts by the budget that run was
+    # given, not the registry's small-run upper bound.
+    crawl_gate_limit: int | None = None
     while True:
         cycle += 1
-        plan = _build()
+        limits = dict(stage_limits)
+        if probe is not None and "crawl" not in limits:
+            limits["crawl"] = drain_crawl_budget(probe.crawl_due)
+        if "crawl" in limits:
+            crawl_gate_limit = max(crawl_gate_limit or 0, limits["crawl"])
+        plan = _build(limits)
         live = None
         if not args.no_live and sys.stderr.isatty():
             live = LiveView(
@@ -3645,7 +3666,9 @@ def _cmd_pipeline_run(args: argparse.Namespace, cli_argv: list[str] | None) -> i
                 flush=True,
             )
         exit_code = result.exit_code
-        pending = _pending_work(getattr(args, "database_url", None)) if drain else PendingWork()
+        if drain:
+            probe = _drain_probe(getattr(args, "database_url", None))
+        pending = probe.pending if probe is not None else PendingWork()
         if not should_continue_cycle(
             cycle, result, drain=drain, max_cycles=max_cycles, pending=pending
         ):
@@ -3693,7 +3716,10 @@ def _cmd_pipeline_run(args: argparse.Namespace, cli_argv: list[str] | None) -> i
         # a non-final empty cycle is normal (a queue was drained mid-chain),
         # and the invocation still fails when the total misses a minimum.
         gate_failures = real_work_gate_failures(
-            config, [stage.id for stage in plan.stages], cycle_results
+            config,
+            [stage.id for stage in plan.stages],
+            cycle_results,
+            limits={"crawl": crawl_gate_limit} if crawl_gate_limit is not None else None,
         )
         if gate_failures:
             exit_code = 1

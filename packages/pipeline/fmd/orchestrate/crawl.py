@@ -893,6 +893,12 @@ class Crawler:
         # path already revived before planning and passes revive=False.
         if revive:
             self.revive(summary=summary)
+        # The queue the budget was derived from, read before anything is
+        # claimed: a drain's budget is the due backlog at cycle start, so
+        # attempted vs budget vs what discovery added is visible in the summary.
+        at = utc()
+        counts_at_start = self.frontier.repo.count_by_state()
+        due_at_start = sum(self.frontier.repo.count_due_by_source(at).values())
         # Reserved share: a flooded frontier (bulk regulators with thousands of
         # zero-priority rows) must not bury the institution source that
         # discovery just targeted. Within a bounded run, this many slots are
@@ -959,8 +965,17 @@ class Crawler:
         # carries enqueued, this record carries the attempts, and the due
         # backlog left in the frontier is what the next cycle will attempt.
         deferred = self.frontier.repo.count_due_by_source(utc())
+        counts_after = self.frontier.repo.count_by_state()
+        # The budget is what bounded this drain (None = unbounded): a drain
+        # derives it from the due backlog, so recording it next to the queue
+        # sizes and the attempts makes the choice auditable per cycle.
         summary.metadata["drain"] = {
+            "budget": limit,
+            "queued_at_start": int(counts_at_start.get("queued", 0)),
+            "due_at_start": due_at_start,
             "attempted": processed,
+            "done_at_start": int(counts_at_start.get("done", 0)),
+            "done_after": int(counts_after.get("done", 0)),
             "attempted_by_source": dict(sorted(attempted_by_source.items())),
             "deferred_by_source": dict(sorted(deferred.items())),
         }

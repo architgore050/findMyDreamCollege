@@ -1076,3 +1076,23 @@ exists (the same best-only principle as materialisation, no double counting). A
 `accreditation.naac_grade` claim whose value is wordy prose is still not parsed by the grade
 transform (unchanged). A wording outside the parser's component vocabulary stays UNKNOWN with
 its per-claim rejection reason.
+
+## 37. Drain crawl budget: the frontier sizes the cycle, not `--limit` (2026-12-19)
+
+Deep analysis of drained13ad (`--until-drained --max-cycles 6 --limit 50`): the drain
+probe is honest (`deferred 25049 ≈ queued 25050 - admitted`), so the loop was effectively
+`--max-cycles`, and the frontier grew 21034 -> 25050 (+4016) in 2.5 h. Each crawl cycle
+enqueued 1438-2605 refs (discovery is deliberately not attempt-bounded) but attempted only
+50, because the global `--limit 50` was handed to crawl as its attempt budget. Crawl was
+88% of the run and the queue still grew: the budget starved the drain instead of bounding it.
+
+| ID | Cause | Fix | Where |
+|---|---|---|---|
+| D47.1 | A drain sized crawl from the operator's global `--limit`, so attempts could never match discovery and the frontier grew every cycle | In `--until-drained` mode the crawl attempt budget is derived from the due frontier backlog (`drain_crawl_budget(probe.crawl_due)`), so a cycle consumes the queue; `--limit` keeps bounding every other stage and an explicit `--stage-limit crawl=N` still wins | `fmd/cli.py:_cmd_pipeline_run`, `fmd/orchestrate/pipeline.py:drain_crawl_budget`, `probe_drain` |
+| D47.2 | The derivation was invisible in the run record | `metadata.drain` records `budget`, `queued_at_start`, `due_at_start`, `attempted`, `done_at_start`, `done_after` and the per-source attempted/deferred maps | `fmd/orchestrate/crawl.py:Crawler.drain` |
+| D47.3 | The aggregate real-work gate compared crawl attempts to the registry's small bounded-run limit (140), so a correctly budgeted drain would have failed as "unbounded" | The gate accepts a per-stage limit override; the drain passes the largest crawl budget it planned, while a bounded run keeps the registry bound | `fmd/orchestrate/pipeline_gates.py:check_stage_record`, `check_real_work_records`, `fmd/orchestrate/pipeline.py:real_work_gate_failures` |
+
+Residual risk: a drain now spends the whole backlog per cycle, so one cycle over a 25k frontier
+is long by design (the stage timeout scales with the budget up to `timeout_max_s`); `--max-cycles`
+stays the operator bound and the manifest names what remains. The budget bounds attempts, not
+the per-domain rate: robots and the per-domain politeness limits are unchanged.

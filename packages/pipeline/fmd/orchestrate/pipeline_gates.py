@@ -216,7 +216,11 @@ def _counter_breakdown(counts: Mapping[str, Any], keys: Sequence[str]) -> str:
 
 
 def check_stage_record(
-    config: PipelineConfig, stage_id: str, record: Mapping[str, Any] | None
+    config: PipelineConfig,
+    stage_id: str,
+    record: Mapping[str, Any] | None,
+    *,
+    limit: int | None = None,
 ) -> GateResult:
     """One real-work check for one recorded stage occurrence.
 
@@ -233,6 +237,10 @@ def check_stage_record(
     was recorded as a measured 0: nothing was offered, so the empty run is the
     honest outcome (a crawl-only drain is not a gate failure).
 
+    ``limit`` overrides the registry's per-run upper bound when the caller
+    knows the bound the stage was actually planned with (a drain derives the
+    crawl budget from the frontier). Without it the registry value applies.
+
     With registry ``done_keys``, every offered item must be accounted for by
     one of them (acquire: ``parsed + refused + needs_review + failed >=
     selected``): a documented refusal or park is an outcome, not a loss.
@@ -245,6 +253,7 @@ def check_stage_record(
         return GateResult(stage_id, "real_work", False, "no gate in registry")
     if record is None:
         return GateResult(stage_id, "real_work", False, "stage absent from recorded run")
+    real_limit = limit if limit is not None else gate.real_limit
     counts = record.get("counts") or {}
     occurrences = record.get("occurrences")
     occurrence_count = len(occurrences) if isinstance(occurrences, (list, tuple)) else 0
@@ -315,7 +324,7 @@ def check_stage_record(
                     f"{offered_key}=UNKNOWN in run(s) "
                     f"{', '.join(str(index) for index in missing_offered)}"
                 )
-            if gate.real_limit is not None:
+            if real_limit is not None:
                 # `limit` bounds one run: judge every occurrence on its own
                 # count, never the legitimate multi-cycle total.
                 for index, occurrence in enumerate(occurrences, start=1):
@@ -323,14 +332,14 @@ def check_stage_record(
                     if (
                         isinstance(occurrence_value, (int, float))
                         and not isinstance(occurrence_value, bool)
-                        and occurrence_value > gate.real_limit
+                        and occurrence_value > real_limit
                     ):
                         problems.append(
-                            f"{key}={occurrence_value} > limit={gate.real_limit} "
+                            f"{key}={occurrence_value} > limit={real_limit} "
                             f"in run {index} (unbounded run)"
                         )
-        elif gate.real_limit is not None and value > gate.real_limit:
-            problems.append(f"{key}={value} > limit={gate.real_limit} (unbounded run)")
+        elif real_limit is not None and value > real_limit:
+            problems.append(f"{key}={value} > limit={real_limit} (unbounded run)")
     recorded_effective = counts.get("effective")
     if isinstance(recorded_effective, (int, float)) and not isinstance(recorded_effective, bool):
         effective: int | None = int(recorded_effective)
@@ -377,9 +386,19 @@ def check_real_work_records(
     config: PipelineConfig,
     stages: Sequence[str],
     records: Mapping[str, Mapping[str, Any]],
+    *,
+    limits: Mapping[str, int] | None = None,
 ) -> list[GateResult]:
-    """Real-work checks for ``stages`` against already-folded stage records."""
-    return [check_stage_record(config, stage_id, records.get(stage_id)) for stage_id in stages]
+    """Real-work checks for ``stages`` against already-folded stage records.
+
+    ``limits`` overrides the registry per-run upper bound for the named stages
+    (a drain's derived crawl budget), never the minimum or the done-keys rule.
+    """
+    effective = limits or {}
+    return [
+        check_stage_record(config, stage_id, records.get(stage_id), limit=effective.get(stage_id))
+        for stage_id in stages
+    ]
 
 
 def check_real_work(

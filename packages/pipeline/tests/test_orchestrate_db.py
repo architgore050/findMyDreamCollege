@@ -602,3 +602,90 @@ def test_pending_work_probe_counts_due_frontier_rows(fresh_database) -> None:
 
     assert probe_pending_work(fresh_database) == PendingWork(frontier=True)
     assert frontier.get(queued).state == "queued"
+
+
+def test_drain_budget_consumes_a_growing_frontier(fresh_database, tmp_path) -> None:
+    """A budget derived from the due backlog keeps a growing frontier flat.
+
+    Discovery is unbounded by design: every adapter ref is enqueued even when
+    the attempt budget is spent, so a fixed small budget grows the frontier by
+    a batch every cycle (drained13ad: +4016 rows in 2.5 h against 50 attempts).
+    A drain derives its budget from the due backlog, so each cycle attempts
+    everything due and leaves at most one cycle of discovery behind instead of
+    compounding it.
+    """
+    from fmd.fetch.types import FetchRequest
+    from fmd.orchestrate.pipeline import drain_crawl_budget
+
+    per_cycle = 3
+    seed_rows = 5
+    registry = load_registry(CONFIG_DIR, env={})
+    seed_database(fresh_database, registry)
+
+    class GrowingAdapter:
+        """Streams a fresh batch of refs on every fetch: discovery never stops."""
+
+        def __init__(self) -> None:
+            self.cycle = 0
+
+        def fetch(self):
+            self.cycle += 1
+            return [
+                DocumentRef(
+                    url=f"https://grow.ac.in/c{self.cycle}/{index}.txt",
+                    source_id="grow_source",
+                )
+                for index in range(per_cycle)
+            ]
+
+    class AnyUrlFetcher(FakeFetcher):
+        """Answers every discovered URL: this test is the queue, not fetch failures."""
+
+        def __init__(self) -> None:
+            super().__init__({})
+
+        def fetch(self, request):
+            req = request if isinstance(request, FetchRequest) else FetchRequest(url=str(request))
+            self.requests.append(req)
+            return response(req.url, body="body", headers={"content-type": "text/plain"})
+
+    adapter = GrowingAdapter()
+    source = FakeSource(id="grow_source", adapter="institution_site", kind="institution")
+    frontier = Frontier.from_database(fresh_database)
+    orchestrator = Orchestrator(
+        registry=registry,
+        database=fresh_database,
+        store=SnapshotStore(tmp_path / "snapshots"),
+        frontier=frontier,
+        sources=[source],
+        adapter_factory=lambda _source: adapter,
+        fetcher=AnyUrlFetcher(),
+        ledger=JsonFileLedger(tmp_path / "ledger"),
+        run_id_factory=lambda: f"grow-{uuid.uuid4().hex[:8]}",
+    )
+    for index in range(seed_rows):
+        frontier.enqueue(f"https://seed.ac.in/{index}.pdf")
+
+    def queued() -> int:
+        return int(frontier.counts().get("queued", 0))
+
+    def due() -> int:
+        return sum(frontier.repo.count_due_by_source(datetime.now(UTC)).values())
+
+    # The first cycle consumes the seeded backlog; only its own discovery remains.
+    first = orchestrator.crawl(limit=drain_crawl_budget(due()))
+    drain = first.metadata["drain"]
+    assert drain["budget"] == seed_rows
+    assert drain["due_at_start"] >= seed_rows
+    assert drain["attempted"] == seed_rows
+    assert queued() == per_cycle
+
+    # The next cycle derives its budget from that backlog and stays flat.
+    second = orchestrator.crawl(limit=drain_crawl_budget(due()))
+    assert second.metadata["drain"]["attempted"] == per_cycle
+    assert queued() == per_cycle
+
+    # A fixed small budget is what grows it: discovery adds a batch, one
+    # attempt leaves the rest queued.
+    orchestrator.crawl(limit=1)
+    assert queued() > per_cycle
