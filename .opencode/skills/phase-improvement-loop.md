@@ -188,3 +188,25 @@ agent, and the job then sits unattended. Do this instead:
 - Subagents that run suites must run them in the foreground or be resumed by
   session id after a block-wait (`tail --pid=<pytest> -f /dev/null`); they are
   never resumed by a background process.
+
+## Run ladder: small first, scale only when the small rung is clean
+
+Never spend hours on a scaled run to discover something a small run would have
+shown in minutes. Each phase iteration climbs a ladder and steps up only when
+the current rung is clean (all 4 signals checked):
+
+1. **Basic** - focused unit/DB tests plus a tiny run (a handful of documents,
+   one cycle, fixtures or 1-2 real docs). Minutes. Catches crashes, verdicts,
+   wiring, migrations, summary shapes.
+2. **Medium** - a bounded e2e run (`--limit 50 --max-cycles 2-3`) on the
+   scratch DB. Tens of minutes. Catches stage interactions, gates, counters,
+   retries, cache behaviour, server/window lifecycle.
+3. **Large** - the full scaled drain (backlog-sized budget, many cycles).
+   Hours. Only after basic and medium are clean. Its job is measuring
+   throughput, convergence and memory at scale - not finding ordinary bugs.
+
+A failure at a rung is fixed and re-tested AT THAT RUNG before stepping up
+again. Never start a scaled run while a smaller rung is red, and never present
+a defect a medium run would have caught as a scale finding: report the rung the
+evidence came from. When a large run finds something new, add a small-scale
+regression (test or fixture) that reproduces it before fixing.
