@@ -17,9 +17,14 @@ whole contract:
 * names are collapsed through ER normalisation plus a registry-declared alias
   table (``params.programme_mapping.name_aliases``); members of a declared
   ``synonym_groups`` group are the same programme at one institution and are
-  folded into the best-backed draft (audited, never silently dropped). Two
-  names that are merely *similar* stay separate and are flagged
-  ``needs_review`` — collapsing them would merge two real programmes.
+  folded into the best-backed draft (audited, never silently dropped). Every
+  other similar pair is *adjudicated* too: the same credential and subject
+  identity merges it, anything else keeps both drafts and clears the
+  heuristic flag (audited either way) - a review flag is a decision waiting to
+  be made, never a permanent queue;
+* a name that is a document heading ("Syllabus ...", "Curriculum ...",
+  "Regulations ...", "Prospectus ...") is the booklet a claim was read from,
+  not a programme: the claim is refused with its reason and no row is made.
 
 Nothing here reads the network, the database or a clock. The orchestration
 stage in :mod:`fmd.orchestrate.ingest` owns persistence.
@@ -34,7 +39,7 @@ from difflib import SequenceMatcher
 from typing import Any
 
 from fmd.er.normalise import normalise_name
-from fmd.programmes.normalise import strip_row_numbering
+from fmd.programmes.normalise import document_title_token, strip_row_numbering
 from fmd.programmes.taxonomy import SCOPE_UNCERTAIN_REASON, ScopeDecision
 from fmd.recognition import parse_recognition_value, recognition_grade, recognition_predicate
 
@@ -96,6 +101,8 @@ DEFAULT_PROGRAMME_MAPPING: dict[str, Any] = {
                 "master",
                 "m sc",
                 "msc",
+                "m voc",
+                "mvoc",
                 "post graduate",
                 "postgraduate",
                 "m phil",
@@ -193,6 +200,12 @@ DEFAULT_PROGRAMME_MAPPING: dict[str, Any] = {
 #: The claim itself stays in ``claims`` (append-only evidence is never lost);
 #: this entry makes the discard auditable.
 AGGREGATE_SEATS_REFUSED = "seats_total_aggregate_not_programme_intake"
+
+#: Reason recorded when a ``*.programme_name`` claim is a document heading
+#: (syllabus/curriculum/regulations/prospectus) rather than a programme. The
+#: claim is refused before grouping, so the booklet never becomes a programme
+#: row; the claim itself stays in ``claims``.
+DOCUMENT_TITLE_REFUSED = "document_title_not_programme_name"
 
 #: Materialised attribute fields, in the order a reviewer reads them. The
 #: aggregate is listed because *evidence* for it may exist — it is reported,
@@ -840,6 +853,7 @@ def programme_drafts(
     for entity_id in sorted(grouped):
         entity_claims = grouped[entity_id]
         by_key: dict[str, Any] = {}
+        title_refused = 0
         for name_claim in sorted(
             (
                 claim
@@ -851,9 +865,28 @@ def programme_drafts(
         ):
             raw_name = _clean(_get(name_claim, "value"))
             assert raw_name is not None
+            heading = document_title_token(raw_name)
+            if heading is not None:
+                # A document heading is the container the claim was read from,
+                # not a programme. Refuse it with its reason; never create a row.
+                title_refused += 1
+                rejected.append(
+                    {
+                        "claim_id": _get(name_claim, "id"),
+                        "institution_id": entity_id,
+                        "value": raw_name,
+                        "reason": DOCUMENT_TITLE_REFUSED,
+                        "document_title_token": heading,
+                    }
+                )
+                continue
             match = normalise_programme_name(raw_name, mapping)
             by_key[match.key] = name_claim
         if not by_key:
+            if title_refused:
+                # The only names were document headings; each is already
+                # reported with its specific reason above.
+                continue
             reason = (
                 "no_programme_name_claim"
                 if not any(_get(c, "predicate") in mapping.name_predicates for c in entity_claims)
@@ -884,9 +917,8 @@ def programme_drafts(
                 )
             )
 
-    drafts, merges = _adjudicate_synonyms(drafts, mapping)
-    rejected.extend(merges)
-    drafts = _flag_similar_names(drafts, mapping)
+    drafts, adjudications = _adjudicate_synonyms(drafts, mapping)
+    rejected.extend(adjudications)
     if scoper is not None:
         drafts = _apply_scoping(drafts, grouped, resolve_institution, scoper)
     return drafts, rejected
@@ -1034,9 +1066,18 @@ def _name_claim_id(draft: ProgrammeDraft, mapping: ProgrammeMapping) -> int:
     return 0
 
 
-def _draft_rank(draft: ProgrammeDraft, mapping: ProgrammeMapping) -> tuple[int, int]:
-    """Order one synonym group: most backed fields first, then earliest claim."""
-    return (len(draft.field_sources), -_name_claim_id(draft, mapping))
+def _draft_rank(draft: ProgrammeDraft, mapping: ProgrammeMapping) -> tuple[int, int, int]:
+    """Order one adjudicated group: a known credential first, then most backed
+    fields, then earliest claim.
+
+    A known credential outranks an UNKNOWN one because the survivor's
+    ``credential_level`` is authoritative after the fold: merging a master's
+    into an unclassified name would throw the only credential evidence away.
+    """
+    known = int(
+        credential_level_for(draft.raw_name or draft.name, mapping) != mapping.credential_default
+    )
+    return (known, len(draft.field_sources), -_name_claim_id(draft, mapping))
 
 
 #: Materialisation attribute -> its ``field_sources`` field name. The
@@ -1099,79 +1140,251 @@ def _fold_synonym(
     )
 
 
+#: Reason recorded when an adjudicated similar-name pair is decided to be two
+#: different programmes: both drafts stay and the heuristic duplicate flag is
+#: cleared (never accumulated) with the decision audited.
+DISTINCT_PROGRAMME_NAME_KEPT = "distinct_programme_name_kept"
+
+#: Tokens that carry no programme identity in a printed title: connectives,
+#: document furniture and part/year words. Credential words are removed
+#: separately from the registry's ``credential_rules``; "medical" is generic
+#: (almost every name has it) and says nothing about which programme this is.
+_IDENTITY_NOISE = frozenset(
+    {
+        "and",
+        "course",
+        "degree",
+        "for",
+        "hons",
+        "honours",
+        "in",
+        "medical",
+        "of",
+        "part",
+        "program",
+        "programme",
+        "semester",
+        "the",
+        "year",
+        "i",
+        "ii",
+        "iii",
+        "iv",
+        "v",
+    }
+)
+
+#: Generic spellings of the field itself, collapsed to one identity token:
+#: "Medical Laboratory Technology", "MLT", "Laboratory Science" and "Medical
+#: Technology" are the same field (the synonym group already declares MLT and
+#: MLS one programme). A subject qualifier ("Microbiology", "Biochemistry")
+#: stays a separate token and keeps two real programmes apart.
+_FIELD_IDENTITY_TOKENS = frozenset(
+    {"lab", "laboratories", "laboratory", "mls", "mlt", "science", "technology"}
+)
+_FIELD_IDENTITY = "mltfield"
+
+
+def _identity_signature(name: str, mapping: ProgrammeMapping) -> str:
+    """The subject identity of one printed name, credential spelling removed.
+
+    The same programme prints its credential as an acronym, an expanded phrase,
+    a parenthetical abbreviation or not at all ("B.Sc" / "Bachelor of Science"
+    / "(B.Sc)"), so credential words are removed here and the credential
+    *level* is compared separately. Years and document furniture name the page,
+    not the programme. Field spellings collapse to one token (MLT == Medical
+    Laboratory Technology), and the distinct tokens are plural-folded and
+    concatenated in sorted order: token boundaries are a printing artifact
+    ("NEUROSCIENCE TECHNOLOGY" vs "NEUROSCIENCETECHNOLOGY"), so the
+    concatenation is the identity.
+    """
+    credentials = _credential_tokens(mapping)
+    kept: list[str] = []
+    for token in normalise_name(strip_row_numbering(name)).text.split():
+        if token in _IDENTITY_NOISE:
+            continue
+        if token.isdigit() or (len(token) == 4 and token.startswith("20")):
+            continue
+        token = _fold_plural(token)
+        # A field spelling is identity even when it is also a credential
+        # acronym ("MLT"): the credential *level* is compared separately.
+        if token in _FIELD_IDENTITY_TOKENS:
+            kept.append(_FIELD_IDENTITY)
+        elif token not in credentials:
+            kept.append(token)
+    return "".join(sorted(set(kept)))
+
+
+@dataclass(frozen=True)
+class _NameIdentity:
+    """What identifies a programme in a printed name (see ``_name_identity``)."""
+
+    credential: str
+    subject: str
+
+
+def _name_identity(name: str, mapping: ProgrammeMapping) -> _NameIdentity:
+    """One printed name reduced to credential level + subject identity."""
+    return _NameIdentity(
+        credential=credential_level_for(name, mapping),
+        subject=_identity_signature(name, mapping),
+    )
+
+
+def _same_programme_basis(left: _NameIdentity, right: _NameIdentity, *, unknown: str) -> str | None:
+    """Why two names are one programme, or ``None`` when they are distinct.
+
+    A known-credential conflict (a bachelor's against a master's) is never
+    merged. Otherwise equal, non-empty subject identity is the same programme:
+    an UNKNOWN credential never vetoes, and callers check compatibility against
+    every member of a cluster so UNKNOWN can never bridge two known levels.
+    """
+    if (
+        left.credential != unknown
+        and right.credential != unknown
+        and left.credential != right.credential
+    ):
+        return None
+    if left.subject and left.subject == right.subject:
+        return "same_subject_identity"
+    return None
+
+
 def _adjudicate_synonyms(
     drafts: list[ProgrammeDraft], mapping: ProgrammeMapping
 ) -> tuple[list[ProgrammeDraft], list[dict[str, Any]]]:
-    """Fold registry-declared synonym names of one institution into one draft.
+    """Decide every same-institution name pair the heuristic would flag.
 
-    Only members of a declared ``programme_mapping.synonym_groups`` group merge,
-    and only within one institution: the kept draft is the one with the most
-    backed attributes (ties: earliest name claim), so the merge never loses
-    evidence. The folded draft is reported as an audit entry with its name and
-    claim id; similar-but-undeclared names stay separate and keep the
-    ``possible_duplicate_programme_name`` review flag.
+    Two declared synonym-group members are the same programme and merge (the
+    registry declaration is the authority). Every other similar pair is
+    adjudicated by :func:`_same_programme_basis`: the same
+    credential-compatible subject identity merges it, anything else keeps both
+    drafts. Every outcome is an audit entry (merge: one per folded draft;
+    distinct: one per pair), so ``possible_duplicate_programme_name`` can never
+    accumulate - it is a question this function answers, not a permanent
+    review reason.
     """
-    groups: dict[tuple[int, str], list[ProgrammeDraft]] = {}
-    for draft in drafts:
-        group = mapping.synonym_group(draft.normalised_name)
-        if group is not None:
-            groups.setdefault((draft.institution_id, group), []).append(draft)
     folded: dict[tuple[int, str], dict[str, Any]] = {}
     survivors: dict[tuple[int, str], ProgrammeDraft] = {}
-    for (institution_id, group), members in sorted(groups.items()):
-        if len(members) < 2:
-            continue
+
+    def fold_group(members: list[ProgrammeDraft], *, basis: str, group: str | None = None) -> None:
         canonical = max(members, key=lambda draft: _draft_rank(draft, mapping))
-        others = [member for member in members if member is not canonical]
+        others = sorted(
+            (member for member in members if member is not canonical),
+            key=lambda draft: _draft_rank(draft, mapping),
+            reverse=True,
+        )
         survivors[(canonical.institution_id, canonical.normalised_name)] = _fold_synonym(
             canonical, others, mapping
         )
         for member in others:
-            folded[(member.institution_id, member.normalised_name)] = {
-                "entity_id": institution_id,
+            entry: dict[str, Any] = {
+                "entity_id": canonical.institution_id,
                 "reason": DUPLICATE_PROGRAMME_MERGED,
-                "synonym_group": group,
+                "basis": basis,
                 "name": member.name,
                 "normalised_name": member.normalised_name,
                 "claim_id": _name_claim_id(member, mapping),
                 "merged_into": canonical.name,
                 "merged_into_normalised_name": canonical.normalised_name,
             }
+            if group is not None:
+                entry["synonym_group"] = group
+            folded[(member.institution_id, member.normalised_name)] = entry
+
+    # Step 1: registry-declared synonym groups.
+    groups: dict[tuple[int, str], list[ProgrammeDraft]] = {}
+    for draft in drafts:
+        group = mapping.synonym_group(draft.normalised_name)
+        if group is not None:
+            groups.setdefault((draft.institution_id, group), []).append(draft)
+    for (_institution_id, group), members in sorted(groups.items()):
+        if len(members) > 1:
+            fold_group(members, basis="declared_synonym_group", group=group)
     kept = [
         survivors.get((draft.institution_id, draft.normalised_name), draft)
         for draft in drafts
         if (draft.institution_id, draft.normalised_name) not in folded
     ]
-    audit = sorted(
-        folded.values(), key=lambda entry: (entry["entity_id"], entry["normalised_name"])
-    )
-    return kept, audit
 
-
-def _flag_similar_names(
-    drafts: list[ProgrammeDraft], mapping: ProgrammeMapping
-) -> list[ProgrammeDraft]:
-    """Mark (never merge) same-institution names that may be one programme."""
-    by_institution: dict[int, list[ProgrammeDraft]] = {}
-    for draft in drafts:
-        by_institution.setdefault(draft.institution_id, []).append(draft)
-    flagged: list[ProgrammeDraft] = []
-    for draft in drafts:
-        reason = None
-        for other in by_institution.get(draft.institution_id, ()):
-            if other is draft or other.normalised_name == draft.normalised_name:
+    # Step 2: decide every pair. Identity decides same-vs-different for all
+    # pairs (an acronym spelling is the same programme even when the heuristic
+    # would not flag it); a pair the heuristic *would* flag but identity keeps
+    # apart is recorded as distinct, so the flag never comes back.
+    identities = [_name_identity(draft.raw_name or draft.name, mapping) for draft in kept]
+    unknown = mapping.credential_default
+    by_identity: dict[tuple[int, str], list[int]] = {}
+    for index, draft in enumerate(kept):
+        subject = identities[index].subject
+        if subject:
+            by_identity.setdefault((draft.institution_id, subject), []).append(index)
+    cluster_of: dict[int, int] = {}
+    next_cluster = 0
+    for members in sorted(by_identity.values()):
+        # Seed clusters strongest-first (known credential, most backed) and let a
+        # UNKNOWN name join the first cluster it is pairwise compatible with.
+        # Compatibility is checked against every member, so UNKNOWN can never
+        # bridge a bachelor's and a master's into one programme.
+        clusters: list[list[int]] = []
+        ordered = sorted(members, key=lambda index: _draft_rank(kept[index], mapping), reverse=True)
+        for index in ordered:
+            for cluster in clusters:
+                if all(
+                    _same_programme_basis(identities[index], identities[other], unknown=unknown)
+                    is not None
+                    for other in cluster
+                ):
+                    cluster.append(index)
+                    break
+            else:
+                clusters.append([index])
+        for cluster in clusters:
+            if len(cluster) < 2:
                 continue
-            if names_are_similar(draft.normalised_name, other.normalised_name, mapping):
-                reason = f"possible_duplicate_programme_name:{other.name}"
-                break
-        if reason is None:
-            flagged.append(draft)
-            continue
-        reasons = tuple(dict.fromkeys([*draft.review_reasons, reason]))
-        # dataclasses.replace keeps every other field (including the W9 scope
-        # state) exactly as the scoping tiers produced it.
-        flagged.append(replace(draft, needs_review=True, review_reasons=reasons))
-    return flagged
+            fold_group([kept[index] for index in cluster], basis="same_subject_identity")
+            for index in cluster:
+                cluster_of[index] = next_cluster
+            next_cluster += 1
+
+    distinct_pairs: list[tuple[int, int]] = []
+    by_institution: dict[int, list[int]] = {}
+    for index, draft in enumerate(kept):
+        by_institution.setdefault(draft.institution_id, []).append(index)
+    for members in by_institution.values():
+        for position, left_index in enumerate(members):
+            for right_index in members[position + 1 :]:
+                left, right = kept[left_index], kept[right_index]
+                if not names_are_similar(left.normalised_name, right.normalised_name, mapping):
+                    continue
+                left_cluster = cluster_of.get(left_index)
+                if left_cluster is not None and left_cluster == cluster_of.get(right_index):
+                    # Merged through another pair: a "distinct" row would
+                    # contradict the merge.
+                    continue
+                distinct_pairs.append((left_index, right_index))
+
+    audit = list(folded.values())
+    for left_index, right_index in distinct_pairs:
+        left, right = kept[left_index], kept[right_index]
+        audit.append(
+            {
+                "entity_id": left.institution_id,
+                "reason": DISTINCT_PROGRAMME_NAME_KEPT,
+                "name": left.name,
+                "normalised_name": left.normalised_name,
+                "claim_id": _name_claim_id(left, mapping),
+                "other_name": right.name,
+                "other_normalised_name": right.normalised_name,
+                "other_claim_id": _name_claim_id(right, mapping),
+            }
+        )
+    kept = [
+        survivors.get((draft.institution_id, draft.normalised_name), draft)
+        for draft in kept
+        if (draft.institution_id, draft.normalised_name) not in folded
+    ]
+    audit.sort(key=lambda entry: (entry["entity_id"], entry["normalised_name"], entry["reason"]))
+    return kept, audit
 
 
 def _apply_scoping(
@@ -1233,6 +1446,8 @@ __all__ = [
     "AGGREGATE_SEATS_REFUSED",
     "ATTRIBUTE_FIELDS",
     "DEFAULT_PROGRAMME_MAPPING",
+    "DISTINCT_PROGRAMME_NAME_KEPT",
+    "DOCUMENT_TITLE_REFUSED",
     "DUPLICATE_PROGRAMME_MERGED",
     "NameMatch",
     "ProgrammeDraft",

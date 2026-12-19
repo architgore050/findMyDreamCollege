@@ -47,6 +47,39 @@ _SERIAL_LABEL = re.compile(
 
 _MAX_STRIPS = 4
 
+#: Tokens that name a document *heading*, never a programme: a syllabus,
+#: curriculum, regulations booklet or prospectus is the container a claim was
+#: read from. A ``*.programme_name`` value carrying one of these is the
+#: document's title, so materialisation refuses it instead of inventing a
+#: programme row for the booklet (drained13ac: "SYLLABUS FOR DMLT COURSE",
+#: "B.Sc(MLT) Syllabus 2018-2019").
+DOCUMENT_TITLE_TOKENS = frozenset(
+    {
+        "syllabus",
+        "syllabi",
+        "syllabuses",
+        "curriculum",
+        "curricula",
+        "regulation",
+        "regulations",
+        "prospectus",
+        "prospectuses",
+    }
+)
+
+
+def document_title_token(name: str) -> str | None:
+    """The document-heading token in ``name``, or ``None`` for a real name.
+
+    Matched on the ER-normalised label as a whole token, so
+    "B.Sc(MLT) Syllabus 2018-2019" is a title while a name merely containing
+    the letters (``"Syllabusabad"``) is not.
+    """
+    for token in normalise_programme_label(name).split():
+        if token in DOCUMENT_TITLE_TOKENS:
+            return token
+    return None
+
 
 def strip_row_numbering(name: str) -> str:
     """Remove leading row-number prefixes (page furniture), keeping the name.
@@ -74,4 +107,9 @@ def normalise_programme_label(name: str) -> str:
     return normalise_name(strip_row_numbering(name)).text
 
 
-__all__ = ["normalise_programme_label", "strip_row_numbering"]
+__all__ = [
+    "DOCUMENT_TITLE_TOKENS",
+    "document_title_token",
+    "normalise_programme_label",
+    "strip_row_numbering",
+]

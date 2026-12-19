@@ -40,6 +40,13 @@ COUNTRY_TAXONOMY_STUB = "country_taxonomy_stub"
 #: `uncertain` is excluded from the ranking and queued for a human.
 SCOPE_UNCERTAIN_REASON = "scope_uncertain"
 
+#: Tokens that name the target field itself: the laboratory stem, the "lab"
+#: shorthand and the canonical MLT/MLS/DMLT/BMLS/BMLT degree acronyms. A name
+#: carrying none of these is a different programme (Medical Biochemistry,
+#: Optometry, ...) however many working-domain words it shares; the registry
+#: alias table is the declared way to admit another spelling.
+TARGET_FAMILY_TOKENS = frozenset({"lab", "mlt", "mls", "dmlt", "bmls", "bmlt"})
+
 
 @dataclass(frozen=True)
 class ScopeDecision:
@@ -127,7 +134,7 @@ class Taxonomy:
         )
 
     def country_key(self, country: str | None) -> tuple[str, bool]:
-        """ ``(taxonomy key, fell_back_to_default)`` for a country code."""
+        """``(taxonomy key, fell_back_to_default)`` for a country code."""
         _, missing = self.config.taxonomy_for(country)
         return ("default" if missing else (country or "").strip().upper()), missing
 
@@ -151,6 +158,24 @@ class Taxonomy:
         """The merged alias map for one country (normalised alias -> key, label)."""
         key, _missing = self.country_key(country)
         return dict(self._aliases.get(key, {}))
+
+    def names_target_family(self, name: str, country: str | None) -> bool:
+        """True when ``name`` names this product's programme family at all.
+
+        The family is laboratory science: a laboratory/lab word or an
+        MLT/MLS/DMLT/BMLS/BMLT acronym, or any spelling the registry alias
+        table declares. The semantic tier may only ever *admit* inside this
+        family - a degree named after one working domain (Medical
+        Biochemistry) is a different programme, not a synonym - so this is a
+        deterministic boundary before any model call.
+        """
+        normalised, matched_alias = self.resolve_alias(name, country)
+        if matched_alias:
+            return True
+        return any(
+            token in TARGET_FAMILY_TOKENS or token.startswith("laborator")
+            for token in normalised.split()
+        )
 
     def apply(
         self,
@@ -229,6 +254,7 @@ __all__ = [
     "COUNTRY_TAXONOMY_MISSING",
     "COUNTRY_TAXONOMY_STUB",
     "SCOPE_UNCERTAIN_REASON",
+    "TARGET_FAMILY_TOKENS",
     "RuleVerdict",
     "ScopeDecision",
     "Taxonomy",

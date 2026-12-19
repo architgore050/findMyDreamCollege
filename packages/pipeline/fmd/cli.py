@@ -2997,7 +2997,7 @@ def _cmd_programmes_materialise(args: argparse.Namespace) -> int:
     )
     from fmd.ingest.exam_windows import materialise_exam_windows_from_database, skip_counts
     from fmd.ingest.materialise import materialise_from_database
-    from fmd.ingest.programmes import DUPLICATE_PROGRAMME_MERGED
+    from fmd.ingest.programmes import DISTINCT_PROGRAMME_NAME_KEPT, DUPLICATE_PROGRAMME_MERGED
     from fmd.orchestrate.gpu_phases import ServerControlError
     from fmd.orchestrate.ledger import RunSummary, utcnow
 
@@ -3168,7 +3168,10 @@ def _cmd_programmes_materialise(args: argparse.Namespace) -> int:
     for rejection in result.rejected:
         if rejection.get("reason") == "seats_total_aggregate_not_programme_intake":
             continue  # already reported as [refused]
-        marker = "merged" if rejection.get("reason") == DUPLICATE_PROGRAMME_MERGED else "rejected"
+        marker = {
+            DUPLICATE_PROGRAMME_MERGED: "merged",
+            DISTINCT_PROGRAMME_NAME_KEPT: "distinct",
+        }.get(rejection.get("reason"), "rejected")
         print(f"  [{marker}] " + json.dumps(rejection, default=str))
     if args.dry_run:
         print("dry run: nothing written")

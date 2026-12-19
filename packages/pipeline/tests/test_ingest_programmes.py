@@ -17,6 +17,8 @@ from fmd.ingest.dedupe_audit import (
 )
 from fmd.ingest.programmes import (
     AGGREGATE_SEATS_REFUSED,
+    DISTINCT_PROGRAMME_NAME_KEPT,
+    DOCUMENT_TITLE_REFUSED,
     DUPLICATE_PROGRAMME_MERGED,
     ProgrammeMapping,
     _best_recognition_claim,
@@ -492,6 +494,9 @@ def test_committed_registry_mapping_has_the_postgraduate_rule() -> None:
     assert credential_level_for("Master of Medical Laboratory Science", committed) == (
         "postgraduate"
     )
+    assert credential_level_for("M. Voc. Medical Laboratory Technology", committed) == (
+        "postgraduate"
+    )
     assert credential_level_for("B.Sc. Medical Laboratory Technology", committed) == "degree"
     # The synonym adjudication vocabulary is registry data too: the YAML and the
     # Python defaults cannot drift apart.
@@ -512,18 +517,28 @@ def test_unknown_credential_is_flagged_not_defaulted_to_degree() -> None:
     assert draft.needs_review is True
 
 
-def test_similar_but_undeclared_names_stay_separate_and_flagged() -> None:
-    """Not every similar pair is a synonym: only declared members merge."""
-    drafts, _ = programme_drafts(
+def test_similar_undeclared_names_merge_on_subject_identity() -> None:
+    """Similar and undeclared: the adjudicator merges when the subject matches.
+
+    "Science"/"Sciences" is a plural spelling of one subject, so the pair is one
+    programme - merged with an audit entry, not left flagged forever.
+    """
+    drafts, rejected = programme_drafts(
         [
             claim(1, 7, "curriculum.programme_name", "Bachelor of Laboratory Science"),
             claim(2, 7, "curriculum.programme_name", "Bachelor of Laboratory Sciences"),
         ],
         mapping(),
     )
-    assert len(drafts) == 2
-    assert all(draft.needs_review for draft in drafts)
-    assert any("possible_duplicate_programme_name" in r for d in drafts for r in d.review_reasons)
+    assert len(drafts) == 1
+    assert drafts[0].needs_review is False
+    assert not any(
+        "possible_duplicate_programme_name" in reason for reason in drafts[0].review_reasons
+    )
+    merge = next(entry for entry in rejected if entry.get("reason") == DUPLICATE_PROGRAMME_MERGED)
+    assert merge["basis"] == "same_subject_identity"
+    assert merge["normalised_name"] == "bachelor laboratory sciences"
+    assert merge["merged_into_normalised_name"] == "bachelor laboratory science"
 
 
 def test_declared_mlt_mls_synonyms_at_one_institution_are_one_programme() -> None:
@@ -583,6 +598,71 @@ def test_distinct_programmes_at_one_institution_are_not_merged() -> None:
     )
     assert {draft.normalised_name for draft in drafts} == {"bsc mlt", "dmlt"}
     assert not any(entry.get("reason") == DUPLICATE_PROGRAMME_MERGED for entry in rejected)
+
+
+def test_credential_conflict_never_merges_a_masters_into_a_bachelors() -> None:
+    """The merge decision itself refuses a known credential conflict.
+
+    ``names_are_similar`` already drops known-different levels, but the merge
+    rule must be safe on its own input: a bachelor's and a master's can never
+    be one programme, however equal their subject words are.
+    """
+    from fmd.ingest.programmes import _name_identity, _same_programme_basis
+
+    m = mapping()
+    bachelor = _name_identity("B.Sc. MEDICAL LAB TECHNOLOGY", m)
+    master = _name_identity("M.Sc. MEDICAL LAB TECHNOLOGY", m)
+    assert bachelor.subject and bachelor.subject == master.subject
+    assert _same_programme_basis(bachelor, master, unknown=m.credential_default) is None
+
+
+def test_document_title_is_refused_instead_of_becoming_a_programme() -> None:
+    """A syllabus/prospectus heading is the booklet, not the programme."""
+    drafts, rejected = programme_drafts(
+        [
+            claim(1, 7, "curriculum.programme_name", "SYLLABUS FOR DMLT COURSE"),
+            claim(2, 7, "curriculum.programme_name", "B.Sc(MLT) Syllabus 2018-2019"),
+        ],
+        mapping(),
+    )
+    assert drafts == []
+    refusals = [entry for entry in rejected if entry.get("reason") == DOCUMENT_TITLE_REFUSED]
+    assert {entry["claim_id"] for entry in refusals} == {1, 2}
+    assert {entry["document_title_token"] for entry in refusals} == {"syllabus"}
+    # The specific reason replaces the generic "blank name" entry.
+    assert not any(entry.get("reason") == "blank_programme_name" for entry in rejected)
+
+
+def test_a_programme_whose_name_says_course_is_not_a_document_title() -> None:
+    drafts, rejected = programme_drafts(
+        [claim(1, 7, "curriculum.programme_name", "B.Sc MLT course")], mapping()
+    )
+    assert [draft.normalised_name for draft in drafts] == ["b sc mlt course"]
+    assert not any(entry.get("reason") == DOCUMENT_TITLE_REFUSED for entry in rejected)
+
+
+def test_distinct_similar_names_are_kept_and_unflagged_with_an_audit_entry() -> None:
+    """The flag is a question the adjudicator answers, not a permanent reason."""
+    drafts, rejected = programme_drafts(
+        [
+            claim(1, 7, "curriculum.programme_name", "B.Sc. MEDICAL MICROBIOLOGY"),
+            claim(2, 7, "curriculum.programme_name", "B. SC MEDICAL BIOCHEMISTRY"),
+        ],
+        mapping(),
+    )
+    assert len(drafts) == 2
+    assert all(draft.needs_review is False for draft in drafts)
+    assert not any(
+        "possible_duplicate_programme_name" in reason
+        for draft in drafts
+        for reason in draft.review_reasons
+    )
+    distinct = [entry for entry in rejected if entry.get("reason") == DISTINCT_PROGRAMME_NAME_KEPT]
+    assert len(distinct) == 1
+    assert {distinct[0]["name"], distinct[0]["other_name"]} == {
+        "B.Sc. MEDICAL MICROBIOLOGY",
+        "B. SC MEDICAL BIOCHEMISTRY",
+    }
 
 
 def test_singular_plural_and_parenthetical_spellings_reach_the_synonym_group() -> None:
@@ -676,21 +756,25 @@ def test_pg_diplomas_in_different_subjects_are_not_duplicates() -> None:
     assert all(not draft.needs_review for draft in drafts)
 
 
-def test_unknown_credential_against_a_known_one_stays_ambiguous() -> None:
-    """An unstated credential is UNKNOWN, not a licence to drop the pair."""
-    drafts, _ = programme_drafts(
+def test_unknown_credential_merges_into_the_one_with_a_known_level() -> None:
+    """An unstated credential is UNKNOWN, not a licence to keep a duplicate.
+
+    The same subject identity on both sides and no credential *conflict* (one
+    side is UNKNOWN) is one programme; the known credential wins the survivor
+    so the level is never lost.
+    """
+    drafts, rejected = programme_drafts(
         [
             claim(1, 7, "curriculum.programme_name", "Medical lab Technology"),
             claim(2, 7, "curriculum.programme_name", "B.Sc.Medical Lab Technology"),
         ],
         mapping(),
     )
-    assert len(drafts) == 2
-    assert all(draft.needs_review for draft in drafts)
-    assert all(
-        any("possible_duplicate_programme_name" in reason for reason in draft.review_reasons)
-        for draft in drafts
-    )
+    assert len(drafts) == 1
+    assert drafts[0].credential_level == "degree"
+    assert drafts[0].needs_review is False
+    merge = next(entry for entry in rejected if entry.get("reason") == DUPLICATE_PROGRAMME_MERGED)
+    assert merge["basis"] == "same_subject_identity"
 
 
 # ------------------------------------------------------- per-programme attribution

@@ -108,6 +108,7 @@ def test_india_explicit_excludes(name: str) -> None:
         "Master of Medical Laboratory Science - Medical Biochemistry",
         "M.Sc. Medical Laboratory Technology",
         "MSc Medical Laboratory Science",
+        "M. Voc. Medical Laboratory Technology",
         "M.Phil. in Medical Laboratory Science",
         "Ph.D. in Medical Laboratory Science",
         "PhD Medical Laboratory Technology",
@@ -168,6 +169,41 @@ def test_undecided_india_name_is_not_guessed() -> None:
     # instead of being admitted on a guessed pattern.
     verdict = _taxonomy().apply(raw_name="Bachelor of Vision Technology", country="IN")
     assert not verdict.decided
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("B.Sc. Medical Laboratory Technology", True),
+        ("B.Sc. MLT", True),  # declared alias
+        ("BMLS", True),  # declared alias, no laboratory word
+        ("Clinical Laboratory Science", True),
+        ("B. SC MEDICAL BIOCHEMISTRY", False),
+        ("Bachelor of Science in Medical Biochemistry", False),
+        ("B.Sc. Optometry", False),
+        ("Bachelor of Health Sciences", False),
+    ],
+)
+def test_target_family_is_laboratory_science_only(name: str, expected: bool) -> None:
+    """The semantic tier may only admit inside this family.
+
+    Biochemistry is a working domain of the field, not a name of it: a degree
+    named after the domain is a different programme and the classifier must
+    never be the one to admit it. A registry-declared alias is the escape
+    hatch, which is why BMLS (no laboratory word) is family.
+    """
+    assert _taxonomy().names_target_family(name, "IN") is expected
+
+
+def test_document_title_tokens_are_not_programme_names() -> None:
+    from fmd.programmes.normalise import document_title_token
+
+    assert document_title_token("SYLLABUS FOR DMLT COURSE") == "syllabus"
+    assert document_title_token("B.Sc(MLT) Syllabus 2018-2019") == "syllabus"
+    assert document_title_token("Medical Biotechnology curriculum") == "curriculum"
+    assert document_title_token("REGULATIONS 2019") == "regulations"
+    assert document_title_token("B.Sc. MLT course") is None
+    assert document_title_token("B.Sc. Medical Laboratory Technology") is None
 
 
 # ----------------------------------------------------------- normalisation

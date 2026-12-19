@@ -182,7 +182,7 @@ def test_semantic_yes_admits_with_cited_evidence(registry) -> None:
 
 def test_semantic_yes_without_evidence_is_downgraded_to_uncertain(registry) -> None:
     candidate, key = _candidate(
-        "Bachelor of Applied Something Unfamiliar",
+        "Bachelor of Laboratory Something Unfamiliar",
         evidence=('claim 3 [curriculum.medium] English — "two semesters"',),
     )
     router = FakeRouter(
@@ -209,7 +209,7 @@ def test_semantic_yes_without_evidence_is_downgraded_to_uncertain(registry) -> N
 
 
 def test_semantic_no_excludes(registry) -> None:
-    candidate, key = _candidate("Bachelor of Wellness Studies")
+    candidate, key = _candidate("Bachelor of Laboratory Wellness Studies")
     evidence = ('claim 9 [curriculum.medium] English — "taught in English"',)
     candidate = candidate.__class__(
         key=candidate.key,
@@ -243,7 +243,7 @@ def test_semantic_no_excludes(registry) -> None:
 
 
 def test_no_evidence_and_no_signal_is_uncertain_without_a_provider_call(registry) -> None:
-    candidate, key = _candidate("Bachelor of Health Sciences")
+    candidate, key = _candidate("BMLS")
     router = FakeRouter()
     decisions, notes = classify(
         [candidate],
@@ -327,6 +327,81 @@ def test_cached_semantic_decision_makes_zero_provider_calls(registry) -> None:
     assert decision.model == "gemma-test"
     assert router.calls == []  # cache hit: zero provider calls
     assert decision.prompt_version == "v1"
+
+
+def test_semantic_tier_never_admits_outside_the_mlt_family(registry) -> None:
+    """Biochemistry is a working domain of the field, not a name of it.
+
+    Even a cached semantic "yes" from an earlier prompt is overridden: the
+    family gate is deterministic and runs before the cache.
+    """
+    candidate, key = _candidate(
+        "B. SC MEDICAL BIOCHEMISTRY",
+        evidence=('claim 4 [curriculum.duration_months] 36 — "clinical biochemistry"',),
+    )
+    store = FakeStore()
+    store.rows[key] = SimpleNamespace(
+        cache_key=key,
+        decision="in_scope",
+        tier="semantic",
+        confidence=0.9,
+        rationale="biochemistry is a working domain",
+        evidence=["claim 4"],
+        model="gemma-test",
+        prompt_version="v1",
+        cached=True,
+        needs_review=False,
+        flags=[],
+        decided_by="classifier",
+    )
+    router = FakeRouter()
+    decisions, _notes = classify(
+        [candidate],
+        taxonomy=Taxonomy(registry.programmes),
+        config=registry.programmes,
+        router=router,
+        store=store,
+    )
+    decision = decisions[key]
+    assert not decision.in_scope
+    assert not decision.needs_review
+    assert decision.reason == "semantic_not_mlt_family"
+    assert decision.flags == ("not_mlt_family",)
+    assert router.calls == []  # never asked
+
+
+def test_manual_decision_outranks_the_family_gate(registry) -> None:
+    """A human verdict is the declared override; it is replayed before the gate."""
+    candidate, key = _candidate("B. SC MEDICAL BIOCHEMISTRY")
+    store = FakeStore()
+    store.rows[key] = SimpleNamespace(
+        cache_key=key,
+        normalised_name=candidate.normalised_name,
+        institution_type=candidate.institution_type,
+        decision="in_scope",
+        tier="manual",
+        confidence=None,
+        rationale="human checked the syllabus",
+        evidence=["syllabus"],
+        model=None,
+        prompt_version=None,
+        cached=False,
+        needs_review=False,
+        flags=[],
+        decided_by="human",
+        attempts=1,
+    )
+    router = FakeRouter()
+    decisions, _notes = classify(
+        [candidate],
+        taxonomy=Taxonomy(registry.programmes),
+        config=registry.programmes,
+        router=router,
+        store=store,
+    )
+    assert decisions[key].tier == "manual"
+    assert decisions[key].in_scope
+    assert router.calls == []
 
 
 def test_uncertain_answer_is_memoised_and_not_reasked(registry) -> None:
@@ -709,8 +784,8 @@ def test_scoper_unknown_country_uncertain_with_flag(registry) -> None:
     scoper = _scoper(registry, router=FakeRouter())
     inp = ScopeInput(
         institution_id=9,
-        raw_name="Bachelor of Cura Hyperbarica",
-        normalised_name="bachelor cura hyperbarica",
+        raw_name="BMLS",
+        normalised_name="bmls",
         institution_kind="institution",
         country=None,
     )
@@ -1000,7 +1075,7 @@ def test_classify_starts_the_model_server_before_the_first_call_and_stops_after(
 
 def test_classify_without_a_model_call_never_starts_the_server(registry) -> None:
     """No evidence and no field signal: decided without asking, so no server."""
-    candidate, key = _candidate("Bachelor of Unrelated Studies")
+    candidate, key = _candidate("BMLS")
     events: list[str] = []
     router = EventRouter(events=events, models=registry.models)
 

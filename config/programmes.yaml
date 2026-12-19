@@ -116,6 +116,7 @@ countries:
       # "ph d"; the optional space covers both printed and compact spellings.
       - '\bmaster\b'          # master / master's
       - '\bm\s?sc\b'          # M.Sc. / MSc / M Sc
+      - '\bm\s?voc\b'         # M.Voc. / MVoc (postgraduate vocational degree)
       - 'post\s?graduate'     # post graduate / postgraduate
       - '\bm\s?phil\b'        # M.Phil. / MPhil
       - '\bph\s?d\b'          # Ph.D. / PhD / Ph D

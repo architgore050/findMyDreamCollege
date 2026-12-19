@@ -766,6 +766,153 @@ def test_synonym_duplicate_folds_and_the_review_queue_shrinks(pg_database) -> No
     assert sum(1 for row in repo.list_for_institution(institution.id) if row.needs_review) == 0
 
 
+def test_identity_noise_is_refused_or_scoped_and_the_review_queue_drains(pg_database) -> None:
+    """The drained13ac shape: title names, biochemistry, M.Voc and duplicate flags.
+
+    One run must refuse the syllabus heading (no row), scope Medical
+    Biochemistry out without review, exclude the postgraduate M.Voc, fold the
+    similar MLT pair and clear its heuristic duplicate flag - so the review
+    queue is empty without a human, and nothing is silently dropped.
+    """
+    from fmd.ingest.programmes import (
+        DISTINCT_PROGRAMME_NAME_KEPT,
+        DOCUMENT_TITLE_REFUSED,
+    )
+
+    entities = EntitiesRepo(pg_database)
+    suffix = _suffix()
+    institution = entities.create(
+        EntityCreate(kind="institution", canonical_name=f"Identity {suffix}", country="IN")
+    )
+    extraction_id, text_len = _evidence(pg_database, f"identity-{suffix}")
+    names = {
+        "title": _claim(
+            pg_database,
+            institution.id,
+            extraction_id,
+            text_len,
+            "curriculum.programme_name",
+            "SYLLABUS FOR DMLT COURSE",
+        ),
+        "biochemistry": _claim(
+            pg_database,
+            institution.id,
+            extraction_id,
+            text_len,
+            "curriculum.programme_name",
+            "B. SC MEDICAL BIOCHEMISTRY",
+        ),
+        "mvoc": _claim(
+            pg_database,
+            institution.id,
+            extraction_id,
+            text_len,
+            "curriculum.programme_name",
+            "M. Voc. Medical Laboratory Technology",
+        ),
+        "mlt": _claim(
+            pg_database,
+            institution.id,
+            extraction_id,
+            text_len,
+            "curriculum.programme_name",
+            "B.Sc MEDICAL LAB TECHNOLOGY",
+        ),
+        "mlt_short": _claim(
+            pg_database,
+            institution.id,
+            extraction_id,
+            text_len,
+            "accreditation.programme_name",
+            "Medical lab Technology",
+        ),
+        "microbiology": _claim(
+            pg_database,
+            institution.id,
+            extraction_id,
+            text_len,
+            "curriculum.programme_name",
+            "B.Sc. MEDICAL MICROBIOLOGY",
+        ),
+    }
+
+    repo = ProgrammesRepo(pg_database)
+    repo.upsert(
+        ProgrammeCreate(
+            institution_id=institution.id,
+            name="B.Sc MEDICAL LAB TECHNOLOGY",
+            credential_level="degree",
+            normalised_name="b sc medical lab technology",
+            needs_review=True,
+            review_reasons=["possible_duplicate_programme_name:Medical lab Technology"],
+        )
+    )
+    repo.upsert(
+        ProgrammeCreate(
+            institution_id=institution.id,
+            name="Medical lab Technology",
+            credential_level="unknown",
+            normalised_name="medical lab technology",
+            needs_review=True,
+            review_reasons=[
+                "credential_level_defaulted",
+                "possible_duplicate_programme_name:B.Sc MEDICAL LAB TECHNOLOGY",
+            ],
+        )
+    )
+    before = sum(1 for row in repo.list_for_institution(institution.id) if row.needs_review)
+    assert before == 2
+
+    result = materialise_from_database(pg_database, registry=load_registry(CONFIG_DIR))
+
+    rows = {row.normalised_name: row for row in repo.list_for_institution(institution.id)}
+    # 1. The syllabus heading is a document, not a programme: no row, reason kept.
+    title_refusals = [
+        entry for entry in result.rejected if entry.get("reason") == DOCUMENT_TITLE_REFUSED
+    ]
+    assert [entry["claim_id"] for entry in title_refusals] == [names["title"].id]
+    assert not any("syllabus" in key for key in rows)
+    # 2. Medical Biochemistry is a different programme, not an MLT synonym:
+    #    out of scope with no review flag (the family gate is deterministic).
+    biochemistry = rows["b sc medical biochemistry"]
+    assert biochemistry.in_scope is False
+    assert biochemistry.needs_review is False
+    assert biochemistry.scope_reason == "semantic_not_mlt_family"
+    # 3. M.Voc is postgraduate: the registry exclude decides it.
+    mvoc = rows["m voc medical laboratory technology"]
+    assert mvoc.credential_level == "postgraduate"
+    assert mvoc.in_scope is False
+    assert (mvoc.scope_reason or "").startswith("rule_exclude:")
+    # 4. The similar MLT pair is one programme: the stale row folded, flag cleared.
+    assert "medical lab technology" not in rows
+    survivor = rows["b sc medical lab technology"]
+    assert survivor.needs_review is False
+    assert survivor.review_reasons == []
+    merge = next(
+        entry
+        for entry in result.rejected
+        if entry.get("reason") == DUPLICATE_PROGRAMME_MERGED
+        and entry.get("normalised_name") == "medical lab technology"
+    )
+    assert merge["basis"] == "same_subject_identity"
+    assert merge["merge"] == "folded"
+    # 5. A similar but different programme is kept and the flag is cleared,
+    #    with the distinct decision audited.
+    assert rows["b sc medical microbiology"].needs_review is False
+    distinct = [
+        entry for entry in result.rejected if entry.get("reason") == DISTINCT_PROGRAMME_NAME_KEPT
+    ]
+    assert any(
+        {entry["normalised_name"], entry["other_normalised_name"]}
+        == {"b sc medical microbiology", "b sc medical biochemistry"}
+        for entry in distinct
+    )
+    # The queue shrank to zero instead of accumulating flags forever.
+    after = sum(1 for row in repo.list_for_institution(institution.id) if row.needs_review)
+    assert after < before
+    assert after == 0
+
+
 def test_attributes_are_attributed_per_programme_from_best_claims(pg_database) -> None:
     """Qualified claims prove their own programme; entity-level ones resolve best."""
     entities = EntitiesRepo(pg_database)

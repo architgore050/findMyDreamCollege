@@ -348,8 +348,8 @@ def test_alias_confirmed_names_collapse_into_one_programme() -> None:
     assert len(repo.rows) == 1
 
 
-def test_unconfirmed_similar_names_stay_separate_and_flagged() -> None:
-    """Similar but undeclared: still two rows, both needs_review."""
+def test_undeclared_similar_names_are_adjudicated_not_left_flagged() -> None:
+    """Similar and undeclared: the adjudicator merges on subject identity."""
     repo = _programmes(
         [
             claim(1, 1, "seats.programme_name", "Bachelor of Laboratory Science"),
@@ -358,13 +358,12 @@ def test_unconfirmed_similar_names_stay_separate_and_flagged() -> None:
     )
     result = materialise_programmes(repo, _entities(), ProgrammeMapping.from_params(None))
 
-    assert len(result.entries) == 2
-    assert all(entry.needs_review for entry in result.entries)
-    assert all(
-        any("possible_duplicate_programme_name" in reason for reason in entry.review_reasons)
-        for entry in result.entries
+    assert len(result.entries) == 1
+    assert result.entries[0].needs_review is False
+    assert not any(
+        "possible_duplicate_programme_name" in reason for reason in result.entries[0].review_reasons
     )
-    assert len(repo.rows) == 2
+    assert len(repo.rows) == 1
 
 
 def test_declared_synonyms_fold_an_existing_duplicate_row() -> None:

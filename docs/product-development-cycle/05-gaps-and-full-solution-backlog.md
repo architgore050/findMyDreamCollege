@@ -976,3 +976,37 @@ materialisation. Image-only fee tables remain covered by the existing gap-fill
 collector (an unreadable table is `unresolved`/`not_visible`, a read document
 that does not print the fee is `not_in_source`), pinned in
 `tests/test_gapfill_collect.py`.
+
+## 35. Programme identity noise: document titles, semantic over-reach, a postgraduate slip and permanent duplicate flags (2026-12-19)
+
+Deep analysis of drained13ac: 85 programme rows, 23 in scope, 49
+`needs_review` - 12 of the 23 in-scope rows held out. In scope but not MLT:
+three Medical Biochemistry rows admitted by the semantic tier (clinical
+biochemistry is a working *domain* of the field, so the model called the degree
+equivalent), one `M. Voc. MLT` (postgraduate) and two syllabus document titles
+(`SYLLABUS FOR DMLT COURSE`, `B.Sc(MLT) Syllabus 2018-2019`). 42 rows carried
+`possible_duplicate_programme_name:*`; institution 555 alone had three MLT
+variants, three Medical Biochemistry variants, three optometry variants and
+three audiology/SLP variants. Nothing ever adjudicated a flagged pair, so the
+flag accumulated forever.
+
+| ID | Cause | Fix | Where |
+|---|---|---|---|
+| D45.1 | A `*.programme_name` claim extracted from a document heading became a programme row | A name carrying a syllabus/curriculum/regulations/prospectus token is refused at materialisation with `document_title_not_programme_name` (claim id, value and matched token recorded); no row is created, the claim stays in `claims` | `fmd/programmes/normalise.py:document_title_token`, `fmd/ingest/programmes.py:programme_drafts` |
+| D45.2 | The semantic tier admitted any name sharing a working-domain word, so Medical Biochemistry was "equivalent" to MLT - and an old cached `yes` kept it admitted | The semantic tier only ever admits the target programme family: a laboratory/lab spelling, an MLT/MLS/DMLT/BMLS/BMLT acronym, or a registry-declared alias. Outside it the decision is a deterministic `semantic_not_mlt_family` (no model call, no review flag) that runs before the semantic cache; a human/manual verdict still wins. Inside the family the classifier still decides from evidence | `fmd/programmes/taxonomy.py:names_target_family`, `fmd/programmes/classifier.py:classify` |
+| D45.3 | `M. Voc.` is postgraduate but matched no exclude pattern and no credential rule, so it materialised in scope with `credential_level=unknown` | `\bm\s?voc\b` joins the IN postgraduate excludes and `m voc`/`mvoc` join the postgraduate credential terms (YAML authority and Python defaults together) | `config/programmes.yaml`, `config/sources.yaml`, `fmd/ingest/programmes.py:DEFAULT_PROGRAMME_MAPPING` |
+| D45.4 | `possible_duplicate_programme_name` was a review reason with no adjudication loop: a pair was flagged forever and every later run re-flagged it | One adjudicator decides every pair. Declared synonym-group members merge (unchanged). Otherwise a pair is the same programme when its subject identity is equal and the credential levels do not conflict; it merges. Any other flagged pair is kept distinct and the flag is never written. Every outcome is an audit row (`duplicate_programme_name_merged` with `basis`, or `distinct_programme_name_kept` with both names/claim ids) | `fmd/ingest/programmes.py:_adjudicate_synonyms`, `_identity_signature`, `_same_programme_basis` |
+| D45.5 | A synonym fold could keep the UNKNOWN-credential draft as survivor and drop the only known credential | Survivor rank prefers a known credential, then the most backed fields, then the earliest name claim; an UNKNOWN name can never bridge two known credentials into one cluster | `fmd/ingest/programmes.py:_draft_rank`, `_adjudicate_synonyms` |
+
+Dry run on the drained13 database (85 rows, router off): 63 drafts,
+in scope 23 -> 9, `needs_review` 49 -> 5, in-scope + `needs_review` 12 -> 1,
+5 title refusals, 16 merge audits and 41 distinct audits.
+
+Residual risk: subject identity is a token heuristic - a misspelling
+("Bachleor") or an undeclared acronym keeps two rows apart (they are kept, not
+merged), and a merge is only done for equal identity with no known-credential
+conflict. A laboratory-adjacent programme whose name contains a laboratory word
+can still reach the model and stay `semantic_uncertain` for a human (e.g.
+"MOLECULAR DIAGNOSTICS AND RESEARCH LABORATORY"); the family gate narrows the
+semantic tier, it does not prove equivalence. The duplicate merge is a derived
+row fold (`merge_into`): claims are never touched.

@@ -61,6 +61,14 @@ _NAME_SIGNALS: tuple[str, ...] = (
 #: become signals (they appear in every programme name).
 _SIGNAL_STOPWORDS = frozenset({"clinical", "science", "sciences", "medicine", "working", "domains"})
 
+#: Terminal reason for a name outside the target programme family: the
+#: semantic tier may only ever admit MLT-family degrees, so a different
+#: programme is excluded deterministically, never asked about.
+SEMANTIC_NOT_MLT_FAMILY = "semantic_not_mlt_family"
+
+#: Flag carried by that decision (it names the boundary in the audit trail).
+NOT_MLT_FAMILY_FLAG = "not_mlt_family"
+
 #: Terminal reason for a name whose bounded classifier attempts are spent:
 #: the row stays ``needs_review`` until a human decides. Specific on purpose so
 #: the review queue can tell it apart from a fresh ``semantic_uncertain``.
@@ -265,10 +273,23 @@ def classify(
     prior_attempts: dict[str, int] = {}
     for candidate in candidates:
         record = store.get(candidate.key) if store is not None else None
+        if record is not None and record.tier == "manual":
+            decisions[candidate.key] = _manual_decision(candidate.key, record)
+            continue
+        # The semantic tier may only ever admit this product's programme
+        # family. A different programme (Medical Biochemistry shares a working
+        # domain word but is not MLT/MLS) is out of scope deterministically -
+        # even if an older semantic "yes" is cached - unless the registry
+        # declares it as an alias. A manual verdict above still wins.
+        if not taxonomy.names_target_family(candidate.raw_name, candidate.country):
+            decisions[candidate.key] = ScopeDecision(
+                in_scope=False,
+                tier="semantic",
+                reason=SEMANTIC_NOT_MLT_FAMILY,
+                flags=(NOT_MLT_FAMILY_FLAG,),
+            )
+            continue
         if record is not None:
-            if record.tier == "manual":
-                decisions[candidate.key] = _manual_decision(candidate.key, record)
-                continue
             # A stored semantic decision is the memoised answer for this
             # (name, institution type, definition, prompt) question. That
             # includes `uncertain`: re-asking the identical question cannot
@@ -635,6 +656,8 @@ __all__ = [
     "EquivalenceDecision",
     "EquivalenceItem",
     "EquivalenceResponse",
+    "NOT_MLT_FAMILY_FLAG",
+    "SEMANTIC_NOT_MLT_FAMILY",
     "SEMANTIC_UNCERTAIN_EXHAUSTED",
     "build_prompt",
     "classify",

@@ -232,9 +232,11 @@ def test_materialise_without_scoper_keeps_pre_w9_defaults(registry) -> None:
 
 
 def test_materialise_undecided_name_becomes_uncertain_needs_review(registry) -> None:
-    # An AU one-off name no rule decides, no evidence, no router: conservative
-    # uncertain, queued for review, never admitted.
-    claims = [claim(1, 4, "seats.programme_name", "Bachelor of Cura Hyperbarica")]
+    # An AU name no rule decides, no evidence, no router: conservative
+    # uncertain, queued for review, never admitted. BMLS is a declared family
+    # alias (no laboratory word), so the family gate lets it reach the
+    # no-evidence rule instead of excluding it.
+    claims = [claim(1, 4, "seats.programme_name", "BMLS")]
     repo = FakeProgrammes(claims)
     scoper = build_scoper(registry)  # rules only, no router
     materialise_programmes(repo, FakeEntities(), ProgrammeMapping.from_params(None), scoper=scoper)

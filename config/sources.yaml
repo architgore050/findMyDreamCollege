@@ -1376,7 +1376,7 @@ sources:
           # Postgraduate first: "Post Graduate Diploma" is a postgraduate
           # credential even though it also contains "diploma".
           - level: postgraduate
-            terms: [master, "m sc", msc, "post graduate", postgraduate, "m phil",
+            terms: [master, "m sc", msc, "m voc", mvoc, "post graduate", postgraduate, "m phil",
                     mphil, "ph d", phd]
           - level: certificate
             terms: [certificate]
