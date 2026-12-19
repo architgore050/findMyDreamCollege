@@ -699,7 +699,14 @@ class MemoryProgrammes:
         self.rows = list(rows or [])
 
     def list(self, filters: ProgrammeFilter) -> list[ProgrammeRecord]:
-        return self.rows[filters.offset : filters.offset + filters.limit]
+        rows = self.rows
+        if filters.in_scope is not None:
+            rows = [row for row in rows if row.in_scope is filters.in_scope]
+        if filters.needs_review is not None:
+            rows = [row for row in rows if row.needs_review is filters.needs_review]
+        if filters.after_id is not None:
+            rows = [row for row in rows if row.id > filters.after_id]
+        return rows[filters.offset : filters.offset + filters.limit]
 
 
 class MemoryScores:
