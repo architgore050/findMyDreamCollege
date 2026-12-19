@@ -125,7 +125,11 @@ class FieldSpec:
     predicate registry marks this field's quote as another predicate's scope
     (an institution accreditation quoted in a programme-recognition slot): the
     claim is re-attributed, with the source predicate recorded, instead of
-    being rejected downstream. ``records_polarity`` records whether a text span
+    being rejected downstream. ``grade_reroute_to`` names the predicate that
+    owns a bare grade token resolved in this slot (a NAAC grade quoted as an
+    institution recognition status): the claim is re-attributed the same way,
+    because a grade is academic quality, not a recognition status.
+    ``records_polarity`` records whether a text span
     states a yes/no answer on the claim qualifier, so a printed negative
     accreditation answer stays a value instead of becoming UNKNOWN.
     """
@@ -145,6 +149,11 @@ class FieldSpec:
     quote_rejects: tuple[str, ...] = ()
     value_neutral: bool = False
     reroute_to: str | None = None
+    #: Predicate that owns a *bare grade* resolved in this slot (``A``/``A+``/
+    #: ``B++``): a grade is academic quality, not a recognition status. Unlike
+    #: ``reroute_to`` this needs no registry reject pattern -- the derived value
+    #: being nothing but a grade token is the measured shape.
+    grade_reroute_to: str | None = None
     records_polarity: bool = False
 
 

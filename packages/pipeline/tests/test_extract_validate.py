@@ -2023,6 +2023,32 @@ def test_institution_level_recognition_is_rerouted_not_rejected(registry) -> Non
     assert claim.qualifier["rerouted_from"] == "accreditation.recognition_status"
 
 
+def test_a_bare_grade_in_the_institution_status_slot_reroutes_to_the_grade_predicate() -> None:
+    """A grade is not a recognition status: the claim moves to its owning field."""
+    document = Accreditation(institution_recognition_status=field("A+"))
+
+    result = validate(document, "A+")
+
+    assert result.rejections == []
+    claim = result.claims[0]
+    assert claim.predicate == "accreditation.naac_grade"
+    assert claim.value == "A+"
+    assert claim.unit == "grade"
+    assert claim.qualifier["rerouted_from"] == "accreditation.institution_recognition_status"
+
+
+def test_a_grade_sentence_in_the_institution_status_slot_stays_a_status() -> None:
+    """Only a bare token is a grade fact; a sentence states accreditation."""
+    quote = "Accredited by the NAAC with an 'A' Grade"
+    document = Accreditation(institution_recognition_status=field(quote))
+
+    result = validate(document, quote)
+
+    claim = result.claims[0]
+    assert claim.predicate == "accreditation.institution_recognition_status"
+    assert claim.qualifier["recognition_kind"] == "naac_grade"
+
+
 def test_a_printed_negative_accreditation_answer_is_a_value_with_polarity() -> None:
     quote = "Does your institute have a valid NAAC Accreditation? NO"
     document = Accreditation(institution_recognition_status=field(quote))

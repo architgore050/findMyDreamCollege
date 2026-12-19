@@ -11,11 +11,15 @@ dedupe identity.
 from __future__ import annotations
 
 from fmd.recognition import (
+    NAAC_GRADE_PREDICATE,
     ParsedRecognition,
     dedupe_recognition_claims,
+    grade_token,
     parse_recognition_value,
     raw_recognition_value,
     recognition_components,
+    recognition_grade,
+    recognition_predicate,
 )
 
 
@@ -68,6 +72,29 @@ def test_statutory_recognition_wordings_are_read() -> None:
         parsed = parse_recognition_value(wording)
         assert parsed.kind == "recognised", wording
         assert parsed.components == components, wording
+
+
+def test_grade_claims_normalise_to_naac_grade() -> None:
+    """A bare grade is the grade fact; a letter in prose is never a grade."""
+    assert grade_token("A+") == "A+"
+    assert grade_token(" b ++ ") == "B++"
+    assert grade_token("A") == "A"
+    assert grade_token("2(f) & 12B") is None
+    assert grade_token("Accredited by NAAC with an 'A' Grade") is None
+
+    assert recognition_grade("A+") == "A+"
+    assert recognition_grade("NAAC A Grade") == "A"
+    assert recognition_grade("Section-III & 12B") is None
+    assert recognition_grade("NAAC accredited") is None
+
+
+def test_a_grade_in_a_recognition_slot_normalises_to_the_grade_predicate() -> None:
+    """A grade is not a recognition status, whichever recognition slot prints it."""
+    status = "accreditation.institution_recognition_status"
+    assert recognition_predicate(status, "A+") == NAAC_GRADE_PREDICATE
+    assert recognition_predicate(status, "B") == NAAC_GRADE_PREDICATE
+    assert recognition_predicate(status, "2(f) & 12B") == status
+    assert recognition_predicate("accreditation.recognition_status", "A") == (NAAC_GRADE_PREDICATE)
 
 
 def test_unreadable_wording_is_unknown_never_a_zero() -> None:

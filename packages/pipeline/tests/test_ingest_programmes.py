@@ -19,6 +19,7 @@ from fmd.ingest.programmes import (
     AGGREGATE_SEATS_REFUSED,
     DUPLICATE_PROGRAMME_MERGED,
     ProgrammeMapping,
+    _best_recognition_claim,
     credential_level_for,
     names_are_similar,
     normalise_programme_name,
@@ -212,6 +213,82 @@ def test_all_unreadable_recognition_claims_stay_unknown_and_reviewed() -> None:
     assert draft.recognition_status == "unknown"
     assert "recognition_value_ambiguous" in draft.review_reasons
     assert "accreditation.institution_recognition_status" not in draft.field_sources
+
+
+def test_unreadable_programme_recognition_does_not_block_institution_recognition() -> None:
+    """A pool with no readable claim contributes nothing; the next pool is tried.
+
+    Entity 714 (drained13ac) held ``Section-III & 12B``, a NAAC A+ and a
+    deemed-university status, but both its programmes materialised UNKNOWN:
+    the newest programme-level claim was an unreadable NABL laboratory
+    accreditation sentence, and its non-None fallback ended the walk before the
+    institution pool was consulted.
+    """
+    claims = [
+        claim(1, 714, "curriculum.programme_name", "B.Sc. MLT"),
+        claim(2, 714, "accreditation.recognition_status", "NABL accredited laboratory"),
+        claim(3, 714, "accreditation.institution_recognition_status", "Section-III & 12B"),
+    ]
+    drafts, _ = programme_drafts(claims, mapping())
+    draft = drafts[0]
+
+    assert draft.recognition_status == "recognised"
+    assert draft.field_sources["accreditation.institution_recognition_status"] == "3"
+    assert "recognition_value_ambiguous" not in draft.review_reasons
+    assert draft.needs_review is False
+
+
+def test_a_naac_grade_never_shadows_a_ugc_status() -> None:
+    """A grade is quality evidence, not a recognition status.
+
+    Claim 3 is newer and also normalises to ``recognised``, but recording it as
+    the recognition status loses the UGC fact and the grade's own transform.
+    The status claim wins inside the pool.
+    """
+    claims = [
+        claim(1, 9, "curriculum.programme_name", "B.Sc. MLT"),
+        claim(2, 9, "accreditation.institution_recognition_status", "2(f)"),
+        claim(3, 9, "accreditation.institution_recognition_status", "A+", unit="grade"),
+    ]
+    drafts, _ = programme_drafts(claims, mapping())
+    draft = drafts[0]
+
+    assert draft.recognition_status == "recognised"
+    assert draft.field_sources["accreditation.institution_recognition_status"] == "2"
+
+
+def test_a_grade_in_a_recognition_slot_is_sourced_as_the_grade_predicate() -> None:
+    """An existing grade claim is normalised to naac_grade in materialisation."""
+    claims = [
+        claim(1, 9, "curriculum.programme_name", "B.Sc. MLT"),
+        claim(2, 9, "accreditation.institution_recognition_status", "A+", unit="grade"),
+    ]
+    drafts, _ = programme_drafts(claims, mapping())
+    draft = drafts[0]
+
+    assert draft.recognition_status == "recognised"
+    assert draft.field_sources["accreditation.naac_grade"] == "2"
+    assert "accreditation.institution_recognition_status" not in draft.field_sources
+
+
+def test_all_pools_unreadable_returns_the_fallback_claim_id() -> None:
+    """UNKNOWN keeps the best unreadable claim, so its id is never lost."""
+    pool = [
+        claim(
+            2,
+            7,
+            "accreditation.institution_recognition_status",
+            "Established under the State Universities Act",
+        ),
+        claim(3, 7, "accreditation.institution_recognition_status", "NAAC accredited"),
+    ]
+
+    readable, fallback = _best_recognition_claim(
+        ((pool, mapping().institution_recognition_predicates),), mapping()
+    )
+
+    assert readable is None
+    assert fallback["id"] == 3
 
 
 def test_missing_attributes_stay_null_and_are_not_invented() -> None:

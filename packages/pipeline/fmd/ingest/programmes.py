@@ -36,7 +36,7 @@ from typing import Any
 from fmd.er.normalise import normalise_name
 from fmd.programmes.normalise import strip_row_numbering
 from fmd.programmes.taxonomy import SCOPE_UNCERTAIN_REASON, ScopeDecision
-from fmd.recognition import GRADE_TOKEN, parse_recognition_value
+from fmd.recognition import parse_recognition_value, recognition_grade, recognition_predicate
 
 #: Predicate vocabulary is data. The defaults mirror the committed registry so
 #: offline tests and one-off scripts work without a config dir; production
@@ -697,23 +697,17 @@ def _normalise_recognition(claim: Any, mapping: ProgrammeMapping) -> str:
 
     The claim value may still be the regulator's raw wording (legacy rows):
     parse it into the same vocabulary first, exactly like the scorer does.
-    Institution-level evidence is read too: a NAAC grade proves accreditation,
-    and NAAC accredits only institutions that are already recognised (the grade
-    itself is academic quality, scored by its own transform, never copied into
-    this column). UNKNOWN is kept when nothing in the wording is recognisable.
+    A NAAC grade is not a recognition status: it is read as the grade it is
+    (grade wording anywhere, a bare token when the value is only the token)
+    and proves accreditation, because NAAC accredits only institutions that
+    are already recognised. The grade itself is academic quality, scored by
+    its own transform, never copied into this column. UNKNOWN is kept when
+    nothing in the wording is recognisable.
     """
     value = _get(claim, "value")
-    predicate = str(_get(claim, "predicate", "") or "")
-    parsed = parse_recognition_value(value)
-    institution_level = predicate in mapping.institution_recognition_predicates
-    if institution_level and (
-        parsed.kind == "naac_grade"
-        or (parsed.kind == "unknown" and GRADE_TOKEN.fullmatch(_text(value)))
-    ):
-        # A grade predicate prints the grade alone ("A+", "B"): there is no
-        # context word for the parser to anchor on, but on an institution
-        # grade field the token itself is the fact.
+    if recognition_grade(value) is not None:
         return "recognised"
+    parsed = parse_recognition_value(value)
     text = _text(parsed.value).casefold()
     if not text:
         return "unknown"
@@ -724,34 +718,46 @@ def _normalise_recognition(claim: Any, mapping: ProgrammeMapping) -> str:
 
 
 def _best_recognition_claim(
-    claims: Sequence[Any], predicates: Iterable[str], mapping: ProgrammeMapping
-) -> Any | None:
-    """The best recognition claim that yields a KNOWN status, newest first.
+    pools: Sequence[tuple[Sequence[Any], Iterable[str]]], mapping: ProgrammeMapping
+) -> tuple[Any | None, Any | None]:
+    """(best readable claim, best unreadable claim) across recognition pools.
 
-    Recognition wording accumulates: a newer regulator sentence can be
-    unreadable ("Established under the State Universities Act") while an older
-    ``2(f)``/``Section-III`` claim still proves recognition. Taking only the
-    latest claim lets the unreadable one shadow the readable one and turns a
-    recognised institution into UNKNOWN. Walk the same preference order as
-    ``_latest`` (highest confidence, then highest claim id) and take the first
-    claim that normalises to a known status; when none is readable, the best
-    claim is kept so UNKNOWN is recorded with its reason, never dropped.
+    ``pools`` are ``(claims, predicates)`` pairs in priority order
+    (programme-scoped wording before institution-wide). Recognition wording
+    accumulates and a pool can be unreadable while a later pool still proves
+    recognition, so an unreadable pool never ends the walk: it contributes its
+    best claim as the fallback and the next pool is tried.
+
+    Within and across pools a real recognition status outranks a NAAC grade:
+    a grade is quality evidence, not a recognition status, and must never
+    shadow the UGC ``2(f)``/``12B``/Section-III status an institution also
+    prints. A grade is still readable when nothing better exists.
+
+    The fallback keeps the highest-priority pool's best claim (confidence,
+    then id) so an all-unreadable result is UNKNOWN with a reason that still
+    names a real claim id, never a bare None.
     """
     fallback: Any | None = None
-    for predicate in predicates:
-        matches = sorted(
-            (claim for claim in claims if _get(claim, "predicate") == predicate),
-            key=_sort_key,
-            reverse=True,
-        )
-        if not matches:
-            continue
-        if fallback is None:
-            fallback = matches[0]
-        for claim in matches:
-            if _normalise_recognition(claim, mapping) != "unknown":
-                return claim
-    return fallback
+    grade: Any | None = None
+    for claims, predicates in pools:
+        for predicate in predicates:
+            matches = sorted(
+                (claim for claim in claims if _get(claim, "predicate") == predicate),
+                key=_sort_key,
+                reverse=True,
+            )
+            if not matches:
+                continue
+            if fallback is None:
+                fallback = matches[0]
+            for claim in matches:
+                if recognition_grade(_get(claim, "value")) is not None:
+                    if grade is None:
+                        grade = claim
+                    continue
+                if _normalise_recognition(claim, mapping) != "unknown":
+                    return claim, fallback
+    return grade, fallback
 
 
 def field_for_predicate_map(mapping: ProgrammeMapping) -> dict[str, str]:
@@ -962,27 +968,34 @@ def _draft_for_name(
     # Programme-scoped recognition is the most specific evidence. Institution
     # recognition is institution-wide, so it is read from the entity-level
     # claims (an institution fact carries no programme qualifier) and
-    # inherited by every programme. Within one pool the newest claim that is
-    # actually readable wins: one unreadable wording never shadows a proven
-    # recognition.
-    recognition_claim = _best_recognition_claim(
-        qualified_claims, mapping.recognition_predicates, mapping
+    # inherited by every programme. Pools are walked in that order and an
+    # unreadable pool never ends the walk; a grade never outranks a status.
+    recognition_claim, unreadable_recognition = _best_recognition_claim(
+        (
+            (qualified_claims, mapping.recognition_predicates),
+            (entity_level_claims, mapping.recognition_predicates),
+            (entity_level_claims, mapping.institution_recognition_predicates),
+        ),
+        mapping,
     )
+    # Nothing readable in any pool: keep the fallback claim so UNKNOWN is
+    # recorded with its reason and the claim id behind it.
     if recognition_claim is None:
-        recognition_claim = _best_recognition_claim(
-            entity_level_claims, mapping.recognition_predicates, mapping
-        )
-    if recognition_claim is None:
-        recognition_claim = _best_recognition_claim(
-            entity_level_claims, mapping.institution_recognition_predicates, mapping
-        )
+        recognition_claim = unreadable_recognition
     recognition = "unknown"
     if recognition_claim is not None:
         recognition = _normalise_recognition(recognition_claim, mapping)
         if recognition == "unknown":
             reasons.append("recognition_value_ambiguous")
         else:
-            sources[str(_get(recognition_claim, "predicate"))] = str(_get(recognition_claim, "id"))
+            # A grade stored in a recognition slot is recorded as the grade
+            # predicate it is, never as a recognition status.
+            sources[
+                recognition_predicate(
+                    str(_get(recognition_claim, "predicate", "")),
+                    _get(recognition_claim, "value"),
+                )
+            ] = str(_get(recognition_claim, "id"))
 
     return ProgrammeDraft(
         institution_id=entity_id,

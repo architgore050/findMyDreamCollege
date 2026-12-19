@@ -110,7 +110,12 @@ import yaml
 from fmd.db.repositories import ClaimCreate
 from fmd.er.config import DEFAULT_LEXICON
 from fmd.extract.schemas.base import ExtractedField, FamilyDocument, FieldSpec, JsonScalar
-from fmd.recognition import GRADE_TOKEN, RECOGNITION_PREDICATES, parse_recognition_value
+from fmd.recognition import (
+    GRADE_TOKEN,
+    RECOGNITION_PREDICATES,
+    grade_token,
+    parse_recognition_value,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -3626,6 +3631,40 @@ def _reroute_entries(entries: list[_ResolvedField], predicate_rules: Any | None)
         resolved_predicates.add(target)
 
 
+def _reroute_grade_entries(entries: list[_ResolvedField]) -> None:
+    """Re-attribute a bare grade resolved in a recognition slot to the grade predicate.
+
+    ``FieldSpec.grade_reroute_to`` names the predicate that owns a NAAC grade.
+    ``A``/``A+``/``B++`` is academic quality, not a recognition status: stored
+    under ``institution_recognition_status`` it competed with UGC
+    ``2(f)``/``12B`` wording for the same field and was invisible to the grade
+    transform. The quote moves to the owning predicate and the source
+    predicate is recorded on the claim (``rerouted_from``). Only a value that
+    is *nothing but* a grade token is moved: a grade sentence ("Accredited by
+    NAAC with an 'A' Grade") still states accreditation and stays a status.
+    When the owning field already resolved its own quote, the source claim is
+    a duplicate and stays for the verifier's scope backstop.
+    """
+    for entry in entries:
+        target = entry.spec.grade_reroute_to
+        if not target or entry.rejection is not None or entry.derived is None:
+            continue
+        grade = grade_token(entry.derived.value)
+        if grade is None:
+            continue
+        if any(
+            other is not entry
+            and other.rejection is None
+            and other.resolution.match is not None
+            and other.spec.predicate == target
+            for other in entries
+        ):
+            continue
+        entry.rerouted_from = entry.spec.predicate
+        entry.spec = replace(entry.spec, predicate=target, grade_reroute_to=None)
+        entry.derived = replace(entry.derived, value=grade, unit="grade")
+
+
 def _inline_amount_currency(
     fields: Sequence[tuple[str, FieldSpec, ExtractedField | None]],
 ) -> str | None:
@@ -3958,6 +3997,7 @@ def validate_document(
                 quote=entry.quote,
             )
 
+    _reroute_grade_entries(resolved)
     _apply_period_sources(resolved)
 
     guards = _cross_guards(resolved)

@@ -214,6 +214,12 @@ def test_accreditation_prompts_separate_institution_and_programme_recognition(
         Accreditation.SPECS["recognition_status"].predicate
         != Accreditation.SPECS["institution_recognition_status"].predicate
     )
+    # A bare grade quoted in the institution status slot belongs to the grade
+    # predicate: a grade is academic quality, not a recognition status.
+    assert (
+        Accreditation.SPECS["institution_recognition_status"].grade_reroute_to
+        == "accreditation.naac_grade"
+    )
 
 
 def _json_blocks(text: str) -> list[dict[str, object]]:
