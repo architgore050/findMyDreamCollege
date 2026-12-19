@@ -59,7 +59,7 @@ from fmd.acquire.tiers import (
     probe,
     t0_extract,
 )
-from fmd.db.repositories import GapfillRequestsRepo
+from fmd.db.repositories import GapfillCooldownsRepo, GapfillRequestsRepo
 from fmd.extract.pdf import _is_pdf
 from fmd.extract.pipeline import resume_model_for, target_for_document
 from fmd.extract.prompts import current_prompt_refs
@@ -470,6 +470,7 @@ class BatchedRunner:
         document_pool, window_pool = self._extract_pools()
         optional = getattr(orchestrator, "_optional", None)
         gapfill_requests = optional(GapfillRequestsRepo) if optional is not None else None
+        gapfill_cooldowns = optional(GapfillCooldownsRepo) if optional is not None else None
         registry = getattr(orchestrator, "registry", None)
         # Same admission gates as the non-batched route: relevance + programme
         # on the acquired text before any model call, for every document.
@@ -504,8 +505,10 @@ class BatchedRunner:
             concurrency=document_pool,
             window_concurrency=window_pool,
             # Pending gap-fill re-extractions run first, exactly as in the
-            # non-batched Extractor: one chain closes the gap-fill loop.
+            # non-batched Extractor: one chain closes the gap-fill loop. A
+            # no-output attempt is parked in the cooldown ledger.
             gapfill_requests=gapfill_requests,
+            gapfill_cooldowns=gapfill_cooldowns,
             admission=admission,
             # Same planning-rules version as the planning pass: a refusal is
             # re-opened only by an actual rules change, never by a hint.

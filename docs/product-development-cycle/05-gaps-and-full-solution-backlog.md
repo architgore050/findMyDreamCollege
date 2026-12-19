@@ -1096,3 +1096,27 @@ Residual risk: a drain now spends the whole backlog per cycle, so one cycle over
 is long by design (the stage timeout scales with the budget up to `timeout_max_s`); `--max-cycles`
 stays the operator bound and the manifest names what remains. The budget bounds attempts, not
 the per-domain rate: robots and the per-domain politeness limits are unchanged.
+
+## 37. Gap-fill request spin: an attempt with no output was re-planned just to retry it (2026-12-19)
+
+Deep analysis of drained13ad: the same gap ids were planned twice by gap-fill
+(requests 459-462, then 463-465; `request_attempts` 1 -> 2, status `pending`)
+while every one of those cycles showed `queries=0, fetches=0, observations=0,
+frontier_appended=0`. Extract then settled them `failed:field_exhausted` (121
+of the 179 request rows in the DB). The first focused re-read had produced no
+value and left the row `consumed` with one bounded attempt left; the only
+requeue path was gap-fill planning the same gap again, so running the retry
+cost a whole extra agent loop per gap.
+
+| ID | Cause | Fix | Where |
+|---|---|---|---|
+| D47.1 | A no-value consume below the attempt bound left the pair collectable, so gap-fill re-planned the same gap every cycle - a planner call per gap just to requeue the retry. | The extractor records the no-output attempt in the existing `gapfill_gap_cooldowns` ledger (`last_reason=reextract_no_output`, the registry's stalled backoff and bound): the pair is excluded from collection until the backoff elapses, so the retry waits instead of spinning. Counted as `gapfill_retry_cooled`. The request stays `consumed`; at the attempt bound consume settles it `failed`/`field_exhausted` (terminal, never re-collected). | `fmd/orchestrate/extract.py:_cool_gapfill_retry`, `GapfillCooldownsRepo`, `DbGapContext.list_gaps` |
+| D47.2 | A pending request whose target's acquire retry was spent stayed `pending` forever: the document is parked and the drain probe reports no work, so no later cycle could settle it. | In the same drain that parks the document at the acquire bound, its pending requests are settled `failed` with the park reason (`acquisition_failed:missing_parse_cache`) instead of being deferred again - an exhausted field is never phantom queued work. | `fmd/orchestrate/extract.py:_consume_gapfill_requests` |
+
+Residual risk: the retry still runs only when gap-fill re-plans the pair after its
+cooldown (there is no other requeue path), so a run shorter than the backoff leaves the
+request `consumed` until the next run - by design, and the census shows it. The default
+bounds (3 cooldown attempts vs 2 request attempts) mean at most one cooldown per pair
+before the request is terminal; a registry with `stalled_max_attempts` below
+`max_attempts_per_field` would park the pair before the retry, which the error census
+would show as a long-lived `consumed` row.

@@ -181,6 +181,30 @@ class _RequestsQueue:
         return SimpleNamespace(id=request_id, status="failed")
 
 
+class _Cooldowns:
+    """In-memory ``GapfillCooldownsRepo``: records every parked pair."""
+
+    def __init__(self) -> None:
+        self.stalls: list[tuple[int, str, str]] = []
+        self.bounds: list[tuple[int, int, int]] = []
+
+    def record_stall(
+        self,
+        snapshot_id: int,
+        field: str,
+        *,
+        reason: str,
+        max_attempts: int,
+        backoff_s: int,
+        max_backoff_s: int,
+    ) -> Any:
+        self.stalls.append((snapshot_id, field, reason))
+        self.bounds.append((max_attempts, backoff_s, max_backoff_s))
+        return SimpleNamespace(
+            attempts=len(self.stalls), max_attempts=max_attempts, last_reason=reason
+        )
+
+
 def _request(
     snapshot_id: int,
     request_id: int = 9,
@@ -222,6 +246,7 @@ def _extractor(
     queue: _RequestsQueue,
     *,
     retry_policy: RetryPolicy | None = None,
+    cooldowns: Any | None = None,
 ) -> Extractor:
     return Extractor(
         snapshots=harness.snapshots,
@@ -234,6 +259,7 @@ def _extractor(
         verify=False,
         pipeline_factory=lambda _cls: stub,
         gapfill_requests=queue,
+        gapfill_cooldowns=cooldowns,
         retry_policy=retry_policy,
     )
 
@@ -308,6 +334,122 @@ def test_extractor_settles_an_exhausted_request_at_consume_time(tmp_path, regist
     assert summary.counts["gapfill_request_failed"] == 1
     assert summary.counts["gapfill_request_field_exhausted"] == 1
     assert "gapfill_requests_consumed" not in summary.counts
+
+
+def test_no_value_attempt_parks_the_retry_in_the_cooldown_ledger(tmp_path, registry) -> None:
+    """A retryable no-output request cools the pair down instead of re-planning.
+
+    drained13ad: extract consumed a focused re-read with no value (the row stays
+    ``consumed`` with one attempt left), gap-fill re-planned the same gap to
+    trigger the retry - a whole agent loop per cycle with 0 searches. The
+    existing cooldown ledger parks the pair, so the retry waits out its backoff.
+    """
+    harness = Harness(tmp_path, registry)
+    snapshot_id = _seed(harness)
+    stub = _StubPipeline(_result())
+    queue = _RequestsQueue([_request(snapshot_id)])
+    cooldowns = _Cooldowns()
+    summary = RunSummary(run_id="gapfill-focus-cooled", stage="extract", started_at=utcnow())
+
+    _extractor(harness, stub, queue, cooldowns=cooldowns).run(summary=summary, limit=1)
+
+    # Summary by status: the attempt settled consumed (retry still bounded).
+    assert summary.counts["gapfill_requests_consumed"] == 1
+    assert "gapfill_request_failed" not in summary.counts
+    assert summary.counts["gapfill_retry_cooled"] == 1
+    assert cooldowns.stalls == [(snapshot_id, "naac_grade", "reextract_no_output")]
+    # Same registry bounds as a stalled planner: one ledger, one backoff.
+    assert cooldowns.bounds == [(3, 3600, 86400)]
+
+
+def test_a_value_producing_attempt_is_not_cooled(tmp_path, registry) -> None:
+    harness = Harness(tmp_path, registry)
+    snapshot_id = _seed(harness)
+    stub = _StubPipeline(
+        SimpleNamespace(
+            extraction_id=5,
+            claims=[],
+            rejections=[],
+            outcomes=[
+                SimpleNamespace(
+                    field="naac_grade", predicate="accreditation.naac_grade", outcome="resolved"
+                )
+            ],
+            acquire=None,
+            skipped=False,
+        )
+    )
+    queue = _RequestsQueue([_request(snapshot_id)])
+    cooldowns = _Cooldowns()
+    summary = RunSummary(run_id="gapfill-focus-valued", stage="extract", started_at=utcnow())
+
+    _extractor(harness, stub, queue, cooldowns=cooldowns).run(summary=summary, limit=1)
+
+    assert queue.produced == [True]
+    assert summary.counts["gapfill_requests_consumed"] == 1
+    assert cooldowns.stalls == []
+    assert "gapfill_retry_cooled" not in summary.counts
+
+
+def test_exhausted_attempt_is_terminal_and_not_cooled(tmp_path, registry) -> None:
+    """At the bound the request fails; a cooldown would park nothing new."""
+    harness = Harness(tmp_path, registry)
+    snapshot_id = _seed(harness)
+    stub = _StubPipeline(_result())
+    queue = _RequestsQueue([_request(snapshot_id)], settle_failed=True)
+    cooldowns = _Cooldowns()
+    summary = RunSummary(run_id="gapfill-focus-terminal", stage="extract", started_at=utcnow())
+
+    _extractor(harness, stub, queue, cooldowns=cooldowns).run(summary=summary, limit=1)
+
+    assert cooldowns.stalls == []
+    assert "gapfill_retry_cooled" not in summary.counts
+    assert summary.counts["gapfill_request_field_exhausted"] == 1
+
+
+def test_request_target_at_the_acquire_bound_is_failed_not_left_pending(tmp_path, registry) -> None:
+    """A request whose target is parked can never run: settle it, not pending.
+
+    The acquire retry is the request's last chance to get a parse; once its
+    budget is spent the document is parked and the drain probe reports no work.
+    Leaving the row pending made an exhausted field look like queued work
+    forever.
+    """
+    harness = Harness(tmp_path, registry)
+    snapshot_id = _seed(harness)
+    document_id = harness.snapshots.get(snapshot_id).document_id
+    harness.documents.record_retry(
+        document_id,
+        stage="acquire",
+        reason="missing_parse_cache",
+        max_attempts=1,
+        backoff_s=0,
+        max_backoff_s=0,
+    )
+    stub = _StubPipeline(
+        SimpleNamespace(
+            extraction_id=None,
+            claims=[],
+            rejections=[],
+            outcomes=[],
+            acquire={"reason": "missing_parse_cache"},
+            skipped=True,
+        )
+    )
+    queue = _RequestsQueue([_request(snapshot_id)])
+    summary = RunSummary(run_id="gapfill-focus-parked", stage="extract", started_at=utcnow())
+
+    _extractor(
+        harness,
+        stub,
+        queue,
+        retry_policy=RetryPolicy(max_attempts=1, backoff_s=0, max_backoff_s=0),
+    ).run(summary=summary, limit=1)
+
+    assert queue.failed == [(9, "acquisition_failed:missing_parse_cache")]
+    assert summary.counts["gapfill_request_failed"] == 1
+    assert "gapfill_requests_deferred" not in summary.counts
+    assert harness.documents.get(document_id).plan_state == "needs_review"
 
 
 def test_limit_does_not_cap_the_gapfill_drain(tmp_path, registry) -> None:

@@ -269,6 +269,19 @@ def test_census_reports_every_state_and_failure_reason(pg_database: Any) -> None
     )
     assert final.get("pending", 0) == before.get("pending", 0)
 
+    # A field that produced no value through both bounded attempts is terminal
+    # with its reason: the census answers *why*, not just *how many*.
+    third = repo.create(_request(**base, field="duration"), max_attempts=2)
+    repo.consume(third.id, extraction_id, produced_value=False, max_attempts=2)
+    retried = repo.create(_request(**base, field="duration"), max_attempts=2)
+    assert retried.queued_now is True and retried.attempts == 2
+    repo.consume(retried.id, extraction_id, produced_value=False, max_attempts=2)
+    exhausted = repo.census()
+    assert exhausted.get("failed:field_exhausted", 0) == (
+        before.get("failed:field_exhausted", 0) + 1
+    )
+    assert exhausted.get("pending", 0) == before.get("pending", 0)
+
 
 def test_pending_request_is_pending_work_for_the_drain(pg_database: Any) -> None:
     """The --until-drained probe watches the re-extraction queue.
@@ -563,6 +576,78 @@ def test_consume_without_a_value_at_the_bound_settles_failed(pg_database: Any) -
     assert pairs() == {(ids["snapshot"], "naac_grade")}
     again = repo.create(_request(**base, gap_id=uuid.uuid4().hex[:16]), max_attempts=2)
     assert again.queued_now is False
+
+
+def test_no_output_retry_waits_out_its_cooldown_then_settles_terminal(
+    pg_database: Any,
+) -> None:
+    """A no-output attempt parks the pair instead of re-planning it every cycle.
+
+    drained13ad: extract consumed the focused re-read with no value (the row
+    stays ``consumed``, one attempt left) and gap-fill re-planned the same gap on
+    the next cycle just to requeue the retry - a whole agent loop with 0
+    searches. The cooldown ledger keeps the pair out until its backoff elapses;
+    after that the retry runs and, still without a value, is terminal.
+    """
+    ids = _seed(pg_database)
+    extraction_id = _extraction(pg_database, ids["snapshot"], grade=None)
+    requests = GapfillRequestsRepo(pg_database)
+    cooldowns = GapfillCooldownsRepo(pg_database)
+    base = {
+        "snapshot_id": ids["snapshot"],
+        "extraction_id": extraction_id,
+        "document_id": ids["document"],
+        "entity_id": ids["entity"],
+    }
+    context = DbGapContext(GapfillRepo(pg_database), requests=requests, cooldowns=cooldowns)
+    config = GapfillConfig(version="1", budgets=GapfillBudgets(max_extractions_scanned=5000))
+
+    def fields() -> list[str]:
+        # The DB schema is session-scoped: only this test's snapshot counts.
+        return [
+            gap.field
+            for gap in context.list_gaps(100, config)
+            if gap.snapshot_id == ids["snapshot"]
+        ]
+
+    assert fields() == ["naac_grade", "fee"]
+    first = requests.create(_request(**base), max_attempts=2)
+    settled = requests.consume(first.id, extraction_id, produced_value=False, max_attempts=2)
+    assert settled.status == "consumed"
+
+    # The extractor parks the pair after the no-output attempt (same ledger
+    # and bounds as a stalled planner).
+    cooldowns.record_stall(
+        ids["snapshot"],
+        "naac_grade",
+        reason="reextract_no_output",
+        max_attempts=3,
+        backoff_s=3600,
+        max_backoff_s=86400,
+    )
+    # Parked: the normal fee gap is still collected, the no-output one is not.
+    assert fields() == ["fee"]
+
+    # The backoff elapses: the gap is collected again and its retry queued.
+    with pg_database.connection() as conn:
+        conn.execute(
+            "UPDATE gapfill_gap_cooldowns SET next_retry_at = now() - interval '1 minute' "
+            "WHERE snapshot_id = %s AND field = %s",
+            (ids["snapshot"], "naac_grade"),
+        )
+    assert fields() == ["naac_grade", "fee"]
+    retry = requests.create(_request(**base, gap_id=uuid.uuid4().hex[:16]), max_attempts=2)
+    assert retry.id == first.id
+    assert retry.queued_now is True
+    assert retry.attempts == 2
+
+    # The retry produces no value either: terminal, never collected again.
+    exhausted = requests.consume(retry.id, extraction_id, produced_value=False, max_attempts=2)
+    assert exhausted.status == "failed"
+    assert exhausted.failure_reason == "field_exhausted"
+    assert fields() == ["fee"]
+    again = requests.create(_request(**base, gap_id=uuid.uuid4().hex[:16]), max_attempts=2)
+    assert again.queued_now is False and again.status == "failed"
 
 
 def test_consume_with_a_value_stays_consumed(pg_database: Any) -> None:
