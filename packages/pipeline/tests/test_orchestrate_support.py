@@ -324,18 +324,34 @@ class MemoryDocuments:
         return [row for row in self.rows.values() if (row.role or "evidence") == role][:limit]
 
     def count_unplanned(self) -> dict[str, int]:
+        """Mirror of the repo's partition: actionable backlog vs settled/parked."""
         counts: dict[str, int] = {}
         for row in self.rows.values():
             if (row.role or "evidence") != "evidence":
                 reason = "not_applicable"
-            elif row.extraction_family is None:
-                reason = "missing_family"
-            elif row.plan_state == "needs_review":
-                reason = "needs_review"
-            elif row.entity_id is None:
-                reason = "unresolved_entity"
+            elif (row.plan_reason or "").startswith("duplicate_of:"):
+                reason = "duplicate"
             else:
-                continue
+                record = self.retries.get(("document", row.id, "plan"))
+                settled = record is not None and (
+                    bool(record.terminal) or record.attempts >= record.max_attempts
+                )
+                if (
+                    row.extraction_family is not None
+                    and row.entity_id is not None
+                    and row.plan_state != "needs_review"
+                ):
+                    continue
+                if row.plan_state == "needs_review":
+                    reason = "parked" if settled else "needs_review"
+                elif settled:
+                    reason = "settled"
+                elif row.extraction_family is None:
+                    reason = "missing_family"
+                elif row.entity_id is None:
+                    reason = "unresolved_entity"
+                else:
+                    reason = "settled"
             counts[reason] = counts.get(reason, 0) + 1
         return counts
 

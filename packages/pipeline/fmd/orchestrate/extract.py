@@ -1222,7 +1222,9 @@ class Extractor:
         run never reads as if it processed 246 unplanned documents.
         ``not_applicable`` (inventory / navigation, migration 0004) is counted
         separately and never as an extraction failure: those documents were
-        never candidates. Only the remaining buckets are extraction debt.
+        never candidates. ``settled`` / ``parked`` rows are answers the
+        automatic path will not revisit (terminal or spent retry), so they get
+        their own counters instead of inflating the actionable backlog.
         """
         counter = getattr(self.documents, "count_unplanned", None)
         if counter is None:
@@ -1235,6 +1237,15 @@ class Extractor:
         not_applicable = int(reasons.pop("not_applicable", 0) or 0)
         if not_applicable:
             summary.bump("corpus_not_applicable", not_applicable)
+        # Settled and parked documents left the automatic path (terminal or
+        # spent retry row): they are reported, never folded into the actionable
+        # backlog, so corpus_unplanned measures work left, not corpus size.
+        parked = int(reasons.pop("parked", 0) or 0)
+        if parked:
+            summary.bump("corpus_parked", parked)
+        settled = int(reasons.pop("settled", 0) or 0)
+        if settled:
+            summary.bump("corpus_settled", settled)
         total = sum(reasons.values())
         if total:
             summary.bump("corpus_unplanned", total)

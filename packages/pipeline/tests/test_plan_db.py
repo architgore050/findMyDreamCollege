@@ -43,7 +43,7 @@ from fmd.db.repositories import (
 )
 from fmd.er import ERConfig
 from fmd.orchestrate.ledger import RunSummary, utcnow
-from fmd.orchestrate.plan import PlanStage, programme_evidence_provider
+from fmd.orchestrate.plan import PlanningPass, PlanStage, programme_evidence_provider
 from fmd.orchestrate.retry import RetryPolicy
 from fmd.plan import DocumentPlanner, persist_plan
 from fmd.plan.gates import RelevanceRules, mlt_programme_verdict
@@ -1134,3 +1134,108 @@ def test_terminal_http_documents_leave_the_queues_and_the_retry_ledger(db) -> No
 
     # Idempotent: nothing is rewritten, no row is left to clear.
     assert documents.settle_terminal_http() == {"rejected": 0, "retries_cleared": 0}
+
+
+# ------------------------------------------------ plan limbo: settled != backlog
+
+
+def _text_pass(database, store):
+    return PlanningPass(
+        planner=_planner(database),
+        documents=DocumentsRepo(database),
+        snapshots=SnapshotsRepo(database),
+        store=store,
+        text_sample_chars=4000,
+        version="1",
+        retry_policy=RetryPolicy(max_attempts=5, backoff_s=0, max_backoff_s=0),
+    )
+
+
+def test_corpus_unplanned_does_not_grow_with_the_settled_backlog(db, tmp_path) -> None:
+    """Two cycles over a growing corpus: the actionable tally stays flat.
+
+    Cycle 1 decides one opaque document and records its bounded family attempt.
+    Cycle 2 adds a second document and spends the first one's family bound: the
+    first becomes a terminal ``settled`` row, the second is the one pending row.
+    The unplanned count is what cycle 1 had even though the corpus grew by one,
+    because a settled verdict is an answer, not backlog.
+    """
+    documents = DocumentsRepo(db)
+    snapshots = SnapshotsRepo(db)
+    store = SnapshotStore(tmp_path / "snapshots")
+    entity_id = _entity(db, f"Limbo Institute {uuid.uuid4().hex[:6]}")
+    planner_pass = _text_pass(db, store)
+
+    def _opaque(name: str, body: bytes) -> int:
+        document_id = _document(
+            db, f"https://example.ac.in/{name}-{uuid.uuid4().hex}.pdf", entity_id=entity_id
+        )
+        digest = store.put(body)
+        snapshots.create(
+            SnapshotCreate(
+                document_id=document_id,
+                sha256=digest,
+                bytes_path=str(store.path_for(digest)),
+                content_type="text/plain",
+            )
+        )
+        return document_id
+
+    def _actionable(counts: dict[str, int]) -> int:
+        return sum(
+            counts.get(bucket, 0)
+            for bucket in ("missing_family", "needs_review", "unresolved_entity")
+        )
+
+    first_id = _opaque("opaque-one", b"Lorem ipsum dolor sit amet.\n")
+    planner_pass.run(
+        summary=RunSummary(run_id="limbo-1", stage="crawl", started_at=utcnow()),
+        retry_abstained=10,
+    )
+    cycle_one = documents.count_unplanned()
+    assert cycle_one.get("missing_family") == 1
+    assert cycle_one.get("settled", 0) == 0
+
+    _opaque("opaque-two", b"Consectetur adipiscing elit.\n")
+    planner_pass.run(
+        summary=RunSummary(run_id="limbo-2", stage="crawl", started_at=utcnow()),
+        retry_abstained=10,
+    )
+    cycle_two = documents.count_unplanned()
+
+    assert (documents.get(first_id).plan_reason or "").startswith("family_undetected_exhausted")
+    assert cycle_two.get("settled") == 1
+    assert cycle_two.get("missing_family") == 1
+    assert _actionable(cycle_two) == _actionable(cycle_one)
+
+
+def test_linked_document_stays_extractable_after_the_limbo_split(db, tmp_path) -> None:
+    """The split never hides work extraction can read: a linked snapshot queues."""
+    documents = DocumentsRepo(db)
+    snapshots = SnapshotsRepo(db)
+    store = SnapshotStore(tmp_path / "snapshots")
+    entity_id = _entity(db, f"Extract Institute {uuid.uuid4().hex[:6]}")
+    document_id = _document(
+        db, f"https://example.ac.in/placement-{uuid.uuid4().hex}.pdf", entity_id=entity_id
+    )
+    digest = store.put(b"placement report text")
+    snapshot = snapshots.create(
+        SnapshotCreate(
+            document_id=document_id,
+            sha256=digest,
+            bytes_path=str(store.path_for(digest)),
+            content_type="text/plain",
+        )
+    )
+    documents.set_plan(
+        document_id,
+        extraction_family="placement_report",
+        entity_id=entity_id,
+        plan_state="linked",
+        plan_reason="plan_v1",
+    )
+
+    assert snapshot.id in {row.id for row in snapshots.list_extractable(None, 10)}
+    counts = documents.count_unplanned()
+    assert counts.get("missing_family", 0) == 0
+    assert counts.get("settled", 0) == 0

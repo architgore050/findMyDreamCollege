@@ -146,6 +146,50 @@ def _sample_chars(planner: Any, text_sample_chars: int) -> int | None:
     return max(int(text_sample_chars), window)
 
 
+def bound_family_undetected(
+    documents: Any,
+    document: Any,
+    plan: DocumentPlan,
+    *,
+    version: str,
+    retry_policy: RetryPolicy,
+    dry_run: bool = False,
+) -> DocumentPlan:
+    """Settle a readable no-family document after its bounded attempts.
+
+    ``family_undetected_text`` is an attempt, not a verdict: the text may be
+    replaced or the planner may be versioned. But re-reading the *same* text
+    digest with the *same* planner version cannot produce a different answer, so
+    after ``retry.family_undetected_max_attempts`` such attempts the reason
+    becomes the terminal ``family_undetected_exhausted``. A changed digest (new
+    text) or a new planner version starts a fresh bounded series; a settled row
+    (only reachable through ``--force``) is re-opened the same way. No family is
+    invented by this bound.
+
+    Shared by the planning pass and the extract-time :class:`PlanStage`: both
+    read the same bytes with the same planner, so both must reach the same
+    terminal answer instead of one of them leaving the document in limbo.
+    """
+    if plan.abstain_reason != FAMILY_UNDETECTED_TEXT:
+        return plan
+    reader = getattr(documents, "get_retry", None)
+    record = reader(int(document.id), stage="plan") if callable(reader) else None
+    fingerprint = attempt_fingerprint(str(plan.signals.get("text_sha256") or "") or None, version)
+    if record is not None and (
+        bool(getattr(record, "terminal", False))
+        or fingerprint_of(getattr(record, "last_reason", None)) != fingerprint
+    ):
+        # The stored attempts describe other bytes (or a settled verdict):
+        # they are not this series' budget.
+        if not dry_run:
+            clear_failure(documents, subject_id=int(document.id), stage="plan")
+        record = None
+    spent = int(getattr(record, "attempts", 0) or 0) if record is not None else 0
+    if spent + 1 >= int(retry_policy.family_undetected_max_attempts):
+        return plan.model_copy(update={"abstain_reason": FAMILY_UNDETECTED_EXHAUSTED})
+    return plan
+
+
 def bump_entity_hint(summary: Any, plan: DocumentPlan | None) -> None:
     """Count the entity hint (and its acceptance) in the run summary.
 
@@ -561,6 +605,16 @@ class PlanStage:
                 role=getattr(document, "role", None) or ROLE_EVIDENCE,
                 phase="b",
             )
+            # Same bounded answer as the planning pass: a readable document
+            # whose text named no family is settled terminal after its bounded
+            # attempts instead of holding a backoff slot forever.
+            plan = bound_family_undetected(
+                self.documents,
+                document,
+                plan,
+                version=planner_version(getattr(self.planner, "plan_config", None)),
+                retry_policy=self.retry_policy,
+            )
             updated = persist_plan(self.documents, document, plan)
             resolved = updated if updated is not None else document
             # Keep the loop's view current: a second snapshot of the same
@@ -880,6 +934,21 @@ class PlanStage:
             metrics["parked"] += 1
             reasons = metrics["parked_reasons"]
             reasons[park_reason] = reasons.get(park_reason, 0) + 1
+        if record is None:
+            # A repository without the retry ledger: there is no row to settle.
+            return
+        # The budget is spent: settle the ledger row too, so the verdict is
+        # terminal (re-openable only by a changed input) instead of a spent row
+        # that no queue reads and no re-open scan sees.
+        settle_terminal(
+            self.documents,
+            document,
+            reason=reason_with_settlement(
+                park_reason,
+                planner_version=planner_version(getattr(self.planner, "plan_config", None)),
+                entity_hint=getattr(document, "entity_id", None),
+            ),
+        )
 
     @staticmethod
     def _count_pages(
@@ -1408,6 +1477,8 @@ class PlanningPass:
             "terminal_reopened_refusal": 0,
             "terminal_settled_refusal": 0,
             "unchanged": 0,
+            "review_cleared": 0,
+            "review_parked": 0,
             "reasons": {},
         }
         # Reference provenance first: the hint is durable input for the
@@ -1463,6 +1534,11 @@ class PlanningPass:
                 self._reject_terminal_http(document, metrics=metrics, summary=summary)
                 continue
             decided = getattr(document, "plan_state", None) not in (None, "planned")
+            # The review queue's consumer contract: a needs_review row that is
+            # re-decided must either leave review (a link or a terminal answer)
+            # or stay parked with its reason. Both outcomes are counted, so the
+            # queue can never grow silently.
+            was_review = getattr(document, "plan_state", None) == "needs_review"
             if (
                 (force or retry)
                 and decided
@@ -1501,10 +1577,29 @@ class PlanningPass:
                     reason_code(getattr(retry_record, "last_reason", None))
                     or RETRY_EXHAUSTED_REASON
                 )
-                if dry_run or park_document(self.documents, document, reason=reason):
+                if reason == FAMILY_UNDETECTED_TEXT:
+                    # The bound spent on the same unreadable family evidence:
+                    # the terminal answer is the exhausted code, not the
+                    # attempt code that would keep it in the backlog.
+                    reason = FAMILY_UNDETECTED_EXHAUSTED
+                stored = self._stored(document)
+                if dry_run or park_document(self.documents, stored, reason=reason):
                     metrics["parked_exhausted"] += 1
                     summary.bump("plan.parked_exhausted")
                     summary.bump(f"plan.parked_exhausted.{reason}")
+                if not dry_run:
+                    # Same contract as ``_park_if_exhausted``: a spent row is
+                    # settled, so a changed input can re-open it instead of it
+                    # holding a queue slot forever.
+                    settle_terminal(
+                        self.documents,
+                        stored,
+                        reason=reason_with_settlement(
+                            reason,
+                            planner_version=self.version,
+                            entity_hint=getattr(stored, "entity_id", None),
+                        ),
+                    )
                 continue
             elif verdict == RETRY_BACKOFF:
                 metrics["skipped_backoff"] += 1
@@ -1539,7 +1634,14 @@ class PlanningPass:
             if plan is not None:
                 # Same bytes at the same planner version have already answered:
                 # settle instead of buying another backoff slot forever.
-                plan = self._bound_family_undetected(document, plan, dry_run=dry_run)
+                plan = bound_family_undetected(
+                    self.documents,
+                    document,
+                    plan,
+                    version=self.version,
+                    retry_policy=self.retry_policy,
+                    dry_run=dry_run,
+                )
             if plan is not None and plan.state == "defer_for_text":
                 state = "awaiting_text"
             outcome = self._persist(document, plan, dry_run=dry_run)
@@ -1565,6 +1667,13 @@ class PlanningPass:
             else:
                 metrics["still_abstained"] += 1
                 summary.bump("still_abstained")
+            if was_review:
+                if state == "needs_review":
+                    metrics["review_parked"] += 1
+                    summary.bump("plan.review_parked")
+                else:
+                    metrics["review_cleared"] += 1
+                    summary.bump("plan.review_cleared")
             bump_entity_hint(summary, plan)
             bump_programme_gate(summary, plan)
             reason = getattr(plan, "abstain_reason", None) if plan is not None else None
@@ -1638,6 +1747,16 @@ class PlanningPass:
         summary.metadata["force"] = force
         summary.metadata["retry_abstained"] = retry
         summary.metadata["reasons"] = dict(sorted(metrics["reasons"].items()))
+        # Per-cycle outcome counts: what the pass moved out of the backlog and
+        # what it parked. `newly_settled` maps to the terminal settlements
+        # above; a document that left review for a link is `review_cleared` and
+        # `newly_linked` at once.
+        summary.metadata["plan_outcomes"] = {
+            "newly_linked": metrics["linked"],
+            "newly_settled": metrics["settled_terminal"],
+            "review_cleared": metrics["review_cleared"],
+            "review_parked": metrics["review_parked"],
+        }
         return metrics
 
     # ------------------------------------------------------------ retry ledger
@@ -1647,40 +1766,6 @@ class PlanningPass:
         if not callable(reader):
             return None
         return reader(int(document.id), stage="plan")
-
-    def _bound_family_undetected(
-        self, document: Any, plan: DocumentPlan, *, dry_run: bool
-    ) -> DocumentPlan:
-        """Settle a readable no-family document after its bounded attempts.
-
-        ``family_undetected_text`` is an attempt, not a verdict: the text may be
-        replaced or the planner may be versioned. But re-reading the *same* text
-        digest with the *same* planner version cannot produce a different
-        answer, so after ``retry.family_undetected_max_attempts`` such attempts
-        the reason becomes the terminal ``family_undetected_exhausted``. A
-        changed digest (new text) or a new planner version starts a fresh
-        bounded series; a settled row (only reachable through ``--force``) is
-        re-opened the same way. No family is invented by this bound.
-        """
-        if plan.abstain_reason != FAMILY_UNDETECTED_TEXT:
-            return plan
-        fingerprint = attempt_fingerprint(
-            str(plan.signals.get("text_sha256") or "") or None, self.version
-        )
-        record = self._retry_record(document)
-        if record is not None and (
-            bool(getattr(record, "terminal", False))
-            or fingerprint_of(getattr(record, "last_reason", None)) != fingerprint
-        ):
-            # The stored attempts describe other bytes (or a settled verdict):
-            # they are not this series' budget.
-            if not dry_run:
-                clear_failure(self.documents, subject_id=int(document.id), stage="plan")
-            record = None
-        spent = int(getattr(record, "attempts", 0) or 0) if record is not None else 0
-        if spent + 1 >= int(self.retry_policy.family_undetected_max_attempts):
-            return plan.model_copy(update={"abstain_reason": FAMILY_UNDETECTED_EXHAUSTED})
-        return plan
 
     def _retry_attempt_reason(self, reason: str, plan: DocumentPlan | None) -> str:
         """The reason written to the ledger: the code plus its input fingerprint.
@@ -1712,13 +1797,29 @@ class PlanningPass:
         metrics: dict[str, Any],
         summary: Any,
     ) -> None:
-        """Park the document once its bounded retry budget is spent."""
+        """Park the document once its bounded retry budget is spent.
+
+        The park is also the terminal settlement: a spent row that stays
+        non-terminal is never re-opened when its inputs change, which is the
+        limbo this closes. The settlement carries the inputs (planner version,
+        entity hint) so a later change can justify one re-decision.
+        """
         if record is None or not is_exhausted(record):
             return
-        if park_document(self.documents, self._stored(document), reason=reason):
+        stored = self._stored(document)
+        if park_document(self.documents, stored, reason=reason):
             metrics["parked_exhausted"] += 1
             summary.bump("plan.parked_exhausted")
             summary.bump(f"plan.parked_exhausted.{reason}")
+        settle_terminal(
+            self.documents,
+            stored,
+            reason=reason_with_settlement(
+                reason,
+                planner_version=self.version,
+                entity_hint=getattr(stored, "entity_id", None),
+            ),
+        )
 
     def _reject_terminal_http(
         self, document: Any, *, metrics: dict[str, Any], summary: Any

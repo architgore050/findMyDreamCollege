@@ -1455,3 +1455,117 @@ def test_terminal_refusal_fingerprinted_to_other_bytes_is_reopened(tmp_path, reg
 
     assert summary.counts["plan.terminal_reopened"] == 1
     assert summary.counts["plan.terminal_reopened.refusal"] == 1
+
+
+# ------------------------------------------------------- limbo -> terminal/review
+
+
+def test_missing_family_document_with_text_and_entity_settles_terminal(tmp_path, registry) -> None:
+    """A readable no-family document with an entity is bounded, never limbo.
+
+    First read: family detection runs on the stored text and records the
+    attempt. The same digest at the same planner version cannot answer
+    differently, so the second read settles ``family_undetected_exhausted``
+    (terminal) instead of holding a backoff slot forever. The corpus count
+    then reports it as settled, not as growing unplanned backlog.
+    """
+    harness = Harness(tmp_path, registry)
+    document = _document(
+        harness,
+        "https://college.ac.in/files/opaque-notice.pdf",
+        entity_id=42,
+        plan_state="abstained",
+        plan_reason="family_undetected",
+    )
+    _seed_snapshot(
+        harness,
+        document,
+        b"Lorem ipsum dolor sit amet, consectetur adipiscing elit.\n",
+        "text/plain",
+    )
+    policy = RetryPolicy(max_attempts=5, backoff_s=0, max_backoff_s=0)
+    documents = PassDocuments()
+    documents.rows = harness.documents.rows
+    documents.snapshots = harness.snapshots
+    planner_pass = _pass(harness, registry, documents=documents, retry_policy=policy)
+
+    first = _summary()
+    planner_pass.run(summary=first, retry_abstained=10)
+    retry = documents.get_retry(document.id, stage="plan")
+    assert retry is not None and retry.attempts == 1 and retry.terminal is False
+    assert documents.count_unplanned().get("missing_family") == 1
+
+    second = _summary()
+    planner_pass.run(summary=second, retry_abstained=10)
+    stored = harness.documents.get(document.id)
+    assert (stored.plan_reason or "").startswith("family_undetected_exhausted")
+    retry = documents.get_retry(document.id, stage="plan")
+    assert retry is not None and retry.terminal is True
+    assert second.counts["plan.settled_terminal"] == 1
+    counts = documents.count_unplanned()
+    assert counts.get("settled") == 1
+    assert counts.get("missing_family", 0) == 0
+
+
+def test_needs_review_document_is_adjudicated_or_parked(tmp_path, registry) -> None:
+    """The review queue has a consumer: every re-read clears or parks its row.
+
+    Document A has an entity hint and matching text, so the existing planner
+    adjudicates it into a link (``plan.review_cleared``). Document B mentions
+    two indistinguishable institutions, so its bounded attempts are spent and
+    it is parked with a terminal reason (``plan.review_parked``) instead of
+    staying a holding state with no consumer.
+    """
+    harness = Harness(tmp_path, registry)
+    cleared = _document(
+        harness,
+        "https://college.ac.in/files/review-family-fee.pdf",
+        entity_id=42,
+        plan_state="needs_review",
+        plan_reason="ambiguous_family|plan_v1",
+    )
+    parked = _document(
+        harness,
+        "https://college.ac.in/files/review-entity-fee.pdf",
+        plan_state="needs_review",
+        plan_reason="entity_ambiguous|plan_v1",
+    )
+    _seed_snapshot(harness, cleared, _PLACEMENT_TEXT.encode(), "text/plain")
+    _seed_snapshot(harness, parked, (_PLACEMENT_TEXT + "\nAppendix.").encode(), "text/plain")
+    twin = DocumentPlanner(
+        candidates_provider=lambda: [
+            EntityCandidate(entity_id=1, canonical_name=ENTITY_NAME, state="Delhi"),
+            EntityCandidate(entity_id=2, canonical_name=ENTITY_NAME, state="Delhi"),
+        ],
+        er_config=ERConfig.from_mapping(
+            {"blocking": {"backend": "deterministic"}, "similarity": {"use_embeddings": False}}
+        ),
+        plan_config=registry.plan,
+    )
+    policy = RetryPolicy(max_attempts=2, backoff_s=0, max_backoff_s=0)
+    documents = PassDocuments()
+    documents.rows = harness.documents.rows
+    documents.snapshots = harness.snapshots
+    planner_pass = _pass(harness, registry, documents=documents, planner=twin, retry_policy=policy)
+
+    first = _summary()
+    planner_pass.run(summary=first, retry_abstained=10)
+    assert first.counts["plan.review_cleared"] == 1
+    assert first.counts["plan.review_parked"] == 1
+    assert first.metadata["plan_outcomes"] == {
+        "newly_linked": 1,
+        "newly_settled": 0,
+        "review_cleared": 1,
+        "review_parked": 1,
+    }
+    assert harness.documents.get(cleared.id).plan_state == "linked"
+
+    # Second bounded attempt for B: budget spent, parked and settled terminal.
+    second = _summary()
+    planner_pass.run(summary=second, retry_abstained=10)
+    stored = harness.documents.get(parked.id)
+    assert stored.plan_state == "needs_review"
+    assert stored.plan_reason == "entity_ambiguous"
+    retry = documents.get_retry(parked.id, stage="plan")
+    assert retry is not None and retry.terminal is True
+    assert documents.count_unplanned().get("parked") == 1

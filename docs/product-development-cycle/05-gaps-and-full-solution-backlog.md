@@ -1021,3 +1021,32 @@ Residual risk: the score is still entity-keyed and shared by every scoreable pro
 institution; a gated programme's page now shows no score, while its claims/evidence panels still
 show entity evidence (that is evidence, not a score). No other read surface joins a stored score
 to a programme.
+
+## 36. Plan limbo: settled verdicts were counted as unplanned backlog forever (2026-12-19)
+
+Deep analysis of drained13ad: `corpus_unplanned` grew every cycle while the corpus grew -
+`{duplicate: 48, missing_family: 470, needs_review: 362, unresolved_entity: 53}` (cycle 1) ->
+`{53, 516, 400, 72}` (cycle 6), 1,041 documents - and only 34 documents were selected for
+extraction in 148 minutes (7, 9, 0, 10, 7, 1), 24 refused, 307 extractions for 3,088 documents
+(9.9%). Of the 1,284 documents with both `extraction_family` and `entity_id`, only 263 were
+`plan_state='linked'`; the rest were abstained 540, needs_review 395, not_applicable 86. The
+planning pass itself reported `plan.skipped_terminal` 905 -> 1,095: the settled verdicts were
+being held out of every queue correctly, but the corpus tally still counted them as unplanned -
+one permanent backlog row per document the planner had already finished with. `needs_review`
+had no outcome accounting at all: a row either left review when a re-read linked it, or stayed
+there forever with no counter saying which happened.
+
+| ID | Cause | Fix | Where |
+|---|---|---|---|
+| D46.1 | `count_unplanned` bucketed by family/entity/state only, so a document settled `terminal` (or with a spent retry row) stayed in `missing_family`/`needs_review` for the life of the corpus and the tally grew with the corpus instead of with the work | The count joins `retry_state` (`stage='plan'`) and partitions: actionable `missing_family` / `needs_review` / `unresolved_entity` only while a later planning run can still change them; `settled` for a terminal/spent row; `parked` for a `needs_review` row in the human queue. `Extractor._count_unplanned` reports `corpus_settled` / `corpus_parked` separately, so `corpus_unplanned` measures work left | `fmd/db/repositories.py:DocumentsRepo.count_unplanned`, `fmd/orchestrate/extract.py:_count_unplanned` |
+| D46.2 | A `needs_review` row had no recorded outcome: the retry queue re-read it, but nothing counted whether the read cleared it or parked it, so the queue could grow silently | Every re-decided review row is counted: `plan.review_cleared` when it leaves review (a link or a terminal answer), `plan.review_parked` when it stays. `summary.metadata['plan_outcomes']` records `newly_linked`, `newly_settled`, `review_cleared`, `review_parked` per cycle | `fmd/orchestrate/plan.py:PlanningPass.run` |
+| D46.3 | The bounded `family_undetected_text -> family_undetected_exhausted` settlement existed only in the planning pass; the extract-time `PlanStage` (where most documents are read) kept buying backoff slots for the same digest and planner version | `bound_family_undetected` is one shared helper; both stages settle the terminal reason after `retry.family_undetected_max_attempts`, and a changed text digest or planner version still starts a fresh series | `fmd/orchestrate/plan.py:bound_family_undetected`, `PlanStage.run`, `PlanningPass.run` |
+| D46.4 | A document that reached its retry bound was parked but its ledger row stayed non-terminal: no queue selects it and the terminal re-open scan never sees it, so a later entity hint or planner version could not bring it back | Parking at the bound also settles the row (`settle_terminal`) with the settlement fingerprint (planner version, entity hint), so it is a terminal verdict that the existing re-open rule can re-decide when an input changes | `fmd/orchestrate/plan.py:_park_if_exhausted`, `PlanningPass.run` (`RETRY_EXHAUSTED`), `PlanStage._settle_failure` |
+
+Residual risk: `needs_review` is the human queue and still grows with the corpus until a person
+works it - a moved planner version or a newly learned entity hint re-opens a settled row, but
+there is no automatic adjudicator for "ambiguous family" or "ambiguous entity" beyond the
+planner's own rules. The settled/parked split is a partition of `retry_state`: a row parked
+before this change without a terminal record is counted by the spent-attempt test (or stays
+`needs_review` until its next bounded read settles it). `--force` still re-reads settled rows
+on request; that is the explicit override, not a fallback.
