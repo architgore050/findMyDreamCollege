@@ -11,14 +11,25 @@ NULL window. This module is the write path, and it is deliberately narrow:
   materialisation uses) - a rejected or unverified quote never becomes a row;
 * claims are grouped by extraction (one exam-notification record per window)
   and identified by the printed ``exam.name`` matched against the exam
-  catalogue; a name the catalogue does not know is *skipped with a reason*,
-  never guessed into an exam id;
+  catalogue; when no usable name was printed, the name is recovered from the
+  extraction's own surrounding text (its claim quotes, printed values and the
+  document URL) - never from another document - and a name still absent is
+  *skipped with a reason*, never guessed into an exam id;
 * the catalogue is the single authority and stays curated. It names the
-  entrance exams an applicant can actually need, so an institution-internal
-  exam, a recruitment test or another programme's counselling never widens it:
-  a window on an exam no MLT admission depends on is bad data, not coverage.
-  The crawler still extracts the evidence (claims are append-only), and every
-  refusal to project it is counted by reason so a zero is visible;
+  admission exams an applicant can actually need (a university's common
+  entrance test, its PG entrance), so an institution-internal exam, a
+  recruitment test or another programme's examination never widens it: a
+  window on an exam no MLT admission depends on is bad data, not coverage.
+  A printed name that is not in the catalogue is therefore a non-admission
+  event *by construction* - the catalogue only holds admission exams - and is
+  reported as ``exam_not_in_catalogue``. The crawler still extracts the
+  evidence (claims are append-only), and every refusal to project it is
+  counted by reason so a zero is visible;
+* every eligible claim is accounted for exactly once: it lands in a
+  materialised window's ``claim_ids`` or in one skip record's ``claim_ids``
+  (``no_window_field``, ``no_exam_name``, ``no_cycle_year``,
+  ``exam_not_in_catalogue``, ``ambiguous_exam_name``, ``empty_exam_name``),
+  so ``claims == accounted`` always holds and a skip is never a silent loss;
 * a non-Latin printed name is normalised with its own script intact (letters,
   marks and digits are kept), so a Devanagari name is reported as an
   uncatalogued exam with its normalised form, never silently as an empty name;
@@ -95,12 +106,20 @@ def _normalise_exam_name(name: str) -> str:
     return re.sub(r"\s+", " ", kept).strip()
 
 
+def _candidate_names(exam: Any) -> list[str]:
+    """Every printed form one catalogue exam answers to: its name and aliases."""
+    names = [str(getattr(exam, "name", "") or "")]
+    names.extend(str(alias) for alias in getattr(exam, "aliases", None) or ())
+    return [name for name in names if name.strip()]
+
+
 def match_exam(name: str, catalogue: Sequence[Any]) -> tuple[str | None, str]:
     """The catalogue exam a printed name denotes, or ``(None, reason)``.
 
     Exact normalised equality, or one normalised name being a token prefix of
-    the other (``MHT CET (PCB) 2027`` -> ``MHT CET (PCB)``). Two catalogue
-    matches is ambiguous and is reported, never tie-broken.
+    the other (``MHT CET (PCB) 2027`` -> ``MHT CET (PCB)``), over the exam's
+    name and its aliases. Two catalogue matches is ambiguous and is reported,
+    never tie-broken.
     """
     wanted = _normalise_exam_name(name)
     if not wanted:
@@ -108,19 +127,84 @@ def match_exam(name: str, catalogue: Sequence[Any]) -> tuple[str | None, str]:
     matches: set[str] = set()
     for exam in catalogue:
         exam_id = getattr(exam, "id", None)
-        candidate = _normalise_exam_name(getattr(exam, "name", "") or "")
-        if not exam_id or not candidate:
+        if not exam_id:
             continue
-        if (
-            wanted == candidate
-            or wanted.startswith(candidate + " ")
-            or candidate.startswith(wanted + " ")
-        ):
-            matches.add(str(exam_id))
+        for printed in _candidate_names(exam):
+            candidate = _normalise_exam_name(printed)
+            if not candidate:
+                continue
+            if (
+                wanted == candidate
+                or wanted.startswith(candidate + " ")
+                or candidate.startswith(wanted + " ")
+            ):
+                matches.add(str(exam_id))
+                break
     if len(matches) == 1:
         return matches.pop(), ""
     if not matches:
         return None, "exam_not_in_catalogue"
+    return None, "ambiguous_exam_name"
+
+
+def _recovery_text(rows: Sequence[Any]) -> str:
+    """The extraction's own surrounding text, for a name that was not extracted.
+
+    The claim quotes and printed values are spans of the same document, and the
+    document URL is its identity: all three are evidence of what the document
+    is about. Another document's text is never consulted.
+    """
+    parts: list[str] = []
+    url = ""
+    for row in rows:
+        quote = str(_get(row, "quote") or "").strip()
+        if quote:
+            parts.append(quote)
+        value = _get(row, "value")
+        if isinstance(value, str) and value.strip():
+            parts.append(value.strip())
+        url = url or str(_get(row, "document_url") or "")
+    if url:
+        parts.append(url)
+    return "\n".join(parts)
+
+
+def match_exam_in_text(text: str, catalogue: Sequence[Any]) -> tuple[str | None, str]:
+    """The catalogue exam named somewhere in free text, or ``(None, reason)``.
+
+    Only used to recover a missing ``exam.name`` from the extraction's own
+    text, so a candidate must occur as a whole token sequence (``KCET`` never
+    matches inside ``MKCET``). When several exams are named, the most specific
+    one wins only if it is unique: ``RUHS CUET-UG`` is the RUHS exam, not also
+    the national CUET-UG, while two equally specific names stay ambiguous.
+    """
+    normalised = _normalise_exam_name(text)
+    if not normalised:
+        return None, "no_exam_name"
+    padded = f" {normalised} "
+    hits: dict[str, set[str]] = {}
+    for exam in catalogue:
+        exam_id = getattr(exam, "id", None)
+        if not exam_id:
+            continue
+        for printed in _candidate_names(exam):
+            candidate = _normalise_exam_name(printed)
+            if candidate and f" {candidate} " in padded:
+                hits.setdefault(str(exam_id), set()).add(candidate)
+    if not hits:
+        return None, "no_exam_name"
+    every_key = {key for keys in hits.values() for key in keys}
+    specific = {
+        exam_id: {
+            key
+            for key in keys
+            if not any(key != other and f" {key} " in f" {other} " for other in every_key)
+        }
+        for exam_id, keys in hits.items()
+    }
+    winners = [exam_id for exam_id, keys in specific.items() if keys]
+    if len(winners) == 1:
+        return winners[0], ""
     return None, "ambiguous_exam_name"
 
 
@@ -231,9 +315,21 @@ class ExamWindowResult:
     def unchanged(self) -> int:
         return sum(1 for entry in self.entries if entry.action == "unchanged")
 
+    @property
+    def accounted(self) -> int:
+        """Eligible claims that landed in a window or in a skip record.
+
+        Always equal to ``claims``: a claim that is neither materialised nor
+        skipped would be a silent loss, which the planner does not allow.
+        """
+        return sum(len(entry.claim_ids) for entry in self.entries) + sum(
+            len(item.get("claim_ids") or ()) for item in self.skipped
+        )
+
     def as_dict(self) -> dict[str, Any]:
         return {
             "claims": self.claims,
+            "accounted": self.accounted,
             "entries": [entry.as_dict() for entry in self.entries],
             "written": self.written,
             "created": self.created,
@@ -329,12 +425,20 @@ def plan_exam_windows(
             continue
         by_extraction[int(_get(claim, "extraction_id"))].append(claim)
 
-    def skip_record(extraction_id: int, name: str | None, reason: str) -> dict[str, Any]:
+    def skip_record(
+        extraction_id: int,
+        name: str | None,
+        reason: str,
+        claim_ids: Sequence[int],
+        document_url: str | None,
+    ) -> dict[str, Any]:
         """What the planner saw for a refused extraction, including the match key.
 
         ``normalised_exam_name`` records the text the catalogue was matched
         against: a non-Latin name keeps its script, so a Hindi name is visible
         as an uncatalogued exam rather than disappearing as an "empty" one.
+        ``claim_ids`` is what the skip accounts for: every eligible claim of the
+        extraction, so ``claims == accounted`` can be checked exactly.
         """
         normalised = _normalise_exam_name(name) if name else ""
         return {
@@ -342,28 +446,64 @@ def plan_exam_windows(
             "reason": reason,
             "exam_name": name,
             "normalised_exam_name": normalised or None,
+            "claim_ids": sorted(claim_ids),
+            "document_url": document_url,
         }
 
     drafts: dict[tuple[str, int], _Draft] = {}
     skipped: list[dict[str, Any]] = []
     for extraction_id in sorted(by_extraction):
         rows = by_extraction[extraction_id]
+        claim_ids = sorted(int(_get(row, "id")) for row in rows)
+        document_url = next(
+            (str(_get(row, "document_url")) for row in rows if _get(row, "document_url")),
+            None,
+        )
         by_predicate: dict[str, list[Any]] = defaultdict(list)
         for row in rows:
             by_predicate[str(_get(row, "predicate"))].append(row)
         names = [str(_get(row, "value") or "") for row in by_predicate.get(EXAM_NAME, [])]
+        has_window = any(
+            by_predicate.get(predicate) for predicate in (EXAM_OPENS, EXAM_CLOSES, EXAM_SITTINGS)
+        )
+        if not has_window:
+            # A name or cycle with no date is not a window; it is still accounted.
+            skipped.append(
+                skip_record(
+                    extraction_id,
+                    next((name for name in names if name.strip()), None),
+                    "no_window_field",
+                    claim_ids,
+                    document_url,
+                )
+            )
+            continue
         exam_id: str | None = None
         reason = "no_exam_name"
         for name in names:
             exam_id, reason = match_exam(name, catalogue)
             if exam_id is not None:
                 break
-        has_window = any(
-            by_predicate.get(predicate) for predicate in (EXAM_OPENS, EXAM_CLOSES, EXAM_SITTINGS)
-        )
+        if exam_id is None and not any(_normalise_exam_name(name) for name in names):
+            # No usable name was printed: recover it from this extraction's own
+            # surrounding text (quotes, printed values, document URL). A name
+            # the extractor did print is never second-guessed.
+            recovered, recovery_reason = match_exam_in_text(_recovery_text(rows), catalogue)
+            if recovered is not None:
+                exam_id = recovered
+                names = [*names, recovered]
+            elif recovery_reason == "ambiguous_exam_name":
+                reason = recovery_reason
         if exam_id is None:
-            if has_window:
-                skipped.append(skip_record(extraction_id, names[0] if names else None, reason))
+            skipped.append(
+                skip_record(
+                    extraction_id,
+                    next((name for name in names if name.strip()), None),
+                    reason,
+                    claim_ids,
+                    document_url,
+                )
+            )
             continue
         cycle_values = [str(_get(row, "value") or "") for row in by_predicate.get(EXAM_CYCLE, [])]
         for row in by_predicate.get(EXAM_CYCLE, []):
@@ -372,17 +512,21 @@ def plan_exam_windows(
                 cycle_values.insert(0, str(qualifier["cycle_year"]))
         cycle = _year_of(*cycle_values, *names)
         if cycle is None:
-            if has_window:
-                skipped.append(
-                    skip_record(extraction_id, names[0] if names else None, "no_cycle_year")
+            skipped.append(
+                skip_record(
+                    extraction_id,
+                    next((name for name in names if name.strip()), None),
+                    "no_cycle_year",
+                    claim_ids,
+                    document_url,
                 )
-            continue
-        if not has_window:
+            )
             continue
         draft = drafts.setdefault((exam_id, cycle), _Draft(exam_id=exam_id, cycle_year=cycle))
         for row in rows:
-            if str(_get(row, "predicate")) in WINDOW_PREDICATES:
-                draft.add(row)
+            # Every claim of a materialising extraction is accounted for in the
+            # draft, including one that feeds no window column.
+            draft.add(row)
     return list(drafts.values()), skipped
 
 
@@ -482,8 +626,11 @@ def materialise_exam_windows_from_database(
 ) -> ExamWindowResult:
     """One-shot materialisation against the database's verified claims.
 
-    ``catalogue`` defaults to the seeded ``exams`` rows, so a printed name is
-    matched against exactly the exams the API can serve.
+    ``catalogue`` defaults to the seeded ``exams`` rows. The pipeline passes
+    the registry catalogue instead: it is the same exams plus the fields only
+    the registry carries (aliases), and the registry is what the filters use.
+    A window written for an exam that was never seeded fails loudly on the
+    ``exam_windows`` foreign key - a misconfiguration, not a silent no-op.
     """
     from fmd.db.repositories import ExamsRepo
 
@@ -504,6 +651,7 @@ __all__ = [
     "ExamWindowPlanEntry",
     "ExamWindowResult",
     "match_exam",
+    "match_exam_in_text",
     "materialise_exam_windows",
     "materialise_exam_windows_from_database",
     "plan_exam_windows",

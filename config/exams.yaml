@@ -104,6 +104,43 @@ exams:
     remote_options: false
     registration: {opens: null, closes: null, sitting_dates: null}
 
+  # ---- state health-science university admissions (Rajasthan) ----
+  # Catalogued because they are admission exams an applicant can need, not
+  # because the crawler happened to print them: RUHS CUET is the university's
+  # UG entrance (B.Sc. paramedical/MLT included) and RUHS PG Entrance is its
+  # PG/M.Sc. route. Institution-internal events on the same site (Ph.D. viva,
+  # M.B.B.S. supplementary exams, recruitment, PCPNDT assessment) stay out:
+  # a window on them is bad data, not coverage.
+  - id: ruhs_cuet
+    name: RUHS CUET
+    aliases:
+      - RUHS CUET-UG
+      - RUHS Common University Entrance Test
+      - RUHS CUET Counselling
+    scope: state
+    state: RJ
+    country: IN
+    provider: Rajasthan University of Health Sciences
+    official_url: https://ruhsraj.org
+    used_for_mlt: true
+    requires_travel: true
+    remote_options: false
+    registration: {opens: null, closes: null, sitting_dates: null}
+
+  - id: ruhs_pg_entrance
+    name: RUHS PG Entrance Examination
+    aliases: [RUHS PGET, RUHS PG Entrance]
+    scope: state
+    state: RJ
+    country: IN
+    provider: Rajasthan University of Health Sciences
+    official_url: https://ruhsraj.org
+    used_for_mlt: partial
+    notes: PG/M.Sc. admission route; not the B.Sc. MLT (UG) route. Kept for window completeness.
+    requires_travel: true
+    remote_options: false
+    registration: {opens: null, closes: null, sitting_dates: null}
+
   # ---- merit-based (no entrance test) ----
   - id: merit_class12
     name: Class 12 merit (state counselling)

@@ -3024,7 +3024,9 @@ def _cmd_programmes_materialise(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
             force=args.force,
         )
-        exam_windows = materialise_exam_windows_from_database(database, dry_run=args.dry_run)
+        exam_windows = materialise_exam_windows_from_database(
+            database, registry.exams.exams, dry_run=args.dry_run
+        )
         cost_items = materialise_cost_items_from_database(database, dry_run=args.dry_run)
         institution_names = {}
         entities = EntitiesRepo(database)
@@ -3061,6 +3063,9 @@ def _cmd_programmes_materialise(args: argparse.Namespace) -> int:
     summary.bump("aggregates_refused", len(result.aggregates_refused))
     exam_skips = skip_counts(exam_windows.skipped)
     summary.bump("exam_window_claims", exam_windows.claims)
+    # Every eligible claim lands in a window or a skip; the two totals must
+    # equal the claims offered, so an unaccounted claim is visible, not implied.
+    summary.bump("exam_window_accounted", exam_windows.accounted)
     summary.bump("exam_windows", len(exam_windows.entries))
     summary.bump("exam_windows_written", exam_windows.written)
     # A zero window count is only honest when it says why: every refused
@@ -3118,7 +3123,8 @@ def _cmd_programmes_materialise(args: argparse.Namespace) -> int:
         print("  [programme merged] " + json.dumps(reconciliation, default=str))
     skip_detail = " ".join(f"{reason}={count}" for reason, count in exam_skips.items())
     print(
-        f"fmd exams materialise: claims={exam_windows.claims} windows={len(exam_windows.entries)} "
+        f"fmd exams materialise: claims={exam_windows.claims} "
+        f"accounted={exam_windows.accounted} windows={len(exam_windows.entries)} "
         f"{verb}={exam_windows.written} (create={exam_windows.created} "
         f"update={exam_windows.updated} unchanged={exam_windows.unchanged}) "
         f"skipped={len(exam_windows.skipped)}" + (f" ({skip_detail})" if skip_detail else "")

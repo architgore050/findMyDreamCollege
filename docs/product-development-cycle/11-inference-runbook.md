@@ -3252,38 +3252,60 @@ Pinned by `tests/test_exam_windows_materialise.py`, the exam-window DB test in
 `tests/test_programmes_cli.py`, the overlap tests in `tests/test_verify.py` and
 the printed-date tests in `tests/test_extract_exam_dates.py`.
 
-### Catalogue scope and skip accounting (2026-12-18)
+### Catalogue scope and skip accounting (2026-12-18, revised 2026-12-19)
 
 A drained e2e run (`drained13t`) materialised 177 exam-window claims into 0
 windows, every cycle. The reasons existed only in the summary metadata: 30
 `exam_not_in_catalogue`, 10 `no_exam_name`, 2 `empty_exam_name` (both Hindi
 names whose normalisation dropped every non-Latin character).
 
-**Decision: the catalogue stays curated; it is not widened to the extracted
-names.** The uncatalogued names are institution-internal exams, recruitment
-tests and other programmes' counselling (RUHS Ph.D. viva, M.B.B.S. supplementary
-exam, Medical Officer recruitment, pharmacy counselling, PCPNDT assessment),
-not exams an MLT applicant needs to sit. Adding them would project admission
-windows for irrelevant events and let the hard filter gate on them - bad data,
-not coverage. The catalogue is the extractor's target: a window is projected
-only for a catalogue exam (exact or token-prefix normalised match, never a
-guess), and the evidence claims stay in the database either way.
+**Decision (2026-12-18, kept): the catalogue stays curated and admission-only;
+it is never widened to whatever the crawler extracted.** Institution-internal
+exams, recruitment tests and other programmes' examinations (Ph.D. viva,
+M.B.B.S. supplementary exam, Medical Officer recruitment, pharmacy counselling,
+PCPNDT assessment) are not admission exams an MLT applicant sits. The
+catalogue is the extractor's target: a window is projected only for a
+catalogue exam (exact or token-prefix normalised match, never a guess), and the
+evidence claims stay in the database either way. A printed name that is not in
+the catalogue is therefore a non-admission event *by construction* and is
+reported as `exam_not_in_catalogue`.
 
-What changed is that the refusal is now first-class:
+**Correction (2026-12-19, `drained13ad`: 34 `exam_not_in_catalogue`, 10
+`no_exam_name`, 0 windows).** The curated set was also too small: RUHS CUET and
+the RUHS PG Entrance Examination are real admission exams and were refused with
+the same reason as a Ph.D. viva. The fix is registry data, not a classifier:
 
-- every skip is counted in the stage counts as `exam_window_skipped.<reason>`
-  (plus the total `exam_window_skipped`), not metadata only, and the summary
-  line prints the breakdown;
-- exam-name normalisation keeps letters, marks and digits of every script
-  (`unicodedata.category` L*/M*/N* after NFKC), so a Devanagari name keeps its
-  script and is reported as `exam_not_in_catalogue` with its
-  `normalised_exam_name` - `empty_exam_name` is reserved for a name that is
-  genuinely only punctuation/whitespace.
+- `config/exams.yaml` gains `ruhs_cuet` and `ruhs_pg_entrance` with `aliases`
+  (printed expanded names / older acronyms), `state: RJ`, `provider` and
+  `official_url`. `Exam` in `fmd/config/models.py` carries `aliases` and
+  `official_url`, so identity is one entry per exam with several printed forms.
+- `match_exam` matches the name **or an alias**. `fmd programmes materialise`
+  passes the registry catalogue (not only the seeded `exams` rows), because
+  aliases exist only in the registry and the filters already read the registry.
+  A window for an exam that was never seeded still fails loudly on the
+  `exam_windows` foreign key - a misconfiguration, never a silent no-op.
+- When **no usable name was printed**, the planner recovers it from the
+  extraction's own surrounding text: its claim quotes, printed values and the
+  document URL (never another document). Whole token sequences only (`KCET`
+  never matches inside `MKCET`), and the most specific unique match wins
+  (`RUHS CUET-UG` is the RUHS exam, not also national CUET-UG); two equally
+  specific names stay `ambiguous_exam_name`. A name the extractor did print is
+  never second-guessed.
+- Every eligible claim is accounted for exactly once: it lands in a
+  materialised window's `claim_ids` or in one skip record's `claim_ids`, with
+  reasons `no_window_field` (a name/cycle but no opens/closes/sittings),
+  `no_exam_name`, `no_cycle_year`, `exam_not_in_catalogue`,
+  `ambiguous_exam_name` or `empty_exam_name`. `ExamWindowResult.accounted`
+  must equal `claims`, and the summary line prints `accounted=` next to
+  `claims=` so a silent loss is visible.
 
-Widening the catalogue remains possible later, as registry data, when an exam
-is confirmed to be an admission route an MLT applicant needs (the same bar as
-every existing entry); it is never driven by whatever the crawler happened to
-extract.
+Every skip is also counted in the stage counts as
+`exam_window_skipped.<reason>` (plus the total `exam_window_skipped`), not
+metadata only, and the summary line prints the breakdown. Exam-name
+normalisation keeps letters, marks and digits of every script
+(`unicodedata.category` L*/M*/N* after NFKC), so a Devanagari name keeps its
+script and is reported with its `normalised_exam_name` - `empty_exam_name` is
+reserved for a name that is genuinely only punctuation/whitespace.
 
 ## 9. Context chunking — long documents (2026-11-18, W4)
 

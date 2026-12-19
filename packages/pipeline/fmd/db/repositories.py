@@ -4841,7 +4841,7 @@ class ExamsRepo:
                 SELECT c.id, c.extraction_id, c.entity_id, c.predicate,
                        c.value_json AS value, c.unit, c.qualifier_json AS qualifier,
                        c.confidence, c.observed_at, c.method, c.superseded_by,
-                       c.quote, c.verification_status
+                       c.quote, c.verification_status, d.url AS document_url
                 FROM claims c
                 JOIN extractions x ON x.id = c.extraction_id
                 JOIN snapshots s ON s.id = x.snapshot_id
