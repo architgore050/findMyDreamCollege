@@ -520,6 +520,96 @@ def test_rankings_refuse_unrankable_programmes(pg_database, monkeypatch) -> None
         app.dependency_overrides.clear()
 
 
+def test_gated_programme_detail_never_serves_the_entity_score(pg_database) -> None:
+    """A gated row is served no score even when its institution has one.
+
+    Scores are entity-keyed, so every read path must apply the programme's own
+    gate (the scoring stage's ``is_scoreable``) instead of returning the score a
+    scoreable sibling at the same institution earned.
+    """
+
+    from fmd.db.repositories import ScoreCreate, ScoresRepo
+
+    suffix = uuid.uuid4().hex[:10]
+    institution = EntitiesRepo(pg_database).create(
+        EntityCreate(
+            kind="institution",
+            canonical_name=f"Gated Score Institute {suffix}",
+            country="IN",
+            state="MH",
+        )
+    )
+    repo = ProgrammesRepo(pg_database)
+    clean = repo.create(
+        ProgrammeCreate(
+            institution_id=institution.id,
+            name=f"BSc MLT {suffix}",
+            credential_level="degree",
+            recognition_status="recognised",
+        )
+    )
+    needs_review = repo.create(
+        ProgrammeCreate(
+            institution_id=institution.id,
+            name=f"M.Sc MLT {suffix}",
+            credential_level="postgraduate",
+            needs_review=True,
+            review_reasons=["credential_level_defaulted"],
+        )
+    )
+    out_of_scope = repo.create(
+        ProgrammeCreate(
+            institution_id=institution.id,
+            name=f"MBBS {suffix}",
+            credential_level="degree",
+            in_scope=False,
+            scope_reason="rule_exclude:mbbs",
+            scope_tier="rule",
+        )
+    )
+    stored = ScoresRepo(pg_database).create(
+        ScoreCreate(
+            entity_id=institution.id,
+            scorer_version="test",
+            weights_version="test",
+            claims_hash="0" * 64,
+            sub_scores={},
+            evidence_tier="thin",
+            composite=69.28,
+            composite_lo=61.0,
+            composite_hi=77.0,
+        )
+    )
+
+    app.dependency_overrides[api_module._database_or_503] = lambda: pg_database
+    try:
+        clean_detail = client.get(f"/api/programmes/{clean.id}")
+        assert clean_detail.status_code == 200
+        assert clean_detail.json()["score"] is not None
+        assert clean_detail.json()["score"]["id"] == stored.id
+
+        for gated in (needs_review, out_of_scope):
+            detail = client.get(f"/api/programmes/{gated.id}")
+            assert detail.status_code == 200
+            assert detail.json()["score"] is None
+            # Neither does any other read surface hand the gated row a score.
+            filters = client.post(f"/api/programmes/{gated.id}/filters", json={"profile": {}})
+            assert filters.status_code == 200
+            assert "score" not in filters.json()
+            refused = client.get("/api/compare", params={"ids": f"{clean.id},{gated.id}"})
+            assert refused.status_code == 422
+            assert refused.json()["error"]["code"] == "programme_not_rankable"
+
+        ranked = client.post("/api/rankings", json={"profile": {}})
+        assert ranked.status_code == 200
+        ranked_ids = {row["programme"]["id"] for row in ranked.json()["items"]}
+        assert clean.id in ranked_ids
+        assert needs_review.id not in ranked_ids
+        assert out_of_scope.id not in ranked_ids
+    finally:
+        app.dependency_overrides.clear()
+
+
 def test_programme_cost_partial_profile_lists_unknown_reasons(pg_database, monkeypatch) -> None:
     suffix = uuid.uuid4().hex[:10]
     _institution, programme = _seed_engine_programme(pg_database, suffix)

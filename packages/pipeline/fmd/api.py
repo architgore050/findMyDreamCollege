@@ -40,6 +40,7 @@ from fmd.db.repositories import (
     ProgrammesRepo,
     ReviewAuditCreate,
     ReviewAuditRepo,
+    ScoreRecord,
     ScoresRepo,
 )
 from fmd.score.aggregate import is_scoreable
@@ -134,6 +135,20 @@ DatabaseDep = Annotated[Database, Depends(_database_or_503)]
 
 def _programme_json(programme: Any) -> dict[str, Any]:
     return programme.model_dump(mode="json")
+
+
+def _latest_score(database: Database, programme: Any) -> ScoreRecord | None:
+    """The stored score a programme may be served, or None when its gate refuses it.
+
+    Scores are entity-keyed (one per institution), so joining them to a
+    programme without the programme's own gate hands a needs_review or
+    out-of-scope row the score its scoreable sibling earned. The gate is exactly
+    the scoring stage's (``is_scoreable``): a refusal is never inherited around.
+    """
+
+    if not is_scoreable(programme):
+        return None
+    return ScoresRepo(database).latest_for_entity(programme.institution_id)
 
 
 # --------------------------------------------------------------------------- app
@@ -434,7 +449,7 @@ def get_programme(
         by_predicate.setdefault(claim.predicate, []).append(claim.model_dump(mode="json"))
     costs = CostItemsRepo(database).list_for_programme(programme_id)
     exams = ExamsRepo(database).list(country=institution.country if institution else None)
-    score = ScoresRepo(database).latest_for_entity(programme.institution_id)
+    score = _latest_score(database, programme)
 
     payload = {
         "programme": _programme_json(programme),
@@ -2214,7 +2229,7 @@ def scoring_rerun(
             config=config,
             cost_rules=registry.cost_rules,
         )
-        latest = ScoresRepo(database).latest_for_entity(programme.institution_id)
+        latest = _latest_score(database, programme)
         if (
             latest is not None
             and latest.claims_hash == scored.claims_hash
