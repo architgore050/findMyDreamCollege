@@ -916,9 +916,14 @@ class Registration(ConfigModel):
 class Exam(ConfigModel):
     id: str
     name: str
+    #: Other printed forms of the same exam (an older acronym, the expanded
+    #: name). Identity only: the catalogue still has one entry per exam.
+    aliases: list[str] = Field(default_factory=list)
     scope: str
     country: str
     provider: str
+    #: The provider's official page, when the printed evidence names it.
+    official_url: str | None = None
     state: str | list[str] | None = None
     used_for_mlt: bool | str = False
     requires_exam: bool = True

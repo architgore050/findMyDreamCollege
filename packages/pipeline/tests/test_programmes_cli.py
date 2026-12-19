@@ -275,7 +275,7 @@ def test_materialise_projects_exam_windows_from_supported_claims(cli_database, c
 
     assert main([*base, "programmes", "materialise"]) == 0
     out = capsys.readouterr().out
-    assert "fmd exams materialise: claims=5 windows=1 wrote=1" in out
+    assert "fmd exams materialise: claims=5 accounted=5 windows=1 wrote=1" in out
 
     rows = ExamsRepo(cli_database).list_windows("mht_cet_pcb")
     assert len(rows) == 1
@@ -290,7 +290,7 @@ def test_materialise_projects_exam_windows_from_supported_claims(cli_database, c
     # Idempotent: a rerun plans the same window and writes nothing.
     assert main([*base, "programmes", "materialise"]) == 0
     out = capsys.readouterr().out
-    assert "fmd exams materialise: claims=5 windows=1 wrote=0" in out
+    assert "fmd exams materialise: claims=5 accounted=5 windows=1 wrote=0" in out
 
 
 def test_materialise_counts_uncatalogued_exam_skips_by_reason(cli_database, capsys) -> None:
@@ -352,11 +352,66 @@ def test_materialise_counts_uncatalogued_exam_skips_by_reason(cli_database, caps
 
     assert main([*base, "programmes", "materialise"]) == 0
     out = capsys.readouterr().out
-    assert "fmd exams materialise: claims=6 windows=1 wrote=1" in out
+    assert "fmd exams materialise: claims=6 accounted=6 windows=1 wrote=1" in out
     assert "skipped=1 (exam_not_in_catalogue=1)" in out
     assert "[exam skipped]" in out
     # The detailed skip line is JSON (non-ASCII escaped) and keeps the name.
     assert json.dumps(hindi)[1:-1] in out
+
+
+def test_materialise_matches_the_registry_catalogue_not_just_db_rows(cli_database, capsys) -> None:
+    """The pipeline catalogue is the registry, so an alias identifies the exam.
+
+    ``ruhs_cuet`` is seeded for the exam_windows foreign key, but the exams row
+    carries only the primary name: the printed expanded name matches through
+    the registry alias, which the DB projection does not store.
+    """
+    CountriesRepo(cli_database).upsert(
+        CountrySeed(
+            code="IN",
+            name="India",
+            enabled=True,
+            currency="INR",
+            tier="v1",
+            languages=["en"],
+        )
+    )
+    ExamsRepo(cli_database).upsert(
+        ExamSeed(
+            id="ruhs_cuet",
+            name="RUHS CUET",
+            country="IN",
+            scope="state",
+            provider="Rajasthan University of Health Sciences",
+        )
+    )
+    entity = EntitiesRepo(cli_database).create(
+        EntityCreate(
+            kind="institution",
+            canonical_name="Rajasthan University of Health Sciences",
+            country="IN",
+            state="Rajasthan",
+        )
+    )
+    printed = "RUHS Common University Entrance Test 2026"
+    _seed_claims_together(
+        cli_database,
+        entity.id,
+        [
+            ("exam.name", printed, printed),
+            ("exam.cycle_year", "2026", "2026"),
+            ("exam.registration_closes", "2026-07-31", "31 July 2026"),
+        ],
+    )
+    base = ["--database-url", _dsn(cli_database), "--config-dir", str(CONFIG_DIR)]
+
+    assert main([*base, "programmes", "materialise"]) == 0
+    out = capsys.readouterr().out
+    assert "fmd exams materialise: claims=3 accounted=3 windows=1 wrote=1" in out
+    assert "skipped=0" in out
+    rows = ExamsRepo(cli_database).list_windows("ruhs_cuet")
+    assert len(rows) == 1
+    assert rows[0].cycle_year == 2026
 
 
 def test_list_prints_seats_claim_and_completeness(seeded, capsys) -> None:

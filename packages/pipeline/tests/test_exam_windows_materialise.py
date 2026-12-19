@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from fmd.db.repositories import ExamWindowRecord
 from fmd.ingest.exam_windows import (
     match_exam,
+    match_exam_in_text,
     materialise_exam_windows,
     plan_exam_windows,
     skip_counts,
@@ -28,6 +29,17 @@ CATALOGUE = [
     SimpleNamespace(id="cuet_ug", name="CUET-UG"),
 ]
 
+#: The admission catalogue with the state health-university exams.
+RUHS_CATALOGUE = [
+    *CATALOGUE,
+    SimpleNamespace(
+        id="ruhs_cuet",
+        name="RUHS CUET",
+        aliases=["RUHS CUET-UG", "RUHS Common University Entrance Test"],
+    ),
+    SimpleNamespace(id="ruhs_pg_entrance", name="RUHS PG Entrance Examination", aliases=[]),
+]
+
 
 def claim(
     claim_id: int,
@@ -40,6 +52,8 @@ def claim(
     superseded_by: int | None = None,
     method: str = "extracted",
     observed_at: datetime | None = None,
+    quote: str = "printed evidence",
+    document_url: str | None = None,
 ) -> dict:
     return {
         "id": claim_id,
@@ -53,8 +67,9 @@ def claim(
         "observed_at": observed_at or NOW,
         "method": method,
         "superseded_by": superseded_by,
-        "quote": "printed evidence",
+        "quote": quote,
         "verification_status": status,
+        "document_url": document_url,
     }
 
 
@@ -108,6 +123,33 @@ def test_exam_name_matches_the_catalogue_exactly_or_by_token_prefix() -> None:
     assert match_exam("mht-cet (pcb)", CATALOGUE) == ("mht_cet_pcb", "")
     assert match_exam("KCET 2026", CATALOGUE) == ("kcet", "")
     assert match_exam("RUHS CUET-2026", CATALOGUE) == (None, "exam_not_in_catalogue")
+
+
+def test_an_alias_identifies_the_same_exam() -> None:
+    # The printed expanded name and the older acronym both denote RUHS CUET.
+    assert match_exam("RUHS Common University Entrance Test 2026", RUHS_CATALOGUE) == (
+        "ruhs_cuet",
+        "",
+    )
+    assert match_exam("RUHS CUET-UG 2026", RUHS_CATALOGUE) == ("ruhs_cuet", "")
+    assert match_exam("RUHS PG Entrance Examination-2025", RUHS_CATALOGUE) == (
+        "ruhs_pg_entrance",
+        "",
+    )
+
+
+def test_context_matching_keeps_whole_tokens_and_prefers_the_specific_exam() -> None:
+    # "RUHS CUET-UG" names the state exam; the national CUET-UG is the generic
+    # token sequence inside it and must not make the match ambiguous.
+    assert match_exam_in_text("RUHS CUET-UG 2026 notice", RUHS_CATALOGUE) == ("ruhs_cuet", "")
+    assert match_exam_in_text("CUET-UG 2026 notice", RUHS_CATALOGUE) == ("cuet_ug", "")
+    # A token only counts whole: "MKCET" is not KCET.
+    assert match_exam_in_text("MKCET 2026", CATALOGUE) == (None, "no_exam_name")
+    # Two equally specific exams named in one text stay ambiguous.
+    assert match_exam_in_text("KCET and MHT CET (PCB) 2026", CATALOGUE) == (
+        None,
+        "ambiguous_exam_name",
+    )
 
 
 def test_a_devanagari_name_is_normalised_in_its_own_script() -> None:
@@ -190,8 +232,87 @@ def test_unmatched_exam_name_is_skipped_with_a_reason() -> None:
             "reason": "exam_not_in_catalogue",
             "exam_name": "RUHS CUET-2026",
             "normalised_exam_name": "ruhs cuet 2026",
+            "claim_ids": [1, 2, 3, 4, 5],
+            "document_url": None,
         },
     )
+    assert result.accounted == result.claims == 5
+
+
+def test_a_catalogued_admission_exam_materialises_a_window() -> None:
+    # The RUHS CUET is an admission exam: once catalogued, its window is written.
+    exams = FakeExams()
+    rows = notification(1, name="RUHS CUET-2026", cycle="RUHS CUET-2026", closes="2026-03-12")
+    result = materialise_exam_windows(exams, rows, RUHS_CATALOGUE)
+
+    assert result.skipped == ()
+    entry = result.entries[0]
+    assert (entry.exam_id, entry.cycle_year) == ("ruhs_cuet", 2026)
+    assert entry.registration_closes == datetime(2026, 3, 12, tzinfo=IST)
+    assert exams.rows[("ruhs_cuet", 2026)].cycle_year == 2026
+
+
+def test_a_non_admission_event_is_skipped_not_catalogued() -> None:
+    # A Ph.D. viva is an institution-internal event, not an admission exam:
+    # the admission catalogue does not name it, so it is refused by name.
+    rows = notification(1, name="Ph.D. Viva Voce Examination", cycle="2026")
+    result = materialise_exam_windows(FakeExams(), rows, RUHS_CATALOGUE)
+
+    assert result.entries == ()
+    skipped = result.skipped[0]
+    assert skipped["reason"] == "exam_not_in_catalogue"
+    assert skipped["exam_name"] == "Ph.D. Viva Voce Examination"
+    assert result.accounted == result.claims == 5
+
+
+def test_a_missing_name_is_recovered_from_the_extractions_own_text() -> None:
+    rows = [
+        claim(1, 1, "exam.cycle_year", "2026"),
+        claim(
+            2,
+            1,
+            "exam.registration_closes",
+            "2026-07-31",
+            quote="RUHS CUET 2026: last date for registration 31 July 2026",
+            document_url="https://ruhsraj.org/main/cuet-notice.pdf",
+        ),
+    ]
+    exams = FakeExams()
+    result = materialise_exam_windows(exams, rows, RUHS_CATALOGUE)
+
+    assert result.skipped == ()
+    assert result.entries[0].exam_id == "ruhs_cuet"
+    assert result.entries[0].cycle_year == 2026
+
+
+def test_a_name_absent_from_the_extraction_is_skipped_and_accounted() -> None:
+    # No name claim and no catalogue name anywhere in the extraction's text or
+    # URL: the skip is kept with its reason, and every claim is still accounted.
+    rows = [
+        claim(1, 1, "exam.cycle_year", "2026"),
+        claim(2, 1, "exam.registration_closes", "2026-07-31", quote="last date 31.07.2026"),
+    ]
+    result = materialise_exam_windows(FakeExams(), rows, RUHS_CATALOGUE)
+
+    assert result.entries == ()
+    skipped = result.skipped[0]
+    assert skipped["reason"] == "no_exam_name"
+    assert skipped["claim_ids"] == [1, 2]
+    assert result.accounted == result.claims == 2
+
+
+def test_a_claim_without_a_window_field_is_skipped_and_accounted() -> None:
+    rows = [
+        claim(1, 1, "exam.cycle_year", "2026"),
+        claim(2, 1, "exam.scope", "state"),
+    ]
+    result = materialise_exam_windows(FakeExams(), rows, RUHS_CATALOGUE)
+
+    assert result.entries == ()
+    skipped = result.skipped[0]
+    assert skipped["reason"] == "no_window_field"
+    assert skipped["claim_ids"] == [1, 2]
+    assert result.accounted == result.claims == 2
 
 
 def test_a_devanagari_exam_name_is_skipped_with_its_normalised_form() -> None:
@@ -214,12 +335,14 @@ def test_skip_counts_group_by_reason() -> None:
     skipped = [
         {"reason": "exam_not_in_catalogue"},
         {"reason": "no_exam_name"},
+        {"reason": "no_window_field"},
         {"reason": "exam_not_in_catalogue"},
         {"reason": None},
     ]
     assert skip_counts(skipped) == {
         "exam_not_in_catalogue": 2,
         "no_exam_name": 1,
+        "no_window_field": 1,
         "unknown": 1,
     }
 
@@ -307,3 +430,39 @@ def test_plan_groups_by_extraction_not_by_document_entity() -> None:
 
     assert skipped == []
     assert [(draft.exam_id, draft.cycle_year) for draft in drafts] == [("mht_cet_pcb", 2027)]
+
+
+def test_every_claim_is_accounted_for_exactly_once() -> None:
+    """claims == entries' claim_ids + skip claim_ids, whatever the outcome.
+
+    One extraction per outcome: a materialised window, a catalogued admission
+    exam, a non-admission event, a claim with no window field, and a window
+    claim with no recoverable name.
+    """
+    rows = [
+        *notification(1, base=0),
+        *notification(
+            2, name="RUHS CUET-2026", cycle="RUHS CUET-2026", closes="2026-03-12", base=10
+        ),
+        *notification(3, name="Ph.D. Viva Voce Examination", cycle="2026", base=20),
+        claim(31, 4, "exam.cycle_year", "2026"),
+        claim(32, 5, "exam.registration_closes", "2026-08-01", quote="last date 01.08.2026"),
+    ]
+    result = materialise_exam_windows(FakeExams(), rows, RUHS_CATALOGUE)
+
+    assert result.claims == len(rows) == 17
+    assert result.accounted == result.claims
+    assert {(entry.exam_id, entry.cycle_year) for entry in result.entries} == {
+        ("mht_cet_pcb", 2027),
+        ("ruhs_cuet", 2026),
+    }
+    assert skip_counts(result.skipped) == {
+        "exam_not_in_catalogue": 1,
+        "no_exam_name": 1,
+        "no_window_field": 1,
+    }
+    accounted_ids = [
+        *[claim_id for entry in result.entries for claim_id in entry.claim_ids],
+        *[claim_id for item in result.skipped for claim_id in item["claim_ids"]],
+    ]
+    assert sorted(accounted_ids) == [*range(1, 6), *range(11, 16), *range(21, 26), 31, 32]
