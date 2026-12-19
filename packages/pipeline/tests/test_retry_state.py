@@ -34,7 +34,10 @@ from fmd.orchestrate.retry import (
     reason_code,
     reason_with_fingerprint,
     reason_with_settlement,
+    record_and_maybe_park,
     retry_gate,
+    settle_at_bound,
+    settle_exhausted,
     settle_terminal,
     settlement_fingerprint,
     settlement_is_stale,
@@ -341,6 +344,115 @@ def test_settle_terminal_is_idempotent(tmp_path, registry) -> None:
     assert (second.attempts, second.max_attempts) == (0, 1)
     # A second settle keeps the recorded reason instead of nulling it.
     assert second.last_reason == "no_mlt_programme"
+
+
+# ------------------------------------------------------ settle at the bound
+
+
+def test_exhausted_acquire_row_is_settled_terminal(tmp_path, registry) -> None:
+    """A spent acquire budget is an answer: the row settles and the doc parks.
+
+    Non-terminal spent rows kept the extract queue shut and the drain probe
+    reading remaining work for a budget that was already gone.
+    """
+    harness = Harness(tmp_path, registry)
+    document = harness.documents.upsert(
+        DocumentUpsert(url="https://college.ac.in/spent-acquire.pdf", domain="college.ac.in")
+    )
+
+    row = record_and_maybe_park(
+        harness.documents,
+        document,
+        stage="acquire",
+        reason="missing_parse_cache",
+        park_reason="acquisition_failed:missing_parse_cache",
+        policy=RetryPolicy(max_attempts=1, backoff_s=0, max_backoff_s=0),
+    )
+
+    assert row is not None and row.attempts == 1
+    stored = harness.documents.get_retry(document.id, stage="acquire")
+    assert stored is not None and stored.terminal is True
+    # The settlement keeps the attempt's own reason (not the park prose).
+    assert stored.last_reason == "missing_parse_cache"
+    assert harness.documents.get(document.id).plan_state == "needs_review"
+
+
+def test_exhausted_plan_row_is_settled_with_its_inputs(tmp_path, registry) -> None:
+    """A spent plan row settles with the fingerprint its verdict depended on."""
+    harness = Harness(tmp_path, registry)
+    document = harness.documents.upsert(
+        DocumentUpsert(
+            url="https://college.ac.in/spent-plan.pdf",
+            domain="college.ac.in",
+            entity_id=7,
+        )
+    )
+    row = harness.documents.record_retry(
+        document.id,
+        stage="plan",
+        reason="defer_for_text",
+        max_attempts=1,
+        backoff_s=0,
+        max_backoff_s=0,
+    )
+
+    outcome = settle_at_bound(harness.documents, document, row, planner_version="6")
+
+    assert outcome.settled is True
+    stored = harness.documents.get_retry(document.id, stage="plan")
+    assert stored is not None and stored.terminal is True
+    assert reason_code(stored.last_reason) == "defer_for_text"
+    assert fingerprint_of(stored.last_reason) == settlement_fingerprint("6", entity_hint=7)
+
+
+def test_row_below_the_bound_stays_open(tmp_path, registry) -> None:
+    """Settling is a bound, not a clamp: one attempt left means one retry left."""
+    harness = Harness(tmp_path, registry)
+    document = harness.documents.upsert(
+        DocumentUpsert(url="https://college.ac.in/one-left.pdf", domain="college.ac.in")
+    )
+    row = harness.documents.record_retry(
+        document.id,
+        stage="plan",
+        reason="defer_for_text",
+        max_attempts=2,
+        backoff_s=0,
+        max_backoff_s=0,
+    )
+    assert row.attempts == 1
+
+    outcome = settle_at_bound(harness.documents, document, row, planner_version="6")
+
+    assert outcome.settled is False
+    stored = harness.documents.get_retry(document.id, stage="plan")
+    assert stored is not None and stored.terminal is False
+    assert stored.attempts == 1
+
+
+def test_legacy_exhausted_rows_settle_once(tmp_path, registry) -> None:
+    """A spent-but-open legacy row settles on the first pass, never again."""
+    harness = Harness(tmp_path, registry)
+    document = harness.documents.upsert(
+        DocumentUpsert(url="https://college.ac.in/legacy-spent.pdf", domain="college.ac.in")
+    )
+    harness.documents.record_retry(
+        document.id,
+        stage="plan",
+        reason="no_plausible_family",
+        max_attempts=1,
+        backoff_s=0,
+        max_backoff_s=0,
+    )
+
+    first = settle_exhausted(harness.documents, stages=("plan",), limit=10, planner_version="6")
+    second = settle_exhausted(harness.documents, stages=("plan",), limit=10, planner_version="6")
+
+    assert (first, second) == (1, 0)
+    stored = harness.documents.get_retry(document.id, stage="plan")
+    assert stored is not None and stored.terminal is True
+    # Settling is not an attempt: the spent count is history, not inflated.
+    assert stored.attempts == 1
+    assert reason_code(stored.last_reason) == "no_plausible_family"
 
 
 # --------------------------------------------------------------- extract stage

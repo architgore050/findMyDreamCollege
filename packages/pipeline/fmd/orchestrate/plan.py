@@ -60,7 +60,6 @@ from fmd.orchestrate.retry import (
     clear_failure,
     fingerprint_of,
     is_admission_refusal,
-    is_exhausted,
     is_terminal_http_status,
     is_terminal_plan_reason,
     park_document,
@@ -69,6 +68,8 @@ from fmd.orchestrate.retry import (
     reason_with_settlement,
     record_failure,
     retry_gate,
+    settle_at_bound,
+    settle_exhausted,
     settle_terminal,
     settlement_is_stale,
 )
@@ -914,11 +915,12 @@ class PlanStage:
         park_reason: str,
         metrics: dict[str, Any],
     ) -> None:
-        """Record one failed Phase B attempt; park at the configured limit.
+        """Record one failed Phase B attempt; settle and park at the limit.
 
         ``retry_state`` (migration 0015) is the durable attempt counter. Until
         the budget is spent the document keeps its plan and is retried on a
-        later run; on the last attempt it is parked ``needs_review`` with the
+        later run; on the last attempt the shared :func:`settle_at_bound`
+        writes the terminal settlement and parks ``needs_review`` with the
         stable reason -- unless a human already decided it.
         """
         record = record_failure(
@@ -928,27 +930,23 @@ class PlanStage:
             reason=reason,
             policy=self.retry_policy,
         )
-        if record is not None and not is_exhausted(record):
-            return
-        if park_document(self.documents, document, reason=park_reason):
+        if record is None:
+            # A repository without the retry ledger: park exactly like the
+            # pre-retry code, never drop the failure silently.
+            parked = park_document(self.documents, document, reason=park_reason)
+        else:
+            parked = settle_at_bound(
+                self.documents,
+                document,
+                record,
+                reason=park_reason,
+                planner_version=planner_version(getattr(self.planner, "plan_config", None)),
+                park_reason=park_reason,
+            ).parked
+        if parked:
             metrics["parked"] += 1
             reasons = metrics["parked_reasons"]
             reasons[park_reason] = reasons.get(park_reason, 0) + 1
-        if record is None:
-            # A repository without the retry ledger: there is no row to settle.
-            return
-        # The budget is spent: settle the ledger row too, so the verdict is
-        # terminal (re-openable only by a changed input) instead of a spent row
-        # that no queue reads and no re-open scan sees.
-        settle_terminal(
-            self.documents,
-            document,
-            reason=reason_with_settlement(
-                park_reason,
-                planner_version=planner_version(getattr(self.planner, "plan_config", None)),
-                entity_hint=getattr(document, "entity_id", None),
-            ),
-        )
 
     @staticmethod
     def _count_pages(
@@ -1470,6 +1468,7 @@ class PlanningPass:
             "skipped_backoff": 0,
             "skipped_terminal": 0,
             "parked_exhausted": 0,
+            "exhausted_settled": 0,
             "settled_terminal": 0,
             "rejected_http": 0,
             "entity_backfilled": 0,
@@ -1583,23 +1582,27 @@ class PlanningPass:
                     # attempt code that would keep it in the backlog.
                     reason = FAMILY_UNDETECTED_EXHAUSTED
                 stored = self._stored(document)
-                if dry_run or park_document(self.documents, stored, reason=reason):
+                if dry_run:
                     metrics["parked_exhausted"] += 1
                     summary.bump("plan.parked_exhausted")
                     summary.bump(f"plan.parked_exhausted.{reason}")
-                if not dry_run:
-                    # Same contract as ``_park_if_exhausted``: a spent row is
-                    # settled, so a changed input can re-open it instead of it
-                    # holding a queue slot forever.
-                    settle_terminal(
+                else:
+                    # The one bound mechanism: settle the spent row terminal
+                    # (with the inputs it was decided on) and park it, so a
+                    # changed input can re-open it instead of it holding a
+                    # queue slot forever.
+                    outcome = settle_at_bound(
                         self.documents,
                         stored,
-                        reason=reason_with_settlement(
-                            reason,
-                            planner_version=self.version,
-                            entity_hint=getattr(stored, "entity_id", None),
-                        ),
+                        retry_record,
+                        reason=reason,
+                        planner_version=self.version,
+                        park_reason=reason,
                     )
+                    if outcome.parked:
+                        metrics["parked_exhausted"] += 1
+                        summary.bump("plan.parked_exhausted")
+                        summary.bump(f"plan.parked_exhausted.{reason}")
                 continue
             elif verdict == RETRY_BACKOFF:
                 metrics["skipped_backoff"] += 1
@@ -1747,6 +1750,19 @@ class PlanningPass:
         summary.metadata["force"] = force
         summary.metadata["retry_abstained"] = retry
         summary.metadata["reasons"] = dict(sorted(metrics["reasons"].items()))
+        if not dry_run:
+            # Legacy repair, after the queue: rows that spent their bound
+            # before settlement existed (or were only parked) are settled on
+            # this pass. One bounded page, idempotent - a settled row no
+            # longer matches, so the next pass returns 0.
+            metrics["exhausted_settled"] = settle_exhausted(
+                self.documents,
+                stages=("plan",),
+                planner_version=self.version,
+                limit=scan,
+            )
+            if metrics["exhausted_settled"]:
+                summary.bump("plan.exhausted_settled", metrics["exhausted_settled"])
         # Per-cycle outcome counts: what the pass moved out of the backlog and
         # what it parked. `newly_settled` maps to the terminal settlements
         # above; a document that left review for a link is `review_cleared` and
@@ -1797,29 +1813,26 @@ class PlanningPass:
         metrics: dict[str, Any],
         summary: Any,
     ) -> None:
-        """Park the document once its bounded retry budget is spent.
+        """Settle and park the document once its bounded retry budget is spent.
 
-        The park is also the terminal settlement: a spent row that stays
-        non-terminal is never re-opened when its inputs change, which is the
-        limbo this closes. The settlement carries the inputs (planner version,
-        entity hint) so a later change can justify one re-decision.
+        The shared :func:`settle_at_bound` is the one mechanism: the row is
+        marked terminal with the settlement fingerprint (so a changed input can
+        re-open it) and the document is parked. A spent row that stays
+        non-terminal is limbo: no queue reads it and no re-open scan sees it.
         """
-        if record is None or not is_exhausted(record):
-            return
         stored = self._stored(document)
-        if park_document(self.documents, stored, reason=reason):
+        outcome = settle_at_bound(
+            self.documents,
+            stored,
+            record,
+            reason=reason,
+            planner_version=self.version,
+            park_reason=reason,
+        )
+        if outcome.parked:
             metrics["parked_exhausted"] += 1
             summary.bump("plan.parked_exhausted")
             summary.bump(f"plan.parked_exhausted.{reason}")
-        settle_terminal(
-            self.documents,
-            stored,
-            reason=reason_with_settlement(
-                reason,
-                planner_version=self.version,
-                entity_hint=getattr(stored, "entity_id", None),
-            ),
-        )
 
     def _reject_terminal_http(
         self, document: Any, *, metrics: dict[str, Any], summary: Any

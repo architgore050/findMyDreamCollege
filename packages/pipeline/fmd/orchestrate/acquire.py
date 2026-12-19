@@ -54,6 +54,7 @@ from fmd.orchestrate.retry import (
     record_and_maybe_park,
     record_failure,
     review_park_reason,
+    settle_exhausted,
 )
 from fmd.store import SnapshotNotFound, SnapshotStore
 
@@ -268,6 +269,18 @@ class AcquisitionStage:
         dry_run: bool,
         data_for: Any = None,
     ) -> None:
+        if not dry_run:
+            # Legacy repair: acquire rows that spent their bound before the
+            # bound was settled keep the extract queue shut forever. One
+            # bounded page per pass, idempotent (a settled row no longer
+            # matches).
+            settled = settle_exhausted(
+                self.documents,
+                stages=("acquire",),
+                limit=limit if limit is not None else 500,
+            )
+            if settled:
+                summary.bump("exhausted_settled", settled)
         items = self.plan(limit=limit, selected=selected)
         summary.bump("selected", len(items))
         converted_pages = 0

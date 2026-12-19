@@ -13,7 +13,10 @@ Semantics kept by every caller:
 * the queue skips a subject whose row is not due yet or whose attempts are
   exhausted, so a permanently failing subject stops instead of looping;
 * after the last attempt the document is parked ``needs_review`` with the
-  stable reason (the honest human queue) — unless a human already decided it;
+  stable reason (the honest human queue) — unless a human already decided it
+  — and its row is settled ``terminal`` (:func:`settle_at_bound`): a spent row
+  that stays non-terminal lies about remaining work to every queue and drain
+  probe;
 * a terminal answer is settled, never retried: a content verdict
   (:func:`is_terminal_plan_reason`), a parked document and a dead URL
   (:func:`is_terminal_http_status`) keep their recorded decision and leave a
@@ -443,6 +446,97 @@ def park_document(documents: Any, document: Any, *, reason: str) -> bool:
         return False
 
 
+@dataclass(frozen=True)
+class BoundSettlement:
+    """What :func:`settle_at_bound` did with one retry row.
+
+    ``settled`` is False when the row still has budget (or there is no row);
+    ``parked`` is True only when the document was actually moved to the human
+    queue (a human decision standing in the way reports ``settled`` without
+    ``parked``).
+    """
+
+    settled: bool = False
+    parked: bool = False
+
+
+def settle_at_bound(
+    documents: Any,
+    document: Any,
+    record: Any | None,
+    *,
+    reason: str | None = None,
+    planner_version: str | None = None,
+    park_reason: str | None = None,
+) -> BoundSettlement:
+    """Settle one retry row that has spent its bound: terminal, never limbo.
+
+    The single mechanism every stage uses at its bound (acquire, plan, and the
+    acquire leg of extract). A row at ``attempts >= max_attempts`` is an
+    answer, not remaining work: it is marked ``terminal`` with its last reason
+    (``reason`` overrides it when the caller mapped the code, e.g.
+    ``family_undetected_text`` -> ``family_undetected_exhausted``), carrying
+    the settlement fingerprint when ``planner_version`` is known so a changed
+    input can still justify one re-decision. ``park_reason`` moves the
+    document to the human queue unless a person already decided it.
+
+    Rows below the bound are untouched (``BoundSettlement()``): the next
+    failure is still a real attempt with backoff. Idempotent: settling an
+    already-terminal row writes the same state and never adds an attempt.
+    """
+    if record is None or document is None or not is_exhausted(record):
+        return BoundSettlement()
+    parked = False
+    if park_reason is not None:
+        parked = park_document(documents, document, reason=park_reason)
+    code = reason or reason_code(getattr(record, "last_reason", None))
+    settlement = (
+        reason_with_settlement(
+            code,
+            planner_version=planner_version,
+            entity_hint=getattr(document, "entity_id", None),
+        )
+        if code is not None and planner_version is not None
+        else code
+    )
+    # The row being settled names its own stage: acquire and plan share this
+    # mechanism without settling each other's ledger.
+    stage = getattr(record, "stage", None) or "plan"
+    settle_terminal(documents, document, reason=settlement, stages=(stage,))
+    return BoundSettlement(settled=True, parked=parked)
+
+
+def settle_exhausted(
+    documents: Any,
+    *,
+    stages: Iterable[str],
+    limit: int,
+    planner_version: str | None = None,
+) -> int:
+    """Settle legacy rows that spent their bound but stayed non-terminal.
+
+    Rows written before the bound was settled (or by a stage that only parked)
+    keep queue slots and drain probes alive even though no attempt remains.
+    One pass reads at most ``limit`` such rows and settles each through
+    :func:`settle_at_bound` - the same mechanism as a fresh exhaustion, never a
+    second one. Idempotent: a settled row no longer matches, so the next pass
+    returns 0 and a long backlog drains one bounded page per pass. Returns the
+    number of rows settled.
+    """
+    fetch = getattr(documents, "list_exhausted_retries", None)
+    getter = getattr(documents, "get", None)
+    if not callable(fetch) or not callable(getter):
+        return 0
+    settled = 0
+    for record in fetch(stages=tuple(stages), limit=int(limit)):
+        document = getter(int(getattr(record, "subject_id", 0) or 0))
+        if document is None:
+            continue
+        if settle_at_bound(documents, document, record, planner_version=planner_version).settled:
+            settled += 1
+    return settled
+
+
 def record_and_maybe_park(
     documents: Any,
     document: Any,
@@ -452,12 +546,12 @@ def record_and_maybe_park(
     park_reason: str,
     policy: RetryPolicy,
 ) -> Any | None:
-    """Record one acquisition/plan failure; park the document at the last attempt.
+    """Record one acquisition/plan failure; settle and park at the last attempt.
 
     One call site for acquire (document rows) and plan (document rows): the
-    retry ledger is written first, and only an exhausted budget parks the
-    document. A human-decided document is never parked (but its retries still
-    stay bounded by the ledger row).
+    retry ledger is written first, and an exhausted budget is settled terminal
+    with the document parked ``needs_review``. A human-decided document is
+    never parked (but its retries still stay bounded by the ledger row).
     """
     if document is None:
         return None
@@ -470,13 +564,16 @@ def record_and_maybe_park(
     )
     # A repository that cannot record a retry is treated as exhausted: park
     # exactly like the pre-retry code, never drop the failure silently.
-    if record is None or is_exhausted(record):
+    if record is None:
         park_document(documents, document, reason=park_reason)
+    else:
+        settle_at_bound(documents, document, record, park_reason=park_reason)
     return record
 
 
 __all__ = [
     "ADMISSION_REFUSAL_REASONS",
+    "BoundSettlement",
     "FAMILY_UNDETECTED_EXHAUSTED",
     "FAMILY_UNDETECTED_TEXT",
     "FINGERPRINT_SEPARATOR",
@@ -504,6 +601,8 @@ __all__ = [
     "record_failure",
     "retry_gate",
     "review_park_reason",
+    "settle_at_bound",
+    "settle_exhausted",
     "settle_terminal",
     "settlement_fingerprint",
     "settlement_is_stale",

@@ -611,6 +611,103 @@ def test_terminal_verdict_is_kept_and_excluded_from_retry(db) -> None:
     assert documents.count_plan_retry_terminal() == 1
 
 
+# ------------------------------------------------------------------ bound settlement
+
+
+def test_exhausted_plan_row_is_not_drain_work(db) -> None:
+    """A spent plan row is an answer: the drain probe must not count it.
+
+    ``list_extractable`` is the probe's extractable query. Before the plan gate
+    a document with family+entity and a spent plan retry stayed "extractable"
+    forever, keeping the ``--until-drained`` loop alive for a budget that was
+    already gone.
+    """
+    from fmd.orchestrate.pipeline import probe_pending_work
+
+    documents = DocumentsRepo(db)
+    document = _document(
+        db,
+        extraction_family="accreditation",
+        entity_id=_entity(db),
+        plan_state="planned",
+    )
+    snapshot = _snapshot(db, document)
+    assert _selected(db) == [snapshot]
+    assert probe_pending_work(db).extractable is True
+
+    documents.record_retry(
+        document,
+        stage="plan",
+        reason="defer_for_text",
+        max_attempts=1,
+        backoff_s=0,
+        max_backoff_s=0,
+    )
+    # Spent but not yet settled: the probe already reports no work.
+    assert documents.get_retry(document, stage="plan").terminal is False
+    assert _selected(db) == []
+    assert probe_pending_work(db).extractable is False
+
+
+def test_legacy_exhausted_row_settles_once(db) -> None:
+    """A spent-but-open legacy row is settled on the first pass, never again."""
+    from fmd.orchestrate.retry import (
+        fingerprint_of,
+        reason_code,
+        settle_exhausted,
+        settlement_fingerprint,
+    )
+
+    documents = DocumentsRepo(db)
+    document = _document(db, plan_state="needs_review", plan_reason="defer_for_text")
+    documents.record_retry(
+        document,
+        stage="plan",
+        reason="defer_for_text",
+        max_attempts=1,
+        backoff_s=0,
+        max_backoff_s=0,
+    )
+
+    first = settle_exhausted(documents, stages=("plan",), limit=10, planner_version="6")
+    second = settle_exhausted(documents, stages=("plan",), limit=10, planner_version="6")
+
+    assert (first, second) == (1, 0)
+    row = documents.get_retry(document, stage="plan")
+    assert row is not None and row.terminal is True
+    # Settling is not an attempt: the spent count is history, not inflated.
+    assert row.attempts == 1
+    assert reason_code(row.last_reason) == "defer_for_text"
+    assert fingerprint_of(row.last_reason) == settlement_fingerprint("6", entity_hint=None)
+
+
+def test_exhausted_acquire_row_settles_terminal(db) -> None:
+    """The acquire leg of extract settles its row at the bound, then parks."""
+    from fmd.orchestrate.extract import defer_missing_parse
+    from fmd.orchestrate.ledger import RunSummary, utcnow
+    from fmd.orchestrate.retry import RetryPolicy
+
+    documents = DocumentsRepo(db)
+    snapshots = SnapshotsRepo(db)
+    document = _document(db, extraction_family="accreditation", entity_id=_entity(db))
+    snapshot = snapshots.get(_snapshot(db, document))
+
+    row = defer_missing_parse(
+        RunSummary(run_id="bound", stage="extract", started_at=utcnow()),
+        snapshot,
+        documents.get(document),
+        snapshots=snapshots,
+        documents=documents,
+        retry_policy=RetryPolicy(max_attempts=1, backoff_s=0, max_backoff_s=0),
+    )
+
+    assert row is not None and row.attempts == 1
+    stored = documents.get_retry(document, stage="acquire")
+    assert stored is not None and stored.terminal is True
+    assert stored.last_reason == "missing_parse_cache"
+    assert documents.get(document).plan_state == "needs_review"
+
+
 # ------------------------------------------------------------------ routing
 
 

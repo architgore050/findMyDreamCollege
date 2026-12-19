@@ -1413,18 +1413,16 @@ def defer_missing_parse(
         clear_failure(snapshots, subject_id=snapshot_id, stage="extract")
     row = None
     if document is not None:
-        row = record_failure(
-            documents,
-            subject_id=int(document.id),
-            stage="acquire",
-            reason=MISSING_PARSE_REASON,
-            policy=retry_policy,
-        )
-    if is_exhausted(row):
-        park_document(
+        # At the bound the row is settled terminal and the document parked:
+        # record_and_maybe_park is the one exhaustion mechanism (acquire,
+        # plan, and this acquire leg of extract alike).
+        row = record_and_maybe_park(
             documents,
             document,
-            reason=f"{ACQUISITION_FAILED_PREFIX}{MISSING_PARSE_REASON}",
+            stage="acquire",
+            reason=MISSING_PARSE_REASON,
+            park_reason=f"{ACQUISITION_FAILED_PREFIX}{MISSING_PARSE_REASON}",
+            policy=retry_policy,
         )
     summary.bump(MISSING_PARSE_REASON)
     summary.bump("deferred")

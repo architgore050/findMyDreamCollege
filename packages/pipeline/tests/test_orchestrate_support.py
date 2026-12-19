@@ -276,6 +276,27 @@ class MemoryDocuments:
     def get_retry(self, document_id: int, *, stage: str) -> RetryStateRecord | None:
         return self.retries.get(("document", document_id, stage))
 
+    def list_exhausted_retries(
+        self, *, stages: tuple[str, ...] = ("acquire", "plan"), limit: int = 500
+    ) -> list[RetryStateRecord]:
+        """Mirror of the legacy repair scan: spent rows not yet settled."""
+        rows = [
+            record
+            for (kind, _subject_id, stage), record in self.retries.items()
+            if kind == "document"
+            and stage in stages
+            and not record.terminal
+            and record.attempts >= record.max_attempts
+        ]
+        rows.sort(
+            key=lambda record: (
+                record.updated_at or datetime.min.replace(tzinfo=UTC),
+                record.subject_id,
+                record.stage,
+            )
+        )
+        return rows[:limit]
+
     def get_ingest_mark(self, document_id: int, *, extractor: str) -> IngestMarkRecord | None:
         return self.ingest_marks.get((document_id, extractor))
 

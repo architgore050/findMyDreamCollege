@@ -527,10 +527,12 @@ class RetryStateRecord(RowModel):
     parked for review by its stage). A missing row means "no failure recorded",
     never "zero attempts" or a success.
 
-    ``terminal`` marks a settled content verdict: the row stays as the durable
-    record of a decision that re-reading cannot change, and the retry queue
-    excludes it until ``--force`` (or a human review action, which deletes the
-    row). It is never set on acquire / extract rows.
+    ``terminal`` marks a settled verdict: the row stays as the durable record
+    of a decision that re-reading cannot change, and the retry queue excludes
+    it until ``--force`` (or a human review action, which deletes the row). A
+    row is settled terminal when its bound is spent (:func:`settle_at_bound`)
+    as well as on a content verdict: a spent row that stayed non-terminal
+    would lie about remaining work to every queue and drain probe.
     """
 
     subject_kind: RetrySubjectKind
@@ -2670,6 +2672,30 @@ class DocumentsRepo:
             row = _get_retry(conn, subject_kind="document", subject_id=document_id, stage=stage)
         return RetryStateRecord.model_validate(row) if row else None
 
+    def list_exhausted_retries(
+        self,
+        *,
+        stages: Sequence[RetryStage] = ("acquire", "plan"),
+        limit: int = 500,
+    ) -> list[RetryStateRecord]:
+        """Spent-but-unsettled document rows, oldest first (legacy repair).
+
+        A row at or above its bound that is not ``terminal`` is a lie about
+        remaining work: the stage stopped retrying but the ledger still reads
+        as an open attempt to every queue and drain probe. The caller settles
+        them through the one bound mechanism, which makes the scan idempotent
+        (a settled row no longer matches) and bounded (``limit`` per pass).
+        """
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM retry_state "
+                "WHERE subject_kind = 'document' AND stage = ANY(%s) "
+                "AND NOT terminal AND attempts >= max_attempts "
+                "ORDER BY updated_at, subject_id, stage LIMIT %s",
+                (list(stages), int(limit)),
+            ).fetchall()
+        return [RetryStateRecord.model_validate(row) for row in rows]
+
     # ------------------------------------------------------------- ingest marks
     def get_ingest_mark(self, document_id: int, *, extractor: str) -> IngestMarkRecord | None:
         """The last completed ingest of this document by one extractor."""
@@ -3392,12 +3418,14 @@ class SnapshotsRepo:
         it cannot be silently extracted against the wrong entity. The resume
         key and ``prefer_unprocessed`` ordering are :meth:`list_without_extraction`'s.
 
-        Retry semantics (migration 0015): a parked acquisition failure or an
-        incomplete chunked extraction is retried when its backoff is due and its
-        bounded budget is not exhausted. An extraction with failed or uncovered
-        windows is *not* done just because a row exists at the resume key: the
-        latest row's ``chunking`` summary decides, so a partial extraction
-        auto-resumes instead of waiting for ``--force``.
+        Retry semantics (migration 0015): a parked acquisition failure, an
+        unsettled plan or an incomplete chunked extraction is retried when its
+        backoff is due and its bounded budget is not exhausted; a row at its
+        bound, or settled ``terminal``, is not work and never keeps the drain
+        probe alive. An extraction with failed or uncovered windows is *not*
+        done just because a row exists at the resume key: the latest row's
+        ``chunking`` summary decides, so a partial extraction auto-resumes
+        instead of waiting for ``--force``.
         """
         sql = (
             "SELECT s.* FROM snapshots s"
@@ -3421,17 +3449,29 @@ class SnapshotsRepo:
             sql += "))"
             params.extend(f"{prefix}%" for prefix in _EXTRACT_REFUSAL_REASON_PREFIXES)
             sql += (
-                # Acquisition retry gate: skip while backing off or exhausted.
-                # A row exists only after a failure (deleted on success).
+                # Retry gates: a subject backing off, at its bound or settled
+                # is not work this cycle can do (and a settled row is never
+                # work again). "No row" = never failed = due now.
+                # Acquisition retry gate.
                 " AND NOT EXISTS (SELECT 1 FROM retry_state r"
                 "   WHERE r.subject_kind = 'document' AND r.subject_id = d.id"
                 "   AND r.stage = 'acquire'"
-                "   AND (r.next_retry_at > now() OR r.attempts >= r.max_attempts))"
+                "   AND (r.terminal OR r.next_retry_at > now()"
+                "        OR r.attempts >= r.max_attempts))"
+                # Planning retry gate: an unsettled plan is not extraction
+                # work either - its family/entity may still move, and a spent
+                # plan row must not keep the drain probe alive forever.
+                " AND NOT EXISTS (SELECT 1 FROM retry_state r"
+                "   WHERE r.subject_kind = 'document' AND r.subject_id = d.id"
+                "   AND r.stage = 'plan'"
+                "   AND (r.terminal OR r.next_retry_at > now()"
+                "        OR r.attempts >= r.max_attempts))"
                 # Extraction retry gate: same shape for failed chunk windows.
                 " AND NOT EXISTS (SELECT 1 FROM retry_state r"
                 "   WHERE r.subject_kind = 'snapshot' AND r.subject_id = s.id"
                 "   AND r.stage = 'extract'"
-                "   AND (r.next_retry_at > now() OR r.attempts >= r.max_attempts))"
+                "   AND (r.terminal OR r.next_retry_at > now()"
+                "        OR r.attempts >= r.max_attempts))"
             )
         clause, clause_params = _resume_key_clause(
             tool_version=tool_version,
