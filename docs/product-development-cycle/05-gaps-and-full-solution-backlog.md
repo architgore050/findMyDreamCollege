@@ -976,3 +976,27 @@ materialisation. Image-only fee tables remain covered by the existing gap-fill
 collector (an unreadable table is `unresolved`/`not_visible`, a read document
 that does not print the fee is `not_in_source`), pinned in
 `tests/test_gapfill_collect.py`.
+
+## 35. Programme rows outlive their keys: reconcile stale rows into the current row (2026-12-19)
+
+Deep analysis of drained13ac: the last materialise entry list had 81 rows
+(`programmes: 81`) while the `programmes` table held 85. The four rows absent
+from the plan were in-scope, clean rename/alias leftovers (institutions 36, 36,
+431, 1192) and all inherited their institution's score through
+`fmd/api.py:get_programme` (`latest_for_entity(programme.institution_id)`) -
+they were not orphaned, just permanently duplicated. `merge_into` existed but
+was only called for synonym-fold duplicates; `merged` was 0 in every cycle
+because the write path only upserts: a key that disappears from the plan is
+never reconciled, so its row blocks scoring as `needs_review` forever.
+
+| ID | Cause | Fix | Where |
+|---|---|---|---|
+| D45.1 | Materialisation never reconciled rows whose normalised name left the plan (rename, alias or normalisation change), so the table grew a permanent duplicate per drift while the stage count only reported the current keys | After materialising, per institution, every stored key outside the plan's current set is folded into the most similar current entry with `merge_into`; the audit entry (ids, names, merge status, repo stats) is part of the result and the run summary, and the fold counts as `merged`. A current row is never a source, a second pass finds nothing, and a stale row with no current row at its institution is kept and reported (`no_target_row`) rather than deleted. `merge_into` now inherits `field_sources` the survivor lacks (survivor wins on a shared predicate), re-points `cost_items`, refuses a self-merge or a missing target, and returns the counts | `fmd/ingest/materialise.py:_reconcile_stale_rows`, `fmd/db/repositories.py:ProgrammesRepo.merge_into` |
+
+Residual risk: the canonical row is chosen by name similarity - `field_sources`
+overlap cannot discriminate because entity-level claims are shared by every
+programme of an institution. A later forced upsert replaces the survivor's
+`field_sources` with the current plan's map, so an inherited entry survives only
+until the next `--force` rewrite (the claim itself is never deleted; only the
+row's provenance map entry is dropped). Institutions with no current row are
+left untouched by design.

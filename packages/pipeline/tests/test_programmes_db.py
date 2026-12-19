@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import uuid
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,8 @@ from fmd.config import load_registry
 from fmd.db import (
     ClaimCreate,
     ClaimsRepo,
+    CostItemCreate,
+    CostItemsRepo,
     DocumentsRepo,
     DocumentUpsert,
     EntitiesRepo,
@@ -867,6 +870,84 @@ def test_materialise_rerun_is_idempotent_and_dry_run_writes_nothing(pg_database)
     assert untouched.model_dump() == before.model_dump()  # dry run wrote nothing
 
 
+def test_materialise_reconciles_a_stale_programme_row(pg_database) -> None:
+    """A stored key the plan no longer produces is folded into its current row.
+
+    The stale row is a rename leftover: the plan has the new key only. Its
+    claims are not deleted, its unique field source is inherited by the
+    survivor, its cost item is re-pointed (no orphan), and a second pass is a
+    no-op.
+    """
+    entities = EntitiesRepo(pg_database)
+    suffix = _suffix()
+    institution = entities.create(
+        EntityCreate(kind="institution", canonical_name=f"Stale {suffix}", country="IN")
+    )
+    extraction_id, text_len = _evidence(pg_database, f"stale-{suffix}")
+    _claim(
+        pg_database,
+        institution.id,
+        extraction_id,
+        text_len,
+        "seats.programme_name",
+        "B.Sc. MLT",
+    )
+    # A claim that exists but is not materialisation-eligible: only the stale
+    # row's field_sources still points at it.
+    rejected = _claim(
+        pg_database,
+        institution.id,
+        extraction_id,
+        text_len,
+        "curriculum.internship_months",
+        6,
+        unit="months",
+        status="rejected",
+    )
+    repo = ProgrammesRepo(pg_database)
+    stale, _created = repo.upsert(
+        ProgrammeCreate(
+            institution_id=institution.id,
+            name="3. B.Sc. MLT",
+            credential_level="degree",
+            normalised_name="3 b sc mlt",
+            field_sources={"curriculum.internship_months": str(rejected.id)},
+        )
+    )
+    cost = CostItemsRepo(pg_database).create(
+        CostItemCreate(
+            programme_id=stale.id,
+            category="tuition",
+            label="Tuition",
+            amount=Decimal("1000"),
+            currency="INR",
+            period="per_year",
+        )
+    )
+
+    result = materialise_from_database(pg_database, registry=None)
+
+    rows = repo.list_for_institution(institution.id)
+    assert len(rows) == 1
+    survivor = rows[0]
+    assert survivor.normalised_name == "bsc mlt"
+    assert result.merged == 1
+    audit = next(item for item in result.reconciliations if item["programme_id"] == stale.id)
+    assert audit["merge"] == "folded"
+    assert audit["merged_into_normalised_name"] == "bsc mlt"
+    assert survivor.field_sources["curriculum.internship_months"] == str(rejected.id)
+    assert [item.id for item in CostItemsRepo(pg_database).list_for_programme(survivor.id)] == [
+        cost.id
+    ]
+    # The claim itself was never deleted: the merge only removes the row.
+    assert ClaimsRepo(pg_database).get(rejected.id) is not None
+
+    again = materialise_from_database(pg_database, registry=None)
+    assert again.merged == 0
+    assert again.reconciliations == ()
+    assert len(repo.list_for_institution(institution.id)) == 1
+
+
 def test_changed_claim_updates_field_sources_on_rerun(pg_database) -> None:
     entities = EntitiesRepo(pg_database)
     suffix = _suffix()
@@ -1087,6 +1168,7 @@ def test_0010_update_scope_and_merge_into(pg_database) -> None:
             name="B.Sc. MLT",
             credential_level="degree",
             normalised_name="bsc mlt",
+            field_sources={"seats.intake": "2"},
         )
     )
     duplicate = repo.create(
@@ -1095,6 +1177,20 @@ def test_0010_update_scope_and_merge_into(pg_database) -> None:
             name="3. B.Sc. MLT",
             credential_level="degree",
             normalised_name="3 b sc mlt",
+            field_sources={
+                "seats.intake": "90",  # the survivor's value wins
+                "curriculum.internship_months": "91",  # inherited
+            },
+        )
+    )
+    cost = CostItemsRepo(pg_database).create(
+        CostItemCreate(
+            programme_id=duplicate.id,
+            category="tuition",
+            label="Tuition",
+            amount=Decimal("1000"),
+            currency="INR",
+            period="per_year",
         )
     )
     updated = repo.update_scope(
@@ -1114,8 +1210,18 @@ def test_0010_update_scope_and_merge_into(pg_database) -> None:
     assert updated.scope_tier == "rule"
     stats = repo.merge_into(duplicate.id, survivor.id)
     assert stats["rows_deleted"] == 1
+    assert stats["field_sources_inherited"] == 1
+    assert stats["cost_items_moved"] == 1
     assert repo.get(duplicate.id) is None
-    assert repo.get(survivor.id) is not None
+    merged = repo.get(survivor.id)
+    assert merged is not None
+    # The survivor's own claim wins; the folded row's unique source survives.
+    assert merged.field_sources["seats.intake"] == "2"
+    assert merged.field_sources["curriculum.internship_months"] == "91"
+    # The only programme-keyed reference moved with it: no orphaned cost item.
+    assert [item.id for item in CostItemsRepo(pg_database).list_for_programme(survivor.id)] == [
+        cost.id
+    ]
 
 
 def test_0010_in_scope_filter_and_score_skip(pg_database) -> None:
