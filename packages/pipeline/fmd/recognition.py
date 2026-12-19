@@ -82,6 +82,10 @@ GRADE_TOKEN = re.compile(
 #: letter: ``A Grade``, ``NAAC A+``, ``accredited with B+``.
 _GRADE_CONTEXT = re.compile(r"(?i)\b(?:naac|grade[sd]?|accredit(?:ed|ation)?)\b")
 
+#: The predicate that owns a NAAC grade fact. A grade printed in a recognition
+#: slot is this fact, never a recognition status.
+NAAC_GRADE_PREDICATE = "accreditation.naac_grade"
+
 #: A printed negative recognition is a value, not a missing one. Only the
 #: explicit "not recognised/approved" wording is read; a bare "NO" answer stays
 #: UNKNOWN (its polarity is recorded separately by the extractor).
@@ -141,6 +145,11 @@ class ParsedRecognition:
         """
         if self.kind == "naac_grade":
             return ("grade", self.value)
+        grade = grade_token(self.raw)
+        if grade is not None:
+            # A bare token under a grade field is the grade fact even though the
+            # parser has no context word to call it one.
+            return ("grade", grade)
         if self.components:
             return ("status", "+".join(sorted(self.components)))
         if self.kind in {"recognised", "conditional", "unrecognised"}:
@@ -203,6 +212,46 @@ def parse_recognition_value(value: object) -> ParsedRecognition:
     return ParsedRecognition(raw=raw, kind="unknown", value="unknown")
 
 
+def grade_token(value: object) -> str | None:
+    """The bare NAAC grade a value is (``A``, ``A+``, ``B++``), else ``None``.
+
+    Only a value that is *just* a grade token qualifies: a grade letter inside
+    a sentence or a status wording is never read as a grade here. Case and
+    printed spacing are normalised exactly like the scoring transform.
+    """
+    text = " ".join(str(value or "").split())
+    match = GRADE_TOKEN.fullmatch(text)
+    if match is None:
+        return None
+    return re.sub(r"\s+", "", match.group("grade")).upper()
+
+
+def recognition_grade(value: object) -> str | None:
+    """The NAAC grade a recognition wording states, or ``None`` for status text.
+
+    Grade wording with context ("Accredited by NAAC with an 'A' Grade") is read
+    by the parser; a bare token carries no context word, so it is accepted only
+    when the value is the token alone (the whole value of a grade field).
+    """
+    parsed = parse_recognition_value(value)
+    if parsed.kind == "naac_grade":
+        return parsed.value
+    return grade_token(value)
+
+
+def recognition_predicate(predicate: str, value: object) -> str:
+    """The predicate a recognition claim belongs to (a grade is not a status).
+
+    A bare grade printed in a recognition slot is the NAAC grade fact: it is
+    attributed to the grade predicate so the grade transform can read it and it
+    never competes with UGC ``2(f)``/``12B``/Section-III status wording.
+    Anything else keeps the predicate the document gave it.
+    """
+    if predicate in RECOGNITION_PREDICATES and grade_token(value) is not None:
+        return NAAC_GRADE_PREDICATE
+    return predicate
+
+
 def raw_recognition_value(claim: Any) -> str:
     """The printed wording behind a claim (qualifier first, legacy value second)."""
     qualifier = getattr(claim, "qualifier", None) or {}
@@ -254,11 +303,15 @@ def _strength(claim: Any) -> tuple[float, int]:
 
 __all__ = [
     "GRADE_TOKEN",
+    "NAAC_GRADE_PREDICATE",
     "RECOGNITION_PREDICATES",
     "ParsedRecognition",
     "RecognitionKind",
     "dedupe_recognition_claims",
+    "grade_token",
     "parse_recognition_value",
     "raw_recognition_value",
     "recognition_components",
+    "recognition_grade",
+    "recognition_predicate",
 ]

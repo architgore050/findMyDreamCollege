@@ -74,6 +74,11 @@ class Accreditation(FamilyDocument):
             "accreditation.institution_recognition_status",
             unit_kind="text",
             quote_rejects=_BILL_PASSED,
+            # A bare grade ("A+", "B") in this slot is the NAAC grade fact, not
+            # a recognition status: re-attribute it to the grade predicate
+            # (recorded as rerouted_from) so it stays scoreable and never
+            # competes with UGC 2(f)/12B/Section-III wording.
+            grade_reroute_to="accreditation.naac_grade",
             records_polarity=True,
         ),
         "recognition_body": FieldSpec(
