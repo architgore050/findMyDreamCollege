@@ -256,6 +256,11 @@ class FetchPolicy:
     #: which a crawl run is recorded as ``saturated``. A high value means the
     #: run mostly replayed the frontier: a warning, never a failure.
     saturation_threshold: float = 0.9
+    #: Crawl fetch width across DISTINCT registrable domains
+    #: (``web_politeness.crawl.max_in_flight``). Politeness is per domain, so
+    #: the effective width is ``min(this, distinct domains due)``; the cap only
+    #: bounds worker threads and pooled connections.
+    crawl_max_in_flight: int = 8
     #: Outage breaker. A *global* "the network is down" state must require
     #: failures across at least ``outage_min_hosts`` distinct registrable
     #: domains within ``outage_window_s`` seconds, not one slow/unreachable
@@ -396,6 +401,11 @@ def fetch_policy_from_mapping(value: Any) -> FetchPolicy:
         saturation = float(raw.get("saturation_threshold", 0.9))
     except (TypeError, ValueError):
         saturation = 0.9
+    crawl = raw.get("crawl") if isinstance(raw.get("crawl"), Mapping) else {}
+    try:
+        crawl_max_in_flight = max(1, int(crawl.get("max_in_flight", 8)))
+    except (TypeError, ValueError):
+        crawl_max_in_flight = 8
     return FetchPolicy(
         timeouts=default,
         robots_timeouts=robots,
@@ -413,6 +423,7 @@ def fetch_policy_from_mapping(value: Any) -> FetchPolicy:
         max_frontier_backoff_s=_positive(raw.get("max_frontier_backoff_s"), 1800.0),
         revive_max_per_run=revive_max,
         saturation_threshold=min(1.0, max(0.0, saturation)),
+        crawl_max_in_flight=crawl_max_in_flight,
         outage_threshold=outage_threshold,
         outage_min_hosts=outage_min_hosts,
         outage_window_s=_positive(outage.get("window_s"), 120.0),
@@ -434,7 +445,13 @@ def get_fetch_policy() -> FetchPolicy:
     from fmd.config import get_registry
 
     web = getattr(get_registry().acquire, "web_politeness", None)
-    raw = web.get("fetch") if isinstance(web, Mapping) else None
+    raw: dict[str, Any] = {}
+    if isinstance(web, Mapping):
+        raw.update(web.get("fetch") or {})
+        # Crawl concurrency is a sibling block of `fetch` (same politeness
+        # section); fold it in so one policy object carries every number.
+        if isinstance(web.get("crawl"), Mapping):
+            raw["crawl"] = web["crawl"]
     return fetch_policy_from_mapping(raw)
 
 

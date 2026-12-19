@@ -73,6 +73,9 @@ class FrontierRepo(Protocol):
     def revive_expired(self, at: datetime, limit: int | None = None) -> int:  # pragma: no cover
         ...
 
+    def requeue_in_progress(self) -> int:  # pragma: no cover
+        ...
+
     def expire(
         self, url: str, when: datetime, tier: str | None = None
     ) -> FrontierRecord | None:  # pragma: no cover
@@ -262,6 +265,15 @@ class InMemoryFrontierRepo:
             )
         return len(due)
 
+    def requeue_in_progress(self) -> int:
+        """Release claims a dead crawl left behind (crash recovery)."""
+        rows = [record for record in self._items.values() if record.state == "in_progress"]
+        for record in rows:
+            self._items[record.url] = record.model_copy(
+                update={"state": "queued", "updated_at": datetime.now(UTC)}
+            )
+        return len(rows)
+
     def expire(self, url: str, when: datetime, tier: str | None = None) -> FrontierRecord | None:
         record = self._items.get(url)
         if record is None:
@@ -431,6 +443,16 @@ class Frontier:
             updated = self.repo.set_state(record.url, "in_progress")
             return updated or record
         return None
+
+    def recover_in_progress(self) -> int:
+        """Requeue rows a dead drain left claimed (crash recovery).
+
+        A claim commits ``in_progress`` before its fetch for durability. Only
+        a process that is gone can own such a row (stages run one at a time),
+        so at the start of a drain every one of them is resumable work, never
+        live work.
+        """
+        return self.repo.requeue_in_progress()
 
     # ------------------------------------------------------------------ outcomes
     def complete(

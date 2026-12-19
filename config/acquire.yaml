@@ -535,10 +535,31 @@ web_politeness:
     or bypass authentication.
   default_rps: ${FMD_DEFAULT_RPS:-1}
 
+  # Cross-domain fetch concurrency for the crawl drain (decision record for a
+  # new limit, per the "every limit must earn itself" rule):
+  #   Problem: drained13ad spent 7835 s (88% of the run) crawling 249 fetched
+  #     documents (~32 s each) because refs were fetched one at a time: a slow
+  #     or timing-out host blocked every other domain, while the due backlog
+  #     (hundreds of rows) would take days at that rate.
+  #   Constraint: politeness is per registrable domain (robots, token bucket,
+  #     Crawl-delay). One request per domain at a time is all a domain may do,
+  #     so the width that pays is the number of DISTINCT domains with due work.
+  #   Value: the effective width is min(this cap, distinct domains due), so the
+  #     cap never serialises domains that could run: it only bounds worker
+  #     threads and pooled connections. 8 comes from the measurement: one
+  #     50-attempt cycle on drained13ad touched 12 distinct registrable
+  #     domains, so 8 is busy on a median cycle and still bounded.
+  #   Cost: at most 8 concurrent fetches instead of N_domains; no work is
+  #     blocked, rows beyond the width wait their turn in the frontier.
+  # The effective width is recorded in the run summary's drain.concurrency.
+  crawl:
+    max_in_flight: ${FMD_CRAWL_MAX_IN_FLIGHT:-8}
+
   # Fetch timeouts, retry budgets and frontier backoff (scrape-yield fixes,
   # 2026-11-30). All numbers live here; Python holds no second copy. Only waits
   # and scheduling change — robots is ALWAYS honoured and TLS verification is
-  # NEVER disabled. Raising concurrency/rps is not a knob on this block.
+  # NEVER disabled. The crawl block above adds parallelism across domains,
+  # never extra requests to one domain.
   fetch:
     # Per-tier page timeouts (seconds). The httpx values match the historical
     # in-code defaults; edit here, not in fmd/net/policy.py.
