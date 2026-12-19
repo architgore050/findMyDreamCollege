@@ -612,6 +612,16 @@ class ProgrammeFilter(RowModel):
     #: None = no scoping filter (all rows); True = in-scope only; False = the
     #: out-of-scope audit set (excluded rows, including `uncertain`).
     in_scope: bool | None = None
+    #: None = no review filter; False = only rows a human may still need to
+    #: clear (the score queue), True = the review queue itself.
+    needs_review: bool | None = None
+    #: Keyset cursor: only rows whose id is greater than this. Stable under
+    #: concurrent inserts and far cheaper than a deep OFFSET.
+    after_id: int | None = None
+    #: Offer entities without any score row before entities already scored,
+    #: so a bounded consumer never re-reads the same head while an unscored
+    #: tail waits.
+    unscored_first: bool = False
     limit: int = 50
     offset: int = 0
 
@@ -4391,10 +4401,22 @@ class ProgrammesRepo:
     def list(self, filters: ProgrammeFilter) -> list[ProgrammeRecord]:
         where, params = _programme_where(filters)
         params.extend([filters.limit, filters.offset])
+        # The score queue wants entities with no score at all first: a row
+        # that was never scored is the only kind guaranteed to do real work,
+        # so a bounded consumer must see it before an unchanged head row.
+        # Within a class the order is id, which is also the keyset key
+        # (`after_id`), so pages stay contiguous while the consumer writes.
+        order = " ORDER BY p.id"
+        if filters.unscored_first:
+            order = (
+                " ORDER BY (NOT EXISTS (SELECT 1 FROM scores s"
+                " WHERE s.entity_id = p.institution_id)) DESC, p.id"
+            )
         sql = (
             "SELECT p.* FROM programmes p JOIN entities e ON e.id = p.institution_id"
             + where
-            + " ORDER BY p.id LIMIT %s OFFSET %s"
+            + order
+            + " LIMIT %s OFFSET %s"
         )
         with self.db.connection() as conn:
             rows = conn.execute(sql, tuple(params)).fetchall()
@@ -4638,6 +4660,12 @@ def _programme_where(filters: ProgrammeFilter) -> tuple[str, list[Any]]:
     if filters.in_scope is not None:
         conditions.append("p.in_scope = %s")
         params.append(filters.in_scope)
+    if filters.needs_review is not None:
+        conditions.append("p.needs_review = %s")
+        params.append(filters.needs_review)
+    if filters.after_id is not None:
+        conditions.append("p.id > %s")
+        params.append(int(filters.after_id))
     return (" WHERE " + " AND ".join(conditions) if conditions else ""), params
 
 

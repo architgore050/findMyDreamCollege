@@ -6,6 +6,16 @@ hard filters, score, and persist only when the evidence changed. It is factored
 out so ``fmd score`` and the worker run the *same* code, and so an offline test
 can inject fake repositories.
 
+The selection is a queue, not a fixed window: out-of-scope and ``needs_review``
+rows are excluded by the query (they are gated anyway, so they must not consume
+the budget), rows without a current score are offered first, and the queue is
+walked with keyset pagination (``after_id``). ``limit`` bounds how many
+programmes are *evaluated* per call, not how many rows are read: a programme
+whose latest score already matches its claims and versions is skipped before the
+expensive scoring work, so unchanged rows can never starve the tail. Because
+only writes change the queue's state, a call that stops at the budget resumes
+where it left off on the next call (or next process) without carrying a cursor.
+
 Identity is entity-keyed, not programme-keyed: ``scores.entity_id`` references
 ``entities(id)`` and the evidence is loaded per institution entity, so several
 programmes of one institution share one score. One row per
@@ -31,6 +41,7 @@ from fmd.db.repositories import (
 from fmd.filters import evaluate_all
 from fmd.score import OutOfScopeProgramme, score_programme
 from fmd.score.config import ScoringConfig
+from fmd.score.evidence import ClaimIndex, claims_hash
 from fmd.score.persist import persist_score
 
 
@@ -44,22 +55,30 @@ class ScoreOutcome:
     skipped: int = 0
     unknown: int = 0
     programmes: int = 0
-    #: Programme rows selected for this run, before the scope and review gates.
-    #: Zero is a drained table, not a failed run; recorded so the real-work gate
-    #: can tell "nothing offered" from "offered and lost".
+    #: Programme rows read from the queue for this run, across keyset pages.
+    #: Every selected row is accounted for by ``programmes`` (evaluated),
+    #: ``out_of_scope``, ``needs_review`` or ``failed``; zero is a drained
+    #: table, not a failed run.
     selected: int = 0
     #: Programmes the W9 scoping tiers excluded (``in_scope=false``): kept in
-    #: the database for audit, never scored, never ranked. Reported so an
-    #: MBBS silently vanishing from a ranked set is explainable.
+    #: the database for audit, never scored, never ranked. The queue query
+    #: excludes them, so this is only non-zero for a repository or a race that
+    #: still offers one; the scorer re-checks independently.
     out_of_scope: int = 0
     #: In-scope rows held out of scoring because materialisation flagged them
     #: ``needs_review`` (defaulted credential, ambiguous attributes, possible
     #: duplicate name, ...). Their rows and claims stay for the review queue;
-    #: they are never ranked until a human clears the flag.
+    #: they are never ranked until a human clears the flag. Like
+    #: ``out_of_scope``, the queue query excludes them and this counts only a
+    #: row that slipped through.
     needs_review: int = 0
     #: Selected rows whose scoring raised. A recorded outcome of the selection
     #: (the detail is in `failures`), never a silent loss.
     failed: int = 0
+    #: Entities a new score row was written for, in evaluation order: the
+    #: stage log names what was newly scored even when every other row was an
+    #: idempotent skip.
+    scored_entities: list[int] = field(default_factory=list)
     failures: list[dict[str, Any]] = field(default_factory=list)
     lines: list[str] = field(default_factory=list)
 
@@ -73,6 +92,7 @@ class ScoreOutcome:
             "out_of_scope": self.out_of_scope,
             "needs_review": self.needs_review,
             "failed": self.failed,
+            "scored_entities": self.scored_entities,
             "failures": self.failures,
         }
 
@@ -101,96 +121,136 @@ def score_programmes(
 
     profile = profile or {}
     outcome = ScoreOutcome()
-    rows = programmes.list(ProgrammeFilter(limit=max(1, limit), offset=0))
-    outcome.selected = len(rows)
-    # W9 scoping gate: out-of-scope programmes (rule-excluded MBBS/Agriculture,
-    # semantic `no`, and `uncertain` rows awaiting review) are skipped before
-    # any scoring work and counted, so an out-of-scope row can never enter a
-    # ranked set. The scorer itself re-checks (fmd/score/aggregate.py) as a
-    # second, independent guard.
-    scoped_rows = [row for row in rows if getattr(row, "in_scope", True)]
-    outcome.out_of_scope = len(rows) - len(scoped_rows)
-    # needs_review gate: a row whose materialisation is unresolved (credential
-    # defaulted, attribute ambiguous, name possibly duplicated) is kept in the
-    # database and the review queue, but it is never scored or ranked until a
-    # human clears it. Scoping and review are independent: an in-scope row can
-    # still be unresolved, and a review row is not silently dropped.
-    rows = []
-    for row in scoped_rows:
-        if getattr(row, "needs_review", False):
-            outcome.needs_review += 1
-            reasons = ",".join(getattr(row, "review_reasons", None) or ()) or "needs_review"
-            outcome.lines.append(
-                f"[needs-review] programme={getattr(row, 'id', None)} not scored: {reasons}"
+    budget = max(1, limit)
+    page_size = max(1, limit)
+    after_id = 0
+    # One evaluation per entity per call: every programme of an institution
+    # shares its claims, so the second row must not repeat the work (and a
+    # duplicate score row is never appended, even under ``--force``).
+    handled: set[int] = set()
+
+    while budget > 0:
+        # Keyset page of the queue: in-scope, review-clear rows, unscored
+        # entities first (a programme with a current score is cheap to skip,
+        # but it must never be offered before one without any score).
+        page = programmes.list(
+            ProgrammeFilter(
+                in_scope=True,
+                needs_review=False,
+                unscored_first=True,
+                after_id=after_id,
+                limit=page_size,
             )
-            continue
-        rows.append(row)
-    # Identity of a persisted score row. Scores are entity-keyed, so two
-    # programmes of the same institution produce the same identity and the
-    # second must not append a duplicate row (and insight set).
-    seen: set[tuple[int, str, str, str]] = set()
-    for programme in rows:
-        try:
-            entity_claims = claims.list_for_entity(programme.institution_id)
-            view = programme.model_dump(mode="json")
-            view["claims"] = entity_claims
-            summary = evaluate_all(view, profile)
-            result = score_programme(
-                programme.institution_id,
-                view,
-                profile,
-                entity_claims,
-                config=config,
-                cost_rules=registry.cost_rules,
-                filter_decisions=list(summary.decisions.values()),
-            )
-        except OutOfScopeProgramme as exc:
-            # The scorer's independent guard: never count this as a failure.
-            outcome.out_of_scope += 1
-            outcome.lines.append(f"[out-of-scope] programme={programme.id} not scored: {exc}")
-            continue
-        except Exception as exc:  # one bad programme must not abort the run
-            outcome.failed += 1
-            outcome.failures.append(
-                {
-                    "programme_id": getattr(programme, "id", None),
-                    "reason": type(exc).__name__,
-                    "detail": str(exc),
-                }
-            )
-            continue
-        outcome.programmes += 1
-        if result.composite.point is None:
-            outcome.unknown += 1
-        if dry_run:
+        )
+        if not page:
+            break
+        for programme in page:
+            after_id = int(programme.id)
+            outcome.selected += 1
+            # W9 scoping gate: out-of-scope programmes (rule-excluded
+            # MBBS/Agriculture, semantic `no`, and `uncertain` rows awaiting
+            # review) are skipped before any scoring work and counted, so an
+            # out-of-scope row can never enter a ranked set. The scorer itself
+            # re-checks (fmd/score/aggregate.py) as a second, independent guard.
+            if not getattr(programme, "in_scope", True):
+                outcome.out_of_scope += 1
+                continue
+            # needs_review gate: a row whose materialisation is unresolved is
+            # kept in the database and the review queue, but never scored or
+            # ranked until a human clears it.
+            if getattr(programme, "needs_review", False):
+                outcome.needs_review += 1
+                reasons = (
+                    ",".join(getattr(programme, "review_reasons", None) or ()) or "needs_review"
+                )
+                outcome.lines.append(
+                    f"[needs-review] programme={getattr(programme, 'id', None)} "
+                    f"not scored: {reasons}"
+                )
+                continue
+            entity_id = int(programme.institution_id)
+            if entity_id in handled:
+                outcome.programmes += 1
+                outcome.skipped += 1
+                continue
+            try:
+                entity_claims = claims.list_for_entity(entity_id)
+                current_hash = claims_hash(ClaimIndex.build(entity_claims))
+            except Exception as exc:  # one bad programme must not abort the run
+                outcome.failed += 1
+                outcome.failures.append(
+                    {
+                        "programme_id": getattr(programme, "id", None),
+                        "reason": type(exc).__name__,
+                        "detail": str(exc),
+                    }
+                )
+                continue
+            latest = scores.latest_for_entity(entity_id)
+            if (
+                not force
+                and latest is not None
+                and latest.claims_hash == current_hash
+                and latest.scorer_version == config.scorer_version
+                and latest.weights_version == config.weights_version
+            ):
+                # Up to date: skipped before the scorer runs, and it does not
+                # consume the budget, so the queue keeps walking to the tail.
+                handled.add(entity_id)
+                outcome.programmes += 1
+                outcome.skipped += 1
+                continue
+            try:
+                view = programme.model_dump(mode="json")
+                view["claims"] = entity_claims
+                summary = evaluate_all(view, profile)
+                result = score_programme(
+                    entity_id,
+                    view,
+                    profile,
+                    entity_claims,
+                    config=config,
+                    cost_rules=registry.cost_rules,
+                    filter_decisions=list(summary.decisions.values()),
+                )
+            except OutOfScopeProgramme as exc:
+                # The scorer's independent guard: never count this as a failure.
+                outcome.out_of_scope += 1
+                outcome.lines.append(f"[out-of-scope] programme={programme.id} not scored: {exc}")
+                continue
+            except Exception as exc:  # one bad programme must not abort the run
+                outcome.failed += 1
+                outcome.failures.append(
+                    {
+                        "programme_id": getattr(programme, "id", None),
+                        "reason": type(exc).__name__,
+                        "detail": str(exc),
+                    }
+                )
+                continue
+            outcome.programmes += 1
+            if result.composite.point is None:
+                outcome.unknown += 1
             point = result.composite.point
             rendered = "UNKNOWN" if point is None else f"{point:.2f}"
+            if dry_run:
+                outcome.lines.append(
+                    f"[dry-run] programme={programme.id} composite={rendered} "
+                    f"tier={result.evidence_tier} claims={len(entity_claims)}"
+                )
+                handled.add(entity_id)
+                budget -= 1
+                continue
+            persist_fn(database, result)
+            handled.add(entity_id)
+            outcome.written += 1
+            outcome.scored_entities.append(entity_id)
             outcome.lines.append(
-                f"[dry-run] programme={programme.id} composite={rendered} "
-                f"tier={result.evidence_tier} claims={len(entity_claims)}"
+                f"[scored] programme={programme.id} entity={entity_id} "
+                f"composite={rendered} tier={result.evidence_tier}"
             )
-            continue
-        identity = (
-            programme.institution_id,
-            result.claims_hash,
-            result.scorer_version,
-            result.weights_version,
-        )
-        if identity in seen:
-            outcome.skipped += 1
-            continue
-        latest = scores.latest_for_entity(programme.institution_id)
-        if (
-            not force
-            and latest is not None
-            and latest.claims_hash == result.claims_hash
-            and latest.scorer_version == result.scorer_version
-            and latest.weights_version == result.weights_version
-        ):
-            outcome.skipped += 1
-            continue
-        persist_fn(database, result)
-        seen.add(identity)
-        outcome.written += 1
+            budget -= 1
+        if len(page) < page_size:
+            break
 
     return outcome

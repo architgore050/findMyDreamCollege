@@ -1157,7 +1157,8 @@ def test_0010_in_scope_filter_and_score_skip(pg_database) -> None:
     )
     with pytest.raises(OutOfScopeProgramme):
         score_programme(out_row.institution_id, view, {}, [], config=None)
-    # ...and the orchestration loop skips and reports them.
+    # ...and the orchestration queue excludes them at the query level, so a
+    # gated row can never consume the scoring budget.
     registry = load_registry(CONFIG_DIR, env={})
     outcome = score_programmes(
         registry=registry,
@@ -1167,7 +1168,109 @@ def test_0010_in_scope_filter_and_score_skip(pg_database) -> None:
         limit=100,
         dry_run=True,
     )
-    assert outcome.out_of_scope >= 1
+    assert outcome.out_of_scope == 0
+
+
+def test_score_queue_filters_scope_and_review_and_pages_by_keyset(pg_database) -> None:
+    """The queue query never hands a gated row to the budgeted loop."""
+    from fmd.db.repositories import ProgrammeFilter
+
+    repo = ProgrammesRepo(pg_database)
+    suffix = _suffix()
+    clean = repo.create(
+        ProgrammeCreate(
+            institution_id=_institution(pg_database, f"{suffix}-clean"),
+            name="B.Sc. MLT",
+            credential_level="degree",
+            normalised_name=f"bsc mlt clean {suffix}",
+        )
+    )
+    gated_out = repo.create(
+        ProgrammeCreate(
+            institution_id=_institution(pg_database, f"{suffix}-out"),
+            name="MBBS",
+            credential_level="degree",
+            normalised_name=f"mbbs {suffix}",
+            in_scope=False,
+            scope_reason="rule_exclude:mbbs",
+            scope_tier="rule",
+        )
+    )
+    gated_review = repo.create(
+        ProgrammeCreate(
+            institution_id=_institution(pg_database, f"{suffix}-review"),
+            name="Medical Laboratory Science",
+            credential_level="unknown",
+            normalised_name=f"medical laboratory science {suffix}",
+            needs_review=True,
+            review_reasons=["credential_level_defaulted"],
+        )
+    )
+
+    queued = repo.list(ProgrammeFilter(in_scope=True, needs_review=False, limit=10**6))
+    queued_ids = {row.id for row in queued}
+    assert clean.id in queued_ids
+    assert gated_out.id not in queued_ids
+    assert gated_review.id not in queued_ids
+
+    # Keyset pagination: a bounded pass continues strictly after the cursor,
+    # so a consumer can walk the whole table without OFFSET drift.
+    page = repo.list(ProgrammeFilter(after_id=clean.id, limit=10**6))
+    assert page and all(row.id > clean.id for row in page)
+
+
+def test_score_rescores_a_changed_claims_hash_only(pg_database) -> None:
+    """Unchanged evidence is skipped; new claims change the hash and rescore."""
+    from fmd.db.repositories import ClaimsRepo, ScoresRepo
+    from fmd.orchestrate.score import score_programmes
+
+    repo = ProgrammesRepo(pg_database)
+    suffix = _suffix()
+    institution_id = _institution(pg_database, suffix)
+    repo.create(
+        ProgrammeCreate(
+            institution_id=institution_id,
+            name="B.Sc. MLT",
+            credential_level="degree",
+            normalised_name=f"bsc mlt {suffix}",
+        )
+    )
+    extraction_id, text_len = _evidence(pg_database, suffix)
+    _claim(
+        pg_database,
+        institution_id,
+        extraction_id,
+        text_len,
+        "curriculum.duration_months",
+        24,
+        unit="months",
+    )
+
+    class _ScopedProgrammes:
+        """One institution's queue, so the shared test schema cannot fill the budget."""
+
+        def list(self, filters):
+            return repo.list(filters.model_copy(update={"institution_id": institution_id}))
+
+    scores = ScoresRepo(pg_database)
+    kwargs = {
+        "registry": load_registry(CONFIG_DIR, env={}),
+        "programmes": _ScopedProgrammes(),
+        "claims": ClaimsRepo(pg_database),
+        "scores": scores,
+    }
+
+    first = score_programmes(**kwargs)
+    assert first.written == 1
+    second = score_programmes(**kwargs)
+    assert second.written == 0
+    assert second.skipped == 1
+    assert len(scores.list_for_entity(institution_id)) == 1
+
+    _claim(pg_database, institution_id, extraction_id, text_len, "seats.intake", 50)
+    third = score_programmes(**kwargs)
+    assert third.written == 1
+    assert len(scores.list_for_entity(institution_id)) == 2
 
 
 def test_0026_credential_vocabulary_accepts_postgraduate_and_unknown(pg_database) -> None:
@@ -1212,7 +1315,8 @@ def test_needs_review_programme_is_kept_but_not_scored(pg_database) -> None:
         limit=100,
         dry_run=True,
     )
-    assert outcome.needs_review >= 1
+    # Excluded by the queue query, so it never even reaches the loop counter.
+    assert outcome.needs_review == 0
     # Held out of scoring, not deleted: the review queue still owns the row.
     stored = repo.get(row.id)
     assert stored is not None and stored.needs_review is True
