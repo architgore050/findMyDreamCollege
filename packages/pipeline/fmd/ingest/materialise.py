@@ -24,7 +24,13 @@ Contract (unchanged from the pure stage, now with an explicit plan):
   ``claims``; the refusal is reported so the discard is auditable);
 * idempotent and resumable: an unchanged row (same values, same claim ids in
   ``field_sources``) is *not* rewritten unless ``force=True``; a changed claim
-  is reported per field via :class:`FieldChange` (old claim id -> new).
+  is reported per field via :class:`FieldChange` (old claim id -> new);
+* reconciled: a stored row whose normalised name is no longer produced by the
+  plan (a rename, an alias/normalisation change) is folded into the most
+  similar current row of its institution with ``merge_into``. Its claims stay
+  untouched, its field sources the survivor lacks are inherited, and the fold
+  is recorded in the result's audit list. Two current rows are never merged,
+  and a second pass merges nothing.
 
 Nothing here reads the network or a model. ``dry_run=True`` builds and reports
 the whole plan and writes nothing.
@@ -36,6 +42,7 @@ import contextlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from difflib import SequenceMatcher
 from typing import Any
 
 from fmd.db.repositories import ProgrammeCreate
@@ -49,6 +56,10 @@ from fmd.ingest.programmes import (
     programme_drafts,
 )
 from fmd.orchestrate.ledger import RunSummary
+
+#: Reason recorded when a stored row's normalised name is no longer in the
+#: plan's current set and it is folded into the most similar current row.
+STALE_PROGRAMME_MERGED = "stale_programme_name_merged"
 
 
 @dataclass(frozen=True)
@@ -166,8 +177,12 @@ class MaterialiseResult:
     rejected: tuple[dict[str, Any], ...] = ()
     aggregates_refused: tuple[AggregateRefusal, ...] = ()
     drafts: tuple[ProgrammeDraft, ...] = field(default=())
-    #: Synonym duplicates folded into their survivor (planned in a dry run).
+    #: Rows folded into a survivor this pass (synonym duplicates and stale
+    #: keys); a dry run reports the planned folds.
     merged: int = 0
+    #: One audit entry per stored row that was folded (or kept because it had
+    #: no current row to fold into): ids, names, merge status and repo stats.
+    reconciliations: tuple[dict[str, Any], ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -185,6 +200,7 @@ class MaterialiseResult:
             "rejected": list(self.rejected),
             "aggregates_refused": [refusal.as_dict() for refusal in self.aggregates_refused],
             "merged": self.merged,
+            "reconciliations": [dict(entry) for entry in self.reconciliations],
         }
 
 
@@ -532,12 +548,25 @@ def materialise_programmes(
         if row_id is not None:
             record_ids[(resolved.institution_id, resolved.normalised_name)] = int(row_id)
 
+    #: Rows the synonym fold already folded (or planned to, in a dry run): the
+    #: stale-key pass must not count the same row twice while a dry run keeps
+    #: it in the table.
+    folded_ids: set[int] = set()
     merged = _fold_existing_duplicates(
         programmes,
         rejected,
         record_ids,
         lookup_available=lookup_available,
         dry_run=dry_run,
+        folded_ids=folded_ids,
+    )
+    stale_merged, reconciliations = _reconcile_stale_rows(
+        programmes,
+        entries,
+        record_ids,
+        lookup_available=lookup_available,
+        dry_run=dry_run,
+        skip_ids=folded_ids,
     )
 
     return MaterialiseResult(
@@ -551,7 +580,8 @@ def materialise_programmes(
         rejected=tuple(rejected),
         aggregates_refused=aggregates_refused,
         drafts=tuple(drafts),
-        merged=merged,
+        merged=merged + stale_merged,
+        reconciliations=tuple(reconciliations),
     )
 
 
@@ -562,6 +592,7 @@ def _fold_existing_duplicates(
     *,
     lookup_available: bool,
     dry_run: bool,
+    folded_ids: set[int] | None = None,
 ) -> int:
     """Merge rows a synonym adjudication folded into a survivor.
 
@@ -591,6 +622,8 @@ def _fold_existing_duplicates(
             # yet, but the fold is exactly what a real run would do.
             entry["merge"] = "planned"
             merged += 1
+            if folded_ids is not None:
+                folded_ids.add(int(duplicate.id))
             continue
         if kept_id is None or int(duplicate.id) == kept_id:
             entry["merge"] = "nothing_to_fold"
@@ -601,7 +634,95 @@ def _fold_existing_duplicates(
         entry["merged_rows"] = merge_into(int(duplicate.id), kept_id)
         entry["merge"] = "folded"
         merged += 1
+        if folded_ids is not None:
+            folded_ids.add(int(duplicate.id))
     return merged
+
+
+def _canonical_entry(stale_name: str, entries: Sequence[ProgrammePlanEntry]) -> ProgrammePlanEntry:
+    """The current row a stale key most likely renamed into.
+
+    Name similarity is the only discriminating signal the plan holds:
+    ``field_sources`` overlap is not (entity-level claims are shared by every
+    programme of one institution). Deterministic: highest ratio, then key.
+    """
+    return min(
+        entries,
+        key=lambda entry: (
+            -SequenceMatcher(None, stale_name, entry.normalised_name).ratio(),
+            entry.normalised_name,
+        ),
+    )
+
+
+def _reconcile_stale_rows(
+    programmes: Any,
+    entries: Sequence[ProgrammePlanEntry],
+    record_ids: Mapping[tuple[int, str], int],
+    *,
+    lookup_available: bool,
+    dry_run: bool,
+    skip_ids: set[int] | None = None,
+) -> tuple[int, list[dict[str, Any]]]:
+    """Fold stored rows the plan no longer produces into their current row.
+
+    A programmes row is a materialised view of claims. When a name is renamed,
+    re-aliased or re-normalised, the old key's row stays behind and blocks
+    scoring as ``needs_review`` forever while a second row for the same
+    programme is current. Per institution, every stored key outside the plan's
+    current set is merged into the most similar current entry: ``merge_into``
+    moves cost items and inherits field sources, claims are untouched, and the
+    audit entry records what happened. A current row is never a source, and a
+    second pass finds nothing (the stale keys are gone).
+    """
+    if not lookup_available or not entries:
+        return 0, []
+    lister = getattr(programmes, "list_for_institution", None)
+    if not callable(lister):
+        return 0, []
+    merge_into = getattr(programmes, "merge_into", None)
+    current: dict[int, list[ProgrammePlanEntry]] = {}
+    for entry in entries:
+        current.setdefault(entry.institution_id, []).append(entry)
+    merged = 0
+    audit: list[dict[str, Any]] = []
+    for institution_id in sorted(current):
+        peers = current[institution_id]
+        current_keys = {entry.normalised_name for entry in peers}
+        for row in lister(institution_id):
+            row_id = int(row.id)
+            if skip_ids and row_id in skip_ids:
+                continue
+            stale_name = str(getattr(row, "normalised_name", "") or "")
+            if stale_name in current_keys:
+                continue
+            survivor = _canonical_entry(stale_name, peers)
+            target_id = record_ids.get((institution_id, survivor.normalised_name))
+            entry: dict[str, Any] = {
+                "institution_id": institution_id,
+                "reason": STALE_PROGRAMME_MERGED,
+                "programme_id": row_id,
+                "name": row.name,
+                "normalised_name": stale_name,
+                "merged_into_id": target_id,
+                "merged_into": survivor.name,
+                "merged_into_normalised_name": survivor.normalised_name,
+            }
+            if dry_run:
+                entry["merge"] = "planned"
+                merged += 1
+            elif not callable(merge_into):
+                entry["merge"] = "unsupported_by_repo"
+            elif target_id is None:
+                entry["merge"] = "no_target_row"
+            elif target_id == row_id:
+                entry["merge"] = "nothing_to_fold"
+            else:
+                entry["merged_rows"] = merge_into(row_id, target_id)
+                entry["merge"] = "folded"
+                merged += 1
+            audit.append(entry)
+    return merged, audit
 
 
 def materialise_from_database(
@@ -708,9 +829,10 @@ def materialise_stage_run(stage: Any, *, summary: RunSummary) -> list[Any]:
                 summary.bump("programmes_needs_review")
     summary.bump("programmes", result.written)
     summary.bump("programmes_merged", result.merged)
-    summary.metadata["programme_merges"] = [
-        entry for entry in result.rejected if entry.get("reason") == DUPLICATE_PROGRAMME_MERGED
-    ][:50]
+    summary.metadata["programme_merges"] = (
+        [entry for entry in result.rejected if entry.get("reason") == DUPLICATE_PROGRAMME_MERGED]
+        + list(result.reconciliations)
+    )[:50]
     summary.metadata["programme_aggregates_refused"] = [
         refusal.as_dict() for refusal in result.aggregates_refused
     ][:50]
@@ -727,6 +849,7 @@ __all__ = [
     "FieldChange",
     "MaterialiseResult",
     "ProgrammePlanEntry",
+    "STALE_PROGRAMME_MERGED",
     "component_index",
     "evidence_completeness",
     "materialise_from_database",

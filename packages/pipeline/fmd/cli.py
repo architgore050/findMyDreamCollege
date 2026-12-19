@@ -3105,9 +3105,12 @@ def _cmd_programmes_materialise(args: argparse.Namespace) -> int:
     print(
         f"fmd programmes materialise: claims={result.claims} rows={len(result.entries)} "
         f"{verb}={result.written} (create={result.created} update={result.updated} "
-        f"unchanged={result.unchanged}) refused_aggregates={len(result.aggregates_refused)} "
+        f"unchanged={result.unchanged}) merged={result.merged} "
+        f"refused_aggregates={len(result.aggregates_refused)} "
         f"classifier={'off' if skip_classifier else 'on'}"
     )
+    for reconciliation in result.reconciliations:
+        print("  [programme merged] " + json.dumps(reconciliation, default=str))
     skip_detail = " ".join(f"{reason}={count}" for reason, count in exam_skips.items())
     print(
         f"fmd exams materialise: claims={exam_windows.claims} windows={len(exam_windows.entries)} "

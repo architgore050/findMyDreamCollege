@@ -13,6 +13,7 @@ from pathlib import Path
 
 from fmd.db.repositories import ProgrammeCreate, ProgrammeRecord
 from fmd.ingest.materialise import (
+    STALE_PROGRAMME_MERGED,
     materialise_programmes,
 )
 from fmd.ingest.programmes import (
@@ -97,6 +98,9 @@ class FakeProgrammes:
     def get_by_key(self, institution_id: int, normalised_name: str) -> ProgrammeRecord | None:
         return self.rows.get((institution_id, normalised_name))
 
+    def list_for_institution(self, institution_id: int) -> list[ProgrammeRecord]:
+        return [row for (iid, _key), row in sorted(self.rows.items()) if iid == institution_id]
+
     def upsert(self, programme) -> tuple[ProgrammeRecord, bool]:
         self.upsert_calls += 1
         key = (programme.institution_id, programme.normalised_name)
@@ -106,11 +110,27 @@ class FakeProgrammes:
         return record, created
 
     def merge_into(self, source_id: int, target_id: int) -> dict[str, int]:
-        for key, row in list(self.rows.items()):
-            if row.id == source_id:
-                del self.rows[key]
-                return {"cost_items_moved": 0, "rows_deleted": 1}
-        return {"cost_items_moved": 0, "rows_deleted": 0}
+        source_key = next((key for key, row in self.rows.items() if row.id == source_id), None)
+        target_key = next((key for key, row in self.rows.items() if row.id == target_id), None)
+        if source_key is None:
+            return {"cost_items_moved": 0, "field_sources_inherited": 0, "rows_deleted": 0}
+        assert target_key is not None
+        source = self.rows[source_key]
+        target = self.rows[target_key]
+        inherited = {
+            key: value
+            for key, value in source.field_sources.items()
+            if key not in target.field_sources
+        }
+        self.rows[target_key] = target.model_copy(
+            update={"field_sources": {**target.field_sources, **inherited}}
+        )
+        del self.rows[source_key]
+        return {
+            "cost_items_moved": 0,
+            "field_sources_inherited": len(inherited),
+            "rows_deleted": 1,
+        }
 
 
 INSTITUTIONS = {
@@ -394,7 +414,11 @@ def test_declared_synonyms_fold_an_existing_duplicate_row() -> None:
     survivor = repo.rows[(1, "bsc mlt")]
     assert survivor.needs_review is False
     merge = next(item for item in result.rejected if item.get("merge") == "folded")
-    assert merge["merged_rows"] == {"cost_items_moved": 0, "rows_deleted": 1}
+    assert merge["merged_rows"] == {
+        "cost_items_moved": 0,
+        "field_sources_inherited": 0,
+        "rows_deleted": 1,
+    }
 
 
 def test_synonym_fold_is_planned_only_in_a_dry_run() -> None:
@@ -420,6 +444,106 @@ def test_synonym_fold_is_planned_only_in_a_dry_run() -> None:
     assert result.merged == 1
     assert len(repo.rows) == 1  # unchanged: nothing written, nothing folded
     assert any(item.get("merge") == "planned" for item in result.rejected)
+
+
+# ------------------------------------- stale-key reconciliation (rename drift)
+
+
+def _stale_row(repo: FakeProgrammes, **overrides) -> ProgrammeRecord:
+    payload = {
+        "institution_id": 1,
+        "name": "3. B.Sc. MLT",
+        "credential_level": "degree",
+        "normalised_name": "3 b sc mlt",
+        "needs_review": True,
+        "review_reasons": ["possible_duplicate_programme_name"],
+        **overrides,
+    }
+    record, _created = repo.upsert(ProgrammeCreate(**payload))
+    return record
+
+
+def test_renamed_programme_row_is_folded_into_its_current_row() -> None:
+    repo = _programmes([claim(1, 1, "seats.programme_name", "B.Sc. MLT")])
+    stale = _stale_row(repo)
+
+    result = materialise_programmes(repo, _entities(), ProgrammeMapping.from_params(None))
+
+    assert result.merged == 1
+    assert [(key, row.id) for key, row in repo.rows.items()] == [((1, "bsc mlt"), 2)]
+    assert stale.id not in {row.id for row in repo.rows.values()}
+    audit = result.reconciliations[0]
+    assert audit["reason"] == STALE_PROGRAMME_MERGED
+    assert audit["merge"] == "folded"
+    assert audit["programme_id"] == stale.id
+    assert audit["merged_into_normalised_name"] == "bsc mlt"
+    assert audit["merged_rows"]["rows_deleted"] == 1
+    # The audit is part of the reported result, not a side channel.
+    payload = result.as_dict()
+    assert payload["merged"] == 1
+    assert payload["reconciliations"][0]["merge"] == "folded"
+
+
+def test_two_current_rows_are_never_merged() -> None:
+    repo = _programmes(
+        [
+            claim(1, 1, "seats.programme_name", "B.Sc. MLT"),
+            claim(2, 1, "seats.programme_name", "B.Sc. Nursing"),
+        ]
+    )
+    result = materialise_programmes(repo, _entities(), ProgrammeMapping.from_params(None))
+
+    assert result.merged == 0
+    assert result.reconciliations == ()
+    assert len(repo.rows) == 2
+
+
+def test_stale_reconciliation_is_idempotent() -> None:
+    repo = _programmes([claim(1, 1, "seats.programme_name", "B.Sc. MLT")])
+    _stale_row(repo)
+
+    first = materialise_programmes(repo, _entities(), ProgrammeMapping.from_params(None))
+    second = materialise_programmes(repo, _entities(), ProgrammeMapping.from_params(None))
+
+    assert first.merged == 1
+    assert second.merged == 0
+    assert second.reconciliations == ()
+    assert len(repo.rows) == 1
+
+
+def test_stale_row_field_sources_survive_on_the_survivor() -> None:
+    repo = _programmes(
+        [
+            claim(1, 1, "seats.programme_name", "B.Sc. MLT"),
+            claim(2, 1, "seats.intake", 20, unit="count"),
+        ]
+    )
+    _stale_row(
+        repo,
+        field_sources={
+            "seats.intake": "90",  # the survivor's current claim wins
+            "curriculum.internship_months": "91",  # only the stale row had it
+        },
+    )
+
+    materialise_programmes(repo, _entities(), ProgrammeMapping.from_params(None))
+
+    survivor = repo.rows[(1, "bsc mlt")]
+    assert survivor.field_sources["seats.intake"] == "2"
+    assert survivor.field_sources["curriculum.internship_months"] == "91"
+
+
+def test_stale_reconciliation_is_planned_only_in_a_dry_run() -> None:
+    repo = _programmes([claim(1, 1, "seats.programme_name", "B.Sc. MLT")])
+    _stale_row(repo)
+
+    result = materialise_programmes(
+        repo, _entities(), ProgrammeMapping.from_params(None), dry_run=True
+    )
+
+    assert result.merged == 1
+    assert result.reconciliations[0]["merge"] == "planned"
+    assert len(repo.rows) == 1  # nothing folded in a dry run
 
 
 # ------------------------------------------------- evidence completeness (W8)

@@ -4617,16 +4617,44 @@ class ProgrammesRepo:
 
         Programmes rows are materialised views of claims, so the duplicate row
         itself is deleted — but nothing it references is lost: ``cost_items``
-        are re-pointed at the surviving row first and the counts are returned
-        for the audit trail. Claims are untouched (append-only evidence).
+        are re-pointed at the surviving row, and every ``field_sources`` entry
+        the survivor does not already carry is inherited (the survivor's own
+        value wins for a predicate both rows recorded), so each claim the
+        folded row cited stays reachable from the survivor. Claims are
+        untouched (append-only evidence). The counts are returned for the
+        audit trail; merging a row into itself or a row that is already gone
+        is a no-op, and a missing target is refused rather than orphaning.
         """
+        if int(source_id) == int(target_id):
+            return {"cost_items_moved": 0, "field_sources_inherited": 0, "rows_deleted": 0}
         with self.db.connection() as conn:
+            rows = conn.execute(
+                "SELECT id, field_sources FROM programmes WHERE id = ANY(%s)",
+                ([int(source_id), int(target_id)],),
+            ).fetchall()
+            by_id = {int(row["id"]): dict(row["field_sources"] or {}) for row in rows}
+            if int(source_id) not in by_id:
+                return {"cost_items_moved": 0, "field_sources_inherited": 0, "rows_deleted": 0}
+            if int(target_id) not in by_id:
+                raise ValueError(f"merge_into: target programme {target_id} does not exist")
+            source = by_id[int(source_id)]
+            target = by_id[int(target_id)]
+            inherited = {key: value for key, value in source.items() if key not in target}
+            if inherited:
+                conn.execute(
+                    "UPDATE programmes SET field_sources = %s WHERE id = %s",
+                    (_json({**target, **inherited}), target_id),
+                )
             cost_moved = conn.execute(
                 "UPDATE cost_items SET programme_id = %s WHERE programme_id = %s",
                 (target_id, source_id),
             ).rowcount
             deleted = conn.execute("DELETE FROM programmes WHERE id = %s", (source_id,)).rowcount
-        return {"cost_items_moved": int(cost_moved or 0), "rows_deleted": int(deleted or 0)}
+        return {
+            "cost_items_moved": int(cost_moved or 0),
+            "field_sources_inherited": len(inherited),
+            "rows_deleted": int(deleted or 0),
+        }
 
 
 def _fallback_normalised_name(name: str) -> str:
