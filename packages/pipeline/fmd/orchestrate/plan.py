@@ -59,6 +59,7 @@ from fmd.orchestrate.retry import (
     attempt_fingerprint,
     clear_failure,
     fingerprint_of,
+    is_admission_refusal,
     is_exhausted,
     is_terminal_http_status,
     is_terminal_plan_reason,
@@ -1159,6 +1160,12 @@ class PlanningPass:
         never re-opened twice for the same inputs. Human decisions and dead
         URLs are excluded by the repository query, not here.
 
+        An admission refusal (:func:`is_admission_refusal`) is a verdict about
+        the text: a hint learned afterwards is not an input, so only a moved
+        planner version re-opens it. The refusal counters make that visible:
+        ``plan.terminal_settled.refusal`` rows kept their verdict and
+        ``plan.terminal_reopened.refusal`` rows bought a re-read.
+
         Returns the re-opened document ids (empty in a dry run, which writes
         nothing and therefore cannot re-queue anything).
         """
@@ -1166,6 +1173,8 @@ class PlanningPass:
         if not callable(fetch):
             return set()
         reopened: set[int] = set()
+        reopened_refusals = 0
+        settled_refusals = 0
         scanned = 0
         after_id = 0
         while scanned < self.TERMINAL_REOPEN_SCAN_LIMIT:
@@ -1175,19 +1184,29 @@ class PlanningPass:
             for document, reason in rows:
                 scanned += 1
                 after_id = int(document.id)
+                terminal_refusal = is_admission_refusal(getattr(document, "plan_reason", None))
                 if not settlement_is_stale(
                     reason,
                     planner_version=self.version,
                     entity_hint=getattr(document, "entity_id", None),
+                    terminal_refusal=terminal_refusal,
                 ):
+                    if terminal_refusal:
+                        settled_refusals += 1
                     continue
+                if terminal_refusal:
+                    reopened_refusals += 1
                 reopened.add(int(document.id))
                 if not dry_run:
                     clear_failure(self.documents, subject_id=int(document.id), stage="plan")
         metrics["terminal_reopened"] = len(reopened)
+        metrics["terminal_reopened_refusal"] = reopened_refusals
+        metrics["terminal_settled_refusal"] = settled_refusals
         # Always recorded: zero is the answer "every settled verdict still
         # matches its inputs", not silence.
         summary.bump("plan.terminal_reopened", len(reopened))
+        summary.bump("plan.terminal_reopened.refusal", reopened_refusals)
+        summary.bump("plan.terminal_settled.refusal", settled_refusals)
         return reopened if not dry_run else set()
 
     # ------------------------------------------------------------------------ text
@@ -1386,6 +1405,8 @@ class PlanningPass:
             "rejected_http": 0,
             "entity_backfilled": 0,
             "terminal_reopened": 0,
+            "terminal_reopened_refusal": 0,
+            "terminal_settled_refusal": 0,
             "unchanged": 0,
             "reasons": {},
         }
