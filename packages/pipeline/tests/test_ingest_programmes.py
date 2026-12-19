@@ -17,6 +17,7 @@ from fmd.ingest.dedupe_audit import (
 )
 from fmd.ingest.programmes import (
     AGGREGATE_SEATS_REFUSED,
+    DOCUMENT_TITLE_REFUSED,
     DUPLICATE_PROGRAMME_MERGED,
     ProgrammeMapping,
     _best_recognition_claim,
@@ -333,6 +334,31 @@ def test_navigation_documents_are_not_evidence() -> None:
     )
     assert drafts == []
     assert rejected == []
+
+
+def test_document_title_is_refused_instead_of_becoming_a_programme() -> None:
+    """A syllabus/prospectus heading is the booklet, not the programme."""
+    drafts, rejected = programme_drafts(
+        [
+            claim(1, 7, "curriculum.programme_name", "SYLLABUS FOR DMLT COURSE"),
+            claim(2, 7, "curriculum.programme_name", "B.Sc(MLT) Syllabus 2018-2019"),
+        ],
+        mapping(),
+    )
+    assert drafts == []
+    refusals = [entry for entry in rejected if entry.get("reason") == DOCUMENT_TITLE_REFUSED]
+    assert {entry["claim_id"] for entry in refusals} == {1, 2}
+    assert {entry["document_title_token"] for entry in refusals} == {"syllabus"}
+    # The specific reason replaces the generic "blank name" entry.
+    assert not any(entry.get("reason") == "blank_programme_name" for entry in rejected)
+
+
+def test_a_programme_whose_name_says_course_is_not_a_document_title() -> None:
+    drafts, rejected = programme_drafts(
+        [claim(1, 7, "curriculum.programme_name", "B.Sc MLT course")], mapping()
+    )
+    assert [draft.normalised_name for draft in drafts] == ["b sc mlt course"]
+    assert not any(entry.get("reason") == DOCUMENT_TITLE_REFUSED for entry in rejected)
 
 
 def test_institution_recognition_from_a_regulator_inventory_is_inherited() -> None:

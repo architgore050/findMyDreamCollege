@@ -21,6 +21,8 @@ Nothing here reads config, the database or a model.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 from fmd.er.normalise import normalise_name
 
@@ -46,6 +48,55 @@ _SERIAL_LABEL = re.compile(
 )
 
 _MAX_STRIPS = 4
+
+#: Tokens that name a document *heading*, never a programme: a syllabus,
+#: curriculum, regulations booklet or prospectus is the container a claim was
+#: read from. A ``*.programme_name`` value carrying one of these is the
+#: document's title, so materialisation refuses it instead of inventing a
+#: programme row for the booklet (drained13ad: "SYLLABUS FOR DMLT COURSE",
+#: "B.Sc(MLT) Syllabus 2018-2019").
+DOCUMENT_TITLE_TOKENS = frozenset(
+    {
+        "syllabus",
+        "syllabi",
+        "syllabuses",
+        "curriculum",
+        "curricula",
+        "regulation",
+        "regulations",
+        "prospectus",
+        "prospectuses",
+    }
+)
+
+
+def document_title_token(name: str) -> str | None:
+    """The document-heading token in ``name``, or ``None`` for a real name.
+
+    Matched on the ER-normalised label as a whole token, so
+    "B.Sc(MLT) Syllabus 2018-2019" is a title while a name merely containing
+    the letters (``"Syllabusabad"``) is not.
+    """
+    for token in normalise_programme_label(name).split():
+        if token in DOCUMENT_TITLE_TOKENS:
+            return token
+    return None
+
+
+def name_claim_id(field_sources: Mapping[str, Any], name_predicates: Sequence[str]) -> str | None:
+    """The claim id that proved a stored name, from predicate-keyed sources.
+
+    ``field_sources`` maps the predicate that produced a value to its claim id,
+    so the mapping's name predicates select the name claim. A row without one
+    (a hand-inserted fixture) reports no claim id rather than guessing.
+    """
+    if not isinstance(field_sources, Mapping):
+        return None
+    for predicate in name_predicates:
+        claim_id = field_sources.get(predicate)
+        if claim_id:
+            return str(claim_id)
+    return None
 
 
 def strip_row_numbering(name: str) -> str:
@@ -74,4 +125,10 @@ def normalise_programme_label(name: str) -> str:
     return normalise_name(strip_row_numbering(name)).text
 
 
-__all__ = ["normalise_programme_label", "strip_row_numbering"]
+__all__ = [
+    "DOCUMENT_TITLE_TOKENS",
+    "document_title_token",
+    "name_claim_id",
+    "normalise_programme_label",
+    "strip_row_numbering",
+]

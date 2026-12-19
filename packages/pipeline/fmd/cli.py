@@ -3002,7 +3002,7 @@ def _cmd_programmes_materialise(args: argparse.Namespace) -> int:
     )
     from fmd.ingest.exam_windows import materialise_exam_windows_from_database, skip_counts
     from fmd.ingest.materialise import materialise_from_database
-    from fmd.ingest.programmes import DUPLICATE_PROGRAMME_MERGED
+    from fmd.ingest.programmes import DOCUMENT_TITLE_REFUSED, DUPLICATE_PROGRAMME_MERGED
     from fmd.orchestrate.gpu_phases import ServerControlError
     from fmd.orchestrate.ledger import RunSummary, utcnow
 
@@ -3060,6 +3060,7 @@ def _cmd_programmes_materialise(args: argparse.Namespace) -> int:
     summary.bump("unchanged", result.unchanged)
     summary.bump("rejected", len(result.rejected))
     summary.bump("merged", result.merged)
+    summary.bump("retired", result.retired)
     summary.bump("aggregates_refused", len(result.aggregates_refused))
     exam_skips = skip_counts(exam_windows.skipped)
     summary.bump("exam_window_claims", exam_windows.claims)
@@ -3116,12 +3117,17 @@ def _cmd_programmes_materialise(args: argparse.Namespace) -> int:
     print(
         f"fmd programmes materialise: claims={result.claims} rows={len(result.entries)} "
         f"{verb}={result.written} (create={result.created} update={result.updated} "
-        f"unchanged={result.unchanged}) merged={result.merged} "
+        f"unchanged={result.unchanged}) merged={result.merged} retired={result.retired} "
         f"refused_aggregates={len(result.aggregates_refused)} "
         f"classifier={'off' if skip_classifier else 'on'}"
     )
     for reconciliation in result.reconciliations:
-        print("  [programme merged] " + json.dumps(reconciliation, default=str))
+        marker = (
+            "programme retired"
+            if reconciliation.get("reason") == DOCUMENT_TITLE_REFUSED
+            else "programme merged"
+        )
+        print(f"  [{marker}] " + json.dumps(reconciliation, default=str))
     skip_detail = " ".join(f"{reason}={count}" for reason, count in exam_skips.items())
     print(
         f"fmd exams materialise: claims={exam_windows.claims} "
@@ -3445,7 +3451,7 @@ def _cmd_programmes_requalify(args: argparse.Namespace) -> int:
     verb = "would_rescope" if args.dry_run else "rescoped"
     print(
         f"fmd programmes requalify: rows={result.rows} {verb}={result.rescoped} "
-        f"merged={result.merged} unchanged={result.unchanged} "
+        f"merged={result.merged} retired={result.retired} unchanged={result.unchanged} "
         f"uncertain={result.uncertain} classifier={'off' if skip_classifier else 'on'}"
     )
     if args.dry_run:
@@ -3466,6 +3472,13 @@ def _cmd_programmes_requalify(args: argparse.Namespace) -> int:
             continue
         if entry.action == "unchanged":
             print(f"  {prefix}[unchanged] #{entry.programme_id} {entry.name!r}")
+            continue
+        if entry.action == "retire":
+            claim = f" claim={entry.claim_id}" if entry.claim_id else ""
+            print(
+                f"  {prefix}[retire] #{entry.programme_id} {entry.name!r} -> OUT "
+                f"reason={entry.scope_reason}{claim}"
+            )
             continue
         flags = f" flags={','.join(entry.flags)}" if entry.flags else ""
         review = " review" if entry.needs_review else ""

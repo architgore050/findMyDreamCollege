@@ -30,7 +30,14 @@ Contract (unchanged from the pure stage, now with an explicit plan):
   similar current row of its institution with ``merge_into``. Its claims stay
   untouched, its field sources the survivor lacks are inherited, and the fold
   is recorded in the result's audit list. Two current rows are never merged,
-  and a second pass merges nothing.
+  and a second pass merges nothing;
+* retired: a stored row whose name is a document heading (a syllabus,
+  curriculum, regulations booklet or prospectus) is not a programme at all.
+  It is parked with ``in_scope=false`` and the reason
+  ``document_title_not_programme_name`` (claim id and name in the audit), so
+  the score gate and every ranked read path exclude it. Its claims are never
+  touched, it is never folded into a real programme, and a second pass retires
+  nothing.
 
 Nothing here reads the network or a model. ``dry_run=True`` builds and reports
 the whole plan and writes nothing.
@@ -49,6 +56,7 @@ from fmd.db.repositories import ProgrammeCreate
 from fmd.ingest.programmes import (
     AGGREGATE_SEATS_REFUSED,
     ATTRIBUTE_FIELDS,
+    DOCUMENT_TITLE_REFUSED,
     DUPLICATE_PROGRAMME_MERGED,
     ProgrammeDraft,
     ProgrammeMapping,
@@ -56,6 +64,7 @@ from fmd.ingest.programmes import (
     programme_drafts,
 )
 from fmd.orchestrate.ledger import RunSummary
+from fmd.programmes.normalise import document_title_token, name_claim_id
 
 #: Reason recorded when a stored row's normalised name is no longer in the
 #: plan's current set and it is folded into the most similar current row.
@@ -180,8 +189,13 @@ class MaterialiseResult:
     #: Rows folded into a survivor this pass (synonym duplicates and stale
     #: keys); a dry run reports the planned folds.
     merged: int = 0
+    #: Rows parked as document-title rows this pass (a dry run reports the
+    #: planned retirements). A retired row is out of scoping forever: never
+    #: scored, never ranked, never merged into a real programme.
+    retired: int = 0
     #: One audit entry per stored row that was folded (or kept because it had
-    #: no current row to fold into): ids, names, merge status and repo stats.
+    #: no current row to fold into) or retired, with ids, names, reason and
+    #: repo stats.
     reconciliations: tuple[dict[str, Any], ...] = ()
 
     @property
@@ -200,6 +214,7 @@ class MaterialiseResult:
             "rejected": list(self.rejected),
             "aggregates_refused": [refusal.as_dict() for refusal in self.aggregates_refused],
             "merged": self.merged,
+            "retired": self.retired,
             "reconciliations": [dict(entry) for entry in self.reconciliations],
         }
 
@@ -552,6 +567,9 @@ def materialise_programmes(
     #: stale-key pass must not count the same row twice while a dry run keeps
     #: it in the table.
     folded_ids: set[int] = set()
+    retired, retirement_audit, title_ids = _retire_document_title_rows(
+        programmes, mapping, dry_run=dry_run
+    )
     merged = _fold_existing_duplicates(
         programmes,
         rejected,
@@ -559,6 +577,7 @@ def materialise_programmes(
         lookup_available=lookup_available,
         dry_run=dry_run,
         folded_ids=folded_ids,
+        skip_ids=title_ids,
     )
     stale_merged, reconciliations = _reconcile_stale_rows(
         programmes,
@@ -566,7 +585,7 @@ def materialise_programmes(
         record_ids,
         lookup_available=lookup_available,
         dry_run=dry_run,
-        skip_ids=folded_ids,
+        skip_ids=folded_ids | title_ids,
     )
 
     return MaterialiseResult(
@@ -581,7 +600,8 @@ def materialise_programmes(
         aggregates_refused=aggregates_refused,
         drafts=tuple(drafts),
         merged=merged + stale_merged,
-        reconciliations=tuple(reconciliations),
+        retired=retired,
+        reconciliations=tuple(retirement_audit + reconciliations),
     )
 
 
@@ -593,6 +613,7 @@ def _fold_existing_duplicates(
     lookup_available: bool,
     dry_run: bool,
     folded_ids: set[int] | None = None,
+    skip_ids: set[int] | None = None,
 ) -> int:
     """Merge rows a synonym adjudication folded into a survivor.
 
@@ -616,6 +637,10 @@ def _fold_existing_duplicates(
         if duplicate is None:
             entry["merge"] = "nothing_to_fold"
             continue
+        if skip_ids and int(duplicate.id) in skip_ids:
+            # A document-title row is retired, never folded into a programme.
+            entry["merge"] = "skipped_document_title"
+            continue
         kept_id = record_ids.get((int(entry["entity_id"]), entry["merged_into_normalised_name"]))
         if dry_run:
             # The survivor may itself be a planned create: the ids do not exist
@@ -637,6 +662,85 @@ def _fold_existing_duplicates(
         if folded_ids is not None:
             folded_ids.add(int(duplicate.id))
     return merged
+
+
+def _retire_document_title_rows(
+    programmes: Any,
+    mapping: ProgrammeMapping,
+    *,
+    dry_run: bool,
+) -> tuple[int, list[dict[str, Any]], set[int]]:
+    """Park stored rows whose name is a document heading, not a programme.
+
+    A row materialised from a syllabus/curriculum/regulations heading
+    (drained13ad: "SYLLABUS FOR DMLT COURSE", "B.Sc(MLT) Syllabus 2018-2019")
+    is not a programme. It is retired with ``in_scope=false`` and
+    ``scope_reason=document_title_not_programme_name`` - the existing
+    out-of-scope audit mechanism - so the score gate and every ranked read path
+    exclude it without a parallel state. The row and its claims stay for audit;
+    nothing is deleted and no claim is touched.
+
+    A row a human decided (``scope_tier='manual'``) is never overridden, and an
+    already-retired row is skipped: a second pass retires nothing. Returns the
+    retired count, the audit entries (reason, claim id, name) and *every*
+    document-title row id - the ids are excluded from the stale-key fold,
+    which would otherwise merge the row into a real programme.
+    """
+    lister = getattr(programmes, "list_all", None)
+    if not callable(lister):
+        return 0, [], set()
+    updater = getattr(programmes, "update_scope", None)
+    retired = 0
+    audit: list[dict[str, Any]] = []
+    title_ids: set[int] = set()
+    for row in lister():
+        name = str(getattr(row, "name", "") or "")
+        token = document_title_token(name)
+        if token is None:
+            continue
+        row_id = int(row.id)
+        title_ids.add(row_id)
+        if getattr(row, "scope_tier", None) == "manual":
+            continue
+        if (
+            getattr(row, "in_scope", True) is False
+            and getattr(row, "scope_reason", None) == DOCUMENT_TITLE_REFUSED
+            and not getattr(row, "needs_review", False)
+        ):
+            continue
+        claim_id = name_claim_id(getattr(row, "field_sources", None) or {}, mapping.name_predicates)
+        entry: dict[str, Any] = {
+            "institution_id": int(row.institution_id),
+            "reason": DOCUMENT_TITLE_REFUSED,
+            "programme_id": row_id,
+            "name": name,
+            "normalised_name": getattr(row, "normalised_name", None),
+            "document_title_token": token,
+            "claim_id": claim_id,
+        }
+        if dry_run:
+            entry["retire"] = "planned"
+            retired += 1
+        elif not callable(updater):
+            entry["retire"] = "unsupported_by_repo"
+        else:
+            updater(
+                row_id,
+                in_scope=False,
+                scope_reason=DOCUMENT_TITLE_REFUSED,
+                scope_tier="rule",
+                scope_evidence=[f"claim {claim_id}: {name}" if claim_id else name],
+                scope_model=None,
+                scope_prompt_version=None,
+                scope_cached=False,
+                needs_review=False,
+                review_reasons=[],
+                scope_decided_at=datetime.now(UTC),
+            )
+            entry["retire"] = "retired"
+            retired += 1
+        audit.append(entry)
+    return retired, audit, title_ids
 
 
 def _canonical_entry(stale_name: str, entries: Sequence[ProgrammePlanEntry]) -> ProgrammePlanEntry:
@@ -829,10 +933,18 @@ def materialise_stage_run(stage: Any, *, summary: RunSummary) -> list[Any]:
                 summary.bump("programmes_needs_review")
     summary.bump("programmes", result.written)
     summary.bump("programmes_merged", result.merged)
+    summary.bump("programmes_retired", result.retired)
     summary.metadata["programme_merges"] = (
         [entry for entry in result.rejected if entry.get("reason") == DUPLICATE_PROGRAMME_MERGED]
-        + list(result.reconciliations)
+        + [
+            entry
+            for entry in result.reconciliations
+            if entry.get("reason") != DOCUMENT_TITLE_REFUSED
+        ]
     )[:50]
+    summary.metadata["programme_retirements"] = [
+        entry for entry in result.reconciliations if entry.get("reason") == DOCUMENT_TITLE_REFUSED
+    ][:50]
     summary.metadata["programme_aggregates_refused"] = [
         refusal.as_dict() for refusal in result.aggregates_refused
     ][:50]

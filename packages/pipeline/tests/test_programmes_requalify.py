@@ -20,7 +20,11 @@ import pytest
 from fmd.config import load_registry
 from fmd.db.repositories import ProgrammeRecord
 from fmd.ingest.materialise import materialise_programmes
-from fmd.ingest.programmes import ProgrammeMapping, normalise_programme_name
+from fmd.ingest.programmes import (
+    DOCUMENT_TITLE_REFUSED,
+    ProgrammeMapping,
+    normalise_programme_name,
+)
 from fmd.programmes.classifier import decision_cache_key
 from fmd.programmes.service import build_scoper, requalify_programmes
 from fmd.programmes.taxonomy import SCOPE_UNCERTAIN_REASON
@@ -275,6 +279,7 @@ def _row(
     scope_evidence: list[str] | None = None,
     needs_review: bool = False,
     review_reasons: list[str] | None = None,
+    field_sources: dict[str, str] | None = None,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         id=row_id,
@@ -292,6 +297,7 @@ def _row(
         scope_decided_at=None,
         needs_review=needs_review,
         review_reasons=review_reasons or [],
+        field_sources=field_sources or {},
     )
 
 
@@ -489,3 +495,68 @@ def test_requalify_empty_table_is_a_noop(registry) -> None:
     repo = FakeProgrammes([], [])
     result = requalify_programmes(repo, FakeEntities(), ProgrammeMapping.from_params(None), None)
     assert result.rows == 0 and result.rescoped == 0 and result.merged == 0
+
+
+# ---------------------------------------- document-title retirement (drained13ad)
+
+
+def test_requalify_retires_a_document_title_row_and_keeps_the_real_programme(
+    registry,
+) -> None:
+    """A stored syllabus row is parked, never re-scoped; the MLT row is scoped."""
+    rows = [
+        _row(
+            1658,
+            1,
+            "B.Sc(MLT) Syllabus 2018-2019",
+            "b sc mlt syllabus 2018 2019",
+            in_scope=True,
+            scope_tier="semantic",
+            scope_reason="semantic_yes",
+            field_sources={"curriculum.programme_name": "1999"},
+        ),
+        _row(1, 1, "B.Sc. Medical Laboratory Technology", "bsc mlt"),
+    ]
+    repo = FakeProgrammes([], rows)
+    scoper = build_scoper(registry)
+
+    result = requalify_programmes(repo, FakeEntities(), ProgrammeMapping.from_params(None), scoper)
+
+    assert result.retired == 1
+    by_id = {row.id: row for row in repo.list_all()}
+    title = by_id[1658]
+    assert title.in_scope is False
+    assert title.scope_reason == DOCUMENT_TITLE_REFUSED
+    assert title.scope_tier == "rule"
+    assert title.needs_review is False
+    assert by_id[1].in_scope is True and by_id[1].scope_tier == "rule"
+    entry = next(item for item in result.entries if item.programme_id == 1658)
+    assert entry.action == "retire"
+    assert entry.claim_id == "1999"
+
+    # Idempotent: the retired row is not scoped or rewritten again.
+    again = requalify_programmes(repo, FakeEntities(), ProgrammeMapping.from_params(None), scoper)
+    assert again.retired == 0
+    assert [item.action for item in again.entries if item.programme_id == 1658] == ["unchanged"]
+    assert [update["programme_id"] for update in repo.scope_updates].count(1658) == 1
+
+
+def test_requalify_retires_a_title_without_a_scoper() -> None:
+    """Retirement is deterministic: it never needs the classifier."""
+    rows = [
+        _row(
+            1684,
+            1,
+            "SYLLABUS FOR DMLT COURSE",
+            "syllabus for dmlt course",
+            in_scope=True,
+        )
+    ]
+    repo = FakeProgrammes([], rows)
+
+    result = requalify_programmes(repo, FakeEntities(), ProgrammeMapping.from_params(None), None)
+
+    assert result.retired == 1
+    [row] = repo.list_all()
+    assert row.in_scope is False
+    assert row.scope_reason == DOCUMENT_TITLE_REFUSED

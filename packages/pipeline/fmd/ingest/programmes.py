@@ -34,7 +34,7 @@ from difflib import SequenceMatcher
 from typing import Any
 
 from fmd.er.normalise import normalise_name
-from fmd.programmes.normalise import strip_row_numbering
+from fmd.programmes.normalise import document_title_token, strip_row_numbering
 from fmd.programmes.taxonomy import SCOPE_UNCERTAIN_REASON, ScopeDecision
 from fmd.recognition import (
     choose_recognition_claim,
@@ -199,6 +199,13 @@ DEFAULT_PROGRAMME_MAPPING: dict[str, Any] = {
 #: The claim itself stays in ``claims`` (append-only evidence is never lost);
 #: this entry makes the discard auditable.
 AGGREGATE_SEATS_REFUSED = "seats_total_aggregate_not_programme_intake"
+
+#: Reason recorded when a ``*.programme_name`` claim is a document heading
+#: (syllabus/curriculum/regulations/prospectus) rather than a programme. The
+#: claim is refused before grouping, so the booklet never becomes a programme
+#: row; the claim itself stays in ``claims``. The same reason is stored on a
+#: row the materialisation reconciliation retires.
+DOCUMENT_TITLE_REFUSED = "document_title_not_programme_name"
 
 #: Materialised attribute fields, in the order a reviewer reads them. The
 #: aggregate is listed because *evidence* for it may exist — it is reported,
@@ -822,6 +829,7 @@ def programme_drafts(
     for entity_id in sorted(grouped):
         entity_claims = grouped[entity_id]
         by_key: dict[str, Any] = {}
+        title_refused = 0
         for name_claim in sorted(
             (
                 claim
@@ -833,9 +841,28 @@ def programme_drafts(
         ):
             raw_name = _clean(_get(name_claim, "value"))
             assert raw_name is not None
+            heading = document_title_token(raw_name)
+            if heading is not None:
+                # A document heading is the container the claim was read from,
+                # not a programme. Refuse it with its reason; never create a row.
+                title_refused += 1
+                rejected.append(
+                    {
+                        "claim_id": _get(name_claim, "id"),
+                        "institution_id": entity_id,
+                        "value": raw_name,
+                        "reason": DOCUMENT_TITLE_REFUSED,
+                        "document_title_token": heading,
+                    }
+                )
+                continue
             match = normalise_programme_name(raw_name, mapping)
             by_key[match.key] = name_claim
         if not by_key:
+            if title_refused:
+                # The only names were document headings; each is already
+                # reported with its specific reason above.
+                continue
             reason = (
                 "no_programme_name_claim"
                 if not any(_get(c, "predicate") in mapping.name_predicates for c in entity_claims)

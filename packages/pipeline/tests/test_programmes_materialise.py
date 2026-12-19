@@ -19,6 +19,7 @@ from fmd.ingest.materialise import (
 from fmd.ingest.programmes import (
     AGGREGATE_SEATS_REFUSED,
     ATTRIBUTE_FIELDS,
+    DOCUMENT_TITLE_REFUSED,
     ProgrammeMapping,
     field_for_predicate_map,
     programme_drafts,
@@ -91,6 +92,7 @@ class FakeProgrammes:
         self.claims = claims
         self.rows: dict[tuple[int, str], ProgrammeRecord] = {}
         self.upsert_calls = 0
+        self.scope_updates: list[dict] = []
 
     def materialisation_claims(self, *, inventory_evidence_predicates=()) -> list[dict]:
         return [dict(item) for item in self.claims]
@@ -100,6 +102,16 @@ class FakeProgrammes:
 
     def list_for_institution(self, institution_id: int) -> list[ProgrammeRecord]:
         return [row for (iid, _key), row in sorted(self.rows.items()) if iid == institution_id]
+
+    def list_all(self) -> list[ProgrammeRecord]:
+        return [row for _key, row in sorted(self.rows.items())]
+
+    def update_scope(self, programme_id: int, **kwargs):
+        row = next(row for row in self.rows.values() if row.id == programme_id)
+        self.scope_updates.append({"programme_id": programme_id, **kwargs})
+        for key, value in kwargs.items():
+            setattr(row, key, value)
+        return row
 
     def upsert(self, programme) -> tuple[ProgrammeRecord, bool]:
         self.upsert_calls += 1
@@ -544,6 +556,89 @@ def test_stale_reconciliation_is_planned_only_in_a_dry_run() -> None:
     assert result.merged == 1
     assert result.reconciliations[0]["merge"] == "planned"
     assert len(repo.rows) == 1  # nothing folded in a dry run
+
+
+# ---------------------------------- document-title retirement (drained13ad)
+
+
+def _title_row(repo: FakeProgrammes, name: str, **overrides) -> ProgrammeRecord:
+    payload = {
+        "institution_id": 1,
+        "name": name,
+        "credential_level": "degree",
+        "normalised_name": name.casefold(),
+        "in_scope": True,
+        "needs_review": False,
+        **overrides,
+    }
+    record, _created = repo.upsert(ProgrammeCreate(**payload))
+    return record
+
+
+def test_document_title_row_is_retired_with_an_audit_entry() -> None:
+    """A stored syllabus row is parked, audited; a real programme is untouched."""
+    repo = _programmes([claim(1, 1, "seats.programme_name", "B.Sc. MLT")])
+    title = _title_row(
+        repo,
+        "SYLLABUS FOR DMLT COURSE",
+        field_sources={"curriculum.programme_name": "90"},
+    )
+
+    result = materialise_programmes(repo, _entities(), ProgrammeMapping.from_params(None))
+
+    stored = repo.get_by_key(1, title.normalised_name)
+    assert stored is not None
+    assert stored.in_scope is False
+    assert stored.scope_reason == DOCUMENT_TITLE_REFUSED
+    assert stored.scope_tier == "rule"
+    assert stored.needs_review is False
+    assert result.retired == 1
+    audit = next(entry for entry in result.reconciliations if entry["programme_id"] == title.id)
+    assert audit["reason"] == DOCUMENT_TITLE_REFUSED
+    assert audit["claim_id"] == "90"
+    assert audit["name"] == "SYLLABUS FOR DMLT COURSE"
+    assert audit["retire"] == "retired"
+    # A genuine programme is neither retired nor merged into the title row.
+    genuine = repo.get_by_key(1, "bsc mlt")
+    assert genuine is not None and genuine.in_scope is True
+    assert result.merged == 0
+
+
+def test_document_title_retirement_is_idempotent() -> None:
+    repo = _programmes([claim(1, 1, "seats.programme_name", "B.Sc. MLT")])
+    _title_row(repo, "B.Sc(MLT) Syllabus 2018-2019")
+
+    first = materialise_programmes(repo, _entities(), ProgrammeMapping.from_params(None))
+    second = materialise_programmes(repo, _entities(), ProgrammeMapping.from_params(None))
+
+    assert first.retired == 1
+    assert second.retired == 0
+    assert second.reconciliations == ()
+    assert len(repo.scope_updates) == 1  # the second pass wrote nothing
+
+
+def test_document_title_retirement_is_planned_only_in_a_dry_run() -> None:
+    repo = _programmes([])
+    title = _title_row(repo, "REGULATIONS 2019")
+
+    result = materialise_programmes(
+        repo, _entities(), ProgrammeMapping.from_params(None), dry_run=True
+    )
+
+    assert result.retired == 1
+    assert result.reconciliations[0]["retire"] == "planned"
+    assert repo.get_by_key(1, title.normalised_name).in_scope is True
+    assert repo.scope_updates == []
+
+
+def test_document_title_claim_never_creates_a_row() -> None:
+    repo = _programmes([claim(1, 1, "curriculum.programme_name", "SYLLABUS FOR DMLT COURSE")])
+
+    result = materialise_programmes(repo, _entities(), ProgrammeMapping.from_params(None))
+
+    assert repo.rows == {}
+    assert result.entries == ()
+    assert any(entry.get("reason") == DOCUMENT_TITLE_REFUSED for entry in result.rejected)
 
 
 # ------------------------------------------------- evidence completeness (W8)

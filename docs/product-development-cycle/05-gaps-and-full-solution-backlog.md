@@ -1152,3 +1152,26 @@ and its source claim quote in the verify payload (a prompt-version change with
 its own fixtures). A `per_semester` fee is still refused (the table has no
 semester period), and an institution-level row is stored but not yet read by
 the programme cost snapshot (`fmd/api.py` reads programme rows only).
+
+## 36. Existing document-title rows were never retired (2026-12-19)
+
+The creation refusal (D45.1, `v1/programme-identity-noise`) stops a
+syllabus/curriculum heading from becoming a *new* programme row, but a row
+materialised before it stays `in_scope=true, needs_review=false` and is scored
+every cycle. Deep analysis of drained13ad: programme 1658 `B.Sc(MLT) Syllabus
+2018-2019` (claim 1999) and 1684 `SYLLABUS FOR DMLT COURSE` (claim 2008).
+
+| ID | Cause | Fix | Where |
+|---|---|---|---|
+| D49.1 | Materialisation reconciliation never revisited existing rows by identity; the creation guard only ran on drafts, so a title row already in the table kept its in-scope state forever | `_retire_document_title_rows` scans stored rows with the same `document_title_token` rule and parks a title row with `in_scope=false`, `scope_reason=document_title_not_programme_name`, `scope_tier=rule`, `needs_review=false`, plus an audit entry carrying reason, claim id and name. The row and its claims stay; it is excluded from the stale-key fold so it is never merged into a real programme. Already-retired rows and manual decisions are skipped (a second pass retires nothing) | `fmd/ingest/materialise.py:_retire_document_title_rows`, `materialise_programmes` |
+| D49.2 | `fmd programmes requalify` re-scopes every row, so it could re-admit a retired title (the semantic decision for the name is cached as in-scope) | Title-named rows are never scoping candidates: requalify retires them with the same reason/tier and reports `retired`, or leaves an already-retired row unchanged; a manual decision is not overridden | `fmd/programmes/service.py:requalify_programmes` |
+
+Scoring and ranking need no new gate: `is_scoreable` already refuses
+`in_scope=false`, the score queue filters it, and the API read paths
+(`_latest_score`, `_rankable`, compare) all go through that gate.
+
+Residual risk: the rule is token-based, so a genuine programme named with a
+document word ("... Curriculum ...") would be retired too; a manual decision
+(`fmd programmes decide`) is the escape hatch and is never overridden.
+Retirement scans through `ProgrammesRepo.list_all`; a duck-typed repo without
+it skips the pass (the real repository has it).

@@ -30,6 +30,7 @@ from fmd.programmes.classifier import (
     classify,
     decision_cache_key,
 )
+from fmd.programmes.normalise import document_title_token, name_claim_id
 from fmd.programmes.taxonomy import (
     SCOPE_UNCERTAIN_REASON,
     ScopeDecision,
@@ -421,7 +422,7 @@ class RequalifyEntry:
     programme_id: int
     institution_id: int
     name: str
-    action: str  # rescope | merge | unchanged
+    action: str  # rescope | merge | retire | unchanged
     in_scope: bool | None = None
     scope_tier: str | None = None
     scope_reason: str | None = None
@@ -429,6 +430,8 @@ class RequalifyEntry:
     flags: tuple[str, ...] = ()
     merged_into: int | None = None
     merged_rows: dict[str, int] = field(default_factory=dict)
+    #: The claim that proved the name (document-title retirement audit).
+    claim_id: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -443,6 +446,7 @@ class RequalifyEntry:
             "flags": list(self.flags),
             "merged_into": self.merged_into,
             "merged_rows": dict(self.merged_rows),
+            "claim_id": self.claim_id,
         }
 
 
@@ -458,6 +462,8 @@ class RequalifyResult:
     dry_run: bool
     entries: tuple[RequalifyEntry, ...] = ()
     notes: tuple[str, ...] = ()
+    #: Document-title rows parked (or, in a dry run, planned) this pass.
+    retired: int = 0
     would_admit: int = 0
     would_reject: int = 0
     would_defer: int = 0
@@ -477,6 +483,7 @@ class RequalifyResult:
             "dry_run": self.dry_run,
             "entries": [entry.as_dict() for entry in self.entries],
             "notes": list(self.notes),
+            "retired": self.retired,
             "would_admit": self.would_admit,
             "would_reject": self.would_reject,
             "would_defer": self.would_defer,
@@ -506,6 +513,17 @@ def requalify_programmes(
         return RequalifyResult(
             rows=0, rescoped=0, merged=0, unchanged=0, uncertain=0, dry_run=dry_run
         )
+    from fmd.ingest.programmes import DOCUMENT_TITLE_REFUSED
+
+    #: A row whose stored name is a document heading is not a programme: it is
+    #: retired below and never scoped (the classifier must not be asked about
+    #: a syllabus). A human decision is never overridden.
+    title_ids = {
+        int(row.id)
+        for row in rows
+        if document_title_token(str(getattr(row, "name", "") or "")) is not None
+        and getattr(row, "scope_tier", None) != "manual"
+    }
 
     institution_names: dict[int, str | None] = {}
     countries: dict[int, str | None] = {}
@@ -589,6 +607,11 @@ def requalify_programmes(
     row_by_id: dict[int, Any] = {int(row.id): row for row in rows}
     for row_id in ordered_survivors:
         row = row_by_id[row_id]
+        if row_id in title_ids:
+            # A document-title row is retired in the reconcile loop below;
+            # it is never a scoping candidate (no classifier call for a
+            # syllabus).
+            continue
         if scoper is None:
             continue
         inputs.append(
@@ -606,7 +629,7 @@ def requalify_programmes(
     decisions = scoper.scope_all(inputs) if scoper and inputs else []
 
     entries: list[RequalifyEntry] = list(merge_entries)
-    rescoped = uncertain = unchanged = 0
+    rescoped = uncertain = unchanged = retired = 0
     # One institution can hold several programmes; key by (institution, name).
     decision_by_input: dict[tuple[int, str], ScopeDecision] = {
         (inp.institution_id, inp.raw_name): decision for inp, decision in decisions
@@ -614,6 +637,47 @@ def requalify_programmes(
     now = datetime.now(UTC)
     for row_id in ordered_survivors:
         row = row_by_id[row_id]
+        if row_id in title_ids:
+            already = (
+                getattr(row, "in_scope", True) is False
+                and getattr(row, "scope_reason", None) == DOCUMENT_TITLE_REFUSED
+                and not getattr(row, "needs_review", False)
+            )
+            claim_id = name_claim_id(
+                getattr(row, "field_sources", None) or {}, mapping.name_predicates
+            )
+            if not already:
+                if not dry_run and hasattr(programmes, "update_scope"):
+                    programmes.update_scope(
+                        row_id,
+                        in_scope=False,
+                        scope_reason=DOCUMENT_TITLE_REFUSED,
+                        scope_tier="rule",
+                        scope_evidence=[f"claim {claim_id}: {row.name}" if claim_id else row.name],
+                        scope_model=None,
+                        scope_prompt_version=None,
+                        scope_cached=False,
+                        needs_review=False,
+                        review_reasons=[],
+                        scope_decided_at=now,
+                    )
+                retired += 1
+            else:
+                unchanged += 1
+            entries.append(
+                RequalifyEntry(
+                    programme_id=row_id,
+                    institution_id=int(row.institution_id),
+                    name=row.name,
+                    action="unchanged" if already else "retire",
+                    in_scope=False,
+                    scope_tier="rule",
+                    scope_reason=DOCUMENT_TITLE_REFUSED,
+                    needs_review=False,
+                    claim_id=claim_id,
+                )
+            )
+            continue
         inp_key = (int(row.institution_id), row.name)
         decision = decision_by_input.get(inp_key)
         # Rekey when the recomputed grouping key (or its alias-canonical label)
@@ -718,6 +782,7 @@ def requalify_programmes(
         dry_run=dry_run,
         entries=tuple(entries),
         notes=tuple(notes),
+        retired=retired,
         **tally,
     )
 

@@ -31,7 +31,11 @@ from fmd.db import (
 )
 from fmd.db.repositories import ClaimVerification
 from fmd.ingest.materialise import materialise_from_database
-from fmd.ingest.programmes import DUPLICATE_PROGRAMME_MERGED, ProgrammeMapping
+from fmd.ingest.programmes import (
+    DOCUMENT_TITLE_REFUSED,
+    DUPLICATE_PROGRAMME_MERGED,
+    ProgrammeMapping,
+)
 from fmd.orchestrate.ingest import ProgrammeStage
 from fmd.orchestrate.ledger import RunSummary, utcnow
 
@@ -946,6 +950,98 @@ def test_materialise_reconciles_a_stale_programme_row(pg_database) -> None:
     assert again.merged == 0
     assert again.reconciliations == ()
     assert len(repo.list_for_institution(institution.id)) == 1
+
+
+def test_document_title_rows_are_retired_and_never_ranked(pg_database) -> None:
+    """The drained13ad shape: syllabus-title rows in scope are retired.
+
+    Both rows were materialised from document headings, in scope and
+    review-clear, so they were scored every cycle. Retirement parks them
+    (``in_scope=false``, reason ``document_title_not_programme_name``), audits
+    reason/claim/name, leaves the claims and the real programme alone, and a
+    second pass is a no-op.
+    """
+    from fmd.db.repositories import ProgrammeFilter
+    from fmd.score.aggregate import is_scoreable
+
+    entities = EntitiesRepo(pg_database)
+    suffix = _suffix()
+    institution = entities.create(
+        EntityCreate(kind="institution", canonical_name=f"Titles {suffix}", country="IN")
+    )
+    extraction_id, text_len = _evidence(pg_database, f"titles-{suffix}")
+    titles = ["SYLLABUS FOR DMLT COURSE", "B.Sc(MLT) Syllabus 2018-2019"]
+    title_claims = [
+        _claim(
+            pg_database,
+            institution.id,
+            extraction_id,
+            text_len,
+            "curriculum.programme_name",
+            name,
+            quote=name,
+            char_end=min(len(name), text_len),
+        )
+        for name in titles
+    ]
+    _claim(
+        pg_database,
+        institution.id,
+        extraction_id,
+        text_len,
+        "curriculum.programme_name",
+        "B.Sc. MLT",
+    )
+    repo = ProgrammesRepo(pg_database)
+    title_rows = [
+        repo.upsert(
+            ProgrammeCreate(
+                institution_id=institution.id,
+                name=name,
+                credential_level="degree",
+                normalised_name=f"title {index} {suffix}",
+                in_scope=True,
+                needs_review=False,
+                scope_tier="semantic",
+                scope_reason="semantic_yes",
+                field_sources={"curriculum.programme_name": str(claim.id)},
+            )
+        )[0]
+        for index, (name, claim) in enumerate(zip(titles, title_claims, strict=True))
+    ]
+
+    first = materialise_from_database(pg_database, registry=None)
+
+    assert first.retired == len(title_rows) == 2
+    for row, claim, name in zip(title_rows, title_claims, titles, strict=True):
+        stored = repo.get(row.id)
+        assert stored.in_scope is False
+        assert stored.scope_reason == DOCUMENT_TITLE_REFUSED
+        assert stored.scope_tier == "rule"
+        assert stored.needs_review is False
+        audit = next(entry for entry in first.reconciliations if entry["programme_id"] == row.id)
+        assert audit["reason"] == DOCUMENT_TITLE_REFUSED
+        assert audit["claim_id"] == str(claim.id)
+        assert audit["name"] == name
+        assert audit["retire"] == "retired"
+        # Append-only evidence: the claim that produced the row is still there.
+        assert ClaimsRepo(pg_database).get(claim.id) is not None
+        assert is_scoreable(stored) is False
+    # The genuine MLT row is untouched, and only it enters the score queue.
+    genuine = repo.get_by_key(institution.id, "bsc mlt")
+    assert genuine is not None and genuine.in_scope is True
+    queued = {
+        row.id for row in repo.list(ProgrammeFilter(in_scope=True, needs_review=False, limit=10**6))
+    }
+    assert genuine.id in queued
+    assert not ({row.id for row in title_rows} & queued)
+
+    second = materialise_from_database(pg_database, registry=None)
+    assert second.retired == 0
+    assert not [
+        entry for entry in second.reconciliations if entry.get("reason") == DOCUMENT_TITLE_REFUSED
+    ]
+    assert all(repo.get(row.id).scope_reason == DOCUMENT_TITLE_REFUSED for row in title_rows)
 
 
 def test_changed_claim_updates_field_sources_on_rerun(pg_database) -> None:

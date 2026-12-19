@@ -9,6 +9,7 @@ import fmd.api as api_module
 from fmd.api import app
 from fmd.db import DatabaseError
 from fmd.db.repositories import EntitiesRepo, EntityCreate, ProgrammeCreate, ProgrammesRepo
+from fmd.ingest.programmes import DOCUMENT_TITLE_REFUSED
 
 client = TestClient(app)
 ENVELOPE_KEYS = {"scorer_version", "weights_version", "claims_hash", "generated_at"}
@@ -567,6 +568,16 @@ def test_gated_programme_detail_never_serves_the_entity_score(pg_database) -> No
             scope_tier="rule",
         )
     )
+    retired = repo.create(
+        ProgrammeCreate(
+            institution_id=institution.id,
+            name=f"SYLLABUS FOR DMLT COURSE {suffix}",
+            credential_level="degree",
+            in_scope=False,
+            scope_reason=DOCUMENT_TITLE_REFUSED,
+            scope_tier="rule",
+        )
+    )
     stored = ScoresRepo(pg_database).create(
         ScoreCreate(
             entity_id=institution.id,
@@ -588,7 +599,7 @@ def test_gated_programme_detail_never_serves_the_entity_score(pg_database) -> No
         assert clean_detail.json()["score"] is not None
         assert clean_detail.json()["score"]["id"] == stored.id
 
-        for gated in (needs_review, out_of_scope):
+        for gated in (needs_review, out_of_scope, retired):
             detail = client.get(f"/api/programmes/{gated.id}")
             assert detail.status_code == 200
             assert detail.json()["score"] is None
@@ -606,6 +617,7 @@ def test_gated_programme_detail_never_serves_the_entity_score(pg_database) -> No
         assert clean.id in ranked_ids
         assert needs_review.id not in ranked_ids
         assert out_of_scope.id not in ranked_ids
+        assert retired.id not in ranked_ids
     finally:
         app.dependency_overrides.clear()
 

@@ -170,6 +170,17 @@ def test_undecided_india_name_is_not_guessed() -> None:
     assert not verdict.decided
 
 
+def test_document_title_tokens_are_not_programme_names() -> None:
+    from fmd.programmes.normalise import document_title_token
+
+    assert document_title_token("SYLLABUS FOR DMLT COURSE") == "syllabus"
+    assert document_title_token("B.Sc(MLT) Syllabus 2018-2019") == "syllabus"
+    assert document_title_token("Medical Biotechnology curriculum") == "curriculum"
+    assert document_title_token("REGULATIONS 2019") == "regulations"
+    assert document_title_token("B.Sc. MLT course") is None
+    assert document_title_token("B.Sc. Medical Laboratory Technology") is None
+
+
 # ----------------------------------------------------------- normalisation
 
 
