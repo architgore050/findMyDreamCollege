@@ -1406,7 +1406,7 @@ def _prepare_drain_cli(
     monkeypatch.setattr("fmd.orchestrate.pipeline.query_gpu_telemetry", lambda: None)
     monkeypatch.setattr("fmd.orchestrate.pipeline.query_process_usage", lambda pid=None: None)
     monkeypatch.setattr("fmd.orchestrate.pipeline._store_quality_stats", lambda *a, **k: None)
-    monkeypatch.setattr("fmd.cli._pending_work", lambda *a, **k: next(pending))
+    monkeypatch.setattr("fmd.cli._drain_probe", lambda *a, **k: next(pending))
     ids = iter(run_ids)
     monkeypatch.setattr("fmd.orchestrate.pipeline._new_run_id", lambda: next(ids))
 
@@ -1419,7 +1419,7 @@ def test_cli_drain_empty_mid_cycle_continues_and_aggregate_passes(
     The first cycle records no score work but the queue is not drained, so the
     loop continues; the second cycle does the work and the aggregate passes.
     """
-    from fmd.orchestrate.pipeline import PendingWork
+    from fmd.orchestrate.pipeline import DrainProbe, PendingWork
 
     runner = SequencedRunner(
         [
@@ -1439,7 +1439,13 @@ def test_cli_drain_empty_mid_cycle_continues_and_aggregate_passes(
         monkeypatch,
         config_dir,
         runner,
-        iter([PendingWork(frontier=True), PendingWork()]),
+        iter(
+            [
+                DrainProbe(PendingWork(frontier=True), 0),
+                DrainProbe(PendingWork(frontier=True), 0),
+                DrainProbe(PendingWork(), 0),
+            ]
+        ),
         ["cycle-1", "cycle-2"],
     )
     code = main(
@@ -1463,7 +1469,7 @@ def test_cli_drain_all_offered_cycles_without_work_fail_on_the_aggregate(
     config_dir: Path, capsys, monkeypatch, tmp_path: Path
 ):
     """Cycles that were offered programmes and evaluated none still fail."""
-    from fmd.orchestrate.pipeline import PendingWork
+    from fmd.orchestrate.pipeline import DrainProbe, PendingWork
 
     runner = SequencedRunner(
         [
@@ -1483,7 +1489,13 @@ def test_cli_drain_all_offered_cycles_without_work_fail_on_the_aggregate(
         monkeypatch,
         config_dir,
         runner,
-        iter([PendingWork(frontier=True), PendingWork(frontier=True)]),
+        iter(
+            [
+                DrainProbe(PendingWork(frontier=True), 0),
+                DrainProbe(PendingWork(frontier=True), 0),
+                DrainProbe(PendingWork(frontier=True), 0),
+            ]
+        ),
         ["cycle-1", "cycle-2"],
     )
     code = main(
@@ -1567,7 +1579,7 @@ def test_should_continue_cycle_respects_max_cycles_and_failure():
 def test_cli_until_drained_repeats_while_pending(config_dir: Path, capsys, monkeypatch):
     """`--until-drained` runs the chain again while any queue has work, then
     stops; the default single-shot is unchanged (covered elsewhere)."""
-    from fmd.orchestrate.pipeline import PendingWork
+    from fmd.orchestrate.pipeline import DrainProbe, PendingWork
 
     monkeypatch.setattr("fmd.orchestrate.pipeline_config.resolve_config_dir", lambda _: config_dir)
     # The drain loop is faked below; the shared dev DB's schema is not an input.
@@ -1581,8 +1593,14 @@ def test_cli_until_drained_repeats_while_pending(config_dir: Path, capsys, monke
         )
 
     monkeypatch.setattr("fmd.orchestrate.pipeline.run_pipeline", fake_run)
-    pending = iter([PendingWork(frontier=True), PendingWork()])
-    monkeypatch.setattr("fmd.cli._pending_work", lambda *a, **k: next(pending))
+    pending = iter(
+        [
+            DrainProbe(PendingWork(frontier=True), 0),
+            DrainProbe(PendingWork(frontier=True), 0),
+            DrainProbe(PendingWork(), 0),
+        ]
+    )
+    monkeypatch.setattr("fmd.cli._drain_probe", lambda *a, **k: next(pending))
     code = main(
         [
             "--config-dir",
@@ -1606,7 +1624,7 @@ def test_cli_max_cycles_with_pending_work_is_reported(config_dir: Path, capsys, 
     The cap is an operator bound, not a stage failure: rc stays the last
     cycle's (0 here), but the stop is never silent.
     """
-    from fmd.orchestrate.pipeline import PendingWork
+    from fmd.orchestrate.pipeline import DrainProbe, PendingWork
 
     monkeypatch.setattr("fmd.orchestrate.pipeline_config.resolve_config_dir", lambda _: config_dir)
     # The drain loop is faked below; the shared dev DB's schema is not an input.
@@ -1625,7 +1643,9 @@ def test_cli_max_cycles_with_pending_work_is_reported(config_dir: Path, capsys, 
         )
 
     monkeypatch.setattr("fmd.orchestrate.pipeline.run_pipeline", fake_run)
-    monkeypatch.setattr("fmd.cli._pending_work", lambda *a, **k: PendingWork(gapfill_requests=True))
+    monkeypatch.setattr(
+        "fmd.cli._drain_probe", lambda *a, **k: DrainProbe(PendingWork(gapfill_requests=True), 0)
+    )
     code = main(
         [
             "--config-dir",
@@ -1661,7 +1681,7 @@ def test_cli_max_cycles_with_pending_work_is_reported(config_dir: Path, capsys, 
 
 def test_cli_max_cycles_without_pending_work_stays_silent(config_dir: Path, capsys, monkeypatch):
     """No pending work: the cap is a clean stop, no warning and no drain metadata."""
-    from fmd.orchestrate.pipeline import PendingWork
+    from fmd.orchestrate.pipeline import DrainProbe, PendingWork
 
     monkeypatch.setattr("fmd.orchestrate.pipeline_config.resolve_config_dir", lambda _: config_dir)
     # The drain loop is faked below; the shared dev DB's schema is not an input.
@@ -1680,7 +1700,7 @@ def test_cli_max_cycles_without_pending_work_stays_silent(config_dir: Path, caps
         )
 
     monkeypatch.setattr("fmd.orchestrate.pipeline.run_pipeline", fake_run)
-    monkeypatch.setattr("fmd.cli._pending_work", lambda *a, **k: PendingWork())
+    monkeypatch.setattr("fmd.cli._drain_probe", lambda *a, **k: DrainProbe(PendingWork(), 0))
     code = main(
         [
             "--config-dir",
@@ -1700,6 +1720,127 @@ def test_cli_max_cycles_without_pending_work_stays_silent(config_dir: Path, caps
     assert "stopped at max cycles" not in err
     manifest = json.loads((runs[0] / MANIFEST_FILENAME).read_text(encoding="utf-8"))
     assert "drain" not in manifest
+
+
+def test_drain_crawl_budget_is_the_due_backlog():
+    from fmd.orchestrate.pipeline import drain_crawl_budget
+
+    assert drain_crawl_budget(25049) == 25049
+    # An empty frontier still gets one attempt: planning may discover work.
+    assert drain_crawl_budget(0) == 1
+
+
+def test_cli_drain_derives_the_crawl_budget_from_the_frontier(config_dir: Path, monkeypatch):
+    """--until-drained sizes crawl from the due backlog, not the global --limit.
+
+    The drained13ad shape: --limit 50 against a 25k frontier consumed 50 refs a
+    cycle while discovery enqueued thousands. The derived budget is the queue,
+    and the stage timeout scales with it.
+    """
+    from fmd.orchestrate.pipeline import DrainProbe, PendingWork
+
+    runner = FakeRunner(
+        {
+            "crawl": [("stdout", _summary("crawl", {"attempted": 7, "planned": 7}))],
+            "score": [
+                ("stdout", _summary("score", {"selected": 3, "programmes": 3, "written": 3}))
+            ],
+        }
+    )
+    _prepare_drain_cli(
+        monkeypatch,
+        config_dir,
+        runner,
+        iter([DrainProbe(PendingWork(frontier=True), 7), DrainProbe(PendingWork(), 0)]),
+        ["cycle-1"],
+    )
+    code = main(
+        [
+            "--config-dir",
+            str(config_dir),
+            "pipeline",
+            "run",
+            "--chain",
+            "crawl,score",
+            "--until-drained",
+            "--limit",
+            "5",
+            "--no-live",
+        ]
+    )
+    assert code == 0
+    # Crawl consumes the frontier; the other stages keep the operator's --limit.
+    assert runner.calls[0]["argv"][-2:] == ["--limit", "7"]
+    assert runner.calls[1]["argv"][-2:] == ["--limit", "5"]
+    # timeout = base + per-item * budget: the derived run is not killed on the
+    # timeout sized for the starved one.
+    assert runner.calls[0]["timeout_s"] > 2400
+
+
+def test_cli_drain_explicit_stage_limit_overrides_the_derived_budget(config_dir: Path, monkeypatch):
+    """--stage-limit crawl=N is the operator override; --limit is not."""
+    from fmd.orchestrate.pipeline import DrainProbe, PendingWork
+
+    runner = FakeRunner({"crawl": [("stdout", _summary("crawl", {"attempted": 3, "planned": 3}))]})
+    _prepare_drain_cli(
+        monkeypatch,
+        config_dir,
+        runner,
+        iter([DrainProbe(PendingWork(frontier=True), 7), DrainProbe(PendingWork(), 0)]),
+        ["cycle-1"],
+    )
+    code = main(
+        [
+            "--config-dir",
+            str(config_dir),
+            "pipeline",
+            "run",
+            "--chain",
+            "crawl",
+            "--until-drained",
+            "--limit",
+            "5",
+            "--stage-limit",
+            "crawl=3",
+            "--no-live",
+        ]
+    )
+    assert code == 0
+    assert runner.calls[0]["argv"][-2:] == ["--limit", "3"]
+
+
+def test_cli_drain_gate_accepts_the_budget_the_crawl_was_given(config_dir: Path, monkeypatch):
+    """A derived budget above the registry's small-run bound is still bounded.
+
+    The registry bound (140) catches an unbounded crawl in a bounded run; a
+    drain that planned 200 attempts is bounded by the queue-derived budget, so
+    the aggregate real-work gate must judge it against that budget.
+    """
+    from fmd.orchestrate.pipeline import DrainProbe, PendingWork
+
+    runner = FakeRunner(
+        {"crawl": [("stdout", _summary("crawl", {"attempted": 200, "planned": 200}))]}
+    )
+    _prepare_drain_cli(
+        monkeypatch,
+        config_dir,
+        runner,
+        iter([DrainProbe(PendingWork(frontier=True), 200), DrainProbe(PendingWork(), 0)]),
+        ["cycle-1"],
+    )
+    code = main(
+        [
+            "--config-dir",
+            str(config_dir),
+            "pipeline",
+            "run",
+            "--chain",
+            "crawl",
+            "--until-drained",
+            "--no-live",
+        ]
+    )
+    assert code == 0
 
 
 # --------------------------------------------------------------------- live view

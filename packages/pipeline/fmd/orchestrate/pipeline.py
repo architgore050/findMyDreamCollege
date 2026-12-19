@@ -369,6 +369,8 @@ def real_work_gate_failures(
     config: PipelineConfig,
     stages: Sequence[str],
     cycle_stage_results: Sequence[Sequence[dict[str, Any]]],
+    *,
+    limits: Mapping[str, int] | None = None,
 ) -> list[GateResult]:
     """Registry real-work gates that the whole invocation did not meet.
 
@@ -378,11 +380,21 @@ def real_work_gate_failures(
     still fails when the total misses a configured minimum. Uses the same
     per-stage check as ``fmd pipeline gates --real-work`` so a ``pipeline
     run`` and a standalone gate check can never disagree.
+
+    ``limits`` overrides the registry's per-run upper bound for the named
+    stages. A drain derives the crawl attempt budget from the frontier, so the
+    registry's small-run bound is not the bound that run was given; the caller
+    passes the budget actually planned. Without an override the registry value
+    is the bound, exactly as before.
     """
     from fmd.orchestrate.pipeline_gates import aggregate_stage_records, check_real_work_records
 
     records = aggregate_stage_records(cycle_stage_results)
-    return [result for result in check_real_work_records(config, stages, records) if not result.ok]
+    return [
+        result
+        for result in check_real_work_records(config, stages, records, limits=limits)
+        if not result.ok
+    ]
 
 
 def format_real_work_failures(failures: Sequence[GateResult]) -> str:
@@ -602,6 +614,56 @@ def probe_pending_work(database: Any, *, tool_version: str | None = None) -> Pen
         enumeration=CrawlEnumerationRepo(database).has_incomplete(),
         gapfill_requests=GapfillRequestsRepo(database).has_pending(),
     )
+
+
+@dataclass(frozen=True)
+class DrainProbe:
+    """One read of the queues a drain watches, with the crawl backlog size.
+
+    ``pending`` is the boolean queue state the stop decision watches.
+    ``crawl_due`` is how many frontier rows a cycle could claim right now -
+    the same due query the crawl drain selects from - and is the crawl attempt
+    budget's basis (:func:`drain_crawl_budget`). The count stays off
+    :class:`PendingWork` on purpose: a queue is pending or not, while the
+    budget needs its own honest number.
+    """
+
+    pending: PendingWork
+    crawl_due: int
+
+
+def probe_drain(database: Any, *, tool_version: str | None = None) -> DrainProbe:
+    """Read every drain queue once, including the numeric crawl backlog."""
+    from fmd.db.repositories import CrawlFrontierRepo
+
+    at = datetime.now(UTC)
+    return DrainProbe(
+        pending=probe_pending_work(database, tool_version=tool_version),
+        crawl_due=sum(CrawlFrontierRepo(database).count_due_by_source(at).values()),
+    )
+
+
+def drain_crawl_budget(crawl_due: int) -> int:
+    """The crawl attempt budget for one ``--until-drained`` cycle.
+
+    The budget is the whole due frontier backlog, so a cycle consumes the
+    queue instead of growing it: a fixed small budget leaves due rows behind
+    while discovery keeps enqueuing every ref an adapter offers, and the
+    frontier then grows faster than it drains (drained13ad: 2354-2605 refs
+    enqueued per cycle against 50 attempted, +4016 rows in 2.5 h). Consuming
+    everything due makes the queue work-conserving; the next cycle's budget
+    covers whatever discovery added meanwhile. Politeness (robots, per-domain
+    rate limits) still bounds how fast each domain is fetched - this is the
+    number of rows attempted, not the per-domain rate. An explicit
+    ``--stage-limit crawl=N`` remains the operator override.
+
+    A floor of one keeps the stage able to attempt what planning discovers in
+    an otherwise empty cycle; render_argv also requires a positive limit.
+    Rows parked in retry/backoff are not counted (they are not claimable now);
+    the cycle revives the ones whose recheck stamp elapsed, so they enter the
+    next cycle's budget.
+    """
+    return max(1, int(crawl_due))
 
 
 def should_continue_cycle(
@@ -1034,15 +1096,18 @@ def _store_quality_stats(plan: RunPlan, events: EventLog) -> None:
 
 __all__ = [
     "MANIFEST_FILENAME",
+    "DrainProbe",
     "PendingWork",
     "PlannedStage",
     "RunPlan",
     "RunResult",
     "build_plan",
     "classify_failure",
+    "drain_crawl_budget",
     "format_plan",
     "format_real_work_failures",
     "parse_stage_limits",
+    "probe_drain",
     "probe_pending_work",
     "real_work_gate_failures",
     "record_drain_stop",

@@ -360,17 +360,34 @@ state and recheck stamp. Failed and 404-expired rows are revived before
 planning once their recheck stamp passes, capped by `revive_max_per_run` so
 retries cannot starve new work.
 
+Because discovery is unbounded, a fixed small `--limit` can never drain a
+frontier that discovery keeps filling (drained13ad: 2354-2605 refs enqueued per
+cycle against 50 attempted, +4016 queued rows in 2.5 h). In `--until-drained`
+mode the crawl attempt budget is therefore derived from the queue each cycle:
+`drain_crawl_budget` is the due frontier backlog (`probe_drain`, the same due
+query the crawl drain selects from), so a cycle consumes the queue instead of
+growing it. `--limit` keeps bounding every other stage and an explicit
+`--stage-limit crawl=N` is still the operator override. The budget bounds
+attempts only; robots and the per-domain rate limits still bound how fast each
+domain is fetched. The summary's `metadata.drain` records `budget`,
+`queued_at_start`, `due_at_start`, `attempted`, `done_at_start`, `done_after`
+and the per-source attempted/deferred maps, so the derivation is auditable per
+cycle; the aggregate real-work gate judges `attempted` against the budget the
+run was actually planned with.
+
 Because enqueue is unbounded, source fairness moved to claim time:
 `list_due` ranks each source's rows by priority/due time/URL and then rotates
 one source per turn (`config/sources.yaml:crawl.claim_min_share` rows per
 turn). Every source with due work gets a turn before any source gets a second
 turn, and a source that runs out releases its turns to the others - the
 max-min fair allocation, computed online over the frontier instead of over the
-plan. The drain summary records `attempted`, `metadata.drain.attempted_by_source`
-and `metadata.drain.deferred_by_source` (the due backlog the next cycle will
-attempt), so enqueued vs attempted vs deferred is readable per source and per
-cycle. The crawl real-work gate now bounds `attempted` (discovery is unbounded
-by design).
+plan. The drain summary records `budget`, `queued_at_start`, `due_at_start`,
+`attempted`, `done_at_start`, `done_after`,
+`metadata.drain.attempted_by_source` and `metadata.drain.deferred_by_source`
+(the due backlog the next cycle will attempt), so budget vs enqueued vs
+attempted vs deferred is readable per source and per cycle. The crawl
+real-work gate bounds `attempted` (discovery is unbounded by design), judged
+against the budget the run was planned with.
 When terminal refs are at least `saturation_threshold` of the refs seen, the
 summary records `metadata.saturated: true` with the ratio and a warning is
 logged: a mostly-replayed run is visible and cannot be mistaken for a scale
