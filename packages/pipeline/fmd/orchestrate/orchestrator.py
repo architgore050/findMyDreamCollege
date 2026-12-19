@@ -27,6 +27,7 @@ from fmd.db.repositories import (
     DocumentsRepo,
     EntitiesRepo,
     ExtractionsRepo,
+    GapfillCooldownsRepo,
     GapfillRequestsRepo,
     InstitutionDomainsRepo,
     ProgrammesRepo,
@@ -1275,8 +1276,11 @@ class Orchestrator:
             # Bounded pools from models.yaml:extract (absent => serial, 1/1).
             concurrency=max(1, int(getattr(extract_pool, "concurrency", 1) or 1)),
             window_concurrency=max(1, int(getattr(extract_pool, "window_concurrency", 1) or 1)),
-            # Pending gap-fill requests run first with a targeted focus.
+            # Pending gap-fill requests run first with a targeted focus; a
+            # no-output attempt is parked in the cooldown ledger so the next
+            # gap-fill cycle does not re-plan the same gap just to retry it.
             gapfill_requests=self._optional(GapfillRequestsRepo),
+            gapfill_cooldowns=self._optional(GapfillCooldownsRepo),
             admission=admission,
             # The rules a refusal is settled against: same version the
             # planning pass reads, so a settlement is only re-opened by an

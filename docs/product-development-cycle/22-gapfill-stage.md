@@ -82,6 +82,16 @@ collected again. A stall that appended a frontier URL (or queued a request) did
 real work and is never parked: its lead must stay chaseable. The summary counts
 parked stalls as `stalled_cooled`.
 
+The same ledger parks a re-extraction attempt that produced no value
+(`reason=reextract_no_output`): the request stays `consumed` with one bounded
+attempt left, and the only requeue path is gap-fill planning the same gap
+again - a whole agent loop per cycle for no output (drained13ad planned the
+same 7 gaps twice with 0 searches each). The extractor records the attempt, so
+the pair waits out the backoff and the retry, when it comes, is gap-fill work
+again rather than a tight loop. The extract summary counts it as
+`gapfill_retry_cooled`; at the attempt bound the consume settles the request
+`failed`/`field_exhausted` instead (terminal).
+
 Gap collection also excludes pairs that already have a `gapfill_requests` row
 that is `pending` (the work is queued; re-planning can only return the same row
 while spending a whole agent loop) or terminal (`failed`, or `consumed` at the
@@ -156,7 +166,9 @@ message, unless `policy.on_unavailable: skip` (then each gap records the skip).
    the extraction id, or `failed` with the reason. A consume that produced no
    value for the requested field at the attempt bound is settled `failed` with
    `field_exhausted` immediately, so the row is terminal before gap-fill can
-   re-plan it; below the bound it stays `consumed` for the remaining attempt.
+   re-plan it; below the bound it stays `consumed` for the remaining attempt,
+   and the pair is parked in the cooldown ledger so gap-fill does not re-plan
+   it every cycle just to requeue that attempt.
 
 There is no value field in `GapResult`/`ReextractionRequest` by construction.
 
@@ -227,7 +239,9 @@ steps, not run failures: the planner sees the status and decides.
   resolved-field exclusion, stable ids, registry validation, programme anchor.
 - `tests/test_extract_focus.py`: focus is metadata after the delimited text, a
   focused rerun bypasses the resume skip, a fabricated quote is still rejected,
-  and the extractor consumes/fails requests.
+  the extractor consumes/fails requests, and a no-output consume parks the retry
+  in the cooldown ledger (a value-producing or exhausted one does not) while a
+  request whose target is parked at the acquire bound is settled, not pending.
 - `tests/test_orchestrate_batched.py`: the batched extractor is wired to the
   gap-fill queue, consumes a pending request in a cycle, and drains requests
   when the document queue is empty.
@@ -236,5 +250,6 @@ steps, not run failures: the planner sees the status and decides.
   settling as failed/`field_exhausted`), the stage counting it as
   `reextract_failed`, pending/failed pairs excluded from collection while a
   normal gap stays, the bounded stall cooldown (due → collected, backoff →
-  parked, bound → terminal), and the drain probe ignoring a pending request
-  whose snapshot is backing off (Postgres).
+  parked, bound → terminal), a no-output retry waiting out its cooldown and then
+  settling terminal, the census reporting every status+reason, and the drain
+  probe ignoring a pending request whose snapshot is backing off (Postgres).

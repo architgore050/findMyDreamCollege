@@ -161,6 +161,7 @@ class Extractor:
         window_concurrency: int = 1,
         gapfill_requests: Any | None = None,
         gapfill_max_attempts: int | None = None,
+        gapfill_cooldowns: Any | None = None,
         admission: AdmissionPolicy | None = None,
         planner_version: str | None = None,
     ) -> None:
@@ -206,11 +207,26 @@ class Extractor:
         #: produced no value is settled failed at consume time instead of
         #: staying consumed forever. ``None`` reads the registry, like
         #: ``RetryPolicy.load()`` above.
+        gapfill_budgets = (
+            load_gapfill_config().budgets
+            if gapfill_max_attempts is None or gapfill_cooldowns is not None
+            else None
+        )
         self.gapfill_max_attempts = (
             int(gapfill_max_attempts)
             if gapfill_max_attempts is not None
-            else load_gapfill_config().budgets.max_attempts_per_field
+            else gapfill_budgets.max_attempts_per_field
         )
+        #: Cooldown ledger for gap-fill pairs whose attempt produced no value.
+        #: A retryable no-value consume leaves the request ``consumed``, and the
+        #: only requeue path is gap-fill re-planning the same gap - a whole agent
+        #: loop per cycle for no output. Parking the pair here keeps it out of
+        #: collection until its backoff elapses (or forever once spent), using
+        #: the same ledger and bounds as a stalled planner. ``None`` (a minimal
+        #: test fake) keeps the ledger inert.
+        self.gapfill_cooldowns = gapfill_cooldowns
+        #: The registry's cooldown bounds, read once; only needed with the ledger.
+        self._gapfill_budgets = gapfill_budgets if gapfill_cooldowns is not None else None
         #: Post-acquisition admission gates (relevance + programme) applied to
         #: every acquired text before any model call. Built from the registry by
         #: the orchestrator; ``None`` keeps minimal test doubles inert.
@@ -506,6 +522,19 @@ class Extractor:
                     # the document parks and its requests are settled against
                     # the park. The deferral carries the due time.
                     row = self._defer_missing_parse(summary, snapshot, document, recorded=recorded)
+                    if is_exhausted(row):
+                        # The acquire budget is spent and the document is now
+                        # parked: no later run can read it, so the requests are
+                        # terminal too. Leaving them pending made an exhausted
+                        # field look like queued work forever (the drain probe
+                        # already reports no work for a spent retry row).
+                        for request in remaining:
+                            self.gapfill_requests.fail(
+                                request.id,
+                                f"{ACQUISITION_FAILED_PREFIX}{MISSING_PARSE_REASON}",
+                            )
+                            summary.bump("gapfill_request_failed")
+                        continue
                     self._record_gapfill_deferral(
                         summary,
                         snapshot,
@@ -521,14 +550,15 @@ class Extractor:
                         summary.bump("gapfill_request_failed")
             else:
                 for request in remaining:
+                    produced = _focus_resolved(
+                        result.outcomes,
+                        field=request.field,
+                        predicate=request.predicate,
+                    )
                     settled = self.gapfill_requests.consume(
                         request.id,
                         int(extraction_id),
-                        produced_value=_focus_resolved(
-                            result.outcomes,
-                            field=request.field,
-                            predicate=request.predicate,
-                        ),
+                        produced_value=produced,
                         max_attempts=self.gapfill_max_attempts,
                     )
                     if settled.status == "failed":
@@ -536,6 +566,8 @@ class Extractor:
                         summary.bump("gapfill_request_field_exhausted")
                     else:
                         summary.bump("gapfill_requests_consumed")
+                        if not produced:
+                            self._cool_gapfill_retry(request, summary)
             self._handle_outcome(
                 summary,
                 _DocumentWork(
@@ -591,6 +623,40 @@ class Extractor:
         summary.outcomes.append(entry)
         summary.bump("gapfill_requests_deferred", len(requests))
 
+    def _cool_gapfill_retry(self, request: Any, summary: RunSummary) -> None:
+        """Park a retryable no-output request so gap-fill does not re-plan it.
+
+        A focused re-read that produced no value leaves the request
+        ``consumed`` with one bounded attempt left, and the only requeue path is
+        gap-fill planning the same gap again - a whole agent loop per cycle for
+        no output (drained13ad: the same gaps planned twice with 0 searches,
+        0 fetches, 0 observations, 0 frontier appends). The cooldown ledger
+        already parks pairs that returned nothing, with the registry's
+        exponential backoff and bound, so the attempt is recorded there: the
+        pair stays out of collection until the backoff elapses and the retry,
+        when it comes, is real gap-fill work instead of a tight loop. The
+        request itself stays ``consumed``: at the attempt bound the next
+        consume settles it ``failed``/``field_exhausted`` instead.
+
+        The cooldown bound (``stalled_max_attempts``, 3) is above the request
+        attempt bound (2), so a retryable request is never parked permanently
+        before its retry: at most one no-output attempt per pair exists.
+        """
+        if self.gapfill_cooldowns is None:
+            return
+        budgets = self._gapfill_budgets
+        if budgets is None:  # the ledger is only wired together with its bounds
+            raise RuntimeError("gapfill cooldown ledger wired without its registry bounds")
+        self.gapfill_cooldowns.record_stall(
+            int(request.snapshot_id),
+            str(request.field),
+            reason="reextract_no_output",
+            max_attempts=budgets.stalled_max_attempts,
+            backoff_s=budgets.stalled_backoff_s,
+            max_backoff_s=budgets.stalled_max_backoff_s,
+        )
+        summary.bump("gapfill_retry_cooled")
+
     def _latest_extraction(self, pipeline: ExtractPipeline, target: ExtractTarget) -> Any | None:
         """The row a focused re-ask would reuse, when the pipeline exposes it."""
         lookup = getattr(pipeline, "latest_extraction", None)
@@ -617,14 +683,15 @@ class Extractor:
                 gap_id=request.gap_id,
             )
             if focus_already_answered(structure, focus):
+                produced = _focus_resolved(
+                    (structure or {}).get("outcomes") or (),
+                    field=request.field,
+                    predicate=request.predicate,
+                )
                 settled = self.gapfill_requests.consume(
                     request.id,
                     int(existing.id),
-                    produced_value=_focus_resolved(
-                        (structure or {}).get("outcomes") or (),
-                        field=request.field,
-                        predicate=request.predicate,
-                    ),
+                    produced_value=produced,
                     max_attempts=self.gapfill_max_attempts,
                 )
                 summary.bump("gapfill_request_reused")
@@ -633,6 +700,8 @@ class Extractor:
                     summary.bump("gapfill_request_field_exhausted")
                 else:
                     summary.bump("gapfill_requests_consumed")
+                    if not produced:
+                        self._cool_gapfill_retry(request, summary)
             else:
                 remaining.append(request)
         return remaining
