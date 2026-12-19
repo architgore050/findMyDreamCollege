@@ -290,6 +290,61 @@ def test_unreadable_recognition_wording_is_rejected_with_a_reason(
     )
 
 
+def test_latest_grade_does_not_shadow_an_older_ugc_status(scoring: ScoringConfig) -> None:
+    """The newest status claim may be a grade; an older 12B claim still scores.
+
+    Entity 279 (drained13ad): the latest institution recognition claim was a
+    bare "A++" and the older "Section-III & 12B" claim under the same predicate
+    was never tried, so academic quality rejected the entity. A grade never
+    outranks a status whatever the recency (fmd.recognition).
+    """
+    older = _recognition_claim(
+        "Section-III & 12B", claim_id=1, observed_at="2024-01-01T00:00:00Z"
+    )
+    newer = _recognition_claim("A++", claim_id=2, observed_at="2025-01-01T00:00:00Z")
+    context = ScoreContext(config=scoring, profile={})
+    score = compute_sub_scores(ClaimIndex.build([older, newer]), context, profile={})[
+        "academic_quality"
+    ]
+    component = next(c for c in score.components if c.name == "institution_recognition_status")
+    assert component.claim_id == 1
+    assert component.score == 100.0
+    assert component.method == "config_transform:recognition_status"
+
+
+def test_all_unreadable_recognition_claims_stay_unknown_and_are_rejected_per_claim(
+    scoring: ScoringConfig,
+) -> None:
+    """UNKNOWN is a value with a reason; every unusable claim keeps its own entry."""
+    claims = [
+        _recognition_claim("Established under the State Universities Act", claim_id=1),
+        _recognition_claim("NAAC accredited", claim_id=2),
+    ]
+    context = ScoreContext(config=scoring, profile={})
+    score = compute_sub_scores(ClaimIndex.build(claims), context, profile={})["academic_quality"]
+    assert score.point is None
+    assert score.unknown_reason
+    assert {entry["claim_id"] for entry in score.rejected} == {"1", "2"}
+    assert all(
+        entry["reason"] == "value cannot be scored under the configured method"
+        for entry in score.rejected
+    )
+
+
+def test_bare_grade_in_a_recognition_slot_contributes_the_naac_transform(
+    scoring: ScoringConfig,
+) -> None:
+    """A bare "A++" is the NAAC grade fact, scored by the grade map, never as a status."""
+    claim = _recognition_claim("A++", claim_id=7)
+    context = ScoreContext(config=scoring, profile={})
+    score = compute_sub_scores(ClaimIndex.build([claim]), context, profile={})[
+        "academic_quality"
+    ]
+    component = next(c for c in score.components if c.name == "institution_recognition_status")
+    assert component.score == 100.0  # weights.yaml: A++ -> 100
+    assert component.method == "config_transform:naac_grade"
+
+
 def test_evidence_tier_thresholds_follow_config(scoring: ScoringConfig) -> None:
     tiers = scoring.evidence_tiers
     assert evidence_tier(10, 4, 0.1, tiers) == "well_evidenced"

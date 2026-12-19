@@ -38,6 +38,7 @@ predicate (``accreditation.naac_grade``).
 from __future__ import annotations
 
 import re
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -239,6 +240,21 @@ def recognition_grade(value: object) -> str | None:
     return grade_token(value)
 
 
+def recognition_rank(value: object) -> int | None:
+    """How one recognition wording reads: 0 status, 1 NAAC grade, None unreadable.
+
+    A real recognition status outranks a NAAC grade: the grade is quality
+    evidence, not recognition, and must never shadow the UGC 2(f)/12B/
+    Section-III status the institution also prints. The grade stays readable
+    when nothing better exists.
+    """
+    if parse_recognition_value(value).transform == "recognition_status":
+        return 0
+    if recognition_grade(value) is not None:
+        return 1
+    return None
+
+
 def recognition_predicate(predicate: str, value: object) -> str:
     """The predicate a recognition claim belongs to (a grade is not a status).
 
@@ -259,6 +275,56 @@ def raw_recognition_value(claim: Any) -> str:
     if raw is not None:
         return str(raw)
     return str(getattr(claim, "value", "") or "")
+
+
+def choose_recognition_claim(
+    pools: Sequence[tuple[Sequence[Any], Iterable[str]]],
+    *,
+    predicate_of: Callable[[Any], str],
+    order: Callable[[Any], Any],
+    rank: Callable[[Any], int | None],
+) -> tuple[Any | None, Any | None]:
+    """(best readable claim, best fallback claim) across recognition pools.
+
+    ``pools`` are ``(claims, predicates)`` pairs in priority order (the most
+    specific document scope first). Recognition wording accumulates: a pool can
+    be unreadable while a later pool still proves recognition, so an unreadable
+    claim never ends the walk - it is kept as the fallback and the next claim is
+    tried.
+
+    ``rank`` classifies one claim: ``0`` is a real recognition status, ``1`` a
+    NAAC grade and ``None`` unreadable. Within and across pools a status
+    outranks a grade - a grade is quality evidence, not a recognition status,
+    and must never shadow the UGC ``2(f)``/``12B``/Section-III status an
+    institution also prints - and a grade still counts when nothing better
+    exists.
+
+    The fallback is the highest-priority pool's best claim (by ``order``) so an
+    all-unreadable result stays UNKNOWN with a reason that names a real claim
+    id, never a bare None.
+    """
+    fallback: Any | None = None
+    grade: Any | None = None
+    for claims, predicates in pools:
+        for predicate in predicates:
+            matches = sorted(
+                (claim for claim in claims if predicate_of(claim) == predicate),
+                key=order,
+                reverse=True,
+            )
+            if not matches:
+                continue
+            if fallback is None:
+                fallback = matches[0]
+            for claim in matches:
+                kind = rank(claim)
+                if kind == 1:
+                    if grade is None:
+                        grade = claim
+                    continue
+                if kind == 0:
+                    return claim, fallback
+    return grade, fallback
 
 
 def dedupe_recognition_claims(claims: list[Any]) -> tuple[list[Any], int]:
@@ -307,6 +373,7 @@ __all__ = [
     "RECOGNITION_PREDICATES",
     "ParsedRecognition",
     "RecognitionKind",
+    "choose_recognition_claim",
     "dedupe_recognition_claims",
     "grade_token",
     "parse_recognition_value",
@@ -314,4 +381,5 @@ __all__ = [
     "recognition_components",
     "recognition_grade",
     "recognition_predicate",
+    "recognition_rank",
 ]

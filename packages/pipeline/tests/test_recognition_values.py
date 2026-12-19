@@ -13,6 +13,7 @@ from __future__ import annotations
 from fmd.recognition import (
     NAAC_GRADE_PREDICATE,
     ParsedRecognition,
+    choose_recognition_claim,
     dedupe_recognition_claims,
     grade_token,
     parse_recognition_value,
@@ -20,6 +21,7 @@ from fmd.recognition import (
     recognition_components,
     recognition_grade,
     recognition_predicate,
+    recognition_rank,
 )
 
 
@@ -199,3 +201,70 @@ def test_components_vocabulary_tolerates_printed_spellings() -> None:
     assert recognition_components("2 (f) & 12 (B)") == {"2f", "12b"}
     assert recognition_components("Section III") == {"section3"}
     assert isinstance(parse_recognition_value("2f"), ParsedRecognition)
+
+
+def test_recognition_rank_puts_status_over_grade_and_unreadable_last() -> None:
+    assert recognition_rank("Section-III & 12B") == 0
+    assert recognition_rank("A++") == 1
+    assert recognition_rank("Accredited by NAAC with an 'A' Grade") == 1
+    assert recognition_rank("NAAC accredited") is None
+    assert recognition_rank("Established under the State Universities Act") is None
+
+
+def _picker_pool(*claims: dict) -> tuple[tuple[list[dict], tuple[str, ...]],]:
+    predicate = "accreditation.institution_recognition_status"
+    return (([dict(claim, predicate=predicate) for claim in claims], (predicate,)),)
+
+
+def _pick(pool):
+    return choose_recognition_claim(
+        pool,
+        predicate_of=lambda claim: claim["predicate"],
+        order=lambda claim: claim["order"],
+        rank=lambda claim: recognition_rank(claim["value"]),
+    )
+
+
+def test_choose_recognition_claim_prefers_a_status_over_a_newer_grade() -> None:
+    chosen, fallback = _pick(
+        _picker_pool(
+            {"value": "A++", "id": 2, "order": 2},
+            {"value": "Section-III & 12B", "id": 1, "order": 1},
+        )
+    )
+    assert chosen["id"] == 1
+    assert fallback["id"] == 2
+
+
+def test_choose_recognition_claim_never_stops_at_an_unreadable_claim() -> None:
+    chosen, _ = _pick(
+        _picker_pool(
+            {"value": "Established under the State Universities Act", "id": 3, "order": 3},
+            {"value": "2(f)", "id": 1, "order": 1},
+        )
+    )
+    assert chosen["id"] == 1
+
+
+def test_choose_recognition_claim_keeps_a_fallback_when_nothing_is_readable() -> None:
+    chosen, fallback = _pick(
+        _picker_pool(
+            {"value": "NAAC accredited", "id": 3, "order": 3},
+            {"value": "Established under the State Universities Act", "id": 2, "order": 2},
+        )
+    )
+    assert chosen is None
+    # The highest-priority pool's best claim, so UNKNOWN still names a real id.
+    assert fallback["id"] == 3
+
+
+def test_materialisation_and_scoring_use_the_same_recognition_claim_picker() -> None:
+    """One implementation ranks recognition claims for both paths."""
+    from fmd.ingest import programmes
+    from fmd.score import sub_scores
+
+    assert (
+        programmes.choose_recognition_claim
+        is sub_scores.choose_recognition_claim
+        is choose_recognition_claim
+    )

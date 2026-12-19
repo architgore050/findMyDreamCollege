@@ -46,6 +46,7 @@ from fmd.score.sub_scores import (
     ComponentScore,
     ScoreContext,
     SubScore,
+    best_recognition_claim,
     compute_sub_scores,
 )
 
@@ -200,10 +201,14 @@ def score_programme(
     mandatory.extend(from_gaming_flags(flags))
     # Most specific first: programme recognition, then the institution
     # recognition a materialised programme row inherits from its institute.
-    recognition_claim = (
-        index.latest("accreditation.recognition_status")
-        or index.latest("recognition_status")
-        or index.latest("accreditation.institution_recognition_status")
+    # The newest readable claim wins; an unreadable newer claim never shadows
+    # an older readable one (see fmd.recognition.choose_recognition_claim).
+    recognition_claim = best_recognition_claim(
+        index,
+        (
+            ("accreditation.recognition_status", "recognition_status"),
+            ("accreditation.institution_recognition_status",),
+        ),
     )
     status = (
         getattr(programme, "recognition_status", None)
