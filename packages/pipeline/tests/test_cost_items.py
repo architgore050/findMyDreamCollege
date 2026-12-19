@@ -34,6 +34,7 @@ def claim(
     superseded_by: int | None = None,
     verification_notes: dict | None = None,
     confidence: float = 0.9,
+    quote: str | None = None,
 ) -> dict:
     qualifier: dict = {}
     if period is not None:
@@ -52,7 +53,7 @@ def claim(
         "observed_at": None,
         "method": method,
         "superseded_by": superseded_by,
-        "quote": f"quote {claim_id}",
+        "quote": quote if quote is not None else f"quote {claim_id}",
         "verification_status": status,
         "verification_notes": verification_notes,
         "document_role": document_role,
@@ -178,13 +179,165 @@ def test_semester_fee_is_refused_instead_of_annualised() -> None:
     assert plan.skipped[0]["reason"] == "period_not_representable.per_semester"
 
 
-def test_printed_total_is_not_materialised_beside_its_components() -> None:
+def test_printed_total_is_refused_beside_a_component() -> None:
+    claims = [
+        claim(1, "fee.tuition", 120000, unit="INR", period="per_year"),
+        claim(2, "fee.total_first_year", 150000, unit="INR", period="per_year"),
+    ]
+
+    plan = plan_cost_items(claims, programmes_for=_programmes)
+
+    assert [draft.predicate for draft in plan.drafts] == ["fee.tuition"]
+    assert skip_counts(plan.skipped) == {"aggregate_total_refused": 1}
+
+
+def test_a_lone_printed_total_materialises_under_its_aggregate_basis() -> None:
+    """A total with no component is the only price evidence: keep it, named."""
     claims = [claim(1, "fee.total_first_year", 150000, unit="INR", period="per_year")]
 
     plan = plan_cost_items(claims, programmes_for=_programmes)
 
+    assert len(plan.drafts) == 1
+    draft = plan.drafts[0]
+    assert (draft.category, draft.amount, draft.predicate) == (
+        "misc",
+        150000,
+        "fee.total_first_year",
+    )
+    assert "aggregate=total_first_year" in (draft.basis or "")
+
+
+def test_conflicting_printed_totals_are_refused_not_picked() -> None:
+    claims = [
+        claim(1, "fee.total_first_year", 150000, unit="INR", period="per_year"),
+        claim(2, "fee.total_first_year", 180000, unit="INR", period="per_year"),
+    ]
+
+    plan = plan_cost_items(claims, programmes_for=_programmes)
+
     assert plan.drafts == ()
-    assert plan.skipped[0]["reason"] == "aggregate_total_refused"
+    assert skip_counts(plan.skipped) == {"aggregate_ambiguous": 2}
+
+
+# ---------------------------------------------------------------- document pairing
+
+
+def test_amount_without_its_own_period_borrows_the_document_period() -> None:
+    """A table prints the period once; the amount claim records the join."""
+    claims = [
+        claim(1, "fee.tuition", 85000, unit="INR"),
+        claim(2, "fee.period", "per annum"),
+    ]
+
+    plan = plan_cost_items(claims, programmes_for=_programmes)
+
+    assert len(plan.drafts) == 1
+    draft = plan.drafts[0]
+    assert (draft.amount, draft.period) == (85000, "per_year")
+    assert "period_source=fee.period@document" in (draft.basis or "")
+
+
+def test_two_document_periods_cannot_say_which_prices_the_amount() -> None:
+    claims = [
+        claim(1, "fee.tuition", 85000, unit="INR"),
+        claim(2, "fee.period", "per annum"),
+        claim(3, "fee.period", "per semester"),
+    ]
+
+    plan = plan_cost_items(claims, programmes_for=_programmes)
+
+    assert plan.drafts == ()
+    assert skip_counts(plan.skipped) == {"ambiguous_period_context": 1}
+
+
+def test_amount_without_period_anywhere_still_refuses() -> None:
+    claims = [claim(1, "fee.tuition", 85000, unit="INR")]
+
+    plan = plan_cost_items(claims, programmes_for=_programmes)
+
+    assert plan.drafts == ()
+    assert skip_counts(plan.skipped) == {"missing_period": 1}
+
+
+def test_amount_without_currency_borrows_the_document_currency() -> None:
+    claims = [
+        claim(1, "fee.tuition", 85000, period="per_year"),
+        claim(2, "fee.currency", "rupees"),
+    ]
+
+    plan = plan_cost_items(claims, programmes_for=_programmes)
+
+    assert len(plan.drafts) == 1
+    assert plan.drafts[0].currency == "INR"
+    assert "currency_source=fee.currency@document" in (plan.drafts[0].basis or "")
+
+
+def test_amounts_in_another_document_do_not_lend_a_period() -> None:
+    claims = [
+        claim(1, "fee.tuition", 85000, unit="INR", extraction_id=1),
+        claim(2, "fee.period", "per annum", extraction_id=2),
+    ]
+
+    plan = plan_cost_items(claims, programmes_for=_programmes)
+
+    assert plan.drafts == ()
+    assert skip_counts(plan.skipped) == {"missing_period": 1}
+
+
+# ---------------------------------------------------------------- institution scope
+
+
+def test_institution_scoped_fee_without_a_programme_keeps_an_institution_row() -> None:
+    claims = [
+        claim(
+            1,
+            "fee.tuition",
+            85000,
+            unit="INR",
+            period="per_year",
+            entity_id=99,
+            quote="Tuition fee for all programmes: INR 85000 per year",
+        )
+    ]
+
+    plan = plan_cost_items(claims, programmes_for=_programmes)
+
+    assert len(plan.drafts) == 1
+    draft = plan.drafts[0]
+    assert (draft.programme_id, draft.entity_id) == (None, 99)
+
+
+def test_fee_without_a_programme_and_without_scope_wording_is_refused() -> None:
+    claims = [claim(1, "fee.tuition", 85000, unit="INR", period="per_year", entity_id=99)]
+
+    plan = plan_cost_items(claims, programmes_for=_programmes)
+
+    assert plan.drafts == ()
+    assert skip_counts(plan.skipped) == {"no_programme": 1}
+
+
+# ---------------------------------------------------------------- balance
+
+
+def test_every_fee_claim_lands_in_exactly_one_bucket() -> None:
+    claims = [
+        claim(1, "fee.tuition", 85000, unit="INR", period="per_year"),
+        claim(2, "fee.hostel", 30000, unit="INR"),  # missing period
+        claim(3, "fee.period", "per annum"),
+        claim(4, "fee.currency", "INR"),
+        claim(5, "exam.fee", 800, unit="INR", period="one_time"),
+        claim(6, "fee.tuition", 90000, unit="INR", period="per_year", superseded_by=1),
+        claim(7, "fee.total_first_year", 150000, unit="INR", period="per_year"),
+    ]
+
+    plan = plan_cost_items(claims, programmes_for=_programmes)
+
+    drafted = {draft.source_claim_id for draft in plan.drafts}
+    skipped = [item["claim_id"] for item in plan.skipped]
+    assert plan.claims == plan.context_claims + len(plan.skipped) + plan.claimed
+    assert plan.claimed == len(drafted) == 2
+    assert len(skipped) == len(set(skipped))
+    assert not (drafted & set(skipped))
 
 
 # ---------------------------------------------------------------- refusals + reasons

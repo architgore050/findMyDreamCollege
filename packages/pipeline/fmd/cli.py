@@ -3071,6 +3071,7 @@ def _cmd_programmes_materialise(args: argparse.Namespace) -> int:
     cost_skips = cost_skip_counts(cost_items.skipped)
     summary.bump("fee_claims", cost_items.claims)
     summary.bump("fee_context_claims", cost_items.context_claims)
+    summary.bump("cost_items_claimed", cost_items.claimed)
     summary.bump("cost_items", len(cost_items.entries))
     summary.bump("cost_items_written", cost_items.written)
     summary.bump("cost_items_created", cost_items.created)

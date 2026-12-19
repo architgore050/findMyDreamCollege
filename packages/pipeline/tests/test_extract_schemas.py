@@ -73,7 +73,7 @@ def test_every_family_keeps_v1_v2_and_tabular_families_add_their_next_version() 
         "cost_of_living": "v4",
         "curriculum": "v5",
         "exam_notification": "v5",
-        "fee_structure": "v6",
+        "fee_structure": "v7",
         "placement_report": "v7",
         "seat_matrix": "v9",
     }
@@ -335,7 +335,7 @@ ABSTAIN_TEMPLATE_PROMPTS = (
     ("cost_of_living", "v4"),
     ("curriculum", "v5"),
     ("exam_notification", "v5"),
-    ("fee_structure", "v6"),
+    ("fee_structure", "v7"),
     ("placement_report", "v6"),
     ("placement_report", "v7"),
     ("seat_matrix", "v8"),

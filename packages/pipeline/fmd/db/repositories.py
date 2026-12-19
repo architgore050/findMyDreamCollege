@@ -753,7 +753,8 @@ class ExamWindowRecord(ExamWindowCreate):
 
 
 class CostItemCreate(RowModel):
-    programme_id: int
+    programme_id: int | None = None
+    entity_id: int | None = None
     category: Literal[
         "tuition",
         "hostel",
@@ -775,6 +776,13 @@ class CostItemCreate(RowModel):
     basis: str | None = None
     source_claim_id: int | None = None
     confidence: float | None = None
+
+    @model_validator(mode="after")
+    def _one_scope(self) -> CostItemCreate:
+        """Exactly one scope: a programme, or the institution entity."""
+        if (self.programme_id is None) == (self.entity_id is None):
+            raise ValueError("exactly one of programme_id / entity_id is required")
+        return self
 
 
 class CostItemRecord(CostItemCreate):
@@ -4958,13 +4966,14 @@ class CostItemsRepo:
             row = conn.execute(
                 """
                 INSERT INTO cost_items
-                    (programme_id, category, label, amount, currency, period, basis,
+                    (programme_id, entity_id, category, label, amount, currency, period, basis,
                      source_claim_id, confidence)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING *
                 """,
                 (
                     item.programme_id,
+                    item.entity_id,
                     item.category,
                     item.label,
                     item.amount,
@@ -4983,6 +4992,15 @@ class CostItemsRepo:
             rows = conn.execute(
                 "SELECT * FROM cost_items WHERE programme_id = %s ORDER BY id",
                 (programme_id,),
+            ).fetchall()
+        return [CostItemRecord.model_validate(row) for row in rows]
+
+    def list_for_entity(self, entity_id: int) -> list[CostItemRecord]:
+        """Institution-level rows: fees the document scoped to the whole entity."""
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM cost_items WHERE entity_id = %s ORDER BY id",
+                (entity_id,),
             ).fetchall()
         return [CostItemRecord.model_validate(row) for row in rows]
 
@@ -5077,12 +5095,13 @@ class CostItemsRepo:
                 conn.execute(
                     """
                     INSERT INTO cost_items
-                        (programme_id, category, label, amount, currency, period, basis,
+                        (programme_id, entity_id, category, label, amount, currency, period, basis,
                          source_claim_id, confidence)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     """,
                     (
                         item.programme_id,
+                        item.entity_id,
                         item.category,
                         item.label,
                         item.amount,

@@ -199,3 +199,77 @@ def test_complete_fee_tuple_materialises_and_partial_tuple_is_counted(pg_databas
     assert rerun.written == 0
     assert rerun.unchanged == 1
     assert len(CostItemsRepo(pg_database).list_for_programme(programme.id)) == 1
+
+
+def test_institution_scoped_fee_without_a_programme_writes_an_institution_row(
+    pg_database,
+) -> None:
+    """No programme to price, but the document says the fee is institution-wide."""
+    suffix = _suffix()
+    _country(pg_database)
+    institution = EntitiesRepo(pg_database).create(
+        EntityCreate(
+            kind="institution",
+            canonical_name=f"Institution Only {suffix}",
+            country="IN",
+            state="MH",
+            city="Pune",
+        )
+    )
+    extraction_id, text = _extraction(pg_database, suffix)
+    claims = ClaimsRepo(pg_database)
+    start = text.index("INR")
+
+    def add(predicate: str, value, *, unit=None, quote=None, qualifier=None):
+        record = claims.create(
+            ClaimCreate(
+                extraction_id=extraction_id,
+                entity_id=institution.id,
+                predicate=predicate,
+                value=value,
+                unit=unit,
+                qualifier=qualifier or {},
+                quote=quote or text[start : start + 10],
+                char_start=start,
+                char_end=start + 10,
+            )
+        )
+        claims.record_verification(record.id, ClaimVerification(status="supported", notes=None))
+        return record
+
+    add(
+        "fee.tuition",
+        85000,
+        unit="INR",
+        quote="Tuition fee for all programmes: INR 85000 per year",
+        qualifier={"period": "per_year"},
+    )
+
+    result = materialise_cost_items_from_database(pg_database)
+
+    assert result.written == 1
+    rows = CostItemsRepo(pg_database).list_for_entity(institution.id)
+    assert len(rows) == 1
+    assert rows[0].programme_id is None
+    assert rows[0].entity_id == institution.id
+    assert (rows[0].category, rows[0].amount, rows[0].period) == ("tuition", 85000, "per_year")
+
+
+def test_cost_item_scope_is_exactly_one_of_programme_or_institution() -> None:
+    from pydantic import ValidationError
+
+    from fmd.db.repositories import CostItemCreate
+
+    base = {
+        "category": "tuition",
+        "label": "Tuition fee",
+        "amount": 85000,
+        "currency": "INR",
+        "period": "per_year",
+    }
+    with pytest.raises(ValidationError):
+        CostItemCreate(**base)
+    with pytest.raises(ValidationError):
+        CostItemCreate(**base, programme_id=1, entity_id=2)
+    assert CostItemCreate(**base, programme_id=1).programme_id == 1
+    assert CostItemCreate(**base, entity_id=2).entity_id == 2
