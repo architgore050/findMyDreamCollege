@@ -149,6 +149,7 @@ def test_0003_applies_over_0001_and_0002_and_is_idempotent(schema_database, tmp_
         "0029_retry_missing_parse_acquire",
         "0030_programme_scope_attempts",
         "0031_gapfill_missing_parse_repair",
+        "0032_cost_items_institution_scope",
     ]
     assert run_migrations(schema_database) == []
     assert applied_migrations(schema_database) == {

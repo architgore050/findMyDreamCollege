@@ -50,7 +50,7 @@ profiles:
         provider: local
         model: gemma-4-26b-a4b-gguf
         revision: UD-IQ4_XS
-        prompt_version: "accreditation@v8,adjudicate@v1,cost_of_living@v4,curriculum@v5,exam_notification@v5,fee_structure@v6,placement_report@v7,seat_matrix@v9"
+        prompt_version: "accreditation@v8,adjudicate@v1,cost_of_living@v4,curriculum@v5,exam_notification@v5,fee_structure@v7,placement_report@v7,seat_matrix@v9"
       verify:
         provider: local
         model: gemma-4-26b-a4b-gguf
@@ -77,7 +77,7 @@ profiles:
         provider: mock
         model: replay
         revision: committed-fixtures
-        prompt_version: "accreditation@v8,adjudicate@v1,cost_of_living@v4,curriculum@v5,exam_notification@v5,fee_structure@v6,placement_report@v7,seat_matrix@v9"
+        prompt_version: "accreditation@v8,adjudicate@v1,cost_of_living@v4,curriculum@v5,exam_notification@v5,fee_structure@v7,placement_report@v7,seat_matrix@v9"
       verify:
         provider: mock
         model: replay

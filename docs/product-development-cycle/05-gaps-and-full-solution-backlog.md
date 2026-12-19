@@ -1120,3 +1120,35 @@ bounds (3 cooldown attempts vs 2 request attempts) mean at most one cooldown per
 before the request is terminal; a registry with `stalled_max_attempts` below
 `max_attempts_per_field` would park the pair before the retry, which the error census
 would show as a long-lived `consumed` row.
+
+## 38. Fee fragments pair per document; totals and institution-level fees get an honest home (2026-12-19)
+
+Deep analysis of drained13ad: `cost_items=0` while `fee_claims=51` and
+`fee_context_claims=29`. The 22 skipped claims were dominated by verifier
+rejections whose reason was a missing printed period ("the window does not
+provide a printed period associated with this fee"), even though the same
+documents carried 16 resolved `fee.period` claims: the period was printed, but
+in another window than the amount, and the verifier only sees the amount's
+window. One printed total (`fee.total_first_year`) was the only supported amount
+and was refused outright. Two fees from an institution with no programme were
+dropped as `no_programme`. Extraction refusals (261) were mostly abstains (201),
+but 20 were `rejected.unparseable_unit` (a bare value cell whose row printed
+the currency) and 17 ambiguous (one quote printed twice).
+
+| ID | Cause | Fix | Where |
+|---|---|---|---|
+| D48.1 | An amount claim whose own span omitted the period was refused even when the same document resolved exactly one document-level `fee.period` claim - the fragments were never joined, although the registry declares `fee.period` document-scoped and the only source a fee span may inherit from | `plan_cost_items` joins fragments per extraction (one document) before refusing: an amount borrows the document's single printed period (and currency) and records `period_source=fee.period@document` / `currency_source=fee.currency@document` in `basis`. Two different printed periods stay `ambiguous_period_context`, no period stays `missing_period`; a joined semester is still `period_not_representable.per_semester`. Nothing is defaulted | `fmd/ingest/cost_items.py:_resolve_period`, `_resolve_currency`, `plan_cost_items` |
+| D48.2 | The extractor emitted a bare repeated period word (`Annual`, `Semester`) as `fee_period`, which span resolution refused as ambiguous, so the amount was rejected for a missing period the document did print | `fee_structure@v7` requires the full printed period phrase (header/row wording) with `context` naming its table, forbids pairing an amount with another table's period, and forbids quoting a first-year total into a component | `fmd/extract/prompts/fee_structure/v7.md`, `config/ablation.yaml` |
+| D48.3 | A printed first-year total was always refused, so the one supported amount of a document produced nothing | A total materialises only when no component prices the same (programme or institution, academic year): it is written as `misc` / "First-year total fee" with `basis` naming `aggregate=total_first_year`, never as tuition. Beside a component it stays `aggregate_total_refused`; two conflicting totals are `aggregate_ambiguous`; a duplicate is `aggregate_duplicate` | `fmd/ingest/cost_items.py:_reconcile_aggregates` |
+| D48.4 | A fee from an institution with no programme row had no row shape and was dropped as `no_programme`, even when the document said the fee applies institution-wide | `cost_items.programme_id` is nullable and a new `entity_id` carries the institution scope (exactly one of the two is required). An institution-level row is written only when the printed claim text says the fee is institution-wide (`INSTITUTION_SCOPE`); otherwise `no_programme` stays. Programme rows are unchanged and `list_for_programme` never returns institution rows | `db/migrations/0032_cost_items_institution_scope.sql`, `fmd/db/repositories.py:CostItemsRepo`, `fmd/ingest/cost_items.py:_targets`, `_institution_scoped` |
+| D48.5 | Nothing asserted that every fee claim lands in exactly one bucket, so a claim could be counted twice or lost while the stage counts still looked plausible | `plan_cost_items` asserts `claims == context_claims + skipped + claimed` (and `claimed` is emitted as `cost_items_claimed`), so the accounting is an invariant of the planner, not a reading of the log | `fmd/ingest/cost_items.py:plan_cost_items`, `fmd/cli.py:_cmd_programmes_materialise` |
+
+Residual risk: the verifier still does not see a document-scoped period: a
+money claim whose period was paired from another window can still be rejected
+for "no printed period in the window". The fix here is extraction-side (v7
+keeps the period in the amount's window whenever the table prints it) plus the
+ingest join for claims that survive; closing the verifier side needs the period
+and its source claim quote in the verify payload (a prompt-version change with
+its own fixtures). A `per_semester` fee is still refused (the table has no
+semester period), and an institution-level row is stored but not yet read by
+the programme cost snapshot (`fmd/api.py` reads programme rows only).

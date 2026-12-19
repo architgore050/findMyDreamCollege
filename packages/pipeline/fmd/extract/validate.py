@@ -4118,6 +4118,22 @@ def _sibling_period_value(text: str) -> str | None:
     return _DOCUMENT_PERIOD_WORDS.get(text.strip().casefold())
 
 
+def printed_period(text: str) -> str | None:
+    """The claim period a printed fragment names, or ``None``.
+
+    The public vocabulary reader for document-level context claims: the ingest
+    stage maps a stored ``fee.period`` / ``placement.salary_period`` claim with
+    exactly the same words extraction uses, so a joined period is never a
+    second, looser regex.
+    """
+    return _sibling_period_value(text)
+
+
+def printed_currency(text: str) -> str | None:
+    """The currency code a printed fragment names, after canonicalisation."""
+    return _currency_in(text)
+
+
 def _apply_period_sources(resolved: list[_ResolvedField]) -> None:
     """Fill a money field's period from the sibling claim the schema names.
 
