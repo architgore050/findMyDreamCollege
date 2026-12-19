@@ -21,7 +21,12 @@ from fmd.er import EntityCandidate, ERConfig
 from fmd.extract.pipeline import build_router
 from fmd.orchestrate.ledger import RunSummary, utcnow
 from fmd.orchestrate.plan import PlanningPass
-from fmd.orchestrate.retry import RetryPolicy, reason_code
+from fmd.orchestrate.retry import (
+    RetryPolicy,
+    reason_code,
+    reason_with_fingerprint,
+    reason_with_settlement,
+)
 from fmd.plan import DocumentPlanner
 
 ENTITY_NAME = "Fixture Institute of Medical Sciences"
@@ -1353,3 +1358,100 @@ def test_a_new_planner_version_reopens_a_settled_verdict_once(tmp_path, registry
     again = _summary()
     new.run(summary=again, retry_abstained=10)
     assert again.counts.get("plan.terminal_reopened", 0) == 0
+
+
+def test_legacy_terminal_refusal_is_not_reopened_by_an_entity_hint(tmp_path, registry) -> None:
+    """A refusal is a content answer: a later hint does not buy a re-read.
+
+    The terminal row predates fingerprints (empty ``last_reason``). It must not
+    be treated as "never decided": the document's plan reason already says the
+    text was refused, and the entity hint is not an input of that verdict.
+    """
+    harness = Harness(tmp_path, registry)
+    document = _document(
+        harness,
+        "https://college.ac.in/files/refused-notice.pdf",
+        extraction_family="placement_report",
+        entity_id=42,
+        plan_state="abstained",
+        plan_reason="not_mlt_relevant|plan_v1",
+    )
+    documents = PassDocuments()
+    documents.rows = harness.documents.rows
+    documents.snapshots = harness.snapshots
+    documents.settle_retry(document.id, stage="plan", reason=None)
+
+    summary = _summary()
+    _pass(harness, registry, documents=documents).run(summary=summary, retry_abstained=10)
+
+    assert summary.counts.get("plan.terminal_reopened", 0) == 0
+    assert summary.counts["plan.terminal_reopened.refusal"] == 0
+    assert summary.counts["plan.terminal_settled.refusal"] == 1
+    assert summary.counts["plan.skipped_terminal"] == 1
+    row = documents.get_retry(document.id, stage="plan")
+    assert row is not None and row.terminal is True and row.last_reason is None
+
+
+def test_a_new_planner_version_reopens_a_settled_refusal(tmp_path, registry) -> None:
+    """The rules are the one input a refusal still answers to."""
+    harness = Harness(tmp_path, registry)
+    document = _document(
+        harness,
+        "https://college.ac.in/files/refused-versioned.pdf",
+        extraction_family="placement_report",
+        entity_id=42,
+        plan_state="abstained",
+        plan_reason="not_mlt_relevant|plan_v1",
+    )
+    documents = PassDocuments()
+    documents.rows = harness.documents.rows
+    documents.snapshots = harness.snapshots
+    documents.settle_retry(
+        document.id,
+        stage="plan",
+        reason=reason_with_settlement("not_mlt_relevant", planner_version="1", entity_hint=None),
+    )
+
+    summary = _summary()
+    _pass(harness, registry, documents=documents, version="2").run(
+        summary=summary, retry_abstained=10
+    )
+
+    assert summary.counts["plan.terminal_reopened"] == 1
+    assert summary.counts["plan.terminal_reopened.refusal"] == 1
+    assert summary.counts["plan.terminal_settled.refusal"] == 0
+
+
+def test_terminal_refusal_fingerprinted_to_other_bytes_is_reopened(tmp_path, registry) -> None:
+    """A fingerprint that names an attempt on other bytes is not a settlement.
+
+    The text digest is part of the attempt fingerprint: a row carrying one for
+    a different read must not be trusted as "these inputs already answered".
+    """
+    harness = Harness(tmp_path, registry)
+    document = _document(
+        harness,
+        "https://college.ac.in/files/refused-other-bytes.pdf",
+        extraction_family="placement_report",
+        entity_id=42,
+        plan_state="abstained",
+        plan_reason="not_mlt_relevant|plan_v1",
+    )
+    documents = PassDocuments()
+    documents.rows = harness.documents.rows
+    documents.snapshots = harness.snapshots
+    documents.settle_retry(
+        document.id,
+        stage="plan",
+        reason=reason_with_fingerprint(
+            "not_mlt_relevant", text_digest="a" * 64, planner_version="2"
+        ),
+    )
+
+    summary = _summary()
+    _pass(harness, registry, documents=documents, version="2").run(
+        summary=summary, retry_abstained=10
+    )
+
+    assert summary.counts["plan.terminal_reopened"] == 1
+    assert summary.counts["plan.terminal_reopened.refusal"] == 1

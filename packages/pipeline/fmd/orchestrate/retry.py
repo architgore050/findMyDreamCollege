@@ -235,6 +235,13 @@ FAMILY_UNDETECTED_TEXT = "family_undetected_text"
 #: attempts at the same text digest and planner version are spent.
 FAMILY_UNDETECTED_EXHAUSTED = "family_undetected_exhausted"
 
+#: Admission refusal codes: the post-acquisition gates' terminal answer about a
+#: document's text (:class:`fmd.plan.gates.AdmissionPolicy`). They are content
+#: verdicts: re-reading the same bytes cannot change them, and learning which
+#: institution the URL belongs to does not either. Mirrors the extract queue's
+#: exclusion list in :mod:`fmd.db.repositories`.
+ADMISSION_REFUSAL_REASONS = ("not_mlt_relevant", "no_mlt_programme")
+
 #: Separator carrying the no-new-information fingerprint on a retry reason:
 #: ``family_undetected_text|fp:<text digest>:plan_v<version>``. The ledger's
 #: ``last_reason`` is the one free-text column (migration 0015), so the
@@ -288,6 +295,21 @@ def settlement_fingerprint(planner_version: str, *, entity_hint: int | None = No
     return f"plan_v{planner_version}:ent_{entity}"
 
 
+def settlement_planner_version(reason: str | None) -> str | None:
+    """The planner version recorded in a settlement fingerprint, if any.
+
+    ``None`` for a bare code or an attempt fingerprint (``<digest>:plan_v6``):
+    neither identifies the rules a terminal verdict was decided under.
+    """
+    stored = fingerprint_of(reason)
+    if stored is None:
+        return None
+    head, _, _ = stored.partition(":")
+    if not head.startswith("plan_v"):
+        return None
+    return head[len("plan_v") :] or None
+
+
 def reason_with_settlement(
     reason: str, *, planner_version: str, entity_hint: int | None = None
 ) -> str:
@@ -297,7 +319,11 @@ def reason_with_settlement(
 
 
 def settlement_is_stale(
-    reason: str | None, *, planner_version: str, entity_hint: int | None = None
+    reason: str | None,
+    *,
+    planner_version: str,
+    entity_hint: int | None = None,
+    terminal_refusal: bool = False,
 ) -> bool:
     """Did an input behind a settled verdict change since it was recorded?
 
@@ -308,11 +334,33 @@ def settlement_is_stale(
     it is assumed to have been decided without an entity, so only a newly
     available hint re-opens it (a version alone cannot prove staleness for a
     row that never recorded which version decided it).
+
+    ``terminal_refusal`` marks a document whose persisted plan reason is an
+    admission refusal (:func:`is_admission_refusal`). That verdict is about the
+    text, so an entity hint learned later is not one of its inputs and never
+    re-opens it: the settlement is compared on the planner version alone. A
+    pre-fingerprint row stays settled (nothing recorded that a re-read could
+    improve), and a row fingerprinted to an *attempt* on other bytes is never
+    trusted as a settlement of these inputs.
     """
     stored = fingerprint_of(reason)
+    if terminal_refusal:
+        if stored is None:
+            return False
+        return settlement_planner_version(reason) != planner_version
     if stored is None:
         return entity_hint is not None
     return stored != settlement_fingerprint(planner_version, entity_hint=entity_hint)
+
+
+def is_admission_refusal(reason: str | None) -> bool:
+    """Is a persisted plan reason one of the admission gates' refusals?
+
+    A refusal is a terminal content answer (``not_mlt_relevant`` /
+    ``no_mlt_programme``), with or without a planner stamp or fingerprint.
+    """
+    code = reason_code(reason) or ""
+    return code.startswith(ADMISSION_REFUSAL_REASONS)
 
 
 def is_terminal_plan_reason(reason: str | None, *, state: str | None = None) -> bool:
@@ -428,6 +476,7 @@ def record_and_maybe_park(
 
 
 __all__ = [
+    "ADMISSION_REFUSAL_REASONS",
     "FAMILY_UNDETECTED_EXHAUSTED",
     "FAMILY_UNDETECTED_TEXT",
     "FINGERPRINT_SEPARATOR",
@@ -443,6 +492,7 @@ __all__ = [
     "attempt_fingerprint",
     "clear_failure",
     "fingerprint_of",
+    "is_admission_refusal",
     "is_exhausted",
     "is_terminal_http_status",
     "is_terminal_plan_reason",
@@ -457,4 +507,5 @@ __all__ = [
     "settle_terminal",
     "settlement_fingerprint",
     "settlement_is_stale",
+    "settlement_planner_version",
 ]

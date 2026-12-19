@@ -50,6 +50,7 @@ from fmd.orchestrate.retry import (
     clear_failure,
     is_exhausted,
     park_document,
+    reason_with_settlement,
     record_and_maybe_park,
     record_failure,
     retry_gate,
@@ -58,6 +59,7 @@ from fmd.orchestrate.retry import (
 )
 from fmd.orchestrate.slots import SlotPhase
 from fmd.plan.gates import AdmissionPolicy
+from fmd.plan.versioning import PLANNER_VERSION_FALLBACK
 
 logger = logging.getLogger(__name__)
 
@@ -160,6 +162,7 @@ class Extractor:
         gapfill_requests: Any | None = None,
         gapfill_max_attempts: int | None = None,
         admission: AdmissionPolicy | None = None,
+        planner_version: str | None = None,
     ) -> None:
         self.snapshots = snapshots
         self.documents = documents
@@ -212,6 +215,11 @@ class Extractor:
         #: every acquired text before any model call. Built from the registry by
         #: the orchestrator; ``None`` keeps minimal test doubles inert.
         self.admission = admission
+        #: Version of the planning rules (config/plan.yaml). A terminal
+        #: admission refusal records it in its settlement fingerprint, so a
+        #: later rules change re-opens the verdict exactly once while an
+        #: unrelated entity hint never does. Production threads the registry's.
+        self.planner_version = str(planner_version or PLANNER_VERSION_FALLBACK)
         #: A human decision outranks the automatic admission gate (the repo
         #: reads the append-only review audit; fakes may not implement it).
         self.human_reviewed = getattr(self.documents, "has_human_review", None)
@@ -813,6 +821,10 @@ class Extractor:
                 recorded = self._record_refusal(document, refused)
                 summary.bump("refused")
                 summary.bump(f"extract.refused.{refused}")
+                if recorded:
+                    # Counted apart from the refusal itself: "answered and
+                    # settled" is what stops the next cycle from re-offering it.
+                    summary.bump("extract.refusal_settled")
                 summary.outcomes.append(
                     {
                         "snapshot_id": snapshot.id,
@@ -1178,8 +1190,22 @@ class Extractor:
             role=getattr(document, "role", None),
         )
         # A terminal refusal is an answer: any earlier plan or acquisition
-        # attempt row is superseded by it, never advanced into a backoff.
-        settle_terminal(self.documents, document, stages=("plan", "acquire"))
+        # attempt row is superseded by it, never advanced into a backoff. The
+        # settlement carries the refusal code and the planner version, so the
+        # planning pass can tell a verdict decided by these rules (settled)
+        # from one they have moved past (stale) instead of re-opening it
+        # because an entity hint appeared: a text-level refusal does not
+        # depend on the hint.
+        settle_terminal(
+            self.documents,
+            document,
+            reason=reason_with_settlement(
+                reason,
+                planner_version=self.planner_version,
+                entity_hint=None,
+            ),
+            stages=("plan", "acquire"),
+        )
         return True
 
     # ------------------------------------------------------------------ linkage

@@ -96,6 +96,7 @@ from fmd.orchestrate.slots import (
     served_slot_phases,
 )
 from fmd.plan.gates import AdmissionPolicy
+from fmd.plan.versioning import planner_version
 
 
 @dataclass(frozen=True)
@@ -506,6 +507,9 @@ class BatchedRunner:
             # non-batched Extractor: one chain closes the gap-fill loop.
             gapfill_requests=gapfill_requests,
             admission=admission,
+            # Same planning-rules version as the planning pass: a refusal is
+            # re-opened only by an actual rules change, never by a hint.
+            planner_version=planner_version(getattr(registry, "plan", None)),
         )
 
     def _drain_gapfill_requests(

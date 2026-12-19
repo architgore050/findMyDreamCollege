@@ -26,6 +26,7 @@ from fmd.orchestrate.retry import (
     RetryPolicy,
     attempt_fingerprint,
     fingerprint_of,
+    is_admission_refusal,
     is_exhausted,
     is_terminal_http_status,
     is_terminal_plan_reason,
@@ -38,6 +39,7 @@ from fmd.orchestrate.retry import (
     settlement_fingerprint,
     settlement_is_stale,
 )
+from fmd.plan.versioning import planner_version
 
 
 def _config_dir(tmp_path, pipeline_yaml: str):
@@ -91,6 +93,46 @@ def test_settlement_fingerprint_bounds_terminal_reopen() -> None:
     # version it was decided at was never recorded).
     assert not settlement_is_stale("not_mlt_relevant", planner_version="6", entity_hint=None)
     assert settlement_is_stale("not_mlt_relevant", planner_version="6", entity_hint=7)
+
+
+def test_terminal_refusal_is_not_reopened_by_an_entity_hint() -> None:
+    """A not-MLT refusal answers the text: a later hint is not new input.
+
+    The settlement records the rules version, so an entity hint appearing (or
+    changing) after the refusal never buys a re-read; a planner version move
+    still justifies exactly one re-decision.
+    """
+    settled = reason_with_settlement("not_mlt_relevant", planner_version="6", entity_hint=None)
+
+    assert not settlement_is_stale(
+        settled, planner_version="6", entity_hint=7, terminal_refusal=True
+    )
+    assert not settlement_is_stale(
+        settled, planner_version="6", entity_hint=None, terminal_refusal=True
+    )
+    # Legacy rows (no fingerprint) are a content answer too, not "never decided".
+    assert not settlement_is_stale(
+        "not_mlt_relevant", planner_version="6", entity_hint=7, terminal_refusal=True
+    )
+    # The rules moving is the one input that still re-opens it.
+    assert settlement_is_stale(settled, planner_version="7", entity_hint=7, terminal_refusal=True)
+    # A row fingerprinted to an attempt on other bytes is never trusted as a
+    # settlement of these: a changed text digest still re-opens.
+    other_bytes = reason_with_fingerprint(
+        "not_mlt_relevant", text_digest="b" * 64, planner_version="6"
+    )
+    assert settlement_is_stale(
+        other_bytes, planner_version="6", entity_hint=7, terminal_refusal=True
+    )
+
+
+def test_admission_refusals_are_the_extract_gate_codes() -> None:
+    assert is_admission_refusal("not_mlt_relevant")
+    assert is_admission_refusal("no_mlt_programme|plan_v1")
+    assert is_admission_refusal("not_mlt_relevant|fp:plan_v1:ent_none")
+    assert not is_admission_refusal("family_undetected_exhausted")
+    assert not is_admission_refusal("mlt_relevance_ambiguous")
+    assert not is_admission_refusal(None)
 
 
 @pytest.mark.parametrize(
@@ -389,6 +431,55 @@ def test_failed_window_records_a_retry_then_parks_at_the_bound(tmp_path, registr
     stored = harness.documents.get(document.id)
     assert stored.plan_state == "needs_review"
     assert stored.plan_reason == "extract_retry_exhausted:chunk_failed:1"
+
+
+def _refused_result(reason: str = "not_mlt_relevant") -> Any:
+    """The pipeline's answer when the admission gates refuse the acquired text."""
+    return SimpleNamespace(
+        extraction_id=None,
+        claims=[],
+        rejections=[],
+        outcomes=[],
+        acquire=None,
+        skipped=True,
+        refused=reason,
+        refusal={"relevance": {"hits": []}},
+        chunking=None,
+    )
+
+
+def test_refused_document_is_settled_and_not_offered_again(tmp_path, registry) -> None:
+    """A terminal admission refusal answers the queue: no next-cycle re-read.
+
+    The refusal settles the plan AND acquire rows with the refusal code and its
+    settlement fingerprint, so the planning pass can tell the verdict is
+    settled (rather than a legacy row re-opened by the entity hint) and the
+    extract/acquire queue stops offering the same bytes.
+    """
+    harness = Harness(tmp_path, registry)
+    document, _snapshot = _seed_document(harness)
+    policy = RetryPolicy(max_attempts=5, backoff_s=0, max_backoff_s=0)
+
+    summary = _run(harness, _refused_result(), policy)
+
+    assert summary.counts["refused"] == 1
+    assert summary.counts["extract.refused.not_mlt_relevant"] == 1
+    assert summary.counts["extract.refusal_settled"] == 1
+    stored = harness.documents.get(document.id)
+    assert stored.plan_state == "abstained"
+    assert stored.plan_reason == "not_mlt_relevant"
+    for stage in ("plan", "acquire"):
+        row = harness.documents.get_retry(document.id, stage=stage)
+        assert row is not None and row.terminal is True
+        assert reason_code(row.last_reason) == "not_mlt_relevant"
+        assert fingerprint_of(row.last_reason) == settlement_fingerprint(
+            planner_version(None), entity_hint=None
+        )
+
+    # Next cycle: the queue does not offer the snapshot and no refusal repeats.
+    assert harness.snapshots.list_extractable("1.0.0") == []
+    again = _run(harness, _refused_result(), policy)
+    assert again.counts.get("refused", 0) == 0
 
 
 def _missing_parse_result() -> Any:

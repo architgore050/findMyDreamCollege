@@ -58,6 +58,7 @@ from fmd.orchestrate.score import score_programmes
 from fmd.paths import resolve_snapshot_dir
 from fmd.plan import DocumentPlanner
 from fmd.plan.gates import AdmissionPolicy
+from fmd.plan.versioning import planner_version
 from fmd.store import SnapshotStore
 
 logger = logging.getLogger(__name__)
@@ -1277,6 +1278,10 @@ class Orchestrator:
             # Pending gap-fill requests run first with a targeted focus.
             gapfill_requests=self._optional(GapfillRequestsRepo),
             admission=admission,
+            # The rules a refusal is settled against: same version the
+            # planning pass reads, so a settlement is only re-opened by an
+            # actual rules change.
+            planner_version=planner_version(getattr(self.registry, "plan", None)),
         )
         extractor.run(summary=summary, limit=limit, force=force)
         summary.metadata["tool_version"] = self.tool_version
