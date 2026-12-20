@@ -6020,6 +6020,8 @@ class CrawlFrontierRepo:
         *,
         source_ids: Iterable[str] | None = None,
         min_share: int = 1,
+        exclude_domains: Iterable[str] | None = None,
+        exclude_source_ids: Iterable[str] | None = None,
     ) -> list[FrontierRecord]:
         """Due rows in per-source rotation, then priority within a source.
 
@@ -6030,8 +6032,16 @@ class CrawlFrontierRepo:
         claim before any source gets its second one; a source that runs out
         releases its turns to the others (max-min fair online). The reserved
         ``source_ids`` query keeps the same rotation inside that subset.
+
+        ``exclude_domains``/``exclude_source_ids`` are the drain's cursor:
+        rows it already has in flight (one fetch per domain), domains it
+        quarantined or yield-stopped, and sources it stopped are filtered in
+        the database. A page therefore holds only dispatchable rows and the
+        caller never needs to buffer the backlog to skip them.
         """
         wanted = [str(value) for value in (source_ids or ()) if value]
+        excluded_domains = [str(value) for value in (exclude_domains or ()) if value]
+        excluded_sources = [str(value) for value in (exclude_source_ids or ()) if value]
         share = max(1, int(min_share))
         window = """
             WITH due AS (
@@ -6043,20 +6053,26 @@ class CrawlFrontierRepo:
                 FROM crawl_frontier cf
                 WHERE cf.state = 'queued' AND cf.next_allowed_at <= %s
             """
+        filters = ""
+        args: list[Any] = [at]
+        if wanted:
+            filters += " AND cf.source_id = ANY(%s)"
+            args.append(wanted)
+        if excluded_domains:
+            filters += " AND COALESCE(cf.domain, '') <> ALL(%s)"
+            args.append(excluded_domains)
+        if excluded_sources:
+            filters += " AND COALESCE(cf.source_id, '') <> ALL(%s)"
+            args.append(excluded_sources)
         order = """
             )
             SELECT * FROM due
             ORDER BY (source_rank - 1) / %s, priority DESC, next_allowed_at ASC, url ASC
             LIMIT %s
         """
+        args.extend([share, limit])
         with self.db.connection() as conn:
-            if wanted:
-                rows = conn.execute(
-                    window + " AND cf.source_id = ANY(%s)" + order,
-                    (at, wanted, share, limit),
-                ).fetchall()
-            else:
-                rows = conn.execute(window + order, (at, share, limit)).fetchall()
+            rows = conn.execute(window + filters + order, tuple(args)).fetchall()
         return [FrontierRecord.model_validate(row) for row in rows]
 
     def count_due_by_source(self, at: datetime) -> dict[str, int]:

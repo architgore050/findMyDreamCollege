@@ -75,7 +75,7 @@ from fmd.net.policy import (
 )
 from fmd.orchestrate.adapters import call_fetch
 from fmd.orchestrate.enumeration import EnumerationStore
-from fmd.orchestrate.ledger import RunSummary
+from fmd.orchestrate.ledger import MAX_RETAINED_OUTCOMES, BoundedDetailList, RunSummary
 from fmd.orchestrate.plan import bump_entity_hint, bump_programme_gate
 from fmd.plan import persist_plan
 from fmd.plan.duplicates import duplicate_reason
@@ -92,6 +92,14 @@ DEFAULT_SOURCE_FAILURE_BUDGET = 5
 #: Backwards-compatible alias; the effective value is read per source.
 SIMHASH_MAX_DISTANCE = DEFAULT_SIMHASH_THRESHOLD
 PAGINATION_REPEAT = "pagination_repeat"
+#: Frontier rows one drain page holds per worker. A page is claimed before the
+#: next one is listed (the durable claim is the cursor), so this only trades SQL
+#: round trips against the memory of rows waiting for their domain's turn. Four
+#: per worker keeps the pool fed across several completions while a page stays
+#: a few hundred KiB (measured ~2.2 KiB per FrontierRecord).
+CRAWL_PAGE_PER_WORKER = 4
+#: Floor of a page for narrow runs (one or two workers).
+CRAWL_PAGE_MIN = 32
 
 
 @dataclass(frozen=True)
@@ -925,6 +933,13 @@ class Crawler:
         (``in_progress``, committed) before its fetch starts, and outcomes are
         applied on this thread in submission order, so frontier state and the
         summary counts do not depend on which host answers first.
+
+        Memory is bounded by the fetch width, not the backlog: the frontier is
+        listed one fixed page at a time and every listed row is claimed before
+        the next page (the claim is the cursor), the pending buffer never
+        exceeds one page, and the ordered-application buffer holds one fetch
+        result per worker. A drain of tens of thousands of due rows therefore
+        runs in the memory of a drain of a few hundred.
         """
         # Failed rows are parked with a recheck stamp, not buried: wake the ones
         # whose cooldown elapsed before claiming work this run. The orchestration
@@ -967,14 +982,34 @@ class Crawler:
         self._cycle_transport_failures = {}
 
         workers = self._crawl_concurrency()
-        # Two queued fetches per worker: outcomes are applied in submission
-        # order, so while a slow host's result is awaited the pool must still
-        # have work it can start.
-        backlog = workers * 2
+        # The ordered-application buffer is ONE fetch per worker: a FetchResult
+        # (with its body) is held until every earlier submission is applied, so
+        # a buffer of 2x the width doubled the retained bodies for no extra
+        # concurrency (drained13af was OOM-killed at a 9.5 GiB peak). Bounding
+        # it by max_in_flight keeps the pool fully fed while the memory a slow
+        # host can pin is one body per worker.
+        backlog = workers
+        # Bounded listing page: the claim is the cursor (claimed rows leave the
+        # due set) and busy/excluded domains are filtered in the query, so no
+        # rows are buffered just to be skipped, and the whole due backlog is
+        # never materialised.
+        page = max(CRAWL_PAGE_MIN, workers * CRAWL_PAGE_PER_WORKER)
         pending: deque[Any] = deque()
-        known: set[str] = set()
+        pending_urls: set[str] = set()
         attempts: deque[_Attempt] = deque()
         busy_domains: set[str] = set()
+        # Domains given up on this cycle (quarantine / yield stop): excluded
+        # from every later page so the drain cannot spin on rows it refuses.
+        excluded_domains: set[str] = set()
+        # Exclusion set that already produced an empty page. Exclusions only
+        # grow between two claims, and a query over a superset cannot find rows
+        # the smaller one missed, so re-listing while the set is unchanged is
+        # pure round trips (a one-domain backlog would do one per fetch). The
+        # cache is dropped when the set shrinks below it (a domain is freed with
+        # nothing pending for it); a row that becomes due meanwhile is listed at
+        # the next refill, at most one page of fetches later.
+        empty_at: frozenset[str] | None = None
+        listed_any = False
         abort: NetworkUnavailable | None = None
         executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="fmd-crawl")
         try:
@@ -986,28 +1021,52 @@ class Crawler:
                 ):
                     record = self._take_dispatchable(pending, busy_domains)
                     if record is None:
+                        if len(pending) >= page:
+                            # Every buffered row waits on a busy domain: a
+                            # fetch must finish before another page is useful.
+                            break
+                        exclusions = frozenset(
+                            {*busy_domains, *excluded_domains, *self._stopped_sources}
+                        )
+                        if empty_at is not None and exclusions >= empty_at:
+                            break
                         fresh = self._list_more(
-                            known=known,
+                            busy=busy_domains,
+                            excluded=excluded_domains,
                             reserved=reserved,
                             reserved_done=reserved_done,
                             reserve_target=reserve_target,
                             min_share=min_share,
-                            workers=workers,
+                            room=page - len(pending),
                         )
                         if not fresh:
+                            empty_at = exclusions
                             break
+                        empty_at = None
+                        listed_any = True
+                        added = False
                         for item in fresh:
-                            known.add(item.url)
+                            if item.url in pending_urls:
+                                continue
+                            pending_urls.add(item.url)
                             pending.append(item)
+                            added = True
+                        if not added:
+                            # A repo that ignores the exclusions cannot make
+                            # the drain spin on the same rows forever.
+                            break
                         continue
+                    pending_urls.discard(record.url)
                     source_id = str(getattr(record, "source_id", None) or "")
                     if source_id in self._stopped_sources:
                         continue
                     if self.frontier._quarantined(record.domain):
                         summary.bump("quarantined")
+                        excluded_domains.add(record.domain)
                         continue
                     if self.frontier.should_stop(record.domain):
                         summary.bump("yield_stopped")
+                        excluded_domains.add(record.domain)
                         continue
                     # Durable claim BEFORE the fetch: a crash from here on
                     # leaves in_progress rows the next drain requeues, never a
@@ -1036,7 +1095,7 @@ class Crawler:
                     if source_id in reserved and reserved_done < reserve_target:
                         reserved_done += 1
                 if not attempts:
-                    if processed == 0 and not known:
+                    if processed == 0 and not listed_any:
                         summary.bump("no_due")
                     break
                 # Apply in submission order, never completion order: counters,
@@ -1057,7 +1116,6 @@ class Crawler:
                     self._apply(
                         attempt.record, result, summary=summary, source_id=attempt.source_id
                     )
-                known.discard(attempt.record.url)
                 processed += 1
                 attempted_by_source[attempt.source_id] = (
                     attempted_by_source.get(attempt.source_id, 0) + 1
@@ -1140,45 +1198,58 @@ class Crawler:
     def _list_more(
         self,
         *,
-        known: set[str],
+        busy: set[str],
+        excluded: set[str],
         reserved: set[str],
         reserved_done: int,
         reserve_target: int,
         min_share: int,
-        workers: int,
+        room: int,
     ) -> list[Any]:
-        """List frontier rows not seen yet this drain.
+        """List the next bounded page of dispatchable frontier rows.
 
-        The general query asks for ``len(known)`` extra rows: rows already
-        pending (or skipped by policy) stay queued and would otherwise fill
-        the batch, hiding other domains further down the same ordering. With
-        ``limit = len(known) + N`` at least N rows outside ``known`` come back
-        whenever that many due rows exist at all.
+        The durable claim is the cursor: every listed row is claimed before the
+        next page is read, so it leaves the due set and can never be listed
+        twice. ``busy`` (one fetch per domain) and ``excluded`` (quarantined or
+        yield-stopped domains) are filtered in the query itself, so a page never
+        carries rows the caller would have to buffer and skip - the reason the
+        page size is fixed instead of growing with the number of known rows.
+
+        The reserved-share query runs first (a flooded frontier must not bury
+        the institution source) and the general query fills the rest.
         """
+        if room <= 0:
+            return []
+        domains = {*busy, *excluded}
         batch: list[Any] = []
-        if reserved_done < reserve_target:
+        if reserved and reserved_done < reserve_target:
             batch.extend(
                 self.frontier.repo.list_due(
                     utc(),
-                    reserve_target - reserved_done,
+                    min(room, reserve_target - reserved_done),
                     source_ids=reserved,
                     min_share=min_share,
+                    exclude_domains=domains,
+                    exclude_source_ids=self._stopped_sources,
                 )
             )
-        seen = {record.url for record in batch}
-        batch.extend(
-            record
-            for record in self.frontier.repo.list_due(
-                utc(), max(25, workers) + len(known), min_share=min_share
+        remaining = room - len(batch)
+        if remaining > 0:
+            batch.extend(
+                self.frontier.repo.list_due(
+                    utc(),
+                    remaining,
+                    min_share=min_share,
+                    exclude_domains=domains,
+                    exclude_source_ids=self._stopped_sources,
+                )
             )
-            if record.url not in seen
-        )
         fresh: list[Any] = []
-        taken = set(known)
+        seen: set[str] = set()
         for record in batch:
-            if record.url in taken:
+            if record.url in seen:
                 continue
-            taken.add(record.url)
+            seen.add(record.url)
             fresh.append(record)
         return fresh
 
@@ -1547,7 +1618,13 @@ class Crawler:
             # A near-duplicate must never look like "sparse data" in a run
             # summary: keep the threshold, the compared document, the basis and
             # the text hash so a review can tell boilerplate from a real mirror.
-            summary.metadata.setdefault("dedupe", []).append(dict(entry))
+            # The list is bounded (exact totals by reason survive in the
+            # truncation marker): one entry per duplicate was per-ref detail.
+            dedupe_log = summary.metadata.get("dedupe")
+            if not isinstance(dedupe_log, BoundedDetailList):
+                dedupe_log = BoundedDetailList(MAX_RETAINED_OUTCOMES)
+                summary.metadata["dedupe"] = dedupe_log
+            dedupe_log.append(dict(entry))
         else:
             self.snapshots.create(
                 SnapshotCreate(
