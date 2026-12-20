@@ -480,6 +480,37 @@ def test_frontier_list_due_rotates_sources(pg_database) -> None:
             repo.set_state(record.url, "done")
 
 
+def test_frontier_list_due_excludes_domains_and_sources(pg_database) -> None:
+    """The drain's cursor filters in SQL: busy/excluded rows never enter a page."""
+    suffix = _suffix()
+    repo = CrawlFrontierRepo(pg_database)
+    when = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
+    alpha = f"alpha-{suffix}.ac.in"
+    beta = f"beta-{suffix}.ac.in"
+    source = f"unit-{suffix}"
+    bulk = f"bulk-{suffix}"
+    for url, domain, source_id in (
+        (f"https://{alpha}/1.pdf", alpha, source),
+        (f"https://{alpha}/2.pdf", alpha, source),
+        (f"https://{beta}/1.pdf", beta, source),
+        (f"https://bulk-{suffix}.ac.in/1.pdf", f"bulk-{suffix}.ac.in", bulk),
+    ):
+        repo.enqueue(
+            FrontierUpsert(url=url, domain=domain, source_id=source_id, next_allowed_at=when)
+        )
+    try:
+        excluded = repo.list_due(when, limit=10, source_ids=[source], exclude_domains=[alpha])
+        assert [row.url for row in excluded] == [f"https://{beta}/1.pdf"]
+        excluded = repo.list_due(when, limit=10, exclude_source_ids=[bulk])
+        assert all(row.source_id != bulk for row in excluded)
+        assert any(row.url == f"https://{alpha}/1.pdf" for row in excluded)
+        # Nothing was consumed: an exclusion only hides rows from this query.
+        assert len(repo.list_due(when, limit=10, source_ids=[source, bulk])) == 4
+    finally:
+        for record in repo.list_due(when, limit=10, source_ids=[source, bulk]):
+            repo.set_state(record.url, "done")
+
+
 def test_frontier_repo_backoff_and_domain_accounting(pg_database) -> None:
     domain = f"page-{_suffix()}.ac.in"
     url = f"https://{domain}/report.pdf"

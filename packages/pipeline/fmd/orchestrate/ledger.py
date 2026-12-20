@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -55,6 +56,63 @@ PLANNING_PASS_EFFECTIVE_COUNT_KEYS = ("planned",)
 #: Backwards-compatible crawl definition (the original single-stage name).
 EFFECTIVE_COUNT_KEYS = CRAWL_EFFECTIVE_COUNT_KEYS
 
+#: Detail entries a run summary keeps in ``outcomes``. The counters stay exact
+#: and unbounded; this list is review detail, and a drain of tens of thousands
+#: of refs would otherwise retain one dict per ref for the whole cycle (measured
+#: ~2 KiB each: 25k outcomes = ~48 MiB, doubled while the manifest serialises).
+#: 1000 keeps every reason kind observable while a manifest stays a few MiB.
+MAX_RETAINED_OUTCOMES = 1000
+#: Planned URLs are the dry run's deliverable (~100 B each): 10k = ~1 MiB. A
+#: production drain does not fill this list at all (enqueue is the durable plan).
+MAX_RETAINED_PLANNED_URLS = 10_000
+
+
+class BoundedDetailList(list[Any]):
+    """A detail list bounded in memory whose totals stay exact.
+
+    Every appended entry is tallied before the cap decides whether the entry
+    itself is kept, so a truncated list still reports exactly how many of each
+    kind happened (``by_kind``) and how many were dropped. The authoritative
+    counters live in the run summary's ``counts``; this only bounds the detail.
+    """
+
+    def __init__(self, max_entries: int) -> None:
+        super().__init__()
+        self.max_entries = max(0, int(max_entries))
+        self.dropped = 0
+        self.by_kind: dict[str, int] = {}
+
+    @staticmethod
+    def kind(entry: Any) -> str:
+        if not isinstance(entry, dict):
+            return "entry"
+        kind = str(entry.get("outcome") or entry.get("status") or "unknown")
+        reason = str(entry.get("reason") or "")
+        return f"{kind}:{reason}" if reason else kind
+
+    def append(self, entry: Any) -> None:
+        kind = self.kind(entry)
+        self.by_kind[kind] = self.by_kind.get(kind, 0) + 1
+        if len(self) < self.max_entries:
+            super().append(entry)
+        else:
+            self.dropped += 1
+
+    def extend(self, entries: Iterable[Any]) -> None:
+        for entry in entries:
+            self.append(entry)
+
+    def bounded(self) -> dict[str, Any] | None:
+        """Honest marker for a truncated list, or ``None`` when nothing was lost."""
+        if not self.dropped:
+            return None
+        return {
+            "kept": len(self),
+            "dropped": self.dropped,
+            "total": len(self) + self.dropped,
+            "by_kind": dict(sorted(self.by_kind.items())),
+        }
+
 
 def utcnow() -> datetime:
     return datetime.now(UTC)
@@ -76,8 +134,12 @@ class RunSummary:
     counts: dict[str, int] = field(default_factory=dict)
     sources: list[dict[str, Any]] = field(default_factory=list)
     failures: list[dict[str, Any]] = field(default_factory=list)
-    planned_urls: list[str] = field(default_factory=list)
-    outcomes: list[dict[str, Any]] = field(default_factory=list)
+    planned_urls: list[str] = field(
+        default_factory=lambda: BoundedDetailList(MAX_RETAINED_PLANNED_URLS)
+    )
+    outcomes: list[dict[str, Any]] = field(
+        default_factory=lambda: BoundedDetailList(MAX_RETAINED_OUTCOMES)
+    )
     metadata: dict[str, Any] = field(default_factory=dict)
     failed: bool = False
 
@@ -153,8 +215,25 @@ class RunSummary:
             payload["planned_urls"] = self.planned_urls
         if self.outcomes:
             payload["outcomes"] = self.outcomes
-        if self.metadata:
-            payload["metadata"] = self.metadata
+        # A bounded detail list says what it dropped: the counters above stay
+        # exact, so a truncated manifest can never look like a complete one.
+        bounded: dict[str, Any] = {}
+        details: list[tuple[str, Any]] = [
+            ("outcomes", self.outcomes),
+            ("planned_urls", self.planned_urls),
+            *self.metadata.items(),
+        ]
+        for name, value in details:
+            if not isinstance(value, BoundedDetailList):
+                continue
+            marker = value.bounded()
+            if marker is not None and name not in bounded:
+                bounded[name] = marker
+        metadata = self.metadata
+        if bounded:
+            metadata = {**metadata, "detail_bounded": bounded}
+        if metadata:
+            payload["metadata"] = metadata
         return payload
 
     def as_json(self) -> str:

@@ -36,8 +36,8 @@ from fmd.fetch.types import FetchRequest, FetchResult
 from fmd.frontier.queue import Frontier
 from fmd.frontier.state import InMemoryDomainStateStore
 from fmd.net.policy import fetch_policy_from_mapping, get_fetch_policy
-from fmd.orchestrate.crawl import Crawler
-from fmd.orchestrate.ledger import RunSummary
+from fmd.orchestrate.crawl import CRAWL_PAGE_MIN, Crawler
+from fmd.orchestrate.ledger import MAX_RETAINED_OUTCOMES, RunSummary
 from fmd.store import SnapshotStore
 
 
@@ -305,3 +305,140 @@ def test_crawl_concurrency_comes_from_the_registry() -> None:
     assert fetch_policy_from_mapping({"crawl": {"max_in_flight": 3}}).crawl_max_in_flight == 3
     assert fetch_policy_from_mapping({}).crawl_max_in_flight == 8
     assert get_fetch_policy().crawl_max_in_flight >= 1
+
+
+# ----------------------------------------------------------- bounded backlog
+
+
+class ListingSpy:
+    """Frontier repo wrapper recording every due-page request.
+
+    The drain must stream the frontier: each request is bounded, and the next
+    page is only read after the previous one was claimed. The spy proves both
+    from the outside - the limits it was asked with and the rows returned.
+    """
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self.calls: list[dict[str, Any]] = []
+
+    def list_due(self, *args: Any, **kwargs: Any) -> list[Any]:
+        rows = self._inner.list_due(*args, **kwargs)
+        self.calls.append(
+            {
+                "limit": args[1] if len(args) > 1 else kwargs.get("limit"),
+                "rows": len(rows),
+                "excluded_domains": len(kwargs.get("exclude_domains") or ()),
+            }
+        )
+        return rows
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+def _spied(frontier: Frontier) -> ListingSpy:
+    spy = ListingSpy(frontier.repo)
+    frontier.repo = spy
+    return spy
+
+
+def test_the_frontier_is_streamed_in_bounded_pages() -> None:
+    """A big due backlog is never materialised: pages are bounded and claimed.
+
+    Every page goes out with a fixed small limit (never the backlog size), and
+    each URL is fetched exactly once: the durable claim is the cursor between
+    pages.
+    """
+    frontier = make_frontier()
+    urls = [f"https://d{index % 24}.ac.in/{index}.txt" for index in range(240)]
+    _enqueue(frontier, urls)
+    spy = _spied(frontier)
+    fetcher = ProbeFetcher()
+    crawler = _crawler(frontier, fetcher, concurrency=2)
+    summary = _summary()
+
+    crawler.drain(summary=summary)
+
+    assert summary.counts["attempted"] == 240
+    # Every fetched ref reached an outcome (some bodies are near-duplicates).
+    assert summary.counts.get("stored", 0) + summary.counts.get("deduped", 0) == 240
+    assert len(fetcher.calls) == 240
+    assert len(set(fetcher.calls)) == 240  # no URL fetched twice
+    assert len(spy.calls) > 1  # more than one page was read
+    assert max(call["limit"] for call in spy.calls) <= CRAWL_PAGE_MIN
+    assert max(call["rows"] for call in spy.calls) <= CRAWL_PAGE_MIN
+
+
+def test_one_domain_backlog_does_not_grow_the_listing() -> None:
+    """A domain with a hundred due rows stays a bounded page, not a pending pile.
+
+    The busy domain is excluded in the query instead of being re-listed and
+    buffered: one page per refill, and no URL is fetched twice.
+    """
+    frontier = make_frontier()
+    urls = [f"https://alpha.ac.in/{index}.txt" for index in range(100)]
+    _enqueue(frontier, urls)
+    spy = _spied(frontier)
+    fetcher = ProbeFetcher()
+    crawler = _crawler(frontier, fetcher, concurrency=2)
+    summary = _summary()
+
+    crawler.drain(summary=summary)
+
+    assert summary.counts["attempted"] == 100
+    assert len(set(fetcher.calls)) == 100
+    pages = 100 // CRAWL_PAGE_MIN + 1
+    # One page per refill (plus the final empty probe), never one per fetch.
+    assert len(spy.calls) <= 2 * pages + 1
+
+
+def test_the_ordered_fetch_buffer_is_bounded_by_the_fetch_width() -> None:
+    """At most one submitted fetch per worker: a slow host cannot pin more.
+
+    Results are applied in submission order, so each future's body is held
+    until its turn; the buffer (``peak_submitted``) is what bounds that memory.
+    """
+    frontier = make_frontier()
+    urls = [f"https://d{index}.ac.in/{index}.txt" for index in range(6)]
+    _enqueue(frontier, urls)
+    crawler = _crawler(frontier, ProbeFetcher(), concurrency=3)
+    summary = _summary()
+
+    crawler.drain(summary=summary)
+
+    concurrency = summary.metadata["drain"]["concurrency"]
+    assert concurrency["max_in_flight"] == 3
+    assert concurrency["peak_submitted"] <= 3
+    assert concurrency["peak_running"] <= 3
+
+
+def test_outcome_detail_is_bounded_while_counts_stay_exact(monkeypatch) -> None:
+    """Thousands of per-ref outcomes become a bounded sample + exact totals.
+
+    The counters are the record; the detail list is review material and must
+    not retain one dict per ref for the whole cycle. The truncation marker says
+    exactly what was dropped and of which kind.
+    """
+
+    class ServerErrorFetcher:
+        def fetch(self, request: FetchRequest) -> FetchResult:
+            return response(request.url, status=500)
+
+    clock = FakeClock()
+    monkeypatch.setattr("fmd.orchestrate.crawl.utc", clock.now)
+    total = MAX_RETAINED_OUTCOMES + 200
+    frontier = make_frontier(clock=clock)
+    _enqueue(frontier, [f"https://d{index % 12}.ac.in/{index}.txt" for index in range(total)])
+    crawler = _crawler(frontier, ServerErrorFetcher(), concurrency=4)
+    summary = _summary()
+
+    crawler.drain(summary=summary)
+
+    assert summary.counts["attempted"] == total
+    assert summary.counts["failed"] == total
+    assert len(summary.outcomes) == MAX_RETAINED_OUTCOMES
+    marker = summary.as_dict()["metadata"]["detail_bounded"]["outcomes"]
+    assert marker["total"] == total
+    assert marker["dropped"] == total - MAX_RETAINED_OUTCOMES
+    assert marker["by_kind"]["failed:http_500"] == total

@@ -416,6 +416,31 @@ def test_list_due_priority_still_wins_inside_a_rotation_round() -> None:
     assert [row.source_id for row in repo.list_due(when, limit=2)] == ["small", "bulk"]
 
 
+def test_list_due_excludes_domains_and_sources_already_held() -> None:
+    """The drain's cursor: busy/excluded rows are filtered, never buffered."""
+    from fmd.db.repositories import FrontierUpsert
+
+    repo = InMemoryFrontierRepo()
+    when = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
+    rows = [
+        ("https://alpha.ac.in/1.pdf", "alpha.ac.in", "institution_sites"),
+        ("https://alpha.ac.in/2.pdf", "alpha.ac.in", "institution_sites"),
+        ("https://beta.ac.in/1.pdf", "beta.ac.in", "institution_sites"),
+        ("https://bulk.ac.in/1.pdf", "bulk.ac.in", "bulk_regulator"),
+    ]
+    for url, domain, source_id in rows:
+        repo.enqueue(
+            FrontierUpsert(url=url, domain=domain, source_id=source_id, next_allowed_at=when)
+        )
+
+    excluded = repo.list_due(when, limit=10, exclude_domains=["alpha.ac.in"])
+    assert {row.domain for row in excluded} == {"beta.ac.in", "bulk.ac.in"}
+    excluded = repo.list_due(when, limit=10, exclude_source_ids=["bulk_regulator"])
+    assert [row.source_id for row in excluded] == ["institution_sites"] * 3
+    # Nothing was consumed: an exclusion only hides rows from this query.
+    assert len(repo.list_due(when, limit=10)) == 4
+
+
 def test_low_priority_urls_are_delayed_not_starved() -> None:
     """The bounded queue drains known low-value URLs after the high-value ones."""
     from fmd.discover.base import DocumentRef

@@ -47,6 +47,8 @@ class FrontierRepo(Protocol):
         *,
         source_ids: Iterable[str] | None = None,
         min_share: int = 1,
+        exclude_domains: Iterable[str] | None = None,
+        exclude_source_ids: Iterable[str] | None = None,
     ) -> list[FrontierRecord]:  # pragma: no cover
         ...
 
@@ -170,20 +172,29 @@ class InMemoryFrontierRepo:
         *,
         source_ids: Iterable[str] | None = None,
         min_share: int = 1,
+        exclude_domains: Iterable[str] | None = None,
+        exclude_source_ids: Iterable[str] | None = None,
     ) -> list[FrontierRecord]:
         """Due rows in per-source rotation (the SQL window's mirror).
 
         Each source's rows are ranked by priority, due time and URL; the batch
         is then filled round-robin so one source cannot monopolise it.
         ``min_share`` is how many rows one source takes per round.
+        ``exclude_domains``/``exclude_source_ids`` drop rows a drain already
+        has in flight, has quarantined or has stopped, so a listed page never
+        carries work the caller cannot dispatch (mirror of the SQL filter).
         """
         wanted = {str(value) for value in (source_ids or ()) if value}
+        excluded_domains = {str(value) for value in (exclude_domains or ()) if value}
+        excluded_sources = {str(value) for value in (exclude_source_ids or ()) if value}
         due = [
             record
             for record in self._items.values()
             if record.state == "queued"
             and record.next_allowed_at <= at
             and (not wanted or str(record.source_id or "") in wanted)
+            and str(record.domain or "") not in excluded_domains
+            and str(record.source_id or "") not in excluded_sources
         ]
         by_source: dict[str, list[FrontierRecord]] = {}
         for record in sorted(
