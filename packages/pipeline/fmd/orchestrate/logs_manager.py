@@ -877,6 +877,18 @@ def _aggregate_failures(
             continue
         total += 1
         by_reason["transfer_timeout"] = by_reason.get("transfer_timeout", 0) + 1
+    # Retryable fetch failures (http_500 park/requeue and kin) are recorded
+    # outcomes that never reach ``summary.fail`` either, so the rollup above
+    # undercounted them (4 vs 5 failed). By crawl construction a failed
+    # outcome absent from the failures list IS the retryable set (every
+    # non-retryable failure calls ``summary.fail``), so count each such
+    # outcome once here — transfer parks excluded, they have their bucket.
+    for record in _retryable_failed_records(crawl):
+        if (record.get("url"), record.get("reason")) in failure_keys:
+            continue
+        total += 1
+        coded = counter_code(record.get("reason") or "child_nonzero")
+        by_reason[coded] = by_reason.get(coded, 0) + 1
     return {"count": total, "by_reason": dict(sorted(by_reason.items()))}
 
 
@@ -1375,6 +1387,35 @@ _TRANSFER_FIELD_RE = re.compile(
 )
 
 
+def _retryable_failed_records(crawl: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+    """Retryable fetch-failure outcomes from a crawl summary (park/requeue).
+
+    A crawl ``failed`` outcome that never reached ``summary.failures`` was
+    retryable by construction (the frontier requeues/parks it; only a
+    non-retryable failure is recorded as a stage failure). Transfer-timeout
+    parks are excluded here: they already roll up under their own coded
+    bucket in :func:`_transfer_timeout_records`. Callers dedupe against the
+    failures list by ``(url, reason)`` so a non-retryable outcome present in
+    both places is counted exactly once.
+    """
+    records: list[dict[str, Any]] = []
+    for outcome in (crawl or {}).get("outcomes") or []:
+        if not isinstance(outcome, dict) or outcome.get("outcome") != "failed":
+            continue
+        reason = str(outcome.get("reason") or "")
+        if reason.startswith("transfer_timeout"):
+            continue
+        records.append(
+            {
+                "url": outcome.get("url"),
+                "reason": reason,
+                "retry_state": outcome.get("retry_state"),
+                "outcome": outcome,
+            }
+        )
+    return records
+
+
 def _transfer_timeout_records(crawl: Mapping[str, Any] | None) -> list[dict[str, Any]]:
     """Structured transfer-timeout parks parsed from a crawl summary's outcomes.
 
@@ -1832,6 +1873,30 @@ def _build_incidents(
                     extra={
                         **{key: value for key, value in record.items() if key != "reason"},
                         "detail": record.get("reason"),
+                    },
+                )
+            # Retryable fetch failures (http_500 park/requeue and kin) never
+            # reached ``failures`` above either: one incident per outcome,
+            # deduped the same way, so the incident set reconciles with the
+            # failures rollup by reason.
+            for record in _retryable_failed_records(summary):
+                if (record.get("url"), record.get("reason")) in failure_keys:
+                    continue
+                coded_reason = counter_code(record.get("reason") or "child_nonzero")
+                add(
+                    "fetch_failed",
+                    stage="crawl",
+                    reason=coded_reason,
+                    parts=[
+                        record.get("url"),
+                        record.get("retry_state"),
+                        record.get("reason"),
+                    ],
+                    extra={
+                        "url": record.get("url"),
+                        "retry_state": record.get("retry_state"),
+                        "detail": record.get("reason"),
+                        "outcome": record.get("outcome"),
                     },
                 )
         # A parked institution domain is a bounded, cooled-down source outcome

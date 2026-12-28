@@ -433,6 +433,88 @@ def test_transfer_timeout_parks_surface_in_quality_stats(tmp_path: Path):
     assert incidents[0]["transfer_elapsed_s"] == 100.0
 
 
+def test_retryable_http_500_outcomes_surface_in_failures_and_incidents(tmp_path: Path):
+    # A retryable http_500 (requeue, then park at max attempts) never reaches
+    # summary.failures, so the rollup undercounted failed fetches (4 vs 5).
+    # Both http_500 outcomes must land in failures.by_reason + incidents,
+    # while the non-retryable http_403 already in failures counts once.
+    run_id = "crawl-retryable-run"
+    run_dir = tmp_path / "run"
+    raw = run_dir / "raw" / run_id
+    raw.mkdir(parents=True)
+    summary = {
+        "run_id": run_id,
+        "stage": "crawl",
+        "started_at": "2026-12-29T10:00:00+00:00",
+        "finished_at": "2026-12-29T10:30:00+00:00",
+        "duration_ms": 1800000,
+        "ok": False,
+        "counts": {"attempted": 3, "failed": 3, "fetch_failed.http_500": 2},
+        "outcomes": [
+            {
+                "url": "https://college.ac.in/broken-a",
+                "outcome": "failed",
+                "reason": "http_500",
+                "retry_state": "queued",
+            },
+            {
+                "url": "https://college.ac.in/broken-b",
+                "outcome": "failed",
+                "reason": "http_500",
+                "retry_state": "failed",
+            },
+            {
+                "url": "https://college.ac.in/forbidden",
+                "outcome": "failed",
+                "reason": "http_403",
+                "retry_state": "queued",
+            },
+        ],
+        "failures": [
+            {
+                "stage": "crawl.fetch",
+                "reason": "http_403",
+                "url": "https://college.ac.in/forbidden",
+            }
+        ],
+    }
+    (raw / "01-crawl.stdout.log").write_text(json.dumps(summary) + "\n", encoding="utf-8")
+    events = [
+        {
+            "event": "run.start",
+            "run_id": run_id,
+            "chain": ["crawl"],
+            "ts": "2026-12-29T10:00:00+00:00",
+        },
+        {
+            "event": "run.end",
+            "run_id": run_id,
+            "status": "failed",
+            "exit_code": 1,
+            "duration_s": 1800.0,
+        },
+    ]
+    (run_dir / "events.ndjson").write_text(
+        "".join(json.dumps(event) + "\n" for event in events), encoding="utf-8"
+    )
+
+    stats = compute_run_stats(run_dir, run_id=run_id)
+
+    # Exact reconciliation: 2 retryable http_500 + 1 non-retryable http_403
+    # (counted once via failures, not again via its outcome).
+    assert stats["failures"]["count"] == 3
+    assert stats["failures"]["by_reason"] == {"http_403": 1, "http_500": 2}
+    assert stats["findings"]["failure"] is True
+    incidents = [i for i in stats["incidents"] if i["kind"] == "fetch_failed"]
+    assert {i["url"] for i in incidents} == {
+        "https://college.ac.in/broken-a",
+        "https://college.ac.in/broken-b",
+    }
+    assert all(i["reason"] == "http_500" for i in incidents)
+    parked = next(i for i in incidents if i["url"].endswith("broken-b"))
+    assert parked["retry_state"] == "failed"
+
+
 def test_fetch_completions_mb_per_s_and_mean_elapsed_from_real_events(tmp_path: Path):
     # Corrected-bar reporting (iii): fetched MB/s over the drain window and
     # E[T] (mean elapsed of ok fetches) with the attempts count, computed
