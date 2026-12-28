@@ -35,9 +35,23 @@ A stage is good enough when the next stage can trust it as sole supplier:
   violations; dedupe basis auditable on 100% of stored docs.
 - 0 domains stuck without a terminal/cooldown reason; zero-ref domains
   explained.
-- Sustained throughput ≥0.25 URL/s at the configured concurrency;
-  memory bounded by in-flight width, not backlog size.
-- Measurement QN: `metadata.drain{budget,attempted,done_*}`,
+- Throughput (corrected derivation, 2026-12-29): a fixed URL/s bar is
+  meaningless without the transfer-time distribution, because steady-state
+  drain rate is bounded by concurrency over mean transfer time, `W/E[T]`,
+  whatever the code does. The old "≥0.25 URL/s" came from drained13ad
+  (249 fetched in 7835 s ≈ 32 s/URL serial per domain; ×8 domains = 0.25/s).
+  This corpus is a different mix: mean transfer 162 s (median elapsed
+  10.4 s, ok rates median ~23 KB/s, 24 MB drips at 11-27 KB/s), so
+  0.25 URL/s would need W ≥ 41 (0.25 × 162) — a politeness/width change,
+  not an efficiency fix. The bars are therefore: (i) drain-only
+  steady-state efficiency ≥0.8×W/E[T] measured from fetch completions
+  over ≥200 attempts (this corpus at W=8: ≥0.040 URL/s); (ii) batch
+  makespan ≤1.2×max(Σdur/W, max_task) over the same completions;
+  (iii) fetched MB/s reported alongside any URL/s figure, with E[T] and
+  the corpus mix stated. Memory bounded by in-flight width, not backlog
+  size.
+- Measurement QN: `metadata.drain{budget,attempted,done_*}` plus fetched
+  MB/s and E[T] from fetch completions (see throughput derivation above),
   `metadata.admission{bound,queued_at_start,deferred_by_cap}`,
   `metadata.frontier{*}`, `drain.concurrency{peak_running}`,
   `scrape-failures` log. QL: manual sample of 20 fetched docs (right

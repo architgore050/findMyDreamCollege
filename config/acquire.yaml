@@ -584,12 +584,19 @@ web_politeness:
     #     the frontier reached ~25k queued vs ~5k done. The queue grew every
     #     cycle regardless of processing, and depth - not drain capacity -
     #     decided what a cycle could reach.
-    #   Value: 1000 queued rows. Measured drain is 249 fetched in 7835 s on
-    #     drained13ad = 0.032/s serial per domain; at max_in_flight=8 distinct
-    #     domains that is ~0.26/s parallel, so 1000 queued is ~1 h of buffered
-    #     drain work - far above the 8-worker fetch width (the drain never
-    #     starves within a cycle, and 1000 is 4x the 249 actually fetched in
-    #     that long run), while sitting 25x below the bloated queue observed.
+    #   Value: 1000 queued rows. Purpose: cap queue growth, 25x below the
+    #     bloated ~25k queue observed; the value is unchanged by the
+    #     throughput-bar correction (requirements.md crawl, 2026-12-29).
+    #     That correction retires the old "~0.26/s parallel" estimate: it was
+    #     drained13ad's 0.032/s serial rate (249 fetched in 7835 s, ~32 s/URL)
+    #     multiplied by max_in_flight=8. This corpus drips far slower
+    #     (mean transfer E[T]=162 s), so the measured steady drain at W=8 is
+    #     W/E[T] = 0.049/s gross (>=0.040/s at the 0.8 efficiency bar), and
+    #     1000 queued is ~5-7 h of buffered drain work - still far above the
+    #     8-worker fetch width (the drain never starves within a cycle), and
+    #     25x below the bloated queue observed. Reaching the retired
+    #     0.25 URL/s on this corpus would need W >= 41, a politeness/width
+    #     decision, not a queue-depth one.
     #   Cost: beyond the bound, neutral/low-priority refs wait in the durable
     #     enumeration cursors (resumable next cycle) instead of the frontier;
     #     high-priority refs are still admitted over the bound. Every deferral
@@ -654,6 +661,16 @@ web_politeness:
     #     >= 894471274 / (1756 - 48) = 523,686 B/s to finish in one attempt;
     #     a slower attempt parks and retries instead of holding a worker and
     #     (pre-decouple) every later result behind it.
+    #   Throughput-bar correction (requirements.md crawl, 2026-12-29) does
+    #     not change this deadline: the retired fixed 0.25 URL/s bar came
+    #     from drained13ad's ~32 s/URL corpus (0.032/s serial x W=8 ~ 0.26/s),
+    #     while this corpus runs at E[T]=162 s mean transfer, i.e. W/E[T] =
+    #     0.049/s gross at W=8 (>=0.040/s at the 0.8 efficiency bar; 0.25 URL/s
+    #     would need W >= 41). The deadline above is derived from observed
+    #     legitimate drip sizes and rates, not from any URL/s figure, so
+    #     base/min/max values stand; what changes is only that hopeless
+    #     transfers are now cut at their projected finish (below) instead of
+    #     burning the full scaled budget.
     #   projection_min_elapsed_s 5 / projection_min_bytes 65536: during the
     #     stream the observed transfer-phase rate (headers received -> now,
     #     so a slow connect cannot poison it) projects the total as
