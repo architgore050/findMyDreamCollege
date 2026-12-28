@@ -11,6 +11,7 @@ extraction are not gaps at all.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import replace
 from typing import Any, Protocol
 
 from fmd.gapfill.types import Gap
@@ -101,6 +102,7 @@ def collect_gaps(
     outcomes: Sequence[str],
     skip_reason_codes: Iterable[str] = (),
     excluded: Iterable[tuple[int, str]] = (),
+    due: Iterable[tuple[int, str]] = (),
 ) -> list[Gap]:
     """Newest extraction first, bounded by ``limit`` gaps.
 
@@ -110,21 +112,44 @@ def collect_gaps(
     planning cooldown after a stall. They are never collected again, and they
     do not consume the limit, so a parked gap cannot hide a live one behind
     it.
+
+    ``due`` holds cooled pairs whose backoff has elapsed and whose bounded
+    attempts are not spent. They are collected first, each exactly once and
+    flagged ``cooldown_due``, so an expired cooldown requeues deterministically
+    instead of only when the pair happens to survive the newest-first limit.
+    ``excluded`` still wins over ``due`` (a pending or terminal pair is never
+    re-planned), and a due pair with no gap in ``rows`` is not invented.
     """
     if limit <= 0:
         return []
     terminal = set(excluded)
+    due_pairs = set(due) - terminal
     ordered = sorted(rows, key=lambda row: int(row["extraction_id"]), reverse=True)
-    gaps: list[Gap] = []
+    candidates: list[Gap] = []
     for row in ordered:
         for gap in gaps_from_extraction(
             row, outcomes=outcomes, skip_reason_codes=skip_reason_codes
         ):
             if (gap.snapshot_id, gap.field) in terminal:
                 continue
-            gaps.append(gap)
+            candidates.append(gap)
+    # Due pairs first, each exactly once; then normal gaps newest-first. A due
+    # pair deep in the scan therefore still requeues within this run's limit.
+    gaps: list[Gap] = []
+    seen_due: set[tuple[int, str]] = set()
+    for gap in candidates:
+        pair = (gap.snapshot_id, gap.field)
+        if pair in due_pairs and pair not in seen_due:
+            gaps.append(replace(gap, cooldown_due=True))
+            seen_due.add(pair)
             if len(gaps) >= limit:
                 return gaps
+    for gap in candidates:
+        if (gap.snapshot_id, gap.field) in seen_due:
+            continue
+        gaps.append(gap)
+        if len(gaps) >= limit:
+            return gaps
     return gaps
 
 

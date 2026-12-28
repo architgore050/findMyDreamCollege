@@ -211,6 +211,67 @@ def test_excluded_pairs_are_not_collected_and_do_not_consume_the_limit() -> None
     )
 
 
+def test_due_cooldown_pair_is_collected_first_once_and_flagged() -> None:
+    """An elapsed cooldown requeues ahead of normal gaps, exactly once.
+
+    The due pair sits in the older extraction behind newer normal gaps: with
+    limit=1 only the newest-first scan would have taken the normal gap, so
+    deterministic requeue means the due pair wins the single slot.
+    """
+    old = _row(extraction_id=1, snapshot_id=1)
+    new = _row(extraction_id=2, snapshot_id=2)
+
+    gaps = collect_gaps(
+        [old, new],
+        limit=1,
+        outcomes=["abstained", "unresolved"],
+        due={(1, "seats")},
+    )
+
+    assert [(gap.snapshot_id, gap.field, gap.cooldown_due) for gap in gaps] == [(1, "seats", True)]
+
+    gaps = collect_gaps(
+        [old, new],
+        limit=5,
+        outcomes=["abstained", "unresolved"],
+        due={(1, "seats")},
+    )
+
+    assert gaps[0].field == "seats" and gaps[0].cooldown_due is True
+    assert [(gap.snapshot_id, gap.field) for gap in gaps].count((1, "seats")) == 1
+    # Normal gaps are unaffected apart from following the due pair.
+    assert [gap.cooldown_due for gap in gaps[1:]] == [False] * (len(gaps) - 1)
+    assert {(gap.snapshot_id, gap.field) for gap in gaps} == {
+        (1, "fee"),
+        (1, "seats"),
+        (2, "fee"),
+        (2, "seats"),
+    }
+
+
+def test_not_yet_due_and_excluded_pairs_win_over_due() -> None:
+    """Pending/failed/not-yet-due exclusions are untouched by the due path."""
+    row = _row()
+
+    gaps = collect_gaps(
+        [row],
+        limit=5,
+        outcomes=["abstained", "unresolved"],
+        excluded={(1, "seats")},
+    )
+    assert [gap.field for gap in gaps] == ["fee"]
+
+    # Excluded still wins even if a caller also marks the pair due.
+    gaps = collect_gaps(
+        [row],
+        limit=5,
+        outcomes=["abstained", "unresolved"],
+        excluded={(1, "seats")},
+        due={(1, "seats"), (1, "fee")},
+    )
+    assert [(gap.field, gap.cooldown_due) for gap in gaps] == [("fee", True)]
+
+
 def test_an_ambiguous_rejection_is_a_gap_only_when_configured() -> None:
     outcomes = [
         {

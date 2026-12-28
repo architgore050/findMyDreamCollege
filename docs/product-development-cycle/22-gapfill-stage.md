@@ -172,6 +172,14 @@ message, unless `policy.on_unavailable: skip` (then each gap records the skip).
 
 There is no value field in `GapResult`/`ReextractionRequest` by construction.
 
+A pair parked in `gapfill_gap_cooldowns` (a stalled plan, or a focused
+re-read that produced no value) is excluded while backing off and forever
+once its attempts are spent. When the backoff elapses below the bound the
+pair is due: collection requeues it first (flagged `cooldown_due`, counted
+as `cooldown_due_requeued` in the cumulative summary and as `due` in the
+`cooldown_queue` census), exactly once per expiry — pending, failed and
+exhausted exclusions still win. The bounds themselves are unchanged.
+
 ## Bounds and failure policy
 
 All bounds are registry data (`config/gapfill.yaml`): gaps per run, steps,

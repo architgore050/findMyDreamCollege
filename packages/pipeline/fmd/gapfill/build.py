@@ -149,14 +149,19 @@ class DbGapContext:
                 max_attempts=config.budgets.max_attempts_per_field
             )
             excluded |= self.requests.pending_pairs()
+        due: set[tuple[int, str]] = set()
         if self.cooldowns is not None:
+            # Not-yet-due and exhausted pairs stay excluded; due pairs are
+            # requeued first by the collector (pending/failed still win).
             excluded |= self.cooldowns.cooled_pairs()
+            due = self.cooldowns.due_pairs()
         return collect_gaps(
             rows,
             limit=limit,
             outcomes=config.policy.gap_outcomes,
             skip_reason_codes=config.policy.skip_reason_codes,
             excluded=excluded,
+            due=due,
         )
 
     def context_for(self, gap: Gap) -> tuple[str, str | None]:
@@ -265,6 +270,7 @@ def build_gapfill_stage(
         search_endpoint=endpoint.as_dict() if endpoint else None,
         server_phase=server_phase,
         request_census=requests.census,
+        cooldown_census=cooldowns.census,
     )
 
 

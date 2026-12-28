@@ -99,6 +99,9 @@ class GapfillSummary:
     #: Stalled gaps parked by the cooldown ledger (no durable output): they
     #: are not re-planned until the backoff elapses (or ever, once spent).
     stalled_cooled: int = 0
+    #: Gaps collected because their cooldown elapsed (due requeue): counted
+    #: distinctly from normal gaps so an expiry retry is never invisible.
+    cooldown_due_requeued: int = 0
     stopped: int = 0
     skipped_unavailable: int = 0
     steps: int = 0
@@ -135,6 +138,7 @@ class GapfillSummary:
                 "empty_searches": self.empty_searches,
                 "frontier_appended": self.frontier_appended,
                 "stalled_cooled": self.stalled_cooled,
+                "cooldown_due_requeued": self.cooldown_due_requeued,
                 "stopped": self.stopped,
                 "skipped_unavailable": self.skipped_unavailable,
                 "steps": self.steps,
@@ -166,6 +170,7 @@ class GapfillStage:
         search_endpoint: dict[str, str] | None = None,
         server_phase: ServerPhase | None = None,
         request_census: Callable[[], dict[str, int]] | None = None,
+        cooldown_census: Callable[[], dict[str, int]] | None = None,
     ) -> None:
         self.gaps = gaps
         self.agent = agent
@@ -177,6 +182,7 @@ class GapfillStage:
         self.search_endpoint = search_endpoint
         self.server_phase = server_phase
         self.request_census = request_census
+        self.cooldown_census = cooldown_census
 
     def run(self, *, limit: int | None = None, dry_run: bool = False) -> GapfillSummary:
         summary = GapfillSummary(dry_run=dry_run)
@@ -184,10 +190,18 @@ class GapfillStage:
         effective = cap if limit is None else max(0, min(int(limit), cap))
         gaps = self.gaps.list_gaps(effective, self.config)
         summary.gaps_seen = len(gaps)
+        summary.cooldown_due_requeued = sum(
+            1 for gap in gaps if getattr(gap, "cooldown_due", False)
+        )
         if dry_run:
             for gap in gaps:
                 summary.outcomes.append(
-                    {"gap_id": gap.gap_id, "field": gap.field, "status": "planned"}
+                    {
+                        "gap_id": gap.gap_id,
+                        "field": gap.field,
+                        "status": "planned",
+                        "cooldown_due": bool(getattr(gap, "cooldown_due", False)),
+                    }
                 )
             self._write_summary(summary)
             return summary
@@ -307,6 +321,9 @@ class GapfillStage:
             "policy": self.config.policy.model_dump(),
             "budgets": self.config.budgets.model_dump(),
             "request_queue": self.request_census() if self.request_census is not None else None,
+            "cooldown_queue": (
+                self.cooldown_census() if self.cooldown_census is not None else None
+            ),
         }
         payload["cycles"] = 1
         payload["cycle_counts"] = [payload["counts"]]
@@ -358,6 +375,7 @@ class GapfillStage:
             "request_status": result.request_status,
             "request_attempts": result.request_attempts,
             "request_failure_reason": result.request_failure_reason,
+            "cooldown_due": bool(getattr(result.gap, "cooldown_due", False)),
             "frontier_refs": list(result.frontier_refs),
         }
 
