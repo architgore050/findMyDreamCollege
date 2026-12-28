@@ -335,3 +335,17 @@ active subagents — stage tracks, refresher and integrator alike:
   data versions.
 - Paused is the default state. No track self-resumes; only the user's
   unpause resumes work.
+
+## Requirements and testing (read before every iteration)
+
+- Acceptance bars ("good enough" per stage):
+  `docs/product-development-cycle/requirements.md`
+- How bars are measured (gates, rates, sampled audits, cadence):
+  `docs/product-development-cycle/testing.md`
+- Per-stage promises: `docs/product-development-cycle/contracts/`
+
+Every iteration states its phase, runs the phase command, then judges the
+stage against requirements.md using testing.md tiers. Ratified
+2026-12-29: audit samples 30–50/stage/milestone; programmes precision
+tolerance ≤1 false positive with recorded reason; completeness bars 80%;
+quantitative rollup every medium run, qualitative audit at milestones.

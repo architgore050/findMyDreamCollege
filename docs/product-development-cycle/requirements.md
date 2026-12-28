@@ -1,6 +1,6 @@
 # Requirements — what "good enough" means per stage
 
-Status: **proposed bars, awaiting ratification** (2026-12-29). Governing
+Status: **ratified** (2026-12-29, decisions at the end). Governing
 process: the original phase-by-phase loop (see
 `.opencode/skills/phase-improvement-loop.md`). The sped-up process remains
 provisional and is not the quality bar. Per-stage promises live in
@@ -163,3 +163,17 @@ never new correctness.
 - **Cadence:** quantitative rollup every medium run; qualitative audit +
   deep analysis every milestone. Two consecutive clean mediums = stage
   done; large runs only re-prove scale.
+
+
+## Ratified decisions (2026-12-29)
+
+1. Qualitative audit sample sizes: **30–50 per stage per milestone** —
+   acceptable.
+2. Programmes precision tolerance: **≤1 false positive** (Master's /
+   document-title / non-MLT) in the audit sample, with the reason
+   recorded on the row. Zero remains the aim; one recorded case does not
+   fail the stage.
+3. Completeness bars (seats, fees/cost, medium, affiliation): **80%** on
+   in-scope programmes, remainder explicit thin UNKNOWN.
+4. Cadence: **quantitative rollup every medium run; qualitative sampled
+   audit at milestones** (with deep analysis). See `testing.md`.
