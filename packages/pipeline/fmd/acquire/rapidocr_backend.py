@@ -1307,7 +1307,7 @@ def _engine_meta(
     return {
         "engine": ENGINE_NAME,
         "engine_version": _version("rapidocr"),
-        "onnxruntime_version": _version("onnxruntime"),
+        "onnxruntime_version": onnxruntime_version(),
         "model_ids": {
             "det": backend.settings.det_model_id,
             "rec": backend.settings.rec_model_id,
@@ -1343,6 +1343,23 @@ def _version(distribution: str) -> str | None:
         return None
 
 
+def onnxruntime_version() -> str | None:
+    """Installed ONNX Runtime version, or ``None`` when absent (never raises).
+
+    The installed distribution is ``onnxruntime-gpu`` (it provides the
+    ``onnxruntime`` import package), so the plain ``onnxruntime`` dist name
+    must not be the only one queried: doing so silently stamped
+    ``onnxruntime_version=None`` on every T2 payload and left the cache
+    fingerprint blind to runtime upgrades. ``onnxruntime-gpu`` wins; the
+    plain name is the fallback for a CPU-only install.
+    """
+    for distribution in ("onnxruntime-gpu", "onnxruntime"):
+        version = _version(distribution)
+        if version:
+            return version
+    return None
+
+
 __all__ = [
     "ACQUISITION_BUDGET_EXCEEDED",
     "CUDA_PROVIDER",
@@ -1369,6 +1386,7 @@ __all__ = [
     "has_devanagari",
     "is_devanagari_majority",
     "normalise_devanagari_digits",
+    "onnxruntime_version",
     "verify_cuda_sessions",
     "vram_free_gib",
 ]

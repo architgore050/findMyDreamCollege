@@ -173,6 +173,74 @@ def test_t2_fingerprint_in_the_key_and_engine_bump_changes_it(pinned_engine):
     assert base != parse_key(digest, "T2", t2_digest, ids_changed)
 
 
+def test_onnxruntime_version_queries_the_gpu_dist_first(monkeypatch) -> None:
+    """The installed dist is onnxruntime-gpu; querying only `onnxruntime`
+    stamped None on every payload and blinded the fingerprint."""
+    import fmd.acquire.rapidocr_backend as backend_module
+
+    def fake(distribution: str) -> str | None:
+        return {"onnxruntime-gpu": "1.32.0"}.get(distribution)
+
+    monkeypatch.setattr(backend_module, "_version", fake)
+    assert backend_module.onnxruntime_version() == "1.32.0"
+
+    # Plain-dist fallback for a CPU-only install.
+    monkeypatch.setattr(
+        backend_module, "_version", lambda dist: "1.20.0" if dist == "onnxruntime" else None
+    )
+    assert backend_module.onnxruntime_version() == "1.20.0"
+
+    # Absent both: None, stable, never a crash.
+    monkeypatch.setattr(backend_module, "_version", lambda _dist: None)
+    assert backend_module.onnxruntime_version() is None
+    assert backend_module.onnxruntime_version() is None
+
+
+def test_t2_fingerprint_differs_when_onnxruntime_version_differs(monkeypatch) -> None:
+    import fmd.acquire.rapidocr_backend as backend_module
+
+    monkeypatch.setattr(
+        parse_cache_module,
+        "_distribution_version",
+        lambda dist: FAKE_ENGINE_VERSION if dist == "rapidocr" else None,
+    )
+    digest = "c" * 64
+    t2_digest = parse_policy_digest(_policy(), tier="T2")
+
+    monkeypatch.setattr(backend_module, "onnxruntime_version", lambda: "1.32.0")
+    fp_a = _fingerprint(_policy())
+    assert fp_a["onnxruntime_version"] == "1.32.0"
+    key_a = parse_key(digest, "T2", t2_digest, fp_a)
+
+    monkeypatch.setattr(backend_module, "onnxruntime_version", lambda: "1.33.0")
+    fp_b = _fingerprint(_policy())
+    assert fp_b["onnxruntime_version"] == "1.33.0"
+    assert parse_key(digest, "T2", t2_digest, fp_b) != key_a
+
+    # Absent runtime: the fingerprint carries None and stays stable.
+    monkeypatch.setattr(backend_module, "onnxruntime_version", lambda: None)
+    fp_none = _fingerprint(_policy())
+    assert fp_none["onnxruntime_version"] is None
+    assert _fingerprint(_policy()) == fp_none
+
+
+def test_runtime_version_does_not_change_t0_t1_keys(monkeypatch) -> None:
+    import fmd.acquire.rapidocr_backend as backend_module
+
+    digest = "d" * 64
+    monkeypatch.setattr(backend_module, "onnxruntime_version", lambda: "1.32.0")
+    t0_digest_a = parse_policy_digest(_policy(), tier="T0")
+    t1_digest_a = parse_policy_digest(_policy(), tier="T1")
+    t0_key_a = parse_key(digest, "T0", t0_digest_a)
+    t1_key_a = parse_key(digest, "T1", t1_digest_a)
+
+    monkeypatch.setattr(backend_module, "onnxruntime_version", lambda: "9.9.9")
+    assert parse_policy_digest(_policy(), tier="T0") == t0_digest_a
+    assert parse_policy_digest(_policy(), tier="T1") == t1_digest_a
+    assert parse_key(digest, "T0", parse_policy_digest(_policy(), tier="T0")) == t0_key_a
+    assert parse_key(digest, "T1", parse_policy_digest(_policy(), tier="T1")) == t1_key_a
+
+
 def test_t2_device_change_is_still_a_hit(tmp_path, monkeypatch, pinned_engine):
     """The device is excluded from the T2 key, as from the T1 key: a CUDA OCR
     parse is reusable by another CUDA device index."""

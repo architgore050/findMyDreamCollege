@@ -37,8 +37,9 @@ Cache key = sha256 over a canonical JSON of
   reusable by a CPU run and vice versa, for every tier;
 * for cached tiers with a locally derivable engine identity (T2/RapidOCR) the
   key additionally covers an ``engine_fingerprint`` —
-  ``{engine, engine_version, model_ids, model_source, model_sha256}`` — so an
-  engine-version bump or a model-id change invalidates. T2 already pins its
+  ``{engine, engine_version, onnxruntime_version, model_ids, model_source,
+  model_sha256}`` — so an engine-version bump, an ONNX Runtime bump or a
+  model-id change invalidates. T2 already pins its
   engine version this way, so no digest change is needed there; T1 passes no
   fingerprint because its tool version is already in the policy digest.
 
@@ -238,13 +239,19 @@ def _distribution_version(distribution: str) -> str | None:
 def t2_engine_fingerprint(acquire: Any) -> dict[str, Any] | None:
     """The locally derivable identity of the configured T2 engine, or ``None``.
 
-    Returns ``{engine, engine_version, model_ids, model_source, model_sha256}``
-    for engines whose version and model ids can be pinned **without loading
-    the engine or contacting a service** (today: the in-process RapidOCR
-    runner). Returns ``None`` for HTTP engines (qwen3vl/paddleocr) or an
-    unusable registry — those T2 results are refused by :meth:`ParseCache.store_parse`
-    rather than cached under an unpinned identity. The device is deliberately
-    absent: it changes where the engine runs, never what it reads.
+    Returns ``{engine, engine_version, onnxruntime_version, model_ids,
+    model_source, model_sha256}`` for engines whose version and model ids
+    can be pinned **without loading the engine or contacting a service**
+    (today: the in-process RapidOCR runner). Returns ``None`` for HTTP
+    engines (qwen3vl/paddleocr) or an unusable registry — those T2 results
+    are refused by :meth:`ParseCache.store_parse` rather than cached under
+    an unpinned identity. The device is deliberately absent: it changes
+    where the engine runs, never what it reads. The ONNX Runtime version
+    is part of the identity (the installed dist is ``onnxruntime-gpu``;
+    querying only ``onnxruntime`` stamped ``None`` and aliased parses
+    across runtime upgrades): including it changes the T2 key once —
+    entries cached under the pre-runtime fingerprint miss and reconvert
+    exactly once. Absent runtime ⇒ ``None``, a stable fingerprint value.
     """
     acquire = _acquire_of(acquire)
     backends = getattr(acquire, "backends", None) or {}
@@ -260,9 +267,12 @@ def t2_engine_fingerprint(acquire: Any) -> dict[str, Any] | None:
     engine_version = _distribution_version("rapidocr")
     if not engine_version:
         return None
+    from fmd.acquire.rapidocr_backend import onnxruntime_version
+
     return {
         "engine": "rapidocr",
         "engine_version": engine_version,
+        "onnxruntime_version": onnxruntime_version(),
         "model_ids": {
             "det": settings.det_model_id,
             "rec": settings.rec_model_id,
