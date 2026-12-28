@@ -301,6 +301,123 @@ def test_mock_pipeline_persists_validated_claims_from_recorded_fixture(
         assert text[claim.char_start : claim.char_end] == claim.quote
 
 
+def _assert_producer_stamp(row, family: str) -> None:
+    """Every stamp field a new extraction row must carry (contract section 4)."""
+    assert row.tool == "fmd.extract"
+    assert row.tool_version
+    assert row.model
+    assert row.prompt_version == load_prompt(family).ref
+    assert row.schema_name == family
+    assert row.schema_version == schema_for(family).schema_version()
+    assert row.structure["schema_name"] == family
+    assert row.structure["schema_version"] == row.schema_version
+
+
+def test_extraction_row_carries_the_full_producer_stamp(tmp_path: Path, registry) -> None:
+    text = (FIXTURES / "placement_report.txt").read_text(encoding="utf-8")
+    store = SnapshotStore(tmp_path)
+    digest = store.put(text.encode("utf-8"))
+    router = ModelRouter(mock_models(registry.models, fixtures_dir=LLM_FIXTURES))
+    pipeline, extractions, claims = _pipeline(tmp_path, registry, router, digest)
+
+    result = pipeline.run(ExtractTarget(snapshot_id=1, entity_id=42, family="placement_report"))
+
+    assert result.skipped is False
+    assert len(extractions.rows) == 1
+    row = extractions.rows[0]
+    _assert_producer_stamp(row, "placement_report")
+    # Provenance is unchanged by the stamp: every span still resolves verbatim
+    # in the stored canonical text.
+    for claim in claims.rows:
+        assert row.text[claim.char_start : claim.char_end] == claim.quote
+
+
+def test_focused_reextraction_new_row_carries_the_producer_stamp(tmp_path: Path, registry) -> None:
+    """A gap-fill focused pass with no prior row stamps its row like any other."""
+    pipeline, extractions, claims = _accreditation_pipeline(
+        tmp_path,
+        registry,
+        _accreditation_payload(None),
+        entities=FakeEntities({}),
+    )
+
+    result = pipeline.run(
+        ExtractTarget(snapshot_id=1, entity_id=7, family="accreditation"),
+        focus=ExtractFocus(
+            field="naac_grade",
+            question="What NAAC grade is printed?",
+            predicate="accreditation.naac_grade",
+            gap_id="g1",
+        ),
+    )
+
+    assert result.skipped is False
+    assert len(extractions.rows) == 1
+    row = extractions.rows[0]
+    _assert_producer_stamp(row, "accreditation")
+    assert row.structure["focus"]["field"] == "naac_grade"
+    for claim in claims.rows:
+        assert row.text[claim.char_start : claim.char_end] == claim.quote
+
+
+def test_focused_reuse_keeps_the_stamped_row_it_attaches_new_claims_to(
+    tmp_path: Path, registry
+) -> None:
+    """A focused pass reusing a row attaches to that row -- stamp intact, no copy.
+
+    The reused row keeps the stamp it was created with (never silently
+    rewritten); the focused pass's claims land on it and resolve in its text.
+    """
+    pipeline, extractions, claims = _accreditation_pipeline(
+        tmp_path,
+        registry,
+        _accreditation_payload(None),
+        entities=FakeEntities({}),
+    )
+    target = ExtractTarget(snapshot_id=1, entity_id=7, family="accreditation")
+
+    first = pipeline.run(target)
+    row = extractions.rows[0]
+    stamp_before = (row.tool_version, row.model, row.prompt_version, row.schema_version)
+
+    second = pipeline.run(
+        target,
+        focus=ExtractFocus(
+            field="aishe_code",
+            question="What AISHE code is printed?",
+            predicate="accreditation.aishe_code",
+            gap_id="g2",
+        ),
+        reuse_extraction=True,
+    )
+
+    assert first.extraction_id == row.id
+    assert second.reused is True
+    assert second.extraction_id == row.id
+    assert len(extractions.rows) == 1
+    assert (row.tool_version, row.model, row.prompt_version, row.schema_version) == stamp_before
+    _assert_producer_stamp(row, "accreditation")
+    assert all(claim.extraction_id == row.id for claim in claims.rows)
+    for claim in claims.rows:
+        assert row.text[claim.char_start : claim.char_end] == claim.quote
+
+
+def test_chunked_extraction_row_carries_the_producer_stamp(tmp_path: Path, registry) -> None:
+    """The chunked path stamps its row exactly like the single-pass path."""
+    text = _report_text(60)
+    router = ChunkedScriptedRouter(_chunk_models(registry), payload_for=_marker_payload)
+    pipeline, _snapshots, extractions, claims, _store = _chunk_pipeline(tmp_path, text, router)
+
+    result = pipeline.run(ExtractTarget(snapshot_id=1, entity_id=42, family="placement_report"))
+
+    assert result.skipped is False
+    assert len(extractions.rows) == 1
+    row = extractions.rows[0]
+    _assert_producer_stamp(row, "placement_report")
+    for claim in claims.rows:
+        assert row.text[claim.char_start : claim.char_end] == claim.quote
+
+
 def test_rerun_skips_snapshots_already_extracted_at_that_tool_version(
     tmp_path: Path, registry
 ) -> None:

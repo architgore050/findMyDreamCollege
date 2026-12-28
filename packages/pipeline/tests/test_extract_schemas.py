@@ -15,6 +15,7 @@ from fmd.extract.schemas import (
     Accreditation,
     ExtractedField,
     FamilyDocument,
+    FieldSpec,
     SeatMatrix,
     UnknownFamily,
     predicate_specs,
@@ -593,6 +594,49 @@ def test_accreditation_v8_keeps_a_printed_negative_answer_as_a_value() -> None:
             f"accreditation@v8 is missing the negative-answer statement {marker!r}"
         )
     assert _assert_examples_flag_every_null(prompt, Accreditation) == 2
+
+
+def test_every_family_schema_version_is_a_stable_distinct_digest() -> None:
+    """The producer-stamp schema version: one content digest per family."""
+    versions = {family: model.schema_version() for family, model in FAMILIES.items()}
+    for family, version in versions.items():
+        assert re.fullmatch(r"[0-9a-f]{64}", version), f"{family}: stamp must be a sha256 digest"
+        # Stable: recomputing on the same code gives the same stamp, so a stored
+        # row can be compared against current code by equality alone.
+        assert FAMILIES[family].schema_version() == version
+    assert len(set(versions.values())) == len(versions), "families must not share a stamp"
+
+
+class _StampProbe(FamilyDocument):
+    FAMILY = "stamp_probe"
+    SPECS = {"amount": FieldSpec("probe.amount", unit_kind="count")}
+
+    amount: ExtractedField | None = None
+
+
+class _StampProbeSameSpecs(FamilyDocument):
+    FAMILY = "stamp_probe"
+    SPECS = {"amount": FieldSpec("probe.amount", unit_kind="count")}
+
+    amount: ExtractedField | None = None
+
+
+class _StampProbeChangedSpec(FamilyDocument):
+    FAMILY = "stamp_probe"
+    SPECS = {"amount": FieldSpec("probe.amount", unit_kind="money", unit_required=True)}
+
+    amount: ExtractedField | None = None
+
+
+def test_schema_version_changes_iff_the_specs_change() -> None:
+    """Identical specs stamp identically; any spec change moves the stamp.
+
+    This is the property the extraction producer stamp relies on: a spec edit
+    without a prompt bump becomes visible in stored rows with no manual
+    version bump to forget.
+    """
+    assert _StampProbe.schema_version() == _StampProbeSameSpecs.schema_version()
+    assert _StampProbe.schema_version() != _StampProbeChangedSpec.schema_version()
 
 
 def test_seat_matrix_v9_prefers_intake_over_an_empty_aggregate() -> None:

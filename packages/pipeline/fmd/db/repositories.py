@@ -319,6 +319,12 @@ class ExtractionCreate(RowModel):
     tool_version: str | None = None
     model: str | None = None
     prompt_version: str | None = None
+    #: Producer stamp (migration 0033): the extraction family schema that
+    #: produced this row and its content-addressed version. Both ``None`` on
+    #: legacy rows and deterministic ingest rows with no family schema --
+    #: an honest unknown, never a guessed backfill.
+    schema_name: str | None = None
+    schema_version: str | None = None
     page_range: str | None = None
     text: str
     structure: dict[str, Any] | None = None
@@ -3534,9 +3540,9 @@ class ExtractionsRepo:
             row = conn.execute(
                 """
                 INSERT INTO extractions
-                    (snapshot_id, tool, tool_version, model, prompt_version, page_range, text,
-                     structure_json)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    (snapshot_id, tool, tool_version, model, prompt_version, schema_name,
+                     schema_version, page_range, text, structure_json)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING *
                 """,
                 (
@@ -3545,6 +3551,8 @@ class ExtractionsRepo:
                     extraction.tool_version,
                     extraction.model,
                     extraction.prompt_version,
+                    extraction.schema_name,
+                    extraction.schema_version,
                     extraction.page_range,
                     extraction.text,
                     _json(extraction.structure),
@@ -5507,6 +5515,12 @@ class GapfillRepo:
                     SELECT DISTINCT ON (e.snapshot_id)
                         e.id            AS extraction_id,
                         e.snapshot_id,
+                        e.tool,
+                        e.tool_version,
+                        e.model,
+                        e.prompt_version,
+                        e.schema_name,
+                        e.schema_version,
                         e.structure_json,
                         e.page_range,
                         s.document_id,
@@ -5531,7 +5545,11 @@ class GapfillRepo:
     def extraction_context(self, extraction_id: int) -> dict[str, Any] | None:
         with self.db.connection() as conn:
             row = conn.execute(
-                "SELECT id, text, structure_json, page_range FROM extractions WHERE id = %s",
+                """
+                SELECT id, tool, tool_version, model, prompt_version, schema_name,
+                       schema_version, text, structure_json, page_range
+                FROM extractions WHERE id = %s
+                """,
                 (extraction_id,),
             ).fetchone()
         return dict(row) if row else None
@@ -6573,6 +6591,10 @@ def _extraction(row: dict[str, Any]) -> ExtractionRecord:
         tool_version=row["tool_version"],
         model=row["model"],
         prompt_version=row["prompt_version"],
+        # ``.get``: rows read from a pre-0033 database (or a partial select)
+        # have no stamp columns; ``None`` is the honest legacy value.
+        schema_name=row.get("schema_name"),
+        schema_version=row.get("schema_version"),
         page_range=row["page_range"],
         text=row["text"],
         structure=row["structure_json"],
