@@ -24,6 +24,7 @@ from fmd.db import (
     run_migrations,
 )
 from fmd.db.repositories import (
+    AliasCreate,
     AliasesRepo,
     ClaimCreate,
     ClaimsRepo,
@@ -917,6 +918,109 @@ def test_nabh_hospital_directory_feeds_entities_without_guessed_domains(
     stage.run(summary=second)
     assert second.counts["skipped_already_ingested"] == 1
     assert second.counts.get("entities_created", 0) == 0
+
+
+def test_kind_backfill_reclassifies_provenance_bound_hospitals_only(db, registry, tmp_path) -> None:
+    """Pre-fix clinical entities become hospitals from recorded provenance only.
+
+    The hospital was persisted as ``institution`` before the source-kind
+    mapping, with its acronym alias carrying ``source_id='nabh_hospitals'``.
+    The backfill must reclassify exactly that row (and no other): a
+    hospital-sounding institution with no provenance binding, an entity bound
+    to both clinical and institution inventories, and an institution-inventory
+    entity all stay ``institution``. Alias rows are left in place -- the
+    kind-scoped universes exclude them from institution resolution.
+    """
+    seed_database(db, registry)
+    entities = EntitiesRepo(db)
+    aliases = AliasesRepo(db)
+    suffix = uuid.uuid4().hex[:8]
+
+    def _institution(name: str, normalised: str):
+        return entities.create(
+            EntityCreate(
+                kind="institution",
+                canonical_name=name,
+                country="IN",
+                normalised_name=normalised,
+            )
+        )
+
+    hospital = _institution(f"SGK Hospital {suffix}", f"sgk hospital {suffix}")
+    aliases.create(
+        AliasCreate(
+            entity_id=hospital.id,
+            alias=f"sh{suffix}",
+            alias_type="acronym",
+            source_id="nabh_hospitals",
+            confidence=0.8,
+        )
+    )
+    lookalike = _institution(f"Virat Hospitals {suffix}", f"virat hospitals {suffix}")
+    both_bound = _institution(f"Kare Heart Center {suffix}", f"kare heart center {suffix}")
+    aliases.create(
+        AliasCreate(
+            entity_id=both_bound.id,
+            alias=f"khc{suffix}",
+            alias_type="acronym",
+            source_id="nabh_hospitals",
+            confidence=0.8,
+        )
+    )
+    aliases.create(
+        AliasCreate(
+            entity_id=both_bound.id,
+            alias=f"khcu{suffix}",
+            alias_type="acronym",
+            source_id="ugc_university_list",
+            confidence=0.8,
+        )
+    )
+    institution_only = _institution(f"Alpha Institute {suffix}", f"alpha institute {suffix}")
+    aliases.create(
+        AliasCreate(
+            entity_id=institution_only.id,
+            alias=f"ai{suffix}",
+            alias_type="acronym",
+            source_id="ugc_university_list",
+            confidence=0.8,
+        )
+    )
+
+    stage = InventoryStage(
+        documents=DocumentsRepo(db),
+        snapshots=SnapshotsRepo(db),
+        store=SnapshotStore(tmp_path / "snapshots"),
+        entities=entities,
+        aliases=aliases,
+        domains=InstitutionDomainsRepo(db),
+        sources=[
+            registry.sources.by_id("nabh_hospitals"),
+            registry.sources.by_id("ugc_university_list"),
+        ],
+        registry=registry,
+    )
+
+    first = RunSummary(run_id="kind-db-1", stage="ingest", started_at=utcnow())
+    stage.run(summary=first)
+
+    assert first.counts["entities_reclassified_hospital"] == 1
+    assert first.counts["entities_kind_skipped_conflicted"] == 1
+    assert first.counts["entities_kind_skipped_duplicate"] == 0
+    assert entities.find_normalised("institution", f"sgk hospital {suffix}") is None
+    reclassified = entities.find_normalised("hospital", f"sgk hospital {suffix}")
+    assert reclassified is not None and reclassified.id == hospital.id
+    # The alias row itself is untouched evidence; exclusion from institution
+    # resolution follows from the kind-scoped universes, not from deletion.
+    assert [row.alias for row in aliases.list_for_entity(hospital.id)] == [f"sh{suffix}"]
+    assert entities.get(lookalike.id).kind == "institution"
+    assert entities.get(both_bound.id).kind == "institution"
+    assert entities.get(institution_only.id).kind == "institution"
+
+    second = RunSummary(run_id="kind-db-2", stage="ingest", started_at=utcnow())
+    stage.run(summary=second)
+    assert second.counts["entities_reclassified_hospital"] == 0
+    assert entities.find_normalised("hospital", f"sgk hospital {suffix}") is not None
 
 
 def test_dedupe_alias_without_a_snapshot_is_terminal_and_does_not_starve(

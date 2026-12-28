@@ -1295,6 +1295,95 @@ class EntitiesRepo:
             ).fetchone()
         return _entity(row) if row else None
 
+    def reclassify_kind_from_provenance(
+        self,
+        *,
+        clinical_source_ids: list[str],
+        institution_source_ids: list[str],
+        from_kind: str = "institution",
+        to_kind: str = "hospital",
+    ) -> dict[str, int]:
+        """Repair ``kind`` for rows created before a source-kind mapping existed.
+
+        The only inputs are provenance rows the ingest stage itself recorded
+        when the entity was created or matched: ``entity_aliases.source_id``,
+        ``institution_domains.discovered_by`` and the source of the document
+        behind each claim (claim -> extraction -> snapshot -> document). An
+        ``institution`` row is reclassified to ``to_kind`` only when it is bound
+        to a clinical source *and* bound to no institution-inventory source: a
+        name that merely looks like a hospital is never evidence. Rows bound to
+        both are left untouched and counted ``skipped_conflicted`` (a teaching
+        hospital can be listed by both a clinical directory and an institution
+        inventory); rows whose normalised name already belongs to a ``to_kind``
+        entity are counted ``skipped_duplicate`` instead of creating a second
+        row in the new namespace. Rows with no clinical provenance row at all
+        are simply not candidates: UNKNOWN stays untouched, never guessed.
+
+        Idempotent: a reclassified row is no longer ``from_kind``, so a second
+        pass finds no candidates. Alias rows are not deleted or relabelled --
+        the institution alias/ER universes are kind-scoped, so the kind change
+        alone removes the entity (and its aliases) from institution resolution.
+        """
+        result = {"reclassified": 0, "skipped_conflicted": 0, "skipped_duplicate": 0}
+        clinical = [str(source_id) for source_id in clinical_source_ids]
+        if not clinical:
+            return result
+        institution = [str(source_id) for source_id in institution_source_ids]
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                """
+                WITH provenance AS (
+                    SELECT entity_id, source_id FROM entity_aliases
+                    WHERE source_id IS NOT NULL
+                    UNION ALL
+                    SELECT entity_id, discovered_by AS source_id
+                    FROM institution_domains
+                    WHERE entity_id IS NOT NULL AND discovered_by IS NOT NULL
+                    UNION ALL
+                    SELECT c.entity_id, d.source_id
+                    FROM claims c
+                    JOIN extractions ex ON ex.id = c.extraction_id
+                    JOIN snapshots s ON s.id = ex.snapshot_id
+                    JOIN documents d ON d.id = s.document_id
+                    WHERE d.source_id IS NOT NULL
+                ), clinical_bound AS (
+                    SELECT DISTINCT entity_id FROM provenance
+                    WHERE source_id = ANY(%s::text[])
+                )
+                SELECT e.id AS entity_id,
+                    EXISTS (
+                        SELECT 1 FROM provenance p
+                        WHERE p.entity_id = e.id AND p.source_id = ANY(%s::text[])
+                    ) AS institution_bound,
+                    EXISTS (
+                        SELECT 1 FROM entities h
+                        WHERE h.kind = %s AND h.id <> e.id
+                          AND h.normalised_name IS NOT NULL
+                          AND h.normalised_name = e.normalised_name
+                    ) AS duplicate_bound
+                FROM entities e
+                JOIN clinical_bound cb ON cb.entity_id = e.id
+                WHERE e.kind = %s AND e.merged_into_entity_id IS NULL
+                ORDER BY e.id
+                """,
+                (clinical, institution, to_kind, from_kind),
+            ).fetchall()
+            eligible: list[int] = []
+            for row in rows:
+                if row["institution_bound"]:
+                    result["skipped_conflicted"] += 1
+                elif row["duplicate_bound"]:
+                    result["skipped_duplicate"] += 1
+                else:
+                    eligible.append(int(row["entity_id"]))
+            if eligible:
+                cursor = conn.execute(
+                    "UPDATE entities SET kind = %s WHERE id = ANY(%s)",
+                    (to_kind, eligible),
+                )
+                result["reclassified"] = int(cursor.rowcount or 0)
+        return result
+
     def find_by_blocking_key(
         self, blocking_key: str, kind: str | None = None, limit: int = 50
     ) -> list[EntityRecord]:

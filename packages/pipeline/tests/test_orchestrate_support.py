@@ -701,6 +701,43 @@ class MemoryEntities:
     def __init__(self, rows: Iterable[EntityRecord] | None = None) -> None:
         self.rows = list(rows or [])
         self._next = max((row.id for row in self.rows), default=0) + 1
+        #: Recorded source bindings per entity id (the alias/domain/claim
+        #: ``source_id`` rows the DB repo reads). Tests set these directly.
+        self.provenance: dict[int, set[str]] = {}
+
+    def reclassify_kind_from_provenance(
+        self,
+        *,
+        clinical_source_ids: list[str],
+        institution_source_ids: list[str],
+        from_kind: str = "institution",
+        to_kind: str = "hospital",
+    ) -> dict[str, int]:
+        """Mirror of ``EntitiesRepo.reclassify_kind_from_provenance``."""
+        result = {"reclassified": 0, "skipped_conflicted": 0, "skipped_duplicate": 0}
+        clinical = {str(source_id) for source_id in clinical_source_ids}
+        if not clinical:
+            return result
+        institution = {str(source_id) for source_id in institution_source_ids}
+        hospital_names = {
+            row.normalised_name for row in self.rows if row.kind == to_kind and row.normalised_name
+        }
+        for row in list(self.rows):
+            if row.kind != from_kind or row.merged_into_entity_id is not None:
+                continue
+            bound = self.provenance.get(row.id, set())
+            if not bound & clinical:
+                continue
+            if bound & institution:
+                result["skipped_conflicted"] += 1
+                continue
+            if row.normalised_name and row.normalised_name in hospital_names:
+                result["skipped_duplicate"] += 1
+                continue
+            merged = row.model_copy(update={"kind": to_kind})
+            self.rows = [merged if current.id == row.id else current for current in self.rows]
+            result["reclassified"] += 1
+        return result
 
     def find(self, kind: str, canonical_name: str) -> EntityRecord | None:
         return next(
