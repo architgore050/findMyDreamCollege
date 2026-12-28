@@ -81,6 +81,7 @@ def test_single_claim_is_scored_but_widened(scoring: ScoringConfig) -> None:
         "predicate": "internship_to_offer_conversion_12m",
         "value": 0.7,
         "unit": "rate",
+        "verification_status": "supported",
         "qualifier": {"denominator": 40},
         "claim_id": 1,
         "source_id": 1,
@@ -100,6 +101,7 @@ def test_namespaced_predicate_reaches_the_component(scoring: ScoringConfig) -> N
         "predicate": "seats.intake",
         "value": 100,
         "unit": "count",
+        "verification_status": "supported",
         "claim_id": 1,
         "source_id": 1,
     }
@@ -114,6 +116,7 @@ def test_unit_mismatch_is_rejected_not_coerced(scoring: ScoringConfig) -> None:
         "predicate": "seats.intake",
         "value": 100,
         "unit": "months",
+        "verification_status": "supported",
         "claim_id": 1,
         "source_id": 1,
     }
@@ -127,6 +130,7 @@ def test_unknown_predicate_is_reported(scoring: ScoringConfig) -> None:
     claim = {
         "predicate": "mystery.predicate",
         "value": 42,
+        "verification_status": "supported",
         "claim_id": 1,
         "source_id": 1,
     }
@@ -145,6 +149,7 @@ def test_shrinkage_keeps_measured_and_prior_adjusted_separate(
             "predicate": "internship_to_offer_conversion_12m",
             "value": 0.72,
             "unit": "rate",
+            "verification_status": "supported",
             "qualifier": {"denominator": 100},
             "claim_id": 1,
             "source_id": 1,
@@ -153,6 +158,7 @@ def test_shrinkage_keeps_measured_and_prior_adjusted_separate(
             "predicate": "registration_conversion_12m",
             "value": 0.65,
             "unit": "rate",
+            "verification_status": "supported",
             "qualifier": {"denominator": 100},
             "claim_id": 2,
             "source_id": 2,
@@ -175,6 +181,7 @@ def test_no_shrinkage_when_evidence_is_sufficient(scoring: ScoringConfig) -> Non
         {
             "predicate": predicate,
             "value": value,
+            "verification_status": "supported",
             "claim_id": index,
             "source_id": index,
         }
@@ -201,12 +208,14 @@ def test_absent_prior_is_explicit_not_silent(scoring: ScoringConfig) -> None:
         {
             "predicate": "city_safety_index",
             "value": 70,
+            "verification_status": "supported",
             "claim_id": 1,
             "source_id": 1,
         },
         {
             "predicate": "hostel_available",
             "value": True,
+            "verification_status": "supported",
             "claim_id": 2,
             "source_id": 2,
         },
@@ -248,6 +257,7 @@ def _recognition_claim(value: str, **extra) -> dict:
         "predicate": "accreditation.institution_recognition_status",
         "value": value,
         "unit": "text",
+        "verification_status": "supported",
         "claim_id": 1,
         "source_id": 1,
         **extra,
@@ -298,9 +308,7 @@ def test_latest_grade_does_not_shadow_an_older_ugc_status(scoring: ScoringConfig
     was never tried, so academic quality rejected the entity. A grade never
     outranks a status whatever the recency (fmd.recognition).
     """
-    older = _recognition_claim(
-        "Section-III & 12B", claim_id=1, observed_at="2024-01-01T00:00:00Z"
-    )
+    older = _recognition_claim("Section-III & 12B", claim_id=1, observed_at="2024-01-01T00:00:00Z")
     newer = _recognition_claim("A++", claim_id=2, observed_at="2025-01-01T00:00:00Z")
     context = ScoreContext(config=scoring, profile={})
     score = compute_sub_scores(ClaimIndex.build([older, newer]), context, profile={})[
@@ -337,9 +345,7 @@ def test_bare_grade_in_a_recognition_slot_contributes_the_naac_transform(
     """A bare "A++" is the NAAC grade fact, scored by the grade map, never as a status."""
     claim = _recognition_claim("A++", claim_id=7)
     context = ScoreContext(config=scoring, profile={})
-    score = compute_sub_scores(ClaimIndex.build([claim]), context, profile={})[
-        "academic_quality"
-    ]
+    score = compute_sub_scores(ClaimIndex.build([claim]), context, profile={})["academic_quality"]
     component = next(c for c in score.components if c.name == "institution_recognition_status")
     assert component.score == 100.0  # weights.yaml: A++ -> 100
     assert component.method == "config_transform:naac_grade"
@@ -361,6 +367,7 @@ def test_flag_penalty_widens_the_component_interval(scoring: ScoringConfig) -> N
             "predicate": "p25_salary_to_col_ratio",
             "value": 2.4,
             "unit": "ratio",
+            "verification_status": "supported",
             "claim_id": 9,
             "source_id": 1,
         },
@@ -368,6 +375,7 @@ def test_flag_penalty_widens_the_component_interval(scoring: ScoringConfig) -> N
             "predicate": "registration_conversion_12m",
             "value": 0.65,
             "unit": "rate",
+            "verification_status": "supported",
             "qualifier": {"denominator": 100},
             "claim_id": 10,
             "source_id": 2,

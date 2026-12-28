@@ -25,19 +25,23 @@ def persist_score(
 ) -> ScoreRecord:
     """Insert the score and its insight set in separate statements.
 
-    ``profile_hash`` is accepted only so callers can record provenance in
-    process-local logs; the profile itself is never written to any table.
+    The full ``ScoreResult.as_dict()`` payload is persisted in
+    ``scores.result_json`` (migration 0034) via ``to_score_create()``, so
+    no result field is dropped. An explicit ``profile_hash`` argument
+    overrides the hash ``score_programme`` computed from the profile; the
+    profile itself is never written to any table.
     """
 
-    record = ScoresRepo(database).create(ScoreCreate(**result.to_score_create()))
+    payload_create = result.to_score_create()
+    if profile_hash is not None:
+        payload_create["result"] = {**payload_create["result"], "profile_hash": profile_hash}
+    record = ScoresRepo(database).create(ScoreCreate(**payload_create))
     selection = result.insights
     if selection is None:
         return record
 
     payload: dict[str, Any] = selection.as_dict()
-    insight_ids = [
-        item["id"] for item in [*payload["mandatory"], *payload["selected"]]
-    ]
+    insight_ids = [item["id"] for item in [*payload["mandatory"], *payload["selected"]]]
     with database.connection() as conn:
         conn.execute(
             """

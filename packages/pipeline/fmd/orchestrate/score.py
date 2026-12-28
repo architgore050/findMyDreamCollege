@@ -75,6 +75,12 @@ class ScoreOutcome:
     #: Selected rows whose scoring raised. A recorded outcome of the selection
     #: (the detail is in `failures`), never a silent loss.
     failed: int = 0
+    #: Claims kept out of scoring at the verified-only boundary, counted by
+    #: short-code reason (``verification_rejected``,
+    #: ``verification_unverified``). Counted for every entity whose claims
+    #: were examined this run; exclusion only ever moves an entity toward
+    #: UNKNOWN, never toward a point estimate.
+    claims_excluded: dict[str, int] = field(default_factory=dict)
     #: Entities a new score row was written for, in evaluation order: the
     #: stage log names what was newly scored even when every other row was an
     #: idempotent skip.
@@ -92,6 +98,7 @@ class ScoreOutcome:
             "out_of_scope": self.out_of_scope,
             "needs_review": self.needs_review,
             "failed": self.failed,
+            "claims_excluded": dict(self.claims_excluded),
             "scored_entities": self.scored_entities,
             "failures": self.failures,
         }
@@ -175,7 +182,10 @@ def score_programmes(
                 continue
             try:
                 entity_claims = claims.list_for_entity(entity_id)
-                current_hash = claims_hash(ClaimIndex.build(entity_claims))
+                index = ClaimIndex.build(entity_claims)
+                current_hash = claims_hash(index)
+                for reason, count in index.excluded_counts().items():
+                    outcome.claims_excluded[reason] = outcome.claims_excluded.get(reason, 0) + count
             except Exception as exc:  # one bad programme must not abort the run
                 outcome.failed += 1
                 outcome.failures.append(

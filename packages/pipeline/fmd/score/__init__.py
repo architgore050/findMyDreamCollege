@@ -7,6 +7,8 @@ evidence and versions produce an identical payload apart from ``computed_at``.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -23,7 +25,12 @@ from fmd.score.aggregate import (
     pareto_matrix,
 )
 from fmd.score.config import InsightRules, ScoringConfig
-from fmd.score.evidence import ClaimIndex, claims_hash
+from fmd.score.evidence import (
+    ClaimIndex,
+    canonical_value,
+    claims_hash,
+    verification_exclusion_reason,
+)
 from fmd.score.flags import GamingFlag, confidence_penalties, detect
 from fmd.score.insights import (
     Insight,
@@ -97,6 +104,14 @@ class ScoreResult:
     unknown_predicates: tuple[str, ...] = ()
     alias_predicates: tuple[str, ...] = ()
     predicate_registry_version: str | None = None
+    #: Claims the verifier did not support, kept out of every sub-score with
+    #: a short-code reason (``verification_rejected`` /
+    #: ``verification_unverified``). Audit trail only: they fed nothing.
+    excluded_claims: tuple[Mapping[str, Any], ...] = ()
+    #: sha256 of the canonical profile this score was computed under (the
+    #: profile itself is never persisted). ``cutoff_margin`` components read
+    #: profile marks, so a score must name the profile it was computed for.
+    profile_hash: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -114,10 +129,22 @@ class ScoreResult:
             "unknown_predicates": list(self.unknown_predicates),
             "alias_predicates": list(self.alias_predicates),
             "predicate_registry_version": self.predicate_registry_version,
+            "excluded_claims": [dict(item) for item in self.excluded_claims],
+            "profile_hash": self.profile_hash,
         }
 
     def to_score_create(self) -> dict[str, Any]:
-        """Payload compatible with :class:`fmd.db.repositories.ScoreCreate`."""
+        """Payload compatible with :class:`fmd.db.repositories.ScoreCreate`.
+
+        ``result`` carries the full :meth:`as_dict` payload (composite
+        bounds and components, gaming flags, assumptions, unknown/alias
+        predicates, predicate-registry version, excluded claims,
+        ``profile_hash``) into ``scores.result_json``: nothing the API or
+        an auditor can read from a live result is silently dropped at
+        persistence. The flat columns remain the queryable identity/summary
+        (entity, versions, claims_hash, composite, tier) plus the
+        ``sub_scores`` mapping the API serves.
+        """
 
         return {
             "entity_id": self.entity_id,
@@ -130,6 +157,7 @@ class ScoreResult:
             "composite_lo": self.composite.lo,
             "composite_hi": self.composite.hi,
             "computed_at": self.computed_at,
+            "result": self.as_dict(),
         }
 
 
@@ -260,7 +288,30 @@ def score_programme(
         unknown_predicates=unknown_predicates,
         alias_predicates=alias_predicates,
         predicate_registry_version=predicate_registry.version,
+        excluded_claims=tuple(
+            {
+                "claim_id": claim.claim_id,
+                "predicate": claim.predicate,
+                "verification_status": claim.verification_status,
+                "reason": verification_exclusion_reason(claim),
+            }
+            for claim in index.excluded_claims
+        ),
+        profile_hash=_profile_hash(profile),
     )
+
+
+def _profile_hash(profile: Any) -> str:
+    """Stable sha256 of a canonical profile projection (profile never stored)."""
+
+    payload = json.dumps(
+        canonical_value(profile),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        default=str,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def dominance_matrix(

@@ -60,6 +60,27 @@ MONEY_UNITS = frozenset({"inr", "usd", "gbp", "eur", "aud", "cad", "currency"})
 
 _PERCENT_UNITS = frozenset({"%", "percent", "pct", "percentage"})
 
+#: The only verification verdict whose claims may feed a score or a hard
+#: filter. The claim enum is ``unverified | supported | rejected``
+#: (migration 0005); everything else — rejected, unverified, or a claim that
+#: carries no verdict at all — is excluded at the score boundary, counted
+#: with a reason, and never coerced into evidence (invariant 5: absence of a
+#: verdict is UNKNOWN, not support).
+SUPPORTED_VERIFICATION_STATUSES = frozenset({"supported"})
+
+
+def verification_exclusion_reason(claim: ClaimView) -> str | None:
+    """Short-code reason a claim is kept out of scoring, or ``None`` to admit it."""
+
+    status = (claim.verification_status or "").strip().lower()
+    if status in SUPPORTED_VERIFICATION_STATUSES:
+        return None
+    if status == "rejected":
+        return "verification_rejected"
+    if status in ("", "unverified"):
+        return "verification_unverified"
+    return "verification_" + "".join(c if c.isalnum() or c == "_" else "_" for c in status)
+
 
 def _get(obj: Any, key: str, default: Any = None) -> Any:
     if isinstance(obj, Mapping):
@@ -154,6 +175,10 @@ class ClaimView:
     source_id: str | int | None = None
     quote: str | None = None
     entity_id: int | None = None
+    #: Verifier verdict (``unverified | supported | rejected``); ``None``
+    #: when the caller supplied no verdict channel, which the score index
+    #: treats as unverified.
+    verification_status: str | None = None
 
     @property
     def effective_confidence(self) -> float:
@@ -171,6 +196,7 @@ class ClaimView:
             "unit": self.unit,
             "qualifier": canonical_value(dict(self.qualifier)),
             "method": self.method,
+            "verification_status": self.verification_status,
             "confidence": round(float(self.confidence), 6),
             "observed_at": self.observed_at.isoformat() if self.observed_at else None,
             "entity_id": self.entity_id,
@@ -218,6 +244,11 @@ def claim_view(raw: Any) -> ClaimView:
         source_id=source_id,
         quote=_get(raw, "quote", None),
         entity_id=_get(raw, "entity_id", None),
+        verification_status=(
+            str(_get(raw, "verification_status")).strip().lower()
+            if _get(raw, "verification_status", None) is not None
+            else None
+        ),
     )
 
 
@@ -227,12 +258,43 @@ def _sort_key(claim: ClaimView) -> tuple[str, str, str]:
 
 
 class ClaimIndex:
-    """Deterministic, read-only index over claims."""
+    """Deterministic, read-only index over *supported* claims.
 
-    __slots__ = ("_claims",)
+    The index is the score boundary: only claims whose verifier verdict is
+    in :data:`SUPPORTED_VERIFICATION_STATUSES` are admitted, whichever
+    constructor path builds it. Excluded claims are retained (never silently
+    dropped) on :attr:`excluded_claims` with a short-code reason per claim,
+    so a run can count exactly what was kept out of scoring and why.
+    Exclusion can only move an entity toward UNKNOWN, never toward 0 or 50.
+    """
+
+    __slots__ = ("_claims", "_excluded")
 
     def __init__(self, claims: Iterable[ClaimView] = ()) -> None:
-        self._claims = tuple(sorted(claims, key=_sort_key))
+        admitted: list[ClaimView] = []
+        excluded: list[ClaimView] = []
+        for claim in claims:
+            (excluded if verification_exclusion_reason(claim) is not None else admitted).append(
+                claim
+            )
+        self._claims = tuple(sorted(admitted, key=_sort_key))
+        self._excluded = tuple(sorted(excluded, key=_sort_key))
+
+    @property
+    def excluded_claims(self) -> tuple[ClaimView, ...]:
+        """Claims kept out of scoring, each with its exclusion reason code."""
+
+        return self._excluded
+
+    def excluded_counts(self) -> dict[str, int]:
+        """Excluded-claim counts keyed by short reason code, sorted by code."""
+
+        counts: dict[str, int] = {}
+        for claim in self._excluded:
+            reason = verification_exclusion_reason(claim)
+            assert reason is not None  # partitioned by the same predicate
+            counts[reason] = counts.get(reason, 0) + 1
+        return dict(sorted(counts.items()))
 
     @classmethod
     def build(cls, raw_claims: Iterable[Any] | None) -> ClaimIndex:
@@ -292,7 +354,10 @@ def claims_hash(claims: Iterable[Any]) -> str:
 
     The hash covers identity-stable claim fields only (never ``computed_at``),
     so the same evidence always produces the same hash and a changed hash
-    always means changed evidence.
+    always means changed evidence. ``verification_status`` is part of the
+    canonical form: a verifier flip (supported -> rejected or back) changes
+    the hash and therefore invalidates a cached score via the idempotency
+    path, independently of the index-level exclusion.
     """
 
     views = [claim_view(raw).canonical() for raw in claims]

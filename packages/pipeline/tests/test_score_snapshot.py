@@ -14,7 +14,7 @@ from fmd.score.flags import detect
 
 FIXTURE = Path(__file__).parent / "fixtures" / "score" / "sample_claims.json"
 NOW = datetime(2026, 11, 16, 12, 0, tzinfo=UTC)
-GOLDEN_CLAIMS_HASH = "9aa5c26517dd9c4f0e8b9a68d7d07ba3c309ba623c8d0d6903787da0c01cf9d0"
+GOLDEN_CLAIMS_HASH = "a8409111959bf140bbc571e82e1cb3ff75de3d43b87f203877ff070ff936bb6c"
 
 
 @pytest.fixture()
@@ -101,6 +101,7 @@ def test_score_reads_institution_recognition_before_programme_claims(data: dict)
         "predicate": "accreditation.institution_recognition_status",
         "value": "2(f) & 12B",
         "unit": "text",
+        "verification_status": "supported",
         "claim_id": 777,
     }
     programme = {**data["programme"], "recognition_status": "recognised"}
@@ -113,6 +114,7 @@ def test_score_reads_institution_recognition_before_programme_claims(data: dict)
         "predicate": "accreditation.recognition_status",
         "value": "conditional",
         "unit": "text",
+        "verification_status": "supported",
         "claim_id": 778,
     }
     result = score_programme(
@@ -139,6 +141,7 @@ def test_gaming_flags_are_detected_before_scoring(registry, data: dict) -> None:
             "predicate": "placement_rate",
             "value": 0.9,
             "unit": "rate",
+            "verification_status": "supported",
             "qualifier": {"outcome_type": "internship"},
             "claim_id": 99,
             "source_id": 9,

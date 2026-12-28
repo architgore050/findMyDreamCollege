@@ -23,6 +23,7 @@ def claim(predicate: str, value: object, **overrides) -> ClaimView:
         "claim_id": overrides.pop("claim_id", 1),
         "qualifier": overrides.pop("qualifier", {}),
         "method": overrides.pop("method", "extracted"),
+        "verification_status": overrides.pop("verification_status", "supported"),
         "confidence": overrides.pop("confidence", 1.0),
         "observed_at": overrides.pop("observed_at", NOW),
         "source_id": overrides.pop("source_id", 1),

@@ -707,6 +707,11 @@ class ScoreCreate(RowModel):
     composite_lo: float | None = None
     composite_hi: float | None = None
     computed_at: datetime | None = None
+    #: Full ``ScoreResult.as_dict()`` payload (migration 0034,
+    #: ``scores.result_json``). ``None`` only for rows written before the
+    #: column existed; new scores always carry it so no result field is
+    #: silently dropped at persistence.
+    result: dict[str, Any] | None = None
 
 
 class ScoreRecord(ScoreCreate):
@@ -4211,12 +4216,14 @@ class ClaimsRepo:
 
         Written to ``er_audit.claims_hash`` so a merge decision can be tied to
         the exact evidence visible when it was taken (mirrors ``scores``).
+        ``verification_status`` is part of the payload, so a verifier flip
+        changes the hash exactly as it does for score idempotency.
         """
         with self.db.connection() as conn:
             rows = conn.execute(
                 """
                 SELECT predicate, value_json, unit, qualifier_json, quote, char_start,
-                       char_end, confidence, method, observed_at
+                       char_end, confidence, method, observed_at, verification_status
                 FROM claims
                 WHERE entity_id = %s AND superseded_by IS NULL
                 ORDER BY id
@@ -4234,6 +4241,7 @@ class ClaimsRepo:
                 "char_end": row["char_end"],
                 "confidence": row["confidence"],
                 "method": row["method"],
+                "verification_status": row["verification_status"],
                 "observed_at": row["observed_at"].isoformat()
                 if row["observed_at"] is not None
                 else None,
@@ -4891,8 +4899,9 @@ class ScoresRepo:
                 """
                 INSERT INTO scores
                     (entity_id, scorer_version, weights_version, claims_hash, computed_at,
-                     sub_scores_json, composite, composite_lo, composite_hi, evidence_tier)
-                VALUES (%s, %s, %s, %s, COALESCE(%s, now()), %s, %s, %s, %s, %s)
+                     sub_scores_json, composite, composite_lo, composite_hi, evidence_tier,
+                     result_json)
+                VALUES (%s, %s, %s, %s, COALESCE(%s, now()), %s, %s, %s, %s, %s, %s)
                 RETURNING *
                 """,
                 (
@@ -4906,6 +4915,7 @@ class ScoresRepo:
                     score.composite_lo,
                     score.composite_hi,
                     score.evidence_tier,
+                    _json(score.result),
                 ),
             ).fetchone()
         assert row is not None
@@ -6829,6 +6839,7 @@ def _score(row: dict[str, Any]) -> ScoreRecord:
         composite_hi=row["composite_hi"],
         evidence_tier=row["evidence_tier"],
         computed_at=row["computed_at"],
+        result=row.get("result_json"),
         id=row["id"],
     )
 

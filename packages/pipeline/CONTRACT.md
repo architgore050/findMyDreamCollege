@@ -120,8 +120,14 @@ belongs to (`programme.institution_id`) — never a programme row id, because
 persisted output is `ScoreCreate`:
 `entity_id, scorer_version, weights_version, claims_hash, sub_scores, evidence_tier ∈
 well_evidenced|partial|thin|insufficient, composite|composite_lo|composite_hi|None,
-computed_at|None`; persist with `fmd.score.persist.persist_score` (writes the
-score row plus its `insight_sets` row).
+computed_at|None, result|None`; persist with `fmd.score.persist.persist_score` (writes the
+score row plus its `insight_sets` row). Only claims with
+`verification_status == supported` feed sub-scores and hard filters (the
+`ClaimIndex` boundary); rejected/unverified claims are excluded and counted
+with a short-code reason, and `claims_hash` includes verification state so a
+verifier flip forces a rescore. `result` is the full `ScoreResult.as_dict()`
+payload persisted in `scores.result_json` (migration 0034) — nothing the live
+result carries is dropped at persistence.
 `SubScore` = `{point, lo, hi, n_claims, n_sources, evidence_tier, measured,
 prior_adjusted, components, unknown_reason, modelled_share, widened,
 shrinkage_inactive}`. `shrinkage_inactive=True` means no peer prior was applied

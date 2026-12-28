@@ -22,6 +22,7 @@ def claim(predicate: str, value: object, **overrides) -> dict:
         "unit": None,
         "qualifier": {},
         "method": "extracted",
+        "verification_status": "supported",
         "confidence": 1.0,
         "observed_at": NOW,
         "quote": "quote",
@@ -302,7 +303,6 @@ def test_budget_ceiling_compares_against_tcoa_lo_only(context: FilterContext) ->
     assert evaluate("budget_ceiling", record, foreign, context=context).result == "unknown"
 
 
-
 # ------------------------------------------------- w3 exam windows (spec 17)
 
 
@@ -313,9 +313,7 @@ def window_claims(*windows: dict) -> list[dict]:
     superseded_by, supersedes. ``exam_id`` is fixed to mht_cet_pcb.
     """
 
-    claims = [
-        claim("exam_required", "mht_cet_pcb", qualifier={"exam_id": "mht_cet_pcb"}, id=40)
-    ]
+    claims = [claim("exam_required", "mht_cet_pcb", qualifier={"exam_id": "mht_cet_pcb"}, id=40)]
     for window in windows:
         qualifier = {"exam_id": "mht_cet_pcb"}
         if window.get("cycle_year") is not None:
@@ -421,7 +419,7 @@ def test_superseded_window_cannot_keep_the_exam_open(context: FilterContext) -> 
 
 
 def test_month_precision_yields_unknown_inside_the_month(registry) -> None:
-    """"March 2027" is never a fabricated day (spec 17 §6)."""
+    """ "March 2027" is never a fabricated day (spec 17 §6)."""
 
     def month_record(observed: datetime) -> dict:
         return programme(

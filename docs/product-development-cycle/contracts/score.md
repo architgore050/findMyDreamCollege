@@ -23,18 +23,26 @@ score's `unknown` (`logs_manager.py:432-452`).
 | **UNKNOWN semantics:** missing claim ⇒ `None` ⇒ UNKNOWN, never 0/50; sub-score UNKNOWN = `point=None, lo=0, hi=100, evidence_tier='insufficient'` | `fmd/score/evidence.py:3-5`; `fmd/score/sub_scores.py:140-150` |
 | **Composite NULL rule (exact):** `min_claims_for_score:1`, `min_components_for_composite:2`, `min_claims_for_confidence:5`. 0 known components ⇒ `point=None,bound='unknown',[0,100]`; some unknown ∧ known<2 ⇒ `NULL/partial_wide`; ≥2 known ⇒ point published (renormalised) even if `partial`. UNKNOWN component always contributes full `[0,100]` interval mass | `config/weights.yaml:27-31`; `aggregate.py:204-258`; `sub_scores.py:575-606` |
 
-⚠️ **Divergence — “verified claims” is NOT what score loads today.** Score calls
-`claims.list_for_entity(entity_id)` = `superseded_by IS NULL` only (limit 500), **no
-`verification_status`/`method` filter**, and `ClaimView` drops `verification_status`
-(`repositories.py:3859-3882`; `evidence.py:142-221`). Contrast materialisation (builds
-`programmes`): requires `supported ∧ ¬superseded ∧ method<>'modelled' ∧ role='evidence'`
-(`repositories.py:4304-4311`; `fmd/ingest/programmes.py:672-690`). The contract *intends*
-verified-only input; the code does not enforce it at the score boundary (§5).
+**Verified-only input is enforced at the score index boundary.** Score still
+loads claims via `claims.list_for_entity(entity_id)` = `superseded_by IS NULL`
+(limit 500; the repo stays general for review/evidence callers), but every
+score consumer — sub-scores, hard filters, gaming flags, `claims_hash` —
+reads them through `ClaimIndex`, which admits only
+`verification_status ∈ {supported}` (the only supported value in the
+`unverified|supported|rejected` enum, migration 0005) and retains the rest on
+`excluded_claims` with short-code reasons (`verification_rejected` /
+`verification_unverified`), counted per run as `claims_excluded` /
+`claim_excluded.<reason>` stage counters. `ClaimView` carries
+`verification_status` and `claims_hash` includes it, so a verifier flip
+changes the hash and forces a rescore via the idempotency path. Materialisation
+(builds `programmes`) additionally requires `method<>'modelled' ∧ role='evidence'`
+(`repositories.py:4304-4311`); score does not impose the method/role gate —
+`modelled` claims remain scoreable with their modelled share reported.
 
 ## 2. OUTPUT promise (what consumers may assume)
 
-- **Score row:** `scores{id,entity_id,scorer_version,weights_version,claims_hash,computed_at,sub_scores_json,composite,composite_lo,composite_hi,evidence_tier ∈ well_evidenced\|partial\|thin\|insufficient}`
-  (`0001:206-224`). `composite` nullable 0–100. **No unique constraint** — writer enforces
+- **Score row:** `scores{id,entity_id,scorer_version,weights_version,claims_hash,computed_at,sub_scores_json,composite,composite_lo,composite_hi,evidence_tier ∈ well_evidenced\|partial\|thin\|insufficient,result_json}`
+  (`0001:206-224`, `result_json` added by `0034`). `composite` nullable 0–100. **No unique constraint** — writer enforces
   `(entity_id,claims_hash,scorer_version,weights_version)` + skip-if-current
   (`orchestrate/score.py:19-27,189-202`). Append-only; insight set written to
   `insight_sets(entity_id,scores_id,insight_ids_json,coverage_json)` (`fmd/score/persist.py:32-54`).
@@ -48,8 +56,9 @@ verified-only input; the code does not enforce it at the score boundary (§5).
 - **Intervals:** component `lo/hi` from claim confidence × gaming-flag penalty (floor 0.05);
   <5 claims widened `sqrt(5/n)` with `single_claim_interval_half_width` floor. No peer prior
   is supplied on the score path ⇒ `prior_adjusted=measured`, `shrinkage_inactive=true` (honest
-  flag, not a fallback). Persisted `composite_lo/hi` = **comonotonic** bounds only; the
-  independent (quadrature) bound is computed in-memory but dropped (`aggregate.py:230-258`).
+  flag, not a fallback). Persisted flat `composite_lo/hi` = **comonotonic** bounds only; the
+  independent (quadrature) bound is persisted inside `result_json.composite`
+  (`lo_independent/hi_independent`, `aggregate.py:230-258`).
 - **Filters are binary, never weighted penalties** (invariant 4): 8 ids
   (`credential_level,recognition_status,eligibility,language,exam_registration_open,exam_travel,
   intake_year_available,budget_ceiling`), result `pass\|fail\|unknown`;
@@ -67,7 +76,7 @@ verified-only input; the code does not enforce it at the score boundary (§5).
 | **Accuracy** | Scores reproducible from claims_hash+versions; UNKNOWN never becomes a point | `scores{scorer_version,weights_version,claims_hash,composite,composite_lo,composite_hi,evidence_tier}`; per-component `rejected[{predicate,claim_id,reason}]` (unit mismatch/period/denominator refused, never coerced; `fmd/score/predicates.py:327-339`); recomputation identity is the test (`weights.yaml:1-10` header) | `scores.sub_scores_json`, `insight_sets.coverage_json` |
 | **Coverage** | Every selected programme accounted: `programmes+out_of_scope+needs_review+failed = selected` | Score counts: `selected,programmes,written,skipped,unknown` (iff `composite.point is None`; `score.py:232-233`),`out_of_scope,needs_review,failed` (`orchestrator.py:1870-1882`); per-entity coverage (diagnostic, not persisted): `programme_coverage{populated,total=7,feeding_claim_ids,sub_scores{status:populated\|unknown\|absent}}` + `populated_histogram{"n/7"},missing_by_sub_score` (`fmd/score/coverage.py:39-107`); materialise side: `claims,programmes,written,created,updated,unchanged,rejected,merged,retired,aggregates_refused`, `table{with_seats,with_duration,…}`, `scope{in_scope,out_of_scope,…}` (`fmd/cli.py:3052-3099`) | summary counts; `pipeline_runs.counts_json`; coverage report (⚠️ pipeline `coverage` stage declares `count_key: covered` but the report dict has no `covered` key) |
 | **Scalability** | CPU-bound, deterministic; cost is claims×components | No GPU/network/model (categories `[db]`); `min_claims_for_score/min_components_for_composite`; limits: `list_for_entity` cap 500 claims/entity (`repositories.py:3864`) — silent truncation risk at scale, flagged here | summary `duration_ms`; logs-manager pages/tiers n/a |
-| **Logging** | Every NULL composite carries its reason chain | `unknown` count; per-sub-score `unknown_reason` (`no usable evidence for <id>`); `components_used/components_unknown`, `partial`, `bound` exist in `ScoreResult.as_dict` but are **dropped by `to_score_create()`** (§4) — reason survives only inside `sub_scores_json` | summary; `scores.sub_scores_json`; quality-stats (extract-only UNKNOWN caveat above) |
+| **Logging** | Every NULL composite carries its reason chain | `unknown` count; per-sub-score `unknown_reason` (`no usable evidence for <id>`); `components_used/components_unknown`, `partial`, `bound` are persisted in `scores.result_json` (full `ScoreResult.as_dict()`, §4); claims excluded at the verified-only boundary are counted as `claims_excluded` / `claim_excluded.<reason>` with short-code reasons (`verification_rejected`, `verification_unverified`) | summary; `scores.sub_scores_json`; `scores.result_json`; quality-stats (extract-only UNKNOWN caveat above) |
 
 ## 4. Producer stamp
 
@@ -75,23 +84,27 @@ verified-only input; the code does not enforce it at the score boundary (§5).
 `produced_at`, `run_id`, `scorer_version`, `weights_version`, `predicates_version`,
 `claims_hash`, `cost_rules` version/hash, `profile_hash` (or explicit `profile: none`).
 
-**Home:** `config/pipeline.yaml:contracts.score` (`crawl.md` §4); carrier: persist the
-already-computed `ScoreResult.as_dict` fields (below) in `scores` via next migration.
+**Home:** `config/pipeline.yaml:contracts.score` (`crawl.md` §4); carrier: `scores.result_json`
+(migration `0034`) persists the full `ScoreResult.as_dict()` payload written by
+`to_score_create()`; `sub_scores_json` keeps its existing seven-sub-score shape.
 
 **Present & persisted:** `scorer_version` (`"0.4.0"`), `weights_version` (`"2026-11-18.1"`),
-`claims_hash` (sha256 over canonical claim fields incl. `claim_id`), `computed_at`
-(`weights.yaml:9-10`; `repositories.py:693-703`).
-**Computed but DROPPED by `to_score_create()` — never persisted:** `predicate_registry_version`
+`claims_hash` (sha256 over canonical claim fields incl. `claim_id` and
+`verification_status`), `computed_at` (`weights.yaml:9-10`; `repositories.py:693-703`); and,
+inside `result_json`, the full result: `predicate_registry_version`
 (`predicates.yaml:35` = `"2026-12-17.1"`), `gaming_flags`, `unknown_predicates`,
 `alias_predicates`, `assumptions`, composite `bound`, `lo/hi_independent`,
-`known_weight/total_weight`, `components_used/components_unknown`, `partial`
-(`fmd/score/__init__.py:99-131`; `aggregate.py:106-123`).
+`known_weight/total_weight`, `components_used/components_unknown`, `partial`,
+`excluded_claims`, and `profile_hash` (sha256 of the canonical profile; the
+profile itself is never persisted, and an explicit `persist_score(...,
+profile_hash=...)` overrides the computed value).
 **Absent entirely:** no `cost_rules` version (`config/cost_rules.yaml` has no version field),
-no `exams` version; **no `profile_hash`** — `persist_score` explicitly never writes it
-(`persist.py:24-29`), so changing profile marks does not change `claims_hash` ⇒ idempotent
-skip can reuse a score computed under a different profile (`cutoff_margin` components depend
-on `profile.marks`, `sub_scores.py:476-484`); `claims_hash` excludes `verification_status`,
-so verification flips alone never invalidate a score row (§1 divergence).
+no `exams` version. Known residual: changing profile marks does not change `claims_hash`, so
+the idempotent skip can still reuse a score computed under a different profile
+(`cutoff_margin` components depend on `profile.marks`, `sub_scores.py:476-484`) — the score
+now *names* its profile via `profile_hash` in `result_json`, but the skip key is unchanged.
+Verification flips alone **do** invalidate a score row: `claims_hash` includes
+`verification_status` and the index admits only `supported` claims (§1).
 
 ## 5. Known deviations
 
@@ -121,9 +134,13 @@ All live counts below are **UNVERIFIED** (no DB queried for this doc); mechanism
   registration windows; claims never merge across documents. Provable via
   `exam_window_skipped.<reason>` with `exam_window_accounted == exam_window_claims` (`cli.py:3066-3076`).
   Score reads exam *claims* for filters, not the `exam_windows` table.
-- **Contract breach (§1):** score consumes unverified/modelled claims; `claims_hash` ignores
-  verification flips; dropped producer fields (§4). Until fixed, “score input = verified claims”
-  is a promise the code cannot currently keep.
+- ~~**Contract breach (§1):** score consumes unverified/modelled claims; `claims_hash` ignores
+  verification flips; dropped producer fields (§4).~~ **Fixed** (branch
+  `v1/score-verified-only`): `ClaimIndex` admits only `supported` claims (exclusions counted
+  with reason codes), `claims_hash` includes `verification_status`, and `scores.result_json`
+  (migration `0034`) persists the full `ScoreResult.as_dict()` payload incl. `profile_hash`.
+  `modelled` claims remain scoreable by design (modelled share is reported per sub-score);
+  they are not part of the verified-only gate.
 
 ## 6. Frozen-corpus boundary (score shadow harness)
 

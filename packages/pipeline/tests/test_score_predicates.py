@@ -126,6 +126,7 @@ def test_single_component_composite_is_partial_wide_and_withholds_the_point(scor
             "predicate": "seats.intake",
             "value": 100,
             "unit": "count",
+            "verification_status": "supported",
             "claim_id": 1,
             "source_id": 1,
             "confidence": 1.0,
@@ -164,6 +165,7 @@ def test_two_claim_programme_is_never_well_evidenced(scoring) -> None:
             "predicate": "seats.total",
             "value": 60,
             "unit": "count",
+            "verification_status": "supported",
             "claim_id": 1,
             "source_id": 1,
         },
@@ -171,6 +173,7 @@ def test_two_claim_programme_is_never_well_evidenced(scoring) -> None:
             "predicate": "accreditation.naac_grade",
             "value": "A",
             "unit": "grade",
+            "verification_status": "supported",
             "claim_id": 2,
             "source_id": 2,
         },
@@ -186,6 +189,7 @@ def test_score_is_reproducible_from_hash_and_versions(scoring) -> None:
             "predicate": "seats.total",
             "value": 40,
             "unit": "count",
+            "verification_status": "supported",
             "claim_id": 1,
             "source_id": 1,
         }
@@ -249,6 +253,8 @@ def test_registry_dangling_alias_raises() -> None:
 def test_claim_index_is_not_consulted_for_bare_guessing(scoring) -> None:
     # A bare name that is not a declared alias must stay unknown; the old
     # `seats` lookup is only tolerated because predicates.yaml declares it.
-    index = ClaimIndex.build([{"predicate": "made.up", "value": 1}])
+    index = ClaimIndex.build(
+        [{"predicate": "made.up", "value": 1, "verification_status": "supported"}]
+    )
     assert scoring.predicates is not None
     assert scoring.predicates.unknown_predicates(index) == ("made.up",)

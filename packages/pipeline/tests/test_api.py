@@ -223,6 +223,7 @@ def _seed_engine_programme(database, suffix: str):
     from fmd.db.repositories import (
         ClaimCreate,
         ClaimsRepo,
+        ClaimVerification,
         CostItemCreate,
         CostItemsRepo,
         DocumentsRepo,
@@ -295,7 +296,7 @@ def _seed_engine_programme(database, suffix: str):
             ("city_safety_index", 70, "percent"),
         ]
     ):
-        claims.create(
+        created = claims.create(
             ClaimCreate(
                 extraction_id=extraction.id,
                 entity_id=institution.id,
@@ -309,6 +310,10 @@ def _seed_engine_programme(database, suffix: str):
                 confidence=1.0,
                 method="extracted",
             )
+        )
+        # The engine consumes verified-only claims; seed evidence is supported.
+        claims.record_verification(
+            created.id, ClaimVerification(status="supported", verified_by="test")
         )
         del index
     return institution, programme

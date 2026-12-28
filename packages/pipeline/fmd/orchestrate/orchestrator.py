@@ -1880,6 +1880,9 @@ class Orchestrator:
         summary.bump("out_of_scope", outcome.out_of_scope)
         summary.bump("needs_review", outcome.needs_review)
         summary.bump("failed", outcome.failed)
+        summary.bump("claims_excluded", sum(outcome.claims_excluded.values()))
+        for reason, count in outcome.claims_excluded.items():
+            summary.bump(f"claim_excluded.{reason}", count)
         for failure in outcome.failures:
             summary.fail("score", str(failure.get("reason")), **failure)
         summary.outcomes.extend({"line": line} for line in outcome.lines)

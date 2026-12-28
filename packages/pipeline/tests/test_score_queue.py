@@ -215,6 +215,7 @@ def test_stale_claims_hash_is_rescored(registry) -> None:
             "value": 24,
             "unit": "months",
             "method": "extracted",
+            "verification_status": "supported",
             "confidence": 0.9,
         }
     ]

@@ -54,10 +54,34 @@ def test_seatless_programme_gets_thin_insight_and_unknown_stays_unknown() -> Non
 @pytest.mark.parametrize(
     "claims",
     [
-        [{"predicate": "seats.intake", "value": 20, "unit": "count", "claim_id": 7}],
-        [{"predicate": "seats.sanctioned", "value": 20, "unit": "count", "claim_id": 7}],
+        [
+            {
+                "predicate": "seats.intake",
+                "value": 20,
+                "unit": "count",
+                "verification_status": "supported",
+                "claim_id": 7,
+            }
+        ],
+        [
+            {
+                "predicate": "seats.sanctioned",
+                "value": 20,
+                "unit": "count",
+                "verification_status": "supported",
+                "claim_id": 7,
+            }
+        ],
         # Legacy bare spelling (the committed score fixture's vocabulary).
-        [{"predicate": "seats", "value": 100, "unit": "count", "claim_id": 7}],
+        [
+            {
+                "predicate": "seats",
+                "value": 100,
+                "unit": "count",
+                "verification_status": "supported",
+                "claim_id": 7,
+            }
+        ],
     ],
 )
 def test_seated_programme_has_no_thin_insight(claims: list) -> None:
