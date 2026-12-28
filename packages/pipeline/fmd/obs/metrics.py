@@ -36,6 +36,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from fmd.obs.memory import tree_memory_peak_mib
+
 logger = logging.getLogger(__name__)
 
 #: Fields every record carries (sorted key order keeps the JSONL diffable).
@@ -61,6 +63,7 @@ RECORD_FIELDS = (
     "provider",
     "reason",
     "rss_mib",
+    "rss_tree_peak_mib",
     "run_id",
     "stage",
     "status",
@@ -230,8 +233,27 @@ def query_gpu_processes() -> list[dict[str, Any]] | None:
     return processes
 
 
-def query_process_usage(pid: int | None = None) -> dict[str, float] | None:
-    """``ps`` cpu%% + rss (MiB) for one pid, or None when ps is unavailable."""
+def query_tree_usage(pid: int | None = None) -> dict[str, Any] | None:
+    """Whole-tree memory (MiB) for one pid: cgroup peak, else descendant RSS.
+
+    Distinct from the single-pid ``rss_mib``: a stage whose child spawned a
+    ~1 GiB grandchild (browser MCP server) reads tree-sized here while its
+    own pid stays small. ``None`` when neither source is measurable (dead
+    pid, no procfs/cgroup) — UNKNOWN, never 0.
+    """
+    value, source, cgroup = tree_memory_peak_mib(pid if pid is not None else os.getpid())
+    if value is None:
+        return None
+    usage: dict[str, Any] = {"rss_tree_mib": value}
+    if source:
+        usage["rss_tree_source"] = source
+    if cgroup:
+        usage["rss_tree_cgroup"] = cgroup
+    return usage
+
+
+def query_process_usage(pid: int | None = None) -> dict[str, Any] | None:
+    """``ps`` cpu%% + rss (MiB) for one pid, plus its tree RSS, or None."""
     binary = shutil.which("ps")
     if not binary:
         return None
@@ -253,7 +275,14 @@ def query_process_usage(pid: int | None = None) -> dict[str, float] | None:
     cpu, rss_kb = _cell_float(cells[0]), _cell_float(cells[1])
     if cpu is None or rss_kb is None:
         return None
-    return {"cpu_percent": cpu, "rss_mib": rss_kb / 1024.0}
+    usage: dict[str, Any] = {"cpu_percent": cpu, "rss_mib": rss_kb / 1024.0}
+    try:
+        tree = query_tree_usage(pid)
+    except Exception:  # tree probing is telemetry: the pid sample stands alone
+        tree = None
+    if tree:
+        usage.update(tree)
+    return usage
 
 
 class _NullSampler:
@@ -362,6 +391,15 @@ class ResourceSampler:
         power = pick(gpu, "power_draw_w")
         cpu = pick(proc, "cpu_percent")
         rss = pick(proc, "rss_mib")
+        tree = pick(proc, "rss_tree_mib")
+        tree_source = next(
+            (str(row["rss_tree_source"]) for row in reversed(proc) if row.get("rss_tree_source")),
+            None,
+        )
+        tree_cgroup = next(
+            (str(row["rss_tree_cgroup"]) for row in reversed(proc) if row.get("rss_tree_cgroup")),
+            None,
+        )
         return {
             "gpu_util_pct": _mean(util),
             "vram_used_mib": _mean(vram),
@@ -369,6 +407,11 @@ class ResourceSampler:
             "power_draw_w": _mean(power),
             "cpu_percent": _mean(cpu),
             "rss_mib": max(rss) if rss else None,
+            # Tree peak is labelled distinctly from the pid peak above: a
+            # grandchild-heavy stage (browser MCP) peaks here, not in rss_mib.
+            "rss_tree_peak_mib": max(tree) if tree else None,
+            "rss_tree_source": tree_source,
+            "rss_tree_cgroup": tree_cgroup,
             "gpu_samples": len(gpu),
         }
 
@@ -676,6 +719,7 @@ __all__ = [
     "query_gpu_memory",
     "query_gpu_telemetry",
     "query_process_usage",
+    "query_tree_usage",
     "render_summary",
     "summarize",
 ]

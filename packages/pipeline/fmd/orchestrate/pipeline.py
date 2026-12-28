@@ -27,7 +27,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from fmd.obs.metrics import ResourceSampler, query_gpu_telemetry, query_process_usage, utcnow_iso
+from fmd.obs.metrics import (
+    ResourceSampler,
+    query_gpu_telemetry,
+    query_process_usage,
+    query_tree_usage,
+    utcnow_iso,
+)
 from fmd.orchestrate.gpu_phases import is_resource_short_reason
 from fmd.orchestrate.pipeline_config import (
     PipelineConfig,
@@ -867,6 +873,10 @@ def run_pipeline(
             accumulator = ProgressAccumulator(planned.count_key)
             pid_holder: dict[str, int | None] = {"pid": None}
             latest: dict[str, dict[str, float]] = {}
+            # Whole-tree peak (cgroup peak or descendant RSS), tracked apart
+            # from the stage pid's own RSS so a grandchild-heavy stage is
+            # attributable at stage end instead of reading as its small pid.
+            tree_peak: dict[str, Any] = {"value": None, "source": None, "cgroup": None}
 
             def gpu_probe(_latest: dict[str, dict[str, float]] = latest) -> dict[str, float] | None:
                 sample = resource_probes[0]() if resource_probes else query_gpu_telemetry()
@@ -879,6 +889,7 @@ def run_pipeline(
                 *,
                 _holder: dict[str, int | None] = pid_holder,
                 _latest: dict[str, dict[str, float]] = latest,
+                _tree_peak: dict[str, Any] = tree_peak,
                 _stage: str = planned.id,
                 _started: float = stage_started,
             ) -> dict[str, float] | None:
@@ -894,15 +905,32 @@ def run_pipeline(
                 )
                 if sample:
                     _latest["proc"] = sample
+                    tree_value = sample.get("rss_tree_mib")
+                    if (
+                        isinstance(tree_value, (int, float))
+                        and not isinstance(tree_value, bool)
+                        and (_tree_peak["value"] is None or float(tree_value) > _tree_peak["value"])
+                    ):
+                        _tree_peak["value"] = float(tree_value)
+                        _tree_peak["source"] = sample.get("rss_tree_source")
+                        _tree_peak["cgroup"] = sample.get("rss_tree_cgroup")
                 fields: dict[str, Any] = {
                     "stage": _stage,
                     "elapsed_s": round(time.monotonic() - _started, 3),
                 }
                 for key in ("gpu_util_pct", "vram_used_mib", "power_draw_w"):
                     fields[key] = _latest.get("gpu", {}).get(key)
-                for key in ("cpu_percent", "rss_mib"):
+                for key in ("cpu_percent", "rss_mib", "rss_tree_mib"):
                     fields[key] = _latest.get("proc", {}).get(key)
-                observed = ("gpu_util_pct", "vram_used_mib", "cpu_percent", "rss_mib")
+                fields["rss_tree_source"] = _latest.get("proc", {}).get("rss_tree_source")
+                fields["rss_tree_cgroup"] = _latest.get("proc", {}).get("rss_tree_cgroup")
+                observed = (
+                    "gpu_util_pct",
+                    "vram_used_mib",
+                    "cpu_percent",
+                    "rss_mib",
+                    "rss_tree_mib",
+                )
                 if any(fields[key] is not None for key in observed):
                     events.emit("resource.sample", **fields)
                 return sample
@@ -957,6 +985,23 @@ def run_pipeline(
             finally:
                 sampler.stop()
 
+            # Final tree reading at stage end: a live cgroup peak still
+            # answers after the child exits; a dead pid simply leaves the
+            # sampled peak standing (UNKNOWN when nothing was ever sampled).
+            if not resource_probes:
+                try:
+                    final_tree = query_tree_usage(pid_holder.get("pid") or os.getpid())
+                except Exception:  # telemetry must never fail the stage
+                    final_tree = None
+                if final_tree:
+                    final_value = final_tree.get("rss_tree_mib")
+                    if isinstance(final_value, (int, float)) and (
+                        tree_peak["value"] is None or float(final_value) > tree_peak["value"]
+                    ):
+                        tree_peak["value"] = float(final_value)
+                        tree_peak["source"] = final_tree.get("rss_tree_source")
+                        tree_peak["cgroup"] = final_tree.get("rss_tree_cgroup")
+
             duration = round(max(time.monotonic() - stage_started, 0.0), 3)
             counts = _final_counts(accumulator, stdout_path, stderr_path)
             if result.ok and planned.count_key and planned.count_key not in counts:
@@ -980,6 +1025,10 @@ def run_pipeline(
                 "attempted_throughput_per_s": attempted_throughput_per_s,
                 "progress_events": accumulator.updates,
                 "returncode": result.returncode,
+                # Tree peak vs pid peak, labelled distinctly (None = UNKNOWN).
+                "rss_tree_peak_mib": tree_peak["value"],
+                "rss_tree_peak_source": tree_peak["source"],
+                "rss_tree_cgroup": tree_peak["cgroup"],
             }
 
             if result.timed_out:

@@ -127,7 +127,17 @@ def test_sampler_with_fake_probes() -> None:
             {"gpu_util_pct": 90.0, "vram_used_mib": 3000.0, "power_draw_w": 150.0},
         ]
     )
-    procs = iter([{"cpu_percent": 10.0, "rss_mib": 500.0}, {"cpu_percent": 30.0, "rss_mib": 900.0}])
+    procs = iter(
+        [
+            {"cpu_percent": 10.0, "rss_mib": 500.0, "rss_tree_mib": 800.0},
+            {
+                "cpu_percent": 30.0,
+                "rss_mib": 900.0,
+                "rss_tree_mib": 1400.0,
+                "rss_tree_source": "descendant_rss",
+            },
+        ]
+    )
 
     sampler = ResourceSampler(
         interval_s=0.05, probe_gpu=lambda: next(samples), probe_proc=lambda: next(procs)
@@ -141,7 +151,11 @@ def test_sampler_with_fake_probes() -> None:
     assert summary["vram_peak_mib"] == 3000.0
     assert summary["power_draw_w"] == pytest.approx(100.0)
     assert summary["cpu_percent"] == pytest.approx(20.0)
-    assert summary["rss_mib"] == 900.0  # peak
+    assert summary["rss_mib"] == 900.0  # pid peak
+    # Tree peak is labelled distinctly and dominates the pid peak.
+    assert summary["rss_tree_peak_mib"] == 1400.0
+    assert summary["rss_tree_peak_mib"] >= summary["rss_mib"]
+    assert summary["rss_tree_source"] == "descendant_rss"
     assert summary["gpu_samples"] == 2
 
 
@@ -168,6 +182,10 @@ def test_query_helpers_absent_tools_are_none(monkeypatch) -> None:
     assert query_gpu_memory() is None
     assert query_gpu_processes() is None
     assert query_process_usage(pid=999999999) is None  # no such process
+    # Tree usage for a dead pid is UNKNOWN (None), never a fabricated 0.
+    from fmd.obs.metrics import query_tree_usage
+
+    assert query_tree_usage(pid=999999999) is None
 
 
 def test_query_gpu_processes_parses_holders(monkeypatch) -> None:

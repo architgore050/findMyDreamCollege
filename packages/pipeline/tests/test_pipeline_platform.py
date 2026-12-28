@@ -2425,6 +2425,41 @@ def test_resource_sampler_follows_stage_child_pid(config_dir: Path, tmp_path: Pa
     assert 4242 in seen  # FakeRunner's child pid, captured in pid_holder
 
 
+def test_stage_end_records_tree_peak_distinctly_from_pid_peak(config_dir: Path, tmp_path: Path):
+    """Stage end carries the whole-tree peak (grandchild included), labelled."""
+
+    def proc(_pid: int | None) -> dict[str, Any]:
+        return {
+            "cpu_percent": 5.0,
+            "rss_mib": 408.0,
+            "rss_tree_mib": 1400.0,
+            "rss_tree_source": "descendant_rss",
+        }
+
+    runner = FakeRunner({"crawl": [("stdout", _summary("crawl", {"planned": 1}))]})
+    plan = _plan(config_dir, chain="crawl", limit=1, log_dir=tmp_path / "run-tree")
+    result = run_pipeline(
+        _config(config_dir),
+        plan,
+        runner=runner,
+        resource_probes=(lambda: None, proc),
+    )
+
+    assert result.exit_code == 0
+    events = read_events(result.log_dir)
+    samples = [e for e in events if e["event"] == "resource.sample"]
+    assert samples and all(e["rss_tree_mib"] == 1400.0 for e in samples)
+    end = next(e for e in events if e["event"] == "stage.end" and e["stage"] == "crawl")
+    assert end["rss_tree_peak_mib"] == 1400.0
+    assert end["rss_tree_peak_mib"] >= 408.0  # tree peak dominates the pid peak
+    assert end["rss_tree_peak_source"] == "descendant_rss"
+
+    stats = json.loads((result.log_dir / "logs" / "quality-stats.json").read_text())
+    assert stats["rss_tree_peak_mib"] == 1400.0
+    assert stats["rss_tree_peak_mib_by_stage"] == {"crawl": 1400.0}
+    assert stats["rss_tree_peak_source_by_stage"] == {"crawl": "descendant_rss"}
+
+
 def test_script_wrapper_is_offline(tmp_path: Path):
     import subprocess
 

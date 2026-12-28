@@ -67,8 +67,9 @@ logger = logging.getLogger(__name__)
 #: Bumped when the quality-stats report gains/changes fields (v3: peak RSS,
 #: overall and per stage, so an OOM is attributable from the durable report;
 #: v4: page-quarantine counts and shares, so pages a guard dropped are never
-#: mistaken for a complete document).
-SCHEMA_VERSION = 4
+#: mistaken for a complete document; v5: whole-tree RSS peak beside the pid
+#: peak, so a grandchild-heavy stage is not read as its small stage pid).
+SCHEMA_VERSION = 5
 LOGS_DIRNAME = "logs"
 INCIDENTS_DIRNAME = "incidents"
 RAW_DIRNAME = "raw"
@@ -250,6 +251,57 @@ def _rss_peak(events: Iterable[dict[str, Any]]) -> tuple[float | None, dict[str,
         if value > by_stage.get(stage, 0.0):
             by_stage[stage] = value
     return peak, dict(sorted(by_stage.items()))
+
+
+def _rss_tree_peak(
+    events: Iterable[dict[str, Any]],
+) -> tuple[float | None, dict[str, float], dict[str, str], dict[str, str]]:
+    """Whole-tree RSS peak (MiB), overall/per stage, with its source labels.
+
+    Reads ``rss_tree_mib`` on ``resource.sample`` events and the stage-end
+    ``rss_tree_peak_mib`` the pipeline records, taking the max of either.
+    Labelled distinctly from the single-pid ``rss_peak_mib``: a stage that
+    spawned a ~1 GiB grandchild peaks here while its pid stays small.
+    UNKNOWN (``None``/empty) when nothing tree-shaped was ever sampled.
+    """
+    peak: float | None = None
+    by_stage: dict[str, float] = {}
+    source_by_stage: dict[str, str] = {}
+    cgroup_by_stage: dict[str, str] = {}
+    for event in events:
+        kind = event.get("event")
+        if kind == "resource.sample":
+            raw_value, source_key, cgroup_key = (
+                event.get("rss_tree_mib"),
+                "rss_tree_source",
+                "rss_tree_cgroup",
+            )
+        elif kind in ("stage.end", "stage.failed"):
+            raw_value, source_key, cgroup_key = (
+                event.get("rss_tree_peak_mib"),
+                "rss_tree_peak_source",
+                "rss_tree_cgroup",
+            )
+        else:
+            continue
+        if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
+            continue
+        value = float(raw_value)
+        stage = str(event.get("stage") or "unknown")
+        if value >= by_stage.get(stage, -1.0):
+            by_stage[stage] = value
+            if event.get(source_key):
+                source_by_stage[stage] = str(event[source_key])
+            if event.get(cgroup_key):
+                cgroup_by_stage[stage] = str(event[cgroup_key])
+        if peak is None or value > peak:
+            peak = value
+    return (
+        peak,
+        dict(sorted(by_stage.items())),
+        dict(sorted(source_by_stage.items())),
+        dict(sorted(cgroup_by_stage.items())),
+    )
 
 
 def _pages_per_s(pages: int | None, duration_s: float | None) -> float | None:
@@ -1873,6 +1925,9 @@ def compute_run_stats(
     page_quarantine = _aggregate_page_quarantine(summaries)
     vram_peak = _vram_peak(scoped_events)
     rss_peak, rss_peak_by_stage = _rss_peak(scoped_events)
+    rss_tree_peak, rss_tree_by_stage, rss_tree_source, rss_tree_cgroup = _rss_tree_peak(
+        scoped_events
+    )
     crawl_insights = _crawl_insights(summaries, scoped_events)
     incidents = _build_incidents(
         selected_run_id, root, summaries, not_cached, t3, unknown, failures, flags, rejections
@@ -1910,6 +1965,10 @@ def compute_run_stats(
         "vram_peak_mib": vram_peak,
         "rss_peak_mib": rss_peak,
         "rss_peak_mib_by_stage": rss_peak_by_stage,
+        "rss_tree_peak_mib": rss_tree_peak,
+        "rss_tree_peak_mib_by_stage": rss_tree_by_stage,
+        "rss_tree_peak_source_by_stage": rss_tree_source,
+        "rss_tree_cgroup_by_stage": rss_tree_cgroup,
         "crawl_insights": crawl_insights,
         "incidents": incidents,
         "context_failures": context_failures,

@@ -76,6 +76,76 @@ def test_peak_rss_is_recorded_overall_and_per_stage():
     stats = compute_run_stats(FIXTURE_QUALITY)
     assert stats["rss_peak_mib"] == 720.0
     assert stats["rss_peak_mib_by_stage"] == {"acquire": 720.0}
+    # The fixture sampled no tree RSS: tree peak stays UNKNOWN, never 0.
+    assert stats["rss_tree_peak_mib"] is None
+    assert stats["rss_tree_peak_mib_by_stage"] == {}
+    assert stats["rss_tree_peak_source_by_stage"] == {}
+
+
+def test_tree_rss_peak_recorded_distinctly_from_pid_peak(tmp_path: Path):
+    """A grandchild-heavy stage peaks in the tree, not in its own pid RSS."""
+    run_id = "crawl-tree-run"
+    run_dir = tmp_path / "run"
+    raw = run_dir / "raw" / run_id
+    raw.mkdir(parents=True)
+    summary = {
+        "run_id": run_id,
+        "stage": "crawl",
+        "counts": {"planned": 1},
+        "failures": [],
+    }
+    (raw / "01-crawl.stdout.log").write_text(json.dumps(summary) + "\n", encoding="utf-8")
+    events = [
+        {"event": "run.start", "run_id": run_id, "chain": ["crawl"], "ts": "2026-12-29T00:00:00Z"},
+        {
+            "event": "resource.sample",
+            "run_id": run_id,
+            "stage": "crawl",
+            "rss_mib": 408.0,
+            "rss_tree_mib": 900.0,
+            "rss_tree_source": "descendant_rss",
+            "ts": "2026-12-29T00:01:00Z",
+        },
+        {
+            "event": "resource.sample",
+            "run_id": run_id,
+            "stage": "crawl",
+            "rss_mib": 300.0,
+            "rss_tree_mib": 1400.0,
+            "rss_tree_source": "cgroup_memory.peak",
+            "rss_tree_cgroup": "/unit.slice/fmd.scope",
+            "ts": "2026-12-29T00:02:00Z",
+        },
+        {
+            "event": "stage.end",
+            "run_id": run_id,
+            "stage": "crawl",
+            "rss_tree_peak_mib": 1400.0,
+            "rss_tree_peak_source": "cgroup_memory.peak",
+            "rss_tree_cgroup": "/unit.slice/fmd.scope",
+            "ts": "2026-12-29T00:03:00Z",
+        },
+        {
+            "event": "run.end",
+            "run_id": run_id,
+            "status": "ok",
+            "exit_code": 0,
+            "duration_s": 1.0,
+            "ts": "2026-12-29T00:03:00Z",
+        },
+    ]
+    (run_dir / "events.ndjson").write_text(
+        "".join(json.dumps(event) + "\n" for event in events), encoding="utf-8"
+    )
+
+    stats = compute_run_stats(run_dir, run_id=run_id)
+
+    assert stats["rss_peak_mib"] == 408.0
+    assert stats["rss_tree_peak_mib"] == 1400.0
+    assert stats["rss_tree_peak_mib"] >= stats["rss_peak_mib"]
+    assert stats["rss_tree_peak_mib_by_stage"] == {"crawl": 1400.0}
+    assert stats["rss_tree_peak_source_by_stage"] == {"crawl": "cgroup_memory.peak"}
+    assert stats["rss_tree_cgroup_by_stage"] == {"crawl": "/unit.slice/fmd.scope"}
 
 
 def test_page_quarantine_counts_and_shares_are_quality_stats(tmp_path: Path):
