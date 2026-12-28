@@ -224,15 +224,19 @@ def test_transfer_timeout_parks_surface_in_quality_stats(tmp_path: Path):
     run_dir = tmp_path / "run"
     raw = run_dir / "raw" / run_id
     raw.mkdir(parents=True)
+    # Transfer-phase numbers are consistent by construction: 1,000,000 B in
+    # 100 s of transfer = 10,000 B/s; projected = 112 + 23,000,000/10,000.
     park_reason = (
-        "transfer_timeout: transfer deadline exceeded: bytes=1234567 "
-        "elapsed_s=112.000 deadline_s=1309.000 rate_bps=11022.9 "
-        "projected_s=2312.500 content_length=24000000"
+        "transfer_timeout: transfer deadline exceeded: bytes=1000000 "
+        "elapsed_s=112.000 deadline_s=1309.000 rate_bps=8928.6 "
+        "projected_s=2412.000 transfer_elapsed_s=100.000 transfer_rate_bps=10000.0 "
+        "content_length=24000000"
     )
     unknown_reason = (
         "transfer_timeout: transfer deadline exceeded: bytes=999000 "
         "elapsed_s=1756.000 deadline_s=1756.000 rate_bps=569.0 "
-        "projected_s=None content_length=None"
+        "projected_s=None transfer_elapsed_s=1700.000 transfer_rate_bps=587.6 "
+        "content_length=None"
     )
     summary = {
         "run_id": run_id,
@@ -324,16 +328,29 @@ def test_transfer_timeout_parks_surface_in_quality_stats(tmp_path: Path):
     assert completions["bytes"] == 300
 
     parks = next(i for i in stats["crawl_insights"] if i["kind"] == "transfer_timeout_parks")
+    # total counts every parsed park record; parked_timeout stays the
+    # failed-retry subset (here 1 of 2, the other was deferred).
+    assert parks["total"] == 2
     assert parks["parked_timeout"] == 1
     assert parks["timeout_deferred"] == 1
     first, second = parks["records"]
     assert first["url"] == "https://rgu.ac.in/cells/Annual-Report.pdf"
     assert first["retry_state"] == "failed"
-    assert first["bytes"] == 1234567
-    assert first["rate_bps"] == 11022.9
+    assert first["bytes"] == 1000000
+    assert first["rate_bps"] == 8928.6
     assert first["deadline_s"] == 1309.0
-    assert first["projected_s"] == 2312.5
+    assert first["projected_s"] == 2412.0
+    assert first["transfer_elapsed_s"] == 100.0
+    assert first["transfer_rate_bps"] == 10000.0
+    assert first["content_length"] == 24000000
+    # projected_s recomputes exactly from the stored fields.
+    recomputed = (
+        first["elapsed_s"] + (first["content_length"] - first["bytes"]) / first["transfer_rate_bps"]
+    )
+    assert abs(recomputed - first["projected_s"]) < 0.01
     assert second["projected_s"] is None
+    assert second["transfer_rate_bps"] == 587.6
+    assert second["content_length"] is None
 
     assert stats["failures"]["count"] == 2
     assert stats["failures"]["by_reason"] == {"transfer_timeout": 2}
@@ -341,7 +358,9 @@ def test_transfer_timeout_parks_surface_in_quality_stats(tmp_path: Path):
     incidents = [i for i in stats["incidents"] if i["kind"] == "transfer_timeout"]
     assert len(incidents) == 2
     assert incidents[0]["url"] == "https://rgu.ac.in/cells/Annual-Report.pdf"
-    assert incidents[0]["projected_s"] == 2312.5
+    assert incidents[0]["projected_s"] == 2412.0
+    assert incidents[0]["transfer_rate_bps"] == 10000.0
+    assert incidents[0]["transfer_elapsed_s"] == 100.0
 
 
 def test_fetch_completions_mb_per_s_and_mean_elapsed_from_real_events(tmp_path: Path):

@@ -757,6 +757,7 @@ class TransferDeadlineExceeded(httpx.ReadTimeout):
         deadline_s: float,
         content_length: int | None = None,
         projected_s: float | None = None,
+        transfer_elapsed_s: float | None = None,
         request: httpx.Request | None = None,
     ) -> None:
         self.bytes_received = int(bytes_received)
@@ -767,12 +768,34 @@ class TransferDeadlineExceeded(httpx.ReadTimeout):
         #: was a projection (or a known-length hard expiry); ``None`` when no
         #: remaining-bytes estimate exists (unknown length).
         self.projected_s = float(projected_s) if projected_s is not None else None
+        #: Transfer-phase elapsed (headers received -> abort) and the rate
+        #: over that phase: the rate the projection was computed from, so
+        #: ``projected_s`` recomputes exactly as
+        #: ``elapsed_s + (content_length - bytes) / transfer_rate_bps``
+        #: from the stored fields alone. ``None`` when the caller did not
+        #: measure the transfer phase (hand-built raises in tests).
+        self.transfer_elapsed_s = (
+            float(transfer_elapsed_s) if transfer_elapsed_s is not None else None
+        )
+        self.transfer_rate_bps = (
+            self.bytes_received / self.transfer_elapsed_s
+            if self.transfer_elapsed_s is not None and self.transfer_elapsed_s > 0
+            else None
+        )
         self.rate_bytes_per_s = self.bytes_received / self.elapsed_s if self.elapsed_s > 0 else 0.0
         projected_text = f"{self.projected_s:.3f}" if self.projected_s is not None else "None"
+        transfer_elapsed_text = (
+            f"{self.transfer_elapsed_s:.3f}" if self.transfer_elapsed_s is not None else "None"
+        )
+        transfer_rate_text = (
+            f"{self.transfer_rate_bps:.1f}" if self.transfer_rate_bps is not None else "None"
+        )
         message = (
             f"transfer deadline exceeded: bytes={self.bytes_received} "
             f"elapsed_s={self.elapsed_s:.3f} deadline_s={self.deadline_s:.3f} "
             f"rate_bps={self.rate_bytes_per_s:.1f} projected_s={projected_text} "
+            f"transfer_elapsed_s={transfer_elapsed_text} "
+            f"transfer_rate_bps={transfer_rate_text} "
             f"content_length={content_length}"
         )
         super().__init__(message, request=request)

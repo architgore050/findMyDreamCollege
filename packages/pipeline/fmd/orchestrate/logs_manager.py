@@ -1318,7 +1318,8 @@ def _aggregate_context_failures(documents: list[dict[str, Any]]) -> dict[str, An
 _MAX_TRANSFER_PARK_RECORDS = 100
 
 _TRANSFER_FIELD_RE = re.compile(
-    r"(bytes|elapsed_s|deadline_s|rate_bps|projected_s)=([0-9]+(?:\.[0-9]+)?|None)"
+    r"(transfer_rate_bps|transfer_elapsed_s|content_length|bytes|elapsed_s|deadline_s|rate_bps|projected_s)"
+    r"=([0-9]+(?:\.[0-9]+)?|None)"
 )
 
 
@@ -1352,6 +1353,15 @@ def _transfer_timeout_records(crawl: Mapping[str, Any] | None) -> list[dict[str,
                 "rate_bps": fields.get("rate_bps"),
                 "deadline_s": fields.get("deadline_s"),
                 "projected_s": fields.get("projected_s"),
+                # Transfer-phase measurements: projected_s recomputes from
+                # these stored fields alone (elapsed + remaining/rate).
+                "transfer_elapsed_s": fields.get("transfer_elapsed_s"),
+                "transfer_rate_bps": fields.get("transfer_rate_bps"),
+                "content_length": (
+                    int(fields["content_length"])
+                    if fields.get("content_length") is not None
+                    else None
+                ),
             }
         )
     return records
@@ -1494,6 +1504,11 @@ def _crawl_insights(
             {
                 "phase": "crawl",
                 "kind": "transfer_timeout_parks",
+                # Total transfer-timeout records parsed from outcomes;
+                # parked_timeout below is only the failed-retry subset, so
+                # ``total`` keeps a deferred-only run from reading as
+                # "no parks" when that subset counter is 0.
+                "total": len(parks),
                 "parked_timeout": counts.get("parked_timeout", 0),
                 "timeout_deferred": counts.get("timeout_deferred", 0),
                 "records": parks[:_MAX_TRANSFER_PARK_RECORDS],

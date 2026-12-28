@@ -285,32 +285,34 @@ class HttpxFetcher:
                         body.extend(chunk)
                         now = time.monotonic()
                         elapsed_s = now - started
+                        transfer_elapsed_s = now - transfer_started
                         projected_s = policy.transfer_projection_exceeded_s(
                             bytes_received=len(body),
-                            transfer_elapsed_s=now - transfer_started,
+                            transfer_elapsed_s=transfer_elapsed_s,
                             total_elapsed_s=elapsed_s,
                             content_length=content_length,
                         )
                         if elapsed_s > deadline_s or projected_s is not None:
+                            # Hard expiry below the projection sample: still
+                            # record the raw projection for the park reason
+                            # (the abort decision above stays sample-gated).
                             if (
                                 projected_s is None
                                 and content_length
                                 and len(body) < content_length
+                                and transfer_elapsed_s > 0
+                                and body
                             ):
-                                # Hard expiry below the projection sample: still
-                                # record the raw projection for the park reason
-                                # (the abort decision above stays sample-gated).
-                                transfer_elapsed_s = now - transfer_started
-                                if transfer_elapsed_s > 0 and body:
-                                    projected_s = elapsed_s + (content_length - len(body)) / (
-                                        len(body) / transfer_elapsed_s
-                                    )
+                                projected_s = elapsed_s + (content_length - len(body)) / (
+                                    len(body) / transfer_elapsed_s
+                                )
                             raise TransferDeadlineExceeded(
                                 bytes_received=len(body),
                                 elapsed_s=elapsed_s,
                                 deadline_s=deadline_s,
                                 content_length=content_length,
                                 projected_s=projected_s,
+                                transfer_elapsed_s=transfer_elapsed_s,
                             )
                     status = response.status_code
                     final_url = str(response.url)

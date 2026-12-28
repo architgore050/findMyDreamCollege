@@ -148,6 +148,19 @@ def test_text_apply_hands_planner_a_bounded_sample() -> None:
     assert planner.calls[0]["phase"] == "b"
 
 
+def test_crawl_summary_emits_explicit_zeros_without_parks_or_over_cap() -> None:
+    # Defined counters are seeded at crawl run start: a no-park run reports
+    # measured zeros, never absent keys that read as UNKNOWN.
+    frontier = make_frontier(clock=FakeClock())
+    crawler = _crawler(frontier, FakeFetcher({}), CapturingPlanner())
+    summary = _summary()
+
+    crawler.drain(summary=summary, revive=False)
+
+    assert summary.counts["admission_over_cap"] == 0
+    assert summary.counts["parked_timeout"] == 0
+
+
 def test_pdf_planner_outcome_matches_direct_phase_a_plan() -> None:
     # The persisted outcome of a PDF apply is the planner's existing
     # phase-a (deferred) verdict for the same document, unchanged.

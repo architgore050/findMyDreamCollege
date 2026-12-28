@@ -115,6 +115,20 @@ def test_drip_transport_aborts_at_deadline(monkeypatch) -> None:
     assert yielded["n"] < 200, "the drip must be cut, not drained"
     message = str(exc)
     assert "bytes=" in message and "elapsed_s=" in message and "rate_bps=" in message
+    # Transfer-phase fields ride the reason so the projection recomputes
+    # from stored fields: elapsed + remaining/transfer_rate.
+    assert "transfer_elapsed_s=" in message and "transfer_rate_bps=" in message
+    assert exc.transfer_elapsed_s is not None and exc.transfer_elapsed_s > 0
+    assert exc.transfer_elapsed_s <= exc.elapsed_s
+    assert exc.transfer_rate_bps is not None
+    assert exc.transfer_rate_bps == pytest.approx(
+        exc.bytes_received / exc.transfer_elapsed_s, rel=1e-9
+    )
+    if exc.projected_s is not None and exc.content_length:
+        recomputed = exc.elapsed_s + (exc.content_length - exc.bytes_received) / (
+            exc.transfer_rate_bps
+        )
+        assert recomputed == pytest.approx(exc.projected_s, abs=0.01)
     assert exc.fault.kind == "transfer_timeout"
     tier.close()
 

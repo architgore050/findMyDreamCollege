@@ -94,6 +94,10 @@ DEFAULT_SOURCE_FAILURE_BUDGET = 5
 #: Backwards-compatible alias; the effective value is read per source.
 SIMHASH_MAX_DISTANCE = DEFAULT_SIMHASH_THRESHOLD
 PAGINATION_REPEAT = "pagination_repeat"
+#: Defined crawl counters emitted as an explicit zero when nothing bumped
+#: them: an absent key reads UNKNOWN (``null``), never a measured zero, so
+#: a run with no over-cap admissions and no timeout parks must say so.
+CRAWL_DEFINED_COUNTERS: tuple[str, ...] = ("admission_over_cap", "parked_timeout")
 #: Frontier rows one drain page holds per worker. A page is claimed before the
 #: next one is listed (the durable claim is the cursor), so this only trades SQL
 #: round trips against the memory of rows waiting for their domain's turn. Four
@@ -416,6 +420,12 @@ class Crawler:
         self._fetch_completed_count = 0
         self._fetch_completed_lock = threading.Lock()
 
+    @staticmethod
+    def _init_defined_counters(summary: RunSummary) -> None:
+        """Seed defined crawl counters at zero so absence never reads UNKNOWN."""
+        for key in CRAWL_DEFINED_COUNTERS:
+            summary.counts.setdefault(key, 0)
+
     def _emit_progress(self, summary: RunSummary, *, event: str) -> None:
         """One cumulative line per real ref, for the pipeline's progress parser.
 
@@ -456,6 +466,7 @@ class Crawler:
         # Record the exact identity presented to every host this run. The UA is
         # built from FMD_CONTACT_EMAIL (or an explicit FMD_USER_AGENT override);
         # logging it makes a politeness audit possible from the run log alone.
+        self._init_defined_counters(summary)
         logger.info("crawl user-agent: %s", get_settings().user_agent)
         # Per-cycle record of what the durable institution walks did, filled by
         # the checkpoint below and read by the orchestrator to mark each
@@ -1116,6 +1127,7 @@ class Crawler:
         therefore runs in the memory of a drain of a few hundred, and a
         dripping head no longer idles the pool behind one width of work.
         """
+        self._init_defined_counters(summary)
         # Failed rows are parked with a recheck stamp, not buried: wake the ones
         # whose cooldown elapsed before claiming work this run. The orchestration
         # path already revived before planning and passes revive=False.
