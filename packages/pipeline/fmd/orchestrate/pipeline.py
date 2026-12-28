@@ -534,7 +534,12 @@ class PendingWork:
 
     ``enumeration`` is the institution-site sweep's own cursor set: a partial
     BFS is pending work even before it has enqueued anything, so the loop
-    cannot stop between two bounded crawl cycles.
+    cannot stop between two bounded crawl cycles. It is also the bucket for
+    refs deferred by the frontier admission bound
+    (``web_politeness.crawl.admission_max_queued``): work still behind a
+    cursor is reported here, never as ``frontier`` - ``frontier`` counts only
+    rows already admitted into ``crawl_frontier`` (due, or parked rows whose
+    recheck elapsed), i.e. work a cycle could claim now.
 
     ``institution_domains`` counts the admissible backlog (pending and due
     queued): each crawl cycle promotes a bounded batch of pending domains and
@@ -595,6 +600,9 @@ def probe_pending_work(database: Any, *, tool_version: str | None = None) -> Pen
 
     ``frontier`` is the crawl frontier's claimable rows: due queued rows or
     parked rows whose recheck stamp elapsed, exactly what a cycle could claim.
+    Refs deferred by the admission bound live only in enumeration cursors, so
+    they surface under ``enumeration``, not here; the crawl budget basis
+    (:func:`probe_drain`'s ``crawl_due``) likewise counts admitted rows only.
     """
     from fmd.db.repositories import (
         CrawlEnumerationRepo,
@@ -648,7 +656,7 @@ def drain_crawl_budget(crawl_due: int) -> int:
 
     The budget is the whole due frontier backlog, so a cycle consumes the
     queue instead of growing it: a fixed small budget leaves due rows behind
-    while discovery keeps enqueuing every ref an adapter offers, and the
+    while discovery keeps admitting new refs, and the
     frontier then grows faster than it drains (drained13ad: 2354-2605 refs
     enqueued per cycle against 50 attempted, +4016 rows in 2.5 h). Consuming
     everything due makes the queue work-conserving; the next cycle's budget
@@ -661,7 +669,10 @@ def drain_crawl_budget(crawl_due: int) -> int:
     an otherwise empty cycle; render_argv also requires a positive limit.
     Rows parked in retry/backoff are not counted (they are not claimable now);
     the cycle revives the ones whose recheck stamp elapsed, so they enter the
-    next cycle's budget.
+    next cycle's budget. Refs deferred by the admission bound are not counted
+    either: they are not in the frontier yet, and enter a later cycle's budget
+    only in the cycle whose planning admits them (the enumeration bucket
+    keeps the drain loop alive until then).
     """
     return max(1, int(crawl_due))
 

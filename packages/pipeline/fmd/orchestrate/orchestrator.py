@@ -251,6 +251,7 @@ class Orchestrator:
         t1: Any | None = None,
         retry_policy: Any | None = None,
         enumeration: Any | None = None,
+        crawl_admission_max_queued: int | None = None,
     ) -> None:
         self.registry = registry
         self.database = database
@@ -262,6 +263,9 @@ class Orchestrator:
         #: Bounded retry policy (migration 0015); None ⇒ each stage loads the
         #: registry's config/pipeline.yaml:retry.
         self.retry_policy = retry_policy
+        #: Frontier admission bound override (None ⇒ registry
+        #: ``web_politeness.crawl.admission_max_queued``); test seam.
+        self.crawl_admission_max_queued = crawl_admission_max_queued
         self._parse_cache_instance = parse_cache
         self._t2_parse_cache_instance = t2_parse_cache
         self._t0_parse_cache_instance = t0_parse_cache
@@ -536,6 +540,7 @@ class Orchestrator:
             sources=selected,
             progress_sink=progress_sink,
             enumeration=None if dry_run else self.enumeration,
+            admission_max_queued=self.crawl_admission_max_queued,
         )
         network_abort: NetworkUnavailable | None = None
         try:
