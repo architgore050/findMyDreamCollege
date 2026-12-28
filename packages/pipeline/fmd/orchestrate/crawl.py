@@ -1546,26 +1546,48 @@ class Crawler:
         source_id: str,
         body_sha256: str | None = None,
     ) -> None:
-        """Apply one fetch outcome to the frontier and the run summary.
+        """Time one apply, then dispatch it (D6 timing covers every branch).
 
         ``body_sha256`` is the worker's disk-backed body store key (drain
         path): the body itself is rehydrated by :meth:`_handle_ok` only
         when this outcome is applied, one body at a time.
         """
+        started = time.perf_counter()
+        outcomes_before = len(summary.outcomes)
+        counts_before = dict(summary.counts)
+        try:
+            self._apply_outcome(
+                record,
+                result,
+                summary=summary,
+                source_id=source_id,
+                body_sha256=body_sha256,
+            )
+        finally:
+            self._record_apply_duration(
+                summary,
+                record,
+                started=started,
+                outcomes_before=outcomes_before,
+                counts_before=counts_before,
+            )
+
+    def _apply_outcome(
+        self,
+        record: Any,
+        result: FetchResult,
+        *,
+        summary: RunSummary,
+        source_id: str,
+        body_sha256: str | None = None,
+    ) -> None:
         if result.not_modified:
             self._handle_not_modified(record, result, summary=summary)
             return
         if result.ok:
-            started = time.perf_counter()
-            outcomes_before = len(summary.outcomes)
-            try:
-                self._handle_ok(
-                    record, result, summary=summary, source_id=source_id, body_sha256=body_sha256
-                )
-            finally:
-                self._record_apply_duration(
-                    summary, record, started=started, outcomes_before=outcomes_before
-                )
+            self._handle_ok(
+                record, result, summary=summary, source_id=source_id, body_sha256=body_sha256
+            )
             return
         if result.terminal:
             role = self._role(
@@ -1685,21 +1707,70 @@ class Crawler:
         *,
         started: float,
         outcomes_before: int,
+        counts_before: dict[str, int] | None = None,
     ) -> None:
-        """Per-attempt apply cost (D6): one structured line + outcome field.
+        """Per-attempt apply cost (D6): structured metadata for every branch.
 
         Apply (dedupe, snapshot, plan) runs on the applying thread behind
         ordered application, so a slow apply is invisible in fetch timings.
-        The duration rides the outcome this attempt appended when it kept
-        one; the log line always carries it, including stored fetches that
-        append no outcome.
+        The INFO log line alone is NOT the record (the CLI installs no
+        basicConfig, so INFO is suppressed live): the durable surface is
+        ``metadata.crawl_apply`` — a bounded detail list keyed by URL with
+        ``apply_ms`` + outcome kind, tallying exact ``by_kind`` totals even
+        when detail is dropped, like every other bounded list. Stored
+        fetches append no outcome, so their kind is inferred from the
+        counter delta this apply caused; the dedupe copy in
+        ``metadata.dedupe`` is merged here, AFTER timing, because
+        ``_handle_ok`` copies the dedupe entry before the apply finishes
+        (a copy-before-mutation gap left it without ``apply_ms``).
         """
         apply_ms = round((time.perf_counter() - started) * 1000.0, 3)
         url = str(getattr(record, "url", "") or "")
+        kind: str | None = None
+        reason: str | None = None
         for outcome in reversed(summary.outcomes[outcomes_before:]):
             if isinstance(outcome, dict) and outcome.get("url") == url:
-                outcome.setdefault("apply_ms", apply_ms)
+                outcome["apply_ms"] = apply_ms
+                kind = str(outcome.get("outcome") or "") or None
+                reason = str(outcome.get("reason") or "") or None
                 break
+        dedupe_log = summary.metadata.get("dedupe")
+        if isinstance(dedupe_log, list):
+            for entry in reversed(dedupe_log):
+                if isinstance(entry, dict) and entry.get("url") == url:
+                    entry["apply_ms"] = apply_ms
+                    break
+        if kind is None and counts_before is not None:
+            for candidate in (
+                "stored",
+                "not_modified",
+                "deduped",
+                "rejected",
+                "abstained",
+                "failed",
+            ):
+                if summary.counts.get(candidate, 0) > counts_before.get(candidate, 0):
+                    kind = candidate
+                    break
+        if reason is None and counts_before is not None and kind == "failed":
+            for key in sorted(summary.counts):
+                if key.startswith("fetch_failed.") and summary.counts[key] > counts_before.get(
+                    key, 0
+                ):
+                    reason = key.removeprefix("fetch_failed.")
+                    break
+        apply_entry: dict[str, Any] = {
+            "url": url,
+            "outcome": kind or "applied",
+            "apply_ms": apply_ms,
+        }
+        if reason:
+            apply_entry["reason"] = reason
+        apply_log = summary.metadata.get("crawl_apply")
+        if not isinstance(apply_log, BoundedDetailList):
+            apply_log = BoundedDetailList(MAX_RETAINED_OUTCOMES)
+            summary.metadata["crawl_apply"] = apply_log
+        apply_log.append(apply_entry)
         logger.info("crawl apply url=%s apply_ms=%.3f", url, apply_ms)
 
     def _emit_fetch_completed(

@@ -7,8 +7,9 @@ No network, no Postgres: fake fetcher + in-memory frontier/store only.
   bytes at apply time.
 * A text payload reaches the planner as a bounded prefix sample (the
   planner's own ``text_sample_chars`` bound), not the whole body.
-* Every ok apply records ``apply_ms`` (structured log line, plus the
-  outcome field when the attempt appended an outcome).
+* Every apply records ``apply_ms`` in structured summary metadata
+  (``metadata.crawl_apply``) — stored, deduped, abstained and failed
+  alike — never relying on INFO logging reaching the console.
 """
 
 from __future__ import annotations
@@ -31,7 +32,7 @@ from test_orchestrate_support import (
     response,
 )
 
-from fmd.fetch.types import FetchResult
+from fmd.fetch.types import FetchResult, RobotsDecision
 from fmd.orchestrate.crawl import Crawler
 from fmd.orchestrate.ledger import RunSummary
 from fmd.plan.planner import DocumentPlan, DocumentPlanner
@@ -229,3 +230,60 @@ def test_apply_duration_recorded_in_log_and_outcome(caplog) -> None:
     deduped = [o for o in summary.outcomes if o.get("outcome") == "deduped"]
     assert len(deduped) == 1
     assert isinstance(deduped[0].get("apply_ms"), (int, float))
+    # Structured metadata covers the STORED first fetch too (it appends no
+    # outcome), keyed by URL, with exact tallies — no INFO reliance.
+    apply_log = summary.metadata["crawl_apply"]
+    assert [e["url"] for e in apply_log] == [first, second]
+    assert [e["outcome"] for e in apply_log][0] == "stored"
+    assert all(isinstance(e["apply_ms"], (int, float)) and e["apply_ms"] >= 0 for e in apply_log)
+    assert sum(apply_log.by_kind.values()) == 2
+    assert apply_log.by_kind["stored"] == 1
+    # The dedupe copy was merged AFTER timing, so it carries apply_ms too.
+    dedupe_copies = [e for e in summary.metadata["dedupe"] if e.get("url") == second]
+    assert len(dedupe_copies) == 1
+    assert dedupe_copies[0].get("apply_ms") == deduped[0]["apply_ms"]
+
+
+def test_apply_metadata_covers_failed_and_abstained_branches() -> None:
+    frontier = make_frontier(clock=FakeClock())
+    failed_url = "https://college.ac.in/broken"
+    blocked_url = "https://college.ac.in/private"
+    for url in (failed_url, blocked_url):
+        frontier.enqueue(url)
+    planner = CapturingPlanner()
+    blocked = FetchResult(
+        url=blocked_url,
+        final_url=blocked_url,
+        status=0,
+        error="robots_disallowed",
+        robots=RobotsDecision(url=blocked_url, allowed=False, reason="disallowed_by_robots"),
+    )
+    crawler = _crawler(
+        frontier,
+        FakeFetcher(
+            {
+                failed_url: response(
+                    failed_url, status=500, body=b"boom", headers={"content-type": "text/plain"}
+                ),
+                blocked_url: blocked,
+            }
+        ),
+        planner,
+    )
+    summary = _summary()
+
+    crawler._process(frontier.repo.get(failed_url), summary=summary, source_id="fixture")
+    crawler._process(frontier.repo.get(blocked_url), summary=summary, source_id="fixture")
+
+    apply_log = summary.metadata["crawl_apply"]
+    by_url = {e["url"]: e for e in apply_log}
+    assert by_url[failed_url]["outcome"] == "failed"
+    assert by_url[failed_url]["reason"] == "http_500"
+    assert isinstance(by_url[failed_url]["apply_ms"], (int, float))
+    assert by_url[blocked_url]["outcome"] == "abstained"
+    assert by_url[blocked_url]["reason"] == "blocked_by_robots"
+    assert isinstance(by_url[blocked_url]["apply_ms"], (int, float))
+    # Exact counts survive bounding: one failed, one abstained.
+    assert sum(apply_log.by_kind.values()) == 2
+    # The appended outcomes carry the field as well.
+    assert all(isinstance(o.get("apply_ms"), (int, float)) for o in summary.outcomes)
