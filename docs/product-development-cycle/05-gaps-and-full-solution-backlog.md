@@ -1175,3 +1175,30 @@ document word ("... Curriculum ...") would be retired too; a manual decision
 (`fmd programmes decide`) is the escape hatch and is never overridden.
 Retirement scans through `ProgrammesRepo.list_all`; a duck-typed repo without
 it skips the pass (the real repository has it).
+
+## 39. Seatless programmes looked backed; seats gapfill + thin visibility (2026-12-28)
+
+Deep analysis of drained13ad: seats filled on 1/85 programmes, medium 0,
+affiliation 0; 12 of 23 in-scope programmes had no seats. Programme rows
+were evidence shells (`seats` NULL, no `seats.intake` in `field_sources`)
+but looked identical to backed rows in ranking/score surfaces.
+
+| ID | Cause | Fix | Where |
+|---|---|---|---|
+| D50.1 | Nothing distinguished "no seats claim" from "seats backed" outside the raw column | Explicit thin reason `thin_no_seats_claim` everywhere absence matters: mandatory `seats_intake` insight (`kind=seats_thin`, UNKNOWN, never 0/50) in scoring, `seats_status=unknown` + `seats_reason` in API programme views (seated payloads unchanged), `seats_reason` per materialisation entry, and the `programmes_without_seats` stage count. Seatless rows stay scoreable (no `needs_review`): the reason is derived, never a gate | `fmd/score/insights.py:has_seats_evidence/seats_thin_insight`, `fmd/score/__init__.py`, `fmd/api.py:_programme_json`, `fmd/ingest/materialise.py` |
+| D50.2 | A programme materialising without seats queued no follow-up: the seat-matrix evidence was never chased for institutions that already had programmes | The programmes stage queues ONE bounded request through the existing `gapfill_requests` queue (anchor = name-claim snapshot; field `intake`, predicate `seats.intake`; question only, never a value). Pending rows dedupe per cycle, the registry attempt bound (`max_attempts_per_field`) caps re-queues, and the existing cooldown ledger is honoured before queueing. Counted as `seats_gapfill_queued` / `seats_gapfill_skipped`; dry runs queue nothing | `fmd/ingest/materialise.py:_queue_seats_gapfill`, `ProgrammesRepo.materialisation_claims` (snapshot/document/family columns) |
+
+Residual risk (source-or-pipeline, recorded not built): seat-matrix
+documents for institutions that already have programmes still rely on the
+existing global `url_priority` seat/intake tokens (`config/sources.yaml`)
+and the planner programme-evidence gate — there is no cheap existing hook
+that boosts them *because* the institution already has a seatless programme,
+and building one (plumbing programme-known institutions into frontier
+enqueue/planning) is new mechanism, deliberately not built here. The
+gapfill anchor is the name-claim snapshot, whose extraction family is often
+not `seat_matrix`: a focused re-read there can only answer when that
+document itself states intake, otherwise it abstains and the bounded
+attempts/cooldown settle it. Finding the seat-matrix document itself
+(search/frontier) remains the gap-fill agent's existing job, triggered by
+extraction gaps — a programme-level trigger for the agent (rather than a
+re-extraction request) is the follow-up if seatless counts stay high.

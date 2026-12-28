@@ -103,6 +103,19 @@ def _extraction(pg_database: Any, snapshot_id: int, *, grade: str | None) -> int
     )
 
 
+def _settle_foreign_pending(repo: GapfillRequestsRepo) -> None:
+    """Fail pending rows queued by earlier tests in the shared schema.
+
+    Programme materialisation now queues bounded seats requests whenever a
+    DB test runs before this module, so global queue assertions must first
+    isolate themselves (the census test below already compares deltas for
+    the same reason). Rows settled here belong to tests that already ran.
+    """
+
+    for row in repo.list_pending():
+        repo.fail(row.id, "test_isolation_cleanup")
+
+
 def _request(**overrides: Any) -> GapfillRequestCreate:
     values: dict[str, Any] = {
         "gap_id": uuid.uuid4().hex[:16],
@@ -149,6 +162,7 @@ def test_request_queue_is_idempotent_and_settles(pg_database: Any) -> None:
     ids = _seed(pg_database)
     extraction_id = _extraction(pg_database, ids["snapshot"], grade=None)
     repo = GapfillRequestsRepo(pg_database)
+    _settle_foreign_pending(repo)
     base = {
         "snapshot_id": ids["snapshot"],
         "extraction_id": extraction_id,
@@ -196,6 +210,7 @@ def test_request_is_requeued_only_within_the_attempt_bound(pg_database: Any) -> 
     ids = _seed(pg_database)
     extraction_id = _extraction(pg_database, ids["snapshot"], grade=None)
     repo = GapfillRequestsRepo(pg_database)
+    _settle_foreign_pending(repo)
     base = {
         "snapshot_id": ids["snapshot"],
         "extraction_id": extraction_id,
@@ -295,6 +310,7 @@ def test_pending_request_is_pending_work_for_the_drain(pg_database: Any) -> None
     ids = _seed(pg_database)
     extraction_id = _extraction(pg_database, ids["snapshot"], grade=None)
     repo = GapfillRequestsRepo(pg_database)
+    _settle_foreign_pending(repo)
     assert probe_pending_work(pg_database).gapfill_requests is False
 
     request = repo.create(
@@ -325,6 +341,7 @@ def test_pending_request_in_extract_backoff_is_not_drain_work(pg_database: Any) 
     ids = _seed(pg_database)
     extraction_id = _extraction(pg_database, ids["snapshot"], grade=None)
     requests = GapfillRequestsRepo(pg_database)
+    _settle_foreign_pending(requests)
     request = requests.create(
         _request(
             snapshot_id=ids["snapshot"],
@@ -389,6 +406,7 @@ def test_pending_request_in_acquire_backoff_is_not_drain_work(pg_database: Any) 
     ids = _seed(pg_database)
     extraction_id = _extraction(pg_database, ids["snapshot"], grade=None)
     requests = GapfillRequestsRepo(pg_database)
+    _settle_foreign_pending(requests)
     requests.create(
         _request(
             snapshot_id=ids["snapshot"],

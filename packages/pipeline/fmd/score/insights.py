@@ -149,6 +149,71 @@ def from_gaming_flags(flags: Iterable[Any]) -> tuple[Insight, ...]:
     return tuple(insights)
 
 
+#: Explicit reason for a programme row with no seats evidence. The absence is
+#: visible (score insight + API views + stage counts) but NEVER a value:
+#: seats stay UNKNOWN (``None``), never 0 and never 50 (invariant 5).
+SEATS_THIN_REASON = "thin_no_seats_claim"
+
+#: Predicates that prove a programme's intake: the canonical predicate, its
+#: declared sanctioned alias, and the legacy bare ``seats`` spelling (which
+#: ``config/predicates.yaml`` resolves to ``seats.intake``).
+SEATS_EVIDENCE_PREDICATES: tuple[str, ...] = ("seats.intake", "seats.sanctioned", "seats")
+
+
+def _field(obj: Any, name: str, default: Any = None) -> Any:
+    if isinstance(obj, Mapping):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+_MISSING = object()
+
+
+def has_seats_evidence(programme: Any, claims: Any = ()) -> bool:
+    """True when a seats claim backs this programme; absence stays UNKNOWN.
+
+    A materialised row decides on its own evidence first: a non-NULL ``seats``
+    column, or a seats predicate in ``field_sources``, proves seats; a row that
+    carries those fields but not seats is thin even when a sibling programme
+    of the same institution has a seats claim. Views without row evidence
+    (plain dicts in offline scoring, claim-only calls) fall back to the claims
+    supplied. Nothing here invents a value: no evidence means no evidence.
+    """
+
+    seats_value = _field(programme, "seats", _MISSING) if programme is not None else _MISSING
+    sources = _field(programme, "field_sources", _MISSING) if programme is not None else _MISSING
+    if seats_value is not _MISSING or sources is not _MISSING:
+        if seats_value is not _MISSING and seats_value is not None:
+            return True
+        if sources is not _MISSING and isinstance(sources, Mapping):
+            return any(predicate in sources for predicate in SEATS_EVIDENCE_PREDICATES)
+        return False
+    # No row evidence available: the supplied claims (a ClaimIndex or rows).
+    predicates = {
+        str(_field(claim, "predicate", "") or "")
+        for claim in (claims.all() if hasattr(claims, "all") else claims or ())
+    }
+    return any(predicate in predicates for predicate in SEATS_EVIDENCE_PREDICATES)
+
+
+def seats_thin_insight() -> Insight:
+    """Mandatory insight for a seatless programme: UNKNOWN, with its reason."""
+
+    return Insight(
+        id="seats_intake",
+        predicate="seats.intake",
+        text=(
+            "Seats intake: UNKNOWN — "
+            f"{SEATS_THIN_REASON}: no seats.intake claim backs this programme; "
+            "seats stay UNKNOWN, never 0"
+        ),
+        coverage=frozenset({"seats.intake"}),
+        claim_ids=(),
+        kind="seats_thin",
+        detail={"status": "unknown", "reason": SEATS_THIN_REASON, "seats": None},
+    )
+
+
 def recognition_insight(claim: Any | None, status: str | None = None) -> Insight:
     claim_id = getattr(claim, "claim_id", None) if claim is not None else None
     value = getattr(claim, "value", None) if claim is not None else None

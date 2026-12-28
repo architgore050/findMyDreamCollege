@@ -31,6 +31,15 @@ Contract (unchanged from the pure stage, now with an explicit plan):
   untouched, its field sources the survivor lacks are inherited, and the fold
   is recorded in the result's audit list. Two current rows are never merged,
   and a second pass merges nothing;
+* thin seats are visible and chased, never invented: a plan entry with no
+  ``seats`` carries the ``thin_no_seats_claim`` reason, the result counts
+  ``programmes_without_seats``, and — only when a gap-fill sink is wired and
+  the run is not a dry run — an in-scope seatless programme queues ONE bounded
+  re-extraction request for the seats field through the existing gapfill
+  queue (``gapfill_requests``: one row per (snapshot, field), pending dedupe,
+  registry attempt bound, existing cooldown ledger honoured). The request
+  carries a question, never a value; UNKNOWN stays UNKNOWN until a claim
+  proves otherwise;
 * retired: a stored row whose name is a document heading (a syllabus,
   curriculum, regulations booklet or prospectus) is not a programme at all.
   It is parked with ``in_scope=false`` and the reason
@@ -46,13 +55,14 @@ the whole plan and writes nothing.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from difflib import SequenceMatcher
 from typing import Any
 
-from fmd.db.repositories import ProgrammeCreate
+from fmd.db.repositories import GapfillRequestCreate, ProgrammeCreate
 from fmd.ingest.programmes import (
     AGGREGATE_SEATS_REFUSED,
     ATTRIBUTE_FIELDS,
@@ -65,6 +75,13 @@ from fmd.ingest.programmes import (
 )
 from fmd.orchestrate.ledger import RunSummary
 from fmd.programmes.normalise import document_title_token, name_claim_id
+from fmd.score.insights import SEATS_THIN_REASON
+
+#: The seat-matrix schema field/predicate a seatless programme lacks. The
+#: field name is the ``seat_matrix`` family field (``fmd.extract.schemas``);
+#: the predicate is the canonical intake predicate the mapping consumes.
+SEATS_GAP_FIELD = "intake"
+SEATS_GAP_PREDICATE = "seats.intake"
 
 #: Reason recorded when a stored row's normalised name is no longer in the
 #: plan's current set and it is folded into the most similar current row.
@@ -135,6 +152,7 @@ class ProgrammePlanEntry:
             "changed_fields": [change.as_dict() for change in self.changed_fields],
             "field_sources": dict(self.field_sources),
             "seats": self.seats,
+            "seats_reason": SEATS_THIN_REASON if self.seats is None else None,
             "needs_review": self.needs_review,
             "review_reasons": list(self.review_reasons),
             "existing_id": self.existing_id,
@@ -197,6 +215,16 @@ class MaterialiseResult:
     #: no current row to fold into) or retired, with ids, names, reason and
     #: repo stats.
     reconciliations: tuple[dict[str, Any], ...] = ()
+    #: Plan entries with no seats claim (``seats_reason=thin_no_seats_claim``):
+    #: counted explicitly so a seatless-shell run is visible in the stage
+    #: ledger instead of looking complete. UNKNOWN is a count, never a value.
+    programmes_without_seats: int = 0
+    #: Bounded gapfill requests actually queued this run (``queued_now``):
+    #: a pending/cooled/exhausted pair queues nothing and is not counted here.
+    seats_gapfill_queued: int = 0
+    #: Seatless in-scope programmes skipped by the gapfill bounds this run
+    #: (inside a cooldown, no anchor snapshot, or already queued this run).
+    seats_gapfill_skipped: int = 0
 
     @property
     def ok(self) -> bool:
@@ -215,6 +243,9 @@ class MaterialiseResult:
             "aggregates_refused": [refusal.as_dict() for refusal in self.aggregates_refused],
             "merged": self.merged,
             "retired": self.retired,
+            "programmes_without_seats": self.programmes_without_seats,
+            "seats_gapfill_queued": self.seats_gapfill_queued,
+            "seats_gapfill_skipped": self.seats_gapfill_skipped,
             "reconciliations": [dict(entry) for entry in self.reconciliations],
         }
 
@@ -439,6 +470,117 @@ def _get(obj: Any, key: str, default: Any = None) -> Any:
     return getattr(obj, key, default)
 
 
+def _seats_gap_id(snapshot_id: int, extraction_id: int) -> str:
+    """The gapfill stage's stable id formula (``Gap.gap_id``), seats field."""
+
+    key = f"{snapshot_id}:{extraction_id}:{SEATS_GAP_FIELD}:None"
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+
+
+def _queue_seats_gapfill(
+    *,
+    drafts: Sequence[ProgrammeDraft],
+    entries: Sequence[ProgrammePlanEntry],
+    claims: Sequence[Any],
+    mapping: ProgrammeMapping,
+    requests: Any,
+    cooldowns: Any | None,
+    max_attempts: int,
+) -> tuple[int, int]:
+    """Queue one bounded seats re-extraction per seatless in-scope programme.
+
+    Anchor: the snapshot/extraction that proved the programme's name — the
+    document this institution's programme evidence came from. The request
+    goes through the existing ``gapfill_requests`` queue only: one row per
+    (snapshot, field), a pending row dedupes every later cycle, the registry
+    attempt bound caps re-queues, and a pair inside the existing cooldown
+    ledger is left alone until its backoff expires. Out-of-scope programmes
+    get no request (their seats cannot be scored until a human scopes them
+    in). Returns ``(queued_now, skipped)``.
+    """
+
+    claims_by_id = {int(_get(claim, "id", 0) or 0): claim for claim in claims}
+    cooled: set[tuple[int, str]] = set()
+    cooled_pairs = getattr(cooldowns, "cooled_pairs", None)
+    if callable(cooled_pairs):
+        cooled = {(int(snapshot), str(field)) for snapshot, field in cooled_pairs()}
+    queued = skipped = 0
+    seen: set[tuple[int, str]] = set()
+    for draft, entry in zip(drafts, entries, strict=False):
+        if entry.seats is not None or not draft.in_scope:
+            continue
+        name_claim_id = None
+        for predicate in mapping.name_predicates:
+            value = entry.field_sources.get(predicate)
+            if value:
+                name_claim_id = int(value)
+                break
+        anchor = claims_by_id.get(name_claim_id) if name_claim_id is not None else None
+        snapshot_id = _get(anchor, "snapshot_id") if anchor is not None else None
+        extraction_id = _get(anchor, "extraction_id") if anchor is not None else None
+        document_id = _get(anchor, "document_id") if anchor is not None else None
+        if snapshot_id is None or extraction_id is None or document_id is None:
+            skipped += 1
+            continue
+        pair = (int(snapshot_id), SEATS_GAP_FIELD)
+        if pair in seen or pair in cooled:
+            skipped += 1
+            continue
+        seen.add(pair)
+        family = (
+            _text_value(_get(anchor, "extraction_family"))
+            or _text_value(_get(anchor, "document_family"))
+            or draft.source_family
+        )
+        record = requests.create(
+            GapfillRequestCreate(
+                gap_id=_seats_gap_id(int(snapshot_id), int(extraction_id)),
+                snapshot_id=int(snapshot_id),
+                extraction_id=int(extraction_id),
+                document_id=int(document_id),
+                entity_id=entry.institution_id,
+                family=family,
+                field=SEATS_GAP_FIELD,
+                predicate=SEATS_GAP_PREDICATE,
+                question=(
+                    f"What is the sanctioned intake (seats.intake) for programme "
+                    f"{entry.name!r} at this institution? Answer only from this "
+                    "document; abstain when it does not state it."
+                ),
+                hint=f"programme {entry.name!r} materialised without seats ({SEATS_THIN_REASON})",
+            ),
+            max_attempts=max_attempts,
+        )
+        if getattr(record, "queued_now", False):
+            queued += 1
+        else:
+            # Already pending (or attempts spent): created once, not per cycle.
+            skipped += 1
+    return queued, skipped
+
+
+def _text_value(value: Any) -> str:
+    return " ".join(str(value or "").split())
+
+
+def _seats_gapfill_sink(database: Any) -> tuple[Any | None, Any | None, int]:
+    """The existing gapfill queue + cooldowns for a DB-backed run, or inert.
+
+    Only a database with a real ``connection()`` gets a sink (the same guard
+    the scoper uses); fakes and offline runs materialise exactly as before.
+    The attempt bound is the registry's (``config/gapfill.yaml``), loaded
+    fail-fast — no invented bound, no silent downgrade.
+    """
+
+    if database is None or not callable(getattr(database, "connection", None)):
+        return None, None, 1
+    from fmd.db.repositories import GapfillCooldownsRepo, GapfillRequestsRepo
+    from fmd.gapfill.config import load_gapfill_config
+
+    max_attempts = load_gapfill_config().budgets.max_attempts_per_field
+    return GapfillRequestsRepo(database), GapfillCooldownsRepo(database), max_attempts
+
+
 # ----------------------------------------------------------------- entrypoint
 
 
@@ -450,6 +592,9 @@ def materialise_programmes(
     scoper: Any | None = None,
     dry_run: bool = False,
     force: bool = False,
+    gapfill_requests: Any | None = None,
+    gapfill_cooldowns: Any | None = None,
+    gapfill_max_attempts: int = 1,
 ) -> MaterialiseResult:
     """Materialise programme rows from the repo's existing verified claims.
 
@@ -588,6 +733,20 @@ def materialise_programmes(
         skip_ids=folded_ids | title_ids,
     )
 
+    programmes_without_seats = sum(1 for entry in entries if entry.seats is None)
+    seats_gapfill_queued = 0
+    seats_gapfill_skipped = 0
+    if gapfill_requests is not None and not dry_run:
+        seats_gapfill_queued, seats_gapfill_skipped = _queue_seats_gapfill(
+            drafts=drafts,
+            entries=entries,
+            claims=claims,
+            mapping=mapping,
+            requests=gapfill_requests,
+            cooldowns=gapfill_cooldowns,
+            max_attempts=gapfill_max_attempts,
+        )
+
     return MaterialiseResult(
         claims=len(claims),
         entries=tuple(entries),
@@ -602,6 +761,9 @@ def materialise_programmes(
         merged=merged + stale_merged,
         retired=retired,
         reconciliations=tuple(retirement_audit + reconciliations),
+        programmes_without_seats=programmes_without_seats,
+        seats_gapfill_queued=seats_gapfill_queued,
+        seats_gapfill_skipped=seats_gapfill_skipped,
     )
 
 
@@ -857,6 +1019,9 @@ def materialise_from_database(
     mapping = stage.mapping()
     if scoper is None:
         scoper = _scoper_for(database, registry, mapping, router=router, server_phase=server_phase)
+    gapfill_requests, gapfill_cooldowns, gapfill_max_attempts = (
+        (None, None, 1) if dry_run else _seats_gapfill_sink(database)
+    )
     return materialise_programmes(
         stage.programmes,
         stage.entities,
@@ -864,6 +1029,9 @@ def materialise_from_database(
         scoper=scoper,
         dry_run=dry_run,
         force=force,
+        gapfill_requests=gapfill_requests,
+        gapfill_cooldowns=gapfill_cooldowns,
+        gapfill_max_attempts=gapfill_max_attempts,
     )
 
 
@@ -914,6 +1082,9 @@ def materialise_stage_run(stage: Any, *, summary: RunSummary) -> list[Any]:
         if hasattr(stage.programmes, "scope_decision_get"):
             store = RepoDecisionStore(stage.programmes)
         scoper = build_scoper(stage.registry, mapping, store=store, router=None)
+    gapfill_requests, gapfill_cooldowns, gapfill_max_attempts = _seats_gapfill_sink(
+        getattr(stage, "database", None)
+    )
     result = materialise_programmes(
         stage.programmes,
         stage.entities,
@@ -921,8 +1092,14 @@ def materialise_stage_run(stage: Any, *, summary: RunSummary) -> list[Any]:
         scoper=scoper,
         dry_run=False,
         force=True,
+        gapfill_requests=gapfill_requests,
+        gapfill_cooldowns=gapfill_cooldowns,
+        gapfill_max_attempts=gapfill_max_attempts,
     )
     summary.bump("programme_claims", result.claims)
+    summary.bump("programmes_without_seats", result.programmes_without_seats)
+    summary.bump("seats_gapfill_queued", result.seats_gapfill_queued)
+    summary.bump("seats_gapfill_skipped", result.seats_gapfill_skipped)
     summary.bump("programmes_rejected", len(result.rejected))
     if result.rejected:
         summary.metadata["programme_rejections"] = list(result.rejected)[:50]
@@ -961,6 +1138,8 @@ __all__ = [
     "FieldChange",
     "MaterialiseResult",
     "ProgrammePlanEntry",
+    "SEATS_GAP_FIELD",
+    "SEATS_GAP_PREDICATE",
     "STALE_PROGRAMME_MERGED",
     "component_index",
     "evidence_completeness",

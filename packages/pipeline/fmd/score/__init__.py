@@ -30,7 +30,9 @@ from fmd.score.insights import (
     InsightSelection,
     from_filter_failures,
     from_gaming_flags,
+    has_seats_evidence,
     recognition_insight,
+    seats_thin_insight,
     select,
 )
 from fmd.score.quantiles import (
@@ -216,6 +218,12 @@ def score_programme(
         else programme.get("recognition_status")
     )
     mandatory.append(recognition_insight(recognition_claim, status))
+    # A programme with no seats.intake claim is an evidence shell: it must not
+    # look identical to a backed one. The mandatory insight names the absence
+    # (thin/no-seats, UNKNOWN) without changing any score — seats are never
+    # scored as 0 or 50.
+    if not has_seats_evidence(programme, index):
+        mandatory.append(seats_thin_insight())
 
     selection = select(
         tuple(insight_candidates),

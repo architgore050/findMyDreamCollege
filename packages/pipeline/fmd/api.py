@@ -134,7 +134,16 @@ DatabaseDep = Annotated[Database, Depends(_database_or_503)]
 
 
 def _programme_json(programme: Any) -> dict[str, Any]:
-    return programme.model_dump(mode="json")
+    payload = programme.model_dump(mode="json")
+    # A seatless programme row (seats NULL, no seats claim in field_sources)
+    # must be visibly thin, not identical to a backed one. Seated rows keep
+    # their exact payload; UNKNOWN is never rendered as 0/50.
+    from fmd.score.insights import SEATS_THIN_REASON, has_seats_evidence
+
+    if not has_seats_evidence(programme):
+        payload["seats_status"] = "unknown"
+        payload["seats_reason"] = SEATS_THIN_REASON
+    return payload
 
 
 def _latest_score(database: Database, programme: Any) -> ScoreRecord | None:

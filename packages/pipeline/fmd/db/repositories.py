@@ -4295,7 +4295,10 @@ class ProgrammesRepo:
                 SELECT c.id, c.entity_id, c.predicate, c.value_json AS value, c.unit,
                        c.qualifier_json AS qualifier, c.confidence, c.observed_at,
                        c.method, c.extraction_id, c.superseded_by, c.quote,
-                       c.verification_status, d.role AS document_role
+                       c.verification_status, d.role AS document_role,
+                       x.snapshot_id, s.document_id,
+                       d.extraction_family AS document_family,
+                       x.structure_json ->> 'family' AS extraction_family
                 FROM claims c
                 JOIN extractions x ON x.id = c.extraction_id
                 JOIN snapshots s ON s.id = x.snapshot_id

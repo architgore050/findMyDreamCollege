@@ -1575,12 +1575,16 @@ class ProgrammeStage:
         registry: Any | None = None,
         sources: Any | None = None,
         mapping: ProgrammeMapping | None = None,
+        database: Any | None = None,
     ) -> None:
         self.programmes = programmes
         self.entities = entities
         self.registry = registry
         self.sources = {str(getattr(source, "id", "")): source for source in (sources or ())}
         self._mapping = mapping
+        #: Real DB handle when built ``from_database`` (the seats-gapfill sink
+        #: is wired from it); ``None`` for fakes/offline stages, which stay inert.
+        self.database = database
 
     @classmethod
     def from_database(cls, database: Any, registry: Any) -> ProgrammeStage:
@@ -1591,6 +1595,7 @@ class ProgrammeStage:
             entities=EntitiesRepo(database),
             registry=registry,
             sources=getattr(getattr(registry, "sources", None), "sources", ()) or (),
+            database=database,
         )
 
     def mapping(self) -> ProgrammeMapping:
