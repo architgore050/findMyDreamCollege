@@ -74,7 +74,9 @@ DEFAULT_PROGRAMME_MAPPING: dict[str, Any] = {
     "seats_predicates": ["seats.intake", "seats.sanctioned"],
     # Aggregate vocabulary: reported as refused, never written into a row.
     "aggregate_seats_predicates": ["seats.total"],
-    "medium_predicates": ["curriculum.medium", "programme.medium"],
+    # ``programme.medium`` never had a schema, predicate or registry row: the
+    # one medium vocabulary is the curriculum family's ``curriculum.medium``.
+    "medium_predicates": ["curriculum.medium"],
     "affiliated_university_predicates": [
         "curriculum.affiliated_university",
         "accreditation.affiliated_university",

@@ -1202,3 +1202,37 @@ attempts/cooldown settle it. Finding the seat-matrix document itself
 (search/frontier) remains the gap-fill agent's existing job, triggered by
 extraction gaps — a programme-level trigger for the agent (rather than a
 re-extraction request) is the follow-up if seatless counts stay high.
+
+## 40. Medium/affiliation were never extracted; thin visibility + gapfill (2026-12-28)
+
+Deep analysis of drained13ad: `medium_of_instruction` filled on 0/85
+programmes and affiliated university on 0/85. Investigation: programme
+materialisation already consumed `curriculum.medium` /
+`curriculum.affiliated_university` / `accreditation.affiliated_university`
+claims (`fmd/ingest/programmes.py` mapping, `config/sources.yaml`), but no
+extraction schema declared those fields, `config/predicates.yaml` had no
+rows for them (only the bare filter-layer `medium_of_instruction`), and no
+prompt asked for them — so the claims were never extracted, a pipeline
+fault, not a source fault. The mapping also listed `programme.medium`,
+which has no family/schema/predicate at all; removed as dead vocabulary.
+
+Fix: `medium` + `affiliated_university` fields on the curriculum schema
+and `affiliated_university` on accreditation (quote-first `ExtractedField`,
+text), predicates.yaml rows (registry v2026-12-28.1), curriculum prompt
+v6 and accreditation prompt v9 (v5/v8 kept). Materialisation entries now
+carry explicit thin reasons `thin_no_medium_claim` /
+`thin_no_affiliation_claim` (counted as `programmes_without_medium` /
+`programmes_without_affiliation`; a present-but-unresolved affiliation
+name keeps `affiliated_university_unresolved` and is not thin), and
+DB-backed materialisation queues ONE bounded re-extraction request per
+missing field through the existing `gapfill_requests` queue (pending
+dedupe, registry attempt bound, cooldown ledger; anchor family must be
+able to carry the field). Absent stays UNKNOWN (`NULL`, never `""`/0);
+rows stay scoreable (no `needs_review` added).
+
+Residual risk: extraction of the new fields needs a future extract run
+(GPU) to produce real claims — offline/DB tests prove the wiring only.
+The bare `medium_of_instruction` filter-layer predicate remains for
+legacy claim fixtures; the canonical extraction predicate is
+`curriculum.medium`, reaching filters via the materialised
+`programmes.medium` column.

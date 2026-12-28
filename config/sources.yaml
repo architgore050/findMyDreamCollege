@@ -1352,7 +1352,6 @@ sources:
           - seats.sanctioned
         medium_predicates:
           - curriculum.medium
-          - programme.medium
         affiliated_university_predicates:
           - curriculum.affiliated_university
           - accreditation.affiliated_university

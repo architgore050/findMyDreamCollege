@@ -70,9 +70,9 @@ def test_every_family_keeps_v1_v2_and_tabular_families_add_their_next_version() 
     # every remaining family once more: the same reviewed contract replaces the
     # contradictory "readable-but-unusable is not_visible" sentence.
     latest = {
-        "accreditation": "v8",
+        "accreditation": "v9",
         "cost_of_living": "v4",
-        "curriculum": "v5",
+        "curriculum": "v6",
         "exam_notification": "v5",
         "fee_structure": "v7",
         "placement_report": "v7",
@@ -267,11 +267,14 @@ def _assert_examples_flag_every_null(
 
 def test_accreditation_v6_examples_flag_every_null() -> None:
     prompt = load_prompt("accreditation", "v6")
-    # v6 shipped before the AISHE join key: its examples carry the seven fields
-    # of that version, and the historical prompt is never rewritten.
+    # v6 shipped before the AISHE join key and the affiliation field: its
+    # examples carry the seven fields of that version, and the historical
+    # prompt is never rewritten.
     assert (
         _assert_examples_flag_every_null(
-            prompt, Accreditation, fields=set(Accreditation.SPECS) - {"aishe_code"}
+            prompt,
+            Accreditation,
+            fields=set(Accreditation.SPECS) - {"aishe_code", "affiliated_university"},
         )
         == 2
     )
@@ -288,7 +291,14 @@ def test_accreditation_v6_examples_flag_every_null() -> None:
 
 def test_accreditation_v7_examples_flag_every_null_and_carry_the_aishe_key() -> None:
     prompt = load_prompt("accreditation", "v7")
-    assert _assert_examples_flag_every_null(prompt, Accreditation) == 2
+    # v7 predates the affiliation field (v9): its examples carry that
+    # version's eight fields exactly as shipped.
+    assert (
+        _assert_examples_flag_every_null(
+            prompt, Accreditation, fields=set(Accreditation.SPECS) - {"affiliated_university"}
+        )
+        == 2
+    )
     flattened = " ".join(prompt.text.split()).lower()
     for marker in (
         "never a bare `null`",
@@ -335,6 +345,7 @@ def test_accreditation_v6_requires_the_quote_to_name_the_body_or_status() -> Non
 ABSTAIN_TEMPLATE_PROMPTS = (
     ("cost_of_living", "v4"),
     ("curriculum", "v5"),
+    ("curriculum", "v6"),
     ("exam_notification", "v5"),
     ("fee_structure", "v7"),
     ("placement_report", "v6"),
@@ -363,7 +374,14 @@ def test_abstain_template_prompts_teach_one_consistent_flag_contract(
     the four-way mapping explicitly, and every example flags every null.
     """
     prompt = load_prompt(family, version)
-    _assert_examples_flag_every_null(prompt, FAMILIES[family])
+    # curriculum@v5 predates the medium/affiliation fields (v6): its examples
+    # carry that version's fields exactly as shipped, never rewritten.
+    example_fields = (
+        set(FAMILIES[family].SPECS) - {"medium", "affiliated_university"}
+        if (family, version) == ("curriculum", "v5")
+        else None
+    )
+    _assert_examples_flag_every_null(prompt, FAMILIES[family], fields=example_fields)
     flattened = " ".join(prompt.text.split()).lower()
     for marker in ABSTAIN_DISTINCTION_MARKERS:
         assert " ".join(marker.split()).lower() in flattened, (
@@ -593,6 +611,30 @@ def test_accreditation_v8_keeps_a_printed_negative_answer_as_a_value() -> None:
         assert " ".join(marker.split()).lower() in flattened, (
             f"accreditation@v8 is missing the negative-answer statement {marker!r}"
         )
+    # v8 predates the affiliation field (v9): examples carry v8's fields.
+    assert (
+        _assert_examples_flag_every_null(
+            prompt, Accreditation, fields=set(Accreditation.SPECS) - {"affiliated_university"}
+        )
+        == 2
+    )
+
+
+def test_accreditation_v9_asks_for_the_printed_affiliation_only() -> None:
+    """Affiliation is a printed university name, never the issuing body."""
+    prompt = load_prompt("accreditation", "v9")
+    flattened = " ".join(prompt.text.split()).lower()
+    for marker in (
+        "all nine fields",
+        "affiliation is the printed university name, never the issuing body",
+        "accreditation.affiliated_university",
+        "never an affiliation",
+    ):
+        assert " ".join(marker.split()).lower() in flattened, (
+            f"accreditation@v9 is missing the affiliation statement {marker!r}"
+        )
+    # The v8 contract survives the bump, examples included.
+    assert "a printed negative answer is a value, never an abstain" in flattened
     assert _assert_examples_flag_every_null(prompt, Accreditation) == 2
 
 

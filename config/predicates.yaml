@@ -32,7 +32,7 @@
 # unflagged derived vocabulary). A predicate not in `predicates` or `aliases`
 # is reported as unknown, never silently ignored.
 
-version: "2026-12-17.1"
+version: "2026-12-28.1"
 
 predicates:
   # ---------------------------------------------------------------- accreditation
@@ -109,6 +109,13 @@ predicates:
       The date through which the recorded grade or recognition remains valid,
       as printed on the document; the scope (institution or programme) is the
       scope of the record it accompanies, never extended from one to the other.
+  accreditation.affiliated_university:
+    unit_kind: text
+    description: >-
+      The name of the university this institution (or its named programme) is
+      stated to be affiliated to, quoted as the printed name of that
+      university; per-institution affiliation wording, never the recognizing
+      body of a grade or status record and never inferred from one.
 
   # ---------------------------------------------------------------- curriculum
   curriculum.programme_name:
@@ -146,6 +153,20 @@ predicates:
       The total printed internship duration for THIS programme across its
       whole curriculum, in months or as an exact year/half-year expression that
       converts exactly; a programme total, not one semester's.
+  curriculum.medium:
+    unit_kind: text
+    description: >-
+      The medium of instruction the document states for THIS programme,
+      quoted as the printed medium phrase (for example English or Hindi
+      medium); per-programme text, never inferred from the document's own
+      language.
+  curriculum.affiliated_university:
+    unit_kind: text
+    description: >-
+      The name of the university THIS programme's institution is stated to be
+      affiliated to for this programme, quoted as the printed name of that
+      university; per-programme affiliation wording, never a syllabus or
+      curriculum authority and never inferred from one.
 
   # ---------------------------------------------------------------- seats
   # seats.intake vs seats.total is the W2 seat-semantics split: a seat matrix

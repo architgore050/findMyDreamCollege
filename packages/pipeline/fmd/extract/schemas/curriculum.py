@@ -19,6 +19,8 @@ class Curriculum(FamilyDocument):
         "internship_months": FieldSpec(
             "curriculum.internship_months", unit_required=True, unit_kind="months"
         ),
+        "medium": FieldSpec("curriculum.medium", unit_kind="text"),
+        "affiliated_university": FieldSpec("curriculum.affiliated_university", unit_kind="text"),
     }
 
     programme_name: ExtractedField | None = None
@@ -26,3 +28,5 @@ class Curriculum(FamilyDocument):
     semester_count: ExtractedField | None = None
     internship_hours: ExtractedField | None = None
     internship_months: ExtractedField | None = None
+    medium: ExtractedField | None = None
+    affiliated_university: ExtractedField | None = None
