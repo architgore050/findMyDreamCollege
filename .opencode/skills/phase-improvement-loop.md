@@ -278,3 +278,60 @@ N-1's run. Replace it with explicit contracts per boundary:
   corpora refresh at each large rung.
 - A contract test failure blocks the batch exactly like a red suite: parallel
   tracks may not drift from their promises.
+
+## Sped-up development process (PROVISIONAL — not the quality bar)
+
+This section is an accelerator for parallel subagent work. It does NOT
+replace the phase loop, run ladder, deep analysis, or merge gates above:
+nothing lands on `main` except through that normal quality bar. The
+"Batch changes" and "Stage contracts" sections above are provisional
+working modes governed by this section until the user reviews and promotes
+them. The user will reconcile this section with the normal iteration
+process later, once every track has met its own targets.
+
+### Data reuse and continuous refresh
+
+- Every stage output and frozen corpus carries a producer stamp: stage,
+  code SHA, config version, prompt/schema versions, `contract_version`,
+  produced-at.
+- Downstream stages REUSE the latest available upstream data whenever the
+  producer stamp still matches current `main` for that stage (its code,
+  config and prompts unchanged). Never re-run an upstream stage just to
+  feed yourself.
+- A dedicated REFRESHER subagent continuously re-runs live `main` code
+  (ladder discipline, detached durable jobs, foreground waits) and
+  publishes refreshed data versions. Stage tracks always consume the
+  latest published version and record which version they used.
+- Refresh cadence: after every merge train lands. Data whose producer is
+  behind `main` by more than one train is flagged stale; tracks note the
+  delta explicitly and never silently treat stale data as current.
+
+### Roles
+
+- **Refresher track:** runs `main`, refreshes data/corpora, publishes new
+  versions. Never fixes stage code.
+- **Stage tracks:** improve toward their contract targets using the latest
+  available upstream data. They never wait for an upstream track's fix;
+  they note the data version they built against.
+- **Integrator:** merges tracks into `main` — the orchestrator, or one
+  delegated merge subagent. Exactly one integrator at a time; it owns sync
+  checks, batch gates and the integration medium run.
+
+### Pause / unpause protocol
+
+The user may pause at any time (e.g. the GPU is needed elsewhere), and will
+periodically ask to pause and unpause. The orchestrator relays this to ALL
+active subagents — stage tracks, refresher and integrator alike:
+
+- **On pause:** relay immediately. Every track stops new work, reaches a
+  safe point, commits and pushes any completed fix, releases its GPU
+  window and stops its server. The orchestrator stops durable jobs, kills
+  any leftover model server, verifies RAM and VRAM are actually freed
+  (`free`, `nvidia-smi`), and reports the paused state. Nothing
+  compute-heavy survives a pause.
+- **On unpause:** relay to all tracks. First re-sync (`git fetch`,
+  `make sync-check`, rebase if `main` moved), the refresher refreshes data
+  to current `main`, then tracks resume from their durable branches and
+  data versions.
+- Paused is the default state. No track self-resumes; only the user's
+  unpause resumes work.
