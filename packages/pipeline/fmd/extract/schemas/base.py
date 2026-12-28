@@ -15,8 +15,10 @@ and the web app can agree on a vocabulary.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -192,6 +194,27 @@ class FamilyDocument(BaseModel):
                 raise ValueError(
                     f"{cls.FAMILY}.{name}: unknown period_source {spec.period_source!r}"
                 )
+
+    @classmethod
+    def schema_version(cls) -> str:
+        """Content-addressed version of this family's schema (producer stamp).
+
+        The digest covers every ``FieldSpec`` attribute plus the field set, so
+        it changes if and only if the schema changes -- a predicate rename, a
+        unit/guard tweak, an added field -- and comment-only edits do not move
+        it. No manual bump can be forgotten: the stamp stored on an extraction
+        row always names the exact specs that produced it, which is what lets
+        downstream reuse-vs-refresh decisions tell whether an old row was
+        produced by current code.
+        """
+        payload = {
+            "family": cls.FAMILY,
+            "fields": {name: asdict(spec) for name, spec in sorted(cls.SPECS.items())},
+            "context_fields": list(cls.CONTEXT_FIELDS),
+            "model_fields": sorted(cls.model_fields),
+        }
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
     def fields(self) -> Iterator[tuple[str, FieldSpec, ExtractedField | None]]:
         for name, spec in self.SPECS.items():

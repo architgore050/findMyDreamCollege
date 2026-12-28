@@ -47,6 +47,7 @@ from fmd.db import (
 from fmd.db.repositories import (
     ClaimVerification,
     DomainPolitenessRecord,
+    GapfillRepo,
     InstitutionDomainSeed,
     InstitutionDomainsRepo,
 )
@@ -1559,3 +1560,82 @@ def test_institution_domain_entity_hint_matches_a_www_seed_host(pg_database) -> 
     assert repo.entity_for_host(domain) == entity_id
     assert repo.entity_for_host(f"files.{domain}") == entity_id
     assert repo.entity_for_host(f"evilsite-{domain}") is None
+
+
+def test_extraction_producer_stamp_roundtrip_legacy_unstamped_and_surfaces(pg_database) -> None:
+    """Migration 0033: new rows carry the stamp; legacy rows read unstamped.
+
+    The stamp surfaces in the read paths verify/gapfill materialise from
+    (``ExtractionRecord``, ``extraction_context``, ``list_latest_extractions``)
+    and a row written with no stamp keeps ``None`` -- never a guessed value.
+    """
+    suffix = _suffix()
+    document = DocumentsRepo(pg_database).upsert(
+        DocumentUpsert(
+            url=f"https://example.ac.in/stamp/{suffix}.pdf",
+            domain="example.ac.in",
+            kind="fee_structure",
+        )
+    )
+    digest = hashlib.sha256(f"stamp-fixture-{suffix}".encode()).hexdigest()
+    snapshot = SnapshotsRepo(pg_database).create(
+        SnapshotCreate(
+            document_id=document.id,
+            sha256=digest,
+            bytes_path=f"objects/{digest[:2]}/{digest}",
+            content_type="application/pdf",
+        )
+    )
+    extractions = ExtractionsRepo(pg_database)
+    text = "Tuition fee INR 50000 per year."
+    schema_version = "a" * 64
+    stamped = extractions.create(
+        ExtractionCreate(
+            snapshot_id=snapshot.id,
+            tool="fmd.extract",
+            tool_version="1.0.0",
+            model="test-model",
+            prompt_version="fee_structure@v7",
+            schema_name="fee_structure",
+            schema_version=schema_version,
+            text=text,
+        )
+    )
+
+    fetched = extractions.get(stamped.id)
+    assert fetched is not None
+    assert fetched.tool == "fmd.extract"
+    assert fetched.tool_version == "1.0.0"
+    assert fetched.model == "test-model"
+    assert fetched.prompt_version == "fee_structure@v7"
+    assert fetched.schema_name == "fee_structure"
+    assert fetched.schema_version == schema_version
+    assert fetched.text == text  # provenance text round-trips unchanged
+    assert [row.id for row in extractions.list_for_snapshot(snapshot.id)] == [stamped.id]
+
+    gapfill = GapfillRepo(pg_database)
+    context = gapfill.extraction_context(stamped.id)
+    assert context is not None
+    assert context["schema_name"] == "fee_structure"
+    assert context["schema_version"] == schema_version
+    assert context["prompt_version"] == "fee_structure@v7"
+    latest = next(
+        row for row in gapfill.list_latest_extractions(100) if row["snapshot_id"] == snapshot.id
+    )
+    assert latest["extraction_id"] == stamped.id
+    assert latest["schema_name"] == "fee_structure"
+    assert latest["schema_version"] == schema_version
+
+    # A legacy-shaped row (written before the stamp existed) stays honestly
+    # unstamped: ``None`` everywhere, never backfilled.
+    legacy = extractions.create(ExtractionCreate(snapshot_id=snapshot.id, tool="test", text=text))
+    legacy_fetched = extractions.get(legacy.id)
+    assert legacy_fetched is not None
+    assert legacy_fetched.schema_name is None
+    assert legacy_fetched.schema_version is None
+    assert legacy_fetched.tool_version is None
+    assert legacy_fetched.prompt_version is None
+    legacy_context = gapfill.extraction_context(legacy.id)
+    assert legacy_context is not None
+    assert legacy_context["schema_name"] is None
+    assert legacy_context["schema_version"] is None
