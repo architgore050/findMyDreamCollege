@@ -611,6 +611,29 @@ web_politeness:
     # Transport faults (DNS, connect/read/write/pool timeouts, resets) are
     # retried; HTTP 4xx, robots blocks and TLS/cert errors never are.
     retry: {max_attempts: 3, base_delay_s: 1, max_delay_s: 30, max_retry_after_s: 300}
+    # Total-transfer deadline for the httpx tier (streaming read). The per-phase
+    # timeouts above bound *idle* gaps only (read: 20 s), so a host drip-feeding
+    # bytes held a worker for 895-1075 s in phase-crawl-1 (rgu.ac.in PDFs at
+    # 17-27 KB/s) with no total bound. Deadline = base_s + content_length /
+    # min_bytes_per_s, clamped to max_s; unknown length gets max_s. Expiry is a
+    # `transfer_timeout` fault routed through the existing timeout path
+    # (timeout_requeue_s / parked_timeout), never a drop: the row retries later.
+    #   min_bytes_per_s 17000: the slowest legitimate drip observed in
+    #     phase-crawl-1 was 17 KB/s; a host sustaining less than the slowest
+    #     rate any legitimate document has actually needed does not get the
+    #     full scaled budget. (Decimal KB/s as observed: 17 * 1000.)
+    #   base_s 48: connect 4 + read 20 + write 20 + pool 4 (tiers.httpx
+    #     above) - the worst sequential phase waits before/at first byte.
+    #   max_s 1756: derived, not rounded. Longest observed legitimate drip
+    #     completion: 1075 s at up to 27 KB/s = 29,025,000 bytes; granting
+    #     that size the slowest observed rate needs 29,025,000 / 17,000 =
+    #     1707.4 s, plus base 48 = 1755.4 s, ceiling = 1756 s. The largest
+    #     legitimate file in the operator snapshot store (894,471,274 bytes,
+    #     a 2026-12-29 measurement of ~/fmd-snap2) must therefore average
+    #     >= 894471274 / (1756 - 48) = 523,686 B/s to finish in one attempt;
+    #     a slower attempt parks and retries instead of holding a worker and
+    #     (pre-decouple) every later result behind it.
+    transfer: {base_s: 48, min_bytes_per_s: 17000, max_s: 1756}
     # A timed-out ref is scheduled this far out so a long run cannot re-queue
     # it repeatedly within the same run. It remains eligible on the next run.
     timeout_requeue_s: 1800

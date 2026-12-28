@@ -24,11 +24,15 @@ from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlencode
 
+import httpx
+
 from fmd.fetch.failure_log import (
+    FetchCompletion,
     FetchFailure,
     failure_kind_for,
     institution_hint,
     is_failure,
+    record_completion,
     record_failure,
 )
 from fmd.fetch.politeness import (
@@ -48,16 +52,18 @@ from fmd.fetch.types import (
 )
 from fmd.frontier.state import DomainStateStore
 from fmd.net.policy import (
+    TIMEOUT_FAULT_KINDS,
     NetworkFault,
     NetworkGuard,
     NetworkUnavailable,
     RetryPolicy,
     Timeouts,
+    TransferDeadlineExceeded,
+    backoff_delay,
     build_guard,
     classify_exception,
     get_fetch_policy,
     make_client,
-    request_with_retries,
 )
 
 logger = logging.getLogger(__name__)
@@ -90,6 +96,17 @@ def _guard_target(url: str) -> str:
 
 def _lower_headers(headers) -> dict[str, str]:
     return {str(key).lower(): str(value) for key, value in dict(headers).items()}
+
+
+def _content_length(value: str | None) -> int | None:
+    """Declared body size, or ``None`` when absent/unparsable (never guessed)."""
+    if value is None:
+        return None
+    try:
+        parsed = int(str(value).strip())
+    except ValueError:
+        return None
+    return parsed if parsed >= 0 else None
 
 
 def _set_header(headers: dict[str, str], name: str, value: str) -> None:
@@ -225,31 +242,80 @@ class HttpxFetcher:
         return client
 
     def fetch(self, request: FetchRequest) -> FetchResult:
+        """Stream the body under the registry total-transfer deadline.
+
+        The per-phase timeouts bound idle gaps only; a drip-feeding host
+        otherwise holds this worker indefinitely. The deadline scales with
+        the declared content-length (``FetchPolicy.transfer_deadline_s``)
+        and expiry raises :class:`TransferDeadlineExceeded` without an
+        inline retry (the attempt already spent its budget). Other
+        transport faults keep the bounded retry/guard behaviour of
+        ``request_with_retries`` (status retries stay off: a block signal
+        belongs to the ladder, not to this tier).
+        """
         method, headers, payload = _prepared(request)
         policy = get_fetch_policy()
         timeouts = request.timeouts or policy.for_host(request.url)
-        response = request_with_retries(
-            self._get_client(request.url),
-            method,
-            request.url,
-            retry=self.retry,
-            retry_statuses=(),
-            headers=headers,
-            content=payload,
-            guard=self.guard,
-            sleep=self._sleeper,
-            timeouts=timeouts,
-            target=_guard_target(request.url),
-        )
-        return FetchResult(
-            url=request.url,
-            final_url=str(response.url),
-            status=response.status_code,
-            headers=_lower_headers(response.headers),
-            body=response.content,
-            fetcher_tier=self.name,
-            method=method,
-        )
+        client = self._get_client(request.url)
+        guard = self.guard
+        if guard is not None:
+            guard.check()
+        attempts = max(1, self.retry.max_attempts)
+        target = _guard_target(request.url)
+        for attempt in range(1, attempts + 1):
+            started = time.monotonic()
+            try:
+                body = bytearray()
+                with client.stream(
+                    method,
+                    request.url,
+                    headers=headers,
+                    content=payload,
+                    timeout=timeouts.as_httpx(),
+                ) as response:
+                    content_length = _content_length(response.headers.get("content-length"))
+                    deadline_s = policy.transfer_deadline_s(content_length)
+                    for chunk in response.iter_bytes():
+                        body.extend(chunk)
+                        elapsed_s = time.monotonic() - started
+                        if elapsed_s > deadline_s:
+                            raise TransferDeadlineExceeded(
+                                bytes_received=len(body),
+                                elapsed_s=elapsed_s,
+                                deadline_s=deadline_s,
+                                content_length=content_length,
+                            )
+                    status = response.status_code
+                    final_url = str(response.url)
+                    response_headers = _lower_headers(response.headers)
+            except TransferDeadlineExceeded:
+                raise
+            except (httpx.HTTPError, OSError) as exc:
+                fault = classify_exception(exc)
+                if guard is not None:
+                    guard.record_failure(target, fault)
+                if not fault.retryable or attempt >= attempts:
+                    if guard is not None:
+                        guard.raise_if_exhausted()
+                    raise
+                if guard is not None:
+                    guard.check()
+                self._sleeper(backoff_delay(attempt, retry=self.retry))
+                continue
+            if guard is not None:
+                guard.record_success()
+            return FetchResult(
+                url=request.url,
+                final_url=final_url,
+                status=status,
+                headers=response_headers,
+                body=bytes(body),
+                fetcher_tier=self.name,
+                method=method,
+            )
+        raise AssertionError(
+            "unreachable: streaming loop always returns or raises"
+        )  # pragma: no cover
 
     def close(self) -> None:
         if self._owns_client and self._client is not None:
@@ -485,10 +551,76 @@ class FetchLadder:
         try:
             result = self._fetch_impl(request)
         except Exception as exc:  # stage-level exit: no result to inspect
+            self._record_completion_if_any(None, request.url, start, exception=exc)
             self._record_failure_if_any(None, request.url, start, exception=exc)
             raise
+        self._record_completion_if_any(result, request.url, start)
         self._record_failure_if_any(result, request.url, start)
         return result
+
+    def _record_completion_if_any(
+        self,
+        result: FetchResult | None,
+        url: str,
+        start: float,
+        *,
+        exception: Exception | None = None,
+    ) -> None:
+        """Append one completion record for *every* fetch (success too).
+
+        Best-effort like the failure log: telemetry never breaks the fetch
+        path. ``kind`` is ``ok`` for a usable answer, else the failure
+        taxonomy's kind (or the classified fault / exception type).
+        """
+        try:
+            try:
+                domain = registrable_domain(url)
+            except Exception:  # attribution degrades to the hostname, never fails
+                from urllib.parse import urlsplit
+
+                domain = (urlsplit(url).hostname or "").lower() or None
+            if result is None:
+                if exception is None:
+                    return
+                fault = getattr(exception, "fault", None)
+                kind = fault.kind if fault is not None else type(exception).__name__
+                record_completion(
+                    FetchCompletion(
+                        ts=utcnow(),
+                        url=url,
+                        domain=domain,
+                        tier="none",
+                        elapsed_ms=self._elapsed_ms(start),
+                        bytes=0,
+                        status=0,
+                        kind=kind,
+                        method="GET",
+                        final_url=url,
+                        stage=self.stage,
+                        error=str(exception),
+                    )
+                )
+                return
+            kind = "ok" if not is_failure(result) else failure_kind_for(result)
+            record_completion(
+                FetchCompletion(
+                    ts=utcnow(),
+                    url=url,
+                    domain=domain,
+                    tier=result.fetcher_tier,
+                    elapsed_ms=result.elapsed_ms or self._elapsed_ms(start),
+                    bytes=len(result.body or b""),
+                    status=result.status,
+                    kind=kind,
+                    method=result.method or "GET",
+                    final_url=result.final_url,
+                    stage=self.stage,
+                    error=result.error,
+                )
+            )
+        except Exception as exc:  # logging must never break the fetch path
+            logger.warning("could not record fetch completion for %s: %s", url, exc)
+            return
 
     def _record_failure_if_any(
         self,
@@ -600,7 +732,9 @@ class FetchLadder:
                 fault = getattr(exc, "fault", None) or classify_exception(exc)
                 logger.warning("tier %s failed for %s (%s): %s", fetcher.name, url, fault.kind, exc)
                 # Back off *this host* instead of raising global concurrency.
-                if fault.retryable:
+                # A transfer deadline is not inline-retryable but is a timeout
+                # for host-backoff purposes all the same.
+                if fault.retryable or fault.kind in TIMEOUT_FAULT_KINDS:
                     self.politeness.note_timeout(url)
                 result = FetchResult(
                     url=url,

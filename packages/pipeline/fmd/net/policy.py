@@ -68,7 +68,14 @@ OUTAGE_KINDS: frozenset[str] = frozenset(
 
 #: Transport faults whose retry belongs on a *later* run, not inside a long one.
 TIMEOUT_FAULT_KINDS: frozenset[str] = frozenset(
-    {"connect_timeout", "read_timeout", "write_timeout", "pool_timeout", "request_timeout"}
+    {
+        "connect_timeout",
+        "read_timeout",
+        "write_timeout",
+        "pool_timeout",
+        "request_timeout",
+        "transfer_timeout",
+    }
 )
 
 #: Fault kinds a later attempt can plausibly fix: the retryable transport faults
@@ -88,6 +95,7 @@ RETRYABLE_FAULT_KINDS: frozenset[str] = frozenset(
         "request_timeout",
         "connection_reset",
         "truncated_body",
+        "transfer_timeout",
         "rate_limited",
         "server_error",
     }
@@ -243,6 +251,13 @@ class FetchPolicy:
     robots_escalate_transport: bool = True
     canonicalise_https: bool = True
     timeout_requeue_s: float = 1800.0
+    #: Total-transfer deadline for the streaming httpx tier
+    #: (``web_politeness.fetch.transfer``): deadline_s =
+    #: ``min(max_s, base_s + content_length / min_bytes_per_s)``; an unknown
+    #: content-length gets ``max_s``. Derivations in config/acquire.yaml.
+    transfer_base_s: float = 48.0
+    transfer_min_bytes_per_s: float = 17000.0
+    transfer_max_s: float = 1756.0
     not_found_recheck_s: float = 90 * 86400.0
     #: A row that exhausted its attempts is parked, not buried: after this
     #: cooldown it becomes due again (a transient 5xx or a host that recovered).
@@ -307,6 +322,19 @@ class FetchPolicy:
             if host.endswith("." + suffix):
                 return value
         return self.timeouts
+
+    def transfer_deadline_s(self, content_length: int | None) -> float:
+        """Wall-clock budget for one whole streaming transfer (seconds).
+
+        Scaled with the declared size at the slowest legitimate observed
+        rate, never below ``base_s`` and never above ``max_s``; an absent or
+        unparsable length is granted the clamp itself (the budget a drip
+        that hides its size can burn, and no more).
+        """
+        if content_length is None or int(content_length) < 0:
+            return self.transfer_max_s
+        scaled = self.transfer_base_s + int(content_length) / self.transfer_min_bytes_per_s
+        return min(self.transfer_max_s, scaled)
 
     @property
     def verify(self) -> ssl.SSLContext | bool:
@@ -415,6 +443,9 @@ def fetch_policy_from_mapping(value: Any) -> FetchPolicy:
         admission_max_queued = max(0, int(crawl.get("admission_max_queued", 1000)))
     except (TypeError, ValueError):
         admission_max_queued = 1000
+    transfer = raw.get("transfer") if isinstance(raw.get("transfer"), Mapping) else {}
+    transfer_base_s = _positive(transfer.get("base_s"), 48.0)
+    transfer_max_s = max(transfer_base_s, _positive(transfer.get("max_s"), 1756.0))
     return FetchPolicy(
         timeouts=default,
         robots_timeouts=robots,
@@ -427,6 +458,9 @@ def fetch_policy_from_mapping(value: Any) -> FetchPolicy:
         robots_escalate_transport=bool(raw.get("robots_escalate_transport", True)),
         canonicalise_https=bool(raw.get("canonicalise_https", True)),
         timeout_requeue_s=_positive(raw.get("timeout_requeue_s"), 1800.0),
+        transfer_base_s=transfer_base_s,
+        transfer_min_bytes_per_s=_positive(transfer.get("min_bytes_per_s"), 17000.0),
+        transfer_max_s=transfer_max_s,
         not_found_recheck_s=_positive(raw.get("not_found_recheck_days"), 90) * 86400.0,
         failed_recheck_s=_positive(raw.get("failed_recheck_days"), 7) * 86400.0,
         max_frontier_backoff_s=_positive(raw.get("max_frontier_backoff_s"), 1800.0),
@@ -523,6 +557,8 @@ def classify_exception(exc: BaseException) -> NetworkFault:
     certificate, so they fail immediately.
     """
     text = f"{type(exc).__name__}: {exc}"
+    if isinstance(exc, TransferDeadlineExceeded):
+        return exc.fault
     if isinstance(exc, socket.gaierror):
         return NetworkFault("dns_failure", "dns_failure", True, text)
     if isinstance(exc, ConnectionError):
@@ -638,6 +674,40 @@ def backoff_delay(
         return min(retry_after, retry.max_retry_after)
     ceiling = min(retry.max_delay, retry.base_delay * (2 ** max(0, attempt - 1)))
     return max(0.0, rng() * ceiling)
+
+
+class TransferDeadlineExceeded(httpx.ReadTimeout):
+    """A streaming transfer outlived its total-transfer deadline.
+
+    Subclasses :class:`httpx.ReadTimeout` so existing timeout handling sees a
+    timeout, but carries the measurements the reason must record (bytes
+    received, elapsed, rate, deadline, declared length). ``fault`` is the
+    classified kind the fetch ladder writes as ``transfer_timeout``; it is
+    deliberately not inline-retryable (the attempt already spent its whole
+    budget) while remaining frontier-retryable through the timeout path.
+    """
+
+    def __init__(
+        self,
+        *,
+        bytes_received: int,
+        elapsed_s: float,
+        deadline_s: float,
+        content_length: int | None = None,
+        request: httpx.Request | None = None,
+    ) -> None:
+        self.bytes_received = int(bytes_received)
+        self.elapsed_s = float(elapsed_s)
+        self.deadline_s = float(deadline_s)
+        self.content_length = content_length
+        self.rate_bytes_per_s = self.bytes_received / self.elapsed_s if self.elapsed_s > 0 else 0.0
+        message = (
+            f"transfer deadline exceeded: bytes={self.bytes_received} "
+            f"elapsed_s={self.elapsed_s:.3f} deadline_s={self.deadline_s:.3f} "
+            f"rate_bps={self.rate_bytes_per_s:.1f} content_length={content_length}"
+        )
+        super().__init__(message, request=request)
+        self.fault = NetworkFault("transfer_timeout", "transfer_timeout", False, message)
 
 
 @dataclass(frozen=True)

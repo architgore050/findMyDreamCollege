@@ -20,6 +20,7 @@ import json
 import logging
 import math
 import threading
+import time
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -59,6 +60,7 @@ from fmd.fetch.dedupe import (
     similarity,
     text_sha256,
 )
+from fmd.fetch.failure_log import failure_kind_for, is_failure
 from fmd.fetch.integrity import CONTENT_MISMATCH, content_mismatch
 from fmd.fetch.politeness import registrable_domain
 from fmd.fetch.robots import CASE_UNREACHABLE_DISALLOW
@@ -389,6 +391,10 @@ class Crawler:
         self._fetch_probe_lock = threading.Lock()
         self._running_fetches = 0
         self._peak_fetches = 0
+        #: Fetch completions observed by worker threads (progress at
+        #: completion, not only at ordered application).
+        self._fetch_completed_count = 0
+        self._fetch_completed_lock = threading.Lock()
 
     def _emit_progress(self, summary: RunSummary, *, event: str) -> None:
         """One cumulative line per real ref, for the pipeline's progress parser.
@@ -1120,6 +1126,8 @@ class Crawler:
         peak_submitted = 0
         self._running_fetches = 0
         self._peak_fetches = 0
+        with self._fetch_completed_lock:
+            self._fetch_completed_count = 0
         self._cycle_transport_failures = {}
 
         workers = self._crawl_concurrency()
@@ -1571,6 +1579,52 @@ class Crawler:
             return
         summary.fail("crawl.fetch", reason, url=record.url, source_id=source_id or None)
 
+    def _emit_fetch_completed(
+        self, request: FetchRequest, result: FetchResult | None, elapsed_ms: float
+    ) -> None:
+        """Stage progress at fetch COMPLETION (worker thread), not only at apply.
+
+        Ordered application can hold a completed fetch behind a dripping
+        head for its whole deadline; the completion line bounds the visible
+        progress gap by real work finished. The pending/outcome counters in
+        the run summary are still mutated only on the applying thread - this
+        line carries its own cumulative ``fetch_completed`` count.
+        """
+        with self._fetch_completed_lock:
+            self._fetch_completed_count += 1
+            completed = self._fetch_completed_count
+        if self.progress_sink is None:
+            return
+        if result is None:
+            status, kind, nbytes = 0, "exception", 0
+        else:
+            status = result.status
+            kind = "ok" if not is_failure(result) else failure_kind_for(result)
+            nbytes = len(result.body or b"")
+        payload = {
+            "counts": {"fetch_completed": completed},
+            "event": "fetch_completed",
+            "source": "crawl_ref",
+            "stage": "crawl",
+            "url": request.url,
+            "status": status,
+            "kind": kind,
+            "bytes": nbytes,
+            "elapsed_ms": round(elapsed_ms, 3),
+        }
+        self.progress_sink(json.dumps(payload, sort_keys=True, separators=(",", ":")))
+
+    def _call_fetcher(self, request: FetchRequest) -> FetchResult:
+        """One fetcher call with completion progress emitted as it finishes."""
+        started = time.monotonic()
+        try:
+            result = self.fetcher.fetch(request)
+        except BaseException:
+            self._emit_fetch_completed(request, None, (time.monotonic() - started) * 1000.0)
+            raise
+        self._emit_fetch_completed(request, result, (time.monotonic() - started) * 1000.0)
+        return result
+
     def _fetch_probed(self, request: FetchRequest) -> FetchResult:
         """Fetch one request, recording how many fetches ran at once.
 
@@ -1582,7 +1636,7 @@ class Crawler:
             self._running_fetches += 1
             self._peak_fetches = max(self._peak_fetches, self._running_fetches)
         try:
-            return self.fetcher.fetch(request)
+            return self._call_fetcher(request)
         finally:
             with self._fetch_probe_lock:
                 self._running_fetches -= 1
@@ -1598,7 +1652,7 @@ class Crawler:
         request = self._request_for(record)
         if summary is not None:
             self._note_request(summary, request)
-        return self.fetcher.fetch(request)
+        return self._call_fetcher(request)
 
     def _request_for(self, record: Any) -> ReplayRequest:
         document = self.documents.get_by_url(record.url)

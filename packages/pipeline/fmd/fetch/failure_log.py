@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 from dataclasses import asdict, dataclass
 from dataclasses import fields as dataclass_fields
 from datetime import UTC, datetime
@@ -50,6 +51,9 @@ KIND_MAX_CHARS = 64
 #: Sample URLs kept per institution by :func:`aggregate`.
 SAMPLE_URLS_MAX = 3
 
+#: Serialises completion appends from the crawl worker pool.
+_completion_lock = threading.Lock()
+
 
 @dataclass(frozen=True)
 class FetchFailure:
@@ -71,6 +75,33 @@ class FetchFailure:
     def __post_init__(self) -> None:
         # ``ts`` is ISO8601 UTC in the log; accept a datetime so callers can
         # pass ``utcnow()`` directly.
+        if isinstance(self.ts, datetime):
+            object.__setattr__(self, "ts", iso_utc(self.ts))
+
+
+@dataclass(frozen=True)
+class FetchCompletion:
+    """One completed fetch attempt (success or failure), appended verbatim.
+
+    The timing counterpart of :class:`FetchFailure`: successes persist their
+    elapsed time and byte count here, in a monthly ``completions-YYYYMM.jsonl``
+    beside the failure log, so throughput/roots are separable from losses.
+    """
+
+    ts: str
+    url: str
+    domain: str | None = None
+    tier: str | None = None
+    elapsed_ms: float | None = None
+    bytes: int = 0
+    status: int | None = None
+    kind: str = "ok"
+    method: str = "GET"
+    final_url: str | None = None
+    stage: str | None = None
+    error: str | None = None
+
+    def __post_init__(self) -> None:
         if isinstance(self.ts, datetime):
             object.__setattr__(self, "ts", iso_utc(self.ts))
 
@@ -211,6 +242,55 @@ def read_failures(since: str | None = None) -> list[FetchFailure]:
                 continue
             try:
                 out.append(FetchFailure(**{k: v for k, v in record.items() if k in known}))
+            except TypeError:
+                continue
+    return out
+
+
+def record_completion(completion: FetchCompletion) -> None:
+    """Append one JSON line to ``<failures_dir>/completions-YYYYMM.jsonl``.
+
+    Same best-effort contract as :func:`record_failure`: any error (disk,
+    permissions, serialization) is swallowed with a warning so the fetch
+    path cannot break on telemetry.
+    """
+    try:
+        directory = failures_dir()
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f"completions-{month_token(completion.ts)}.jsonl"
+        line = json.dumps(asdict(completion), ensure_ascii=False, sort_keys=True)
+        with _completion_lock, open(path, "a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+    except Exception as exc:  # telemetry must never break the fetch path
+        logger.warning("could not append fetch completion for %s: %s", completion.url, exc)
+
+
+def read_completions(since: str | None = None) -> list[FetchCompletion]:
+    """Every logged completion across month files, oldest first (malformed skipped)."""
+    directory = failures_dir()
+    if not directory.is_dir():
+        return []
+    known = {f.name for f in dataclass_fields(FetchCompletion)}
+    out: list[FetchCompletion] = []
+    for path in sorted(directory.glob("completions-*.jsonl")):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(record, dict):
+                continue
+            if since and str(record.get("ts", "")) < since:
+                continue
+            try:
+                out.append(FetchCompletion(**{k: v for k, v in record.items() if k in known}))
             except TypeError:
                 continue
     return out
