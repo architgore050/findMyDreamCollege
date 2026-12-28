@@ -60,7 +60,13 @@ class UnsupportedReplay(RuntimeError):
 
 @dataclass(frozen=True)
 class RobotsDecision:
-    """The logged answer to "may this crawler fetch this URL?"."""
+    """The logged answer to "may this crawler fetch this URL?".
+
+    ``checked_at`` is when the underlying robots.txt was fetched (the
+    decision time), carried so persisted rows stamp the decision's age,
+    not the later apply time. ``None`` on hand-built decisions (tests,
+    injected fakes) means the apply-time stamp is used instead.
+    """
 
     url: str
     allowed: bool
@@ -68,6 +74,7 @@ class RobotsDecision:
     crawl_delay: float | None = None
     sitemaps: tuple[str, ...] = ()
     status: int | None = None
+    checked_at: datetime | None = None
 
 
 @dataclass(frozen=True)

@@ -360,6 +360,7 @@ class RobotsCache:
                 allowed=False,
                 reason=CASE_UNREACHABLE_DISALLOW,
                 status=policy.status or None,
+                checked_at=policy.fetched_at,
             )
             self._record(domain, decision)
             return decision
@@ -400,6 +401,7 @@ class RobotsCache:
                     allowed=False,
                     reason=CASE_UNREACHABLE_DISALLOW,
                     status=status or None,
+                    checked_at=fetched_at,
                 )
                 self._record(domain, decision)
                 return decision
@@ -423,6 +425,7 @@ class RobotsCache:
                     reason=CASE_UNAVAILABLE_ALLOW,
                     crawl_delay=self.conservative_delay,
                     status=status,
+                    checked_at=fetched_at,
                 )
                 self._record(domain, decision)
                 return decision
@@ -461,6 +464,7 @@ class RobotsCache:
             crawl_delay=delay,
             sitemaps=policy.sitemaps,
             status=policy.status,
+            checked_at=policy.fetched_at,
         )
         self._record(domain, decision)
         return decision

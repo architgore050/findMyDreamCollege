@@ -123,6 +123,7 @@ def _stage_records(events: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
                 "items_in": event.get("items_in"),
                 "items_out": None,
                 "throughput_per_s": None,
+                "attempted_throughput_per_s": None,
                 "progress_events": 0,
                 "counts": {},
                 "reason": None,
@@ -153,7 +154,15 @@ def _stage_records(events: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
             record["duration_s"] = _r(event.get("duration_s"))
             record["exit_code"] = event.get("returncode")
             record["items_out"] = event.get("items_out")
-            record["throughput_per_s"] = _r(event.get("throughput_per_s"))
+            # Consumers keep reading throughput_per_s; for crawl it now
+            # carries the attempted-based figure, so prefer the explicit
+            # attempted field when a recorded/accounted event provides it
+            # (legacy events without it keep their recorded figure).
+            attempted_rate = _r(event.get("attempted_throughput_per_s"))
+            record["attempted_throughput_per_s"] = attempted_rate
+            record["throughput_per_s"] = (
+                attempted_rate if attempted_rate is not None else _r(event.get("throughput_per_s"))
+            )
             if event.get("counts"):
                 record["counts"] = dict(event["counts"])
             record["ok"] = kind == "stage.end"
@@ -172,10 +181,22 @@ def _stage_records(events: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
                 record["duration_s"] = _r(max((end - start).total_seconds(), 0.0))
             except ValueError:
                 pass
-        if record["throughput_per_s"] is None and record["items_out"] is not None:
+        if record["throughput_per_s"] is None:
             duration = record["duration_s"]
             if duration:
-                record["throughput_per_s"] = _r(record["items_out"] / duration)
+                counts = record.get("counts") or {}
+                attempted = counts.get("attempted")
+                if isinstance(attempted, (int, float)) and not isinstance(attempted, bool):
+                    record["throughput_per_s"] = _r(float(attempted) / duration)
+                    if record.get("attempted_throughput_per_s") is None:
+                        record["attempted_throughput_per_s"] = record["throughput_per_s"]
+                elif (
+                    str(record.get("stage") or "") != CRAWL_STAGE
+                    and record["items_out"] is not None
+                ):
+                    # Crawl without an attempted counter stays UNKNOWN here:
+                    # items_out is planned (discovery), not fetches tried.
+                    record["throughput_per_s"] = _r(record["items_out"] / duration)
         record.pop("progress_elapsed_s", None)
         result.append(record)
     return result

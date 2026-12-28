@@ -1785,7 +1785,20 @@ def events_from_summary(
     categories = list(_STAGE_CATEGORIES.get(stage, ()))
     items_in = counts.get("selected", counts.get("planned"))
     items_out = _summary_items_out(stage, counts)
-    throughput = round(items_out / duration_s, 3) if items_out is not None and duration_s else None
+    # Crawl throughput is attempted-based (see pipeline._stage_throughputs):
+    # items_out for crawl is the planned/discovery count, not fetches tried.
+    attempted = counts.get("attempted")
+    attempted_rate = (
+        round(float(attempted) / duration_s, 3)
+        if isinstance(attempted, (int, float)) and not isinstance(attempted, bool) and duration_s
+        else None
+    )
+    if stage == "crawl":
+        throughput = attempted_rate
+    else:
+        throughput = (
+            round(items_out / duration_s, 3) if items_out is not None and duration_s else None
+        )
     base = {"run_id": run_id, "ts": started_at}
     events: list[dict[str, Any]] = [
         {
@@ -1819,6 +1832,7 @@ def events_from_summary(
             "items_in": items_in,
             "items_out": items_out,
             "throughput_per_s": throughput,
+            "attempted_throughput_per_s": attempted_rate,
             "progress_events": 0,
             "returncode": 0 if ok else 1,
         },

@@ -456,6 +456,34 @@ def _items_out(stage: PlannedStage, counts: dict[str, int]) -> int | None:
     return None
 
 
+def _stage_throughputs(
+    stage_id: str, items_out: int | None, counts: dict[str, int], duration_s: float
+) -> tuple[float | None, float | None]:
+    """(throughput_per_s, attempted_throughput_per_s) for a stage-end event.
+
+    ``attempted_throughput_per_s`` is ``counts["attempted"] / duration``
+    when the stage recorded attempts. For crawl it *is* the headline
+    throughput: crawl's ``count_key`` is ``planned`` (discovery), and
+    planned/duration reported enqueued-not-attempted work as a fetch rate
+    (phase-crawl-1: 30 attempted in 52m33s read against a 0.25 URL/s bar).
+    ``throughput_per_s`` keeps its name for existing consumers
+    (pipeline_insights, live display) but carries the attempted-based
+    figure for crawl; with no ``attempted`` counter a crawl rate is
+    UNKNOWN (``None``), never the planned-based figure relabelled. Other
+    stages keep items-out/duration. A zero duration is UNKNOWN, not 0.
+    """
+    attempted = counts.get("attempted")
+    attempted_rate: float | None = None
+    if isinstance(attempted, (int, float)) and not isinstance(attempted, bool) and duration_s > 0:
+        attempted_rate = round(float(attempted) / duration_s, 3)
+    if stage_id == "crawl":
+        return attempted_rate, attempted_rate
+    rate: float | None = None
+    if items_out is not None and duration_s > 0:
+        rate = round(items_out / duration_s, 3)
+    return rate, attempted_rate
+
+
 def _recorded_failure_reason(stdout_path: Path, stderr_path: Path) -> str | None:
     """The child's own failure reason from its final JSON summary.
 
@@ -938,6 +966,9 @@ def run_pipeline(
                 counts[planned.count_key] = 0
                 counts = dict(sorted(counts.items()))
             items_out = _items_out(planned, counts)
+            throughput_per_s, attempted_throughput_per_s = _stage_throughputs(
+                planned.id, items_out, counts, duration
+            )
             base = {
                 "stage": planned.id,
                 "index": planned.index,
@@ -945,11 +976,8 @@ def run_pipeline(
                 "counts": counts,
                 "items_in": previous_out,
                 "items_out": items_out,
-                "throughput_per_s": (
-                    round(items_out / duration, 3)
-                    if items_out is not None and duration > 0
-                    else None
-                ),
+                "throughput_per_s": throughput_per_s,
+                "attempted_throughput_per_s": attempted_throughput_per_s,
                 "progress_events": accumulator.updates,
                 "returncode": result.returncode,
             }

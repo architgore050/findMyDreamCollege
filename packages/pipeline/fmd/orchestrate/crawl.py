@@ -63,7 +63,7 @@ from fmd.fetch.dedupe import (
 from fmd.fetch.failure_log import failure_kind_for, is_failure
 from fmd.fetch.integrity import CONTENT_MISMATCH, content_mismatch
 from fmd.fetch.politeness import registrable_domain
-from fmd.fetch.robots import CASE_UNREACHABLE_DISALLOW
+from fmd.fetch.robots import CASE_UNREACHABLE_DISALLOW, ROBOTS_TTL
 from fmd.fetch.types import FetchRequest, FetchResult, TierUnavailable, http_date
 from fmd.frontier.queue import Frontier
 from fmd.net.policy import (
@@ -1584,9 +1584,34 @@ class Crawler:
             }
             if source_id:
                 entry["source_id"] = source_id
+            checked_at = getattr(result.robots, "checked_at", None)
+            if checked_at is not None:
+                entry["robots_checked_at"] = checked_at.isoformat()
             summary.outcomes.append(entry)
             self._note_robots_source(summary, source_id, unreachable=unreachable)
-            self.frontier.fail(record.url)
+            # Persisted refusal surface, exactly like the terminal-404 path:
+            # the document row carries robots_decision + the decision-time
+            # checked_at (see _upsert_document), so a refusal is auditable
+            # after the run instead of living only in counters/outcomes.
+            # No new table, no parallel frontier reason column.
+            role = self._role(
+                record,
+                content_type=_header(result, "content-type"),
+                source_id=source_id,
+                summary=summary,
+            )
+            self._upsert_document(
+                record, result, status=0, summary=summary, source_id=source_id, role=role
+            )
+            if unreachable:
+                # Transient (403/5xx/transport): unchanged handling - the
+                # frontier's normal short backoff, retried on a later run.
+                self.frontier.fail(record.url)
+            else:
+                # Policy block: park until the robots decision itself is
+                # rechecked (fetched_at + ROBOTS_TTL, the domain_politeness
+                # TTL), not the frontier's 60-120 s generic backoff.
+                self.frontier.fail(record.url, retry_after=self._robots_recheck_after(checked_at))
             return
         # A timed-out ref gets a registry-sized cooldown so a single long run
         # cannot re-queue it every 60 s and spend ~40 s on each retry.
@@ -1765,6 +1790,22 @@ class Crawler:
             body=dict(body) if isinstance(body, dict) else None,
             headers=headers,
         )
+
+    @staticmethod
+    def _robots_recheck_after(checked_at: datetime | None) -> float:
+        """Seconds until a policy robots decision is due for recheck.
+
+        The decision ages from its own ``checked_at`` (when robots.txt was
+        fetched), so a refusal applied late behind a slow head still parks
+        for the remainder of the TTL, never a fresh full TTL from apply.
+        A decision without a timestamp parks for one full TTL from now.
+        """
+        if checked_at is None:
+            return ROBOTS_TTL.total_seconds()
+        if checked_at.tzinfo is None:
+            checked_at = checked_at.replace(tzinfo=UTC)
+        remaining = (checked_at + ROBOTS_TTL - utc()).total_seconds()
+        return max(0.0, remaining)
 
     def _note_robots_source(
         self, summary: RunSummary, source_id: str, *, unreachable: bool
@@ -2352,7 +2393,13 @@ class Crawler:
             etag=_header(result, "etag"),
             last_modified=_http_datetime(_header(result, "last-modified")),
             robots_decision=getattr(robots, "reason", None),
-            robots_checked_at=utc() if robots is not None else None,
+            # Decision time, not apply time: a cached robots.txt fetched an
+            # hour ago was checked then, however long ordered application
+            # waited behind it. Hand-built decisions without a timestamp
+            # fall back to the apply-time stamp.
+            robots_checked_at=(
+                getattr(robots, "checked_at", None) or (utc() if robots is not None else None)
+            ),
             http_status=status,
             http_method=http_method,
             http_body=http_body,
