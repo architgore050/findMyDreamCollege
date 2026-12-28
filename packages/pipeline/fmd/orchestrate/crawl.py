@@ -323,6 +323,7 @@ class Crawler:
         saturation_threshold: float | None = None,
         enumeration: EnumerationStore | None = None,
         crawl_concurrency: int | None = None,
+        admission_max_queued: int | None = None,
     ) -> None:
         self.frontier = frontier
         self.fetcher = fetcher
@@ -347,6 +348,17 @@ class Crawler:
         # DISTINCT domains only: politeness is per domain, so one fetch per
         # domain is the parallelism that pays.
         self.crawl_concurrency = crawl_concurrency
+        # Frontier admission bound (registry
+        # ``web_politeness.crawl.admission_max_queued``; decision record in
+        # config/acquire.yaml). None ⇒ the registry value, resolved per plan.
+        # 0 disables the bound (operator override only).
+        self.admission_max_queued = admission_max_queued
+        self._admission_bound: int | None = None
+        self._admission_depth = 0
+        self._admission_queued_at_start = 0
+        self._admission_over_bound = False
+        self._admitted_urls: set[str] = set()
+        self._deferred_streams: list[str] = []
         # (source_id, canonical seed) -> latest walk state of this cycle.
         self.cycle_attempts: dict[tuple[str, str], dict[str, Any]] = {}
         # (source_id, canonical seed) -> cursor totals at resume time, so a
@@ -424,6 +436,21 @@ class Crawler:
         # admitted domain's outcome (planned / partial / skipped / deferred).
         self.cycle_attempts: dict[tuple[str, str], dict[str, Any]] = {}
         self._resume_baseline = {}
+        # Admission bound for this plan: the queued depth discovery may grow
+        # the frontier to. Dry runs admit nothing, so the bound is inert there.
+        self._admission_bound = None if dry_run else self._resolve_admission_bound()
+        self._admission_depth = 0 if dry_run else self._queued_depth()
+        self._admission_queued_at_start = self._admission_depth
+        self._admission_over_bound = False
+        self._admitted_urls = set()
+        self._deferred_streams = []
+        if not dry_run:
+            summary.metadata["admission"] = {
+                "bound": self._admission_bound,
+                "queued_at_start": self._admission_queued_at_start,
+                "deferred_by_cap": 0,
+                "deferred_streams": [],
+            }
         hints = entity_hints or {}
         # One live stream per source. Nothing is materialised: refs are pulled
         # from each adapter and enqueued as they arrive, so a timeout or kill
@@ -513,6 +540,16 @@ class Crawler:
             self._consume_streams(streams, summary, hints=hints, dry_run=dry_run)
         except NetworkUnavailable as exc:
             network_abort = exc
+        if not dry_run:
+            admission = summary.metadata.setdefault("admission", {})
+            admission.update(
+                {
+                    "bound": self._admission_bound,
+                    "queued_at_start": self._admission_queued_at_start,
+                    "deferred_by_cap": summary.counts.get("deferred_by_cap", 0),
+                    "deferred_streams": list(self._deferred_streams),
+                }
+            )
 
         for stream in streams:
             if not dry_run:
@@ -576,17 +613,26 @@ class Crawler:
         hints: dict[str, int],
         dry_run: bool,
     ) -> None:
-        """Pull every source stream dry: discovery is not attempt-bounded.
+        """Pull every source stream until exhausted or admission-deferred.
 
-        ``--limit`` bounds what the drain may attempt (claim/fetch), never what
-        discovery may persist. A ref an adapter offered is work the frontier
-        must keep even when this run's attempt budget is already spent;
-        truncating discovery to the budget dropped thousands of refs with the
-        process (drained11: one cycle stopped with the adapters a fraction
-        consumed). The adapter's own caps/cursors bound a stream, and source
-        fairness is enforced at claim time: ``FrontierRepo.list_due`` rotates
-        one source per round, so a bulk source cannot monopolise attempts just
-        because it enqueued first.
+        ``--limit`` bounds what the drain may attempt (claim/fetch); the
+        registry admission bound (``web_politeness.crawl.admission_max_queued``,
+        decision record in config/acquire.yaml) bounds how deep discovery may
+        grow the queued frontier in one cycle. Unbounded discovery against a
+        bounded drain grew the queue every cycle (drained13ad: 2354-2605
+        enqueued/cycle vs 50 attempted; a later run enqueued 12,794 while
+        fetching 249, ~25k queued vs ~5k done), so past the bound refs are
+        deferred by priority instead of enqueued: high-priority refs (adapter
+        priority + registry URL priority > 0) are still admitted over the
+        bound, neutral/low refs are not. Deferral is never a silent drop -
+        every refused ref is counted as ``deferred_by_cap`` (summary count,
+        per-source outcome and ``metadata.admission``) - and the ref stays
+        behind its durable enumeration cursor (or, for a non-resumable
+        adapter, is re-offered by its next fetch) to be admitted in a later
+        cycle once the drain has lowered the depth. Source fairness at claim
+        time is unchanged: ``FrontierRepo.list_due`` rotates one source per
+        round, so a bulk source cannot monopolise attempts just because it
+        enqueued first.
         """
         for stream in streams:
             self._pump(stream, summary=summary, hints=hints, dry_run=dry_run)
@@ -599,10 +645,15 @@ class Crawler:
         hints: dict[str, int],
         dry_run: bool,
     ) -> None:
-        """Pull a stream until exhausted, enqueuing each accepted ref.
+        """Pull a stream until exhausted or an admission deferral stops it.
 
         Terminal frontier rows and stale URLs are visible in the counts but are
-        no-op re-crawls; they never stop the stream.
+        no-op re-crawls; they never stop the stream. A ``stop`` verdict (the
+        admission bound refused a neutral/low ref on a resumable stream)
+        leaves the stream un-exhausted with the generator abandoned: the
+        adapter's last persisted cursor is the checkpoint before the
+        in-flight page, so the refused ref - and everything behind it - is
+        re-offered on the next cycle's resume, exactly as after a kill.
         """
         while True:
             try:
@@ -615,7 +666,9 @@ class Crawler:
             except Exception as exc:  # one bad source never aborts the run
                 self._stream_error(stream, exc, summary)
                 return
-            self._accept_ref(stream, ref, summary=summary, hints=hints, dry_run=dry_run)
+            verdict = self._accept_ref(stream, ref, summary=summary, hints=hints, dry_run=dry_run)
+            if verdict == "stop":
+                return
 
     def _stream_error(self, stream: _SourceStream, exc: Exception, summary: RunSummary) -> None:
         stream.exhausted = True
@@ -629,17 +682,24 @@ class Crawler:
         summary: RunSummary,
         hints: dict[str, int],
         dry_run: bool,
-    ) -> None:
+    ) -> str:
         """Filter, hint, and enqueue one pulled ref.
 
-        Every accepted ref is persisted: enqueue is the durable record, not a
+        Returns ``"stop"`` when the admission bound deferred this ref on a
+        resumable stream (the pump must stop: consuming past it would let the
+        adapter's cursor checkpoint mark it yielded and lose it), ``"skip"``
+        when a non-resumable stream deferred it (no cursor to poison; the
+        adapter re-offers it next cycle, and later high-priority refs in the
+        same stream may still be admitted), and ``"admitted"`` otherwise.
+
+        Every admitted ref is persisted: enqueue is the durable record, not a
         budget spend. A terminal row (``done``/``failed``) keeps its state and
         recheck stamp through the idempotent upsert, so it is counted as an
         already-terminal re-crawl rather than fresh work.
         """
         url = str(getattr(ref, "url", "") or "").strip()
         if not url or url in stream.seen:
-            return
+            return "admitted"
         stream.seen.add(url)
         # Registry-driven stale/placeholder gate: dead anchors do not consume a
         # ref slot, a fetch, or a frontier row (invariant 7).
@@ -647,13 +707,17 @@ class Crawler:
         if stale:
             summary.bump("stale_skipped", len(stale))
         if not unique:
-            return
+            return "admitted"
         ref = self._with_entity_hints(self._with_family_hints(unique), hints)[0]
         if dry_run:
             summary.bump("planned")
             summary.planned_urls.append(ref.url)
             self._emit_progress(summary, event="planned")
-            return
+            return "admitted"
+
+        verdict = self._admission_verdict(stream, ref, summary=summary)
+        if verdict is not None:
+            return verdict
 
         record = self.frontier.repo.enqueue(frontier_upsert(ref, source_id=stream.source_id))
         state = getattr(record, "state", None)
@@ -664,7 +728,10 @@ class Crawler:
             summary.bump("already_done" if state == "done" else "already_failed")
             stream.outcome["already_terminal"] = stream.outcome.get("already_terminal", 0) + 1
             self._note_domain_ref(stream, ref)
-            return
+            return "admitted"
+        if state == "queued" and url not in self._admitted_urls:
+            self._admitted_urls.add(url)
+            self._admission_depth += 1
         stream.outcome["planned"] += 1
         summary.bump("planned")
         # MLT/evidence-shaped discovery is the leading indicator: a ref in the
@@ -674,6 +741,80 @@ class Crawler:
         summary.bump(f"url_priority.discovered.{url_priority_band(url_priority(ref.url))}")
         self._emit_progress(summary, event="planned")
         self._note_domain_ref(stream, ref)
+        return "admitted"
+
+    def _resolve_admission_bound(self) -> int | None:
+        """The queued-depth bound for this plan (None = unbounded override)."""
+        raw = (
+            self.admission_max_queued
+            if self.admission_max_queued is not None
+            else get_fetch_policy().admission_max_queued
+        )
+        bound = int(raw)
+        return bound if bound > 0 else None
+
+    def _queued_depth(self) -> int:
+        return int(self.frontier.repo.count_by_state().get("queued", 0))
+
+    def _admission_verdict(
+        self, stream: _SourceStream, ref: Any, *, summary: RunSummary
+    ) -> str | None:
+        """Refuse (by priority) a ref that would grow the queue past the bound.
+
+        The running depth is a local counter seeded from one ``count_by_state``
+        at plan start and incremented per newly admitted queued URL, so the
+        common under-bound path costs no extra query. Only at/over the bound
+        is the depth re-counted authoritatively (a re-offered pre-existing
+        queued row can inflate the counter; the recount corrects it before
+        anything is refused). High-priority refs - combined adapter + registry
+        URL priority above zero, the same total the frontier upsert stamps -
+        are admitted over the bound and counted as ``admission_over_cap``; a
+        ref whose row is already terminal adds no queued work and is admitted
+        too. Anything else is deferred and counted ``deferred_by_cap``.
+        """
+        bound = self._admission_bound
+        if bound is None or self._admission_depth < bound:
+            return None
+        if not self._admission_over_bound:
+            # Depth only grows during a plan (the drain runs after it), so one
+            # authoritative recount that confirms the bound holds for the rest
+            # of the plan - later refs in skip mode need no further recount.
+            self._admission_depth = self._queued_depth()
+            self._admitted_urls.clear()
+            if self._admission_depth < bound:
+                return None
+            self._admission_over_bound = True
+        url = str(getattr(ref, "url", "") or "")
+        total_priority = int(getattr(ref, "priority", 0) or 0) + url_priority(url)
+        if total_priority > 0:
+            summary.bump("admission_over_cap")
+            logger.info(
+                "frontier admission over bound for high-priority ref: source=%s queued=%d bound=%d",
+                stream.source_id,
+                self._admission_depth,
+                bound,
+            )
+            return None
+        existing = self.frontier.repo.get(url)
+        if existing is not None and getattr(existing, "state", None) in {
+            "done",
+            "failed",
+            "quarantined",
+        }:
+            return None
+        summary.bump("deferred_by_cap")
+        stream.outcome["deferred_by_cap"] = int(stream.outcome.get("deferred_by_cap", 0)) + 1
+        first = stream.source_id not in self._deferred_streams
+        if first:
+            self._deferred_streams.append(stream.source_id)
+            logger.warning(
+                "frontier admission bound reached (queued=%d bound=%d): deferring "
+                "neutral/low refs for %s to a later cycle (counted deferred_by_cap)",
+                self._admission_depth,
+                bound,
+                stream.source_id,
+            )
+        return "stop" if stream.resumable else "skip"
 
     def _note_domain_ref(self, stream: _SourceStream, ref: Any) -> None:
         """Attribute an enqueued ref to the discovered domains it belongs to.

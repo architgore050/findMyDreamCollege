@@ -261,6 +261,11 @@ class FetchPolicy:
     #: the effective width is ``min(this, distinct domains due)``; the cap only
     #: bounds worker threads and pooled connections.
     crawl_max_in_flight: int = 8
+    #: Frontier admission bound (``web_politeness.crawl.admission_max_queued``):
+    #: max queued frontier rows discovery may create before neutral/low refs
+    #: are deferred in their enumeration cursors (high-priority refs still
+    #: admitted). Decision record in config/acquire.yaml. 0 = unbounded.
+    admission_max_queued: int = 1000
     #: Outage breaker. A *global* "the network is down" state must require
     #: failures across at least ``outage_min_hosts`` distinct registrable
     #: domains within ``outage_window_s`` seconds, not one slow/unreachable
@@ -406,6 +411,10 @@ def fetch_policy_from_mapping(value: Any) -> FetchPolicy:
         crawl_max_in_flight = max(1, int(crawl.get("max_in_flight", 8)))
     except (TypeError, ValueError):
         crawl_max_in_flight = 8
+    try:
+        admission_max_queued = max(0, int(crawl.get("admission_max_queued", 1000)))
+    except (TypeError, ValueError):
+        admission_max_queued = 1000
     return FetchPolicy(
         timeouts=default,
         robots_timeouts=robots,
@@ -424,6 +433,7 @@ def fetch_policy_from_mapping(value: Any) -> FetchPolicy:
         revive_max_per_run=revive_max,
         saturation_threshold=min(1.0, max(0.0, saturation)),
         crawl_max_in_flight=crawl_max_in_flight,
+        admission_max_queued=admission_max_queued,
         outage_threshold=outage_threshold,
         outage_min_hosts=outage_min_hosts,
         outage_window_s=_positive(outage.get("window_s"), 120.0),

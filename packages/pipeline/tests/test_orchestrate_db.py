@@ -759,3 +759,89 @@ def test_drain_budget_consumes_a_growing_frontier(fresh_database, tmp_path) -> N
     # attempt leaves the rest queued.
     orchestrator.crawl(limit=1)
     assert queued() > per_cycle
+
+
+def test_admission_bound_depth_and_probe_buckets(fresh_database, registry, tmp_path) -> None:
+    """Admission caps queued depth in Postgres; deferred work is its own bucket.
+
+    Cycle 1 admits two refs (the bound) and defers the third behind the
+    durable cursor, counted ``deferred_by_cap``. After the admitted pair
+    drains, the frontier probe is empty while the cursor bucket still reports
+    the deferred refs - the drain loop must continue on the enumeration
+    bucket, never on frontier rows that were never admitted. Later cycles
+    admit and fetch the deferred refs from the resumed cursor.
+    """
+    from fmd.db.repositories import CrawlEnumerationRepo, CrawlFrontierRepo
+    from fmd.orchestrate.pipeline import PendingWork, probe_pending_work
+
+    seed_database(fresh_database, registry)
+    urls = [f"https://admit.ac.in/report-{index}.txt" for index in range(5)]
+    seed = "https://admit.ac.in/"
+    source = FakeSource(
+        id="fixture_source", adapter="institution_site", kind="institution", seeds=[seed]
+    )
+
+    class ResumableAdapter:
+        """Index-cursor adapter like the institution walk (resume+checkpoint)."""
+
+        def fetch(self, *, domains=None, resume=None, checkpoint=None):
+            target = (list(domains or ()) or [seed])[0]
+            state = dict((resume or {}).get(target) or {})
+            index = int(state.get("index", 0))
+            while index < len(urls):
+                ref = DocumentRef(url=urls[index], source_id="fixture_source")
+                index += 1
+                yield ref
+                if checkpoint is not None:
+                    checkpoint(target, {"index": index, "done": index == len(urls)})
+
+    orchestrator = Orchestrator(
+        registry=registry,
+        database=fresh_database,
+        store=SnapshotStore(tmp_path / "snapshots"),
+        frontier=Frontier.from_database(fresh_database),
+        sources=[source],
+        adapter_factory=lambda _source: ResumableAdapter(),
+        fetcher=FakeFetcher(
+            {
+                url: response(url, body=f"text-{index}", headers={"content-type": "text/plain"})
+                for index, url in enumerate(urls)
+            }
+        ),
+        ledger=JsonFileLedger(tmp_path / "ledger"),
+        run_id_factory=lambda: f"adm-{uuid.uuid4().hex[:8]}",
+        crawl_admission_max_queued=2,
+    )
+    frontier = CrawlFrontierRepo(fresh_database)
+    cursors = CrawlEnumerationRepo(fresh_database)
+
+    first = orchestrator.crawl(limit=0)
+    assert frontier.count_by_state() == {"queued": 2}
+    assert first.counts["enqueued"] == 2
+    assert first.counts["deferred_by_cap"] == 1
+    assert first.metadata["admission"] == {
+        "bound": 2,
+        "queued_at_start": 0,
+        "deferred_by_cap": 1,
+        "deferred_streams": ["fixture_source"],
+    }
+    cursor = cursors.get("fixture_source", seed)
+    assert cursor is not None and cursor.state == "in_progress"
+    assert cursor.cursor["index"] == 2
+    # Admitted rows are frontier work; deferred refs are cursor work.
+    assert probe_pending_work(fresh_database) == PendingWork(frontier=True, enumeration=True)
+
+    second = orchestrator.crawl(limit=2)
+    assert second.counts["deferred_by_cap"] == 1
+    assert frontier.count_by_state() == {"done": 2}
+    # Nothing admitted is claimable now; only the deferred cursor remains.
+    assert probe_pending_work(fresh_database) == PendingWork(enumeration=True)
+
+    for _ in range(3):
+        orchestrator.crawl(limit=10)
+        if frontier.count_by_state().get("queued", 0) == 0 and (
+            frontier.count_by_state().get("done", 0) == len(urls)
+        ):
+            break
+    assert frontier.count_by_state() == {"done": len(urls)}
+    assert probe_pending_work(fresh_database) == PendingWork()

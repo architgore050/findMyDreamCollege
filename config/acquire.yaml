@@ -555,6 +555,26 @@ web_politeness:
   # The effective width is recorded in the run summary's drain.concurrency.
   crawl:
     max_in_flight: ${FMD_CRAWL_MAX_IN_FLIGHT:-8}
+    # Frontier admission bound (decision record for a limit, per the "every
+    # limit must earn itself" rule):
+    #   Problem: discovery was unbounded while drain is bounded. drained13ad
+    #     enqueued 2354-2605 refs per cycle against 50 attempted (+4016 rows
+    #     in 2.5 h); a later run enqueued 12,794 URLs while fetching 249 and
+    #     the frontier reached ~25k queued vs ~5k done. The queue grew every
+    #     cycle regardless of processing, and depth - not drain capacity -
+    #     decided what a cycle could reach.
+    #   Value: 1000 queued rows. Measured drain is 249 fetched in 7835 s on
+    #     drained13ad = 0.032/s serial per domain; at max_in_flight=8 distinct
+    #     domains that is ~0.26/s parallel, so 1000 queued is ~1 h of buffered
+    #     drain work - far above the 8-worker fetch width (the drain never
+    #     starves within a cycle, and 1000 is 4x the 249 actually fetched in
+    #     that long run), while sitting 25x below the bloated queue observed.
+    #   Cost: beyond the bound, neutral/low-priority refs wait in the durable
+    #     enumeration cursors (resumable next cycle) instead of the frontier;
+    #     high-priority refs are still admitted over the bound. Every deferral
+    #     is counted as `deferred_by_cap` in the crawl summary - never a
+    #     silent drop. 0 disables the bound (operator override only).
+    admission_max_queued: ${FMD_CRAWL_ADMISSION_MAX_QUEUED:-1000}
 
   # Fetch timeouts, retry budgets and frontier backoff (scrape-yield fixes,
   # 2026-11-30). All numbers live here; Python holds no second copy. Only waits
