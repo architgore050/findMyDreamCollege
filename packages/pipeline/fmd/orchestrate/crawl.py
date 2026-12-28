@@ -794,9 +794,13 @@ class Crawler:
         queued row can inflate the counter; the recount corrects it before
         anything is refused). High-priority refs - combined adapter + registry
         URL priority above zero, the same total the frontier upsert stamps -
-        are admitted over the bound and counted as ``admission_over_cap``; a
-        ref whose row is already terminal adds no queued work and is admitted
-        too. Anything else is deferred and counted ``deferred_by_cap``.
+        are admitted over the bound; only a NEW admission (no frontier row
+        yet) is counted as ``admission_over_cap``, because a re-offered
+        terminal or already-queued row adds no queued work and counting it
+        would inflate the over-cap figure with refs that never entered the
+        queue. A ref whose row is already terminal is admitted too (the
+        enqueue records it already_done/already_failed). Anything else is
+        deferred and counted ``deferred_by_cap``.
         """
         bound = self._admission_bound
         if bound is None or self._admission_depth < bound:
@@ -811,22 +815,23 @@ class Crawler:
                 return None
             self._admission_over_bound = True
         url = str(getattr(ref, "url", "") or "")
-        total_priority = int(getattr(ref, "priority", 0) or 0) + url_priority(url)
-        if total_priority > 0:
-            summary.bump("admission_over_cap")
-            logger.info(
-                "frontier admission over bound for high-priority ref: source=%s queued=%d bound=%d",
-                stream.source_id,
-                self._admission_depth,
-                bound,
-            )
-            return None
         existing = self.frontier.repo.get(url)
         if existing is not None and getattr(existing, "state", None) in {
             "done",
             "failed",
             "quarantined",
         }:
+            return None
+        total_priority = int(getattr(ref, "priority", 0) or 0) + url_priority(url)
+        if total_priority > 0:
+            if existing is None:
+                summary.bump("admission_over_cap")
+            logger.info(
+                "frontier admission over bound for high-priority ref: source=%s queued=%d bound=%d",
+                stream.source_id,
+                self._admission_depth,
+                bound,
+            )
             return None
         summary.bump("deferred_by_cap")
         stream.outcome["deferred_by_cap"] = int(stream.outcome.get("deferred_by_cap", 0)) + 1

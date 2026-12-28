@@ -169,6 +169,135 @@ def test_crawl_phase1_insights_are_stored():
     assert frontier["done"] == 400 and frontier["failed"] == 5
 
 
+def test_transfer_timeout_parks_surface_in_quality_stats(tmp_path: Path):
+    # A transfer-timeout park is a retryable outcome, never a stage failure:
+    # before this surface it left incidents=[] and failures.count=0 despite
+    # burning its whole deadline. The park, its numbers, fetch-completion
+    # counts by status, and both rollups must now carry it.
+    run_id = "crawl-park-run"
+    run_dir = tmp_path / "run"
+    raw = run_dir / "raw" / run_id
+    raw.mkdir(parents=True)
+    park_reason = (
+        "transfer_timeout: transfer deadline exceeded: bytes=1234567 "
+        "elapsed_s=112.000 deadline_s=1309.000 rate_bps=11022.9 "
+        "projected_s=2312.500 content_length=24000000"
+    )
+    unknown_reason = (
+        "transfer_timeout: transfer deadline exceeded: bytes=999000 "
+        "elapsed_s=1756.000 deadline_s=1756.000 rate_bps=569.0 "
+        "projected_s=None content_length=None"
+    )
+    summary = {
+        "run_id": run_id,
+        "stage": "crawl",
+        "started_at": "2026-12-29T10:00:00+00:00",
+        "finished_at": "2026-12-29T10:30:00+00:00",
+        "duration_ms": 1800000,
+        "ok": True,
+        "counts": {
+            "attempted": 3,
+            "fetched": 2,
+            "failed": 2,
+            "parked_timeout": 1,
+            "timeout_deferred": 1,
+            "fetch_failed.transfer_timeout": 2,
+        },
+        "outcomes": [
+            {
+                "url": "https://rgu.ac.in/cells/Annual-Report.pdf",
+                "outcome": "failed",
+                "reason": park_reason,
+                "retry_state": "failed",
+            },
+            {
+                "url": "https://slow.ac.in/report.pdf",
+                "outcome": "failed",
+                "reason": unknown_reason,
+                "retry_state": "queued",
+            },
+        ],
+        "failures": [],
+    }
+    (raw / "01-crawl.stdout.log").write_text(json.dumps(summary) + "\n", encoding="utf-8")
+    events = [
+        {
+            "event": "run.start",
+            "run_id": run_id,
+            "chain": ["crawl"],
+            "ts": "2026-12-29T10:00:00+00:00",
+        },
+        {
+            "event": "fetch_completed",
+            "run_id": run_id,
+            "stage": "crawl",
+            "url": "https://college.ac.in/a.txt",
+            "status": 200,
+            "kind": "ok",
+            "bytes": 100,
+            "elapsed_ms": 10.0,
+        },
+        {
+            "event": "fetch_completed",
+            "run_id": run_id,
+            "stage": "crawl",
+            "url": "https://college.ac.in/b.txt",
+            "status": 200,
+            "kind": "ok",
+            "bytes": 200,
+            "elapsed_ms": 20.0,
+        },
+        {
+            "event": "fetch_completed",
+            "run_id": run_id,
+            "stage": "crawl",
+            "url": "https://rgu.ac.in/cells/Annual-Report.pdf",
+            "status": 0,
+            "kind": "transfer_timeout",
+            "bytes": 0,
+            "elapsed_ms": 112000.0,
+        },
+        {
+            "event": "run.end",
+            "run_id": run_id,
+            "status": "ok",
+            "exit_code": 0,
+            "duration_s": 1800.0,
+        },
+    ]
+    (run_dir / "events.ndjson").write_text(
+        "".join(json.dumps(event) + "\n" for event in events), encoding="utf-8"
+    )
+
+    stats = compute_run_stats(run_dir, run_id=run_id)
+
+    completions = next(i for i in stats["crawl_insights"] if i["kind"] == "fetch_completions")
+    assert completions["total"] == 3
+    assert completions["by_status"] == {"0": 1, "200": 2}
+    assert completions["by_kind"] == {"ok": 2, "transfer_timeout": 1}
+    assert completions["bytes"] == 300
+
+    parks = next(i for i in stats["crawl_insights"] if i["kind"] == "transfer_timeout_parks")
+    assert parks["parked_timeout"] == 1
+    assert parks["timeout_deferred"] == 1
+    first, second = parks["records"]
+    assert first["url"] == "https://rgu.ac.in/cells/Annual-Report.pdf"
+    assert first["retry_state"] == "failed"
+    assert first["bytes"] == 1234567
+    assert first["rate_bps"] == 11022.9
+    assert first["deadline_s"] == 1309.0
+    assert first["projected_s"] == 2312.5
+    assert second["projected_s"] is None
+
+    assert stats["failures"]["count"] == 2
+    assert stats["failures"]["by_reason"] == {"transfer_timeout": 2}
+    assert stats["findings"]["failure"] is True
+    incidents = [i for i in stats["incidents"] if i["kind"] == "transfer_timeout"]
+    assert len(incidents) == 2
+    assert incidents[0]["url"] == "https://rgu.ac.in/cells/Annual-Report.pdf"
+    assert incidents[0]["projected_s"] == 2312.5
+
+
 def test_incidents_cover_every_negative_event():
     stats = compute_run_stats(FIXTURE_QUALITY)
     kinds = {incident["kind"] for incident in stats["incidents"]}

@@ -810,6 +810,21 @@ def _aggregate_failures(
         total += 1
         coded = counter_code(str(event.get("reason") or "child_nonzero"))
         by_reason[coded] = by_reason.get(coded, 0) + 1
+    # Transfer-timeout parks are recorded crawl outcomes, not stage failures
+    # (a retryable timeout never reaches ``summary.fail``), so the rollup
+    # above misses exactly the transfers that burned the drain. Count each
+    # park once, skipping any already present in the failures list.
+    crawl = summaries.get("crawl") or {}
+    failure_keys = {
+        (failure.get("url"), str(failure.get("reason") or ""))
+        for failure in crawl.get("failures") or []
+        if isinstance(failure, dict)
+    }
+    for record in _transfer_timeout_records(crawl):
+        if (record.get("url"), record.get("reason")) in failure_keys:
+            continue
+        total += 1
+        by_reason["transfer_timeout"] = by_reason.get("transfer_timeout", 0) + 1
     return {"count": total, "by_reason": dict(sorted(by_reason.items()))}
 
 
@@ -1297,7 +1312,83 @@ def _aggregate_context_failures(documents: list[dict[str, Any]]) -> dict[str, An
 # --------------------------------------------------------------- phase-1 (crawl)
 
 
-def _crawl_insights(summaries: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+#: Per-park records retained in the transfer-timeout insight. The count
+#: stays exact from the summary counters; the retained list is review detail
+#: (the outcomes it is parsed from are already bounded upstream).
+_MAX_TRANSFER_PARK_RECORDS = 100
+
+_TRANSFER_FIELD_RE = re.compile(
+    r"(bytes|elapsed_s|deadline_s|rate_bps|projected_s)=([0-9]+(?:\.[0-9]+)?|None)"
+)
+
+
+def _transfer_timeout_records(crawl: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+    """Structured transfer-timeout parks parsed from a crawl summary's outcomes.
+
+    A park is a recorded outcome, not a stage failure (retryable timeouts
+    never reach ``summary.fail``), so without this parse a run that burned
+    its drain on dripping transfers reports zero failures and zero
+    incidents. The measurements ride in the outcome reason
+    (``transfer_timeout: ... bytes=.. elapsed_s=.. rate_bps=..``); a field
+    the reason does not carry is ``None`` (UNKNOWN), never invented.
+    """
+    records: list[dict[str, Any]] = []
+    for outcome in (crawl or {}).get("outcomes") or []:
+        if not isinstance(outcome, dict):
+            continue
+        reason = str(outcome.get("reason") or "")
+        if not reason.startswith("transfer_timeout"):
+            continue
+        fields: dict[str, Any] = {}
+        for name, raw in _TRANSFER_FIELD_RE.findall(reason):
+            fields[name] = None if raw == "None" else float(raw)
+        records.append(
+            {
+                "url": outcome.get("url"),
+                "reason": reason,
+                "retry_state": outcome.get("retry_state"),
+                "bytes": int(fields["bytes"]) if fields.get("bytes") is not None else None,
+                "elapsed_s": fields.get("elapsed_s"),
+                "rate_bps": fields.get("rate_bps"),
+                "deadline_s": fields.get("deadline_s"),
+                "projected_s": fields.get("projected_s"),
+            }
+        )
+    return records
+
+
+def _crawl_fetch_completion_insight(events: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Fetch-completion counts by status/kind from ``fetch_completed`` events."""
+    by_status: dict[str, int] = {}
+    by_kind: dict[str, int] = {}
+    total_bytes = 0
+    total = 0
+    for event in events:
+        if event.get("event") != "fetch_completed":
+            continue
+        total += 1
+        status = str(event.get("status"))
+        by_status[status] = by_status.get(status, 0) + 1
+        kind = str(event.get("kind") or "unknown")
+        by_kind[kind] = by_kind.get(kind, 0) + 1
+        nbytes = event.get("bytes")
+        if isinstance(nbytes, (int, float)) and not isinstance(nbytes, bool):
+            total_bytes += int(nbytes)
+    if not total:
+        return None
+    return {
+        "phase": "crawl",
+        "kind": "fetch_completions",
+        "total": total,
+        "by_status": dict(sorted(by_status.items())),
+        "by_kind": dict(sorted(by_kind.items())),
+        "bytes": total_bytes,
+    }
+
+
+def _crawl_insights(
+    summaries: dict[str, dict[str, Any]], events: list[dict[str, Any]] | None = None
+) -> list[dict[str, Any]]:
     """Actionable phase-1 (crawl) insights the logs manager stores (not just the agent)."""
     crawl = summaries.get("crawl")
     if not crawl:
@@ -1305,6 +1396,21 @@ def _crawl_insights(summaries: dict[str, dict[str, Any]]) -> list[dict[str, Any]
     insights: list[dict[str, Any]] = []
     metadata = crawl.get("metadata") or {}
     counts = crawl.get("counts") or {}
+    completions = _crawl_fetch_completion_insight(events or [])
+    if completions is not None:
+        insights.append(completions)
+    parks = _transfer_timeout_records(crawl)
+    if parks or counts.get("parked_timeout") or counts.get("timeout_deferred"):
+        insights.append(
+            {
+                "phase": "crawl",
+                "kind": "transfer_timeout_parks",
+                "parked_timeout": counts.get("parked_timeout", 0),
+                "timeout_deferred": counts.get("timeout_deferred", 0),
+                "records": parks[:_MAX_TRANSFER_PARK_RECORDS],
+                "records_dropped": max(0, len(parks) - _MAX_TRANSFER_PARK_RECORDS),
+            }
+        )
     frontier = metadata.get("frontier") or {}
     if frontier:
         insights.append(
@@ -1544,6 +1650,34 @@ def _build_incidents(
                 ],
                 extra={"failure": failure},
             )
+        if summary_stage == "crawl":
+            # A transfer-timeout park burned a worker for its whole deadline
+            # yet is a retryable outcome, so it never reached ``failures``
+            # above. One incident per park keeps it analyzable (url, rate,
+            # deadline, projection), deduped against the failures list.
+            failure_keys = {
+                (failure.get("url"), str(failure.get("reason") or ""))
+                for failure in summary.get("failures") or []
+                if isinstance(failure, dict)
+            }
+            for record in _transfer_timeout_records(summary):
+                if (record.get("url"), record.get("reason")) in failure_keys:
+                    continue
+                add(
+                    "transfer_timeout",
+                    stage="crawl",
+                    reason="transfer_timeout",
+                    parts=[
+                        record.get("url"),
+                        record.get("retry_state"),
+                        record.get("bytes"),
+                        record.get("elapsed_s"),
+                    ],
+                    extra={
+                        **{key: value for key, value in record.items() if key != "reason"},
+                        "detail": record.get("reason"),
+                    },
+                )
         # A parked institution domain is a bounded, cooled-down source outcome
         # (a warning in the summary, never a stage failure): keep one incident
         # artifact per domain so the failure stays analyzable.
@@ -1635,7 +1769,7 @@ def compute_run_stats(
     page_quarantine = _aggregate_page_quarantine(summaries)
     vram_peak = _vram_peak(scoped_events)
     rss_peak, rss_peak_by_stage = _rss_peak(scoped_events)
-    crawl_insights = _crawl_insights(summaries)
+    crawl_insights = _crawl_insights(summaries, scoped_events)
     incidents = _build_incidents(
         selected_run_id, root, summaries, not_cached, t3, unknown, failures, flags, rejections
     )

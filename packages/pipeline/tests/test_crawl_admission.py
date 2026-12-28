@@ -150,6 +150,32 @@ def test_high_priority_refs_are_admitted_over_the_bound(tmp_path, registry) -> N
     assert second.metadata["admission"]["deferred_by_cap"] == 0
 
 
+def test_over_cap_counts_new_high_admission_but_not_terminal_reoffer(tmp_path, registry) -> None:
+    # A high-priority ref whose row is already terminal adds no queued work:
+    # re-offering it over the bound must not inflate admission_over_cap,
+    # while a genuinely new high-priority admission still counts once.
+    neutral = [f"https://college.ac.in/files/{index}.txt" for index in range(2)]
+    terminal_high = "https://college.ac.in/admission-old.txt"
+    new_high = "https://college.ac.in/admission.txt"
+    urls = [*neutral, terminal_high, new_high]
+    source = FakeSource(id="fixture")
+
+    class ListAdapter:
+        def fetch(self):
+            return [DocumentRef(url=url, source_id="fixture") for url in urls]
+
+    harness = _harness(tmp_path, registry, source=source, adapter=ListAdapter(), urls=urls, bound=2)
+    harness.orchestrator.frontier.enqueue(terminal_high)
+    harness.orchestrator.frontier.repo.set_state(terminal_high, "done")
+
+    first = harness.orchestrator.crawl(limit=0)
+
+    assert first.counts["admission_over_cap"] == 1
+    rows = {row.url: row for row in frontier_rows(harness.frontier)}
+    assert rows[new_high].state == "queued"
+    assert rows[terminal_high].state == "done"
+
+
 class SlowCountingFetcher:
     """Records per-domain overlap with a real in-flight window."""
 
