@@ -258,6 +258,17 @@ class FetchPolicy:
     transfer_base_s: float = 48.0
     transfer_min_bytes_per_s: float = 17000.0
     transfer_max_s: float = 1756.0
+    #: Minimum transfer-phase sample before a rate projection may abort a
+    #: transfer early (``web_politeness.fetch.transfer.projection_*``). Below
+    #: either floor the observed rate is dominated by connect/TLS/first-byte
+    #: latency and single-window burstiness, not the sustained drip rate, so
+    #: projecting from it would abort transfers that would have finished
+    #: inside their deadline. 5 s / 64 KiB: at the slowest legitimate rate
+    #: (17 KB/s) 5 s already carries ~85 KiB, so a legitimate drip reaches
+    #: both floors within seconds while a hopeless one is still caught long
+    #: before its deadline. Derivation in config/acquire.yaml.
+    transfer_projection_min_elapsed_s: float = 5.0
+    transfer_projection_min_bytes: int = 65536
     not_found_recheck_s: float = 90 * 86400.0
     #: A row that exhausted its attempts is parked, not buried: after this
     #: cooldown it becomes due again (a transient 5xx or a host that recovered).
@@ -341,6 +352,44 @@ class FetchPolicy:
             return self.transfer_max_s
         scaled = self.transfer_base_s + int(content_length) / self.transfer_min_bytes_per_s
         return min(self.transfer_max_s, scaled)
+
+    def transfer_projection_exceeded_s(
+        self,
+        *,
+        bytes_received: int,
+        transfer_elapsed_s: float,
+        total_elapsed_s: float,
+        content_length: int | None,
+    ) -> float | None:
+        """Projected total transfer time when it proves the deadline hopeless.
+
+        The rate is measured over the transfer phase only (response headers
+        received -> now), so a slow connect does not poison the estimate for
+        a transfer that then drips at a legitimate rate. The projection is
+        ``total_elapsed_s + remaining / rate`` against the same deadline the
+        hard expiry uses; a transfer whose projection stays within the
+        deadline never aborts here (finishers are preserved). Returns
+        ``None`` - no early abort - when the sample is below the registry
+        floors, when nothing remains, or when the length is unknown: without
+        a declared size there is no remaining-bytes estimate, so an
+        unknown-length transfer is bounded only by the hard ``max_s``
+        deadline, never by a rate guess.
+        """
+        if content_length is None or int(content_length) < 0:
+            return None
+        remaining = int(content_length) - int(bytes_received)
+        if remaining <= 0 or transfer_elapsed_s <= 0 or bytes_received <= 0:
+            return None
+        if (
+            transfer_elapsed_s < self.transfer_projection_min_elapsed_s
+            or bytes_received < self.transfer_projection_min_bytes
+        ):
+            return None
+        rate = bytes_received / transfer_elapsed_s
+        projected_s = total_elapsed_s + remaining / rate
+        if projected_s > self.transfer_deadline_s(content_length):
+            return projected_s
+        return None
 
     @property
     def verify(self) -> ssl.SSLContext | bool:
@@ -471,6 +520,8 @@ def fetch_policy_from_mapping(value: Any) -> FetchPolicy:
         transfer_base_s=transfer_base_s,
         transfer_min_bytes_per_s=_positive(transfer.get("min_bytes_per_s"), 17000.0),
         transfer_max_s=transfer_max_s,
+        transfer_projection_min_elapsed_s=_positive(transfer.get("projection_min_elapsed_s"), 5.0),
+        transfer_projection_min_bytes=int(_positive(transfer.get("projection_min_bytes"), 65536.0)),
         not_found_recheck_s=_positive(raw.get("not_found_recheck_days"), 90) * 86400.0,
         failed_recheck_s=_positive(raw.get("failed_recheck_days"), 7) * 86400.0,
         max_frontier_backoff_s=_positive(raw.get("max_frontier_backoff_s"), 1800.0),
@@ -705,17 +756,24 @@ class TransferDeadlineExceeded(httpx.ReadTimeout):
         elapsed_s: float,
         deadline_s: float,
         content_length: int | None = None,
+        projected_s: float | None = None,
         request: httpx.Request | None = None,
     ) -> None:
         self.bytes_received = int(bytes_received)
         self.elapsed_s = float(elapsed_s)
         self.deadline_s = float(deadline_s)
         self.content_length = content_length
+        #: Projected total transfer time at the observed rate when the abort
+        #: was a projection (or a known-length hard expiry); ``None`` when no
+        #: remaining-bytes estimate exists (unknown length).
+        self.projected_s = float(projected_s) if projected_s is not None else None
         self.rate_bytes_per_s = self.bytes_received / self.elapsed_s if self.elapsed_s > 0 else 0.0
+        projected_text = f"{self.projected_s:.3f}" if self.projected_s is not None else "None"
         message = (
             f"transfer deadline exceeded: bytes={self.bytes_received} "
             f"elapsed_s={self.elapsed_s:.3f} deadline_s={self.deadline_s:.3f} "
-            f"rate_bps={self.rate_bytes_per_s:.1f} content_length={content_length}"
+            f"rate_bps={self.rate_bytes_per_s:.1f} projected_s={projected_text} "
+            f"content_length={content_length}"
         )
         super().__init__(message, request=request)
         self.fault = NetworkFault("transfer_timeout", "transfer_timeout", False, message)

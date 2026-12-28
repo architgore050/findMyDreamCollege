@@ -119,6 +119,171 @@ def test_drip_transport_aborts_at_deadline(monkeypatch) -> None:
     tier.close()
 
 
+def _projection_policy(*, max_s: float = 5.0) -> FetchPolicy:
+    # Scaled-down projection floors (production: 5 s / 64 KiB): the sample
+    # gate is met after ~2 drip chunks, so the abort point is the projection
+    # crossing, not the sample.
+    return fetch_policy_from_mapping(
+        {
+            "transfer": {
+                "base_s": 0.05,
+                "min_bytes_per_s": 1000,
+                "max_s": max_s,
+                "projection_min_elapsed_s": 0.2,
+                "projection_min_bytes": 200,
+            },
+            "retry": {"max_attempts": 3, "base_delay_s": 0.01, "max_delay_s": 0.02},
+        }
+    )
+
+
+def test_projection_helper_preserves_finishers_and_gates_samples() -> None:
+    policy = fetch_policy_from_mapping(
+        {"transfer": {"base_s": 48, "min_bytes_per_s": 17000, "max_s": 1756}}
+    )
+    # Registry defaults when the projection keys are absent.
+    assert policy.transfer_projection_min_elapsed_s == 5.0
+    assert policy.transfer_projection_min_bytes == 65536
+    # Finisher (the phase-crawl-2 cuk shape): projected 1275 s inside a
+    # 1303 s deadline at exactly the slowest legitimate rate -> no abort.
+    content_length = 5_100_000 + 16_235_000
+    assert policy.transfer_deadline_s(content_length) == 1303.0
+    assert (
+        policy.transfer_projection_exceeded_s(
+            bytes_received=5_100_000,
+            transfer_elapsed_s=300.0,
+            total_elapsed_s=320.0,
+            content_length=content_length,
+        )
+        is None
+    )
+    # Same bytes at half the rate projects past the deadline -> abort value.
+    projected = policy.transfer_projection_exceeded_s(
+        bytes_received=5_100_000,
+        transfer_elapsed_s=600.0,
+        total_elapsed_s=620.0,
+        content_length=content_length,
+    )
+    assert projected is not None and projected > 1303.0
+    # Below either sample floor -> no projection, however hopeless it looks.
+    assert (
+        policy.transfer_projection_exceeded_s(
+            bytes_received=5_100_000,
+            transfer_elapsed_s=4.0,
+            total_elapsed_s=620.0,
+            content_length=content_length,
+        )
+        is None
+    )
+    assert (
+        policy.transfer_projection_exceeded_s(
+            bytes_received=1000,
+            transfer_elapsed_s=600.0,
+            total_elapsed_s=620.0,
+            content_length=content_length,
+        )
+        is None
+    )
+    # Unknown length: no remaining-bytes estimate, never a projection abort.
+    assert (
+        policy.transfer_projection_exceeded_s(
+            bytes_received=5_100_000,
+            transfer_elapsed_s=600.0,
+            total_elapsed_s=620.0,
+            content_length=None,
+        )
+        is None
+    )
+
+
+def test_hopeless_drip_aborts_at_projection_not_deadline(monkeypatch) -> None:
+    yielded = {"n": 0}
+
+    def trickle():
+        for _ in range(20):
+            yielded["n"] += 1
+            time.sleep(0.2)
+            yield b"x" * 100
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-length": "2000", "content-type": "application/pdf"},
+            content=trickle(),
+        )
+
+    monkeypatch.setattr("fmd.fetch.ladder.get_fetch_policy", lambda: _projection_policy())
+    tier = HttpxFetcher(transport=httpx.MockTransport(handler), sleeper=lambda _s: None)
+
+    with pytest.raises(TransferDeadlineExceeded) as excinfo:
+        tier.fetch(FetchRequest(url=URL))
+
+    exc = excinfo.value
+    # Declared 2000 B at 1000 B/s: deadline 0.05 + 2 = 2.05 s. The drip runs
+    # at 500 B/s, so the projection (~4 s total) crosses the deadline as soon
+    # as the sample floors are met - long before the deadline itself.
+    assert exc.deadline_s == 2.05
+    assert exc.projected_s is not None and exc.projected_s > exc.deadline_s
+    assert exc.elapsed_s < exc.deadline_s * 0.6
+    assert yielded["n"] < 20
+    assert "projected_s=" in str(exc)
+    assert exc.fault.kind == "transfer_timeout"
+    tier.close()
+
+
+def test_finisher_drip_completes_under_projection(monkeypatch) -> None:
+    def trickle():
+        for _ in range(20):
+            time.sleep(0.025)
+            yield b"x" * 100
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-length": "2000", "content-type": "application/pdf"},
+            content=trickle(),
+        )
+
+    monkeypatch.setattr("fmd.fetch.ladder.get_fetch_policy", lambda: _projection_policy())
+    tier = HttpxFetcher(transport=httpx.MockTransport(handler), sleeper=lambda _s: None)
+
+    result = tier.fetch(FetchRequest(url=URL))
+    # 4000 B/s against a 1000 B/s floor: the projection (~0.5 s) stays inside
+    # the 2.05 s deadline at every sample, so nothing aborts.
+    assert result.status == 200
+    assert len(result.body) == 2000
+    tier.close()
+
+
+def test_unknown_length_drip_has_no_projection_abort(monkeypatch) -> None:
+    def trickle():
+        for _ in range(200):
+            time.sleep(0.05)
+            yield b"x" * 100
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/pdf"},
+            content=trickle(),
+        )
+
+    monkeypatch.setattr("fmd.fetch.ladder.get_fetch_policy", lambda: _projection_policy(max_s=0.6))
+    tier = HttpxFetcher(transport=httpx.MockTransport(handler), sleeper=lambda _s: None)
+
+    with pytest.raises(TransferDeadlineExceeded) as excinfo:
+        tier.fetch(FetchRequest(url=URL))
+
+    exc = excinfo.value
+    # No declared length -> no projection at any rate; the hard max_s
+    # deadline alone bounds the transfer.
+    assert exc.deadline_s == 0.6
+    assert exc.projected_s is None
+    assert "projected_s=None" in str(exc)
+    assert exc.elapsed_s >= 0.55
+    tier.close()
+
+
 def test_fast_fetch_unaffected_by_deadline(monkeypatch) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(

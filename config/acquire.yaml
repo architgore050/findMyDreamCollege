@@ -654,7 +654,26 @@ web_politeness:
     #     >= 894471274 / (1756 - 48) = 523,686 B/s to finish in one attempt;
     #     a slower attempt parks and retries instead of holding a worker and
     #     (pre-decouple) every later result behind it.
-    transfer: {base_s: 48, min_bytes_per_s: 17000, max_s: 1756}
+    #   projection_min_elapsed_s 5 / projection_min_bytes 65536: during the
+    #     stream the observed transfer-phase rate (headers received -> now,
+    #     so a slow connect cannot poison it) projects the total as
+    #     elapsed + remaining/rate; past BOTH floors a projection beyond the
+    #     deadline aborts early as transfer_timeout instead of burning the
+    #     whole deadline (phase-crawl-2: 3 parks burned 2056 s, 42% of drain
+    #     slot-seconds, before hitting computed deadlines). The floors keep
+    #     connect/TLS/first-byte latency and single-window burstiness from
+    #     masquerading as the sustained rate: at the slowest legitimate
+    #     17 KB/s, 5 s already carries ~85 KiB, so legitimate drips reach
+    #     both floors in seconds while hopeless ones are cut long before
+    #     max_s. A projection within the deadline never aborts (finishers
+    #     preserved); an unknown content-length has no remaining-bytes
+    #     estimate and is bounded only by the hard max_s deadline.
+    transfer:
+      base_s: 48
+      min_bytes_per_s: 17000
+      max_s: 1756
+      projection_min_elapsed_s: 5
+      projection_min_bytes: 65536
     # A timed-out ref is scheduled this far out so a long run cannot re-queue
     # it repeatedly within the same run. It remains eligible on the next run.
     timeout_requeue_s: 1800
