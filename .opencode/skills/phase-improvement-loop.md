@@ -349,3 +349,24 @@ stage against requirements.md using testing.md tiers. Ratified
 2026-12-29: audit samples 30–50/stage/milestone; programmes precision
 tolerance ≤1 false positive with recorded reason; completeness bars 80%;
 quantitative rollup every medium run, qualitative audit at milestones.
+
+## Polling subagents: the orchestrator never waits blind
+
+The orchestrator must never idle waiting on a job it started, and must never
+assert a job's state from memory ("still running" without a fresh check in
+the same turn is a defect — the user checks in only rarely, and a wrong
+assertion wastes their check).
+
+- Every long-running job (pipeline run, suite, drain) gets a dedicated
+  POLLER subagent at launch. The poller block-checks fresh state in
+  repeated calls: `systemctl --user is-active/show`, process list,
+  artifact mtimes/sizes, DB counts. It reports state changes, stalls
+  (no progress evidence), and completion — always ending with
+  Result/ExecMainStatus, journal outcome and artifact paths.
+- If the harness backgrounds the orchestrator's own foreground wait at its
+  timeout cap, responsibility does not transfer to the background shell:
+  the poller subagent owns the wait; the orchestrator resumes on the
+  poller's report, then re-verifies state itself before acting.
+- User-facing claims about a job's state require a fresh verification in
+  the same turn; otherwise phrase as "last verified at <time>: <state>".
+- Pollers never start, stop, edit or fix anything. One poller per job.
