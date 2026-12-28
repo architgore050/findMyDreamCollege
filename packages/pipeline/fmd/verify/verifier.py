@@ -22,8 +22,9 @@ Contract:
   absent | wrong_field``, optionally with a verbatim ``corrected_quote``;
 * several fields share a call only when their windows are *identical*, so the
   model never has to reason across pages;
-* ``contradicted`` / ``wrong_field`` get **one** single-field repair call; a
-  second bad verdict rejects the claim. The repair carries a narrower question
+* ``contradicted`` / ``wrong_field`` get up to ``repair_attempts_per_claim``
+  single-field repair calls (config; ``1`` today); a bad verdict on the last
+  allowed repair rejects the claim. The repair carries a narrower question
   derived from the registry description and scope metadata, not a repeat of the
   broad field question; when the deterministic scope guard already decides the
   claim, no repair is spent. ``absent`` rejects immediately (the field should
@@ -575,69 +576,98 @@ class Verifier:
                 reason=guard,
                 corrected_quote=judgement.corrected_quote,
             )
-        # Otherwise exactly one single-field repair attempt, against a narrower
-        # question derived from the field's registry description and scope.
-        repair = self._ask_repair(view, window, verdict, run)
-        if repair is not None and repair.verdict == "supported":
-            guard = self._scope_guard(view)
-            if guard is not None:
+        # Otherwise single-field repair attempts, against a narrower question
+        # derived from the field's registry description and scope, bounded by
+        # ``repair_attempts_per_claim``: the loop stops at the bound and a bad
+        # verdict on the last allowed repair rejects the claim with its
+        # recorded reason. A supported repair, a validated overlap move, and
+        # an ``absent`` repair verdict are terminal before the bound.
+        previous = verdict
+        last_repair: FieldJudgement | None = None
+        last_corrected: str | None = None
+        for _attempt in range(self.policy.repair_attempts_per_claim):
+            repair = self._ask_repair(view, window, previous, run)
+            if repair is None:
                 return self._decision(
                     view,
-                    status="rejected",
-                    verdict="wrong_field",
-                    reason=guard,
+                    status="unverified",
+                    verdict=verdict,
+                    reason="budget_exhausted_before_repair"
+                    if run.budget_exhausted
+                    else f"verifier_unavailable:{run.error or 'error'}",
                     repair_attempted=True,
-                    corrected_quote=_resolved_corrected(
-                        repair.corrected_quote or judgement.corrected_quote, window
-                    ),
+                    corrected_quote=last_corrected
+                    or _resolved_corrected(judgement.corrected_quote, window),
                 )
-            return self._decision(
-                view,
-                status="supported",
-                verdict=verdict,
-                reason="supported_after_repair",
-                repair_attempted=True,
-                corrected_quote=_resolved_corrected(
-                    repair.corrected_quote or judgement.corrected_quote, window
-                ),
+            corrected = _resolved_corrected(
+                repair.corrected_quote or judgement.corrected_quote, window
             )
-        if repair is None:
-            return self._decision(
-                view,
-                status="unverified",
-                verdict=verdict,
-                reason="budget_exhausted_before_repair"
-                if run.budget_exhausted
-                else f"verifier_unavailable:{run.error or 'error'}",
-                repair_attempted=True,
-                corrected_quote=_resolved_corrected(judgement.corrected_quote, window),
-            )
-        corrected = _resolved_corrected(repair.corrected_quote or judgement.corrected_quote, window)
-        if repair.verdict == "wrong_field":
-            # The repair may only move the value to a declared overlapping
-            # field, and only when that field's schema accepts the value and
-            # the evidence still resolves. A validated move is recorded and
-            # named in the reason (the claim itself is never rewritten: the
-            # queue then shows exactly which field the value belongs to).
-            target, accepted = self._overlap_move(view, window, corrected)
-            if accepted:
-                suffix = f"belongs_to:{target}" if target else "belongs_to_overlap"
+            if repair.verdict == "supported":
+                guard = self._scope_guard(view)
+                if guard is not None:
+                    return self._decision(
+                        view,
+                        status="rejected",
+                        verdict="wrong_field",
+                        reason=guard,
+                        repair_attempted=True,
+                        corrected_quote=corrected,
+                    )
+                return self._decision(
+                    view,
+                    status="supported",
+                    verdict=verdict,
+                    reason="supported_after_repair",
+                    repair_attempted=True,
+                    corrected_quote=corrected,
+                )
+            if repair.verdict == "wrong_field":
+                # The repair may only move the value to a declared overlapping
+                # field, and only when that field's schema accepts the value and
+                # the evidence still resolves. A validated move is recorded and
+                # named in the reason (the claim itself is never rewritten: the
+                # queue then shows exactly which field the value belongs to).
+                target, accepted = self._overlap_move(view, window, corrected)
+                if accepted:
+                    suffix = f"belongs_to:{target}" if target else "belongs_to_overlap"
+                    return self._decision(
+                        view,
+                        status="rejected",
+                        verdict=repair.verdict,
+                        reason=f"verifier_wrong_field_after_repair:{suffix}",
+                        repair_attempted=True,
+                        corrected_quote=corrected,
+                        belongs_to=target,
+                    )
+            if repair.verdict == "absent":
                 return self._decision(
                     view,
                     status="rejected",
                     verdict=repair.verdict,
-                    reason=f"verifier_wrong_field_after_repair:{suffix}",
+                    reason=f"verifier_{repair.verdict}_after_repair",
                     repair_attempted=True,
                     corrected_quote=corrected,
-                    belongs_to=target,
                 )
+            previous = repair.verdict
+            last_repair = repair
+            last_corrected = corrected
+        if last_repair is None:
+            # The bound is 0: no repair was allowed, so the first bad verdict
+            # stands and rejects the claim (never silently accepted).
+            return self._decision(
+                view,
+                status="rejected",
+                verdict=verdict,
+                reason=f"verifier_{verdict}_repair_attempts_exhausted",
+                corrected_quote=_resolved_corrected(judgement.corrected_quote, window),
+            )
         return self._decision(
             view,
             status="rejected",
-            verdict=repair.verdict,
-            reason=f"verifier_{repair.verdict}_after_repair",
+            verdict=last_repair.verdict,
+            reason=f"verifier_{last_repair.verdict}_after_repair",
             repair_attempted=True,
-            corrected_quote=corrected,
+            corrected_quote=last_corrected,
         )
 
     def _overlap_move(
@@ -781,12 +811,16 @@ class Verifier:
             reason=reason,
             repair_attempted=repair_attempted,
             corrected_quote=corrected_quote,
-            prompt_version=self.prompt.ref,
+            # The deciding prompt: once a repair was attempted its verdict (or
+            # its unavailability) decided the claim, so the repair prompt is
+            # recorded — never the main prompt for a repair decision.
+            prompt_version=self.repair_prompt.ref if repair_attempted else self.prompt.ref,
             verified_by=verified_by or self.model,
             expected_type=view.expected,
             row_context=bool(view.context or view.row_label or view.column_header),
             derived_from=derived_from,
             belongs_to=belongs_to,
+            policy_version=self.policy.policy_version,
         )
 
     def _persist(self, run: VerificationRun, *, persist: bool) -> None:
@@ -815,11 +849,13 @@ class Verifier:
                         "derived_from": decision.derived_from,
                         "belongs_to": decision.belongs_to,
                         "prompt_version": decision.prompt_version,
+                        "policy_version": decision.policy_version or self.policy.policy_version,
                         "expected_type": decision.expected_type,
                         "row_context": decision.row_context,
                         "policy": {
                             "window_chars": self.policy.window_chars,
                             "bundle_fields_per_call": self.policy.bundle_fields,
+                            "repair_attempts_per_claim": self.policy.repair_attempts_per_claim,
                         },
                     },
                 ),

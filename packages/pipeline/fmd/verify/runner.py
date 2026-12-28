@@ -108,6 +108,7 @@ def _unverified(claim: Any, reason: str, verifier: Verifier) -> Any:
         reason=reason,
         prompt_version=verifier.prompt.ref,
         verified_by=verifier.model,
+        policy_version=getattr(getattr(verifier, "policy", None), "policy_version", "") or "",
     )
 
 

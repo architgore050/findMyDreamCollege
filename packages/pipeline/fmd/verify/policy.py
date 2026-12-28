@@ -4,6 +4,13 @@ No model id, window size, bundle size or price is hardcoded here. Missing
 optional knobs fall back to conservative values so an older config still runs,
 but a missing ``verify`` profile disables verification rather than inventing a
 provider.
+
+``policy_version`` (registry: ``profiles.verify.policy_version``) versions the
+whole policy surface below. Bump it whenever any knob's value or meaning
+changes (window, bundle size, caps, repair bound, prompt versions) so every
+verification record can be reproduced against the exact policy that produced
+it. ``v1`` is the first versioned policy: it names the behaviour that predates
+the field (window 1200, bundle 8, one repair per claim).
 """
 
 from __future__ import annotations
@@ -18,6 +25,10 @@ PROFILE = "verify"
 DEFAULT_WINDOW_CHARS = 1200
 DEFAULT_BUNDLE_FIELDS = 8
 DEFAULT_MAX_CLAIMS = 10_000
+DEFAULT_REPAIR_ATTEMPTS = 1
+#: First versioned verify policy; an older config without the key ran exactly
+#: this policy (its knobs' defaults above), so it stamps ``v1`` honestly.
+DEFAULT_POLICY_VERSION = "v1"
 
 
 @dataclass(frozen=True)
@@ -35,6 +46,19 @@ class VerifyPolicy:
     output_per_mtok: float = 0.0
     prompt_name: str = "verify"
     prompt_version: str | None = None
+    #: Registry version of this policy surface; stamped on every verification
+    #: record. Bump in ``config/models.yaml`` whenever a knob below changes.
+    policy_version: str = DEFAULT_POLICY_VERSION
+    #: Single-field repair calls allowed per claim after a contradicted /
+    #: wrong_field verdict. ``0`` disables repair (the claim is rejected on
+    #: the first verdict); the verifier loop never exceeds this bound.
+    repair_attempts_per_claim: int = DEFAULT_REPAIR_ATTEMPTS
+
+    def __post_init__(self) -> None:
+        if not str(self.policy_version).strip():
+            raise ValueError("verify policy_version must be non-empty")
+        if self.repair_attempts_per_claim < 0:
+            raise ValueError("repair_attempts_per_claim must be >= 0")
 
     @classmethod
     def load(cls, models: ModelsConfig, profile: str = PROFILE) -> VerifyPolicy | None:
@@ -45,6 +69,9 @@ class VerifyPolicy:
         data: dict[str, Any] = configured.model_dump()
         cost = data.get("cost_model") or {}
         pricing = data.get("pricing") or {}
+        # ``0`` is a meaningful repair bound (no repairs), so it must not fall
+        # through the ``or DEFAULT`` pattern the other knobs use.
+        repair_attempts = data.get("repair_attempts_per_claim")
         return cls(
             window_chars=int(data.get("window_chars") or DEFAULT_WINDOW_CHARS),
             bundle_fields=max(1, int(data.get("bundle_fields_per_call") or DEFAULT_BUNDLE_FIELDS)),
@@ -57,6 +84,10 @@ class VerifyPolicy:
             output_per_mtok=float(pricing.get("output_per_mtok") or 0.0),
             prompt_name=str(data.get("prompt_name") or "verify"),
             prompt_version=data.get("prompt_version"),
+            policy_version=str(data.get("policy_version") or DEFAULT_POLICY_VERSION),
+            repair_attempts_per_claim=(
+                DEFAULT_REPAIR_ATTEMPTS if repair_attempts is None else int(repair_attempts)
+            ),
         )
 
     @property
@@ -100,7 +131,8 @@ def cost_per_1k_claims(policy: VerifyPolicy) -> dict[str, Any]:
         "input_per_mtok": policy.input_per_mtok,
         "output_per_mtok": policy.output_per_mtok,
         "note": (
-            "configured estimate; repairs add at most one call per flagged claim and "
+            "configured estimate; repairs add at most "
+            f"{policy.repair_attempts_per_claim} call(s) per flagged claim and "
             "are charged against the same run cap"
         ),
     }

@@ -29,7 +29,9 @@ pending queue as a normal drained state, not an error.
 - **Decision mapping** (`fmd/verify/verifier.py:532-641`): `supported`+scope-guard-pass →
   `supported`; guard-fail → `rejected` (`rejected_by_predicate_scope:<pred>`,
   `scope_term_missing:<pred>`, `aggregate_scope_*:…`); `absent` → `rejected` immediately;
-  `contradicted/wrong_field` → **exactly one repair**; repair-supported → `supported`
+  `contradicted/wrong_field` → **up to `repair_attempts_per_claim` repairs** (config, today
+  `1`; `0` rejects on the first verdict with `verifier_<verdict>_repair_attempts_exhausted`);
+  repair-supported → `supported`
   (`supported_after_repair`); repair unavailable → `unverified`
   (`budget_exhausted_before_repair\|verifier_unavailable:<err>`); repair `wrong_field` with
   validated overlap → `rejected` with `belongs_to:<target>` in notes only (claim never rewritten).
@@ -51,7 +53,7 @@ pending queue as a normal drained state, not an error.
 
 | Signal | Check | Exact counters/fields | Recorded in |
 |---|---|---|---|
-| **Accuracy** | No fabricated claim passes; verdicts never coerce values | Per claim: `verification_status`, `verification_notes{verdict,reason,repair_attempted,corrected_quote,derived_from,belongs_to,prompt_version,expected_type,row_context,policy{window_chars,bundle_fields_per_call}}` (`verifier.py:810-824`); eval-only metrics `fabrication_caught_rate,false_accepts` (`fmd/verify/metrics.py:49-63`) — note its `verified_rate=(supported+rejected)/total` **differs** from logs-manager's (below) | `claims` columns; eval report |
+| **Accuracy** | No fabricated claim passes; verdicts never coerce values | Per claim: `verification_status`, `verification_notes{verdict,reason,repair_attempted,corrected_quote,derived_from,belongs_to,prompt_version,policy_version,expected_type,row_context,policy{window_chars,bundle_fields_per_call,repair_attempts_per_claim}}` (`verifier.py` `_persist`); eval-only metrics `fabrication_caught_rate,false_accepts` (`fmd/verify/metrics.py:49-63`) — note its `verified_rate=(supported+rejected)/total` **differs** from logs-manager's (below) | `claims` columns; eval report |
 | **Coverage** | Attempted = supported+rejected+unverified, every pending claim accounted | `VerificationRun.counts(){attempted,supported,rejected,unverified,calls,repairs}` (`types.py:179-185`) → summary bumps `considered,verified,verification_rejected,unverified,verifier_calls,verifier_repairs` (`runner.py:82-98`); inline path same keys (`orchestrate/extract.py:1053-1072`); `metadata.verifier{estimated_cost_usd,budget_exhausted,error}` | `summary.json` counts; `pipeline_runs.counts_json`; gate `count_key: verified, min_count: 0` (`config/pipeline.yaml:395-404`) |
 | **Scalability** | Bounded calls/cost; empty queue ⇒ no server load | `max_claims_per_run/max_usd_per_run` (`config/models.yaml:326-330`, paid-only per `policy.py:62-70`); server phase entered only `if pending` (`runner.py:44`); `verifier_calls/verifier_repairs` counters; `llm_calls{purpose='verify',tokens,latency,cost,cache_hit}` (`0001:164-181`) | summary; quality-stats; `llm_calls` |
 | **Logging** | Rejection reasons machine-readable per claim; rates computable offline | Logs-manager per-doc `verified/unverified/verification_rejected` (stages acquire/extract/extract_batched/verify), context-bucket `verified_rate = verified/(verified+unverified+verification_rejected)` (`logs_manager.py:971-1032,1168-1260`) — **≠** `metrics.py` definition; rejected decisions in `summary.outcomes` | `logs/quality-stats.json` + `pipeline_run_quality.stats_json`; `fmd pipeline insights` quality block |
@@ -67,22 +69,28 @@ when `require_snapshot`), **not** `verification_status`; it is called with
 `policy_digest` (full policy, not just window/bundle), predicates-registry version/hash,
 provider+model.
 
-**Home:** `config/pipeline.yaml:contracts.verify` (`crawl.md` §4); carrier: add
-`policy_version` to `VerifyPolicy` + stamp into `verification_notes` (no migration needed),
-then `summary.metadata["producer_stamp"]`.
+**Home:** `config/pipeline.yaml:contracts.verify` (`crawl.md` §4); carrier (done for
+`policy_version`): `VerifyPolicy.policy_version` from
+`config/models.yaml:profiles.verify.policy_version`, stamped into every new
+`verification_notes` + decision dict (no migration needed), then
+`summary.metadata["producer_stamp"]` still outstanding.
 
 **Present today:** `verified_by` = verify model id (`config/models.yaml:307`,
 `${FMD_VERIFY_MODEL:-gemma-4-26b-a4b-gguf}`) except `duration_policy`; `verified_at` (single
-timestamp per persist batch); `verification_notes.prompt_version` = `verify@v3`
-(`models.yaml:319-320`; files `prompts/verify/v1..v3.md`, `prompts/verify_repair/v1..v3.md`);
+timestamp per persist batch); `verification_notes.prompt_version` = the deciding prompt —
+`verify@v3`, or `verify_repair@v3` once a repair was attempted (files
+`prompts/verify/v1..v3.md`, `prompts/verify_repair/v1..v3.md`);
+`verification_notes.policy_version` = `profiles.verify.policy_version` in
+`config/models.yaml` (`v1` today; bump it on any change to the verify policy surface —
+window, bundle, caps, repair bound, prompt versions — so records stay reproducible);
 `llm_calls` row per call (`purpose,prompt_sha256,model,provider,params,input_ref,raw_response,tokens,latency,cost`, `fmd/llm/router.py:434-454`).
-**Gaps:** **no `policy_version` anywhere** (`fmd/verify/policy.py:24-60` has no version field;
-notes stamp only `window_chars+bundle_fields_per_call`); repair decisions stamp the **main**
-prompt ref `verify@v3` always (`verifier.py:784`) — `verify_repair@v3` is loaded (`:316`) but
-never recorded on the claim; no `prompt_sha256`/provider/predicates version/code SHA on the
-claim (provider only in the unlinked `llm_calls` row, joinable via `input_ref` keys);
-`repair_attempts_per_claim:1` (`models.yaml:331`) is **not read** by `VerifyPolicy.load` —
-exactly-one-repair is hardcoded (`verifier.py:580`).
+`VerifyPolicy.load` reads `repair_attempts_per_claim` and the verifier loop stops at that
+bound (`0` = no repair; a bad verdict on the last allowed repair rejects the claim).
+Legacy records keep whatever refs they were stamped with — append-only, stamps apply to
+new records only.
+**Gaps (remaining):** no `prompt_sha256`/provider/predicates version/code SHA on the claim
+(provider only in the unlinked `llm_calls` row, joinable via `input_ref` keys);
+`policy_digest`/`contract_version`/`run_id` producer stamp (§4 above) not yet stamped.
 
 ## 5. Known deviations
 

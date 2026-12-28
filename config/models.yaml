@@ -318,6 +318,12 @@ profiles:
     degrade_reason: verifier_unavailable
     prompt_name: verify
     prompt_version: v3
+    # Bump on ANY change to this verify policy surface (prompt versions,
+    # window, bundle size, caps, repair bound): every verification record is
+    # stamped with it, so outcomes stay reproducible against the policy that
+    # produced them. v1 = the pre-versioning behaviour (window 1200, bundle 8,
+    # one repair per claim), now read from config instead of hardcoded.
+    policy_version: v1
     window_chars: 1200
     bundle_fields_per_call: 8
     # Verification is cheap local work: the cap bounds a runaway queue, it is
@@ -328,6 +334,9 @@ profiles:
     # fmd.verify.policy.VerifyPolicy.usd_cap is 0 (no cap) for it; a hosted
     # verifier still stops here.
     max_usd_per_run: 0.05
+    # Hard bound on single-field repair calls per claim after a contradicted /
+    # wrong_field verdict. The verifier loop stops here and rejects the claim
+    # with its recorded reason; 0 disables repair entirely.
     repair_attempts_per_claim: 1
     pricing: {input_per_mtok: 0.0, output_per_mtok: 0.0}
     cost_model: {input_tokens_per_call: 900, output_tokens_per_call: 120}

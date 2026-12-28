@@ -148,6 +148,10 @@ class VerificationDecision:
     #: The overlapping predicate the repair said the value belongs to, when
     #: that move was validated (schema accepts the value, quote resolves).
     belongs_to: str | None = None
+    #: ``config/models.yaml:profiles.verify.policy_version`` in force for this
+    #: decision. Empty only on records built outside a loaded policy (legacy
+    #: test doubles); every decision the verifier itself mints is stamped.
+    policy_version: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -159,6 +163,7 @@ class VerificationDecision:
             "repair_attempted": self.repair_attempted,
             "corrected_quote": self.corrected_quote,
             "prompt_version": self.prompt_version,
+            "policy_version": self.policy_version,
             "verified_by": self.verified_by,
             "expected_type": self.expected_type,
             "row_context": self.row_context,

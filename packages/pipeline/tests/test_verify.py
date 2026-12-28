@@ -933,6 +933,131 @@ def test_repair_that_fails_rejects_the_claim_with_a_reason() -> None:
     assert run.repairs == 1
 
 
+def test_repair_decision_records_the_repair_prompt_not_the_main_prompt() -> None:
+    """Regression: repair decisions used to stamp the main ``verify@v3`` ref."""
+
+    def verdict(keys: list[str], repair: bool, call: int) -> dict[str, str]:
+        return dict.fromkeys(keys, "supported" if repair else "contradicted")
+
+    router = ScriptedRouter(verdict)
+    verifier = Verifier(router, policy=_policy(policy_version="v-test"))
+    run = verifier.verify_claims(_claims(1), text="alpha beta gamma")
+
+    decision = run.decisions[0]
+    assert decision.status == "supported"
+    assert decision.reason == "supported_after_repair"
+    assert decision.repair_attempted is True
+    assert decision.prompt_version == "verify_repair@v3"
+    assert decision.policy_version == "v-test"
+    assert decision.as_dict()["policy_version"] == "v-test"
+
+
+def test_repair_attempts_stop_at_the_configured_bound_and_reject() -> None:
+    router = ScriptedRouter(lambda keys, repair, call: dict.fromkeys(keys, "wrong_field"))
+    verifier = Verifier(router, policy=_policy(repair_attempts_per_claim=2))
+    run = verifier.verify_claims(_claims(1), text="alpha beta gamma")
+
+    decision = run.decisions[0]
+    assert run.repairs == 2
+    assert len(router.calls) == 3  # one bundle + exactly the configured two repairs
+    assert decision.status == "rejected"
+    assert decision.verdict == "wrong_field"
+    assert decision.reason == "verifier_wrong_field_after_repair"
+    assert decision.repair_attempted is True
+    assert decision.prompt_version == "verify_repair@v3"
+
+
+def test_zero_repair_bound_rejects_on_the_first_bad_verdict_without_repair() -> None:
+    router = ScriptedRouter(lambda keys, repair, call: dict.fromkeys(keys, "contradicted"))
+    verifier = Verifier(router, policy=_policy(repair_attempts_per_claim=0))
+    run = verifier.verify_claims(_claims(1), text="alpha beta gamma")
+
+    decision = run.decisions[0]
+    assert run.repairs == 0
+    assert len(router.calls) == 1
+    assert decision.status == "rejected"
+    assert decision.verdict == "contradicted"
+    assert decision.reason == "verifier_contradicted_repair_attempts_exhausted"
+    assert decision.repair_attempted is False
+    assert decision.prompt_version == "verify@v3"
+
+
+def test_repair_bound_not_hit_behaves_as_before_and_second_repair_can_support() -> None:
+    """Bound 3: a first-repair success spends one call; a second may support."""
+
+    def first_repair_supports(keys: list[str], repair: bool, call: int) -> dict[str, str]:
+        return dict.fromkeys(keys, "supported" if repair else "contradicted")
+
+    verifier = Verifier(
+        ScriptedRouter(first_repair_supports), policy=_policy(repair_attempts_per_claim=3)
+    )
+    run = verifier.verify_claims(_claims(1), text="alpha beta gamma")
+    assert run.repairs == 1
+    assert run.decisions[0].status == "supported"
+    assert run.decisions[0].reason == "supported_after_repair"
+
+    def second_repair_supports(keys: list[str], repair: bool, call: int) -> dict[str, str]:
+        # Call 1 is the bundle, call 2 the first (bad) repair, call 3 the second.
+        return dict.fromkeys(keys, "supported" if call >= 3 else "contradicted")
+
+    verifier = Verifier(
+        ScriptedRouter(second_repair_supports), policy=_policy(repair_attempts_per_claim=3)
+    )
+    run = verifier.verify_claims(_claims(1), text="alpha beta gamma")
+    assert run.repairs == 2
+    assert run.decisions[0].status == "supported"
+    assert run.decisions[0].reason == "supported_after_repair"
+    assert run.decisions[0].prompt_version == "verify_repair@v3"
+
+
+def test_repair_verification_record_stamps_repair_prompt_and_policy_version() -> None:
+    claims = RecordingClaims()
+
+    def verdict(keys: list[str], repair: bool, call: int) -> dict[str, str]:
+        return dict.fromkeys(keys, "supported" if repair else "contradicted")
+
+    verifier = Verifier(
+        ScriptedRouter(verdict),
+        claims=claims,
+        policy=_policy(policy_version="v-test", repair_attempts_per_claim=2),
+    )
+    verifier.verify_claims(_claims(1), text="alpha beta gamma")
+
+    assert len(claims.writes) == 1
+    notes = claims.writes[0][1].notes
+    assert notes["prompt_version"] == "verify_repair@v3"
+    assert notes["policy_version"] == "v-test"
+    assert notes["policy"]["repair_attempts_per_claim"] == 2
+    assert notes["repair_attempted"] is True
+
+
+def test_verify_policy_loads_version_and_repair_bound_from_config(registry) -> None:
+    policy = VerifyPolicy.load(registry.models)
+    assert policy is not None
+    assert policy.policy_version == "v1"
+    assert policy.repair_attempts_per_claim == 1
+
+
+def test_verify_policy_load_preserves_a_zero_repair_bound() -> None:
+    from fmd.config.models import BudgetsConfig, ModelsConfig, ProfileConfig
+
+    models = ModelsConfig(
+        providers={},
+        profiles={
+            "verify": ProfileConfig(
+                provider="local", policy_version="v9", repair_attempts_per_claim=0
+            )
+        },
+        budgets=BudgetsConfig(),
+    )
+    policy = VerifyPolicy.load(models)
+    assert policy is not None
+    assert policy.policy_version == "v9"
+    assert policy.repair_attempts_per_claim == 0
+    with pytest.raises(ValueError, match="repair_attempts_per_claim"):
+        VerifyPolicy(repair_attempts_per_claim=-1)
+
+
 class CorrectedRouter:
     """Scripted repair that also returns a corrected quote, recording calls."""
 
@@ -1260,6 +1385,7 @@ def test_verification_persists_only_its_own_columns() -> None:
         assert verification.status == "supported"
         assert verification.verified_by is None  # scripted router has no profile
         assert verification.notes["prompt_version"] == "verify@v3"
+        assert verification.notes["policy_version"] == "v1"
         assert verification.notes["verdict"] == "supported"
 
 
