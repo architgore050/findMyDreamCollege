@@ -24,7 +24,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -188,6 +188,21 @@ class _SourceStream:
         return str(getattr(self.source, "id", ""))
 
 
+@dataclass(frozen=True)
+class _CompletedFetch:
+    """A finished fetch as the worker pool hands it to ordered application.
+
+    ``result.body`` is stripped to ``b""`` whenever the body was put in the
+    snapshot store: the future carries metadata + sha256 only, so a slow
+    head cannot pin one body per queued fetch in memory. Application
+    rehydrates the single body it is applying from ``sha256``.
+    """
+
+    result: FetchResult
+    sha256: str | None = None
+    bytes_len: int = 0
+
+
 @dataclass
 class _Attempt:
     """One claimed frontier row whose fetch runs in the crawl worker pool.
@@ -200,7 +215,7 @@ class _Attempt:
     record: Any
     request: ReplayRequest
     source_id: str
-    future: Future[FetchResult]
+    future: Future[_CompletedFetch]
 
 
 def _hostname(url: str) -> str:
@@ -326,6 +341,7 @@ class Crawler:
         enumeration: EnumerationStore | None = None,
         crawl_concurrency: int | None = None,
         admission_max_queued: int | None = None,
+        submit_window_multiple: int | None = None,
     ) -> None:
         self.frontier = frontier
         self.fetcher = fetcher
@@ -350,6 +366,10 @@ class Crawler:
         # DISTINCT domains only: politeness is per domain, so one fetch per
         # domain is the parallelism that pays.
         self.crawl_concurrency = crawl_concurrency
+        # None ⇒ registry web_politeness.crawl.submit_window_multiple: the
+        # ordered-application buffer holds this many fetches per worker.
+        # Bodies are disk-backed, so the retained cost is metadata only.
+        self.submit_window_multiple = submit_window_multiple
         # Frontier admission bound (registry
         # ``web_politeness.crawl.admission_max_queued``; decision record in
         # config/acquire.yaml). None ⇒ the registry value, resolved per plan.
@@ -1084,9 +1104,12 @@ class Crawler:
         Memory is bounded by the fetch width, not the backlog: the frontier is
         listed one fixed page at a time and every listed row is claimed before
         the next page (the claim is the cursor), the pending buffer never
-        exceeds one page, and the ordered-application buffer holds one fetch
-        result per worker. A drain of tens of thousands of due rows therefore
-        runs in the memory of a drain of a few hundred.
+        exceeds one page, and workers put bodies in the snapshot store so the
+        ordered-application buffer holds metadata + sha256 only - a submit
+        window of ``submit_window_multiple`` fetches per worker (registry),
+        never a body per fetch. A drain of tens of thousands of due rows
+        therefore runs in the memory of a drain of a few hundred, and a
+        dripping head no longer idles the pool behind one width of work.
         """
         # Failed rows are parked with a recheck stamp, not buried: wake the ones
         # whose cooldown elapsed before claiming work this run. The orchestration
@@ -1131,13 +1154,15 @@ class Crawler:
         self._cycle_transport_failures = {}
 
         workers = self._crawl_concurrency()
-        # The ordered-application buffer is ONE fetch per worker: a FetchResult
-        # (with its body) is held until every earlier submission is applied, so
-        # a buffer of 2x the width doubled the retained bodies for no extra
-        # concurrency (drained13af was OOM-killed at a 9.5 GiB peak). Bounding
-        # it by max_in_flight keeps the pool fully fed while the memory a slow
-        # host can pin is one body per worker.
-        backlog = workers
+        # The ordered-application buffer is a multiple of the width: bodies
+        # are disk-backed by workers (store.put), so a retained attempt is
+        # metadata + sha256 (see _CompletedFetch) and a slow head cannot pin
+        # bodies behind it (drained13af was OOM-killed at a 9.5 GiB peak
+        # retaining bodies in this buffer). The multiple is registry data
+        # (web_politeness.crawl.submit_window_multiple, decision record in
+        # config/acquire.yaml); application order is unchanged.
+        submit_multiple = self._submit_window_multiple()
+        backlog = workers * submit_multiple
         # Bounded listing page: the claim is the cursor (claimed rows leave the
         # due set) and busy/excluded domains are filtered in the query, so no
         # rows are buffered just to be skipped, and the whole due backlog is
@@ -1252,7 +1277,7 @@ class Crawler:
                 attempt = attempts.popleft()
                 busy_domains.discard(attempt.record.domain)
                 try:
-                    result = attempt.future.result()
+                    completed = attempt.future.result()
                 except NetworkUnavailable as exc:
                     self._abort_attempt(
                         attempt.record, exc, summary=summary, source_id=attempt.source_id
@@ -1263,7 +1288,11 @@ class Crawler:
                     self._abstain_attempt(attempt.record, exc, summary=summary)
                 else:
                     self._apply(
-                        attempt.record, result, summary=summary, source_id=attempt.source_id
+                        attempt.record,
+                        completed.result,
+                        summary=summary,
+                        source_id=attempt.source_id,
+                        body_sha256=completed.sha256,
                     )
                 processed += 1
                 attempted_by_source[attempt.source_id] = (
@@ -1305,6 +1334,8 @@ class Crawler:
                 "distinct_domains": len(domains_attempted),
                 "peak_submitted": peak_submitted,
                 "peak_running": self._peak_fetches,
+                "submit_window": backlog,
+                "submit_window_multiple": submit_multiple,
             },
         }
         self._record_network_verdict(summary, attempted=processed)
@@ -1329,6 +1360,12 @@ class Crawler:
         if self.crawl_concurrency is not None:
             return max(1, int(self.crawl_concurrency))
         return max(1, int(get_fetch_policy().crawl_max_in_flight))
+
+    def _submit_window_multiple(self) -> int:
+        """Ordered-application buffer width per worker (registry-driven)."""
+        if self.submit_window_multiple is not None:
+            return max(1, int(self.submit_window_multiple))
+        return max(1, int(get_fetch_policy().crawl_submit_window_multiple))
 
     @staticmethod
     def _take_dispatchable(pending: deque[Any], busy: set[str]) -> Any | None:
@@ -1484,14 +1521,27 @@ class Crawler:
         summary.fail("crawl.network", reason, url=record.url, source_id=source_id or None)
 
     def _apply(
-        self, record: Any, result: FetchResult, *, summary: RunSummary, source_id: str
+        self,
+        record: Any,
+        result: FetchResult,
+        *,
+        summary: RunSummary,
+        source_id: str,
+        body_sha256: str | None = None,
     ) -> None:
-        """Apply one fetch outcome to the frontier and the run summary."""
+        """Apply one fetch outcome to the frontier and the run summary.
+
+        ``body_sha256`` is the worker's disk-backed body store key (drain
+        path): the body itself is rehydrated by :meth:`_handle_ok` only
+        when this outcome is applied, one body at a time.
+        """
         if result.not_modified:
             self._handle_not_modified(record, result, summary=summary)
             return
         if result.ok:
-            self._handle_ok(record, result, summary=summary, source_id=source_id)
+            self._handle_ok(
+                record, result, summary=summary, source_id=source_id, body_sha256=body_sha256
+            )
             return
         if result.terminal:
             role = self._role(
@@ -1625,18 +1675,34 @@ class Crawler:
         self._emit_fetch_completed(request, result, (time.monotonic() - started) * 1000.0)
         return result
 
-    def _fetch_probed(self, request: FetchRequest) -> FetchResult:
+    def _diskback(self, result: FetchResult) -> _CompletedFetch:
+        """Put a fetched body in the snapshot store; carry metadata + sha only.
+
+        Runs in the worker thread at fetch completion, so bodies never sit
+        in the ordered-application buffer behind a slow head. A store
+        without ``put`` (offline fakes) or a missing store keeps the body
+        on the result, preserving the previous apply-time behaviour.
+        """
+        body = result.body or b""
+        put = getattr(self.store, "put", None) if self.store is not None else None
+        if not body or put is None:
+            return _CompletedFetch(result=result, sha256=None, bytes_len=len(body))
+        sha256 = put(body)
+        return _CompletedFetch(result=replace(result, body=b""), sha256=sha256, bytes_len=len(body))
+
+    def _fetch_probed(self, request: FetchRequest) -> _CompletedFetch:
         """Fetch one request, recording how many fetches ran at once.
 
         The scheduler submits ahead of the pool (ordered application), so the
         number of claimed rows is not the number actually running; this probe
-        is the measured width the drain summary reports.
+        is the measured width the drain summary reports. The body is
+        disk-backed before the future completes (see :meth:`_diskback`).
         """
         with self._fetch_probe_lock:
             self._running_fetches += 1
             self._peak_fetches = max(self._peak_fetches, self._running_fetches)
         try:
-            return self._call_fetcher(request)
+            return self._diskback(self._call_fetcher(request))
         finally:
             with self._fetch_probe_lock:
                 self._running_fetches -= 1
@@ -1738,10 +1804,21 @@ class Crawler:
         summary.bump("not_modified")
 
     def _handle_ok(
-        self, record: Any, result: FetchResult, *, summary: RunSummary, source_id: str
+        self,
+        record: Any,
+        result: FetchResult,
+        *,
+        summary: RunSummary,
+        source_id: str,
+        body_sha256: str | None = None,
     ) -> None:
         content_type = _header(result, "content-type")
         body = result.body or b""
+        if body_sha256 is not None and not body and self.store is not None:
+            get = getattr(self.store, "get", None)
+            if get is not None:
+                body = get(body_sha256)
+                result = replace(result, body=body)
         mismatch = content_mismatch(record.url, content_type=content_type, body=body)
         if mismatch is not None:
             # A 2xx is not the requested resource: BBAU's "Office Notice ... .pdf"
@@ -1761,7 +1838,9 @@ class Crawler:
             self.frontier.fail(record.url)
             return
         summary.bump("fetched")
-        sha = self.store.put(body)
+        # The worker already put a disk-backed body; only the serial path
+        # (no sha carried) puts here, at apply time as before.
+        sha = body_sha256 or self.store.put(body)
         self._note_page_content(record, sha, summary=summary, source_id=source_id)
         role = self._role(record, content_type=content_type, source_id=source_id, summary=summary)
 

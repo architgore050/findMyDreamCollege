@@ -52,6 +52,9 @@ class MemoryStore:
         self.blobs.setdefault(digest, data)
         return digest
 
+    def get(self, digest: str) -> bytes:
+        return self.blobs[digest]
+
     def path_for(self, digest: str) -> str:
         return f"memory://{digest}"
 
@@ -393,11 +396,12 @@ def test_one_domain_backlog_does_not_grow_the_listing() -> None:
     assert len(spy.calls) <= 2 * pages + 1
 
 
-def test_the_ordered_fetch_buffer_is_bounded_by_the_fetch_width() -> None:
-    """At most one submitted fetch per worker: a slow host cannot pin more.
+def test_the_submit_window_is_a_multiple_of_the_fetch_width() -> None:
+    """Submissions run ahead of ordered application by the registry multiple.
 
-    Results are applied in submission order, so each future's body is held
-    until its turn; the buffer (``peak_submitted``) is what bounds that memory.
+    Bodies are disk-backed, so the retained buffer is metadata only: the
+    window is ``submit_window_multiple * max_in_flight`` (decision record
+    in config/acquire.yaml), recorded in the drain concurrency metadata.
     """
     frontier = make_frontier()
     urls = [f"https://d{index}.ac.in/{index}.txt" for index in range(6)]
@@ -409,8 +413,115 @@ def test_the_ordered_fetch_buffer_is_bounded_by_the_fetch_width() -> None:
 
     concurrency = summary.metadata["drain"]["concurrency"]
     assert concurrency["max_in_flight"] == 3
-    assert concurrency["peak_submitted"] <= 3
+    assert concurrency["submit_window_multiple"] == 4
+    assert concurrency["submit_window"] == 12
+    assert concurrency["peak_submitted"] <= 12
     assert concurrency["peak_running"] <= 3
+    # The multiple is registry data, like the width itself.
+    assert (
+        fetch_policy_from_mapping(
+            {"crawl": {"submit_window_multiple": 3}}
+        ).crawl_submit_window_multiple
+        == 3
+    )
+    assert fetch_policy_from_mapping({}).crawl_submit_window_multiple == 4
+
+
+def test_worker_diskbacks_body_future_carries_no_bytes(tmp_path) -> None:
+    """The completed-fetch payload handed to application holds no body."""
+    frontier = make_frontier()
+    url = "https://alpha.ac.in/big.txt"
+    _enqueue(frontier, [url])
+    store = SnapshotStore(tmp_path / "snapshots")
+    body = b"x" * 4096
+
+    class BigFetcher:
+        def fetch(self, request: FetchRequest) -> FetchResult:
+            return response(request.url, body=body)
+
+    crawler = _crawler(frontier, BigFetcher(), concurrency=1, store=store)
+    completed = crawler._fetch_probed(FetchRequest(url=url))
+
+    assert completed.result.body == b""
+    assert completed.bytes_len == len(body)
+    assert completed.sha256 == hashlib.sha256(body).hexdigest()
+    assert store.get(completed.sha256) == body
+
+
+def test_later_fetches_keep_completing_during_a_head_of_line_drip(tmp_path) -> None:
+    """A blocked head cannot starve the pool: later fetches submit + complete.
+
+    The head fetch blocks on an event; with workers=2 and the default
+    submit multiple (window 8), the second worker churns the queued
+    fetches behind it. Progress lines (emitted at fetch completion) for
+    later URLs must appear while the head is still blocked, and the final
+    applied order must be exactly submission order.
+    """
+    frontier = make_frontier()
+    urls = [f"https://d{index}.ac.in/{index}.txt" for index in range(10)]
+    head = urls[0]
+    _enqueue(frontier, urls)
+    release = threading.Event()
+    head_done = threading.Event()
+
+    class DripHead:
+        def fetch(self, request: FetchRequest) -> FetchResult:
+            if request.url == head:
+                release.wait(timeout=10)
+                head_done.set()
+            time.sleep(0.01)
+            return response(
+                request.url, body=f"body {request.url}", headers={"content-type": "text/plain"}
+            )
+
+    progress: list[str] = []
+    documents = MemoryDocuments()
+    crawler = Crawler(
+        frontier=frontier,
+        fetcher=DripHead(),
+        store=SnapshotStore(tmp_path / "snapshots"),
+        documents=documents,
+        snapshots=MemorySnapshots(MemoryExtractions(), documents),
+        adapter_factory=lambda _source: None,
+        crawl_concurrency=2,
+        progress_sink=progress.append,
+    )
+    summary = _summary()
+    errors: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            crawler.drain(summary=summary)
+        except BaseException as exc:  # pragma: no cover - failure surface
+            errors.append(exc)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 5
+        later_completed = []
+        while time.monotonic() < deadline:
+            later_completed = [
+                line for line in progress if '"fetch_completed"' in line and head not in line
+            ]
+            if len(later_completed) >= 6:
+                break
+            time.sleep(0.02)
+        # The drip is real: at least six later fetches completed (and
+        # emitted completion progress) while the head was still blocked.
+        assert len(later_completed) >= 6
+        assert not head_done.is_set()
+    finally:
+        release.set()
+        thread.join(timeout=10)
+
+    assert errors == []
+    assert not thread.is_alive()
+    assert summary.counts["attempted"] == len(urls)
+    assert summary.counts["fetched"] == len(urls)
+    # Deterministic application: document rows appear in submission order,
+    # exactly as a serial drain would have applied them.
+    assert list(documents.rows) == urls
 
 
 def test_outcome_detail_is_bounded_while_counts_stay_exact(monkeypatch) -> None:

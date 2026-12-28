@@ -555,6 +555,27 @@ web_politeness:
   # The effective width is recorded in the run summary's drain.concurrency.
   crawl:
     max_in_flight: ${FMD_CRAWL_MAX_IN_FLIGHT:-8}
+    # Submit-window multiple for the ordered-application buffer (decision
+    # record for a limit, per the "every limit must earn itself" rule):
+    #   Problem: application is submission-ordered for determinism, and the
+    #     submit window was exactly max_in_flight. One dripping head
+    #     (phase-crawl-1: rgu.ac.in PDFs for 895-1075 s) therefore idled
+    #     ~max_in_flight-1 workers per wave while their completed bodies sat
+    #     retained behind it.
+    #   Constraint that changed: workers now put bodies in the snapshot
+    #     store (store.put) and futures carry only metadata + sha256. A
+    #     retained attempt is a FrontierRecord (~2.2 KiB, see
+    #     CRAWL_PAGE_PER_WORKER) plus headers/request shape - order tens of
+    #     KiB worst case, never the body (which reached 894 MB in corpus).
+    #   Value: 4, i.e. a window of 4 * max_in_flight (32 at the default 8):
+    #     one bounded listing page of metadata (the drain page is
+    #     max(32, workers * 4) rows), so the retained-metadata bound stays
+    #     the page bound the drain already budgets for, while a wave submits
+    #     4x wider before ordered application can starve the pool.
+    #   Cost: at most 4x the metadata of one fetch width sits unapplied;
+    #     bodies are on disk either way, so memory no longer grows with the
+    #     size of the documents behind a slow head.
+    submit_window_multiple: ${FMD_CRAWL_SUBMIT_WINDOW_MULTIPLE:-4}
     # Frontier admission bound (decision record for a limit, per the "every
     # limit must earn itself" rule):
     #   Problem: discovery was unbounded while drain is bounded. drained13ad

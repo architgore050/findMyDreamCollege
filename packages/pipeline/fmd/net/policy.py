@@ -276,6 +276,12 @@ class FetchPolicy:
     #: the effective width is ``min(this, distinct domains due)``; the cap only
     #: bounds worker threads and pooled connections.
     crawl_max_in_flight: int = 8
+    #: Ordered-application submit window as a multiple of
+    #: ``crawl_max_in_flight`` (``web_politeness.crawl.submit_window_multiple``).
+    #: Bodies are disk-backed by workers, so a retained attempt is metadata
+    #: only; submission-order application is unchanged. Decision record in
+    #: config/acquire.yaml.
+    crawl_submit_window_multiple: int = 4
     #: Frontier admission bound (``web_politeness.crawl.admission_max_queued``):
     #: max queued frontier rows discovery may create before neutral/low refs
     #: are deferred in their enumeration cursors (high-priority refs still
@@ -440,6 +446,10 @@ def fetch_policy_from_mapping(value: Any) -> FetchPolicy:
     except (TypeError, ValueError):
         crawl_max_in_flight = 8
     try:
+        crawl_submit_window_multiple = max(1, int(crawl.get("submit_window_multiple", 4)))
+    except (TypeError, ValueError):
+        crawl_submit_window_multiple = 4
+    try:
         admission_max_queued = max(0, int(crawl.get("admission_max_queued", 1000)))
     except (TypeError, ValueError):
         admission_max_queued = 1000
@@ -467,6 +477,7 @@ def fetch_policy_from_mapping(value: Any) -> FetchPolicy:
         revive_max_per_run=revive_max,
         saturation_threshold=min(1.0, max(0.0, saturation)),
         crawl_max_in_flight=crawl_max_in_flight,
+        crawl_submit_window_multiple=crawl_submit_window_multiple,
         admission_max_queued=admission_max_queued,
         outage_threshold=outage_threshold,
         outage_min_hosts=outage_min_hosts,
