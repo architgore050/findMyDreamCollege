@@ -1,10 +1,9 @@
-# Contract — stage 03 `extract` (incl. `plan` sub-step)
+# Contract — stage 03 `extract`
 
 **Status:** contract v1 (proposed; `contract_version` not yet in code/config — §4).
 **Base:** `6979e821154e77931a0be67919e401e78097ae40`. **Chain position:**
-`acquire → extract → gapfill → verify` (`config/pipeline.yaml:303`); `plan` runs before
-acquire in the chain (`plan --retry-abstained 200`, `config/pipeline.yaml:194-202`) and
-again inside extract-time Phase B. `extract` argv: `extract --batched --keep-server`,
+`acquire → extract → gapfill → verify` (`config/pipeline.yaml:303`); `plan` is the
+standalone stage before acquire (see `plan.md`). `extract` argv: `extract --batched --keep-server`,
 `count_key: extracted`, `categories: [gpu, llm]` (`:216-231`).
 
 Recording surfaces: §3 of `crawl.md` (RunSummary counts → summary/`pipeline_runs.counts_json`;
@@ -15,11 +14,8 @@ logs-manager quality-stats + `pipeline_run_quality`).
 | Guarantee | Enforced by |
 |---|---|
 | Plan columns on `documents`: `source_id,extraction_family,entity_id,plan_state,plan_confidence,plan_reason,role` | `0003:27-34`, `0004:27-48` |
-| **Two vocabularies — do not conflate.** Planner literal: `planned\|linked\|needs_review\|abstained\|not_applicable\|defer_for_text`. Persisted DB set: `NULL\|planned\|linked\|needs_review\|abstained\|not_applicable` — `defer_for_text` persists as `planned` + `plan_reason='defer_for_text'`, never linked from URL alone | `fmd/plan/planner.py:63-75,236-249`; `fmd/orchestrate/plan.py:34-37,1059-1066` |
-| `role ∈ inventory\|navigation\|evidence`; only `evidence` extracted (legacy `NULL` counts as evidence); non-evidence → `not_applicable`, never `family_undetected` | `0004:34`; `fmd/plan/roles.py:12-14,45-51,347-349`; `planner.py:389-398` |
+| Plan decisions themselves — two `plan_state` vocabularies, `role` semantics, Phase A/B precedence, `defer_for_text` persistence, T0-only standalone pass, extract-time PlanStage re-resolution (acquisition T0→T1→T2/T2b, gated twice before conversion) — are contracted standalone in `plan.md` §§1–2 and not restated here | `plan.md` |
 | Family vocabulary (7): `placement_report,fee_structure,seat_matrix,accreditation,curriculum,exam_notification,cost_of_living`; `adjudication` is not a family. Planner-extractable ⇔ `family ∧ entity ∧ state='linked'`; SQL queue is wider (below) | `fmd/extract/schemas/__init__.py:28-45`; `planner.py:236-238`; `fmd/db/repositories.py:3430-3475` |
-| Phase A (URL/anchor) / Phase B (text sample: 4000 chars, 8 headings, min_score 0.50, margin 0.10, ≥2 independent signals). Precedence fixed in code: registry-declared > Phase B text > Phase A URL > filename hints; Phase B never downgrades a declared family | `config/plan.yaml:15-64`; `fmd/orchestrate/plan.py:19-22,320-334` |
-| No-text honesty: standalone plan reads T0 only; evidence without text → `awaiting_text` (`planned/defer_for_text`), never terminal-abstained, never linked. Extract-time PlanStage resolves via real acquisition T0→T1→T2/T2b/T3, gated twice (plausible family ∧ resolvable entity) **before** conversion | `fmd/orchestrate/plan.py:526-559,1339-1393` |
 | Post-acquisition admission re-check on acquired text before any model call (human-reviewed bypass): reasons `not_mlt_relevant\|mlt_relevance_ambiguous\|no_mlt_programme` | `fmd/extract/pipeline.py:490-508,721-746`; `fmd/plan/gates.py:375-433,631-713` |
 | Parsed text: canonical text + `document_parses` payload from acquire (§2 of `acquire.md`); T3/OCR-anomaly docs route to human queue with **no claims** | `fmd/extract/pipeline.py:476-488` |
 
@@ -64,7 +60,7 @@ outcome is a silent loss and fails the gate (`config/pipeline.yaml:373-385`).
 | Signal | Check | Exact counters/fields | Recorded in |
 |---|---|---|---|
 | **Accuracy** | Every published claim resolves: span→text→snapshot→URL+fetched_at+sha256; no silent wrong claim | In-run: per-doc `rejections[]/reasons[]`, `outcome_counts{resolved,…}` in `structure_json`. Eval (not run-local): `provenance_coverage{coverage,total,resolved,modelled_excluded,non_numeric_excluded,unresolved[],bbox_coverage,offset_resolvability}`, gate 1.0 (`fmd/eval/metrics.py:795-865`; `eval/run.py:265,314`). Rejection reasons above; verifier split `verified/verification_rejected/unverified` | `structure_json`; quality-stats `rejected_claims{count,by_reason,by_field,records}`, `abstain_flags{count,by_reason,by_field,unflagged}` (`logs_manager.py:458-639`); eval report |
-| **Coverage** | Offered (`queued`) = accounted (`extracted+refused+t3+skipped+reused+deferred+abstained+acquisition_failed`); whole-corpus unplanned visible | Extract counts: `queued,queue_deduplicated,extracted,claims,rejected_claims,superseded,unknown,abstained,abstain_reason:<code>,abstain_unflagged,refused,extract.refused.<reason>,extract.refusal_settled,t3,t3_reason:<anomaly>,skipped,reused,acquisition_failed,parsed,cache_hits,pages_converted,llm_calls,chunked_documents,chunk_windows,chunk_failed_windows,chunk_budget_exhausted,deferred,missing_parse_cache` (`orchestrate/extract.py:315-380,788-983`); corpus: `corpus_unplanned{reason:n},corpus_not_applicable,corpus_parked,corpus_settled` (`:1286-1321`); plan counts §1 (`orchestrate/plan.py:1458-1482,1651-1688`) | summary counts; quality-stats `t3{count,by_reason}`, `unknown{count,source}`; gate `config/pipeline.yaml:373-385` |
+| **Coverage** | Offered (`queued`) = accounted (`extracted+refused+t3+skipped+reused+deferred+abstained+acquisition_failed`); whole-corpus unplanned visible | Extract counts: `queued,queue_deduplicated,extracted,claims,rejected_claims,superseded,unknown,abstained,abstain_reason:<code>,abstain_unflagged,refused,extract.refused.<reason>,extract.refusal_settled,t3,t3_reason:<anomaly>,skipped,reused,acquisition_failed,parsed,cache_hits,pages_converted,llm_calls,chunked_documents,chunk_windows,chunk_failed_windows,chunk_budget_exhausted,deferred,missing_parse_cache` (`orchestrate/extract.py:315-380,788-983`); corpus: `corpus_unplanned{reason:n},corpus_not_applicable,corpus_parked,corpus_settled` (`:1286-1321`); plan counts: `plan.md` §3 | summary counts; quality-stats `t3{count,by_reason}`, `unknown{count,source}`; gate `config/pipeline.yaml:373-385` |
 | **Scalability** | Pages/s, chunk windows, cache reuse; GPU window serialised by pipeline (one consumer) | `pages_converted,chunk_windows,chunk_failed_windows,chunk_budget_exhausted,focused_reextractions,cache_hits`; quality-stats `pages.pages_per_s`, `vram_peak_mib` (LLM phase), `tiers{}`; `metadata.verifier{model,prompt_version,estimated_cost_usd,budget_exhausted,error}` | summary; quality-stats; `events.ndjson` resource samples |
 | **Logging** | Per-doc outcomes + reasons queryable offline; incidents for every negative | per-doc outcome entries (`extracted/refused/t3/…` + `verified*` keys, `extract.py:1053-1078`); `summary.failures[]`; incidents | `raw/` logs, `incidents/*.json`, `logs/quality-stats.json`; `fmd pipeline insights` |
 
