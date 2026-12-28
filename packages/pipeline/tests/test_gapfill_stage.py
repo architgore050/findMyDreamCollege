@@ -143,6 +143,7 @@ def _stage(
     search_endpoint: dict[str, str] | None = None,
     server_phase: Any | None = None,
     request_census: Any | None = None,
+    cooldown_census: Any | None = None,
 ) -> tuple[GapfillStage, FakeRequests, FakeFrontier]:
     requests = requests if requests is not None else FakeRequests()
     frontier = frontier if frontier is not None else FakeFrontier()
@@ -163,6 +164,7 @@ def _stage(
         search_endpoint=search_endpoint,
         server_phase=server_phase,
         request_census=request_census,
+        cooldown_census=cooldown_census,
     )
     return stage, requests, frontier
 
@@ -297,6 +299,55 @@ def test_request_queue_census_is_recorded_in_the_summary(tmp_path) -> None:
 
     payload = json.loads((tmp_path / "gapfill" / "summary.json").read_text())
     assert payload["request_queue"] == {"failed:field_exhausted": 98, "pending": 1}
+
+
+def test_due_cooldown_gap_is_counted_distinctly_and_cumulatively(tmp_path) -> None:
+    """A due requeue shows in the cumulative counts, its outcome, and the census."""
+    due = _gap(field="due_field", cooldown_due=True)
+    normal = _gap(field="normal_field", snapshot_id=99, extraction_id=100)
+    planner = ScriptedPlanner(
+        [
+            AgentDecision(action="stop", reason="first"),
+            AgentDecision(action="stop", reason="second"),
+            AgentDecision(action="stop", reason="third"),
+            AgentDecision(action="stop", reason="fourth"),
+        ]
+    )
+    stage, _, _ = _stage(
+        tmp_path,
+        planner,
+        FakeGapContext([due, normal]),
+        cooldown_census=lambda: {"due": 1, "cooling": 2, "exhausted": 3},
+    )
+
+    summary = stage.run()
+
+    assert summary.cooldown_due_requeued == 1
+    assert summary.gaps_seen == 2
+    assert [item["cooldown_due"] for item in summary.outcomes] == [True, False]
+    payload = json.loads((tmp_path / "gapfill" / "summary.json").read_text())
+    assert payload["counts"]["cooldown_due_requeued"] == 1
+    assert payload["cooldown_queue"] == {"due": 1, "cooling": 2, "exhausted": 3}
+
+    # Cumulative across cycles in one run dir: the second cycle adds again.
+    stage.run()
+    payload = json.loads((tmp_path / "gapfill" / "summary.json").read_text())
+    assert payload["counts"]["cooldown_due_requeued"] == 2
+    assert payload["cycle_counts"][0]["cooldown_due_requeued"] == 1
+    assert payload["cycle_counts"][1]["cooldown_due_requeued"] == 1
+
+
+def test_normal_gap_is_not_a_due_requeue(tmp_path) -> None:
+    gap = _gap()
+    planner = ScriptedPlanner([AgentDecision(action="stop", reason="done")])
+    stage, _, _ = _stage(tmp_path, planner, FakeGapContext([gap]))
+
+    summary = stage.run()
+
+    assert summary.cooldown_due_requeued == 0
+    assert summary.outcomes[0]["cooldown_due"] is False
+    payload = json.loads((tmp_path / "gapfill" / "summary.json").read_text())
+    assert payload["counts"]["cooldown_due_requeued"] == 0
 
 
 def test_empty_search_is_counted_in_the_summary(tmp_path) -> None:

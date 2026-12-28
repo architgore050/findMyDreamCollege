@@ -55,6 +55,10 @@ class Gap:
     window: int | None = None
     char_start: int | None = None
     char_end: int | None = None
+    #: True only when this gap was collected because its planning cooldown
+    #: elapsed (a due cooled pair requeued for one more bounded attempt),
+    #: never for a normal gap. The stage summary counts these distinctly.
+    cooldown_due: bool = False
 
     @property
     def gap_id(self) -> str:
@@ -82,6 +86,7 @@ class Gap:
             "window": self.window,
             "char_start": self.char_start,
             "char_end": self.char_end,
+            "cooldown_due": self.cooldown_due,
         }
 
 

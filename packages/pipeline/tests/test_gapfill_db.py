@@ -650,6 +650,123 @@ def test_no_output_retry_waits_out_its_cooldown_then_settles_terminal(
     assert again.queued_now is False and again.status == "failed"
 
 
+def test_due_cooldown_pair_is_recollected_once_and_counted(pg_database: Any) -> None:
+    """An elapsed cooldown requeues deterministically, once, and census says so.
+
+    After a no-output consume parks the pair, expiry makes it due: collection
+    returns it first, flagged, exactly once. Requeueing it (pending) wins over
+    the still-due cooldown row, so a second collection does not re-plan it;
+    the retry settling at the bound is terminal.
+    """
+    ids = _seed(pg_database)
+    extraction_id = _extraction(pg_database, ids["snapshot"], grade=None)
+    requests = GapfillRequestsRepo(pg_database)
+    cooldowns = GapfillCooldownsRepo(pg_database)
+    base = {
+        "snapshot_id": ids["snapshot"],
+        "extraction_id": extraction_id,
+        "document_id": ids["document"],
+        "entity_id": ids["entity"],
+    }
+    context = DbGapContext(GapfillRepo(pg_database), requests=requests, cooldowns=cooldowns)
+    config = GapfillConfig(version="1", budgets=GapfillBudgets(max_extractions_scanned=5000))
+    pair = (ids["snapshot"], "naac_grade")
+
+    def mine() -> list[Any]:
+        return [gap for gap in context.list_gaps(100, config) if gap.snapshot_id == ids["snapshot"]]
+
+    first = requests.create(_request(**base), max_attempts=2)
+    assert (
+        requests.consume(first.id, extraction_id, produced_value=False, max_attempts=2).status
+        == "consumed"
+    )
+    census_before = cooldowns.census()
+    cooldowns.record_stall(
+        ids["snapshot"],
+        "naac_grade",
+        reason="reextract_no_output",
+        max_attempts=3,
+        backoff_s=3600,
+        max_backoff_s=86400,
+    )
+    # Cooling: excluded, census counts it as cooling, never due.
+    assert [gap.field for gap in mine()] == ["fee"]
+    assert pair not in cooldowns.due_pairs()
+    assert cooldowns.census().get("cooling", 0) == census_before.get("cooling", 0) + 1
+
+    # The backoff elapses: due, collected first and flagged exactly once.
+    with pg_database.connection() as conn:
+        conn.execute(
+            "UPDATE gapfill_gap_cooldowns SET next_retry_at = now() - interval '1 minute' "
+            "WHERE snapshot_id = %s AND field = %s",
+            (ids["snapshot"], "naac_grade"),
+        )
+    assert pair in cooldowns.due_pairs()
+    assert cooldowns.census().get("due", 0) == census_before.get("due", 0) + 1
+    gaps = mine()
+    assert [(gap.field, gap.cooldown_due) for gap in gaps] == [
+        ("naac_grade", True),
+        ("fee", False),
+    ]
+
+    # The requeue lands pending: pending wins over the due row, not recollected.
+    retry = requests.create(_request(**base, gap_id=uuid.uuid4().hex[:16]), max_attempts=2)
+    assert retry.id == first.id and retry.queued_now is True and retry.attempts == 2
+    assert [gap.field for gap in mine()] == ["fee"]
+
+    # The retry settles terminally at the bound: never collected again.
+    settled = requests.consume(retry.id, extraction_id, produced_value=False, max_attempts=2)
+    assert settled.status == "failed" and settled.failure_reason == "field_exhausted"
+    assert [gap.field for gap in mine()] == ["fee"]
+
+
+def test_exhausted_cooldown_is_never_recollected_even_when_due(pg_database: Any) -> None:
+    """Attempts spent is terminal: a passed stamp does not revive the pair."""
+    ids = _seed(pg_database)
+    _extraction(pg_database, ids["snapshot"], grade=None)
+    cooldowns = GapfillCooldownsRepo(pg_database)
+    context = DbGapContext(GapfillRepo(pg_database), cooldowns=cooldowns)
+    config = GapfillConfig(version="1", budgets=GapfillBudgets(max_extractions_scanned=5000))
+    pair = (ids["snapshot"], "naac_grade")
+
+    def fields() -> list[str]:
+        return [
+            gap.field
+            for gap in context.list_gaps(100, config)
+            if gap.snapshot_id == ids["snapshot"]
+        ]
+
+    census_before = cooldowns.census()
+    cooldowns.record_stall(
+        ids["snapshot"],
+        "naac_grade",
+        reason="planner_stalled",
+        max_attempts=2,
+        backoff_s=3600,
+        max_backoff_s=86400,
+    )
+    spent = cooldowns.record_stall(
+        ids["snapshot"],
+        "naac_grade",
+        reason="planner_stalled",
+        max_attempts=2,
+        backoff_s=0,
+        max_backoff_s=86400,
+    )
+    assert spent.attempts == 2 and spent.attempts >= spent.max_attempts
+    with pg_database.connection() as conn:
+        conn.execute(
+            "UPDATE gapfill_gap_cooldowns SET next_retry_at = now() - interval '1 minute' "
+            "WHERE snapshot_id = %s AND field = %s",
+            (ids["snapshot"], "naac_grade"),
+        )
+    # Due stamp, spent bound: excluded everywhere, census says exhausted.
+    assert pair not in cooldowns.due_pairs()
+    assert pair in cooldowns.cooled_pairs()
+    assert cooldowns.census().get("exhausted", 0) == census_before.get("exhausted", 0) + 1
+    assert fields() == ["fee"]
+
+
 def test_consume_with_a_value_stays_consumed(pg_database: Any) -> None:
     """A produced value is not a failure, even at the attempt bound."""
     ids = _seed(pg_database)

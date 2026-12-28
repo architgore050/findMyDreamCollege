@@ -5913,6 +5913,44 @@ class GapfillCooldownsRepo:
             ).fetchall()
         return {(int(row["snapshot_id"]), str(row["field"])) for row in rows}
 
+    def due_pairs(self) -> set[tuple[int, str]]:
+        """Cooled pairs collectable now: backoff elapsed, attempts unspent.
+
+        The exact complement of :meth:`cooled_pairs`: a due pair is requeued
+        by gap collection deterministically (first, flagged) instead of only
+        when a later run happens to re-plan it, and an exhausted pair
+        (``attempts >= max_attempts``) is never due whatever its stamp says.
+        """
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT snapshot_id, field FROM gapfill_gap_cooldowns
+                WHERE next_retry_at <= now() AND attempts < max_attempts
+                """
+            ).fetchall()
+        return {(int(row["snapshot_id"]), str(row["field"])) for row in rows}
+
+    def census(self) -> dict[str, int]:
+        """Cooldown rows by state, as short codes: ``due``/``cooling``/``exhausted``.
+
+        ``due`` is collectable now, ``cooling`` is still backing off below the
+        bound, and ``exhausted`` is terminally parked. Recorded in the gap-fill
+        summary so a due requeue is visible without querying Postgres.
+        """
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT CASE WHEN attempts >= max_attempts THEN 'exhausted'
+                            WHEN next_retry_at <= now() THEN 'due'
+                            ELSE 'cooling' END AS state,
+                       count(*) AS count
+                FROM gapfill_gap_cooldowns
+                GROUP BY 1
+                ORDER BY 1
+                """
+            ).fetchall()
+        return {str(row["state"]): int(row["count"]) for row in rows}
+
     def get(self, snapshot_id: int, field: str) -> GapfillCooldownRecord | None:
         with self.db.connection() as conn:
             row = conn.execute(
