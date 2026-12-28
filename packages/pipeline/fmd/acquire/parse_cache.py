@@ -27,16 +27,20 @@ Cache key = sha256 over a canonical JSON of
   ``config/acquire.yaml`` — a policy or schema change invalidates. The digest
   is tier-scoped: T0 projects the pdftext backend, T1 projects the Docling
   block, T2 projects the T2 engine block (engine selection,
-  raster/budget/confidence knobs, model ids);
+  raster/budget/confidence knobs, model ids). For T0 and T1 the projection
+  also covers the configured tool's installed distribution version
+  (:func:`tier_tool_version` — the same ``importlib.metadata`` version the
+  tier stamps on every parse as ``tool_version``), so a converter upgrade
+  invalidates exactly that tier's entries. Rows written under the pre-version
+  digest simply miss (their key no longer resolves) and reconvert;
 * **the device is deliberately not part of the key**: a CUDA parse is
   reusable by a CPU run and vice versa, for every tier;
 * for cached tiers with a locally derivable engine identity (T2/RapidOCR) the
   key additionally covers an ``engine_fingerprint`` —
   ``{engine, engine_version, model_ids, model_source, model_sha256}`` — so an
-  engine-version bump or a model-id change invalidates. T1 passes no
-  fingerprint: its key layout is unchanged by this wave (the Docling library
-  version is recorded in the payload for provenance but does not invalidate —
-  known, documented gap).
+  engine-version bump or a model-id change invalidates. T2 already pins its
+  engine version this way, so no digest change is needed there; T1 passes no
+  fingerprint because its tool version is already in the policy digest.
 
 Guarantees:
 
@@ -108,17 +112,45 @@ _T1_PARSE_FIELDS = ("tool", "model", "granularity")
 _T2_PARSE_FIELDS = ("backend", "tool", "model", "granularity")
 
 
+def tier_tool_version(acquire: Any, tier: str) -> str | None:
+    """Installed version of ``tier``'s configured tool distribution, or ``None``.
+
+    The tool name comes from ``backends.<tier>.tool`` in the registry and the
+    version from ``importlib.metadata`` — the exact value the tier stamps on
+    every parse it produces (``tiers._version(tool)``: pdftext for T0, docling
+    for T1). Reading it here, before any conversion, is what lets a lookup
+    pin the version that *will* produce the parse. ``None`` (distribution not
+    installed) is itself a stable digest input: absent→present and any
+    version change invalidate, while absence stays consistent within an
+    environment. No model load, no import of the converter.
+    """
+    backends = getattr(_acquire_of(acquire), "backends", None) or {}
+    spec = backends.get(tier) if isinstance(backends, dict) else None
+    if spec is None:
+        return None
+    tool = getattr(spec, "tool", None)
+    if isinstance(spec, dict):
+        tool = spec.get("tool", tool)
+    distribution = str(tool or "").strip().lower()
+    if not distribution:
+        return None
+    return _distribution_version(distribution)
+
+
 def parse_policy_digest(acquire: Any, tier: str = "T1") -> str:
     """Device-independent digest of the acquire registry's parse-shaping keys.
 
     ``acquire`` is the validated ``AcquireConfig``. Extra keys allowed by the
     model (``extra="allow"``) are included only when they are one of the named
     parse-shaping blocks, so adding an unrelated knob to the registry never
-    invalidates the cache wholesale. The digest is **tier-scoped**: the T1
-    projection is byte-identical to the pre-T2 layout (existing T1 keys and
-    rows stay valid), T2 additionally covers the T2 engine block and the
-    RapidOCR settings that shape OCR output, and T0 covers the pdftext backend
-    identity. Device settings are excluded from every projection.
+    invalidates the cache wholesale. The digest is **tier-scoped**: T0
+    covers the pdftext backend identity plus its installed tool version, T1
+    covers the Docling block plus its installed tool version, and T2 covers
+    the T2 engine block and the RapidOCR settings that shape OCR output (its
+    engine version is pinned in the key via ``engine_fingerprint`` — see
+    :func:`parse_key`). Device settings are excluded from every projection.
+    Including the T0/T1 tool versions changes those digests once: entries
+    cached under the pre-version digest miss cleanly and reconvert.
     """
     projection: dict[str, Any] = {}
     for name in _PARSE_POLICY_FIELDS:
@@ -133,12 +165,14 @@ def parse_policy_digest(acquire: Any, tier: str = "T1") -> str:
             projection["backends.T0"] = {
                 key: _plain(getattr(t0, key, None)) for key in _T1_PARSE_FIELDS
             }
+            projection["backends.T0"]["tool_version"] = tier_tool_version(acquire, "T0")
     elif tier == "T1":
         t1 = backends.get("T1")
         if t1 is not None:
             projection["backends.T1"] = {
                 key: _plain(getattr(t1, key, None)) for key in _T1_PARSE_FIELDS
             }
+            projection["backends.T1"]["tool_version"] = tier_tool_version(acquire, "T1")
     elif tier == "T2":
         t2 = backends.get("T2")
         if t2 is not None:
@@ -264,10 +298,11 @@ def parse_key(
 ) -> str:
     """The cache key: sha256 over the canonical component tuple.
 
-    ``engine_fingerprint`` is ``None`` for T1 (layout unchanged by the T2
-    wave) and the locally derived engine identity for T2 — an engine-version
-    bump or a model-id change produces a different key, i.e. a miss and a
-    reconvert, never a stale reuse.
+    ``engine_fingerprint`` is ``None`` for T0/T1 (their tool versions are
+    already inside ``policy_digest`` — see :func:`parse_policy_digest`) and
+    the locally derived engine identity for T2 — an engine-version bump or a
+    model-id change produces a different key, i.e. a miss and a reconvert,
+    never a stale reuse.
     """
     canonical: dict[str, Any] = {
         "snapshot_sha256": str(snapshot_sha256).lower(),
@@ -929,4 +964,5 @@ __all__ = [
     "reconstruct_parse",
     "serialize_parse",
     "t2_engine_fingerprint",
+    "tier_tool_version",
 ]
