@@ -169,6 +169,52 @@ def test_crawl_phase1_insights_are_stored():
     assert frontier["done"] == 400 and frontier["failed"] == 5
 
 
+def _fetch_progress_event(
+    run_id: str,
+    seq: int,
+    *,
+    url: str,
+    status: int,
+    kind: str,
+    nbytes: int,
+    elapsed_ms: float,
+    elapsed_s: float,
+) -> dict[str, Any]:
+    """One REAL ``stage.progress`` record carrying a fetch completion.
+
+    Mirrors production exactly: the crawler emits a ``fetch_completed``
+    JSON line, the pipeline progress parser folds it into counts and keeps
+    ``raw`` truncated to 240 chars, and the runner wraps it all in a
+    ``stage.progress`` event. There is no top-level ``fetch_completed``
+    event in a real ``events.ndjson``.
+    """
+    payload = {
+        "counts": {"fetch_completed": seq},
+        "event": "fetch_completed",
+        "source": "crawl_ref",
+        "stage": "crawl",
+        "url": url,
+        "status": status,
+        "kind": kind,
+        "bytes": nbytes,
+        "elapsed_ms": elapsed_ms,
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"))[:240]
+    return {
+        "ts": "2026-12-29T10:00:00+00:00",
+        "seq": seq,
+        "run_id": run_id,
+        "event": "stage.progress",
+        "stage": "crawl",
+        "source": "crawl_ref",
+        "counts": payload["counts"],
+        "items_done": seq,
+        "rate_per_s": 0.01,
+        "elapsed_s": elapsed_s,
+        "raw": raw,
+    }
+
+
 def test_transfer_timeout_parks_surface_in_quality_stats(tmp_path: Path):
     # A transfer-timeout park is a retryable outcome, never a stage failure:
     # before this surface it left incidents=[] and failures.count=0 despite
@@ -227,36 +273,36 @@ def test_transfer_timeout_parks_surface_in_quality_stats(tmp_path: Path):
             "chain": ["crawl"],
             "ts": "2026-12-29T10:00:00+00:00",
         },
-        {
-            "event": "fetch_completed",
-            "run_id": run_id,
-            "stage": "crawl",
-            "url": "https://college.ac.in/a.txt",
-            "status": 200,
-            "kind": "ok",
-            "bytes": 100,
-            "elapsed_ms": 10.0,
-        },
-        {
-            "event": "fetch_completed",
-            "run_id": run_id,
-            "stage": "crawl",
-            "url": "https://college.ac.in/b.txt",
-            "status": 200,
-            "kind": "ok",
-            "bytes": 200,
-            "elapsed_ms": 20.0,
-        },
-        {
-            "event": "fetch_completed",
-            "run_id": run_id,
-            "stage": "crawl",
-            "url": "https://rgu.ac.in/cells/Annual-Report.pdf",
-            "status": 0,
-            "kind": "transfer_timeout",
-            "bytes": 0,
-            "elapsed_ms": 112000.0,
-        },
+        _fetch_progress_event(
+            run_id,
+            2,
+            url="https://college.ac.in/a.txt",
+            status=200,
+            kind="ok",
+            nbytes=100,
+            elapsed_ms=10.0,
+            elapsed_s=10.0,
+        ),
+        _fetch_progress_event(
+            run_id,
+            3,
+            url="https://college.ac.in/b.txt",
+            status=200,
+            kind="ok",
+            nbytes=200,
+            elapsed_ms=20.0,
+            elapsed_s=20.0,
+        ),
+        _fetch_progress_event(
+            run_id,
+            4,
+            url="https://rgu.ac.in/cells/Annual-Report.pdf",
+            status=0,
+            kind="transfer_timeout",
+            nbytes=0,
+            elapsed_ms=112000.0,
+            elapsed_s=112.0,
+        ),
         {
             "event": "run.end",
             "run_id": run_id,
@@ -296,6 +342,93 @@ def test_transfer_timeout_parks_surface_in_quality_stats(tmp_path: Path):
     assert len(incidents) == 2
     assert incidents[0]["url"] == "https://rgu.ac.in/cells/Annual-Report.pdf"
     assert incidents[0]["projected_s"] == 2312.5
+
+
+def test_fetch_completions_mb_per_s_and_mean_elapsed_from_real_events(tmp_path: Path):
+    # Corrected-bar reporting (iii): fetched MB/s over the drain window and
+    # E[T] (mean elapsed of ok fetches) with the attempts count, computed
+    # from REAL stage.progress envelopes -- including one whose raw line is
+    # truncated mid-URL by the 240-char progress cap.
+    run_id = "crawl-throughput-run"
+    run_dir = tmp_path / "run"
+    raw = run_dir / "raw" / run_id
+    raw.mkdir(parents=True)
+    summary = {
+        "run_id": run_id,
+        "stage": "crawl",
+        "started_at": "2026-12-29T10:00:00+00:00",
+        "finished_at": "2026-12-29T10:00:10+00:00",
+        "duration_ms": 10_000,
+        "ok": True,
+        "counts": {"attempted": 3, "fetched": 2},
+        "failures": [],
+    }
+    (raw / "01-crawl.stdout.log").write_text(json.dumps(summary) + "\n", encoding="utf-8")
+    long_url = "https://college.ac.in/" + "deep/" * 40 + "annual-report.pdf"
+    events = [
+        {
+            "event": "run.start",
+            "run_id": run_id,
+            "chain": ["crawl"],
+            "ts": "2026-12-29T10:00:00+00:00",
+        },
+        _fetch_progress_event(
+            run_id,
+            2,
+            url=long_url,
+            status=200,
+            kind="ok",
+            nbytes=1_500_000,
+            elapsed_ms=2000.0,
+            elapsed_s=2.0,
+        ),
+        _fetch_progress_event(
+            run_id,
+            3,
+            url="https://college.ac.in/b.txt",
+            status=200,
+            kind="ok",
+            nbytes=500_000,
+            elapsed_ms=4000.0,
+            elapsed_s=6.0,
+        ),
+        _fetch_progress_event(
+            run_id,
+            4,
+            url="https://slow.ac.in/report.pdf",
+            status=0,
+            kind="transfer_timeout",
+            nbytes=0,
+            elapsed_ms=9000.0,
+            elapsed_s=9.0,
+        ),
+        {
+            "event": "run.end",
+            "run_id": run_id,
+            "status": "ok",
+            "exit_code": 0,
+            "duration_s": 10.0,
+        },
+    ]
+    (run_dir / "events.ndjson").write_text(
+        "".join(json.dumps(event) + "\n" for event in events), encoding="utf-8"
+    )
+
+    stats = compute_run_stats(run_dir, run_id=run_id)
+
+    completions = next(i for i in stats["crawl_insights"] if i["kind"] == "fetch_completions")
+    assert completions["total"] == 3
+    assert completions["attempts"] == 3
+    assert completions["by_status"] == {"0": 1, "200": 2}
+    assert completions["by_kind"] == {"ok": 2, "transfer_timeout": 1}
+    assert completions["bytes"] == 2_000_000
+    assert completions["fetched_ok_bytes"] == 2_000_000
+    assert completions["ok_attempts"] == 2
+    assert completions["drain_window_s"] == 10.0
+    # 2 MB of ok fetches over the 10 s drain window.
+    assert completions["mb_per_s"] == 0.2
+    # E[T] = mean(2 s, 4 s) over the ok fetches.
+    assert completions["mean_ok_elapsed_s"] == 3.0
 
 
 def test_incidents_cover_every_negative_event():

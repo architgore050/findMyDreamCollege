@@ -1357,32 +1357,121 @@ def _transfer_timeout_records(crawl: Mapping[str, Any] | None) -> list[dict[str,
     return records
 
 
-def _crawl_fetch_completion_insight(events: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """Fetch-completion counts by status/kind from ``fetch_completed`` events."""
+#: Field probes for a ``fetch_completed`` payload carried in a truncated
+#: ``stage.progress`` raw line (the progress parser keeps ``raw[:240]``; the
+#: sorted-key payload puts bytes/elapsed/kind/status before the URL, so the
+#: measurements survive truncation even when the JSON does not).
+_FETCH_RAW_RES = {
+    "bytes": re.compile(r'"bytes":\s*(\d+)'),
+    "elapsed_ms": re.compile(r'"elapsed_ms":\s*([0-9]+(?:\.[0-9]+)?)'),
+    "kind": re.compile(r'"kind":\s*"([^"]*)"'),
+    "status": re.compile(r'"status":\s*(\d+)'),
+}
+
+
+def _fetch_completed_payload(event: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The ``fetch_completed`` payload inside one recorded event, if any.
+
+    Real runs never carry a top-level ``fetch_completed`` event: the
+    pipeline runner wraps every child progress line in ``stage.progress``
+    with the child's JSON (truncated) in ``raw``. A top-level payload is
+    still accepted (direct capture), but the wrapped shape is the one
+    production produces.
+    """
+    if event.get("event") == "fetch_completed":
+        return dict(event)
+    if event.get("event") != "stage.progress":
+        return None
+    raw = event.get("raw")
+    if not isinstance(raw, str) or "fetch_completed" not in raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        parsed = None
+    if isinstance(parsed, dict) and parsed.get("event") == "fetch_completed":
+        return parsed
+    payload: dict[str, Any] = {}
+    for name, pattern in _FETCH_RAW_RES.items():
+        match = pattern.search(raw)
+        if match is not None:
+            payload[name] = match.group(1)
+    return payload or None
+
+
+def _number(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value)
+        except ValueError:
+            return None
+    return None
+
+
+def _crawl_fetch_completion_insight(
+    events: list[dict[str, Any]], crawl: Mapping[str, Any] | None = None
+) -> dict[str, Any] | None:
+    """Fetch-completion counts plus ok-bytes throughput and E[T].
+
+    ``mb_per_s`` is fetched ok bytes over the drain window (the crawl
+    summary duration, else the last completion's stage elapsed);
+    ``mean_ok_elapsed_s`` is E[T], the mean fetch elapsed of ok fetches.
+    A measurement no event recorded stays ``None`` (UNKNOWN), never 0.
+    """
     by_status: dict[str, int] = {}
     by_kind: dict[str, int] = {}
     total_bytes = 0
+    fetched_ok_bytes = 0
     total = 0
+    ok_attempts = 0
+    ok_elapsed_s: list[float] = []
+    max_stage_elapsed_s: float | None = None
     for event in events:
-        if event.get("event") != "fetch_completed":
+        payload = _fetch_completed_payload(event)
+        if payload is None:
             continue
         total += 1
-        status = str(event.get("status"))
-        by_status[status] = by_status.get(status, 0) + 1
-        kind = str(event.get("kind") or "unknown")
+        elapsed_s = _number(event.get("elapsed_s"))
+        if elapsed_s is not None:
+            max_stage_elapsed_s = (
+                elapsed_s if max_stage_elapsed_s is None else max(max_stage_elapsed_s, elapsed_s)
+            )
+        status = _number(payload.get("status"))
+        status_key = str(int(status)) if status is not None else str(payload.get("status"))
+        by_status[status_key] = by_status.get(status_key, 0) + 1
+        kind = str(payload.get("kind") or "unknown")
         by_kind[kind] = by_kind.get(kind, 0) + 1
-        nbytes = event.get("bytes")
-        if isinstance(nbytes, (int, float)) and not isinstance(nbytes, bool):
+        nbytes = _number(payload.get("bytes"))
+        if nbytes is not None:
             total_bytes += int(nbytes)
+            if kind == "ok":
+                fetched_ok_bytes += int(nbytes)
+        if kind == "ok":
+            ok_attempts += 1
+            elapsed_ms = _number(payload.get("elapsed_ms"))
+            if elapsed_ms is not None:
+                ok_elapsed_s.append(elapsed_ms / 1000.0)
     if not total:
         return None
+    window_s = _number((crawl or {}).get("duration_ms"))
+    window_s = window_s / 1000.0 if window_s else max_stage_elapsed_s
     return {
         "phase": "crawl",
         "kind": "fetch_completions",
         "total": total,
+        "attempts": total,
         "by_status": dict(sorted(by_status.items())),
         "by_kind": dict(sorted(by_kind.items())),
         "bytes": total_bytes,
+        "fetched_ok_bytes": fetched_ok_bytes,
+        "ok_attempts": ok_attempts,
+        "mean_ok_elapsed_s": (
+            round(sum(ok_elapsed_s) / len(ok_elapsed_s), 6) if ok_elapsed_s else None
+        ),
+        "drain_window_s": round(window_s, 6) if window_s else None,
+        "mb_per_s": (round(fetched_ok_bytes / 1_000_000 / window_s, 6) if window_s else None),
     }
 
 
@@ -1396,7 +1485,7 @@ def _crawl_insights(
     insights: list[dict[str, Any]] = []
     metadata = crawl.get("metadata") or {}
     counts = crawl.get("counts") or {}
-    completions = _crawl_fetch_completion_insight(events or [])
+    completions = _crawl_fetch_completion_insight(events or [], crawl=crawl)
     if completions is not None:
         insights.append(completions)
     parks = _transfer_timeout_records(crawl)
