@@ -10,7 +10,13 @@ from typing import Any
 import pytest
 from test_orchestrate_support import MemoryDocuments, MemoryEntities, MemorySnapshots
 
-from fmd.db.repositories import DocumentUpsert, EntityCreate, SnapshotCreate
+from fmd.db.repositories import (
+    AliasCreate,
+    DocumentUpsert,
+    EntityCreate,
+    EntityRecord,
+    SnapshotCreate,
+)
 from fmd.ingest import (
     InventoryFieldMap,
     TargetWeights,
@@ -277,6 +283,104 @@ def test_entity_kind_comes_from_the_source_declaration(registry) -> None:
     assert entity_kind_for_source(registry.sources.by_id("institution_sites")) == "institution"
     # No source (a bare parsing test) is the institution default, never a guess.
     assert entity_kind_for_source(None) == "institution"
+
+
+class _KindSource:
+    """Registry-shaped source stub carrying the declared ``kind``."""
+
+    def __init__(self, source_id: str, kind: str) -> None:
+        self.id = source_id
+        self.kind = kind
+        self.adapter = "fixture"
+        self.enabled = True
+        self.params: dict[str, Any] = {}
+
+
+def test_kind_backfill_reclassifies_only_provenance_bound_entities() -> None:
+    """Pre-fix clinical rows become hospitals; name look-alikes stay untouched.
+
+    Provenance is the recorded source binding (here the alias rows' source_id),
+    never the name: a hospital-sounding institution with no clinical binding
+    and an entity bound to both a clinical and an institution inventory both
+    stay ``institution``.
+    """
+    hospital = EntityRecord(
+        id=1,
+        kind="institution",
+        canonical_name="SGK Hospital & Research Centre",
+        normalised_name="sgk hospital research centre",
+    )
+    lookalike = EntityRecord(
+        id=2,
+        kind="institution",
+        canonical_name="Virat Hospitals",
+        normalised_name="virat hospitals",
+    )
+    both_bound = EntityRecord(
+        id=3,
+        kind="institution",
+        canonical_name="Kare Partners Heart Center",
+        normalised_name="kare partners heart center",
+    )
+    institution_only = EntityRecord(
+        id=4,
+        kind="institution",
+        canonical_name="Alpha Institute of Medical Sciences",
+        normalised_name="alpha institute of medical sciences",
+    )
+    entities = MemoryEntities(rows=[hospital, lookalike, both_bound, institution_only])
+    entities.provenance = {
+        hospital.id: {"nabh_hospitals"},
+        both_bound.id: {"nabh_hospitals", "ugc_university_list"},
+        institution_only.id: {"ugc_university_list"},
+    }
+    aliases = MemoryAliases()
+    aliases.create_if_missing(
+        AliasCreate(
+            entity_id=hospital.id,
+            alias="shrc",
+            alias_type="acronym",
+            source_id="nabh_hospitals",
+            confidence=0.8,
+        )
+    )
+    sources = [
+        _KindSource("nabh_hospitals", "clinical"),
+        _KindSource("ugc_university_list", "inventory"),
+    ]
+    stage = InventoryStage(
+        documents=MemoryDocuments(),
+        snapshots=MemorySnapshots(),
+        store=FakeStore({}),
+        entities=entities,
+        aliases=aliases,
+        domains=MemoryDomains(),
+        sources=sources,
+        registry=FakeRegistry(sources),
+    )
+
+    first = RunSummary(run_id="kind-1", stage="ingest", started_at=utcnow())
+    stage.run(summary=first)
+
+    assert first.counts["entities_reclassified_hospital"] == 1
+    assert first.counts["entities_kind_skipped_conflicted"] == 1
+    assert first.counts["entities_kind_skipped_duplicate"] == 0
+    # The provenance-bound row leaves the institution namespace entirely: the
+    # kind-scoped finders (and with them alias/ER resolution) no longer see it
+    # as an institution, and its alias row is left in place, not deleted.
+    assert entities.find_normalised("institution", "sgk hospital research centre") is None
+    reclassified = entities.find_normalised("hospital", "sgk hospital research centre")
+    assert reclassified is not None and reclassified.id == hospital.id
+    assert [row.alias for row in aliases.rows] == ["shrc"]
+    # No clinical provenance (look-alike) and institution-only provenance: untouched.
+    assert entities.get(lookalike.id).kind == "institution"
+    assert entities.get(both_bound.id).kind == "institution"
+    assert entities.get(institution_only.id).kind == "institution"
+
+    second = RunSummary(run_id="kind-2", stage="ingest", started_at=utcnow())
+    stage.run(summary=second)
+    assert second.counts["entities_reclassified_hospital"] == 0
+    assert entities.find_normalised("hospital", "sgk hospital research centre") is not None
 
 
 def test_status_span_survives_escapes_and_collapsed_names() -> None:

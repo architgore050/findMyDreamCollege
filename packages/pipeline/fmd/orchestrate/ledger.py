@@ -108,7 +108,7 @@ EFFECTIVE_COUNT_KEYS_BY_STAGE: dict[str, tuple[str, ...]] = {
     "verify": ("verified",),
     "programmes": ("programmes",),
     "score": ("programmes",),
-    "ingest": ("records",),
+    "ingest": ("records", "entities_reclassified_hospital"),
 }
 
 #: The planning pass records under ``stage='crawl'`` (``pipeline_runs.stage`` is

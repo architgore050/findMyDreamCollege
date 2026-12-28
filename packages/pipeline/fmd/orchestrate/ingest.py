@@ -42,6 +42,8 @@ from fmd.ingest.colleges import (
     per_domain_state,
 )
 from fmd.ingest.inventory import (
+    DEFAULT_ENTITY_KIND,
+    ENTITY_KIND_BY_SOURCE_KIND,
     InventoryFieldMap,
     InventoryPayloadError,
     JsonRowIndex,
@@ -310,6 +312,8 @@ class InventoryStage:
             summary.metadata["ingest"] = {"reason": "no_inventory_repository"}
             return []
 
+        self._backfill_entity_kinds(summary=summary)
+
         budget = int(limit or DEFAULT_INVENTORY_LIMIT)
         documents = self._inventory_documents(INVENTORY_SCAN_LIMIT)
         summary.bump("inventory_documents_scanned", len(documents))
@@ -339,6 +343,55 @@ class InventoryStage:
         summary.metadata["institution_domains"] = _safe_counts(self.domains)
         summary.metadata["ingest"] = {"sources": _source_metrics(summary.outcomes)}
         return [target.seed_url for target in selected]
+
+    def _backfill_entity_kinds(self, *, summary: RunSummary) -> None:
+        """Repair the kind of pre-fix clinical entities from recorded provenance.
+
+        New ingests have been kind-scoped since the source-kind mapping landed
+        (``entity_kind_for_source``), but rows created before it -- thousands of
+        hospitals persisted as ``kind='institution'`` -- stayed in the
+        institution namespace, polluting alias/ER resolution. Their kind is
+        re-derived here, at the top of every normal ingest pass and before any
+        document is read, from the provenance rows ingest recorded when each
+        entity was created (alias/domain/claim source bindings; see
+        ``EntitiesRepo.reclassify_kind_from_provenance``). A row bound only to a
+        clinical source becomes ``hospital``; a row also bound to an
+        institution-inventory source, or to no source at all, is left untouched
+        and counted -- never guessed from its name. Reclassified rows are
+        ``hospital`` kind, so the kind-scoped planner/ER universes exclude them
+        and their aliases from institution resolution with no alias row deleted
+        or relabelled. Idempotent: a second pass finds no candidates and records
+        a measured zero. The payloads are deliberately not re-read for this, so
+        no extractor-version bump is involved.
+        """
+        method = getattr(self.entities, "reclassify_kind_from_provenance", None)
+        if method is None:
+            return
+        sources = self._all_sources()
+        institution_ids = [
+            str(getattr(source, "id", ""))
+            for source in sources
+            if getattr(source, "kind", None) == "inventory" and getattr(source, "id", None)
+        ]
+        for source_kind, to_kind in ENTITY_KIND_BY_SOURCE_KIND.items():
+            clinical_ids = [
+                str(getattr(source, "id", ""))
+                for source in sources
+                if getattr(source, "kind", None) == source_kind and getattr(source, "id", None)
+            ]
+            if not clinical_ids:
+                continue
+            result = method(
+                clinical_source_ids=clinical_ids,
+                institution_source_ids=institution_ids,
+                from_kind=DEFAULT_ENTITY_KIND,
+                to_kind=to_kind,
+            )
+            summary.bump(f"entities_reclassified_{to_kind}", int(result.get("reclassified", 0)))
+            summary.bump(
+                "entities_kind_skipped_conflicted", int(result.get("skipped_conflicted", 0))
+            )
+            summary.bump("entities_kind_skipped_duplicate", int(result.get("skipped_duplicate", 0)))
 
     def _ingest_document(self, document: Any, *, summary: RunSummary) -> str:
         """Ingest one inventory document; return ``ingested``/``already_ingested``/``skipped``.
