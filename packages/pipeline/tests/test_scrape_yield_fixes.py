@@ -223,6 +223,68 @@ def test_robots_origin_is_canonical_https() -> None:
     assert _robots_url("https://college.ac.in:8443/a") == "https://college.ac.in:8443/robots.txt"
 
 
+def test_canonical_url_folds_backslash_paths_for_special_schemes() -> None:
+    # Site-published backslash hrefs soft-404 at HTTP 200; WHATWG treats \\
+    # as a path separator for special schemes, so the fold happens here.
+    assert (
+        canonical_url(r"https://college.ac.in/assets\IQAC\AQAR-2016-17.pdf")
+        == "https://college.ac.in/assets/IQAC/AQAR-2016-17.pdf"
+    )
+    # Authority terminator and scheme separator fold too.
+    assert (
+        canonical_url(r"https://college.ac.in\assets\x.pdf") == "https://college.ac.in/assets/x.pdf"
+    )
+    assert canonical_url(r"https:\college.ac.in\assets") == "https://college.ac.in/assets"
+    # Query and fragment backslashes are DATA (WHATWG): preserved verbatim.
+    assert (
+        canonical_url(r"https://college.ac.in/a\b?x=1\2#frag\z")
+        == r"https://college.ac.in/a/b?x=1\2#frag\z"
+    )
+    # Non-special schemes keep their backslashes (path separator rule is
+    # special-schemes only).
+    assert canonical_url(r"custom://host.ac.in/a\b") == r"custom://host.ac.in/a\b"
+    # Normal URLs are unchanged (scheme preserved at enqueue's preference).
+    normal = "https://college.ac.in/assets/IQAC/AQAR-2016-17.pdf"
+    assert canonical_url(normal, prefer_https=False) == normal
+    assert (
+        canonical_url("http://college.ac.in/a/b.pdf?x=1", prefer_https=False)
+        == "http://college.ac.in/a/b.pdf?x=1"
+    )
+
+
+def test_frontier_enqueue_stores_backslash_url_in_slash_form() -> None:
+    frontier = make_frontier()
+    backslash_url = r"https://college.ac.in/assets\IQAC\AQAR-2016-17.pdf"
+    slash_url = "https://college.ac.in/assets/IQAC/AQAR-2016-17.pdf"
+
+    frontier.enqueue(backslash_url)
+    assert frontier.repo.get(backslash_url) is None
+    assert frontier.repo.get(slash_url) is not None
+
+    frontier.enqueue_ref(_ref(r"https://college.ac.in\naac\ssr.pdf"))
+    assert frontier.repo.get("https://college.ac.in/naac/ssr.pdf") is not None
+
+    # A normal URL round-trips unchanged.
+    frontier.enqueue(slash_url)
+    assert frontier.repo.get(slash_url) is not None
+
+
+def test_crawler_plan_canonicalizes_backslash_ref_and_records_it() -> None:
+    frontier = make_frontier()
+    backslash_url = r"https://college.ac.in/assets\IQAC\AQAR-2016-17.pdf"
+    slash_url = "https://college.ac.in/assets/IQAC/AQAR-2016-17.pdf"
+    adapter = FakeAdapter([_ref(backslash_url)])
+    crawler = _crawler(frontier, adapter, FakeFetcher({}))
+
+    summary = _summary()
+    crawler.plan([FakeSource(id="fixture")], summary=summary)
+
+    assert summary.counts["url_backslash_canonicalized"] == 1
+    assert summary.sources[0]["url_backslash_canonicalized"] == 1
+    assert frontier.repo.get(slash_url) is not None
+    assert frontier.repo.get(backslash_url) is None
+
+
 def test_robots_fetch_uses_short_registry_timeout() -> None:
     clock = FakeClock()
     seen: list[Timeouts | None] = []

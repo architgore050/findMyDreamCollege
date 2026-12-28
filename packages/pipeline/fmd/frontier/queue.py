@@ -23,7 +23,7 @@ from fmd.frontier.state import (
     InMemoryDomainStateStore,
     PostgresDomainStateStore,
 )
-from fmd.net.policy import get_fetch_policy
+from fmd.net.policy import canonical_url, get_fetch_policy
 
 logger = logging.getLogger(__name__)
 
@@ -383,6 +383,10 @@ class Frontier:
         http_body: dict | None = None,
         request_headers: dict | None = None,
     ) -> FrontierRecord:
+        # The one enqueue normaliser: canonical_url folds a site-published
+        # backslash path (assets\\IQAC\\x.pdf) to its slash form here, where
+        # the row is minted — never a rewrite of an already-stored row.
+        url = canonical_url(url, prefer_https=False)
         domain = registrable_domain(url)
         method = http_method.upper()
         if method not in {"GET", "POST"}:
@@ -407,17 +411,17 @@ class Frontier:
         conditional validators — so a POST lead is replayable when its turn
         comes, not just the URL.
         """
+        canonical = canonical_url(str(ref.url), prefer_https=False)
         if priority is None:
-            priority = int(getattr(ref, "priority", 0) or 0) + url_priority(ref.url)
-        return self.repo.enqueue(
-            FrontierUpsert.from_document_ref(
-                ref,
-                domain=registrable_domain(ref.url),
-                priority=priority,
-                next_allowed_at=self.clock.now(),
-                state="queued",
-            )
+            priority = int(getattr(ref, "priority", 0) or 0) + url_priority(canonical)
+        upsert = FrontierUpsert.from_document_ref(
+            ref,
+            domain=registrable_domain(canonical),
+            priority=priority,
+            next_allowed_at=self.clock.now(),
+            state="queued",
         )
+        return self.repo.enqueue(upsert.model_copy(update={"url": canonical}))
 
     # ------------------------------------------------------------------- yield
     def yield_score(self, domain: str) -> float:

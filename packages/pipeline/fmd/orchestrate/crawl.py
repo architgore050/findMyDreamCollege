@@ -157,14 +157,19 @@ def frontier_upsert(ref: Any, *, source_id: str | None) -> FrontierUpsert:
     neutral ones before known non-evidence pages. Politeness is untouched: the
     priority only reorders work the frontier was already allowed to do.
     """
-    return FrontierUpsert.from_document_ref(
+    # Enqueue-time canonicalisation (the one normaliser, canonical_url):
+    # a backslash path folds to slashes as the row is minted, and priority
+    # bands/tokens see the same canonical form the frontier stores.
+    canonical = canonical_url(str(ref.url), prefer_https=False)
+    upsert = FrontierUpsert.from_document_ref(
         ref,
-        domain=domain_for(ref.url),
+        domain=domain_for(canonical),
         state="queued",
         next_allowed_at=utc(),
         source_id=source_id,
-        priority=int(getattr(ref, "priority", 0) or 0) + url_priority(str(ref.url)),
+        priority=int(getattr(ref, "priority", 0) or 0) + url_priority(canonical),
     )
+    return upsert.model_copy(update={"url": canonical})
 
 
 @dataclass
@@ -746,9 +751,19 @@ class Crawler:
         if not unique:
             return "admitted"
         ref = self._with_entity_hints(self._with_family_hints(unique), hints)[0]
+        if "\\" in url and canonical_url(url, prefer_https=False) != url:
+            # Recorded where the run summary can see it: enqueue folds the
+            # backslash form to slashes (frontier_upsert), so the fold is
+            # counted, never silent.
+            summary.bump("url_backslash_canonicalized")
+            stream.outcome["url_backslash_canonicalized"] = (
+                int(stream.outcome.get("url_backslash_canonicalized") or 0) + 1
+            )
         if dry_run:
             summary.bump("planned")
-            summary.planned_urls.append(ref.url)
+            summary.planned_urls.append(
+                canonical_url(str(ref.url), prefer_https=False) if "\\" in str(ref.url) else ref.url
+            )
             self._emit_progress(summary, event="planned")
             return "admitted"
 
@@ -826,7 +841,10 @@ class Crawler:
                 return None
             self._admission_over_bound = True
         url = str(getattr(ref, "url", "") or "")
-        existing = self.frontier.repo.get(url)
+        # Enqueue stores the canonical form; look the row up under it too.
+        existing = self.frontier.repo.get(canonical_url(url, prefer_https=False)) or (
+            self.frontier.repo.get(url)
+        )
         if existing is not None and getattr(existing, "state", None) in {
             "done",
             "failed",

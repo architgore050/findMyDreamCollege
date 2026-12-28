@@ -35,6 +35,7 @@ from __future__ import annotations
 import errno
 import logging
 import random
+import re
 import socket
 import ssl
 import threading
@@ -149,29 +150,59 @@ DEFAULT_RETRY = RetryPolicy()
 # ---------------------------------------------------------------------------
 
 
+#: WHATWG special schemes: for these, a backslash is a path separator and
+#: canonicalising it to ``/`` is what a browser (and the server) does with a
+#: site-published ``assets\\IQAC\\file.pdf`` href. Query and fragment keep
+#: their backslashes in every scheme: there ``\\`` is data, not a separator.
+SPECIAL_SCHEMES: frozenset[str] = frozenset({"http", "https", "ws", "wss", "ftp", "file"})
+
+_SCHEME_SEPARATOR_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*):[\\/]+")
+
+
 def canonical_url(url: str, *, prefer_https: bool = True) -> str:
     """Lowercase host, drop userinfo/trailing dot, optionally upgrade http→https.
 
-    Used for robots.txt origins and for seed normalisation. It never changes a
-    path or a port and never contacts the network. ``prefer_https`` follows the
-    registry's ``canonicalise_https`` switch; a non-HTTP scheme is left alone.
+    Used for robots.txt origins, for seed normalisation and at frontier
+    enqueue. It never changes a port and never contacts the network.
+    ``prefer_https`` follows the registry's ``canonicalise_https`` switch; a
+    non-HTTP scheme is left alone. For WHATWG special schemes (http/https/
+    ws/wss/ftp/file) a backslash is a path separator — in the scheme
+    separator, terminating the authority, and through the path — and is
+    canonicalised to ``/``; query and fragment backslashes are data and
+    survive untouched, as do backslashes under any non-special scheme.
     """
     raw = (url or "").strip()
     if not raw:
         return raw
+    scheme_match = _SCHEME_SEPARATOR_RE.match(raw)
+    if scheme_match and scheme_match.group(1).lower() in SPECIAL_SCHEMES:
+        raw = f"{scheme_match.group(1).lower()}://{raw[scheme_match.end() :]}"
+    elif raw[:2] in ("\\\\", "\\/"):
+        # Scheme-relative with backslash separators: // in WHATWG dress.
+        raw = "//" + raw[2:]
     parts = urlsplit(raw)
+    scheme = (parts.scheme or "https").lower()
+    path = parts.path
+    netloc = parts.netloc
+    if scheme in SPECIAL_SCHEMES:
+        if "\\" in netloc:
+            # Backslash terminates the authority for special schemes:
+            # https://host\assets\x -> host + /assets/x.
+            netloc, _, authority_tail = netloc.partition("\\")
+            path = "/" + authority_tail + path
+            parts = parts._replace(netloc=netloc, path=path)
+        path = parts.path.replace("\\", "/")
     try:
         port = parts.port
     except ValueError:
         return raw
-    scheme = (parts.scheme or "https").lower()
     if prefer_https and scheme == "http":
         scheme = "https"
     host = (parts.hostname or "").lower().rstrip(".")
     if not host:
         return raw
     netloc = f"{host}:{port}" if port is not None else host
-    return urlunsplit((scheme, netloc, parts.path, parts.query, parts.fragment))
+    return urlunsplit((scheme, netloc, path, parts.query, parts.fragment))
 
 
 def ca_context(path: str | None) -> ssl.SSLContext | bool:
