@@ -23,6 +23,7 @@ from fmd.orchestrate.ledger import RunSummary, utcnow
 from fmd.orchestrate.plan import PlanningPass
 from fmd.orchestrate.retry import (
     RetryPolicy,
+    is_admission_refusal,
     reason_code,
     reason_with_fingerprint,
     reason_with_settlement,
@@ -1557,6 +1558,8 @@ def test_needs_review_document_is_adjudicated_or_parked(tmp_path, registry) -> N
         "newly_settled": 0,
         "review_cleared": 1,
         "review_parked": 1,
+        "review_settled": 0,
+        "review_reopened": 0,
     }
     assert harness.documents.get(cleared.id).plan_state == "linked"
 
@@ -1569,3 +1572,203 @@ def test_needs_review_document_is_adjudicated_or_parked(tmp_path, registry) -> N
     retry = documents.get_retry(parked.id, stage="plan")
     assert retry is not None and retry.terminal is True
     assert documents.count_unplanned().get("parked") == 1
+
+
+# ------------------------------------------- needs_review consumer (fingerprint reopen)
+
+_BOTANY_SYLLABUS = """\
+Ph.D. BOTANY
+Syllabus 2024
+Paper I: Research Methodology
+Paper II: Microbiology and Plant Pathology
+Unit 1: Microbiology - 6 credits
+Unit 2: Biochemistry - 9 credits
+Unit 3: Plant Pathology - 5 credits
+Unit 4: Plant Anatomy and Taxonomy
+"""
+
+
+def _spy_on_plan(planner: DocumentPlanner) -> dict[str, int]:
+    """Count planner.plan calls on a real planner (no behaviour change)."""
+    calls = {"n": 0}
+    original = planner.plan
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        calls["n"] += 1
+        return original(*args, **kwargs)
+
+    planner.plan = spy  # type: ignore[method-assign]
+    return calls
+
+
+def _twin_planner(registry: Any) -> DocumentPlanner:
+    return DocumentPlanner(
+        candidates_provider=lambda: [
+            EntityCandidate(entity_id=1, canonical_name=ENTITY_NAME, state="Delhi"),
+            EntityCandidate(entity_id=2, canonical_name=ENTITY_NAME, state="Delhi"),
+        ],
+        er_config=ERConfig.from_mapping(
+            {"blocking": {"backend": "deterministic"}, "similarity": {"use_embeddings": False}}
+        ),
+        plan_config=registry.plan,
+    )
+
+
+def test_settled_needs_review_reopens_when_the_entity_hint_arrives(tmp_path, registry) -> None:
+    """A parked verdict re-decides once its entity hint appears, then links.
+
+    The first re-decision spends the single bounded attempt and settles the
+    row with its deciding inputs recorded (no hint, the snapshot digest it
+    was read from). Unchanged inputs are never re-read. When the institution
+    graph backfills the hint, the settlement is stale: exactly one
+    re-decision, and the existing planner rules link the document.
+    """
+    harness = Harness(tmp_path, registry)
+    document = _document(
+        harness,
+        "https://college.ac.in/files/review-hint-arrives.pdf",
+        plan_state="needs_review",
+        plan_reason="entity_ambiguous|plan_v1",
+    )
+    _seed_snapshot(harness, document, _PLACEMENT_TEXT.encode(), "text/plain")
+    snapshot_sha = harness.snapshots.latest_for_document(document.id).sha256
+    policy = RetryPolicy(max_attempts=1, backoff_s=0, max_backoff_s=0)
+    documents = PassDocuments()
+    documents.rows = harness.documents.rows
+    documents.snapshots = harness.snapshots
+
+    twin = _twin_planner(registry)
+    first = _summary()
+    _pass(harness, registry, documents=documents, planner=twin, retry_policy=policy).run(
+        summary=first, retry_abstained=10
+    )
+    stored = harness.documents.get(document.id)
+    assert stored.plan_state == "needs_review"
+    assert first.counts["plan.review_parked.entity_ambiguous"] == 1
+    retry = documents.get_retry(document.id, stage="plan")
+    assert retry is not None and retry.terminal is True and retry.attempts == 1
+    assert "ent_none" in (retry.last_reason or "")
+    assert f"txt_{snapshot_sha[:12]}" in (retry.last_reason or "")
+
+    # Unchanged inputs (same hint-less document, same bytes, same version):
+    # the bound is spent and settled, so nothing is read again.
+    unchanged = _summary()
+    _pass(harness, registry, documents=documents, planner=twin, retry_policy=policy).run(
+        summary=unchanged, retry_abstained=10
+    )
+    assert unchanged.counts.get("plan.candidates", 0) == 0
+    assert unchanged.counts["plan.skipped_terminal"] == 1
+    assert documents.get_retry(document.id, stage="plan").attempts == 1
+
+    # The hint arrives (host now maps to one institution): one re-decision.
+    hinted = _planner(registry, institution_domains=_DomainHints({"college.ac.in": 42}))
+    linked = _summary()
+    _pass(harness, registry, documents=documents, planner=hinted, retry_policy=policy).run(
+        summary=linked, retry_abstained=10
+    )
+    stored = harness.documents.get(document.id)
+    assert stored.plan_state == "linked"
+    assert stored.entity_id == 42
+    assert linked.counts["plan.review_reopened"] == 1
+    assert linked.counts["plan.review_reopened.entity_ambiguous"] == 1
+    assert linked.counts["plan.review_cleared.linked"] == 1
+    assert linked.metadata["plan_outcomes"]["review_cleared"] == 1
+    assert documents.get_retry(document.id, stage="plan") is None
+
+
+def test_unchanged_needs_review_is_not_reread_until_the_text_changes(tmp_path, registry) -> None:
+    """Snapshot digest is a settlement input: new bytes re-open, same bytes do not."""
+    harness = Harness(tmp_path, registry)
+    document = _document(
+        harness,
+        "https://college.ac.in/files/review-text-changes.pdf",
+        entity_id=42,
+    )
+    _seed_snapshot(
+        harness,
+        document,
+        b"tuition fee per annum as approved\nsanctioned intake number of seats as notified\n",
+        "text/plain",
+    )
+    planner = _planner(registry)
+    documents = PassDocuments()
+    documents.rows = harness.documents.rows
+    documents.snapshots = harness.snapshots
+    planner_pass = _pass(harness, registry, documents=documents, planner=planner)
+
+    first = _summary()
+    planner_pass.run(summary=first)
+    stored = harness.documents.get(document.id)
+    assert stored.plan_state == "needs_review"
+    assert (stored.plan_reason or "").startswith("ambiguous_family")
+    retry = documents.get_retry(document.id, stage="plan")
+    assert retry is not None and retry.terminal is True
+
+    calls = _spy_on_plan(planner)
+    unchanged = _summary()
+    planner_pass.run(summary=unchanged, retry_abstained=10)
+    assert calls["n"] == 0  # spy: unchanged inputs are never re-read
+    assert unchanged.counts.get("plan.candidates", 0) == 0
+    assert unchanged.counts["plan.skipped_terminal"] == 1
+    assert unchanged.counts.get("plan.review_cleared", 0) == 0
+    assert unchanged.counts.get("plan.review_parked", 0) == 0
+
+    # A re-acquired snapshot is a changed input: exactly one re-decision,
+    # which links the document under the same planner version and hint.
+    _seed_snapshot(harness, document, _PLACEMENT_TEXT.encode(), "text/plain")
+    changed = _summary()
+    planner_pass.run(summary=changed, retry_abstained=10)
+    assert calls["n"] >= 1
+    stored = harness.documents.get(document.id)
+    assert stored.plan_state == "linked"
+    assert stored.entity_id == 42
+    assert changed.counts["plan.review_reopened.ambiguous_family"] == 1
+    assert changed.counts["plan.review_cleared.linked"] == 1
+
+
+def test_mlt_relevance_ambiguous_stays_parked_never_a_terminal_refusal(tmp_path, registry) -> None:
+    """Ambiguous relevance is a question for review, not a settled refusal.
+
+    The re-decision keeps ``needs_review`` with the specific reason counted
+    as still-parked (never ``review_settled`` / a refusal state), records
+    its deciding inputs, and is then bounded: unchanged inputs are not
+    re-read on the next cycle.
+    """
+    harness = Harness(tmp_path, registry)
+    document = _document(
+        harness,
+        "https://college.ac.in/files/review-relevance.pdf",
+        extraction_family="curriculum",
+        entity_id=42,
+        plan_state="needs_review",
+        plan_reason="entity_ambiguous|plan_v1",
+    )
+    _seed_snapshot(harness, document, _BOTANY_SYLLABUS.encode(), "text/plain")
+    snapshot_sha = harness.snapshots.latest_for_document(document.id).sha256
+    planner = _planner(registry)
+    documents = PassDocuments()
+    documents.rows = harness.documents.rows
+    documents.snapshots = harness.snapshots
+    planner_pass = _pass(harness, registry, documents=documents, planner=planner)
+
+    summary = _summary()
+    planner_pass.run(summary=summary, retry_abstained=10)
+
+    stored = harness.documents.get(document.id)
+    assert stored.plan_state == "needs_review"
+    assert (stored.plan_reason or "").startswith("mlt_relevance_ambiguous")
+    assert not is_admission_refusal(stored.plan_reason)
+    assert summary.counts["plan.review_parked.mlt_relevance_ambiguous"] == 1
+    assert summary.counts.get("plan.review_settled", 0) == 0
+    assert summary.counts.get("plan.review_cleared", 0) == 0
+    retry = documents.get_retry(document.id, stage="plan")
+    assert retry is not None and retry.terminal is True
+    assert "ent_42" in (retry.last_reason or "")
+    assert f"txt_{snapshot_sha[:12]}" in (retry.last_reason or "")
+
+    # Bounded: the same settled inputs buy no second read.
+    calls = _spy_on_plan(planner)
+    again = _summary()
+    planner_pass.run(summary=again, retry_abstained=10)
+    assert calls["n"] == 0
+    assert again.counts.get("plan.candidates", 0) == 0

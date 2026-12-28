@@ -97,6 +97,25 @@ def test_settlement_fingerprint_bounds_terminal_reopen() -> None:
     assert not settlement_is_stale("not_mlt_relevant", planner_version="6", entity_hint=None)
     assert settlement_is_stale("not_mlt_relevant", planner_version="6", entity_hint=7)
 
+    # The text digest is a third settlement input, recorded only by callers
+    # that supply it: same digest stands, a new snapshot re-opens exactly
+    # once, and a row with no recorded digest has no baseline to compare.
+    with_text = reason_with_settlement(
+        "ambiguous_family", planner_version="6", entity_hint=7, text_digest="a" * 64
+    )
+    assert fingerprint_of(with_text) == settlement_fingerprint(
+        "6", entity_hint=7, text_digest="a" * 64
+    )
+    assert not settlement_is_stale(
+        with_text, planner_version="6", entity_hint=7, text_digest="a" * 64
+    )
+    assert settlement_is_stale(with_text, planner_version="6", entity_hint=7, text_digest="b" * 64)
+    # Callers that do not know the current digest compare version+hint only.
+    assert not settlement_is_stale(with_text, planner_version="6", entity_hint=7)
+    # Legacy format (no text component): supplying a digest re-opens once so
+    # the re-decision can record its baseline.
+    assert settlement_is_stale(reason, planner_version="6", entity_hint=7, text_digest="a" * 64)
+
 
 def test_terminal_refusal_is_not_reopened_by_an_entity_hint() -> None:
     """A not-MLT refusal answers the text: a later hint is not new input.
@@ -119,6 +138,18 @@ def test_terminal_refusal_is_not_reopened_by_an_entity_hint() -> None:
     )
     # The rules moving is the one input that still re-opens it.
     assert settlement_is_stale(settled, planner_version="7", entity_hint=7, terminal_refusal=True)
+    # A text digest on a refusal's settlement changes nothing: the version
+    # alone decides (ambiguous codes are not refusals — see below).
+    settled_text = reason_with_settlement(
+        "not_mlt_relevant", planner_version="6", entity_hint=None, text_digest="a" * 64
+    )
+    assert not settlement_is_stale(
+        settled_text,
+        planner_version="6",
+        entity_hint=7,
+        text_digest="b" * 64,
+        terminal_refusal=True,
+    )
     # A row fingerprinted to an attempt on other bytes is never trusted as a
     # settlement of these: a changed text digest still re-opens.
     other_bytes = reason_with_fingerprint(

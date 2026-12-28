@@ -1241,3 +1241,95 @@ def test_linked_document_stays_extractable_after_the_limbo_split(db, tmp_path) -
     counts = documents.count_unplanned()
     assert counts.get("missing_family", 0) == 0
     assert counts.get("settled", 0) == 0
+
+
+# ------------------------------------------------- needs_review consumer (DB)
+
+
+def test_needs_review_consumer_reopens_on_new_snapshot_and_bounds_unchanged(db, tmp_path) -> None:
+    """Durable path: a settled needs_review verdict re-decides only on new input.
+
+    Cycle 1 settles ``ambiguous_family`` terminal with the snapshot digest
+    and entity hint recorded in ``retry_state.last_reason``. Cycle 2 (same
+    inputs) must not call the planner at all. A re-acquired snapshot is a
+    changed text input: exactly one re-decision links the document, and the
+    retry row is cleared by the link.
+    """
+    documents = DocumentsRepo(db)
+    snapshots = SnapshotsRepo(db)
+    store = SnapshotStore(tmp_path / "snapshots")
+    name = f"Review Consumer Institute {uuid.uuid4().hex[:6]}"
+    entity_id = _entity(db, name)
+    planner = _planner(db)
+    calls = {"n": 0}
+    original_plan = planner.plan
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        calls["n"] += 1
+        return original_plan(*args, **kwargs)
+
+    planner.plan = spy  # type: ignore[method-assign]
+    planner_pass = _text_pass(db, store)
+    planner_pass.planner = planner
+
+    document_id = _document(
+        db, f"https://example.ac.in/review-consumer-{uuid.uuid4().hex}.pdf", entity_id=entity_id
+    )
+    digest_one = store.put(
+        b"tuition fee per annum as approved\nsanctioned intake number of seats as notified\n"
+    )
+    snapshots.create(
+        SnapshotCreate(
+            document_id=document_id,
+            sha256=digest_one,
+            bytes_path=str(store.path_for(digest_one)),
+            content_type="text/plain",
+        )
+    )
+
+    first = RunSummary(run_id="review-consumer-1", stage="crawl", started_at=utcnow())
+    planner_pass.run(summary=first)
+    stored = documents.get(document_id)
+    assert stored.plan_state == "needs_review"
+    assert (stored.plan_reason or "").startswith("ambiguous_family")
+    retry = documents.get_retry(document_id, stage="plan")
+    assert retry is not None and retry.terminal is True
+    assert f"ent_{entity_id}" in (retry.last_reason or "")
+    assert f"txt_{digest_one[:12]}" in (retry.last_reason or "")
+    attempts_after_first = retry.attempts
+
+    # Unchanged inputs: bounded means no planner call and no attempt spent.
+    calls["n"] = 0
+    second = RunSummary(run_id="review-consumer-2", stage="crawl", started_at=utcnow())
+    planner_pass.run(summary=second, retry_abstained=10)
+    assert calls["n"] == 0
+    assert second.counts.get("plan.candidates", 0) == 0
+    assert second.counts["plan.skipped_terminal"] == 1
+    assert documents.get_retry(document_id, stage="plan").attempts == attempts_after_first
+
+    # New snapshot bytes: the text input changed, so the consumer re-decides.
+    placement = (
+        f"{name}\nBSc Medical Laboratory Technology\nPlacement Report 2024-25\n"
+        "Eligible students: 120\nStudents placed: 96\nPlacement rate: 80%\n"
+        "Median salary: INR 420000 per annum\n"
+    )
+    digest_two = store.put(placement.encode())
+    snapshots.create(
+        SnapshotCreate(
+            document_id=document_id,
+            sha256=digest_two,
+            bytes_path=str(store.path_for(digest_two)),
+            content_type="text/plain",
+        )
+    )
+    third = RunSummary(run_id="review-consumer-3", stage="crawl", started_at=utcnow())
+    planner_pass.run(summary=third, retry_abstained=10)
+
+    assert calls["n"] >= 1
+    stored = documents.get(document_id)
+    assert stored.plan_state == "linked"
+    assert stored.extraction_family == "placement_report"
+    assert stored.entity_id == entity_id
+    assert third.counts["plan.review_reopened.ambiguous_family"] == 1
+    assert third.counts["plan.review_cleared.linked"] == 1
+    assert documents.get_retry(document_id, stage="plan") is None

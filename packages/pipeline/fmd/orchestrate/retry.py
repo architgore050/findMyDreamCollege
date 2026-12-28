@@ -283,19 +283,30 @@ def reason_code(reason: str | None) -> str | None:
     return value.split(FINGERPRINT_SEPARATOR, 1)[0] or None
 
 
-def settlement_fingerprint(planner_version: str, *, entity_hint: int | None = None) -> str:
+def settlement_fingerprint(
+    planner_version: str,
+    *,
+    entity_hint: int | None = None,
+    text_digest: str | None = None,
+) -> str:
     """Identity of the inputs a *terminal* verdict depended on.
 
-    A terminal verdict is only final for the inputs that produced it. Two of
-    them can change without a new byte being read: the entity hint (the
-    institution graph may learn the document's host after the verdict) and the
-    planner version (the rules may have changed). The text digest is
-    deliberately absent: it is not knowable before reading the document again,
-    and a changed text is already covered by the digest in
-    :func:`attempt_fingerprint`.
+    A terminal verdict is only final for the inputs that produced it. Three
+    of them can change: the entity hint (the institution graph may learn the
+    document's host after the verdict), the planner version (the rules may
+    have changed) and the text digest (a re-acquired snapshot supersedes the
+    bytes the verdict was read from; callers pass the latest snapshot's
+    sha256, knowable from the row without re-reading the bytes). The digest
+    component is appended only when a caller supplies one, so rows settled
+    before it existed keep the ``plan_v<ver>:ent_<id>`` form and
+    :func:`settlement_is_stale` treats a missing component as "baseline
+    unknown": one re-decision records it, then the verdict is stable again.
     """
     entity = "none" if entity_hint is None else str(int(entity_hint))
-    return f"plan_v{planner_version}:ent_{entity}"
+    fingerprint = f"plan_v{planner_version}:ent_{entity}"
+    if text_digest:
+        fingerprint += f":txt_{(text_digest or '')[:12]}"
+    return fingerprint
 
 
 def settlement_planner_version(reason: str | None) -> str | None:
@@ -314,10 +325,16 @@ def settlement_planner_version(reason: str | None) -> str | None:
 
 
 def reason_with_settlement(
-    reason: str, *, planner_version: str, entity_hint: int | None = None
+    reason: str,
+    *,
+    planner_version: str,
+    entity_hint: int | None = None,
+    text_digest: str | None = None,
 ) -> str:
     """Attach the settlement fingerprint to a terminal verdict's ledger reason."""
-    fingerprint = settlement_fingerprint(planner_version, entity_hint=entity_hint)
+    fingerprint = settlement_fingerprint(
+        planner_version, entity_hint=entity_hint, text_digest=text_digest
+    )
     return f"{reason}{FINGERPRINT_SEPARATOR}{fingerprint}"
 
 
@@ -326,17 +343,21 @@ def settlement_is_stale(
     *,
     planner_version: str,
     entity_hint: int | None = None,
+    text_digest: str | None = None,
     terminal_refusal: bool = False,
 ) -> bool:
     """Did an input behind a settled verdict change since it was recorded?
 
     ``reason`` is the ledger's ``last_reason``. A recorded fingerprint is
-    compared exactly (entity hint and planner version): equal means the same
+    compared component by component (planner version, entity hint, and text
+    digest when the caller supplies the current one): equal means the same
     inputs, so re-reading cannot help; different means one re-decision is
     justified. A verdict settled before fingerprints existed carries none:
     it is assumed to have been decided without an entity, so only a newly
     available hint re-opens it (a version alone cannot prove staleness for a
-    row that never recorded which version decided it).
+    row that never recorded which version decided it). A fingerprint without
+    a text component likewise has no text baseline: a caller that knows the
+    current digest re-opens it once, and the re-decision records the digest.
 
     ``terminal_refusal`` marks a document whose persisted plan reason is an
     admission refusal (:func:`is_admission_refusal`). That verdict is about the
@@ -352,8 +373,22 @@ def settlement_is_stale(
             return False
         return settlement_planner_version(reason) != planner_version
     if stored is None:
-        return entity_hint is not None
-    return stored != settlement_fingerprint(planner_version, entity_hint=entity_hint)
+        return entity_hint is not None or text_digest is not None
+    parts = stored.split(":")
+    if not parts or not parts[0].startswith("plan_v"):
+        # An attempt fingerprint (``<digest>:plan_v<ver>``) names other bytes'
+        # read, never a settlement of these inputs.
+        return True
+    entity = "none" if entity_hint is None else str(int(entity_hint))
+    if parts[0] != f"plan_v{planner_version}":
+        return True
+    if len(parts) < 2 or parts[1] != f"ent_{entity}":
+        return True
+    text_part = next((part for part in parts[2:] if part.startswith("txt_")), None)
+    if text_part is not None:
+        return text_digest is not None and text_part != f"txt_{(text_digest or '')[:12]}"
+    # No recorded text baseline: one re-decision records it.
+    return text_digest is not None
 
 
 def is_admission_refusal(reason: str | None) -> bool:
@@ -467,6 +502,7 @@ def settle_at_bound(
     *,
     reason: str | None = None,
     planner_version: str | None = None,
+    text_digest: str | None = None,
     park_reason: str | None = None,
 ) -> BoundSettlement:
     """Settle one retry row that has spent its bound: terminal, never limbo.
@@ -495,6 +531,7 @@ def settle_at_bound(
             code,
             planner_version=planner_version,
             entity_hint=getattr(document, "entity_id", None),
+            text_digest=text_digest,
         )
         if code is not None and planner_version is not None
         else code

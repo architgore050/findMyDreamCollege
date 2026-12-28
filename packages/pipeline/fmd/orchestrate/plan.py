@@ -1075,8 +1075,13 @@ class PlanningPass:
       (readable text, entity universe) can change between runs. Human-review
       decisions stay untouched, and a row settled by a terminal content verdict
       is held back (``skipped_terminal``) unless the inputs it was settled on
-      changed (entity hint appeared, planner version moved): then it is
-      re-opened exactly once and re-decided. ``--force`` re-decides anything.
+      changed (entity hint appeared, planner version moved, or a new snapshot
+      changed the text digest): then a ``needs_review`` row is re-opened
+      exactly once (``plan.review_reopened``) and re-decided by the same
+      planner rules — linked, settled with its terminal reason, or still
+      parked with that reason counted (``plan.review_parked.<code>``). The
+      settlement fingerprint records all three inputs, so unchanged inputs
+      are never re-read. ``--force`` re-decides anything.
 
     Every candidate (default queue, ``--force`` and ``--retry-abstained`` alike)
     honours the ``retry_state`` ledger: a row whose backoff has not elapsed is
@@ -1219,13 +1224,16 @@ class PlanningPass:
         """Re-arm terminal verdicts whose settlement inputs changed.
 
         A settled verdict is final for the inputs it was decided on. The entity
-        hint can appear later (the backfill above) and the planner version can
-        move: the settlement fingerprint recorded in ``retry_state.last_reason``
+        hint can appear later (the backfill above), the planner version can
+        move, and a re-acquired snapshot changes the latest snapshot digest:
+        the settlement fingerprint recorded in ``retry_state.last_reason``
         is the identity of those inputs, so a mismatch means one re-decision is
         justified. Clearing the row returns the document to the retry queue;
         the next settlement records the new fingerprint, so the same verdict is
         never re-opened twice for the same inputs. Human decisions and dead
-        URLs are excluded by the repository query, not here.
+        URLs are excluded by the repository query, not here. This scan is the
+        needs_review queue's consumer: without it a parked verdict whose
+        inputs changed would sit in review until a person or ``--force``.
 
         An admission refusal (:func:`is_admission_refusal`) is a verdict about
         the text: a hint learned afterwards is not an input, so only a moved
@@ -1242,6 +1250,8 @@ class PlanningPass:
         reopened: set[int] = set()
         reopened_refusals = 0
         settled_refusals = 0
+        reopened_review = 0
+        review_reasons: dict[str, int] = {}
         scanned = 0
         after_id = 0
         while scanned < self.TERMINAL_REOPEN_SCAN_LIMIT:
@@ -1256,6 +1266,9 @@ class PlanningPass:
                     reason,
                     planner_version=self.version,
                     entity_hint=getattr(document, "entity_id", None),
+                    # A refusal is compared on the planner version alone; do
+                    # not spend a snapshot lookup on an input it ignores.
+                    text_digest=None if terminal_refusal else self._snapshot_digest(document),
                     terminal_refusal=terminal_refusal,
                 ):
                     if terminal_refusal:
@@ -1263,18 +1276,56 @@ class PlanningPass:
                     continue
                 if terminal_refusal:
                     reopened_refusals += 1
+                if getattr(document, "plan_state", None) == "needs_review":
+                    # The review queue's autonomous consumer: a parked verdict
+                    # whose recorded inputs (text digest, planner version or
+                    # entity hint) changed is re-armed for exactly one
+                    # re-decision under the same bounded ledger.
+                    reopened_review += 1
+                    code = (getattr(document, "plan_reason", None) or "").strip().split("|", 1)[
+                        0
+                    ] or "needs_review"
+                    review_reasons[code] = review_reasons.get(code, 0) + 1
                 reopened.add(int(document.id))
                 if not dry_run:
                     clear_failure(self.documents, subject_id=int(document.id), stage="plan")
         metrics["terminal_reopened"] = len(reopened)
         metrics["terminal_reopened_refusal"] = reopened_refusals
         metrics["terminal_settled_refusal"] = settled_refusals
+        metrics["review_reopened"] = reopened_review
         # Always recorded: zero is the answer "every settled verdict still
         # matches its inputs", not silence.
         summary.bump("plan.terminal_reopened", len(reopened))
         summary.bump("plan.terminal_reopened.refusal", reopened_refusals)
         summary.bump("plan.terminal_settled.refusal", settled_refusals)
+        summary.bump("plan.review_reopened", reopened_review)
+        for code, count in review_reasons.items():
+            summary.bump(f"plan.review_reopened.{code}", count)
         return reopened if not dry_run else set()
+
+    def _snapshot_digest(self, document: Any) -> str | None:
+        """The latest snapshot's stored sha256 for a document, or ``None``.
+
+        This is the text-input identity a settlement fingerprint records: a
+        re-acquired snapshot changes it without any byte being read, so the
+        reopen scan can tell "same inputs" from "new text" from the row
+        alone. ``None`` (no snapshot, no repository support) means no text
+        baseline is known, never a digest of empty text.
+        """
+        fetch_latest = getattr(self.snapshots, "latest_for_document", None)
+        if not callable(fetch_latest):
+            return None
+        snapshot = fetch_latest(int(document.id))
+        digest = str(getattr(snapshot, "sha256", "") or "") if snapshot is not None else ""
+        return digest or None
+
+    def _plan_snapshot_digest(self, document: Any, plan: DocumentPlan | None) -> str | None:
+        """The snapshot digest the plan in hand was decided from, if known."""
+        if plan is not None:
+            digest = str(plan.signals.get("snapshot_sha256") or "")
+            if digest:
+                return digest
+        return self._snapshot_digest(document)
 
     # ------------------------------------------------------------------------ text
     def _sample_text(self, snapshot: Any) -> str:
@@ -1343,18 +1394,18 @@ class PlanningPass:
             # that can already be planned without text (both reference hints)
             # is decided here; everything else keeps awaiting acquisition.
             if family_hint is not None and entity_hint is not None:
-                return (
-                    self.planner.plan(
-                        document,
-                        source=source,
-                        family_hint=family_hint,
-                        entity_id_hint=entity_hint,
-                        text_sample=None,
-                        role=role,
-                        phase="a",
-                    ),
-                    None,
+                plan = self.planner.plan(
+                    document,
+                    source=source,
+                    family_hint=family_hint,
+                    entity_id_hint=entity_hint,
+                    text_sample=None,
+                    role=role,
+                    phase="a",
                 )
+                if snapshot is not None:
+                    plan.signals["snapshot_sha256"] = str(getattr(snapshot, "sha256", "") or "")
+                return plan, None
             return None, "awaiting_text"
         plan = self.planner.plan(
             document,
@@ -1369,6 +1420,11 @@ class PlanningPass:
         # bound reads it: the same digest at the same planner version cannot
         # produce a different answer by being read again.
         plan.signals["text_sha256"] = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        if snapshot is not None:
+            # The bytes this decision was read from, by their stored digest:
+            # the identity a later settlement fingerprint is compared against
+            # without re-reading the snapshot (see _snapshot_digest).
+            plan.signals["snapshot_sha256"] = str(getattr(snapshot, "sha256", "") or "")
         return plan, None
 
     def _persist(self, document: Any, plan: DocumentPlan | None, *, dry_run: bool) -> str:
@@ -1478,6 +1534,8 @@ class PlanningPass:
             "unchanged": 0,
             "review_cleared": 0,
             "review_parked": 0,
+            "review_settled": 0,
+            "review_reopened": 0,
             "reasons": {},
         }
         # Reference provenance first: the hint is durable input for the
@@ -1597,6 +1655,7 @@ class PlanningPass:
                         retry_record,
                         reason=reason,
                         planner_version=self.version,
+                        text_digest=self._snapshot_digest(stored),
                         park_reason=reason,
                     )
                     if outcome.parked:
@@ -1670,16 +1729,29 @@ class PlanningPass:
             else:
                 metrics["still_abstained"] += 1
                 summary.bump("still_abstained")
+            reason = getattr(plan, "abstain_reason", None) if plan is not None else None
             if was_review:
+                # Three review outcomes, each also counted by its short reason
+                # code: cleared (left review for a link or an awaiting-text
+                # deferral), settled (left review with a terminal answer,
+                # counted again under review_settled) and still-parked (the
+                # deciding reason stays on the row). An ambiguous verdict
+                # parks here; it never becomes a terminal refusal.
+                code = reason or ("linked" if state == "linked" else state)
                 if state == "needs_review":
                     metrics["review_parked"] += 1
                     summary.bump("plan.review_parked")
+                    summary.bump(f"plan.review_parked.{code}")
                 else:
                     metrics["review_cleared"] += 1
                     summary.bump("plan.review_cleared")
+                    summary.bump(f"plan.review_cleared.{code}")
+                    if state in ("abstained", "not_applicable"):
+                        metrics["review_settled"] += 1
+                        summary.bump("plan.review_settled")
+                        summary.bump(f"plan.review_settled.{code}")
             bump_entity_hint(summary, plan)
             bump_programme_gate(summary, plan)
-            reason = getattr(plan, "abstain_reason", None) if plan is not None else None
             if reason:
                 # One breakdown for both buckets: an ambiguous entity lands in
                 # needs_review, an undetected family in still_abstained, but the
@@ -1704,8 +1776,9 @@ class PlanningPass:
                     _is_entity_attempt(attempt_reason)
                 ):
                     # Record the inputs this verdict depended on with it: a
-                    # later entity hint or planner version must be able to tell
-                    # that the answer is stale without re-reading the bytes.
+                    # later entity hint, planner version or new snapshot must
+                    # be able to tell that the answer is stale without
+                    # re-reading the bytes.
                     settle_terminal(
                         self.documents,
                         document,
@@ -1717,6 +1790,7 @@ class PlanningPass:
                                 if plan is not None
                                 else getattr(document, "entity_id", None)
                             ),
+                            text_digest=self._plan_snapshot_digest(document, plan),
                         ),
                     )
                     metrics["settled_terminal"] += 1
@@ -1772,6 +1846,8 @@ class PlanningPass:
             "newly_settled": metrics["settled_terminal"],
             "review_cleared": metrics["review_cleared"],
             "review_parked": metrics["review_parked"],
+            "review_settled": metrics["review_settled"],
+            "review_reopened": metrics["review_reopened"],
         }
         return metrics
 
@@ -1786,16 +1862,29 @@ class PlanningPass:
     def _retry_attempt_reason(self, reason: str, plan: DocumentPlan | None) -> str:
         """The reason written to the ledger: the code plus its input fingerprint.
 
-        Only ``family_undetected_text`` is fingerprinted: it is the one attempt
-        whose bound is keyed on "same text digest, same planner version".
+        ``family_undetected_text`` is fingerprinted by its sampled-text digest:
+        it is the one abstention whose bound is keyed on "same text digest,
+        same planner version". A still-parked ``needs_review`` attempt is
+        fingerprinted by the snapshot digest it was read from, so the ledger
+        row records the deciding inputs (bytes, planner version) alongside
+        the reason; the bound settlement then carries the same digest in its
+        settlement fingerprint.
         """
-        if reason != FAMILY_UNDETECTED_TEXT or plan is None:
+        if plan is None:
             return reason
-        return reason_with_fingerprint(
-            reason,
-            text_digest=str(plan.signals.get("text_sha256") or "") or None,
-            planner_version=self.version,
-        )
+        if reason == FAMILY_UNDETECTED_TEXT:
+            return reason_with_fingerprint(
+                reason,
+                text_digest=str(plan.signals.get("text_sha256") or "") or None,
+                planner_version=self.version,
+            )
+        if plan.state == "needs_review":
+            return reason_with_fingerprint(
+                reason,
+                text_digest=str(plan.signals.get("snapshot_sha256") or "") or None,
+                planner_version=self.version,
+            )
+        return reason
 
     def _stored(self, document: Any) -> Any:
         """The row as stored now (a candidate is a snapshot from before the write)."""
@@ -1827,6 +1916,7 @@ class PlanningPass:
             record,
             reason=reason,
             planner_version=self.version,
+            text_digest=self._snapshot_digest(stored),
             park_reason=reason,
         )
         if outcome.parked:
