@@ -87,6 +87,7 @@ class Accreditation(FamilyDocument):
             quote_rejects=_BILL_PASSED + _BODY_ESTABLISHMENT_ONLY,
         ),
         "valid_until": FieldSpec("accreditation.valid_until", unit_kind="date"),
+        "affiliated_university": FieldSpec("accreditation.affiliated_university", unit_kind="text"),
     }
 
     institution_name: ExtractedField | None = None
@@ -97,3 +98,4 @@ class Accreditation(FamilyDocument):
     institution_recognition_status: ExtractedField | None = None
     recognition_body: ExtractedField | None = None
     valid_until: ExtractedField | None = None
+    affiliated_university: ExtractedField | None = None

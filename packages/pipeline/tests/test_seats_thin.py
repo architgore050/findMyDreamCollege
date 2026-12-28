@@ -209,8 +209,9 @@ def test_materialise_counts_seatless_and_queues_one_gapfill_request() -> None:
     seated = next(item for item in first.entries if item.institution_id == 2)
     assert seated.seats == 20
     assert seated.as_dict()["seats_reason"] is None
-    # Exactly one request, for the seatless programme's anchor snapshot only.
-    assert list(sink.rows) == [(11, "intake")]
+    # Exactly one seats request, for the seatless programme's anchor snapshot
+    # (the medium/affiliation track shares this queue on other fields).
+    assert [key for key in sink.rows if key[1] == "intake"] == [(11, "intake")]
     request = sink.rows[(11, "intake")]["request"]
     assert request["predicate"] == "seats.intake"
     assert request["family"] == "curriculum"
@@ -232,7 +233,8 @@ def test_materialise_counts_seatless_and_queues_one_gapfill_request() -> None:
     )
     assert second.programmes_without_seats == 1
     assert second.seats_gapfill_queued == 0
-    assert list(sink.rows) == [(11, "intake")] and sink.rows[(11, "intake")]["attempts"] == 1
+    assert [key for key in sink.rows if key[1] == "intake"] == [(11, "intake")]
+    assert sink.rows[(11, "intake")]["attempts"] == 1
 
 
 def test_materialise_gapfill_honours_cooldown_and_dry_run() -> None:
@@ -251,8 +253,10 @@ def test_materialise_gapfill_honours_cooldown_and_dry_run() -> None:
     assert cooled.programmes_without_seats == 1
     assert cooled.seats_gapfill_queued == 0
     assert cooled.seats_gapfill_skipped == 1
-    assert sink.rows == {}
+    # The cooled intake pair queued nothing (other tracks' fields aside).
+    assert (11, "intake") not in sink.rows
 
+    rows_before_dry = dict(sink.rows)
     dry = materialise_programmes(
         repo,
         entities,
@@ -264,7 +268,7 @@ def test_materialise_gapfill_honours_cooldown_and_dry_run() -> None:
     )
     assert dry.programmes_without_seats == 1
     assert dry.seats_gapfill_queued == 0
-    assert sink.rows == {}
+    assert sink.rows == rows_before_dry
 
 
 def test_materialise_without_sink_still_counts_thin() -> None:
@@ -390,8 +394,11 @@ def test_db_seatless_gapfill_once_cooldown_and_api_reason(pg_database) -> None:
     assert rows[0].family == "curriculum"
     assert rows[0].entity_id == seatless_institution.id
     assert rows[0].attempts == 1
-    # The seated programme's snapshot queued nothing.
-    assert [r for r in requests.list_pending() if r.snapshot_id == snapshot2] == []
+    # The seated programme's snapshot queued no seats request (the
+    # medium/affiliation track queues its own fields for it, asserted there).
+    assert [
+        r for r in requests.list_pending() if r.snapshot_id == snapshot2 and r.field == "intake"
+    ] == []
 
     # Second cycle: pending dedupe — still one row, still attempt 1.
     materialise_from_database(pg_database, registry=None)

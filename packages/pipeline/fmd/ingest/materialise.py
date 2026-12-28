@@ -46,7 +46,15 @@ Contract (unchanged from the pure stage, now with an explicit plan):
   ``document_title_not_programme_name`` (claim id and name in the audit), so
   the score gate and every ranked read path exclude it. Its claims are never
   touched, it is never folded into a real programme, and a second pass retires
-  nothing.
+  nothing;
+* thin medium/affiliation are visible and chased, never invented: a plan
+  entry with no medium claim carries ``thin_no_medium_claim`` and one with
+  no affiliation claim carries ``thin_no_affiliation_claim`` (both counted
+  on the result), and — only with a gapfill sink wired and not a dry run —
+  one bounded re-extraction request per missing field is queued through
+  the existing ``gapfill_requests`` queue (see
+  :mod:`fmd.ingest.programme_gaps`). The row itself is unchanged: ``medium``
+  and ``affiliated_university_id`` stay ``NULL`` until a claim proves them.
 
 Nothing here reads the network or a model. ``dry_run=True`` builds and reports
 the whole plan and writes nothing.
@@ -63,6 +71,12 @@ from difflib import SequenceMatcher
 from typing import Any
 
 from fmd.db.repositories import GapfillRequestCreate, ProgrammeCreate
+from fmd.ingest.programme_gaps import (
+    AFFILIATION_THIN_REASON,
+    MEDIUM_THIN_REASON,
+    MediumAffiliationGapCounts,
+    queue_medium_affiliation_gapfill,
+)
 from fmd.ingest.programmes import (
     AGGREGATE_SEATS_REFUSED,
     ATTRIBUTE_FIELDS,
@@ -135,6 +149,13 @@ class ProgrammePlanEntry:
     seats: int | None
     needs_review: bool
     review_reasons: tuple[str, ...]
+    #: Medium/affiliation outcome for this row (``None`` = UNKNOWN, never
+    #: ``""``/0). The affiliation *name* is kept beside the resolved id so
+    #: "no affiliation claim" (thin) stays distinct from "claim present but
+    #: unresolved" (``needs_review``, ``affiliated_university_unresolved``).
+    medium: str | None = None
+    affiliated_university_name: str | None = None
+    affiliated_university_id: int | None = None
     existing_id: int | None = None
     record_id: int | None = None
     written: bool = False
@@ -153,6 +174,12 @@ class ProgrammePlanEntry:
             "field_sources": dict(self.field_sources),
             "seats": self.seats,
             "seats_reason": SEATS_THIN_REASON if self.seats is None else None,
+            "medium": self.medium,
+            "medium_reason": MEDIUM_THIN_REASON if self.medium is None else None,
+            "affiliated_university_id": self.affiliated_university_id,
+            "affiliation_reason": (
+                AFFILIATION_THIN_REASON if self.affiliated_university_name is None else None
+            ),
             "needs_review": self.needs_review,
             "review_reasons": list(self.review_reasons),
             "existing_id": self.existing_id,
@@ -211,6 +238,22 @@ class MaterialiseResult:
     #: planned retirements). A retired row is out of scoping forever: never
     #: scored, never ranked, never merged into a real programme.
     retired: int = 0
+    #: Plan entries with no medium claim (``medium_reason=thin_no_medium_claim``):
+    #: counted explicitly so a medium-less run is visible in the stage ledger
+    #: instead of looking complete. UNKNOWN is a count, never a value.
+    programmes_without_medium: int = 0
+    #: Plan entries with no affiliation claim
+    #: (``affiliation_reason=thin_no_affiliation_claim``). A present but
+    #: unresolved affiliation name is not counted here: it already carries
+    #: ``needs_review``/``affiliated_university_unresolved``.
+    programmes_without_affiliation: int = 0
+    #: Bounded gapfill requests actually queued this run for the medium
+    #: field (``queued_now``): a pending/cooled/exhausted pair queues
+    #: nothing and is counted as skipped instead.
+    medium_gapfill_queued: int = 0
+    medium_gapfill_skipped: int = 0
+    affiliation_gapfill_queued: int = 0
+    affiliation_gapfill_skipped: int = 0
     #: One audit entry per stored row that was folded (or kept because it had
     #: no current row to fold into) or retired, with ids, names, reason and
     #: repo stats.
@@ -246,6 +289,12 @@ class MaterialiseResult:
             "programmes_without_seats": self.programmes_without_seats,
             "seats_gapfill_queued": self.seats_gapfill_queued,
             "seats_gapfill_skipped": self.seats_gapfill_skipped,
+            "programmes_without_medium": self.programmes_without_medium,
+            "programmes_without_affiliation": self.programmes_without_affiliation,
+            "medium_gapfill_queued": self.medium_gapfill_queued,
+            "medium_gapfill_skipped": self.medium_gapfill_skipped,
+            "affiliation_gapfill_queued": self.affiliation_gapfill_queued,
+            "affiliation_gapfill_skipped": self.affiliation_gapfill_skipped,
             "reconciliations": [dict(entry) for entry in self.reconciliations],
         }
 
@@ -695,6 +744,9 @@ def materialise_programmes(
                 changed_fields=changes,
                 field_sources=dict(resolved.field_sources),
                 seats=resolved.seats,
+                medium=resolved.medium,
+                affiliated_university_name=resolved.affiliated_university_name,
+                affiliated_university_id=resolved.affiliated_university_id,
                 needs_review=resolved.needs_review,
                 review_reasons=resolved.review_reasons,
                 existing_id=existing_id,
@@ -746,6 +798,21 @@ def materialise_programmes(
             cooldowns=gapfill_cooldowns,
             max_attempts=gapfill_max_attempts,
         )
+    programmes_without_medium = sum(1 for entry in entries if entry.medium is None)
+    programmes_without_affiliation = sum(
+        1 for entry in entries if entry.affiliated_university_name is None
+    )
+    gap_counts = MediumAffiliationGapCounts()
+    if gapfill_requests is not None and not dry_run:
+        gap_counts = queue_medium_affiliation_gapfill(
+            drafts=drafts,
+            entries=entries,
+            claims=claims,
+            mapping=mapping,
+            requests=gapfill_requests,
+            cooldowns=gapfill_cooldowns,
+            max_attempts=gapfill_max_attempts,
+        )
 
     return MaterialiseResult(
         claims=len(claims),
@@ -760,6 +827,12 @@ def materialise_programmes(
         drafts=tuple(drafts),
         merged=merged + stale_merged,
         retired=retired,
+        programmes_without_medium=programmes_without_medium,
+        programmes_without_affiliation=programmes_without_affiliation,
+        medium_gapfill_queued=gap_counts.medium_queued,
+        medium_gapfill_skipped=gap_counts.medium_skipped,
+        affiliation_gapfill_queued=gap_counts.affiliation_queued,
+        affiliation_gapfill_skipped=gap_counts.affiliation_skipped,
         reconciliations=tuple(retirement_audit + reconciliations),
         programmes_without_seats=programmes_without_seats,
         seats_gapfill_queued=seats_gapfill_queued,
@@ -1100,6 +1173,12 @@ def materialise_stage_run(stage: Any, *, summary: RunSummary) -> list[Any]:
     summary.bump("programmes_without_seats", result.programmes_without_seats)
     summary.bump("seats_gapfill_queued", result.seats_gapfill_queued)
     summary.bump("seats_gapfill_skipped", result.seats_gapfill_skipped)
+    summary.bump("programmes_without_medium", result.programmes_without_medium)
+    summary.bump("medium_gapfill_queued", result.medium_gapfill_queued)
+    summary.bump("medium_gapfill_skipped", result.medium_gapfill_skipped)
+    summary.bump("programmes_without_affiliation", result.programmes_without_affiliation)
+    summary.bump("affiliation_gapfill_queued", result.affiliation_gapfill_queued)
+    summary.bump("affiliation_gapfill_skipped", result.affiliation_gapfill_skipped)
     summary.bump("programmes_rejected", len(result.rejected))
     if result.rejected:
         summary.metadata["programme_rejections"] = list(result.rejected)[:50]
@@ -1133,6 +1212,8 @@ def materialise_stage_run(stage: Any, *, summary: RunSummary) -> list[Any]:
 
 
 __all__ = [
+    "AFFILIATION_THIN_REASON",
+    "MEDIUM_THIN_REASON",
     "AggregateRefusal",
     "EvidenceCompleteness",
     "FieldChange",
