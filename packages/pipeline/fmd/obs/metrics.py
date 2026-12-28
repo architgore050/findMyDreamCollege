@@ -323,6 +323,13 @@ class ResourceSampler:
         self._thread: threading.Thread | None = None
         self._gpu: list[dict[str, float]] = []
         self._proc: list[dict[str, float]] = []
+        # Samples taken after the phase body ended (the one final sample on
+        # stop): kept apart so a restarted model server's VRAM/RAM can never
+        # masquerade as the phase's own peak (measured: a standalone acquire's
+        # final sample read the restarted 14.7 GiB server, not the 1.9 GiB
+        # conversion it was attributed to).
+        self._gpu_post_exit: list[dict[str, float]] = []
+        self._proc_post_exit: list[dict[str, float]] = []
         self._probe_errors: set[str] = set()
         self._lock = threading.Lock()
 
@@ -353,16 +360,19 @@ class ResourceSampler:
             self._sample_once()
             self._stop.wait(self.interval_s)
         # One final sample so a phase shorter than the interval still records.
-        self._sample_once()
+        # It is taken after the phase body ended, so it lands in the post-exit
+        # lists: it is evidence about what ran next (e.g. a restarted model
+        # server), never about this phase's own peak.
+        self._sample_once(post_exit=True)
 
-    def _sample_once(self) -> None:
+    def _sample_once(self, *, post_exit: bool = False) -> None:
         with self._lock:
             gpu = self._safe(self._probe_gpu, "gpu")
             if gpu is not None:
-                self._gpu.append(gpu)
+                (self._gpu_post_exit if post_exit else self._gpu).append(gpu)
             proc = self._safe(self._probe_proc, "process")
             if proc is not None:
-                self._proc.append(proc)
+                (self._proc_post_exit if post_exit else self._proc).append(proc)
 
     def _safe(self, probe: Any, name: str) -> dict[str, float] | None:
         try:
@@ -379,9 +389,17 @@ class ResourceSampler:
 
     # ------------------------------------------------------------------ results
     def summary(self) -> dict[str, Any]:
-        """Aggregates for one record: means + peaks, ``null`` when unsampled."""
+        """Aggregates for one record: means + peaks, ``null`` when unsampled.
+
+        Peaks/means cover in-phase samples only. Post-exit samples (the final
+        sample on stop, taken after the phase body ended) are reported
+        separately as ``*_post_exit_mib`` so a server restarted after the
+        window closes never inflates this phase's peak; ``None`` when no
+        in-phase sample exists (UNKNOWN, never the post-exit value).
+        """
         with self._lock:
             gpu, proc = list(self._gpu), list(self._proc)
+            gpu_post, proc_post = list(self._gpu_post_exit), list(self._proc_post_exit)
 
         def pick(rows: list[dict[str, float]], key: str) -> list[float]:
             return [row[key] for row in rows if row.get(key) is not None]
@@ -413,6 +431,11 @@ class ResourceSampler:
             "rss_tree_source": tree_source,
             "rss_tree_cgroup": tree_cgroup,
             "gpu_samples": len(gpu),
+            # Post-exit (final-sample) peaks, kept apart from the phase peaks
+            # above: what the host looked like after this phase ended.
+            "vram_post_exit_mib": max(pick(gpu_post, "vram_used_mib"), default=None),
+            "rss_post_exit_mib": max(pick(proc_post, "rss_mib"), default=None),
+            "rss_tree_post_exit_mib": max(pick(proc_post, "rss_tree_mib"), default=None),
         }
 
 

@@ -877,6 +877,11 @@ def run_pipeline(
             # from the stage pid's own RSS so a grandchild-heavy stage is
             # attributable at stage end instead of reading as its small pid.
             tree_peak: dict[str, Any] = {"value": None, "source": None, "cgroup": None}
+            # Flipped once the stage child has exited: samples taken from then
+            # on (the sampler's final sample on stop) measure the host AFTER
+            # the stage — e.g. a model server the stage itself restarted —
+            # never the stage's own conversion peak.
+            sampling_state: dict[str, bool] = {"post_exit": False}
 
             def gpu_probe(_latest: dict[str, dict[str, float]] = latest) -> dict[str, float] | None:
                 sample = resource_probes[0]() if resource_probes else query_gpu_telemetry()
@@ -890,6 +895,7 @@ def run_pipeline(
                 _holder: dict[str, int | None] = pid_holder,
                 _latest: dict[str, dict[str, float]] = latest,
                 _tree_peak: dict[str, Any] = tree_peak,
+                _state: dict[str, bool] = sampling_state,
                 _stage: str = planned.id,
                 _started: float = stage_started,
             ) -> dict[str, float] | None:
@@ -907,7 +913,8 @@ def run_pipeline(
                     _latest["proc"] = sample
                     tree_value = sample.get("rss_tree_mib")
                     if (
-                        isinstance(tree_value, (int, float))
+                        not _state.get("post_exit")
+                        and isinstance(tree_value, (int, float))
                         and not isinstance(tree_value, bool)
                         and (_tree_peak["value"] is None or float(tree_value) > _tree_peak["value"])
                     ):
@@ -917,6 +924,9 @@ def run_pipeline(
                 fields: dict[str, Any] = {
                     "stage": _stage,
                     "elapsed_s": round(time.monotonic() - _started, 3),
+                    # The stage child has exited: this sample is post-window
+                    # evidence (restart peak), not conversion evidence.
+                    "post_exit": bool(_state.get("post_exit")),
                 }
                 for key in ("gpu_util_pct", "vram_used_mib", "power_draw_w"):
                     fields[key] = _latest.get("gpu", {}).get(key)
@@ -983,11 +993,25 @@ def run_pipeline(
                 result = ProcessResult(returncode=127)
                 spawn_error = f"spawn failed: {exc}"
             finally:
+                # The child has exited: the sampler's final sample on stop is
+                # post-exit evidence, marked as such on the event.
+                sampling_state["post_exit"] = True
                 sampler.stop()
 
-            # Final tree reading at stage end: a live cgroup peak still
-            # answers after the child exits; a dead pid simply leaves the
-            # sampled peak standing (UNKNOWN when nothing was ever sampled).
+            # Conversion-phase tree peak: what the sampler saw while the stage
+            # child ran. Frozen here, before any stage-end reading merges in.
+            conversion_tree_peak = tree_peak["value"]
+            # Final tree readings at stage end, read directly (the crawl
+            # tree-RSS mechanism, reused — no second sampler):
+            # * the child-pid reading keeps the historical overall peak
+            #   honest when the child is still measurable;
+            # * the unit reading uses THIS process's cgroup, which outlives
+            #   the dead child pid: the unit ``memory.peak`` still answers
+            #   after the child exits and includes post-window work (a
+            #   restarted model server the stage started). It is recorded
+            #   separately as the unit peak, never merged into the
+            #   conversion peak. UNKNOWN (None) when unmeasurable.
+            unit_peak: dict[str, Any] = {"value": None, "source": None, "cgroup": None}
             if not resource_probes:
                 try:
                     final_tree = query_tree_usage(pid_holder.get("pid") or os.getpid())
@@ -1001,6 +1025,18 @@ def run_pipeline(
                         tree_peak["value"] = float(final_value)
                         tree_peak["source"] = final_tree.get("rss_tree_source")
                         tree_peak["cgroup"] = final_tree.get("rss_tree_cgroup")
+                try:
+                    unit_tree = query_tree_usage(os.getpid())
+                except Exception:  # telemetry must never fail the stage
+                    unit_tree = None
+                if unit_tree:
+                    unit_value = unit_tree.get("rss_tree_mib")
+                    if isinstance(unit_value, (int, float)) and not isinstance(unit_value, bool):
+                        unit_peak = {
+                            "value": float(unit_value),
+                            "source": unit_tree.get("rss_tree_source"),
+                            "cgroup": unit_tree.get("rss_tree_cgroup"),
+                        }
 
             duration = round(max(time.monotonic() - stage_started, 0.0), 3)
             counts = _final_counts(accumulator, stdout_path, stderr_path)
@@ -1029,6 +1065,13 @@ def run_pipeline(
                 "rss_tree_peak_mib": tree_peak["value"],
                 "rss_tree_peak_source": tree_peak["source"],
                 "rss_tree_cgroup": tree_peak["cgroup"],
+                # Conversion-phase tree peak (sampled while the child ran),
+                # held apart from the unit cgroup peak read at stage end
+                # (which includes any post-window restart the stage started).
+                "rss_conversion_tree_peak_mib": conversion_tree_peak,
+                "rss_unit_peak_mib": unit_peak["value"],
+                "rss_unit_peak_source": unit_peak["source"],
+                "rss_unit_cgroup": unit_peak["cgroup"],
             }
 
             if result.timed_out:

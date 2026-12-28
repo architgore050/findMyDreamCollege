@@ -143,9 +143,11 @@ def test_sampler_with_fake_probes() -> None:
         interval_s=0.05, probe_gpu=lambda: next(samples), probe_proc=lambda: next(procs)
     )
     with sampler:
-        while len(sampler._gpu) < 2 or len(sampler._proc) < 2:  # determinism, not timing
-            if not sampler._stop.wait(0.01):
-                break
+        # Wait for both in-phase samples (the final sample on stop is
+        # post-exit evidence now, never a phase sample).
+        deadline = time.monotonic() + 5.0
+        while (len(sampler._gpu) < 2 or len(sampler._proc) < 2) and time.monotonic() < deadline:
+            sampler._stop.wait(0.01)
     summary = sampler.summary()
     assert summary["gpu_util_pct"] == pytest.approx(50.0)
     assert summary["vram_peak_mib"] == 3000.0
@@ -156,6 +158,47 @@ def test_sampler_with_fake_probes() -> None:
     assert summary["rss_tree_peak_mib"] == 1400.0
     assert summary["rss_tree_peak_mib"] >= summary["rss_mib"]
     assert summary["rss_tree_source"] == "descendant_rss"
+    assert summary["gpu_samples"] == 2
+
+
+def test_sampler_final_sample_is_post_exit_not_the_phase_peak() -> None:
+    """The final sample on stop measures what ran next, not this phase.
+
+    Synthetic series: in-phase conversion samples peak at 1916 MiB, then the
+    sampler stops and its final sample reads the restarted model server at
+    14772 MiB. The phase peak must exclude the spike; the spike is the
+    post-exit peak.
+    """
+    gpu_series = iter(
+        [
+            {"gpu_util_pct": 10.0, "vram_used_mib": 1200.0, "power_draw_w": 50.0},
+            {"gpu_util_pct": 20.0, "vram_used_mib": 1916.0, "power_draw_w": 60.0},
+            {"gpu_util_pct": 0.0, "vram_used_mib": 14772.0, "power_draw_w": 300.0},
+        ]
+    )
+    proc_series = iter(
+        [
+            {"cpu_percent": 10.0, "rss_mib": 2000.0, "rss_tree_mib": 3000.0},
+            {"cpu_percent": 20.0, "rss_mib": 2400.0, "rss_tree_mib": 4399.0},
+            {"cpu_percent": 5.0, "rss_mib": 9000.0, "rss_tree_mib": 12800.0},
+        ]
+    )
+    sampler = ResourceSampler(
+        interval_s=0.05,
+        probe_gpu=lambda: next(gpu_series),
+        probe_proc=lambda: next(proc_series),
+    )
+    with sampler:
+        deadline = time.monotonic() + 5.0
+        while (len(sampler._gpu) < 2 or len(sampler._proc) < 2) and time.monotonic() < deadline:
+            sampler._stop.wait(0.01)
+    summary = sampler.summary()
+    assert summary["vram_peak_mib"] == 1916.0
+    assert summary["vram_post_exit_mib"] == 14772.0
+    assert summary["rss_mib"] == 2400.0
+    assert summary["rss_post_exit_mib"] == 9000.0
+    assert summary["rss_tree_peak_mib"] == 4399.0
+    assert summary["rss_tree_post_exit_mib"] == 12800.0
     assert summary["gpu_samples"] == 2
 
 

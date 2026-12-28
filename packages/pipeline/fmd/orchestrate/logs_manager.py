@@ -218,17 +218,45 @@ def _stage_summaries(
     return {}
 
 
-def _vram_peak(events: Iterable[dict[str, Any]]) -> float | None:
-    """Peak ``vram_used_mib`` across ``resource.sample`` events (UNKNOWN if none)."""
-    peak: float | None = None
+def _vram_peaks(
+    events: Iterable[dict[str, Any]],
+) -> tuple[float | None, float | None]:
+    """``(conversion_peak, restart_peak)`` VRAM (MiB) across resource samples.
+
+    Samples the pipeline sampler marked ``post_exit`` (taken after the stage
+    child exited — the sampler's final sample on stop) measure the host
+    after the stage, e.g. a model server restarted inside the acquire
+    window before the child died. They are the restart peak, never the
+    conversion peak: attributing the restarted server's 14.7 GiB to a
+    1.9 GiB conversion is exactly the misattribution this split exists to
+    prevent. Samples without the marker (recorded runs predating it, other
+    producers) are in-window evidence. Either peak is ``None`` (UNKNOWN)
+    when no sample of its kind exists.
+    """
+    conversion: float | None = None
+    restart: float | None = None
     for event in events:
         value = event.get("vram_used_mib")
-        if value is None:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
             continue
-        value = float(value)
-        if peak is None or value > peak:
-            peak = value
-    return peak
+        numeric = float(value)
+        if event.get("post_exit") is True:
+            if restart is None or numeric > restart:
+                restart = numeric
+        elif conversion is None or numeric > conversion:
+            conversion = numeric
+    return conversion, restart
+
+
+def _vram_peak(events: Iterable[dict[str, Any]]) -> float | None:
+    """Conversion-phase peak ``vram_used_mib`` (UNKNOWN if none sampled).
+
+    Post-exit samples are excluded (see :func:`_vram_peaks`): the headline
+    peak answers "how much VRAM did the stage's own work use", never "how
+    much did the restarted server hold afterwards".
+    """
+    conversion, _restart = _vram_peaks(events)
+    return conversion
 
 
 def _rss_peak(events: Iterable[dict[str, Any]]) -> tuple[float | None, dict[str, float]]:
@@ -255,52 +283,109 @@ def _rss_peak(events: Iterable[dict[str, Any]]) -> tuple[float | None, dict[str,
 
 def _rss_tree_peak(
     events: Iterable[dict[str, Any]],
-) -> tuple[float | None, dict[str, float], dict[str, str], dict[str, str]]:
-    """Whole-tree RSS peak (MiB), overall/per stage, with its source labels.
+) -> tuple[
+    float | None,
+    dict[str, float],
+    dict[str, str],
+    dict[str, str],
+    float | None,
+    dict[str, float],
+    float | None,
+    dict[str, float],
+    dict[str, str],
+    dict[str, str],
+]:
+    """Whole-tree RSS peaks (MiB): overall, conversion-phase and unit, per stage.
 
     Reads ``rss_tree_mib`` on ``resource.sample`` events and the stage-end
-    ``rss_tree_peak_mib`` the pipeline records, taking the max of either.
-    Labelled distinctly from the single-pid ``rss_peak_mib``: a stage that
-    spawned a ~1 GiB grandchild peaks here while its pid stays small.
+    ``rss_tree_peak_mib`` the pipeline records, taking the max of either —
+    the overall peak, labelled distinctly from the single-pid
+    ``rss_peak_mib``: a stage that spawned a ~1 GiB grandchild peaks here
+    while its pid stays small.
+
+    Two further peaks are held apart so post-window memory never
+    masquerades as conversion memory:
+
+    * conversion-phase: in-window samples only (``post_exit`` samples are
+      the restarted server's, not the converter's), plus the stage-end
+      ``rss_conversion_tree_peak_mib`` the pipeline froze while the child
+      ran;
+    * unit: the stage-end ``rss_unit_peak_mib`` read directly from the
+      unit cgroup at stage end, which includes post-window work the stage
+      started in the same unit (a restarted model server).
+
     UNKNOWN (``None``/empty) when nothing tree-shaped was ever sampled.
     """
     peak: float | None = None
     by_stage: dict[str, float] = {}
     source_by_stage: dict[str, str] = {}
     cgroup_by_stage: dict[str, str] = {}
+    conversion_peak: float | None = None
+    conversion_by_stage: dict[str, float] = {}
+    unit_peak: float | None = None
+    unit_by_stage: dict[str, float] = {}
+    unit_source_by_stage: dict[str, str] = {}
+    unit_cgroup_by_stage: dict[str, str] = {}
+
+    def _numeric(raw: Any) -> float | None:
+        return float(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) else None
+
     for event in events:
         kind = event.get("event")
+        stage = str(event.get("stage") or "unknown")
         if kind == "resource.sample":
             raw_value, source_key, cgroup_key = (
                 event.get("rss_tree_mib"),
                 "rss_tree_source",
                 "rss_tree_cgroup",
             )
+            conversion_value = raw_value if event.get("post_exit") is not True else None
         elif kind in ("stage.end", "stage.failed"):
             raw_value, source_key, cgroup_key = (
                 event.get("rss_tree_peak_mib"),
                 "rss_tree_peak_source",
                 "rss_tree_cgroup",
             )
+            conversion_value = event.get("rss_conversion_tree_peak_mib")
+            unit_value = _numeric(event.get("rss_unit_peak_mib"))
+            if unit_value is not None:
+                if unit_value >= unit_by_stage.get(stage, -1.0):
+                    unit_by_stage[stage] = unit_value
+                    if event.get("rss_unit_peak_source"):
+                        unit_source_by_stage[stage] = str(event["rss_unit_peak_source"])
+                    if event.get("rss_unit_cgroup"):
+                        unit_cgroup_by_stage[stage] = str(event["rss_unit_cgroup"])
+                if unit_peak is None or unit_value > unit_peak:
+                    unit_peak = unit_value
         else:
             continue
-        if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
-            continue
-        value = float(raw_value)
-        stage = str(event.get("stage") or "unknown")
-        if value >= by_stage.get(stage, -1.0):
-            by_stage[stage] = value
-            if event.get(source_key):
-                source_by_stage[stage] = str(event[source_key])
-            if event.get(cgroup_key):
-                cgroup_by_stage[stage] = str(event[cgroup_key])
-        if peak is None or value > peak:
-            peak = value
+        value = _numeric(raw_value)
+        if value is not None:
+            if value >= by_stage.get(stage, -1.0):
+                by_stage[stage] = value
+                if event.get(source_key):
+                    source_by_stage[stage] = str(event[source_key])
+                if event.get(cgroup_key):
+                    cgroup_by_stage[stage] = str(event[cgroup_key])
+            if peak is None or value > peak:
+                peak = value
+        converted = _numeric(conversion_value)
+        if converted is not None:
+            if converted >= conversion_by_stage.get(stage, -1.0):
+                conversion_by_stage[stage] = converted
+            if conversion_peak is None or converted > conversion_peak:
+                conversion_peak = converted
     return (
         peak,
         dict(sorted(by_stage.items())),
         dict(sorted(source_by_stage.items())),
         dict(sorted(cgroup_by_stage.items())),
+        conversion_peak,
+        dict(sorted(conversion_by_stage.items())),
+        unit_peak,
+        dict(sorted(unit_by_stage.items())),
+        dict(sorted(unit_source_by_stage.items())),
+        dict(sorted(unit_cgroup_by_stage.items())),
     )
 
 
@@ -1988,11 +2073,20 @@ def compute_run_stats(
     pages = _aggregate_pages(summaries)
     tiers = _aggregate_tiers(summaries)
     page_quarantine = _aggregate_page_quarantine(summaries)
-    vram_peak = _vram_peak(scoped_events)
+    vram_peak, vram_restart_peak = _vram_peaks(scoped_events)
     rss_peak, rss_peak_by_stage = _rss_peak(scoped_events)
-    rss_tree_peak, rss_tree_by_stage, rss_tree_source, rss_tree_cgroup = _rss_tree_peak(
-        scoped_events
-    )
+    (
+        rss_tree_peak,
+        rss_tree_by_stage,
+        rss_tree_source,
+        rss_tree_cgroup,
+        rss_conversion_tree_peak,
+        rss_conversion_tree_by_stage,
+        rss_unit_peak,
+        rss_unit_by_stage,
+        rss_unit_source,
+        rss_unit_cgroup,
+    ) = _rss_tree_peak(scoped_events)
     crawl_insights = _crawl_insights(summaries, scoped_events)
     incidents = _build_incidents(
         selected_run_id, root, summaries, not_cached, t3, unknown, failures, flags, rejections
@@ -2028,12 +2122,23 @@ def compute_run_stats(
         "tiers": tiers,
         "pages": pages,
         "vram_peak_mib": vram_peak,
+        # Conversion-phase vs post-exit (restart) peaks, held apart: the
+        # headline peak is the conversion peak; the restarted server's VRAM
+        # is reported only as the restart peak.
+        "vram_conversion_peak_mib": vram_peak,
+        "vram_restart_peak_mib": vram_restart_peak,
         "rss_peak_mib": rss_peak,
         "rss_peak_mib_by_stage": rss_peak_by_stage,
         "rss_tree_peak_mib": rss_tree_peak,
         "rss_tree_peak_mib_by_stage": rss_tree_by_stage,
         "rss_tree_peak_source_by_stage": rss_tree_source,
         "rss_tree_cgroup_by_stage": rss_tree_cgroup,
+        "rss_conversion_tree_peak_mib": rss_conversion_tree_peak,
+        "rss_conversion_tree_peak_mib_by_stage": rss_conversion_tree_by_stage,
+        "rss_unit_peak_mib": rss_unit_peak,
+        "rss_unit_peak_mib_by_stage": rss_unit_by_stage,
+        "rss_unit_peak_source_by_stage": rss_unit_source,
+        "rss_unit_cgroup_by_stage": rss_unit_cgroup,
         "crawl_insights": crawl_insights,
         "incidents": incidents,
         "context_failures": context_failures,

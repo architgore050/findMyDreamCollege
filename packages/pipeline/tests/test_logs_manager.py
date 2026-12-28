@@ -148,6 +148,102 @@ def test_tree_rss_peak_recorded_distinctly_from_pid_peak(tmp_path: Path):
     assert stats["rss_tree_cgroup_by_stage"] == {"crawl": "/unit.slice/fmd.scope"}
 
 
+def test_post_exit_spike_is_restart_peak_not_conversion_peak(tmp_path: Path):
+    """The sampler's final sample reads the restarted server, not the conversion.
+
+    Measured defect (phase-acquire-1): ``vram_peak_mib=14772`` was the final
+    post-stop sample of the restarted text server; the true conversion peak
+    was 1916 MiB. Post-exit samples are the restart peak, held apart, and the
+    stage-end unit cgroup peak (read directly, incl. the restart) is its own
+    field beside the conversion-phase tree peak.
+    """
+    run_id = "acquire-peak-run"
+    run_dir = tmp_path / "run"
+    raw = run_dir / "raw" / run_id
+    raw.mkdir(parents=True)
+    summary = {
+        "run_id": run_id,
+        "stage": "acquire",
+        "counts": {"selected": 1, "parsed": 1},
+        "failures": [],
+    }
+    (raw / "01-acquire.stdout.log").write_text(json.dumps(summary) + "\n", encoding="utf-8")
+    events = [
+        {
+            "event": "run.start",
+            "run_id": run_id,
+            "chain": ["acquire"],
+            "ts": "2026-12-29T00:00:00Z",
+        },
+        {
+            "event": "resource.sample",
+            "run_id": run_id,
+            "stage": "acquire",
+            "vram_used_mib": 1200.0,
+            "rss_tree_mib": 3000.0,
+            "rss_tree_source": "cgroup_memory.peak",
+            "post_exit": False,
+            "ts": "2026-12-29T00:01:00Z",
+        },
+        {
+            "event": "resource.sample",
+            "run_id": run_id,
+            "stage": "acquire",
+            "vram_used_mib": 1916.0,
+            "rss_tree_mib": 4399.0,
+            "rss_tree_source": "cgroup_memory.peak",
+            "post_exit": False,
+            "ts": "2026-12-29T00:02:00Z",
+        },
+        {
+            "event": "resource.sample",
+            "run_id": run_id,
+            "stage": "acquire",
+            "vram_used_mib": 14772.0,
+            "rss_tree_mib": 12800.0,
+            "rss_tree_source": "cgroup_memory.peak",
+            "post_exit": True,
+            "ts": "2026-12-29T00:03:00Z",
+        },
+        {
+            "event": "stage.end",
+            "run_id": run_id,
+            "stage": "acquire",
+            "rss_tree_peak_mib": 4399.0,
+            "rss_conversion_tree_peak_mib": 4399.0,
+            "rss_unit_peak_mib": 12800.0,
+            "rss_unit_peak_source": "cgroup_memory.peak",
+            "rss_unit_cgroup": "/user.slice/fmd-acquire.scope",
+            "ts": "2026-12-29T00:03:00Z",
+        },
+        {
+            "event": "run.end",
+            "run_id": run_id,
+            "status": "ok",
+            "exit_code": 0,
+            "duration_s": 1.0,
+            "ts": "2026-12-29T00:03:00Z",
+        },
+    ]
+    (run_dir / "events.ndjson").write_text(
+        "".join(json.dumps(event) + "\n" for event in events), encoding="utf-8"
+    )
+
+    stats = compute_run_stats(run_dir, run_id=run_id)
+
+    assert stats["vram_peak_mib"] == 1916.0
+    assert stats["vram_conversion_peak_mib"] == 1916.0
+    assert stats["vram_restart_peak_mib"] == 14772.0
+    assert stats["rss_conversion_tree_peak_mib"] == 4399.0
+    assert stats["rss_conversion_tree_peak_mib_by_stage"] == {"acquire": 4399.0}
+    assert stats["rss_unit_peak_mib"] == 12800.0
+    assert stats["rss_unit_peak_mib_by_stage"] == {"acquire": 12800.0}
+    assert stats["rss_unit_peak_source_by_stage"] == {"acquire": "cgroup_memory.peak"}
+    assert stats["rss_unit_cgroup_by_stage"] == {"acquire": "/user.slice/fmd-acquire.scope"}
+    # The overall tree peak still dominates both phase peaks.
+    assert stats["rss_tree_peak_mib"] == 12800.0
+
+
 def test_page_quarantine_counts_and_shares_are_quality_stats(tmp_path: Path):
     """Quarantined pages are counted with their share, never mistaken for none."""
     run_dir = tmp_path / "run"

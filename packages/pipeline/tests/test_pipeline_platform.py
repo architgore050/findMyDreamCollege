@@ -2458,6 +2458,60 @@ def test_stage_end_records_tree_peak_distinctly_from_pid_peak(config_dir: Path, 
     assert stats["rss_tree_peak_mib"] == 1400.0
     assert stats["rss_tree_peak_mib_by_stage"] == {"crawl": 1400.0}
     assert stats["rss_tree_peak_source_by_stage"] == {"crawl": "descendant_rss"}
+    # The sampled peak is also frozen as the conversion-phase peak; with
+    # injected probes no stage-end unit reading is attempted (UNKNOWN).
+    assert end["rss_conversion_tree_peak_mib"] == 1400.0
+    assert end["rss_unit_peak_mib"] is None
+    assert stats["rss_conversion_tree_peak_mib_by_stage"] == {"crawl": 1400.0}
+
+
+def test_stage_end_reads_unit_cgroup_peak_after_the_child_dies(
+    config_dir: Path, tmp_path: Path, monkeypatch
+):
+    """Stage end reads the unit cgroup directly when the child pid is dead.
+
+    The child-pid reading is UNKNOWN for a dead pid (the old stale/None
+    path); the pipeline process's own unit cgroup still answers, and its
+    ``memory.peak`` — including post-window work the stage started in the
+    same unit — is recorded as the unit peak, apart from conversion.
+    """
+    import os
+
+    import fmd.orchestrate.pipeline as pipeline_mod
+
+    own_pid = os.getpid()
+    seen: list[int | None] = []
+
+    def fake_tree(pid: int | None = None):
+        seen.append(pid)
+        if pid == own_pid:
+            return {
+                "rss_tree_mib": 12800.0,
+                "rss_tree_source": "cgroup_memory.peak",
+                "rss_tree_cgroup": "/user.slice/fmd-run.scope",
+            }
+        return None  # the dead stage child (4242) is unmeasurable by pid
+
+    monkeypatch.setattr(pipeline_mod, "query_tree_usage", fake_tree)
+    runner = FakeRunner({"crawl": [("stdout", _summary("crawl", {"planned": 1}))]})
+    plan = _plan(config_dir, chain="crawl", limit=1, log_dir=tmp_path / "run-unit")
+    result = run_pipeline(_config(config_dir), plan, runner=runner)
+
+    assert result.exit_code == 0
+    assert own_pid in seen  # the unit reading used this process's cgroup
+    events = read_events(result.log_dir)
+    end = next(e for e in events if e["event"] == "stage.end" and e["stage"] == "crawl")
+    assert end["rss_unit_peak_mib"] == 12800.0
+    assert end["rss_unit_peak_source"] == "cgroup_memory.peak"
+    assert end["rss_unit_cgroup"] == "/user.slice/fmd-run.scope"
+    # No proc sample ever succeeded for the dead child: conversion stays
+    # UNKNOWN, never the unit/post-window value misattributed to it.
+    assert end["rss_conversion_tree_peak_mib"] is None
+
+    stats = json.loads((result.log_dir / "logs" / "quality-stats.json").read_text())
+    assert stats["rss_unit_peak_mib"] == 12800.0
+    assert stats["rss_unit_peak_mib_by_stage"] == {"crawl": 12800.0}
+    assert stats["rss_conversion_tree_peak_mib"] is None
 
 
 def test_script_wrapper_is_offline(tmp_path: Path):

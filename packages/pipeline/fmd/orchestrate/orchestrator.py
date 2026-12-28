@@ -1512,6 +1512,12 @@ class Orchestrator:
                     )
             summary.metadata["phased"] = True
             summary.metadata["phase_control"] = window.control
+            # The full window record (timeline, VRAM baseline/residual,
+            # restart attempts): a standalone acquire summary must prove the
+            # stop → convert → restart ordering from its own metadata, the
+            # same evidence the batched route's ``phase_b_gpu_window``
+            # carries, not just ``phase_control=scripted``.
+            summary.metadata["acquire_gpu_window"] = window.as_dict()
             # The window's device is the *resolved request*; the stage's own
             # metadata already carries what the converters actually used.
             summary.metadata["device_requested"] = window.device

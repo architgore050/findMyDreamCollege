@@ -1038,6 +1038,19 @@ def test_orchestrator_acquire_phased_drives_the_server_lifecycle(tmp_path) -> No
     assert harness.controller.stopped is False  # left running, /health-ready
     assert summary.counts["parsed"] == 1
     assert summary.metadata["device"] == "cuda"
+    # The standalone summary carries the full window record (timeline incl.
+    # the stop→verify→restart proof), not just phase_control=scripted.
+    window = summary.metadata["acquire_gpu_window"]
+    assert window["control"] == SCRIPTED
+    assert window["stopped_server"] is True
+    assert window["restart"] is True
+    assert window["ready"] is True
+    timeline_events = [entry["event"] for entry in window["timeline"]]
+    assert timeline_events[0] == "server_stopped"
+    assert "vram_verified" in timeline_events
+    assert "server_restart" in timeline_events
+    assert "server_ready" in timeline_events
+    assert all(isinstance(entry["t_s"], (int, float)) for entry in window["timeline"])
 
 
 def test_orchestrator_acquire_skips_the_window_with_an_empty_queue(tmp_path) -> None:
