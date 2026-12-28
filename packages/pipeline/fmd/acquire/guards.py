@@ -158,10 +158,18 @@ class AnomalyReport:
 
     @property
     def reasons(self) -> tuple[str, ...]:
+        """Stable guard codes (``page_truncated``, ``repetition_loop``, ...).
+
+        Codes only: these flow into stage counter keys
+        (``needs_review_reason:<code>``), so per-page prose must never ride
+        along. The full measured prose stays on each trip's ``reason``
+        (``page 106: page_truncated — measured ...``), carried in the
+        outcome's guard-trip record.
+        """
         seen: list[str] = []
         for trip in self.trips:
-            if trip.reason not in seen:
-                seen.append(trip.reason)
+            if trip.guard not in seen:
+                seen.append(trip.guard)
         return tuple(seen)
 
     def guard_trips_by_name(self) -> dict[str, int]:
@@ -275,9 +283,7 @@ def _reason(
     block_index: int | None = None,
 ) -> str:
     where = f"page {page_no}" if block_index is None else f"page {page_no} block {block_index}"
-    return (
-        f"{where}: {guard} — measured {measured:g}, threshold {threshold:g} ({detail})"
-    )
+    return f"{where}: {guard} — measured {measured:g}, threshold {threshold:g} ({detail})"
 
 
 def _trip(

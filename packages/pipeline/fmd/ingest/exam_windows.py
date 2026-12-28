@@ -59,6 +59,7 @@ from datetime import UTC, date, datetime, time, timedelta, timezone
 from typing import Any
 
 from fmd.db.repositories import ExamWindowCreate
+from fmd.orchestrate.ledger import counter_code
 
 #: Printed deadlines are IST; a date-only value has no time of its own.
 _IST = timezone(timedelta(hours=5, minutes=30), "Asia/Kolkata")
@@ -345,11 +346,13 @@ def skip_counts(skipped: Sequence[Mapping[str, Any]]) -> dict[str, int]:
 
     ``exam_window_skipped.<reason>`` is bumped from this so a zero window count
     is explained on the same summary line that reports it, not buried in
-    metadata.
+    metadata. Reasons pass through :func:`counter_code`: the planner's codes
+    pass unchanged, and any legacy free-text reason lands in its code bucket
+    instead of embedding prose in the stage counts.
     """
     counts: dict[str, int] = {}
     for item in skipped:
-        reason = str(item.get("reason") or "unknown")
+        reason = counter_code(str(item.get("reason") or "unknown"))
         counts[reason] = counts.get(reason, 0) + 1
     return dict(sorted(counts.items()))
 

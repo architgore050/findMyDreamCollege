@@ -35,10 +35,11 @@ from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import Any, get_args
 
 from fmd.db.repositories import CostItemCreate
-from fmd.extract.validate import printed_currency, printed_period
+from fmd.extract.validate import RejectionReason, printed_currency, printed_period
+from fmd.orchestrate.ledger import counter_code
 
 #: Amount predicate -> ``cost_items.category``. The category vocabulary is the
 #: migration's CHECK list; a printed fee that fits none is ``misc``.
@@ -138,7 +139,9 @@ def claim_refusal(claim: Any) -> str | None:
         return "claim_modelled"
     status = str(_get(claim, "verification_status") or "unverified")
     if status == "rejected":
-        return f"claim_rejected.{_rejection_reason(claim)}"
+        # The verifier's reason is prose; it belongs in the skip record's
+        # ``detail`` (see plan_cost_items), never in the counter code.
+        return "claim_rejected"
     if status != "supported":
         return f"claim_{status}"
     role = _get(claim, "document_role")
@@ -177,7 +180,10 @@ def _period(claim: Any) -> tuple[str | None, str | None]:
         return None, "missing_period"
     mapped = COST_PERIODS.get(str(printed))
     if mapped is None:
-        return None, f"period_not_representable.{printed}"
+        # The printed value is evidence detail, not part of the code: the
+        # caller records it in the skip detail (a printed semester fee is
+        # refused here, never annualised).
+        return None, "period_not_representable"
     return mapped, None
 
 
@@ -383,12 +389,22 @@ class CostItemPlan:
 
 
 def skip_counts(skipped: Sequence[Mapping[str, Any]]) -> dict[str, int]:
-    """Skip reasons, sorted: the ``cost_item_skipped.<reason>`` stage counts."""
+    """Skip reasons, sorted: the ``cost_item_skipped.<reason>`` stage counts.
+
+    Reasons pass through :func:`counter_code` so a legacy record whose reason
+    still embeds prose lands in its code bucket; the prose itself stays in
+    the skip record.
+    """
     counts: dict[str, int] = {}
     for item in skipped:
-        reason = str(item.get("reason") or "unknown")
+        reason = counter_code(str(item.get("reason") or "unknown"))
         counts[reason] = counts.get(reason, 0) + 1
     return dict(sorted(counts.items()))
+
+
+#: The extraction rejection-code vocabulary a ``rejected`` outcome's detail
+#: head must belong to before it may name a counter bucket.
+REJECTION_REASONS: frozenset[str] = frozenset(get_args(RejectionReason))
 
 
 def outcome_reason(outcome: Any, detail: Any) -> str:
@@ -396,20 +412,22 @@ def outcome_reason(outcome: Any, detail: Any) -> str:
 
     A rejected money field keeps the rejection's own head (``missing_period``,
     ``unparseable_unit``, ``ambiguous_money``) so the count names the stage
-    reason, not just "rejected".
+    reason, not just "rejected". The head is only trusted when it is one of
+    the extraction rejection codes; any other detail prose collapses to the
+    bare ``rejected`` code (the prose stays in the outcome record).
     """
     text = str(outcome or "unknown")
     if text == "rejected":
         head = str(detail or "").split(":", 1)[0].strip()
-        return f"rejected.{head}" if head else "rejected"
-    return text
+        return f"rejected.{head}" if head in REJECTION_REASONS else "rejected"
+    return counter_code(text)
 
 
 def extraction_skip_counts(items: Sequence[Mapping[str, Any]]) -> dict[str, int]:
     """Extraction refusal reasons with their recorded counts, sorted."""
     counts: dict[str, int] = {}
     for item in items:
-        reason = outcome_reason(item.get("outcome"), item.get("detail"))
+        reason = counter_code(outcome_reason(item.get("outcome"), item.get("detail")))
         counts[reason] = counts.get(reason, 0) + int(item.get("count") or 0)
     return dict(sorted(counts.items()))
 
@@ -447,20 +465,26 @@ def _add_unique(values: list[Any], value: Any) -> None:
 
 def _resolve_period(
     claim: Any, context: _DocumentContext
-) -> tuple[str | None, str | None, str | None]:
-    """``(cost period, refusal reason, joined source)`` for one amount claim."""
+) -> tuple[str | None, str | None, str | None, str | None]:
+    """``(cost period, refusal reason, joined source, refusal detail)``."""
     period, reason = _period(claim)
     if reason != "missing_period":
-        return period, reason, None
+        detail = None
+        if reason == "period_not_representable":
+            qualifier = _get(claim, "qualifier") or {}
+            printed = qualifier.get("period") if isinstance(qualifier, Mapping) else None
+            detail = f"printed period {printed!r} has no cost_items period"
+        return period, reason, None, detail
     mapped = sorted({mapped for _raw, mapped in context.periods})
     if len(mapped) > 1:
-        return None, "ambiguous_period_context", None
+        return None, "ambiguous_period_context", None, None
     if not mapped:
-        return None, "missing_period", None
+        return None, "missing_period", None, None
     cost_period = COST_PERIODS.get(mapped[0])
     if cost_period is None:
-        return None, f"period_not_representable.{mapped[0]}", None
-    return cost_period, None, "fee.period@document"
+        detail = f"printed period {mapped[0]!r} has no cost_items period"
+        return None, "period_not_representable", None, detail
+    return cost_period, None, "fee.period@document", None
 
 
 def _resolve_currency(
@@ -633,7 +657,11 @@ def plan_cost_items(
             predicate = str(_get(row, "predicate"))
             reason = claim_refusal(row)
             if reason is not None:
-                skipped.append(_skip(row, reason))
+                if reason == "claim_rejected":
+                    # Code in the reason, the verifier's prose in the detail.
+                    skipped.append(_skip(row, reason, detail=_rejection_reason(row)))
+                else:
+                    skipped.append(_skip(row, reason))
             elif predicate in FEE_CONTEXT_PREDICATES:
                 context_claims += 1
                 value = str(_get(row, "value") or "").strip()
@@ -674,9 +702,12 @@ def plan_cost_items(
                 skipped.append(_skip(row, currency_reason))
                 continue
             assert currency is not None
-            period, period_reason, period_source = _resolve_period(row, context)
+            period, period_reason, period_source, period_detail = _resolve_period(row, context)
             if period_reason is not None:
-                skipped.append(_skip(row, period_reason))
+                if period_detail is not None:
+                    skipped.append(_skip(row, period_reason, detail=period_detail))
+                else:
+                    skipped.append(_skip(row, period_reason))
                 continue
             assert period is not None
             predicate = str(_get(row, "predicate"))
@@ -901,6 +932,7 @@ __all__ = [
     "FEE_AMOUNT_CATEGORIES",
     "FEE_CONTEXT_PREDICATES",
     "INSTITUTION_SCOPE",
+    "REJECTION_REASONS",
     "CostItemDraft",
     "CostItemPlan",
     "CostItemPlanEntry",

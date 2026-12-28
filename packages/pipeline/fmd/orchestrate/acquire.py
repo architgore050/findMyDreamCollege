@@ -46,7 +46,7 @@ from fmd.acquire.tiers import AcquirePolicy
 from fmd.extract.pipeline import target_for_document
 from fmd.obs.metrics import emit as metrics_emit
 from fmd.orchestrate.extract import DEFAULT_TOOL_VERSION
-from fmd.orchestrate.ledger import RunSummary
+from fmd.orchestrate.ledger import RunSummary, counter_code
 from fmd.orchestrate.retry import (
     RetryPolicy,
     clear_failure,
@@ -696,7 +696,7 @@ class AcquisitionStage:
                 pages=pages,
                 duration_ms=int((time.perf_counter() - started) * 1000),
                 ocr_engine=f"{getattr(doc, 'tool', '') or ''}/{tier or ''}",
-                status=f"needs_review:{reasons[0]}",
+                status=f"needs_review:{counter_code(reasons[0])}",
             )
             outcome: dict[str, Any] = {
                 **item.as_dict(),

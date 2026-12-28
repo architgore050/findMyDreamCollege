@@ -1340,7 +1340,7 @@ class Orchestrator:
         outcome = stage.run(limit=limit, dry_run=dry_run)
         payload = outcome.as_dict()
         for key, value in payload["counts"].items():
-            summary.counts[key] = int(value)
+            summary.bump(key, int(value))
         summary.metadata["gapfill"] = payload
         summary.metadata["run_dir"] = str(directory)
         summary.outcomes.extend(payload["outcomes"])

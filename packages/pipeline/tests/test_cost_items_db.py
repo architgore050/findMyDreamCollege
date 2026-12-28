@@ -179,7 +179,7 @@ def test_complete_fee_tuple_materialises_and_partial_tuple_is_counted(pg_databas
     assert result.written == 1
     reasons = skip_counts(result.skipped)
     assert reasons["missing_period"] == 1
-    assert reasons["claim_rejected.verifier_contradicted"] == 1
+    assert reasons["claim_rejected"] == 1
     assert [(item["predicate"], item["count"]) for item in result.extraction_skipped] == [
         ("fee.tuition", 1)
     ]

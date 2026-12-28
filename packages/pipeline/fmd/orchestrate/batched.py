@@ -2196,7 +2196,7 @@ def _merge(master: RunSummary, cycle: RunSummary) -> None:
     for key, value in cycle.counts.items():
         if key == "llm_calls":
             continue  # already forwarded by the cycle
-        master.counts[key] = master.counts.get(key, 0) + value
+        master.bump(key, value)
     master.outcomes.extend(cycle.outcomes)
     master.failures.extend(cycle.failures)
     # Whole-corpus tallies are computed once per run; keep the by-reason detail

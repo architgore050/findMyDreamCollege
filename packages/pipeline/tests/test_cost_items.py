@@ -176,7 +176,9 @@ def test_semester_fee_is_refused_instead_of_annualised() -> None:
     plan = plan_cost_items(claims, programmes_for=_programmes)
 
     assert plan.drafts == ()
-    assert plan.skipped[0]["reason"] == "period_not_representable.per_semester"
+    # The counter code is stable; the printed period is evidence detail.
+    assert plan.skipped[0]["reason"] == "period_not_representable"
+    assert "per_semester" in plan.skipped[0]["detail"]
 
 
 def test_printed_total_is_refused_beside_a_component() -> None:
@@ -359,7 +361,9 @@ def test_rejected_claim_records_its_reason() -> None:
     plan = plan_cost_items(claims, programmes_for=_programmes)
 
     assert plan.drafts == ()
-    assert plan.skipped[0]["reason"] == "claim_rejected.verifier_wrong_field_after_repair"
+    # Code only in the reason; the verifier's reason rides in the detail.
+    assert plan.skipped[0]["reason"] == "claim_rejected"
+    assert plan.skipped[0]["detail"] == "verifier_wrong_field_after_repair"
     assert plan.skipped[0]["claim_id"] == 1
 
 

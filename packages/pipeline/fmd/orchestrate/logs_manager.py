@@ -59,6 +59,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from fmd.orchestrate.ledger import counter_code
 from fmd.orchestrate.pipeline_events import events_for_run, read_events
 
 logger = logging.getLogger(__name__)
@@ -340,7 +341,8 @@ def _aggregate_not_cached(summaries: dict[str, dict[str, Any]]) -> dict[str, Any
                 record = _not_cached_record(_DocView(outcome), outcome)
             reason = str(record.get("reason") or "unknown")
             tier = record.get("tier")
-            by_reason[reason] = by_reason.get(reason, 0) + 1
+            coded = counter_code(reason)
+            by_reason[coded] = by_reason.get(coded, 0) + 1
             if tier is not None:
                 by_tier[str(tier)] = by_tier.get(str(tier), 0) + 1
             total += 1
@@ -391,7 +393,10 @@ def _aggregate_t3(summaries: dict[str, dict[str, Any]]) -> dict[str, Any]:
         seen.add(key)
         total += 1
         for reason in reasons:
-            by_reason[str(reason)] = by_reason.get(str(reason), 0) + 1
+            # by_reason keys are counter codes; the record keeps the reasons
+            # exactly as the outcome carried them (legacy prose included).
+            coded = counter_code(str(reason))
+            by_reason[coded] = by_reason.get(coded, 0) + 1
         records.append({"stage": stage, "reasons": list(reasons), "outcome": outcome})
 
     for stage_name in ("extract", "extract_batched"):
@@ -477,7 +482,8 @@ def _aggregate_flags(summaries: dict[str, dict[str, Any]]) -> dict[str, Any]:
     stages: set[str] = set()
 
     def bump(reason: str, field_name: str | None) -> None:
-        by_reason[reason] = by_reason.get(reason, 0) + 1
+        coded = counter_code(reason)
+        by_reason[coded] = by_reason.get(coded, 0) + 1
         if field_name:
             by_field[field_name] = by_field.get(field_name, 0) + 1
 
@@ -597,7 +603,8 @@ def _aggregate_rejections(summaries: dict[str, dict[str, Any]]) -> dict[str, Any
                         continue
                     reason = str(item.get("reason") or "unknown")
                     field_name = item.get("field")
-                    by_reason[reason] = by_reason.get(reason, 0) + 1
+                    coded = counter_code(reason)
+                    by_reason[coded] = by_reason.get(coded, 0) + 1
                     if isinstance(field_name, str):
                         by_field[field_name] = by_field.get(field_name, 0) + 1
                     records.append(
@@ -618,7 +625,8 @@ def _aggregate_rejections(summaries: dict[str, dict[str, Any]]) -> dict[str, Any
                     )
                 continue
             for reason in outcome.get("reasons") or []:
-                by_reason[str(reason)] = by_reason.get(str(reason), 0) + 1
+                coded = counter_code(str(reason))
+                by_reason[coded] = by_reason.get(coded, 0) + 1
                 records.append(
                     {
                         "stage": stage_name,
@@ -794,14 +802,14 @@ def _aggregate_failures(
             if not isinstance(failure, dict):
                 continue
             total += 1
-            reason = str(failure.get("reason") or "child_nonzero")
-            by_reason[reason] = by_reason.get(reason, 0) + 1
+            coded = counter_code(str(failure.get("reason") or "child_nonzero"))
+            by_reason[coded] = by_reason.get(coded, 0) + 1
     for event in events:
         if event.get("event") != "stage.failed":
             continue
         total += 1
-        reason = str(event.get("reason") or "child_nonzero")
-        by_reason[reason] = by_reason.get(reason, 0) + 1
+        coded = counter_code(str(event.get("reason") or "child_nonzero"))
+        by_reason[coded] = by_reason.get(coded, 0) + 1
     return {"count": total, "by_reason": dict(sorted(by_reason.items()))}
 
 
@@ -1021,10 +1029,13 @@ def _per_document_records(
             if isinstance(kind, str):
                 record["outcomes"].append(kind)
             if kind == "abstained":
-                _bump(record["abstain_flags_by_reason"], str(outcome.get("reason") or "abstained"))
+                _bump(
+                    record["abstain_flags_by_reason"],
+                    counter_code(str(outcome.get("reason") or "abstained")),
+                )
             if kind == "t3":
                 for reason in outcome.get("reasons") or ["tier_escalation"]:
-                    _bump(record["t3_flags_by_reason"], str(reason))
+                    _bump(record["t3_flags_by_reason"], counter_code(str(reason)))
 
             for field in ("claims", "unknown", "verified", "unverified", "verification_rejected"):
                 value = _int_or_none(outcome.get(field))
@@ -1038,7 +1049,7 @@ def _per_document_records(
             # reasons are one-per-rejected-claim.
             if kind == "extracted":
                 for reason in [str(item) for item in outcome.get("reasons") or []]:
-                    _bump(record["rejected_claims_by_reason"], reason)
+                    _bump(record["rejected_claims_by_reason"], counter_code(reason))
             failed = outcome.get("chunk_failed_windows")
             if isinstance(failed, list):
                 record["failed_windows"] = len(failed)

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -31,6 +32,67 @@ from fmd.db.repositories import PipelineRunCreate, PipelineRunsRepo
 #: Crawl's real fetch outcomes. Anything else it records (planning, queue
 #: bookkeeping, warnings) is not effective work and must never make a run green.
 CRAWL_EFFECTIVE_COUNT_KEYS = ("fetched", "stored", "deduped", "not_modified", "rejected")
+
+#: Maximum length of a stage counter key. Longer keys are repaired by
+#: :func:`counter_code` (trailing segments dropped) at the ledger boundary.
+MAX_COUNTER_KEY_LENGTH = 80
+
+#: The code vocabulary a counter key must stay inside: lowercase snake tokens
+#: joined by ``.`` / ``:`` / ``_`` / ``-``. Prose never belongs in a key.
+_COUNTER_KEY_RE = re.compile(r"^[a-z0-9]+(?:[._:-][a-z0-9]+)*$")
+_COUNTER_SEGMENT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+#: A guard trip's prose reason is ``page 106: page_truncated — measured ...``:
+#: the stable code is the word immediately before the em dash. Page numbers
+#: and measured values stay in the outcome/incident record, never the key.
+_ANOMALY_CODE_WORD = re.compile(r"\b([a-z][a-z0-9_]*)\s+—")
+
+#: Counter key for a reason no code could be recovered from. The full prose
+#: stays in the outcome/metadata record that produced the count.
+UNKNOWN_COUNTER_KEY = "unknown_reason"
+
+
+def counter_code(key: str) -> str:
+    """The stable short code for a counter key (the ledger's one vocabulary).
+
+    A key already inside the code vocabulary passes through unchanged, so
+    every well-formed emitter is untouched. A key built from free text —
+    a verifier's prose rejection reason, a per-page guard trip — is repaired
+    segment by segment: code segments keep their place, an anomaly-prose
+    segment collapses to its guard code, and any other prose segment drops
+    (it remains fully available in the outcome/metadata record). Totals are
+    never lost: collapsing segments only renames the bucket the count lands
+    in, never drops the count.
+    """
+    text = str(key or "").strip()
+    if text and len(text) <= MAX_COUNTER_KEY_LENGTH and _COUNTER_KEY_RE.match(text):
+        return text
+    kept: list[tuple[str | None, str]] = []
+    delimiter: str | None = None
+    for token in re.split(r"([.:])", text):
+        if token in (".", ":"):
+            delimiter = token
+            continue
+        segment = token.strip()
+        if not segment:
+            delimiter = None
+            continue
+        if _COUNTER_SEGMENT_RE.match(segment):
+            kept.append((delimiter, segment))
+        else:
+            match = _ANOMALY_CODE_WORD.search(segment)
+            if match is not None and _COUNTER_SEGMENT_RE.match(match.group(1)):
+                kept.append((delimiter, match.group(1)))
+            # Otherwise the segment is prose: dropped from the key, kept in
+            # the outcome/metadata record that carried it.
+        delimiter = None
+    if not kept:
+        return UNKNOWN_COUNTER_KEY
+    rendered = kept[0][1] + "".join(f"{delim or '.'}{segment}" for delim, segment in kept[1:])
+    while len(rendered) > MAX_COUNTER_KEY_LENGTH and len(kept) > 1:
+        kept.pop()
+        rendered = kept[0][1] + "".join(f"{delim or '.'}{segment}" for delim, segment in kept[1:])
+    return rendered[:MAX_COUNTER_KEY_LENGTH] if len(rendered) > MAX_COUNTER_KEY_LENGTH else rendered
+
 
 #: Per-stage work counters: the stage's own items-out (the ``count_key`` in
 #: ``config/pipeline.yaml:stages``) plus committed outcomes. ``effective`` sums
@@ -88,7 +150,7 @@ class BoundedDetailList(list[Any]):
             return "entry"
         kind = str(entry.get("outcome") or entry.get("status") or "unknown")
         reason = str(entry.get("reason") or "")
-        return f"{kind}:{reason}" if reason else kind
+        return counter_code(f"{kind}:{reason}" if reason else kind)
 
     def append(self, entry: Any) -> None:
         kind = self.kind(entry)
@@ -150,7 +212,11 @@ class RunSummary:
         return max(0, int((self.finished_at - self.started_at).total_seconds() * 1000))
 
     def bump(self, key: str, amount: int = 1) -> None:
-        self.counts[key] = self.counts.get(key, 0) + amount
+        # Every counter key passes the one code vocabulary at this boundary:
+        # emitters build keys from reason codes, and a legacy/free-text reason
+        # collapses to its code here instead of embedding prose in counts.
+        coded = counter_code(key)
+        self.counts[coded] = self.counts.get(coded, 0) + amount
 
     def _effective_keys(self) -> tuple[str, ...] | None:
         """The work counters that define this run's effective work (None: UNKNOWN)."""
