@@ -1544,9 +1544,16 @@ class Crawler:
             self._handle_not_modified(record, result, summary=summary)
             return
         if result.ok:
-            self._handle_ok(
-                record, result, summary=summary, source_id=source_id, body_sha256=body_sha256
-            )
+            started = time.perf_counter()
+            outcomes_before = len(summary.outcomes)
+            try:
+                self._handle_ok(
+                    record, result, summary=summary, source_id=source_id, body_sha256=body_sha256
+                )
+            finally:
+                self._record_apply_duration(
+                    summary, record, started=started, outcomes_before=outcomes_before
+                )
             return
         if result.terminal:
             role = self._role(
@@ -1658,6 +1665,30 @@ class Crawler:
                 )
             return
         summary.fail("crawl.fetch", reason, url=record.url, source_id=source_id or None)
+
+    def _record_apply_duration(
+        self,
+        summary: RunSummary,
+        record: Any,
+        *,
+        started: float,
+        outcomes_before: int,
+    ) -> None:
+        """Per-attempt apply cost (D6): one structured line + outcome field.
+
+        Apply (dedupe, snapshot, plan) runs on the applying thread behind
+        ordered application, so a slow apply is invisible in fetch timings.
+        The duration rides the outcome this attempt appended when it kept
+        one; the log line always carries it, including stored fetches that
+        append no outcome.
+        """
+        apply_ms = round((time.perf_counter() - started) * 1000.0, 3)
+        url = str(getattr(record, "url", "") or "")
+        for outcome in reversed(summary.outcomes[outcomes_before:]):
+            if isinstance(outcome, dict) and outcome.get("url") == url:
+                outcome.setdefault("apply_ms", apply_ms)
+                break
+        logger.info("crawl apply url=%s apply_ms=%.3f", url, apply_ms)
 
     def _emit_fetch_completed(
         self, request: FetchRequest, result: FetchResult | None, elapsed_ms: float
@@ -1987,7 +2018,10 @@ class Crawler:
             )
         else:
             document = self._plan(
-                document, source_id=source_id, text_sample=result.text, summary=summary
+                document,
+                source_id=source_id,
+                text_sample=self._plan_text_sample(result, payload_kind=decision["payload_kind"]),
+                summary=summary,
             )
         if source_id:
             self._source_failures[source_id] = 0
@@ -2325,6 +2359,35 @@ class Crawler:
             )
             logger.warning("role classification fell back to evidence: %s", exc)
             return "evidence"
+
+    def _plan_text_sample(self, result: FetchResult, *, payload_kind: str) -> str | None:
+        """Bounded text sample for planning; PDFs never decode their container.
+
+        A PDF body decoded as text is container junk, and decoding a large
+        one at apply time is pure waste: PDFs go phase-a (``None``), the
+        planner's existing deferred path, and are read by the acquisition
+        stage. Text payloads decode only the planner's own sample bound of
+        prefix bytes (``thresholds.text_sample_chars``), never the whole
+        body. No planner means no sample: ``_plan`` is a no-op anyway.
+        """
+        if self.planner is None or payload_kind == "pdf":
+            return None
+        bound: int | None = None
+        thresholds = getattr(self.planner, "thresholds", None)
+        raw_bound = getattr(thresholds, "text_sample_chars", None)
+        if raw_bound is None:
+            raw_bound = getattr(self.planner, "text_sample_chars", None)
+        if raw_bound:
+            bound = int(raw_bound)
+        if bound is None:
+            return result.text
+        body = result.body or b""
+        encoding = "utf-8"
+        content_type = _header(result, "content-type") or ""
+        marker = "charset="
+        if marker in content_type.lower():
+            encoding = content_type.lower().split(marker, 1)[1].split(";", 1)[0].strip()
+        return body[:bound].decode(encoding, errors="replace")
 
     def _plan(
         self,
