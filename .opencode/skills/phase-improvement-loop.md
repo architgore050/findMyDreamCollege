@@ -210,3 +210,71 @@ again. Never start a scaled run while a smaller rung is red, and never present
 a defect a medium run would have caught as a scale finding: report the rung the
 evidence came from. When a large run finds something new, add a small-scale
 regression (test or fixture) that reproduces it before fixing.
+
+## Sync before anything: local == upstream, always
+
+A stale base silently wastes whole iterations: subagents branch from an old
+SHA, main moves underneath them, and the merge pays in conflicts and rework;
+a stale shared checkout even loads an old copy of this skill. Rules:
+
+- Before dispatching fixes, merging, or starting a run: `git fetch origin`,
+  then `make sync-check` (local `main` vs `origin/main`). Local `main` must
+  equal `origin/main` before anything is dispatched from it.
+- Every subagent branches from the CURRENT `origin/main` tip at dispatch time
+  (record the SHA in its prompt). Never a pinned older SHA.
+- If `origin/main` moved while a branch was in flight, the subagent rebases
+  (or merges) before pushing; the orchestrator re-checks sync before merging.
+- Worktrees live under `~/worktrees` (persistent disk), never `/tmp` (tmpfs:
+  cleared on reboot, quota failures). A worktree whose base is behind
+  `origin/main` is refreshed or recreated, never reused blindly.
+- The shared checkout being behind is a known trap: always read this skill
+  and code from an `origin/main` worktree, not the shared checkout.
+
+## Batch changes: verify per batch, not per micro-fix
+
+Re-running the full suites over every small change is the loop's main cost.
+Instead, changes travel in batches (change trains):
+
+- One analysis produces a ranked defect list; fixes for a stage accumulate as
+  separate commits on ONE branch (one commit per fix, so a red batch is
+  bisectable to the exact fix).
+- Per fix: targeted tests only (affected modules, offline + DB for those
+  modules - seconds to a couple of minutes).
+- Per batch: the full gate once (ruff + offline + DB on the batch tree), then
+  merge. The merge gate runs on the combined tree only.
+- "Iteration" in this skill means one batch + its medium-rung run + deep
+  analysis. Per-fix targeted metrics ride along; the mandatory deep analysis
+  still happens every iteration, at batch granularity.
+- Batch size is bounded by reviewability: one analysis's P0/P1 set for one
+  stage, or ~5-8 fixes, whichever is smaller. A red batch is bisected by
+  commit, fixed, and re-gated - never split blindly.
+
+## Stage contracts: stages improve in parallel against promises
+
+Serial stage-by-stage work is the other main cost: stage N waits for stage
+N-1's run. Replace it with explicit contracts per boundary:
+
+- One handshake doc per stage boundary
+  (`docs/product-development-cycle/contracts/<stage>.md`) stating:
+  INPUT promise (what the previous stage guarantees: schema, invariants,
+  volume profile, UNKNOWN/error semantics) and OUTPUT promise (what this
+  stage guarantees the next), each as measurable checks tied to the 4 signals.
+- Contracts are versioned (`contract_version`, bumped like planner/prompt
+  versions). A breaking change bumps the version and triggers downstream
+  revalidation as one batch; a non-breaking fix never touches downstream.
+- Each stage has a shadow harness: frozen, versioned corpora at its input
+  boundary (frozen frontier seed for crawl, frozen snapshots for acquire,
+  frozen parses for extract, frozen claims for verify/score) plus golden
+  contract tests. A stage subagent runs its medium rung against frozen inputs
+  in minutes - no upstream run needed, current code exercised via `--force`
+  on that stage.
+- Tracks run in parallel: one subagent track per stage, each burning down its
+  contract defects against its frozen corpus. The single GPU is queued
+  (one GPU stage at a time, scheduled centrally); CPU-stage work (plan,
+  verify, materialise, score) is fully parallel.
+- Integration is by contract order at batch merge: orchestrator merges stage
+  trains, runs ONE medium e2e to prove the contracts compose end to end,
+  deep-analyzes that, then the ladder's large rung at milestones. Frozen
+  corpora refresh at each large rung.
+- A contract test failure blocks the batch exactly like a red suite: parallel
+  tracks may not drift from their promises.
