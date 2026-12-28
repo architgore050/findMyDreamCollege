@@ -637,6 +637,14 @@ class AcquisitionStage:
                     # Net of the pages the sample spent: the full conversion
                     # did not run, the sample did.
                     summary.bump("legacy_font_sample_pages_saved", max(pages - sample_pages, 0))
+                downgrade = sample.get("downgrade") or probe_info.get("downgrade")
+                if downgrade:
+                    # Probe-veto downgrade: a Unicode text layer plus a clean
+                    # decoded sample accepted the native text (T0) and
+                    # skipped the full-document OCR. Counted by its short
+                    # code, with the net pages the full OCR saved.
+                    summary.bump(f"legacy_font_downgrade:{downgrade}")
+                    summary.bump("legacy_font_downgrade_pages_saved", max(pages - sample_pages, 0))
         refused = bool(getattr(doc, "is_refused", False))
         if document is not None and not refused:
             # Acquisition succeeded (live conversion or cache hit): settle the

@@ -62,6 +62,7 @@ from fmd.acquire.guards import (
 )
 from fmd.acquire.legacy_font import detect_legacy_font_indic, legacy_indic_evidence
 from fmd.acquire.legacy_font_probe import (
+    UNICODE_TEXT_LAYER,
     LegacyFontProbe,
     probe_legacy_fonts,
     slice_pdf_pages,
@@ -94,6 +95,11 @@ INDIC_FALLBACK_UNAVAILABLE = "indic_fallback_unavailable"
 #: Indic) and no tier could decode it - the transcript is still mojibake, so
 #: it is never handed to the extraction LLM.
 LEGACY_FONT_UNDECODABLE = "legacy_font_undecodable"
+#: Stable downgrade code: a Unicode text layer plus a clean decoded OCR
+#: sample proved the native text readable, so the full OCR was skipped and
+#: the native text layer (T0) accepted. Recorded on the probe record and
+#: counted as ``legacy_font_downgrade:<code>`` by the acquire stage.
+NATIVE_DOWNGRADE_UNICODE_CLEAN_SAMPLE = "unicode_clean_sample"
 _TRUTHY = {"1", "true", "yes", "on"}
 #: Allowed compute devices. CPU and Docling's own ``auto`` detection are
 #: forbidden: a model that silently lands on the CPU is the fallback invariant
@@ -1694,6 +1700,37 @@ def _escalate(
     if sample_park is not None:
         return sample_park
 
+    # Probe-veto downgrade (measured on docs 200/204): the text layer's
+    # fonts are Unicode and the OCR sample decoded clean — the rendered
+    # glyphs are ordinary readable text, so the legacy fingerprint on the
+    # text layer was a heuristic false positive (glued punctuation in
+    # English). Accept the native text layer (T0) instead of burning a
+    # full-document OCR over every page. The sample is the evidence, never
+    # the probe alone: a mixed/Devanagari probe, a sample still carrying
+    # the fingerprint, or a sample with Devanagari all keep the full OCR
+    # path (a Devanagari decode means the rendered glyphs are NOT what the
+    # text layer says, so OCR is still the only faithful reader).
+    downgrade = _native_text_downgrade(probed, sample_info, policy)
+    if downgrade is not None and probed is not None and sample_info is not None:
+        probe_record = {
+            **probed.as_dict(),
+            "sample": {**sample_info, "downgrade": downgrade},
+            "downgrade": downgrade,
+        }
+        return replace(
+            base,
+            tier="T0",
+            legacy_font_indic=True,
+            legacy_font_probe=probe_record,
+            notes=base.notes
+            + tuple(note for note in (probe_note, sample_note) if note)
+            + (
+                f"legacy_font_downgrade: {downgrade} "
+                "(Unicode text layer + clean decoded sample; native text accepted, "
+                "full OCR skipped)",
+            ),
+        )
+
     try:
         result = (t2 or t2_extract)(data)
     except AcquisitionFailed:
@@ -1872,6 +1909,41 @@ def _legacy_sample_before_t2(
     return None, info, f"legacy_font_sample: pages {pages} decoded ({evidence.summary()})"
 
 
+def _native_text_downgrade(
+    probed: LegacyFontProbe | None,
+    sample_info: dict[str, Any] | None,
+    policy: AcquirePolicy,
+) -> str | None:
+    """Short downgrade code when the native text layer may be accepted, else None.
+
+    All of the measured evidence must agree (the sample is the evidence,
+    never the probe alone):
+
+    * the font probe verdict is ``unicode_text_layer`` with no Devanagari
+      in the text layer (a ``mixed`` or Devanagari-bearing probe never
+      downgrades);
+    * the OCR sample verdict is ``decoded``;
+    * the sample shows no legacy fingerprint: its legacy score is below
+      the same routing threshold (``legacy_indic_min_score``) and it
+      carries zero Devanagari chars (a Devanagari decode means the
+      rendered glyphs differ from the text layer, so OCR stays).
+    """
+    if probed is None or sample_info is None:
+        return None
+    if probed.verdict != UNICODE_TEXT_LAYER or probed.devanagari_chars:
+        return None
+    if sample_info.get("verdict") != "decoded":
+        return None
+    if int(sample_info.get("devanagari_chars") or 0):
+        return None
+    score = sample_info.get("score")
+    if isinstance(score, bool) or not isinstance(score, (int, float)):
+        return None
+    if score >= policy.legacy_indic_min_score:
+        return None
+    return NATIVE_DOWNGRADE_UNICODE_CLEAN_SAMPLE
+
+
 def _record_legacy_font(
     result: ExtractedDoc,
     base: ExtractedDoc,
@@ -1886,7 +1958,17 @@ def _record_legacy_font(
     instead of feeding mojibake to the extraction LLM. When OCR/vision decoded
     the rendered page into real Devanagari the result is kept (the remaining
     markers are mixed-script leftovers, not a failed decode).
+
+    A probe-veto downgrade (see :func:`_native_text_downgrade`) has already
+    measured — probe verdict plus a clean decoded sample — that the native
+    text is readable: returning it here unchanged is the downgrade's whole
+    point, and re-deriving the park from the same text-layer fingerprint
+    the sample just vetoed would undo it.
     """
+    probe_record = result.legacy_font_probe or {}
+    sample_record = probe_record.get("sample") or {}
+    if probe_record.get("downgrade") or sample_record.get("downgrade"):
+        return result
     evidence = detect_legacy_font_indic(base.text, min_score=policy.legacy_indic_min_score)
     if evidence is None:
         return result

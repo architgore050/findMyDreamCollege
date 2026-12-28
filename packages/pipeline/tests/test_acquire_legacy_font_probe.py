@@ -435,6 +435,154 @@ def test_a_decodable_sample_is_not_parked() -> None:
     assert doc.legacy_font_probe["sample"]["verdict"] == "decoded"
 
 
+CLEAN_ENGLISH = (
+    "The annual report lists placements and fees for every programme. "
+    "Eligible students: 120. Students placed: 96. Median salary INR 420000."
+)
+
+
+@pytest.mark.skipif(
+    __import__("importlib").util.find_spec("pdftext") is None,
+    reason="pdftext is not installed; run `uv sync --all-extras`",
+)
+def test_unicode_probe_and_clean_decoded_sample_downgrades_to_native_t0() -> None:
+    """Docs 200/204 shape: Unicode fonts + a decoded clean sample ⇒ native T0.
+
+    The text layer carries the legacy fingerprint (score >= threshold, so
+    routing escalated to OCR), the probe says the fonts are Unicode, and
+    the OCR sample renders clean readable English with no fingerprint and
+    no Devanagari. The full-document OCR must not run: the native text
+    layer is accepted as T0 with the downgrade recorded.
+    """
+    calls: list[bytes] = []
+
+    def t2(data: bytes) -> ExtractedDoc:
+        calls.append(data)
+        assert _pdf_page_count(data) == _policy().legacy_font_sample_pages, (
+            "only the sample pages may be converted, never the document"
+        )
+        return _stub_doc(CLEAN_ENGLISH)
+
+    doc = run_tiers(_lookalike_pages(5), policy=_policy(), t2=t2)
+
+    assert len(calls) == 1, "the sample ran; the full OCR must be skipped"
+    assert doc.tier == "T0"
+    assert doc.needs_review is False
+    assert doc.legacy_font_indic is True  # the fingerprint that routed it, audited
+    assert "Affiliated College" in doc.text  # the native text layer, verbatim
+    assert doc.legacy_font_probe is not None
+    assert doc.legacy_font_probe["verdict"] == UNICODE_TEXT_LAYER
+    sample = doc.legacy_font_probe["sample"]
+    assert sample["verdict"] == "decoded"
+    assert sample["devanagari_chars"] == 0
+    assert sample["score"] < _policy().legacy_indic_min_score
+    assert doc.legacy_font_probe["downgrade"] == "unicode_clean_sample"
+    assert sample["downgrade"] == "unicode_clean_sample"
+    assert any("legacy_font_downgrade" in note for note in doc.notes)
+
+
+@pytest.mark.skipif(
+    __import__("importlib").util.find_spec("pdftext") is None,
+    reason="pdftext is not installed; run `uv sync --all-extras`",
+)
+def test_mixed_probe_never_downgrades_even_with_a_clean_sample() -> None:
+    """Doc 606 shape: a mixed probe keeps the full OCR (the sample is not
+    the only evidence; a mixed text layer is not a Unicode text layer)."""
+    from fmd.acquire.legacy_font_probe import MIXED as _MIXED
+    from fmd.acquire.legacy_font_probe import LegacyFontProbe
+
+    probed = LegacyFontProbe(
+        verdict=_MIXED,
+        pages=5,
+        text_chars=1000,
+        devanagari_chars=0,
+        legacy_score=10,
+        legacy_char_share=0.5,
+        fonts=(),
+        detail="mixed probe (test fixture)",
+        sample_pages=(1, 3, 5),
+    )
+    calls: list[bytes] = []
+
+    def t2(data: bytes) -> ExtractedDoc:
+        calls.append(data)
+        return _stub_doc(CLEAN_ENGLISH)
+
+    doc = run_tiers(
+        _lookalike_pages(5),
+        policy=_policy(),
+        t2=t2,
+        legacy_probe=lambda _data, policy=None: probed,
+    )
+
+    assert len(calls) == 2, "sample + full conversion: a mixed probe never downgrades"
+    assert doc.tier == "T2"
+    assert doc.legacy_font_probe is not None
+    assert doc.legacy_font_probe["verdict"] == _MIXED
+    assert "downgrade" not in doc.legacy_font_probe
+
+
+@pytest.mark.skipif(
+    __import__("importlib").util.find_spec("pdftext") is None,
+    reason="pdftext is not installed; run `uv sync --all-extras`",
+)
+def test_devanagari_probe_never_downgrades_even_with_a_clean_sample() -> None:
+    """A Devanagari-bearing probe is not the readable-English false positive."""
+    from fmd.acquire.legacy_font_probe import LegacyFontProbe
+
+    probed = LegacyFontProbe(
+        verdict=UNICODE_TEXT_LAYER,
+        pages=5,
+        text_chars=1000,
+        devanagari_chars=42,
+        legacy_score=10,
+        legacy_char_share=0.0,
+        fonts=(),
+        detail="Unicode Devanagari probe (test fixture)",
+        sample_pages=(1, 3, 5),
+    )
+    calls: list[bytes] = []
+
+    def t2(data: bytes) -> ExtractedDoc:
+        calls.append(data)
+        return _stub_doc(CLEAN_ENGLISH)
+
+    doc = run_tiers(
+        _lookalike_pages(5),
+        policy=_policy(),
+        t2=t2,
+        legacy_probe=lambda _data, policy=None: probed,
+    )
+
+    assert len(calls) == 2, "sample + full conversion: a Devanagari probe never downgrades"
+    assert doc.tier == "T2"
+    assert doc.legacy_font_probe is not None
+    assert "downgrade" not in doc.legacy_font_probe
+
+
+@pytest.mark.skipif(
+    __import__("importlib").util.find_spec("pdftext") is None,
+    reason="pdftext is not installed; run `uv sync --all-extras`",
+)
+def test_legacy_fingerprint_in_the_sample_never_downgrades() -> None:
+    """Legacy-Hindi evidence in the sample keeps the OCR/T3 path unchanged:
+    an undecodable sample parks before conversion, with no downgrade."""
+    calls: list[bytes] = []
+
+    def t2(data: bytes) -> ExtractedDoc:
+        calls.append(data)
+        return _stub_doc(LEGACY_MOJIBAKE)
+
+    doc = run_tiers(_lookalike_pages(5), policy=_policy(), t2=t2)
+
+    assert len(calls) == 1, "only the sample may be converted"
+    assert doc.tier == "T3"
+    assert doc.review_reason == "legacy_font_undecodable"
+    assert doc.legacy_font_probe is not None
+    assert doc.legacy_font_probe["sample"]["verdict"] == "undecodable"
+    assert "downgrade" not in doc.legacy_font_probe
+
+
 @pytest.mark.skipif(
     __import__("importlib").util.find_spec("pdftext") is None,
     reason="pdftext is not installed; run `uv sync --all-extras`",
@@ -571,6 +719,55 @@ def test_acquire_stage_counts_the_sample_verdict_and_net_pages(tmp_path, monkeyp
     assert summary.counts["legacy_font_sample_pages_saved"] == 5 - 3
     outcome = summary.outcomes[-1]
     assert outcome["review"]["legacy_font_probe"]["sample"]["verdict"] == "undecodable"
+
+
+@pytest.mark.skipif(
+    __import__("importlib").util.find_spec("pdftext") is None,
+    reason="pdftext is not installed; run `uv sync --all-extras`",
+)
+def test_acquire_stage_counts_the_downgrade_and_net_pages(tmp_path, monkeypatch) -> None:
+    """A downgraded document parses as T0, counts the downgrade by code, and
+    reports the pages the full OCR saved (net of the sample)."""
+    from pathlib import Path
+
+    from test_w10_support import RaisingRouter, SnapshotHarness
+
+    from fmd.config import load_registry
+    from fmd.orchestrate.acquire import AcquisitionStage
+    from fmd.orchestrate.ledger import RunSummary, utcnow
+
+    registry = load_registry(Path(__file__).resolve().parents[3] / "config", env={})
+    harness = SnapshotHarness(tmp_path / "harness", registry, router=RaisingRouter())
+    harness.add_pdf_document("https://college.ac.in/downgrade.pdf", content=_lookalike_pages(5))
+
+    def only_the_sample(data: bytes, **_kwargs: object) -> ExtractedDoc:
+        assert _pdf_page_count(data) == 3, "only the sample pages may be converted"
+        return _stub_doc(CLEAN_ENGLISH)
+
+    monkeypatch.setattr("fmd.acquire.tiers.t2_extract", only_the_sample)
+    stage = AcquisitionStage(
+        snapshots=harness.snapshots,
+        documents=harness.documents,
+        store=harness.store,
+        parse_cache=harness.parse_cache,
+        policy=AcquirePolicy.load(acquire=registry.acquire),
+        t0=t0_extract,
+        t1=lambda _data: (_ for _ in ()).throw(AssertionError("T1 must not run")),
+    )
+
+    summary = RunSummary(run_id="test", stage="acquire", started_at=utcnow())
+    stage.run(summary=summary, limit=5)
+
+    document = harness.documents.get_by_url("https://college.ac.in/downgrade.pdf")
+    assert document.plan_state != "needs_review"
+    assert summary.counts["parsed"] == 1
+    assert summary.counts["legacy_font_probe:unicode_text_layer"] == 1
+    assert summary.counts["legacy_font_sample:decoded"] == 1
+    assert summary.counts["legacy_font_downgrade:unicode_clean_sample"] == 1
+    assert summary.counts["legacy_font_downgrade_pages_saved"] == 5 - 3
+    outcome = summary.outcomes[-1]
+    assert outcome["tier"] == "T0"
+    assert outcome["outcome"] == "converted"
 
 
 @pytest.mark.skipif(
