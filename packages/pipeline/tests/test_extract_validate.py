@@ -1193,7 +1193,12 @@ def test_currency_is_borrowed_from_a_same_page_caption() -> None:
     assert claim.qualifier["currency_source"] == "caption"
 
 
-def test_caption_currency_on_another_page_is_not_borrowed() -> None:
+def test_single_document_token_on_another_page_is_borrowed() -> None:
+    """Derivation v10 semantics (supersedes the page-scope-only pin): the
+    span's page prints no token, but the document contains exactly one
+    distinct currency token (USD, page 1), so the bare amount borrows it
+    document-wide with basis ``document_single_token`` recorded. The
+    same-page caption rule itself is unchanged (the test above)."""
     first = "Fee schedule\nAmount in USD.\n"
     second = "Tuition: 85000 per year\n"
     text = first + second
@@ -1208,6 +1213,37 @@ def test_caption_currency_on_another_page_is_not_borrowed() -> None:
         pages=[
             PageSpan(page=1, char_start=0, char_end=len(first)),
             PageSpan(page=2, char_start=len(first), char_end=len(text)),
+        ],
+    )
+
+    assert result.rejections == []
+    claim = next(item for item in result.claims if item.predicate == "fee.tuition")
+    assert claim.value == 85000
+    assert claim.unit == "USD"
+    assert claim.qualifier["currency_source"] == "document_single_token"
+    assert claim.qualifier["period"] == "per_year"
+
+
+def test_two_document_tokens_never_supply_bare_amounts_across_pages() -> None:
+    """Multi-currency documents still refuse: Rs on page 1 and USD on
+    page 2 means the document-wide borrow for the bare page-3 amount has
+    no unique token to lend."""
+    first = "Fee schedule\nAmount in Rs.\n"
+    second = "Scholarships in USD.\n"
+    third = "Tuition: 85000 per year\n"
+    text = first + second + third
+    document = FeeStructure(tuition_amount=field("Tuition: 85000 per year"))
+
+    result = validate_document(
+        document,
+        text,
+        extraction_id=1,
+        entity_id=2,
+        observed_at=OBSERVED,
+        pages=[
+            PageSpan(page=1, char_start=0, char_end=len(first)),
+            PageSpan(page=2, char_start=len(first), char_end=len(first) + len(second)),
+            PageSpan(page=3, char_start=len(first) + len(second), char_end=len(text)),
         ],
     )
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+from fmd.acquire.types import PageSpan
 from fmd.extract.schemas import Curriculum, FeeStructure
 from fmd.extract.schemas.base import ExtractedField
 from fmd.extract.validate import validate_document
@@ -88,6 +89,46 @@ def test_document_token_is_the_fallback_when_no_currency_field_resolved() -> Non
     tuition = _by_predicate(result)["fee.tuition"]  # type: ignore[index]
     assert tuition.unit == "INR"  # type: ignore[attr-defined]
     assert tuition.qualifier["currency_source"] == "document"  # type: ignore[index]
+
+
+def test_bare_annexure_amount_borrows_the_documents_single_token_across_pages() -> None:
+    """Doc301 shape under derivation v10 (decided semantics): page 1 prints
+    the document's only currency token (``Rs. 100/-``); page 2's bare
+    annexure amount borrows it document-wide, basis recorded, period from
+    its own span as today. A second document with no token refuses."""
+    first = "Fee schedule\nAll fees Rs. 100/- per year.\n"
+    second = "Annexure II\nTuition fee 85000 per year\n"
+    text = first + second
+    document = FeeStructure(tuition_amount=_field("Tuition fee 85000 per year"))
+
+    result = validate_document(
+        document,
+        text,
+        extraction_id=1,
+        entity_id=2,
+        observed_at=OBSERVED,
+        pages=[
+            PageSpan(page=1, char_start=0, char_end=len(first)),
+            PageSpan(page=2, char_start=len(first), char_end=len(text)),
+        ],
+    )
+
+    tuition = _by_predicate(result)["fee.tuition"]  # type: ignore[index]
+    assert tuition.value == 85000  # type: ignore[attr-defined]
+    assert tuition.unit == "INR"  # type: ignore[attr-defined]
+    assert tuition.qualifier["currency_source"] == "document_single_token"  # type: ignore[index]
+    assert tuition.qualifier["period"] == "per_year"  # type: ignore[index]
+
+    # The token lives in a DIFFERENT document: this text prints none.
+    other = validate_document(
+        FeeStructure(tuition_amount=_field("Tuition fee 85000 per year")),
+        second,
+        extraction_id=1,
+        entity_id=2,
+        observed_at=OBSERVED,
+        pages=[PageSpan(page=1, char_start=0, char_end=len(second))],
+    )
+    assert "fee.tuition" not in _by_predicate(other)
 
 
 def test_two_competing_document_currencies_never_supply_bare_amounts() -> None:

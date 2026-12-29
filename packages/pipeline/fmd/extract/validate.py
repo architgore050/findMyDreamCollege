@@ -174,6 +174,9 @@ REWRITE_CONFIDENCE_PENALTY = 0.95
 #: nearby. The counselling cross-guard also covers ``exam.fee`` (doc450
 #: demand-draft shape; scrutiny already did), and Devanagari magnitude
 #: words (लाख/करोड़) scale money amounts instead of parsing as bare units.
+#: A money span whose page/section scope prints no currency borrows the
+#: document's single distinct token when it has exactly one
+#: (``document_single_token``); multi-token documents still refuse.
 DERIVATION_VERSION = "10"
 
 RejectionReason = Literal[
@@ -4873,9 +4876,16 @@ def _scoped_document_currency(
     """The one currency token printed in the money span's own scope.
 
     The scope is the span's page when page geometry was supplied, else its
-    section, else the whole text. A token on another page is never borrowed
-    (the caption rule); with geometry supplied and the span unlocated, there
-    is no scope to borrow from and this returns ``None``.
+    section, else the whole text; exactly one token there lends its code
+    (source ``document``). When the scope yields NO token — the doc301
+    annexure shape, amounts printed bare on a later page than the one
+    token — and the whole document contains exactly one distinct
+    normalised currency token, that token is borrowed document-wide
+    (source ``document_single_token``, derivation v10, orchestrator-
+    ratified semantics): one token in the document can only name those
+    amounts. A document with two or more tokens, or none, never borrows.
+    The same-page caption rule (``_caption_money_for``) is unchanged; this
+    is the scoped-token fallback beneath it.
     """
     match = entry.resolution.match
     if match is None:
@@ -4885,17 +4895,26 @@ def _scoped_document_currency(
         _section_containing(match.start, match.end, section_bounds) if len(section_bounds) else None
     )
     if page is not None:
-        scope = (page.start, page.end)
+        scope: tuple[int, int] | None = (page.start, page.end)
     elif section is not None:
         scope = (section.start, section.end)
     elif page_bounds or len(section_bounds):
-        return None
+        scope = None  # geometry supplied but span unlocated: no scope token
     else:
         scope = (0, len(text))
-    codes = _currencies_in(text[scope[0] : scope[1]])
-    if len(codes) != 1:
+    codes = _currencies_in(text[scope[0] : scope[1]]) if scope is not None else []
+    if len(codes) == 1:
+        return codes[0], "document"
+    if len(codes) > 1:
         return None
-    return codes[0], "document"
+    # The scope printed no token. With no geometry the scope was the whole
+    # text, so a document-wide borrow would be the same empty set.
+    if scope == (0, len(text)):
+        return None
+    document_codes = _currencies_in(text)
+    if len(document_codes) == 1:
+        return document_codes[0], "document_single_token"
+    return None
 
 
 def validate_document(
@@ -5212,8 +5231,9 @@ def validate_document(
         if entry_default_currency is None and entry.spec.unit_kind == "money":
             # Last resort, still printed evidence: the one currency token in
             # this span's own page/section scope (an annexure sentence away
-            # from the bare amounts). Recorded as ``document``; a token on
-            # another page is never borrowed.
+            # from the bare amounts), recorded as ``document``; when the
+            # scope prints none, the document's single distinct token is
+            # borrowed document-wide (``document_single_token``, v10).
             scoped = _scoped_document_currency(
                 text,
                 entry,
@@ -5397,8 +5417,9 @@ def _context_currency(resolved: list[_ResolvedField]) -> tuple[str, str] | None:
     if len(money_codes) > 1:
         return None
     # No quote-derived context: the caller falls back to the currency token
-    # printed inside each money span's own page/section scope
-    # (``_scoped_document_currency``), never a document-wide borrow.
+    # printed inside each money span's own page/section scope, else the
+    # document's single distinct token (``_scoped_document_currency``,
+    # ``document_single_token`` borrow, derivation v10).
     return None
 
 
