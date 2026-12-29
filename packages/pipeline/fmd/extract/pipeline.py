@@ -749,7 +749,7 @@ class ExtractPipeline:
             stored.append(
                 self.claims.create(adjusted.model_copy(update={"extraction_id": extraction.id}))
             )
-        superseded = self._supersede_previous(snapshot.id, extraction.id)
+        superseded = self._supersede_previous(snapshot.id, extraction.id, validation.outcomes)
 
         return ExtractResult(
             target=target,
@@ -1390,7 +1390,7 @@ class ExtractPipeline:
             stored.append(
                 self.claims.create(adjusted.model_copy(update={"extraction_id": extraction.id}))
             )
-        superseded = self._supersede_previous(snapshot.id, extraction.id)
+        superseded = self._supersede_previous(snapshot.id, extraction.id, outcomes)
 
         return ExtractResult(
             target=target,
@@ -1623,7 +1623,12 @@ class ExtractPipeline:
             document_id=snapshot.document_id,
         )
 
-    def _supersede_previous(self, snapshot_id: int, extraction_id: int) -> list[int]:
+    def _supersede_previous(
+        self,
+        snapshot_id: int,
+        extraction_id: int,
+        outcomes: Sequence[Any] | None = None,
+    ) -> list[int]:
         """Retire this snapshot's older active claims for the predicates just written.
 
         A re-extraction is append-only evidence: the new extraction is stored,
@@ -1631,6 +1636,13 @@ class ExtractPipeline:
         are pointed at the new ones through ``superseded_by`` (invariant 8).
         Values are never mutated. A claims repository without that operation is
         a configuration error, not a reason to silently keep duplicate copies.
+
+        Every predicate this extraction attempted (any outcome, resolved or
+        rejected alike) is handed to the repository with the current derivation
+        version: a stale predecessor for an attempted-but-unemitted predicate is
+        retired by the new outcome even though no fresh claim replaces it
+        (derivation v6; the claim-2346 shape). Fields not attempted keep their
+        predecessors.
         """
         method = getattr(self.claims, "supersede_previous", None)
         if method is None:
@@ -1638,7 +1650,28 @@ class ExtractPipeline:
                 "claims repository does not implement supersede_previous; "
                 "re-extraction would leave duplicate unsuperseded claims"
             )
-        return list(method(snapshot_id, extraction_id))
+        attempted = sorted(
+            {
+                str(getattr(item, "predicate", "") or "")
+                for item in outcomes or ()
+                if getattr(item, "predicate", None)
+            }
+        )
+        try:
+            return list(
+                method(
+                    snapshot_id,
+                    extraction_id,
+                    attempted_predicates=attempted,
+                    current_derivation_version=DERIVATION_VERSION,
+                )
+            )
+        except TypeError as exc:
+            raise ExtractError(
+                "claims repository supersede_previous does not accept the "
+                "attempted-field supersession arguments; re-extraction would "
+                "leave stale predecessors live"
+            ) from exc
 
     def _adjudicate(self, claims: list[ClaimCreate], text: str) -> list[dict[str, Any]]:
         if self.adjudicator is None or not claims:

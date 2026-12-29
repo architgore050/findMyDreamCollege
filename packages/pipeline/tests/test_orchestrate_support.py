@@ -668,17 +668,31 @@ class MemoryClaims:
         self.rows.append(record)
         return record
 
-    def supersede_previous(self, snapshot_id: int, extraction_id: int) -> list[int]:
-        """Same rule as ClaimsRepo.supersede_previous, in memory."""
+    def supersede_previous(
+        self,
+        snapshot_id: int,
+        extraction_id: int,
+        *,
+        attempted_predicates: Any = None,
+        current_derivation_version: str | None = None,
+    ) -> list[int]:
+        """Same rule as ClaimsRepo.supersede_previous, in memory.
+
+        The attempted-field rule (derivation v6) needs derivation stamps, which
+        only exist when this fake was wired to its extractions fake; without
+        that wiring it stays on the emit-only rule.
+        """
         snapshot_extractions = None
         if self.extractions is not None:
             snapshot_extractions = {
                 row.id for row in self.extractions.rows if row.snapshot_id == snapshot_id
             }
         first: dict[tuple[int, str], int] = {}
+        fresh: list[ClaimRecord] = []
         for row in self.rows:
             if row.extraction_id == extraction_id:
                 first.setdefault((row.entity_id, row.predicate), row.id)
+                fresh.append(row)
         superseded: list[int] = []
         for index, row in enumerate(self.rows):
             if row.superseded_by is not None or row.extraction_id == extraction_id:
@@ -690,6 +704,42 @@ class MemoryClaims:
                 continue
             self.rows[index] = row.model_copy(update={"superseded_by": target})
             superseded.append(row.id)
+        attempted = {str(p) for p in attempted_predicates or ()}
+        if attempted and current_derivation_version is not None and self.extractions is not None:
+            stamps = {
+                row.id: (row.structure or {}).get("derivation_version")
+                for row in self.extractions.rows
+            }
+
+            def _stale(stamp: Any) -> bool:
+                if stamp is None:
+                    return True
+                stamp = str(stamp)
+                if stamp.isdigit() and current_derivation_version.isdigit():
+                    return int(stamp) < int(current_derivation_version)
+                return stamp < current_derivation_version
+
+            stale_rows = [
+                (index, row)
+                for index, row in enumerate(self.rows)
+                if row.superseded_by is None
+                and row.extraction_id != extraction_id
+                and (snapshot_extractions is None or row.extraction_id in snapshot_extractions)
+                and row.predicate in attempted
+                and _stale(stamps.get(row.extraction_id))
+            ]
+            if stale_rows and not fresh:
+                raise ValueError(
+                    "cannot retire stale predecessors: the superseding extraction "
+                    f"{extraction_id} minted no claims"
+                )
+            for index, row in stale_rows:
+                successor = next(
+                    (item.id for item in fresh if item.entity_id == row.entity_id),
+                    fresh[0].id,
+                )
+                self.rows[index] = row.model_copy(update={"superseded_by": successor})
+                superseded.append(row.id)
         return superseded
 
     def list_for_entity(self, entity_id: int, **_: Any) -> list[ClaimRecord]:

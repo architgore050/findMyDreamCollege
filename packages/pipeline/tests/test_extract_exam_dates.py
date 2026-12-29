@@ -448,10 +448,14 @@ def test_multi_month_span_closes_takes_last_and_single_refuses() -> None:
     assert single.reason == "unparseable_value"
 
 
-def test_derivation_version_is_5() -> None:
-    """The stamp forces re-extraction of pre-v5 wrongly derived dates."""
+def test_derivation_version_is_6() -> None:
+    """The stamp forces re-extraction of pre-v6 wrongly derived dates.
 
-    assert DERIVATION_VERSION == "5"
+    v6 adds attempted-field supersession: a re-extraction retires stale
+    predecessors for every field it attempted, not only those it emitted.
+    """
+
+    assert DERIVATION_VERSION == "6"
 
 
 # ------------------------------------------------- exam.state guard (ratified rule)

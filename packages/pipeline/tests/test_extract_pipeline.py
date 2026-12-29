@@ -77,9 +77,13 @@ class FakeExtractions:
 
 
 class FakeClaims:
-    def __init__(self) -> None:
+    def __init__(self, extractions: FakeExtractions | None = None) -> None:
         self.rows: list[ClaimRecord] = []
         self._next = 1
+        #: Derivation stamps come from the sibling extractions fake; without
+        #: it the attempted-field rule cannot tell stale from current and the
+        #: fake stays on the emit-only rule.
+        self.extractions = extractions
 
     def create(self, claim) -> ClaimRecord:
         record = ClaimRecord(**claim.model_dump(), id=self._next, superseded_by=None)
@@ -87,12 +91,27 @@ class FakeClaims:
         self.rows.append(record)
         return record
 
-    def supersede_previous(self, snapshot_id: int, extraction_id: int) -> list[int]:
-        """Single-snapshot fake: link older active claims by (entity, predicate)."""
+    def supersede_previous(
+        self,
+        snapshot_id: int,
+        extraction_id: int,
+        *,
+        attempted_predicates: Any = None,
+        current_derivation_version: str | None = None,
+    ) -> list[int]:
+        """Single-snapshot fake: link older active claims by (entity, predicate).
+
+        Mirrors ClaimsRepo.supersede_previous, attempted-field rule included:
+        stale predecessors (derivation stamp older than current, unstamped
+        counts stale) of attempted predicates retire onto the first claim the
+        new extraction minted for the same entity, else its first claim.
+        """
         first: dict[tuple[int, str], int] = {}
+        fresh: list[ClaimRecord] = []
         for row in self.rows:
             if row.extraction_id == extraction_id:
                 first.setdefault((row.entity_id, row.predicate), row.id)
+                fresh.append(row)
         superseded: list[int] = []
         for index, row in enumerate(self.rows):
             if row.superseded_by is not None or row.extraction_id == extraction_id:
@@ -102,6 +121,41 @@ class FakeClaims:
                 continue
             self.rows[index] = row.model_copy(update={"superseded_by": target})
             superseded.append(row.id)
+        attempted = {str(p) for p in attempted_predicates or ()}
+        if attempted and current_derivation_version is not None and self.extractions is not None:
+            stamps = {
+                row.id: (row.structure or {}).get("derivation_version")
+                for row in self.extractions.rows
+            }
+
+            def _stale(stamp: Any) -> bool:
+                if stamp is None:
+                    return True
+                stamp = str(stamp)
+                if stamp.isdigit() and current_derivation_version.isdigit():
+                    return int(stamp) < int(current_derivation_version)
+                return stamp < current_derivation_version
+
+            stale_rows = [
+                (index, row)
+                for index, row in enumerate(self.rows)
+                if row.superseded_by is None
+                and row.extraction_id != extraction_id
+                and row.predicate in attempted
+                and _stale(stamps.get(row.extraction_id))
+            ]
+            if stale_rows and not fresh:
+                raise ValueError(
+                    "cannot retire stale predecessors: the superseding extraction "
+                    f"{extraction_id} minted no claims"
+                )
+            for index, row in stale_rows:
+                successor = next(
+                    (item.id for item in fresh if item.entity_id == row.entity_id),
+                    fresh[0].id,
+                )
+                self.rows[index] = row.model_copy(update={"superseded_by": successor})
+                superseded.append(row.id)
         return superseded
 
     def list_for_extraction(self, extraction_id: int) -> list[ClaimRecord]:
@@ -143,7 +197,7 @@ def _snapshot(snapshot_id: int, digest: str) -> SnapshotRecord:
 def _pipeline(tmp_path: Path, registry, router, digest: str, snapshot_id: int = 1):
     store = SnapshotStore(tmp_path)
     extractions = FakeExtractions()
-    claims = FakeClaims()
+    claims = FakeClaims(extractions)
     pipeline = ExtractPipeline(
         router,
         snapshots=FakeSnapshots([_snapshot(snapshot_id, digest)]),
@@ -183,7 +237,7 @@ def _accreditation_pipeline(tmp_path: Path, registry, payload: dict, *, entities
     store = SnapshotStore(tmp_path)
     digest = store.put(b"AISHE Code: U-0523\nGrade: A+\n")
     extractions = FakeExtractions()
-    claims = FakeClaims()
+    claims = FakeClaims(extractions)
     pipeline = ExtractPipeline(
         StubRouter(registry.models, payload),
         snapshots=FakeSnapshots([_snapshot(1, digest)]),
@@ -519,6 +573,98 @@ def test_forced_rerun_supersedes_previous_claims_without_mutating_them(
         (row.entity_id, row.predicate) for row in current.values() if row.superseded_by is None
     ]
     assert len(active) == len(set(active))
+
+
+def _placement_payload(eligible_quote: str | None) -> dict:
+    return {
+        "cohort_year": _field(None),
+        "eligible_count": _field(eligible_quote),
+        "placed_count": _field("Students placed: 96"),
+        "placement_rate": _field(None),
+        "median_salary": _field(None),
+        "highest_package": _field(None),
+        "internship_counted_as_employment": _field(None),
+        "outcome_basis": _field(None),
+    }
+
+
+def test_attempted_field_supersedes_stale_predecessor_when_new_pass_rejects(
+    tmp_path: Path, registry
+) -> None:
+    """Derivation-v6 shape (claim 2346 analogue): the pre-bump extraction
+    resolved eligible_count; the new pass attempts it again but the bare
+    quote is now ambiguous (``120`` printed twice) so it emits no eligible
+    claim. The stale predecessor must still retire — pointed at a claim the
+    new pass minted — leaving no live eligible claim behind.
+    """
+    text = "Eligible students: 120\nStudents placed: 96\nBatch strength: 120\n"
+    store = SnapshotStore(tmp_path)
+    digest = store.put(text.encode("utf-8"))
+    router = StubRouter(registry.models, _placement_payload("Eligible students: 120"))
+    pipeline, extractions, claims = _pipeline(tmp_path, registry, router, digest)
+    target = ExtractTarget(snapshot_id=1, entity_id=42, family="placement_report")
+
+    first = pipeline.run(target)
+    assert first.skipped is False
+    old_eligible = next(c for c in first.claims if c.predicate == "placement.eligible_count")
+    # Simulate a pre-v6 row: an older derivation stamp (also breaks the
+    # resume key, so the second pass really re-extracts).
+    stale = dict(extractions.rows[0].structure or {})
+    stale["derivation_version"] = "5"
+    extractions.rows[0] = extractions.rows[0].model_copy(update={"structure": stale})
+
+    router.payload = _placement_payload("120")
+    second = pipeline.run(target)
+
+    assert second.skipped is False
+    assert old_eligible.id in second.superseded
+    current = {row.id: row for row in claims.rows}
+    predecessor = current[old_eligible.id]
+    # Retired onto a claim minted by the new extraction; value never mutated.
+    assert predecessor.superseded_by in {row.id for row in second.claims}
+    assert predecessor.value == old_eligible.value
+    # No live supported eligible claim remains at the wrong old value.
+    live_eligible = [
+        row
+        for row in claims.rows
+        if row.predicate == "placement.eligible_count" and row.superseded_by is None
+    ]
+    assert live_eligible == []
+    # The emitted sibling still supersedes by the ordinary emit rule.
+    assert {c.predicate for c in second.claims} == {"placement.placed_count"}
+
+
+def test_attempted_field_leaves_same_derivation_predecessor_untouched(
+    tmp_path: Path, registry
+) -> None:
+    """Same-derivation predecessor, field attempted but rejected: untouched.
+
+    The attempted rule fires only across a derivation change; a same-version
+    re-extraction (model change here) that rejects a field must not retire
+    the claim the current derivation already produced.
+    """
+    text = "Eligible students: 120\nStudents placed: 96\nBatch strength: 120\n"
+    store = SnapshotStore(tmp_path)
+    digest = store.put(text.encode("utf-8"))
+    router = StubRouter(registry.models, _placement_payload("Eligible students: 120"))
+    pipeline, extractions, claims = _pipeline(tmp_path, registry, router, digest)
+    target = ExtractTarget(snapshot_id=1, entity_id=42, family="placement_report")
+
+    first = pipeline.run(target)
+    old_eligible = next(c for c in first.claims if c.predicate == "placement.eligible_count")
+    current_stamp = (extractions.rows[0].structure or {})["derivation_version"]
+    assert current_stamp == DERIVATION_VERSION
+    # Break only the model term of the resume key so the pass re-runs at the
+    # same derivation.
+    extractions.rows[0] = extractions.rows[0].model_copy(update={"model": "stale-model"})
+
+    router.payload = _placement_payload("120")
+    second = pipeline.run(target)
+
+    assert second.skipped is False
+    assert old_eligible.id not in second.superseded
+    current = {row.id: row for row in claims.rows}
+    assert current[old_eligible.id].superseded_by is None
 
 
 def test_quote_not_in_source_drops_the_field_and_records_a_rejection(

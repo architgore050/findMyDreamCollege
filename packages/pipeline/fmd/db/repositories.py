@@ -3806,6 +3806,21 @@ class SectionsRepo:
         return {"node": nodes[-1], "breadcrumb": [node.title for node in nodes]}
 
 
+def _derivation_is_stale(stamp: str | None, current: str) -> bool:
+    """True when an extraction's derivation stamp predates ``current``.
+
+    An unstamped legacy row is stale exactly once (the resume-key convention):
+    it was derived before stamping existed, so the current derivation must not
+    leave its claims live. Numeric stamps compare numerically ("10" > "9").
+    """
+    if stamp is None:
+        return True
+    stamp = str(stamp)
+    if stamp.isdigit() and current.isdigit():
+        return int(stamp) < int(current)
+    return stamp < current
+
+
 class ClaimsRepo:
     def __init__(self, database: Database) -> None:
         self.db = database
@@ -4100,7 +4115,14 @@ class ClaimsRepo:
                 raise ValueError(f"claim {old_claim_id} is already superseded")
         return _claim(row)
 
-    def supersede_previous(self, snapshot_id: int, extraction_id: int) -> list[int]:
+    def supersede_previous(
+        self,
+        snapshot_id: int,
+        extraction_id: int,
+        *,
+        attempted_predicates: Iterable[str] | None = None,
+        current_derivation_version: str | None = None,
+    ) -> list[int]:
         """Retire older active claims of a snapshot in favour of a new extraction.
 
         Re-extracting a snapshot (``--force``, a prompt/model bump) appends a new
@@ -4110,9 +4132,27 @@ class ClaimsRepo:
         claims of the same snapshot are pointed at the first new claim for that
         key (invariant 8: append, link, never mutate a value).
 
+        Attempted-field rule (derivation v6): when the caller names every
+        predicate the new extraction ATTEMPTED (any outcome — resolved,
+        abstained, ambiguous, unresolved, rejected) plus the current derivation
+        version, prior active claims of attempted predicates from older
+        extractions whose derivation stamp predates the current one are retired
+        too, even when the new pass emitted no claim for that predicate. That is
+        the claim-2346 shape: derivation v5 changed what the old span derives,
+        the re-extraction stage-rejected the close as ambiguous, and the wrong
+        predecessor stayed live-supported. ``superseded_by`` is a foreign key to
+        ``claims(id)``, so a retired predecessor points at the first claim the
+        superseding extraction minted for the same entity (any predicate), else
+        its first minted claim overall; an extraction that minted nothing has no
+        target and fails fast rather than leaving the stale claim live. Fields
+        the new extraction did not attempt keep their predecessors (the schema
+        and family are unchanged by assumption; a family change attempts the new
+        family's fields).
+
         Returns the ids of the claims that were superseded, so the run summary
         can report the count instead of hiding the rewrite.
         """
+        attempted = sorted({str(p) for p in attempted_predicates or ()})
         with self.db.connection() as conn:
             rows = conn.execute(
                 """
@@ -4138,7 +4178,55 @@ class ClaimsRepo:
                 """,
                 (extraction_id, snapshot_id, extraction_id),
             ).fetchall()
-        return [int(row["id"]) for row in rows]
+            superseded = [int(row["id"]) for row in rows]
+            if attempted and current_derivation_version is not None:
+                fresh_rows = conn.execute(
+                    "SELECT id, entity_id, predicate FROM claims "
+                    "WHERE extraction_id = %s ORDER BY id",
+                    (extraction_id,),
+                ).fetchall()
+                candidates = conn.execute(
+                    """
+                    SELECT prev.id, prev.entity_id, prev.predicate,
+                           x.structure_json->>'derivation_version' AS stamp
+                    FROM claims prev
+                    JOIN extractions x ON x.id = prev.extraction_id
+                    WHERE x.snapshot_id = %s
+                      AND prev.extraction_id <> %s
+                      AND prev.superseded_by IS NULL
+                      AND prev.predicate = ANY(%s)
+                    ORDER BY prev.id
+                    """,
+                    (snapshot_id, extraction_id, attempted),
+                ).fetchall()
+                candidates = [
+                    candidate
+                    for candidate in candidates
+                    if _derivation_is_stale(candidate["stamp"], current_derivation_version)
+                ]
+                if candidates and not fresh_rows:
+                    raise ValueError(
+                        "cannot retire stale predecessors: the superseding "
+                        f"extraction {extraction_id} minted no claims, so no "
+                        "superseded_by target exists for the attempted fields"
+                    )
+                for candidate in candidates:
+                    successor = next(
+                        (
+                            int(fresh["id"])
+                            for fresh in fresh_rows
+                            if fresh["entity_id"] == candidate["entity_id"]
+                        ),
+                        int(fresh_rows[0]["id"]),
+                    )
+                    updated = conn.execute(
+                        "UPDATE claims SET superseded_by = %s "
+                        "WHERE id = %s AND superseded_by IS NULL RETURNING id",
+                        (successor, int(candidate["id"])),
+                    ).fetchone()
+                    if updated is not None:
+                        superseded.append(int(candidate["id"]))
+        return superseded
 
     def correct_claim(
         self,

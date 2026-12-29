@@ -259,6 +259,103 @@ def test_supersede_previous_retires_only_matching_old_claims(pg_database) -> Non
     assert claims.list_for_extraction(999_999) == []
 
 
+def test_supersede_previous_attempted_retires_stale_predecessors(pg_database) -> None:
+    """Derivation-v6 attempted-field rule (claim 2346 shape): a stale
+    predecessor for a predicate the new extraction ATTEMPTED but did not emit
+    retires onto the first claim the new extraction minted for the entity;
+    same-derivation predecessors and not-attempted predicates stay live."""
+    _country(pg_database)
+    suffix = _suffix()
+    entity = EntitiesRepo(pg_database).create(
+        EntityCreate(
+            kind="institution", canonical_name=f"Attempted Institute {suffix}", country="IN"
+        )
+    )
+    documents = DocumentsRepo(pg_database)
+    snapshots = SnapshotsRepo(pg_database)
+    extractions = ExtractionsRepo(pg_database)
+    claims = ClaimsRepo(pg_database)
+
+    document = documents.upsert(
+        DocumentUpsert(
+            url=f"https://example.ac.in/attempted/{suffix}.pdf",
+            domain="example.ac.in",
+            kind="exam_notification",
+        )
+    )
+    snapshot = snapshots.create(
+        SnapshotCreate(
+            document_id=document.id,
+            sha256=f"{suffix}attempted".ljust(64, "0")[:64],
+            bytes_path="objects/attempted",
+            content_type="application/pdf",
+        )
+    )
+
+    def extraction(derivation: str | None):
+        structure = {"derivation_version": derivation} if derivation is not None else {}
+        return extractions.create(
+            ExtractionCreate(
+                snapshot_id=snapshot.id,
+                tool="test",
+                tool_version="1.0.0",
+                model="m",
+                prompt_version="exam_notification@v6",
+                text="window 10.10.2026 to 18.10.2026",
+                structure=structure,
+            )
+        )
+
+    def claim(extraction_row, predicate: str, value):
+        return claims.create(
+            ClaimCreate(
+                extraction_id=extraction_row.id,
+                entity_id=entity.id,
+                predicate=predicate,
+                value=value,
+                quote="window 10.10.2026 to 18.10.2026",
+                char_start=0,
+                char_end=8,
+            )
+        )
+
+    # Stale (pre-v6) extraction: the WRONG closes value (the opens date).
+    stale = extraction("5")
+    stale_closes = claim(stale, "exam.registration_closes", "2026-10-10")
+    stale_name = claim(stale, "exam.name", "NEET UG 2026")
+    stale_fee = claim(stale, "exam.fee", 500)
+    # Same-derivation extraction: its closes must survive the attempted rule.
+    current_old = extraction("6")
+    current_closes = claim(current_old, "exam.registration_closes", "2026-10-18")
+
+    # New extraction: attempts closes (rejected ambiguous downstream, so no
+    # closes claim is minted) and fee (also unemitted); emits only exam.name.
+    new = extraction("6")
+    new_name = claim(new, "exam.name", "NEET UG 2026")
+
+    superseded = claims.supersede_previous(
+        snapshot.id,
+        new.id,
+        attempted_predicates=["exam.registration_closes", "exam.fee"],
+        current_derivation_version="6",
+    )
+
+    # Stale closes + stale fee retired onto the new extraction's name claim;
+    # stale name retired by the ordinary emit rule onto the same claim.
+    assert set(superseded) == {stale_closes.id, stale_fee.id, stale_name.id}
+    assert claims.get(stale_closes.id).superseded_by == new_name.id
+    assert claims.get(stale_closes.id).value == "2026-10-10"  # linked, never mutated
+    assert claims.get(stale_fee.id).superseded_by == new_name.id
+    # No live stale closes remains; the same-derivation closes stays live.
+    assert claims.get(current_closes.id).superseded_by is None
+    live_closes = [
+        row
+        for row in claims.list_for_entity(entity.id)
+        if row.predicate == "exam.registration_closes"
+    ]
+    assert [row.id for row in live_closes] == [current_closes.id]
+
+
 def test_programme_scores_costs_financing_exams(pg_database) -> None:
     _country(pg_database)
     suffix = _suffix()

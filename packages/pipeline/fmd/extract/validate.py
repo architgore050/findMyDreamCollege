@@ -139,7 +139,11 @@ REWRITE_CONFIDENCE_PENALTY = 0.95
 #: first date in a span, registration_closes the last, and every other
 #: date predicate refuses coded a multi-date span instead of silently
 #: taking the first (claim 2346 derived the OPENS date for closes).
-DERIVATION_VERSION = "5"
+#: "6": attempted-field supersession — a re-extraction retires stale
+#: predecessors for every field it ATTEMPTED (any outcome), not only the
+#: predicates it emitted, so a derivation change cannot leave a wrong
+#: live claim behind merely because the new pass rejected that field.
+DERIVATION_VERSION = "6"
 
 RejectionReason = Literal[
     "missing_quote",
