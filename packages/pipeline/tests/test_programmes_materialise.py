@@ -382,11 +382,15 @@ def test_alias_confirmed_names_collapse_into_one_programme() -> None:
 
 
 def test_unconfirmed_similar_names_stay_separate_and_flagged() -> None:
-    """Similar but undeclared: still two rows, both needs_review."""
+    """Similar but undeclared: still two rows, both needs_review.
+
+    (The singular/plural pair is now a declared synonym group; the honours
+    variant above the 0.5 subject threshold is the undeclared leftover.)
+    """
     repo = _programmes(
         [
             claim(1, 1, "seats.programme_name", "Bachelor of Laboratory Science"),
-            claim(2, 1, "curriculum.programme_name", "Bachelor of Laboratory Sciences"),
+            claim(2, 1, "curriculum.programme_name", "Bachelor of Laboratory Science (Hons)"),
         ]
     )
     result = materialise_programmes(repo, _entities(), ProgrammeMapping.from_params(None))

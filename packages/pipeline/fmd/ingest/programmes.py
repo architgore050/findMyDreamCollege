@@ -30,7 +30,6 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from difflib import SequenceMatcher
 from typing import Any
 
 from fmd.er.normalise import normalise_name
@@ -186,13 +185,37 @@ DEFAULT_PROGRAMME_MAPPING: dict[str, Any] = {
     # (BMLS and B.Sc. MLT are synonyms of the bachelor's laboratory-technology
     # credential). Materialisation keeps one draft per (institution, group) and
     # records the folded name in the plan. Only declared members ever merge;
-    # similar-but-undeclared names stay in review.
+    # similar-but-undeclared names stay in review. The variant keys beyond
+    # bsc mlt/bsc mls are the bare and lab-abbreviated spellings the corpus
+    # prints for the same credential (KUHS-style listings: "Medical
+    # Laboratory Technology", "B.Sc. Medical Lab Technology"); the second
+    # group is the singular/plural bachelor's laboratory-science pair.
     "synonym_groups": [
         {
             "key": "bachelor_medical_laboratory",
-            "members": ["bsc mlt", "bsc mls"],
+            "members": [
+                "bsc mlt",
+                "bsc mls",
+                "medical laboratory technology",
+                "medical laboratory science",
+                "clinical laboratory science",
+                "b sc medical lab technology",
+                "medical lab technology",
+                "bachelor medical lab technology",
+            ],
+        },
+        {
+            "key": "bachelor_laboratory_science",
+            "members": [
+                "bachelor laboratory science",
+                "bachelor laboratory sciences",
+            ],
         },
     ],
+    # Subject-token Jaccard floor for ``names_are_similar`` (see its
+    # docstring for the derived values): genuine spelling variants score
+    # 0.5-1.0, distinct sibling programmes at one institution score <= 0.33.
+    "similar_name_subject_threshold": 0.5,
 }
 
 
@@ -271,6 +294,8 @@ class ProgrammeMapping:
     aliases: Mapping[str, tuple[str, str]]  # normalised alias -> (key, label)
     #: (group key, member canonical keys): members name one programme.
     synonym_groups: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    #: Subject-token Jaccard floor for ``names_are_similar`` (registry data).
+    similar_name_subject_threshold: float = 0.5
 
     def synonym_group(self, key: str) -> str | None:
         """The declared synonym group a canonical name belongs to, if any."""
@@ -333,6 +358,12 @@ class ProgrammeMapping:
                 )
             grouped.update(members)
             synonym_groups.append((group, members))
+        threshold_raw = raw.get("similar_name_subject_threshold", 0.5)
+        threshold = float(threshold_raw)  # a non-numeric registry value fails fast
+        if not 0.0 <= threshold <= 1.0:
+            raise ValueError(
+                f"programme_mapping.similar_name_subject_threshold: {threshold} outside [0, 1]"
+            )
         return cls(
             name_predicates=_tuple(raw.get("name_predicates")),
             duration_month_predicates=_tuple(raw.get("duration_month_predicates")),
@@ -350,6 +381,7 @@ class ProgrammeMapping:
             recognition_values=recognition,
             aliases=aliases,
             synonym_groups=tuple(synonym_groups),
+            similar_name_subject_threshold=threshold,
         )
 
     @classmethod
@@ -481,48 +513,69 @@ def _tokens(key: str) -> frozenset[str]:
 
 
 def _credential_tokens(mapping: ProgrammeMapping) -> frozenset[str]:
-    """Tokens that name a credential rather than a subject (registry-derived)."""
+    """Tokens that name a credential rather than a subject (registry-derived).
+
+    The MLT/MLS identity abbreviations are subjects, not generic credentials:
+    ``bsc mlt`` names its subject in the abbreviation, so removing ``mlt``
+    would leave the key subjectless. Generic credential tokens (bachelor, b,
+    sc, diploma, master, ...) are removed; identity tokens are kept.
+    """
     tokens: set[str] = set()
     for _level, terms in mapping.credential_rules:
         for term in terms:
             tokens.update(normalise_name(term).text.split())
+    tokens.difference_update({"mlt", "mls", "bmlt", "bmls", "dmlt"})
     return frozenset(tokens)
+
+
+def _subject_tokens(key: str, mapping: ProgrammeMapping) -> frozenset[str]:
+    """Plural-folded subject tokens of one key (credential tokens removed)."""
+    credentials = _credential_tokens(mapping)
+    return frozenset(_fold_plural(token) for token in _tokens(key) if token not in credentials)
+
+
+def _subject_jaccard(a: str, b: str, mapping: ProgrammeMapping) -> float:
+    left, right = _subject_tokens(a, mapping), _subject_tokens(b, mapping)
+    union = left | right
+    return len(left & right) / len(union) if union else 0.0
+
+
+def _credentials_compatible(a: str, b: str, mapping: ProgrammeMapping) -> bool:
+    """False only when both credential levels are known and different."""
+    level_a = credential_level_for(a, mapping)
+    level_b = credential_level_for(b, mapping)
+    unknown = mapping.credential_default
+    return not (level_a != unknown and level_b != unknown and level_a != level_b)
 
 
 def names_are_similar(a: str, b: str, mapping: ProgrammeMapping) -> bool:
     """True when two *different* keys might name the same programme.
 
-    Credential level is a first-class comparison: a bachelor's and a master's
-    (or a B.Sc. and an M.Sc.) are different programmes however many words they
-    share. Within one credential level only shared *subject* tokens count as
-    evidence - two PG diplomas in different subjects are distinct programmes,
-    not a duplicate.
+    Credential level is a first-class gate: a bachelor's and a master's (or a
+    B.Sc. and an M.Sc.) are different programmes however many words they
+    share. Within compatible credentials the ONLY evidence is subject-token
+    similarity: the Jaccard index of the two names' plural-folded subject
+    tokens must reach the registry threshold
+    (``similar_name_subject_threshold``, 0.5). The threshold is derived from
+    the corpus shapes it must separate — genuine spelling variants score
+    0.5 (``medical laboratory technology`` vs ``medical lab technology``:
+    2 of 4 subject tokens shared) to 1.0 (singular/plural pairs after the
+    fold), while distinct sibling programmes at one institution score at
+    most 0.33 (``medical biochemistry`` vs ``medical microbiology``: 1 of 3;
+    MLT long form vs Medical Biochemistry: 1 of 4 = 0.25). Below the
+    threshold the pair is distinct programmes sharing a word, not a
+    duplicate, and no flag is raised.
 
     Deliberately conservative: it never merges, it only raises ``needs_review``.
-    Equal keys are handled before this is called.
+    Equal keys are handled before this is called, and declared synonyms have
+    already folded, so ``bsc mlt`` vs ``bsc mls`` (subject Jaccard 0) is not
+    flagged here — the synonym adjudication handled it.
     """
-    left, right = _tokens(a), _tokens(b)
-    if not left or not right:
+    if not _tokens(a) or not _tokens(b):
         return False
-    level_a = credential_level_for(a, mapping)
-    level_b = credential_level_for(b, mapping)
-    unknown = mapping.credential_default
-    if level_a != unknown and level_b != unknown and level_a != level_b:
+    if not _credentials_compatible(a, b, mapping):
         return False
-    credentials = _credential_tokens(mapping)
-    if not (left - credentials) & (right - credentials):
-        # No shared subject word: only a near-identical spelling (MLT/MLS)
-        # remains uncertainty worth a human look.
-        return SequenceMatcher(None, a, b).ratio() >= 0.8
-    shared = left & right
-    if len(shared) >= 3:
-        return True
-    union = left | right
-    if union and len(shared) / len(union) >= 0.6:
-        return True
-    # Short canonical keys ("bsc mlt" / "bsc mls") differ by one character while
-    # naming adjacent qualifications: that is uncertainty, so flag, never merge.
-    return SequenceMatcher(None, a, b).ratio() >= 0.8
+    return _subject_jaccard(a, b, mapping) >= mapping.similar_name_subject_threshold
 
 
 def credential_level_for(name: str, mapping: ProgrammeMapping) -> str:
@@ -906,7 +959,8 @@ def programme_drafts(
 
     drafts, merges = _adjudicate_synonyms(drafts, mapping)
     rejected.extend(merges)
-    drafts = _flag_similar_names(drafts, mapping)
+    drafts, distinct = _flag_similar_names(drafts, mapping)
+    rejected.extend(distinct)
     if scoper is not None:
         drafts = _apply_scoping(drafts, grouped, resolve_institution, scoper)
     return drafts, rejected
@@ -1108,6 +1162,12 @@ def _draft_for_name(
 #: carries it into the run summary and the claim stays in ``claims``.
 DUPLICATE_PROGRAMME_MERGED = "duplicate_programme_name_merged"
 
+#: Audit reason for a same-institution pair adjudicated as DISTINCT
+#: programmes: credential-compatible names sharing a subject word but below
+#: the similarity threshold. No flag is raised; the audit entry is the
+#: recorded outcome that clears the pair from duplicate review.
+DISTINCT_PROGRAMME_NAME = "distinct_programme_name"
+
 
 def _name_claim_id(draft: ProgrammeDraft, mapping: ProgrammeMapping) -> int:
     """The claim id that proved this draft's name (0 when unknown)."""
@@ -1237,8 +1297,15 @@ def _adjudicate_synonyms(
 
 def _flag_similar_names(
     drafts: list[ProgrammeDraft], mapping: ProgrammeMapping
-) -> list[ProgrammeDraft]:
-    """Mark (never merge) same-institution names that may be one programme."""
+) -> tuple[list[ProgrammeDraft], list[dict[str, Any]]]:
+    """Mark (never merge) similar names; audit distinct pairs below threshold.
+
+    Pairs at/above the similarity threshold keep the
+    ``possible_duplicate_programme_name`` flag (undeclared leftovers for a
+    human). Credential-compatible pairs sharing a subject word but below the
+    threshold are adjudicated distinct: no flag, and one audit entry per pair
+    records the outcome and the measured subject Jaccard.
+    """
     by_institution: dict[int, list[ProgrammeDraft]] = {}
     for draft in drafts:
         by_institution.setdefault(draft.institution_id, []).append(draft)
@@ -1258,7 +1325,40 @@ def _flag_similar_names(
         # dataclasses.replace keeps every other field (including the W9 scope
         # state) exactly as the scoping tiers produced it.
         flagged.append(replace(draft, needs_review=True, review_reasons=reasons))
-    return flagged
+    distinct: list[dict[str, Any]] = []
+    for institution_id in sorted(by_institution):
+        members = sorted(by_institution[institution_id], key=lambda draft: draft.normalised_name)
+        for index, left in enumerate(members):
+            for right in members[index + 1 :]:
+                if left.normalised_name == right.normalised_name:
+                    continue
+                if names_are_similar(left.normalised_name, right.normalised_name, mapping):
+                    continue
+                if not _credentials_compatible(
+                    left.normalised_name, right.normalised_name, mapping
+                ):
+                    continue
+                shared = _subject_tokens(left.normalised_name, mapping) & _subject_tokens(
+                    right.normalised_name, mapping
+                )
+                if not shared:
+                    continue
+                distinct.append(
+                    {
+                        "entity_id": institution_id,
+                        "reason": DISTINCT_PROGRAMME_NAME,
+                        "name": left.name,
+                        "normalised_name": left.normalised_name,
+                        "other_name": right.name,
+                        "other_normalised_name": right.normalised_name,
+                        "subject_jaccard": round(
+                            _subject_jaccard(left.normalised_name, right.normalised_name, mapping),
+                            4,
+                        ),
+                        "similar_name_subject_threshold": (mapping.similar_name_subject_threshold),
+                    }
+                )
+    return flagged, distinct
 
 
 def _apply_scoping(
@@ -1321,6 +1421,7 @@ __all__ = [
     "ATTRIBUTE_PROGRAMME_MISMATCH",
     "ATTRIBUTE_FIELDS",
     "DEFAULT_PROGRAMME_MAPPING",
+    "DISTINCT_PROGRAMME_NAME",
     "DUPLICATE_PROGRAMME_MERGED",
     "NameMatch",
     "ProgrammeDraft",

@@ -1425,12 +1425,35 @@ sources:
         # laboratory-technology credential). Materialisation keeps one row per
         # (institution, group), folds any stale duplicate into it and records
         # the folded name in the run summary. Only declared members merge;
-        # similar-but-undeclared names stay in review.
+        # similar-but-undeclared names stay in review. Beyond bsc mlt/bsc mls
+        # the members are the corpus's bare and lab-abbreviated spellings of
+        # the same credential (e.g. KUHS-style "Medical Laboratory
+        # Technology" / "B.Sc. Medical Lab Technology" listings) and the
+        # singular/plural bachelor's laboratory-science pair; keys are the
+        # ER-normalised forms those spellings produce.
         synonym_groups:
           - key: bachelor_medical_laboratory
             members:
               - bsc mlt
               - bsc mls
+              - medical laboratory technology
+              - medical laboratory science
+              - clinical laboratory science
+              - b sc medical lab technology
+              - medical lab technology
+              - bachelor medical lab technology
+          - key: bachelor_laboratory_science
+            members:
+              - bachelor laboratory science
+              - bachelor laboratory sciences
+        # Subject-token Jaccard floor for names_are_similar. Derived from the
+        # pairs it must separate (fmd/ingest/programmes.py): genuine spelling
+        # variants score 0.5-1.0 (lab abbreviation 2/4 = 0.5, singular/plural
+        # 1.0 after the fold); distinct sibling programmes score <= 0.33
+        # (Medical Biochemistry vs Medical Microbiology 1/3, MLT long form vs
+        # Medical Biochemistry 1/4 = 0.25). Pairs below the floor are distinct
+        # programmes: no duplicate flag, one distinct-audit entry.
+        similar_name_subject_threshold: 0.5
     notes: Placement PDFs usually live in NAAC SSR/AQAR/NIRF DCS annexures. Self-reported, promotional; treat as low trust.
 
 # Confirmed impersonators (spec §4.2.2). A trust registered under the Indian

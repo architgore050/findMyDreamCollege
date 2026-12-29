@@ -471,8 +471,10 @@ def test_er_normalisation_collapses_aliases_but_not_mlt_into_mls() -> None:
     assert mlt.key == long_form.key == "bsc mlt"
     assert mlt.matched_alias and long_form.matched_alias
     assert mls.key == "bsc mls"
-    # Uncertain collapse stays separate and is only flagged.
-    assert names_are_similar(mlt.key, mls.key, m) is True
+    # Declared synonyms: the adjudicator folds them, so the similarity flag
+    # (subject Jaccard 0 for mlt/mls) no longer fires for this pair.
+    assert names_are_similar(mlt.key, mls.key, m) is False
+    assert m.synonym_group(mlt.key) == m.synonym_group(mls.key)
 
 
 # ------------------------------------------------------- credential evidence
@@ -526,6 +528,7 @@ def test_committed_registry_mapping_has_the_postgraduate_rule() -> None:
     assert committed.synonym_groups == mapping().synonym_groups
     assert committed.synonym_group("bsc mlt") == committed.synonym_group("bsc mls")
     assert committed.synonym_group("dmlt") is None
+    assert committed.similar_name_subject_threshold == mapping().similar_name_subject_threshold
 
 
 def test_unknown_credential_is_flagged_not_defaulted_to_degree() -> None:
@@ -541,11 +544,16 @@ def test_unknown_credential_is_flagged_not_defaulted_to_degree() -> None:
 
 
 def test_similar_but_undeclared_names_stay_separate_and_flagged() -> None:
-    """Not every similar pair is a synonym: only declared members merge."""
+    """Not every similar pair is a synonym: only declared members merge.
+
+    The singular/plural laboratory-science pair is now declared (and folds);
+    an undeclared honours variant of it stays separate and flagged — its
+    subject Jaccard is 2/3, above the 0.5 threshold.
+    """
     drafts, _ = programme_drafts(
         [
             claim(1, 7, "curriculum.programme_name", "Bachelor of Laboratory Science"),
-            claim(2, 7, "curriculum.programme_name", "Bachelor of Laboratory Sciences"),
+            claim(2, 7, "curriculum.programme_name", "Bachelor of Laboratory Science (Hons)"),
         ],
         mapping(),
     )
@@ -574,6 +582,100 @@ def test_declared_mlt_mls_synonyms_at_one_institution_are_one_programme() -> Non
     assert merge["name"] == "Bachelor of Medical Laboratory Sciences"
     assert merge["merged_into"] == "B.Sc. Medical Laboratory Technology"
     assert merge["claim_id"] == 2
+
+
+def test_declared_lab_abbreviation_and_bare_variants_fold_to_one_programme() -> None:
+    """KUHS-style spellings of the same credential are one declared group."""
+    drafts, rejected = programme_drafts(
+        [
+            claim(1, 7, "curriculum.programme_name", "B.Sc. MLT"),
+            claim(2, 7, "seats.programme_name", "Medical Laboratory Technology"),
+            claim(3, 7, "seats.programme_name", "B.Sc. Medical Lab Technology"),
+            claim(4, 7, "seats.intake", 40, unit="count"),
+        ],
+        mapping(),
+    )
+    assert len(drafts) == 1
+    assert drafts[0].normalised_name == "bsc mlt"
+    assert drafts[0].seats == 40
+    assert not any(
+        "possible_duplicate_programme_name" in reason for reason in drafts[0].review_reasons
+    )
+    merges = [entry for entry in rejected if entry.get("reason") == DUPLICATE_PROGRAMME_MERGED]
+    assert len(merges) == 2
+    assert all(entry["synonym_group"] == "bachelor_medical_laboratory" for entry in merges)
+
+
+def test_declared_singular_plural_laboratory_science_folds() -> None:
+    drafts, rejected = programme_drafts(
+        [
+            claim(1, 7, "curriculum.programme_name", "Bachelor of Laboratory Science"),
+            claim(2, 7, "curriculum.programme_name", "Bachelor of Laboratory Sciences"),
+        ],
+        mapping(),
+    )
+    assert len(drafts) == 1
+    merges = [entry for entry in rejected if entry.get("reason") == DUPLICATE_PROGRAMME_MERGED]
+    assert len(merges) == 1
+    assert merges[0]["synonym_group"] == "bachelor_laboratory_science"
+
+
+def test_distinct_sibling_programmes_are_not_flagged_or_folded() -> None:
+    """KUHS-style siblings: MLT vs Medical Biochemistry vs Microbiology are
+    three programmes (subject Jaccard <= 0.25), never duplicates."""
+    drafts, rejected = programme_drafts(
+        [
+            claim(1, 7, "curriculum.programme_name", "B.Sc. MLT"),
+            claim(2, 7, "curriculum.programme_name", "B.Sc. Medical Biochemistry"),
+            claim(3, 7, "curriculum.programme_name", "B.Sc. Microbiology"),
+        ],
+        mapping(),
+    )
+    assert len(drafts) == 3
+    assert not any(
+        "possible_duplicate_programme_name" in reason
+        for draft in drafts
+        for reason in draft.review_reasons
+    )
+    assert not any(entry.get("reason") == DUPLICATE_PROGRAMME_MERGED for entry in rejected)
+
+
+def test_below_threshold_pair_is_audited_distinct_not_flagged() -> None:
+    """Medical Biochemistry vs Medical Microbiology share ``medical`` only
+    (Jaccard 1/3 < 0.5): cleared as distinct, with the audit entry recorded."""
+    drafts, rejected = programme_drafts(
+        [
+            claim(1, 7, "curriculum.programme_name", "B.Sc. Medical Biochemistry"),
+            claim(2, 7, "curriculum.programme_name", "B.Sc. Medical Microbiology"),
+        ],
+        mapping(),
+    )
+    assert len(drafts) == 2
+    assert all(not draft.needs_review for draft in drafts)
+    distinct = [entry for entry in rejected if entry.get("reason") == "distinct_programme_name"]
+    assert len(distinct) == 1
+    assert distinct[0]["subject_jaccard"] == 0.3333
+    assert distinct[0]["similar_name_subject_threshold"] == 0.5
+
+
+def test_names_are_similar_threshold_boundary() -> None:
+    """Boundary at the registry floor 0.5 (inclusive), derived in config."""
+    m = mapping()
+    # Lab-abbreviation variant: {medical,laboratory,technology} vs
+    # {medical,lab,technology} -> 2/4 = 0.5, at the floor: similar.
+    assert (
+        names_are_similar("b sc medical laboratory technology", "b sc medical lab technology", m)
+        is True
+    )
+    # Distinct sibling: 1/4 = 0.25, below the floor: not similar.
+    assert (
+        names_are_similar("b sc medical laboratory technology", "b sc medical biochemistry", m)
+        is False
+    )
+    # Singular/plural after the fold: 1.0.
+    assert (
+        names_are_similar("bachelor laboratory science", "bachelor laboratory sciences", m) is True
+    )
 
 
 def test_synonym_fold_keeps_a_members_attribute_and_its_claim() -> None:
@@ -705,11 +807,15 @@ def test_pg_diplomas_in_different_subjects_are_not_duplicates() -> None:
 
 
 def test_unknown_credential_against_a_known_one_stays_ambiguous() -> None:
-    """An unstated credential is UNKNOWN, not a licence to drop the pair."""
+    """An unstated credential is UNKNOWN, not a licence to drop the pair.
+
+    (The lab-abbreviated MLT spellings are now a declared synonym group and
+    fold; this pair is undeclared, so the unknown credential stays flagged.)
+    """
     drafts, _ = programme_drafts(
         [
-            claim(1, 7, "curriculum.programme_name", "Medical lab Technology"),
-            claim(2, 7, "curriculum.programme_name", "B.Sc.Medical Lab Technology"),
+            claim(1, 7, "curriculum.programme_name", "Laboratory Technology"),
+            claim(2, 7, "curriculum.programme_name", "B.Sc. Laboratory Technology"),
         ],
         mapping(),
     )
