@@ -84,6 +84,8 @@ class FakeClaims:
         #: it the attempted-field rule cannot tell stale from current and the
         #: fake stays on the emit-only rule.
         self.extractions = extractions
+        #: Mirror of ClaimsRepo.last_superseded_without_successor (v10).
+        self.last_superseded_without_successor = 0
 
     def create(self, claim) -> ClaimRecord:
         record = ClaimRecord(**claim.model_dump(), id=self._next, superseded_by=None)
@@ -103,8 +105,10 @@ class FakeClaims:
 
         Mirrors ClaimsRepo.supersede_previous, attempted-field rule included:
         stale predecessors (derivation stamp older than current, unstamped
-        counts stale) of attempted predicates retire onto the first claim the
-        new extraction minted for the same entity, else its first claim.
+        counts stale) of attempted predicates retire onto the first
+        same-predicate claim the new extraction minted for the same entity;
+        with no such successor they retire in place (``retired_at`` set,
+        pointer NULL) and count on ``last_superseded_without_successor``.
         """
         first: dict[tuple[int, str], int] = {}
         fresh: list[ClaimRecord] = []
@@ -112,9 +116,14 @@ class FakeClaims:
             if row.extraction_id == extraction_id:
                 first.setdefault((row.entity_id, row.predicate), row.id)
                 fresh.append(row)
+        self.last_superseded_without_successor = 0
         superseded: list[int] = []
         for index, row in enumerate(self.rows):
-            if row.superseded_by is not None or row.extraction_id == extraction_id:
+            if (
+                row.superseded_by is not None
+                or row.retired_at is not None
+                or row.extraction_id == extraction_id
+            ):
                 continue
             target = first.get((row.entity_id, row.predicate))
             if target is None:
@@ -140,21 +149,25 @@ class FakeClaims:
                 (index, row)
                 for index, row in enumerate(self.rows)
                 if row.superseded_by is None
+                and row.retired_at is None
                 and row.extraction_id != extraction_id
                 and row.predicate in attempted
                 and _stale(stamps.get(row.extraction_id))
             ]
-            if stale_rows and not fresh:
-                raise ValueError(
-                    "cannot retire stale predecessors: the superseding extraction "
-                    f"{extraction_id} minted no claims"
-                )
             for index, row in stale_rows:
                 successor = next(
-                    (item.id for item in fresh if item.entity_id == row.entity_id),
-                    fresh[0].id,
+                    (
+                        item.id
+                        for item in fresh
+                        if item.entity_id == row.entity_id and item.predicate == row.predicate
+                    ),
+                    None,
                 )
-                self.rows[index] = row.model_copy(update={"superseded_by": successor})
+                if successor is not None:
+                    self.rows[index] = row.model_copy(update={"superseded_by": successor})
+                else:
+                    self.rows[index] = row.model_copy(update={"retired_at": datetime.now(UTC)})
+                    self.last_superseded_without_successor += 1
                 superseded.append(row.id)
         return superseded
 
@@ -594,8 +607,10 @@ def test_attempted_field_supersedes_stale_predecessor_when_new_pass_rejects(
     """Derivation-v6 shape (claim 2346 analogue): the pre-bump extraction
     resolved eligible_count; the new pass attempts it again but the bare
     quote is now ambiguous (``120`` printed twice) so it emits no eligible
-    claim. The stale predecessor must still retire — pointed at a claim the
-    new pass minted — leaving no live eligible claim behind.
+    claim. The stale predecessor must still retire — since derivation v10
+    with NO cross-predicate pointer: ``superseded_by`` stays NULL,
+    ``retired_at`` is set, and the retirement counts as
+    ``superseded_without_successor`` — leaving no live eligible claim.
     """
     text = "Eligible students: 120\nStudents placed: 96\nBatch strength: 120\n"
     store = SnapshotStore(tmp_path)
@@ -620,14 +635,20 @@ def test_attempted_field_supersedes_stale_predecessor_when_new_pass_rejects(
     assert old_eligible.id in second.superseded
     current = {row.id: row for row in claims.rows}
     predecessor = current[old_eligible.id]
-    # Retired onto a claim minted by the new extraction; value never mutated.
-    assert predecessor.superseded_by in {row.id for row in second.claims}
+    # Retired with no same-predicate successor: pointer NULL, marker set,
+    # value never mutated, counter incremented exactly once.
+    assert predecessor.superseded_by is None
+    assert predecessor.retired_at is not None
+    assert second.superseded_without_successor == 1
     assert predecessor.value == old_eligible.value
-    # No live supported eligible claim remains at the wrong old value.
+    # No live eligible claim remains at the wrong old value (active =
+    # superseded_by IS NULL AND retired_at IS NULL).
     live_eligible = [
         row
         for row in claims.rows
-        if row.predicate == "placement.eligible_count" and row.superseded_by is None
+        if row.predicate == "placement.eligible_count"
+        and row.superseded_by is None
+        and row.retired_at is None
     ]
     assert live_eligible == []
     # The emitted sibling still supersedes by the ordinary emit rule.
@@ -663,8 +684,10 @@ def test_attempted_field_leaves_same_derivation_predecessor_untouched(
 
     assert second.skipped is False
     assert old_eligible.id not in second.superseded
+    assert second.superseded_without_successor == 0
     current = {row.id: row for row in claims.rows}
     assert current[old_eligible.id].superseded_by is None
+    assert current[old_eligible.id].retired_at is None
 
 
 def test_quote_not_in_source_drops_the_field_and_records_a_rejection(

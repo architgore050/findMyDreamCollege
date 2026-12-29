@@ -1003,6 +1003,9 @@ class Extractor:
         superseded = len(getattr(result, "superseded", None) or [])
         if superseded:
             summary.bump("superseded", superseded)
+        superseded_without_successor = int(getattr(result, "superseded_without_successor", 0) or 0)
+        if superseded_without_successor:
+            summary.bump("superseded_without_successor", superseded_without_successor)
         unknown_breakdown = _unknown_breakdown(result)
         unknown = None if unknown_breakdown is None else sum(unknown_breakdown.values())
         if unknown is not None:
@@ -1033,6 +1036,8 @@ class Extractor:
         }
         if superseded:
             entry["superseded"] = superseded
+        if superseded_without_successor:
+            entry["superseded_without_successor"] = superseded_without_successor
         doc = getattr(result, "doc", None)
         if doc is not None:
             # INPUT footprint the extractor actually read: the logs manager
