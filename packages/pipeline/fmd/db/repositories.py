@@ -411,6 +411,10 @@ class ClaimVerification(RowModel):
 class ClaimRecord(ClaimCreate):
     id: int
     superseded_by: int | None = None
+    #: Retirement without a same-predicate successor (migration 0035):
+    #: superseded_by stays NULL, so this marker is what excludes the row
+    #: from active-claim queries. ``None`` on every live claim.
+    retired_at: datetime | None = None
     verification_status: VerificationStatus = "unverified"
     verified_by: str | None = None
     verified_at: datetime | None = None
@@ -3828,6 +3832,11 @@ def _derivation_is_stale(stamp: str | None, current: str) -> bool:
 class ClaimsRepo:
     def __init__(self, database: Database) -> None:
         self.db = database
+        #: Claims the most recent ``supersede_previous`` call retired with
+        #: no same-predicate successor (derivation v10). Read by the
+        #: extract pipeline for the ``superseded_without_successor``
+        #: stage counter; reset at the start of every call.
+        self.last_superseded_without_successor: int = 0
 
     def create(self, claim: ClaimCreate) -> ClaimRecord:
         with self.db.connection() as conn:
@@ -3964,7 +3973,7 @@ class ClaimsRepo:
         with self.db.connection() as conn:
             rows = conn.execute(
                 "SELECT * FROM claims WHERE verification_status = 'unverified' "
-                "AND superseded_by IS NULL "
+                "AND superseded_by IS NULL AND retired_at IS NULL "
                 f"AND NOT ({_RECOGNITION_REVIEW_SQL}) "
                 "ORDER BY id LIMIT %s",
                 (limit,),
@@ -3980,7 +3989,7 @@ class ClaimsRepo:
         """
         with self.db.connection() as conn:
             rows = conn.execute(
-                "SELECT * FROM claims WHERE superseded_by IS NULL "
+                "SELECT * FROM claims WHERE superseded_by IS NULL AND retired_at IS NULL "
                 "AND (verification_status <> 'supported' "
                 f"OR {_RECOGNITION_REVIEW_SQL}) "
                 "ORDER BY CASE verification_status WHEN 'rejected' THEN 0 ELSE 1 END, id "
@@ -4002,11 +4011,12 @@ class ClaimsRepo:
         with self.db.connection() as conn:
             total = conn.execute(
                 "SELECT count(*) AS n FROM claims WHERE superseded_by IS NULL "
+                "AND retired_at IS NULL "
                 "AND (verification_status <> 'supported' "
                 f"OR {_RECOGNITION_REVIEW_SQL})"
             ).fetchone()
             rows = conn.execute(
-                "SELECT * FROM claims WHERE superseded_by IS NULL "
+                "SELECT * FROM claims WHERE superseded_by IS NULL AND retired_at IS NULL "
                 "AND (verification_status <> 'supported' "
                 f"OR {_RECOGNITION_REVIEW_SQL}) "
                 "ORDER BY confidence ASC, id ASC LIMIT %s OFFSET %s",
@@ -4059,7 +4069,7 @@ class ClaimsRepo:
             conditions.append("predicate = %s")
             params.append(predicate)
         if not include_superseded:
-            conditions.append("superseded_by IS NULL")
+            conditions.append("superseded_by IS NULL AND retired_at IS NULL")
         params.extend([limit, offset])
         sql = (
             "SELECT * FROM claims WHERE "
@@ -4081,7 +4091,7 @@ class ClaimsRepo:
         with self.db.connection() as conn:
             rows = conn.execute(
                 "SELECT entity_id FROM claims "
-                "WHERE predicate = %s AND superseded_by IS NULL "
+                "WHERE predicate = %s AND superseded_by IS NULL AND retired_at IS NULL "
                 "GROUP BY entity_id HAVING count(*) > 1 ORDER BY entity_id",
                 (predicate,),
             ).fetchall()
@@ -4095,7 +4105,7 @@ class ClaimsRepo:
         offset: int = 0,
     ) -> ClaimEvidencePage:
         """Claims joined to the snapshot URL/timestamp/hash that proves them."""
-        conditions = ["c.entity_id = %s", "c.superseded_by IS NULL"]
+        conditions = ["c.entity_id = %s", "c.superseded_by IS NULL AND c.retired_at IS NULL"]
         params: list[Any] = [entity_id]
         if predicate is not None:
             conditions.append("c.predicate = %s")
@@ -4147,7 +4157,7 @@ class ClaimsRepo:
             row = conn.execute(
                 """
                 UPDATE claims SET superseded_by = %s
-                WHERE id = %s AND superseded_by IS NULL
+                WHERE id = %s AND superseded_by IS NULL AND retired_at IS NULL
                 RETURNING *
                 """,
                 (new_claim_id, old_claim_id),
@@ -4183,16 +4193,23 @@ class ClaimsRepo:
         the re-extraction stage-rejected the close as ambiguous, and the wrong
         predecessor stayed live-supported. ``superseded_by`` is a foreign key to
         ``claims(id)``, so a retired predecessor points at the first claim the
-        superseding extraction minted for the same entity (any predicate), else
-        its first minted claim overall; an extraction that minted nothing has no
-        target and fails fast rather than leaving the stale claim live. Fields
-        the new extraction did not attempt keep their predecessors (the schema
+        superseding extraction minted for the same entity AND the same
+        predicate (derivation v10: 26/73 batch pointers used to target a
+        different predicate, making the FK trail lie about which claim
+        replaced which). With no same-predicate successor the pointer stays
+        NULL and the row retires via ``retired_at`` instead (migration
+        0035) — a claim is active iff ``superseded_by IS NULL AND
+        retired_at IS NULL`` — counted on
+        ``last_superseded_without_successor`` for the run summary's
+        ``superseded_without_successor`` stage counter. Fields the new
+        extraction did not attempt keep their predecessors (the schema
         and family are unchanged by assumption; a family change attempts the new
         family's fields).
 
         Returns the ids of the claims that were superseded, so the run summary
         can report the count instead of hiding the rewrite.
         """
+        self.last_superseded_without_successor = 0
         attempted = sorted({str(p) for p in attempted_predicates or ()})
         with self.db.connection() as conn:
             rows = conn.execute(
@@ -4211,7 +4228,7 @@ class ClaimsRepo:
                 WHERE x.id = prev.extraction_id
                   AND x.snapshot_id = %s
                   AND prev.extraction_id <> %s
-                  AND prev.superseded_by IS NULL
+                  AND prev.superseded_by IS NULL AND prev.retired_at IS NULL
                   AND prev.entity_id = fresh.entity_id
                   AND prev.predicate = fresh.predicate
                   AND fresh.rn = 1
@@ -4234,7 +4251,7 @@ class ClaimsRepo:
                     JOIN extractions x ON x.id = prev.extraction_id
                     WHERE x.snapshot_id = %s
                       AND prev.extraction_id <> %s
-                      AND prev.superseded_by IS NULL
+                      AND prev.superseded_by IS NULL AND prev.retired_at IS NULL
                       AND prev.predicate = ANY(%s)
                     ORDER BY prev.id
                     """,
@@ -4245,26 +4262,36 @@ class ClaimsRepo:
                     for candidate in candidates
                     if _derivation_is_stale(candidate["stamp"], current_derivation_version)
                 ]
-                if candidates and not fresh_rows:
-                    raise ValueError(
-                        "cannot retire stale predecessors: the superseding "
-                        f"extraction {extraction_id} minted no claims, so no "
-                        "superseded_by target exists for the attempted fields"
-                    )
                 for candidate in candidates:
                     successor = next(
                         (
                             int(fresh["id"])
                             for fresh in fresh_rows
                             if fresh["entity_id"] == candidate["entity_id"]
+                            and fresh["predicate"] == candidate["predicate"]
                         ),
-                        int(fresh_rows[0]["id"]),
+                        None,
                     )
-                    updated = conn.execute(
-                        "UPDATE claims SET superseded_by = %s "
-                        "WHERE id = %s AND superseded_by IS NULL RETURNING id",
-                        (successor, int(candidate["id"])),
-                    ).fetchone()
+                    if successor is not None:
+                        updated = conn.execute(
+                            "UPDATE claims SET superseded_by = %s "
+                            "WHERE id = %s AND superseded_by IS NULL "
+                            "AND retired_at IS NULL RETURNING id",
+                            (successor, int(candidate["id"])),
+                        ).fetchone()
+                    else:
+                        # No same-predicate successor: retire in place.
+                        # superseded_by stays NULL (it is already nullable,
+                        # 0001); retired_at is the marker every active-claim
+                        # query now also requires to be NULL (0035).
+                        updated = conn.execute(
+                            "UPDATE claims SET retired_at = now() "
+                            "WHERE id = %s AND superseded_by IS NULL "
+                            "AND retired_at IS NULL RETURNING id",
+                            (int(candidate["id"]),),
+                        ).fetchone()
+                        if updated is not None:
+                            self.last_superseded_without_successor += 1
                     if updated is not None:
                         superseded.append(int(candidate["id"]))
         return superseded
@@ -4328,7 +4355,7 @@ class ClaimsRepo:
             linked_row = conn.execute(
                 """
                 UPDATE claims SET superseded_by = %s
-                WHERE id = %s AND superseded_by IS NULL
+                WHERE id = %s AND superseded_by IS NULL AND retired_at IS NULL
                 RETURNING *
                 """,
                 (new_row["id"], old_claim_id),
@@ -4339,12 +4366,15 @@ class ClaimsRepo:
 
     def count_for_entity(self, entity_id: int, predicate: str | None = None) -> int:
         if predicate is None:
-            sql = "SELECT count(*) AS n FROM claims WHERE entity_id = %s AND superseded_by IS NULL"
+            sql = (
+                "SELECT count(*) AS n FROM claims WHERE entity_id = %s "
+                "AND superseded_by IS NULL AND retired_at IS NULL"
+            )
             params: tuple[Any, ...] = (entity_id,)
         else:
             sql = (
                 "SELECT count(*) AS n FROM claims WHERE entity_id = %s AND predicate = %s "
-                "AND superseded_by IS NULL"
+                "AND superseded_by IS NULL AND retired_at IS NULL"
             )
             params = (entity_id, predicate)
         with self.db.connection() as conn:
@@ -4364,7 +4394,7 @@ class ClaimsRepo:
         with self.db.connection() as conn:
             rows = conn.execute(
                 "SELECT DISTINCT entity_id FROM claims "
-                "WHERE predicate = ANY(%s) AND superseded_by IS NULL "
+                "WHERE predicate = ANY(%s) AND superseded_by IS NULL AND retired_at IS NULL "
                 "AND verification_status = 'supported' AND method <> 'modelled' "
                 "AND entity_id IS NOT NULL ORDER BY entity_id",
                 (wanted,),
@@ -4385,7 +4415,7 @@ class ClaimsRepo:
                 SELECT predicate, value_json, unit, qualifier_json, quote, char_start,
                        char_end, confidence, method, observed_at, verification_status
                 FROM claims
-                WHERE entity_id = %s AND superseded_by IS NULL
+                WHERE entity_id = %s AND superseded_by IS NULL AND retired_at IS NULL
                 ORDER BY id
                 """,
                 (entity_id,),
@@ -4570,7 +4600,7 @@ class ProgrammesRepo:
                 JOIN documents d ON d.id = s.document_id
                 JOIN entities e ON e.id = c.entity_id
                 WHERE c.verification_status = 'supported'
-                  AND c.superseded_by IS NULL
+                  AND c.superseded_by IS NULL AND c.retired_at IS NULL
                   AND c.method <> 'modelled'
                   AND (
                       d.role = 'evidence'
@@ -5165,7 +5195,7 @@ class ExamsRepo:
                 JOIN snapshots s ON s.id = x.snapshot_id
                 JOIN documents d ON d.id = s.document_id
                 WHERE c.verification_status = 'supported'
-                  AND c.superseded_by IS NULL
+                  AND c.superseded_by IS NULL AND c.retired_at IS NULL
                   AND c.method <> 'modelled'
                   AND d.role = 'evidence'
                   AND c.predicate = ANY(%s)
@@ -6952,6 +6982,7 @@ def _claim(row: dict[str, Any]) -> ClaimRecord:
         observed_at=row["observed_at"],
         method=row["method"],
         superseded_by=row["superseded_by"],
+        retired_at=row.get("retired_at"),
         id=row["id"],
         verification_status=row.get("verification_status") or "unverified",
         verified_by=row.get("verified_by"),

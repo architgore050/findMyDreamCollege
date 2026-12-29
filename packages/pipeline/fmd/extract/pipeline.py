@@ -342,6 +342,11 @@ class ExtractResult:
     #: Ids of older active claims this extraction retired (same snapshot,
     #: entity and predicate) via ``superseded_by`` (invariant 8).
     superseded: list[int] = field(default_factory=list)
+    #: How many of those retirements had no same-predicate successor
+    #: (retired in place, ``retired_at`` set, ``superseded_by`` NULL;
+    #: derivation v10). Surfaced as the ``superseded_without_successor``
+    #: stage counter.
+    superseded_without_successor: int = 0
     #: Parse provenance (W10 parse cache): ``mode`` (``cache``|``live``|
     #: ``cache_only``), ``cache_hit``, ``pages``, and for misses the stable
     #: ``reason`` (``no_cache_entry``, ``missing_parse_cache``, ...) plus
@@ -749,7 +754,9 @@ class ExtractPipeline:
             stored.append(
                 self.claims.create(adjusted.model_copy(update={"extraction_id": extraction.id}))
             )
-        superseded = self._supersede_previous(snapshot.id, extraction.id, validation.outcomes)
+        superseded, superseded_without_successor = self._supersede_previous(
+            snapshot.id, extraction.id, validation.outcomes
+        )
 
         return ExtractResult(
             target=target,
@@ -762,6 +769,7 @@ class ExtractPipeline:
             adjudications=adjudications,
             acquire=acquire_info,
             superseded=superseded,
+            superseded_without_successor=superseded_without_successor,
             reused=reused is not None,
         )
 
@@ -1390,7 +1398,9 @@ class ExtractPipeline:
             stored.append(
                 self.claims.create(adjusted.model_copy(update={"extraction_id": extraction.id}))
             )
-        superseded = self._supersede_previous(snapshot.id, extraction.id, outcomes)
+        superseded, superseded_without_successor = self._supersede_previous(
+            snapshot.id, extraction.id, outcomes
+        )
 
         return ExtractResult(
             target=target,
@@ -1404,6 +1414,7 @@ class ExtractPipeline:
             chunking=chunk_summary,
             acquire=acquire_info,
             superseded=superseded,
+            superseded_without_successor=superseded_without_successor,
             reused=reused is not None,
         )
 
@@ -1628,7 +1639,7 @@ class ExtractPipeline:
         snapshot_id: int,
         extraction_id: int,
         outcomes: Sequence[Any] | None = None,
-    ) -> list[int]:
+    ) -> tuple[list[int], int]:
         """Retire this snapshot's older active claims for the predicates just written.
 
         A re-extraction is append-only evidence: the new extraction is stored,
@@ -1641,8 +1652,11 @@ class ExtractPipeline:
         rejected alike) is handed to the repository with the current derivation
         version: a stale predecessor for an attempted-but-unemitted predicate is
         retired by the new outcome even though no fresh claim replaces it
-        (derivation v6; the claim-2346 shape). Fields not attempted keep their
-        predecessors.
+        (derivation v6; the claim-2346 shape). Since derivation v10 a retired
+        predecessor points only at a same-predicate successor minted here;
+        with none it retires in place (``retired_at``, pointer NULL) and the
+        count rides back as the second return value. Fields not attempted
+        keep their predecessors.
         """
         method = getattr(self.claims, "supersede_previous", None)
         if method is None:
@@ -1658,7 +1672,7 @@ class ExtractPipeline:
             }
         )
         try:
-            return list(
+            superseded = list(
                 method(
                     snapshot_id,
                     extraction_id,
@@ -1672,6 +1686,11 @@ class ExtractPipeline:
                 "attempted-field supersession arguments; re-extraction would "
                 "leave stale predecessors live"
             ) from exc
+        # Repositories that retire without a same-predicate successor
+        # (derivation v10) record the count on ``last_superseded_without_successor``;
+        # fakes without it report zero honestly.
+        without_successor = int(getattr(self.claims, "last_superseded_without_successor", 0) or 0)
+        return superseded, without_successor
 
     def _adjudicate(self, claims: list[ClaimCreate], text: str) -> list[dict[str, Any]]:
         if self.adjudicator is None or not claims:

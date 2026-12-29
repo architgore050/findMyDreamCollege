@@ -1193,7 +1193,12 @@ def test_currency_is_borrowed_from_a_same_page_caption() -> None:
     assert claim.qualifier["currency_source"] == "caption"
 
 
-def test_caption_currency_on_another_page_is_not_borrowed() -> None:
+def test_single_document_token_on_another_page_is_borrowed() -> None:
+    """Derivation v10 semantics (supersedes the page-scope-only pin): the
+    span's page prints no token, but the document contains exactly one
+    distinct currency token (USD, page 1), so the bare amount borrows it
+    document-wide with basis ``document_single_token`` recorded. The
+    same-page caption rule itself is unchanged (the test above)."""
     first = "Fee schedule\nAmount in USD.\n"
     second = "Tuition: 85000 per year\n"
     text = first + second
@@ -1208,6 +1213,37 @@ def test_caption_currency_on_another_page_is_not_borrowed() -> None:
         pages=[
             PageSpan(page=1, char_start=0, char_end=len(first)),
             PageSpan(page=2, char_start=len(first), char_end=len(text)),
+        ],
+    )
+
+    assert result.rejections == []
+    claim = next(item for item in result.claims if item.predicate == "fee.tuition")
+    assert claim.value == 85000
+    assert claim.unit == "USD"
+    assert claim.qualifier["currency_source"] == "document_single_token"
+    assert claim.qualifier["period"] == "per_year"
+
+
+def test_two_document_tokens_never_supply_bare_amounts_across_pages() -> None:
+    """Multi-currency documents still refuse: Rs on page 1 and USD on
+    page 2 means the document-wide borrow for the bare page-3 amount has
+    no unique token to lend."""
+    first = "Fee schedule\nAmount in Rs.\n"
+    second = "Scholarships in USD.\n"
+    third = "Tuition: 85000 per year\n"
+    text = first + second + third
+    document = FeeStructure(tuition_amount=field("Tuition: 85000 per year"))
+
+    result = validate_document(
+        document,
+        text,
+        extraction_id=1,
+        entity_id=2,
+        observed_at=OBSERVED,
+        pages=[
+            PageSpan(page=1, char_start=0, char_end=len(first)),
+            PageSpan(page=2, char_start=len(first), char_end=len(first) + len(second)),
+            PageSpan(page=3, char_start=len(first) + len(second), char_end=len(text)),
         ],
     )
 
@@ -1258,6 +1294,48 @@ def test_number_words_with_a_magnitude_are_scaled_and_recorded() -> None:
     assert claim.unit == "INR"
     assert claim.qualifier["magnitude"] == 1000
     assert claim.qualifier["magnitude_text"] == "thousand"
+
+
+def test_devanagari_lakh_and_crore_magnitudes_scale_exactly() -> None:
+    """Doc450 latent defect: ``01 लाख`` parsed as 1 INR because the
+    magnitude vocabulary was English-only. लाख = 100000, करोड़ = 10000000,
+    recorded on the claim like the English words."""
+    text = "वेतन: रुपये 01 लाख प्रति वर्ष\n"
+    document = PlacementReport(median_salary=field("वेतन: रुपये 01 लाख प्रति वर्ष"))
+
+    result = validate_document(document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED)
+
+    assert result.rejections == []
+    claim = result.claims[0]
+    assert claim.value == 100000
+    assert claim.unit == "INR"
+    assert claim.qualifier["magnitude"] == 100000
+    assert claim.qualifier["magnitude_text"] == "लाख"
+
+    text = "Package: INR 2 करोड़ per annum\n"
+    document = PlacementReport(median_salary=field("Package: INR 2 करोड़ per annum"))
+
+    result = validate_document(document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED)
+
+    assert result.rejections == []
+    claim = result.claims[0]
+    assert claim.value == 20000000
+    assert claim.qualifier["magnitude"] == 10000000
+    assert claim.qualifier["magnitude_text"] == "करोड़"
+
+
+def test_lakh_without_a_currency_token_still_refuses_coded() -> None:
+    """A magnitude is not a currency: ``01 लाख`` with no currency token
+    anywhere refuses coded, never infers INR from the magnitude."""
+    text = "शुल्क: 01 लाख प्रति वर्ष\n"
+    document = FeeStructure(tuition_amount=field("शुल्क: 01 लाख प्रति वर्ष"))
+
+    result = validate_document(document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED)
+
+    assert result.claims == []
+    rejection = next(item for item in result.rejections if item.field == "tuition_amount")
+    assert rejection.reason == "unparseable_unit"
+    assert "no currency" in rejection.detail
 
 
 def test_a_currency_anchored_four_digit_year_is_a_fee_not_a_year() -> None:

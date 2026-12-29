@@ -661,6 +661,8 @@ class MemoryClaims:
         #: Needed to scope supersession to one snapshot; when absent the fake
         #: assumes a single-snapshot test (the common case).
         self.extractions = extractions
+        #: Mirror of ClaimsRepo.last_superseded_without_successor (v10).
+        self.last_superseded_without_successor = 0
 
     def create(self, claim: ClaimCreate) -> ClaimRecord:
         record = ClaimRecord(**claim.model_dump(), id=self._next, superseded_by=None)
@@ -693,9 +695,14 @@ class MemoryClaims:
             if row.extraction_id == extraction_id:
                 first.setdefault((row.entity_id, row.predicate), row.id)
                 fresh.append(row)
+        self.last_superseded_without_successor = 0
         superseded: list[int] = []
         for index, row in enumerate(self.rows):
-            if row.superseded_by is not None or row.extraction_id == extraction_id:
+            if (
+                row.superseded_by is not None
+                or row.retired_at is not None
+                or row.extraction_id == extraction_id
+            ):
                 continue
             if snapshot_extractions is not None and row.extraction_id not in snapshot_extractions:
                 continue
@@ -723,22 +730,26 @@ class MemoryClaims:
                 (index, row)
                 for index, row in enumerate(self.rows)
                 if row.superseded_by is None
+                and row.retired_at is None
                 and row.extraction_id != extraction_id
                 and (snapshot_extractions is None or row.extraction_id in snapshot_extractions)
                 and row.predicate in attempted
                 and _stale(stamps.get(row.extraction_id))
             ]
-            if stale_rows and not fresh:
-                raise ValueError(
-                    "cannot retire stale predecessors: the superseding extraction "
-                    f"{extraction_id} minted no claims"
-                )
             for index, row in stale_rows:
                 successor = next(
-                    (item.id for item in fresh if item.entity_id == row.entity_id),
-                    fresh[0].id,
+                    (
+                        item.id
+                        for item in fresh
+                        if item.entity_id == row.entity_id and item.predicate == row.predicate
+                    ),
+                    None,
                 )
-                self.rows[index] = row.model_copy(update={"superseded_by": successor})
+                if successor is not None:
+                    self.rows[index] = row.model_copy(update={"superseded_by": successor})
+                else:
+                    self.rows[index] = row.model_copy(update={"retired_at": datetime.now(UTC)})
+                    self.last_superseded_without_successor += 1
                 superseded.append(row.id)
         return superseded
 

@@ -192,6 +192,7 @@ def test_0004_adds_roles_and_the_institution_domain_queue(schema_database, tmp_p
         "0032_cost_items_institution_scope",
         "0033_extraction_schema_stamp",
         "0034_score_result_json",
+        "0035_claim_retirement",
     ]
     assert run_migrations(schema_database) == []
 

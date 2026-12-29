@@ -159,7 +159,25 @@ REWRITE_CONFIDENCE_PENALTY = 0.95
 #: around the slash in ``/ 2026/ 43115`` (2472/2479 shapes) and before
 #: the year in ``… /2026`` (2488 shape) no longer evade the file-reference
 #: prongs; the academic-year/session ±200 rescue is unchanged.
-DERIVATION_VERSION = "9"
+#: "10": composite-duration evasion closes — a duration span immediately
+#: followed in its sentence by an internship component (``followed by …
+#: internship``, ``& Y … internship``, ``including … internship``) is
+#: routed through the composite grammar over the sentence-extended span
+#: instead of single-value parsing the sub-span (doc208: "three years"
+#: before "followed by compulsory 6 months rotatory internship" refuses
+#: coded exactly like the full ``&`` shape, internship still captures);
+#: and conversion-glued number words (``offour`` = "of" + "four", doc204)
+#: parse derivation-side with span offsets unchanged. The cycle_year
+#: weak-span guard also walks path segments over combining marks (doc214
+#: Devanagari file-ref) and refuses bare years in batch-list contexts
+#: (``(2025 Batch)`` / ``Batch 2023`` row labels) with no cycle wording
+#: nearby. The counselling cross-guard also covers ``exam.fee`` (doc450
+#: demand-draft shape; scrutiny already did), and Devanagari magnitude
+#: words (लाख/करोड़) scale money amounts instead of parsing as bare units.
+#: A money span whose page/section scope prints no currency borrows the
+#: document's single distinct token when it has exactly one
+#: (``document_single_token``); multi-token documents still refuse.
+DERIVATION_VERSION = "10"
 
 RejectionReason = Literal[
     "missing_quote",
@@ -424,7 +442,9 @@ _CURRENCY_CODE = re.compile(r"\b(INR|USD|GBP|EUR|AUD|CAD|AED|SGD|JPY|CHF)\b")
 _GROUPING_COMMA = re.compile(r"(?<=\d),(?=\d)")
 _WHITESPACE = re.compile(r"\s+")
 _MAGNITUDE = re.compile(
-    r"\b(lakh|lakhs|lac|lacs|crore|crores|million|millions|billion|billions|thousand)\b", re.I
+    r"\b(lakh|lakhs|lac|lacs|crore|crores|million|millions|billion|billions|thousand)\b"
+    r"|लाखों|लाख|करोड़ों|करोड़",
+    re.I,
 )
 #: Multiplier each printed magnitude word stands for. Scaling is applied only
 #: when the span is unambiguous and the multiplier is recorded on the claim.
@@ -440,6 +460,12 @@ _MAGNITUDE_FACTORS = {
     "crores": 10_000_000,
     "billion": 1_000_000_000,
     "billions": 1_000_000_000,
+    # Devanagari print of the same magnitudes (doc450: "रुपये 01 लाख का
+    # डिमांड ड्राफ्ट" parsed as 1 INR before this entry existed).
+    "लाख": 100_000,
+    "लाखों": 100_000,
+    "करोड़": 10_000_000,
+    "करोड़ों": 10_000_000,
 }
 #: ``LPA`` is lakhs per annum: an INR magnitude, handled before period words
 #: (``PA`` inside ``LPA`` is not "per annum" on its own).
@@ -580,7 +606,7 @@ _SCRUTINY_GUARD_PREDICATES = frozenset(
 #: counselling token in the registration span's neighbourhood — or a
 #: counselling schedule/allotment heading in the document head (below) —
 #: marks the window as a counselling schedule, not an exam registration.
-_COUNSELLING_WORD = re.compile(r"(?i)\b(?:counselling|counseling)\b")
+_COUNSELLING_WORD = re.compile(r"(?i)\b(?:counselling|counseling)\b|काउंसलिंग|काउन्सलिंग")
 #: Document-head region for counselling-schedule evidence: doc29's heading
 #: ("Counseling and Allotment Schedule", chars 452–495) sat 312/330 and
 #: 594/612 chars before the opens/closes date spans (807/1089) with
@@ -611,6 +637,13 @@ _REGISTRATION_DATE_PREDICATES = (
 #: ``सत्र``; ``वर्ष`` already anchors the period vocabulary above).
 CYCLE_YEAR_NEIGHBOURHOOD_CHARS = 200
 _CYCLE_WORDING = re.compile(r"(?i)\bacademic\s+year\b|\bsession\b|शैक्षणिक\s+वर्ष|सत्र")
+#: Batch-list wording (2527/2533 shapes): a bare year beside "batch" is a
+#: batch row label (``(2025 Batch)``, ``Batch 2023``), not a cycle — the
+#: verifier rejected one such claim and supported another, so the guard
+#: determinises it. The prong fires only in this context: a standalone
+#: year with no batch wording (the value-neutral repeated-year resolution,
+#: an exam title's year) is untouched.
+_BATCH_WORDING = re.compile(r"(?i)\bbatch(?:es)?\b|बैच")
 _DIGIT_RUN = re.compile(r"\d+")
 #: Cap for guard-evidence excerpts in stored rejection records: the ±200
 #: neighbourhood (400 chars + span) trimmed to this bound — the same
@@ -695,6 +728,11 @@ def _cycle_year_weak_span(text: str, start: int, end: int) -> tuple[str, str, in
     wording, 2479/2488 rejected). A standalone word-bounded year and
     academic ranges (``2026-27``; its digit runs are 4 and 2, and the
     slash form ``2026/27`` ends in a 2-digit segment) match neither kind.
+    ``bare_year_no_cycle_wording`` — a bare 4-digit year (not the range
+    form) in a batch-list context (``(2025 Batch)``, ``Batch 2023``;
+    2527/2533) with no cycle wording in the ±200 neighbourhood: a batch
+    row label is not cycle evidence. Outside a batch context a bare
+    standalone year is unchanged (genuine titles, value-neutral repeats).
     """
     for run in _DIGIT_RUN.finditer(text):
         if run.end() <= start or run.start() >= end:
@@ -713,7 +751,11 @@ def _cycle_year_weak_span(text: str, start: int, end: int) -> tuple[str, str, in
         )
         # Walk back over spaces (``… /2026``, ``files / 2026``) to the
         # slash, then over spaces again to the preceding segment: its
-        # length is the path-segment test, spaces notwithstanding.
+        # length is the path-segment test, spaces notwithstanding. Segment
+        # chars are letters/marks/digits: ``str.isalnum`` alone stops at
+        # combining marks, so a Devanagari segment (``चिवि0`` in doc214's
+        # ``पत्रांक :20816परीक्षा/…/2026``) measured 1 char and evaded the
+        # walk; Unicode category ``M*`` (Mn/Mc/Me) keeps it whole.
         preceded_by_path = False
         cursor = run.start()
         while cursor > 0 and text[cursor - 1].isspace():
@@ -724,15 +766,31 @@ def _cycle_year_weak_span(text: str, start: int, end: int) -> tuple[str, str, in
                 segment_start -= 1
             segment_end = segment_start
             while segment_start > 0 and (
-                text[segment_start - 1].isalnum() or text[segment_start - 1] in "_-"
+                text[segment_start - 1].isalnum()
+                or text[segment_start - 1] in "_-"
+                or unicodedata.category(text[segment_start - 1]).startswith("M")
             ):
                 segment_start -= 1
             preceded_by_path = segment_end - segment_start >= 3
-        if not (followed_by_segment or preceded_by_segment or preceded_by_path):
-            continue
         neighbourhood = _span_neighbourhood(text, start, end, CYCLE_YEAR_NEIGHBOURHOOD_CHARS)
-        if _CYCLE_WORDING.search(neighbourhood) is None:
-            return digits, "file_reference", run.start(), run.end()
+        has_cycle_wording = _CYCLE_WORDING.search(neighbourhood) is not None
+        if followed_by_segment or preceded_by_segment or preceded_by_path:
+            if not has_cycle_wording:
+                return digits, "file_reference", run.start(), run.end()
+            continue
+        # Batch-row bare year (2527/2533): not a range form, no cycle
+        # wording, but batch-list wording owns the neighbourhood — a row
+        # label year is not cycle evidence. Range forms (``2025-27`` /
+        # ``2025/27``) state a cycle and never fire here.
+        is_range_form = (
+            re.match(r"\s*(?:-|/)\s*\d{2}(?!\d)", text[run.end() : run.end() + 12]) is not None
+        )
+        if (
+            not is_range_form
+            and not has_cycle_wording
+            and _BATCH_WORDING.search(neighbourhood) is not None
+        ):
+            return digits, "bare_year_no_cycle_wording", run.start(), run.end()
     return None
 
 
@@ -3170,8 +3228,40 @@ def _money_amounts(
     return amounts
 
 
+#: Conversion glues a short function word to the number word it precedes
+#: (doc204: ``period \noffour years`` — "of" + "four" with no space, the
+#: parenthetical lost to a truncated quote). The consumed prefix is
+#: replaced by spaces — same length, so every offset into the original
+#: span stays valid — and only a token that IS prefix+number-word matches:
+#: a real word merely containing a number word ("weight", "intensity")
+#: never does, a Devanagari/letter prefix never does either.
+_GLUE_PREFIXES = ("from", "for", "the", "and", "are", "in", "to", "by", "of", "is", "an", "a")
+_GLUE_NUMBER_WORD = re.compile(
+    r"(?<![A-Za-z])(?:"
+    + "|".join(_GLUE_PREFIXES)
+    + r")(?P<word>"
+    + "|".join(sorted(_NUMBER_WORDS, key=len, reverse=True))
+    + r")(?![A-Za-z])",
+    re.I,
+)
+
+
+def _unglue_number_words(text: str) -> str:
+    """Blank glued function-word prefixes before a number word, in place.
+
+    ``offour`` becomes ``  four``: derivation-only, length-preserving, so
+    span offsets computed on the result are offsets into the original.
+    """
+
+    def _blank(match: re.Match[str]) -> str:
+        return " " * (match.start("word") - match.start()) + match.group("word")
+
+    return _GLUE_NUMBER_WORD.sub(_blank, text)
+
+
 def _number_words_value(text: str) -> int | None:
     """Value of the English number words in ``text`` (``thirty`` -> 30)."""
+    text = _unglue_number_words(text)
     total = 0
     current = 0
     found = False
@@ -3192,6 +3282,7 @@ def _word_number_groups(text: str) -> list[tuple[int, int, int]]:
     words; ``two to three`` is two groups, which the caller must treat as
     ambiguous rather than summing into 5.
     """
+    text = _unglue_number_words(text)
     groups: list[list[int]] = []
     for match in _NUMBER_WORD.finditer(text):
         if groups and re.fullmatch(r"[\s-]+", text[groups[-1][1] : match.start()]):
@@ -3855,6 +3946,18 @@ _COMPOSITE_AMP = re.compile(
     rf"(?P<b>{_COMPOSITE_NUMBER})\s*(?P<bu>{_COMPOSITE_UNIT})\b{_COMPOSITE_TAIL}",
     re.I,
 )
+#: "three years followed by compulsory 6 months rotatory internship"
+#: (doc208 evasion shape): two components joined by "followed by", the
+#: second labelled internship in its tail. Semantically the ``&`` shape:
+#: the printed phrase does not say whether the first component already
+#: includes the second, so a duration field refuses and an internship
+#: field takes the labelled component.
+_COMPOSITE_FOLLOWED_BY = re.compile(
+    rf"(?P<a>{_COMPOSITE_NUMBER})\s*(?P<au>{_COMPOSITE_UNIT})\b\s+followed\s+by\b"
+    rf"(?P<mid>[^.;]{{0,40}}?)(?P<b>{_COMPOSITE_NUMBER})\s*(?P<bu>{_COMPOSITE_UNIT})\b"
+    rf"(?P<tail>[^.;]{{0,40}})",
+    re.I,
+)
 #: "3 years 6 months" (optionally joined): the components sum to the total.
 _COMPOSITE_SUM = re.compile(
     rf"(?P<a>{_COMPOSITE_NUMBER})\s*(?P<au>years?|yrs?)\b[\s,]*(?:&|and)?\s*"
@@ -3928,6 +4031,9 @@ def _composite_duration(spec: FieldSpec, clean: str, span_text: str) -> DerivedV
       say whether X already includes Y (``3 years & 6 months internship``
       is 36 months including the internship, or 42 in all) and a total
       picked either way would be a guess.
+    - ``X followed by … Y … internship`` — the ``&`` semantics in words
+      (doc208): an internship field takes Y, a duration field REFUSES for
+      the same reason.
     - ``X years Y months`` — the components sum to the total.
     - ``X years (Y semesters)`` — the parenthetical restates the total in a
       second unit; X is the total and the parenthetical is ignored for
@@ -4020,6 +4126,33 @@ def _composite_duration(spec: FieldSpec, clean: str, span_text: str) -> DerivedV
                 else "composite_including: the stated total"
             ),
             number_words=including.group("a") if total_words else None,
+        )
+    followed_by = _COMPOSITE_FOLLOWED_BY.search(clean)
+    if followed_by is not None and re.search(
+        r"\binternship\b", followed_by.group("mid") + followed_by.group("tail"), re.I
+    ):
+        part_months, part_words = _component_months(followed_by.group("b"), followed_by.group("bu"))
+        if part_months is None:
+            return None
+        if is_internship:
+            return finish(
+                part_months,
+                basis=(
+                    "composite_followed_by_internship: the component the printed "
+                    "phrase itself labels internship"
+                ),
+                number_words=followed_by.group("b") if part_words else None,
+            )
+        return finish(
+            0,
+            basis="",
+            number_words=None,
+            refusal=(
+                f"span {span_text!r} prints a total and a 'followed by … internship' "
+                "component without saying whether the total already includes it; "
+                "refusing to guess the programme duration (the internship "
+                "component itself still captures on its own field)"
+            ),
         )
     amp = _COMPOSITE_AMP.search(clean)
     if amp is not None and re.search(r"\binternship\b", amp.group("tail"), re.I):
@@ -4356,6 +4489,40 @@ def _value_span_text(entry: _ResolvedField) -> str:
     if row is not None and row.value_cell and entry.spec.unit_kind in _NUMERIC_UNIT_KINDS:
         return row.value_cell
     return match.quote
+
+
+def _following_composite_end(text: str, end: int) -> int | None:
+    """Sentence end when a composite trigger immediately follows ``end``.
+
+    The doc208 evasion: the model quotes the sub-span ``three years`` from
+    ``three years followed by compulsory 6 months rotatory internship`` and
+    single-value parsing auto-supports 36, bypassing the pinned composite
+    semantics its own sentence states. When the text right after the span —
+    before the sentence ends at the next ``.``/``;`` — opens with a composite
+    trigger (``including <component>``, ``& <component> … internship``,
+    ``followed by <component> … internship``), the caller derives from the
+    sentence-extended span, so ``_composite_duration`` decides. An internship
+    phrase in a LATER sentence never fires: the extension stops at the
+    sentence terminator, and a trigger there is a new statement, not this
+    span's continuation.
+    """
+    terminator = re.search(r"[.;]", text[end:])
+    sentence_end = end + terminator.start() if terminator is not None else len(text)
+    rest = text[end:sentence_end]
+    if not rest.strip():
+        return None
+    component = rf"{_COMPOSITE_NUMBER}\s*(?:years?|yrs?|months?|mos?)\b"
+    if re.match(r"\s*including\s+", rest, re.I) and re.search(component, rest, re.I):
+        return sentence_end
+    if re.match(r"\s*(?:&|and)\s+", rest, re.I) and re.search(
+        rf"{component}[^.;]*\binternship\b", rest, re.I
+    ):
+        return sentence_end
+    if re.match(r"\s+followed\s+by\s+", rest, re.I) and re.search(
+        rf"{component}[^.;]*\binternship\b", rest, re.I
+    ):
+        return sentence_end
+    return None
 
 
 def _caption_money_for(
@@ -4709,9 +4876,16 @@ def _scoped_document_currency(
     """The one currency token printed in the money span's own scope.
 
     The scope is the span's page when page geometry was supplied, else its
-    section, else the whole text. A token on another page is never borrowed
-    (the caption rule); with geometry supplied and the span unlocated, there
-    is no scope to borrow from and this returns ``None``.
+    section, else the whole text; exactly one token there lends its code
+    (source ``document``). When the scope yields NO token — the doc301
+    annexure shape, amounts printed bare on a later page than the one
+    token — and the whole document contains exactly one distinct
+    normalised currency token, that token is borrowed document-wide
+    (source ``document_single_token``, derivation v10, orchestrator-
+    ratified semantics): one token in the document can only name those
+    amounts. A document with two or more tokens, or none, never borrows.
+    The same-page caption rule (``_caption_money_for``) is unchanged; this
+    is the scoped-token fallback beneath it.
     """
     match = entry.resolution.match
     if match is None:
@@ -4721,17 +4895,26 @@ def _scoped_document_currency(
         _section_containing(match.start, match.end, section_bounds) if len(section_bounds) else None
     )
     if page is not None:
-        scope = (page.start, page.end)
+        scope: tuple[int, int] | None = (page.start, page.end)
     elif section is not None:
         scope = (section.start, section.end)
     elif page_bounds or len(section_bounds):
-        return None
+        scope = None  # geometry supplied but span unlocated: no scope token
     else:
         scope = (0, len(text))
-    codes = _currencies_in(text[scope[0] : scope[1]])
-    if len(codes) != 1:
+    codes = _currencies_in(text[scope[0] : scope[1]]) if scope is not None else []
+    if len(codes) == 1:
+        return codes[0], "document"
+    if len(codes) > 1:
         return None
-    return codes[0], "document"
+    # The scope printed no token. With no geometry the scope was the whole
+    # text, so a document-wide borrow would be the same empty set.
+    if scope == (0, len(text)):
+        return None
+    document_codes = _currencies_in(text)
+    if len(document_codes) == 1:
+        return document_codes[0], "document_single_token"
+    return None
 
 
 def validate_document(
@@ -5048,8 +5231,9 @@ def validate_document(
         if entry_default_currency is None and entry.spec.unit_kind == "money":
             # Last resort, still printed evidence: the one currency token in
             # this span's own page/section scope (an annexure sentence away
-            # from the bare amounts). Recorded as ``document``; a token on
-            # another page is never borrowed.
+            # from the bare amounts), recorded as ``document``; when the
+            # scope prints none, the document's single distinct token is
+            # borrowed document-wide (``document_single_token``, v10).
             scoped = _scoped_document_currency(
                 text,
                 entry,
@@ -5058,9 +5242,22 @@ def validate_document(
             )
             if scoped is not None:
                 entry_default_currency, entry_currency_from = scoped
+        span_text = _value_span_text(entry)
+        if (
+            entry.spec.unit_kind in {"months", "years"}
+            and entry.resolution.match is not None
+            and span_text == entry.resolution.match.quote
+        ):
+            # Composite-evasion guard (derivation v10, doc208): a sub-span
+            # quote whose own sentence continues into an internship
+            # component derives from the sentence-extended span through the
+            # composite grammar, never from the sub-span alone.
+            extended_end = _following_composite_end(text, entry.resolution.match.end)
+            if extended_end is not None:
+                span_text = text[entry.resolution.match.start : extended_end]
         entry.derived = _derive(
             entry.spec,
-            _value_span_text(entry),
+            span_text,
             default_currency=entry_default_currency,
             default_currency_from=entry_currency_from,
             column_header=entry.resolution.row.column_header
@@ -5220,8 +5417,9 @@ def _context_currency(resolved: list[_ResolvedField]) -> tuple[str, str] | None:
     if len(money_codes) > 1:
         return None
     # No quote-derived context: the caller falls back to the currency token
-    # printed inside each money span's own page/section scope
-    # (``_scoped_document_currency``), never a document-wide borrow.
+    # printed inside each money span's own page/section scope, else the
+    # document's single distinct token (``_scoped_document_currency``,
+    # ``document_single_token`` borrow, derivation v10).
     return None
 
 
@@ -5375,6 +5573,15 @@ def _quote_guard(entry: _ResolvedField, text: str) -> tuple[str, str, dict[str, 
                     "digit sequence (>=6 digits) in the document; a year "
                     "inside a compact date/number is not standalone "
                     "cycle evidence",
+                    evidence,
+                )
+            if kind == "bare_year_no_cycle_wording":
+                return (
+                    "cycle_year_weak_span",
+                    f"the cycle_year token {token!r} is a bare year in a "
+                    "batch-list context with no academic-year/session "
+                    "wording in its neighbourhood; a batch row label "
+                    "is not cycle evidence",
                     evidence,
                 )
             return (
@@ -5794,7 +6001,13 @@ def _cross_guards(
             _COUNSELLING_WORD.search(head) is not None
             and _SCHEDULE_HEAD_WORD.search(head) is not None
         )
-        for predicate in _REGISTRATION_DATE_PREDICATES:
+        # ``exam.fee`` joins the registration dates (derivation v10,
+        # doc450): a counselling demand-draft amount quoted as the exam
+        # fee (``रुपये 01 लाख का डिमांड ड्राफ्ट``) is a counselling fee,
+        # never the exam fee. The scrutiny prong already covered
+        # ``exam.fee`` in ``_quote_guard``; this closes the counselling
+        # side on the same abstained-exam_name gate.
+        for predicate in (*_REGISTRATION_DATE_PREDICATES, "exam.fee"):
             entry = by_predicate.get(predicate)
             if entry is None or entry.name in guards or entry.resolution.match is None:
                 continue
@@ -5813,7 +6026,7 @@ def _cross_guards(
                     "counselling_schedule_without_exam_name",
                     "the extraction abstained exam_name and the span's "
                     "neighbourhood prints counselling wording; a "
-                    "counselling schedule window is not exam registration",
+                    "counselling schedule window is not exam registration (nor the exam fee)",
                     _evidence_for(entry.name, tokens),
                 )
             elif head_counselling_schedule:
@@ -5829,7 +6042,7 @@ def _cross_guards(
                     "counselling_schedule_without_exam_name",
                     "the extraction abstained exam_name and the document "
                     "head prints a counselling-schedule heading; a "
-                    "counselling schedule window is not exam registration",
+                    "counselling schedule window is not exam registration (nor the exam fee)",
                     _evidence_for(entry.name, tokens),
                 )
     return guards

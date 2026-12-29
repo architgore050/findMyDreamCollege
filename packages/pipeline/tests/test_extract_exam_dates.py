@@ -464,10 +464,12 @@ def test_derivation_version_is_9() -> None:
     within ±200 alone suffices when ``exam_name`` abstained, and a
     counselling-schedule heading in the document head counts too. v9
     makes the cycle_year weak-span guard see OCR-spaced slashes
-    (``/ 2026/ 43115``, ``… /2026``).
+    (``/ 2026/ 43115``, ``… /2026``). v10 closes composite-duration evasion
+    (sub-span quote before a followed-by/& internship component derives
+    from the sentence-extended span) and glued number words (``offour``).
     """
 
-    assert DERIVATION_VERSION == "9"
+    assert DERIVATION_VERSION == "10"
 
 
 # ------------------------------------------------- exam.state guard (ratified rule)
@@ -813,6 +815,41 @@ def test_doc146_scrutiny_fee_rejects_exam_fee_on_neighbourhood() -> None:
     assert rejections[0].guard == "scrutiny_window"
 
 
+def test_doc450_counselling_demand_draft_rejects_exam_fee_coded() -> None:
+    """Doc450 shape: the admission demand draft (``रुपये 01 लाख का डिमांड
+    ड्राफ्ट``) quoted as the exam fee, in a counselling notice with
+    ``exam_name`` abstained. The counselling cross-guard now covers
+    ``exam.fee`` (scrutiny already did, doc146 above), so it rejects coded
+    instead of publishing a counselling DD as the exam fee."""
+    text = "काउंसलिंग प्रवेश सूचना\nउक्त राशि रुपये 01 लाख का डिमांड ड्राफ्ट जमा करें।\n"
+    document = _minimal_notification(
+        fee_amount=field("रुपये 01 लाख का डिमांड ड्राफ्ट"),
+    )
+
+    result = validate(document, text)
+
+    assert not any(c.predicate == "exam.fee" for c in result.claims)
+    rejections = [r for r in result.rejections if r.predicate == "exam.fee"]
+    assert len(rejections) == 1
+    assert rejections[0].reason == "guard_violation"
+    assert rejections[0].guard == "counselling_schedule_without_exam_name"
+
+
+def test_genuine_exam_fee_without_counselling_nearby_passes() -> None:
+    """The counselling fee prong is local and gated like the date prong: a
+    genuine application fee with no counselling wording nearby passes even
+    when ``exam_name`` abstained."""
+    text = "प्रवेश सूचना\nआवेदन शुल्क: INR 500 प्रति वर्ष\n"
+    document = _minimal_notification(fee_amount=field("आवेदन शुल्क: INR 500 प्रति वर्ष"))
+
+    result = validate(document, text)
+
+    fees = [c for c in result.claims if c.predicate == "exam.fee"]
+    assert len(fees) == 1
+    assert fees[0].value == 500
+    assert fees[0].unit == "INR"
+
+
 def test_genuine_registration_window_without_scrutiny_nearby_passes() -> None:
     text = (
         "XYZ Entrance Test 2027 — registration notification\n"
@@ -1139,6 +1176,73 @@ def test_cycle_year_year_after_spaced_slash_rejects_coded() -> None:
         assert len(rejections) == 1, text
         assert rejections[0].guard == "cycle_year_weak_span", text
         assert "file-reference" in rejections[0].detail, text
+
+
+def test_cycle_year_devanagari_file_reference_rejects_coded() -> None:
+    """2524 shape: the segment before ``/2026`` is Devanagari with combining
+    marks (``20816परीक्षा``, ``चिवि0``). An ASCII-alnum walk stopped at the
+    first vowel sign and measured a 1-char segment; the Unicode-aware walk
+    reaches the true segment start, so the bare path segment rejects
+    regardless of script."""
+    for text, quote in (
+        ("पत्रांक :20816परीक्षा/2026\nXYZ Entrance Test notification\n", "2026"),
+        ("संदर्भ चिवि0/2026\nXYZ Entrance Test notification\n", "2026"),
+    ):
+        document = _minimal_notification(cycle_year=field(quote))
+
+        result = validate(document, text)
+
+        assert not any(c.predicate == "exam.cycle_year" for c in result.claims), text
+        rejections = [r for r in result.rejections if r.predicate == "exam.cycle_year"]
+        assert len(rejections) == 1, text
+        assert rejections[0].guard == "cycle_year_weak_span", text
+        assert "file-reference" in rejections[0].detail, text
+        assert _weak_span_for(text, quote, "2026") == (
+            "2026",
+            "file_reference",
+            text.index(quote),
+            text.index(quote) + 4,
+        ), text
+
+
+def test_cycle_year_batch_row_bare_year_rejects_coded() -> None:
+    """2533/2527 shapes determinised: ``(2025 Batch)`` and ``Batch 2023``
+    row-label years are not cycle evidence — both reject coded (the
+    verifier rejected 2527 and supported 2533 on the same shape)."""
+    for text, quote in (
+        ("XYZ Entrance Test\n(2025 Batch)\n", "(2025 Batch)"),
+        ("XYZ Entrance Test\nBatch 2023\n", "Batch 2023"),
+        ("XYZ Entrance Test\n2023 Batch list\n", "2023"),
+    ):
+        document = _minimal_notification(cycle_year=field(quote))
+
+        result = validate(document, text)
+
+        assert not any(c.predicate == "exam.cycle_year" for c in result.claims), text
+        rejections = [r for r in result.rejections if r.predicate == "exam.cycle_year"]
+        assert len(rejections) == 1, text
+        assert rejections[0].guard == "cycle_year_weak_span", text
+        assert "batch" in rejections[0].detail, text
+
+
+def test_cycle_year_batch_context_genuine_forms_pass() -> None:
+    """The batch prong never fires on genuine cycle evidence: a bare year
+    with session wording nearby, a range form, and a standalone title year
+    with no batch wording all pass (value-neutral repeats are covered by
+    ``test_cycle_year_repeated_standalone_year_resolves_value_neutral``)."""
+    for text, quote in (
+        ("2026 session batch list\n", "2026"),
+        ("Batch 2025-27\n", "2025-27"),
+        ("XYZ Entrance Test 2027\n", "2027"),
+    ):
+        document = _minimal_notification(cycle_year=field(quote))
+
+        result = validate(document, text)
+
+        assert not any(r.predicate == "exam.cycle_year" for r in result.rejections), text
+        years = [c for c in result.claims if c.predicate == "exam.cycle_year"]
+        assert len(years) == 1, text
+        assert years[0].value == quote, text
 
 
 def test_cycle_year_spaced_slash_ranges_and_dates_are_not_weak() -> None:

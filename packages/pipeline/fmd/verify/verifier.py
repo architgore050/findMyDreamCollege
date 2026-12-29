@@ -419,7 +419,7 @@ class Verifier:
         policy_decisions: dict[str, VerificationDecision] = {}
         pending: list[ClaimView] = []
         for view in views:
-            verdict = duration_verdict(view, self._rule_for(view.predicate))
+            verdict = duration_verdict(view, self._rule_for(view.predicate), text=text)
             if verdict is None:
                 pending.append(view)
                 continue

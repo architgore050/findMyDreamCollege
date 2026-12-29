@@ -341,12 +341,18 @@ def test_supersede_previous_attempted_retires_stale_predecessors(pg_database) ->
         current_derivation_version="6",
     )
 
-    # Stale closes + stale fee retired onto the new extraction's name claim;
-    # stale name retired by the ordinary emit rule onto the same claim.
+    # Stale closes + stale fee retired with no successor (derivation v10):
+    # the pointer stays NULL — never a cross-predicate target — and
+    # retired_at marks the retirement; stale name retired by the ordinary
+    # emit rule onto the same-predicate new name.
     assert set(superseded) == {stale_closes.id, stale_fee.id, stale_name.id}
-    assert claims.get(stale_closes.id).superseded_by == new_name.id
+    assert claims.get(stale_closes.id).superseded_by is None
+    assert claims.get(stale_closes.id).retired_at is not None
     assert claims.get(stale_closes.id).value == "2026-10-10"  # linked, never mutated
-    assert claims.get(stale_fee.id).superseded_by == new_name.id
+    assert claims.get(stale_fee.id).superseded_by is None
+    assert claims.get(stale_fee.id).retired_at is not None
+    assert claims.get(stale_name.id).superseded_by == new_name.id
+    assert claims.last_superseded_without_successor == 2
     # No live stale closes remains; the same-derivation closes stays live.
     assert claims.get(current_closes.id).superseded_by is None
     live_closes = [
@@ -355,6 +361,108 @@ def test_supersede_previous_attempted_retires_stale_predecessors(pg_database) ->
         if row.predicate == "exam.registration_closes"
     ]
     assert [row.id for row in live_closes] == [current_closes.id]
+
+
+def test_supersede_previous_same_predicate_preferred_else_retires_in_place(pg_database) -> None:
+    """Derivation-v10 targeting: a stale predecessor points at the
+    same-predicate claim the superseding extraction minted (never another
+    predicate's claim); when the superseding extraction minted nothing at
+    all it retires in place (retired_at set, pointer NULL, FK intact)
+    instead of failing fast, and the retirement counts."""
+    _country(pg_database)
+    suffix = _suffix()
+    entity = EntitiesRepo(pg_database).create(
+        EntityCreate(kind="institution", canonical_name=f"Retire Institute {suffix}", country="IN")
+    )
+    documents = DocumentsRepo(pg_database)
+    snapshots = SnapshotsRepo(pg_database)
+    extractions = ExtractionsRepo(pg_database)
+    claims = ClaimsRepo(pg_database)
+    document = documents.upsert(
+        DocumentUpsert(
+            url=f"https://example.ac.in/retire/{suffix}.pdf",
+            domain="example.ac.in",
+            kind="exam_notification",
+        )
+    )
+    snapshot = snapshots.create(
+        SnapshotCreate(
+            document_id=document.id,
+            sha256=f"9{suffix}"[:64].ljust(64, "0"),
+            bytes_path="objects/retire",
+            content_type="application/pdf",
+        )
+    )
+
+    def extraction(stamp: str, text: str = "window 10.10.2026"):
+        return extractions.create(
+            ExtractionCreate(
+                snapshot_id=snapshot.id,
+                tool="test",
+                tool_version="1.0.0",
+                model="m",
+                prompt_version="exam_notification@v6",
+                text=text,
+                structure={"derivation_version": stamp},
+            )
+        )
+
+    def claim(row, predicate: str, value):
+        return claims.create(
+            ClaimCreate(
+                extraction_id=row.id,
+                entity_id=entity.id,
+                predicate=predicate,
+                value=value,
+                quote="window 10.10.2026",
+                char_start=0,
+                char_end=8,
+            )
+        )
+
+    stale = extraction("5")
+    stale_fee = claim(stale, "exam.fee", 500)
+    stale_closes = claim(stale, "exam.registration_closes", "2026-10-10")
+
+    # New extraction mints an unrelated claim + the same-predicate fee:
+    # the fee predecessor must point at the FEE successor, and the closes
+    # (attempted, unemitted, no successor) retires in place.
+    new = extraction("10")
+    new_name = claim(new, "exam.name", "NEET UG 2026")
+    new_fee = claim(new, "exam.fee", 800)
+    superseded = claims.supersede_previous(
+        snapshot.id,
+        new.id,
+        attempted_predicates=["exam.fee", "exam.registration_closes"],
+        current_derivation_version="10",
+    )
+
+    assert set(superseded) == {stale_fee.id, stale_closes.id}
+    assert claims.get(stale_fee.id).superseded_by == new_fee.id
+    assert claims.get(stale_fee.id).superseded_by != new_name.id
+    assert claims.get(stale_closes.id).superseded_by is None
+    assert claims.get(stale_closes.id).retired_at is not None
+    assert claims.last_superseded_without_successor == 1
+    # Retired rows are not live for consumers.
+    live = [row.id for row in claims.list_for_entity(entity.id)]
+    assert stale_closes.id not in live
+    assert stale_fee.id not in live
+
+    # An extraction that minted nothing still retires its stale
+    # predecessors in place (previously: fail-fast ValueError).
+    empty = extraction("10", text="nothing emitted")
+    superseded = claims.supersede_previous(
+        snapshot.id,
+        empty.id,
+        attempted_predicates=["exam.registration_closes", "exam.fee"],
+        current_derivation_version="10",
+    )
+    # new_fee is same-derivation (stamp 10) so the attempted rule leaves it;
+    # nothing else stale remains, so this pass retires nothing.
+    assert superseded == []
+    assert claims.last_superseded_without_successor == 0
+    assert claims.get(new_fee.id).superseded_by is None
+    assert claims.get(new_fee.id).retired_at is None
 
 
 def test_programme_scores_costs_financing_exams(pg_database) -> None:
