@@ -102,6 +102,17 @@ class ScriptedRouter:
         keys = KEY_RE.findall(user)
         self.calls.append({"user": user, "keys": keys})
         scripted = self.judgements[min(len(self.calls) - 1, len(self.judgements) - 1)]
+        reason = scripted.get("reason")
+        if reason is None or not str(reason).strip():
+            # Non-guided/fake path (verify-phase2 Fix 1): the guided schema
+            # now rejects a null/blank reason, so a reasonless judgement can
+            # only arrive by bypassing validation — exactly the shape the
+            # verifier's null-reason -> unverified backstop must still catch.
+            from fmd.verify.schemas import FieldJudgement
+
+            return VerdictBundle.model_construct(
+                judgements=[FieldJudgement.model_construct(key=key, **scripted) for key in keys]
+            )
         return VerdictBundle.model_validate(
             {"judgements": [{"key": key, **scripted} for key in keys]}
         )
