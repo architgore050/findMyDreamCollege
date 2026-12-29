@@ -155,7 +155,11 @@ REWRITE_CONFIDENCE_PENALTY = 0.95
 #: region (first ``COUNSELLING_HEAD_CHARS`` chars) counts as schedule
 #: evidence for the window (doc29: heading 312–612 chars before the
 #: date spans, intervening table rows between).
-DERIVATION_VERSION = "8"
+#: "9": the cycle_year weak-span guard sees OCR-spaced slashes — spaces
+#: around the slash in ``/ 2026/ 43115`` (2472/2479 shapes) and before
+#: the year in ``… /2026`` (2488 shape) no longer evade the file-reference
+#: prongs; the academic-year/session ±200 rescue is unchanged.
+DERIVATION_VERSION = "9"
 
 RejectionReason = Literal[
     "missing_quote",
@@ -677,10 +681,14 @@ def _cycle_year_weak_span(text: str, start: int, end: int) -> tuple[str, str, in
     ``12112026``); ``file_reference`` — the year is a bare slash-joined
     path segment (``/2026/43115``, ``43115/2026``, ``files/2026``) with
     no academic-year/session wording in the ±200 neighbourhood (2444
-    shape when the true phrase is nowhere near). A standalone
-    word-bounded year and academic ranges (``2026-27``; its digit runs
-    are 4 and 2, and the slash form ``2026/27`` ends in a 2-digit
-    segment) match neither kind.
+    shape when the true phrase is nowhere near). OCR-spaced slashes
+    (``/ 2026/ 43115``, ``… /2026``, ``files / 2026``) are the same shape
+    with spaces around the slash: the segment checks allow ``\\s*``
+    around it and walk back over spaces to the preceding segment, so
+    spacing cannot evade the guard (2472 rescued by adjacent cycle
+    wording, 2479/2488 rejected). A standalone word-bounded year and
+    academic ranges (``2026-27``; its digit runs are 4 and 2, and the
+    slash form ``2026/27`` ends in a 2-digit segment) match neither kind.
     """
     for run in _DIGIT_RUN.finditer(text):
         if run.end() <= start or run.start() >= end:
@@ -692,19 +700,28 @@ def _cycle_year_weak_span(text: str, start: int, end: int) -> tuple[str, str, in
             return digits, "embedded_digit_sequence", run.start(), run.end()
         if len(digits) != 4 or not 1900 <= int(digits) <= 2100:
             continue
-        after = text[run.end() : run.end() + 8]
-        followed_by_segment = re.match(r"/\d{3,}(?!\d)", after) is not None
+        after = text[run.end() : run.end() + 24]
+        followed_by_segment = re.match(r"\s*/\s*\d{3,}(?!\d)", after) is not None
         preceded_by_segment = (
-            re.search(r"\d{3,}/$", text[max(0, run.start() - 16) : run.start()]) is not None
+            re.search(r"\d{3,}\s*/\s*$", text[max(0, run.start() - 24) : run.start()]) is not None
         )
+        # Walk back over spaces (``… /2026``, ``files / 2026``) to the
+        # slash, then over spaces again to the preceding segment: its
+        # length is the path-segment test, spaces notwithstanding.
         preceded_by_path = False
-        if run.start() >= 2 and text[run.start() - 1] == "/":
-            segment_start = run.start() - 1
+        cursor = run.start()
+        while cursor > 0 and text[cursor - 1].isspace():
+            cursor -= 1
+        if cursor > 0 and text[cursor - 1] == "/":
+            segment_start = cursor - 1
+            while segment_start > 0 and text[segment_start - 1].isspace():
+                segment_start -= 1
+            segment_end = segment_start
             while segment_start > 0 and (
                 text[segment_start - 1].isalnum() or text[segment_start - 1] in "_-"
             ):
                 segment_start -= 1
-            preceded_by_path = run.start() - 1 - segment_start >= 3
+            preceded_by_path = segment_end - segment_start >= 3
         if not (followed_by_segment or preceded_by_segment or preceded_by_path):
             continue
         neighbourhood = _span_neighbourhood(text, start, end, CYCLE_YEAR_NEIGHBOURHOOD_CHARS)

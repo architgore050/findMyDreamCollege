@@ -12,7 +12,12 @@ from datetime import datetime
 
 from fmd.acquire.types import PageSpan
 from fmd.extract.schemas import ExamNotification, ExtractedField
-from fmd.extract.validate import DERIVATION_VERSION, _date_derived_value, validate_document
+from fmd.extract.validate import (
+    DERIVATION_VERSION,
+    _cycle_year_weak_span,
+    _date_derived_value,
+    validate_document,
+)
 from fmd.filters.impl import _month_bounds
 
 OBSERVED = datetime(2026, 11, 16, 9, 30)
@@ -449,18 +454,20 @@ def test_multi_month_span_closes_takes_last_and_single_refuses() -> None:
     assert single.reason == "unparseable_value"
 
 
-def test_derivation_version_is_8() -> None:
-    """The stamp forces re-extraction of pre-v8 wrongly derived dates.
+def test_derivation_version_is_9() -> None:
+    """The stamp forces re-extraction of pre-v9 wrongly derived dates.
 
     v7 adds the registration neighbourhood guards: a scrutiny-fee window
     and a counselling-schedule window quoted while ``exam_name``
     abstained reject the registration predicates coded. v8 makes the
     counselling cross-guard fire at real distances: a counselling token
     within ±200 alone suffices when ``exam_name`` abstained, and a
-    counselling-schedule heading in the document head counts too.
+    counselling-schedule heading in the document head counts too. v9
+    makes the cycle_year weak-span guard see OCR-spaced slashes
+    (``/ 2026/ 43115``, ``… /2026``).
     """
 
-    assert DERIVATION_VERSION == "8"
+    assert DERIVATION_VERSION == "9"
 
 
 # ------------------------------------------------- exam.state guard (ratified rule)
@@ -1069,6 +1076,84 @@ def test_cycle_year_bare_file_reference_segment_rejects_coded() -> None:
         assert rejections[0].reason == "guard_violation"
         assert rejections[0].guard == "cycle_year_weak_span"
         assert "file-reference" in rejections[0].detail
+
+
+def _weak_span_for(text: str, fragment: str, token: str):
+    start = text.index(fragment) + fragment.index(token)
+    return _cycle_year_weak_span(text, start, start + len(token))
+
+
+def test_cycle_year_spaced_slash_file_reference_rejects_coded() -> None:
+    """2479 shape: ``/ 2025/ 11608`` evaded the unspaced guard exactly as
+    ``/2025/11608`` would not; with no cycle wording nearby it rejects,
+    while the ``2025-26`` title span beside it still passes."""
+    text = "XYZ Entrance Test 2025-26\nReference / 2025/ 11608\n"
+    document = _minimal_notification(cycle_year=field("/ 2025/ 11608"))
+
+    result = validate(document, text)
+
+    assert not any(c.predicate == "exam.cycle_year" for c in result.claims)
+    rejections = [r for r in result.rejections if r.predicate == "exam.cycle_year"]
+    assert len(rejections) == 1
+    assert rejections[0].reason == "guard_violation"
+    assert rejections[0].guard == "cycle_year_weak_span"
+    assert "file-reference" in rejections[0].detail
+    # The token span itself is weak; the adjacent title range is not.
+    assert _weak_span_for(text, "/ 2025", "2025") == (
+        "2025",
+        "file_reference",
+        text.index("/ 2025") + 2,
+        text.index("/ 2025") + 6,
+    )
+    assert _weak_span_for(text, "2025-26", "2025") is None
+
+
+def test_cycle_year_spaced_slash_rescued_by_academic_year_wording() -> None:
+    """2472 shape: ``/ 2026/ 43115`` beside an ``Academic Year-2026-27``
+    line within ±200 still passes — the rescue is unchanged by spacing."""
+    text = "XYZ Entrance Test\nAcademic Year-2026-27\nReference / 2026/ 43115\n"
+    document = _minimal_notification(cycle_year=field("/ 2026/ 43115"))
+
+    result = validate(document, text)
+
+    assert not any(r.predicate == "exam.cycle_year" for r in result.rejections)
+    years = [c for c in result.claims if c.predicate == "exam.cycle_year"]
+    assert len(years) == 1
+    assert _weak_span_for(text, "/ 2026", "2026") is None
+
+
+def test_cycle_year_year_after_spaced_slash_rejects_coded() -> None:
+    """2488 shape: a year after ``… /2026`` (space before and/or after the
+    slash) is a bare path segment when no cycle wording is nearby."""
+    for text, quote in (
+        ("Allotment list /2026 published\n", "2026"),
+        ("Allotment list / 2026 published\n", "/ 2026"),
+        ("Ref 43115 / 2026\n", "2026"),
+    ):
+        document = _minimal_notification(cycle_year=field(quote))
+
+        result = validate(document, text)
+
+        assert not any(c.predicate == "exam.cycle_year" for c in result.claims), text
+        rejections = [r for r in result.rejections if r.predicate == "exam.cycle_year"]
+        assert len(rejections) == 1, text
+        assert rejections[0].guard == "cycle_year_weak_span", text
+        assert "file-reference" in rejections[0].detail, text
+
+
+def test_cycle_year_spaced_slash_ranges_and_dates_are_not_weak() -> None:
+    """Spacing must not tighten the guard onto legitimate forms: standalone
+    years, ``2026-27`` / ``2026/27`` / ``2026 / 27`` ranges and spaced
+    numeric dates stay non-weak."""
+    for text, token in (
+        ("XYZ Entrance Test 2027\n", "2027"),
+        ("Session 2026-27\n", "2026"),
+        ("Session 2026/27\n", "2026"),
+        ("Session 2026 / 27\n", "2026"),
+        ("closes 12 / 03 / 2027\n", "2027"),
+        ("a /2026 notice\n", "2026"),
+    ):
+        assert _weak_span_for(text, token, token) is None, text
 
 
 def test_cycle_year_academic_year_forms_pass() -> None:
