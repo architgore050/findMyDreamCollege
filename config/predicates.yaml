@@ -413,6 +413,11 @@ predicates:
   fee.total_first_year:
     unit_kind: money
     requires_period: true
+    # Aggregate backstop (verify-phase1 Fix 1): the value must be a printed
+    # total — the verifier's aggregate machinery rejects a semester-row sum
+    # presented as a first-year total (claim 2228 shape) coded. The registry
+    # description below already states the same scope rule for the model.
+    aggregate: true
     description: >-
       The first-year total fee the document itself states as a total; one
       year's scope. Never a multi-year aggregate and never recomputed by

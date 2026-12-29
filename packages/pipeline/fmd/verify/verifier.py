@@ -35,6 +35,11 @@ Contract:
   extractor already converted ("four years" -> 48) is not rejected for not
   printing months, and a mismatch or an approximate expression is rejected
   instead of being accepted on the model's say-so (:mod:`fmd.verify.duration`);
+* a ``date`` claim whose value disagrees with the value its own quote
+  derives through extraction's predicate-aware date derivation (range
+  endpoint picks, fabricated days, legacy prose sitting values) is rejected
+  deterministically before the model — reject-only: agreement falls
+  through to the model (:mod:`fmd.verify.date_value`);
 * a ``money`` claim carrying borrowed-currency derivation evidence
   (``document_single_token`` / ``document`` / ``sibling:`` source with its
   token + span, plus period evidence) is decided deterministically before
@@ -69,6 +74,7 @@ from typing import Any
 
 from fmd.llm import LLMError
 from fmd.score.predicates import PredicateRegistry, PredicateRegistryError
+from fmd.verify.date_value import date_value_verdict
 from fmd.verify.duration import duration_verdict
 from fmd.verify.money_evidence import money_evidence_verdict
 from fmd.verify.policy import VerifyPolicy
@@ -452,7 +458,11 @@ class Verifier:
         # Deterministic duration policy: an exact year/half-year quote for a
         # months field is converted and checked against the claim value here,
         # so it neither reaches the model (which cannot do the arithmetic) nor
-        # spends a call. Deterministic money-evidence policy next: a money
+        # spends a call. Deterministic date-value policy next: a date claim
+        # whose value the quote's own predicate-aware derivation contradicts
+        # (range-start published as the close, a fabricated day) rejects here
+        # — reject-only, agreement falls through to the model below.
+        # Deterministic money-evidence policy next: a money
         # claim whose borrowed currency token slices exactly at its cited
         # span, with a printed amount and a parsing period, supports here —
         # never spending a call on evidence the window may not even carry.
@@ -469,6 +479,17 @@ class Verifier:
                     reason=verdict.reason,
                     derived_from=verdict.derived_from,
                     verified_by="duration_policy",
+                )
+                continue
+            date = date_value_verdict(view, self._rule_for(view.predicate), text=text)
+            if date is not None:
+                policy_decisions[view.key] = self._decision(
+                    view,
+                    status=date.status,
+                    verdict=date.verdict,  # type: ignore[arg-type]
+                    reason=date.reason,
+                    derived_from=date.derived_from,
+                    verified_by="date_value_policy",
                 )
                 continue
             money = money_evidence_verdict(view, self._rule_for(view.predicate), text=text)

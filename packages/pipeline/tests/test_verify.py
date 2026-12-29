@@ -1413,7 +1413,7 @@ def test_repair_notes_carry_the_repair_rationale_beside_the_coded_reason() -> No
 def test_verify_policy_loads_version_and_repair_bound_from_config(registry) -> None:
     policy = VerifyPolicy.load(registry.models)
     assert policy is not None
-    assert policy.policy_version == "v3"
+    assert policy.policy_version == "v4"
     assert policy.repair_attempts_per_claim == 1
 
 

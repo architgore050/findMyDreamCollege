@@ -346,7 +346,9 @@ profiles:
     # v3 (extract phase-9): verify prompt v8 + deterministic money-evidence
     # acceptance (verified_by money_evidence_policy) and evidence spans in
     # the payload.
-    policy_version: v3
+    # v4 (verify-phase1 Fix 1): deterministic date-value rejection
+    # (verified_by date_value_policy) + fee.total_first_year aggregate guard.
+    policy_version: v4
     window_chars: 1200
     bundle_fields_per_call: 8
     # Verification is cheap local work: the cap bounds a runaway queue, it is
