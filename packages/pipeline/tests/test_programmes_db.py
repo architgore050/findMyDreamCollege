@@ -1276,7 +1276,13 @@ def test_0010_update_scope_and_merge_into(pg_database) -> None:
             normalised_name="3 b sc mlt",
             field_sources={
                 "seats.intake": "90",  # the survivor's value wins
-                "curriculum.internship_months": "91",  # inherited
+                # Attribute sources are never inherited by a fold (Fix 1,
+                # phase 2): the internship claim was qualified for the
+                # folded draft, so the survivor must not cite it.
+                "curriculum.internship_months": "91",
+                # Identity sources do fold: a name predicate the survivor
+                # lacks is inherited.
+                "seats.programme_name": "92",
             },
         )
     )
@@ -1307,18 +1313,76 @@ def test_0010_update_scope_and_merge_into(pg_database) -> None:
     assert updated.scope_tier == "rule"
     stats = repo.merge_into(duplicate.id, survivor.id)
     assert stats["rows_deleted"] == 1
+    # Only the identity source (seats.programme_name) folds; the internship
+    # attribute source is not inherited.
     assert stats["field_sources_inherited"] == 1
     assert stats["cost_items_moved"] == 1
     assert repo.get(duplicate.id) is None
     merged = repo.get(survivor.id)
     assert merged is not None
-    # The survivor's own claim wins; the folded row's unique source survives.
+    # The survivor's own claim wins; attribute sources never fold.
     assert merged.field_sources["seats.intake"] == "2"
-    assert merged.field_sources["curriculum.internship_months"] == "91"
+    assert "curriculum.internship_months" not in merged.field_sources
+    assert merged.field_sources["seats.programme_name"] == "92"
     # The only programme-keyed reference moved with it: no orphaned cost item.
     assert [item.id for item in CostItemsRepo(pg_database).list_for_programme(survivor.id)] == [
         cost.id
     ]
+
+
+def test_merge_into_never_inherits_attribute_sources(pg_database) -> None:
+    """Fix 1 (phase 2): a fold inherits identity only, never attributes.
+
+    The absorbed row carries a duration source proved by a claim from a
+    different extraction (the orphan-pointer shape: the survivor's column
+    stays NULL while its ``field_sources`` cited the foreign claim). After
+    the fold the survivor must have NO duration entry and a NULL column,
+    while programme-name and recognition sources still fold.
+    """
+    repo = ProgrammesRepo(pg_database)
+    institution_id = _institution(pg_database, _suffix())
+    survivor = repo.create(
+        ProgrammeCreate(
+            institution_id=institution_id,
+            name="B.Sc. MLT",
+            credential_level="degree",
+            normalised_name="bsc mlt foldfix",
+            field_sources={"curriculum.programme_name": "7101"},
+        )
+    )
+    duplicate = repo.create(
+        ProgrammeCreate(
+            institution_id=institution_id,
+            name="B.Sc. Medical Laboratory Technology",
+            credential_level="degree",
+            normalised_name="bsc medical laboratory technology foldfix",
+            field_sources={
+                "curriculum.duration_months": "7102",  # foreign attribute claim
+                "curriculum.internship_months": "7103",
+                "seats.intake": "7104",
+                "curriculum.medium": "7105",
+                "seats.programme_name": "7106",  # identity: folds
+                "accreditation.recognition_status": "7107",  # identity: folds
+            },
+        )
+    )
+    stats = repo.merge_into(duplicate.id, survivor.id)
+    assert stats["rows_deleted"] == 1
+    assert stats["field_sources_inherited"] == 2
+    merged = repo.get(survivor.id)
+    assert merged is not None
+    # Honest thin: no attribute pointer, no attribute column.
+    assert "curriculum.duration_months" not in merged.field_sources
+    assert "curriculum.internship_months" not in merged.field_sources
+    assert "seats.intake" not in merged.field_sources
+    assert "curriculum.medium" not in merged.field_sources
+    assert merged.duration_months is None
+    assert merged.internship_months is None
+    assert merged.seats is None
+    # Identity still folds.
+    assert merged.field_sources["seats.programme_name"] == "7106"
+    assert merged.field_sources["accreditation.recognition_status"] == "7107"
+    assert merged.field_sources["curriculum.programme_name"] == "7101"
 
 
 def test_0010_in_scope_filter_and_score_skip(pg_database) -> None:

@@ -5071,21 +5071,44 @@ class ProgrammesRepo:
         counts["scope_review_queue"] = counts["review_queue"]
         return counts
 
-    def merge_into(self, source_id: int, target_id: int) -> dict[str, int]:
+    def merge_into(
+        self,
+        source_id: int,
+        target_id: int,
+        *,
+        inheritable_predicates: Any = None,
+    ) -> dict[str, int]:
         """Fold duplicate ``source`` row into ``target`` and delete it.
 
         Programmes rows are materialised views of claims, so the duplicate row
-        itself is deleted — but nothing it references is lost: ``cost_items``
-        are re-pointed at the surviving row, and every ``field_sources`` entry
-        the survivor does not already carry is inherited (the survivor's own
-        value wins for a predicate both rows recorded), so each claim the
-        folded row cited stays reachable from the survivor. Claims are
-        untouched (append-only evidence). The counts are returned for the
-        audit trail; merging a row into itself or a row that is already gone
-        is a no-op, and a missing target is refused rather than orphaning.
+        itself is deleted: ``cost_items`` are re-pointed at the surviving row,
+        and ``field_sources`` entries are inherited only for identity —
+        programme-name and recognition predicates (the survivor's own value
+        wins for a predicate both rows recorded). Attribute sources
+        (duration, internship, seats, medium, affiliation, exam) are never
+        inherited: the folded row's attribute claim was qualified for that
+        draft, and copying its pointer onto the survivor would cite a claim
+        that does not prove the survivor (the survivor keeps its own
+        draft-sourced attributes or stays honestly thin). ``inheritable``
+        defaults to the committed registry vocabulary
+        (:func:`fmd.ingest.programmes.merge_inheritable_predicates` over the
+        default mapping); callers holding the registry mapping pass its set
+        explicitly. Claims are untouched (append-only evidence). The counts
+        are returned for the audit trail; merging a row into itself or a row
+        that is already gone is a no-op, and a missing target is refused
+        rather than orphaning.
         """
         if int(source_id) == int(target_id):
             return {"cost_items_moved": 0, "field_sources_inherited": 0, "rows_deleted": 0}
+        if inheritable_predicates is None:
+            from fmd.ingest.programmes import (
+                ProgrammeMapping,
+                merge_inheritable_predicates,
+            )
+
+            allowed = merge_inheritable_predicates(ProgrammeMapping.from_params(None))
+        else:
+            allowed = frozenset(str(item) for item in inheritable_predicates)
         with self.db.connection() as conn:
             rows = conn.execute(
                 "SELECT id, field_sources FROM programmes WHERE id = ANY(%s)",
@@ -5098,7 +5121,9 @@ class ProgrammesRepo:
                 raise ValueError(f"merge_into: target programme {target_id} does not exist")
             source = by_id[int(source_id)]
             target = by_id[int(target_id)]
-            inherited = {key: value for key, value in source.items() if key not in target}
+            inherited = {
+                key: value for key, value in source.items() if key not in target and key in allowed
+            }
             if inherited:
                 conn.execute(
                     "UPDATE programmes SET field_sources = %s WHERE id = %s",

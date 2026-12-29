@@ -143,7 +143,9 @@ class FakeProgrammes:
             setattr(row, key, value)
         return row
 
-    def merge_into(self, source_id: int, target_id: int) -> dict[str, int]:
+    def merge_into(
+        self, source_id: int, target_id: int, *, inheritable_predicates=None
+    ) -> dict[str, int]:
         self.merges.append((source_id, target_id))
         self.rows.pop(source_id, None)
         return {"cost_items_moved": 0, "rows_deleted": 1}

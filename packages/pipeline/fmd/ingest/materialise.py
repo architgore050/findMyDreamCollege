@@ -28,7 +28,9 @@ Contract (unchanged from the pure stage, now with an explicit plan):
 * reconciled: a stored row whose normalised name is no longer produced by the
   plan (a rename, an alias/normalisation change) is folded into the most
   similar current row of its institution with ``merge_into``. Its claims stay
-  untouched, its field sources the survivor lacks are inherited, and the fold
+  untouched; only identity field sources (programme name, recognition) are
+  inherited by the survivor — attribute sources never are, so the survivor
+  keeps its own draft-sourced attributes or stays honestly thin. The fold
   is recorded in the result's audit list. Two current rows are never merged,
   and a second pass merges nothing;
 * thin seats are visible and chased, never invented: a plan entry with no
@@ -85,6 +87,7 @@ from fmd.ingest.programmes import (
     ProgrammeDraft,
     ProgrammeMapping,
     field_for_predicate_map,
+    merge_inheritable_predicates,
     programme_drafts,
 )
 from fmd.orchestrate.ledger import RunSummary
@@ -796,6 +799,7 @@ def materialise_programmes(
         dry_run=dry_run,
         folded_ids=folded_ids,
         skip_ids=title_ids,
+        mapping=mapping,
     )
     stale_merged, reconciliations, parked = _reconcile_stale_rows(
         programmes,
@@ -872,6 +876,7 @@ def _fold_existing_duplicates(
     dry_run: bool,
     folded_ids: set[int] | None = None,
     skip_ids: set[int] | None = None,
+    mapping: ProgrammeMapping | None = None,
 ) -> int:
     """Merge rows a synonym adjudication folded into a survivor.
 
@@ -914,7 +919,13 @@ def _fold_existing_duplicates(
         if not callable(merge_into):
             entry["merge"] = "unsupported_by_repo"
             continue
-        entry["merged_rows"] = merge_into(int(duplicate.id), kept_id)
+        entry["merged_rows"] = merge_into(
+            int(duplicate.id),
+            kept_id,
+            inheritable_predicates=merge_inheritable_predicates(
+                mapping or ProgrammeMapping.from_params(None)
+            ),
+        )
         entry["merge"] = "folded"
         merged += 1
         if folded_ids is not None:
@@ -1210,7 +1221,13 @@ def _reconcile_stale_rows(
             elif target_id == row_id:
                 entry["merge"] = "nothing_to_fold"
             else:
-                entry["merged_rows"] = merge_into(row_id, target_id)
+                entry["merged_rows"] = merge_into(
+                    row_id,
+                    target_id,
+                    inheritable_predicates=merge_inheritable_predicates(
+                        mapping or ProgrammeMapping.from_params(None)
+                    ),
+                )
                 entry["merge"] = "folded"
                 merged += 1
             audit.append(entry)

@@ -123,7 +123,9 @@ class FakeProgrammes:
         self.rows[key] = record
         return record, created
 
-    def merge_into(self, source_id: int, target_id: int) -> dict[str, int]:
+    def merge_into(
+        self, source_id: int, target_id: int, *, inheritable_predicates=None
+    ) -> dict[str, int]:
         source_key = next((key for key, row in self.rows.items() if row.id == source_id), None)
         target_key = next((key for key, row in self.rows.items() if row.id == target_id), None)
         if source_key is None:
@@ -131,10 +133,20 @@ class FakeProgrammes:
         assert target_key is not None
         source = self.rows[source_key]
         target = self.rows[target_key]
+        # Mirror the real repo: only identity (name/recognition) sources fold.
+        if inheritable_predicates is None:
+            from fmd.ingest.programmes import (
+                ProgrammeMapping,
+                merge_inheritable_predicates,
+            )
+
+            allowed = merge_inheritable_predicates(ProgrammeMapping.from_params(None))
+        else:
+            allowed = frozenset(inheritable_predicates)
         inherited = {
             key: value
             for key, value in source.field_sources.items()
-            if key not in target.field_sources
+            if key not in target.field_sources and key in allowed
         }
         self.rows[target_key] = target.model_copy(
             update={"field_sources": {**target.field_sources, **inherited}}
@@ -664,7 +676,13 @@ def test_genuine_bsc_mlt_to_bsc_mls_stale_fold_still_folds() -> None:
     assert audit["fold_ratio"] >= 0.75
 
 
-def test_stale_row_field_sources_survive_on_the_survivor() -> None:
+def test_stale_row_attribute_sources_do_not_survive_on_the_survivor() -> None:
+    """Fix 1 (phase 2): a stale fold inherits identity only, never attributes.
+
+    The stale row's internship source was qualified for the stale draft;
+    copying it onto the survivor would cite a claim that does not prove the
+    survivor. Name/recognition identity sources still fold.
+    """
     repo = _programmes(
         [
             claim(1, 1, "seats.programme_name", "B.Sc. MLT"),
@@ -675,7 +693,8 @@ def test_stale_row_field_sources_survive_on_the_survivor() -> None:
         repo,
         field_sources={
             "seats.intake": "90",  # the survivor's current claim wins
-            "curriculum.internship_months": "91",  # only the stale row had it
+            "curriculum.internship_months": "91",  # attribute: never inherited
+            "curriculum.programme_name": "93",  # identity: folds
         },
     )
 
@@ -683,7 +702,8 @@ def test_stale_row_field_sources_survive_on_the_survivor() -> None:
 
     survivor = repo.rows[(1, "bsc mlt")]
     assert survivor.field_sources["seats.intake"] == "2"
-    assert survivor.field_sources["curriculum.internship_months"] == "91"
+    assert "curriculum.internship_months" not in survivor.field_sources
+    assert survivor.field_sources["curriculum.programme_name"] == "93"
 
 
 def test_stale_reconciliation_is_planned_only_in_a_dry_run() -> None:

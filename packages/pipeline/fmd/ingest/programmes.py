@@ -826,6 +826,31 @@ def _best_recognition_claim(
     )
 
 
+def merge_inheritable_predicates(mapping: ProgrammeMapping) -> frozenset[str]:
+    """Predicates whose ``field_sources`` entry a stored-row fold may inherit.
+
+    Folding a duplicate row into its survivor merges *identity*: the folded
+    row's programme-name claims and recognition claims are evidence about the
+    same programme/institution, so the survivor keeps them. Attribute sources
+    (duration, internship, seats, medium, affiliation, exam) are NEVER
+    inherited: the folded row's attribute claim was qualified for the folded
+    draft (or bled onto it before qualification existed), and copying its
+    pointer onto the survivor would reintroduce exactly the bleed the
+    attribute-qualification pass removed — a survivor citing a claim that
+    proves a different programme, with its own column still NULL. The
+    survivor keeps its own draft-sourced attributes or stays honestly thin.
+    Derived from the mapping's predicate lists, so the registry vocabulary
+    is the single source of truth.
+    """
+    return frozenset(
+        {
+            *mapping.name_predicates,
+            *mapping.recognition_predicates,
+            *mapping.institution_recognition_predicates,
+        }
+    )
+
+
 def field_for_predicate_map(mapping: ProgrammeMapping) -> dict[str, str]:
     """Published attribute field -> the predicate kinds that may prove it.
 
@@ -1446,6 +1471,7 @@ __all__ = [
     "credential_level_for",
     "credential_was_defaulted",
     "field_for_predicate_map",
+    "merge_inheritable_predicates",
     "names_are_similar",
     "normalise_programme_name",
     "programme_drafts",

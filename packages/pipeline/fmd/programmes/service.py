@@ -591,8 +591,13 @@ def requalify_programmes(
     # cost_items are re-pointed at the survivor first).
     merged = 0
     if not dry_run:
+        from fmd.ingest.programmes import merge_inheritable_predicates
+
+        inheritable = merge_inheritable_predicates(mapping)
         for duplicate_id, (survivor_id, stats) in merges.items():
-            result = programmes.merge_into(duplicate_id, survivor_id)
+            result = programmes.merge_into(
+                duplicate_id, survivor_id, inheritable_predicates=inheritable
+            )
             stats.update(result)
             merged += 1
             for entry in merge_entries:
