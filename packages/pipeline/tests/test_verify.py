@@ -32,6 +32,7 @@ ROW_CASE_DIR = TESTS / "fixtures" / "verify" / "row_context_v2"
 REJECTIONS_CASE_DIR = TESTS / "fixtures" / "verify" / "verification_rejections_v1"
 AFFILIATION_CASE_DIR = TESTS / "fixtures" / "verify" / "affiliation_v1"
 GARBLED_CASE_DIR = TESTS / "fixtures/verify" / "garbled_name_v1"
+REGISTRATION_CASE_DIR = TESTS / "fixtures" / "verify" / "registration_window_v1"
 KEY_RE = re.compile(r'"key":\s*"([^"]+)"')
 
 STANLEY = "Govt. Stanley Medical College & Hospital, Chennai - 600 001"
@@ -438,7 +439,7 @@ def test_v2_prompts_state_the_quote_shape_and_row_contract() -> None:
             )
 
 
-def test_verify_prompt_family_is_complete_and_v5_is_latest(registry) -> None:
+def test_verify_prompt_family_is_complete_and_v6_is_latest(registry) -> None:
     """The verify family keeps its history: contiguous v1..vN, every file real."""
     for name in ("verify", "verify_repair"):
         versions = prompt_versions(name)
@@ -457,14 +458,14 @@ def test_verify_prompt_family_is_complete_and_v5_is_latest(registry) -> None:
                 assert prompt.version in prompt.text, (
                     f"{name}/{version}.md must carry its version label in the body"
                 )
-        assert load_prompt(name).version == "v5"
+        assert load_prompt(name).version == "v6"
     assert load_prompt("verify", "v1").ref == "verify@v1"
     assert load_prompt("verify", "v2").ref == "verify@v2"
     assert load_prompt("verify", "v3").ref == "verify@v3"
     assert load_prompt("verify_repair", "v1").ref == "verify_repair@v1"
     assert load_prompt("verify_repair", "v2").ref == "verify_repair@v2"
     assert load_prompt("verify_repair", "v3").ref == "verify_repair@v3"
-    assert VerifyPolicy.load(registry.models).prompt_version == "v5"
+    assert VerifyPolicy.load(registry.models).prompt_version == "v6"
 
 
 # --------------------------------------------------------------------------- synthetic fixture
@@ -525,7 +526,7 @@ def test_affiliation_fixture_rejects_self_name_and_publisher_supports_wording(
     assert decisions["a02"].verdict == "absent"
     assert decisions["a03"].status == "supported"  # "affiliated to Manipal University"
     assert decisions["a03"].verdict == "supported"
-    assert all(d.prompt_version == "verify@v5" for d in run.decisions)
+    assert all(d.prompt_version == "verify@v6" for d in run.decisions)
 
     payload = metrics.as_dict()
     assert payload["fabrication_caught"] == 2
@@ -578,6 +579,61 @@ def test_v5_prompts_state_the_complete_name_rule_in_both_passes() -> None:
     assert load_prompt("verify_repair", "v4").version == "v4"
 
 
+def test_v6_prompts_state_the_registration_window_rule_in_both_passes() -> None:
+    for name in ("verify", "verify_repair"):
+        prompt = load_prompt(name, "v6")
+        flattened = " ".join(prompt.text.split()).lower()
+        for marker in (
+            "registration windows are not scrutiny or counselling windows",
+            "hard requirement",
+            "window is not exam registration",
+            "counselling-schedule window",
+            "exam.fee",
+            "must receive the same verdict",
+        ):
+            assert " ".join(marker.split()).lower() in flattened, (
+                f"{name}@v6 is missing the registration-window rule {marker!r}"
+            )
+    # v5 stays loadable for replaying historical runs.
+    assert load_prompt("verify", "v5").version == "v5"
+    assert load_prompt("verify_repair", "v5").version == "v5"
+
+
+def test_registration_window_fixture_rejects_scrutiny_and_counselling_supports_genuine(
+    registry,
+) -> None:
+    """doc192/doc146/doc29 shapes (extract phase-4): a bare date fragment
+    beside the Hindi scrutiny sentence rejects, its twin rejects
+    identically (consistency), the 500 scrutiny fee is not ``exam.fee``,
+    a counselling-schedule window naming no exam rejects, and the genuine
+    RUHS CUET registration window with the exam named supports."""
+    case = load_case(REGISTRATION_CASE_DIR)
+    router = build_router(registry.models, mock=True, fixtures_dir=str(case.fixtures_dir))
+    verifier = Verifier(router, predicates=registry.predicates)
+    run, metrics = run_case(case, verifier)
+
+    decisions = {decision.key: decision for decision in run.decisions}
+    assert decisions["s01"].status == "rejected"  # doc192 bare fragment
+    assert decisions["s01"].verdict == "absent"
+    assert "scrutiny" in decisions["s01"].reason
+    assert decisions["s02"].status == "rejected"  # doc146 twin, same shape
+    assert decisions["s02"].verdict == "absent"
+    assert decisions["s03"].status == "rejected"  # 500 scrutiny fee != exam.fee
+    assert decisions["s03"].verdict == "absent"
+    assert decisions["s04"].status == "rejected"  # counselling schedule, no exam named
+    assert decisions["s04"].verdict == "absent"
+    assert "counselling" in decisions["s04"].reason
+    assert decisions["s05"].status == "supported"  # genuine RUHS CUET opens
+    assert decisions["s06"].status == "supported"  # genuine RUHS CUET closes
+    assert all(d.prompt_version == "verify@v6" for d in run.decisions)
+
+    payload = metrics.as_dict()
+    assert payload["fabrication_caught"] == 4
+    assert payload["fabricated_total"] == 4
+    assert payload["false_accepts"] == 0
+    assert payload["correct_rejected"] == 0
+
+
 def test_garbled_name_fixture_rejects_fragment_and_repairs_to_complete_name(registry) -> None:
     """2308 shape: "National Accreditation Board for\\njlac-MRA" fragment.
 
@@ -597,11 +653,11 @@ def test_garbled_name_fixture_rejects_fragment_and_repairs_to_complete_name(regi
     assert decisions["g01"].corrected_quote == (
         "National Accreditation Board for Testing and Calibration Laboratories"
     )
-    assert decisions["g01"].prompt_version == "verify_repair@v5"
+    assert decisions["g01"].prompt_version == "verify_repair@v6"
     assert decisions["g02"].status == "rejected"
     assert decisions["g02"].verdict == "absent"
     assert decisions["g03"].status == "supported"
-    assert decisions["g03"].prompt_version == "verify@v5"
+    assert decisions["g03"].prompt_version == "verify@v6"
 
     payload = metrics.as_dict()
     assert payload["fabrication_caught"] == 1
@@ -677,7 +733,7 @@ def test_row_context_fixture_supports_the_stanley_claim_and_rejects_the_counterf
     assert decisions["s01"].status == "supported"
     assert decisions["s01"].row_context is True
     assert decisions["s01"].expected_type == "count"
-    assert decisions["s01"].prompt_version == "verify@v5"
+    assert decisions["s01"].prompt_version == "verify@v6"
     # s01 is now seats.intake (W2 seat-semantics): the payload the model judged
     # described a per-programme field, so the row quote was correct.
     payload_by_key = {claim.view.key: claim.view.predicate for claim in case.claims}
@@ -750,7 +806,7 @@ def test_seat_semantics_fixture_supports_the_row_intake_and_rejects_the_row_as_t
     assert decisions["t01"].status == "supported"
     assert decisions["t01"].row_context is True
     assert decisions["t01"].expected_type == "count"
-    assert decisions["t01"].prompt_version == "verify@v5"
+    assert decisions["t01"].prompt_version == "verify@v6"
 
     # The same value labelled seats.total is rejected: wrong scope, not a
     # missing number. The guard already decides it, so no repair is spent.
@@ -1145,7 +1201,7 @@ def test_repair_decision_records_the_repair_prompt_not_the_main_prompt() -> None
     assert decision.status == "supported"
     assert decision.reason == "supported_after_repair"
     assert decision.repair_attempted is True
-    assert decision.prompt_version == "verify_repair@v5"
+    assert decision.prompt_version == "verify_repair@v6"
     assert decision.policy_version == "v-test"
     assert decision.as_dict()["policy_version"] == "v-test"
 
@@ -1162,7 +1218,7 @@ def test_repair_attempts_stop_at_the_configured_bound_and_reject() -> None:
     assert decision.verdict == "wrong_field"
     assert decision.reason == "verifier_wrong_field_after_repair"
     assert decision.repair_attempted is True
-    assert decision.prompt_version == "verify_repair@v5"
+    assert decision.prompt_version == "verify_repair@v6"
 
 
 def test_zero_repair_bound_rejects_on_the_first_bad_verdict_without_repair() -> None:
@@ -1177,7 +1233,7 @@ def test_zero_repair_bound_rejects_on_the_first_bad_verdict_without_repair() -> 
     assert decision.verdict == "contradicted"
     assert decision.reason == "verifier_contradicted_repair_attempts_exhausted"
     assert decision.repair_attempted is False
-    assert decision.prompt_version == "verify@v5"
+    assert decision.prompt_version == "verify@v6"
 
 
 def test_repair_bound_not_hit_behaves_as_before_and_second_repair_can_support() -> None:
@@ -1205,7 +1261,7 @@ def test_repair_bound_not_hit_behaves_as_before_and_second_repair_can_support() 
     assert run.repairs == 2
     assert run.decisions[0].status == "supported"
     assert run.decisions[0].reason == "supported_after_repair"
-    assert run.decisions[0].prompt_version == "verify_repair@v5"
+    assert run.decisions[0].prompt_version == "verify_repair@v6"
 
 
 def test_repair_verification_record_stamps_repair_prompt_and_policy_version() -> None:
@@ -1223,7 +1279,7 @@ def test_repair_verification_record_stamps_repair_prompt_and_policy_version() ->
 
     assert len(claims.writes) == 1
     notes = claims.writes[0][1].notes
-    assert notes["prompt_version"] == "verify_repair@v5"
+    assert notes["prompt_version"] == "verify_repair@v6"
     assert notes["policy_version"] == "v-test"
     assert notes["policy"]["repair_attempts_per_claim"] == 2
     assert notes["repair_attempted"] is True
@@ -1634,7 +1690,7 @@ def test_verification_persists_only_its_own_columns() -> None:
         assert claim_id in {1, 2}
         assert verification.status == "supported"
         assert verification.verified_by is None  # scripted router has no profile
-        assert verification.notes["prompt_version"] == "verify@v5"
+        assert verification.notes["prompt_version"] == "verify@v6"
         assert verification.notes["policy_version"] == "v1"
         assert verification.notes["verdict"] == "supported"
 
