@@ -2,9 +2,9 @@
   "content": {
     "judgements": [
       {
-        "key": "t02",
+        "key": "c11",
         "verdict": "wrong_field",
-        "reason": "recorded verdict for a row value presented as the aggregate (repair re-issue)"
+        "reason": "recorded verdict"
       }
     ]
   },

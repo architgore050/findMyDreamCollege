@@ -4,8 +4,10 @@
       {
         "key": "claim-364",
         "verdict": "supported",
-        "reason": "recorded"
+        "reason": "recorded verdict"
       }
     ]
-  }
+  },
+  "tokens_in": 900,
+  "tokens_out": 120
 }

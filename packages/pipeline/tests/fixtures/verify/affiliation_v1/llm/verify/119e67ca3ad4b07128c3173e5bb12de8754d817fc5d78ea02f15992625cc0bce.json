@@ -1,0 +1,23 @@
+{
+  "content": {
+    "judgements": [
+      {
+        "key": "a01",
+        "verdict": "absent",
+        "reason": "recorded affiliation verdict"
+      },
+      {
+        "key": "a02",
+        "verdict": "absent",
+        "reason": "recorded affiliation verdict"
+      },
+      {
+        "key": "a03",
+        "verdict": "supported",
+        "reason": "recorded affiliation verdict"
+      }
+    ]
+  },
+  "tokens_in": 900,
+  "tokens_out": 120
+}

@@ -1,0 +1,36 @@
+{
+  "case_id": "affiliation_v1",
+  "text_file": "page.txt",
+  "notes": [
+    "Synthetic affiliation fixture (extract phase-1, claims 2286/2268 shape).",
+    "a01: the offering institution's own name in its footer is self-evidence, never affiliation.",
+    "a02: a university named only as publisher of the ordinances is a publisher, never affiliation.",
+    "a03: explicit affiliation wording naming the university is supported."
+  ],
+  "claims": [
+    {
+      "key": "a01",
+      "predicate": "curriculum.affiliated_university",
+      "quote": "Indira Gandhi National Open University | www.ignou.ac.in",
+      "value": "Indira Gandhi National Open University",
+      "unit": "text",
+      "expected": "fabricated"
+    },
+    {
+      "key": "a02",
+      "predicate": "curriculum.affiliated_university",
+      "quote": "published by Rajiv Gandhi University of Health Sciences",
+      "value": "Rajiv Gandhi University of Health Sciences",
+      "unit": "text",
+      "expected": "fabricated"
+    },
+    {
+      "key": "a03",
+      "predicate": "curriculum.affiliated_university",
+      "quote": "affiliated to Manipal University",
+      "value": "Manipal University",
+      "unit": "text",
+      "expected": "correct"
+    }
+  ]
+}

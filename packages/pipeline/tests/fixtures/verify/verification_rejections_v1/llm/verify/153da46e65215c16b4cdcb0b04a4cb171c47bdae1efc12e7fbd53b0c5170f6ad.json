@@ -2,9 +2,9 @@
   "content": {
     "judgements": [
       {
-        "key": "s02",
+        "key": "claim-360",
         "verdict": "wrong_field",
-        "reason": "recorded verdict for wrong_field (repair re-issue)"
+        "reason": "recorded verdict"
       }
     ]
   },

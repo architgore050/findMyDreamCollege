@@ -30,6 +30,7 @@ TESTS = Path(__file__).parent
 CASE_DIR = TESTS / "fixtures" / "verify" / "fabrication_v1"
 ROW_CASE_DIR = TESTS / "fixtures" / "verify" / "row_context_v2"
 REJECTIONS_CASE_DIR = TESTS / "fixtures" / "verify" / "verification_rejections_v1"
+AFFILIATION_CASE_DIR = TESTS / "fixtures" / "verify" / "affiliation_v1"
 KEY_RE = re.compile(r'"key":\s*"([^"]+)"')
 
 STANLEY = "Govt. Stanley Medical College & Hospital, Chennai - 600 001"
@@ -436,7 +437,7 @@ def test_v2_prompts_state_the_quote_shape_and_row_contract() -> None:
             )
 
 
-def test_verify_prompt_family_is_complete_and_v3_is_latest(registry) -> None:
+def test_verify_prompt_family_is_complete_and_v4_is_latest(registry) -> None:
     """The verify family keeps its history: contiguous v1..vN, every file real."""
     for name in ("verify", "verify_repair"):
         versions = prompt_versions(name)
@@ -455,12 +456,14 @@ def test_verify_prompt_family_is_complete_and_v3_is_latest(registry) -> None:
                 assert prompt.version in prompt.text, (
                     f"{name}/{version}.md must carry its version label in the body"
                 )
-        assert load_prompt(name).version == "v3"
+        assert load_prompt(name).version == "v4"
     assert load_prompt("verify", "v1").ref == "verify@v1"
     assert load_prompt("verify", "v2").ref == "verify@v2"
+    assert load_prompt("verify", "v3").ref == "verify@v3"
     assert load_prompt("verify_repair", "v1").ref == "verify_repair@v1"
     assert load_prompt("verify_repair", "v2").ref == "verify_repair@v2"
-    assert VerifyPolicy.load(registry.models).prompt_version == "v3"
+    assert load_prompt("verify_repair", "v3").ref == "verify_repair@v3"
+    assert VerifyPolicy.load(registry.models).prompt_version == "v4"
 
 
 # --------------------------------------------------------------------------- synthetic fixture
@@ -499,6 +502,101 @@ def test_eval_fixture_dir_reports_the_same_numbers(registry) -> None:
     assert payload["verified_rate"] == 1.0
 
 
+# ------------------------------------------------------------------- affiliation
+# Extract phase-1 evidence: claim 2286 (IGNOU self-name in a footer) was
+# supported as an affiliation and 2268/2264 disagreed on materially identical
+# evidence across the repair/non-repair paths. v4 makes explicit affiliation
+# wording a hard requirement in BOTH prompts.
+
+
+def test_affiliation_fixture_rejects_self_name_and_publisher_supports_wording(
+    registry,
+) -> None:
+    case = load_case(AFFILIATION_CASE_DIR)
+    router = build_router(registry.models, mock=True, fixtures_dir=str(case.fixtures_dir))
+    verifier = Verifier(router, predicates=registry.predicates)
+    run, metrics = run_case(case, verifier)
+
+    decisions = {decision.key: decision for decision in run.decisions}
+    assert decisions["a01"].status == "rejected"  # IGNOU footer self-name
+    assert decisions["a01"].verdict == "absent"
+    assert decisions["a02"].status == "rejected"  # RGUHS as ordinances publisher
+    assert decisions["a02"].verdict == "absent"
+    assert decisions["a03"].status == "supported"  # "affiliated to Manipal University"
+    assert decisions["a03"].verdict == "supported"
+    assert all(d.prompt_version == "verify@v4" for d in run.decisions)
+
+    payload = metrics.as_dict()
+    assert payload["fabrication_caught"] == 2
+    assert payload["false_accepts"] == 0
+    assert payload["correct_rejected"] == 0
+
+
+def test_v4_prompts_state_the_affiliation_hard_rule_in_both_passes() -> None:
+    for name in ("verify", "verify_repair"):
+        prompt = load_prompt(name, "v4")
+        flattened = " ".join(prompt.text.split()).lower()
+        for marker in (
+            "affiliation claims are explicit-wording claims",
+            "hard requirement",
+            "affiliated to/by x university",
+            "self-name",
+            "publisher imprint",
+            "email or web domain",
+            "must receive the same verdict",
+        ):
+            assert " ".join(marker.split()).lower() in flattened, (
+                f"{name}@v4 is missing the affiliation rule {marker!r}"
+            )
+    # v3 stays loadable for replaying historical runs.
+    assert load_prompt("verify", "v3").version == "v3"
+    assert load_prompt("verify_repair", "v3").version == "v3"
+
+
+def test_identical_affiliation_evidence_gets_the_same_verdict_with_and_without_repair() -> None:
+    """2264-vs-2268 shape: the direct path and the repair path must not flip.
+
+    A fake router that judges only the evidence shape in the window (footer
+    self-name -> wrong_field, explicit wording -> supported) in both passes:
+    the footer claim is rejected whichever path reaches the final verdict,
+    and the genuine claim is supported on the first pass.
+    """
+    text = (AFFILIATION_CASE_DIR / "page.txt").read_text(encoding="utf-8")
+
+    def verdict_for(keys: list[str], repair: bool, call: int) -> dict[str, str]:
+        return {key: ("supported" if key == "genuine" else "wrong_field") for key in keys}
+
+    def run_claims(*, repair_attempts: int) -> dict[str, Any]:
+        router = ScriptedRouter(verdict_for)
+        verifier = Verifier(router, policy=_policy(repair_attempts_per_claim=repair_attempts))
+        claims = [
+            ClaimView(
+                "footer",
+                "curriculum.affiliated_university",
+                "Indira Gandhi National Open University | www.ignou.ac.in",
+                text.index("Indira Gandhi National Open University | www.ignou.ac.in"),
+                text.index("Indira Gandhi National Open University | www.ignou.ac.in") + 52,
+            ),
+            ClaimView(
+                "genuine",
+                "curriculum.affiliated_university",
+                "affiliated to Manipal University",
+                text.index("affiliated to Manipal University"),
+                text.index("affiliated to Manipal University") + 32,
+            ),
+        ]
+        run = verifier.verify_claims(claims, text=text)
+        return {d.key: d for d in run.decisions}
+
+    direct = run_claims(repair_attempts=0)
+    via_repair = run_claims(repair_attempts=1)
+
+    assert direct["footer"].status == via_repair["footer"].status == "rejected"
+    assert direct["footer"].verdict == via_repair["footer"].verdict == "wrong_field"
+    assert direct["genuine"].status == via_repair["genuine"].status == "supported"
+    assert direct["genuine"].verdict == via_repair["genuine"].verdict == "supported"
+
+
 # --------------------------------------------------------------------------- row-context case
 
 
@@ -523,7 +621,7 @@ def test_row_context_fixture_supports_the_stanley_claim_and_rejects_the_counterf
     assert decisions["s01"].status == "supported"
     assert decisions["s01"].row_context is True
     assert decisions["s01"].expected_type == "count"
-    assert decisions["s01"].prompt_version == "verify@v3"
+    assert decisions["s01"].prompt_version == "verify@v4"
     # s01 is now seats.intake (W2 seat-semantics): the payload the model judged
     # described a per-programme field, so the row quote was correct.
     payload_by_key = {claim.view.key: claim.view.predicate for claim in case.claims}
@@ -596,7 +694,7 @@ def test_seat_semantics_fixture_supports_the_row_intake_and_rejects_the_row_as_t
     assert decisions["t01"].status == "supported"
     assert decisions["t01"].row_context is True
     assert decisions["t01"].expected_type == "count"
-    assert decisions["t01"].prompt_version == "verify@v3"
+    assert decisions["t01"].prompt_version == "verify@v4"
 
     # The same value labelled seats.total is rejected: wrong scope, not a
     # missing number. The guard already decides it, so no repair is spent.
@@ -947,7 +1045,7 @@ def test_repair_decision_records_the_repair_prompt_not_the_main_prompt() -> None
     assert decision.status == "supported"
     assert decision.reason == "supported_after_repair"
     assert decision.repair_attempted is True
-    assert decision.prompt_version == "verify_repair@v3"
+    assert decision.prompt_version == "verify_repair@v4"
     assert decision.policy_version == "v-test"
     assert decision.as_dict()["policy_version"] == "v-test"
 
@@ -964,7 +1062,7 @@ def test_repair_attempts_stop_at_the_configured_bound_and_reject() -> None:
     assert decision.verdict == "wrong_field"
     assert decision.reason == "verifier_wrong_field_after_repair"
     assert decision.repair_attempted is True
-    assert decision.prompt_version == "verify_repair@v3"
+    assert decision.prompt_version == "verify_repair@v4"
 
 
 def test_zero_repair_bound_rejects_on_the_first_bad_verdict_without_repair() -> None:
@@ -979,7 +1077,7 @@ def test_zero_repair_bound_rejects_on_the_first_bad_verdict_without_repair() -> 
     assert decision.verdict == "contradicted"
     assert decision.reason == "verifier_contradicted_repair_attempts_exhausted"
     assert decision.repair_attempted is False
-    assert decision.prompt_version == "verify@v3"
+    assert decision.prompt_version == "verify@v4"
 
 
 def test_repair_bound_not_hit_behaves_as_before_and_second_repair_can_support() -> None:
@@ -1007,7 +1105,7 @@ def test_repair_bound_not_hit_behaves_as_before_and_second_repair_can_support() 
     assert run.repairs == 2
     assert run.decisions[0].status == "supported"
     assert run.decisions[0].reason == "supported_after_repair"
-    assert run.decisions[0].prompt_version == "verify_repair@v3"
+    assert run.decisions[0].prompt_version == "verify_repair@v4"
 
 
 def test_repair_verification_record_stamps_repair_prompt_and_policy_version() -> None:
@@ -1025,7 +1123,7 @@ def test_repair_verification_record_stamps_repair_prompt_and_policy_version() ->
 
     assert len(claims.writes) == 1
     notes = claims.writes[0][1].notes
-    assert notes["prompt_version"] == "verify_repair@v3"
+    assert notes["prompt_version"] == "verify_repair@v4"
     assert notes["policy_version"] == "v-test"
     assert notes["policy"]["repair_attempts_per_claim"] == 2
     assert notes["repair_attempted"] is True
@@ -1384,7 +1482,7 @@ def test_verification_persists_only_its_own_columns() -> None:
         assert claim_id in {1, 2}
         assert verification.status == "supported"
         assert verification.verified_by is None  # scripted router has no profile
-        assert verification.notes["prompt_version"] == "verify@v3"
+        assert verification.notes["prompt_version"] == "verify@v4"
         assert verification.notes["policy_version"] == "v1"
         assert verification.notes["verdict"] == "supported"
 

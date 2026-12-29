@@ -4,42 +4,42 @@
       {
         "key": "c05",
         "verdict": "absent",
-        "reason": "recorded verdict for fabricated"
+        "reason": "recorded verdict"
       },
       {
         "key": "c01",
         "verdict": "supported",
-        "reason": "recorded verdict for correct"
+        "reason": "recorded verdict"
       },
       {
         "key": "c02",
         "verdict": "supported",
-        "reason": "recorded verdict for correct"
+        "reason": "recorded verdict"
       },
       {
         "key": "c03",
         "verdict": "supported",
-        "reason": "recorded verdict for correct"
+        "reason": "recorded verdict"
       },
       {
         "key": "c11",
         "verdict": "wrong_field",
-        "reason": "recorded verdict for wrong_field"
+        "reason": "recorded verdict"
       },
       {
         "key": "c04",
         "verdict": "supported",
-        "reason": "recorded verdict for correct"
+        "reason": "recorded verdict"
       },
       {
         "key": "c06",
         "verdict": "absent",
-        "reason": "recorded verdict for fabricated"
+        "reason": "recorded verdict"
       },
       {
         "key": "c08",
         "verdict": "absent",
-        "reason": "recorded verdict for fabricated"
+        "reason": "recorded verdict"
       }
     ]
   },

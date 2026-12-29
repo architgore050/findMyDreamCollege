@@ -317,7 +317,10 @@ profiles:
     required: false            # claims stay unverified when this profile degrades
     degrade_reason: verifier_unavailable
     prompt_name: verify
-    prompt_version: v3
+    # v4 (extract phase-1): affiliation claims require explicit affiliation
+    # wording; self-name/footer/publisher-imprint/email-domain evidence is a
+    # hard reject in both the first pass and repair (claims 2286/2268 shape).
+    prompt_version: v4
     # Bump on ANY change to this verify policy surface (prompt versions,
     # window, bundle size, caps, repair bound): every verification record is
     # stamped with it, so outcomes stay reproducible against the policy that

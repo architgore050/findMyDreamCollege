@@ -61,16 +61,35 @@ def test_medium_and_affiliation_predicates_exist_in_schema_and_registry() -> Non
 
 
 def test_prompts_bumped_and_old_versions_kept() -> None:
-    assert load_prompt("curriculum").ref == "curriculum@v6"
-    assert load_prompt("accreditation").ref == "accreditation@v9"
+    assert load_prompt("curriculum").ref == "curriculum@v7"
+    assert load_prompt("accreditation").ref == "accreditation@v10"
     # The superseded prompts stay loadable for replaying historical runs.
+    assert load_prompt("curriculum", "v6").version == "v6"
     assert load_prompt("curriculum", "v5").version == "v5"
+    assert load_prompt("accreditation", "v9").version == "v9"
     assert load_prompt("accreditation", "v8").version == "v8"
     curriculum = " ".join(load_prompt("curriculum").text.split()).lower()
     assert "curriculum.medium" in curriculum
     assert "never infer it from the language the document" in curriculum
+    # v7 (extract phase-1): affiliation ONLY on explicit affiliation wording;
+    # the offering institution's own name/footer/imprint/domain never counts.
+    for marker in (
+        "affiliated to/by x university",
+        "never propose it from",
+        "offering institution's own name",
+        "publisher imprint",
+        "email or web domain",
+    ):
+        assert marker in curriculum, f"curriculum@v7 is missing {marker!r}"
     accreditation = " ".join(load_prompt("accreditation").text.split()).lower()
     assert "accreditation.affiliated_university" in accreditation
+    for marker in (
+        "affiliated to/by x university",
+        "never propose it from",
+        "publisher imprint",
+        "email or web domain",
+    ):
+        assert marker in accreditation, f"accreditation@v10 is missing {marker!r}"
 
 
 def test_curriculum_quotes_derive_medium_and_affiliation_claims() -> None:
