@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
+from fmd.acquire.types import PageSpan
 from fmd.extract.schemas import ExamNotification, ExtractedField
 from fmd.extract.validate import DERIVATION_VERSION, _date_derived_value, validate_document
 from fmd.filters.impl import _month_bounds
@@ -1030,3 +1031,76 @@ def test_exam_named_dates_pass_at_real_counselling_distances() -> None:
     by_predicate = {c.predicate: c for c in result.claims}
     assert by_predicate["exam.registration_opens"].value == "2026-10-10"
     assert by_predicate["exam.registration_closes"].value == "2026-10-18"
+
+
+# ------------------------------------------- cycle_year weak-span guard
+#
+# 2462 shape: the ``2026`` digits sit inside the compact document date
+# ``12112026``; 2458 was the identical shape and the verifier rejected
+# it while 2462 was supported — the inconsistency a deterministic guard
+# removes. 2444 shape: the bare file-reference segment ``/2026/43115``.
+
+
+def test_cycle_year_inside_long_digit_sequence_rejects_coded() -> None:
+    text = "Notice dated 12112026\nXYZ Entrance Test notification\n"
+    for quote in ("2026", "12112026"):
+        document = _minimal_notification(cycle_year=field(quote))
+
+        result = validate(document, text)
+
+        assert not any(c.predicate == "exam.cycle_year" for c in result.claims), quote
+        rejections = [r for r in result.rejections if r.predicate == "exam.cycle_year"]
+        assert len(rejections) == 1, quote
+        assert rejections[0].reason == "guard_violation"
+        assert rejections[0].guard == "cycle_year_weak_span"
+        assert "longer digit sequence" in rejections[0].detail
+
+
+def test_cycle_year_bare_file_reference_segment_rejects_coded() -> None:
+    text = "Reference /2026/43115\nXYZ Entrance Test notification\n"
+    for quote in ("2026", "/2026/43115"):
+        document = _minimal_notification(cycle_year=field(quote))
+
+        result = validate(document, text)
+
+        assert not any(c.predicate == "exam.cycle_year" for c in result.claims), quote
+        rejections = [r for r in result.rejections if r.predicate == "exam.cycle_year"]
+        assert len(rejections) == 1, quote
+        assert rejections[0].reason == "guard_violation"
+        assert rejections[0].guard == "cycle_year_weak_span"
+        assert "file-reference" in rejections[0].detail
+
+
+def test_cycle_year_academic_year_forms_pass() -> None:
+    for quote in ("2026-27", "Academic Year-2026-27"):
+        text = f"XYZ Entrance Test {quote}\nOnline registration notification\n"
+        document = _minimal_notification(cycle_year=field(quote))
+
+        result = validate(document, text)
+
+        assert not any(r.predicate == "exam.cycle_year" for r in result.rejections), quote
+        years = [c for c in result.claims if c.predicate == "exam.cycle_year"]
+        assert len(years) == 1
+        assert years[0].value == quote
+
+
+def test_cycle_year_repeated_standalone_year_resolves_value_neutral() -> None:
+    """The value-neutral repeated bare-year resolution is unchanged when
+    every occurrence is a standalone token."""
+    text = "XYZ Entrance Test 2027\nAdmission notification for 2027.\n"
+    document = _minimal_notification(cycle_year=field("2027"))
+
+    result = validate_document(
+        document,
+        text,
+        extraction_id=3,
+        entity_id=9,
+        observed_at=OBSERVED,
+        pages=[PageSpan(page=1, char_start=0, char_end=len(text))],
+    )
+
+    assert not any(r.predicate == "exam.cycle_year" for r in result.rejections)
+    years = [c for c in result.claims if c.predicate == "exam.cycle_year"]
+    assert len(years) == 1
+    assert years[0].value == "2027"
+    assert years[0].qualifier["disambiguation"] == "value_neutral"

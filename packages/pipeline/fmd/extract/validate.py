@@ -586,11 +586,71 @@ _REGISTRATION_DATE_PREDICATES = (
     "exam_registration_opens",
     "exam_registration_closes",
 )
+#: ``exam.cycle_year`` weak-span guard (2462/2458/2444 shapes): the quoted
+#: year digits may be a substring of a longer compact number (the year
+#: inside a document date ``12112026``) or a bare file-reference segment
+#: (``/2026/43115``) — the value happened true, but the span never stated
+#: a cycle. A standalone word-bounded year, an academic-year range
+#: (``2026-27``, ``Academic Year-2026-27``) and the existing
+#: value-neutral repeated-year resolution are unchanged. Characters
+#: either side of the span searched for cycle wording (the file-ref
+#: prong's rescue): the same ±200 locality as the other neighbourhood
+#: guards. The vocabulary is the English academic-year/session phrasing
+#: pin­ned in the prompts plus its Hindi print (``शैक्षणिक वर्ष`` /
+#: ``सत्र``; ``वर्ष`` already anchors the period vocabulary above).
+CYCLE_YEAR_NEIGHBOURHOOD_CHARS = 200
+_CYCLE_WORDING = re.compile(r"(?i)\bacademic\s+year\b|\bsession\b|शैक्षणिक\s+वर्ष|सत्र")
+_DIGIT_RUN = re.compile(r"\d+")
 
 
 def _span_neighbourhood(text: str, start: int, end: int, chars: int) -> str:
     """The ``±chars`` window around ``[start, end)`` in ``text``."""
     return text[max(0, start - chars) : min(len(text), end + chars)]
+
+
+def _cycle_year_weak_span(text: str, start: int, end: int) -> tuple[str, str] | None:
+    """``(token, kind)`` if the span's year digits state no cycle, else ``None``.
+
+    Kinds: ``embedded_digit_sequence`` — the digits overlapping the span
+    are part of a longer (>=6 digits) run in the document that contains a
+    plausible year (2462/2458: ``2026`` inside the compact date
+    ``12112026``); ``file_reference`` — the year is a bare slash-joined
+    path segment (``/2026/43115``, ``43115/2026``, ``files/2026``) with
+    no academic-year/session wording in the ±200 neighbourhood (2444
+    shape when the true phrase is nowhere near). A standalone
+    word-bounded year and academic ranges (``2026-27``; its digit runs
+    are 4 and 2, and the slash form ``2026/27`` ends in a 2-digit
+    segment) match neither kind.
+    """
+    for run in _DIGIT_RUN.finditer(text):
+        if run.end() <= start or run.start() >= end:
+            continue
+        digits = run.group(0)
+        if len(digits) >= 6 and any(
+            1900 <= int(digits[index : index + 4]) <= 2100 for index in range(len(digits) - 3)
+        ):
+            return digits, "embedded_digit_sequence"
+        if len(digits) != 4 or not 1900 <= int(digits) <= 2100:
+            continue
+        after = text[run.end() : run.end() + 8]
+        followed_by_segment = re.match(r"/\d{3,}(?!\d)", after) is not None
+        preceded_by_segment = (
+            re.search(r"\d{3,}/$", text[max(0, run.start() - 16) : run.start()]) is not None
+        )
+        preceded_by_path = False
+        if run.start() >= 2 and text[run.start() - 1] == "/":
+            segment_start = run.start() - 1
+            while segment_start > 0 and (
+                text[segment_start - 1].isalnum() or text[segment_start - 1] in "_-"
+            ):
+                segment_start -= 1
+            preceded_by_path = run.start() - 1 - segment_start >= 3
+        if not (followed_by_segment or preceded_by_segment or preceded_by_path):
+            continue
+        neighbourhood = _span_neighbourhood(text, start, end, CYCLE_YEAR_NEIGHBOURHOOD_CHARS)
+        if _CYCLE_WORDING.search(neighbourhood) is None:
+            return digits, "file_reference"
+    return None
 
 
 _PERIOD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -5167,6 +5227,13 @@ def _quote_guard(entry: _ResolvedField, text: str) -> tuple[str, str] | None:
     door to the scrutiny sentence is that sentence's window, not
     registration evidence.
 
+    ``exam.cycle_year`` has the weak-span guard
+    (``cycle_year_weak_span``): year digits embedded in a longer digit
+    sequence, or a bare file-reference segment with no cycle wording in
+    the neighbourhood, reject coded (2462/2458/2444 shapes — the same
+    shape was verifier-supported for some claims and rejected for
+    others, the inconsistency this deterministic guard removes).
+
     Returns ``(guard_name, detail)`` for the rejection, or ``None``.
     """
     spec = entry.spec
@@ -5187,6 +5254,24 @@ def _quote_guard(entry: _ResolvedField, text: str) -> tuple[str, str] | None:
                 "wording (affiliat* / 'under <Name> University'); a bare "
                 "university name (self-name, footer/header or publisher "
                 "imprint) is not affiliation evidence",
+            )
+    if spec.predicate == "exam.cycle_year":
+        weak = _cycle_year_weak_span(text, match.start, match.end)
+        if weak is not None:
+            token, kind = weak
+            if kind == "embedded_digit_sequence":
+                return (
+                    "cycle_year_weak_span",
+                    f"the cycle_year digits {token!r} are part of a longer "
+                    "digit sequence (>=6 digits) in the document; a year "
+                    "inside a compact date/number is not standalone "
+                    "cycle evidence",
+                )
+            return (
+                "cycle_year_weak_span",
+                f"the cycle_year token {token!r} is a bare file-reference "
+                "segment with no academic-year/session wording in its "
+                "neighbourhood; a path segment is not cycle evidence",
             )
     for pattern in spec.quote_rejects:
         if re.search(pattern, quote):
