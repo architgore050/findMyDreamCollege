@@ -355,8 +355,13 @@ gates:
     # Planning may legitimately be empty: every candidate can be terminal,
     # parked with a reason or in backoff, and each outcome is recorded in the
     # stage counts. min_count 0 is the honest bound; a failed stage still fails
-    # on its own `ok` flag.
-    real_work: {count_key: planned, min_count: 0, limit: 10000}
+    # on its own `ok` flag. No upper bound: `planned` is not bounded by
+    # --limit, because the argv's --retry-abstained 200 set is selected on top
+    # of the --limit primary scan (plus reopened rows), and no primary-scan-only
+    # counter is recorded — the retry cap in the argv is the bound. An explicit
+    # null limit declares the gate unbounded (a planned limit must not invent
+    # one for a counter the stage limit does not bound).
+    real_work: {count_key: planned, min_count: 0, limit: null}
   acquire:
     dry_run: {limit: 1}
     pytest:
@@ -382,8 +387,12 @@ gates:
     # stage. `done_keys` names every recorded per-document outcome: a refusal
     # with a reason (or a T3 park, deferral, abstain) is accounted for, so only
     # a queued document with no recorded outcome fails the offered check.
+    # The upper bound judges `queued` — the counter --limit really bounds
+    # (crawl precedent above): `extracted` legitimately exceeds it because the
+    # focused gap-fill drain runs whole before the queue loop and its successes
+    # also bump `extracted`, so extracted is not a subset of queued.
     real_work:
-      {count_key: extracted, min_count: 1, limit: 140, offered_key: queued,
+      {count_key: queued, min_count: 1, limit: 140, offered_key: queued,
        done_keys: [extracted, refused, t3, skipped, reused, deferred, abstained,
                    acquisition_failed]}
   gapfill:

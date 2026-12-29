@@ -1585,6 +1585,15 @@ def _passing_stage_results(config: Any, plan: Any) -> list[dict[str, Any]]:
         if gate.real_offered_key:
             # Offered work is the done count: nothing was left over.
             counts[gate.real_offered_key] = max(counts.get(key, 0), 1)
+        if gate.real_done_keys and gate.real_offered_key:
+            # Every offered item needs a recorded outcome: top up the first
+            # done key (extract's count_key is `queued`, its done key is
+            # `extracted`, so the raw counts above account for none of it).
+            offered = int(counts[gate.real_offered_key])
+            done = sum(int(counts.get(done_key, 0)) for done_key in gate.real_done_keys)
+            if done < offered:
+                first = gate.real_done_keys[0]
+                counts[first] = int(counts.get(first, 0)) + (offered - done)
         results.append(
             {
                 "stage": stage.id,
@@ -2450,6 +2459,83 @@ def test_gates_real_work_fails_an_extract_without_a_queue_count(config_dir: Path
     result = check_stage_record(config, "extract", unknown)
     assert result.ok is False
     assert "queued=UNKNOWN" in result.detail
+
+
+def test_extract_gate_bounds_queued_not_extracted(config_dir: Path):
+    """phase-e2e-small-1: extracted=11 > limit=10 must not fail a 10-doc run.
+
+    ``queued`` is the counter ``--limit`` bounds; ``extracted`` legitimately
+    exceeds it because the focused gap-fill drain runs whole before the queue
+    loop and its successes also bump ``extracted`` (10 queued + 1 focused).
+    The upper bound therefore judges ``queued`` while min/offered/done logic
+    is unchanged — and ``queued`` over the limit still fails.
+    """
+    config = _config(config_dir)
+    assert config.gates["extract"].real_count_key == "queued"
+    assert config.gates["extract"].real_offered_key == "queued"
+
+    focused_extra = _stage_record("extract", {"queued": 10, "extracted": 11})
+    passed = check_stage_record(config, "extract", focused_extra, limit=10)
+    assert passed.ok, passed.detail
+
+    over_queue = _stage_record("extract", {"queued": 11, "extracted": 11})
+    failed = check_stage_record(config, "extract", over_queue, limit=10)
+    assert failed.ok is False
+    assert "queued=11 > limit=10" in failed.detail
+    assert "limit_source=planned" in failed.detail
+
+
+def test_plan_gate_has_no_upper_bound_because_the_retry_set_exceeds_limit(config_dir: Path):
+    """``planned`` is not bounded by ``--limit``: the retry set rides on top.
+
+    plan's argv selects ``--retry-abstained 200`` rows on top of the
+    ``--limit`` primary scan (plus reopened rows), and no primary-scan-only
+    counter is recorded, so there is no counter the planned limit bounds.
+    The gate declares ``limit: null``; even an explicit planned limit must
+    not invent a bound. min_count stays 0: an empty plan with candidates
+    (every candidate terminal/parked/backed-off) and a zero-candidate plan
+    both pass exactly as before.
+    """
+    config = _config(config_dir)
+    assert config.gates["plan"].real_limit is None
+    assert config.gates["plan"].real_min_count == 0
+    assert config.gates["plan"].real_count_key == "planned"
+
+    over_limit = _stage_record("plan", {"planned": 15, "plan.candidates": 15})
+    assert check_stage_record(config, "plan", over_limit, limit=10).ok
+    assert check_stage_record(config, "plan", over_limit).ok
+    cycles = [[_stage_record("plan", {"planned": 15, "plan.candidates": 15})]]
+    assert real_work_gate_failures(config, ["plan"], cycles, limits={"plan": 10}) == []
+
+    empty_with_candidates = _stage_record("plan", {"planned": 0, "plan.candidates": 5})
+    assert check_stage_record(config, "plan", empty_with_candidates, limit=10).ok
+    assert check_stage_record(config, "plan", empty_with_candidates).ok
+
+    zero_candidates = _stage_record("plan", {"planned": 0, "plan.candidates": 0})
+    assert check_stage_record(config, "plan", zero_candidates, limit=10).ok
+    assert check_stage_record(config, "plan", zero_candidates).ok
+
+
+def test_ingest_gate_offered_may_exceed_the_planned_limit(config_dir: Path):
+    """Regression: offered work above ``--limit`` is not an upper-bound hit.
+
+    The limit bounds ``inventory_documents`` (documents created this run),
+    never ``inventory_considered`` (offered): a run offered 1007 documents
+    under a planned limit of 10 passes when every offered document has a
+    recorded outcome and only 3 were created.
+    """
+    config = _config(config_dir)
+    counts = {
+        "inventory_considered": 1007,
+        "inventory_documents": 3,
+        "skipped_already_ingested": 900,
+        "skipped_dedupe_alias": 100,
+        "inventory_not_applicable": 4,
+        "skipped": 0,
+        "rejected": 0,
+    }
+    result = check_stage_record(config, "ingest", _stage_record("ingest", counts), limit=10)
+    assert result.ok, result.detail
 
 
 def _recorded_stage_run(root: Path, stage: str, counts: dict[str, int], *, name: str) -> Path:

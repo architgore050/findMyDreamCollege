@@ -86,6 +86,8 @@ class GateSpec:
     pytest: tuple[str, ...]
     real_count_key: str | None
     real_min_count: int
+    #: Per-run upper bound on ``real_count_key``; ``None`` (``limit: null``)
+    #: declares the gate unbounded — a planned limit must not invent one.
     real_limit: int | None
     #: Count key for the work the stage was offered (acquire: ``selected``
     #: snapshots; extract: ``queued`` snapshots). Recorded as 0, the stage had

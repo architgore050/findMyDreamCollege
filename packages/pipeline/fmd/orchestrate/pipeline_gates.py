@@ -241,9 +241,12 @@ def check_stage_record(
     knows the bound the stage was actually planned with (the CLI ``--limit`` /
     ``--stage-limit`` resolved value, or a drain's derived crawl budget).
     Without it the registry value applies as the fallback for genuinely
-    unbounded runs. Failure details name the source (``limit_source=planned``
-    vs ``limit_source=registry-fallback``) so a registry-bound failure can
-    never masquerade as an unbounded run.
+    unbounded runs. A gate that declares no registry limit (``limit: null``)
+    is unbounded by declaration: the planned limit does not invent a bound
+    for a counter the stage limit does not bound (plan ``planned`` exceeds
+    ``--limit`` via its retry set). Failure details name the source
+    (``limit_source=planned`` vs ``limit_source=registry-fallback``) so a
+    registry-bound failure can never masquerade as an unbounded run.
 
     With registry ``done_keys``, every offered item must be accounted for by
     one of them (acquire: ``parsed + refused + needs_review + failed >=
@@ -257,7 +260,12 @@ def check_stage_record(
         return GateResult(stage_id, "real_work", False, "no gate in registry")
     if record is None:
         return GateResult(stage_id, "real_work", False, "stage absent from recorded run")
-    real_limit = limit if limit is not None else gate.real_limit
+    # A gate with no registry limit is declared unbounded: the planned limit
+    # must not invent an upper bound the registry deliberately omitted.
+    if gate.real_limit is None:
+        real_limit = None
+    else:
+        real_limit = limit if limit is not None else gate.real_limit
     limit_source = "planned" if limit is not None else "registry-fallback"
     counts = record.get("counts") or {}
     occurrences = record.get("occurrences")
