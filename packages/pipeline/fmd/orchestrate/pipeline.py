@@ -414,10 +414,12 @@ def real_work_gate_failures(
     run`` and a standalone gate check can never disagree.
 
     ``limits`` overrides the registry's per-run upper bound for the named
-    stages. A drain derives the crawl attempt budget from the frontier, so the
-    registry's small-run bound is not the bound that run was given; the caller
-    passes the budget actually planned. Without an override the registry value
-    is the bound, exactly as before.
+    stages with the bound each stage was actually planned with: the resolved
+    CLI ``--limit`` / ``--stage-limit`` value (and, for a drain's crawl, the
+    attempt budget derived from the frontier). The registry's small-run
+    bound is only the fallback for stages planned without a limit. Without
+    that plumbing a stage planned at 1000 was judged against the registry
+    140 on a subset counter (verify ``verified``), failing honest runs.
     """
     from fmd.orchestrate.pipeline_gates import aggregate_stage_records, check_real_work_records
 
@@ -1156,8 +1158,17 @@ def run_pipeline(
             # success: enforce the registry's real-work gates on the stages
             # that actually ran, with the same checks the standalone `gates`
             # command uses.
+            # The planned per-stage limits (resolved --limit/--stage-limit)
+            # are the bounds these stages actually ran under — pass them to
+            # the gate for EVERY stage, not just crawl (verify-phase2 Fix 2).
+            planned_limits = {
+                stage.id: stage.limit for stage in plan.stages if stage.limit is not None
+            }
             gate_failures = real_work_gate_failures(
-                config, [stage.id for stage in plan.stages], [stage_results]
+                config,
+                [stage.id for stage in plan.stages],
+                [stage_results],
+                limits=planned_limits or None,
             )
             if gate_failures:
                 exit_code = 1

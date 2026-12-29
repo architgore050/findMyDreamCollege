@@ -1161,6 +1161,193 @@ def test_verify_gate_allows_an_empty_stage_because_verification_is_inline(config
     ).ok
 
 
+# ------------------------------------------------- planned-limit gate plumbing
+
+
+def test_verify_gate_planned_limit_replaces_registry_fallback(config_dir: Path):
+    """Verify-phase2 Fix 2: verified=227 was judged against registry 140 even
+    though the stage was planned with --limit 1000. The planned limit is the
+    bound; without one the registry fallback still applies — and the subset
+    counters stay coherent (verified <= considered <= planned)."""
+    config = _config(config_dir)
+    counts = {"considered": 829, "verified": 227, "verification_rejected": 196, "unverified": 406}
+    assert counts["verified"] <= counts["considered"] <= 1000
+
+    planned = check_stage_record(config, "verify", _stage_record("verify", counts), limit=1000)
+    assert planned.ok, planned.detail
+
+    fallback = check_stage_record(config, "verify", _stage_record("verify", counts))
+    assert not fallback.ok
+    assert "verified=227 > limit=140" in fallback.detail
+    assert "limit_source=registry-fallback" in fallback.detail
+    assert "unbounded" not in fallback.detail
+
+    over_planned = check_stage_record(config, "verify", _stage_record("verify", counts), limit=100)
+    assert not over_planned.ok
+    assert "verified=227 > limit=100" in over_planned.detail
+    assert "limit_source=planned" in over_planned.detail
+
+
+def test_score_gate_planned_limit_replaces_registry_fallback(config_dir: Path):
+    """Score has the identical defect (registry 140 vs planned/default 500):
+    the plumbing is generic, so the score path uses it too."""
+    config = _config(config_dir)
+    counts = {
+        "selected": 300,
+        "programmes": 227,
+        "out_of_scope": 73,
+        "needs_review": 0,
+        "failed": 0,
+        "written": 227,
+    }
+    assert counts["programmes"] <= counts["selected"] <= 500
+
+    planned = check_stage_record(config, "score", _stage_record("score", counts), limit=500)
+    assert planned.ok, planned.detail
+
+    fallback = check_stage_record(config, "score", _stage_record("score", counts))
+    assert not fallback.ok
+    assert "programmes=227 > limit=140" in fallback.detail
+    assert "limit_source=registry-fallback" in fallback.detail
+
+
+def test_single_pipeline_run_gate_uses_the_planned_limit(config_dir: Path, tmp_path: Path):
+    """run_pipeline passes plan.stages' resolved limits into the gate."""
+    runner = FakeRunner(
+        {
+            "verify": [
+                (
+                    "stdout",
+                    _summary(
+                        "verify",
+                        {
+                            "considered": 829,
+                            "verified": 227,
+                            "verification_rejected": 196,
+                            "unverified": 406,
+                        },
+                    ),
+                )
+            ]
+        }
+    )
+    plan = _plan(config_dir, chain="verify", limit=1000, log_dir=tmp_path / "planned-limit-ok")
+    result = run_pipeline(
+        _config(config_dir),
+        plan,
+        runner=runner,
+        resource_probes=(lambda: None, lambda _: None),
+    )
+    assert result.exit_code == 0 and result.status == "ok", result.failure_reason
+
+    # The same counts with NO planned limit still fail vs the registry 140.
+    runner2 = FakeRunner(
+        {
+            "verify": [
+                (
+                    "stdout",
+                    _summary(
+                        "verify",
+                        {
+                            "considered": 829,
+                            "verified": 227,
+                            "verification_rejected": 196,
+                            "unverified": 406,
+                        },
+                    ),
+                )
+            ]
+        }
+    )
+    plan2 = _plan(config_dir, chain="verify", log_dir=tmp_path / "planned-limit-fallback")
+    assert plan2.stages[0].limit is None
+    result2 = run_pipeline(
+        _config(config_dir),
+        plan2,
+        runner=runner2,
+        resource_probes=(lambda: None, lambda _: None),
+    )
+    assert result2.exit_code == 1 and result2.status == "failed"
+    assert "limit_source=registry-fallback" in (result2.failure_reason or "")
+
+
+def _write_verify_events_run(tmp_path: Path, *, planned_limit: int | None) -> Path:
+    run_dir = tmp_path / "recorded-verify"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    stage_start = {
+        "event": "stage.start",
+        "run_id": "recorded-run",
+        "ts": "2026-12-01T00:00:00+00:00",
+        "stage": "verify",
+        "index": 1,
+        "categories": ["llm"],
+        "count_key": "verified",
+        "items_in": None,
+        "started_at": "2026-12-01T00:00:00+00:00",
+    }
+    if planned_limit is not None:
+        stage_start["limit"] = planned_limit
+    events = [
+        {
+            "event": "run.start",
+            "run_id": "recorded-run",
+            "ts": "2026-12-01T00:00:00+00:00",
+            "chain": ["verify"],
+            "limit": planned_limit,
+            "stage_limits": {},
+            "started_at": "2026-12-01T00:00:00+00:00",
+            "dry_run": False,
+        },
+        stage_start,
+        {
+            "event": "stage.end",
+            "run_id": "recorded-run",
+            "ts": "2026-12-01T00:01:00+00:00",
+            "stage": "verify",
+            "index": 1,
+            "counts": {
+                "considered": 829,
+                "verified": 227,
+                "verification_rejected": 196,
+                "unverified": 406,
+            },
+            "duration_s": 60.0,
+            "items_out": 227,
+            "returncode": 0,
+        },
+        {
+            "event": "run.end",
+            "run_id": "recorded-run",
+            "ts": "2026-12-01T00:01:00+00:00",
+            "status": "ok",
+            "exit_code": 0,
+            "duration_s": 60.0,
+        },
+    ]
+    (run_dir / "events.ndjson").write_text(
+        "".join(json.dumps(event, sort_keys=True) + "\n" for event in events),
+        encoding="utf-8",
+    )
+    return run_dir
+
+
+def test_standalone_real_work_gate_uses_recorded_stage_start_limit(
+    config_dir: Path, tmp_path: Path
+):
+    """The standalone gates path reads the planned limit off stage.start."""
+    from fmd.orchestrate.pipeline_gates import check_real_work
+
+    config = _config(config_dir)
+    planned_dir = _write_verify_events_run(tmp_path, planned_limit=1000)
+    results = check_real_work(config, ["verify"], events_path=planned_dir)
+    assert results[0].ok, results[0].detail
+
+    fallback_dir = _write_verify_events_run(tmp_path / "second", planned_limit=None)
+    results = check_real_work(config, ["verify"], events_path=fallback_dir)
+    assert not results[0].ok
+    assert "limit_source=registry-fallback" in results[0].detail
+
+
 def test_score_gate_accepts_an_idempotent_all_skipped_run(config_dir: Path):
     """The drained13s regression: re-evaluating scored programmes is real work.
 

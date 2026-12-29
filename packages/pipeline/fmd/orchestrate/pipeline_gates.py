@@ -238,8 +238,12 @@ def check_stage_record(
     honest outcome (a crawl-only drain is not a gate failure).
 
     ``limit`` overrides the registry's per-run upper bound when the caller
-    knows the bound the stage was actually planned with (a drain derives the
-    crawl budget from the frontier). Without it the registry value applies.
+    knows the bound the stage was actually planned with (the CLI ``--limit`` /
+    ``--stage-limit`` resolved value, or a drain's derived crawl budget).
+    Without it the registry value applies as the fallback for genuinely
+    unbounded runs. Failure details name the source (``limit_source=planned``
+    vs ``limit_source=registry-fallback``) so a registry-bound failure can
+    never masquerade as an unbounded run.
 
     With registry ``done_keys``, every offered item must be accounted for by
     one of them (acquire: ``parsed + refused + needs_review + failed >=
@@ -254,6 +258,7 @@ def check_stage_record(
     if record is None:
         return GateResult(stage_id, "real_work", False, "stage absent from recorded run")
     real_limit = limit if limit is not None else gate.real_limit
+    limit_source = "planned" if limit is not None else "registry-fallback"
     counts = record.get("counts") or {}
     occurrences = record.get("occurrences")
     occurrence_count = len(occurrences) if isinstance(occurrences, (list, tuple)) else 0
@@ -336,10 +341,10 @@ def check_stage_record(
                     ):
                         problems.append(
                             f"{key}={occurrence_value} > limit={real_limit} "
-                            f"in run {index} (unbounded run)"
+                            f"in run {index} (limit_source={limit_source})"
                         )
         elif real_limit is not None and value > real_limit:
-            problems.append(f"{key}={value} > limit={real_limit} (unbounded run)")
+            problems.append(f"{key}={value} > limit={real_limit} (limit_source={limit_source})")
     recorded_effective = counts.get("effective")
     if isinstance(recorded_effective, (int, float)) and not isinstance(recorded_effective, bool):
         effective: int | None = int(recorded_effective)
@@ -392,7 +397,9 @@ def check_real_work_records(
     """Real-work checks for ``stages`` against already-folded stage records.
 
     ``limits`` overrides the registry per-run upper bound for the named stages
-    (a drain's derived crawl budget), never the minimum or the done-keys rule.
+    (the planned per-stage limit, or a drain's derived crawl budget), never
+    the minimum or the done-keys rule. Stages absent from ``limits`` fall
+    back to the registry bound.
     """
     effective = limits or {}
     return [
@@ -404,10 +411,23 @@ def check_real_work_records(
 def check_real_work(
     config: PipelineConfig, stages: Sequence[str], *, events_path: str | Path
 ) -> list[GateResult]:
-    """Assert bounded work from a recorded run; UNKNOWN and failed stages fail."""
+    """Assert bounded work from a recorded run; UNKNOWN and failed stages fail.
+
+    The planned per-stage limit recorded on each ``stage.start`` event is
+    passed through as the gate bound (verify-phase2 Fix 2): a recorded run
+    planned with --limit 1000 must not be judged against the registry's
+    small-run fallback of 140. Stages whose recorded start carried no limit
+    keep the registry fallback, named in the failure detail.
+    """
     report = analyse_run(events_path)
     records = {str(stage["stage"]): stage for stage in report["stages"]}
-    return check_real_work_records(config, stages, records)
+    limits = {
+        stage_id: int(record["limit"])
+        for stage_id, record in records.items()
+        if isinstance(record.get("limit"), (int, float))
+        and not isinstance(record.get("limit"), bool)
+    }
+    return check_real_work_records(config, stages, records, limits=limits or None)
 
 
 def run_gates(

@@ -3677,18 +3677,22 @@ def _cmd_pipeline_run(args: argparse.Namespace, cli_argv: list[str] | None) -> i
     # consumes the queue instead of growing it while --limit starves the
     # drain. The probe after each cycle is reused by the next cycle's budget.
     probe = _drain_probe(getattr(args, "database_url", None)) if drain else None
-    # The largest crawl budget this invocation planned: the aggregate
-    # real-work gate bounds each cycle's attempts by the budget that run was
-    # given, not the registry's small-run upper bound.
-    crawl_gate_limit: int | None = None
+    # The planned per-stage limits this invocation ran under (largest budget
+    # per stage across cycles): the aggregate real-work gate bounds each
+    # cycle by the limits that run was actually planned with — for every
+    # stage, not just crawl — instead of the registry's small-run fallback.
+    gate_limits: dict[str, int] = {}
     while True:
         cycle += 1
         limits = dict(stage_limits)
         if probe is not None and "crawl" not in limits:
             limits["crawl"] = drain_crawl_budget(probe.crawl_due)
-        if "crawl" in limits:
-            crawl_gate_limit = max(crawl_gate_limit or 0, limits["crawl"])
         plan = _build(limits)
+        for planned_stage in plan.stages:
+            if planned_stage.limit is not None:
+                gate_limits[planned_stage.id] = max(
+                    gate_limits.get(planned_stage.id, 0), planned_stage.limit
+                )
         live = None
         if not args.no_live and sys.stderr.isatty():
             live = LiveView(
@@ -3775,7 +3779,7 @@ def _cmd_pipeline_run(args: argparse.Namespace, cli_argv: list[str] | None) -> i
             config,
             [stage.id for stage in plan.stages],
             cycle_results,
-            limits={"crawl": crawl_gate_limit} if crawl_gate_limit is not None else None,
+            limits=gate_limits or None,
         )
         if gate_failures:
             exit_code = 1

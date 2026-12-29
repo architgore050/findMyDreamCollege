@@ -121,6 +121,16 @@ def _stage_records(events: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
                 "duration_s": None,
                 "exit_code": None,
                 "items_in": event.get("items_in"),
+                # The planned per-stage limit (verify-phase2 Fix 2): carried
+                # on the record so the standalone real-work gate judges this
+                # run against the bound it was planned with, not the
+                # registry fallback. None (UNKNOWN) when unrecorded.
+                "limit": (
+                    int(event["limit"])
+                    if isinstance(event.get("limit"), (int, float))
+                    and not isinstance(event.get("limit"), bool)
+                    else None
+                ),
                 "items_out": None,
                 "throughput_per_s": None,
                 "attempted_throughput_per_s": None,
