@@ -1143,6 +1143,73 @@ def test_cycle_year_year_after_spaced_slash_rejects_coded() -> None:
         assert "file-reference" in rejections[0].detail, text
 
 
+def test_cycle_year_devanagari_file_reference_rejects_coded() -> None:
+    """2524 shape: the segment before ``/2026`` is Devanagari with combining
+    marks (``20816परीक्षा``, ``चिवि0``). An ASCII-alnum walk stopped at the
+    first vowel sign and measured a 1-char segment; the Unicode-aware walk
+    reaches the true segment start, so the bare path segment rejects
+    regardless of script."""
+    for text, quote in (
+        ("पत्रांक :20816परीक्षा/2026\nXYZ Entrance Test notification\n", "2026"),
+        ("संदर्भ चिवि0/2026\nXYZ Entrance Test notification\n", "2026"),
+    ):
+        document = _minimal_notification(cycle_year=field(quote))
+
+        result = validate(document, text)
+
+        assert not any(c.predicate == "exam.cycle_year" for c in result.claims), text
+        rejections = [r for r in result.rejections if r.predicate == "exam.cycle_year"]
+        assert len(rejections) == 1, text
+        assert rejections[0].guard == "cycle_year_weak_span", text
+        assert "file-reference" in rejections[0].detail, text
+        assert _weak_span_for(text, quote, "2026") == (
+            "2026",
+            "file_reference",
+            text.index(quote),
+            text.index(quote) + 4,
+        ), text
+
+
+def test_cycle_year_batch_row_bare_year_rejects_coded() -> None:
+    """2533/2527 shapes determinised: ``(2025 Batch)`` and ``Batch 2023``
+    row-label years are not cycle evidence — both reject coded (the
+    verifier rejected 2527 and supported 2533 on the same shape)."""
+    for text, quote in (
+        ("XYZ Entrance Test\n(2025 Batch)\n", "(2025 Batch)"),
+        ("XYZ Entrance Test\nBatch 2023\n", "Batch 2023"),
+        ("XYZ Entrance Test\n2023 Batch list\n", "2023"),
+    ):
+        document = _minimal_notification(cycle_year=field(quote))
+
+        result = validate(document, text)
+
+        assert not any(c.predicate == "exam.cycle_year" for c in result.claims), text
+        rejections = [r for r in result.rejections if r.predicate == "exam.cycle_year"]
+        assert len(rejections) == 1, text
+        assert rejections[0].guard == "cycle_year_weak_span", text
+        assert "batch" in rejections[0].detail, text
+
+
+def test_cycle_year_batch_context_genuine_forms_pass() -> None:
+    """The batch prong never fires on genuine cycle evidence: a bare year
+    with session wording nearby, a range form, and a standalone title year
+    with no batch wording all pass (value-neutral repeats are covered by
+    ``test_cycle_year_repeated_standalone_year_resolves_value_neutral``)."""
+    for text, quote in (
+        ("2026 session batch list\n", "2026"),
+        ("Batch 2025-27\n", "2025-27"),
+        ("XYZ Entrance Test 2027\n", "2027"),
+    ):
+        document = _minimal_notification(cycle_year=field(quote))
+
+        result = validate(document, text)
+
+        assert not any(r.predicate == "exam.cycle_year" for r in result.rejections), text
+        years = [c for c in result.claims if c.predicate == "exam.cycle_year"]
+        assert len(years) == 1, text
+        assert years[0].value == quote, text
+
+
 def test_cycle_year_spaced_slash_ranges_and_dates_are_not_weak() -> None:
     """Spacing must not tighten the guard onto legitimate forms: standalone
     years, ``2026-27`` / ``2026/27`` / ``2026 / 27`` ranges and spaced

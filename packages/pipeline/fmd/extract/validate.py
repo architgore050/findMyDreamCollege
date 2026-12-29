@@ -167,7 +167,11 @@ REWRITE_CONFIDENCE_PENALTY = 0.95
 #: before "followed by compulsory 6 months rotatory internship" refuses
 #: coded exactly like the full ``&`` shape, internship still captures);
 #: and conversion-glued number words (``offour`` = "of" + "four", doc204)
-#: parse derivation-side with span offsets unchanged.
+#: parse derivation-side with span offsets unchanged. The cycle_year
+#: weak-span guard also walks path segments over combining marks (doc214
+#: Devanagari file-ref) and refuses bare years in batch-list contexts
+#: (``(2025 Batch)`` / ``Batch 2023`` row labels) with no cycle wording
+#: nearby.
 DERIVATION_VERSION = "10"
 
 RejectionReason = Literal[
@@ -620,6 +624,13 @@ _REGISTRATION_DATE_PREDICATES = (
 #: ``सत्र``; ``वर्ष`` already anchors the period vocabulary above).
 CYCLE_YEAR_NEIGHBOURHOOD_CHARS = 200
 _CYCLE_WORDING = re.compile(r"(?i)\bacademic\s+year\b|\bsession\b|शैक्षणिक\s+वर्ष|सत्र")
+#: Batch-list wording (2527/2533 shapes): a bare year beside "batch" is a
+#: batch row label (``(2025 Batch)``, ``Batch 2023``), not a cycle — the
+#: verifier rejected one such claim and supported another, so the guard
+#: determinises it. The prong fires only in this context: a standalone
+#: year with no batch wording (the value-neutral repeated-year resolution,
+#: an exam title's year) is untouched.
+_BATCH_WORDING = re.compile(r"(?i)\bbatch(?:es)?\b|बैच")
 _DIGIT_RUN = re.compile(r"\d+")
 #: Cap for guard-evidence excerpts in stored rejection records: the ±200
 #: neighbourhood (400 chars + span) trimmed to this bound — the same
@@ -704,6 +715,11 @@ def _cycle_year_weak_span(text: str, start: int, end: int) -> tuple[str, str, in
     wording, 2479/2488 rejected). A standalone word-bounded year and
     academic ranges (``2026-27``; its digit runs are 4 and 2, and the
     slash form ``2026/27`` ends in a 2-digit segment) match neither kind.
+    ``bare_year_no_cycle_wording`` — a bare 4-digit year (not the range
+    form) in a batch-list context (``(2025 Batch)``, ``Batch 2023``;
+    2527/2533) with no cycle wording in the ±200 neighbourhood: a batch
+    row label is not cycle evidence. Outside a batch context a bare
+    standalone year is unchanged (genuine titles, value-neutral repeats).
     """
     for run in _DIGIT_RUN.finditer(text):
         if run.end() <= start or run.start() >= end:
@@ -722,7 +738,11 @@ def _cycle_year_weak_span(text: str, start: int, end: int) -> tuple[str, str, in
         )
         # Walk back over spaces (``… /2026``, ``files / 2026``) to the
         # slash, then over spaces again to the preceding segment: its
-        # length is the path-segment test, spaces notwithstanding.
+        # length is the path-segment test, spaces notwithstanding. Segment
+        # chars are letters/marks/digits: ``str.isalnum`` alone stops at
+        # combining marks, so a Devanagari segment (``चिवि0`` in doc214's
+        # ``पत्रांक :20816परीक्षा/…/2026``) measured 1 char and evaded the
+        # walk; Unicode category ``M*`` (Mn/Mc/Me) keeps it whole.
         preceded_by_path = False
         cursor = run.start()
         while cursor > 0 and text[cursor - 1].isspace():
@@ -733,15 +753,31 @@ def _cycle_year_weak_span(text: str, start: int, end: int) -> tuple[str, str, in
                 segment_start -= 1
             segment_end = segment_start
             while segment_start > 0 and (
-                text[segment_start - 1].isalnum() or text[segment_start - 1] in "_-"
+                text[segment_start - 1].isalnum()
+                or text[segment_start - 1] in "_-"
+                or unicodedata.category(text[segment_start - 1]).startswith("M")
             ):
                 segment_start -= 1
             preceded_by_path = segment_end - segment_start >= 3
-        if not (followed_by_segment or preceded_by_segment or preceded_by_path):
-            continue
         neighbourhood = _span_neighbourhood(text, start, end, CYCLE_YEAR_NEIGHBOURHOOD_CHARS)
-        if _CYCLE_WORDING.search(neighbourhood) is None:
-            return digits, "file_reference", run.start(), run.end()
+        has_cycle_wording = _CYCLE_WORDING.search(neighbourhood) is not None
+        if followed_by_segment or preceded_by_segment or preceded_by_path:
+            if not has_cycle_wording:
+                return digits, "file_reference", run.start(), run.end()
+            continue
+        # Batch-row bare year (2527/2533): not a range form, no cycle
+        # wording, but batch-list wording owns the neighbourhood — a row
+        # label year is not cycle evidence. Range forms (``2025-27`` /
+        # ``2025/27``) state a cycle and never fire here.
+        is_range_form = (
+            re.match(r"\s*(?:-|/)\s*\d{2}(?!\d)", text[run.end() : run.end() + 12]) is not None
+        )
+        if (
+            not is_range_form
+            and not has_cycle_wording
+            and _BATCH_WORDING.search(neighbourhood) is not None
+        ):
+            return digits, "bare_year_no_cycle_wording", run.start(), run.end()
     return None
 
 
@@ -5506,6 +5542,15 @@ def _quote_guard(entry: _ResolvedField, text: str) -> tuple[str, str, dict[str, 
                     "digit sequence (>=6 digits) in the document; a year "
                     "inside a compact date/number is not standalone "
                     "cycle evidence",
+                    evidence,
+                )
+            if kind == "bare_year_no_cycle_wording":
+                return (
+                    "cycle_year_weak_span",
+                    f"the cycle_year token {token!r} is a bare year in a "
+                    "batch-list context with no academic-year/session "
+                    "wording in its neighbourhood; a batch row label "
+                    "is not cycle evidence",
                     evidence,
                 )
             return (
