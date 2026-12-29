@@ -179,7 +179,14 @@ def seed_span(view: ClaimView, *, chars: int) -> tuple[int, int]:
     only its position is lost).
     """
     start, end = view.char_start, view.char_end
-    for span in (view.institution_span, view.context_span, view.row_span, view.scope_span):
+    for span in (
+        view.institution_span,
+        view.context_span,
+        view.row_span,
+        view.scope_span,
+        view.currency_span,
+        view.period_span,
+    ):
         if span is None:
             continue
         lo, hi = span
@@ -220,6 +227,12 @@ def bundle_claims(
 def field_payload(view: ClaimView) -> dict[str, Any]:
     """The verifier-visible field object (verify@v2 shape, description in v3).
 
+    Money derivation evidence (verify@v7): ``currency_source`` /
+    ``currency_token`` / ``period_source`` / ``period_token`` travel when the
+    extraction borrowed them from outside the quote span, so the judgement
+    weighs the printed evidence the derivation used instead of rejecting a
+    span-local absence the derivation never claimed.
+
     Row-context keys are present only when the extraction resolved a row;
     ``expected`` is always present and may be ``null`` when the predicate
     registry does not declare a type; ``description`` (verify@v3) carries the
@@ -252,6 +265,14 @@ def field_payload(view: ClaimView) -> dict[str, Any]:
         payload["resolution_scope"] = view.resolution_scope
     if view.scope_page is not None:
         payload["page"] = view.scope_page
+    if view.currency_source:
+        payload["currency_source"] = view.currency_source
+    if view.currency_token:
+        payload["currency_token"] = view.currency_token
+    if view.period_source:
+        payload["period_source"] = view.period_source
+    if view.period_token:
+        payload["period_token"] = view.period_token
     return payload
 
 
@@ -263,8 +284,9 @@ def bundle_message(bundle: Bundle) -> str:
         f"{bundle.window}\n"
         ">>>\n\n"
         "FIELDS TO JUDGE (JSON; the claimed value is intentionally withheld; "
-        "context/row_label/column_header locate the row when present):\n"
-        + json.dumps(payload, ensure_ascii=False, indent=2)
+        "context/row_label/column_header locate the row when present; "
+        "currency_source/currency_token/period_source/period_token carry money "
+        "derivation evidence when present):\n" + json.dumps(payload, ensure_ascii=False, indent=2)
     )
 
 

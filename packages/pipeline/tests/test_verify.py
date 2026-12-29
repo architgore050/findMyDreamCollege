@@ -439,7 +439,7 @@ def test_v2_prompts_state_the_quote_shape_and_row_contract() -> None:
             )
 
 
-def test_verify_prompt_family_is_complete_and_v6_is_latest(registry) -> None:
+def test_verify_prompt_family_is_complete_and_v7_is_latest(registry) -> None:
     """The verify family keeps its history: contiguous v1..vN, every file real."""
     for name in ("verify", "verify_repair"):
         versions = prompt_versions(name)
@@ -458,14 +458,14 @@ def test_verify_prompt_family_is_complete_and_v6_is_latest(registry) -> None:
                 assert prompt.version in prompt.text, (
                     f"{name}/{version}.md must carry its version label in the body"
                 )
-        assert load_prompt(name).version == "v6"
+        assert load_prompt(name).version == "v7"
     assert load_prompt("verify", "v1").ref == "verify@v1"
     assert load_prompt("verify", "v2").ref == "verify@v2"
     assert load_prompt("verify", "v3").ref == "verify@v3"
     assert load_prompt("verify_repair", "v1").ref == "verify_repair@v1"
     assert load_prompt("verify_repair", "v2").ref == "verify_repair@v2"
     assert load_prompt("verify_repair", "v3").ref == "verify_repair@v3"
-    assert VerifyPolicy.load(registry.models).prompt_version == "v6"
+    assert VerifyPolicy.load(registry.models).prompt_version == "v7"
 
 
 # --------------------------------------------------------------------------- synthetic fixture
@@ -526,7 +526,7 @@ def test_affiliation_fixture_rejects_self_name_and_publisher_supports_wording(
     assert decisions["a02"].verdict == "absent"
     assert decisions["a03"].status == "supported"  # "affiliated to Manipal University"
     assert decisions["a03"].verdict == "supported"
-    assert all(d.prompt_version == "verify@v6" for d in run.decisions)
+    assert all(d.prompt_version == "verify@v7" for d in run.decisions)
 
     payload = metrics.as_dict()
     assert payload["fabrication_caught"] == 2
@@ -599,6 +599,97 @@ def test_v6_prompts_state_the_registration_window_rule_in_both_passes() -> None:
     assert load_prompt("verify_repair", "v5").version == "v5"
 
 
+def test_v7_prompts_state_the_money_evidence_rule_in_both_passes() -> None:
+    """Doc301 claim 2610 shape: a document_single_token currency satisfies the
+    printed-currency requirement; span-local absence beside present evidence
+    is not grounds to reject — in the first pass and in repair alike."""
+    for name in ("verify", "verify_repair"):
+        prompt = load_prompt(name, "v7")
+        flattened = " ".join(prompt.text.split()).lower()
+        for marker in (
+            "document_single_token",
+            "currency_token",
+            "period_source",
+            "satisfies the printed-currency requirement",
+            "span-local absence",
+            "not grounds to reject",
+        ):
+            assert " ".join(marker.split()).lower() in flattened, (
+                f"{name}@v7 is missing the money-evidence rule {marker!r}"
+            )
+    # v6 stays loadable for replaying historical runs.
+    assert load_prompt("verify", "v6").version == "v6"
+    assert load_prompt("verify_repair", "v6").version == "v6"
+
+
+def test_money_evidence_reaches_the_payload_and_widens_the_window() -> None:
+    """Doc301 shape: the Rs token sits ~700 chars before the bare amount;
+    the evidence span widens the window to cover it and the payload carries
+    the source kind + verbatim token for the judgement."""
+    head = "All fees Rs. 100/- per year.\n"
+    pad = "Annexure note line.\n" * 35
+    quote = "Tuition fee 10769 per semester"
+    text = head + pad + quote + "\n"
+    token_start = text.index("Rs.")
+    quote_start = text.index(quote)
+    assert quote_start - token_start > 600  # outside a quote-centred ±600 window
+    view = ClaimView(
+        "m1",
+        "fee.tuition",
+        quote,
+        quote_start,
+        quote_start + len(quote),
+        currency_source="document_single_token",
+        currency_token="Rs.",
+        currency_span=(token_start, token_start + 3),
+        period_source="fee.period",
+        period_token="per year",
+        period_span=(text.index("per year"), text.index("per year") + 8),
+    )
+
+    payload = field_payload(view)
+    assert payload["currency_source"] == "document_single_token"
+    assert payload["currency_token"] == "Rs."
+    assert payload["period_source"] == "fee.period"
+    assert payload["period_token"] == "per year"
+    assert "value" not in payload
+
+    lo, hi, window = bounded_window(text, *seed_span(view, chars=1200), chars=1200)
+    assert "Rs. 100/-" in window
+    assert quote in window
+    assert lo <= token_start and hi >= quote_start + len(quote)
+
+
+def test_money_evidence_is_read_from_the_claim_qualifier() -> None:
+    """The qualifier keys extraction stamps are the keys the view reads."""
+    view = ClaimView.from_claim(
+        {
+            "id": 2610,
+            "predicate": "fee.tuition",
+            "quote": "10769",
+            "char_start": 2000,
+            "char_end": 2005,
+            "value": 10769,
+            "qualifier": {
+                "currency_source": "document_single_token",
+                "currency_token": "Rs.",
+                "currency_token_char_start": 728,
+                "currency_token_char_end": 731,
+                "period_source": "fee.period",
+                "period_token": "per semester",
+                "period_token_char_start": 400,
+                "period_token_char_end": 412,
+            },
+        }
+    )
+    assert view.currency_source == "document_single_token"
+    assert view.currency_token == "Rs."
+    assert view.currency_span == (728, 731)
+    assert view.period_source == "fee.period"
+    assert view.period_token == "per semester"
+    assert view.period_span == (400, 412)
+
+
 def test_registration_window_fixture_rejects_scrutiny_and_counselling_supports_genuine(
     registry,
 ) -> None:
@@ -625,7 +716,7 @@ def test_registration_window_fixture_rejects_scrutiny_and_counselling_supports_g
     assert "counselling" in decisions["s04"].reason
     assert decisions["s05"].status == "supported"  # genuine RUHS CUET opens
     assert decisions["s06"].status == "supported"  # genuine RUHS CUET closes
-    assert all(d.prompt_version == "verify@v6" for d in run.decisions)
+    assert all(d.prompt_version == "verify@v7" for d in run.decisions)
 
     payload = metrics.as_dict()
     assert payload["fabrication_caught"] == 4
@@ -653,11 +744,11 @@ def test_garbled_name_fixture_rejects_fragment_and_repairs_to_complete_name(regi
     assert decisions["g01"].corrected_quote == (
         "National Accreditation Board for Testing and Calibration Laboratories"
     )
-    assert decisions["g01"].prompt_version == "verify_repair@v6"
+    assert decisions["g01"].prompt_version == "verify_repair@v7"
     assert decisions["g02"].status == "rejected"
     assert decisions["g02"].verdict == "absent"
     assert decisions["g03"].status == "supported"
-    assert decisions["g03"].prompt_version == "verify@v6"
+    assert decisions["g03"].prompt_version == "verify@v7"
 
     payload = metrics.as_dict()
     assert payload["fabrication_caught"] == 1
@@ -733,7 +824,7 @@ def test_row_context_fixture_supports_the_stanley_claim_and_rejects_the_counterf
     assert decisions["s01"].status == "supported"
     assert decisions["s01"].row_context is True
     assert decisions["s01"].expected_type == "count"
-    assert decisions["s01"].prompt_version == "verify@v6"
+    assert decisions["s01"].prompt_version == "verify@v7"
     # s01 is now seats.intake (W2 seat-semantics): the payload the model judged
     # described a per-programme field, so the row quote was correct.
     payload_by_key = {claim.view.key: claim.view.predicate for claim in case.claims}
@@ -806,7 +897,7 @@ def test_seat_semantics_fixture_supports_the_row_intake_and_rejects_the_row_as_t
     assert decisions["t01"].status == "supported"
     assert decisions["t01"].row_context is True
     assert decisions["t01"].expected_type == "count"
-    assert decisions["t01"].prompt_version == "verify@v6"
+    assert decisions["t01"].prompt_version == "verify@v7"
 
     # The same value labelled seats.total is rejected: wrong scope, not a
     # missing number. The guard already decides it, so no repair is spent.
@@ -1201,7 +1292,7 @@ def test_repair_decision_records_the_repair_prompt_not_the_main_prompt() -> None
     assert decision.status == "supported"
     assert decision.reason == "supported_after_repair"
     assert decision.repair_attempted is True
-    assert decision.prompt_version == "verify_repair@v6"
+    assert decision.prompt_version == "verify_repair@v7"
     assert decision.policy_version == "v-test"
     assert decision.as_dict()["policy_version"] == "v-test"
 
@@ -1218,7 +1309,7 @@ def test_repair_attempts_stop_at_the_configured_bound_and_reject() -> None:
     assert decision.verdict == "wrong_field"
     assert decision.reason == "verifier_wrong_field_after_repair"
     assert decision.repair_attempted is True
-    assert decision.prompt_version == "verify_repair@v6"
+    assert decision.prompt_version == "verify_repair@v7"
 
 
 def test_zero_repair_bound_rejects_on_the_first_bad_verdict_without_repair() -> None:
@@ -1233,7 +1324,7 @@ def test_zero_repair_bound_rejects_on_the_first_bad_verdict_without_repair() -> 
     assert decision.verdict == "contradicted"
     assert decision.reason == "verifier_contradicted_repair_attempts_exhausted"
     assert decision.repair_attempted is False
-    assert decision.prompt_version == "verify@v6"
+    assert decision.prompt_version == "verify@v7"
 
 
 def test_repair_bound_not_hit_behaves_as_before_and_second_repair_can_support() -> None:
@@ -1261,7 +1352,7 @@ def test_repair_bound_not_hit_behaves_as_before_and_second_repair_can_support() 
     assert run.repairs == 2
     assert run.decisions[0].status == "supported"
     assert run.decisions[0].reason == "supported_after_repair"
-    assert run.decisions[0].prompt_version == "verify_repair@v6"
+    assert run.decisions[0].prompt_version == "verify_repair@v7"
 
 
 def test_repair_verification_record_stamps_repair_prompt_and_policy_version() -> None:
@@ -1279,7 +1370,7 @@ def test_repair_verification_record_stamps_repair_prompt_and_policy_version() ->
 
     assert len(claims.writes) == 1
     notes = claims.writes[0][1].notes
-    assert notes["prompt_version"] == "verify_repair@v6"
+    assert notes["prompt_version"] == "verify_repair@v7"
     assert notes["policy_version"] == "v-test"
     assert notes["policy"]["repair_attempts_per_claim"] == 2
     assert notes["repair_attempted"] is True
@@ -1320,7 +1411,7 @@ def test_repair_notes_carry_the_repair_rationale_beside_the_coded_reason() -> No
 def test_verify_policy_loads_version_and_repair_bound_from_config(registry) -> None:
     policy = VerifyPolicy.load(registry.models)
     assert policy is not None
-    assert policy.policy_version == "v1"
+    assert policy.policy_version == "v2"
     assert policy.repair_attempts_per_claim == 1
 
 
@@ -1690,7 +1781,7 @@ def test_verification_persists_only_its_own_columns() -> None:
         assert claim_id in {1, 2}
         assert verification.status == "supported"
         assert verification.verified_by is None  # scripted router has no profile
-        assert verification.notes["prompt_version"] == "verify@v6"
+        assert verification.notes["prompt_version"] == "verify@v7"
         assert verification.notes["policy_version"] == "v1"
         assert verification.notes["verdict"] == "supported"
 

@@ -131,6 +131,59 @@ def test_bare_annexure_amount_borrows_the_documents_single_token_across_pages() 
     assert "fee.tuition" not in _by_predicate(other)
 
 
+def test_borrowed_currency_token_evidence_rides_the_qualifier() -> None:
+    """Doc301 claim 2610 shape (derivation v11): the borrowed ``Rs.`` token's
+    verbatim text and document span ride the qualifier, so the verifier sees
+    the printed evidence instead of judging span-local absence."""
+    first = "Fee schedule\nAll fees Rs. 100/- per year.\n"
+    second = "Annexure II\nTuition fee 85000 per year\n"
+    text = first + second
+    document = FeeStructure(tuition_amount=_field("Tuition fee 85000 per year"))
+
+    result = validate_document(
+        document,
+        text,
+        extraction_id=1,
+        entity_id=2,
+        observed_at=OBSERVED,
+        pages=[
+            PageSpan(page=1, char_start=0, char_end=len(first)),
+            PageSpan(page=2, char_start=len(first), char_end=len(text)),
+        ],
+    )
+
+    tuition = _by_predicate(result)["fee.tuition"]  # type: ignore[index]
+    assert tuition.qualifier["currency_source"] == "document_single_token"  # type: ignore[index]
+    start = tuition.qualifier["currency_token_char_start"]  # type: ignore[index]
+    end = tuition.qualifier["currency_token_char_end"]  # type: ignore[index]
+    assert text[start:end] == tuition.qualifier["currency_token"]  # type: ignore[index]
+    assert "Rs" in tuition.qualifier["currency_token"]  # type: ignore[index]
+    assert start < len(first)  # the token lives on page 1, the amount on page 2
+
+
+def test_period_sibling_evidence_rides_the_qualifier() -> None:
+    """A period borrowed from the ``fee.period`` sibling carries that
+    sibling's printed span verbatim + offsets on the money claim."""
+    head = "All fees are charged per semester.\n"
+    body = "Tuition fee Rs. 85000\n"
+    text = head + body
+    document = FeeStructure(
+        fee_period=_field("All fees are charged per semester"),
+        tuition_amount=_field("Tuition fee Rs. 85000"),
+    )
+
+    result = validate_document(document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED)
+
+    tuition = _by_predicate(result)["fee.tuition"]  # type: ignore[index]
+    assert tuition.qualifier["period"] == "per_semester"  # type: ignore[index]
+    assert tuition.qualifier["period_source"] == "fee.period"  # type: ignore[index]
+    assert tuition.qualifier["period_token"] == "All fees are charged per semester"  # type: ignore[index]
+    start = tuition.qualifier["period_token_char_start"]  # type: ignore[index]
+    end = tuition.qualifier["period_token_char_end"]  # type: ignore[index]
+    assert text[start:end] == "All fees are charged per semester"
+    assert start < text.index("Tuition fee")
+
+
 def test_two_competing_document_currencies_never_supply_bare_amounts() -> None:
     text = ANNEXURE + "Amounts in Indian Rupees. Scholarships in USD.\n"
     document = FeeStructure(

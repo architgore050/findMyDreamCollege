@@ -185,7 +185,12 @@ REWRITE_CONFIDENCE_PENALTY = 0.95
 #: composite (doc351: the derived value ``राज.सरकार`` matched the
 #: abbreviation ``राज.`` inside the signature-block composite and was
 #: published; a non-canonical value now abstains coded, and an unrelated
-#: Titlecase token never saves a specific value).
+#: Titlecase token never saves a specific value). The same bump carries
+#: borrowed-money evidence onto the claim qualifier (the borrowed currency
+#: token's verbatim text + span for ``document`` / ``document_single_token``
+#: / ``sibling:`` sources, and the period sibling's printed span), so the
+#: verifier judges the derivation's evidence instead of span-local absence
+#: (doc301 claim 2610 shape).
 DERIVATION_VERSION = "11"
 
 RejectionReason = Literal[
@@ -3673,6 +3678,19 @@ class DerivedValue:
     #: the ``LPA`` unit (which is INR by definition). Recorded on the qualifier
     #: whenever it is not printed in the span.
     currency_from: str | None = None
+    #: The borrowed currency token verbatim and its document span, when the
+    #: currency came from a token outside the claim span (``document`` /
+    #: ``document_single_token`` / ``sibling:…``): the verifier must see the
+    #: printed evidence the derivation borrowed, not judge span-local absence
+    #: (derivation v11, doc301 claim 2610 shape).
+    currency_token: str | None = None
+    currency_token_start: int | None = None
+    currency_token_end: int | None = None
+    #: The period sibling's printed span verbatim + offsets, when the period
+    #: came from the document-level sibling named by ``period_from``.
+    period_token: str | None = None
+    period_token_start: int | None = None
+    period_token_end: int | None = None
     #: Multiplier applied to the printed number (``lakh`` -> 100000). Recorded
     #: on the qualifier so a scaled value is never silently scaled.
     magnitude: int | None = None
@@ -3716,6 +3734,28 @@ def _currency_in(text: str | None) -> str | None:
     """The currency code a printed fragment names, after canonicalisation."""
     codes = _currencies_in(text)
     return codes[0] if codes else None
+
+
+def _currency_token_evidence(
+    text: str, code: str, scope: tuple[int, int] | None = None
+) -> tuple[str, int, int] | None:
+    """The first printed token naming ``code``: verbatim text + document span.
+
+    Canonicalisation maps ``₹``/``Rs.``/``rupees`` to the code; the mapping
+    carries the match back to the verbatim substring of ``text``. With
+    ``scope``, only a token fully inside it counts.
+    """
+
+    clean, mapping = canonicalise(text)
+    for match in _CURRENCY_CODE.finditer(clean):
+        if match.group(1) != code:
+            continue
+        start = mapping[match.start()][0]
+        end = mapping[match.end() - 1][1]
+        if scope is not None and not (scope[0] <= start and end <= scope[1]):
+            continue
+        return text[start:end], start, end
+    return None
 
 
 #: A salary caption that declares its money in lakhs per annum: "Median salary
@@ -3782,6 +3822,7 @@ def _money_derived(
     default_currency_from: str | None,
     cell_currency: str | None = None,
     row_text: str | None = None,
+    default_currency_token: tuple[str, int, int] | None = None,
 ) -> DerivedValue:
     """Parse a money span: currency, one unambiguous amount, magnitude, period."""
     currency_match = _CURRENCY_CODE.search(clean)
@@ -3804,6 +3845,17 @@ def _money_derived(
             default_currency=default_currency,
             default_currency_from=default_currency_from,
         )
+    # The borrowed token's evidence travels only when the default actually
+    # supplied the currency (a nearer header/caption/span declaration wins
+    # and carries its own evidence shape).
+    borrowed_token: tuple[str, int, int] | None = None
+    if (
+        currency is not None
+        and default_currency_token is not None
+        and default_currency_from is not None
+        and currency_from == default_currency_from
+    ):
+        borrowed_token = default_currency_token
     # LPA may be printed in the span itself, in the table's column header, or in
     # a page caption ("Median salary offered (LPA)"). All three are printed
     # declarations of INR lakhs per annum; none is a default.
@@ -3851,6 +3903,9 @@ def _money_derived(
             unit="INR",
             period="per_year",
             currency_from="lpa" if currency is None else currency_from,
+            currency_token=borrowed_token[0] if borrowed_token else None,
+            currency_token_start=borrowed_token[1] if borrowed_token else None,
+            currency_token_end=borrowed_token[2] if borrowed_token else None,
             magnitude=100_000,
             magnitude_text=lpa_text,
         )
@@ -3904,6 +3959,9 @@ def _money_derived(
         unit=currency,
         period=period,
         currency_from=currency_from,
+        currency_token=borrowed_token[0] if borrowed_token else None,
+        currency_token_start=borrowed_token[1] if borrowed_token else None,
+        currency_token_end=borrowed_token[2] if borrowed_token else None,
         magnitude=magnitude,
         magnitude_text=magnitude_text,
     )
@@ -4306,6 +4364,7 @@ def _derive(
     caption: _MoneyCaption | None = None,
     cell_currency: str | None = None,
     row_text: str | None = None,
+    default_currency_token: tuple[str, int, int] | None = None,
 ) -> DerivedValue:
     """Derive ``value``/``unit`` from the resolved span with a typed parser."""
     kind = spec.unit_kind
@@ -4321,6 +4380,7 @@ def _derive(
             default_currency_from=default_currency_from,
             cell_currency=cell_currency,
             row_text=row_text,
+            default_currency_token=default_currency_token,
         )
     if kind in {"count", "hours", "months", "years"}:
         if kind in {"months", "years"}:
@@ -4881,8 +4941,12 @@ def _scoped_document_currency(
     entry: _ResolvedField,
     page_bounds: Sequence[_PageBound],
     section_bounds: _SectionBounds,
-) -> tuple[str, str] | None:
+) -> tuple[str, str, tuple[str, int, int] | None] | None:
     """The one currency token printed in the money span's own scope.
+
+    Returns ``(code, source, token_evidence)``: the verbatim token and its
+    document span ride along so the claim's qualifier can carry the printed
+    evidence the derivation borrowed (derivation v11).
 
     The scope is the span's page when page geometry was supplied, else its
     section, else the whole text; exactly one token there lends its code
@@ -4913,7 +4977,7 @@ def _scoped_document_currency(
         scope = (0, len(text))
     codes = _currencies_in(text[scope[0] : scope[1]]) if scope is not None else []
     if len(codes) == 1:
-        return codes[0], "document"
+        return codes[0], "document", _currency_token_evidence(text, codes[0], scope)
     if len(codes) > 1:
         return None
     # The scope printed no token. With no geometry the scope was the whole
@@ -4922,7 +4986,11 @@ def _scoped_document_currency(
         return None
     document_codes = _currencies_in(text)
     if len(document_codes) == 1:
-        return document_codes[0], "document_single_token"
+        return (
+            document_codes[0],
+            "document_single_token",
+            _currency_token_evidence(text, document_codes[0]),
+        )
     return None
 
 
@@ -5227,6 +5295,7 @@ def validate_document(
     sibling_currency = _context_currency(resolved)
     default_currency = sibling_currency[0] if sibling_currency else None
     default_currency_from = sibling_currency[1] if sibling_currency else None
+    default_currency_token = sibling_currency[2] if sibling_currency else None
     caption_sections = _normalise_sections(sections) if sections else None
     for entry in resolved:
         if entry.rejection is not None or entry.resolution.match is None:
@@ -5236,7 +5305,9 @@ def validate_document(
             if entry.spec.unit_kind == "money"
             else None
         )
-        entry_default_currency, entry_currency_from = default_currency, default_currency_from
+        entry_default_currency = default_currency
+        entry_currency_from = default_currency_from
+        entry_currency_token = default_currency_token
         if entry_default_currency is None and entry.spec.unit_kind == "money":
             # Last resort, still printed evidence: the one currency token in
             # this span's own page/section scope (an annexure sentence away
@@ -5250,7 +5321,7 @@ def validate_document(
                 caption_sections or _SectionBounds((), ()),
             )
             if scoped is not None:
-                entry_default_currency, entry_currency_from = scoped
+                entry_default_currency, entry_currency_from, entry_currency_token = scoped
         span_text = _value_span_text(entry)
         if (
             entry.spec.unit_kind in {"months", "years"}
@@ -5282,6 +5353,7 @@ def validate_document(
             # says "rupees" once before a bare value cell still declares its
             # currency (borrowed only when the row names exactly one).
             row_text=entry.resolution.match.quote,
+            default_currency_token=entry_currency_token,
         )
         if entry.derived.reason is not None:
             entry.rejection = Rejection(
@@ -5398,14 +5470,28 @@ def _outcome(entry: _ResolvedField) -> FieldOutcome:
     )
 
 
-def _context_currency(resolved: list[_ResolvedField]) -> tuple[str, str] | None:
+def _quote_token_evidence(quote: str, code: str, quote_start: int) -> tuple[str, int, int] | None:
+    """The verbatim token naming ``code`` inside a resolved quote, offset."""
+
+    clean, mapping = canonicalise(quote)
+    for match in _CURRENCY_CODE.finditer(clean):
+        if match.group(1) == code:
+            start = quote_start + mapping[match.start()][0]
+            end = quote_start + mapping[match.end() - 1][1]
+            return quote[mapping[match.start()][0] : mapping[match.end() - 1][1]], start, end
+    return None
+
+
+def _context_currency(
+    resolved: list[_ResolvedField],
+) -> tuple[str, str, tuple[str, int, int] | None] | None:
     """The document-level currency context, canonicalised (``rupees`` -> INR).
 
-    Returns ``(code, source)`` where ``source`` is the recorded basis the
-    money claim carries: the ``fee.currency`` sibling when one resolved, else
-    the one money quote that prints a currency. Never inferred: zero tokens
-    or two competing currencies return ``None`` and bare amounts refuse (the
-    caller's per-span scoped token fallback is the last resort).
+    Returns ``(code, source, token_evidence)`` where ``source`` is the recorded
+    basis the money claim carries: the ``fee.currency`` sibling when one
+    resolved, else the one money quote that prints a currency. Never inferred:
+    zero tokens or two competing currencies return ``None`` and bare amounts
+    refuse (the caller's per-span scoped token fallback is the last resort).
     """
     for entry in resolved:
         if entry.spec.predicate != "fee.currency" or entry.resolution.match is None:
@@ -5413,16 +5499,24 @@ def _context_currency(resolved: list[_ResolvedField]) -> tuple[str, str] | None:
         clean, _ = canonicalise(entry.resolution.match.quote)
         match = _CURRENCY_CODE.search(clean)
         if match is not None:
-            return match.group(1), f"sibling:{entry.spec.predicate}"
-    money_codes: dict[str, str] = {}
+            evidence = _quote_token_evidence(
+                entry.resolution.match.quote, match.group(1), entry.resolution.match.start
+            )
+            return match.group(1), f"sibling:{entry.spec.predicate}", evidence
+    money_codes: dict[str, _ResolvedField] = {}
     for entry in resolved:
         if entry.spec.unit_kind != "money" or entry.resolution.match is None:
             continue
         for code in _currencies_in(entry.resolution.match.quote):
-            money_codes.setdefault(code, entry.spec.predicate)
+            money_codes.setdefault(code, entry)
     if len(money_codes) == 1:
-        code, predicate = next(iter(money_codes.items()))
-        return code, f"sibling:{predicate}"
+        code, entry = next(iter(money_codes.items()))
+        evidence = _quote_token_evidence(
+            entry.resolution.match.quote,
+            code,
+            entry.resolution.match.start,  # type: ignore[union-attr]
+        )
+        return code, f"sibling:{entry.spec.predicate}", evidence
     if len(money_codes) > 1:
         return None
     # No quote-derived context: the caller falls back to the currency token
@@ -5485,7 +5579,15 @@ def _apply_period_sources(resolved: list[_ResolvedField]) -> None:
         period = _sibling_period_value(str(sibling.derived.value))
         if period is None:
             continue
-        entry.derived = replace(entry.derived, period=period, period_from=sibling.spec.predicate)
+        sibling_match = sibling.resolution.match
+        entry.derived = replace(
+            entry.derived,
+            period=period,
+            period_from=sibling.spec.predicate,
+            period_token=sibling_match.quote if sibling_match is not None else None,
+            period_token_start=sibling_match.start if sibling_match is not None else None,
+            period_token_end=sibling_match.end if sibling_match is not None else None,
+        )
 
 
 def _context_values(resolved: list[_ResolvedField]) -> dict[str, JsonScalar]:
@@ -6344,8 +6446,16 @@ def _build_claim(  # noqa: PLR0913 - explicit gates are clearer than a bag of st
         qualifier["period"] = entry.derived.period
         if entry.derived.period_from is not None:
             qualifier["period_source"] = entry.derived.period_from
+            if entry.derived.period_token is not None:
+                qualifier["period_token"] = entry.derived.period_token
+                qualifier["period_token_char_start"] = entry.derived.period_token_start
+                qualifier["period_token_char_end"] = entry.derived.period_token_end
         if entry.derived.currency_from not in (None, "span"):
             qualifier["currency_source"] = entry.derived.currency_from
+            if entry.derived.currency_token is not None:
+                qualifier["currency_token"] = entry.derived.currency_token
+                qualifier["currency_token_char_start"] = entry.derived.currency_token_start
+                qualifier["currency_token_char_end"] = entry.derived.currency_token_end
         if entry.derived.magnitude is not None:
             qualifier["magnitude"] = entry.derived.magnitude
             if entry.derived.magnitude_text:

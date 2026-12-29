@@ -326,13 +326,18 @@ profiles:
     # v6 (extract phase-4): scrutiny-fee windows are not exam registration
     # (nor the exam fee), and a counselling-schedule window with no exam
     # named for it is not exam registration — hard rejects in both passes.
-    prompt_version: v6
+    # v7 (extract phase-8): money derivation evidence reaches the verifier
+    # (currency_source/currency_token/period_source/period_token payload keys,
+    # evidence spans widen the window); a document_single_token currency with
+    # its token shown satisfies the printed-currency requirement.
+    prompt_version: v7
     # Bump on ANY change to this verify policy surface (prompt versions,
     # window, bundle size, caps, repair bound): every verification record is
     # stamped with it, so outcomes stay reproducible against the policy that
     # produced them. v1 = the pre-versioning behaviour (window 1200, bundle 8,
     # one repair per claim), now read from config instead of hardcoded.
-    policy_version: v1
+    # v2 (extract phase-8): verify prompt v7 + money-evidence payload/window.
+    policy_version: v2
     window_chars: 1200
     bundle_fields_per_call: 8
     # Verification is cheap local work: the cap bounds a runaway queue, it is
