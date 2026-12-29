@@ -127,7 +127,9 @@ def test_prompt_files_are_untouched_by_the_metadata_block() -> None:
     # is about content, not about which version is current.)
     prompt = load_prompt("fee_structure")
     assert "DOCUMENT SECTIONS" not in prompt.text
-    assert prompt.version == "v7"
+    assert prompt.version == "v8"
+    # v7 stays on disk for historical replay.
+    assert load_prompt("fee_structure", "v7").path.name == "v7.md"
 
 
 def test_user_message_appends_document_kind_metadata_outside_the_delimiters() -> None:

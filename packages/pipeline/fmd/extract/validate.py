@@ -371,8 +371,12 @@ _QUOTE_TABLE = str.maketrans(
 _INVISIBLE = re.compile("[\u00ad\u200b\u200c\u200d\u2060\ufeff]")
 _CURRENCY_TOKEN = re.compile(
     r"\u20b9|\brs\.?|\binr\b|\binr(?=\d)|\$|\u00a3|\u20ac|\b(?:usd|gbp|eur)\b|\brupees?\b"
-    r"|(?<![\u0900-\u097f])(?:रूपये|रुपये)(?![\u0900-\u097f])"
-    r"|(?<![\u0900-\u097f])रु\.?(?=\s*\d)",
+    r"|(?<![\u0900-\u097f])(?:रूपये|रुपये|रूपया|रुपया)(?![\u0900-\u097f])"
+    # Short Devanagari rupee abbreviations (रु / रू, optional dot): "रू0
+    # 500/-", "रु. 500" and a caption "राशि (रू में)" are money. The
+    # lookarounds refuse a token buried inside a Devanagari word ("रूप" =
+    # form, "रुचि", "रूट" never match: a Devanagari letter follows).
+    r"|(?<![\u0900-\u097f])(?:रू|रु)\.?(?![\u0900-\u097f])",
     re.I,
 )
 _CURRENCY_NAMES = {"\u20b9": "INR", "$": "USD", "\u00a3": "GBP", "\u20ac": "EUR"}
@@ -480,7 +484,7 @@ _CAPTION_CURRENCY = re.compile(
 #: "in" word, so the English ``in <currency>`` order can never match it.
 _CAPTION_CURRENCY_HI = re.compile(
     r"(?:राशि|शुल्क|फीस|फ़ीस|दर|रकम|भुगतान)[^\n]{0,40}?\(\s*"
-    r"(?P<token>रूपये|रुपये|रु)\s*\.?\s*(?:में\s*)?\)"
+    r"(?P<token>रूपये|रुपये|रूपया|रुपया|रू|रु)\s*\.?\s*(?:में\s*)?\)"
 )
 _PERCENT_RATIO = re.compile(r"(\d+(?:\.\d+)?)\s*(?:/|out\s+of)\s*(\d+(?:\.\d+)?)", re.I)
 _PERCENT_MARK = re.compile(r"%|\bper\s*cent\b|\bpercent(?:age)?\b", re.I)
@@ -659,7 +663,7 @@ def _currency_code(token: str) -> str:
     if token in _CURRENCY_NAMES:
         return _CURRENCY_NAMES[token]
     lowered = token.lower().rstrip(".")
-    if lowered in {"rs", "inr", "rupee", "rupees", "रूपये", "रुपये", "रु"}:
+    if lowered in {"rs", "inr", "rupee", "rupees", "रूपये", "रुपये", "रूपया", "रुपया", "रु", "रू"}:
         return "INR"
     return token.upper()
 

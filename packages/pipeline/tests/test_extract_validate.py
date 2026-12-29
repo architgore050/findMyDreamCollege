@@ -1502,6 +1502,96 @@ def test_devanagari_rupee_in_the_span_is_the_currency() -> None:
     assert claim.qualifier["period"] == "per_year"
 
 
+# -------------------------------------------- fee recall roots (extract phase-3)
+
+
+def test_bare_fused_amount_reaches_validation_and_rejects_coded() -> None:
+    """Doc129 shape: a printed label+amount with no currency is quoted (prompt
+    v8), so validation — not a silent model abstention — rejects it coded
+    ``unparseable_unit``. No currency is invented and no claim is published.
+    The spaced quote against the fused print also exercises the spacing rung.
+    """
+
+    text = "Tuition Fee85000 per year\n"
+    document = FeeStructure(tuition_amount=field("Tuition Fee 85000 per year"))
+
+    result = validate_document(document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED)
+
+    assert result.claims == []
+    assert len(result.rejections) == 1
+    rejection = result.rejections[0]
+    assert rejection.predicate == "fee.tuition"
+    assert rejection.reason == "unparseable_unit"
+    assert "no currency" in rejection.detail
+    outcome = outcome_for(result, "tuition_amount")
+    assert outcome.outcome == "rejected"  # coded rejection, never a silent abstain
+
+
+def test_single_category_amount_quote_validates() -> None:
+    """Doc29 shape: quoting exactly one category+amount per claim validates
+    when currency+period are printed in the span; the whole multi-amount
+    line quoted for one field is ``ambiguous_money``, which is why prompt
+    v8 requires the single-category slice."""
+
+    text = "Tuition fee: Rs. 85,000 per year Hostel fee: Rs. 20,000 per year\n"
+    single = FeeStructure(tuition_amount=field("Tuition fee: Rs. 85,000 per year"))
+
+    result = validate_document(single, text, extraction_id=1, entity_id=2, observed_at=OBSERVED)
+
+    assert result.rejections == []
+    claim = next(item for item in result.claims if item.predicate == "fee.tuition")
+    assert claim.value == 85000
+    assert claim.unit == "INR"
+    assert claim.qualifier["period"] == "per_year"
+
+    whole = FeeStructure(
+        tuition_amount=field("Tuition fee: Rs. 85,000 per year Hostel fee: Rs. 20,000 per year")
+    )
+    result = validate_document(whole, text, extraction_id=1, entity_id=2, observed_at=OBSERVED)
+
+    assert result.claims == []
+    assert [r.reason for r in result.rejections] == ["ambiguous_money"]
+
+
+def test_devanagari_ru_short_token_resolves_currency_inr() -> None:
+    """Doc146 shape: ``रू0`` (glued short token) and ``रु.`` resolve INR via
+    canonicalisation, and the document-token mechanism lends that one
+    printed token to a bare amount in the same document scope."""
+
+    from fmd.extract.validate import printed_currency
+
+    assert printed_currency("रू0 500/-") == "INR"
+    assert printed_currency("रु. 500") == "INR"
+    assert printed_currency("राशि (रू में)") == "INR"
+    # A syllable inside a longer word is never a currency token.
+    assert printed_currency("रूप 500") is None
+    assert printed_currency("रुचि 500") is None
+
+    text = "शुल्क विवरण रू0\nआवेदन शुल्क 500/- प्रति वर्ष\n"
+    document = FeeStructure(mandatory_fees=field("आवेदन शुल्क 500/- प्रति वर्ष"))
+
+    result = validate_document(document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED)
+
+    assert result.rejections == []
+    claim = next(item for item in result.claims if item.predicate == "fee.mandatory")
+    assert claim.value == 500
+    assert claim.unit == "INR"
+    assert claim.qualifier["currency_source"] == "document"
+
+
+def test_devanagari_ru_in_span_validates_amount() -> None:
+    text = "शुल्क: रू 1,000 प्रति वर्ष\n"
+    document = FeeStructure(mandatory_fees=field("शुल्क: रू 1,000 प्रति वर्ष"))
+
+    result = validate_document(document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED)
+
+    assert result.rejections == []
+    claim = result.claims[0]
+    assert claim.value == 1000
+    assert claim.unit == "INR"
+    assert claim.qualifier["period"] == "per_year"
+
+
 # -------------------------------------------- normalisation never accepts a lie
 # The three unresolved spans in the scale-50 run were checked against their
 # documents: a Hindi quote that drops printed characters, an ellipsis-joined

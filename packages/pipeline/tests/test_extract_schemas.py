@@ -74,7 +74,7 @@ def test_every_family_keeps_v1_v2_and_tabular_families_add_their_next_version() 
         "cost_of_living": "v4",
         "curriculum": "v8",
         "exam_notification": "v6",
-        "fee_structure": "v7",
+        "fee_structure": "v8",
         "placement_report": "v7",
         "seat_matrix": "v9",
     }
@@ -99,6 +99,25 @@ def test_every_family_keeps_v1_v2_and_tabular_families_add_their_next_version() 
         wave_prompt = load_prompt(family, "v4")
         assert "context" in wave_prompt.text
         assert "together they must identify exactly one location" in wave_prompt.text
+
+
+def test_fee_structure_v8_prompt_quotes_bare_amounts_and_one_amount_per_claim() -> None:
+    prompt = load_prompt("fee_structure", "v8")
+    flattened = " ".join(prompt.text.split()).lower()
+
+    for marker in (
+        "quote a bare amount even when its currency or period is unprinted",
+        "never invent a currency or a period",
+        "exactly one category and one amount per claim",
+        "ambiguous_money",
+        "unparseable_unit",
+        "missing_period",
+    ):
+        assert " ".join(marker.split()).lower() in flattened, (
+            f"fee_structure@v8 is missing the recall root {marker!r}"
+        )
+    # v7 stays on disk untouched for historical replay.
+    assert load_prompt("fee_structure", "v7").path.name == "v7.md"
 
 
 SEAT_SEMANTICS_CONTRACT_MARKERS = (
@@ -349,6 +368,7 @@ ABSTAIN_TEMPLATE_PROMPTS = (
     ("exam_notification", "v5"),
     ("exam_notification", "v6"),
     ("fee_structure", "v7"),
+    ("fee_structure", "v8"),
     ("placement_report", "v6"),
     ("placement_report", "v7"),
     ("seat_matrix", "v8"),
