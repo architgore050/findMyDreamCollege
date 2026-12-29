@@ -216,6 +216,14 @@ DEFAULT_PROGRAMME_MAPPING: dict[str, Any] = {
     # docstring for the derived values): genuine spelling variants score
     # 0.5-1.0, distinct sibling programmes at one institution score <= 0.33.
     "similar_name_subject_threshold": 0.5,
+    # SequenceMatcher ratio floor for folding a stale stored row into its
+    # most similar current row (materialise.py). Derived from the measured
+    # pairs: genuine stale folds score >= 0.824 ("3 b sc mlt" -> "bsc mlt"
+    # 0.824, "bsc mlt" -> "bsc mls" 0.857, long technology/sciences forms
+    # 0.825) while the observed wrong folds score <= 0.727 (PGD Analytical
+    # Chemistry -> PGD Geriatric Medicine long forms 0.727; B.Sc. Fabric &
+    # Apparel -> MSc Food Safety 0.4-0.51). 0.75 sits in the measured gap.
+    "stale_fold_min_ratio": 0.75,
 }
 
 
@@ -296,6 +304,8 @@ class ProgrammeMapping:
     synonym_groups: tuple[tuple[str, tuple[str, ...]], ...] = ()
     #: Subject-token Jaccard floor for ``names_are_similar`` (registry data).
     similar_name_subject_threshold: float = 0.5
+    #: SequenceMatcher ratio floor for stale-row folding (registry data).
+    stale_fold_min_ratio: float = 0.75
 
     def synonym_group(self, key: str) -> str | None:
         """The declared synonym group a canonical name belongs to, if any."""
@@ -364,6 +374,10 @@ class ProgrammeMapping:
             raise ValueError(
                 f"programme_mapping.similar_name_subject_threshold: {threshold} outside [0, 1]"
             )
+        fold_raw = raw.get("stale_fold_min_ratio", 0.75)
+        fold_ratio = float(fold_raw)  # a non-numeric registry value fails fast
+        if not 0.0 <= fold_ratio <= 1.0:
+            raise ValueError(f"programme_mapping.stale_fold_min_ratio: {fold_ratio} outside [0, 1]")
         return cls(
             name_predicates=_tuple(raw.get("name_predicates")),
             duration_month_predicates=_tuple(raw.get("duration_month_predicates")),
@@ -382,6 +396,7 @@ class ProgrammeMapping:
             aliases=aliases,
             synonym_groups=tuple(synonym_groups),
             similar_name_subject_threshold=threshold,
+            stale_fold_min_ratio=fold_ratio,
         )
 
     @classmethod

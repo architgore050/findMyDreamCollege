@@ -1454,6 +1454,14 @@ sources:
         # Medical Biochemistry 1/4 = 0.25). Pairs below the floor are distinct
         # programmes: no duplicate flag, one distinct-audit entry.
         similar_name_subject_threshold: 0.5
+        # SequenceMatcher ratio floor for folding a stale stored row into its
+        # most similar current row. Measured pairs (materialise.py): genuine
+        # stale folds >= 0.824 ("3 b sc mlt" -> "bsc mlt", "bsc mlt" ->
+        # "bsc mls" 0.857); the observed wrong folds <= 0.727 (PGD Analytical
+        # Chemistry -> PGD Geriatric Medicine long forms; B.Sc. Fabric &
+        # Apparel -> MSc Food Safety 0.4-0.51). 0.75 sits in the measured
+        # gap; below it the stale row is parked, never folded.
+        stale_fold_min_ratio: 0.75
     notes: Placement PDFs usually live in NAAC SSR/AQAR/NIRF DCS annexures. Self-reported, promotional; treat as low trust.
 
 # Confirmed impersonators (spec §4.2.2). A trust registered under the Indian

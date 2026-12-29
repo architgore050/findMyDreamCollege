@@ -529,6 +529,7 @@ def test_committed_registry_mapping_has_the_postgraduate_rule() -> None:
     assert committed.synonym_group("bsc mlt") == committed.synonym_group("bsc mls")
     assert committed.synonym_group("dmlt") is None
     assert committed.similar_name_subject_threshold == mapping().similar_name_subject_threshold
+    assert committed.stale_fold_min_ratio == mapping().stale_fold_min_ratio == 0.75
 
 
 def test_unknown_credential_is_flagged_not_defaulted_to_degree() -> None:

@@ -1208,6 +1208,7 @@ def test_0010_scope_columns_and_decision_store(pg_database) -> None:
     assert repo.scope_decision_get("key-" + suffix).decided_by == "human"
     counts = repo.scope_counts()
     assert counts["in_scope"] >= 0 and "out_of_scope" in counts
+    assert counts["scope_review_queue"] == counts["review_queue"]
 
 
 def test_scope_decision_attempts_and_manual_across_versions(pg_database) -> None:

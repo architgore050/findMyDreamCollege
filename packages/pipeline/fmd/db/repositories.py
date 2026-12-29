@@ -5064,7 +5064,12 @@ class ProgrammesRepo:
                 FROM programmes
                 """
             ).fetchone()
-        return {key: int(value or 0) for key, value in dict(row).items()}
+        counts = {key: int(value or 0) for key, value in dict(row).items()}
+        # Alias (decision-count): every consumer reads the same queue depth
+        # under the scope-prefixed name too; ``review_queue`` stays for
+        # existing readers.
+        counts["scope_review_queue"] = counts["review_queue"]
+        return counts
 
     def merge_into(self, source_id: int, target_id: int) -> dict[str, int]:
         """Fold duplicate ``source`` row into ``target`` and delete it.

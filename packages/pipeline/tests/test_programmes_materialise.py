@@ -13,6 +13,7 @@ from pathlib import Path
 
 from fmd.db.repositories import ProgrammeCreate, ProgrammeRecord
 from fmd.ingest.materialise import (
+    STALE_BELOW_FOLD_THRESHOLD,
     STALE_NO_CURRENT_ENTRY,
     STALE_PROGRAMME_MERGED,
     materialise_programmes,
@@ -247,6 +248,11 @@ def test_force_rewrites_unchanged_rows() -> None:
     )
     assert forced.unchanged == 0
     assert forced.written == 1 and forced.updated == 1
+    # Counters count the forced rewrite as an update; the entry keeps its
+    # unchanged action + forced flag (the CLI labels that combination
+    # [updated], never [unchanged][forced]).
+    assert forced.entries[0].forced is True
+    assert forced.entries[0].action == "unchanged"
     assert repo.upsert_calls == 2
     assert len(repo.rows) == 1
 
@@ -594,6 +600,68 @@ def test_orphan_parking_is_planned_only_in_a_dry_run() -> None:
     stored = repo.get_by_key(2, "bsc mlt")
     assert stored is not None and stored.needs_review is False
     assert repo.scope_updates == []
+
+
+def test_below_fold_threshold_stale_row_is_parked_never_folded() -> None:
+    """B.Sc. Fabric & Apparel (stale) must not fold into an unrelated current
+    row: ratio below the 0.75 floor parks it with the stale reason."""
+    repo = _programmes([claim(1, 1, "seats.programme_name", "B.Sc. MLT")])
+    stale, _created = repo.upsert(
+        ProgrammeCreate(
+            institution_id=1,
+            name="B.Sc. Fabric & Apparel",
+            credential_level="degree",
+            normalised_name="b sc fabric apparel",
+            in_scope=True,
+            needs_review=False,
+            review_reasons=[],
+        )
+    )
+
+    result = materialise_programmes(repo, _entities(), ProgrammeMapping.from_params(None))
+
+    assert result.merged == 0
+    assert result.parked == 1
+    stored = repo.get_by_key(1, "b sc fabric apparel")
+    assert stored is not None and stored.id == stale.id  # kept, never folded
+    assert stored.needs_review is True
+    assert STALE_BELOW_FOLD_THRESHOLD in stored.review_reasons
+    audit = next(entry for entry in result.reconciliations if entry["programme_id"] == stale.id)
+    assert audit["reason"] == STALE_BELOW_FOLD_THRESHOLD
+    assert audit["fold_ratio"] < 0.75
+    assert audit["fold_threshold"] == 0.75
+    assert audit["candidate_merged_into_normalised_name"] == "bsc mlt"
+
+    second = materialise_programmes(repo, _entities(), ProgrammeMapping.from_params(None))
+    assert second.parked == 0
+    assert second.merged == 0
+
+
+def test_genuine_bsc_mlt_to_bsc_mls_stale_fold_still_folds() -> None:
+    """Ratio 0.857 ("bsc mlt" -> "bsc mls") clears the 0.75 floor."""
+    repo = _programmes(
+        [claim(1, 1, "seats.programme_name", "Bachelor of Medical Laboratory Sciences")]
+    )
+    stale, _created = repo.upsert(
+        ProgrammeCreate(
+            institution_id=1,
+            name="B.Sc. MLT",
+            credential_level="degree",
+            normalised_name="bsc mlt",
+            needs_review=True,
+            review_reasons=["possible_duplicate_programme_name"],
+        )
+    )
+
+    result = materialise_programmes(repo, _entities(), ProgrammeMapping.from_params(None))
+
+    assert result.merged == 1
+    assert result.parked == 0
+    assert repo.get_by_key(1, "bsc mls") is not None
+    assert repo.get_by_key(1, "bsc mlt") is None
+    audit = result.reconciliations[0]
+    assert audit["programme_id"] == stale.id
+    assert audit["fold_ratio"] >= 0.75
 
 
 def test_stale_row_field_sources_survive_on_the_survivor() -> None:

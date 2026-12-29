@@ -2996,6 +2996,17 @@ def _programme_server_phase(registry: Any, router: Any | None) -> Any | None:
     return _local_serve_phase(registry, purpose, stage="programmes")
 
 
+def _programme_entry_label(entry: Any) -> str:
+    """Stdout label for one materialise entry: ``[create]/[update]/[unchanged]``.
+
+    A forced rewrite is an update (it was written and counted as one), so it
+    is labelled ``[updated]`` — never ``[unchanged][forced]``. The counters
+    are unchanged by this labelling.
+    """
+    action = "updated" if getattr(entry, "forced", False) else str(entry.action)
+    return f"[{action}]"
+
+
 def _scope_tally(drafts: Any) -> dict[str, int]:
     """Dry-run scope counts: what the rules could decide and what waits.
 
@@ -3088,6 +3099,7 @@ def _cmd_programmes_materialise(args: argparse.Namespace) -> int:
     summary.bump("rejected", len(result.rejected))
     summary.bump("merged", result.merged)
     summary.bump("retired", result.retired)
+    summary.bump("parked", result.parked)
     summary.bump("programmes_without_seats", result.programmes_without_seats)
     summary.bump("seats_gapfill_queued", result.seats_gapfill_queued)
     summary.bump("seats_gapfill_skipped", result.seats_gapfill_skipped)
@@ -3158,11 +3170,12 @@ def _cmd_programmes_materialise(args: argparse.Namespace) -> int:
         f"classifier={'off' if skip_classifier else 'on'}"
     )
     for reconciliation in result.reconciliations:
-        marker = (
-            "programme retired"
-            if reconciliation.get("reason") == DOCUMENT_TITLE_REFUSED
-            else "programme merged"
-        )
+        if reconciliation.get("reason") == DOCUMENT_TITLE_REFUSED:
+            marker = "programme retired"
+        elif "park" in reconciliation:
+            marker = "programme parked"
+        else:
+            marker = "programme merged"
         print(f"  [{marker}] " + json.dumps(reconciliation, default=str))
     skip_detail = " ".join(f"{reason}={count}" for reason, count in exam_skips.items())
     print(
@@ -3200,7 +3213,7 @@ def _cmd_programmes_materialise(args: argparse.Namespace) -> int:
     for entry in result.entries:
         name = institution_names.get(entry.institution_id, f"#{entry.institution_id}")
         prefix = "[dry-run] " if args.dry_run else ""
-        marker = f"{prefix}[{entry.action}]"
+        marker = f"{prefix}{_programme_entry_label(entry)}"
         changed = ""
         if entry.changed_fields:
             parts = []
@@ -3210,13 +3223,9 @@ def _cmd_programmes_materialise(args: argparse.Namespace) -> int:
                     f"{change.new_claim_id or '—'})"
                 )
             changed = " changed: " + ", ".join(parts)
-        forced = " [forced]" if entry.forced else ""
         seats = f" seats={entry.seats}" if entry.seats is not None else " seats=NULL"
         review = " review:" + ",".join(entry.review_reasons) if entry.review_reasons else ""
-        print(
-            f"  {marker} {name} ({entry.institution_id}) {entry.name!r}{seats}"
-            f"{changed}{forced}{review}"
-        )
+        print(f"  {marker} {name} ({entry.institution_id}) {entry.name!r}{seats}{changed}{review}")
     for refusal in result.aggregates_refused:
         print(
             f"  [refused] seats.total claim {refusal.claim_id} value={refusal.value} "

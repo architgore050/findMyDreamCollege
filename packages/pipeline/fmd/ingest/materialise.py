@@ -109,6 +109,13 @@ STALE_PROGRAMME_MERGED = "stale_programme_name_merged"
 #: other review row. A second pass finds it already parked and does nothing.
 STALE_NO_CURRENT_ENTRY = "stale_no_current_entry"
 
+#: Reason recorded (and added to ``review_reasons``) when the most similar
+#: current row for a stale stored row scores below the registry fold-ratio
+#: floor (``stale_fold_min_ratio``): the likely survivor is not similar
+#: enough to fold into, so the row is parked exactly like a no-target orphan
+#: — ``needs_review`` + this reason, never folded, never deleted.
+STALE_BELOW_FOLD_THRESHOLD = "stale_below_fold_threshold"
+
 
 @dataclass(frozen=True)
 class FieldChange:
@@ -797,6 +804,7 @@ def materialise_programmes(
         lookup_available=lookup_available,
         dry_run=dry_run,
         skip_ids=folded_ids | title_ids,
+        mapping=mapping,
     )
 
     programmes_without_seats = sum(1 for entry in entries if entry.seats is None)
@@ -1000,13 +1008,22 @@ def _canonical_entry(stale_name: str, entries: Sequence[ProgrammePlanEntry]) -> 
     ``field_sources`` overlap is not (entity-level claims are shared by every
     programme of one institution). Deterministic: highest ratio, then key.
     """
-    return min(
+    entry, _ratio = _canonical_entry_with_ratio(stale_name, entries)
+    return entry
+
+
+def _canonical_entry_with_ratio(
+    stale_name: str, entries: Sequence[ProgrammePlanEntry]
+) -> tuple[ProgrammePlanEntry, float]:
+    """The most similar current row and its SequenceMatcher ratio."""
+    entry = min(
         entries,
-        key=lambda entry: (
-            -SequenceMatcher(None, stale_name, entry.normalised_name).ratio(),
-            entry.normalised_name,
+        key=lambda item: (
+            -SequenceMatcher(None, stale_name, item.normalised_name).ratio(),
+            item.normalised_name,
         ),
     )
+    return entry, SequenceMatcher(None, stale_name, entry.normalised_name).ratio()
 
 
 def _park_stale_row(
@@ -1068,6 +1085,7 @@ def _reconcile_stale_rows(
     lookup_available: bool,
     dry_run: bool,
     skip_ids: set[int] | None = None,
+    mapping: ProgrammeMapping | None = None,
 ) -> tuple[int, list[dict[str, Any]], int]:
     """Fold stored rows the plan no longer produces into their current row.
 
@@ -1089,9 +1107,20 @@ def _reconcile_stale_rows(
     from scoring by the review flag — and a second pass parks nothing more.
     Repos without ``list_all`` fall back to the plan's institutions (the
     legacy fake shape); the real repo enumerates every stored row.
+
+    A fold is only made when the most similar current row clears the
+    registry ratio floor (``stale_fold_min_ratio``, 0.75 — genuine stale
+    folds score >= 0.824, the observed wrong folds <= 0.727). Below the
+    floor the stale row is parked with ``stale_below_fold_threshold``,
+    exactly like a no-target orphan, never folded into an unrelated row.
     """
     if not lookup_available:
         return 0, [], 0
+    fold_floor = (
+        float(mapping.stale_fold_min_ratio)
+        if mapping is not None
+        else ProgrammeMapping.from_params(None).stale_fold_min_ratio
+    )
     lister = getattr(programmes, "list_for_institution", None)
     list_all = getattr(programmes, "list_all", None)
     if not callable(lister) and not callable(list_all):
@@ -1134,7 +1163,30 @@ def _reconcile_stale_rows(
                 parked += count
                 audit.append(entry)
                 continue
-            survivor = _canonical_entry(stale_name, peers)
+            survivor, fold_ratio = _canonical_entry_with_ratio(stale_name, peers)
+            if fold_ratio < fold_floor:
+                existing_reasons = [
+                    str(item) for item in (getattr(row, "review_reasons", None) or [])
+                ]
+                if STALE_BELOW_FOLD_THRESHOLD in existing_reasons and getattr(
+                    row, "needs_review", False
+                ):
+                    continue
+                count, park_entry = _park_stale_row(
+                    programmes,
+                    row,
+                    STALE_BELOW_FOLD_THRESHOLD,
+                    dry_run=dry_run,
+                    extra={
+                        "fold_ratio": round(fold_ratio, 4),
+                        "fold_threshold": fold_floor,
+                        "candidate_merged_into": survivor.name,
+                        "candidate_merged_into_normalised_name": survivor.normalised_name,
+                    },
+                )
+                parked += count
+                audit.append(park_entry)
+                continue
             target_id = record_ids.get((institution_id, survivor.normalised_name))
             entry = {
                 "institution_id": institution_id,
@@ -1145,6 +1197,8 @@ def _reconcile_stale_rows(
                 "merged_into_id": target_id,
                 "merged_into": survivor.name,
                 "merged_into_normalised_name": survivor.normalised_name,
+                "fold_ratio": round(fold_ratio, 4),
+                "fold_threshold": fold_floor,
             }
             if dry_run:
                 entry["merge"] = "planned"
@@ -1321,6 +1375,7 @@ __all__ = [
     "ProgrammePlanEntry",
     "SEATS_GAP_FIELD",
     "SEATS_GAP_PREDICATE",
+    "STALE_BELOW_FOLD_THRESHOLD",
     "STALE_NO_CURRENT_ENTRY",
     "STALE_PROGRAMME_MERGED",
     "component_index",

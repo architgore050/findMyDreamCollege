@@ -534,3 +534,16 @@ def test_dry_run_succeeds_with_an_unreachable_model_url(seeded, capsys, monkeypa
     out = capsys.readouterr().out
     assert "dry-run scope: would_admit=" in out
     assert "would_reject=" in out and "would_defer=" in out and "would_classify=" in out
+
+
+def test_forced_rewrite_is_labelled_updated_not_unchanged_forced() -> None:
+    """Stdout label pinned: forced entries print [updated]; counters unchanged."""
+    from types import SimpleNamespace
+
+    from fmd.cli import _programme_entry_label
+
+    assert _programme_entry_label(SimpleNamespace(action="unchanged", forced=True)) == "[updated]"
+    unchanged = SimpleNamespace(action="unchanged", forced=False)
+    assert _programme_entry_label(unchanged) == "[unchanged]"
+    assert _programme_entry_label(SimpleNamespace(action="create", forced=False)) == "[create]"
+    assert _programme_entry_label(SimpleNamespace(action="update", forced=False)) == "[update]"
