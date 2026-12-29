@@ -4,16 +4,25 @@ Claims are grouped by ``extraction_id`` so the verifier can reuse the source
 text of the page they came from. Ordering is deterministic (extraction id, then
 claim id); a run that hits its budget cap leaves the remainder ``unverified`` and
 ``budget_exhausted`` is surfaced in the run summary instead of being hidden.
+
+Verify-phase2 Fix 4: every decision is stamped with its extraction /
+snapshot linkage (so per-document quality stats group verify work by
+document), a progress line is emitted every ``progress_every_claims``
+decided claims (log line + parseable JSON counts line for the pipeline
+progress accumulator), and ``record_summary`` reports EVERY decision as a
+QS-shaped outcome — not only rejections.
 """
 
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
+from dataclasses import replace
 from typing import Any
 
 from fmd.llm.serving import ServerPhase
-from fmd.verify.types import VerificationRun
+from fmd.verify.types import VerificationDecision, VerificationRun
 from fmd.verify.verifier import Verifier
 
 logger = logging.getLogger(__name__)
@@ -26,12 +35,17 @@ def verify_pending(
     verifier: Verifier,
     limit: int = 500,
     server_phase: ServerPhase | None = None,
+    progress_every: int | None = None,
 ) -> VerificationRun:
     """Drain the unverified claims, owning the local text model when needed.
 
     ``server_phase`` is the text-model server window for a local provider: it
     is entered only when there is at least one pending claim (an empty queue
     never loads a model) and stopped on every exit path.
+
+    ``progress_every`` overrides the policy cadence (claims between interim
+    progress lines; ``0`` disables). Default: the verify policy's
+    ``progress_every_claims`` (50 when unconfigured).
     """
     combined = VerificationRun()
     # Re-verification sweep (verify-phase1 Fix 5): when configured, stale
@@ -55,24 +69,73 @@ def verify_pending(
     for claim in pending:
         grouped.setdefault(int(claim.extraction_id), []).append(claim)
 
+    if progress_every is None:
+        progress_every = int(
+            getattr(getattr(verifier, "policy", None), "progress_every_claims", 50) or 0
+        )
+    progress_counts = {"considered": 0, "verified": 0, "verification_rejected": 0, "unverified": 0}
+    progress_reported_at = 0
+
+    def _report_progress(decisions: list[VerificationDecision]) -> None:
+        nonlocal progress_reported_at
+        for decision in decisions:
+            progress_counts["considered"] += 1
+            if decision.status == "supported":
+                progress_counts["verified"] += 1
+            elif decision.status == "rejected":
+                progress_counts["verification_rejected"] += 1
+            else:
+                progress_counts["unverified"] += 1
+            if progress_every <= 0:
+                continue
+            if progress_counts["considered"] - progress_reported_at < progress_every:
+                continue
+            progress_reported_at = progress_counts["considered"]
+            logger.info(
+                "verify progress: considered=%s verified=%s verification_rejected=%s unverified=%s",
+                progress_counts["considered"],
+                progress_counts["verified"],
+                progress_counts["verification_rejected"],
+                progress_counts["unverified"],
+            )
+            # The pipeline progress accumulator reads cumulative JSON counts
+            # lines off the stage child's stdout, so a long verify stage shows
+            # real claim-count progress in the run events, not just resource
+            # samples. The final summary line remains authoritative.
+            print(json.dumps({"counts": dict(progress_counts)}, sort_keys=True), flush=True)
+
     phase = server_phase() if pending and server_phase is not None else contextlib.nullcontext()
     with phase:
         for position, extraction_id in enumerate(sorted(grouped)):
             group = sorted(grouped[extraction_id], key=lambda claim: int(claim.id))
             extraction = extractions.get(extraction_id)
             if extraction is None:
-                for claim in group:
-                    combined.decisions.append(
-                        _unverified(claim, "missing_extraction_text", verifier)
-                    )
+                missing = [
+                    _unverified(claim, "missing_extraction_text", verifier, extraction_id)
+                    for claim in group
+                ]
+                combined.decisions.extend(missing)
+                _report_progress(missing)
                 continue
             run = verifier.verify_claims(group, text=extraction.text)
-            combined.decisions.extend(run.decisions)
+            snapshot_id = _int_or_none(getattr(extraction, "snapshot_id", None))
+            document_id = _int_or_none(getattr(extraction, "document_id", None))
+            stamped = [
+                replace(
+                    decision,
+                    extraction_id=int(extraction_id),
+                    snapshot_id=snapshot_id,
+                    document_id=document_id,
+                )
+                for decision in run.decisions
+            ]
+            combined.decisions.extend(stamped)
             combined.calls += run.calls
             combined.repairs += run.repairs
             combined.estimated_cost_usd += run.estimated_cost_usd
             combined.budget_exhausted = combined.budget_exhausted or run.budget_exhausted
             combined.error = combined.error or run.error
+            _report_progress(stamped)
             if run.budget_exhausted:
                 # The cap is per run: stop before reading more pages and say so
                 # for every claim that was never looked at.
@@ -81,12 +144,16 @@ def verify_pending(
                     for later in sorted(grouped)[position + 1 :]
                     for claim in sorted(grouped[later], key=lambda item: int(item.id))
                 ]
-                for claim in remaining:
-                    combined.decisions.append(_unverified(claim, "budget_exhausted", verifier))
+                untouched = [
+                    _unverified(claim, "budget_exhausted", verifier, int(claim.extraction_id))
+                    for claim in remaining
+                ]
+                combined.decisions.extend(untouched)
+                _report_progress(untouched)
                 logger.warning(
                     "verifier budget exhausted after %s claims; %s claims stay unverified",
-                    len(combined.decisions) - len(remaining),
-                    len(remaining),
+                    len(combined.decisions) - len(untouched),
+                    len(untouched),
                 )
                 break
 
@@ -94,7 +161,17 @@ def verify_pending(
 
 
 def record_summary(summary: Any, run: VerificationRun) -> None:
-    """Attach verified/unverified counts to a :class:`RunSummary`."""
+    """Attach verified/unverified counts to a :class:`RunSummary`.
+
+    Every decision becomes a QS-shaped outcome (verify-phase2 Fix 4):
+    ``claims=1`` plus its ``verified`` / ``unverified`` /
+    ``verification_rejected`` increment and its extraction/snapshot
+    linkage, so the logs manager can group verify-only work per document
+    and compute ``verified_rate`` from the summary counts the run already
+    reports. (Previously only rejections were appended — without linkage
+    — so a verify-only run read claims=0, one null-id phantom document
+    per rejection, and verified_rate=null despite verified claims.)
+    """
     counts = run.counts()
     summary.bump("considered", counts["attempted"])
     summary.bump("verified", counts["supported"])
@@ -111,13 +188,22 @@ def record_summary(summary: Any, run: VerificationRun) -> None:
         "swept": counts.get("swept", 0),
     }
     for decision in run.decisions:
-        if decision.status == "rejected":
-            summary.outcomes.append(decision.as_dict())
+        outcome = decision.as_dict()
+        outcome.update(
+            {
+                "outcome": decision.status,
+                "claims": 1,
+                "verified": 1 if decision.status == "supported" else 0,
+                "unverified": 1 if decision.status == "unverified" else 0,
+                "verification_rejected": 1 if decision.status == "rejected" else 0,
+            }
+        )
+        summary.outcomes.append(outcome)
 
 
-def _unverified(claim: Any, reason: str, verifier: Verifier) -> Any:
-    from fmd.verify.types import VerificationDecision
-
+def _unverified(
+    claim: Any, reason: str, verifier: Verifier, extraction_id: int | None = None
+) -> VerificationDecision:
     return VerificationDecision(
         key=f"claim-{claim.id}",
         claim_id=int(claim.id),
@@ -126,7 +212,23 @@ def _unverified(claim: Any, reason: str, verifier: Verifier) -> Any:
         prompt_version=verifier.prompt.ref,
         verified_by=verifier.model,
         policy_version=getattr(getattr(verifier, "policy", None), "policy_version", "") or "",
+        extraction_id=(
+            int(extraction_id)
+            if extraction_id is not None
+            else _int_or_none(getattr(claim, "extraction_id", None))
+        ),
+        snapshot_id=_int_or_none(getattr(claim, "snapshot_id", None)),
+        document_id=_int_or_none(getattr(claim, "document_id", None)),
     )
+
+
+def _int_or_none(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 __all__ = ["record_summary", "verify_pending"]

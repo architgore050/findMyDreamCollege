@@ -27,6 +27,10 @@ DEFAULT_WINDOW_CHARS = 1200
 DEFAULT_BUNDLE_FIELDS = 8
 DEFAULT_MAX_CLAIMS = 10_000
 DEFAULT_REPAIR_ATTEMPTS = 1
+#: Interim progress cadence (verify-phase2 Fix 4): a verify-progress line
+#: (log + parseable JSON counts) every this many decided claims, so a
+#: multi-minute drain is never silent. ``0`` disables interim lines.
+DEFAULT_PROGRESS_EVERY_CLAIMS = 50
 #: First versioned verify policy; an older config without the key ran exactly
 #: this policy (its knobs' defaults above), so it stamps ``v1`` honestly.
 DEFAULT_POLICY_VERSION = "v1"
@@ -54,6 +58,10 @@ class VerifyPolicy:
     #: wrong_field verdict. ``0`` disables repair (the claim is rejected on
     #: the first verdict); the verifier loop never exceeds this bound.
     repair_attempts_per_claim: int = DEFAULT_REPAIR_ATTEMPTS
+    #: Interim progress cadence in decided claims (``0`` = off); see
+    #: ``DEFAULT_PROGRESS_EVERY_CLAIMS``. Loaded from
+    #: ``profiles.verify.progress_every_claims`` when configured.
+    progress_every_claims: int = DEFAULT_PROGRESS_EVERY_CLAIMS
     #: Re-verification sweep threshold (``profiles.verify``
     #: ``sweep_before_policy_version``; ``None`` = off, the default). When
     #: set, the standalone runner first resets live claims stamped with an
@@ -68,6 +76,8 @@ class VerifyPolicy:
             raise ValueError("verify policy_version must be non-empty")
         if self.repair_attempts_per_claim < 0:
             raise ValueError("repair_attempts_per_claim must be >= 0")
+        if self.progress_every_claims < 0:
+            raise ValueError("progress_every_claims must be >= 0")
         if self.sweep_before_policy_version is not None and (
             policy_version_number(self.sweep_before_policy_version) is None
         ):
@@ -88,6 +98,7 @@ class VerifyPolicy:
         # ``0`` is a meaningful repair bound (no repairs), so it must not fall
         # through the ``or DEFAULT`` pattern the other knobs use.
         repair_attempts = data.get("repair_attempts_per_claim")
+        progress_every = data.get("progress_every_claims")
         sweep_before = data.get("sweep_before_policy_version")
         return cls(
             sweep_before_policy_version=(
@@ -109,6 +120,11 @@ class VerifyPolicy:
             policy_version=str(data.get("policy_version") or DEFAULT_POLICY_VERSION),
             repair_attempts_per_claim=(
                 DEFAULT_REPAIR_ATTEMPTS if repair_attempts is None else int(repair_attempts)
+            ),
+            progress_every_claims=(
+                DEFAULT_PROGRESS_EVERY_CLAIMS
+                if progress_every is None
+                else max(0, int(progress_every))
             ),
         )
 

@@ -3894,8 +3894,23 @@ class ClaimsRepo:
 
         Raises ``ValueError`` for a missing claim so a verifier cannot believe it
         recorded a judgement that was never stored.
+
+        Audit-trail preservation (verify-phase2 Fix 4): the prior notes'
+        sweep fields (``swept_from_*`` prior-verdict snapshot keys and
+        ``swept_at``) are MERGED into the new notes when the new verdict
+        does not itself carry them — a re-verdict must never destroy the
+        sweep record that explains why the claim was re-judged.
         """
+        notes = dict(verification.notes or {})
         with self.db.connection() as conn:
+            prior = conn.execute(
+                "SELECT verification_notes FROM claims WHERE id = %s", (claim_id,)
+            ).fetchone()
+            prior_notes = prior["verification_notes"] if prior is not None else None
+            if isinstance(prior_notes, dict):
+                for key, value in prior_notes.items():
+                    if str(key).startswith("swept_") and key not in notes:
+                        notes[key] = value
             row = conn.execute(
                 """
                 UPDATE claims SET
@@ -3910,7 +3925,7 @@ class ClaimsRepo:
                     verification.status,
                     verification.verified_by,
                     verification.verified_at,
-                    _json(verification.notes),
+                    _json(notes),
                     claim_id,
                 ),
             ).fetchone()
@@ -4014,7 +4029,14 @@ class ClaimsRepo:
                         || jsonb_build_object(
                             'swept_from_policy_version',
                             COALESCE(verification_notes->>'policy_version', 'unstamped'),
-                            'swept_from_status', verification_status)
+                            'swept_from_status', verification_status,
+                            'swept_from_verdict', verification_notes->>'verdict',
+                            'swept_from_reason', verification_notes->>'reason',
+                            'swept_from_prompt_version',
+                            verification_notes->>'prompt_version',
+                            'swept_at',
+                            to_char(now() AT TIME ZONE 'utc',
+                                    'YYYY-MM-DD"T"HH24:MI:SS"Z"'))
                 WHERE superseded_by IS NULL
                   AND retired_at IS NULL
                   AND verification_status <> 'unverified'

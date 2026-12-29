@@ -1049,36 +1049,53 @@ class Verifier:
         for decision in run.decisions:
             if decision.claim_id is None:
                 continue
+            # Audit-trail preservation (verify-phase2 Fix 4): a re-verdict
+            # must MERGE the prior notes' sweep fields forward — the sweep
+            # stamped ``swept_from_*``/``swept_at`` on the claim, and a
+            # wholesale overwrite destroyed all 829 of them. The repository
+            # merges again on write; this covers writers that do not.
+            notes: dict[str, Any] = {
+                "verdict": decision.verdict,
+                "reason": decision.reason,
+                # The deciding judgement's stated why, beside the
+                # coded reason — never the code alone.
+                "rationale": decision.rationale,
+                "repair_attempted": decision.repair_attempted,
+                "corrected_quote": decision.corrected_quote,
+                "derived_from": decision.derived_from,
+                "belongs_to": decision.belongs_to,
+                # The full validated overlap group, never a bare
+                # belongs_to_overlap with a null target.
+                "belongs_to_group": list(decision.belongs_to_group),
+                "money_evidence": decision.money_evidence,
+                "prompt_version": decision.prompt_version,
+                "policy_version": decision.policy_version or self.policy.policy_version,
+                "expected_type": decision.expected_type,
+                "row_context": decision.row_context,
+                "policy": {
+                    "window_chars": self.policy.window_chars,
+                    "bundle_fields_per_call": self.policy.bundle_fields,
+                    "repair_attempts_per_claim": self.policy.repair_attempts_per_claim,
+                },
+            }
+            getter = getattr(self.claims, "get", None)
+            if callable(getter):
+                try:
+                    prior = getter(decision.claim_id)
+                except Exception:  # a prior-notes read must never mask the verdict write
+                    prior = None
+                prior_notes = getattr(prior, "verification_notes", None)
+                if isinstance(prior_notes, dict):
+                    for key, value in prior_notes.items():
+                        if str(key).startswith("swept_") and key not in notes:
+                            notes[key] = value
             writer(
                 decision.claim_id,
                 ClaimVerification(
                     status=decision.status,
                     verified_by=decision.verified_by,
                     verified_at=now,
-                    notes={
-                        "verdict": decision.verdict,
-                        "reason": decision.reason,
-                        # The deciding judgement's stated why, beside the
-                        # coded reason — never the code alone.
-                        "rationale": decision.rationale,
-                        "repair_attempted": decision.repair_attempted,
-                        "corrected_quote": decision.corrected_quote,
-                        "derived_from": decision.derived_from,
-                        "belongs_to": decision.belongs_to,
-                        # The full validated overlap group, never a bare
-                        # belongs_to_overlap with a null target.
-                        "belongs_to_group": list(decision.belongs_to_group),
-                        "money_evidence": decision.money_evidence,
-                        "prompt_version": decision.prompt_version,
-                        "policy_version": decision.policy_version or self.policy.policy_version,
-                        "expected_type": decision.expected_type,
-                        "row_context": decision.row_context,
-                        "policy": {
-                            "window_chars": self.policy.window_chars,
-                            "bundle_fields_per_call": self.policy.bundle_fields,
-                            "repair_attempts_per_claim": self.policy.repair_attempts_per_claim,
-                        },
-                    },
+                    notes=notes,
                 ),
             )
 

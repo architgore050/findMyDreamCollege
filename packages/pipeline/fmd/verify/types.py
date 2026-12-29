@@ -200,6 +200,14 @@ class VerificationDecision:
     #: period source/token/span): carried onto the verification notes so
     #: the verdict is reconstructable without reopening the claim.
     money_evidence: dict[str, Any] | None = None
+    #: Provenance linkage stamped by the pending-claim runner
+    #: (verify-phase2 Fix 4): which extraction/snapshot/document the claim
+    #: came from, so a verify-only run's per-document quality stats group
+    #: by document instead of emitting one null-id record per rejected
+    #: claim. ``None`` on decisions minted outside the runner.
+    extraction_id: int | None = None
+    snapshot_id: int | None = None
+    document_id: int | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -220,6 +228,9 @@ class VerificationDecision:
             "belongs_to": self.belongs_to,
             "belongs_to_group": list(self.belongs_to_group),
             "money_evidence": self.money_evidence,
+            "extraction_id": self.extraction_id,
+            "snapshot_id": self.snapshot_id,
+            "document_id": self.document_id,
         }
 
 

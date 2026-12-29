@@ -1408,10 +1408,15 @@ def _per_document_records(
     def record_for(outcome: dict[str, Any]) -> dict[str, Any]:
         snapshot_id = _int_or_none(outcome.get("snapshot_id"))
         document_id = _int_or_none(outcome.get("document_id"))
+        extraction_id = _int_or_none(outcome.get("extraction_id"))
         if snapshot_id is not None:
             key: Any = ("snapshot", snapshot_id)
         elif document_id is not None:
             key = ("document", document_id)
+        elif extraction_id is not None:
+            # Verify-phase2 Fix 4: group by extraction when the snapshot
+            # linkage is absent instead of one phantom record per outcome.
+            key = ("extraction", extraction_id)
         else:
             key = ("outcome", id(outcome))
         record = records.get(key)
@@ -1437,6 +1442,15 @@ def _per_document_records(
                 "unverified": None,
                 "verification_rejected": None,
                 "_rejected_total": None,
+                # Verify-stage accumulators (Fix 4): per-claim verify
+                # outcomes SUM into these; applied at finalise so an
+                # extract outcome's own claims/verified counters are
+                # never double-counted by the verify stage.
+                "_verify_claims": 0,
+                "_verify_verified": 0,
+                "_verify_unverified": 0,
+                "_verify_rejected": 0,
+                "_verify_seen": False,
             }
             records[key] = record
         if record["document_id"] is None and document_id is not None:
@@ -1445,12 +1459,49 @@ def _per_document_records(
             record["snapshot_id"] = snapshot_id
         return record
 
+    # Verify outcomes carrying no document linkage at all (legacy
+    # summaries: rejected decisions only, no ids) must not mint one
+    # phantom document per claim (verify-phase2 Fix 4: 196 null-id
+    # duplicates for one verify-only run). They are collected here and
+    # folded into ONE aggregate record from the verify summary counts
+    # after the loop, so claims/documents/verified_rate stay computable.
+    idless_verify_outcomes: list[dict[str, Any]] = []
+
     for stage_name in ("acquire", "extract", "extract_batched", "verify"):
         summary = summaries.get(stage_name) or {}
         for outcome in summary.get("outcomes") or []:
             if not isinstance(outcome, dict):
                 continue
+            if stage_name == "verify" and all(
+                _int_or_none(outcome.get(field)) is None
+                for field in ("snapshot_id", "document_id", "extraction_id")
+            ):
+                idless_verify_outcomes.append(outcome)
+                continue
             record = record_for(outcome)
+            if stage_name == "verify":
+                # Per-claim verify outcome: SUM its increments into the
+                # document accumulators (applied at finalise); never let
+                # it overwrite the extract stage's own claims counters.
+                status = str(outcome.get("status") or outcome.get("outcome") or "")
+                if status:
+                    record["outcomes"].append(status)
+                verified_inc = _int_or_none(outcome.get("verified"))
+                if verified_inc is None:
+                    verified_inc = 1 if status == "supported" else 0
+                unverified_inc = _int_or_none(outcome.get("unverified"))
+                if unverified_inc is None:
+                    unverified_inc = 1 if status == "unverified" else 0
+                rejected_inc = _int_or_none(outcome.get("verification_rejected"))
+                if rejected_inc is None:
+                    rejected_inc = 1 if status == "rejected" else 0
+                claims_inc = _int_or_none(outcome.get("claims"))
+                record["_verify_claims"] += claims_inc if claims_inc is not None else 1
+                record["_verify_verified"] += verified_inc
+                record["_verify_unverified"] += unverified_inc
+                record["_verify_rejected"] += rejected_inc
+                record["_verify_seen"] = True
+                continue
             chunking = outcome.get("chunking")
             chunking = chunking if isinstance(chunking, dict) else {}
             acquire = outcome.get("acquire")
@@ -1515,6 +1566,65 @@ def _per_document_records(
             ):
                 record["failed_windows"] = len(chunking["failed_windows"])
 
+    # Aggregate fallback (Fix 4): a verify summary whose outcomes carry no
+    # document linkage (legacy summaries) still contributes its counts as
+    # ONE aggregate record, so claims and verified_rate are computable
+    # (227 verified of 829 considered = 227/829) instead of null.
+    verify_summary = summaries.get("verify") or {}
+    if verify_summary and not any(r.get("_verify_seen") for r in records.values()):
+        vcounts = verify_summary.get("counts") or {}
+        verified_total = _int_or_none(vcounts.get("verified"))
+        unverified_total = _int_or_none(vcounts.get("unverified"))
+        rejected_total = _int_or_none(vcounts.get("verification_rejected"))
+        attempted_total = _int_or_none(vcounts.get("considered"))
+        if attempted_total is None:
+            attempted_total = _int_or_none(vcounts.get("attempted"))
+        if verified_total is None or unverified_total is None or rejected_total is None:
+            derived = {"supported": 0, "rejected": 0, "unverified": 0}
+            for outcome in idless_verify_outcomes:
+                status = str(outcome.get("status") or outcome.get("outcome") or "")
+                if status in derived:
+                    derived[status] += 1
+            if verified_total is None:
+                verified_total = derived["supported"]
+            if unverified_total is None:
+                unverified_total = derived["unverified"]
+            if rejected_total is None:
+                rejected_total = derived["rejected"]
+            if attempted_total is None and (
+                derived["supported"] or derived["rejected"] or derived["unverified"]
+            ):
+                attempted_total = sum(derived.values())
+        if attempted_total:
+            aggregate = {
+                "document_id": None,
+                "snapshot_id": None,
+                "content_type": None,
+                "pages": None,
+                "input_chars": None,
+                "context_tokens": None,
+                "token_source": None,
+                "context_source": "verify_summary.counts",
+                "windows": None,
+                "outcomes": [],
+                "claims": None,
+                "unknown_count": None,
+                "rejected_claims_by_reason": {},
+                "abstain_flags_by_reason": {},
+                "t3_flags_by_reason": {},
+                "failed_windows": None,
+                "verified": None,
+                "unverified": None,
+                "verification_rejected": None,
+                "_rejected_total": None,
+                "_verify_claims": attempted_total,
+                "_verify_verified": verified_total or 0,
+                "_verify_unverified": unverified_total or 0,
+                "_verify_rejected": rejected_total or 0,
+                "_verify_seen": True,
+            }
+            records[("verify-aggregate", 0)] = aggregate
+
     documents: list[dict[str, Any]] = []
     for record in records.values():
         context, context_reason = _context_for(
@@ -1551,6 +1661,25 @@ def _per_document_records(
             record["context_source"] = f"unavailable:{context_reason}"
         if record["windows"] is None and "extracted" in record["outcomes"]:
             record["windows"] = 1
+
+        # Verify accumulators (Fix 4): the verify stage's per-claim sums
+        # become this document's verification counters; ``claims`` only
+        # falls back to the verify count when extraction recorded none
+        # (a verify-only run), never double-counting extracted claims.
+        if record.get("_verify_seen"):
+            record["verified"] = record["_verify_verified"]
+            record["unverified"] = record["_verify_unverified"]
+            record["verification_rejected"] = record["_verify_rejected"]
+            if record["claims"] is None:
+                record["claims"] = record["_verify_claims"]
+        for _verify_key in (
+            "_verify_claims",
+            "_verify_verified",
+            "_verify_unverified",
+            "_verify_rejected",
+            "_verify_seen",
+        ):
+            record.pop(_verify_key, None)
 
         rejected_by_reason = record["rejected_claims_by_reason"]
         rejected_total = sum(rejected_by_reason.values())
