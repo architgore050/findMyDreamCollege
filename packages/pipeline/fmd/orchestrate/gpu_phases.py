@@ -530,6 +530,14 @@ class PhaseWindow:
     #: how long the child owned the card.
     vram_at_child_start_gib: float | None = None
     child_seconds: float | None = None
+    #: Used VRAM (MiB) when the conversion child started, and the peak used
+    #: VRAM sampled while the child ran (enter/exit samples plus the
+    #: window-scoped sampler): the self-reported conversion peak a batched
+    #: stage carries into its summary instead of a stage-level guess.
+    vram_used_at_child_start_mib: float | None = None
+    vram_conversion_peak_mib: float | None = None
+    #: How many used-VRAM samples the peak rests on (0 = never measured).
+    vram_conversion_samples: int = 0
     #: Monotonic origin for :attr:`timeline`; never emitted.
     opened_at: float = field(default_factory=time.monotonic)
 
@@ -564,6 +572,13 @@ class PhaseWindow:
             "timeline": list(self.timeline),
             "vram_at_child_start_gib": _rounded(self.vram_at_child_start_gib),
             "child_seconds": None if self.child_seconds is None else round(self.child_seconds, 3),
+            "vram_used_at_child_start_mib": None
+            if self.vram_used_at_child_start_mib is None
+            else round(self.vram_used_at_child_start_mib, 3),
+            "vram_conversion_peak_mib": None
+            if self.vram_conversion_peak_mib is None
+            else round(self.vram_conversion_peak_mib, 3),
+            "vram_conversion_samples": self.vram_conversion_samples,
         }
 
 
@@ -662,6 +677,7 @@ class ResourcePhaseManager:
         gpu_processes_probe: Any | None = None,
         sleep_fn: Any | None = None,
         server_pid_probe: Any | None = None,
+        vram_sample_interval_s: float = 1.0,
     ) -> None:
         self.controller = resolve_controller(
             controller=controller, server_script=server_script, registry=registry
@@ -725,6 +741,12 @@ class ResourcePhaseManager:
         self._server_pid_probe = server_pid_probe or text_model_server_pid
         self._sleep = sleep_fn or time.sleep
         self.on_restarted = on_restarted
+        # Window-scoped conversion sampler cadence: one VRAM probe per
+        # second while a conversion child runs (child windows last minutes;
+        # the probe is one nvidia-smi query). Tests inject a tiny interval.
+        if float(vram_sample_interval_s) <= 0:
+            raise ValueError(f"vram_sample_interval_s must be > 0, got {vram_sample_interval_s!r}")
+        self.vram_sample_interval_s = float(vram_sample_interval_s)
 
     # ------------------------------------------------------------------ probes
     @staticmethod
@@ -944,6 +966,71 @@ class ResourcePhaseManager:
         free = memory.get("vram_free_mib")
         return float(free) / 1024.0 if free is not None else None
 
+    def _used_vram_mib(self) -> float | None:
+        """Used VRAM (MiB) via the injected probe; None when unprobeable."""
+        memory = self._gpu_memory_probe()
+        if not memory:
+            return None
+        used = memory.get("vram_used_mib")
+        if isinstance(used, bool) or not isinstance(used, (int, float)):
+            return None
+        return float(used)
+
+    @contextlib.contextmanager
+    def _conversion_vram_sampler(self, window: PhaseWindow) -> Iterator[None]:
+        """Sample used VRAM while a conversion child runs; record the peak.
+
+        Enter/exit samples bracket the child and a sampler thread reads
+        every ``vram_sample_interval_s`` in between, so a mid-window spike
+        is measured, not guessed from stage-level samples. The peak folds
+        into ``window.vram_conversion_peak_mib`` (max across children in
+        the window). Sampling is diagnostics: a probe failure is logged
+        and counted as no sample, never allowed to kill the child work.
+        """
+        state: dict[str, Any] = {"peak": None, "samples": 0, "error": None}
+        lock = threading.Lock()
+
+        def record() -> None:
+            try:
+                used = self._used_vram_mib()
+            except Exception as exc:  # noqa: BLE001 - diagnostics, not a decision
+                with lock:
+                    if state["error"] is None:
+                        state["error"] = f"{type(exc).__name__}: {exc}"
+                return
+            if used is None:
+                return
+            with lock:
+                state["samples"] += 1
+                if state["peak"] is None or used > state["peak"]:
+                    state["peak"] = used
+
+        record()  # enter sample
+        if state["peak"] is not None:
+            window.vram_used_at_child_start_mib = state["peak"]
+        stop = threading.Event()
+
+        def loop() -> None:
+            while not stop.wait(self.vram_sample_interval_s):
+                record()
+
+        thread = threading.Thread(target=loop, name="conversion-vram-sampler", daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            record()  # exit sample, before the thread is joined
+            thread.join(timeout=max(1.0, 2 * self.vram_sample_interval_s))
+            if state["error"] is not None:
+                LOGGER.warning("conversion VRAM sampling failed: %s", state["error"])
+            if state["peak"] is not None:
+                previous = window.vram_conversion_peak_mib
+                window.vram_conversion_peak_mib = (
+                    state["peak"] if previous is None else max(previous, state["peak"])
+                )
+            window.vram_conversion_samples += int(state["samples"])
+
     def _await_vram(self, required: float) -> tuple[float, float | None]:
         """Bounded wait until ``required`` GiB are free; returns (waited, free).
 
@@ -1154,10 +1241,24 @@ class ResourcePhaseManager:
         self._mark(window, "child_start", vram_free_gib=_rounded(free), context=context)
         started = time.perf_counter()
         try:
-            yield
+            # Window-scoped VRAM sampling: enter/exit samples plus periodic
+            # reads while the child runs, so the window self-reports its
+            # conversion peak instead of the stage sampler guessing later.
+            with self._conversion_vram_sampler(window):
+                yield
         finally:
             window.child_seconds = time.perf_counter() - started
-            self._mark(window, "child_end", child_seconds=round(window.child_seconds, 3))
+            self._mark(
+                window,
+                "child_end",
+                child_seconds=round(window.child_seconds, 3),
+                vram_conversion_peak_mib=(
+                    None
+                    if window.vram_conversion_peak_mib is None
+                    else round(window.vram_conversion_peak_mib, 3)
+                ),
+                vram_conversion_samples=window.vram_conversion_samples,
+            )
 
     @contextlib.contextmanager
     def serve_phase(self, *, stage: str = "gapfill") -> Iterator[PhaseWindow]:

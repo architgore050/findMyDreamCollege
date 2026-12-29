@@ -334,3 +334,123 @@ def test_store_run_stats_enriches_context_from_db(pg_database, tmp_path: Path) -
     assert row.stats["context_failures"]["documents"][0]["context_tokens"] == math.ceil(
         len(text) / 4
     )
+
+
+def test_store_run_stats_rejection_records_from_db_tuples_and_sha(
+    pg_database, tmp_path: Path
+) -> None:
+    """Fix 4: with a DB, QS rejection records come from the stored
+    structure_json tuples (window-true), and incident artifact_refs carry
+    the snapshot sha from the DB join — not no_snapshot_sha256."""
+    import json
+
+    from fmd.db.repositories import (
+        DocumentsRepo,
+        DocumentUpsert,
+        EntitiesRepo,
+        EntityCreate,
+        ExtractionCreate,
+        ExtractionsRepo,
+        SnapshotCreate,
+        SnapshotsRepo,
+    )
+
+    sha = "cd" * 32
+    entity = EntitiesRepo(pg_database).create(
+        EntityCreate(kind="institution", canonical_name="Rejection DB Institute", country="IN")
+    )
+    document = DocumentsRepo(pg_database).upsert(
+        DocumentUpsert(
+            url="https://college.ac.in/rejections.pdf",
+            domain="college.ac.in",
+            kind="report",
+            extraction_family="fee_structure",
+            entity_id=entity.id,
+            plan_state="linked",
+            role="evidence",
+        )
+    )
+    snapshot = SnapshotsRepo(pg_database).create(
+        SnapshotCreate(
+            document_id=document.id,
+            sha256=sha,
+            bytes_path=f"objects/cd/{sha}",
+            content_type="application/pdf",
+        )
+    )
+    tuples = [
+        {
+            "field": "tuition_amount",
+            "predicate": "fee.tuition",
+            "reason": "ambiguous_span",
+            "detail": "db w1",
+            "quote": "Tuition fee 8500",
+            "window": 1,
+            "guard": None,
+        },
+        {
+            "field": "tuition_amount",
+            "predicate": "fee.tuition",
+            "reason": "ambiguous_span",
+            "detail": "db w2",
+            "quote": "Tuition fee 9500",
+            "window": 2,
+            "guard": None,
+        },
+    ]
+    extraction = ExtractionsRepo(pg_database).create(
+        ExtractionCreate(
+            snapshot_id=snapshot.id,
+            tool="fmd.extract",
+            text="Tuition fee 8500\nTuition fee 9500\n",
+            structure={"rejections": tuples},
+        )
+    )
+
+    run_dir = tmp_path / "run"
+    (run_dir / "raw").mkdir(parents=True)
+    summary = {
+        "run_id": "rejection-db-run",
+        "stage": "extract_batched",
+        "started_at": "2026-12-09T00:00:00+00:00",
+        "finished_at": "2026-12-09T00:01:00+00:00",
+        "duration_ms": 60000,
+        "dry_run": False,
+        "ok": True,
+        "counts": {"extracted": 1, "rejected_claims": 2},
+        "failures": [],
+        "outcomes": [
+            {
+                "snapshot_id": snapshot.id,
+                "document_id": document.id,
+                "extraction_id": extraction.id,
+                "outcome": "extracted",
+                "claims": 1,
+                "rejected": 2,
+                "reasons": ["ambiguous_span", "ambiguous_span"],
+                # Window-shifted summary records: DB tuples must win.
+                "rejections": [
+                    {**tuples[0], "model_output": {"quote": "Tuition fee 8500", "window": 1}},
+                    {**tuples[1], "model_output": {"quote": "Tuition fee 8500", "window": 1}},
+                ],
+            }
+        ],
+        "metadata": {},
+    }
+    (run_dir / "raw" / "01-extract_batched.stdout.log").write_text(
+        json.dumps(summary), encoding="utf-8"
+    )
+    (run_dir / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+
+    report = store_run_stats(run_dir, database=pg_database)
+
+    records = report["rejected_claims"]["records"]
+    assert [(r["quote"], r["window"]) for r in records] == [
+        ("Tuition fee 8500", 1),
+        ("Tuition fee 9500", 2),
+    ]
+    assert all(r["snapshot_sha256"] == sha for r in records)
+    assert records[1]["model_output"]["quote"] == "Tuition fee 9500"
+    incidents = [i for i in report["incidents"] if i["kind"] == "rejected_claim"]
+    assert len(incidents) == 2
+    assert all(i["artifact_refs"]["snapshot_sha256"] == sha for i in incidents)

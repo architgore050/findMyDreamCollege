@@ -68,8 +68,11 @@ logger = logging.getLogger(__name__)
 #: overall and per stage, so an OOM is attributable from the durable report;
 #: v4: page-quarantine counts and shares, so pages a guard dropped are never
 #: mistaken for a complete document; v5: whole-tree RSS peak beside the pid
-#: peak, so a grandchild-heavy stage is not read as its small stage pid).
-SCHEMA_VERSION = 5
+#: peak, so a grandchild-heavy stage is not read as its small stage pid;
+#: v6: rejection records carry top-level quote + snapshot sha, DB rejection
+#: tuples are authoritative when a database is supplied, conversion peaks
+#: may be declared by conversion windows, and field semantics are stated).
+SCHEMA_VERSION = 6
 LOGS_DIRNAME = "logs"
 INCIDENTS_DIRNAME = "incidents"
 RAW_DIRNAME = "raw"
@@ -261,6 +264,44 @@ def _vram_peaks(
         elif server is None or numeric > server:
             server = numeric
     return conversion, server, restart
+
+
+def _declared_conversion_peak(summaries: dict[str, dict[str, Any]]) -> float | None:
+    """Conversion peak (MiB) self-reported by conversion windows, or ``None``.
+
+    A batched run converts inside short CUDA windows nested in the
+    ``extract_batched`` stage, whose 15 s resource samples measure the LLM
+    server for most of the stage. The window itself samples VRAM while
+    its conversion child runs and records ``vram_conversion_peak_mib``
+    (phase-B window in summary metadata, per-cycle window timelines);
+    that self-reported peak is conversion evidence the stage-level
+    sampler cannot attribute. Acquire-stage event samples keep their
+    existing semantics; this only adds window-declared peaks.
+    """
+    best: float | None = None
+
+    def walk(node: Any, depth: int) -> None:
+        nonlocal best
+        if depth > 8:
+            return
+        if isinstance(node, dict):
+            value = node.get("vram_conversion_peak_mib")
+            if (
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and (best is None or float(value) > best)
+            ):
+                best = float(value)
+            for child in node.values():
+                walk(child, depth + 1)
+        elif isinstance(node, list):
+            for child in node:
+                walk(child, depth + 1)
+
+    for summary in summaries.values():
+        if isinstance(summary, dict):
+            walk(summary.get("metadata") or {}, 0)
+    return best
 
 
 def _vram_peak(events: Iterable[dict[str, Any]]) -> float | None:
@@ -667,6 +708,9 @@ def _aggregate_flags(summaries: dict[str, dict[str, Any]]) -> dict[str, Any]:
                             "document_id": outcome.get("document_id"),
                             "url": outcome.get("url"),
                             "extraction_id": outcome.get("extraction_id"),
+                            "sha256": outcome.get("sha256") or outcome.get("snapshot_sha256"),
+                            "snapshot_sha256": outcome.get("sha256")
+                            or outcome.get("snapshot_sha256"),
                             "field": field_name,
                             "predicate": flag.get("predicate"),
                             "reason_code": reason,
@@ -725,18 +769,77 @@ def _aggregate_flags(summaries: dict[str, dict[str, Any]]) -> dict[str, Any]:
 # ------------------------------------------------------- rejected claim records
 
 
-def _aggregate_rejections(summaries: dict[str, dict[str, Any]]) -> dict[str, Any]:
+def _aggregate_rejections(
+    summaries: dict[str, dict[str, Any]],
+    *,
+    document_context: Any = None,
+    db_rejections: Any = None,
+) -> dict[str, Any]:
     """Every rejected claim, by reason and field, with its model output.
 
     A rejection is a question, not a success: the record keeps the field, the
     attempted quote, the reason and detail so a dropped claim can be traced to
     the source or to the pipeline. Older summaries carry only ``reasons``
     strings; those are counted with no per-field record (never dropped).
+
+    When a database resolver is supplied, the extraction row's stored
+    ``structure_json.rejections`` tuples are authoritative: QS records are
+    built from them matched on ``(extraction_id, field, quote, window)``
+    (the summary's records then only contribute a ``model_output`` that
+    matches a tuple exactly — a window-shifted summary record can never
+    override the DB tuple). Every record carries top-level ``quote`` and
+    the snapshot sha (``sha256``/``snapshot_sha256``) from the outcome or
+    the document-context DB join.
     """
     by_reason: dict[str, int] = {}
     by_field: dict[str, int] = {}
     records: list[dict[str, Any]] = []
     stages: set[str] = set()
+    sha_cache: dict[tuple[Any, Any], str | None] = {}
+
+    def sha_for(outcome: dict[str, Any], item: dict[str, Any] | None = None) -> str | None:
+        for source in (item or {}, outcome):
+            for key in ("sha256", "snapshot_sha256"):
+                value = source.get(key)
+                if isinstance(value, str) and value:
+                    return value
+        cache_key = (outcome.get("snapshot_id"), outcome.get("document_id"))
+        if cache_key not in sha_cache:
+            sha: str | None = None
+            context, _reason = _context_for(
+                document_context, outcome.get("snapshot_id"), outcome.get("document_id")
+            )
+            if context:
+                for key in ("sha256", "snapshot_sha256"):
+                    value = context.get(key)
+                    if isinstance(value, str) and value:
+                        sha = value
+                        break
+            sha_cache[cache_key] = sha
+        return sha_cache[cache_key]
+
+    def db_tuples_for(extraction_id: Any) -> list[dict[str, Any]] | None:
+        if db_rejections is None or extraction_id is None:
+            return None
+        try:
+            if callable(db_rejections):
+                tuples = db_rejections(int(extraction_id))
+            elif isinstance(db_rejections, Mapping):
+                tuples = db_rejections.get(int(extraction_id))
+            else:
+                return None
+        except Exception as exc:  # a broken lookup degrades to summary records
+            logger.warning("db rejection lookup failed for %s: %s", extraction_id, exc)
+            return None
+        if not isinstance(tuples, list):
+            return None
+        return [dict(item) for item in tuples if isinstance(item, Mapping)]
+
+    def bump(reason: str, field_name: Any) -> None:
+        by_reason[counter_code(reason)] = by_reason.get(counter_code(reason), 0) + 1
+        if isinstance(field_name, str):
+            by_field[field_name] = by_field.get(field_name, 0) + 1
+
     for stage_name in ("extract", "extract_batched"):
         extract = summaries.get(stage_name)
         if not extract:
@@ -749,17 +852,55 @@ def _aggregate_rejections(summaries: dict[str, dict[str, Any]]) -> dict[str, Any
                 # T3/abstained/skipped outcomes carry their own reasons; only
                 # rejected claims of an extracted document are claim rejections.
                 continue
-            rejections = outcome.get("rejections")
-            if isinstance(rejections, list):
-                for item in rejections:
-                    if not isinstance(item, dict):
-                        continue
+            summary_rejections = outcome.get("rejections")
+            summary_rejections = (
+                [item for item in summary_rejections if isinstance(item, dict)]
+                if isinstance(summary_rejections, list)
+                else []
+            )
+            tuples = db_tuples_for(outcome.get("extraction_id"))
+            if tuples is not None:
+                # DB tuples are authoritative for this extraction. A
+                # summary model_output attaches only on an exact
+                # (field, quote, window) match; otherwise the tuple's own
+                # quote/window is the model output record.
+                pool = list(summary_rejections)
+                for item in tuples:
                     reason = str(item.get("reason") or "unknown")
-                    field_name = item.get("field")
-                    coded = counter_code(reason)
-                    by_reason[coded] = by_reason.get(coded, 0) + 1
-                    if isinstance(field_name, str):
-                        by_field[field_name] = by_field.get(field_name, 0) + 1
+                    bump(reason, item.get("field"))
+                    matched = next(
+                        (
+                            candidate
+                            for candidate in pool
+                            if candidate.get("field") == item.get("field")
+                            and candidate.get("quote") == item.get("quote")
+                            and candidate.get("window") == item.get("window")
+                        ),
+                        None,
+                    )
+                    if matched is not None:
+                        pool.remove(matched)
+                        candidate = matched.get("model_output")
+                        # A summary model_output that disagrees with its
+                        # own tuple (the window-shifted shape) never
+                        # attaches: the DB tuple's quote/window wins.
+                        if (
+                            isinstance(candidate, dict)
+                            and candidate.get("quote", item.get("quote")) == item.get("quote")
+                            and candidate.get("window", item.get("window")) == item.get("window")
+                        ):
+                            model_output = candidate
+                        else:
+                            model_output = {
+                                "quote": item.get("quote"),
+                                "window": item.get("window"),
+                            }
+                    else:
+                        model_output = {
+                            "quote": item.get("quote"),
+                            "window": item.get("window"),
+                        }
+                    sha = sha_for(outcome, item)
                     records.append(
                         {
                             "stage": stage_name,
@@ -767,20 +908,50 @@ def _aggregate_rejections(summaries: dict[str, dict[str, Any]]) -> dict[str, Any
                             "document_id": outcome.get("document_id"),
                             "url": outcome.get("url"),
                             "extraction_id": outcome.get("extraction_id"),
-                            "field": field_name,
+                            "field": item.get("field"),
                             "predicate": item.get("predicate"),
                             "reason": reason,
                             "detail": item.get("detail"),
+                            "quote": item.get("quote"),
                             "input_quote": item.get("quote"),
                             "window": item.get("window"),
                             "guard": item.get("guard"),
+                            "sha256": sha,
+                            "snapshot_sha256": sha,
+                            "model_output": model_output,
+                            "source": "db_structure_json",
+                        }
+                    )
+                continue
+            if isinstance(outcome.get("rejections"), list):
+                for item in summary_rejections:
+                    reason = str(item.get("reason") or "unknown")
+                    bump(reason, item.get("field"))
+                    sha = sha_for(outcome, item)
+                    records.append(
+                        {
+                            "stage": stage_name,
+                            "snapshot_id": outcome.get("snapshot_id"),
+                            "document_id": outcome.get("document_id"),
+                            "url": outcome.get("url"),
+                            "extraction_id": outcome.get("extraction_id"),
+                            "field": item.get("field"),
+                            "predicate": item.get("predicate"),
+                            "reason": reason,
+                            "detail": item.get("detail"),
+                            "quote": item.get("quote"),
+                            "input_quote": item.get("quote"),
+                            "window": item.get("window"),
+                            "guard": item.get("guard"),
+                            "sha256": sha,
+                            "snapshot_sha256": sha,
                             "model_output": item.get("model_output"),
                         }
                     )
                 continue
             for reason in outcome.get("reasons") or []:
-                coded = counter_code(str(reason))
-                by_reason[coded] = by_reason.get(coded, 0) + 1
+                bump(str(reason), None)
+                sha = sha_for(outcome)
                 records.append(
                     {
                         "stage": stage_name,
@@ -789,6 +960,9 @@ def _aggregate_rejections(summaries: dict[str, dict[str, Any]]) -> dict[str, Any
                         "url": outcome.get("url"),
                         "extraction_id": outcome.get("extraction_id"),
                         "reason": str(reason),
+                        "quote": None,
+                        "sha256": sha,
+                        "snapshot_sha256": sha,
                         "model_output": None,
                     }
                 )
@@ -1808,6 +1982,11 @@ def _build_incidents(
                 "stage": stage,
                 "reason": reason,
                 "artifact_refs": {
+                    # The snapshot sha is stamped whenever the builder
+                    # carries it (outcome/DB join), so the bytes resolve
+                    # offline instead of reading no_snapshot_sha256 on
+                    # incidents whose snapshot sha exists in the DB.
+                    "snapshot_sha256": sha256 if isinstance(sha256, str) else None,
                     "snapshot_bytes_path": bytes_path,
                     "snapshot_bytes_reason": bytes_reason,
                     "log_ref": raw_ref,
@@ -1849,6 +2028,7 @@ def _build_incidents(
             extra={
                 "snapshot_id": outcome.get("snapshot_id"),
                 "document_id": outcome.get("document_id"),
+                "sha256": outcome.get("sha256") or outcome.get("snapshot_sha256"),
                 "reasons": record.get("reasons"),
                 "outcome": outcome,
             },
@@ -1883,6 +2063,7 @@ def _build_incidents(
                 extra={
                     "snapshot_id": outcome.get("snapshot_id"),
                     "document_id": outcome.get("document_id"),
+                    "sha256": outcome.get("sha256") or outcome.get("snapshot_sha256"),
                     "url": outcome.get("url"),
                     "signals": outcome.get("signals"),
                     "plan_recorded": outcome.get("plan_recorded"),
@@ -1907,8 +2088,10 @@ def _build_incidents(
                 "snapshot_id": record.get("snapshot_id"),
                 "document_id": record.get("document_id"),
                 "extraction_id": extraction_id,
+                "sha256": record.get("sha256") or record.get("snapshot_sha256"),
                 "field": record.get("field"),
                 "predicate": record.get("predicate"),
+                "quote": record.get("quote"),
                 "input_quote": record.get("quote"),
                 "pages_examined": record.get("pages_examined"),
                 "window": record.get("window"),
@@ -1946,8 +2129,10 @@ def _build_incidents(
                 "snapshot_id": record.get("snapshot_id"),
                 "document_id": record.get("document_id"),
                 "extraction_id": extraction_id,
+                "sha256": record.get("sha256") or record.get("snapshot_sha256"),
                 "field": record.get("field"),
                 "predicate": record.get("predicate"),
+                "quote": record.get("quote") or record.get("input_quote"),
                 "input_quote": record.get("input_quote"),
                 "window": record.get("window"),
                 "detail": record.get("detail"),
@@ -2082,6 +2267,7 @@ def compute_run_stats(
     | Callable[..., Mapping[str, Any]]
     | None = None,
     token_counter: Callable[[str], int] | None = None,
+    db_rejections: Any = None,
 ) -> dict[str, Any]:
     """Compute the complete per-run quality-stats report from durable stores.
 
@@ -2097,7 +2283,10 @@ def compute_run_stats(
     (``content_type``, ``text``/``context_tokens``, ``pages``): a mapping keyed
     by snapshot id (then document id) or a lazy callable. ``token_counter``
     turns text into tokens when available; without it the char/4 estimate is
-    used and labelled ``token_source: estimated``.
+    used and labelled ``token_source: estimated``. ``db_rejections``
+    optionally resolves an extraction id to its stored
+    ``structure_json.rejections`` tuples (authoritative for QS rejection
+    records) — a callable or a mapping keyed by extraction id.
     """
     root = Path(run_dir)
     if not root.is_dir():
@@ -2119,12 +2308,23 @@ def compute_run_stats(
     t3 = _aggregate_t3(summaries)
     unknown = _aggregate_unknown(summaries)
     flags = _aggregate_flags(summaries)
-    rejections = _aggregate_rejections(summaries)
+    rejections = _aggregate_rejections(
+        summaries, document_context=document_context, db_rejections=db_rejections
+    )
     failures = _aggregate_failures(summaries, scoped_events)
     pages = _aggregate_pages(summaries)
     tiers = _aggregate_tiers(summaries)
     page_quarantine = _aggregate_page_quarantine(summaries)
     vram_conversion_peak, vram_server_peak, vram_restart_peak = _vram_peaks(scoped_events)
+    # Conversion windows nested in a batched stage self-report their peak
+    # (sampled while their child ran); that is measured conversion evidence
+    # the stage-level sampler cannot attribute. Acquire semantics unchanged:
+    # event-derived acquire peaks still count exactly as before.
+    declared_conversion_peak = _declared_conversion_peak(summaries)
+    if declared_conversion_peak is not None and (
+        vram_conversion_peak is None or declared_conversion_peak > vram_conversion_peak
+    ):
+        vram_conversion_peak = declared_conversion_peak
     vram_peak = _vram_peak(scoped_events)
     rss_peak, rss_peak_by_stage = _rss_peak(scoped_events)
     (
@@ -2176,11 +2376,30 @@ def compute_run_stats(
         "vram_peak_mib": vram_peak,
         # Conversion vs server vs post-exit (restart) peaks, held apart and
         # labelled by the stage that produced the samples: the conversion
-        # peak exists only for stages that convert (acquire). An
-        # extract/LLM run reports its server peak here instead, with the
-        # conversion peak UNKNOWN (None) — never the server's VRAM wearing
-        # a conversion label.
+        # peak comes from acquire-stage samples or from conversion windows
+        # that self-report a sampled peak (batched phase-B/cycle windows).
+        # An extract/LLM run with no conversion reports its server peak
+        # instead, with the conversion peak UNKNOWN (None) — never the
+        # server's VRAM wearing a conversion label.
         "vram_conversion_peak_mib": vram_conversion_peak,
+        "field_semantics": {
+            "vram_conversion_peak_mib": (
+                "peak VRAM used while converting: acquire-stage in-window "
+                "samples, or the maximum peak conversion windows "
+                "self-reported while their child ran; None = never measured"
+            ),
+            "vram_server_peak_mib": (
+                "peak VRAM used by the model server during non-conversion stages"
+            ),
+            "rss_conversion_tree_peak_mib": (
+                "stage-cumulative whole-tree RSS peak sampled while the "
+                "stage child ran (not scoped to conversion windows inside "
+                "a batched stage); despite the historical name it is the "
+                "stage's cumulative in-window peak, read beside "
+                "rss_tree_peak_mib which additionally includes stage-end "
+                "readings"
+            ),
+        },
         "vram_server_peak_mib": vram_server_peak,
         "vram_restart_peak_mib": vram_restart_peak,
         "rss_peak_mib": rss_peak,
@@ -2458,12 +2677,52 @@ def _db_document_context(
             return {}
         context: dict[str, Any] = {}
         snapshot = snapshots.get(int(snapshot_id))
-        if snapshot is not None and snapshot.content_type:
-            context["content_type"] = snapshot.content_type
+        if snapshot is not None:
+            if snapshot.content_type:
+                context["content_type"] = snapshot.content_type
+            # The snapshot sha joins every QS/incident record built from
+            # this lookup, so artifact_refs resolve the exact bytes.
+            if snapshot.sha256:
+                context["sha256"] = snapshot.sha256
+                context["snapshot_sha256"] = snapshot.sha256
         rows = extractions.list_for_snapshot(int(snapshot_id))
         if rows:
             context["text"] = rows[-1].text
         return context
+
+    return lookup
+
+
+def _db_rejection_tuples(
+    database: Any,
+) -> Callable[[int], list[dict[str, Any]] | None] | None:
+    """Lazy DB rejection-tuple resolver for QS records, or None without a DB.
+
+    Returns the extraction row's stored ``structure_json.rejections``
+    (authoritative, window-carrying) or ``None`` when the row is missing
+    or carries no rejections key — the caller then falls back to the
+    summary records. A failing lookup is logged and degrades the same
+    way, never silently counted as zero rejections.
+    """
+    if database is None:
+        return None
+    from fmd.db.repositories import ExtractionsRepo
+
+    extractions = ExtractionsRepo(database)
+
+    def lookup(extraction_id: int) -> list[dict[str, Any]] | None:
+        try:
+            row = extractions.get(int(extraction_id))
+        except Exception as exc:  # observability must not fail the report
+            logger.warning("db rejection lookup failed for %s: %s", extraction_id, exc)
+            return None
+        structure = getattr(row, "structure", None)
+        if not isinstance(structure, Mapping):
+            return None
+        rejections = structure.get("rejections")
+        if not isinstance(rejections, list):
+            return None
+        return [dict(item) for item in rejections if isinstance(item, Mapping)]
 
     return lookup
 
@@ -2497,6 +2756,7 @@ def store_run_stats(
             run_id=run_id,
             document_context=_db_document_context(database),
             token_counter=_served_gguf_token_counter(),
+            db_rejections=_db_rejection_tuples(database),
         )
 
     context_documents = (report.get("context_failures") or {}).get("documents") or []

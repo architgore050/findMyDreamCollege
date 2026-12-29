@@ -1074,9 +1074,13 @@ def run_pipeline(
                 "rss_tree_peak_mib": tree_peak["value"],
                 "rss_tree_peak_source": tree_peak["source"],
                 "rss_tree_cgroup": tree_peak["cgroup"],
-                # Conversion-phase tree peak (sampled while the child ran),
-                # held apart from the unit cgroup peak read at stage end
-                # (which includes any post-window restart the stage started).
+                # Stage-cumulative tree peak sampled while the stage child
+                # ran, held apart from the unit cgroup peak read at stage
+                # end (which includes any post-window restart the stage
+                # started). Despite the historical name this is NOT scoped
+                # to conversion windows inside a batched stage: it is the
+                # whole stage's in-window cumulative peak (see the logs
+                # manager's field_semantics).
                 "rss_conversion_tree_peak_mib": conversion_tree_peak,
                 "rss_unit_peak_mib": unit_peak["value"],
                 "rss_unit_peak_source": unit_peak["source"],

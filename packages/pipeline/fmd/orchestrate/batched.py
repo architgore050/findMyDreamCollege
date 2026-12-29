@@ -1969,6 +1969,8 @@ class BatchedRunner:
                     "vram_after_gib": window.vram_after_gib,
                     "vram_at_child_start_gib": window.vram_at_child_start_gib,
                     "child_seconds": window.child_seconds,
+                    "vram_conversion_peak_mib": window.vram_conversion_peak_mib,
+                    "vram_conversion_samples": window.vram_conversion_samples,
                 }
             )
             if not open_window and abort is None:
@@ -2282,6 +2284,8 @@ def _merge(master: RunSummary, cycle: RunSummary) -> None:
                         "vram_after_gib",
                         "vram_at_child_start_gib",
                         "child_seconds",
+                        "vram_conversion_peak_mib",
+                        "vram_conversion_samples",
                         "timeline",
                     )
                 },

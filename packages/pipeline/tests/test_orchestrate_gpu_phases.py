@@ -807,6 +807,47 @@ def test_conversion_child_runs_only_while_the_window_owns_the_card() -> None:
     assert payload["child_seconds"] is not None
 
 
+def test_conversion_child_self_reports_mid_window_vram_peak() -> None:
+    """Fix 4: the window sampler catches a mid-child VRAM spike.
+
+    The probe's used-VRAM jumps to 5000 MiB while the child body runs and
+    falls back before exit; enter/exit-only sampling would miss it.
+    """
+    import time as _time
+
+    state = {"used": 100.0}
+
+    def probe():
+        return {
+            "vram_used_mib": state["used"],
+            "vram_free_mib": 16000.0,
+            "vram_total_mib": 16303.0,
+        }
+
+    manager = ResourcePhaseManager(
+        controller=FakeController(events=[]),
+        device="cuda",
+        gpu_memory_probe=probe,
+        server_pid_probe=lambda: None,
+        vram_sample_interval_s=0.005,
+    )
+    with (
+        manager.acquire_phase(device="cuda", stage="phase_b") as window,
+        manager.conversion_child(window, context="phase_b"),
+    ):
+        state["used"] = 5000.0
+        _time.sleep(0.05)
+        state["used"] = 200.0
+
+    assert window.vram_conversion_peak_mib == 5000.0
+    assert window.vram_conversion_samples >= 3
+    assert window.vram_used_at_child_start_mib is not None
+    payload = window.as_dict()
+    assert payload["vram_conversion_peak_mib"] == 5000.0
+    child_end = next(e for e in payload["timeline"] if e["event"] == "child_end")
+    assert child_end["vram_conversion_peak_mib"] == 5000.0
+
+
 def test_conversion_child_refuses_a_card_held_by_a_named_process() -> None:
     """drained13w: a card still held fails the window by name, never starts the child."""
     manager = ResourcePhaseManager(

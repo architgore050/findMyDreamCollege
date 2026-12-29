@@ -1011,6 +1011,10 @@ class Extractor:
         entry: dict[str, Any] = {
             "snapshot_id": snapshot.id,
             "document_id": snapshot.document_id,
+            # The snapshot sha travels with the outcome so incident
+            # artifact_refs can resolve the exact bytes offline (the DB
+            # join the logs manager already makes is the fallback).
+            "sha256": getattr(snapshot, "sha256", None),
             "url": getattr(document, "url", None),
             "content_type": getattr(snapshot, "content_type", None),
             "outcome": "extracted",
@@ -1100,8 +1104,15 @@ class Extractor:
             entry["reasons"] = [_rejection_reason(item) for item in result.rejections]
             # Every rejected claim is a durable incident input: the reason
             # alone cannot answer source-vs-pipeline, so the field, attempted
-            # quote and the resolver's classification travel with it.
-            entry["rejections"] = _rejection_records(result.rejections, result.outcomes)
+            # quote and the resolver's classification travel with it. The
+            # DB row's structure_json rejections are authoritative when
+            # readable (they carry the window); in-memory matching is the
+            # fallback for repositories without a lookup.
+            entry["rejections"] = _rejection_records(
+                result.rejections,
+                result.outcomes,
+                db_tuples=self._db_rejection_tuples(result.extraction_id),
+            )
         # Complete pass ⇒ settled; failed/uncovered windows ⇒ scheduled
         # retry (and a park once the bounded budget is spent).
         self._settle_extract_retry(
@@ -1110,6 +1121,30 @@ class Extractor:
         summary.outcomes.append(entry)
 
     # ------------------------------------------------------------------ provenance
+    def _db_rejection_tuples(self, extraction_id: Any) -> list[dict[str, Any]] | None:
+        """The extraction row's stored rejection tuples, or ``None``.
+
+        ``structure_json.rejections`` is the authoritative record (it
+        carries field/quote/window per rejection). ``None`` — repository
+        without a lookup, row unreadable, no rejections key — falls back
+        to matching the in-memory result, never to dropping the records.
+        """
+        getter = getattr(self.extractions, "get", None)
+        if not callable(getter) or extraction_id is None:
+            return None
+        try:
+            row = getter(int(extraction_id))
+        except Exception as exc:  # observability must not fail a run
+            logger.warning("could not read extraction %s rejections: %s", extraction_id, exc)
+            return None
+        structure = getattr(row, "structure", None)
+        if not isinstance(structure, Mapping):
+            return None
+        rejections = structure.get("rejections")
+        if not isinstance(rejections, list):
+            return None
+        return [dict(item) for item in rejections if isinstance(item, Mapping)]
+
     @staticmethod
     def _record_acquire(
         summary: RunSummary, result: Any, *, count: bool = True
@@ -1366,7 +1401,23 @@ def summarise_rejections(items: Iterable[Rejection]) -> list[str]:
     return [_rejection_reason(item) for item in items]
 
 
-def _rejection_records(items: Iterable[Any], outcomes: Iterable[Any]) -> list[dict[str, Any]]:
+def _model_output_of(outcome: Any) -> dict[str, Any]:
+    return {
+        "quote": getattr(outcome, "quote", None),
+        "disambiguation": getattr(outcome, "disambiguation", None),
+        "scope": getattr(outcome, "scope", None),
+        "repaired": getattr(outcome, "repaired", None),
+        "window": getattr(outcome, "window", None),
+        "outcome": getattr(outcome, "outcome", None),
+    }
+
+
+def _rejection_records(
+    items: Iterable[Any],
+    outcomes: Iterable[Any],
+    *,
+    db_tuples: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     """Serialise every rejected claim with the model's own output for the field.
 
     The run summary feeds the logs manager's incident artifacts: a bare reason
@@ -1374,35 +1425,71 @@ def _rejection_records(items: Iterable[Any], outcomes: Iterable[Any]) -> list[di
     rejection, so each record keeps the field, the attempted quote and the
     resolver's classification beside the reason.
 
-    Keyed by ``(field, window)``: a chunked document rejects the same field
-    once per window, and the outcomes arrive in the same window order the
-    rejections were appended, so each rejection pairs with its own window's
-    outcome (FIFO per field) — never the first window's quote attributed to
-    every window (the chunked ``model_output`` misattribution).
+    Matching is exact on ``(field, quote, window)`` and only over outcomes
+    that ARE rejections (``resolved``/``abstained`` outcomes never enter
+    the pools — pairing by field alone over every outcome shifted chunked
+    records onto a resolved window's quote, measured 6/23 misattributed).
+    When ``db_tuples`` are supplied (the extraction row's stored
+    ``structure_json.rejections``) they are authoritative: records are
+    built from them in DB order, and ``model_output`` attaches only from
+    an outcome matching the tuple's field+quote+window exactly.
     """
+    by_exact: dict[tuple[Any, Any, Any], list[Any]] = {}
+    by_field_quote: dict[tuple[Any, Any], list[Any]] = {}
     by_field: dict[str, list[Any]] = {}
     for outcome in outcomes or ():
+        kind = str(getattr(outcome, "outcome", "") or "")
+        if kind in ("resolved", "abstained"):
+            continue
         name = getattr(outcome, "field", None)
-        if isinstance(name, str):
-            by_field.setdefault(name, []).append(outcome)
+        if not isinstance(name, str):
+            continue
+        quote = getattr(outcome, "quote", None)
+        window = getattr(outcome, "window", None)
+        by_exact.setdefault((name, quote, window), []).append(outcome)
+        by_field_quote.setdefault((name, quote), []).append(outcome)
+        by_field.setdefault(name, []).append(outcome)
+
+    def take_exact(field: Any, quote: Any, window: Any) -> Any | None:
+        queue = by_exact.get((field, quote, window)) or []
+        return queue.pop(0) if queue else None
+
+    def take_any(field: Any, quote: Any) -> Any | None:
+        queue = by_field_quote.get((field, quote)) or []
+        if queue:
+            # Keep the exact pool consistent with this consumption.
+            taken = queue.pop(0)
+            exact = by_exact.get((field, quote, getattr(taken, "window", None))) or []
+            if taken in exact:
+                exact.remove(taken)
+            return taken
+        field_queue = by_field.get(str(field)) or []
+        return field_queue.pop(0) if field_queue else None
+
     records: list[dict[str, Any]] = []
+    if db_tuples is not None:
+        for payload in db_tuples:
+            record = dict(payload)
+            outcome = take_exact(record.get("field"), record.get("quote"), record.get("window"))
+            if outcome is not None:
+                record["model_output"] = _model_output_of(outcome)
+            else:
+                record["model_output"] = {
+                    "quote": record.get("quote"),
+                    "window": record.get("window"),
+                }
+            records.append(record)
+        return records
     for item in items:
         payload = (
             item.as_dict()
             if hasattr(item, "as_dict")
             else {"reason": str(getattr(item, "reason", "rejected"))}
         )
-        queue = by_field.get(str(payload.get("field"))) or []
-        outcome = queue.pop(0) if queue else None
+        outcome = take_any(payload.get("field"), payload.get("quote"))
         if outcome is not None:
-            payload["window"] = getattr(outcome, "window", None)
-            payload["model_output"] = {
-                "quote": getattr(outcome, "quote", None),
-                "disambiguation": getattr(outcome, "disambiguation", None),
-                "scope": getattr(outcome, "scope", None),
-                "repaired": getattr(outcome, "repaired", None),
-                "window": getattr(outcome, "window", None),
-            }
+            payload.setdefault("window", getattr(outcome, "window", None))
+            payload["model_output"] = _model_output_of(outcome)
         records.append(payload)
     return records
 
