@@ -71,7 +71,7 @@ class ExamNotification(FamilyDocument):
         ),
         "exam_date": FieldSpec("exam.date", unit_kind="date"),
         "sitting_dates": FieldSpec(
-            "exam.sitting_dates", unit_kind="text", quote_rejects=_SITTING_REJECTS
+            "exam.sitting_dates", unit_kind="date", quote_rejects=_SITTING_REJECTS
         ),
         "requires_travel": FieldSpec("exam.requires_travel", unit_kind="boolean"),
         "fee_amount": FieldSpec(

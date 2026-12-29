@@ -194,9 +194,11 @@ def test_exact_notification_resolves_spans_and_qualifiers() -> None:
     assert closes.qualifier["tz"] == "Asia/Kolkata"
 
     sittings = next(c for c in result.claims if c.predicate == "exam.sitting_dates")
-    assert "22 April 2027" in sittings.value
-    # The sitting-date claim is informational text, never a gated date value.
-    assert sittings.qualifier.get("precision") is None
+    # Derivation v13: parsed ISO dates, never the prose sentence.
+    assert sittings.value == ["2027-04-22", "2027-04-23"]
+    # Still informational: precision is recorded, but no gated instant/tz.
+    assert sittings.qualifier.get("precision") == "day"
+    assert sittings.qualifier.get("tz") is None
 
     opens = next(c for c in result.claims if c.predicate == "exam.registration_opens")
     assert opens.value == "2027-01-12"
@@ -267,7 +269,7 @@ def test_registration_close_is_not_taken_from_a_sitting_sentence() -> None:
     assert "exam.registration_closes" not in predicates
     assert "exam.sitting_dates" in predicates
     sitting = next(c for c in result.claims if c.predicate == "exam.sitting_dates")
-    assert "22 April 2027" in sitting.value
+    assert sitting.value == ["2027-04-22"]
 
 
 # ------------------------------------------------- interleaved table cells
@@ -471,9 +473,11 @@ def test_derivation_version_is_9() -> None:
     token (doc351 composite ``राज.सरकार`` shape). v12 fires the counselling
     head prong regardless of the exam_name outcome (docs 564/638) and
     rejects admission demand-draft amounts as exam.fee (doc450 2622).
+    v13 allows OCR-spaced slashes in date tokens and derives sitting_dates
+    as parsed ISO dates, never the prose sentence (2619 shape).
     """
 
-    assert DERIVATION_VERSION == "12"
+    assert DERIVATION_VERSION == "13"
 
 
 # ------------------------------------------------- exam.state guard (ratified rule)
@@ -630,6 +634,68 @@ def test_result_declaration_rejects_sitting_dates_coded() -> None:
     assert len(rejections) == 1
     assert rejections[0].reason == "guard_violation"
     assert rejections[0].guard == "quote_rejects:exam.sitting_dates"
+
+
+# ------------------------------------------- spaced slashes + sitting ISO (v13)
+#
+# OCR-spaced slashes ("30 / 09/2026") previously parsed as month 2026-09
+# (the unspaced tail matched a month pattern) or refused. Every date
+# predicate shares the parser, so opens/closes/valid_until/sitting all
+# take the spaced token exactly. Sitting values are the parsed ISO list,
+# never the prose sentence (2619 shape); dateless prose refuses coded.
+
+
+def test_spaced_slash_dates_parse_exact_for_every_date_predicate() -> None:
+    opens = derived("registration opens 30 / 09/2026", predicate="exam.registration_opens")
+    assert opens.value == "2026-09-30"
+    assert opens.date_text == "30 / 09/2026"
+    assert opens.reason is None
+
+    closes = derived("closes 30 / 09/2026", predicate="exam.registration_closes")
+    assert closes.value == "2026-09-30"
+    assert closes.reason is None
+
+    valid_until = derived("valid until 30 / 09/2026", predicate="accreditation.valid_until")
+    assert valid_until.value == "2026-09-30"
+    assert valid_until.reason is None
+
+    sitting = derived("conducted on 30 / 09/2026", predicate="exam.sitting_dates")
+    assert sitting.value == ["2026-09-30"]
+    assert sitting.reason is None
+
+
+def test_spaced_slash_window_opens_first_closes_last() -> None:
+    span = "window: 01 / 10/2026 to 30 / 10/2026"
+    assert derived(span, predicate="exam.registration_opens").value == "2026-10-01"
+    assert derived(span, predicate="exam.registration_closes").value == "2026-10-30"
+
+
+def test_sitting_prose_span_derives_iso_list_not_the_sentence() -> None:
+    """2619 shape: a full Hindi sentence containing the date derives the
+    parsed ISO date(s), not the sentence as the claim value."""
+    quote = "परीक्षा का आयोजन 22 अप्रैल 2027 को किया जाएगा"
+    text = f"सूचना\n{quote}।\n"
+    document = _minimal_notification(sitting_dates=field(quote))
+
+    result = validate(document, text)
+
+    sittings = [c for c in result.claims if c.predicate == "exam.sitting_dates"]
+    assert len(sittings) == 1
+    assert sittings[0].value == ["2027-04-22"]
+    assert sittings[0].qualifier["date_text"] == "22 अप्रैल 2027"
+
+
+def test_dateless_sitting_prose_refuses_coded() -> None:
+    quote = "परीक्षा का आयोजन शीघ्र किया जाएगा"
+    text = f"सूचना\n{quote}।\n"
+    document = _minimal_notification(sitting_dates=field(quote))
+
+    result = validate(document, text)
+
+    assert not any(c.predicate == "exam.sitting_dates" for c in result.claims)
+    rejections = [r for r in result.rejections if r.predicate == "exam.sitting_dates"]
+    assert len(rejections) == 1
+    assert rejections[0].reason == "unparseable_value"
 
 
 # ------------------------------------------------- exam.state tightened rule

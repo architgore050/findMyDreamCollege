@@ -198,7 +198,11 @@ REWRITE_CONFIDENCE_PENALTY = 0.95
 #: ``exam.fee`` coded), and an admission demand-draft amount
 #: (``प्रवेश राशि`` / demand draft with admission context) quoted as
 #: ``exam.fee`` rejects coded (doc450 2622 shape).
-DERIVATION_VERSION = "12"
+#: "13": date tokens allow OCR spacing around slashes (``30 / 09/2026``
+#: parses as 2026-09-30 for every date predicate sharing the parser), and
+#: ``exam.sitting_dates`` derives the parsed ISO date list instead of the
+#: raw prose sentence (claim 2619 shape; dateless prose refuses coded).
+DERIVATION_VERSION = "13"
 
 RejectionReason = Literal[
     "missing_quote",
@@ -858,7 +862,10 @@ _DOCUMENT_PERIOD_WORDS = {
 
 _DATE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("%Y-%m-%d", re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")),
-    ("%d/%m/%Y", re.compile(r"\b(\d{1,2}/\d{1,2}/\d{4})\b")),
+    # OCR/print spacing around the slashes ("30 / 09/2026") is the same
+    # printed date (derivation v13); the token is normalised for strptime
+    # only, the verbatim printed form stays the claim's date_text.
+    ("%d/%m/%Y", re.compile(r"\b(\d{1,2}\s*/\s*\d{1,2}\s*/\s*\d{4})\b")),
     ("%d-%m-%Y", re.compile(r"\b(\d{1,2}-\d{1,2}-\d{4})\b")),
     ("%d.%m.%Y", re.compile(r"\b(\d{1,2}\.\d{1,2}\.\d{4})\b")),
     ("%d %B %Y", re.compile(r"\b(\d{1,2}\s+[A-Za-z]+\s+\d{4})\b")),
@@ -887,7 +894,42 @@ _MONTH_NUMBERS = {
     "dec": 12,
 }
 _MONTH_YEAR = re.compile(r"\b([A-Za-z]{3,9})\.?,?\s+(20\d{2})\b(?!\s*[–-]\s*\d)")
-_NUMERIC_MONTH_YEAR = re.compile(r"\b(1[0-2]|0?[1-9])/(20\d{2})\b")
+_NUMERIC_MONTH_YEAR = re.compile(r"\b(1[0-2]|0?[1-9])\s*/\s*(20\d{2})\b")
+
+#: Hindi month names as notifications print them ("22 अप्रैल 2027"): the
+#: shared date parser reads them for every date predicate (derivation v13,
+#: so a Hindi sitting/registration sentence derives its date instead of
+#: refusing or passing through as prose). Both ़/़ spellings included.
+_HINDI_MONTHS = {
+    "जनवरी": 1,
+    "फ़रवरी": 2,
+    "फरवरी": 2,
+    "मार्च": 3,
+    "अप्रैल": 4,
+    "मई": 5,
+    "जून": 6,
+    "जुलाई": 7,
+    "अगस्त": 8,
+    "सितम्बर": 9,
+    "सितंबर": 9,
+    "अक्टूबर": 10,
+    "नवम्बर": 11,
+    "नवंबर": 11,
+    "दिसम्बर": 12,
+    "दिसंबर": 12,
+}
+_HINDI_MONTH_ALT = "|".join(_HINDI_MONTHS)
+_HINDI_DATE = re.compile(rf"\b(\d{{1,2}})\s+({_HINDI_MONTH_ALT})\s+(\d{{4}})\b")
+_HINDI_MONTH_YEAR = re.compile(rf"\b({_HINDI_MONTH_ALT})\.?\s+(20\d{{2}})\b")
+
+
+def _hindi_date_iso(match: re.Match[str]) -> str | None:
+    try:
+        return date(
+            int(match.group(3)), _HINDI_MONTHS[match.group(2)], int(match.group(1))
+        ).isoformat()
+    except (KeyError, ValueError):
+        return None
 
 
 def _map_replace(
@@ -3423,6 +3465,15 @@ def _date_scan_text(text: str) -> str:
     return blanked.replace(",", " ")
 
 
+def _strptime_printed_date(token: str, fmt: str):
+    """``strptime`` over a printed token, slash-spacing normalised (v13)."""
+
+    text = _date_scan_text(token)
+    if "/" in fmt:
+        text = re.sub(r"\s*/\s*", "/", text)
+    return datetime.strptime(text, fmt)
+
+
 def _parse_date_token(text: str) -> tuple[str, str] | None:
     """Parse a full printed date; return ``(ISO date, printed token)``."""
 
@@ -3433,9 +3484,13 @@ def _parse_date_token(text: str) -> tuple[str, str] | None:
             continue
         token = text[match.start(1) : match.end(1)]
         try:
-            return datetime.strptime(_date_scan_text(token), fmt).date().isoformat(), token
+            return _strptime_printed_date(token, fmt).date().isoformat(), token
         except ValueError:
             continue
+    for match in _HINDI_DATE.finditer(scan):
+        iso = _hindi_date_iso(match)
+        if iso is not None:
+            return iso, text[match.start() : match.end()]
     return None
 
 
@@ -3454,10 +3509,18 @@ def _parse_all_date_tokens(text: str) -> list[tuple[str, str, int, int]]:
         for match in pattern.finditer(scan):
             token = text[match.start(1) : match.end(1)]
             try:
-                iso = datetime.strptime(_date_scan_text(token), fmt).date().isoformat()
+                iso = _strptime_printed_date(token, fmt).date().isoformat()
             except ValueError:
                 continue
             candidates.append((match.start(1), order, match.end(1), iso, token))
+    hindi_order = len(_DATE_PATTERNS)
+    for match in _HINDI_DATE.finditer(scan):
+        iso = _hindi_date_iso(match)
+        if iso is None:
+            continue
+        candidates.append(
+            (match.start(), hindi_order, match.end(), iso, text[match.start() : match.end()])
+        )
     candidates.sort(key=lambda item: (item[0], item[1]))
     tokens: list[tuple[str, str, int, int]] = []
     occupied_end = -1
@@ -3491,6 +3554,20 @@ def _parse_all_month_tokens(text: str) -> list[tuple[str, str, int, int]]:
                 match.group(0),
             )
         )
+    hindi_offset = offset + len(candidates)
+    for index, match in enumerate(_HINDI_MONTH_YEAR.finditer(text)):
+        month = _HINDI_MONTHS.get(match.group(1))
+        if month is None:
+            continue
+        candidates.append(
+            (
+                match.start(),
+                hindi_offset + index,
+                match.end(),
+                f"{match.group(2)}-{month:02d}",
+                match.group(0),
+            )
+        )
     candidates.sort(key=lambda item: (item[0], item[1]))
     tokens: list[tuple[str, str, int, int]] = []
     occupied_end = -1
@@ -3514,7 +3591,10 @@ _DATE_LAST_PREDICATES = frozenset({"exam.registration_closes", "exam_registratio
 #: sitting, "accreditation.valid_until" is one validity end). A multi-date
 #: span for one of these is refused coded, never silently first-picked.
 #: Unknown/new date predicates default to this single-date rule.
+#: ``exam.sitting_dates`` is the one plural exception (derivation v13): it
+#: takes EVERY date the span prints as an ISO list.
 _DATE_SINGLE_PREDICATES = frozenset({"exam.date", "accreditation.valid_until"})
+_SITTING_DATES_PREDICATES = frozenset({"exam.sitting_dates"})
 
 
 def _pick_date_token(
@@ -3600,8 +3680,31 @@ def _date_derived_value(span_text: str, clean: str, predicate: str | None = None
     "5:00 pm on 12/03/2027" deadline stays on the printed day). A month-only
     span keeps its month as ``YYYY-MM`` with ``precision: month`` — never a
     fabricated day. ``date_text`` always carries the printed token verbatim.
+
+    ``exam.sitting_dates`` (derivation v13) is plural: the value is the ISO
+    list of every date the span prints (deduplicated, print order), never
+    the raw prose sentence around them (claim 2619 shape); a span printing
+    no parseable date refuses coded like every other date predicate.
     """
 
+    if predicate in _SITTING_DATES_PREDICATES:
+        for text in (span_text, clean):
+            tokens = _parse_all_date_tokens(text)
+            if tokens:
+                values = list(dict.fromkeys(iso for iso, _token, _s, _e in tokens))
+                printed = ", ".join(token for _iso, token, _s, _e in tokens)
+                return DerivedValue(values, precision="day", date_text=printed)
+        for text in (span_text, clean):
+            tokens = _parse_all_month_tokens(text)
+            if tokens:
+                values = list(dict.fromkeys(value for value, _t, _s, _e in tokens))
+                printed = ", ".join(token for _v, token, _s, _e in tokens)
+                return DerivedValue(values, precision="month", date_text=printed)
+        return DerivedValue(
+            None,
+            reason="unparseable_value",
+            detail=f"span {span_text!r} is not a recognisable date",
+        )
     for text in (span_text, clean):
         tokens = _parse_all_date_tokens(text)
         if not tokens:

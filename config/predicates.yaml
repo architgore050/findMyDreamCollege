@@ -468,10 +468,10 @@ predicates:
       The date the named exam is held, for the stated cycle; one sitting, not a
       range. Informational: a sitting date never gates registration.
   exam.sitting_dates:
-    unit_kind: text
+    unit_kind: date
     description: >-
-      The printed sitting date(s) or window for the exam, quoted verbatim;
-      informational evidence only and never a filter input.
+      The sitting date(s) the exam is held on, parsed from the printed span
+      as ISO date(s); informational evidence only and never a filter input.
   exam.requires_travel:
     unit_kind: boolean
     description: >-
