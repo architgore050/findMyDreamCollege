@@ -106,7 +106,31 @@ def test_swept_notes_survive_reverdict_in_persist() -> None:
     assert notes["prompt_version"] == "verify@v10"
 
 
-def test_swept_notes_survive_in_repository_and_sweep_stamps_audit(pg_database: Any) -> None:
+def test_swept_notes_survive_in_repository_and_sweep_stamps_audit(pg_url: str) -> None:
+    """Own throwaway schema (the sweep is deliberately global over live
+    rows, so the shared session schema's leftovers would pollute the
+    reset count — same isolation pattern as test_verify_fix5's sweep DB
+    test)."""
+    import uuid
+
+    import psycopg
+
+    from fmd.db import Database, run_migrations
+
+    schema = "test_" + uuid.uuid4().hex[:12]
+    with psycopg.connect(pg_url, autocommit=True) as admin:
+        admin.execute(f'CREATE SCHEMA "{schema}"')
+    database = Database(pg_url, search_path=schema, min_size=1, max_size=4)
+    run_migrations(database)
+    try:
+        _swept_preservation_scenario(database)
+    finally:
+        database.close()
+        with psycopg.connect(pg_url, autocommit=True) as admin:
+            admin.execute(f'DROP SCHEMA "{schema}" CASCADE')
+
+
+def _swept_preservation_scenario(pg_database: Any) -> None:
     from fmd.db.repositories import (
         ClaimCreate,
         ClaimsRepo,
