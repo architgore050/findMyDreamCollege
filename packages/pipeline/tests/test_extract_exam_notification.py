@@ -40,8 +40,13 @@ def test_v3_prompt_exists_and_older_versions_are_kept() -> None:
     # title, sitting_dates is not reporting, the registration window is not
     # a scrutiny-fee window, cycle_year is the short year token, minimal
     # single-date window quotes, and the minimal state-name quote).
+    # v7 tightens two boundaries the verifier kept rejecting as
+    # wrong-field codes: a bare reporting/result/file-ref year is not a
+    # cycle_year, and reporting-for-joining/verification presence is not
+    # exam-sitting requires_travel.
     assert load_prompt("exam_notification", "v5").ref == "exam_notification@v5"
-    assert load_prompt("exam_notification").ref == "exam_notification@v6"
+    assert load_prompt("exam_notification", "v6").ref == "exam_notification@v6"
+    assert load_prompt("exam_notification").ref == "exam_notification@v7"
 
 
 def test_v6_prompt_states_the_hard_field_boundaries() -> None:
@@ -64,6 +69,32 @@ def test_v6_prompt_states_the_hard_field_boundaries() -> None:
         )
     # v5 stays on disk untouched for historical replay.
     assert load_prompt("exam_notification", "v5").path.name == "v5.md"
+
+
+def test_v7_prompt_states_cycle_and_travel_precision() -> None:
+    prompt = load_prompt("exam_notification", "v7")
+    flattened = " ".join(prompt.text.split()).lower()
+
+    for marker in (
+        "must itself state the admission/academic cycle",
+        "reporting date",
+        "result-declaration date",
+        "notice/file reference",
+        "is not a cycle",
+        "requires_travel` is exam-sitting travel only",
+        "reporting for joining",
+        "document verification",
+        "is not exam travel",
+    ):
+        assert " ".join(marker.split()).lower() in flattened, (
+            f"exam_notification@v7 is missing the precision statement {marker!r}"
+        )
+    # The v6 boundaries survive the bump, and v6 stays for replay.
+    for marker in ("hard field boundaries", "short year token only", "minimal single-date quote"):
+        assert " ".join(marker.split()).lower() in flattened, (
+            f"exam_notification@v7 lost the v6 boundary {marker!r}"
+        )
+    assert load_prompt("exam_notification", "v6").path.name == "v6.md"
 
 
 def test_v3_prompt_states_the_window_contract() -> None:

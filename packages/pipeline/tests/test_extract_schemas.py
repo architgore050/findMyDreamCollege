@@ -70,10 +70,10 @@ def test_every_family_keeps_v1_v2_and_tabular_families_add_their_next_version() 
     # every remaining family once more: the same reviewed contract replaces the
     # contradictory "readable-but-unusable is not_visible" sentence.
     latest = {
-        "accreditation": "v11",
+        "accreditation": "v12",
         "cost_of_living": "v4",
         "curriculum": "v9",
-        "exam_notification": "v6",
+        "exam_notification": "v7",
         "fee_structure": "v8",
         "placement_report": "v7",
         "seat_matrix": "v9",
@@ -361,12 +361,34 @@ def test_accreditation_v6_requires_the_quote_to_name_the_body_or_status() -> Non
         )
 
 
+def test_accreditation_v12_never_codes_lab_accreditation_as_recognition() -> None:
+    """Doc138 self-contradiction shape: abstaining recognition as
+    lab-not-programme while coding the ISO quote into
+    ``institution_recognition_status`` is explicitly forbidden in v12."""
+    prompt = load_prompt("accreditation", "v12")
+    flattened = " ".join(prompt.text.split()).lower()
+    for marker in (
+        "laboratory accreditation is neither institution nor programme recognition",
+        "iso 15189",
+        "nabl laboratory accreditation",
+        "never code such wording into `institution_recognition_status`",
+        "even when the same quote is captured as `recognition_body`",
+        "both recognition-status fields abstain",
+    ):
+        assert " ".join(marker.split()).lower() in flattened, (
+            f"accreditation@v12 is missing the laboratory-scope statement {marker!r}"
+        )
+    # v11 stays on disk untouched for historical replay.
+    assert load_prompt("accreditation", "v11").path.name == "v11.md"
+
+
 ABSTAIN_TEMPLATE_PROMPTS = (
     ("cost_of_living", "v4"),
     ("curriculum", "v5"),
     ("curriculum", "v6"),
     ("exam_notification", "v5"),
     ("exam_notification", "v6"),
+    ("exam_notification", "v7"),
     ("fee_structure", "v7"),
     ("fee_structure", "v8"),
     ("placement_report", "v6"),

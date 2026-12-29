@@ -747,6 +747,123 @@ def test_scripted_router_boundary_shapes_reject_coded(tmp_path: Path, registry) 
     assert by_field["sitting_dates"].guard == "quote_rejects:exam.sitting_dates"
 
 
+def _abstain_field(reason_text: str, reason_code: str = "not_in_source") -> dict:
+    return {
+        "quote": None,
+        "confidence": None,
+        "reason_if_null": reason_text,
+        "abstain": {"reason_code": reason_code, "reason_text": reason_text},
+    }
+
+
+def test_scripted_v7_abstains_cycle_year_and_travel_on_reporting_presence(
+    tmp_path: Path, registry
+) -> None:
+    """Exam prompt v7 precision (extract phase-6): a scripted v7-compliant
+    payload abstains ``cycle_year`` (the only printed year belongs to a
+    reporting-for-joining date) and ``requires_travel`` (reporting for
+    verification/joining is not exam-sitting travel); both persist as
+    flagged abstentions, never claims, under prompt ``exam_notification@v7``.
+    """
+    text = (
+        "XYZ Entrance Test notification\n"
+        "Shortlisted candidates must report at the institute on 20 April 2027 for "
+        "document verification and joining.\n"
+        "The examination will be conducted on 22 April 2027.\n"
+        "Online registration closes up to 5:00 pm on 12/03/2027.\n"
+    )
+    store = SnapshotStore(tmp_path)
+    digest = store.put(text.encode("utf-8"))
+    payload = {
+        "exam_name": _field("XYZ Entrance Test"),
+        "cycle_year": _abstain_field(
+            "no year is printed as the admission or academic cycle this "
+            "notification governs; the printed year belongs to a reporting date"
+        ),
+        "scope": _field(None),
+        "state": _field(None),
+        "registration_opens": _field(None),
+        "registration_closes": _field("closes up to 5:00 pm on 12/03/2027"),
+        "exam_date": _field(None),
+        "sitting_dates": _field("The examination will be conducted on 22 April 2027"),
+        "requires_travel": _abstain_field(
+            "reporting for document verification and joining is not travel to sit the examination"
+        ),
+        "fee_amount": _field(None),
+    }
+    pipeline, extractions, claims = _pipeline(
+        tmp_path, registry, StubRouter(registry.models, payload), digest
+    )
+
+    result = pipeline.run(ExtractTarget(snapshot_id=1, entity_id=7, family="exam_notification"))
+
+    assert extractions.rows[0].prompt_version == "exam_notification@v7"
+    predicates = {claim.predicate for claim in claims.rows}
+    assert "exam.cycle_year" not in predicates
+    assert "exam.requires_travel" not in predicates
+    assert "exam.registration_closes" in predicates
+    assert "exam.sitting_dates" in predicates
+    outcomes = {item["field"]: item for item in extractions.rows[0].structure["outcomes"]}
+    assert outcomes["cycle_year"]["outcome"] == "abstained"
+    assert outcomes["cycle_year"]["abstain"]["reason_code"] == "not_in_source"
+    assert outcomes["requires_travel"]["outcome"] == "abstained"
+    assert outcomes["requires_travel"]["abstain"]["reason_code"] == "not_in_source"
+    assert not any(r.field in {"cycle_year", "requires_travel"} for r in result.rejections)
+
+
+def test_scripted_v12_lab_accreditation_abstains_status_but_captures_body(
+    tmp_path: Path, registry
+) -> None:
+    """Accreditation prompt v12 precision (extract phase-6, doc138 shape):
+    a scripted v12-compliant payload abstains both recognition-status
+    fields for an ISO 15189/NABL laboratory certificate while
+    ``recognition_body`` captures the complete issuer name from the same
+    sentence — never the contradictory status coding."""
+    issuer = "National Accreditation Board for Testing and Calibration Laboratories (NABL)"
+    text = (
+        f"Laboratory accredited to ISO 15189 by the {issuer}.\n"
+        "Scope: clinical biochemistry laboratory.\n"
+    )
+    store = SnapshotStore(tmp_path)
+    digest = store.put(text.encode("utf-8"))
+    payload = {
+        "institution_name": _field(None),
+        "aishe_code": _field(None),
+        "programme_name": _field(None),
+        "naac_grade": _field(None),
+        "recognition_status": _abstain_field(
+            "the printed ISO 15189/NABL accreditation is laboratory-scope, "
+            "not a named programme's recognition"
+        ),
+        "institution_recognition_status": _abstain_field(
+            "the printed ISO 15189/NABL accreditation accredits the "
+            "laboratory, not the institution as a whole"
+        ),
+        "recognition_body": {
+            **_field(issuer),
+            "context": "Laboratory accredited to ISO 15189",
+        },
+        "valid_until": _field(None),
+        "affiliated_university": _field(None),
+    }
+    pipeline, extractions, claims = _pipeline(
+        tmp_path, registry, StubRouter(registry.models, payload), digest
+    )
+
+    pipeline.run(ExtractTarget(snapshot_id=1, entity_id=7, family="accreditation"))
+
+    assert extractions.rows[0].prompt_version == "accreditation@v12"
+    predicates = {claim.predicate for claim in claims.rows}
+    assert "accreditation.institution_recognition_status" not in predicates
+    assert "accreditation.recognition_status" not in predicates
+    body = next(c for c in claims.rows if c.predicate == "accreditation.body")
+    assert body.value == issuer
+    outcomes = {item["field"]: item for item in extractions.rows[0].structure["outcomes"]}
+    for field_name in ("recognition_status", "institution_recognition_status"):
+        assert outcomes[field_name]["outcome"] == "abstained", field_name
+        assert outcomes[field_name]["abstain"]["reason_code"] == "not_in_source", field_name
+
+
 def test_pipeline_persists_structured_abstain_flags_in_structure_json(
     tmp_path: Path, registry
 ) -> None:
