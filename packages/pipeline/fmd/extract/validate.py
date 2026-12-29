@@ -202,7 +202,15 @@ REWRITE_CONFIDENCE_PENALTY = 0.95
 #: parses as 2026-09-30 for every date predicate sharing the parser), and
 #: ``exam.sitting_dates`` derives the parsed ISO date list instead of the
 #: raw prose sentence (claim 2619 shape; dateless prose refuses coded).
-DERIVATION_VERSION = "13"
+#: "14": non-exam sibling suppression — when ``exam_name`` abstained or was
+#: guard-rejected AND the document head (first ``COUNSELLING_HEAD_CHARS``
+#: chars, the counselling head family) prints non-examination notice
+#: wording (recruitment / faculty / guest / reappointment, EN + Hindi;
+#: docs 658/732/156 shapes), ALL sibling ``exam.*`` claims suppress coded
+#: ``non_exam_document`` (2736/2738/2739/2745: guest-faculty and
+#: reappointment notices emitting cycle/registration claims for an exam
+#: that does not exist in the document).
+DERIVATION_VERSION = "14"
 
 RejectionReason = Literal[
     "missing_quote",
@@ -652,6 +660,19 @@ _COUNSELLING_WORD = re.compile(r"(?i)\b(?:counselling|counseling)\b|काउं
 #: region, not ±200, bounds this prong.
 COUNSELLING_HEAD_CHARS = 1500
 _SCHEDULE_HEAD_WORD = re.compile(r"(?i)\b(?:schedule|allotment|table)\b")
+#: Non-examination head wording (derivation v14; docs 658/732/156 shapes):
+#: a guest-faculty / recruitment / reappointment notice's head zone. The
+#: same head region and the same ``exam_name``-failed precondition family
+#: as the counselling head prong; English tokens plus their Hindi print
+#: (अतिथि = guest, संकाय = faculty, भर्ती = recruitment, पुनर्नियुक्ति =
+#: reappointment). A genuine exam document whose ``exam_name`` resolved is
+#: never touched by this wording, and an abstained ``exam_name`` on a
+#: genuine exam document with none of this wording in its head is
+#: unaffected — the head shape, not the abstention alone, decides.
+_NON_EXAM_HEAD_WORDING = re.compile(
+    r"(?i)\b(?:recruitment|faculty|guest|re-?appoint\w*)\b"
+    r"|अतिथि|संकाय|भर्ती|पुनर्नियुक्ति|पुनः\s*नियुक्ति"
+)
 _REGISTRATION_DATE_PREDICATES = (
     "exam.registration_opens",
     "exam.registration_closes",
@@ -6439,6 +6460,58 @@ def _cross_guards(
                     detail,
                     _evidence_for(entry.name, tokens),
                 )
+
+    # Non-exam sibling suppression (derivation v14; docs 658/732/156):
+    # the registry defines cycle_year / registration / sitting / fee /
+    # requires_travel / state as THE NAMED EXAM's facts. When the
+    # extraction itself abstained ``exam_name`` (or guard-rejected it as
+    # a non-exam title, e.g. a faculty title) AND the document head zone
+    # prints a non-examination notice shape (guest-faculty, recruitment,
+    # reappointment — the same head region as the counselling prong
+    # above), no exam exists in this document for those predicates to
+    # attach to: suppress EVERY sibling ``exam.*`` claim coded, never
+    # just the dates (2736/2738/2739 doc658 cycle/registration claims and
+    # 2745 doc732 reappointment claim verified "supported" because each
+    # sibling span verified on its own). ``exam_name`` resolved is never
+    # suppressed by this wording, and a failed ``exam_name`` with no
+    # non-exam head wording is unaffected. Guards already recorded above
+    # (state token, counselling) keep precedence for their predicates.
+    exam_name_guard_rejected = any(
+        entry.name == "exam_name"
+        and entry.rejection is not None
+        and entry.rejection.guard is not None
+        for entry in resolved
+    )
+    if text and (exam_name_abstained or exam_name_guard_rejected):
+        head = text[:COUNSELLING_HEAD_CHARS]
+        head_tokens = [
+            (item.group(0), item.start(), item.end())
+            for item in _NON_EXAM_HEAD_WORDING.finditer(head)
+        ]
+        if head_tokens:
+            how = (
+                "abstained exam_name"
+                if exam_name_abstained
+                else "guard-rejected exam_name as a non-exam title"
+            )
+            detail = (
+                f"the extraction {how} and the document head prints "
+                "non-examination notice wording (recruitment / faculty / "
+                "guest / reappointment); every exam.* predicate is the "
+                "named exam's cycle/registration/sitting/fee/state, and "
+                "no exam is named in this document"
+            )
+            for predicate, entry in by_predicate.items():
+                if (
+                    (predicate.startswith("exam.") or predicate.startswith("exam_"))
+                    and entry.name != "exam_name"
+                    and entry.name not in guards
+                ):
+                    guards[entry.name] = (
+                        "non_exam_document",
+                        detail,
+                        _evidence_for(entry.name, head_tokens),
+                    )
     return guards
 
 

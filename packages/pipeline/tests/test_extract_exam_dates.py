@@ -474,10 +474,13 @@ def test_derivation_version_is_9() -> None:
     head prong regardless of the exam_name outcome (docs 564/638) and
     rejects admission demand-draft amounts as exam.fee (doc450 2622).
     v13 allows OCR-spaced slashes in date tokens and derives sitting_dates
-    as parsed ISO dates, never the prose sentence (2619 shape).
+    as parsed ISO dates, never the prose sentence (2619 shape). v14
+    suppresses every sibling ``exam.*`` claim coded ``non_exam_document``
+    when ``exam_name`` abstained or was guard-rejected and the document
+    head prints non-examination notice wording (docs 658/732/156).
     """
 
-    assert DERIVATION_VERSION == "13"
+    assert DERIVATION_VERSION == "14"
 
 
 # ------------------------------------------------- exam.state guard (ratified rule)
@@ -1310,6 +1313,171 @@ def test_exam_named_dates_reject_at_real_counselling_distances() -> None:
         "exam.registration_opens": "counselling_schedule_without_exam_name",
         "exam.registration_closes": "counselling_schedule_without_exam_name",
     }
+
+
+# ------------------------------------------- non-exam sibling suppression (v14)
+#
+# Docs 658/732 shapes (2736/2738/2739/2745): a guest-faculty / reappointment
+# notice whose extractor itself abstained (or guard-rejected) ``exam_name``
+# as a non-exam title, yet emitted sibling cycle/registration claims that
+# verified "supported" span-by-span. No exam exists in these documents for
+# ``exam.*`` predicates to attach to, so every sibling suppresses coded.
+
+
+def _non_exam_siblings(**overrides):
+    values = {
+        "cycle_year": field("Cycle 2026"),
+        "registration_opens": field("Online registration opens on 12.11.2026"),
+        "registration_closes": field("Online registration closes on 18.11.2026"),
+        "sitting_dates": field("conducted on 22 April 2027"),
+        "fee_amount": field("Application fee: INR 800"),
+        "requires_travel": field("no remote attempt is provided"),
+        "state": field("Maharashtra"),
+        "scope": field("State Common Entrance Test Cell"),
+    }
+    values.update(overrides)
+    return _minimal_notification(**values)
+
+
+_NON_EXAM_TEXT = (
+    "Guest Faculty Recruitment Notice\n"
+    "Applications are invited for guest faculty positions in this college.\n"
+    "Cycle 2026.\n"
+    "Online registration opens on 12.11.2026.\n"
+    "Online registration closes on 18.11.2026.\n"
+    "The examination will be conducted on 22 April 2027 at the centre.\n"
+    "Application fee: INR 800\n"
+    "Maharashtra\n"
+    "State Common Entrance Test Cell\n"
+    "Candidates must appear in person; no remote attempt is provided.\n"
+)
+
+_NON_EXAM_PREDICATES = {
+    "exam.cycle_year",
+    "exam.registration_opens",
+    "exam.registration_closes",
+    "exam.sitting_dates",
+    "exam.fee",
+    "exam.requires_travel",
+    "exam.state",
+    "exam.scope",
+}
+
+
+def test_non_exam_head_with_abstained_exam_name_suppresses_all_siblings() -> None:
+    """Doc658 shape: ``exam_name`` abstained, guest-faculty/recruitment head
+    — every sibling ``exam.*`` claim suppresses coded, zero claims."""
+    result = validate(_non_exam_siblings(), _NON_EXAM_TEXT)
+
+    assert result.claims == []
+    guards = {r.predicate: r.guard for r in result.rejections if r.guard}
+    assert set(guards) == _NON_EXAM_PREDICATES
+    assert set(guards.values()) == {"non_exam_document"}
+    assert all(r.reason == "guard_violation" for r in result.rejections if r.guard)
+    fee = next(r for r in result.rejections if r.predicate == "exam.fee")
+    assert fee.guard_evidence is not None
+    assert "Guest" in fee.guard_evidence["tokens"]
+
+
+def test_non_exam_head_with_guard_rejected_exam_name_suppresses_siblings() -> None:
+    """Doc732/658 guard shape: the faculty title quoted AS ``exam_name``
+    rejects coded as a non-exam title, and the siblings suppress with it."""
+    document = _non_exam_siblings(exam_name=field("Guest Faculty Recruitment Notice"))
+
+    result = validate(document, _NON_EXAM_TEXT)
+
+    assert result.claims == []
+    guards = {r.predicate: r.guard for r in result.rejections if r.guard}
+    assert guards["exam.name"] == "quote_rejects:exam.name"
+    sibling_guards = {p: g for p, g in guards.items() if p != "exam.name"}
+    assert set(sibling_guards) == _NON_EXAM_PREDICATES
+    assert set(sibling_guards.values()) == {"non_exam_document"}
+
+
+def test_non_exam_hindi_head_suppresses_siblings() -> None:
+    """Hindi print of the same shapes (अतिथि शिक्षक भर्ती / पुनर्नियुक्ति):
+    the head tokens fire identically with ``exam_name`` abstained."""
+    text = (
+        "अतिथि शिक्षक भर्ती सूचना\n"
+        "पुनर्नियुक्ति हेतु आवेदन आमंत्रित किए जाते हैं।\n"
+        "Cycle 2026.\n"
+        "Online registration opens on 12.11.2026.\n"
+        "Online registration closes on 18.11.2026.\n"
+    )
+    document = _minimal_notification(
+        cycle_year=field("Cycle 2026"),
+        registration_opens=field("Online registration opens on 12.11.2026"),
+        registration_closes=field("Online registration closes on 18.11.2026"),
+    )
+
+    result = validate(document, text)
+
+    assert result.claims == []
+    guards = {r.predicate: r.guard for r in result.rejections if r.guard}
+    assert guards == {
+        "exam.cycle_year": "non_exam_document",
+        "exam.registration_opens": "non_exam_document",
+        "exam.registration_closes": "non_exam_document",
+    }
+
+
+def test_resolved_exam_name_is_not_suppressed_by_non_exam_head_wording() -> None:
+    """Negative control: ``exam_name`` resolved on a genuine exam document
+    whose head zone mentions a faculty — siblings pass untouched."""
+    text = (
+        "Faculty of Medicine\n"
+        "XYZ Entrance Test 2027\n"
+        "Online registration opens on 12.11.2026 and closes on 18.11.2026.\n"
+        "Application fee: INR 800\n"
+    )
+    document = _minimal_notification(
+        exam_name=field("XYZ Entrance Test 2027"),
+        cycle_year=field("XYZ Entrance Test 2027"),
+        registration_opens=field("Online registration opens on 12.11.2026"),
+        registration_closes=field("Online registration closes on 18.11.2026"),
+        fee_amount=field("Application fee: INR 800"),
+    )
+
+    result = validate(document, text)
+
+    assert not any(r.guard == "non_exam_document" for r in result.rejections)
+    predicates = {c.predicate for c in result.claims}
+    assert {
+        "exam.cycle_year",
+        "exam.registration_opens",
+        "exam.registration_closes",
+        "exam.fee",
+    } <= predicates
+
+
+def test_abstained_exam_name_without_non_exam_head_wording_keeps_siblings() -> None:
+    """Negative control: ``exam_name`` abstained on a genuine exam document
+    with no non-exam head wording — siblings pass (only the abstention
+    alone never suppresses)."""
+    text = (
+        "XYZ Entrance Test — online registration notification\n"
+        "Cycle 2026.\n"
+        "Online registration opens on 12.11.2026.\n"
+        "Online registration closes on 18.11.2026.\n"
+        "Application fee: INR 800\n"
+    )
+    document = _non_exam_siblings(
+        sitting_dates=None,
+        requires_travel=None,
+        state=None,
+        scope=None,
+    )
+
+    result = validate(document, text)
+
+    assert not any(r.guard == "non_exam_document" for r in result.rejections)
+    predicates = {c.predicate for c in result.claims}
+    assert {
+        "exam.cycle_year",
+        "exam.registration_opens",
+        "exam.registration_closes",
+        "exam.fee",
+    } <= predicates
 
 
 # ------------------------------------------- cycle_year weak-span guard
