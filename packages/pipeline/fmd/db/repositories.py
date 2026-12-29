@@ -3980,6 +3980,60 @@ class ClaimsRepo:
             ).fetchall()
         return [_claim(row) for row in rows]
 
+    def reset_stale_verifications(self, before_version: str) -> int:
+        """Sweep live verdicts older than ``before_version`` back to unverified.
+
+        Verify-phase1 Fix 5: claims are append-only evidence, but the
+        verification columns are the mutable verdict layer — resetting a
+        verdict never touches claim content and never resurrects a
+        superseded claim (live rows only: ``superseded_by IS NULL`` and
+        not retired). Structured-inventory verdicts
+        (``verification_notes.verifier='structured_inventory'``) are
+        excluded — their ``structured_version`` stamp opts them into a
+        future sweep explicitly; recognition-review rows are excluded
+        like the pending queue. Unstamped non-structured verdicts count
+        as older than any versioned policy. The previous policy version
+        is kept on the notes (``swept_from_policy_version``) so the reset
+        stays reconstructable. Returns the number reset.
+        """
+        from fmd.verify.policy import policy_version_number
+
+        threshold = policy_version_number(before_version)
+        if threshold is None:
+            raise ValueError(
+                f"sweep threshold must end in a version number, got {before_version!r}"
+            )
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                """
+                UPDATE claims SET
+                    verification_status = 'unverified',
+                    verified_by = NULL,
+                    verified_at = NULL,
+                    verification_notes = COALESCE(verification_notes, '{}'::jsonb)
+                        || jsonb_build_object(
+                            'swept_from_policy_version',
+                            COALESCE(verification_notes->>'policy_version', 'unstamped'),
+                            'swept_from_status', verification_status)
+                WHERE superseded_by IS NULL
+                  AND retired_at IS NULL
+                  AND verification_status <> 'unverified'
+                  AND COALESCE(verification_notes->>'verifier', '') <> 'structured_inventory'
+                  AND NOT ("""
+                + _RECOGNITION_REVIEW_SQL
+                + """)
+                  AND (
+                      verification_notes->>'policy_version' IS NULL
+                      OR COALESCE(
+                          substring(verification_notes->>'policy_version' from '([0-9]+)$')::int,
+                          -1) < %s
+                  )
+                RETURNING id
+                """,
+                (threshold,),
+            ).fetchall()
+        return len(rows)
+
     def list_review_queue(self, limit: int = 100) -> list[ClaimRecord]:
         """Claims a human should look at: rejected, then still-unverified.
 

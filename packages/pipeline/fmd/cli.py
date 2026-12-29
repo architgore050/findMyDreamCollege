@@ -1839,7 +1839,7 @@ def _fail_stage_with_server_error(
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
-    from fmd.db.repositories import ClaimsRepo, ExtractionsRepo
+    from fmd.db.repositories import ClaimsRepo, ExtractionsRepo, LLMCallsRepo
     from fmd.extract.pipeline import build_router
     from fmd.orchestrate.gpu_phases import ServerControlError
     from fmd.orchestrate.ledger import RunSummary, utcnow
@@ -1861,7 +1861,12 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     database = _database(args)
     try:
         claims = ClaimsRepo(database)
-        router = build_router(registry.models, mock=args.mock, fixtures_dir=args.fixtures)
+        # The audit sink writes one llm_calls row per routed call (Fix 5):
+        # standalone verify previously built a sink-free router, so its
+        # calls — repairs included — left no audit trail at all.
+        router = build_router(
+            registry.models, mock=args.mock, fixtures_dir=args.fixtures, sink=LLMCallsRepo(database)
+        )
         verifier = Verifier(
             router=router, claims=claims, policy=policy, predicates=registry.predicates
         )
@@ -1877,6 +1882,15 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             ),
         )
         record_summary(summary, run)
+        # Standalone capture (Fix 5): one best-effort pipeline_runs row via
+        # the SQL ledger, mirroring extract/acquire — before the DB closes,
+        # and never masking the run verdict.
+        try:
+            from fmd.orchestrate.ledger import SqlLedger
+
+            SqlLedger(database).record(summary)
+        except Exception:
+            pass
     except (VerifierUnavailable, PromptNotFound) as exc:
         print(f"fmd verify: {exc}", file=sys.stderr)
         return 1

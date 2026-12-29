@@ -14,6 +14,7 @@ unless the configured provider is ``openai_compatible``.
 from __future__ import annotations
 
 import hashlib
+import json
 import threading
 import time
 from pathlib import Path
@@ -451,6 +452,56 @@ class ModelRouter:
                 latency_ms=latency_ms,
                 cost_usd=cost,
                 cache_hit=cache_hit,
+            )
+        )
+
+    def audit_failed_call(
+        self,
+        purpose: str,
+        schema: type[BaseModel],
+        system: str,
+        user: str,
+        input_ref: str,
+        *,
+        error: str,
+    ) -> None:
+        """Audit one failed routed call (verify-phase1 Fix 5).
+
+        Provider errors raised before a result exists wrote no ``llm_calls``
+        row, so repair attempts that failed were invisible in the audit
+        trail (4 claims). The caller (the verifier's bundle/repair error
+        path) records the attempt here: one row per failed attempt with
+        the coded error in ``raw_response``, zero tokens, zero cost —
+        written only when a sink is configured, never raising into the
+        caller's error path.
+        """
+        if self.sink is None:
+            return
+        try:
+            profile = self._profile(purpose)
+        except LLMError:
+            return
+        self.sink.record(
+            LLMCallLog(
+                purpose=purpose,
+                prompt_sha256=prompt_hash(system, user),
+                prompt_path=None,
+                model=profile.model or "",
+                provider=profile.provider,
+                params={
+                    "schema": schema.__name__,
+                    "input_ref": input_ref,
+                    "temperature": profile.temperature,
+                    "guided_json": profile.guided_json,
+                    "max_tokens": profile.max_tokens,
+                    "error": error,
+                },
+                raw_response=json.dumps({"error": error}),
+                tokens_in=0,
+                tokens_out=0,
+                latency_ms=0,
+                cost_usd=0.0,
+                cache_hit=False,
             )
         )
 

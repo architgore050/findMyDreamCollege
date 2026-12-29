@@ -231,9 +231,18 @@ class VerificationRun:
     estimated_cost_usd: float = 0.0
     budget_exhausted: bool = False
     error: str | None = None
+    #: Live claims the re-verification sweep reset to unverified before
+    #: draining this run (verify-phase1 Fix 5); 0 when the sweep is off.
+    swept: int = 0
 
     def counts(self) -> dict[str, int]:
-        counts = {"attempted": len(self.decisions), "supported": 0, "rejected": 0, "unverified": 0}
+        counts = {
+            "attempted": len(self.decisions),
+            "supported": 0,
+            "rejected": 0,
+            "unverified": 0,
+            "swept": self.swept,
+        }
         for decision in self.decisions:
             counts[decision.status] += 1
         counts["calls"] = self.calls

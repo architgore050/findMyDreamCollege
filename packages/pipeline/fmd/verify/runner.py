@@ -33,8 +33,22 @@ def verify_pending(
     is entered only when there is at least one pending claim (an empty queue
     never loads a model) and stopped on every exit path.
     """
-    pending = claims.list_unverified(limit=limit)
     combined = VerificationRun()
+    # Re-verification sweep (verify-phase1 Fix 5): when configured, stale
+    # live verdicts reset to unverified first (counted `swept`), then the
+    # normal pending queue below drains them — one autonomous run, no
+    # hand-sequencing. Off unless sweep_before_policy_version is set.
+    threshold = getattr(getattr(verifier, "policy", None), "sweep_before_policy_version", None)
+    resetter = getattr(claims, "reset_stale_verifications", None)
+    if threshold and resetter is not None:
+        combined.swept = int(resetter(str(threshold)))
+        if combined.swept:
+            logger.info(
+                "verifier sweep reset %s live claim(s) stamped before %s to unverified",
+                combined.swept,
+                threshold,
+            )
+    pending = claims.list_unverified(limit=limit)
     verifier.start_run()
 
     grouped: dict[int, list[Any]] = {}
@@ -88,10 +102,13 @@ def record_summary(summary: Any, run: VerificationRun) -> None:
     summary.bump("unverified", counts["unverified"])
     summary.bump("verifier_calls", run.calls)
     summary.bump("verifier_repairs", run.repairs)
+    if counts.get("swept"):
+        summary.bump("verifier_swept", counts["swept"])
     summary.metadata["verifier"] = {
         "estimated_cost_usd": round(run.estimated_cost_usd, 6),
         "budget_exhausted": run.budget_exhausted,
         "error": run.error,
+        "swept": counts.get("swept", 0),
     }
     for decision in run.decisions:
         if decision.status == "rejected":

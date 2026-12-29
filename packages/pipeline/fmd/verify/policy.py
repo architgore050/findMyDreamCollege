@@ -16,6 +16,7 @@ the field (window 1200, bundle 8, one repair per claim).
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -53,12 +54,27 @@ class VerifyPolicy:
     #: wrong_field verdict. ``0`` disables repair (the claim is rejected on
     #: the first verdict); the verifier loop never exceeds this bound.
     repair_attempts_per_claim: int = DEFAULT_REPAIR_ATTEMPTS
+    #: Re-verification sweep threshold (``profiles.verify``
+    #: ``sweep_before_policy_version``; ``None`` = off, the default). When
+    #: set, the standalone runner first resets live claims stamped with an
+    #: older ``policy_version`` (or unstamped non-structured verdicts) to
+    #: unverified — counted ``swept`` — then drains them through the normal
+    #: verify queue. Structured-inventory claims are excluded (their new
+    #: ``structured_version`` stamp opts in later, never by version guess).
+    sweep_before_policy_version: str | None = None
 
     def __post_init__(self) -> None:
         if not str(self.policy_version).strip():
             raise ValueError("verify policy_version must be non-empty")
         if self.repair_attempts_per_claim < 0:
             raise ValueError("repair_attempts_per_claim must be >= 0")
+        if self.sweep_before_policy_version is not None and (
+            policy_version_number(self.sweep_before_policy_version) is None
+        ):
+            raise ValueError(
+                "verify sweep_before_policy_version must end in a version number"
+                f" (e.g. 'v7'), got {self.sweep_before_policy_version!r}"
+            )
 
     @classmethod
     def load(cls, models: ModelsConfig, profile: str = PROFILE) -> VerifyPolicy | None:
@@ -72,7 +88,13 @@ class VerifyPolicy:
         # ``0`` is a meaningful repair bound (no repairs), so it must not fall
         # through the ``or DEFAULT`` pattern the other knobs use.
         repair_attempts = data.get("repair_attempts_per_claim")
+        sweep_before = data.get("sweep_before_policy_version")
         return cls(
+            sweep_before_policy_version=(
+                str(sweep_before)
+                if sweep_before is not None and str(sweep_before).strip()
+                else None
+            ),
             window_chars=int(data.get("window_chars") or DEFAULT_WINDOW_CHARS),
             bundle_fields=max(1, int(data.get("bundle_fields_per_call") or DEFAULT_BUNDLE_FIELDS)),
             max_claims_per_run=max(0, int(data.get("max_claims_per_run") or DEFAULT_MAX_CLAIMS)),
@@ -116,6 +138,14 @@ class VerifyPolicy:
 
     def calls_for(self, claims: int) -> int:
         return math.ceil(claims / self.bundle_fields) if claims > 0 else 0
+
+
+def policy_version_number(version: str | None) -> int | None:
+    """The trailing integer of a policy version (``"v7"`` -> 7), or ``None``."""
+    if not version:
+        return None
+    match = re.search(r"(\d+)\s*$", str(version).strip())
+    return int(match.group(1)) if match else None
 
 
 def cost_per_1k_claims(policy: VerifyPolicy) -> dict[str, Any]:

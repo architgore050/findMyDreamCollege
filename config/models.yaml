@@ -355,7 +355,9 @@ profiles:
     # (scope_value_not_canonical) for predicates declaring value_terms.
     # v6 (verify-phase1 Fix 3): verify prompt v9 (interleaved-table row
     # association) + header-span seed widening.
-    policy_version: v6
+    # v7 (verify-phase1 Fix 5): re-verification sweep knob
+    # (sweep_before_policy_version, null = off).
+    policy_version: v7
     window_chars: 1200
     bundle_fields_per_call: 8
     # Verification is cheap local work: the cap bounds a runaway queue, it is
@@ -370,6 +372,12 @@ profiles:
     # wrong_field verdict. The verifier loop stops here and rejects the claim
     # with its recorded reason; 0 disables repair entirely.
     repair_attempts_per_claim: 1
+    # Re-verification sweep (verify-phase1 Fix 5): null = off. When set to a
+    # policy version, the standalone runner first resets live claims stamped
+    # with an older policy_version (plus unstamped non-structured verdicts)
+    # to unverified — counted `verifier_swept` — then drains them normally.
+    # Structured-inventory claims are excluded until their stamp opts in.
+    sweep_before_policy_version: null
     pricing: {input_per_mtok: 0.0, output_per_mtok: 0.0}
     cost_model: {input_tokens_per_call: 900, output_tokens_per_call: 120}
   # NOTE: there is no `ocr_vlm` profile. OCR is an acquisition *stage* (T2/T2b

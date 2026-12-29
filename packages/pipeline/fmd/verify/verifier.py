@@ -596,17 +596,19 @@ class Verifier:
         )
 
     def _ask_bundle(self, bundle: Bundle, run: VerificationRun) -> dict[str, FieldJudgement] | None:
+        message = bundle_message(bundle)
         try:
             payload = self.router.call(
                 PURPOSE,
                 VerdictBundle,
                 self.prompt.text,
-                bundle_message(bundle),
+                message,
                 input_ref=_input_ref(bundle),
             )
         except LLMError as exc:
             run.error = _error_reason(exc)
             logger.warning("verifier call failed: %s", exc)
+            self._audit_failed(self.prompt.text, message, _input_ref(bundle), exc)
             return None
         run.calls += 1
         self._claimed += len(bundle.views)
@@ -620,17 +622,21 @@ class Verifier:
         if not self._can_verify(1):
             run.budget_exhausted = True
             return None
+        message = repair_message(view, window, previous, self._narrower_question(view))
         try:
             payload = self.router.call(
                 PURPOSE,
                 VerdictBundle,
                 self.repair_prompt.text,
-                repair_message(view, window, previous, self._narrower_question(view)),
+                message,
                 input_ref=f"repair:{view.key}:{previous}",
             )
         except LLMError as exc:
             run.error = _error_reason(exc)
             logger.warning("verifier repair failed: %s", exc)
+            self._audit_failed(
+                self.repair_prompt.text, message, f"repair:{view.key}:{previous}", exc
+            )
             return None
         run.calls += 1
         run.repairs += 1
@@ -639,6 +645,23 @@ class Verifier:
         run.estimated_cost_usd += self.policy.cost_per_call
         judgements = _judgement_map(payload)
         return judgements.get(view.key)
+
+    def _audit_failed(self, system: str, message: str, input_ref: str, exc: LLMError) -> None:
+        """Write the llm_calls row for a failed verifier call (Fix 5).
+
+        Successful and cache-hit calls are audited by the router; a raised
+        ``LLMError`` produced no row, so failed attempts (notably repairs)
+        were invisible. The router owns the sink — ask it to record the
+        failure; routers without the hook (test doubles) simply skip, and
+        an audit failure never masks the verifier's own error path.
+        """
+        auditor = getattr(self.router, "audit_failed_call", None)
+        if auditor is None:
+            return
+        try:
+            auditor(PURPOSE, VerdictBundle, system, message, input_ref, error=str(exc))
+        except Exception:  # audit must never mask the verdict path
+            logger.debug("failed-call audit raised", exc_info=True)
 
     def _decide(
         self,
