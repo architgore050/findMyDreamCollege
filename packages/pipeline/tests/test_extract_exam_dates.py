@@ -673,3 +673,67 @@ def test_exam_state_abbreviation_in_context_matches_specific_value() -> None:
 
     assert any(c.predicate == "exam.state" for c in result.claims)
     assert not any(r.predicate == "exam.state" for r in result.rejections)
+
+
+# ------------------------------------------- repeated bare date (doc29 shape)
+#
+# A bare date quoted for a window end occurs twice in one notification
+# (window line + summary line): every occurrence parses (predicate-aware)
+# to the SAME date, so the value cannot depend on location and the quote
+# resolves value_neutral instead of ambiguous_span.
+
+
+def test_repeated_bare_close_date_resolves_value_neutral_on_last_occurrence() -> None:
+    text = (
+        "NEET UG counselling schedule 2026\n"
+        "Online registration window: 10.10.2026 to 18.10.2026.\n"
+        "Summary: registration closes on 18.10.2026.\n"
+    )
+    document = _minimal_notification(registration_closes=field("18.10.2026"))
+
+    result = validate(document, text)
+
+    closes = [c for c in result.claims if c.predicate == "exam.registration_closes"]
+    assert len(closes) == 1
+    assert closes[0].value == "2026-10-18"
+    assert closes[0].qualifier["disambiguation"] == "value_neutral"
+    # Predicate-aware choice: the LAST occurrence for a closes predicate.
+    assert closes[0].char_start == text.rindex("18.10.2026")
+    assert text[closes[0].char_start : closes[0].char_end] == closes[0].quote
+
+
+def test_repeated_bare_open_date_resolves_value_neutral_on_first_occurrence() -> None:
+    text = (
+        "NEET UG counselling schedule 2026\n"
+        "Registration opens on 10.10.2026.\n"
+        "Window: 10.10.2026 to 18.10.2026.\n"
+    )
+    document = _minimal_notification(registration_opens=field("10.10.2026"))
+
+    result = validate(document, text)
+
+    opens = [c for c in result.claims if c.predicate == "exam.registration_opens"]
+    assert len(opens) == 1
+    assert opens[0].value == "2026-10-10"
+    assert opens[0].qualifier["disambiguation"] == "value_neutral"
+    # Predicate-aware choice: the FIRST occurrence for an opens predicate.
+    assert opens[0].char_start == text.index("10.10.2026")
+
+
+def test_repeated_multi_date_span_for_single_date_predicate_stays_ambiguous() -> None:
+    """Disagreement/undecidability is not papered over: a repeated range
+    span quoted for the single-date exam.date predicate derives to no one
+    date at any occurrence, so it stays ambiguous."""
+    text = (
+        "NEET UG counselling schedule 2026\n"
+        "Sitting window: 10.10.2026 to 18.10.2026.\n"
+        "Reminder: 10.10.2026 to 18.10.2026.\n"
+    )
+    document = _minimal_notification(exam_date=field("10.10.2026 to 18.10.2026"))
+
+    result = validate(document, text)
+
+    assert not any(c.predicate == "exam.date" for c in result.claims)
+    rejections = [r for r in result.rejections if r.predicate == "exam.date"]
+    assert len(rejections) == 1
+    assert rejections[0].reason == "ambiguous_span"

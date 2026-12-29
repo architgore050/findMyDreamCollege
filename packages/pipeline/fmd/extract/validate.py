@@ -380,6 +380,13 @@ _CURRENCY_TOKEN = re.compile(
     # 500/-", "रु. 500" and a caption "राशि (रू में)" are money. The
     # lookarounds refuse a token buried inside a Devanagari word ("रूप" =
     # form, "रुचि", "रूट" never match: a Devanagari letter follows).
+    # A glued trailing 0 ("रू0 500/-") is a danda/OCR artifact adjacent to
+    # the currency token, never an amount of zero: the first alternative
+    # consumes that single 0 when no digit follows it, so the amount that
+    # follows parses as the amount; "रू0500" keeps its digits (0 followed
+    # by a digit is not consumed) and a bare "रू0" still refuses coded
+    # downstream for lack of an amount.
+    r"|(?<![\u0900-\u097f])(?:रू|रु)\.?(?:0(?![\d\u0900-\u097f]))"
     r"|(?<![\u0900-\u097f])(?:रू|रु)\.?(?![\u0900-\u097f])",
     re.I,
 )
@@ -667,6 +674,10 @@ def _currency_code(token: str) -> str:
     if token in _CURRENCY_NAMES:
         return _CURRENCY_NAMES[token]
     lowered = token.lower().rstrip(".")
+    # The glued danda/OCR-artifact 0 ("रू0") is consumed with the token but
+    # is not part of the currency word.
+    if lowered.endswith("0"):
+        lowered = lowered[:-1]
     if lowered in {"rs", "inr", "rupee", "rupees", "रूपये", "रुपये", "रूपया", "रुपया", "रु", "रू"}:
         return "INR"
     return token.upper()
@@ -4245,6 +4256,69 @@ def _value_neutral_resolution(
     )
 
 
+def _date_value_neutral_resolution(
+    text: str,
+    quote: str,
+    spec: FieldSpec,
+    *,
+    pages: Sequence[Any] | None,
+    sections: Sequence[Any] | None,
+) -> SpanResolution | None:
+    """Resolve a repeated bare-date quote when every occurrence parses alike.
+
+    A bare printed date ("18.10.2026") quoted for a registration close may
+    occur twice in one notification (window line + summary line); the ladder
+    calls it ambiguous, yet the value cannot depend on which occurrence is
+    chosen when ALL of them parse (predicate-aware) to the same date. That
+    is the doc29 shape. Occurrences that disagree — or any occurrence that
+    does not parse — keep the ambiguous rejection. The chosen occurrence is
+    predicate-aware: last for closes predicates, first otherwise, recorded
+    as ``value_neutral`` like the text rung.
+    """
+    if spec.unit_kind != "date":
+        return None
+    hits = _quote_occurrences(text, quote)
+    if len(hits) < 2:
+        return None
+    values: list[tuple[Any, Any]] = []
+    for start, end, _mode in hits:
+        derived = _date_derived_value(text[start:end], text[start:end], predicate=spec.predicate)
+        if derived.reason is not None or derived.value is None:
+            return None
+        values.append((derived.value, derived.precision))
+    if any(value != values[0] for value in values[1:]):
+        return None
+    index = len(hits) - 1 if spec.predicate in _DATE_LAST_PREDICATES else 0
+    start, end, mode = hits[index]
+    matched = text[start:end]
+    page_bounds = _normalise_pages(pages)
+    section_bounds = _normalise_sections(sections)
+    page = _page_containing(start, end, page_bounds) if page_bounds else None
+    section = _section_containing(start, end, section_bounds) if section_bounds else None
+    return SpanResolution(
+        "resolved",
+        SpanMatch(
+            start,
+            end,
+            matched,
+            mode,  # type: ignore[arg-type]
+            1.0 if mode == "exact" else _ratio(quote, matched),
+        ),
+        disambiguation="value_neutral",
+        scope="page" if page is not None else ("section" if section is not None else "document"),
+        page_no=(
+            page.page_no if page is not None else (section.page_no if section is not None else None)
+        ),
+        scope_span=(
+            (page.start, page.end)
+            if page is not None
+            else ((section.start, section.end) if section is not None else None)
+        ),
+        scope_label=(section.heading_text if page is None and section is not None else None),
+        scope_path=section.path if page is None and section is not None else None,
+    )
+
+
 def _reroute_entries(entries: list[_ResolvedField], predicate_rules: Any | None) -> None:
     """Re-attribute a resolved quote to the predicate that owns its scope.
 
@@ -4602,6 +4676,19 @@ def validate_document(
             )
             if neutral is not None:
                 resolution = neutral
+                entry.resolution = resolution
+        if resolution.status == "ambiguous" and spec.unit_kind == "date":
+            # Repeated bare date: resolve only when every occurrence parses
+            # (predicate-aware) to the same date; disagreement stays ambiguous.
+            neutral_date = _date_value_neutral_resolution(
+                text,
+                str(extracted.quote),
+                spec,
+                pages=pages,
+                sections=sections,
+            )
+            if neutral_date is not None:
+                resolution = neutral_date
                 entry.resolution = resolution
         if resolution.status == "ambiguous":
             entry.rejection = Rejection(

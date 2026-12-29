@@ -1592,6 +1592,32 @@ def test_devanagari_ru_in_span_validates_amount() -> None:
     assert claim.qualifier["period"] == "per_year"
 
 
+def test_devanagari_glued_zero_is_currency_artifact_not_amount() -> None:
+    """``रू0 500/-``: the glued 0 is a danda/OCR artifact on the currency
+    token, never an amount of zero — the amount is 500, in INR (both
+    spellings). A bare ``रू0`` with no following amount still refuses coded."""
+    for spelling in ("रू0", "रु0"):
+        text = f"शुल्क: {spelling} 500/- प्रति वर्ष\n"
+        document = FeeStructure(mandatory_fees=field(f"शुल्क: {spelling} 500/- प्रति वर्ष"))
+
+        result = validate_document(
+            document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED
+        )
+
+        assert result.rejections == [], spelling
+        claim = next(item for item in result.claims if item.predicate == "fee.mandatory")
+        assert claim.value == 500, spelling
+        assert claim.unit == "INR", spelling
+
+    # Bare artifact token alone: currency printed, no amount — coded refusal.
+    text = "शुल्क: रू0 प्रति वर्ष\n"
+    document = FeeStructure(mandatory_fees=field("शुल्क: रू0 प्रति वर्ष"))
+    result = validate_document(document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED)
+
+    assert result.claims == []
+    assert [r.reason for r in result.rejections] == ["unparseable_value"]
+
+
 # -------------------------------------------- normalisation never accepts a lie
 # The three unresolved spans in the scale-50 run were checked against their
 # documents: a Hindi quote that drops printed characters, an ellipsis-joined

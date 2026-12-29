@@ -145,7 +145,7 @@ def test_occurrence_count_counts_full_text_repeats() -> None:
 
 def test_generic_quote_context_rule_shipped_and_old_prompts_kept() -> None:
     for name, latest, previous in (
-        ("curriculum", "v8", "v7"),
+        ("curriculum", "v9", "v8"),
         ("accreditation", "v11", "v10"),
     ):
         prompt = load_prompt(name)
@@ -154,3 +154,8 @@ def test_generic_quote_context_rule_shipped_and_old_prompts_kept() -> None:
         flattened = " ".join(prompt.text.split()).lower()
         assert "generic quotes need context" in flattened
         assert "must also return `context`" in flattened
+    # v9 (extract phase-3 #3): repeatedly-occurring name fields REQUIRE
+    # verbatim neighbouring context — the doc200 affiliation-header shape.
+    curriculum = " ".join(load_prompt("curriculum").text.split()).lower()
+    assert "repeatedly-occurring name fields require context" in curriculum
+    assert "affiliation header" in curriculum

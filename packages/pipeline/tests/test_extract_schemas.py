@@ -72,7 +72,7 @@ def test_every_family_keeps_v1_v2_and_tabular_families_add_their_next_version() 
     latest = {
         "accreditation": "v11",
         "cost_of_living": "v4",
-        "curriculum": "v8",
+        "curriculum": "v9",
         "exam_notification": "v6",
         "fee_structure": "v8",
         "placement_report": "v7",
