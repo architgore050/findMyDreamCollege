@@ -932,6 +932,7 @@ class BatchedRunner:
             # Cache-only mode: read stored parses, never convert. A miss stays
             # deferred with its reason recorded.
             stage.run(summary=summary, limit=limit)
+            self._fold_phase_b_pages(summary)
             return
         manager = self._phase_manager()
         with manager.acquire_phase(device=self.device, stage="extract_batched") as window:
@@ -967,6 +968,22 @@ class BatchedRunner:
             # cycle path starts the server itself when its batch needs it.
             window.restart = bool(self._pending_snapshots(1))
         summary.metadata["phase_b_gpu_window"] = window.as_dict()
+        self._fold_phase_b_pages(summary)
+
+    def _fold_phase_b_pages(self, summary: RunSummary) -> None:
+        """Count Phase-B converted pages in the run's acquire counters.
+
+        Phase B converts inside its own window (child or in-process), before
+        the extract cycles start, and records its pages only under
+        ``plan.phase_b.pages_converted_only_when_plausible``. The run summary
+        must also carry them as ``pages_converted`` — the counter of the
+        window that converted them — or the run's conversion accounting
+        silently drops every Phase-B page (the cycles that later read those
+        parses are cache hits and correctly convert nothing).
+        """
+        pages = int(summary.counts.get("plan.phase_b.pages_converted_only_when_plausible") or 0)
+        if pages:
+            summary.bump("pages_converted", pages)
 
     def _plan_deferrals_in_child(
         self, summary: RunSummary, *, window: PhaseWindow, limit: int | None

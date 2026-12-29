@@ -282,6 +282,22 @@ class Extractor:
         count_unplanned: bool = True,
         phases: Iterable[SlotPhase] | None = None,
     ) -> None:
+        # Explicit zeros for the contract §3 extract counters: an absent key
+        # reads as "not looked" downstream, so a clean run must say t3=0
+        # (not omit t3) for the coverage equation queued = accounted to be
+        # checkable from the summary alone.
+        for key in (
+            "t3",
+            "skipped",
+            "reused",
+            "deferred",
+            "abstained",
+            "acquisition_failed",
+            "chunk_failed_windows",
+            "chunk_budget_exhausted",
+            "abstain_unflagged",
+        ):
+            summary.counts.setdefault(key, 0)
         if count_unplanned:
             self._count_unplanned(summary)
         # One counter for every routed call of this run (extraction, chunk
@@ -1347,12 +1363,18 @@ def _rejection_records(items: Iterable[Any], outcomes: Iterable[Any]) -> list[di
     string cannot answer whether the source or the pipeline produced the
     rejection, so each record keeps the field, the attempted quote and the
     resolver's classification beside the reason.
+
+    Keyed by ``(field, window)``: a chunked document rejects the same field
+    once per window, and the outcomes arrive in the same window order the
+    rejections were appended, so each rejection pairs with its own window's
+    outcome (FIFO per field) — never the first window's quote attributed to
+    every window (the chunked ``model_output`` misattribution).
     """
-    by_field: dict[str, Any] = {}
+    by_field: dict[str, list[Any]] = {}
     for outcome in outcomes or ():
         name = getattr(outcome, "field", None)
-        if isinstance(name, str) and name not in by_field:
-            by_field[name] = outcome
+        if isinstance(name, str):
+            by_field.setdefault(name, []).append(outcome)
     records: list[dict[str, Any]] = []
     for item in items:
         payload = (
@@ -1360,8 +1382,10 @@ def _rejection_records(items: Iterable[Any], outcomes: Iterable[Any]) -> list[di
             if hasattr(item, "as_dict")
             else {"reason": str(getattr(item, "reason", "rejected"))}
         )
-        outcome = by_field.get(str(payload.get("field")))
+        queue = by_field.get(str(payload.get("field"))) or []
+        outcome = queue.pop(0) if queue else None
         if outcome is not None:
+            payload["window"] = getattr(outcome, "window", None)
             payload["model_output"] = {
                 "quote": getattr(outcome, "quote", None),
                 "disambiguation": getattr(outcome, "disambiguation", None),

@@ -218,10 +218,16 @@ def _stage_summaries(
     return {}
 
 
+#: Stages whose in-window VRAM is conversion work. Only samples from these
+#: stages may be labelled a conversion peak; an extract/LLM stage's samples
+#: measure the model server, however large they are.
+_CONVERSION_STAGES = frozenset({"acquire"})
+
+
 def _vram_peaks(
     events: Iterable[dict[str, Any]],
-) -> tuple[float | None, float | None]:
-    """``(conversion_peak, restart_peak)`` VRAM (MiB) across resource samples.
+) -> tuple[float | None, float | None, float | None]:
+    """``(conversion_peak, server_peak, restart_peak)`` VRAM (MiB).
 
     Samples the pipeline sampler marked ``post_exit`` (taken after the stage
     child exited — the sampler's final sample on stop) measure the host
@@ -229,11 +235,17 @@ def _vram_peaks(
     window before the child died. They are the restart peak, never the
     conversion peak: attributing the restarted server's 14.7 GiB to a
     1.9 GiB conversion is exactly the misattribution this split exists to
-    prevent. Samples without the marker (recorded runs predating it, other
-    producers) are in-window evidence. Either peak is ``None`` (UNKNOWN)
-    when no sample of its kind exists.
+    prevent. In-window samples from a converting stage (``acquire``) are the
+    conversion peak; in-window samples from any other stage — extract is
+    the measured case — measure the LLM server and are the server peak:
+    labelling the server's 14 GiB a "conversion peak" for a stage that
+    converts nothing is the same misattribution in the other direction.
+    Samples without a stage are unattributed, hence server-side, never
+    conversion. Either peak is ``None`` (UNKNOWN) when no sample of its
+    kind exists.
     """
     conversion: float | None = None
+    server: float | None = None
     restart: float | None = None
     for event in events:
         value = event.get("vram_used_mib")
@@ -243,20 +255,24 @@ def _vram_peaks(
         if event.get("post_exit") is True:
             if restart is None or numeric > restart:
                 restart = numeric
-        elif conversion is None or numeric > conversion:
-            conversion = numeric
-    return conversion, restart
+        elif str(event.get("stage") or "") in _CONVERSION_STAGES:
+            if conversion is None or numeric > conversion:
+                conversion = numeric
+        elif server is None or numeric > server:
+            server = numeric
+    return conversion, server, restart
 
 
 def _vram_peak(events: Iterable[dict[str, Any]]) -> float | None:
-    """Conversion-phase peak ``vram_used_mib`` (UNKNOWN if none sampled).
+    """In-window peak ``vram_used_mib`` (UNKNOWN if none sampled).
 
     Post-exit samples are excluded (see :func:`_vram_peaks`): the headline
     peak answers "how much VRAM did the stage's own work use", never "how
     much did the restarted server hold afterwards".
     """
-    conversion, _restart = _vram_peaks(events)
-    return conversion
+    conversion, server, _restart = _vram_peaks(events)
+    peaks = [peak for peak in (conversion, server) if peak is not None]
+    return max(peaks) if peaks else None
 
 
 def _rss_peak(events: Iterable[dict[str, Any]]) -> tuple[float | None, dict[str, float]]:
@@ -756,6 +772,7 @@ def _aggregate_rejections(summaries: dict[str, dict[str, Any]]) -> dict[str, Any
                             "reason": reason,
                             "detail": item.get("detail"),
                             "input_quote": item.get("quote"),
+                            "window": item.get("window"),
                             "guard": item.get("guard"),
                             "model_output": item.get("model_output"),
                         }
@@ -1844,6 +1861,33 @@ def _build_incidents(
             parts=[unknown.get("count")],
             extra={"count": unknown.get("count")},
         )
+    for stage_name in ("extract", "extract_batched"):
+        for outcome in (summaries.get(stage_name) or {}).get("outcomes") or []:
+            if not isinstance(outcome, dict) or outcome.get("outcome") != "refused":
+                continue
+            # A refused document (admission gate: no_mlt_programme and kin)
+            # made no model call and wrote no claims, but it is a negative
+            # incident like any other: without this record the refusal was
+            # visible only as a counter, with no artifact to analyse.
+            reason = str(outcome.get("reason") or "refused")
+            add(
+                "refused_doc",
+                stage=stage_name,
+                reason=reason,
+                parts=[
+                    outcome.get("snapshot_id"),
+                    outcome.get("document_id"),
+                    reason,
+                    outcome.get("url"),
+                ],
+                extra={
+                    "snapshot_id": outcome.get("snapshot_id"),
+                    "document_id": outcome.get("document_id"),
+                    "url": outcome.get("url"),
+                    "signals": outcome.get("signals"),
+                    "plan_recorded": outcome.get("plan_recorded"),
+                },
+            )
     for record in (flags or {}).get("records") or []:
         stage = str(record.get("stage") or "extract")
         extraction_id = record.get("extraction_id")
@@ -1885,11 +1929,17 @@ def _build_incidents(
             "rejected_claim",
             stage=stage,
             reason=str(record.get("reason") or "unknown"),
+            # Identity includes quote + window: the same field rejected in
+            # two chunk windows (or with two different quotes) is two
+            # incidents — collapsing them by field+reason alone lost records
+            # (103 rejection records -> 96 incident files, measured).
             parts=[
                 record.get("snapshot_id"),
                 record.get("document_id"),
                 record.get("field"),
                 record.get("reason"),
+                record.get("input_quote"),
+                record.get("window"),
                 record.get("url"),
             ],
             extra={
@@ -1899,6 +1949,7 @@ def _build_incidents(
                 "field": record.get("field"),
                 "predicate": record.get("predicate"),
                 "input_quote": record.get("input_quote"),
+                "window": record.get("window"),
                 "detail": record.get("detail"),
                 "guard": record.get("guard"),
                 "model_output": record.get("model_output"),
@@ -2073,7 +2124,8 @@ def compute_run_stats(
     pages = _aggregate_pages(summaries)
     tiers = _aggregate_tiers(summaries)
     page_quarantine = _aggregate_page_quarantine(summaries)
-    vram_peak, vram_restart_peak = _vram_peaks(scoped_events)
+    vram_conversion_peak, vram_server_peak, vram_restart_peak = _vram_peaks(scoped_events)
+    vram_peak = _vram_peak(scoped_events)
     rss_peak, rss_peak_by_stage = _rss_peak(scoped_events)
     (
         rss_tree_peak,
@@ -2122,10 +2174,14 @@ def compute_run_stats(
         "tiers": tiers,
         "pages": pages,
         "vram_peak_mib": vram_peak,
-        # Conversion-phase vs post-exit (restart) peaks, held apart: the
-        # headline peak is the conversion peak; the restarted server's VRAM
-        # is reported only as the restart peak.
-        "vram_conversion_peak_mib": vram_peak,
+        # Conversion vs server vs post-exit (restart) peaks, held apart and
+        # labelled by the stage that produced the samples: the conversion
+        # peak exists only for stages that convert (acquire). An
+        # extract/LLM run reports its server peak here instead, with the
+        # conversion peak UNKNOWN (None) — never the server's VRAM wearing
+        # a conversion label.
+        "vram_conversion_peak_mib": vram_conversion_peak,
+        "vram_server_peak_mib": vram_server_peak,
         "vram_restart_peak_mib": vram_restart_peak,
         "rss_peak_mib": rss_peak,
         "rss_peak_mib_by_stage": rss_peak_by_stage,

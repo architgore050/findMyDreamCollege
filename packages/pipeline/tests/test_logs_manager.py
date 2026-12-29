@@ -875,6 +875,121 @@ def test_legacy_reason_strings_are_still_counted(tmp_path: Path):
     assert len([i for i in stats["incidents"] if i["kind"] == "rejected_claim"]) == 2
 
 
+def test_rejected_claim_incidents_do_not_collide_across_windows_or_quotes(tmp_path: Path):
+    """Incident identity includes quote + window (extract phase-1): the same
+    field rejected in two chunk windows produced one incident file for two
+    records (103 records -> 96 files, measured). Incidents == records now.
+    """
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    rejections = []
+    for window, quote in ((1, "Tuition fee 8500"), (2, "Tuition fee 9500")):
+        rejections.append(
+            {
+                "field": "tuition_amount",
+                "predicate": "fee.tuition",
+                "reason": "ambiguous_span",
+                "detail": "quote occurs more than once",
+                "quote": quote,
+                "window": window,
+                "guard": None,
+                "model_output": {"quote": quote, "window": window},
+            }
+        )
+    summary = {
+        "stage": "extract",
+        "counts": {"extracted": 1, "rejected_claims": 2},
+        "outcomes": [
+            {
+                "snapshot_id": 68,
+                "document_id": 84,
+                "extraction_id": 265,
+                "outcome": "extracted",
+                "claims": 0,
+                "rejected": 2,
+                "reasons": ["ambiguous_span", "ambiguous_span"],
+                "rejections": rejections,
+            },
+            {
+                "snapshot_id": 69,
+                "document_id": 85,
+                "url": "https://example.invalid/not-mlt.pdf",
+                "outcome": "refused",
+                "reason": "no_mlt_programme",
+                "signals": {"pages": 2},
+                "plan_recorded": True,
+            },
+        ],
+    }
+    (raw / "03-extract.stdout.log").write_text(json.dumps(summary) + "\n", encoding="utf-8")
+
+    stats = compute_run_stats(tmp_path)
+
+    incidents = [i for i in stats["incidents"] if i["kind"] == "rejected_claim"]
+    assert len(incidents) == stats["rejected_claims"]["count"] == 2
+    assert len({i["incident_id"] for i in incidents}) == 2
+    assert {(i["input_quote"], i["window"]) for i in incidents} == {
+        ("Tuition fee 8500", 1),
+        ("Tuition fee 9500", 2),
+    }
+    # A refused document is an incident too, with its gate signals attached.
+    refused = [i for i in stats["incidents"] if i["kind"] == "refused_doc"]
+    assert len(refused) == 1
+    assert refused[0]["reason"] == "no_mlt_programme"
+    assert refused[0]["signals"] == {"pages": 2}
+
+
+def test_extract_stage_vram_is_the_server_peak_never_a_conversion_peak(tmp_path: Path):
+    """VRAM labelling (extract phase-1): an extract run converts nothing, so
+    its in-window VRAM is the LLM server's. The conversion peak stays
+    UNKNOWN (None); the server peak carries the number.
+    """
+    run_id = "extract-peak-run"
+    run_dir = tmp_path / "run"
+    raw = run_dir / "raw" / run_id
+    raw.mkdir(parents=True)
+    summary = {
+        "run_id": run_id,
+        "stage": "extract",
+        "counts": {"extracted": 1},
+        "failures": [],
+    }
+    (raw / "01-extract.stdout.log").write_text(json.dumps(summary) + "\n", encoding="utf-8")
+    events = [
+        {
+            "event": "run.start",
+            "run_id": run_id,
+            "chain": ["extract"],
+            "ts": "2026-12-29T00:00:00Z",
+        },
+        {
+            "event": "resource.sample",
+            "run_id": run_id,
+            "stage": "extract",
+            "vram_used_mib": 14772.0,
+            "post_exit": False,
+            "ts": "2026-12-29T00:01:00Z",
+        },
+        {
+            "event": "run.end",
+            "run_id": run_id,
+            "status": "ok",
+            "exit_code": 0,
+            "duration_s": 1.0,
+            "ts": "2026-12-29T00:02:00Z",
+        },
+    ]
+    (run_dir / "events.ndjson").write_text(
+        "".join(json.dumps(event) + "\n" for event in events), encoding="utf-8"
+    )
+
+    stats = compute_run_stats(run_dir, run_id=run_id)
+
+    assert stats["vram_conversion_peak_mib"] is None
+    assert stats["vram_server_peak_mib"] == 14772.0
+    assert stats["vram_peak_mib"] == 14772.0
+
+
 # ------------------------------------------------------------------ persist
 
 

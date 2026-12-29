@@ -573,6 +573,13 @@ def test_phase_b_ocrs_a_textless_deferral_inside_a_window(tmp_path) -> None:
     assert f"convert:{marker}" in harness.events
     assert summary.metadata["phase_b_gpu_window"]["device"] == "cuda"
     assert summary.counts["plan.phase_b.pages_extractable"] == 3
+    # Phase-B converted pages also land in the run's acquire counter (the
+    # window that converted them), not only under plan.phase_b.* keys.
+    assert (
+        summary.counts["pages_converted"]
+        == summary.counts["plan.phase_b.pages_converted_only_when_plausible"]
+    )
+    assert summary.counts["pages_converted"] > 0
 
 
 def test_phase_b_child_never_overlaps_a_server_or_slot_event(tmp_path) -> None:
