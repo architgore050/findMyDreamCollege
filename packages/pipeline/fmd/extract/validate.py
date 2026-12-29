@@ -143,7 +143,12 @@ REWRITE_CONFIDENCE_PENALTY = 0.95
 #: predecessors for every field it ATTEMPTED (any outcome), not only the
 #: predicates it emitted, so a derivation change cannot leave a wrong
 #: live claim behind merely because the new pass rejected that field.
-DERIVATION_VERSION = "6"
+#: "7": registration neighbourhood guards — a scrutiny-fee window
+#: (``scrutiny_window``) and a counselling-schedule window quoted while
+#: ``exam_name`` abstained (``counselling_schedule_without_exam_name``)
+#: reject the registration/fee predicates coded instead of publishing
+#: dates/fees the span's own wording never owned.
+DERIVATION_VERSION = "7"
 
 RejectionReason = Literal[
     "missing_quote",
@@ -522,6 +527,48 @@ _AFFILIATION_UNDER = re.compile(r"\bunder\s+(?:[A-Z][A-Za-z.'’&-]*\s+){1,5}Uni
 #: explicit wording above: a row/line neighbourhood, not the whole
 #: document (the same locality as ``CONTEXT_WINDOW_CHARS``).
 AFFILIATION_NEIGHBOURHOOD_CHARS = 200
+
+#: Characters either side of a resolved registration/fee span searched for
+#: the scrutiny wording that owns the window instead (doc192/doc146
+#: shapes): the quote is often a bare date/amount fragment with the
+#: scrutiny-fee sentence ~1 sentence outside the span, so the schema's
+#: quote-only rejects never fire. Same locality as the affiliation guard.
+REGISTRATION_NEIGHBOURHOOD_CHARS = 200
+#: Scrutiny tokens that mark a scrutiny-fee window. The English token
+#: alone rejects (mirroring the schema's ``quote_rejects`` English
+#: pattern); a Hindi token rejects only with ``शुल्क`` (fee) inside the
+#: same neighbourhood (mirroring the Hindi quote patterns, widened from
+#: the span to the neighbourhood).
+_SCRUTINY_TOKEN = re.compile(r"(?i)\bscrutiny\b|स्कूटनी|स्क्यूटनी")
+_SCRUTINY_ENGLISH = re.compile(r"(?i)\bscrutiny\b")
+#: Predicates a scrutiny window can never evidence: the registration
+#: window and the exam fee (2427: the 500 scrutiny fee as ``exam.fee``).
+_SCRUTINY_GUARD_PREDICATES = frozenset(
+    {
+        "exam.registration_opens",
+        "exam.registration_closes",
+        "exam_registration_opens",
+        "exam_registration_closes",
+        "exam.fee",
+    }
+)
+#: Counselling-schedule wording (doc29 shape): a counselling word plus a
+#: schedule/table word inside the registration span's neighbourhood marks
+#: the window as a counselling schedule, not an exam registration.
+_COUNSELLING_WORD = re.compile(r"(?i)\b(?:counselling|counseling)\b")
+_SCHEDULE_WORD = re.compile(r"(?i)\b(?:schedule|table)\b")
+_REGISTRATION_DATE_PREDICATES = (
+    "exam.registration_opens",
+    "exam.registration_closes",
+    "exam_registration_opens",
+    "exam_registration_closes",
+)
+
+
+def _span_neighbourhood(text: str, start: int, end: int, chars: int) -> str:
+    """The ``±chars`` window around ``[start, end)`` in ``text``."""
+    return text[max(0, start - chars) : min(len(text), end + chars)]
+
 
 _PERIOD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     # Devanagari words are printed period words, not a guess: वर्ष = year,
@@ -4867,7 +4914,16 @@ def validate_document(
     _reroute_grade_entries(resolved)
     _apply_period_sources(resolved)
 
-    guards = _cross_guards(resolved)
+    # ``exam_name`` abstained (null quote, no resolved entry): the
+    # counselling cross-guard keys on exactly this outcome, so a
+    # counselling-schedule window quoted for registration dates abstains
+    # as a consistent pair instead of one date surviving the verifier
+    # and its twin rejecting (doc29: 2406 supported / 2407 rejected).
+    exam_name_abstained = any(
+        outcome.field == "exam_name" and outcome.outcome == "abstained"
+        for outcome in result.outcomes
+    )
+    guards = _cross_guards(resolved, text=text, exam_name_abstained=exam_name_abstained)
 
     context = _context_values(resolved)
     for entry in resolved:
@@ -5073,6 +5129,13 @@ def _quote_guard(entry: _ResolvedField, text: str) -> tuple[str, str] | None:
     of the resolved span in ``text``. A bare name span — self-name,
     footer/header, publisher imprint — never passes on span luck.
 
+    The registration predicates and ``exam.fee`` have the mirror-image
+    neighbourhood guard (``scrutiny_window``): scrutiny-fee wording
+    within ``REGISTRATION_NEIGHBOURHOOD_CHARS`` of the resolved span
+    rejects coded, because a bare date/amount fragment quoted from next
+    door to the scrutiny sentence is that sentence's window, not
+    registration evidence.
+
     Returns ``(guard_name, detail)`` for the rejection, or ``None``.
     """
     spec = entry.spec
@@ -5100,6 +5163,28 @@ def _quote_guard(entry: _ResolvedField, text: str) -> tuple[str, str] | None:
                 f"quote_rejects:{spec.predicate}",
                 "the quote is a known wrong-field shape for "
                 f"{spec.predicate} (a different kind of statement, not this field's evidence)",
+            )
+    if spec.predicate in _SCRUTINY_GUARD_PREDICATES:
+        # Neighbourhood scrutiny guard (doc192/doc146 shapes): the quote
+        # itself is a bare date/amount fragment, but the scrutiny-fee
+        # wording that owns the window sits just outside the span. The
+        # quote-only rejects above cannot see it; the ±200 neighbourhood
+        # can. Genuine registration windows carry no scrutiny wording
+        # nearby and are unaffected.
+        neighbourhood = _span_neighbourhood(
+            text, match.start, match.end, REGISTRATION_NEIGHBOURHOOD_CHARS
+        )
+        english_scrutiny = _SCRUTINY_ENGLISH.search(neighbourhood) is not None
+        hindi_scrutiny_pair = (
+            _SCRUTINY_TOKEN.search(neighbourhood) is not None and "शुल्क" in neighbourhood
+        )
+        if english_scrutiny or hindi_scrutiny_pair:
+            return (
+                "scrutiny_window",
+                "the quote's neighbourhood prints scrutiny-fee wording "
+                "(scrutiny / स्कूटनी·स्क्यूटनी with शुल्क); a scrutiny-fee "
+                "window is not exam registration (nor the exam fee), "
+                "whatever bare date or amount the quote fragments",
             )
     if spec.quote_requires:
         row = entry.resolution.row
@@ -5244,7 +5329,12 @@ def _exam_state_value_matches(value: Any, sources: list[str | None]) -> bool:
     return False
 
 
-def _cross_guards(resolved: list[_ResolvedField]) -> dict[str, tuple[str, str]]:
+def _cross_guards(
+    resolved: list[_ResolvedField],
+    *,
+    text: str | None = None,
+    exam_name_abstained: bool = False,
+) -> dict[str, tuple[str, str]]:
     """Semantic guards that hold regardless of what the model said."""
     guards: dict[str, tuple[str, str]] = {}
     by_predicate = {
@@ -5402,6 +5492,31 @@ def _cross_guards(resolved: list[_ResolvedField]) -> dict[str, tuple[str, str]]:
                 "quote (exam_name/scope); a generic institution name states "
                 "no state",
             )
+
+    # Counselling-schedule windows are not exam registration (doc29
+    # shape): when this extraction abstained ``exam_name`` (no exam was
+    # named for the window) and the registration span's neighbourhood
+    # prints counselling-schedule wording (a counselling/counseling word
+    # plus a schedule/table word), the opens/closes dates abstain coded
+    # as a consistent UNKNOWN pair — never one date through and its twin
+    # rejected downstream. An exam-named extraction (``exam_name``
+    # resolved) passes its dates exactly as before.
+    if exam_name_abstained and text:
+        for predicate in _REGISTRATION_DATE_PREDICATES:
+            entry = by_predicate.get(predicate)
+            if entry is None or entry.name in guards or entry.resolution.match is None:
+                continue
+            match = entry.resolution.match
+            neighbourhood = _span_neighbourhood(
+                text, match.start, match.end, REGISTRATION_NEIGHBOURHOOD_CHARS
+            )
+            if _COUNSELLING_WORD.search(neighbourhood) and _SCHEDULE_WORD.search(neighbourhood):
+                guards[entry.name] = (
+                    "counselling_schedule_without_exam_name",
+                    "the extraction abstained exam_name and the span's "
+                    "neighbourhood prints counselling-schedule wording; a "
+                    "counselling schedule window is not exam registration",
+                )
     return guards
 
 

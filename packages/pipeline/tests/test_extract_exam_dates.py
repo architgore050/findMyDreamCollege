@@ -448,14 +448,15 @@ def test_multi_month_span_closes_takes_last_and_single_refuses() -> None:
     assert single.reason == "unparseable_value"
 
 
-def test_derivation_version_is_6() -> None:
-    """The stamp forces re-extraction of pre-v6 wrongly derived dates.
+def test_derivation_version_is_7() -> None:
+    """The stamp forces re-extraction of pre-v7 wrongly derived dates.
 
-    v6 adds attempted-field supersession: a re-extraction retires stale
-    predecessors for every field it attempted, not only those it emitted.
+    v7 adds the registration neighbourhood guards: a scrutiny-fee window
+    and a counselling-schedule window quoted while ``exam_name``
+    abstained reject the registration predicates coded.
     """
 
-    assert DERIVATION_VERSION == "6"
+    assert DERIVATION_VERSION == "7"
 
 
 # ------------------------------------------------- exam.state guard (ratified rule)
@@ -684,12 +685,18 @@ def test_exam_state_abbreviation_in_context_matches_specific_value() -> None:
 
 
 def test_repeated_bare_close_date_resolves_value_neutral_on_last_occurrence() -> None:
+    # Exam-named shape: the counselling-schedule heading with an abstained
+    # exam_name now abstains the registration pair coded (derivation v7),
+    # so the value-neutral rung is pinned on a document that names its exam.
     text = (
-        "NEET UG counselling schedule 2026\n"
+        "NEET UG 2026 — online registration notification\n"
         "Online registration window: 10.10.2026 to 18.10.2026.\n"
         "Summary: registration closes on 18.10.2026.\n"
     )
-    document = _minimal_notification(registration_closes=field("18.10.2026"))
+    document = _minimal_notification(
+        exam_name=field("NEET UG 2026"),
+        registration_closes=field("18.10.2026"),
+    )
 
     result = validate(document, text)
 
@@ -704,11 +711,14 @@ def test_repeated_bare_close_date_resolves_value_neutral_on_last_occurrence() ->
 
 def test_repeated_bare_open_date_resolves_value_neutral_on_first_occurrence() -> None:
     text = (
-        "NEET UG counselling schedule 2026\n"
+        "NEET UG 2026 — online registration notification\n"
         "Registration opens on 10.10.2026.\n"
         "Window: 10.10.2026 to 18.10.2026.\n"
     )
-    document = _minimal_notification(registration_opens=field("10.10.2026"))
+    document = _minimal_notification(
+        exam_name=field("NEET UG 2026"),
+        registration_opens=field("10.10.2026"),
+    )
 
     result = validate(document, text)
 
@@ -737,3 +747,145 @@ def test_repeated_multi_date_span_for_single_date_predicate_stays_ambiguous() ->
     rejections = [r for r in result.rejections if r.predicate == "exam.date"]
     assert len(rejections) == 1
     assert rejections[0].reason == "ambiguous_span"
+
+
+# ------------------------------------------- neighbourhood guards (derivation v7)
+#
+# doc192 shape: the proposed registration quotes are bare date fragments
+# ("दिनांक 12.11.2026 से") with the scrutiny-fee sentence ~1 sentence
+# OUTSIDE the span, so the schema's quote-only rejects never fired and
+# the claims lived supported. doc146 shape: the 500 scrutiny fee became
+# ``exam.fee``. doc29 shape: a counselling-schedule window whose
+# ``exam_name`` abstained still produced one supported and one rejected
+# registration date (2406/2407).
+
+
+def test_doc192_bare_date_fragment_rejects_on_scrutiny_neighbourhood() -> None:
+    for spelling in ("स्कूटनी", "स्क्यूटनी"):
+        text = (
+            "प्रवेश सूचना\n"
+            f"{spelling} शुल्क जमा करने हेतु आवेदन आमंत्रित किए जाते हैं।\n"
+            "दिनांक 12.11.2026 से 18.11.2026 तक शुल्क जमा किया जा सकता है।\n"
+        )
+        document = _minimal_notification(
+            registration_opens=field("दिनांक 12.11.2026 से"),
+            registration_closes=field("दिनांक 12.11.2026 से 18.11.2026 तक"),
+        )
+
+        result = validate(document, text)
+
+        assert not any(c.predicate.startswith("exam.registration") for c in result.claims), spelling
+        guards = {
+            r.predicate: r.guard
+            for r in result.rejections
+            if r.predicate.startswith("exam.registration")
+        }
+        assert guards == {
+            "exam.registration_opens": "scrutiny_window",
+            "exam.registration_closes": "scrutiny_window",
+        }, spelling
+        assert all(r.reason == "guard_violation" for r in result.rejections)
+
+
+def test_doc146_scrutiny_fee_rejects_exam_fee_on_neighbourhood() -> None:
+    text = "प्रवेश सूचना\nस्कूटनी शुल्क जमा करने का विवरण निम्नानुसार है।\nआवेदन शुल्क: INR 500\n"
+    # The fee quote itself is a bare amount fragment next to the scrutiny
+    # sentence: the amount is the scrutiny fee, never the exam fee.
+    document = _minimal_notification(fee_amount=field("आवेदन शुल्क: INR 500"))
+
+    result = validate(document, text)
+
+    assert not any(c.predicate == "exam.fee" for c in result.claims)
+    rejections = [r for r in result.rejections if r.predicate == "exam.fee"]
+    assert len(rejections) == 1
+    assert rejections[0].reason == "guard_violation"
+    assert rejections[0].guard == "scrutiny_window"
+
+
+def test_genuine_registration_window_without_scrutiny_nearby_passes() -> None:
+    text = (
+        "XYZ Entrance Test 2027 — registration notification\n"
+        "Online registration opens on 12.11.2026 and closes on 18.11.2026.\n"
+    )
+    document = _minimal_notification(
+        exam_name=field("XYZ Entrance Test 2027"),
+        registration_opens=field("registration opens on 12.11.2026"),
+        registration_closes=field("closes on 18.11.2026"),
+    )
+
+    result = validate(document, text)
+
+    predicates = {c.predicate for c in result.claims}
+    assert "exam.registration_opens" in predicates
+    assert "exam.registration_closes" in predicates
+
+
+def test_scrutiny_beyond_the_neighbourhood_does_not_block_a_genuine_window() -> None:
+    """The guard is local (±200 chars): scrutiny wording further away than
+    the neighbourhood never owned this window, so the dates pass."""
+    filler = "Information line for candidates. " * 12  # >200 chars of separation
+    text = (
+        "XYZ Entrance Test 2027\n"
+        "स्कूटनी शुल्क जमा करने हेतु आवेदन आमंत्रित किए जाते हैं।\n"
+        f"{filler}\n"
+        "Online registration opens on 12.11.2026 and closes on 18.11.2026.\n"
+    )
+    document = _minimal_notification(
+        exam_name=field("XYZ Entrance Test 2027"),
+        registration_opens=field("registration opens on 12.11.2026"),
+        registration_closes=field("closes on 18.11.2026"),
+    )
+
+    result = validate(document, text)
+
+    predicates = {c.predicate for c in result.claims}
+    assert "exam.registration_opens" in predicates
+    assert "exam.registration_closes" in predicates
+
+
+def test_doc29_counselling_window_with_abstained_exam_name_abstains_both_dates() -> None:
+    text = (
+        "NEET UG counselling schedule 2026\n"
+        "Online registration window: 10.10.2026 to 18.10.2026 for eligible candidates.\n"
+    )
+    # exam_name abstained (None): no exam is named for this window, so the
+    # pair abstains coded — never one supported date and one rejection.
+    document = _minimal_notification(
+        registration_opens=field("Online registration window: 10.10.2026 to 18.10.2026"),
+        registration_closes=field("Online registration window: 10.10.2026 to 18.10.2026"),
+    )
+
+    result = validate(document, text)
+
+    assert not any(c.predicate.startswith("exam.registration") for c in result.claims)
+    guards = {
+        r.predicate: r.guard
+        for r in result.rejections
+        if r.predicate.startswith("exam.registration")
+    }
+    assert guards == {
+        "exam.registration_opens": "counselling_schedule_without_exam_name",
+        "exam.registration_closes": "counselling_schedule_without_exam_name",
+    }
+    assert all(r.reason == "guard_violation" for r in result.rejections)
+
+
+def test_exam_named_dates_pass_even_in_a_counselling_schedule_window() -> None:
+    """``exam_name`` resolved: the dates pass as today, counselling wording
+    in the neighbourhood notwithstanding."""
+    text = (
+        "NEET UG 2026 counselling schedule\n"
+        "Online registration window: 10.10.2026 to 18.10.2026 for eligible candidates.\n"
+    )
+    document = _minimal_notification(
+        exam_name=field("NEET UG 2026"),
+        registration_opens=field("Online registration window: 10.10.2026 to 18.10.2026"),
+        registration_closes=field("Online registration window: 10.10.2026 to 18.10.2026"),
+    )
+
+    result = validate(document, text)
+
+    assert not any(r.predicate.startswith("exam.registration") for r in result.rejections)
+    by_predicate = {c.predicate: c for c in result.claims}
+    assert by_predicate["exam.registration_opens"].value == "2026-10-10"
+    assert by_predicate["exam.registration_closes"].value == "2026-10-18"
