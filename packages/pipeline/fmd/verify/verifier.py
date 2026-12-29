@@ -548,6 +548,7 @@ class Verifier:
                     status="rejected",
                     verdict="wrong_field",
                     reason=guard,
+                    rationale=judgement.reason,
                     corrected_quote=judgement.corrected_quote,
                 )
             return self._decision(
@@ -555,6 +556,7 @@ class Verifier:
                 status="supported",
                 verdict=verdict,
                 reason=judgement.reason,
+                rationale=judgement.reason,
                 corrected_quote=judgement.corrected_quote,
             )
         if verdict == "absent":
@@ -563,6 +565,7 @@ class Verifier:
                 status="rejected",
                 verdict=verdict,
                 reason=judgement.reason or "verifier_absent",
+                rationale=judgement.reason,
             )
         # contradicted / wrong_field: when the deterministic scope guard already
         # decides the claim, a second model look cannot change the verdict, so
@@ -574,6 +577,7 @@ class Verifier:
                 status="rejected",
                 verdict="wrong_field",
                 reason=guard,
+                rationale=judgement.reason,
                 corrected_quote=judgement.corrected_quote,
             )
         # exam.state exemption (extract phase-3 #3): the deterministic
@@ -587,6 +591,7 @@ class Verifier:
                 status="rejected",
                 verdict=verdict,
                 reason=f"exam_state_guard_passed:{verdict}_repair_skipped",
+                rationale=judgement.reason,
                 corrected_quote=_resolved_corrected(judgement.corrected_quote, window),
             )
         # Otherwise single-field repair attempts, against a narrower question
@@ -608,6 +613,7 @@ class Verifier:
                     reason="budget_exhausted_before_repair"
                     if run.budget_exhausted
                     else f"verifier_unavailable:{run.error or 'error'}",
+                    rationale=(last_repair.reason if last_repair is not None else judgement.reason),
                     repair_attempted=True,
                     corrected_quote=last_corrected
                     or _resolved_corrected(judgement.corrected_quote, window),
@@ -623,6 +629,7 @@ class Verifier:
                         status="rejected",
                         verdict="wrong_field",
                         reason=guard,
+                        rationale=repair.reason,
                         repair_attempted=True,
                         corrected_quote=corrected,
                     )
@@ -631,6 +638,7 @@ class Verifier:
                     status="supported",
                     verdict=verdict,
                     reason="supported_after_repair",
+                    rationale=repair.reason,
                     repair_attempted=True,
                     corrected_quote=corrected,
                 )
@@ -648,6 +656,7 @@ class Verifier:
                         status="rejected",
                         verdict=repair.verdict,
                         reason=f"verifier_wrong_field_after_repair:{suffix}",
+                        rationale=repair.reason,
                         repair_attempted=True,
                         corrected_quote=corrected,
                         belongs_to=target,
@@ -659,6 +668,7 @@ class Verifier:
                     status="rejected",
                     verdict=repair.verdict,
                     reason=f"verifier_{repair.verdict}_after_repair",
+                    rationale=repair.reason,
                     repair_attempted=True,
                     corrected_quote=corrected,
                 )
@@ -673,6 +683,7 @@ class Verifier:
                 status="rejected",
                 verdict=verdict,
                 reason=f"verifier_{verdict}_repair_attempts_exhausted",
+                rationale=judgement.reason,
                 corrected_quote=_resolved_corrected(judgement.corrected_quote, window),
             )
         return self._decision(
@@ -680,6 +691,7 @@ class Verifier:
             status="rejected",
             verdict=last_repair.verdict,
             reason=f"verifier_{last_repair.verdict}_after_repair",
+            rationale=last_repair.reason,
             repair_attempted=True,
             corrected_quote=last_corrected,
         )
@@ -811,6 +823,7 @@ class Verifier:
         status: str,
         verdict: Verdict | None = None,
         reason: str | None = None,
+        rationale: str | None = None,
         repair_attempted: bool = False,
         corrected_quote: str | None = None,
         derived_from: str | None = None,
@@ -824,6 +837,7 @@ class Verifier:
             status=status,  # type: ignore[arg-type]
             verdict=verdict,
             reason=reason,
+            rationale=rationale,
             repair_attempted=repair_attempted,
             corrected_quote=corrected_quote,
             # The deciding prompt: once a repair was attempted its verdict (or
@@ -860,6 +874,9 @@ class Verifier:
                     notes={
                         "verdict": decision.verdict,
                         "reason": decision.reason,
+                        # The deciding judgement's stated why, beside the
+                        # coded reason — never the code alone.
+                        "rationale": decision.rationale,
                         "repair_attempted": decision.repair_attempted,
                         "corrected_quote": decision.corrected_quote,
                         "derived_from": decision.derived_from,

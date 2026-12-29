@@ -1229,6 +1229,38 @@ def test_repair_verification_record_stamps_repair_prompt_and_policy_version() ->
     assert notes["repair_attempted"] is True
 
 
+def test_repair_notes_carry_the_repair_rationale_beside_the_coded_reason() -> None:
+    """The coded reason stays stable; the deciding judgement's stated why
+    travels in ``rationale`` (decision + persisted verification notes)."""
+    claims = RecordingClaims()
+
+    class ReasonRouter:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def call(self, purpose, schema, system, user, input_ref):
+            self.calls += 1
+            keys = KEY_RE.findall(user)
+            if self.calls == 1:
+                verdict, reason = "contradicted", "first pass: the number sits in another row"
+            else:
+                verdict, reason = "supported", "repair: the row label ties it to this intake"
+            return VerdictBundle.model_validate(
+                {"judgements": [{"key": k, "verdict": verdict, "reason": reason} for k in keys]}
+            )
+
+    verifier = Verifier(ReasonRouter(), claims=claims, policy=_policy())
+    run = verifier.verify_claims(_claims(1), text="alpha beta gamma")
+
+    decision = run.decisions[0]
+    assert decision.status == "supported"
+    assert decision.reason == "supported_after_repair"
+    assert decision.rationale == "repair: the row label ties it to this intake"
+    notes = claims.writes[0][1].notes
+    assert notes["reason"] == "supported_after_repair"
+    assert notes["rationale"] == "repair: the row label ties it to this intake"
+
+
 def test_verify_policy_loads_version_and_repair_bound_from_config(registry) -> None:
     policy = VerifyPolicy.load(registry.models)
     assert policy is not None

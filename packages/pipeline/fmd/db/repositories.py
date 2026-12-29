@@ -3913,6 +3913,42 @@ class ClaimsRepo:
             self.record_verification(claim_id, verification) for claim_id, verification in items
         ]
 
+    def list_verification_rejected_between(
+        self, start: datetime, end: datetime
+    ) -> list[ClaimEvidence]:
+        """Verifier-rejected claims with ``verified_at`` inside ``[start, end]``.
+
+        The run-window join the QS incident builder needs: one row per claim,
+        joined to its snapshot sha/url so each verifier rejection becomes a
+        sha-stamped incident offline. Superseded rows are included — the
+        record is what the verifier did inside the window, whatever later
+        supersession did to the claim's liveness.
+        """
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                "SELECT c.*, d.url, s.fetched_at, s.sha256, s.id AS snapshot_id, "
+                "s.fetcher_tier "
+                "FROM claims c "
+                "JOIN extractions x ON x.id = c.extraction_id "
+                "JOIN snapshots s ON s.id = x.snapshot_id "
+                "JOIN documents d ON d.id = s.document_id "
+                "WHERE c.verification_status = 'rejected' "
+                "AND c.verified_at >= %s AND c.verified_at <= %s "
+                "ORDER BY c.id",
+                (start, end),
+            ).fetchall()
+        return [
+            ClaimEvidence(
+                **_claim(row).model_dump(),
+                url=row["url"],
+                fetched_at=row["fetched_at"],
+                sha256=row["sha256"],
+                snapshot_id=row["snapshot_id"],
+                fetcher_tier=row.get("fetcher_tier"),
+            )
+            for row in rows
+        ]
+
     def list_unverified(self, limit: int = 500) -> list[ClaimRecord]:
         """Pending verification queue, oldest first (deterministic).
 

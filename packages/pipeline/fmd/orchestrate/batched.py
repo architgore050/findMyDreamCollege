@@ -820,9 +820,15 @@ class BatchedRunner:
 
         Called once from ``_run_cycles``'s finally, never per cycle: between
         cycles the next conversion window stops the server anyway, so a restore
-        there is a full 26B reload with the same weights in and out. An
-        interrupted run that will stop the server skips the restart (nothing
-        survives to use it), while a kept server is always restored.
+        there is a full 26B reload with the same weights in and out. The
+        gapfill drain has already run inside the try by the time this finally
+        fires, so no post-cycle LLM consumer remains in this run: when the
+        server will be stopped immediately after anyway (``keep_server`` is
+        False) the end-of-run restoration is skipped — a wasted full reload
+        for geometry nothing will use. A kept server is always restored so
+        its geometry matches the env for whatever runs next. ``interrupted``
+        is retained for the call site; the keep_server decision subsumes it
+        (an interrupted non-kept run stopped the server either way).
         ``SlotServer.close`` restores the environment either way. A failed
         restore is recorded and fails the run - the server state is unknown,
         so continuing would be a lie.
@@ -830,9 +836,9 @@ class BatchedRunner:
         server = self._slot_server
         if server is None:
             return
-        # An interrupted run that will stop the server anyway skips the restart;
-        # a kept server is always restored so its geometry matches the env.
-        restart = self.keep_server or not interrupted
+        # Restart only for a kept server: teardown stops a non-kept server
+        # immediately after this finally, gapfill drain included.
+        restart = self.keep_server
         try:
             change = server.restore(restart=restart)
         except Exception as exc:

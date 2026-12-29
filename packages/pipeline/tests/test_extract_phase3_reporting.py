@@ -10,8 +10,12 @@ pre-v7 ``rejected_claims`` alias. Offline fakes only.
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
+from fmd.orchestrate.extract import _unknown_breakdown, _unknown_count
+from fmd.orchestrate.ledger import RunSummary
 from fmd.orchestrate.logs_manager import compute_run_stats
 
 SHA = "cd" * 32
@@ -169,3 +173,194 @@ def test_qs_stage_rejected_claims_section_present_with_same_counts(
     assert stats["findings"]["stage_rejected_claims"] is True
     assert "stage_rejected_claims" in stats["field_semantics"]
     assert "verification_rejected" in stats["field_semantics"]["stage_rejected_claims"]
+
+
+# ------------------------------------------------- Fix 4 (extract phase-3 #3)
+#
+# Explicit chunk zeros, an honest UNKNOWN total that includes
+# parse-rejected fields (with a decomposition that sums to it), and one
+# sha-stamped incident per verifier-rejected claim in the run window.
+
+
+def test_unknown_breakdown_includes_rejected_outcomes_and_sums_to_total() -> None:
+    result = SimpleNamespace(
+        outcomes=[
+            SimpleNamespace(outcome="resolved"),
+            SimpleNamespace(outcome="abstained"),
+            SimpleNamespace(outcome="ambiguous"),
+            SimpleNamespace(outcome="unresolved"),
+            SimpleNamespace(outcome="rejected"),
+            SimpleNamespace(outcome="rejected_guard:exam_state_token_missing"),
+        ]
+    )
+
+    breakdown = _unknown_breakdown(result)
+
+    assert breakdown == {
+        "abstained": 1,
+        "ambiguous": 1,
+        "unresolved": 1,
+        "rejected_outcome": 2,
+    }
+    assert _unknown_count(result) == 5
+    assert sum(breakdown.values()) == _unknown_count(result)
+
+
+def test_qs_unknown_by_outcome_decomposes_the_total(tmp_path: Path) -> None:
+    summary = {
+        "stage": "extract",
+        "counts": {"unknown": 5, "extracted": 1},
+        "outcomes": [
+            {
+                "snapshot_id": 41,
+                "document_id": 51,
+                "sha256": SHA,
+                "outcome": "extracted",
+                "claims": 2,
+                "rejected": 2,
+                "unknown": 5,
+                "unknown_by_outcome": {
+                    "abstained": 1,
+                    "ambiguous": 1,
+                    "unresolved": 1,
+                    "rejected_outcome": 2,
+                },
+            }
+        ],
+    }
+    _write_summary(tmp_path, summary)
+
+    stats = compute_run_stats(tmp_path)
+
+    assert stats["unknown"]["count"] == 5
+    by_outcome = stats["unknown"]["by_outcome"]
+    assert by_outcome == {
+        "abstained": 1,
+        "ambiguous": 1,
+        "unresolved": 1,
+        "rejected_outcome": 2,
+    }
+    assert sum(by_outcome.values()) == stats["unknown"]["count"]
+    assert stats["unknown"]["records"][0]["unknown_by_outcome"]["rejected_outcome"] == 2
+    assert "rejected" in stats["field_semantics"]["unknown"]
+
+
+def test_extract_summary_emits_explicit_chunk_zeros() -> None:
+    summary = RunSummary(run_id="r1", stage="extract", started_at=datetime.now(UTC))
+    counts = summary.as_dict()["counts"]
+    assert counts["chunk_windows"] == 0
+    assert counts["chunked_documents"] == 0
+
+    batched = RunSummary(run_id="r2", stage="extract_batched", started_at=datetime.now(UTC))
+    assert batched.as_dict()["counts"]["chunk_windows"] == 0
+
+    other = RunSummary(run_id="r3", stage="crawl", started_at=datetime.now(UTC))
+    assert "chunk_windows" not in other.as_dict()["counts"]
+
+
+def test_verifier_rejected_claims_become_sha_stamped_incidents(tmp_path: Path, monkeypatch) -> None:
+    blob = _blob(tmp_path, SHA)
+    monkeypatch.setenv("FMD_SNAPSHOT_DIR", str(tmp_path / "snapshots"))
+    summary = {
+        "stage": "extract",
+        "counts": {"extracted": 1, "verification_rejected": 2},
+        "outcomes": [
+            {
+                "snapshot_id": 61,
+                "document_id": 71,
+                "sha256": SHA,
+                "outcome": "extracted",
+                "claims": 3,
+                "verification_rejected": 2,
+            }
+        ],
+    }
+    _write_summary(tmp_path, summary)
+    events = [
+        {"event": "run.start", "run_id": "run-1", "ts": "2026-12-29T00:00:00+00:00"},
+        {"event": "run.end", "run_id": "run-1", "ts": "2026-12-29T01:00:00+00:00"},
+    ]
+    (tmp_path / "events.ndjson").write_text(
+        "".join(json.dumps(event) + "\n" for event in events), encoding="utf-8"
+    )
+
+    seen_windows: list[tuple] = []
+
+    def fake_verifier_rejections(start, end):
+        seen_windows.append((start, end))
+        return [
+            {
+                "claim_id": 901,
+                "predicate": "exam.registration_closes",
+                "value": "2026-10-10",
+                "quote": "10.10.2026 to 18.10.2026",
+                "extraction_id": 55,
+                "snapshot_id": 61,
+                "document_id": 71,
+                "sha256": SHA,
+                "url": "https://example.invalid/exam.pdf",
+                "verified_by": "scripted",
+                "verified_at": "2026-12-29T00:30:00+00:00",
+                "verification_notes": {
+                    "verdict": "wrong_field",
+                    "reason": "verifier_wrong_field_after_repair",
+                    "rationale": "the quote prints the opening date",
+                },
+            },
+            {
+                "claim_id": 902,
+                "predicate": "exam.state",
+                "value": "Maharashtra",
+                "quote": "State Common Entrance Test Cell",
+                "extraction_id": 55,
+                "snapshot_id": 61,
+                "document_id": 71,
+                "sha256": SHA,
+                "url": "https://example.invalid/exam.pdf",
+                "verified_by": "scripted",
+                "verified_at": "2026-12-29T00:31:00+00:00",
+                "verification_notes": {"verdict": "absent", "reason": "verifier_absent"},
+            },
+        ]
+
+    stats = compute_run_stats(
+        tmp_path, run_id="run-1", db_verifier_rejections=fake_verifier_rejections
+    )
+
+    # The lookup is scoped to the run window read from the event stream.
+    assert len(seen_windows) == 1
+    start, end = seen_windows[0]
+    assert start <= end
+
+    incidents = [i for i in stats["incidents"] if i["kind"] == "verifier_rejected"]
+    assert len(incidents) == 2
+    by_claim = {i["claim_id"]: i for i in incidents}
+    first = by_claim[901]
+    assert first["stage"] == "verify"
+    assert first["reason"] == "verifier_wrong_field_after_repair"
+    assert first["rationale"] == "the quote prints the opening date"
+    assert first["artifact_refs"]["snapshot_sha256"] == SHA
+    assert first["artifact_refs"]["snapshot_bytes_path"] == str(blob)
+    assert by_claim[902]["reason"] == "verifier_absent"
+    assert stats["findings"]["verification_rejected"] is True
+
+
+def test_verifier_rejections_need_a_run_window(tmp_path: Path) -> None:
+    """No event timestamps → no honest window → the lookup is never called
+    and no verifier incident is fabricated from the whole claims table."""
+    summary = {
+        "stage": "extract",
+        "counts": {"extracted": 1},
+        "outcomes": [{"snapshot_id": 61, "document_id": 71, "outcome": "extracted"}],
+    }
+    _write_summary(tmp_path, summary)
+    calls: list[tuple] = []
+
+    def fake_verifier_rejections(start, end):
+        calls.append((start, end))
+        return [{"claim_id": 1}]
+
+    stats = compute_run_stats(tmp_path, db_verifier_rejections=fake_verifier_rejections)
+
+    assert calls == []
+    assert not [i for i in stats["incidents"] if i["kind"] == "verifier_rejected"]

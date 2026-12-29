@@ -55,6 +55,7 @@ import math
 import os
 import re
 from collections.abc import Callable, Iterable, Mapping
+from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -673,6 +674,7 @@ def _aggregate_unknown(
             if int(unknown) <= 0:
                 continue
             sha = sha_for(outcome)
+            breakdown = outcome.get("unknown_by_outcome")
             records.append(
                 {
                     "stage": stage_name,
@@ -683,8 +685,24 @@ def _aggregate_unknown(
                     "sha256": sha,
                     "snapshot_sha256": sha,
                     "unknown": int(unknown),
+                    "unknown_by_outcome": (
+                        dict(breakdown) if isinstance(breakdown, dict) else None
+                    ),
                 }
             )
+    # Honest decomposition: abstained + ambiguous + unresolved +
+    # rejected_outcome. Summed over the per-document records that carry the
+    # split; None (UNKNOWN) when no record kept it, never a fabricated split.
+    by_outcome: dict[str, int] | None = None
+    for record in records:
+        breakdown = record.get("unknown_by_outcome")
+        if not isinstance(breakdown, dict):
+            continue
+        if by_outcome is None:
+            by_outcome = {}
+        for bucket, count in breakdown.items():
+            if isinstance(count, (int, float)) and not isinstance(count, bool):
+                by_outcome[str(bucket)] = by_outcome.get(str(bucket), 0) + int(count)
     for stage_name in ("extract", "extract_batched"):
         extract = summaries.get(stage_name) or {}
         counts = extract.get("counts") or {}
@@ -693,6 +711,7 @@ def _aggregate_unknown(
             return {
                 "count": int(value),
                 "source": f"{stage_name}.counts.unknown",
+                "by_outcome": by_outcome,
                 "records": records,
             }
         # Fall back to summing per-document outcome records when present.
@@ -706,8 +725,13 @@ def _aggregate_unknown(
                 total += int(unknown)
                 seen = True
         if seen:
-            return {"count": total, "source": f"{stage_name}.outcomes", "records": records}
-    return {"count": None, "source": None, "records": records}
+            return {
+                "count": total,
+                "source": f"{stage_name}.outcomes",
+                "by_outcome": by_outcome,
+                "records": records,
+            }
+    return {"count": None, "source": None, "by_outcome": by_outcome, "records": records}
 
 
 # ------------------------------------------------------- structured abstain flags
@@ -2012,6 +2036,7 @@ def _build_incidents(
     flags: dict[str, Any] | None = None,
     rejections: dict[str, Any] | None = None,
     document_context: Any = None,
+    verifier_rejected: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """One incident record per negative event, with a log slice + artifact refs."""
     incidents: list[dict[str, Any]] = []
@@ -2347,6 +2372,55 @@ def _build_incidents(
                 parts=[failure.get("source_id"), failure.get("domain"), failure.get("reason")],
                 extra={"failure": failure},
             )
+    # One incident per verifier-rejected claim (DB verification outcomes in
+    # the run window), sha-stamped from the claims→snapshots join so the
+    # exact bytes resolve offline; the verification notes (coded reason,
+    # rationale, prompt/policy versions) travel with the incident.
+    for record in verifier_rejected or []:
+        if not isinstance(record, dict):
+            continue
+        notes = record.get("verification_notes") or record.get("notes") or {}
+        if not isinstance(notes, Mapping):
+            notes = {}
+        sha = record.get("sha256") or record.get("snapshot_sha256")
+        if not sha:
+            sha = sha_for(record)
+        context, _reason = _context_for(
+            document_context, record.get("snapshot_id"), record.get("document_id")
+        )
+        extraction_id = record.get("extraction_id")
+        add(
+            "verifier_rejected",
+            stage="verify",
+            reason=str(notes.get("reason") or record.get("reason") or "verification_rejected"),
+            parts=[record.get("claim_id"), record.get("snapshot_id")],
+            extra={
+                "claim_id": record.get("claim_id"),
+                "predicate": record.get("predicate"),
+                "value": record.get("value"),
+                "quote": record.get("quote"),
+                "snapshot_id": record.get("snapshot_id"),
+                "document_id": record.get("document_id")
+                or (context.get("document_id") if context else None),
+                "extraction_id": extraction_id,
+                "sha256": sha,
+                "url": record.get("url"),
+                "verified_by": record.get("verified_by"),
+                "verified_at": record.get("verified_at"),
+                "verification_notes": dict(notes),
+                "detail": notes.get("reason"),
+                "rationale": notes.get("rationale"),
+            },
+            artifact_refs=(
+                {
+                    "extraction_structure_ref": (
+                        f"extractions/{extraction_id}/structure_json.outcomes"
+                    )
+                }
+                if extraction_id is not None
+                else None
+            ),
+        )
     return incidents
 
 
@@ -2373,6 +2447,27 @@ def _read_events_or_synthesise(root: Path) -> list[dict[str, Any]]:
     return []
 
 
+def _run_window(events: list[dict[str, Any]]) -> tuple[datetime, datetime] | None:
+    """``[earliest, latest]`` event timestamp of a scoped run, or None.
+
+    The window the DB verifier-rejection lookup is scoped to: a run whose
+    events carry no parseable ``ts`` has no honest window, and the lookup is
+    skipped rather than sweeping the whole claims table into one run's QS.
+    """
+    stamps: list[datetime] = []
+    for event in events:
+        ts = event.get("ts")
+        if not isinstance(ts, str) or not ts:
+            continue
+        try:
+            stamps.append(datetime.fromisoformat(ts.replace("Z", "+00:00")))
+        except ValueError:
+            continue
+    if not stamps:
+        return None
+    return min(stamps), max(stamps)
+
+
 def compute_run_stats(
     run_dir: str | Path,
     *,
@@ -2382,6 +2477,7 @@ def compute_run_stats(
     | None = None,
     token_counter: Callable[[str], int] | None = None,
     db_rejections: Any = None,
+    db_verifier_rejections: Any = None,
 ) -> dict[str, Any]:
     """Compute the complete per-run quality-stats report from durable stores.
 
@@ -2401,6 +2497,9 @@ def compute_run_stats(
     optionally resolves an extraction id to its stored
     ``structure_json.rejections`` tuples (authoritative for QS rejection
     records) — a callable or a mapping keyed by extraction id.
+    ``db_verifier_rejections`` optionally resolves the run window
+    ``(start, end)`` to verifier-rejected claim records (DB verification
+    outcomes), one sha-stamped ``verifier_rejected`` incident per claim.
     """
     root = Path(run_dir)
     if not root.is_dir():
@@ -2454,6 +2553,13 @@ def compute_run_stats(
         rss_unit_cgroup,
     ) = _rss_tree_peak(scoped_events)
     crawl_insights = _crawl_insights(summaries, scoped_events)
+    verifier_rejected_records: list[dict[str, Any]] = []
+    if callable(db_verifier_rejections):
+        window = _run_window(scoped_events)
+        if window is not None:
+            resolved = db_verifier_rejections(window[0], window[1])
+            if isinstance(resolved, list):
+                verifier_rejected_records = [item for item in resolved if isinstance(item, dict)]
     incidents = _build_incidents(
         selected_run_id,
         root,
@@ -2465,6 +2571,7 @@ def compute_run_stats(
         flags,
         rejections,
         document_context=document_context,
+        verifier_rejected=verifier_rejected_records,
     )
     context_failures = _aggregate_context_failures(
         _per_document_records(
@@ -2482,6 +2589,7 @@ def compute_run_stats(
         "abstain_flags": flags["count"] > 0,
         "rejected_claims": rejections["count"] > 0,
         "stage_rejected_claims": rejections["count"] > 0,
+        "verification_rejected": len(verifier_rejected_records) > 0,
         "failure": failures["count"] > 0,
     }
 
@@ -2513,6 +2621,16 @@ def compute_run_stats(
         # server's VRAM wearing a conversion label.
         "vram_conversion_peak_mib": vram_conversion_peak,
         "field_semantics": {
+            "unknown": (
+                "count is the value-level UNKNOWN total for the extract "
+                "stage: every attempted field that produced no claim — "
+                "abstained, ambiguous, unresolved AND parse-rejected "
+                "outcomes (downstream-UNKNOWN, included in the total). "
+                "by_outcome decomposes the total as abstained + ambiguous "
+                "+ unresolved + rejected_outcome and sums to it whenever "
+                "the per-document records carried the split; None = the "
+                "split was not recorded, never a fabricated decomposition."
+            ),
             "stage_rejected_claims": (
                 "claims rejected by the extract stage's deterministic "
                 "validation (count/by_reason/by_field/records); distinct "
@@ -2864,6 +2982,55 @@ def _db_rejection_tuples(
     return lookup
 
 
+def _db_verifier_rejections(
+    database: Any,
+) -> Callable[[Any, Any], list[dict[str, Any]]] | None:
+    """DB verifier-rejection records in a run window, or None without a DB.
+
+    One record per claim the verifier rejected with ``verified_at`` inside
+    the window, sha-stamped via the claims→extractions→snapshots join, so
+    each becomes a ``verifier_rejected`` QS incident. A failing lookup is
+    logged and yields no records (never a fabricated empty certainty split
+    from real failures — the log line carries the reason).
+    """
+    if database is None:
+        return None
+    from fmd.db.repositories import ClaimsRepo
+
+    claims = ClaimsRepo(database)
+
+    def lookup(start: Any, end: Any) -> list[dict[str, Any]]:
+        try:
+            rows = claims.list_verification_rejected_between(start, end)
+        except Exception as exc:  # observability must not fail the report
+            logger.warning("db verifier-rejection lookup failed: %s", exc)
+            return []
+        records: list[dict[str, Any]] = []
+        for row in rows:
+            records.append(
+                {
+                    "claim_id": row.id,
+                    "predicate": row.predicate,
+                    "value": row.value,
+                    "quote": row.quote,
+                    "extraction_id": row.extraction_id,
+                    "snapshot_id": row.snapshot_id,
+                    "document_id": None,
+                    "sha256": row.sha256,
+                    "snapshot_sha256": row.sha256,
+                    "url": row.url,
+                    "verified_by": row.verified_by,
+                    "verified_at": (
+                        row.verified_at.isoformat() if row.verified_at is not None else None
+                    ),
+                    "verification_notes": row.verification_notes,
+                }
+            )
+        return records
+
+    return lookup
+
+
 def store_run_stats(
     run_dir: str | Path,
     stats: dict[str, Any] | None = None,
@@ -2894,6 +3061,7 @@ def store_run_stats(
             document_context=_db_document_context(database),
             token_counter=_served_gguf_token_counter(),
             db_rejections=_db_rejection_tuples(database),
+            db_verifier_rejections=_db_verifier_rejections(database),
         )
 
     context_documents = (report.get("context_failures") or {}).get("documents") or []

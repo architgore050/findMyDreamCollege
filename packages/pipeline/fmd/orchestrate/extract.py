@@ -1002,7 +1002,8 @@ class Extractor:
         superseded = len(getattr(result, "superseded", None) or [])
         if superseded:
             summary.bump("superseded", superseded)
-        unknown = _unknown_count(result)
+        unknown_breakdown = _unknown_breakdown(result)
+        unknown = None if unknown_breakdown is None else sum(unknown_breakdown.values())
         if unknown is not None:
             summary.bump("unknown", unknown)
         flags = _abstain_flags(result)
@@ -1039,6 +1040,7 @@ class Extractor:
             entry["input_chars"] = len(doc.text)
         if unknown is not None:
             entry["unknown"] = unknown
+            entry["unknown_by_outcome"] = unknown_breakdown
         if flags:
             entry["flags"] = flags
             entry["flags_by_reason"] = flags_by_reason
@@ -1585,8 +1587,27 @@ def _chunk_retry_reason(result: Any) -> str | None:
     return None
 
 
-#: FieldOutcome.outcome values that mean "the value is UNKNOWN" (never 0/50).
-_UNKNOWN_OUTCOMES = frozenset({"unresolved", "ambiguous", "abstained"})
+#: UNKNOWN decomposition buckets, in report order. A parse-rejected field
+#: ("rejected" / "rejected_guard:*" outcomes) is downstream-UNKNOWN exactly
+#: like an abstain: the value never became a claim, so the honest total
+#: includes it. abstained + ambiguous + unresolved + rejected_outcome sums
+#: to the unknown total by construction.
+_UNKNOWN_BUCKETS = ("abstained", "ambiguous", "unresolved", "rejected_outcome")
+
+
+def _unknown_breakdown(result: Any) -> dict[str, int] | None:
+    """Per-outcome UNKNOWN split for one extraction (None when no outcomes)."""
+    outcomes = getattr(result, "outcomes", None)
+    if not outcomes:
+        return None
+    breakdown = dict.fromkeys(_UNKNOWN_BUCKETS, 0)
+    for item in outcomes:
+        outcome = str(getattr(item, "outcome", None) or "")
+        if outcome in breakdown:
+            breakdown[outcome] += 1
+        elif outcome == "rejected" or outcome.startswith("rejected_guard"):
+            breakdown["rejected_outcome"] += 1
+    return breakdown
 
 
 def _unknown_count(result: Any) -> int | None:
@@ -1594,11 +1615,10 @@ def _unknown_count(result: Any) -> int | None:
 
     A field whose value could not be resolved to a printed number is UNKNOWN —
     a first-class value the logs manager aggregates, never a silent 0 or 50.
+    Parse-rejected fields count: downstream they are UNKNOWN too.
     """
-    outcomes = getattr(result, "outcomes", None)
-    if not outcomes:
-        return None
-    return sum(1 for item in outcomes if getattr(item, "outcome", None) in _UNKNOWN_OUTCOMES)
+    breakdown = _unknown_breakdown(result)
+    return None if breakdown is None else sum(breakdown.values())
 
 
 def _abstain_flags(result: Any) -> list[dict[str, Any]]:

@@ -275,7 +275,7 @@ def test_two_small_documents_extract_in_one_parallel_phase(tmp_path) -> None:
     assert summary.metadata["slot_sizing"]["max_slots"] == 2
 
 
-def test_large_document_drains_to_one_slot_then_restores(tmp_path) -> None:
+def test_large_document_drains_to_one_slot_without_wasted_restore(tmp_path) -> None:
     harness = BatchedHarness(tmp_path, _registry(), batch_pages=100)
     _doc, small = harness.add_document("https://college.ac.in/small.pdf", "small", 3)
     _doc, large = harness.add_document("https://college.ac.in/large.pdf", "large", 3)
@@ -294,12 +294,18 @@ def test_large_document_drains_to_one_slot_then_restores(tmp_path) -> None:
         (2, 1, False),
         (1, 1, False),
     ]
-    # The drain is explicit: 2 -> 1 for the large document, then 1 -> 2 back.
+    # The drain is explicit: 2 -> 1 for the large document. No end-of-run
+    # 1 -> 2 restore: keep_server is False, the gapfill drain already ran
+    # inside the run, and teardown stops the server immediately after — a
+    # restore would be a wasted full reload (extract phase-3 #3 fix 4).
     restarts = summary.metadata["slot_restarts"]
-    assert [(r["from_slots"], r["to_slots"]) for r in restarts] == [(2, 1), (1, 2)]
+    assert [(r["from_slots"], r["to_slots"]) for r in restarts] == [(2, 1)]
+    assert harness.controller.stopped is True
     # The large document was served with the full context: 80k chars fit one
-    # call at 64k tokens, so it was never chunked.
-    assert summary.counts.get("chunked_documents", 0) == 0
+    # call at 64k tokens, so it was never chunked — emitted as explicit zeros.
+    emitted = summary.as_dict()["counts"]
+    assert emitted["chunked_documents"] == 0
+    assert emitted["chunk_windows"] == 0
 
 
 def test_oversized_document_goes_through_chunking_not_skipped(tmp_path) -> None:
@@ -439,7 +445,8 @@ def test_mixed_phases_at_one_slot_do_not_reload_up(tmp_path) -> None:
 
 
 def test_consecutive_one_slot_cycles_reload_once(tmp_path) -> None:
-    """Two cycles both needing 1 slot: cycle 2 is a no-op, one restore at end."""
+    """Two cycles both needing 1 slot: cycle 2 is a no-op. No run-end restore
+    either (keep_server is False): teardown stops the server right after."""
     harness = BatchedHarness(tmp_path, _registry(), batch_pages=1)
     _doc, first = harness.add_document("https://college.ac.in/a.pdf", "a", 1)
     _doc, second = harness.add_document("https://college.ac.in/b.pdf", "b", 1)
@@ -451,11 +458,11 @@ def test_consecutive_one_slot_cycles_reload_once(tmp_path) -> None:
     assert summary.failed is False
     assert summary.counts["extracted"] == 2
     assert summary.counts["cycles"] == 2
-    # cycle 1 drains 2 -> 1; cycle 2 needs the same geometry (no reload); the
-    # run-end restore is the only way back up.
-    assert _restarts(summary) == [(2, 1), (1, 2)]
+    # cycle 1 drains 2 -> 1; cycle 2 needs the same geometry (no reload); no
+    # run-end 1 -> 2 restore follows (the run stops the server on teardown).
+    assert _restarts(summary) == [(2, 1)]
     cost = summary.metadata["slot_restart_cost"]
-    assert cost["count"] == 2
+    assert cost["count"] == 1
     assert cost["total_s"] == round(cost["stop_s"] + cost["start_s"] + cost["wait_ready_s"], 3)
 
 
@@ -544,8 +551,9 @@ def test_no_slot_restore_before_the_next_conversion_window(tmp_path) -> None:
 
     assert summary.failed is False
     # cycle 1: the window's own restart (None) then the drain to 1; cycle 2:
-    # the window's restart (None) and no slot change; run end: one restore.
-    assert harness.controller.start_slots == [None, 1, None, 2]
+    # the window's restart (None) and no slot change; run end: no restore
+    # (keep_server False — teardown stops the server immediately after).
+    assert harness.controller.start_slots == [None, 1, None]
 
 
 def test_interrupted_run_skips_the_run_end_restore(tmp_path, monkeypatch) -> None:

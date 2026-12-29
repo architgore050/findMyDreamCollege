@@ -262,6 +262,11 @@ class RunSummary:
         counts = dict(self.counts)
         for key in self._effective_keys() or ():
             counts.setdefault(key, 0)
+        if self.stage in {"extract", "extract_batched"}:
+            # Contract §3 counters: no chunking is a measured zero, emitted
+            # explicitly — never an absent key that reads as "not looked".
+            counts.setdefault("chunk_windows", 0)
+            counts.setdefault("chunked_documents", 0)
         payload: dict[str, Any] = {
             "run_id": self.run_id,
             "stage": self.stage,

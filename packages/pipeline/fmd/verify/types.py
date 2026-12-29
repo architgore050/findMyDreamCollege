@@ -141,6 +141,11 @@ class VerificationDecision:
     status: FinalStatus
     verdict: Verdict | None = None
     reason: str | None = None
+    #: The deciding judgement's own reason text (the repair judgement's
+    #: ``reason`` on a repair decision, else the first-pass judgement's).
+    #: ``reason`` stays the stable coded string; ``rationale`` carries the
+    #: model's stated why into the verification notes, never only the code.
+    rationale: str | None = None
     repair_attempted: bool = False
     corrected_quote: str | None = None
     prompt_version: str = ""
@@ -171,6 +176,7 @@ class VerificationDecision:
             "status": self.status,
             "verdict": self.verdict,
             "reason": self.reason,
+            "rationale": self.rationale,
             "repair_attempted": self.repair_attempted,
             "corrected_quote": self.corrected_quote,
             "prompt_version": self.prompt_version,
