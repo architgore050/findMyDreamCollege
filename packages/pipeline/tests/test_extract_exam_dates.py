@@ -452,3 +452,97 @@ def test_derivation_version_is_5() -> None:
     """The stamp forces re-extraction of pre-v5 wrongly derived dates."""
 
     assert DERIVATION_VERSION == "5"
+
+
+# ------------------------------------------------- exam.state guard (ratified rule)
+#
+# One deterministic rule replaces the verifier's inconsistent verdicts on
+# the same institution-name/head inference (2344 absent + 2350 repair
+# rejects vs 2355/2360 supported): a state claim is valid iff a state-name
+# candidate token (Titlecase, non-generic institution vocabulary) appears
+# in the state's quote, the extractor-cited context for this field, or a
+# sibling head quote (exam_name/scope).
+
+
+def _state_document(**overrides) -> ExamNotification:
+    values = {
+        "exam_name": field("MHT-CET (PCB) 2027"),
+        "cycle_year": field("2027"),
+        "scope": None,
+        "state": field("Maharashtra"),
+        "registration_opens": None,
+        "registration_closes": None,
+        "exam_date": None,
+        "sitting_dates": None,
+        "requires_travel": None,
+        "fee_amount": None,
+    }
+    values.update(overrides)
+    return ExamNotification(**values)
+
+
+def test_exam_state_minimal_state_token_passes() -> None:
+    text = "Maharashtra State Common Entrance Test Cell\nMHT-CET (PCB) 2027\n"
+
+    result = validate(_state_document(), text)
+
+    assert [c.predicate for c in result.claims if c.predicate == "exam.state"] == ["exam.state"]
+
+
+def test_exam_state_institution_name_carrying_the_token_passes() -> None:
+    """2355-shape: state inferred from the institution name itself."""
+
+    name = "Maharashtra State Common Entrance Test Cell, Government of Maharashtra"
+    text = f"{name}\nMHT-CET (PCB) 2027\n"
+    document = _state_document(state=field(name))
+
+    result = validate(document, text)
+
+    states = [c for c in result.claims if c.predicate == "exam.state"]
+    assert len(states) == 1
+    assert "Maharashtra" in states[0].value
+
+
+def test_exam_state_token_in_cited_context_passes() -> None:
+    """2355/2360-shape: generic quote, state token in the cited context."""
+
+    text = "Maharashtra State Common Entrance Test Cell\nMHT-CET (PCB) 2027\n"
+    document = _state_document(
+        state=ExtractedField(
+            quote="State Common Entrance Test Cell",
+            context="Maharashtra State Common Entrance Test Cell",
+            confidence=0.9,
+        )
+    )
+
+    result = validate(document, text)
+
+    assert any(c.predicate == "exam.state" for c in result.claims)
+    assert not any(r.predicate == "exam.state" for r in result.rejections)
+
+
+def test_exam_state_token_in_sibling_head_passes() -> None:
+    text = "Maharashtra Entrance Test 2027\nState Common Entrance Test Cell\n"
+    document = _state_document(
+        exam_name=field("Maharashtra Entrance Test 2027"),
+        state=field("State Common Entrance Test Cell"),
+    )
+
+    result = validate(document, text)
+
+    assert any(c.predicate == "exam.state" for c in result.claims)
+
+
+def test_exam_state_generic_name_with_no_token_rejects_coded() -> None:
+    """2344-shape: bare generic institution name states no state."""
+
+    text = "State Common Entrance Test Cell\nMHT-CET (PCB) 2027\n"
+    document = _state_document(state=field("State Common Entrance Test Cell"))
+
+    result = validate(document, text)
+
+    assert not any(c.predicate == "exam.state" for c in result.claims)
+    rejections = [r for r in result.rejections if r.predicate == "exam.state"]
+    assert len(rejections) == 1
+    assert rejections[0].reason == "guard_violation"
+    assert rejections[0].guard == "exam_state_token_missing"

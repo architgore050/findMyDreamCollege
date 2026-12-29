@@ -4148,7 +4148,10 @@ def _caption_money_for(
 #: alike: the span *is* the value. A currency is one code per document and a
 #: text context is one phrase, so both qualify. Numbers never do - the same
 #: digits mean different things in different rows/columns - so a numeric field
-#: keeps rejecting even when its occurrences coincide.
+#: keeps rejecting even when its occurrences coincide. A field explicitly
+#: flagged ``value_neutral`` also qualifies on its own declaration (the
+#: exam cycle-year token: the same four digits at every occurrence are the
+#: same year, and disagreeing occurrences still refuse).
 _VALUE_NEUTRAL_KINDS = frozenset({"text", "currency"})
 
 
@@ -4169,7 +4172,7 @@ def _value_neutral_resolution(
     ``disambiguation: value_neutral`` plus the chosen scope, so the value is
     supported by every occurrence while the span stays one verbatim occurrence.
     """
-    if spec.unit_kind not in _VALUE_NEUTRAL_KINDS:
+    if spec.unit_kind not in _VALUE_NEUTRAL_KINDS and not spec.value_neutral:
         return None
     hits = _quote_occurrences(text, quote)
     if len(hits) < 2:
@@ -5024,6 +5027,74 @@ def _quote_guard(entry: _ResolvedField, text: str) -> tuple[str, str] | None:
     return None
 
 
+#: Generic institution vocabulary for the ``exam.state`` guard below. A
+#: Titlecase token outside this set is a state-name candidate ("Maharashtra"
+#: in "Maharashtra State Common Entrance Test Cell"); every token of a bare
+#: generic institution name ("State Common Entrance Test Cell") is in it.
+_EXAM_STATE_GENERIC = frozenset(
+    {
+        "state",
+        "government",
+        "common",
+        "entrance",
+        "test",
+        "cell",
+        "board",
+        "council",
+        "university",
+        "college",
+        "institute",
+        "institution",
+        "authority",
+        "commission",
+        "committee",
+        "department",
+        "ministry",
+        "directorate",
+        "corporation",
+        "society",
+        "trust",
+        "academy",
+        "national",
+        "central",
+        "sciences",
+        "science",
+        "health",
+        "medical",
+        "technology",
+        "education",
+        "technical",
+        "paramedical",
+        "of",
+        "and",
+        "the",
+        "for",
+    }
+)
+_EXAM_STATE_TOKEN = re.compile(r"[A-Za-z][A-Za-z']*")
+
+
+def _exam_state_candidates(texts: list[str | None]) -> set[str]:
+    """State-name candidate tokens in ``texts`` (Titlecase, non-generic).
+
+    All-caps acronyms ("CET", "MHT") are never state names and never count;
+    a candidate must be a Titlecase word of length >= 3 whose lowercase
+    form is not generic institution vocabulary.
+    """
+
+    candidates: set[str] = set()
+    for text in texts:
+        if not text:
+            continue
+        for token in _EXAM_STATE_TOKEN.findall(text):
+            if len(token) < 3 or token.isupper() or not token[0].isupper():
+                continue
+            lowered = token.lower()
+            if lowered not in _EXAM_STATE_GENERIC:
+                candidates.add(lowered)
+    return candidates
+
+
 def _cross_guards(resolved: list[_ResolvedField]) -> dict[str, tuple[str, str]]:
     """Semantic guards that hold regardless of what the model said."""
     guards: dict[str, tuple[str, str]] = {}
@@ -5137,6 +5208,46 @@ def _cross_guards(resolved: list[_ResolvedField]) -> dict[str, tuple[str, str]]:
                 "no grade/status/validity record accompanies the quoted body and the "
                 "quote itself carries no issuing wording; a nearby organisation "
                 "mention is not an accreditation body",
+            )
+
+    # exam.state (ratified extract phase-3): the same institution-name/head
+    # inference was absent-rejected for one claim (2344, repair-rejected
+    # 2350) and supported for others (2355/2360) by the verifier, which
+    # adjudicates quote-vs-predicate with no deterministic rule. The one
+    # rule now: a state claim is valid iff a state-name candidate token
+    # (Titlecase, non-generic institution vocabulary — see
+    # ``_exam_state_candidates``) appears in the state's own quote, in the
+    # context the extractor cited for this field, or in a sibling head
+    # quote (exam_name / scope) of the same document. A bare generic
+    # institution name with no state token anywhere in those sources
+    # states no state and rejects coded; an institution name whose printed
+    # name carries the state token ("Maharashtra State ... Cell") is
+    # valid evidence for that state.
+    state_entry = by_predicate.get("exam.state")
+    if state_entry is not None:
+        by_name = {entry.name: entry for entry in resolved}
+
+        def _head_text(entry: _ResolvedField | None) -> list[str | None]:
+            if entry is None:
+                return []
+            quote = entry.resolution.match.quote if entry.resolution.match is not None else None
+            return [quote or entry.extracted.quote, entry.extracted.context]
+
+        sources: list[str | None] = [
+            state_entry.resolution.match.quote
+            if state_entry.resolution.match is not None
+            else None,
+            state_entry.extracted.quote,
+            state_entry.extracted.context,
+        ]
+        for sibling_name in ("exam_name", "scope"):
+            sources.extend(_head_text(by_name.get(sibling_name)))
+        if not _exam_state_candidates(sources):
+            guards[state_entry.name] = (
+                "exam_state_token_missing",
+                "no state-name token appears in the quote, the extractor-cited "
+                "context, or a sibling head quote (exam_name/scope); a generic "
+                "institution name states no state",
             )
     return guards
 

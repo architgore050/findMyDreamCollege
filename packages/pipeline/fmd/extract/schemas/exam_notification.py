@@ -18,18 +18,51 @@ from __future__ import annotations
 
 from fmd.extract.schemas.base import ExtractedField, FamilyDocument, FieldSpec
 
+#: Hard field boundaries (prompt v6, enforced deterministically here so a
+#: wrong-field quote rejects coded at extraction instead of travelling to
+#: the verifier, where the same shape was judged inconsistently).
+#: ``exam_name`` is the exam, not its owner or process: a faculty title or a
+#: process/schedule title quoted as the exam name is a wrong-field shape.
+_EXAM_NAME_REJECTS = (
+    r"(?i)\bfaculty\b",
+    r"(?i)\b(?:admission|counselling|counseling|application|spot|reporting|"
+    r"verification|document\s+verification)\s+(?:process|schedule|procedure)\b",
+    r"(?i)\bprocess\s+(?:schedule|procedure)\b",
+)
+#: ``sitting_dates`` is when the exam is held, not reporting/verification.
+_SITTING_REJECTS = (
+    r"(?i)\breporting\b",
+    r"(?i)\bdocument\s+verification\b",
+    r"(?i)\bverification\s+of\s+documents?\b",
+    r"(?i)\bdocuments?\s+verification\b",
+)
+#: The registration window is not a scrutiny-fee (or fee-payment) window.
+_REGISTRATION_REJECTS = (r"(?i)\bscrutiny\b",)
+
 
 class ExamNotification(FamilyDocument):
     FAMILY = "exam_notification"
     SPECS = {
-        "exam_name": FieldSpec("exam.name", unit_kind="text", context=True),
-        "cycle_year": FieldSpec("exam.cycle_year", context=True),
+        "exam_name": FieldSpec(
+            "exam.name", unit_kind="text", context=True, quote_rejects=_EXAM_NAME_REJECTS
+        ),
+        # Prompt v6 quotes the short year token only ("2027"), which recurs
+        # across a notification: every occurrence parses to the same value,
+        # so the field is value-neutral (an ambiguous token resolves only
+        # when all its occurrences agree, recorded as such).
+        "cycle_year": FieldSpec("exam.cycle_year", context=True, value_neutral=True),
         "scope": FieldSpec("exam.scope", unit_kind="text"),
         "state": FieldSpec("exam.state", unit_kind="text"),
-        "registration_opens": FieldSpec("exam.registration_opens", unit_kind="date"),
-        "registration_closes": FieldSpec("exam.registration_closes", unit_kind="date"),
+        "registration_opens": FieldSpec(
+            "exam.registration_opens", unit_kind="date", quote_rejects=_REGISTRATION_REJECTS
+        ),
+        "registration_closes": FieldSpec(
+            "exam.registration_closes", unit_kind="date", quote_rejects=_REGISTRATION_REJECTS
+        ),
         "exam_date": FieldSpec("exam.date", unit_kind="date"),
-        "sitting_dates": FieldSpec("exam.sitting_dates", unit_kind="text"),
+        "sitting_dates": FieldSpec(
+            "exam.sitting_dates", unit_kind="text", quote_rejects=_SITTING_REJECTS
+        ),
         "requires_travel": FieldSpec("exam.requires_travel", unit_kind="boolean"),
         "fee_amount": FieldSpec(
             "exam.fee", unit_required=True, unit_kind="money", period="one_time"

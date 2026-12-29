@@ -51,6 +51,20 @@ outcome is a silent loss and fails the gate (`config/pipeline.yaml:373-385`).
 - **UNKNOWN semantics:** `unresolved\|ambiguous\|abstained` outcomes **are** UNKNOWN; a missing
   counter is `None`, never 0 (`orchestrate/logs_manager.py:78-80`; `ledger.py:162-174`).
   Money without period is *rejected* (`missing_period`), not defaulted.
+- **Date derivation is predicate-aware** (derivation v5): `exam.registration_opens` takes the
+  first date in a span, `exam.registration_closes` the last, and every other date predicate
+  (`exam.date`, `accreditation.valid_until`, any future date predicate) refuses a multi-date
+  span coded (`unparseable_value`) instead of taking the first. Month-precision spans follow
+  the same first/last/single rule. Prompt v6 additionally requires minimal single-date
+  window quotes (the pattern that worked) as defence in depth.
+- **`exam.state` rule (ratified):** valid iff a state-name candidate token (Titlecase,
+  non-generic institution vocabulary; acronyms never count) appears in the state's own
+  quote, the extractor-cited context for that field, or a sibling head quote
+  (`exam_name`/`scope`) of the same document — a deterministic guard
+  (`exam_state_token_missing`, `guard_violation`) in `validate.py:_cross_guards`, replacing
+  the verifier's inconsistent absent-vs-supported verdicts on the same
+  institution-name/head inference. Prompt v6 instructs quoting the minimal state-name
+  span; the guard is the enforcement, not the prompt.
 - **Document-level `needs_review` ≠ abstained ≠ unplanned:** `needs_review` = human queue,
   **never extracted** (excluded in SQL queue); `abstained` = planner terminal answer with reason;
   `unplanned` = whole-corpus tally (`corpus_unplanned`, below).

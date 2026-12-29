@@ -551,6 +551,56 @@ def test_quote_not_in_source_drops_the_field_and_records_a_rejection(
     assert failed["char_start"] is None
 
 
+def test_scripted_router_boundary_shapes_reject_coded(tmp_path: Path, registry) -> None:
+    """Exam prompt v6 boundaries, enforced deterministically (extract phase-3):
+
+    a faculty title quoted as ``exam_name`` and a reporting/document-
+    verification date quoted as ``sitting_dates`` are wrong-field shapes:
+    both reject coded (``guard_violation``) through the scripted router,
+    while a correctly quoted registration close still resolves.
+    """
+    text = (
+        "Faculty of Paramedical Sciences\n"
+        "XYZ Entrance Test 2027\n"
+        "Candidates must report for reporting on 20 April 2027 for document verification.\n"
+        "The examination will be conducted on 22 April 2027.\n"
+        "Online registration closes up to 5:00 pm on 12/03/2027.\n"
+    )
+    store = SnapshotStore(tmp_path)
+    digest = store.put(text.encode("utf-8"))
+    payload = {
+        "exam_name": _field("Faculty of Paramedical Sciences"),
+        "cycle_year": _field("2027"),
+        "scope": _field(None),
+        "state": _field(None),
+        "registration_opens": _field(None),
+        "registration_closes": _field("closes up to 5:00 pm on 12/03/2027"),
+        "exam_date": _field(None),
+        "sitting_dates": _field(
+            "Candidates must report for reporting on 20 April 2027 for document verification"
+        ),
+        "requires_travel": _field(None),
+        "fee_amount": _field(None),
+    }
+    pipeline, _extractions, claims = _pipeline(
+        tmp_path, registry, StubRouter(registry.models, payload), digest
+    )
+
+    result = pipeline.run(ExtractTarget(snapshot_id=1, entity_id=7, family="exam_notification"))
+
+    # The correct boundary-respecting quote resolves; the two wrong-field
+    # shapes never become claims.
+    assert [claim.predicate for claim in claims.rows] == [
+        "exam.cycle_year",
+        "exam.registration_closes",
+    ]
+    by_field = {r.field: r for r in result.rejections}
+    assert by_field["exam_name"].reason == "guard_violation"
+    assert by_field["exam_name"].guard == "quote_rejects:exam.name"
+    assert by_field["sitting_dates"].reason == "guard_violation"
+    assert by_field["sitting_dates"].guard == "quote_rejects:exam.sitting_dates"
+
+
 def test_pipeline_persists_structured_abstain_flags_in_structure_json(
     tmp_path: Path, registry
 ) -> None:

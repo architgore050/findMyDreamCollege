@@ -36,7 +36,34 @@ def test_v3_prompt_exists_and_older_versions_are_kept() -> None:
     # v5 states the four abstain codes without the readable-but-unusable
     # contradiction (unreadable is not_visible; readable-but-uncopyable is
     # extraction_failed).
-    assert load_prompt("exam_notification").ref == "exam_notification@v5"
+    # v6 adds the hard field boundaries (exam_name is not a faculty/process
+    # title, sitting_dates is not reporting, the registration window is not
+    # a scrutiny-fee window, cycle_year is the short year token, minimal
+    # single-date window quotes, and the minimal state-name quote).
+    assert load_prompt("exam_notification", "v5").ref == "exam_notification@v5"
+    assert load_prompt("exam_notification").ref == "exam_notification@v6"
+
+
+def test_v6_prompt_states_the_hard_field_boundaries() -> None:
+    prompt = load_prompt("exam_notification", "v6")
+    flattened = " ".join(prompt.text.split()).lower()
+
+    for marker in (
+        "hard field boundaries",
+        "faculty title",
+        "process title",
+        "reporting dates, document-verification dates",
+        "scrutiny-fee window",
+        "short year token only",
+        "minimal single-date quote",
+        "state-name phrase",
+        "must contain the field's own wording",
+    ):
+        assert " ".join(marker.split()).lower() in flattened, (
+            f"exam_notification@v6 is missing the boundary statement {marker!r}"
+        )
+    # v5 stays on disk untouched for historical replay.
+    assert load_prompt("exam_notification", "v5").path.name == "v5.md"
 
 
 def test_v3_prompt_states_the_window_contract() -> None:
