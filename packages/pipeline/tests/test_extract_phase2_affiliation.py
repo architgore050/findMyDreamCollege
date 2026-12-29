@@ -12,7 +12,11 @@ from datetime import UTC, datetime
 
 from fmd.extract.schemas import Accreditation, Curriculum
 from fmd.extract.schemas.base import ExtractedField
-from fmd.extract.validate import validate_document
+from fmd.extract.validate import (
+    _AFFILIATION_UNDER,
+    _AFFILIATION_WORDING,
+    validate_document,
+)
 
 OBSERVED = datetime(2026, 11, 16, 9, 30, tzinfo=UTC)
 
@@ -38,6 +42,20 @@ def test_publisher_only_neighbourhood_abstains_with_coded_guard() -> None:
     assert rejection.guard == "affiliation_wording_missing"
     outcome = next(o for o in result.outcomes if o.field == "affiliated_university")
     assert outcome.outcome == "rejected_guard:affiliation_wording_missing"
+    # Absence evidence is self-describing: the patterns searched for are
+    # recorded beside the empty token list (tokens/distance semantics
+    # unchanged).
+    evidence = rejection.guard_evidence
+    assert evidence is not None
+    assert evidence["tokens"] == []
+    assert evidence["distance_chars"] is None
+    assert evidence["searched_for"] == [
+        _AFFILIATION_WORDING.pattern,
+        _AFFILIATION_UNDER.pattern,
+    ]
+    assert any("affiliat" in pattern for pattern in evidence["searched_for"])
+    assert any("under" in pattern for pattern in evidence["searched_for"])
+    assert rejection.as_dict()["guard_evidence"] == evidence
 
 
 def test_self_name_footer_neighbourhood_abstains() -> None:

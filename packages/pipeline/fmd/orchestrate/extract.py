@@ -303,6 +303,7 @@ class Extractor:
             "chunk_failed_windows",
             "chunk_budget_exhausted",
             "abstain_unflagged",
+            "refused",
         ):
             summary.counts.setdefault(key, 0)
         if count_unplanned:

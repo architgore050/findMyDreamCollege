@@ -74,11 +74,13 @@ def test_extract_run_summary_carries_explicit_zero_counters(tmp_path) -> None:
         "chunk_failed_windows",
         "chunk_budget_exhausted",
         "abstain_unflagged",
+        "refused",
     ):
         assert key in summary.counts, f"{key} must be counted explicitly, not absent"
     # This clean single-document run bumps none of these (the mock payload's
     # own abstentions land in ``abstained``/``abstain_unflagged``, asserted
-    # present above).
+    # present above). ``refused=0`` is explicit too: per-doc outcomes prove
+    # zero refusals, and an absent key was the reader trap.
     for key in (
         "t3",
         "skipped",
@@ -87,5 +89,6 @@ def test_extract_run_summary_carries_explicit_zero_counters(tmp_path) -> None:
         "acquisition_failed",
         "chunk_failed_windows",
         "chunk_budget_exhausted",
+        "refused",
     ):
         assert summary.counts[key] == 0, key

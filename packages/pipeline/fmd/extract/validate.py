@@ -631,6 +631,7 @@ def _guard_evidence(
     tokens: list[tuple[str, int, int]],
     *,
     neighbourhood_chars: int = REGISTRATION_NEIGHBOURHOOD_CHARS,
+    searched_for: list[str] | None = None,
 ) -> dict[str, Any]:
     """Trigger evidence for a guard rejection, bounded for stored records.
 
@@ -640,7 +641,9 @@ def _guard_evidence(
     nearest token (0 when a token overlaps the span, ``None`` when there
     is no token): for a token before the span, ``start - token_end``.
     The excerpt is the ±200 neighbourhood around the span, trimmed to
-    ``GUARD_EVIDENCE_EXCERPT_CHARS``.
+    ``GUARD_EVIDENCE_EXCERPT_CHARS``. ``searched_for`` (absence-evidence
+    guards only) records the token patterns that were searched for and
+    not found, so the record is self-describing without the code.
     """
     lo = max(0, start - neighbourhood_chars)
     hi = min(len(text), end + neighbourhood_chars)
@@ -661,7 +664,7 @@ def _guard_evidence(
     for token, _token_start, _token_end in tokens:
         if token not in seen:
             seen.append(token)
-    return {
+    evidence: dict[str, Any] = {
         "tokens": seen,
         "excerpt": excerpt,
         "distance_chars": nearest_distance,
@@ -670,6 +673,9 @@ def _guard_evidence(
         "token_char_start": nearest[1] if nearest is not None else None,
         "token_char_end": nearest[2] if nearest is not None else None,
     }
+    if searched_for is not None:
+        evidence["searched_for"] = list(searched_for)
+    return evidence
 
 
 def _cycle_year_weak_span(text: str, start: int, end: int) -> tuple[str, str, int, int] | None:
@@ -5337,13 +5343,18 @@ def _quote_guard(entry: _ResolvedField, text: str) -> tuple[str, str, dict[str, 
                 "university name (self-name, footer/header or publisher "
                 "imprint) is not affiliation evidence",
                 # The guard fires on an absence: no token matched, so the
-                # evidence is the excerpt that proves it (distance None).
+                # evidence is the excerpt that proves it (distance None)
+                # plus the patterns that were searched for.
                 _guard_evidence(
                     text,
                     match.start,
                     match.end,
                     [],
                     neighbourhood_chars=AFFILIATION_NEIGHBOURHOOD_CHARS,
+                    searched_for=[
+                        _AFFILIATION_WORDING.pattern,
+                        _AFFILIATION_UNDER.pattern,
+                    ],
                 ),
             )
     if spec.predicate == "exam.cycle_year":
