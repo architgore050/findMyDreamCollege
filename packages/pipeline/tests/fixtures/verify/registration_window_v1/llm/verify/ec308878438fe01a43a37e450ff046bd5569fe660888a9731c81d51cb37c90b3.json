@@ -1,0 +1,38 @@
+{
+  "content": {
+    "judgements": [
+      {
+        "key": "s01",
+        "verdict": "absent",
+        "reason": "scrutiny window owns the date; not exam registration"
+      },
+      {
+        "key": "s03",
+        "verdict": "absent",
+        "reason": "scrutiny fee is not the exam fee"
+      },
+      {
+        "key": "s02",
+        "verdict": "absent",
+        "reason": "scrutiny window owns the date; not exam registration"
+      },
+      {
+        "key": "s04",
+        "verdict": "absent",
+        "reason": "counselling schedule window with no exam named"
+      },
+      {
+        "key": "s05",
+        "verdict": "supported",
+        "reason": "genuine RUHS CUET registration opens date"
+      },
+      {
+        "key": "s06",
+        "verdict": "supported",
+        "reason": "genuine RUHS CUET registration closes date"
+      }
+    ]
+  },
+  "tokens_in": 900,
+  "tokens_out": 120
+}

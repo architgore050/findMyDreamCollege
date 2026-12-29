@@ -1,0 +1,23 @@
+{
+  "content": {
+    "judgements": [
+      {
+        "key": "c07",
+        "verdict": "absent",
+        "reason": "recorded verdict"
+      },
+      {
+        "key": "c09",
+        "verdict": "absent",
+        "reason": "recorded verdict"
+      },
+      {
+        "key": "c10",
+        "verdict": "absent",
+        "reason": "recorded verdict"
+      }
+    ]
+  },
+  "tokens_in": 900,
+  "tokens_out": 120
+}

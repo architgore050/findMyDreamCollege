@@ -1,4 +1,4 @@
-"""exam.state binding + exam.scope canonical-term guards (derivation v16).
+"""exam.state binding + exam.scope canonical-term guards (derivation v17).
 
 Measured failures: ``exam.state`` claims minted from a state token inside
 an institution name/address alone (council-adjective shape, claim 2753 —
@@ -173,7 +173,7 @@ def test_state_header_bound_passes_and_stamps(registry) -> None:
     states = [c for c in result.claims if c.predicate == "exam.state"]
     assert len(states) == 1
     assert states[0].qualifier["exam_state_guard"] == "passed"
-    assert DERIVATION_VERSION == "16"
+    assert DERIVATION_VERSION == "17"
 
 
 def test_state_council_adjective_only_abstains_coded() -> None:
@@ -232,9 +232,11 @@ def test_state_non_exam_document_abstains() -> None:
     assert rejections[0].guard in {"exam_state_unbound", "non_exam_document"}
 
 
-def test_state_board_over_entrance_notice_passes() -> None:
-    """Proximity family: `U.P. Technical Education Board` heading an
-    entrance notice binds through the cited context + nearby exam line."""
+def test_state_board_over_entrance_notice_abstains_without_binding_phrase() -> None:
+    """Derivation v17 (verify-phase2 Fix 3): `U.P. Technical Education
+    Board` heading a separate "XYZ Entrance 2027" line prints NO shared
+    binding phrase — proximity to an exam word no longer binds, so the
+    claim abstains coded instead of passing on the v16 proximity family."""
     text = "U.P. Technical Education Board\nXYZ Entrance 2027\n"
     document = notification(
         exam_name=field("XYZ Entrance 2027"),
@@ -243,6 +245,7 @@ def test_state_board_over_entrance_notice_passes() -> None:
 
     result = validate(document, text)
 
-    states = [c for c in result.claims if c.predicate == "exam.state"]
-    assert len(states) == 1
-    assert states[0].qualifier["exam_state_guard"] == "passed"
+    assert not any(c.predicate == "exam.state" for c in result.claims)
+    rejections = [r for r in result.rejections if r.predicate == "exam.state"]
+    assert len(rejections) == 1
+    assert rejections[0].guard == "exam_state_unbound"

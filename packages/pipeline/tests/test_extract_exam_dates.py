@@ -486,7 +486,7 @@ def test_derivation_version_is_9() -> None:
     shape).
     """
 
-    assert DERIVATION_VERSION == "16"
+    assert DERIVATION_VERSION == "17"
 
 
 # ------------------------------------------------- exam.state guard (ratified rule)
@@ -739,6 +739,10 @@ def test_dateless_sitting_prose_refuses_coded() -> None:
 
 
 def test_exam_state_abbreviation_passes_via_its_own_token() -> None:
+    """The abbreviation token matches the value (token prong), but a board
+    heading over a separate exam-title line prints no shared binding
+    phrase, so derivation v17 abstains coded (verify-phase2 Fix 3 supersedes
+    the v16 proximity pass)."""
     text = "U.P. Technical Education Board\nXYZ Entrance 2027\n"
     document = _state_document(
         exam_name=field("XYZ Entrance 2027"),
@@ -748,10 +752,10 @@ def test_exam_state_abbreviation_passes_via_its_own_token() -> None:
 
     result = validate(document, text)
 
-    states = [c for c in result.claims if c.predicate == "exam.state"]
-    assert len(states) == 1
-    # Guard-passed claims are stamped for the verifier exemption.
-    assert states[0].qualifier["exam_state_guard"] == "passed"
+    assert not any(c.predicate == "exam.state" for c in result.claims)
+    rejections = [r for r in result.rejections if r.predicate == "exam.state"]
+    assert len(rejections) == 1
+    assert rejections[0].guard == "exam_state_unbound"
 
 
 def test_exam_state_specific_value_not_saved_by_unrelated_token() -> None:
@@ -829,6 +833,9 @@ def test_exam_state_composite_signature_token_rejects_coded() -> None:
 
 
 def test_exam_state_hindi_full_name_passes() -> None:
+    """Derivation v17: the Hindi state name inside a university name, with
+    only a separate exam-title line nearby, prints no binding phrase —
+    abstains coded (the 1399/1465 institution-name class)."""
     text = "राजस्थान स्वास्थ्य विज्ञान विश्वविद्यालय, जयपुर\nXYZ Entrance 2027\n"
     document = _state_document(
         exam_name=field("XYZ Entrance 2027"),
@@ -838,8 +845,10 @@ def test_exam_state_hindi_full_name_passes() -> None:
 
     result = validate(document, text)
 
-    assert any(c.predicate == "exam.state" for c in result.claims)
-    assert not any(r.predicate == "exam.state" for r in result.rejections)
+    assert not any(c.predicate == "exam.state" for c in result.claims)
+    rejections = [r for r in result.rejections if r.predicate == "exam.state"]
+    assert len(rejections) == 1
+    assert rejections[0].guard == "exam_state_unbound"
 
 
 def test_exam_state_full_name_not_saved_by_composite_fragment() -> None:

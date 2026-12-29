@@ -226,7 +226,18 @@ REWRITE_CONFIDENCE_PENALTY = 0.95
 #: institution name as the scope (claim 2117 shape) abstains coded
 #: ``exam_scope_value_not_canonical``. Stale name-inference claims from
 #: derivation 15 retire on re-extract.
-DERIVATION_VERSION = "16"
+#: "17": the binding vocabulary is now the single shared phrase list
+#: ``EXAM_STATE_BINDING_PHRASES`` (mirrored verbatim in verify prompt
+#: v10), and the looser v16 proximity/code-lookahead families are gone
+#: (verify-phase2 Fix 3): a state token within 80 chars of any exam
+#: word, or a state code with an exam word within 40 chars, no longer
+#: binds — claims 1399/1465 (`Rajasthan` inside `Rajasthan University
+#: of Health Sciences` over a counselling notice) shaped like a
+#: board/institution heading over a separate exam-title line abstain
+#: coded ``exam_state_unbound`` instead of passing on proximity.
+#: NB: the phase2 dispatch named this bump 15->16; derivation 16 already
+#: shipped in verify-phase1 Fix 2, so the tightening bump is 16->17.
+DERIVATION_VERSION = "17"
 
 RejectionReason = Literal[
     "missing_quote",
@@ -6308,49 +6319,118 @@ def _exam_state_searched_for(value: Any) -> list[str]:
     return patterns
 
 
-#: Binding wording families for the ``exam.state`` guard (derivation v16):
-#: a canonical state token in an institution name/address alone is an
-#: adjective, not a scope binding (claim 2753: "… State Council …"
-#: letterhead minted a state claim the twins then judged oppositely).
-#: The ±200 neighbourhood of the state span must also tie the state to
-#: an exam: generic state-level/entrance phrasing, conducted-by wording,
-#: or a state token printed beside exam wording. The genuine header
-#: shapes (doc45/79/91 family: "<State> State Common Entrance Test
-#: Cell", "<State> Entrance Test", "U.P. Technical Education Board" over
-#: an entrance notice) all bind under these families; a bare council /
-#: institution header with no exam wording nearby does not.
+#: Canonical exam-state binding vocabulary (derivation v17): the single
+#: phrase list shared by this extraction guard and the verifier prompts
+#: (verify@v10 mirrors it verbatim; a parity test reads both lists so
+#: neither side can drift). ``<state>`` stands for the canonical state
+#: name/code the derived value names. A canonical state token printed
+#: only inside an institution name/address/letterhead matches NONE of
+#: these phrases (claims 1399/1465: "Rajasthan" inside "Rajasthan
+#: University of Health Sciences" over a RUHS CUET counselling notice;
+#: claim 2753 council-adjective shape) and abstains coded. The genuine
+#: header shapes bind under these phrases: "<State> State Common
+#: Entrance Test Cell" (doc45 family), "<State> Entrance Test",
+#: "state-level examination", "conducted by <State>".
+EXAM_STATE_BINDING_PHRASES: tuple[str, ...] = (
+    "state-level examination",
+    "state-level entrance",
+    "state-level test",
+    "state-level exam",
+    "state entrance",
+    "state common entrance",
+    "conducted by the state",
+    "held by the state",
+    "organised by the state",
+    "organized by the state",
+    "examination authority of the state",
+    "<state> entrance",
+    "<state> joint entrance",
+    "<state> common entrance",
+    "<state> state common entrance",
+    "<state> examination",
+    "<state> exam",
+    "<state> test",
+    "<state> authority",
+    "<state> entrance authority",
+    "<state> examination authority",
+    "entrance authority of <state>",
+    "examination authority of <state>",
+    "entrance cell of <state>",
+    "examination board of <state>",
+    "conducted by <state>",
+    "held by <state>",
+    "organised by <state>",
+    "organized by <state>",
+    "<state> प्रवेश",
+    "<state> परीक्षा",
+    "प्रवेश <state>",
+    "परीक्षा <state>",
+)
+
+#: Generic (state-name-free) families implementing the phrases above.
 _EXAM_STATE_BINDING_GENERIC: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)\bstate[-\s]level\s+(?:examination|entrance|test|exam)\b"),
     re.compile(r"(?i)\bstate\s+(?:common\s+)?entrance(?:\s+(?:test|examination|exam))?\b"),
     re.compile(
         r"(?i)\b(?:conducted|held|organised|organized|conducts)\s+by\s+"
-        r"(?:the\s+)?(?:state|government|govt\.?)\b"
+        r"(?:the\s+)?state\b"
     ),
     re.compile(r"(?i)\bexamination\s+authority\s+of\s+(?:the\s+)?state\b"),
 )
-_EXAM_STATE_WORD = re.compile(r"(?i)\b(?:entrance|examination|exam|test)\b|परीक्षा|प्रवेश")
 
 
 def _exam_state_binding_searched_for(value: Any) -> list[str]:
-    """The binding phrase families the guard searched (absence evidence)."""
+    """The binding phrases the guard searched (absence evidence)."""
     states = _canonical_states()
     value_codes = _state_value_codes(str(value or ""), states)
     targets = (
         [state for state in states if state.code in value_codes] if value_codes else list(states)
     )
-    patterns: list[str] = [
-        "binding:state_level_examination",
-        "binding:state_common_entrance",
-        "binding:conducted_by_state",
-        "binding:examination_authority_of_state",
-    ]
+    patterns: list[str] = [f"binding_phrase:{phrase}" for phrase in EXAM_STATE_BINDING_PHRASES]
     for state in targets:
         patterns.append(f"binding:{' '.join(state.name_en)}_entrance_or_examination")
         patterns.append(f"binding:entrance_authority_of_{' '.join(state.name_en)}")
         patterns.append(f"binding:conducted_by_{' '.join(state.name_en)}")
-    patterns.append("binding:exam_word_within_80_chars_of_state_token")
     patterns.append("neighbourhood_chars:200")
     return patterns
+
+
+def exam_state_binding_in(text: str | None, value: Any) -> bool:
+    """True when ``text`` prints exam-binding wording for ``value``'s state.
+
+    The single shared implementation of ``EXAM_STATE_BINDING_PHRASES``:
+    the extraction guard searches the ±200 neighbourhood of the state
+    span with it, and the verifier backstop searches the judgement
+    window with it for legacy (unstamped) state claims. Generic phrases
+    fire on their own; ``<state>`` phrases are restricted to the
+    canonical states the VALUE names (any canonical state for a generic
+    institution-name value, mirroring the token rule beside it).
+    Proximity alone (a state token near any exam word, or a state code
+    with an exam word nearby) is NOT binding (derivation v17).
+    """
+    if not text or not text.strip():
+        return False
+    if any(pattern.search(text) for pattern in _EXAM_STATE_BINDING_GENERIC):
+        return True
+    states = _canonical_states()
+    value_codes = _state_value_codes(str(value or ""), states)
+    targets = (
+        [state for state in states if state.code in value_codes] if value_codes else list(states)
+    )
+    if not targets:
+        return False
+    alt_en = "|".join(r"\s+".join(re.escape(word) for word in state.name_en) for state in targets)
+    alt_hi = "|".join(" ".join(re.escape(word) for word in state.name_hi) for state in targets)
+    dynamic: tuple[str, ...] = (
+        rf"(?i)\b(?:{alt_en})\s+(?:state\s+)?(?:joint\s+)?(?:common\s+)?(?:entrance|examination|exam|test)\b",
+        rf"(?i)\b(?:{alt_en})\s+(?:entrance\s+)?(?:examination\s+)?authority\b",
+        rf"(?i)\b(?:entrance|examination)\s+(?:test\s+|exam\s+)?"
+        rf"(?:cell|authority|board|council|commission)?\s*of\s+(?:the\s+)?(?:{alt_en})\b",
+        rf"(?i)\b(?:conducted|held|organised|organized)\s+by\s+(?:the\s+)?(?:{alt_en})\b",
+        rf"(?:{alt_hi})\s*(?:प्रवेश|परीक्षा)",
+        rf"(?:प्रवेश|परीक्षा)[^\n]{{0,40}}?(?:{alt_hi})",
+    )
+    return any(re.search(pattern, text) for pattern in dynamic)
 
 
 def _exam_state_bound(
@@ -6363,57 +6443,13 @@ def _exam_state_bound(
 
     The neighbourhood is ±200 chars around the resolved state span in the
     document text (the registration-guard convention); without text/span
-    the quote+context+sibling-head sources are searched instead. Generic
-    families fire on their own; state-specific families and the proximity
-    family are restricted to the canonical states the VALUE names (any
-    canonical state for a generic institution-name value, mirroring the
-    token rule beside this one).
+    the quote+context+sibling-head sources are searched instead.
     """
     if text and match is not None:
         neighbourhood = _span_neighbourhood(text, match.start, match.end, 200)
     else:
         neighbourhood = " ".join(part for part in sources if part)
-    if not neighbourhood.strip():
-        return False
-    if any(pattern.search(neighbourhood) for pattern in _EXAM_STATE_BINDING_GENERIC):
-        return True
-    states = _canonical_states()
-    codes = frozenset(state.code for state in states)
-    value_codes = _state_value_codes(str(value or ""), states)
-    targets = (
-        [state for state in states if state.code in value_codes] if value_codes else list(states)
-    )
-    if not targets:
-        return False
-    alt_en = "|".join(r"\s+".join(re.escape(word) for word in state.name_en) for state in targets)
-    alt_hi = "|".join(" ".join(re.escape(word) for word in state.name_hi) for state in targets)
-    alt_code = "|".join(re.escape(state.code) for state in targets)
-    dynamic: tuple[str, ...] = (
-        rf"(?i)\b(?:{alt_en})\s+(?:state\s+)?(?:common\s+)?(?:entrance|examination|exam|test)\b",
-        rf"(?i)\b(?:{alt_en})\s+(?:entrance\s+)?(?:examination\s+)?authority\b",
-        rf"(?i)\b(?:entrance|examination)\s+(?:test\s+|exam\s+)?"
-        rf"(?:cell|authority|board|council|commission)?\s*of\s+(?:the\s+)?(?:{alt_en})\b",
-        rf"(?i)\b(?:conducted|held|organised|organized)\s+by\s+(?:the\s+)?(?:{alt_en})\b",
-        rf"\b(?:{alt_code})\b(?=[^\n]{{0,40}}?(?i:entrance|examination|test))",
-        rf"(?:{alt_hi})\s*(?:प्रवेश|परीक्षा)",
-        rf"(?:प्रवेश|परीक्षा)[^\n]{{0,40}}?(?:{alt_hi})",
-    )
-    if any(re.search(pattern, neighbourhood) for pattern in dynamic):
-        return True
-    # Proximity family: a canonical state token (the value's own states)
-    # printed within 80 chars of exam wording binds ("U.P. Technical
-    # Education Board" over an "XYZ Entrance 2027" notice).
-    hits = [(m.group(0), m.start(), m.end()) for m in _STATE_TOKEN.finditer(neighbourhood)]
-    stream = [hit[0] for hit in hits]
-    for index, (_token, start, end) in enumerate(hits):
-        window = stream[index : index + 4]
-        if not any(_source_stream_has_state(window, state, codes) for state in targets):
-            continue
-        lo = max(0, start - 80)
-        hi = min(len(neighbourhood), end + 80)
-        if _EXAM_STATE_WORD.search(neighbourhood[lo:hi]):
-            return True
-    return False
+    return exam_state_binding_in(neighbourhood, value)
 
 
 def _cross_guards(

@@ -674,7 +674,7 @@ class Verifier:
             return self._decision(view, status="unverified", reason="no_verdict")
         verdict = judgement.verdict
         if verdict == "supported":
-            guard = self._scope_guard(view)
+            guard = self._scope_guard(view, window)
             if guard is not None:
                 return self._decision(
                     view,
@@ -715,7 +715,7 @@ class Verifier:
         # contradicted / wrong_field: when the deterministic scope guard already
         # decides the claim, a second model look cannot change the verdict, so
         # repair is skipped (bounded: never re-judge a claim the guard rejects).
-        guard = self._scope_guard(view)
+        guard = self._scope_guard(view, window)
         if guard is not None:
             return self._decision(
                 view,
@@ -767,7 +767,7 @@ class Verifier:
                 repair.corrected_quote or judgement.corrected_quote, window
             )
             if repair.verdict == "supported":
-                guard = self._scope_guard(view)
+                guard = self._scope_guard(view, window)
                 if guard is not None:
                     return self._decision(
                         view,
@@ -881,7 +881,7 @@ class Verifier:
         )
         return (accepted[0] if len(accepted) == 1 else None), accepted
 
-    def _scope_guard(self, view: ClaimView) -> str | None:
+    def _scope_guard(self, view: ClaimView, window: str | None = None) -> str | None:
         """Deterministic scope backstop for a model verdict.
 
         The registry description is the general authority the model judges
@@ -914,6 +914,19 @@ class Verifier:
             and not value_matches_terms(view.value, rule.value_terms)
         ):
             return f"scope_value_not_canonical:{rule.predicate}"
+        # Exam-state binding (verify-phase2 Fix 3): a legacy ``exam.state``
+        # claim the extraction guard never stamped (claims 1399/1465: the
+        # state token inside an institution name over a counselling notice)
+        # rejects coded when the window prints none of the shared binding
+        # phrases (``EXAM_STATE_BINDING_PHRASES`` in extract.validate,
+        # mirrored in the v10 prompts) — whatever the model judged. A
+        # guard-stamped claim keeps the extraction guard as its authority
+        # (see ``exam_state_guard_passed`` above) and is never re-judged here.
+        if rule.predicate == "exam.state" and not view.exam_state_guard_passed and window:
+            from fmd.extract.validate import exam_state_binding_in
+
+            if not exam_state_binding_in(window, view.value):
+                return f"exam_state_unbound:{rule.predicate}"
         quote = view.quote or ""
         for pattern in rule.reject_patterns:
             if re.search(pattern, quote):

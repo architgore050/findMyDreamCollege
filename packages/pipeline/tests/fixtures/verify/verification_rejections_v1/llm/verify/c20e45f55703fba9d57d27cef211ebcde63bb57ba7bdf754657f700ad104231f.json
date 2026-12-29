@@ -1,0 +1,18 @@
+{
+  "content": {
+    "judgements": [
+      {
+        "key": "claim-368",
+        "verdict": "absent",
+        "reason": "recorded verdict"
+      },
+      {
+        "key": "claim-367",
+        "verdict": "absent",
+        "reason": "recorded verdict"
+      }
+    ]
+  },
+  "tokens_in": 900,
+  "tokens_out": 120
+}
