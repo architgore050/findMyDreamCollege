@@ -19,6 +19,48 @@ countries:
       licensure_gate: true
       student_work_rights: none      # no legal part-time entitlement for students
       outcome_data: sparse           # no mandatory disclosure for health sciences
+    # Canonical state/UT vocabulary (ISO 3166-2:IN codes): the single list
+    # exam.state derivation, the exams.yaml catalogue codes and ER all read.
+    # `code` is the standard abbreviation (UP, RJ, ...); `name`/`hindi` are the
+    # full printed forms a notification may state.
+    states:
+      - {code: AP, name: Andhra Pradesh, hindi: आन्ध्र प्रदेश}
+      - {code: AR, name: Arunachal Pradesh, hindi: अरुणाचल प्रदेश}
+      - {code: AS, name: Assam, hindi: असम}
+      - {code: BR, name: Bihar, hindi: बिहार}
+      - {code: CG, name: Chhattisgarh, hindi: छत्तीसगढ़}
+      - {code: GA, name: Goa, hindi: गोवा}
+      - {code: GJ, name: Gujarat, hindi: गुजरात}
+      - {code: HR, name: Haryana, hindi: हरियाणा}
+      - {code: HP, name: Himachal Pradesh, hindi: हिमाचल प्रदेश}
+      - {code: JH, name: Jharkhand, hindi: झारखण्ड}
+      - {code: KA, name: Karnataka, hindi: कर्नाटक}
+      - {code: KL, name: Kerala, hindi: केरल}
+      - {code: MP, name: Madhya Pradesh, hindi: मध्य प्रदेश}
+      - {code: MH, name: Maharashtra, hindi: महाराष्ट्र}
+      - {code: MN, name: Manipur, hindi: मणिपुर}
+      - {code: ML, name: Meghalaya, hindi: मेघालय}
+      - {code: MZ, name: Mizoram, hindi: मिज़ोरम}
+      - {code: NL, name: Nagaland, hindi: नागालैंड}
+      - {code: OD, name: Odisha, hindi: ओडिशा}
+      - {code: PB, name: Punjab, hindi: पंजाब}
+      - {code: RJ, name: Rajasthan, hindi: राजस्थान}
+      - {code: SK, name: Sikkim, hindi: सिक्किम}
+      - {code: TN, name: Tamil Nadu, hindi: तमिलनाडु}
+      - {code: TS, name: Telangana, hindi: तेलंगाना}
+      - {code: TR, name: Tripura, hindi: त्रिपुरा}
+      - {code: UP, name: Uttar Pradesh, hindi: उत्तर प्रदेश}
+      - {code: UK, name: Uttarakhand, hindi: उत्तराखंड}
+      - {code: WB, name: West Bengal, hindi: पश्चिम बंगाल}
+      # union territories
+      - {code: AN, name: Andaman and Nicobar Islands, hindi: अंडमान और निकोबार द्वीपसमूह}
+      - {code: CH, name: Chandigarh, hindi: चंडीगढ़}
+      - {code: DN, name: Dadra and Nagar Haveli and Daman and Diu, hindi: दादरा और नगर हवेली और दमन और दीव}
+      - {code: DL, name: Delhi, hindi: दिल्ली}
+      - {code: JK, name: Jammu and Kashmir, hindi: जम्मू और कश्मीर}
+      - {code: LA, name: Ladakh, hindi: लद्दाख}
+      - {code: LD, name: Lakshadweep, hindi: लक्षद्वीप}
+      - {code: PY, name: Puducherry, hindi: पुदुचेरी}
 
   # Stubs: present so the schema does not assume "India == the world".
   PH: {name: Philippines, enabled: false, currency: PHP, tier: B}

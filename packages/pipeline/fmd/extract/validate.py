@@ -102,6 +102,7 @@ from bisect import bisect_right
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, time, timedelta, timezone
+from functools import cache
 from pathlib import Path
 from typing import Any, Literal
 
@@ -177,7 +178,15 @@ REWRITE_CONFIDENCE_PENALTY = 0.95
 #: A money span whose page/section scope prints no currency borrows the
 #: document's single distinct token when it has exactly one
 #: (``document_single_token``); multi-token documents still refuse.
-DERIVATION_VERSION = "10"
+#: "11": the ``exam.state`` guard requires a CANONICAL state token — a full
+#: state name (English or Hindi) or a standard abbreviation from the single
+#: vocabulary in ``config/countries.yaml``, matched as a standalone
+#: whitespace/punctuation-delimited token, never as a substring of a
+#: composite (doc351: the derived value ``राज.सरकार`` matched the
+#: abbreviation ``राज.`` inside the signature-block composite and was
+#: published; a non-canonical value now abstains coded, and an unrelated
+#: Titlecase token never saves a specific value).
+DERIVATION_VERSION = "11"
 
 RejectionReason = Literal[
     "missing_quote",
@@ -5710,82 +5719,195 @@ _EXAM_STATE_GENERIC = frozenset(
         "for",
     }
 )
-_EXAM_STATE_TOKEN = re.compile(r"[A-Za-z][A-Za-z']*")
 
 
-def _exam_state_candidates(texts: list[str | None]) -> set[str]:
-    """State-name candidate tokens in ``texts`` (Titlecase, non-generic).
+#: Canonical state vocabulary (derivation v11): the single list declared in
+#: ``config/countries.yaml`` for every enabled country. The guard below reads
+#: it from the registry file — never a second list compiled into this module.
+@dataclass(frozen=True)
+class _CanonicalState:
+    code: str
+    name_en: tuple[str, ...]
+    name_hi: tuple[str, ...]
 
-    All-caps acronyms ("CET", "MHT") are never state names and never count;
-    a candidate must be a Titlecase word of length >= 3 whose lowercase
-    form is not generic institution vocabulary.
+
+@cache
+def _canonical_states_from(path: str) -> tuple[_CanonicalState, ...]:
+    source = Path(path)
+    try:
+        data = yaml.safe_load(source.read_text(encoding="utf-8")) or {}
+    except OSError as exc:
+        raise ValueError(f"{source}: cannot read the country registry: {exc}") from exc
+    states: list[_CanonicalState] = []
+    for country in (data.get("countries") or {}).values():
+        if not isinstance(country, dict) or not country.get("enabled"):
+            continue
+        for entry in country.get("states") or []:
+            if not isinstance(entry, dict):
+                raise ValueError(f"{source}: state entries must be mappings, got {entry!r}")
+            code = str(entry.get("code") or "").strip()
+            name = str(entry.get("name") or "").strip()
+            hindi = str(entry.get("hindi") or "").strip()
+            if not code or not name or not hindi:
+                raise ValueError(
+                    f"{source}: state entry {entry!r} must declare code, name and hindi"
+                )
+            states.append(
+                _CanonicalState(
+                    code=code,
+                    name_en=tuple(name.casefold().split()),
+                    name_hi=tuple(hindi.split()),
+                )
+            )
+    if not states:
+        raise ValueError(
+            f"{source}: no enabled country declares a `states` vocabulary; the "
+            "exam.state guard cannot run without the canonical list"
+        )
+    codes = [state.code for state in states]
+    if len(set(codes)) != len(codes):
+        raise ValueError(f"{source}: duplicate state codes in the canonical vocabulary")
+    return tuple(states)
+
+
+def _canonical_states() -> tuple[_CanonicalState, ...]:
+    from fmd.paths import resolve_config_dir
+
+    return _canonical_states_from(str(resolve_config_dir() / "countries.yaml"))
+
+
+#: Standalone-token boundaries for state matching (derivation v11): a token
+#: is a maximal run outside whitespace and the punctuation a printed
+#: notification separates words with. Dots stay inside a token so a dotted
+#: abbreviation ("U.P.") is one token, while a composite abbreviation glued
+#: to another word ("राज.सरकार") stays ONE token that equals no canonical
+#: form — substring/abbreviation-composite matching is the hole this closes.
+_STATE_TOKEN = re.compile(r"[^\s,;:()\[\]{}<>\"'/\\|]+")
+#: The standard printed abbreviation shapes: dotted initials ("U.P.",
+#: "U.P") or an all-caps short code ("UP").
+_STATE_ABBREV_TOKEN = re.compile(r"[A-Z](?:\.[A-Z])+\.?|[A-Z]{2,}")
+
+
+def _state_token_stream(text: str | None) -> list[str]:
+    if not text:
+        return []
+    return _STATE_TOKEN.findall(text)
+
+
+def _state_abbrev_code(token: str, codes: frozenset[str]) -> str | None:
+    """The canonical code a standalone abbreviation token names, or ``None``."""
+
+    if _STATE_ABBREV_TOKEN.fullmatch(token) is None:
+        return None
+    letters = token.replace(".", "")
+    return letters if letters in codes else None
+
+
+def _source_stream_has_state(
+    stream: list[str], state: _CanonicalState, codes: frozenset[str]
+) -> bool:
+    """True when ``stream`` prints ``state`` as standalone token(s).
+
+    English full names count only Titlecase (the ratified candidate rule:
+    all-caps acronyms and lowercase mentions never certify a state, so a
+    lowercase quote cannot save itself — the Lucknow shape); Hindi full
+    names and standard abbreviations match token-for-token.
+    """
+    if _state_abbrev_code_any(stream, state.code, codes):
+        return True
+    en = state.name_en
+    hi = state.name_hi
+    for start in range(len(stream)):
+        if start + len(en) <= len(stream) and all(
+            token[:1].isupper() and not token.isupper() and token.rstrip(".").casefold() == wanted
+            for token, wanted in zip(stream[start : start + len(en)], en, strict=True)
+        ):
+            return True
+        if start + len(hi) <= len(stream) and all(
+            token.rstrip(".") == wanted
+            for token, wanted in zip(stream[start : start + len(hi)], hi, strict=True)
+        ):
+            return True
+    return False
+
+
+def _state_abbrev_code_any(stream: list[str], code: str, codes: frozenset[str]) -> bool:
+    return any(_state_abbrev_code(token, codes) == code for token in stream)
+
+
+def _state_value_codes(text: str, states: tuple[_CanonicalState, ...]) -> set[str]:
+    """Canonical codes the derived VALUE itself names.
+
+    Case-insensitive on the value side (the value is the quote's own text):
+    a full English/Hindi name as the whole value or as standalone tokens
+    inside an institution name, or a standard abbreviation token.
     """
 
-    candidates: set[str] = set()
-    for text in texts:
-        if not text:
-            continue
-        for token in _EXAM_STATE_TOKEN.findall(text):
-            if len(token) < 3 or token.isupper() or not token[0].isupper():
-                continue
-            lowered = token.lower()
-            if lowered not in _EXAM_STATE_GENERIC:
-                candidates.add(lowered)
-    return candidates
-
-
-#: Abbreviation tokens a source may print for a state: dotted initials
-#: ("U.P.", "U.P") or an all-caps short code ("UP").
-_EXAM_STATE_ABBREV = re.compile(r"[A-Za-z](?:\.[A-Za-z])+\.?|[A-Z]{2,}")
-
-
-def _exam_state_abbrevs(texts: list[str | None]) -> set[str]:
-    """Abbreviation letters (lowercased, dots removed) printed in ``texts``."""
-
-    abbrevs: set[str] = set()
-    for text in texts:
-        if not text:
-            continue
-        for token in _EXAM_STATE_ABBREV.findall(text):
-            letters = re.sub(r"[^A-Za-z]", "", token).lower()
-            if len(letters) >= 2:
-                abbrevs.add(letters)
-    return abbrevs
+    codes = frozenset(state.code for state in states)
+    stream = _state_token_stream(text)
+    found: set[str] = set()
+    for token in stream:
+        code = _state_abbrev_code(token.rstrip("."), codes) or _state_abbrev_code(
+            token.upper().rstrip("."), codes
+        )
+        if code is not None and re.fullmatch(r"[A-Za-z.]+", token):
+            found.add(code)
+    folded = [token.rstrip(".").casefold() for token in stream]
+    stripped = [token.rstrip(".") for token in stream]
+    for state in states:
+        en, hi = state.name_en, state.name_hi
+        for sequence, haystack in ((en, folded), (hi, stripped)):
+            width = len(sequence)
+            if any(
+                tuple(haystack[start : start + width]) == sequence
+                for start in range(len(haystack) - width + 1)
+            ):
+                found.add(state.code)
+                break
+    return found
 
 
 def _exam_state_value_matches(value: Any, sources: list[str | None]) -> bool:
-    """True when a source token actually matches the derived state value.
+    """True when a canonical state token matching the derived value is printed.
 
-    Tightened rule: a SPECIFIC derived value (one carrying a non-generic word,
-    or an abbreviation such as "U.P.") may only pass on a candidate/abbrev in
-    ``sources`` that matches the value itself (normalised word equality, or
-    abbreviation-aware: the value's own letters/initials). An unrelated
-    Titlecase token in the context ("Lucknow" for a "Uttar Pradesh"/"U.P."
-    value) never saves it. A GENERIC derived value (a bare institution name
-    with no state word of its own) keeps the ratified legacy rule: any
-    state-name candidate in the quote/context/sibling head passes
-    (2371/2380 shapes), and none anywhere rejects (2344 shape).
+    Derivation v11 rule: the guard requires a CANONICAL state token (full
+    English/Hindi name or standard abbreviation from ``config/countries.yaml``)
+    matched as a standalone token in the quote/context/head sources.
+
+    - A value naming exactly one canonical state (itself, or an institution
+      name carrying that state's token) passes only when THAT state is printed
+      standalone in a source. An unrelated token ("Lucknow" for a "Uttar
+      Pradesh" value) never saves it.
+    - A value naming several canonical states, or a specific non-canonical
+      value (``राज.सरकार`` — an abbreviation fragment glued inside a composite
+      token, a city, an invented name), abstains coded.
+    - A GENERIC derived value (a bare institution name with no state word of
+      its own) keeps the ratified legacy shape, tightened to the canonical
+      vocabulary: any canonical state token printed standalone in the
+      quote/context/sibling head passes (2371/2380 shapes); none rejects
+      (2344 shape).
     """
 
     text = str(value or "")
-    tokens = _EXAM_STATE_TOKEN.findall(text)
-    words = [token.lower() for token in tokens if len(token) >= 2]
-    specific = {word for word in words if len(word) >= 3 and word not in _EXAM_STATE_GENERIC}
-    abbreviation_like = bool(tokens) and all(len(token) == 1 for token in tokens)
-    value_abbrevs = _exam_state_abbrevs([text]) if text else set()
-    if abbreviation_like:
-        value_abbrevs.add("".join(token.lower() for token in tokens))
-    if not specific and not value_abbrevs:
-        return bool(_exam_state_candidates(sources))
-    source_abbrevs = _exam_state_abbrevs(sources)
-    if _exam_state_candidates(sources) & specific:
-        return True
-    if value_abbrevs & source_abbrevs:
-        return True
-    if specific:
-        initials = "".join(word[0] for word in words)
-        return len(initials) >= 2 and initials in source_abbrevs
-    return False
+    states = _canonical_states()
+    codes = frozenset(state.code for state in states)
+    streams = [_state_token_stream(source) for source in sources]
+    value_codes = _state_value_codes(text, states)
+    if len(value_codes) > 1:
+        return False
+    if value_codes:
+        (code,) = tuple(value_codes)
+        state = next(item for item in states if item.code == code)
+        return any(_source_stream_has_state(stream, state, codes) for stream in streams)
+    tokens = _state_token_stream(text)
+    generic_words = {
+        token.rstrip(".").casefold() for token in tokens if any(char.isalpha() for char in token)
+    }
+    if generic_words - _EXAM_STATE_GENERIC:
+        return False
+    return any(
+        _source_stream_has_state(stream, state, codes) for stream in streams for state in states
+    )
 
 
 def _cross_guards(
@@ -5944,7 +6066,10 @@ def _cross_guards(
     # the any-candidate rule (2371/2380). No matching token anywhere in
     # those sources rejects coded; an institution name whose printed name
     # carries the state token ("Maharashtra State ... Cell") is valid
-    # evidence for that state.
+    # evidence for that state. Derivation v11 tightens "token" to a
+    # CANONICAL standalone token (config/countries.yaml vocabulary): a
+    # non-canonical specific value (doc351 ``राज.सरकार``) abstains coded
+    # even when its own fragment appears in the quote.
     state_entry = by_predicate.get("exam.state")
     if state_entry is not None:
         by_name = {entry.name: entry for entry in resolved}
@@ -5968,10 +6093,11 @@ def _cross_guards(
         if not _exam_state_value_matches(derived_value, sources):
             guards[state_entry.name] = (
                 "exam_state_token_missing",
-                "no state-name token matching the derived state value appears "
-                "in the quote, the extractor-cited context, or a sibling head "
-                "quote (exam_name/scope); a generic institution name states "
-                "no state",
+                "no canonical state token (full English/Hindi state name or "
+                "standard abbreviation, standalone) matching the derived state "
+                "value appears in the quote, the extractor-cited context, or a "
+                "sibling head quote (exam_name/scope); a generic institution "
+                "name states no state",
                 _evidence_for(state_entry.name, []),
             )
 

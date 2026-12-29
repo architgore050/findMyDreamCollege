@@ -467,9 +467,11 @@ def test_derivation_version_is_9() -> None:
     (``/ 2026/ 43115``, ``… /2026``). v10 closes composite-duration evasion
     (sub-span quote before a followed-by/& internship component derives
     from the sentence-extended span) and glued number words (``offour``).
+    v11 makes the exam.state guard require a canonical standalone state
+    token (doc351 composite ``राज.सरकार`` shape).
     """
 
-    assert DERIVATION_VERSION == "10"
+    assert DERIVATION_VERSION == "11"
 
 
 # ------------------------------------------------- exam.state guard (ratified rule)
@@ -681,6 +683,85 @@ def test_exam_state_abbreviation_in_context_matches_specific_value() -> None:
         exam_name=field("XYZ Entrance 2027"),
         cycle_year=field("2027"),
         state=ExtractedField(quote="uttar pradesh", context="U.P. Technical Board", confidence=0.9),
+    )
+
+    result = validate(document, text)
+
+    assert any(c.predicate == "exam.state" for c in result.claims)
+    assert not any(r.predicate == "exam.state" for r in result.rejections)
+
+
+# ------------------------------------------- canonical state token (v11)
+#
+# Doc351 shape: the derived value ``राज.सरकार`` was published because the
+# abbreviation fragment ``राज.`` inside the composite signature-block token
+# matched. The guard now requires a canonical standalone token (full
+# English/Hindi name or standard abbreviation from config/countries.yaml);
+# a non-canonical specific value abstains coded.
+
+
+def test_exam_state_composite_signature_token_rejects_coded() -> None:
+    """Doc351 shape: ``राज.सरकार`` in the signature block is not a state."""
+
+    text = "चिकित्सा एवं स्वास्थ्य सेवायें, राज.सरकार, जयपुर\nXYZ Entrance 2027\n"
+    document = _state_document(
+        exam_name=field("XYZ Entrance 2027"),
+        cycle_year=field("2027"),
+        state=field("राज.सरकार"),
+    )
+
+    result = validate(document, text)
+
+    assert not any(c.predicate == "exam.state" for c in result.claims)
+    rejections = [r for r in result.rejections if r.predicate == "exam.state"]
+    assert len(rejections) == 1
+    assert rejections[0].reason == "guard_violation"
+    assert rejections[0].guard == "exam_state_token_missing"
+
+
+def test_exam_state_hindi_full_name_passes() -> None:
+    text = "राजस्थान स्वास्थ्य विज्ञान विश्वविद्यालय, जयपुर\nXYZ Entrance 2027\n"
+    document = _state_document(
+        exam_name=field("XYZ Entrance 2027"),
+        cycle_year=field("2027"),
+        state=field("राजस्थान"),
+    )
+
+    result = validate(document, text)
+
+    assert any(c.predicate == "exam.state" for c in result.claims)
+    assert not any(r.predicate == "exam.state" for r in result.rejections)
+
+
+def test_exam_state_full_name_not_saved_by_composite_fragment() -> None:
+    """Token-boundary: ``राज`` inside ``राज.सरकार`` never matches राजस्थान —
+    a generic value whose only cited context is the composite rejects."""
+
+    text = "State Entrance Cell, राज.सरकार, जयपुर\nXYZ Entrance 2027\n"
+    document = _state_document(
+        exam_name=field("XYZ Entrance 2027"),
+        cycle_year=field("2027"),
+        state=ExtractedField(
+            quote="State Entrance Cell", context="राज.सरकार, जयपुर", confidence=0.9
+        ),
+    )
+
+    result = validate(document, text)
+
+    assert not any(c.predicate == "exam.state" for c in result.claims)
+    rejections = [r for r in result.rejections if r.predicate == "exam.state"]
+    assert len(rejections) == 1
+    assert rejections[0].guard == "exam_state_token_missing"
+
+
+def test_exam_state_standalone_uppercase_code_passes() -> None:
+    """Run-8 behaviour: a bare standard code token ("UP") certifies UP."""
+
+    text = "uttar pradesh entrance cell\nUP Technical Education Board\nXYZ Entrance 2027\n"
+    document = _state_document(
+        exam_name=field("XYZ Entrance 2027"),
+        cycle_year=field("2027"),
+        state=ExtractedField(quote="uttar pradesh", context="UP Technical Board", confidence=0.9),
     )
 
     result = validate(document, text)

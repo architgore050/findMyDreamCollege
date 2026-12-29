@@ -34,6 +34,14 @@ class Capabilities(ConfigModel):
     outcome_data: bool | str | None = None
 
 
+class StateEntry(ConfigModel):
+    """One canonical state/UT of a country (the single state vocabulary)."""
+
+    code: str
+    name: str
+    hindi: str
+
+
 class Country(ConfigModel):
     name: str
     enabled: bool = False
@@ -41,6 +49,7 @@ class Country(ConfigModel):
     languages: list[str] = Field(default_factory=list)
     tier: str = "C"
     capabilities: Capabilities | None = None
+    states: list[StateEntry] = Field(default_factory=list)
 
 
 class CountriesConfig(ConfigModel):
