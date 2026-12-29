@@ -97,18 +97,32 @@ Verify normally runs inline in extract, so by stage 08 claims are already `suppo
   Attribution (`cost_items.py:269-301`): exactly 1 candidate programme ⇒ programme row;
   >1 ⇒ `ambiguous_programme` refused **even if institution-wide wording is present**;
   0 ⇒ institution-scoped row iff the verbatim claim text matches `INSTITUTION_SCOPE`
-  (`:103-108`), never the document title. ⚠️ Attribution never reads a claim's programme
-  qualifier, and the candidate list is **all** rows for the institution unfiltered
+  (`:103-108`), never the document title. ⚠️ The candidate list is **all** rows for the institution unfiltered
   (`repositories.py:4380-4386`) — a fee can attach to an out-of-scope/`needs_review` sole
   programme. Aggregate guard: `fee.total_first_year` materialises only when no component
   price covers the same scope+year (`cost_items.py:563-620`).
+  - *Amendment (programmes phase-1 fixes, Fix 4):* tuple completeness is evaluated
+    **before** attribution — amount, then currency, then period
+    (`period_not_representable` included) — so an incomplete tuple reports its own
+    defect and is never masked behind `no_programme`/`ambiguous_programme` (the
+    outcome, no row, is unchanged). With >1 candidate programmes, an **exact
+    normalised-name match** between the fee claim's own quote/row-label programme
+    name and exactly one programme row (ER-normalised, plural-folded token
+    sequence; a named field equal to the row's name/key, or that sequence verbatim
+    in the quote) attaches the cost item to that row, recorded as
+    `programme_named=<normalised_name>` in `basis`. Fuzzy or partial-token matches
+    do **not** attach (`ambiguous_programme` stays).
 - **Exam windows — curated catalogue, balanced skip accounting.** Catalogue is the
   single authority (`config/exams.yaml:27-155`, 10 exams, registration windows all-null
   ⇒ filter UNKNOWN); a printed non-catalogue name ⇒ `exam_not_in_catalogue` by
   construction (`exam_windows.py:18-31`). Matching is exact normalised equality or
   token-prefix over name+aliases; two matches ⇒ `ambiguous_exam_name`, empty ⇒
   `empty_exam_name` (`:117-170`). CLI passes the **registry** catalogue, not DB rows
-  (`cli.py:3028`). Merge per `(exam_id, cycle_year)`: later extraction fills, never
+  (`cli.py:3028`). *Amendment (Fix 4):* when a name is printed the catalogue check
+  runs before the window-field check — a named-but-dateless uncatalogued exam
+  reports `exam_not_in_catalogue` (or `ambiguous_exam_name`), never
+  `no_window_field`; unnamed extractions keep `no_exam_name`/`no_window_field`.
+  Merge per `(exam_id, cycle_year)`: later extraction fills, never
   erases; month-precision ⇒ datetime stays NULL (`exam_windows.py:38-45,566-570`).
   ⚠️ Balance `exam_window_accounted == exam_window_claims` covers the **eligible subset
   only** — ineligible exam claims are never fetched (§1), so equality does not prove

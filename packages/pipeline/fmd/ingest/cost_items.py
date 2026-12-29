@@ -12,12 +12,17 @@ of them, and records the join in ``basis``. Two different printed values cannot
 say which one prices the amount, so they stay refused. Nothing is assumed:
 every joined part is a resolved, sourced claim.
 
-Programme attribution is explicit. A fee is attached only when the institution
-has exactly one programme, because then there is one possible target; a fee
-from an institution with several programmes cannot say which one it prices, so
-it is refused with a reason instead of guessed onto every programme. When the
-institution has no programme at all, an institution-level row is written only
-when the document itself says the fee is institution-wide.
+Programme attribution is explicit, and it is evaluated only after the tuple
+itself is complete: amount, currency and period defects (including
+``period_not_representable`` for a printed semester) are reported first, never
+masked behind an attribution reason. A fee attaches when the institution has
+exactly one programme, or — with several candidates — when the claim's own
+quote/row-label exactly names one programme row (ER-normalised, plural-folded
+token sequence, verbatim in the quote or equal to the named field; fuzzy or
+partial matches never attach). Anything else from a multi-programme
+institution is refused with a reason instead of guessed onto every programme.
+When the institution has no programme at all, an institution-level row is
+written only when the document itself says the fee is institution-wide.
 
 A printed first-year total is a summary, not a component: it materialises only
 when no component prices the same scope, under an explicit aggregate basis, so
@@ -38,7 +43,9 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, get_args
 
 from fmd.db.repositories import CostItemCreate
+from fmd.er.normalise import normalise_name
 from fmd.extract.validate import RejectionReason, printed_currency, printed_period
+from fmd.ingest.programmes import _fold_plural
 from fmd.orchestrate.ledger import counter_code
 
 #: Amount predicate -> ``cost_items.category``. The category vocabulary is the
@@ -266,39 +273,120 @@ def _institution_scoped(rows: Sequence[Any]) -> bool:
     return False
 
 
-def _targets(
+def _folded_token_sequence(text: Any) -> tuple[str, ...]:
+    """ER-normalised, plural-folded token sequence of one printed name/text."""
+    return tuple(_fold_plural(token) for token in normalise_name(str(text or "")).text.split())
+
+
+def _is_contiguous_subsequence(needle: Sequence[str], haystack: Sequence[str]) -> bool:
+    if not needle or len(needle) > len(haystack):
+        return False
+    return any(
+        tuple(haystack[start : start + len(needle)]) == tuple(needle)
+        for start in range(len(haystack) - len(needle) + 1)
+    )
+
+
+def _candidate_sequences(candidate: Any) -> set[tuple[str, ...]]:
+    """The exact token sequences a programme row answers to (key and name)."""
+    sequences: set[tuple[str, ...]] = set()
+    for attr in ("normalised_name", "name"):
+        sequence = _folded_token_sequence(_get(candidate, attr))
+        if sequence:
+            sequences.add(sequence)
+    return sequences
+
+
+def _named_programme_match(row: Any, candidates: Sequence[Any]) -> Any | None:
+    """The one candidate a fee claim exactly names, or ``None``.
+
+    Exact means exact after ER normalisation and the plural fold: a named
+    field (qualifier programme name or row label) must equal a candidate's
+    name/key sequence, and free text (the claim's quote, context quote,
+    section heading, column header) must contain that sequence verbatim as a
+    contiguous token run. A partial or fuzzy overlap (``Medical Laboratory``
+    for ``Bachelor of Medical Laboratory Science``) is not a match. Only the
+    amount claim's own text is read — never another row's quote.
+    """
+    qualifier = _get(row, "qualifier") or {}
+    if not isinstance(qualifier, Mapping):
+        qualifier = {}
+    row_context = qualifier.get("row") or {}
+    if not isinstance(row_context, Mapping):
+        row_context = {}
+    exact_texts = [
+        str(qualifier.get("programme_name") or qualifier.get("programme") or ""),
+        str(row_context.get("row_label") or ""),
+    ]
+    free_texts = [
+        str(_get(row, "quote") or ""),
+        str(qualifier.get("context_quote") or ""),
+        str(qualifier.get("section_heading") or ""),
+        str(row_context.get("column_header") or ""),
+    ]
+    exact_sequences = [_folded_token_sequence(text) for text in exact_texts if str(text).strip()]
+    free_sequences = [_folded_token_sequence(text) for text in free_texts if str(text).strip()]
+    matched: list[Any] = []
+    for candidate in candidates:
+        sequences = _candidate_sequences(candidate)
+        if any(sequence in sequences for sequence in exact_sequences) or any(
+            _is_contiguous_subsequence(sequence, free)
+            for free in free_sequences
+            for sequence in sequences
+        ):
+            matched.append(candidate)
+    if len(matched) != 1:
+        return None
+    return matched[0]
+
+
+def _target_for_claim(
+    row: Any,
     rows: Sequence[Any],
     *,
     programmes_for: Callable[[int], Sequence[Any]],
-) -> tuple[tuple[_Target, ...], str | None]:
-    """The rows one fee extraction may be attached to, or a reason.
+) -> tuple[_Target | None, str | None, str | None]:
+    """Where one complete fee tuple attaches: ``(target, reason, named)``.
 
-    At most one target is returned: a fee extraction from an institution with
-    several programmes cannot say which one it prices, and the scope gate
-    already refuses multi-programme fee tables rather than letting one amount
-    collapse onto every programme. When the institution has no programme at
-    all, an institution-level row is allowed only if the document itself
-    states the fee is institution-wide; otherwise the fee is refused with the
-    reason instead of being attached to nothing silently.
+    Attribution is per amount claim, evaluated only after the tuple itself is
+    complete (the planner checks amount/currency/period first, so a tuple
+    defect is never masked behind an attribution reason). Exactly one
+    candidate programme attaches directly; with several candidates, an exact
+    named-programme match in the claim's own quote/row-label attaches to that
+    one row (``named`` carries its normalised name for the basis), and
+    anything else stays ``ambiguous_programme``. When the institution has no
+    programme at all, an institution-level row is allowed only if the
+    document itself states the fee is institution-wide.
     """
     institution_ids = {
-        int(_get(row, "entity_id"))
-        for row in rows
-        if _get(row, "entity_id") is not None and claim_refusal(row) is None
+        int(_get(item, "entity_id"))
+        for item in rows
+        if _get(item, "entity_id") is not None and claim_refusal(item) is None
     }
     if not institution_ids:
-        return (), "no_institution"
+        return None, "no_institution", None
     if len(institution_ids) > 1:
-        return (), "ambiguous_institution"
+        return None, "ambiguous_institution", None
     institution_id = next(iter(institution_ids))
     candidates = list(programmes_for(institution_id))
     if not candidates:
         if _institution_scoped(rows):
-            return (_Target(programme_id=None, entity_id=institution_id),), None
-        return (), "no_programme"
-    if len(candidates) > 1:
-        return (), "ambiguous_programme"
-    return (_Target(programme_id=int(_get(candidates[0], "id")), entity_id=None),), None
+            return _Target(programme_id=None, entity_id=institution_id), None, None
+        return None, "no_programme", None
+    if len(candidates) == 1:
+        return (
+            _Target(programme_id=int(_get(candidates[0], "id")), entity_id=None),
+            None,
+            None,
+        )
+    matched = _named_programme_match(row, candidates)
+    if matched is None:
+        return None, "ambiguous_programme", None
+    return (
+        _Target(programme_id=int(_get(matched, "id")), entity_id=None),
+        None,
+        str(_get(matched, "normalised_name") or _get(matched, "name") or ""),
+    )
 
 
 # ------------------------------------------------------------------ plan + write
@@ -688,11 +776,12 @@ def plan_cost_items(
         # A document-level academic year is printed evidence for its amounts;
         # it is carried into `basis` when the amount's own qualifier has none.
         printed_year = ",".join(context.years) or None
-        targets, target_reason = _targets(rows, programmes_for=programmes_for)
         for row in live_amounts:
-            if target_reason is not None:
-                skipped.append(_skip(row, target_reason))
-                continue
+            # Tuple completeness BEFORE attribution: amount, then currency,
+            # then period (incl. period_not_representable) are evaluated
+            # first, so an incomplete tuple reports its own defect and is
+            # never masked behind no_programme/ambiguous_programme. The
+            # outcome (no claim written) is identical either way.
             amount = _amount(row)
             if amount is None:
                 skipped.append(_skip(row, "invalid_amount"))
@@ -710,6 +799,13 @@ def plan_cost_items(
                     skipped.append(_skip(row, period_reason))
                 continue
             assert period is not None
+            target, target_reason, named_programme = _target_for_claim(
+                row, rows, programmes_for=programmes_for
+            )
+            if target_reason is not None:
+                skipped.append(_skip(row, target_reason))
+                continue
+            assert target is not None
             predicate = str(_get(row, "predicate"))
             aggregate = predicate in FEE_AGGREGATE_PREDICATES
             qualifier = _get(row, "qualifier") or {}
@@ -727,21 +823,22 @@ def plan_cost_items(
                 currency_source=currency_source,
                 aggregate=AGGREGATE_BASIS if aggregate else None,
             )
-            for target in targets:
-                candidates.append(
-                    _Candidate(
-                        row=row,
-                        target=target,
-                        category=category,
-                        label=label,
-                        amount=amount,
-                        currency=currency,
-                        period=period,
-                        basis=basis,
-                        year=str(year) if year is not None else None,
-                        aggregate=aggregate,
-                    )
+            if named_programme:
+                basis = f"{basis}; programme_named={named_programme}"
+            candidates.append(
+                _Candidate(
+                    row=row,
+                    target=target,
+                    category=category,
+                    label=label,
+                    amount=amount,
+                    currency=currency,
+                    period=period,
+                    basis=basis,
+                    year=str(year) if year is not None else None,
+                    aggregate=aggregate,
                 )
+            )
 
     drafts = _reconcile_aggregates(candidates, skipped)
     claimed = len({draft.source_claim_id for draft in drafts})

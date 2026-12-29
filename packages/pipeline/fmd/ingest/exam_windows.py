@@ -22,7 +22,11 @@ NULL window. This module is the write path, and it is deliberately narrow:
   window on an exam no MLT admission depends on is bad data, not coverage.
   A printed name that is not in the catalogue is therefore a non-admission
   event *by construction* - the catalogue only holds admission exams - and is
-  reported as ``exam_not_in_catalogue``. The crawler still extracts the
+  reported as ``exam_not_in_catalogue``. The catalogue check runs before the
+  window-field check whenever a name is printed, so a named-but-dateless
+  uncatalogued exam reports ``exam_not_in_catalogue``, never
+  ``no_window_field``; unnamed extractions keep ``no_exam_name`` /
+  ``no_window_field``. The crawler still extracts the
   evidence (claims are append-only), and every refusal to project it is
   counted by reason so a zero is visible;
 * every eligible claim is accounted for exactly once: it lands in a
@@ -480,24 +484,39 @@ def plan_exam_windows(
         has_window = any(
             by_predicate.get(predicate) for predicate in (EXAM_OPENS, EXAM_CLOSES, EXAM_SITTINGS)
         )
+        printed_name = next((name for name in names if name.strip()), None)
+        exam_id: str | None = None
+        reason = "no_exam_name"
+        if printed_name is not None and _normalise_exam_name(printed_name):
+            # Catalogue check BEFORE the window check when a name is printed:
+            # a named-but-dateless uncatalogued exam reports
+            # exam_not_in_catalogue (or ambiguous_exam_name), never masked
+            # behind no_window_field. A catalogued name with no date still
+            # reports no_window_field below.
+            for name in names:
+                if not _normalise_exam_name(name):
+                    continue
+                exam_id, reason = match_exam(name, catalogue)
+                if exam_id is not None:
+                    break
+            if exam_id is None:
+                skipped.append(
+                    skip_record(extraction_id, printed_name, reason, claim_ids, document_url)
+                )
+                continue
         if not has_window:
             # A name or cycle with no date is not a window; it is still accounted.
+            # Unnamed extractions keep this reason (no name to catalogue-check).
             skipped.append(
                 skip_record(
                     extraction_id,
-                    next((name for name in names if name.strip()), None),
+                    printed_name,
                     "no_window_field",
                     claim_ids,
                     document_url,
                 )
             )
             continue
-        exam_id: str | None = None
-        reason = "no_exam_name"
-        for name in names:
-            exam_id, reason = match_exam(name, catalogue)
-            if exam_id is not None:
-                break
         if exam_id is None and not any(_normalise_exam_name(name) for name in names):
             # No usable name was printed: recover it from this extraction's own
             # surrounding text (quotes, printed values, document URL). A name

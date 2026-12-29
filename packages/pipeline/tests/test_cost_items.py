@@ -35,12 +35,18 @@ def claim(
     verification_notes: dict | None = None,
     confidence: float = 0.9,
     quote: str | None = None,
+    programme_name: str | None = None,
+    row_label: str | None = None,
 ) -> dict:
     qualifier: dict = {}
     if period is not None:
         qualifier["period"] = period
     if academic_year is not None:
         qualifier["academic_year"] = academic_year
+    if programme_name is not None:
+        qualifier["programme_name"] = programme_name
+    if row_label is not None:
+        qualifier["row"] = {"row_label": row_label}
     return {
         "id": claim_id,
         "extraction_id": extraction_id,
@@ -400,6 +406,97 @@ def test_several_programmes_make_one_amount_ambiguous() -> None:
 
     assert plan.drafts == ()
     assert plan.skipped[0]["reason"] == "ambiguous_programme"
+
+
+def test_tuple_defect_wins_over_attribution_reasons() -> None:
+    """Precedence pinned: amount/currency/period before attribution.
+
+    A per-semester fee at an institution with no programme reports
+    period_not_representable, never masked behind no_programme; likewise a
+    currency-less fee at a multi-programme institution reports its own defect.
+    """
+    semester = [
+        claim(
+            1,
+            "fee.tuition",
+            40000,
+            unit="INR",
+            period="per_semester",
+            entity_id=99,
+        )
+    ]
+    plan = plan_cost_items(semester, programmes_for=lambda _: [])
+    assert plan.drafts == ()
+    assert plan.skipped[0]["reason"] == "period_not_representable"
+    assert "per_semester" in plan.skipped[0]["detail"]
+
+    two = [
+        SimpleNamespace(id=1, name="B.Sc. MLT", normalised_name="bsc mlt"),
+        SimpleNamespace(id=2, name="MBBS", normalised_name="mbbs"),
+    ]
+    no_currency = [claim(1, "fee.tuition", 85000, period="per_year")]
+    plan = plan_cost_items(no_currency, programmes_for=lambda _: two)
+    assert plan.drafts == ()
+    assert plan.skipped[0]["reason"] == "missing_currency"
+
+
+_FOUR_PROGRAMMES = [
+    SimpleNamespace(id=11, name="B.Sc. Nursing", normalised_name="b sc nursing"),
+    SimpleNamespace(
+        id=12, name="Bachelor of Medical Laboratory Science", normalised_name="bsc mls"
+    ),
+    SimpleNamespace(id=13, name="MBBS", normalised_name="mbbs"),
+    SimpleNamespace(id=14, name="B.Sc. Microbiology", normalised_name="b sc microbiology"),
+]
+
+
+def test_named_programme_in_quote_attaches_to_the_matching_row() -> None:
+    """2250 shape: the quote literally names one of four programmes."""
+    claims = [
+        claim(
+            1,
+            "fee.tuition",
+            85000,
+            unit="INR",
+            period="per_year",
+            quote="Fee for Bachelor of Medical Laboratory Science: INR 85000 per year",
+        )
+    ]
+    plan = plan_cost_items(claims, programmes_for=lambda _: _FOUR_PROGRAMMES)
+    assert len(plan.drafts) == 1
+    draft = plan.drafts[0]
+    assert draft.programme_id == 12
+    assert draft.source_claim_id == 1
+    assert "programme_named=bsc mls" in (draft.basis or "")
+
+
+def test_named_programme_in_row_label_attaches_to_the_matching_row() -> None:
+    claims = [
+        claim(
+            1,
+            "fee.tuition",
+            85000,
+            unit="INR",
+            period="per_year",
+            row_label="Bachelor of Medical Laboratory Science",
+        )
+    ]
+    plan = plan_cost_items(claims, programmes_for=lambda _: _FOUR_PROGRAMMES)
+    assert len(plan.drafts) == 1
+    assert plan.drafts[0].programme_id == 12
+    assert plan.drafts[0].source_claim_id == 1
+
+
+def test_unnamed_or_fuzzy_fee_stays_ambiguous_with_several_programmes() -> None:
+    """No exact name (or only a partial phrase) never attaches."""
+    for quote in (
+        "Tuition fee: INR 85000 per year",
+        "Medical Laboratory fee: INR 85000 per year",
+    ):
+        claims = [claim(1, "fee.tuition", 85000, unit="INR", period="per_year", quote=quote)]
+        plan = plan_cost_items(claims, programmes_for=lambda _: _FOUR_PROGRAMMES)
+        assert plan.drafts == (), quote
+        assert plan.skipped[0]["reason"] == "ambiguous_programme"
 
 
 def test_a_claim_that_loses_its_support_has_its_row_removed() -> None:

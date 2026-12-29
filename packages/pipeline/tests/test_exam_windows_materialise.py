@@ -315,6 +315,44 @@ def test_a_claim_without_a_window_field_is_skipped_and_accounted() -> None:
     assert result.accounted == result.claims == 2
 
 
+def test_named_but_dateless_uncatalogued_exam_reports_catalogue_not_window() -> None:
+    """Precedence pinned: catalogue check before has_window when named."""
+    rows = [
+        claim(1, 1, "exam.name", "RUHS CUET-2026"),
+        claim(2, 1, "exam.cycle_year", "2026"),
+    ]
+    result = materialise_exam_windows(FakeExams(), rows, CATALOGUE)
+
+    assert result.entries == ()
+    assert result.skipped[0]["reason"] == "exam_not_in_catalogue"
+    assert result.skipped[0]["claim_ids"] == [1, 2]
+    assert result.accounted == result.claims == 2
+
+
+def test_named_but_dateless_catalogued_exam_still_reports_no_window_field() -> None:
+    rows = [
+        claim(1, 1, "exam.name", "KCET 2026"),
+        claim(2, 1, "exam.cycle_year", "2026"),
+    ]
+    result = materialise_exam_windows(FakeExams(), rows, CATALOGUE)
+
+    assert result.entries == ()
+    assert result.skipped[0]["reason"] == "no_window_field"
+    assert result.accounted == result.claims == 2
+
+
+def test_unnamed_dateless_exam_keeps_no_window_field_semantics() -> None:
+    rows = [
+        claim(1, 1, "exam.cycle_year", "2026"),
+        claim(2, 1, "exam.cycle_year", "2026"),
+    ]
+    result = materialise_exam_windows(FakeExams(), rows, CATALOGUE)
+
+    assert result.entries == ()
+    assert result.skipped[0]["reason"] == "no_window_field"
+    assert result.accounted == result.claims == 2
+
+
 def test_a_devanagari_exam_name_is_skipped_with_its_normalised_form() -> None:
     hindi = "फिजियोथेरेपी पाठ्यक्रम (बी.पी.टी.) में रिक्त सीट्स पर प्रवेश हेतु काउंसलिंग सूचना"
     exams = FakeExams()
