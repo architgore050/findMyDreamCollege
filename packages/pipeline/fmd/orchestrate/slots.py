@@ -172,6 +172,8 @@ def plan_slot_phases(
 def served_slot_phases(
     phases: Sequence[SlotPhase],
     current_slots: int,
+    *,
+    floor_slots: int | None = None,
 ) -> list[SlotPhase]:
     """The phases in run order, each carrying the slot count actually served.
 
@@ -187,6 +189,13 @@ def served_slot_phases(
     * otherwise the current geometry is kept: a document that fits ``max``
       also fits any lower count (per-slot context only grows).
 
+    ``floor_slots`` carries that same lookahead across batch cycles within a
+    run: it is the highest slot count EVERY still-queued document in the run
+    can use, so the count is never raised mid-run while a later large
+    document remains queued. (Within one call the phases already look ahead
+    at each other; across cycles only the run queue knows.) The run-end
+    restore to ``max_slots`` is unchanged.
+
     Order is preserved exactly - the queue's priority is not the scheduler's
     to change - and each returned phase reports the served count because the
     extractor derives its worker cap from it.
@@ -198,8 +207,11 @@ def served_slot_phases(
             served = int(phase.slots)
         else:
             # The highest count every remaining phase can use: raising past
-            # it would be undone by the next document that needs less.
+            # it would be undone by the next document that needs less. The
+            # run floor caps it the same way across cycles.
             useful = min(later.slots for later in phases[index:])
+            if floor_slots is not None:
+                useful = min(useful, int(floor_slots))
             if useful > served:
                 served = int(useful)
         ordered.append(replace(phase, slots=served))

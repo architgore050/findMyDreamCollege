@@ -380,6 +380,27 @@ def test_served_slot_phases_never_makes_a_change_it_would_undo() -> None:
     ]
 
 
+def test_served_slot_phases_run_floor_caps_raises_across_cycles() -> None:
+    """The run floor: never raise while a large document remains queued.
+
+    Within one call the phases already look ahead at each other; the floor
+    carries that lookahead across batch cycles, where this cycle's phases
+    cannot see next cycle's large document.
+    """
+    small = SlotPhase(slots=2, items=("small",))
+    # At 1 with a large document still queued (floor 1): no raise for the
+    # small document — the raise would be undone next cycle.
+    assert [p.slots for p in served_slot_phases([small], 1, floor_slots=1)] == [1]
+    # At 1 with nothing large left (floor 2 = max): the raise happens once.
+    assert [p.slots for p in served_slot_phases([small], 1, floor_slots=2)] == [2]
+    # At 2 the floor never forces a drop below what the small document fits:
+    # it runs at the current geometry and the one later drop still happens.
+    mixed = [small, SlotPhase(slots=1, items=("large",))]
+    assert [p.slots for p in served_slot_phases(mixed, 2, floor_slots=1)] == [2, 1]
+    # No floor supplied: the within-call lookahead alone decides (unchanged).
+    assert [p.slots for p in served_slot_phases([small], 1)] == [2]
+
+
 def test_mixed_phases_at_one_slot_do_not_reload_up(tmp_path) -> None:
     """The core churn fix: a batch needing 1 must not raise the geometry a
     later document of the same batch drops again - it runs on the existing 1."""
@@ -452,6 +473,36 @@ def test_a_two_slot_cycle_after_a_drain_reloads_once(tmp_path) -> None:
     # small phase (nothing later would undo it), no run-end reload.
     assert _restarts(summary) == [(2, 1), (1, 2)]
     assert [phase["slots"] for phase in summary.metadata["slot_phases"]] == [1, 2]
+
+
+def test_alternating_sizes_do_not_ping_pong_the_slot_count(tmp_path) -> None:
+    """Extract-1 shape (small, large, chunked, small; one document per cycle):
+    measured live, the count ping-ponged 2->1->2->1->2 — four 26B reloads.
+    With the run floor carried across cycles there is exactly one drop and
+    the final raise (downward-only + final).
+    """
+    harness = BatchedHarness(tmp_path, _registry(), batch_pages=1)
+    _doc, small1 = harness.add_document("https://college.ac.in/small1.pdf", "small1", 1)
+    _doc, large = harness.add_document("https://college.ac.in/large.pdf", "large", 1)
+    _doc, chunked = harness.add_document("https://college.ac.in/chunked.pdf", "chunked", 1)
+    _doc, small2 = harness.add_document("https://college.ac.in/small2.pdf", "small2", 1)
+    _cache_long(harness, small1, 2_000)  # fits 2 slots
+    _cache_long(harness, large, 80_000)  # needs 1 slot
+    _cache_long(harness, chunked, 140_000)  # oversized: chunking at 1 slot
+    _cache_long(harness, small2, 2_000)  # fits 2 slots
+
+    summary = harness.runner.run(limit=5)
+
+    assert summary.failed is False
+    assert summary.counts["extracted"] == 4
+    assert summary.counts["cycles"] == 4
+    # One drop for the large document, one raise once nothing large remains
+    # queued: downward-only + final. No 1->2 raise mid-run.
+    assert _restarts(summary) == [(2, 1), (1, 2)]
+    assert [phase["slots"] for phase in summary.metadata["slot_phases"]] == [2, 1, 1, 2]
+    # The last cycle's floor is max_slots: nothing large remains queued,
+    # which is exactly the condition that allows the single raise.
+    assert summary.metadata["slot_sizing"]["run_floor_slots"] == 2
 
 
 def test_run_end_restores_a_kept_server(tmp_path) -> None:

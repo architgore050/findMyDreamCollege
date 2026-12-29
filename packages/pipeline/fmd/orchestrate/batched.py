@@ -44,7 +44,7 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -739,7 +739,13 @@ class BatchedRunner:
             return None
         return int(self._token_counter().count(text))
 
-    def _slot_phases(self, acquired: list[WorkItem], cycle: RunSummary) -> Iterator[SlotPhase]:
+    def _slot_phases(
+        self,
+        acquired: list[WorkItem],
+        cycle: RunSummary,
+        *,
+        still_queued: Sequence[WorkItem] = (),
+    ) -> Iterator[SlotPhase]:
         """Plan and enter each slot phase, reconfiguring the server as needed.
 
         The generator is consumed by the extractor: a phase's stop -> start at
@@ -750,6 +756,13 @@ class BatchedRunner:
         the rest of the queue can use, so one cycle changes the count at most
         once per real requirement change. The restore is the run's finally,
         never a cycle's.
+
+        The served-slot floor is carried across cycles within the run:
+        derived from the still-queued run queue (every document not yet
+        acquired), the count is never raised while a later large document
+        remains queued — the alternating small/large queue that used to
+        ping-pong 1->2->1->2 (four 26B reloads) now drops once and raises
+        only when nothing large is left.
         """
         server = self._slot_server
         if server is None:
@@ -763,6 +776,19 @@ class BatchedRunner:
             server.policy,
             reserve_tokens=reserve,
         )
+        floor_slots = int(server.policy.max_slots)
+        for item in still_queued:
+            size = self._prompt_size_of(item)
+            if size is None:
+                # Unmeasurable yet (no cached parse): admitted optimistically,
+                # exactly as the planner admits it; the pipeline's token
+                # guard chunks anything that overflows the served context.
+                continue
+            fits = server.policy.slots_for(size, reserve_tokens=reserve)
+            floor_slots = min(
+                floor_slots,
+                fits if fits is not None else int(server.policy.min_slots),
+            )
         cycle.metadata.setdefault(
             "slot_sizing",
             {
@@ -772,9 +798,10 @@ class BatchedRunner:
                 "max_slots": server.policy.max_slots,
                 "min_slots": server.policy.min_slots,
                 "reserve_tokens": reserve,
+                "run_floor_slots": floor_slots,
             },
         )
-        for phase in served_slot_phases(planned, server.current_slots):
+        for phase in served_slot_phases(planned, server.current_slots, floor_slots=floor_slots):
             change = server.ensure(phase.slots)
             if change is not None:
                 cycle.metadata.setdefault("slot_restarts", []).append(change)
@@ -1978,7 +2005,7 @@ class BatchedRunner:
                         force=self.force,
                         count_acquire=False,
                         count_unplanned=count_unplanned,
-                        phases=self._slot_phases(extractable, cycle),
+                        phases=self._slot_phases(extractable, cycle, still_queued=list(remaining)),
                     )
                     if count_unplanned:
                         self._corpus_counted = True
