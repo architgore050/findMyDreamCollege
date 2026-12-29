@@ -208,6 +208,128 @@ def test_semantic_yes_without_evidence_is_downgraded_to_uncertain(registry) -> N
     assert any("downgraded" in note for note in notes)
 
 
+def test_single_domain_biochemistry_yes_is_downgraded_to_uncertain(registry) -> None:
+    """Definition v2 identity rule: a model ``yes`` for Medical Biochemistry
+    (one working domain, no laboratory identity) is NOT an admission. The
+    pinned outcome is ``semantic_uncertain`` → needs_review, never equivalent."""
+    candidate, key = _candidate(
+        "Bachelor of Medical Biochemistry",
+        evidence=("claim 12 [curriculum.programme_name] Bachelor of Medical Biochemistry",),
+    )
+    router = FakeRouter(
+        answers={
+            key: {
+                "equivalent": "yes",
+                "confidence": 0.9,
+                "rationale": "clinical biochemistry is a working domain of the field",
+                "evidence": ["claim 12"],
+            }
+        }
+    )
+    decisions, notes = classify(
+        [candidate],
+        taxonomy=Taxonomy(registry.programmes),
+        config=registry.programmes,
+        router=router,
+    )
+    decision = decisions[key]
+    assert decision.reason == "semantic_uncertain"
+    assert not decision.in_scope
+    assert decision.needs_review
+    assert any("single-domain" in note for note in notes)
+
+
+def test_mlt_mls_synonym_names_still_admit_semantically(registry) -> None:
+    """Identity synonyms keep their admission: laboratory identity is present."""
+    for name in (
+        "Bachelor of Medical Laboratory Sciences",
+        "Bachelor of Medical Laboratory Technology",
+    ):
+        candidate, key = _candidate(
+            name,
+            evidence=(f"claim 5 [curriculum.programme_name] {name}",),
+        )
+        router = FakeRouter(
+            answers={
+                key: {
+                    "equivalent": "yes",
+                    "confidence": 0.9,
+                    "rationale": "same laboratory credential under a synonym title",
+                    "evidence": ["claim 5"],
+                }
+            }
+        )
+        decisions, _notes = classify(
+            [candidate],
+            taxonomy=Taxonomy(registry.programmes),
+            config=registry.programmes,
+            router=router,
+        )
+        assert decisions[key].reason == "semantic_equivalent", name
+        assert decisions[key].in_scope
+
+
+def test_definition_v2_bump_does_not_serve_a_v1_cached_decision(registry) -> None:
+    """A decision cached under mlt-definition-v1 must not be served under v2:
+    the cache key includes the definition version, so the name is re-asked."""
+    name = "Bachelor of Biomedical Science (Laboratory Medicine)"
+    candidate, key = _candidate(
+        name,
+        evidence=("claim 9 [curriculum.programme_name] Laboratory Medicine",),
+    )
+    old_key = decision_cache_key(
+        candidate.normalised_name,
+        candidate.institution_type,
+        "mlt-definition-v1",
+        registry.programmes.classifier.prompt_version,
+    )
+    assert old_key != key
+    store = FakeStore()
+    store.put(
+        {
+            "cache_key": old_key,
+            "normalised_name": candidate.normalised_name,
+            "raw_name": name,
+            "institution_type": candidate.institution_type,
+            "country": "AU",
+            "decision": "in_scope",
+            "tier": "semantic",
+            "confidence": 0.95,
+            "rationale": "semantic_equivalent",
+            "evidence": ["claim 9"],
+            "model": "old-model",
+            "prompt_version": "v1",
+            "cached": False,
+            "needs_review": False,
+            "flags": [],
+            "definition_version": "mlt-definition-v1",
+            "decided_by": "classifier",
+            "attempts": 1,
+            "note": None,
+        }
+    )
+    router = FakeRouter(
+        answers={
+            key: {
+                "equivalent": "uncertain",
+                "confidence": 0.4,
+                "rationale": "identity not proven from this evidence",
+                "evidence": ["claim 9"],
+            }
+        }
+    )
+    decisions, _notes = classify(
+        [candidate],
+        taxonomy=Taxonomy(registry.programmes),
+        config=registry.programmes,
+        router=router,
+        store=store,
+    )
+    assert len(router.calls) == 1  # re-asked under v2, not served from v1 cache
+    assert decisions[key].reason == "semantic_uncertain"
+    assert decisions[key].cached is False
+
+
 def test_semantic_no_excludes(registry) -> None:
     candidate, key = _candidate("Bachelor of Wellness Studies")
     evidence = ('claim 9 [curriculum.medium] English — "taught in English"',)
@@ -431,14 +553,14 @@ def test_changed_definition_version_reasks(registry) -> None:
         store=store,
     )
     bumped = config.model_copy(
-        update={"definition": config.definition.model_copy(update={"version": "mlt-definition-v2"})}
+        update={"definition": config.definition.model_copy(update={"version": "mlt-definition-v3"})}
     )
     rekeyed = replace(
         candidate,
         key=decision_cache_key(
             candidate.normalised_name,
             candidate.institution_type,
-            "mlt-definition-v2",
+            "mlt-definition-v3",
             config.classifier.prompt_version,
         ),
     )

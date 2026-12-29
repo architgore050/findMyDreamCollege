@@ -28,18 +28,24 @@ version: programmes-v1
 # needs_review rows read the same text). Versioned: the semantic cache key
 # includes it, so editing the definition invalidates cached decisions.
 definition:
-  version: mlt-definition-v1
+  version: mlt-definition-v2
   target_field: medical_laboratory_technology
   statement: >-
     Diagnostic laboratory science: the practice of performing clinical
     laboratory investigations on human specimens to support diagnosis and
-    treatment. The field is defined by its working domains — clinical
-    biochemistry, haematology, clinical microbiology, histopathology,
-    blood bank / transfusion science, and immunology / serology — not by any
-    particular degree title. Clinical Laboratory Science, Medical Laboratory
-    Science, Medical Laboratory Technology, Laboratory Medicine and Biomedical
-    Science (when laboratory-medicine accredited) are names the same field
-    carries in different countries.
+    treatment. Equivalence is programme IDENTITY, not domain overlap: a name
+    is equivalent only when it names the same bachelor's credential in
+    medical laboratory science under another title — the same credential
+    level and the same subject identity, differing only as a synonym (Medical
+    Laboratory Technology, Medical Laboratory Science, Clinical Laboratory
+    Science, Laboratory Medicine, and Biomedical Science only when it is
+    accredited as that laboratory-medicine credential). Sharing one working
+    domain is NOT equivalence: a programme whose subject identity is a
+    single domain — clinical biochemistry, haematology, clinical
+    microbiology, histopathology, blood bank / transfusion science, or
+    immunology / serology — such as Medical Biochemistry or Microbiology,
+    trains in that specialty and is a different programme, however much its
+    subject overlaps the domains an MLT graduate works in.
   domains:
     - clinical biochemistry
     - haematology
@@ -119,6 +125,7 @@ countries:
       - 'post\s?graduate'     # post graduate / postgraduate
       - '\bm\s?phil\b'        # M.Phil. / MPhil
       - '\bph\s?d\b'          # Ph.D. / PhD / Ph D
+      - '\bm\s?voc\b'         # M.Voc / MVoc (postgraduate; B.Voc must not match)
     # Canonicalisation applied before rule matching and before the semantic
     # cache key is computed (same normalisation as materialisation grouping).
     # Mirror of the committed `params.programme_mapping.name_aliases`

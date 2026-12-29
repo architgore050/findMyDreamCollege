@@ -61,6 +61,28 @@ _NAME_SIGNALS: tuple[str, ...] = (
 #: become signals (they appear in every programme name).
 _SIGNAL_STOPWORDS = frozenset({"clinical", "science", "sciences", "medicine", "working", "domains"})
 
+#: Single-domain subjects (the definition's working domains, as name tokens).
+#: A programme whose name is a single-domain subject with no laboratory
+#: identity is a specialty degree, not the MLT/MLS credential: domain overlap
+#: is not programme identity (definition v2), so a model ``yes`` for such a
+#: name is downgraded to ``uncertain`` for a human, never admitted.
+_SINGLE_DOMAIN_TOKENS = frozenset(
+    {
+        "biochemistry",
+        "microbiology",
+        "haematology",
+        "hematology",
+        "histopathology",
+        "immunology",
+        "serology",
+        "transfusion",
+    }
+)
+
+#: Tokens that carry the laboratory-programme identity itself (as opposed to
+#: one subject the programme trains in).
+_IDENTITY_TOKENS = frozenset({"mlt", "mls", "bmlt", "bmls", "dmlt"})
+
 #: Terminal reason for a name whose bounded classifier attempts are spent:
 #: the row stays ``needs_review`` until a human decides. Specific on purpose so
 #: the review queue can tell it apart from a fresh ``semantic_uncertain``.
@@ -390,7 +412,7 @@ def classify(
                     verdict = _validated(candidate, raw)
                     if verdict is not raw:
                         notes.append(
-                            f"{candidate.key}: yes without evidence downgraded to uncertain"
+                            f"{candidate.key}: yes downgraded to uncertain: {verdict.rationale}"
                         )
                 decision = _to_scope_decision(verdict, classifier.prompt_version, model=model_id)
                 decisions[candidate.key] = decision
@@ -461,11 +483,30 @@ def _store_decision(
     )
 
 
+def _is_single_domain_only_name(name: str) -> bool:
+    """True when a name is one specialty subject with no laboratory identity.
+
+    ``Medical Biochemistry`` / ``Bachelor of Microbiology`` name a single
+    working domain; ``Master of Medical Laboratory Science - Medical
+    Biochemistry`` and ``B.Sc. Medical Laboratory Technology`` carry the
+    laboratory identity itself and are not single-domain-only.
+    """
+    tokens = [token for token in (name or "").casefold().split() if token]
+    if any("laborator" in token for token in tokens):
+        return False
+    if any(token in _IDENTITY_TOKENS for token in tokens):
+        return False
+    return any(token in _SINGLE_DOMAIN_TOKENS for token in tokens)
+
+
 def _validated(candidate: EquivalenceCandidate, raw: EquivalenceDecision) -> EquivalenceDecision:
     """Apply the conservative guards to one model answer.
 
     * a ``yes`` that cites nothing is downgraded to ``uncertain``
       (every semantic admission cites evidence — 14 §B2 guardrails);
+    * a ``yes`` for a single-domain-only name is downgraded to ``uncertain``
+      (definition v2: programme identity, not domain overlap — Medical
+      Biochemistry is a specialty degree, not MLT under another name);
     * confidence is clamped into [0, 1] by the schema itself.
     """
     if raw.equivalent == "yes" and not any(entry.strip() for entry in raw.evidence):
@@ -475,6 +516,18 @@ def _validated(candidate: EquivalenceCandidate, raw: EquivalenceDecision) -> Equ
                 "rationale": (raw.rationale + " — yes without citable evidence downgraded").strip(
                     " —"
                 ),
+            }
+        )
+    if raw.equivalent == "yes" and _is_single_domain_only_name(
+        candidate.normalised_name or candidate.raw_name
+    ):
+        return raw.model_copy(
+            update={
+                "equivalent": "uncertain",
+                "rationale": (
+                    raw.rationale
+                    + " — single-domain subject is not MLT programme identity; downgraded"
+                ).strip(" —"),
             }
         )
     return raw

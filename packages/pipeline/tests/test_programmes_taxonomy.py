@@ -112,6 +112,8 @@ def test_india_explicit_excludes(name: str) -> None:
         "Ph.D. in Medical Laboratory Science",
         "PhD Medical Laboratory Technology",
         "Post Graduate Diploma in Medical Laboratory Technology",
+        "M.Voc. Medical Laboratory Technology",
+        "M Voc MLT",
     ],
 )
 def test_postgraduate_credentials_are_out_of_scope(name: str) -> None:
@@ -121,6 +123,31 @@ def test_postgraduate_credentials_are_out_of_scope(name: str) -> None:
     assert verdict.decided
     assert verdict.in_scope is False
     assert verdict.reason.startswith("rule_exclude:")
+
+
+def test_bvoc_is_not_caught_by_the_mvoc_exclude() -> None:
+    """``\\bm\\s?voc\\b`` excludes the postgraduate M.Voc only, never B.Voc."""
+    taxonomy = _taxonomy()
+    in_scope = taxonomy.apply(raw_name="B.Voc. Medical Laboratory Technology", country="IN")
+    assert in_scope.decided and in_scope.in_scope is True
+    assert in_scope.reason.startswith("rule_include:")
+    bare = taxonomy.apply(raw_name="B.Voc.", country="IN")
+    assert not (bare.decided and bare.in_scope is False)
+    assert "voc" not in (bare.reason or "")
+
+
+def test_semantic_definition_v2_is_programme_identity_not_domain_overlap() -> None:
+    """Definition v2: same credential + subject identity, synonyms only.
+
+    The v1 domain-overlap reading admitted Medical Biochemistry as
+    ``semantic_equivalent``; v2 names that shape a different programme.
+    """
+    config = load_registry(CONFIG_PATH, env={}).programmes
+    assert config.definition.version == "mlt-definition-v2"
+    statement = config.definition.statement.casefold()
+    assert "programme identity" in statement
+    assert "not equivalence" in statement
+    assert "medical biochemistry" in statement
 
 
 def test_bachelor_mlt_stays_in_scope_next_to_the_postgraduate_excludes() -> None:
