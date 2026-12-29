@@ -249,6 +249,85 @@ def test_qs_records_carry_sha_from_outcome_without_db(tmp_path: Path, monkeypatc
     assert all(i["artifact_refs"]["snapshot_bytes_path"] == str(blob) for i in incidents)
 
 
+def test_qs_and_incident_records_carry_bounded_guard_evidence(tmp_path: Path, monkeypatch) -> None:
+    """DB-tuple guard evidence reaches QS records and incidents, excerpt
+    re-bounded, token+distance intact."""
+    evidence = {
+        "tokens": ["Counseling", "Schedule"],
+        "excerpt": "y" * 600,
+        "distance_chars": 330,
+        "span_char_start": 807,
+        "span_char_end": 849,
+        "token_char_start": 452,
+        "token_char_end": 495,
+    }
+    summary = {
+        "stage": "extract_batched",
+        "counts": {"extracted": 1, "rejected_claims": 1},
+        "outcomes": [
+            {
+                "snapshot_id": 68,
+                "document_id": 84,
+                "extraction_id": 265,
+                "sha256": SHA,
+                "outcome": "extracted",
+                "claims": 0,
+                "rejected": 1,
+                "reasons": ["guard_violation"],
+                "rejections": [
+                    {
+                        "field": "registration_opens",
+                        "predicate": "exam.registration_opens",
+                        "reason": "guard_violation",
+                        "detail": "counselling heading in the document head",
+                        "quote": "Online registration opens on 10.10.2026",
+                        "window": 0,
+                        "guard": "counselling_schedule_without_exam_name",
+                        "guard_evidence": evidence,
+                        "model_output": {
+                            "quote": "Online registration opens on 10.10.2026",
+                            "window": 0,
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+    _write_summary(tmp_path, summary)
+    snap_root = tmp_path / "snapshots"
+    blob = snap_root / "objects" / SHA[:2] / SHA
+    blob.parent.mkdir(parents=True)
+    blob.write_bytes(b"%PDF-fake")
+    monkeypatch.setenv("FMD_SNAPSHOT_DIR", str(snap_root))
+    db_tuples = [
+        {
+            "field": "registration_opens",
+            "predicate": "exam.registration_opens",
+            "reason": "guard_violation",
+            "detail": "counselling heading in the document head",
+            "quote": "Online registration opens on 10.10.2026",
+            "window": 0,
+            "guard": "counselling_schedule_without_exam_name",
+            "guard_evidence": evidence,
+        }
+    ]
+
+    stats = compute_run_stats(tmp_path, db_rejections={265: db_tuples})
+
+    records = stats["rejected_claims"]["records"]
+    assert len(records) == 1
+    carried = records[0]["guard_evidence"]
+    assert carried["tokens"] == ["Counseling", "Schedule"]
+    assert carried["distance_chars"] == 330
+    assert carried["span_char_start"] == 807
+    assert len(carried["excerpt"]) == 500
+
+    incidents = [i for i in stats["incidents"] if i["kind"] == "rejected_claim"]
+    assert len(incidents) == 1
+    assert incidents[0]["guard"] == "counselling_schedule_without_exam_name"
+    assert incidents[0]["guard_evidence"] == carried
+
+
 def test_declared_conversion_peak_and_rss_semantics(tmp_path: Path) -> None:
     summary = _chunked_summary()
     summary["metadata"] = {

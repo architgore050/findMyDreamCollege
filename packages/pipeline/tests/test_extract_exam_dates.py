@@ -1104,3 +1104,72 @@ def test_cycle_year_repeated_standalone_year_resolves_value_neutral() -> None:
     assert len(years) == 1
     assert years[0].value == "2027"
     assert years[0].qualifier["disambiguation"] == "value_neutral"
+
+
+# ------------------------------------------- guard evidence (trigger record)
+#
+# A guard rejection record must reconstruct its trigger from stored
+# fields alone: matched token(s), a bounded neighbourhood excerpt
+# around the span, and the distance from the span to the nearest token.
+
+
+def test_counselling_guard_rejection_carries_trigger_evidence() -> None:
+    text, opens_quote, closes_quote = _doc29_real_distance_text()
+    document = _minimal_notification(
+        registration_opens=field(opens_quote),
+        registration_closes=field(closes_quote),
+    )
+
+    result = validate(document, text)
+
+    by_predicate = {
+        r.predicate: r for r in result.rejections if r.predicate.startswith("exam.registration")
+    }
+    expected_distance = {
+        "exam.registration_opens": 330,
+        "exam.registration_closes": 612,
+    }
+    expected_quote = {
+        "exam.registration_opens": opens_quote,
+        "exam.registration_closes": closes_quote,
+    }
+    for predicate, rejection in by_predicate.items():
+        evidence = rejection.guard_evidence
+        assert evidence is not None, predicate
+        tokens = {token.casefold() for token in evidence["tokens"]}
+        assert "counseling" in tokens
+        assert "schedule" in tokens
+        assert evidence["distance_chars"] == expected_distance[predicate]
+        assert evidence["span_char_start"] == text.index(expected_quote[predicate])
+        assert evidence["span_char_end"] == evidence["span_char_start"] + len(
+            expected_quote[predicate]
+        )
+        assert expected_quote[predicate] in evidence["excerpt"]
+        assert len(evidence["excerpt"]) <= 500
+        # The serialised record carries the same evidence (DB/QS source).
+        assert rejection.as_dict()["guard_evidence"] == evidence
+
+
+def test_scrutiny_guard_rejection_carries_trigger_evidence() -> None:
+    text = (
+        "प्रवेश सूचना\n"
+        "स्कूटनी शुल्क जमा करने हेतु आवेदन आमंत्रित किए जाते हैं।\n"
+        "दिनांक 12.11.2026 से 18.11.2026 तक शुल्क जमा किया जा सकता है।\n"
+    )
+    document = _minimal_notification(
+        registration_opens=field("दिनांक 12.11.2026 से"),
+        registration_closes=field("दिनांक 12.11.2026 से 18.11.2026 तक"),
+    )
+
+    result = validate(document, text)
+
+    rejections = [r for r in result.rejections if r.predicate.startswith("exam.registration")]
+    assert rejections
+    for rejection in rejections:
+        evidence = rejection.guard_evidence
+        assert evidence is not None
+        assert "स्कूटनी" in evidence["tokens"]
+        assert evidence["distance_chars"] is not None
+        assert evidence["distance_chars"] <= 200
+        assert "स्कूटनी" in evidence["excerpt"]
+        assert len(evidence["excerpt"]) <= 500

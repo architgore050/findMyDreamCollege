@@ -852,6 +852,23 @@ def _aggregate_flags(summaries: dict[str, dict[str, Any]]) -> dict[str, Any]:
 # ------------------------------------------------------- rejected claim records
 
 
+def _bounded_guard_evidence(value: Any) -> Any:
+    """Guard trigger evidence as stored, excerpt re-bounded to 500 chars.
+
+    Extraction already bounds the excerpt; re-bounding here keeps a QS /
+    incident record a record even when a summary or DB tuple carries an
+    unbounded excerpt from another producer. Non-dict values (older
+    records without the key) pass through unchanged.
+    """
+    if not isinstance(value, dict):
+        return value
+    evidence = dict(value)
+    excerpt = evidence.get("excerpt")
+    if isinstance(excerpt, str) and len(excerpt) > 500:
+        evidence["excerpt"] = excerpt[:500]
+    return evidence
+
+
 def _aggregate_rejections(
     summaries: dict[str, dict[str, Any]],
     *,
@@ -999,6 +1016,7 @@ def _aggregate_rejections(
                             "input_quote": item.get("quote"),
                             "window": item.get("window"),
                             "guard": item.get("guard"),
+                            "guard_evidence": _bounded_guard_evidence(item.get("guard_evidence")),
                             "sha256": sha,
                             "snapshot_sha256": sha,
                             "model_output": model_output,
@@ -1026,6 +1044,7 @@ def _aggregate_rejections(
                             "input_quote": item.get("quote"),
                             "window": item.get("window"),
                             "guard": item.get("guard"),
+                            "guard_evidence": _bounded_guard_evidence(item.get("guard_evidence")),
                             "sha256": sha,
                             "snapshot_sha256": sha,
                             "model_output": item.get("model_output"),
@@ -2276,6 +2295,7 @@ def _build_incidents(
                 "window": record.get("window"),
                 "detail": record.get("detail"),
                 "guard": record.get("guard"),
+                "guard_evidence": _bounded_guard_evidence(record.get("guard_evidence")),
                 "model_output": record.get("model_output"),
             },
             artifact_refs=(

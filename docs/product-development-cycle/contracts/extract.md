@@ -65,6 +65,11 @@ outcome is a silent loss and fails the gate (`config/pipeline.yaml:373-385`).
   the verifier's inconsistent absent-vs-supported verdicts on the same
   institution-name/head inference. Prompt v6 instructs quoting the minimal state-name
   span; the guard is the enforcement, not the prompt.
+- **Verifier override on non-exam documents (ratified semantics):** the verifier
+  may override the `exam.state` token guard on non-exam documents — `exam_name`
+  abstained, no exam context (doc156/2460 shape) — and that override is the
+  ratified semantics for that shape. The extract-side state guard itself
+  (token rule above) is unchanged.
 - **Document-level `needs_review` ≠ abstained ≠ unplanned:** `needs_review` = human queue,
   **never extracted** (excluded in SQL queue); `abstained` = planner terminal answer with reason;
   `unplanned` = whole-corpus tally (`corpus_unplanned`, below).

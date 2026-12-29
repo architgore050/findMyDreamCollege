@@ -245,6 +245,12 @@ class Rejection:
     detail: str
     quote: str | None = None
     guard: str | None = None
+    #: Trigger evidence for a guard rejection (``tokens`` / bounded
+    #: neighbourhood ``excerpt`` / ``distance_chars`` from the span to the
+    #: nearest trigger token, plus the span/token offsets), so the stored
+    #: record is reconstructable without reopening the document. ``None``
+    #: for non-guard rejections and for guards with no resolved span.
+    guard_evidence: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -254,6 +260,7 @@ class Rejection:
             "detail": self.detail,
             "quote": self.quote,
             "guard": self.guard,
+            "guard_evidence": self.guard_evidence,
         }
 
 
@@ -601,6 +608,11 @@ _REGISTRATION_DATE_PREDICATES = (
 CYCLE_YEAR_NEIGHBOURHOOD_CHARS = 200
 _CYCLE_WORDING = re.compile(r"(?i)\bacademic\s+year\b|\bsession\b|शैक्षणिक\s+वर्ष|सत्र")
 _DIGIT_RUN = re.compile(r"\d+")
+#: Cap for guard-evidence excerpts in stored rejection records: the ±200
+#: neighbourhood (400 chars + span) trimmed to this bound — the same
+#: 500-char cap detail strings elsewhere use, so an incident record
+#: stays a record, not a document copy.
+GUARD_EVIDENCE_EXCERPT_CHARS = 500
 
 
 def _span_neighbourhood(text: str, start: int, end: int, chars: int) -> str:
@@ -608,8 +620,56 @@ def _span_neighbourhood(text: str, start: int, end: int, chars: int) -> str:
     return text[max(0, start - chars) : min(len(text), end + chars)]
 
 
-def _cycle_year_weak_span(text: str, start: int, end: int) -> tuple[str, str] | None:
-    """``(token, kind)`` if the span's year digits state no cycle, else ``None``.
+def _guard_evidence(
+    text: str,
+    start: int,
+    end: int,
+    tokens: list[tuple[str, int, int]],
+    *,
+    neighbourhood_chars: int = REGISTRATION_NEIGHBOURHOOD_CHARS,
+) -> dict[str, Any]:
+    """Trigger evidence for a guard rejection, bounded for stored records.
+
+    ``tokens`` are ``(text, token_start, token_end)`` absolute occurrences
+    of the wording that tripped the guard (empty when the guard fires on an
+    absence). ``distance_chars`` is the gap from the span edge to the
+    nearest token (0 when a token overlaps the span, ``None`` when there
+    is no token): for a token before the span, ``start - token_end``.
+    The excerpt is the ±200 neighbourhood around the span, trimmed to
+    ``GUARD_EVIDENCE_EXCERPT_CHARS``.
+    """
+    lo = max(0, start - neighbourhood_chars)
+    hi = min(len(text), end + neighbourhood_chars)
+    excerpt = text[lo:hi][:GUARD_EVIDENCE_EXCERPT_CHARS]
+    nearest: tuple[str, int, int] | None = None
+    nearest_distance: int | None = None
+    for token, token_start, token_end in tokens:
+        if token_end <= start:
+            distance = start - token_end
+        elif token_start >= end:
+            distance = token_start - end
+        else:
+            distance = 0
+        if nearest_distance is None or distance < nearest_distance:
+            nearest = (token, token_start, token_end)
+            nearest_distance = distance
+    seen: list[str] = []
+    for token, _token_start, _token_end in tokens:
+        if token not in seen:
+            seen.append(token)
+    return {
+        "tokens": seen,
+        "excerpt": excerpt,
+        "distance_chars": nearest_distance,
+        "span_char_start": start,
+        "span_char_end": end,
+        "token_char_start": nearest[1] if nearest is not None else None,
+        "token_char_end": nearest[2] if nearest is not None else None,
+    }
+
+
+def _cycle_year_weak_span(text: str, start: int, end: int) -> tuple[str, str, int, int] | None:
+    """``(token, kind, token_start, token_end)`` if the span states no cycle.
 
     Kinds: ``embedded_digit_sequence`` — the digits overlapping the span
     are part of a longer (>=6 digits) run in the document that contains a
@@ -629,7 +689,7 @@ def _cycle_year_weak_span(text: str, start: int, end: int) -> tuple[str, str] | 
         if len(digits) >= 6 and any(
             1900 <= int(digits[index : index + 4]) <= 2100 for index in range(len(digits) - 3)
         ):
-            return digits, "embedded_digit_sequence"
+            return digits, "embedded_digit_sequence", run.start(), run.end()
         if len(digits) != 4 or not 1900 <= int(digits) <= 2100:
             continue
         after = text[run.end() : run.end() + 8]
@@ -649,7 +709,7 @@ def _cycle_year_weak_span(text: str, start: int, end: int) -> tuple[str, str] | 
             continue
         neighbourhood = _span_neighbourhood(text, start, end, CYCLE_YEAR_NEIGHBOURHOOD_CHARS)
         if _CYCLE_WORDING.search(neighbourhood) is None:
-            return digits, "file_reference"
+            return digits, "file_reference", run.start(), run.end()
     return None
 
 
@@ -4915,7 +4975,7 @@ def validate_document(
         if entry.rejection is None:
             guard = _quote_guard(entry, text)
             if guard is not None:
-                guard_name, detail = guard
+                guard_name, detail, guard_evidence = guard
                 entry.rejection = Rejection(
                     field=name,
                     predicate=spec.predicate,
@@ -4925,6 +4985,7 @@ def validate_document(
                     if entry.resolution.match is not None
                     else extracted.quote,
                     guard=guard_name,
+                    guard_evidence=guard_evidence,
                 )
                 logger.warning("guard %s rejected %s: %s", guard_name, name, detail)
         resolved.append(entry)
@@ -5027,7 +5088,7 @@ def validate_document(
             continue
         guard = guards.get(entry.name)
         if guard is not None:
-            guard_name, detail = guard
+            guard_name, detail, guard_evidence = guard
             entry.rejection = Rejection(
                 field=entry.name,
                 predicate=entry.spec.predicate,
@@ -5035,6 +5096,7 @@ def validate_document(
                 detail=detail,
                 quote=entry.quote,
                 guard=guard_name,
+                guard_evidence=guard_evidence,
             )
             result.rejections.append(entry.rejection)
             result.outcomes.append(_outcome(entry))
@@ -5204,7 +5266,7 @@ def _context_values(resolved: list[_ResolvedField]) -> dict[str, JsonScalar]:
     return values
 
 
-def _quote_guard(entry: _ResolvedField, text: str) -> tuple[str, str] | None:
+def _quote_guard(entry: _ResolvedField, text: str) -> tuple[str, str, dict[str, Any] | None] | None:
     """Content guards the field spec declares, applied to the resolved quote.
 
     ``quote_rejects`` pins a measured wrong-field shape: the quote resolves, but
@@ -5234,7 +5296,10 @@ def _quote_guard(entry: _ResolvedField, text: str) -> tuple[str, str] | None:
     shape was verifier-supported for some claims and rejected for
     others, the inconsistency this deterministic guard removes).
 
-    Returns ``(guard_name, detail)`` for the rejection, or ``None``.
+    Returns ``(guard_name, detail, guard_evidence)`` for the rejection,
+    or ``None``. The evidence carries the matched token(s), the bounded
+    neighbourhood excerpt and the distance from the span, so the stored
+    record reconstructs the trigger without reopening the document.
     """
     spec = entry.spec
     match = entry.resolution.match
@@ -5254,11 +5319,27 @@ def _quote_guard(entry: _ResolvedField, text: str) -> tuple[str, str] | None:
                 "wording (affiliat* / 'under <Name> University'); a bare "
                 "university name (self-name, footer/header or publisher "
                 "imprint) is not affiliation evidence",
+                # The guard fires on an absence: no token matched, so the
+                # evidence is the excerpt that proves it (distance None).
+                _guard_evidence(
+                    text,
+                    match.start,
+                    match.end,
+                    [],
+                    neighbourhood_chars=AFFILIATION_NEIGHBOURHOOD_CHARS,
+                ),
             )
     if spec.predicate == "exam.cycle_year":
         weak = _cycle_year_weak_span(text, match.start, match.end)
         if weak is not None:
-            token, kind = weak
+            token, kind, token_start, token_end = weak
+            evidence = _guard_evidence(
+                text,
+                match.start,
+                match.end,
+                [(token, token_start, token_end)],
+                neighbourhood_chars=CYCLE_YEAR_NEIGHBOURHOOD_CHARS,
+            )
             if kind == "embedded_digit_sequence":
                 return (
                     "cycle_year_weak_span",
@@ -5266,19 +5347,34 @@ def _quote_guard(entry: _ResolvedField, text: str) -> tuple[str, str] | None:
                     "digit sequence (>=6 digits) in the document; a year "
                     "inside a compact date/number is not standalone "
                     "cycle evidence",
+                    evidence,
                 )
             return (
                 "cycle_year_weak_span",
                 f"the cycle_year token {token!r} is a bare file-reference "
                 "segment with no academic-year/session wording in its "
                 "neighbourhood; a path segment is not cycle evidence",
+                evidence,
             )
     for pattern in spec.quote_rejects:
-        if re.search(pattern, quote):
+        matched = re.search(pattern, quote)
+        if matched is not None:
             return (
                 f"quote_rejects:{spec.predicate}",
                 "the quote is a known wrong-field shape for "
                 f"{spec.predicate} (a different kind of statement, not this field's evidence)",
+                _guard_evidence(
+                    text,
+                    match.start,
+                    match.end,
+                    [
+                        (
+                            matched.group(0),
+                            match.start + matched.start(),
+                            match.start + matched.end(),
+                        )
+                    ],
+                ),
             )
     if spec.predicate in _SCRUTINY_GUARD_PREDICATES:
         # Neighbourhood scrutiny guard (doc192/doc146 shapes): the quote
@@ -5295,12 +5391,22 @@ def _quote_guard(entry: _ResolvedField, text: str) -> tuple[str, str] | None:
             _SCRUTINY_TOKEN.search(neighbourhood) is not None and "शुल्क" in neighbourhood
         )
         if english_scrutiny or hindi_scrutiny_pair:
+            lo = max(0, match.start - REGISTRATION_NEIGHBOURHOOD_CHARS)
+            tokens = [
+                (item.group(0), lo + item.start(), lo + item.end())
+                for item in _SCRUTINY_TOKEN.finditer(neighbourhood)
+            ]
+            tokens.extend(
+                (item.group(0), lo + item.start(), lo + item.end())
+                for item in re.finditer("शुल्क", neighbourhood)
+            )
             return (
                 "scrutiny_window",
                 "the quote's neighbourhood prints scrutiny-fee wording "
                 "(scrutiny / स्कूटनी·स्क्यूटनी with शुल्क); a scrutiny-fee "
                 "window is not exam registration (nor the exam fee), "
                 "whatever bare date or amount the quote fragments",
+                _guard_evidence(text, match.start, match.end, tokens),
             )
     if spec.quote_requires:
         row = entry.resolution.row
@@ -5319,6 +5425,8 @@ def _quote_guard(entry: _ResolvedField, text: str) -> tuple[str, str] | None:
                 f"quote_requires:{spec.predicate}",
                 "the quote (and its row/column labels) never uses "
                 f"{spec.predicate}'s own scope wording",
+                # Absence guard: no token matched (distance None).
+                _guard_evidence(text, match.start, match.end, []),
             )
     return None
 
@@ -5450,14 +5558,29 @@ def _cross_guards(
     *,
     text: str | None = None,
     exam_name_abstained: bool = False,
-) -> dict[str, tuple[str, str]]:
-    """Semantic guards that hold regardless of what the model said."""
-    guards: dict[str, tuple[str, str]] = {}
+) -> dict[str, tuple[str, str, dict[str, Any] | None]]:
+    """Semantic guards that hold regardless of what the model said.
+
+    Each guard is ``(guard_name, detail, guard_evidence)``; the evidence
+    is the trigger token(s), bounded neighbourhood excerpt and distance
+    from the guarded span (see ``_guard_evidence``), or ``None`` when no
+    resolved span/text is available to excerpt.
+    """
+    guards: dict[str, tuple[str, str, dict[str, Any] | None]] = {}
     by_predicate = {
         entry.spec.predicate: entry
         for entry in resolved
         if entry.rejection is None and entry.derived is not None
     }
+
+    def _evidence_for(name: str, tokens: list[tuple[str, int, int]]) -> dict[str, Any] | None:
+        if not text:
+            return None
+        entry = next((item for item in resolved if item.name == name), None)
+        if entry is None or entry.resolution.match is None:
+            return None
+        match = entry.resolution.match
+        return _guard_evidence(text, match.start, match.end, tokens)
 
     def values(predicate: str) -> tuple[str, Any] | None:
         entry = by_predicate.get(predicate)
@@ -5476,6 +5599,7 @@ def _cross_guards(
             guards[placed[0]] = (
                 "placed_exceeds_eligible",
                 f"placed {placed_value:g} exceeds eligible {eligible_value:g}",
+                _evidence_for(placed[0], []),
             )
     if rate is not None:
         rate_value = float(rate[1])
@@ -5483,6 +5607,7 @@ def _cross_guards(
             guards[rate[0]] = (
                 "placement_rate_above_100",
                 f"placement rate {rate_value:g} exceeds 100%",
+                _evidence_for(rate[0], []),
             )
         elif eligible is not None:
             eligible_value = float(eligible[1])
@@ -5496,6 +5621,7 @@ def _cross_guards(
                         "rate_inconsistent_with_counts",
                         f"rate {rate_value:g} x eligible {eligible_value:g} = "
                         f"{implied:.0f}, not placed {placed_value:g}",
+                        _evidence_for(rate[0], []),
                     )
 
     # The sanctioned-intake bound. `seats.intake` is the row-scoped value the
@@ -5516,6 +5642,7 @@ def _cross_guards(
                 guards[quota[0]] = (
                     "quota_exceeds_sanctioned_intake",
                     f"quota {float(quota[1]):g} exceeds sanctioned intake {total_value:g}",
+                    _evidence_for(quota[0], []),
                 )
         if government is not None and management is not None:
             combined = float(government[1]) + float(management[1])
@@ -5526,6 +5653,7 @@ def _cross_guards(
                         (
                             "quotas_exceed_sanctioned_intake",
                             f"quota total {combined:g} exceeds sanctioned intake {total_value:g}",
+                            _evidence_for(quota[0], []),
                         ),
                     )
     admitted = values("seats.admitted")
@@ -5536,6 +5664,7 @@ def _cross_guards(
             guards[admitted[0]] = (
                 "admitted_exceeds_sanctioned_intake",
                 f"admitted {admitted_value:g} exceeds sanctioned intake {total_value:g}",
+                _evidence_for(admitted[0], []),
             )
 
     # accreditation.body is the issuer of the grade/status/validity record the
@@ -5563,6 +5692,7 @@ def _cross_guards(
                 "no grade/status/validity record accompanies the quoted body and the "
                 "quote itself carries no issuing wording; a nearby organisation "
                 "mention is not an accreditation body",
+                _evidence_for(body_entry.name, []),
             )
 
     # exam.state (ratified extract phase-3, tightened extract phase-3 #3):
@@ -5607,6 +5737,7 @@ def _cross_guards(
                 "in the quote, the extractor-cited context, or a sibling head "
                 "quote (exam_name/scope); a generic institution name states "
                 "no state",
+                _evidence_for(state_entry.name, []),
             )
 
     # Counselling-schedule windows are not exam registration (doc29
@@ -5643,19 +5774,35 @@ def _cross_guards(
             neighbourhood = _span_neighbourhood(
                 text, match.start, match.end, REGISTRATION_NEIGHBOURHOOD_CHARS
             )
-            if _COUNSELLING_WORD.search(neighbourhood):
+            counselling_nearby = _COUNSELLING_WORD.search(neighbourhood)
+            if counselling_nearby:
+                lo = max(0, match.start - REGISTRATION_NEIGHBOURHOOD_CHARS)
+                tokens = [
+                    (item.group(0), lo + item.start(), lo + item.end())
+                    for item in _COUNSELLING_WORD.finditer(neighbourhood)
+                ]
                 guards[entry.name] = (
                     "counselling_schedule_without_exam_name",
                     "the extraction abstained exam_name and the span's "
                     "neighbourhood prints counselling wording; a "
                     "counselling schedule window is not exam registration",
+                    _evidence_for(entry.name, tokens),
                 )
             elif head_counselling_schedule:
+                tokens = [
+                    (item.group(0), item.start(), item.end())
+                    for item in _COUNSELLING_WORD.finditer(head)
+                ]
+                tokens.extend(
+                    (item.group(0), item.start(), item.end())
+                    for item in _SCHEDULE_HEAD_WORD.finditer(head)
+                )
                 guards[entry.name] = (
                     "counselling_schedule_without_exam_name",
                     "the extraction abstained exam_name and the document "
                     "head prints a counselling-schedule heading; a "
                     "counselling schedule window is not exam registration",
+                    _evidence_for(entry.name, tokens),
                 )
     return guards
 
