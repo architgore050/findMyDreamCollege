@@ -3191,6 +3191,10 @@ class DerivedValue:
     #: (``years*12=months``), recorded on the qualifier whenever it is not
     #: identity.
     unit_conversion: str | None = None
+    #: How a composite printed duration was read ("four years including one
+    #: year of internship" -> total 48, internship component 12), recorded on
+    #: the qualifier so the grammar choice is never silent.
+    duration_basis: str | None = None
     #: The yes/no answer a text span states (``True`` yes, ``False`` no), when
     #: the field records polarity: a printed negative accreditation answer
     #: ("Does your institute have a valid NAAC Accreditation? NO") is a value,
@@ -3430,6 +3434,204 @@ def _printed_duration_units(text: str) -> set[str]:
     return {name for name, pattern in _DURATION_UNITS if pattern.search(text)}
 
 
+#: One printed number in a composite duration: digits, or the number words
+#: the single-value parsers already speak (``twenty one`` included).
+_NUMBER_WORD_TOKEN = "|".join(sorted({*_NUMBER_WORDS, "hundred"}, key=len, reverse=True))
+_COMPOSITE_NUMBER = (
+    rf"(?:\d+(?:\.\d+)?|(?:{_NUMBER_WORD_TOKEN})"
+    rf"(?:[\s-]+(?:{_NUMBER_WORD_TOKEN})){{0,2}})"
+)
+_COMPOSITE_UNIT = r"(?:years?|yrs?|months?|mos?)"
+_COMPOSITE_TAIL = r"(?P<tail>[^.;]{0,30})"
+#: "4 years including one year of Internship": the first component is the
+#: total; the second is a named component of it.
+_COMPOSITE_INCLUDING = re.compile(
+    rf"(?P<a>{_COMPOSITE_NUMBER})\s*(?P<au>{_COMPOSITE_UNIT})\b\s+including\s+"
+    rf"(?P<b>{_COMPOSITE_NUMBER})\s*(?P<bu>{_COMPOSITE_UNIT})\b{_COMPOSITE_TAIL}",
+    re.I,
+)
+#: "3 years & 6 months internship": the internship word right after the
+#: second component marks THAT component as the internship.
+_COMPOSITE_AMP = re.compile(
+    rf"(?P<a>{_COMPOSITE_NUMBER})\s*(?P<au>{_COMPOSITE_UNIT})\b\s*(?:&|and)\s+"
+    rf"(?P<b>{_COMPOSITE_NUMBER})\s*(?P<bu>{_COMPOSITE_UNIT})\b{_COMPOSITE_TAIL}",
+    re.I,
+)
+#: "3 years 6 months" (optionally joined): the components sum to the total.
+_COMPOSITE_SUM = re.compile(
+    rf"(?P<a>{_COMPOSITE_NUMBER})\s*(?P<au>years?|yrs?)\b[\s,]*(?:&|and)?\s*"
+    rf"(?P<b>{_COMPOSITE_NUMBER})\s*(?P<bu>months?|mos?)\b",
+    re.I,
+)
+
+
+def _composite_number(text: str) -> tuple[float | None, bool]:
+    """``(value, was_words)`` for one printed composite-duration number."""
+    token = text.strip()
+    if token[0].isdigit():
+        try:
+            return float(token), False
+        except ValueError:
+            return None, False
+    value = _number_words_value(token)
+    return (float(value) if value is not None else None), True
+
+
+def _component_months(number: str, unit: str) -> tuple[float | None, bool]:
+    value, was_words = _composite_number(number)
+    if value is None:
+        return None, was_words
+    return (value * 12 if unit.lower().startswith(("y", "yr")) else value), was_words
+
+
+def _composite_duration(spec: FieldSpec, clean: str, span_text: str) -> DerivedValue | None:
+    """Parse a composite printed duration deterministically, or ``None``.
+
+    Grammar (the measured phase-1 shapes, digits and number words alike):
+
+    - ``X including Y internship`` — X is the total, Y the internship
+      component printed inside it. A duration field takes X; an internship
+      field takes Y when the phrase marks it as internship.
+    - ``X & Y internship`` — Y is the internship component. An internship
+      field takes Y. A duration field REFUSES: the printed shape does not
+      say whether X already includes Y (``3 years & 6 months internship``
+      is 36 months including the internship, or 42 in all) and a total
+      picked either way would be a guess.
+    - ``X years Y months`` — the components sum to the total.
+
+    The claim keeps the full printed phrase as its quote; the basis chosen
+    is recorded on the qualifier. Shapes outside this grammar return
+    ``None`` and fall through to the single-value parsers (which refuse
+    multi-unit spans rather than guess).
+    """
+    kind = str(spec.unit_kind)
+    is_internship = "internship" in spec.predicate
+
+    def finish(
+        months: float,
+        *,
+        basis: str,
+        number_words: str | None,
+        refusal: str | None = None,
+    ) -> DerivedValue:
+        if refusal is not None:
+            return DerivedValue(None, reason="unparseable_value", detail=refusal)
+        if months != int(months):
+            return DerivedValue(
+                None,
+                reason="unparseable_value",
+                detail=f"composite duration {span_text!r} is not a whole number of months",
+            )
+        total = int(months)
+        if kind == "years":
+            if total % 12:
+                return DerivedValue(
+                    None,
+                    reason="unparseable_value",
+                    detail=(
+                        f"composite duration {span_text!r} is {total} months, not a "
+                        "whole number of years"
+                    ),
+                )
+            value: int = total // 12
+        else:
+            value = total
+        return DerivedValue(
+            value,
+            unit=kind,
+            number_words=number_words,
+            unit_conversion="composite",
+            duration_basis=basis,
+        )
+
+    including = _COMPOSITE_INCLUDING.search(clean)
+    if including is not None:
+        total_months, total_words = _component_months(including.group("a"), including.group("au"))
+        part_months, part_words = _component_months(including.group("b"), including.group("bu"))
+        if total_months is None or part_months is None:
+            return None
+        marked = re.search(r"\binternship\b", including.group("tail"), re.I) is not None
+        if is_internship:
+            if not marked:
+                return finish(
+                    0,
+                    basis="",
+                    number_words=None,
+                    refusal=(
+                        f"span {span_text!r} prints an 'including' component but never "
+                        "marks it as an internship; refusing to call it one"
+                    ),
+                )
+            return finish(
+                part_months,
+                basis=(
+                    "composite_including_internship: the printed internship component "
+                    "inside the stated total"
+                ),
+                number_words=including.group("b") if part_words else None,
+            )
+        return finish(
+            total_months,
+            basis=(
+                "composite_including: the stated total, which the printed phrase "
+                "says includes its internship component"
+                if marked
+                else "composite_including: the stated total"
+            ),
+            number_words=including.group("a") if total_words else None,
+        )
+    amp = _COMPOSITE_AMP.search(clean)
+    if amp is not None and re.search(r"\binternship\b", amp.group("tail"), re.I):
+        part_months, part_words = _component_months(amp.group("b"), amp.group("bu"))
+        if part_months is None:
+            return None
+        if is_internship:
+            return finish(
+                part_months,
+                basis=(
+                    "composite_ampersand_internship: the component the printed "
+                    "phrase itself labels internship"
+                ),
+                number_words=amp.group("b") if part_words else None,
+            )
+        return finish(
+            0,
+            basis="",
+            number_words=None,
+            refusal=(
+                f"span {span_text!r} prints a total and an '& ... internship' "
+                "component without saying whether the total already includes it; "
+                "refusing to guess the programme duration (the internship "
+                "component itself still captures on its own field)"
+            ),
+        )
+    summed = _COMPOSITE_SUM.search(clean)
+    if summed is not None:
+        years_months, _years_words = _component_months(summed.group("a"), summed.group("au"))
+        months_part, _months_words = _component_months(summed.group("b"), summed.group("bu"))
+        if years_months is None or months_part is None:
+            return None
+        if is_internship:
+            return finish(
+                0,
+                basis="",
+                number_words=None,
+                refusal=(
+                    f"span {span_text!r} prints a summed duration with no internship "
+                    "component; refusing to invent one"
+                ),
+            )
+        words = " ".join(
+            part for part in (summed.group("a"), summed.group("b")) if not part[0].isdigit()
+        )
+        return finish(
+            years_months + months_part,
+            basis="composite_sum: years and months components sum to the total",
+            number_words=words or None,
+        )
+    return None
+
+
 def _derive(
     spec: FieldSpec,
     span_text: str,
@@ -3457,6 +3659,14 @@ def _derive(
             row_text=row_text,
         )
     if kind in {"count", "hours", "months", "years"}:
+        if kind in {"months", "years"}:
+            # A composite printed duration ("4 years including one year of
+            # internship", "3 years 6 months") is read by its own grammar
+            # before the single-number parsers, which would otherwise refuse
+            # the several units it legitimately prints.
+            composite = _composite_duration(spec, clean, span_text)
+            if composite is not None:
+                return composite
         digit = _NUMBER.search(clean)
         if digit is not None:
             number = float(digit.group(0))
@@ -3848,6 +4058,94 @@ def _inline_amount_currency(
     return quotes[0][1]
 
 
+def _document_currency_span(
+    text: str,
+    fields: Sequence[tuple[str, FieldSpec, ExtractedField | None]],
+    page_bounds: Sequence[_PageBound],
+    section_bounds: _SectionBounds,
+) -> str | None:
+    """The line printing the document's one currency token, or ``None``.
+
+    An annexure may print bare amounts throughout and name its currency
+    exactly once, in a sentence of its own ("All amounts payable in Indian
+    Rupees."). That printed token is recorded context for the money claims —
+    never an inference: with no currency token anywhere in the document, or
+    with two different currencies competing, this returns ``None`` and the
+    bare amounts still refuse. When page/section geometry was supplied, the
+    token must share a page or section with a quoted money amount: a caption
+    currency on another page is never borrowed across pages.
+    """
+    if len(_currencies_in(text)) != 1:
+        return None
+    clean, mapping = canonicalise(text)
+    match = _CURRENCY_CODE.search(clean)
+    if match is None:
+        return None
+    start = mapping[match.start()][0]
+    end = mapping[match.end() - 1][1]
+    line_start = text.rfind("\n", 0, start) + 1
+    line_end = text.find("\n", start)
+    if line_end == -1:
+        line_end = len(text)
+    line = text[line_start:line_end].strip()
+    if not line:
+        return None
+    if not page_bounds and not len(section_bounds):
+        return line
+    token_page = _page_containing(start, end, page_bounds)
+    token_section = _section_containing(start, end, section_bounds)
+    for _name, spec, extracted in fields:
+        if spec.unit_kind != "money" or extracted is None or not (extracted.quote or "").strip():
+            continue
+        quote = str(extracted.quote).strip()
+        cursor = text.find(quote)
+        while cursor != -1:
+            span = (cursor, cursor + len(quote))
+            if token_page is not None and _page_containing(*span, page_bounds) == token_page:
+                return line
+            if (
+                token_section is not None
+                and _section_containing(*span, section_bounds) == token_section
+            ):
+                return line
+            cursor = text.find(quote, cursor + 1)
+    return None
+
+
+def _scoped_document_currency(
+    text: str,
+    entry: _ResolvedField,
+    page_bounds: Sequence[_PageBound],
+    section_bounds: _SectionBounds,
+) -> tuple[str, str] | None:
+    """The one currency token printed in the money span's own scope.
+
+    The scope is the span's page when page geometry was supplied, else its
+    section, else the whole text. A token on another page is never borrowed
+    (the caption rule); with geometry supplied and the span unlocated, there
+    is no scope to borrow from and this returns ``None``.
+    """
+    match = entry.resolution.match
+    if match is None:
+        return None
+    page = _page_containing(match.start, match.end, page_bounds) if page_bounds else None
+    section = (
+        _section_containing(match.start, match.end, section_bounds) if len(section_bounds) else None
+    )
+    if page is not None:
+        scope = (page.start, page.end)
+    elif section is not None:
+        scope = (section.start, section.end)
+    elif page_bounds or len(section_bounds):
+        return None
+    else:
+        scope = (0, len(text))
+    codes = _currencies_in(text[scope[0] : scope[1]])
+    if len(codes) != 1:
+        return None
+    return codes[0], "document"
+
+
 def validate_document(
     document: FamilyDocument,
     text: str,
@@ -3905,23 +4203,36 @@ def validate_document(
     resolved: list[_ResolvedField] = []
     fields = list(document.fields())
     inline_currency = _inline_amount_currency(fields)
+    document_currency = _document_currency_span(
+        text, fields, page_bounds, _normalise_sections(sections)
+    )
     for name, spec, extracted in fields:
         derived_from: str | None = None
         if extracted is None or not (extracted.quote or "").strip():
-            can_derive_currency = (
+            derived_quote: str | None = None
+            if (
                 spec.unit_kind == "currency"
-                and inline_currency is not None
                 and extracted is not None
                 and extracted.abstain is not None
-                and extracted.abstain.reason_code == "extraction_failed"
-            )
-            if can_derive_currency:
-                # The model read the currency but could not copy it as a
-                # standalone quote: the table prints it only beside the
-                # amounts. The amount's verbatim span carries it, so resolve
-                # there and derive the code instead of declaring a gap.
-                extracted = ExtractedField(quote=inline_currency)
-                derived_from = "inline_amount"
+            ):
+                if (
+                    inline_currency is not None
+                    and extracted.abstain.reason_code == "extraction_failed"
+                ):
+                    # The model read the currency but could not copy it as a
+                    # standalone quote: the table prints it only beside the
+                    # amounts. The amount's verbatim span carries it, so
+                    # resolve there and derive the code instead of a gap.
+                    derived_quote, derived_from = inline_currency, "inline_amount"
+                elif document_currency is not None:
+                    # No standalone-quote requirement: the document prints
+                    # exactly one currency token (in a sentence of its own,
+                    # away from the amounts). That printed line is recorded
+                    # context — derived_from on the claim says so — and with
+                    # no token anywhere this stays None and money refuses.
+                    derived_quote, derived_from = document_currency, "document_inline_token"
+            if derived_quote is not None:
+                extracted = ExtractedField(quote=derived_quote)
             else:
                 # Null is a value: "the document did not say". Emit nothing, reject nothing.
                 result.outcomes.append(
@@ -4121,7 +4432,7 @@ def validate_document(
     _reroute_entries(resolved, predicate_rules)
     sibling_currency = _context_currency(resolved)
     default_currency = sibling_currency[0] if sibling_currency else None
-    default_currency_from = f"sibling:{sibling_currency[1]}" if sibling_currency else None
+    default_currency_from = sibling_currency[1] if sibling_currency else None
     caption_sections = _normalise_sections(sections) if sections else None
     for entry in resolved:
         if entry.rejection is not None or entry.resolution.match is None:
@@ -4131,11 +4442,25 @@ def validate_document(
             if entry.spec.unit_kind == "money"
             else None
         )
+        entry_default_currency, entry_currency_from = default_currency, default_currency_from
+        if entry_default_currency is None and entry.spec.unit_kind == "money":
+            # Last resort, still printed evidence: the one currency token in
+            # this span's own page/section scope (an annexure sentence away
+            # from the bare amounts). Recorded as ``document``; a token on
+            # another page is never borrowed.
+            scoped = _scoped_document_currency(
+                text,
+                entry,
+                page_bounds,
+                caption_sections or _SectionBounds((), ()),
+            )
+            if scoped is not None:
+                entry_default_currency, entry_currency_from = scoped
         entry.derived = _derive(
             entry.spec,
             _value_span_text(entry),
-            default_currency=default_currency,
-            default_currency_from=default_currency_from,
+            default_currency=entry_default_currency,
+            default_currency_from=entry_currency_from,
             column_header=entry.resolution.row.column_header
             if entry.resolution.row is not None
             else None,
@@ -4256,14 +4581,35 @@ def _outcome(entry: _ResolvedField) -> FieldOutcome:
 
 
 def _context_currency(resolved: list[_ResolvedField]) -> tuple[str, str] | None:
-    """The document-level currency sibling, canonicalised (``rupees`` -> INR)."""
+    """The document-level currency context, canonicalised (``rupees`` -> INR).
+
+    Returns ``(code, source)`` where ``source`` is the recorded basis the
+    money claim carries: the ``fee.currency`` sibling when one resolved, else
+    the one money quote that prints a currency. Never inferred: zero tokens
+    or two competing currencies return ``None`` and bare amounts refuse (the
+    caller's per-span scoped token fallback is the last resort).
+    """
     for entry in resolved:
         if entry.spec.predicate != "fee.currency" or entry.resolution.match is None:
             continue
         clean, _ = canonicalise(entry.resolution.match.quote)
         match = _CURRENCY_CODE.search(clean)
         if match is not None:
-            return match.group(1), entry.spec.predicate
+            return match.group(1), f"sibling:{entry.spec.predicate}"
+    money_codes: dict[str, str] = {}
+    for entry in resolved:
+        if entry.spec.unit_kind != "money" or entry.resolution.match is None:
+            continue
+        for code in _currencies_in(entry.resolution.match.quote):
+            money_codes.setdefault(code, entry.spec.predicate)
+    if len(money_codes) == 1:
+        code, predicate = next(iter(money_codes.items()))
+        return code, f"sibling:{predicate}"
+    if len(money_codes) > 1:
+        return None
+    # No quote-derived context: the caller falls back to the currency token
+    # printed inside each money span's own page/section scope
+    # (``_scoped_document_currency``), never a document-wide borrow.
     return None
 
 
@@ -4632,6 +4978,8 @@ def _build_claim(  # noqa: PLR0913 - explicit gates are clearer than a bag of st
             qualifier["printed_unit"] = entry.derived.printed_unit
         if entry.derived.unit_conversion is not None:
             qualifier["unit_conversion"] = entry.derived.unit_conversion
+        if entry.derived.duration_basis is not None:
+            qualifier["duration_basis"] = entry.derived.duration_basis
 
     band = bands.band(spec.predicate)
     if (

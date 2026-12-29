@@ -726,15 +726,22 @@ def test_duration_with_a_mismatched_unit_is_rejected_not_relabelled() -> None:
     assert not any(item.predicate == "curriculum.duration_months" for item in result.claims)
 
 
-def test_duration_with_mixed_units_is_ambiguous() -> None:
+def test_duration_with_years_and_months_sums_to_the_total() -> None:
+    # Extract phase-1: "1 year 6 months" is a printed total of 18 months, not
+    # an ambiguous mixed unit — the composite grammar sums the components.
+    # (Genuinely ambiguous composites like "3 years & 6 months internship"
+    # still refuse the total; see test_extract_phase1_money_duration.)
     text = "B.Sc. Medical Laboratory Technology\nDuration: 1 year 6 months\n"
     result = validate(
         _curriculum(duration_months=field("Duration: 1 year 6 months")),
         text,
     )
 
-    rejection = next(item for item in result.rejections if item.field == "duration_months")
-    assert rejection.reason == "unparseable_unit"
+    claim = next(item for item in result.claims if item.predicate == "curriculum.duration_months")
+    assert claim.value == 18
+    assert claim.qualifier["duration_basis"] == (
+        "composite_sum: years and months components sum to the total"
+    )
 
 
 def test_hours_field_refuses_a_months_span() -> None:
