@@ -69,7 +69,14 @@ from fmd.extract.pdf import (
 from fmd.extract.prompts import load_prompt, user_message
 from fmd.extract.schemas import FamilyDocument, UnknownFamily, schema_for
 from fmd.extract.tokens import TokenCounter
-from fmd.extract.validate import Bands, FieldOutcome, Rejection, SpanRewrite, validate_document
+from fmd.extract.validate import (
+    Bands,
+    FieldOutcome,
+    Rejection,
+    SpanRewrite,
+    quote_occurrence_count,
+    validate_document,
+)
 from fmd.llm import ModelRouter
 from fmd.plan.gates import AdmissionPolicy, AdmissionVerdict
 from fmd.recognition import dedupe_recognition_claims
@@ -1011,6 +1018,11 @@ class ExtractPipeline:
                         sections=window_sections,
                         section_source=_section_source(doc),
                         predicate_rules=self.predicates,
+                        # The originating window knew its pages/sections: they
+                        # are the first disambiguation scope for a generic
+                        # quote, ahead of any full-text search.
+                        window_pages=window_pages,
+                        window_sections=window_sections,
                     )
                     window_adjudications = self._adjudicate(validation.claims, window.text)
                     adjudications.extend(
@@ -1019,7 +1031,29 @@ class ExtractPipeline:
                     for claim in validation.claims:
                         adjusted = _apply_adjudications(claim, window_adjudications)
                         window_claims.append(to_absolute_offsets(adjusted, window.char_start))
+                    # Honest labels: validation ran against this window slice
+                    # only, so a quote absent from the window reads
+                    # ``unresolved_span`` there. When the same quote occurs
+                    # several times in the full text, which occurrence the
+                    # model meant cannot be known — that is ambiguous, and
+                    # the record says so instead of blaming the quote.
+                    window_ambiguous: dict[str, int] = {}
                     for item in validation.rejections:
+                        if item.reason == "unresolved_span" and item.quote:
+                            count = quote_occurrence_count(doc.text, item.quote)
+                            if count > 1:
+                                window_ambiguous[item.field] = count
+                    for item in validation.rejections:
+                        if item.field in window_ambiguous:
+                            item = replace(
+                                item,
+                                reason="ambiguous_span",
+                                detail=(
+                                    f"{item.detail}; quote absent from originating "
+                                    f"window {window.index} but occurs "
+                                    f"{window_ambiguous[item.field]} times in full text"
+                                ),
+                            )
                         rejections.append(item)
                         structure_rejections.append({**item.as_dict(), "window": window.index})
                     for item in validation.rewrites:
@@ -1045,6 +1079,16 @@ class ExtractPipeline:
                             ),
                             window=window.index,
                         )
+                        if absolute.field in window_ambiguous and absolute.outcome == "unresolved":
+                            absolute = replace(
+                                absolute,
+                                outcome="ambiguous",
+                                detail=(
+                                    f"{absolute.detail}; quote absent from originating "
+                                    f"window {window.index} but occurs "
+                                    f"{window_ambiguous[absolute.field]} times in full text"
+                                ),
+                            )
                         outcomes.append(absolute)
                         structure_outcomes.append({**absolute.as_dict(), "window": window.index})
                         if absolute.abstain is not None:

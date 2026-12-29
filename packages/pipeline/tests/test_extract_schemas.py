@@ -70,9 +70,9 @@ def test_every_family_keeps_v1_v2_and_tabular_families_add_their_next_version() 
     # every remaining family once more: the same reviewed contract replaces the
     # contradictory "readable-but-unusable is not_visible" sentence.
     latest = {
-        "accreditation": "v10",
+        "accreditation": "v11",
         "cost_of_living": "v4",
-        "curriculum": "v7",
+        "curriculum": "v8",
         "exam_notification": "v5",
         "fee_structure": "v7",
         "placement_report": "v7",

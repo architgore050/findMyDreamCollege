@@ -40,6 +40,7 @@ from fmd.extract.pipeline import (
 )
 from fmd.extract.prompts import load_prompt, user_message
 from fmd.extract.schemas import PlacementReport, schema_for
+from fmd.extract.validate import quote_occurrence_count
 from fmd.llm import ModelRouter, prompt_hash
 from fmd.llm.providers import ProviderError
 from fmd.orchestrate.extract import Extractor, ForcedExtractPipeline
@@ -987,6 +988,41 @@ def test_long_document_splits_into_windows_and_offsets_stay_absolute(tmp_path, r
     assert extraction.text == text
     assert extraction.structure["chunking"]["window_count"] == chunking["window_count"]
     assert extraction.structure["outcome_counts"]["resolved"] >= 2
+
+
+def test_chunked_quote_absent_from_its_window_is_labelled_ambiguous(tmp_path, registry) -> None:
+    """Honest labels (extract phase-1): validation sees one window slice, so a
+    quote repeated in the full text but absent from its originating window
+    used to read ``unresolved_span``. It is ambiguous — which occurrence the
+    model meant cannot be known from this window.
+    """
+    generic = "Diploma in Food Safety"
+    head = (generic + " programme unique evidence line for testing.\n") * 40
+    tail = "Filler admissions prose with no programme heading at all.\n" * 80
+    text = head + tail
+
+    def payload_for(user_text: str, index: int = 0) -> dict:
+        if generic in user_text:
+            return {}
+        # A later window quoting a heading it never saw (earlier windows did).
+        return {"programme_name": _field(generic)}
+
+    router = ChunkedScriptedRouter(_chunk_models(registry), payload_for=payload_for)
+    pipeline, _snapshots, extractions, _claims, _store = _chunk_pipeline(tmp_path, text, router)
+    target = ExtractTarget(snapshot_id=1, entity_id=42, family="curriculum")
+
+    result = pipeline.run(target)
+
+    assert result.chunking is not None and result.chunking["mode"] == "chunked"
+    ambiguous = [r for r in result.rejections if r.reason == "ambiguous_span"]
+    assert ambiguous, "expected an ambiguous_span relabel for the window-absent quote"
+    assert all("absent from originating window" in r.detail for r in ambiguous)
+    assert all(quote_occurrence_count(text, generic) > 1 for _ in ambiguous)
+    assert not any(r.reason == "unresolved_span" and r.quote == generic for r in result.rejections)
+    structure = extractions.rows[0].structure
+    assert any(
+        item["reason"] == "ambiguous_span" and "window" in item for item in structure["rejections"]
+    )
 
 
 class ConcurrencyRecordingRouter(ChunkedScriptedRouter):

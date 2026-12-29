@@ -146,14 +146,16 @@ Disambiguation = Literal[
     "table_row",
     "unique_page",
     "unique_section",
+    "unique_window",
     "value_neutral",
     "none",
 ]
 #: How much of the document the resolver had to look at to make the quote
-#: unique: the whole document, one table row, one page, or one printed
-#: heading block. Recorded on the claim qualifier; scope affects uniqueness
-#: only — the span's offsets stay absolute document offsets.
-ResolutionScope = Literal["document", "row", "page", "section"]
+#: unique: the whole document, the originating chunk window, one table row,
+#: one page, or one printed heading block. Recorded on the claim qualifier;
+#: scope affects uniqueness only — the span's offsets stay absolute document
+#: offsets.
+ResolutionScope = Literal["document", "window", "row", "page", "section"]
 
 
 # --------------------------------------------------------------------------- records
@@ -798,7 +800,14 @@ def _match_canonical(text: str, quote: str) -> SpanResolution:
             "ambiguous", detail="quote matches more than one normalised occurrence"
         )
     if found is None:
-        return SpanResolution("unresolved", detail="quote does not occur after normalisation")
+        # Whitespace-deleted rung: conversion sometimes drops or joins lines
+        # at word boundaries ("1UniversityRegistration2500" for "University
+        # Registration 2500", "period \noffour years…fromthe" for "period of
+        # four years…"), so the canonical single-spaced forms differ only in
+        # whitespace. Compare with ALL whitespace deleted and anchor the hit
+        # through the same offset map; a similarity guard on the canonical
+        # forms refuses a match that is more than whitespace-different.
+        return _match_whitespace_deleted(text, canonical_text, mapping, canonical_quote)
     start, end = found
     original_start = mapping[start][0]
     original_end = mapping[end - 1][1]
@@ -806,6 +815,71 @@ def _match_canonical(text: str, quote: str) -> SpanResolution:
     return SpanResolution(
         "resolved",
         SpanMatch(original_start, original_end, matched, "normalised", _ratio(quote, matched)),
+    )
+
+
+#: Canonical-ratio floor for the whitespace-deleted rung: the matched span's
+#: canonical form may differ from the canonical quote only by whitespace that
+#: conversion dropped or joined, never by different words.
+_WHITESPACE_RUNG_MIN_RATIO = 0.9
+
+
+def _match_whitespace_deleted(
+    text: str,
+    canonical_text: str,
+    mapping: list[tuple[int, int]],
+    canonical_quote: str,
+) -> SpanResolution:
+    """Resolve ``canonical_quote`` ignoring whitespace entirely.
+
+    Both sides are compared with every space deleted; the single occurrence
+    (if) maps back through ``mapping`` to exact source offsets. Zero
+    occurrences stay unresolved, several stay ambiguous, and a canonical
+    ratio below the guard refuses the match outright — unrelated text whose
+    whitespace-deleted form merely embeds the quote inside longer words is
+    still caught by the ratio guard, because its canonical form differs by
+    more than whitespace.
+    """
+    deleted_quote = canonical_quote.replace(" ", "")
+    if not deleted_quote:
+        return SpanResolution("unresolved", detail="quote is empty after canonicalisation")
+    deleted_index: list[int] = []
+    deleted_chars: list[str] = []
+    for index, char in enumerate(canonical_text):
+        if char != " ":
+            deleted_chars.append(char)
+            deleted_index.append(index)
+    deleted_text = "".join(deleted_chars)
+    hits: list[int] = []
+    start = deleted_text.find(deleted_quote)
+    while start != -1:
+        hits.append(start)
+        start = deleted_text.find(deleted_quote, start + 1)
+    if not hits:
+        return SpanResolution("unresolved", detail="quote does not occur after normalisation")
+    if len(hits) > 1:
+        return SpanResolution(
+            "ambiguous", detail="quote matches more than one normalised occurrence"
+        )
+    first = hits[0]
+    span_start = deleted_index[first]
+    span_end = deleted_index[first + len(deleted_quote) - 1]
+    original_start = mapping[span_start][0]
+    original_end = mapping[span_end][1]
+    matched = text[original_start:original_end]
+    canonical_matched, _ = canonicalise(matched)
+    ratio = _ratio(canonical_quote, canonical_matched)
+    if ratio < _WHITESPACE_RUNG_MIN_RATIO:
+        return SpanResolution(
+            "unresolved",
+            detail=(
+                "quote matches only with whitespace deleted and its canonical "
+                f"ratio {ratio:.2f} is below {_WHITESPACE_RUNG_MIN_RATIO}; refusing it"
+            ),
+        )
+    return SpanResolution(
+        "resolved",
+        SpanMatch(original_start, original_end, matched, "normalised", ratio),
     )
 
 
@@ -965,6 +1039,17 @@ def _occurrences(text: str, needle: str) -> list[tuple[int, int]]:
             hits.append(span)
         start = canonical_text.find(canonical_needle, start + 1)
     return hits
+
+
+def quote_occurrence_count(text: str, quote: str) -> int:
+    """How many times ``quote`` occurs in ``text`` (exact, else normalised).
+
+    The chunked path validates against one window slice but must label a
+    quote honestly: absent from its window yet occurring several times in the
+    full text is an ambiguous span, not an unresolved one. This count is the
+    full-text evidence for that label.
+    """
+    return len(_quote_occurrences(text, quote or ""))
 
 
 def _quote_occurrences(text: str, quote: str) -> list[tuple[int, int, str]]:
@@ -2365,6 +2450,8 @@ def _resolve_scoped(
     tables: list[Any] | None,
     pages: Sequence[Any] | None,
     sections: Sequence[Any] | None,
+    window_pages: Sequence[Any] | None = None,
+    window_sections: Sequence[Any] | None = None,
 ) -> SpanResolution:
     """The narrowest-first ladder for an ambiguous quote.
 
@@ -2374,8 +2461,13 @@ def _resolve_scoped(
     context that matches nothing is treated as absent (``context_unmatched``):
     first the occurrence whose window prints the most of the context's parts is
     preferred (a unique best of at least two parts), then the ladder continues.
-    Without a usable context: unique table row, page scope (exact geometry),
-    section scope (printed headings), then UNKNOWN.
+    The originating chunk window's page/section scope runs next, before the
+    full-text unique-page search: a generic quote the model quoted from that
+    window resolves to its one occurrence inside the window, and a quote
+    absent from the window is ``ambiguous`` (its occurrences elsewhere cannot
+    be told apart), never widened past the window the model actually saw.
+    Without a usable context or window: unique table row, page scope (exact
+    geometry), section scope (printed headings), then UNKNOWN.
     """
     context_text = (context or "").strip()
     hits = _quote_occurrences(text, quote)
@@ -2405,6 +2497,62 @@ def _resolve_scoped(
             f"context {context_text!r} matched nothing in the document "
             "(context_unmatched); treated as absent"
         )
+    window_page_bounds = _normalise_pages(window_pages)
+    window_section_bounds = _normalise_sections(window_sections)
+    if window_page_bounds or len(window_section_bounds):
+        in_window = [
+            hit
+            for hit in hits
+            if _page_containing(hit[0], hit[1], window_page_bounds) is not None
+            or _section_containing(hit[0], hit[1], window_section_bounds) is not None
+        ]
+        if not in_window:
+            # Honest label: the quote is absent from the window it was quoted
+            # from but occurs elsewhere (possibly many times). That is an
+            # ambiguous span — which occurrence the model meant cannot be
+            # known — never an unresolved one, and never widened past.
+            return SpanResolution(
+                "ambiguous",
+                detail=(
+                    f"{detail}; quote absent from originating window but occurs "
+                    f"{len(hits)} time(s) elsewhere in the text"
+                ),
+                context_unmatched=context_unmatched,
+            )
+        if len(in_window) == 1:
+            start, end, mode = in_window[0]
+            matched = text[start:end]
+            page = _page_containing(start, end, window_page_bounds)
+            section = _section_containing(start, end, window_section_bounds)
+            return SpanResolution(
+                "resolved",
+                SpanMatch(
+                    start,
+                    end,
+                    matched,
+                    mode,  # type: ignore[arg-type]
+                    1.0 if mode == "exact" else _ratio(quote, matched),
+                ),
+                disambiguation="unique_window",
+                scope="window",
+                page_no=(
+                    page.page_no
+                    if page is not None
+                    else (section.page_no if section is not None else None)
+                ),
+                scope_span=(
+                    (page.start, page.end)
+                    if page is not None
+                    else ((section.start, section.end) if section is not None else None)
+                ),
+                scope_label=section.heading_text if section is not None else None,
+                scope_path=section.path if section is not None else None,
+                context_unmatched=context_unmatched,
+            )
+        # Several occurrences inside the window: the remaining rungs only
+        # ever see window hits, so a full-text page/section match outside the
+        # originating window can never be published for this quote.
+        hits = in_window
     page_bounds = _normalise_pages(pages)
     section_bounds = _normalise_sections(sections)
     if tables:
@@ -2487,6 +2635,8 @@ def resolve_quote(
     sections: Sequence[Any] | None = None,
     repair: bool = True,
     value_kind: str | None = None,
+    window_pages: Sequence[Any] | None = None,
+    window_sections: Sequence[Any] | None = None,
 ) -> SpanResolution:
     """Resolve a quote to a unique document span, deterministically.
 
@@ -2512,6 +2662,10 @@ def resolve_quote(
     the quote names (see :func:`_date_repair_candidates`): a quote joining
     interleaved table-cell fragments cannot occur verbatim, but the printed date
     it names can, and no other field kind is widened this way.
+
+    ``window_pages``/``window_sections`` are the originating chunk window's
+    page/section bounds (same coordinates as ``text``): the first scoped
+    disambiguation for a generic quote, ahead of the full-text page search.
     """
     raw = (quote or "").strip()
     if not raw:
@@ -2534,6 +2688,8 @@ def resolve_quote(
             tables=tables,
             pages=pages,
             sections=sections,
+            window_pages=window_pages,
+            window_sections=window_sections,
         )
     if resolution.status == "unresolved" and tables and _NUMBER.search(_cell_norm(raw)):
         # A label+value quote the table prints in separate cells never matches
@@ -2572,6 +2728,8 @@ def resolve_quote(
                         tables=tables,
                         pages=pages,
                         sections=sections,
+                        window_pages=window_pages,
+                        window_sections=window_sections,
                     )
                 if repaired.status == "resolved" and repaired.match is not None:
                     unique = SpanResolution(
@@ -3706,6 +3864,8 @@ def validate_document(
     sections: Sequence[Any] | None = None,
     section_source: str | None = None,
     predicate_rules: Any | None = None,
+    window_pages: Sequence[Any] | None = None,
+    window_sections: Sequence[Any] | None = None,
 ) -> ValidationResult:
     """Turn quote-first guided JSON into validated ``ClaimCreate`` rows.
 
@@ -3791,6 +3951,8 @@ def validate_document(
             sections=sections,
             repair=repair,
             value_kind=spec.unit_kind,
+            window_pages=window_pages,
+            window_sections=window_sections,
         )
         confidence = (
             extracted.confidence if extracted.confidence is not None else default_confidence

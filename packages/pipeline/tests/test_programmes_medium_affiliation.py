@@ -61,9 +61,11 @@ def test_medium_and_affiliation_predicates_exist_in_schema_and_registry() -> Non
 
 
 def test_prompts_bumped_and_old_versions_kept() -> None:
-    assert load_prompt("curriculum").ref == "curriculum@v7"
-    assert load_prompt("accreditation").ref == "accreditation@v10"
+    assert load_prompt("curriculum").ref == "curriculum@v8"
+    assert load_prompt("accreditation").ref == "accreditation@v11"
     # The superseded prompts stay loadable for replaying historical runs.
+    assert load_prompt("curriculum", "v7").version == "v7"
+    assert load_prompt("accreditation", "v10").version == "v10"
     assert load_prompt("curriculum", "v6").version == "v6"
     assert load_prompt("curriculum", "v5").version == "v5"
     assert load_prompt("accreditation", "v9").version == "v9"
