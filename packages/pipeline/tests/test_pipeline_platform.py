@@ -2405,6 +2405,33 @@ def test_score_gate_fails_a_selected_programme_with_no_outcome(config_dir: Path,
     assert "done=0 < selected=2" in failed.results[0].detail
 
 
+def test_acquire_gate_accounts_deferred_and_abstained_as_done(config_dir: Path, tmp_path: Path):
+    """`deferred`/`abstained` are recorded acquire outcomes (done_keys):
+    a selection fully deferred/abstained is accounted, not a false fail."""
+    config = _config(config_dir)
+    gate = config.gates["acquire"]
+    assert "deferred" in gate.real_done_keys and "abstained" in gate.real_done_keys
+
+    accounted = _recorded_stage_run(
+        tmp_path,
+        "acquire",
+        {"selected": 2, "parsed": 0, "deferred": 1, "abstained": 1},
+        name="acquire-deferred-abstained",
+    )
+    report = run_gates(config, ["acquire"], mode="real-work", events_path=accounted)
+    assert report.ok is True
+
+    lost = _recorded_stage_run(
+        tmp_path,
+        "acquire",
+        {"selected": 2, "parsed": 0},
+        name="acquire-lost",
+    )
+    failed = run_gates(config, ["acquire"], mode="real-work", events_path=lost)
+    assert failed.ok is False
+    assert "done=0 < selected=2" in failed.results[0].detail
+
+
 def test_resource_sampler_follows_stage_child_pid(config_dir: Path, tmp_path: Path):
     """The CPU probe must read the child doing the work, not the parked parent."""
     seen: list[int | None] = []
@@ -2512,6 +2539,27 @@ def test_stage_end_reads_unit_cgroup_peak_after_the_child_dies(
     assert stats["rss_unit_peak_mib"] == 12800.0
     assert stats["rss_unit_peak_mib_by_stage"] == {"crawl": 12800.0}
     assert stats["rss_conversion_tree_peak_mib"] is None
+
+
+def test_plan_restarts_the_server_only_when_an_llm_stage_follows_acquire(
+    config_dir: Path,
+):
+    """The plan knows the following stages: chain acquire restarts the
+    server (extract follows); a standalone acquire stage does not."""
+    chain_plan = _plan(config_dir, chain="e2e", limit=1, log_dir=None)
+    chain_acquire = next(s for s in chain_plan.stages if s.id == "acquire")
+    assert "--restart-server" in chain_acquire.argv
+
+    solo_plan = _plan(config_dir, stage="acquire", limit=1, log_dir=None)
+    solo_acquire = next(s for s in solo_plan.stages if s.id == "acquire")
+    assert "--restart-server" not in solo_acquire.argv
+
+    # The CLI default matches the standalone plan: no flag, no restart.
+    from fmd.cli import _build_parser
+
+    parser = _build_parser()
+    assert parser.parse_args(["acquire", "--phased"]).restart_server is False
+    assert parser.parse_args(["acquire", "--phased", "--restart-server"]).restart_server is True
 
 
 def test_script_wrapper_is_offline(tmp_path: Path):

@@ -1402,6 +1402,7 @@ class Orchestrator:
         record: bool = True,
         snapshot_ids: str | None = None,
         run_dir: Any = None,
+        restart_server: bool = True,
     ) -> RunSummary:
         """The acquisition stage (W10): convert and cache, zero LLM calls.
 
@@ -1430,6 +1431,12 @@ class Orchestrator:
         owns the window (stop → child → restart) and adopts the child's summary.
         An explicit CPU window and ``--no-phased`` keep the in-process path.
         ``child_runner`` is the test seam (defaults to ``subprocess.run``).
+        ``restart_server``: whether the window restarts the text model
+        server on exit. The caller sets it from its run plan — ``False``
+        when no LLM stage follows this acquire (the standalone CLI
+        default), so a single-stage run never pays a ~15 s restart that
+        holds ~15 GiB VRAM for zero LLM calls and is then killed. This is
+        the batched route's ``window.restart`` seam, reused here.
         ``snapshot_ids`` (comma-separated) scopes a batch-cycle child to the
         exact snapshots the parent decided to convert; it is resolved back to
         snapshot rows here so no objects are pickled across the boundary.
@@ -1483,6 +1490,10 @@ class Orchestrator:
         has_work = bool(stage.plan(limit=limit, selected=selected))
         if manager is not None and has_work:
             with manager.acquire_phase(stage="acquire") as window:
+                # No following LLM stage in the caller's plan ⇒ leave the
+                # server stopped (the window's restart seam, as the batched
+                # route drives it after Phase B).
+                window.restart = bool(restart_server)
                 # The converter must follow the window-resolved device, not the
                 # requested ``auto``: pinning ``auto`` would skip the CUDA VRAM
                 # preflight entirely (Docling would detect the device itself).

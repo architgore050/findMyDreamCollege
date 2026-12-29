@@ -244,6 +244,51 @@ def test_post_exit_spike_is_restart_peak_not_conversion_peak(tmp_path: Path):
     assert stats["rss_tree_peak_mib"] == 12800.0
 
 
+def test_store_run_stats_creates_the_incidents_dir_even_when_empty(tmp_path: Path):
+    """Every run artifact set carries incidents/ — empty means no incidents,
+    never "not looked" (a missing directory is ambiguous)."""
+    from fmd.orchestrate.logs_manager import store_run_stats
+
+    run_id = "clean-run"
+    run_dir = tmp_path / "run"
+    raw = run_dir / "raw" / run_id
+    raw.mkdir(parents=True)
+    summary = {
+        "run_id": run_id,
+        "stage": "acquire",
+        "counts": {"selected": 1, "parsed": 1},
+        "failures": [],
+        "outcomes": [],
+    }
+    (raw / "01-acquire.stdout.log").write_text(json.dumps(summary) + "\n", encoding="utf-8")
+    events = [
+        {
+            "event": "run.start",
+            "run_id": run_id,
+            "chain": ["acquire"],
+            "ts": "2026-12-29T00:00:00Z",
+        },
+        {"event": "stage.end", "run_id": run_id, "stage": "acquire", "ts": "2026-12-29T00:01:00Z"},
+        {
+            "event": "run.end",
+            "run_id": run_id,
+            "status": "ok",
+            "exit_code": 0,
+            "duration_s": 1.0,
+            "ts": "2026-12-29T00:01:00Z",
+        },
+    ]
+    (run_dir / "events.ndjson").write_text(
+        "".join(json.dumps(event) + "\n" for event in events), encoding="utf-8"
+    )
+
+    store_run_stats(run_dir, run_id=run_id)
+
+    incidents = run_dir / "incidents"
+    assert incidents.is_dir()
+    assert list(incidents.iterdir()) == []
+
+
 def test_page_quarantine_counts_and_shares_are_quality_stats(tmp_path: Path):
     """Quarantined pages are counted with their share, never mistaken for none."""
     run_dir = tmp_path / "run"

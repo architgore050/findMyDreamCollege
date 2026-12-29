@@ -250,6 +250,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="never touch the server in this acquire run (plain CPU/env behaviour)",
     )
     acquire_parser.add_argument(
+        "--restart-server",
+        action="store_true",
+        help="restart the text model server after the phased conversion "
+        "window. The pipeline plan passes this only when an LLM stage "
+        "follows acquire in the same plan; a standalone acquire has no "
+        "following LLM stage, so by default the server is left stopped "
+        "(restarting it would hold ~15 GiB VRAM for zero LLM calls)",
+    )
+    acquire_parser.add_argument(
         "--dry-run",
         action="store_true",
         help="print the plan (documents, known pages, expected cache hits), "
@@ -1474,6 +1483,10 @@ def _cmd_acquire(args: argparse.Namespace) -> int:
                     # The child writes a summary file instead: one ledger row for
                     # the phased run, with the child's counts adopted by the parent.
                     record=summary_json is None,
+                    # Standalone acquire has no following LLM stage in this
+                    # process: leave the server stopped unless the plan
+                    # (chain acquire before an LLM stage) asked for a restart.
+                    restart_server=bool(getattr(args, "restart_server", False)),
                     run_dir=run_dir,
                 )
         # Persist the logs-manager artifacts (events/incidents/raw/quality) for a

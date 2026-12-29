@@ -260,6 +260,15 @@ def build_plan(
         if effective_limit is None and limit is not None and spec.supports_limit:
             effective_limit = limit
         argv = render_argv(spec, limit=effective_limit, run_dir=resolved_log_dir, repo_dir=repo_dir)
+        if stage_id == "acquire" and "--restart-server" not in argv:
+            # The phased acquire window stops the text model server; it
+            # restarts it only when an LLM stage follows acquire in THIS
+            # plan (the plan is the only place that knows). A standalone
+            # acquire stage leaves the server stopped instead of paying a
+            # restart nothing will use.
+            following = ids[index:]
+            if any("llm" in config.stage(sid).categories for sid in following):
+                argv = [*argv, "--restart-server"]
         planned.append(
             PlannedStage(
                 index=index,

@@ -86,6 +86,76 @@ def test_acquire_makes_zero_llm_calls(tmp_path) -> None:
     assert summary.failed is False
 
 
+def test_summary_reports_explicit_zeros_cache_misses_and_conversion_rates(
+    tmp_path, monkeypatch
+) -> None:
+    """Complete accounting on a standalone acquire summary.
+
+    * refused/needs_review/failed/deferred/abstained are present at 0;
+    * cache_misses counts the planned miss (not only corrupt reconverts),
+      and a verified-hit rerun reports cache_misses==0, cache_hits==1;
+    * selected reconciles exactly against the recorded outcomes;
+    * conversion_s / per-tier pages/s derive from the measured per-doc
+      seconds (fake clock: the conversion advances it by exactly 2.0 s
+      for 3 pages ⇒ T1 rate exactly 1.5 pages/s).
+    """
+    import time as time_module
+
+    class FakeClock:
+        def __init__(self) -> None:
+            self.now = 1000.0
+
+        def perf_counter(self) -> float:
+            return self.now
+
+        def advance(self, seconds: float) -> None:
+            self.now += seconds
+
+    clock = FakeClock()
+    monkeypatch.setattr(time_module, "perf_counter", clock.perf_counter)
+
+    def slow_t1(_data: bytes):
+        clock.advance(2.0)
+        return report_doc()
+
+    registry = _registry()
+    harness = _harness(tmp_path, registry, RaisingRouter())
+    harness.add_pdf_document("https://college.ac.in/report.pdf")
+    stage = _stage(harness, registry, t1=slow_t1)
+
+    first = _summary()
+    stage.run(summary=first, limit=5)
+
+    for key in ("refused", "needs_review", "failed", "deferred", "abstained"):
+        assert first.counts[key] == 0, key
+    assert first.counts["selected"] == 1
+    assert first.counts["parsed"] == 1
+    assert first.counts["cache_misses"] == 1
+    assert first.counts.get("cache_hits", 0) == 0
+    assert first.counts["pages_converted"] == 3
+    assert first.metadata["conversion_s"] == 2.0
+    assert first.metadata["conversion_seconds"] == 2.0
+    assert first.metadata["tier_pages_per_s"] == {"T1": 1.5}
+    accounted = sum(
+        first.counts[key]
+        for key in ("parsed", "refused", "needs_review", "failed", "deferred", "abstained")
+    )
+    assert accounted == first.counts["selected"]
+
+    second = _summary()
+    stage.run(summary=second, limit=5)
+    assert second.counts["cache_hits"] == 1
+    assert second.counts["cache_misses"] == 0
+    assert second.counts["pages_converted"] == 0
+    assert second.metadata["conversion_s"] == 0.0
+    assert second.metadata["tier_pages_per_s"] == {}
+    accounted = sum(
+        second.counts[key]
+        for key in ("parsed", "refused", "needs_review", "failed", "deferred", "abstained")
+    )
+    assert accounted == second.counts["selected"]
+
+
 def test_t0_pdf_parse_is_cached_and_replayed(tmp_path) -> None:
     """A T0 PDF is cached like T1/T2: the second run reads no bytes again."""
     from fmd.acquire.parse_cache import ParseCache

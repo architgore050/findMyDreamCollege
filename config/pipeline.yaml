@@ -364,12 +364,15 @@ gates:
       - packages/pipeline/tests/test_acquire_stage.py::test_page_budget_crosses_at_document_boundaries
     # `selected` is what acquire was offered: with an empty selection the
     # stage is a drained queue, not a failure. `done_keys` names every recorded
-    # per-document outcome (parse, refusal, T3 park, failure): every selected
-    # document must be accounted for by one of them, so a documented park is
-    # not a silent loss and only an unrecorded selection fails the gate.
+    # per-document outcome (parse, refusal, T3 park, failure, page-budget
+    # deferral, abstention): every selected document must be accounted for by
+    # one of them, so a documented park/deferral is not a silent loss and
+    # only an unrecorded selection fails the gate. `deferred` and `abstained`
+    # are recorded outcomes the stage always emits (explicit zeros included),
+    # so they belong here rather than failing a future run on a technicality.
     real_work:
       {count_key: parsed, min_count: 1, limit: 140, offered_key: selected,
-       done_keys: [parsed, refused, needs_review, failed]}
+       done_keys: [parsed, refused, needs_review, failed, deferred, abstained]}
   extract:
     dry_run: {limit: 5}
     pytest:

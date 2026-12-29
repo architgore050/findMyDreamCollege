@@ -1053,6 +1053,38 @@ def test_orchestrator_acquire_phased_drives_the_server_lifecycle(tmp_path) -> No
     assert all(isinstance(entry["t_s"], (int, float)) for entry in window["timeline"])
 
 
+def test_orchestrator_acquire_without_a_following_llm_stage_skips_the_restart(tmp_path) -> None:
+    """Standalone single-stage acquire leaves the server stopped.
+
+    Measured waste: the phased acquire restarted the 26B server (~15 s,
+    ~15 GiB VRAM, ~8 GiB RAM) after the conversion window although no LLM
+    stage followed in the plan, then the run killed it. With
+    ``restart_server=False`` the controller sees stop → convert → (an
+    idempotent cleanup stop) and never start/wait_ready.
+    """
+    registry = _registry()
+    harness = BatchedHarness(tmp_path, registry, batch_pages=100)
+    harness.add_document("https://college.ac.in/r.pdf", "r", 3)
+
+    summary = harness.orchestrator.acquire(
+        limit=5,
+        phased=True,
+        controller=harness.controller,
+        gpu_memory_probe=harness.gpu_memory_probe,
+        restart_server=False,
+    )
+
+    assert harness.controller.events[0] == "stop"
+    assert "convert:r" in harness.controller.events
+    assert "start" not in harness.controller.events
+    assert "wait_ready" not in harness.controller.events
+    assert harness.controller.stopped is True  # left stopped, explicitly
+    window = summary.metadata["acquire_gpu_window"]
+    assert window["restart"] is False
+    assert window["ready"] is None
+    assert summary.counts["parsed"] == 1
+
+
 def test_orchestrator_acquire_skips_the_window_with_an_empty_queue(tmp_path) -> None:
     """An empty acquire queue must not stop the server or load the CUDA stack."""
     registry = _registry()

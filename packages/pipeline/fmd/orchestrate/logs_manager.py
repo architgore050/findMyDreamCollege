@@ -2457,6 +2457,10 @@ def store_run_stats(
         _atomic_write_text(per_run / CONTEXT_FAILURES_FILENAME, context_body)
 
     incidents_dir = root / INCIDENTS_DIRNAME
+    # The incidents directory exists on every run artifact set, empty when
+    # the run recorded no incidents — a missing directory must never be
+    # ambiguous with "not looked".
+    incidents_dir.mkdir(parents=True, exist_ok=True)
     for incident in report.get("incidents") or []:
         _atomic_write_json(incidents_dir / f"{incident['incident_id']}.json", incident)
 

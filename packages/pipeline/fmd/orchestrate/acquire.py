@@ -283,8 +283,19 @@ class AcquisitionStage:
                 summary.bump("exhausted_settled", settled)
         items = self.plan(limit=limit, selected=selected)
         summary.bump("selected", len(items))
+        # Explicit zeros: every recorded outcome counter is present at 0, so
+        # a reader never has to guess whether an absent key meant "zero" or
+        # "not measured". With deferred/abstained these are exactly the
+        # per-document outcomes the selection reconciles against:
+        # selected = parsed + refused + needs_review + failed + deferred
+        # + abstained (every planned item ends in exactly one of them).
+        for key in ("refused", "needs_review", "failed", "deferred", "abstained", "cache_misses"):
+            summary.counts.setdefault(key, 0)
         converted_pages = 0
         parsed = 0
+        conversion_seconds = 0.0
+        tier_pages: dict[str, int] = {}
+        tier_seconds: dict[str, float] = {}
         converter_devices: dict[str, int] = {}
         for item in items:
             # Page budgets are evaluated only at document boundaries: a budget
@@ -300,6 +311,14 @@ class AcquisitionStage:
             started = time.perf_counter()
             outcome = self._acquire_one(item, summary, data_for=data_for)
             seconds = time.perf_counter() - started
+            # Cache accounting, one site: a document that was not a verified
+            # cache hit is a miss — planned misses and corrupt-hit
+            # reconverts alike (the old counter counted only the latter).
+            # Its seconds are conversion time; a verified hit spent none.
+            verified_hit = bool(outcome and outcome.get("verified_cache_hit"))
+            if not verified_hit:
+                summary.bump("cache_misses")
+                conversion_seconds += seconds
             if outcome is None:
                 self._progress(item, pages=None, seconds=seconds, outcome="failed_or_abstained")
                 continue
@@ -320,6 +339,12 @@ class AcquisitionStage:
                 outcome.get("device") or converter_device(outcome.get("tier"), self.device)
             )
             converter_devices[device] = converter_devices.get(device, 0) + 1
+            if not verified_hit and outcome.get("tier"):
+                # Per-tier conversion throughput from the same measured
+                # seconds/pages: live conversions only, never cache hits.
+                tier_key = str(outcome["tier"])
+                tier_pages[tier_key] = tier_pages.get(tier_key, 0) + pages
+                tier_seconds[tier_key] = tier_seconds.get(tier_key, 0.0) + seconds
             if outcome.get("needs_review"):
                 # Parked T3: converted, but no usable parse. Not ``parsed``.
                 self._progress(
@@ -351,6 +376,22 @@ class AcquisitionStage:
         summary.metadata["execution_path"] = "conversion" if converter_devices else "no_conversion"
         summary.metadata["pages_budget"] = pages_budget
         summary.metadata["zero_llm_calls"] = True
+        # Conversion timing, derived from the per-document seconds measured
+        # above (the batched route's conversion_seconds, which the logs
+        # manager reads as conversion_s): live-conversion wall time and
+        # pages, overall and per tier. A tier with no converted pages or no
+        # measured seconds reports None (UNKNOWN), never 0.
+        summary.counts["pages_converted"] = int(sum(tier_pages.values()))
+        summary.metadata["conversion_seconds"] = round(conversion_seconds, 3)
+        summary.metadata["conversion_s"] = round(conversion_seconds, 3)
+        summary.metadata["tier_pages_per_s"] = {
+            tier: (
+                round(tier_pages[tier] / tier_seconds[tier], 3)
+                if tier_seconds.get(tier, 0.0) > 0 and tier_pages.get(tier, 0) > 0
+                else None
+            )
+            for tier in sorted(tier_seconds)
+        }
 
     def _progress_started(self, item: AcquisitionItem) -> None:
         """One flushed line before a document converts, so long work is visible.
@@ -397,6 +438,7 @@ class AcquisitionStage:
             summary.bump("parsed")
         else:
             summary.bump("to_convert")
+            summary.bump("cache_misses")
         summary.outcomes.append(
             {
                 **item.as_dict(),
@@ -461,13 +503,14 @@ class AcquisitionStage:
                         "pages": hit_info.get("pages") or 0,
                         "tier": cache.tier,
                         "device": device,
+                        "verified_cache_hit": True,
                     }
                 if first_miss is None:
                     first_miss = provenance.as_dict()
             # The rows said hit but the payloads failed verification
-            # (corrupt/truncated/moved): reconvert, record the reason.
-            summary.bump("converted")
-            summary.bump("cache_misses")
+            # (corrupt/truncated/moved): reconvert, record the reason. The
+            # miss itself is accounted once by the run loop (this document
+            # was not a verified hit); converted is bumped by _convert.
             return self._convert(
                 item,
                 summary,
@@ -725,7 +768,13 @@ class AcquisitionStage:
             if quarantine is not None:
                 outcome["quarantine"] = quarantine
             summary.outcomes.append(outcome)
-            return {"pages": pages, "tier": tier, "device": device, "needs_review": True}
+            return {
+                "pages": pages,
+                "tier": tier,
+                "device": device,
+                "needs_review": True,
+                "verified_cache_hit": info.get("mode") == "cache",
+            }
         metrics_emit(
             "acquire",
             "convert",
@@ -751,7 +800,12 @@ class AcquisitionStage:
         if quarantine is not None:
             outcome["quarantine"] = quarantine
         summary.outcomes.append(outcome)
-        return {"pages": pages, "tier": tier, "device": device}
+        return {
+            "pages": pages,
+            "tier": tier,
+            "device": device,
+            "verified_cache_hit": info.get("mode") == "cache",
+        }
 
     @staticmethod
     def _record_quarantine(summary: RunSummary, doc: Any) -> dict[str, Any] | None:

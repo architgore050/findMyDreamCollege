@@ -134,7 +134,11 @@ def test_registry_rejects_the_removed_offered_all_gate_key(config_dir: Path):
     path = config_dir / "pipeline.yaml"
     text = path.read_text(encoding="utf-8")
     path.write_text(
-        text.replace("done_keys: [parsed, refused, needs_review, failed]", "offered_all: true", 1),
+        text.replace(
+            "done_keys: [parsed, refused, needs_review, failed, deferred, abstained]",
+            "offered_all: true",
+            1,
+        ),
         encoding="utf-8",
     )
     with pytest.raises(PipelineConfigError, match="replaced by done_keys"):
