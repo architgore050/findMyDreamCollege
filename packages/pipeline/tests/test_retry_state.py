@@ -520,6 +520,19 @@ def _chunk_result(*, failed: int = 0, truncated: bool = False) -> Any:
     )
 
 
+def _single_mode_result() -> Any:
+    """A successful extraction that was never chunked (the doc898 shape)."""
+    return SimpleNamespace(
+        extraction_id=1,
+        claims=[],
+        rejections=[],
+        outcomes=[],
+        acquire=None,
+        skipped=False,
+        chunking={"mode": "single"},
+    )
+
+
 def _seed_document(harness: Harness) -> tuple[Any, Any]:
     document = harness.documents.upsert(
         DocumentUpsert(
@@ -812,6 +825,63 @@ def test_gapfill_runs_a_request_when_its_retry_is_due(tmp_path, registry) -> Non
     assert handled == {snapshot.id}
     assert queue.consumed == [(11, 1)]
     assert pipeline.calls == [(snapshot.id, "placement_rate", True)]
+
+
+def test_focused_reextraction_counts_a_single_window_success(tmp_path, registry) -> None:
+    """A focused success counts even when the document was never chunked.
+
+    The gate run's doc898/ext520 shape: 3 requests consumed by a focused
+    re-read whose result carried no chunking.focused flag, so the counter
+    was absent although the re-extraction happened. The bump is keyed on
+    the drain path, not on chunking; `extracted` stays the total.
+    """
+    harness = Harness(tmp_path, registry)
+    _document, snapshot = _seed_document(harness)
+    queue = _PendingRequests([_gapfill_request(snapshot.id)])
+    pipeline = _GapfillPipeline(_single_mode_result(), existing=None)
+    extractor = _gapfill_extractor(
+        harness, pipeline, queue, RetryPolicy(max_attempts=5, backoff_s=0, max_backoff_s=0)
+    )
+    summary = RunSummary(run_id="gapfill", stage="extract", started_at=utcnow())
+
+    handled = extractor._consume_gapfill_requests(pipeline, summary, None, count_acquire=False)
+
+    assert handled == {snapshot.id}
+    assert summary.counts["extracted"] == 1
+    assert summary.counts["focused_reextractions"] == 1
+
+
+def test_focused_chunked_reextraction_counts_exactly_once(tmp_path, registry) -> None:
+    """Chunked+focused must not double-count: one bump per focused doc."""
+    harness = Harness(tmp_path, registry)
+    _document, snapshot = _seed_document(harness)
+    result = _chunk_result(failed=0)
+    result.chunking["focused"] = True
+    result.chunking["reused_extraction_id"] = 7
+    queue = _PendingRequests([_gapfill_request(snapshot.id)])
+    pipeline = _GapfillPipeline(result, existing=None)
+    extractor = _gapfill_extractor(
+        harness, pipeline, queue, RetryPolicy(max_attempts=5, backoff_s=0, max_backoff_s=0)
+    )
+    summary = RunSummary(run_id="gapfill", stage="extract", started_at=utcnow())
+
+    extractor._consume_gapfill_requests(pipeline, summary, None, count_acquire=False)
+
+    assert summary.counts["extracted"] == 1
+    assert summary.counts["focused_reextractions"] == 1
+
+
+def test_queue_extraction_is_not_a_focused_reextraction(tmp_path, registry) -> None:
+    """Queue documents bump `extracted` only, never `focused_reextractions`."""
+    harness = Harness(tmp_path, registry)
+    _seed_document(harness)
+
+    summary = _run(
+        harness, _single_mode_result(), RetryPolicy(max_attempts=5, backoff_s=0, max_backoff_s=0)
+    )
+
+    assert summary.counts["extracted"] == 1
+    assert summary.counts.get("focused_reextractions", 0) == 0
 
 
 def test_gapfill_deferral_records_the_retry_due_time(tmp_path, registry) -> None:

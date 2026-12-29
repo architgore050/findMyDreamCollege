@@ -92,6 +92,10 @@ class _DocumentWork:
     #: A bounded retry attempt was written to the ledger before this run; the
     #: post-run settlement must not count the same attempt twice.
     attempt_recorded: bool = False
+    #: This unit came from the focused gap-fill drain, not the document queue:
+    #: a successful extraction is counted as a focused re-extraction as well
+    #: as in the ``extracted`` total (which truthfully reports all work).
+    focused: bool = False
 
 
 class ForcedExtractPipeline(ExtractPipeline):
@@ -531,7 +535,9 @@ class Extractor:
                     summary.bump("gapfill_request_failed")
                 self._handle_outcome(
                     summary,
-                    _DocumentWork(snapshot=snapshot, document=document, target=target, error=exc),
+                    _DocumentWork(
+                        snapshot=snapshot, document=document, target=target, error=exc, focused=True
+                    ),
                     verifier,
                     count_acquire=count_acquire,
                 )
@@ -603,6 +609,7 @@ class Extractor:
                     target=target,
                     result=result,
                     attempt_recorded=recorded,
+                    focused=True,
                 ),
                 verifier,
                 count_acquire=count_acquire,
@@ -998,6 +1005,12 @@ class Extractor:
         rejected = len(result.rejections)
         verification = self._verify(result, verifier)
         summary.bump("extracted")
+        if work.focused:
+            # Every focused-drain extraction success counts once here, whether
+            # or not the document was chunked: keying this on the drain path
+            # (not on chunking.focused) is what makes the counter honest for
+            # single-window re-reads too. `extracted` above stays the total.
+            summary.bump("focused_reextractions")
         summary.bump("claims", len(result.claims))
         summary.bump("rejected_claims", rejected)
         superseded = len(getattr(result, "superseded", None) or [])
@@ -1086,8 +1099,9 @@ class Extractor:
             }
             if chunking.get("focused"):
                 # A focused re-ask reused its extraction row: it is not a new
-                # extraction of the snapshot, so it is counted separately.
-                summary.bump("focused_reextractions")
+                # extraction of the snapshot. The focused_reextractions count
+                # itself is bumped once at the extracted point above (keyed on
+                # the drain path, not on chunking), never here as well.
                 entry["reused_extraction_id"] = chunking.get("reused_extraction_id")
                 entry["focus"] = chunking.get("focus")
                 entry["focus_windows"] = chunking.get("focus_windows")
