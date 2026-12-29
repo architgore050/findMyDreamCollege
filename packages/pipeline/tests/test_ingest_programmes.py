@@ -43,6 +43,7 @@ def claim(
     document_role: str = "evidence",
     superseded_by: int | None = None,
     qualifier: dict | None = None,
+    extraction_id: int | None = None,
 ) -> dict:
     return {
         "id": claim_id,
@@ -56,6 +57,7 @@ def claim(
         "document_role": document_role,
         "superseded_by": superseded_by,
         "qualifier": qualifier,
+        "extraction_id": extraction_id,
     }
 
 
@@ -778,6 +780,63 @@ def test_entity_level_claim_resolves_from_the_best_claim_per_field() -> None:
         assert draft.seats == 50
         assert draft.field_sources["seats.intake"] == "4"
         assert "attribute_programme_ambiguous" not in draft.review_reasons
+
+
+def test_attribute_from_an_extraction_naming_another_programme_does_not_bleed() -> None:
+    """Unqualified duration from a fellowship syllabus extraction (ext 99)
+    must not land on the sibling B.Sc. MLT draft; the draft is flagged."""
+    drafts, _ = programme_drafts(
+        [
+            claim(1, 7, "curriculum.programme_name", "B.Sc. MLT", extraction_id=1),
+            claim(
+                2,
+                7,
+                "curriculum.programme_name",
+                "Post Doctoral Fellowship in Laboratory Medicine",
+                extraction_id=99,
+            ),
+            claim(3, 7, "curriculum.duration_months", 12, unit="months", extraction_id=99),
+        ],
+        mapping(),
+    )
+    by_name = {draft.normalised_name: draft for draft in drafts}
+    mlt = by_name["bsc mlt"]
+    assert mlt.duration_months is None
+    assert "curriculum.duration_months" not in mlt.field_sources
+    assert "attribute_programme_mismatch" in mlt.review_reasons
+    assert mlt.needs_review is True
+    fellowship = by_name["post doctoral fellowship laboratory medicine"]
+    assert fellowship.duration_months == 12
+    assert fellowship.field_sources["curriculum.duration_months"] == "3"
+    assert "attribute_programme_mismatch" not in fellowship.review_reasons
+
+
+def test_attribute_from_an_extraction_naming_the_same_programme_still_applies() -> None:
+    drafts, _ = programme_drafts(
+        [
+            claim(1, 7, "curriculum.programme_name", "B.Sc. MLT", extraction_id=1),
+            claim(2, 7, "curriculum.duration_months", 48, unit="months", extraction_id=1),
+        ],
+        mapping(),
+    )
+    [draft] = drafts
+    assert draft.duration_months == 48
+    assert "attribute_programme_mismatch" not in draft.review_reasons
+    assert draft.needs_review is False
+
+
+def test_attribute_from_an_extraction_naming_no_programme_still_applies() -> None:
+    """No programme named in the claim's extraction: today's entity-level rule."""
+    drafts, _ = programme_drafts(
+        [
+            claim(1, 7, "curriculum.programme_name", "B.Sc. MLT", extraction_id=1),
+            claim(2, 7, "curriculum.duration_months", 48, unit="months", extraction_id=77),
+        ],
+        mapping(),
+    )
+    [draft] = drafts
+    assert draft.duration_months == 48
+    assert "attribute_programme_mismatch" not in draft.review_reasons
 
 
 def test_ambiguous_recognition_is_unknown_and_reviewed() -> None:

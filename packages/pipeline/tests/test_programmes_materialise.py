@@ -13,6 +13,7 @@ from pathlib import Path
 
 from fmd.db.repositories import ProgrammeCreate, ProgrammeRecord
 from fmd.ingest.materialise import (
+    STALE_NO_CURRENT_ENTRY,
     STALE_PROGRAMME_MERGED,
     materialise_programmes,
 )
@@ -521,6 +522,74 @@ def test_stale_reconciliation_is_idempotent() -> None:
     assert second.merged == 0
     assert second.reconciliations == ()
     assert len(repo.rows) == 1
+
+
+def _orphan_row(repo: FakeProgrammes) -> ProgrammeRecord:
+    """A scoreable-looking row whose institution produces no draft this run."""
+    record, _created = repo.upsert(
+        ProgrammeCreate(
+            institution_id=2,
+            name="B.Sc. Medical Laboratory Technology",
+            credential_level="degree",
+            normalised_name="bsc mlt",
+            in_scope=True,
+            needs_review=False,
+            review_reasons=[],
+            field_sources={"curriculum.programme_name": "1301", "seats.intake": "1302"},
+        )
+    )
+    return record
+
+
+def test_orphan_row_with_no_current_entry_is_parked_not_folded_or_deleted() -> None:
+    repo = _programmes([claim(1, 1, "seats.programme_name", "B.Sc. MLT")])
+    orphan = _orphan_row(repo)
+
+    result = materialise_programmes(repo, _entities(), ProgrammeMapping.from_params(None))
+
+    assert result.merged == 0
+    assert result.parked == 1
+    stored = repo.get_by_key(2, "bsc mlt")
+    assert stored is not None and stored.id == orphan.id  # kept, never deleted
+    assert stored.needs_review is True
+    assert STALE_NO_CURRENT_ENTRY in stored.review_reasons
+    assert stored.in_scope is True  # scope preserved; review alone gates scoring
+    audit = next(entry for entry in result.reconciliations if entry["programme_id"] == orphan.id)
+    assert audit["reason"] == STALE_NO_CURRENT_ENTRY
+    assert audit["park"] == "parked"
+
+
+def test_orphan_parking_is_idempotent() -> None:
+    repo = _programmes([claim(1, 1, "seats.programme_name", "B.Sc. MLT")])
+    _orphan_row(repo)
+
+    first = materialise_programmes(repo, _entities(), ProgrammeMapping.from_params(None))
+    updates_after_first = len(repo.scope_updates)
+    second = materialise_programmes(repo, _entities(), ProgrammeMapping.from_params(None))
+
+    assert first.parked == 1
+    assert second.parked == 0
+    assert second.merged == 0
+    assert all(entry["programme_id"] != 1 for entry in second.reconciliations)
+    assert len(repo.scope_updates) == updates_after_first
+    stored = repo.get_by_key(2, "bsc mlt")
+    assert stored is not None and stored.needs_review is True
+    assert stored.review_reasons.count(STALE_NO_CURRENT_ENTRY) == 1
+
+
+def test_orphan_parking_is_planned_only_in_a_dry_run() -> None:
+    repo = _programmes([claim(1, 1, "seats.programme_name", "B.Sc. MLT")])
+    _orphan_row(repo)
+
+    result = materialise_programmes(
+        repo, _entities(), ProgrammeMapping.from_params(None), dry_run=True
+    )
+
+    assert result.parked == 1
+    assert result.reconciliations[-1]["park"] == "planned"
+    stored = repo.get_by_key(2, "bsc mlt")
+    assert stored is not None and stored.needs_review is False
+    assert repo.scope_updates == []
 
 
 def test_stale_row_field_sources_survive_on_the_survivor() -> None:

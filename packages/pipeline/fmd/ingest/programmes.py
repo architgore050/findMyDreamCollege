@@ -209,6 +209,13 @@ AGGREGATE_SEATS_REFUSED = "seats_total_aggregate_not_programme_intake"
 #: row the materialisation reconciliation retires.
 DOCUMENT_TITLE_REFUSED = "document_title_not_programme_name"
 
+#: Reason recorded on a draft when an unqualified (entity-level) attribute
+#: claim was skipped for it because the claim's own extraction names a
+#: different programme. The claim still proves the programme its extraction
+#: names; it must not bleed onto a sibling programme of the same institution
+#: merely because it carries no programme qualifier.
+ATTRIBUTE_PROGRAMME_MISMATCH = "attribute_programme_mismatch"
+
 #: Materialised attribute fields, in the order a reviewer reads them. The
 #: aggregate is listed because *evidence* for it may exist — it is reported,
 #: never stored on the row.
@@ -883,6 +890,7 @@ def programme_drafts(
                 entity_level.append(claim)
             else:
                 qualified.setdefault(qualifier_key, []).append(claim)
+        extraction_names = _extraction_programme_keys(entity_claims, mapping)
         for key, name_claim in sorted(by_key.items()):
             drafts.append(
                 _draft_for_name(
@@ -892,6 +900,7 @@ def programme_drafts(
                     qualified.get(key, ()),
                     entity_level,
                     mapping,
+                    extraction_names=extraction_names,
                 )
             )
 
@@ -928,6 +937,45 @@ def _best_claim(
     return chosen if chosen is not None else _latest(entity_level, predicates)
 
 
+def _extraction_programme_keys(
+    entity_claims: Sequence[Any], mapping: ProgrammeMapping
+) -> dict[Any, set[str]]:
+    """Programmes each extraction names, by ``extraction_id``.
+
+    Only claims that carry an extraction id participate: a claim from an
+    extraction with no programme-name claim (or no extraction id at all, as in
+    offline fixtures) names nothing, so it stays entity-level evidence. A
+    document-title heading is not a programme name and names nothing here.
+    """
+    by_extraction: dict[Any, set[str]] = {}
+    for claim in entity_claims:
+        if _get(claim, "predicate") not in mapping.name_predicates:
+            continue
+        extraction_id = _get(claim, "extraction_id", None)
+        if extraction_id is None:
+            continue
+        raw_name = _clean(_get(claim, "value"))
+        if not raw_name or document_title_token(raw_name) is not None:
+            continue
+        by_extraction.setdefault(extraction_id, set()).add(
+            normalise_programme_name(raw_name, mapping).key
+        )
+    return by_extraction
+
+
+def _extraction_names_target(names: set[str], target_key: str, mapping: ProgrammeMapping) -> bool:
+    """Whether an extraction's named programmes include the target programme.
+
+    A declared synonym of the target counts as naming it: the synonym fold
+    treats the two keys as one programme, so an attribute from an extraction
+    naming the synonym proves the target.
+    """
+    if target_key in names:
+        return True
+    group = mapping.synonym_group(target_key)
+    return group is not None and any(mapping.synonym_group(name) == group for name in names)
+
+
 def _draft_for_name(
     entity_id: int,
     key: str,
@@ -935,6 +983,8 @@ def _draft_for_name(
     qualified_claims: Sequence[Any],
     entity_level_claims: Sequence[Any],
     mapping: ProgrammeMapping,
+    *,
+    extraction_names: Mapping[Any, set[str]] | None = None,
 ) -> ProgrammeDraft:
     raw_name = _clean(_get(name_claim, "value")) or ""
     match = normalise_programme_name(raw_name, mapping)
@@ -943,6 +993,33 @@ def _draft_for_name(
 
     if credential_was_defaulted(raw_name, mapping):
         reasons.append("credential_level_defaulted")
+    # Attribute-bleed qualification: an unqualified claim applies to this
+    # draft only when its own extraction does not name a different programme.
+    # Extractions naming this programme (or a declared synonym), and
+    # extractions naming no programme at all, keep today's entity-level rule.
+    if extraction_names:
+        attribute_predicates = {
+            *mapping.duration_month_predicates,
+            *mapping.internship_month_predicates,
+            *mapping.seats_predicates,
+            *mapping.medium_predicates,
+            *mapping.affiliated_university_predicates,
+            *mapping.recognition_predicates,
+            *mapping.institution_recognition_predicates,
+        }
+        usable_entity_level: list[Any] = []
+        mismatch = False
+        for claim in entity_level_claims:
+            extraction_id = _get(claim, "extraction_id", None)
+            names = extraction_names.get(extraction_id) if extraction_id is not None else None
+            if names and not _extraction_names_target(names, key, mapping):
+                if str(_get(claim, "predicate", "") or "") in attribute_predicates:
+                    mismatch = True
+                continue
+            usable_entity_level.append(claim)
+        entity_level_claims = usable_entity_level
+        if mismatch:
+            reasons.append(ATTRIBUTE_PROGRAMME_MISMATCH)
     credential = credential_level_for(raw_name, mapping)
 
     def best(predicates: Iterable[str]) -> Any | None:
@@ -1241,6 +1318,7 @@ def _raw_claim_name(draft: ProgrammeDraft) -> str:
 
 __all__ = [
     "AGGREGATE_SEATS_REFUSED",
+    "ATTRIBUTE_PROGRAMME_MISMATCH",
     "ATTRIBUTE_FIELDS",
     "DEFAULT_PROGRAMME_MAPPING",
     "DUPLICATE_PROGRAMME_MERGED",

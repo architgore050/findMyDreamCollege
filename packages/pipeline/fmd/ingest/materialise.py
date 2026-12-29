@@ -101,6 +101,14 @@ SEATS_GAP_PREDICATE = "seats.intake"
 #: plan's current set and it is folded into the most similar current row.
 STALE_PROGRAMME_MERGED = "stale_programme_name_merged"
 
+#: Reason recorded (and added to ``review_reasons``) when a stored row has no
+#: current draft entry and no fold target: the institution produced no draft
+#: this run (or no similar current row exists), so the stored row cannot be
+#: folded anywhere. It is parked ``needs_review`` — never folded without a
+#: target, never deleted — which gates it from scoring exactly like every
+#: other review row. A second pass finds it already parked and does nothing.
+STALE_NO_CURRENT_ENTRY = "stale_no_current_entry"
+
 
 @dataclass(frozen=True)
 class FieldChange:
@@ -238,6 +246,11 @@ class MaterialiseResult:
     #: planned retirements). A retired row is out of scoping forever: never
     #: scored, never ranked, never merged into a real programme.
     retired: int = 0
+    #: Stored rows with no current draft entry and no fold target, parked
+    #: ``needs_review`` with ``stale_no_current_entry`` this pass (a dry run
+    #: reports the planned parks). Parked rows are kept, never folded without
+    #: a target and never deleted; a second pass parks nothing more.
+    parked: int = 0
     #: Plan entries with no medium claim (``medium_reason=thin_no_medium_claim``):
     #: counted explicitly so a medium-less run is visible in the stage ledger
     #: instead of looking complete. UNKNOWN is a count, never a value.
@@ -286,6 +299,7 @@ class MaterialiseResult:
             "aggregates_refused": [refusal.as_dict() for refusal in self.aggregates_refused],
             "merged": self.merged,
             "retired": self.retired,
+            "parked": self.parked,
             "programmes_without_seats": self.programmes_without_seats,
             "seats_gapfill_queued": self.seats_gapfill_queued,
             "seats_gapfill_skipped": self.seats_gapfill_skipped,
@@ -776,7 +790,7 @@ def materialise_programmes(
         folded_ids=folded_ids,
         skip_ids=title_ids,
     )
-    stale_merged, reconciliations = _reconcile_stale_rows(
+    stale_merged, reconciliations, parked = _reconcile_stale_rows(
         programmes,
         entries,
         record_ids,
@@ -827,6 +841,7 @@ def materialise_programmes(
         drafts=tuple(drafts),
         merged=merged + stale_merged,
         retired=retired,
+        parked=parked,
         programmes_without_medium=programmes_without_medium,
         programmes_without_affiliation=programmes_without_affiliation,
         medium_gapfill_queued=gap_counts.medium_queued,
@@ -994,6 +1009,57 @@ def _canonical_entry(stale_name: str, entries: Sequence[ProgrammePlanEntry]) -> 
     )
 
 
+def _park_stale_row(
+    programmes: Any,
+    row: Any,
+    reason: str,
+    *,
+    dry_run: bool,
+    extra: Mapping[str, Any] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Park one stored row that has no fold target: ``needs_review`` + reason.
+
+    The row's scope state is preserved exactly (``in_scope``/tier/reason and
+    the evidence behind them): parking is a review gate, not a scope
+    decision, and ``needs_review`` already excludes the row from scoring.
+    The row is never folded and never deleted. Returns ``(parked, audit)``;
+    a dry run reports the planned park and writes nothing.
+    """
+    row_id = int(row.id)
+    existing_reasons = [str(item) for item in (getattr(row, "review_reasons", None) or [])]
+    entry: dict[str, Any] = {
+        "institution_id": int(row.institution_id),
+        "reason": reason,
+        "programme_id": row_id,
+        "name": getattr(row, "name", None),
+        "normalised_name": getattr(row, "normalised_name", None),
+    }
+    if extra:
+        entry.update(extra)
+    if dry_run:
+        entry["park"] = "planned"
+        return 1, entry
+    updater = getattr(programmes, "update_scope", None)
+    if not callable(updater):
+        entry["park"] = "unsupported_by_repo"
+        return 0, entry
+    updater(
+        row_id,
+        in_scope=bool(getattr(row, "in_scope", True)),
+        scope_reason=getattr(row, "scope_reason", None),
+        scope_tier=getattr(row, "scope_tier", None),
+        scope_evidence=list(getattr(row, "scope_evidence", None) or []),
+        scope_model=getattr(row, "scope_model", None),
+        scope_prompt_version=getattr(row, "scope_prompt_version", None),
+        scope_cached=bool(getattr(row, "scope_cached", False)),
+        needs_review=True,
+        review_reasons=list(dict.fromkeys([*existing_reasons, reason])),
+        scope_decided_at=getattr(row, "scope_decided_at", None),
+    )
+    entry["park"] = "parked"
+    return 1, entry
+
+
 def _reconcile_stale_rows(
     programmes: Any,
     entries: Sequence[ProgrammePlanEntry],
@@ -1002,7 +1068,7 @@ def _reconcile_stale_rows(
     lookup_available: bool,
     dry_run: bool,
     skip_ids: set[int] | None = None,
-) -> tuple[int, list[dict[str, Any]]]:
+) -> tuple[int, list[dict[str, Any]], int]:
     """Fold stored rows the plan no longer produces into their current row.
 
     A programmes row is a materialised view of claims. When a name is renamed,
@@ -1013,31 +1079,64 @@ def _reconcile_stale_rows(
     moves cost items and inherits field sources, claims are untouched, and the
     audit entry records what happened. A current row is never a source, and a
     second pass finds nothing (the stale keys are gone).
+
+    ALL stored institutions are reconciled, not only those present in this
+    run's plan: an institution whose claims produced no draft this run (every
+    claim superseded, say) still holds stored rows whose ``field_sources``
+    point at dead claims, and leaving them untouched left a scoreable orphan
+    behind. Such a row has no fold target, so it is parked ``needs_review``
+    with ``stale_no_current_entry`` — kept for audit, never deleted, gated
+    from scoring by the review flag — and a second pass parks nothing more.
+    Repos without ``list_all`` fall back to the plan's institutions (the
+    legacy fake shape); the real repo enumerates every stored row.
     """
-    if not lookup_available or not entries:
-        return 0, []
+    if not lookup_available:
+        return 0, [], 0
     lister = getattr(programmes, "list_for_institution", None)
-    if not callable(lister):
-        return 0, []
+    list_all = getattr(programmes, "list_all", None)
+    if not callable(lister) and not callable(list_all):
+        return 0, [], 0
     merge_into = getattr(programmes, "merge_into", None)
     current: dict[int, list[ProgrammePlanEntry]] = {}
     for entry in entries:
         current.setdefault(entry.institution_id, []).append(entry)
+    stored_by_institution: dict[int, list[Any]] = {}
+    if callable(list_all):
+        for row in list_all() or []:
+            stored_by_institution.setdefault(int(row.institution_id), []).append(row)
+    elif callable(lister):
+        for institution_id in sorted(current):
+            stored_by_institution[institution_id] = list(lister(institution_id) or [])
     merged = 0
+    parked = 0
     audit: list[dict[str, Any]] = []
-    for institution_id in sorted(current):
-        peers = current[institution_id]
+    for institution_id in sorted(set(current) | set(stored_by_institution)):
+        peers = current.get(institution_id, [])
         current_keys = {entry.normalised_name for entry in peers}
-        for row in lister(institution_id):
+        for row in stored_by_institution.get(institution_id, []):
             row_id = int(row.id)
             if skip_ids and row_id in skip_ids:
                 continue
             stale_name = str(getattr(row, "normalised_name", "") or "")
             if stale_name in current_keys:
                 continue
+            if not peers:
+                existing_reasons = [
+                    str(item) for item in (getattr(row, "review_reasons", None) or [])
+                ]
+                if STALE_NO_CURRENT_ENTRY in existing_reasons and getattr(
+                    row, "needs_review", False
+                ):
+                    continue
+                count, entry = _park_stale_row(
+                    programmes, row, STALE_NO_CURRENT_ENTRY, dry_run=dry_run
+                )
+                parked += count
+                audit.append(entry)
+                continue
             survivor = _canonical_entry(stale_name, peers)
             target_id = record_ids.get((institution_id, survivor.normalised_name))
-            entry: dict[str, Any] = {
+            entry = {
                 "institution_id": institution_id,
                 "reason": STALE_PROGRAMME_MERGED,
                 "programme_id": row_id,
@@ -1061,7 +1160,7 @@ def _reconcile_stale_rows(
                 entry["merge"] = "folded"
                 merged += 1
             audit.append(entry)
-    return merged, audit
+    return merged, audit, parked
 
 
 def materialise_from_database(
@@ -1190,6 +1289,7 @@ def materialise_stage_run(stage: Any, *, summary: RunSummary) -> list[Any]:
     summary.bump("programmes", result.written)
     summary.bump("programmes_merged", result.merged)
     summary.bump("programmes_retired", result.retired)
+    summary.bump("programmes_parked", result.parked)
     summary.metadata["programme_merges"] = (
         [entry for entry in result.rejected if entry.get("reason") == DUPLICATE_PROGRAMME_MERGED]
         + [
@@ -1221,6 +1321,7 @@ __all__ = [
     "ProgrammePlanEntry",
     "SEATS_GAP_FIELD",
     "SEATS_GAP_PREDICATE",
+    "STALE_NO_CURRENT_ENTRY",
     "STALE_PROGRAMME_MERGED",
     "component_index",
     "evidence_completeness",
