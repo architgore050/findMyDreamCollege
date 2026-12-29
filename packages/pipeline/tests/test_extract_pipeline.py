@@ -1317,9 +1317,16 @@ def test_long_document_splits_into_windows_and_offsets_stay_absolute(tmp_path, r
         assert doc.canonical.page_for_offset(claim.char_start) is not None
     eligible = next(c for c in claims.rows if c.predicate == "placement.eligible_count")
     assert eligible.char_start == text.find(ELIGIBLE)
-    cumulative = next(c for c in claims.rows if c.quote == CUMULATIVE)
-    assert cumulative.char_start == text.find(CUMULATIVE)
-    assert cumulative.char_start > eligible.char_start
+    # Verify-phase1 Fix 4: the PLACED line and the CUMULATIVE sentence both
+    # state placed=96 for this entity — identical (entity, predicate,
+    # value) claims with no row context collapse to one persisted claim,
+    # counted on the extraction structure. The surviving claim's span is
+    # still absolute (asserted in the loop above).
+    placed = [c for c in claims.rows if c.predicate == "placement.placed_count"]
+    assert len(placed) == 1
+    assert placed[0].char_start in (text.find(PLACED), text.find(CUMULATIVE))
+    extraction_head = extractions.rows[0]
+    assert extraction_head.structure["identical_claims_deduped"] >= 1
 
     extraction = extractions.rows[0]
     assert extraction.text == text

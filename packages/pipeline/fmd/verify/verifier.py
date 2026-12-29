@@ -661,6 +661,18 @@ class Verifier:
                     rationale=judgement.reason,
                     corrected_quote=judgement.corrected_quote,
                 )
+            if not (judgement.reason or "").strip():
+                # A supported verdict with no stated reason (30/101 v8-era
+                # records) carries no reconstructable rationale: persist
+                # UNVERIFIED so the drain re-judges it — never fabricate one.
+                return self._decision(
+                    view,
+                    status="unverified",
+                    verdict=verdict,
+                    reason="supported_missing_reason",
+                    rationale=None,
+                    corrected_quote=judgement.corrected_quote,
+                )
             return self._decision(
                 view,
                 status="supported",
@@ -740,6 +752,19 @@ class Verifier:
                         verdict="wrong_field",
                         reason=guard,
                         rationale=repair.reason,
+                        repair_attempted=True,
+                        corrected_quote=corrected,
+                    )
+                if not (repair.reason or "").strip():
+                    # Same missing-rationale rule as the first pass: a
+                    # reasonless repair support stays unverified for the
+                    # drain, never a fabricated rationale.
+                    return self._decision(
+                        view,
+                        status="unverified",
+                        verdict="supported",
+                        reason="supported_missing_reason",
+                        rationale=None,
                         repair_attempted=True,
                         corrected_quote=corrected,
                     )

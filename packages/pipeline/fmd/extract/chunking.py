@@ -1487,6 +1487,45 @@ def dedupe_claims(claims: Sequence[Any], *, similarity: float = 1.0) -> tuple[li
     return kept, dropped
 
 
+def dedupe_identical_claims(claims: Sequence[Any]) -> tuple[list[Any], int]:
+    """Collapse identical (entity, predicate, value) claims with no row context.
+
+    Twins minted from two windows/spans of one extraction (claims
+    2753/2758: same document, predicate and value, opposite verdicts)
+    survive :func:`dedupe_claims` because their spans differ and neither
+    carries row context. One fact must be one claim: identical
+    ``(entity_id, predicate, normalised value)`` claims WITHOUT row
+    context collapse to the highest-confidence copy (first wins ties),
+    order preserved. Claims carrying distinct row context are never
+    collapsed here — identical values in different rows are different
+    facts, and :func:`dedupe_claims` already keys those by location.
+    Returns ``(claims, dropped_count)``.
+    """
+    kept: list[Any] = []
+    by_fact: dict[tuple[Any, ...], int] = {}
+    dropped = 0
+    for claim in claims:
+        if _row_context(getattr(claim, "qualifier", None)) is not None:
+            kept.append(claim)
+            continue
+        key = (
+            getattr(claim, "entity_id", None),
+            str(getattr(claim, "predicate", "")),
+            _normalised_value(getattr(claim, "value", None)),
+        )
+        incumbent_at = by_fact.get(key)
+        if incumbent_at is None:
+            by_fact[key] = len(kept)
+            kept.append(claim)
+            continue
+        dropped += 1
+        if float(getattr(claim, "confidence", 0.0)) > float(
+            getattr(kept[incumbent_at], "confidence", 0.0)
+        ):
+            kept[incumbent_at] = claim
+    return kept, dropped
+
+
 def known_claim_keys(records: Iterable[Mapping[str, Any]]) -> tuple[set, set]:
     """Span/context keys from a prior run's stored ``claims_key`` records."""
     spans: set = set()

@@ -571,6 +571,9 @@ def test_duplicate_recognition_rows_reconcile_to_one_current_claim(db, registry,
         # row stays supported (and keeps its verifier) with a review request.
         assert claim.verification_status == "supported"
         assert claim.verified_by == "ugc_inventory_json"
+        # New structured rows carry the ingest verifier version stamp (Fix 4).
+        assert claim.verification_notes["structured_version"] == "ugc_inventory_v1"
+        assert claim.verification_notes["verifier"] == "structured_inventory"
         marker = claim.verification_notes["recognition_reconcile"]
         assert marker["decision"] == "needs_review"
         assert marker["reason"] == "state_conflict"

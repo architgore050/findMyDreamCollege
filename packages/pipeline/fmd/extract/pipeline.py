@@ -47,6 +47,7 @@ from fmd.extract.chunking import (
     claim_keys_record,
     classify_failure,
     dedupe_claims,
+    dedupe_identical_claims,
     estimate_input_tokens,
     filter_known_claims,
     is_context_overflow,
@@ -696,6 +697,10 @@ class ExtractPipeline:
         # to the entity it accredits (never a name similarity).
         aishe_join = self._resolve_aishe_join(validation.claims, snapshot=snapshot)
         claims = apply_aishe_join(validation.claims, aishe_join)
+        # Identical (entity, predicate, value) twins with no row context
+        # collapse to one claim before persistence (2753/2758 shape: one
+        # fact, opposite verdicts). Counted on the extraction structure.
+        claims, identical_deduped = dedupe_identical_claims(claims)
         known = self._known_claim_keys(reused.id) if reused is not None else None
         if known is not None:
             # A reused row already holds the claims of the previous pass: the
@@ -735,6 +740,7 @@ class ExtractPipeline:
                         "flags_by_reason": validation.flags_by_reason(),
                         "adjudications": adjudications,
                         "aishe_join": aishe_join.as_structure(),
+                        "identical_claims_deduped": identical_deduped,
                         "sections": _outline_structure(doc),
                         **({"focus": focus.as_structure()} if focus is not None else {}),
                     },
@@ -1238,6 +1244,8 @@ class ExtractPipeline:
         # same printed code, but only one distinct code may identify the entity.
         aishe_join = self._resolve_aishe_join(kept, snapshot=snapshot)
         kept = apply_aishe_join(kept, aishe_join)
+        kept, identical_deduped = dedupe_identical_claims(kept)
+        dropped_in_run += identical_deduped
 
         failed_rows = [row for row in window_rows if row.get("status") == "failed"]
         attempted = [row for row in window_rows if row.get("status") in {"ok", "failed"}]
@@ -1384,6 +1392,7 @@ class ExtractPipeline:
                         "flags_by_reason": _flags_by_reason(structure_flags),
                         "adjudications": adjudications,
                         "aishe_join": aishe_join.as_structure(),
+                        "identical_claims_deduped": identical_deduped,
                         "chunking": chunk_summary,
                         "sections": _outline_structure(doc),
                         **({"focus": focus.as_structure()} if focus is not None else {}),

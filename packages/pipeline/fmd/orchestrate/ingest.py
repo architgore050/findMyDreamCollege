@@ -87,6 +87,11 @@ INSTITUTION_ADAPTER = "institution_site"
 RECOGNITION_PREDICATE = "accreditation.institution_recognition_status"
 #: Qualifier value that marks a claim written from a structured inventory row.
 INVENTORY_STATUS_FIELD = "status"
+#: ``structured_version`` stamped into the verification notes of NEW UGC
+#: inventory claims (verify-phase1 Fix 4): the structured-ingest verifier
+#: version, so unstamped legacy rows stay distinguishable from rows this
+#: version wrote. Append-only: legacy notes are never rewritten.
+STRUCTURED_INVENTORY_VERSION = "ugc_inventory_v1"
 #: ``verified_by`` of a reconciliation decision (machine, never a human).
 RECONCILER = "recognition_reconcile"
 #: ``verified_by`` of the human review console (``fmd.api.REVIEW_DECIDER``).
@@ -1203,7 +1208,11 @@ class InventoryStage:
                 ClaimVerification(
                     status="supported",
                     verified_by="ugc_inventory_json",
-                    notes={"verifier": "structured_inventory", "field": "status"},
+                    notes={
+                        "verifier": "structured_inventory",
+                        "structured_version": STRUCTURED_INVENTORY_VERSION,
+                        "field": "status",
+                    },
                 ),
             )
         return True
