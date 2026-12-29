@@ -579,6 +579,30 @@ def test_exam_state_generic_name_with_no_token_rejects_coded() -> None:
     assert rejections[0].guard == "exam_state_token_missing"
 
 
+def test_exam_state_guard_record_carries_searched_for_canonical_patterns() -> None:
+    """Absence-guard reporting: the record carries the canonical token
+    patterns searched (``tokens=[]`` / ``distance=null`` retained), so the
+    rejection reconstructs without reopening the code or the document."""
+    text = "State Common Entrance Test Cell\nMHT-CET (PCB) 2027\n"
+    document = _state_document(state=field("State Common Entrance Test Cell"))
+
+    result = validate(document, text)
+
+    rejections = [r for r in result.rejections if r.predicate == "exam.state"]
+    assert len(rejections) == 1
+    evidence = rejections[0].guard_evidence
+    assert evidence is not None
+    assert evidence["tokens"] == []
+    assert evidence["distance_chars"] is None
+    searched = evidence["searched_for"]
+    # Generic value: the whole canonical vocabulary was searched.
+    assert "canonical_state_name_en:maharashtra" in searched
+    assert "canonical_state_name_hi:महाराष्ट्र" in searched
+    assert "canonical_state_code:MH" in searched
+    # The standalone-abbreviation pattern that defines a token match.
+    assert any("A-Z" in pattern for pattern in searched)
+
+
 # ------------------------------------------------- Hindi wrong-field guards
 #
 # doc192 shape (falsely supported) and doc146 shape (verifier-rejected):
@@ -746,6 +770,14 @@ def test_exam_state_specific_value_not_saved_by_unrelated_token() -> None:
     assert len(rejections) == 1
     assert rejections[0].reason == "guard_violation"
     assert rejections[0].guard == "exam_state_token_missing"
+    # Specific value: searched_for narrows to that state's canonical forms.
+    evidence = rejections[0].guard_evidence
+    assert evidence is not None
+    assert evidence["tokens"] == []
+    assert evidence["distance_chars"] is None
+    assert "canonical_state_name_en:uttar pradesh" in evidence["searched_for"]
+    assert "canonical_state_code:UP" in evidence["searched_for"]
+    assert "canonical_state_name_en:maharashtra" not in evidence["searched_for"]
 
 
 def test_exam_state_abbreviation_in_context_matches_specific_value() -> None:

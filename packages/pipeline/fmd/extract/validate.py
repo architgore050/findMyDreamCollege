@@ -6230,6 +6230,33 @@ def _exam_state_value_matches(value: Any, sources: list[str | None]) -> bool:
     )
 
 
+def _exam_state_searched_for(value: Any) -> list[str]:
+    """Canonical token patterns the ``exam.state`` guard searched for.
+
+    Absence-guard evidence (as the affiliation guard records): a value
+    naming exactly one canonical state narrows the search to that state's
+    English/Hindi names + code; any other value searched the whole
+    canonical vocabulary. The standard-abbreviation/token patterns that
+    define "standalone token" close the list. ``tokens=[]`` /
+    ``distance_chars=null`` semantics stay: nothing matched.
+    """
+    states = _canonical_states()
+    value_codes = _state_value_codes(str(value or ""), states)
+    if len(value_codes) == 1:
+        (code,) = tuple(value_codes)
+        targets = [state for state in states if state.code == code]
+    else:
+        targets = list(states)
+    patterns: list[str] = []
+    for state in targets:
+        patterns.append(f"canonical_state_name_en:{' '.join(state.name_en)}")
+        patterns.append(f"canonical_state_name_hi:{' '.join(state.name_hi)}")
+        patterns.append(f"canonical_state_code:{state.code}")
+    patterns.append(_STATE_ABBREV_TOKEN.pattern)
+    patterns.append(_STATE_TOKEN.pattern)
+    return patterns
+
+
 def _cross_guards(
     resolved: list[_ResolvedField],
     *,
@@ -6250,14 +6277,19 @@ def _cross_guards(
         if entry.rejection is None and entry.derived is not None
     }
 
-    def _evidence_for(name: str, tokens: list[tuple[str, int, int]]) -> dict[str, Any] | None:
+    def _evidence_for(
+        name: str,
+        tokens: list[tuple[str, int, int]],
+        *,
+        searched_for: list[str] | None = None,
+    ) -> dict[str, Any] | None:
         if not text:
             return None
         entry = next((item for item in resolved if item.name == name), None)
         if entry is None or entry.resolution.match is None:
             return None
         match = entry.resolution.match
-        return _guard_evidence(text, match.start, match.end, tokens)
+        return _guard_evidence(text, match.start, match.end, tokens, searched_for=searched_for)
 
     def values(predicate: str) -> tuple[str, Any] | None:
         entry = by_predicate.get(predicate)
@@ -6418,7 +6450,11 @@ def _cross_guards(
                 "value appears in the quote, the extractor-cited context, or a "
                 "sibling head quote (exam_name/scope); a generic institution "
                 "name states no state",
-                _evidence_for(state_entry.name, []),
+                _evidence_for(
+                    state_entry.name,
+                    [],
+                    searched_for=_exam_state_searched_for(derived_value),
+                ),
             )
 
     # Counselling-schedule windows are not exam registration (doc29
