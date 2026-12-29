@@ -924,6 +924,11 @@ class Extractor:
                     {
                         "snapshot_id": snapshot.id,
                         "document_id": snapshot.document_id,
+                        # The snapshot sha travels with the refused outcome
+                        # too (as it does for extracted outcomes below), so
+                        # refused_doc incidents stamp artifact refs instead
+                        # of reading no_snapshot_sha256.
+                        "sha256": getattr(snapshot, "sha256", None),
                         "url": getattr(document, "url", None),
                         "outcome": "refused",
                         "reason": refused,

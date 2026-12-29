@@ -148,6 +148,11 @@ class VerificationDecision:
     #: The overlapping predicate the repair said the value belongs to, when
     #: that move was validated (schema accepts the value, quote resolves).
     belongs_to: str | None = None
+    #: Every validated overlapping predicate the value belongs to (the full
+    #: accepted group from ``_overlap_move``), stamped in the verification
+    #: notes so a group move never reads as a bare ``belongs_to_overlap``
+    #: with a null target.
+    belongs_to_group: tuple[str, ...] = ()
     #: ``config/models.yaml:profiles.verify.policy_version`` in force for this
     #: decision. Empty only on records built outside a loaded policy (legacy
     #: test doubles); every decision the verifier itself mints is stamped.
@@ -169,6 +174,7 @@ class VerificationDecision:
             "row_context": self.row_context,
             "derived_from": self.derived_from,
             "belongs_to": self.belongs_to,
+            "belongs_to_group": list(self.belongs_to_group),
         }
 
 

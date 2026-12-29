@@ -631,7 +631,9 @@ def _render_quality(quality: dict[str, Any], h2: str) -> list[str]:
     t3 = quality.get("t3") or {}
     unknown = quality.get("unknown") or {}
     flags = quality.get("abstain_flags") or {}
-    rejections = quality.get("rejected_claims") or {}
+    # QS v7 names the extract-stage section explicitly; pre-v7 stored
+    # reports carry it only as ``rejected_claims``.
+    rejections = quality.get("stage_rejected_claims") or quality.get("rejected_claims") or {}
     pages = quality.get("pages") or {}
     tiers = quality.get("tiers") or {}
     stored = "stored" if quality.get("stored") else "computed"
@@ -643,7 +645,7 @@ def _render_quality(quality: dict[str, Any], h2: str) -> list[str]:
         f"  unknown={unknown.get('count')} tiers={tiers}",
         f"  abstain_flags={flags.get('count')} by_reason={flags.get('by_reason')} "
         f"unflagged={flags.get('unflagged')}",
-        f"  rejected_claims={rejections.get('count')} "
+        f"  stage_rejected_claims={rejections.get('count')} "
         f"by_reason={rejections.get('by_reason')} by_field={rejections.get('by_field')}",
         f"  pages={pages.get('pages')} pages_per_s={pages.get('pages_per_s')} "
         f"vram_peak_mib={quality.get('vram_peak_mib')} "

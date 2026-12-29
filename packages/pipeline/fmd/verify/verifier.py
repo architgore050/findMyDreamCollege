@@ -638,6 +638,7 @@ class Verifier:
                         repair_attempted=True,
                         corrected_quote=corrected,
                         belongs_to=target,
+                        belongs_to_group=accepted,
                     )
             if repair.verdict == "absent":
                 return self._decision(
@@ -801,6 +802,7 @@ class Verifier:
         corrected_quote: str | None = None,
         derived_from: str | None = None,
         belongs_to: str | None = None,
+        belongs_to_group: tuple[str, ...] = (),
         verified_by: str | None = None,
     ) -> VerificationDecision:
         return VerificationDecision(
@@ -820,6 +822,7 @@ class Verifier:
             row_context=bool(view.context or view.row_label or view.column_header),
             derived_from=derived_from,
             belongs_to=belongs_to,
+            belongs_to_group=tuple(belongs_to_group),
             policy_version=self.policy.policy_version,
         )
 
@@ -848,6 +851,9 @@ class Verifier:
                         "corrected_quote": decision.corrected_quote,
                         "derived_from": decision.derived_from,
                         "belongs_to": decision.belongs_to,
+                        # The full validated overlap group, never a bare
+                        # belongs_to_overlap with a null target.
+                        "belongs_to_group": list(decision.belongs_to_group),
                         "prompt_version": decision.prompt_version,
                         "policy_version": decision.policy_version or self.policy.policy_version,
                         "expected_type": decision.expected_type,

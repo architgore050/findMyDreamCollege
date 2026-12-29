@@ -1272,8 +1272,28 @@ def test_overlap_repair_is_not_a_blind_wrong_field_rejection(registry) -> None:
     assert decision.reason == "verifier_wrong_field_after_repair:belongs_to_overlap"
     assert decision.reason != "verifier_wrong_field_after_repair"
     assert decision.belongs_to is None  # several text siblings accept it: no single move
+    # The accepted group members are stamped, never a bare overlap + null.
+    assert set(decision.belongs_to_group) == {"exam.name", "exam.state"}
+    assert set(decision.as_dict()["belongs_to_group"]) == {"exam.name", "exam.state"}
     # The repair question names the neighbours instead of re-asking the broad field.
     assert "exam.state" in router.calls[1] and "exam.name" in router.calls[1]
+
+
+def test_overlap_group_members_are_stamped_in_verification_notes(registry) -> None:
+    """The persisted notes carry the full accepted group (extract phase-3)."""
+    claims = RecordingClaims()
+    text = "MHT CET (PCB) 2027 - State CET Cell, Maharashtra"
+    claim = _exam_claim("exam.scope", "Maharashtra", text, "State CET Cell, Maharashtra")
+    router = CorrectedRouter("wrong_field")
+
+    Verifier(router, claims=claims, policy=_policy(), predicates=registry.predicates).verify_claims(
+        [claim], text=text
+    )
+
+    assert len(claims.writes) == 1
+    notes = claims.writes[0][1].notes
+    assert notes["belongs_to"] is None
+    assert set(notes["belongs_to_group"]) == {"exam.name", "exam.state"}
 
 
 def test_overlap_repair_names_the_field_when_one_schema_accepts_the_value(registry) -> None:

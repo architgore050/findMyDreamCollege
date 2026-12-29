@@ -71,8 +71,12 @@ logger = logging.getLogger(__name__)
 #: peak, so a grandchild-heavy stage is not read as its small stage pid;
 #: v6: rejection records carry top-level quote + snapshot sha, DB rejection
 #: tuples are authoritative when a database is supplied, conversion peaks
-#: may be declared by conversion windows, and field semantics are stated).
-SCHEMA_VERSION = 6
+#: may be declared by conversion windows, and field semantics are stated;
+#: v7: the extract-stage rejection section is named ``stage_rejected_claims``
+#: (``rejected_claims`` kept as a same-count alias) so it cannot be conflated
+#: with the verify stage's ``verification_rejected``; UNKNOWN gains per-
+#: document records, and refused/unknown incidents stamp snapshot shas).
+SCHEMA_VERSION = 7
 LOGS_DIRNAME = "logs"
 INCIDENTS_DIRNAME = "incidents"
 RAW_DIRNAME = "raw"
@@ -628,14 +632,69 @@ def _aggregate_t3(summaries: dict[str, dict[str, Any]]) -> dict[str, Any]:
 # --------------------------------------------------------------------- UNKNOWN
 
 
-def _aggregate_unknown(summaries: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    """Value-level UNKNOWN count recorded by the extract stage (never 0/50)."""
+def _aggregate_unknown(
+    summaries: dict[str, dict[str, Any]],
+    *,
+    document_context: Any = None,
+) -> dict[str, Any]:
+    """Value-level UNKNOWN count recorded by the extract stage (never 0/50).
+
+    Per-document ``records`` (one per outcome carrying an UNKNOWN count,
+    snapshot sha stamped from the outcome or the document-context DB join)
+    let unknown incidents resolve artifacts instead of one aggregate
+    incident with ``no_snapshot_sha256``. The aggregate ``count`` remains
+    the stage total; record counts sum to it when outcomes carry the split.
+    """
+
+    def sha_for(outcome: dict[str, Any]) -> str | None:
+        for key in ("sha256", "snapshot_sha256"):
+            value = outcome.get(key)
+            if isinstance(value, str) and value:
+                return value
+        context, _reason = _context_for(
+            document_context, outcome.get("snapshot_id"), outcome.get("document_id")
+        )
+        if context:
+            for key in ("sha256", "snapshot_sha256"):
+                value = context.get(key)
+                if isinstance(value, str) and value:
+                    return value
+        return None
+
+    records: list[dict[str, Any]] = []
+    for stage_name in ("extract", "extract_batched"):
+        extract = summaries.get(stage_name) or {}
+        for outcome in extract.get("outcomes") or []:
+            if not isinstance(outcome, dict):
+                continue
+            unknown = outcome.get("unknown")
+            if not isinstance(unknown, (int, float)) or isinstance(unknown, bool):
+                continue
+            if int(unknown) <= 0:
+                continue
+            sha = sha_for(outcome)
+            records.append(
+                {
+                    "stage": stage_name,
+                    "snapshot_id": outcome.get("snapshot_id"),
+                    "document_id": outcome.get("document_id"),
+                    "url": outcome.get("url"),
+                    "extraction_id": outcome.get("extraction_id"),
+                    "sha256": sha,
+                    "snapshot_sha256": sha,
+                    "unknown": int(unknown),
+                }
+            )
     for stage_name in ("extract", "extract_batched"):
         extract = summaries.get(stage_name) or {}
         counts = extract.get("counts") or {}
         value = counts.get("unknown")
         if isinstance(value, (int, float)) and not isinstance(value, bool):
-            return {"count": int(value), "source": f"{stage_name}.counts.unknown"}
+            return {
+                "count": int(value),
+                "source": f"{stage_name}.counts.unknown",
+                "records": records,
+            }
         # Fall back to summing per-document outcome records when present.
         total = 0
         seen = False
@@ -647,8 +706,8 @@ def _aggregate_unknown(summaries: dict[str, dict[str, Any]]) -> dict[str, Any]:
                 total += int(unknown)
                 seen = True
         if seen:
-            return {"count": total, "source": f"{stage_name}.outcomes"}
-    return {"count": None, "source": None}
+            return {"count": total, "source": f"{stage_name}.outcomes", "records": records}
+    return {"count": None, "source": None, "records": records}
 
 
 # ------------------------------------------------------- structured abstain flags
@@ -1952,9 +2011,34 @@ def _build_incidents(
     failures: dict[str, Any],
     flags: dict[str, Any] | None = None,
     rejections: dict[str, Any] | None = None,
+    document_context: Any = None,
 ) -> list[dict[str, Any]]:
     """One incident record per negative event, with a log slice + artifact refs."""
     incidents: list[dict[str, Any]] = []
+
+    def sha_for(outcome: dict[str, Any]) -> str | None:
+        """Snapshot sha from the outcome, else the document-context DB join.
+
+        Refused outcomes written before the source stamp (and any summary
+        whose outcome omits it) still resolve: the join is keyed by
+        snapshot/document id exactly like the rejection-record join, so a
+        refused_doc incident never reads ``no_snapshot_sha256`` while the
+        DB holds the sha.
+        """
+        for key in ("sha256", "snapshot_sha256"):
+            value = outcome.get(key)
+            if isinstance(value, str) and value:
+                return value
+        context, _reason = _context_for(
+            document_context, outcome.get("snapshot_id"), outcome.get("document_id")
+        )
+        if context:
+            for key in ("sha256", "snapshot_sha256"):
+                value = context.get(key)
+                if isinstance(value, str) and value:
+                    return value
+        return None
+
     # The stage logs of a captured pipeline run live under raw/<run_id>/; a
     # standalone capture keeps the flat raw/ layout.
     raw_ref = (
@@ -2034,13 +2118,43 @@ def _build_incidents(
             },
         )
     if unknown.get("count"):
-        add(
-            "unknown",
-            stage="extract",
-            reason="value_unknown",
-            parts=[unknown.get("count")],
-            extra={"count": unknown.get("count")},
-        )
+        unknown_records = [
+            record for record in (unknown.get("records") or []) if isinstance(record, dict)
+        ]
+        if unknown_records:
+            # One incident per document carrying UNKNOWN values, each
+            # sha-stamped (outcome or DB join); per-record counts sum to
+            # the aggregate count above.
+            for record in unknown_records:
+                add(
+                    "unknown",
+                    stage=str(record.get("stage") or "extract"),
+                    reason="value_unknown",
+                    parts=[
+                        record.get("snapshot_id"),
+                        record.get("document_id"),
+                        record.get("unknown"),
+                    ],
+                    extra={
+                        "snapshot_id": record.get("snapshot_id"),
+                        "document_id": record.get("document_id"),
+                        "extraction_id": record.get("extraction_id"),
+                        "sha256": record.get("sha256") or record.get("snapshot_sha256"),
+                        "url": record.get("url"),
+                        "count": record.get("unknown"),
+                        "aggregate_count": unknown.get("count"),
+                    },
+                )
+        else:
+            # No per-document split survived in the summary: one aggregate
+            # incident, honestly sha-less (nothing to join against).
+            add(
+                "unknown",
+                stage="extract",
+                reason="value_unknown",
+                parts=[unknown.get("count")],
+                extra={"count": unknown.get("count")},
+            )
     for stage_name in ("extract", "extract_batched"):
         for outcome in (summaries.get(stage_name) or {}).get("outcomes") or []:
             if not isinstance(outcome, dict) or outcome.get("outcome") != "refused":
@@ -2063,7 +2177,7 @@ def _build_incidents(
                 extra={
                     "snapshot_id": outcome.get("snapshot_id"),
                     "document_id": outcome.get("document_id"),
-                    "sha256": outcome.get("sha256") or outcome.get("snapshot_sha256"),
+                    "sha256": sha_for(outcome),
                     "url": outcome.get("url"),
                     "signals": outcome.get("signals"),
                     "plan_recorded": outcome.get("plan_recorded"),
@@ -2306,7 +2420,7 @@ def compute_run_stats(
 
     not_cached = _aggregate_not_cached(summaries)
     t3 = _aggregate_t3(summaries)
-    unknown = _aggregate_unknown(summaries)
+    unknown = _aggregate_unknown(summaries, document_context=document_context)
     flags = _aggregate_flags(summaries)
     rejections = _aggregate_rejections(
         summaries, document_context=document_context, db_rejections=db_rejections
@@ -2341,7 +2455,16 @@ def compute_run_stats(
     ) = _rss_tree_peak(scoped_events)
     crawl_insights = _crawl_insights(summaries, scoped_events)
     incidents = _build_incidents(
-        selected_run_id, root, summaries, not_cached, t3, unknown, failures, flags, rejections
+        selected_run_id,
+        root,
+        summaries,
+        not_cached,
+        t3,
+        unknown,
+        failures,
+        flags,
+        rejections,
+        document_context=document_context,
     )
     context_failures = _aggregate_context_failures(
         _per_document_records(
@@ -2358,6 +2481,7 @@ def compute_run_stats(
         "unknown": bool(unknown.get("count")),
         "abstain_flags": flags["count"] > 0,
         "rejected_claims": rejections["count"] > 0,
+        "stage_rejected_claims": rejections["count"] > 0,
         "failure": failures["count"] > 0,
     }
 
@@ -2369,6 +2493,12 @@ def compute_run_stats(
         "page_quarantine": page_quarantine,
         "unknown": unknown,
         "abstain_flags": flags,
+        # QS v7: the extract-stage rejection section is named explicitly so
+        # it cannot be conflated with the verify stage's
+        # ``verification_rejected`` counter. ``rejected_claims`` is the
+        # same section under its pre-v7 name (same object, same counts)
+        # for stored-report consumers; new readers use the explicit name.
+        "stage_rejected_claims": rejections,
         "rejected_claims": rejections,
         "failures": failures,
         "tiers": tiers,
@@ -2383,6 +2513,13 @@ def compute_run_stats(
         # server's VRAM wearing a conversion label.
         "vram_conversion_peak_mib": vram_conversion_peak,
         "field_semantics": {
+            "stage_rejected_claims": (
+                "claims rejected by the extract stage's deterministic "
+                "validation (count/by_reason/by_field/records); distinct "
+                "from verification_rejected, the verify stage's counter. "
+                "QS v7 name for the section formerly only 'rejected_claims' "
+                "(kept as a same-count alias)."
+            ),
             "vram_conversion_peak_mib": (
                 "peak VRAM used while converting: acquire-stage in-window "
                 "samples, or the maximum peak conversion windows "
