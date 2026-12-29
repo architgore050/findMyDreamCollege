@@ -370,3 +370,38 @@ assertion wastes their check).
 - User-facing claims about a job's state require a fresh verification in
   the same turn; otherwise phrase as "last verified at <time>: <state>".
 - Pollers never start, stop, edit or fix anything. One poller per job.
+
+## Stop condition: small-scale completion triggers a decisions audit
+
+The loop's job ends when a SMALL-SCALE run passes all requirements for
+all 9 stages (per requirements.md/testing.md: tier-1 invariants green,
+bars met or explicitly scale-pending with queue proofs landed). At that
+point, WITHOUT being asked again:
+
+1. STOP. No medium/large runs, no new fix batches. Relay the pause to
+   every active subagent, stop durable jobs, free RAM/VRAM (pause
+   protocol), and report the per-stage small-scale verdict table.
+2. REMIND THE USER, in so many words, to trigger a DECISIONS AUDIT
+   before any medium-scale work. The reminder is part of the deliverable,
+   not an optional follow-up line.
+3. The audit (triggered by the user) reviews every fix decision made
+   during the loop and classifies each: PATCH (local guard/threshold/
+   prompt tweak that made the symptom stop) vs STRUCTURAL (fix at the
+   producing stage/mechanism). For each patch it asks: what structural
+   change should this problem have triggered instead, and what did the
+   patch cost (derivation bumps re-queueing work, verifier backstops
+   masking extractor defects, guard-on-guard locality arms races,
+   mis-derived bars, absent-vs-zero counter traps rediscovered per stage)?
+4. Convert structural findings into backlog entries with owners, and
+   amend THIS skill so the pattern cannot recur: when a defect is found,
+   classify it patch-vs-structural BEFORE fixing; a patch requires a
+   written reason the structural fix is impossible or uneconomic now;
+   bars must be derived from measured physics, not prior-corpus folklore;
+   deterministic-code changes that stale prior outputs must bump the
+   derivation/resume keys in the same commit; every consumer-facing
+   counter is explicit-zero from day one.
+5. Run the audit (and its skill amendments) with the largest frontier
+   model available at trigger time, then re-verify the amended skill
+   against the loop's own history before resuming any scaled work.
+
+Medium/large rungs resume only after the audit and skill amendments land.
