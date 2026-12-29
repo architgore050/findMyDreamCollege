@@ -148,7 +148,14 @@ REWRITE_CONFIDENCE_PENALTY = 0.95
 #: ``exam_name`` abstained (``counselling_schedule_without_exam_name``)
 #: reject the registration/fee predicates coded instead of publishing
 #: dates/fees the span's own wording never owned.
-DERIVATION_VERSION = "7"
+#: "8": the counselling cross-guard fires at real distances — when
+#: ``exam_name`` abstained, a counselling token within the ±200
+#: neighbourhood alone suffices (no schedule word required beside it),
+#: and a counselling schedule/allotment heading in the document head
+#: region (first ``COUNSELLING_HEAD_CHARS`` chars) counts as schedule
+#: evidence for the window (doc29: heading 312–612 chars before the
+#: date spans, intervening table rows between).
+DERIVATION_VERSION = "8"
 
 RejectionReason = Literal[
     "missing_quote",
@@ -558,11 +565,21 @@ _SCRUTINY_GUARD_PREDICATES = frozenset(
         "exam.fee",
     }
 )
-#: Counselling-schedule wording (doc29 shape): a counselling word plus a
-#: schedule/table word inside the registration span's neighbourhood marks
-#: the window as a counselling schedule, not an exam registration.
+#: Counselling wording (doc29 shape): when ``exam_name`` abstained, a
+#: counselling token in the registration span's neighbourhood — or a
+#: counselling schedule/allotment heading in the document head (below) —
+#: marks the window as a counselling schedule, not an exam registration.
 _COUNSELLING_WORD = re.compile(r"(?i)\b(?:counselling|counseling)\b")
-_SCHEDULE_WORD = re.compile(r"(?i)\b(?:schedule|table)\b")
+#: Document-head region for counselling-schedule evidence: doc29's heading
+#: ("Counseling and Allotment Schedule", chars 452–495) sat 312/330 and
+#: 594/612 chars before the opens/closes date spans (807/1089) with
+#: intervening table rows, so neither the counselling nor the schedule
+#: token was inside the ±200 neighbourhood of the closes span. A heading
+#: in the first 1500 chars is the document's title/head zone — the
+#: schedule evidence for the whole head table — which is why the head
+#: region, not ±200, bounds this prong.
+COUNSELLING_HEAD_CHARS = 1500
+_SCHEDULE_HEAD_WORD = re.compile(r"(?i)\b(?:schedule|allotment|table)\b")
 _REGISTRATION_DATE_PREDICATES = (
     "exam.registration_opens",
     "exam.registration_closes",
@@ -5509,13 +5526,30 @@ def _cross_guards(
 
     # Counselling-schedule windows are not exam registration (doc29
     # shape): when this extraction abstained ``exam_name`` (no exam was
-    # named for the window) and the registration span's neighbourhood
-    # prints counselling-schedule wording (a counselling/counseling word
-    # plus a schedule/table word), the opens/closes dates abstain coded
-    # as a consistent UNKNOWN pair — never one date through and its twin
+    # named for the window) and counselling wording marks the window as
+    # a counselling schedule, the opens/closes dates abstain coded as a
+    # consistent UNKNOWN pair — never one date through and its twin
     # rejected downstream. An exam-named extraction (``exam_name``
-    # resolved) passes its dates exactly as before.
+    # resolved) passes its dates exactly as before, and a doc whose
+    # ``exam_name`` abstained for unrelated reasons but whose genuine
+    # registration window carries no counselling wording nearby (and no
+    # counselling-schedule heading in the head) still passes.
+    #
+    # Two evidence prongs (derivation v8; the v7 AND-conjunct of
+    # counselling+schedule inside ±200 never fired at doc29's real
+    # distances): (1) a counselling/counseling token inside the span's
+    # ±200 neighbourhood alone suffices — no schedule word required
+    # beside it; (2) a counselling word plus a schedule/allotment/table
+    # heading anywhere in the document head region (first
+    # ``COUNSELLING_HEAD_CHARS`` chars) counts as schedule evidence for
+    # the window, however many intervening rows separate heading and
+    # date spans.
     if exam_name_abstained and text:
+        head = text[:COUNSELLING_HEAD_CHARS]
+        head_counselling_schedule = (
+            _COUNSELLING_WORD.search(head) is not None
+            and _SCHEDULE_HEAD_WORD.search(head) is not None
+        )
         for predicate in _REGISTRATION_DATE_PREDICATES:
             entry = by_predicate.get(predicate)
             if entry is None or entry.name in guards or entry.resolution.match is None:
@@ -5524,11 +5558,18 @@ def _cross_guards(
             neighbourhood = _span_neighbourhood(
                 text, match.start, match.end, REGISTRATION_NEIGHBOURHOOD_CHARS
             )
-            if _COUNSELLING_WORD.search(neighbourhood) and _SCHEDULE_WORD.search(neighbourhood):
+            if _COUNSELLING_WORD.search(neighbourhood):
                 guards[entry.name] = (
                     "counselling_schedule_without_exam_name",
                     "the extraction abstained exam_name and the span's "
-                    "neighbourhood prints counselling-schedule wording; a "
+                    "neighbourhood prints counselling wording; a "
+                    "counselling schedule window is not exam registration",
+                )
+            elif head_counselling_schedule:
+                guards[entry.name] = (
+                    "counselling_schedule_without_exam_name",
+                    "the extraction abstained exam_name and the document "
+                    "head prints a counselling-schedule heading; a "
                     "counselling schedule window is not exam registration",
                 )
     return guards

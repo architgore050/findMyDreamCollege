@@ -448,15 +448,18 @@ def test_multi_month_span_closes_takes_last_and_single_refuses() -> None:
     assert single.reason == "unparseable_value"
 
 
-def test_derivation_version_is_7() -> None:
-    """The stamp forces re-extraction of pre-v7 wrongly derived dates.
+def test_derivation_version_is_8() -> None:
+    """The stamp forces re-extraction of pre-v8 wrongly derived dates.
 
     v7 adds the registration neighbourhood guards: a scrutiny-fee window
     and a counselling-schedule window quoted while ``exam_name``
-    abstained reject the registration predicates coded.
+    abstained reject the registration predicates coded. v8 makes the
+    counselling cross-guard fire at real distances: a counselling token
+    within ±200 alone suffices when ``exam_name`` abstained, and a
+    counselling-schedule heading in the document head counts too.
     """
 
-    assert DERIVATION_VERSION == "7"
+    assert DERIVATION_VERSION == "8"
 
 
 # ------------------------------------------------- exam.state guard (ratified rule)
@@ -686,7 +689,7 @@ def test_exam_state_abbreviation_in_context_matches_specific_value() -> None:
 
 def test_repeated_bare_close_date_resolves_value_neutral_on_last_occurrence() -> None:
     # Exam-named shape: the counselling-schedule heading with an abstained
-    # exam_name now abstains the registration pair coded (derivation v7),
+    # exam_name now abstains the registration pair coded (derivation v7/v8),
     # so the value-neutral rung is pinned on a document that names its exam.
     text = (
         "NEET UG 2026 — online registration notification\n"
@@ -881,6 +884,144 @@ def test_exam_named_dates_pass_even_in_a_counselling_schedule_window() -> None:
         exam_name=field("NEET UG 2026"),
         registration_opens=field("Online registration window: 10.10.2026 to 18.10.2026"),
         registration_closes=field("Online registration window: 10.10.2026 to 18.10.2026"),
+    )
+
+    result = validate(document, text)
+
+    assert not any(r.predicate.startswith("exam.registration") for r in result.rejections)
+    by_predicate = {c.predicate: c for c in result.claims}
+    assert by_predicate["exam.registration_opens"].value == "2026-10-10"
+    assert by_predicate["exam.registration_closes"].value == "2026-10-18"
+
+
+# ------------------------------------------- counselling guard at real distances (v8)
+#
+# doc29 measured shape: heading "Counseling and Allotment Schedule" at
+# chars 452-495, opens span at 807 (330 chars after the heading end),
+# closes span at 1089 (612 after), intervening table rows between. The
+# v7 fixture placed the heading immediately above one quote and never
+# exercised those distances, so the schedule conjunct silently failed.
+
+
+def _doc29_real_distance_text() -> tuple[str, str, str]:
+    heading = "Counseling and Allotment Schedule"
+    prefix = (
+        "State admission authority notice\nNEET UG 2026\n"
+        + "General information for candidates. " * 10
+    )
+    opens_quote = "Online registration opens on 10.10.2026"
+    closes_quote = "Online registration closes on 18.10.2026"
+
+    def _rows(length: int) -> str:
+        row = "Display row for candidates.\n"
+        return (row * (length // len(row) + 1))[:length]
+
+    # Heading end -> opens start == 330; heading end -> closes start == 612.
+    rows_before_opens = _rows(330 - 1)
+    rows_before_closes = _rows(612 - 330 - len(opens_quote) - 1)
+    text = (
+        prefix
+        + heading
+        + "\n"
+        + rows_before_opens
+        + opens_quote
+        + "\n"
+        + rows_before_closes
+        + closes_quote
+        + "\n"
+    )
+    return text, opens_quote, closes_quote
+
+
+def test_doc29_real_distances_fire_counselling_guard_via_head_heading() -> None:
+    text, opens_quote, closes_quote = _doc29_real_distance_text()
+    heading_end = text.index("Counseling and Allotment Schedule") + len(
+        "Counseling and Allotment Schedule"
+    )
+    assert heading_end - len("Counseling and Allotment Schedule") < 1500
+    assert text.index(opens_quote) - heading_end == 330
+    assert text.index(closes_quote) - heading_end == 612
+
+    document = _minimal_notification(
+        registration_opens=field(opens_quote),
+        registration_closes=field(closes_quote),
+    )
+
+    result = validate(document, text)
+
+    assert not any(c.predicate.startswith("exam.registration") for c in result.claims)
+    guards = {
+        r.predicate: r.guard
+        for r in result.rejections
+        if r.predicate.startswith("exam.registration")
+    }
+    assert guards == {
+        "exam.registration_opens": "counselling_schedule_without_exam_name",
+        "exam.registration_closes": "counselling_schedule_without_exam_name",
+    }
+    assert all(r.reason == "guard_violation" for r in result.rejections)
+
+
+def test_counselling_token_nearby_without_schedule_word_fires_when_exam_name_abstained() -> None:
+    """Prong 1 alone: counselling within ±200, no schedule/allotment/table
+    word anywhere, ``exam_name`` abstained — the pair abstains coded (v8
+    dropped the schedule conjunct for the abstained branch)."""
+    text = (
+        "Admission notice for eligible candidates\n"
+        "Counselling for eligible candidates will be conducted as per the details below.\n"
+        "Online registration opens on 10.10.2026.\n"
+        "Online registration closes on 18.10.2026.\n"
+    )
+    assert "schedule" not in text.casefold()
+    document = _minimal_notification(
+        registration_opens=field("Online registration opens on 10.10.2026"),
+        registration_closes=field("Online registration closes on 18.10.2026"),
+    )
+
+    result = validate(document, text)
+
+    assert not any(c.predicate.startswith("exam.registration") for c in result.claims)
+    guards = {
+        r.predicate: r.guard
+        for r in result.rejections
+        if r.predicate.startswith("exam.registration")
+    }
+    assert guards == {
+        "exam.registration_opens": "counselling_schedule_without_exam_name",
+        "exam.registration_closes": "counselling_schedule_without_exam_name",
+    }
+
+
+def test_genuine_registration_passes_when_exam_name_abstained_without_counselling() -> None:
+    """Negative control: ``exam_name`` abstained for unrelated reasons but
+    a genuine registration window with no counselling wording nearby and
+    no counselling-schedule heading in the head still passes its dates."""
+    text = (
+        "XYZ Entrance Test — online registration notification\n"
+        "Online registration opens on 12.11.2026.\n"
+        "Online registration closes on 18.11.2026.\n"
+    )
+    document = _minimal_notification(
+        registration_opens=field("Online registration opens on 12.11.2026"),
+        registration_closes=field("Online registration closes on 18.11.2026"),
+    )
+
+    result = validate(document, text)
+
+    assert not any(r.predicate.startswith("exam.registration") for r in result.rejections)
+    by_predicate = {c.predicate: c for c in result.claims}
+    assert by_predicate["exam.registration_opens"].value == "2026-11-12"
+    assert by_predicate["exam.registration_closes"].value == "2026-11-18"
+
+
+def test_exam_named_dates_pass_at_real_counselling_distances() -> None:
+    """Negative control at doc29 distances: ``exam_name`` resolved, so the
+    head counselling-schedule heading cannot block the dates."""
+    text, opens_quote, closes_quote = _doc29_real_distance_text()
+    document = _minimal_notification(
+        exam_name=field("NEET UG 2026"),
+        registration_opens=field(opens_quote),
+        registration_closes=field(closes_quote),
     )
 
     result = validate(document, text)
