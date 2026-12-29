@@ -63,6 +63,8 @@ from fmd.db.repositories import GapfillCooldownsRepo, GapfillRequestsRepo
 from fmd.extract.pdf import _is_pdf
 from fmd.extract.pipeline import resume_model_for, target_for_document
 from fmd.extract.prompts import current_prompt_refs
+from fmd.extract.schemas import current_schema_versions
+from fmd.extract.validate import DERIVATION_VERSION
 from fmd.gapfill.config import load_gapfill_config
 from fmd.obs.metrics import emit as metrics_emit
 from fmd.orchestrate.acquire import AcquisitionStage
@@ -883,6 +885,8 @@ class BatchedRunner:
             # snapshot the extract queue selects, or its parse is never made.
             prompt_versions=current_prompt_refs(),
             model=self._resume_model(),
+            derivation_version=DERIVATION_VERSION,
+            schema_versions=current_schema_versions(),
             device=device if device is not None else self.device,
             t0=self.t0,
             t1=self.t1,
@@ -1144,6 +1148,8 @@ class BatchedRunner:
             prompt_versions=None if self.force else current_prompt_refs(),
             model=None if self.force else self._resume_model(),
             prefer_unprocessed=self.force,
+            derivation_version=None if self.force else DERIVATION_VERSION,
+            schema_versions=None if self.force else current_schema_versions(),
         )
 
     def _resolve_queue(self, *, limit: int | None, summary: RunSummary) -> list[WorkItem]:

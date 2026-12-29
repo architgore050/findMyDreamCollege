@@ -3298,8 +3298,16 @@ def _resume_conditions(
     tool_version: str | None,
     prompt_versions: Sequence[str] | None,
     model: str | None,
+    derivation_version: str | None = None,
+    schema_versions: Sequence[str] | None = None,
 ) -> tuple[list[str], list[Any]]:
-    """The resume-key comparison terms for one extractions alias."""
+    """The resume-key comparison terms for one extractions alias.
+
+    The key is ``(tool_version, prompt_version, model, schema_version,
+    derivation_version)``: only terms the caller supplies compare. Derivation
+    lives in ``structure_json`` (no column): a legacy row without the stamp
+    yields SQL NULL and never matches, so it is stale exactly once.
+    """
     conditions: list[str] = []
     params: list[Any] = []
     if tool_version is not None:
@@ -3311,6 +3319,12 @@ def _resume_conditions(
     if model is not None:
         conditions.append(f"{alias}.model = %s")
         params.append(model)
+    if schema_versions:
+        conditions.append(f"{alias}.schema_version = ANY(%s)")
+        params.append(list(schema_versions))
+    if derivation_version is not None:
+        conditions.append(f"{alias}.structure_json->>'derivation_version' = %s")
+        params.append(derivation_version)
     return conditions, params
 
 
@@ -3321,14 +3335,17 @@ def _resume_key_clause(
     model: str | None,
     snapshot_alias: str,
     resume_partial: bool = False,
+    derivation_version: str | None = None,
+    schema_versions: Sequence[str] | None = None,
 ) -> tuple[str, list[Any]]:
     """The ``NOT EXISTS`` predicate for the extraction resume key.
 
-    ``(tool_version, prompt_version, model)`` is one key: only fields the caller
-    supplies are compared, and an extraction counts as "done" only when every
-    supplied field matches. The extractor's ``_already_extracted`` applies the
-    identical rule to one snapshot, so SQL selection and the per-document skip
-    can never disagree about what is already done.
+    ``(tool_version, prompt_version, model, schema_version,
+    derivation_version)`` is one key: only fields the caller supplies are
+    compared, and an extraction counts as "done" only when every supplied
+    field matches. The extractor's ``_already_extracted`` applies the
+    identical rule to one snapshot, so SQL selection and the per-document
+    skip can never disagree about what is already done.
 
     With ``resume_partial`` an extraction whose latest matching row left failed
     windows or capped pages is not "done" either: the snapshot stays selected so
@@ -3340,6 +3357,8 @@ def _resume_key_clause(
         tool_version=tool_version,
         prompt_versions=prompt_versions,
         model=model,
+        derivation_version=derivation_version,
+        schema_versions=schema_versions,
     )
     if not conditions:
         return "", []
@@ -3354,6 +3373,8 @@ def _resume_key_clause(
         tool_version=tool_version,
         prompt_versions=prompt_versions,
         model=model,
+        derivation_version=derivation_version,
+        schema_versions=schema_versions,
     )
     partial = (
         "EXISTS (SELECT 1 FROM extractions x"
@@ -3469,13 +3490,17 @@ class SnapshotsRepo:
         prompt_versions: Sequence[str] | None = None,
         model: str | None = None,
         prefer_unprocessed: bool = False,
+        derivation_version: str | None = None,
+        schema_versions: Sequence[str] | None = None,
     ) -> list[SnapshotRecord]:
         """Snapshots with no extraction matching the resume key.
 
-        The resume key is ``(tool_version, prompt_version, model)``: every field
-        the caller provides must match for an extraction to count as "done", so
-        a snapshot extracted with a different prompt or model is still pending
-        (the extractor's ``_already_extracted`` applies the same rule).
+        The resume key is ``(tool_version, prompt_version, model,
+        schema_version, derivation_version)``: every field the caller
+        provides must match for an extraction to count as "done", so a
+        snapshot extracted with a different prompt, model, schema or
+        derivation is still pending (the extractor's ``_already_extracted``
+        applies the same rule).
         ``prompt_versions`` is a set because the prompt is chosen per document
         family. Passing every field as ``None`` returns every snapshot
         (``extract --force``), still in a stable order.
@@ -3491,6 +3516,8 @@ class SnapshotsRepo:
             prompt_versions=prompt_versions,
             model=model,
             snapshot_alias="s",
+            derivation_version=derivation_version,
+            schema_versions=schema_versions,
         )
         if clause:
             sql += " WHERE " + clause
@@ -3510,6 +3537,8 @@ class SnapshotsRepo:
         prompt_versions: Sequence[str] | None = None,
         model: str | None = None,
         prefer_unprocessed: bool = False,
+        derivation_version: str | None = None,
+        schema_versions: Sequence[str] | None = None,
     ) -> list[SnapshotRecord]:
         """Snapshots whose document is planned: family + entity in columns.
 
@@ -3579,6 +3608,8 @@ class SnapshotsRepo:
             model=model,
             snapshot_alias="s",
             resume_partial=True,
+            derivation_version=derivation_version,
+            schema_versions=schema_versions,
         )
         if clause:
             sql += " AND " + clause

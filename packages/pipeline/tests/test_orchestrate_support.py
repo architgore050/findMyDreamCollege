@@ -548,12 +548,20 @@ class MemorySnapshots:
         prompt_versions: list[str] | None = None,
         model: str | None = None,
         prefer_unprocessed: bool = False,
+        derivation_version: str | None = None,
+        schema_versions: list[str] | None = None,
     ) -> list[SnapshotRecord]:
         rows = list(self.rows)
         if self.extractions is not None:
             # Mirror the SQL: with no key field supplied there is no resume
             # filter at all (--force sees every snapshot).
-            if tool_version is not None or prompt_versions or model is not None:
+            if (
+                tool_version is not None
+                or prompt_versions
+                or model is not None
+                or derivation_version is not None
+                or schema_versions
+            ):
                 done_ids: set[int] = set()
                 for existing in self.extractions.rows:
                     if tool_version is not None and existing.tool_version != tool_version:
@@ -561,6 +569,16 @@ class MemorySnapshots:
                     if prompt_versions and existing.prompt_version not in prompt_versions:
                         continue
                     if model is not None and existing.model != model:
+                        continue
+                    if schema_versions:
+                        schema_value = existing.schema_version or (
+                            (existing.structure or {}).get("schema_version")
+                        )
+                        if schema_value not in schema_versions:
+                            continue
+                    if derivation_version is not None and (
+                        (existing.structure or {}).get("derivation_version") != derivation_version
+                    ):
                         continue
                     done_ids.add(existing.snapshot_id)
                 rows = [row for row in rows if row.id not in done_ids]
@@ -579,6 +597,8 @@ class MemorySnapshots:
         prompt_versions: list[str] | None = None,
         model: str | None = None,
         prefer_unprocessed: bool = False,
+        derivation_version: str | None = None,
+        schema_versions: list[str] | None = None,
     ) -> list[SnapshotRecord]:
         rows = self.list_without_extraction(
             tool_version,
@@ -586,6 +606,8 @@ class MemorySnapshots:
             prompt_versions=prompt_versions,
             model=model,
             prefer_unprocessed=prefer_unprocessed,
+            derivation_version=derivation_version,
+            schema_versions=schema_versions,
         )
         if self.documents is None:
             return rows[:limit]

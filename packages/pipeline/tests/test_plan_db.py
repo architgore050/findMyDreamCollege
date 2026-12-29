@@ -863,6 +863,73 @@ def test_extract_queue_uses_the_full_resume_key_and_puts_fresh_work_first(db) ->
     assert [row.id for row in forced] == [rows[2].id, rows[0].id, rows[1].id]
 
 
+def test_extract_queue_resume_key_includes_derivation_and_schema(db) -> None:
+    """Phase-2 Fix 1: a derivation/schema change re-opens the snapshot in SQL.
+
+    Snapshot 1 is done at the full current key; snapshot 2 only at an older
+    derivation; snapshot 3 only at an older schema digest; snapshot 4 is a
+    legacy row with no stamp at all. All but the first stay selected.
+    """
+    from fmd.extract.schemas import schema_for
+    from fmd.extract.validate import DERIVATION_VERSION
+
+    schema_version = schema_for("placement_report").schema_version()
+    entity_id = _entity(db, f"Derivation Institute {uuid.uuid4().hex[:6]}")
+    documents = DocumentsRepo(db)
+    snapshots = SnapshotsRepo(db)
+    extractions = ExtractionsRepo(db)
+    rows = []
+    for index in range(4):
+        document = documents.upsert(
+            DocumentUpsert(
+                url=f"https://example.ac.in/derivation-{index}-{uuid.uuid4().hex}.pdf",
+                domain="example.ac.in",
+                extraction_family="placement_report",
+                entity_id=entity_id,
+                plan_state="linked",
+            )
+        )
+        rows.append(
+            snapshots.create(
+                SnapshotCreate(
+                    document_id=document.id,
+                    sha256=format(11 + index, "x") * 64,
+                    bytes_path=f"objects/deriv-{index}",
+                )
+            )
+        )
+
+    def _done(snapshot_id: int, *, derivation, schema) -> None:
+        extractions.create(
+            ExtractionCreate(
+                snapshot_id=snapshot_id,
+                tool="test",
+                tool_version="1.0.0",
+                model="current-model",
+                prompt_version="placement_report@v3",
+                schema_name="placement_report" if schema is not None else None,
+                schema_version=schema,
+                text="",
+                structure={"derivation_version": derivation} if derivation else {},
+            )
+        )
+
+    _done(rows[0].id, derivation=DERIVATION_VERSION, schema=schema_version)
+    _done(rows[1].id, derivation="1", schema=schema_version)
+    _done(rows[2].id, derivation=DERIVATION_VERSION, schema="0" * 64)
+    _done(rows[3].id, derivation=None, schema=None)
+
+    pending = snapshots.list_extractable(
+        "1.0.0",
+        limit=10,
+        prompt_versions=["placement_report@v3"],
+        model="current-model",
+        derivation_version=DERIVATION_VERSION,
+        schema_versions=[schema_version],
+    )
+    assert [row.id for row in pending] == [rows[1].id, rows[2].id, rows[3].id]
+
+
 def test_acquire_selection_matches_the_extract_queue_resume_key(db) -> None:
     """The acquisition queue is the extract queue: acquire must not skip it.
 

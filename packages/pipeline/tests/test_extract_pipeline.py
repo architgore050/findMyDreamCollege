@@ -40,7 +40,7 @@ from fmd.extract.pipeline import (
 )
 from fmd.extract.prompts import load_prompt, user_message
 from fmd.extract.schemas import PlacementReport, schema_for
-from fmd.extract.validate import quote_occurrence_count
+from fmd.extract.validate import DERIVATION_VERSION, quote_occurrence_count
 from fmd.llm import ModelRouter, prompt_hash
 from fmd.llm.providers import ProviderError
 from fmd.orchestrate.extract import Extractor, ForcedExtractPipeline
@@ -312,6 +312,7 @@ def _assert_producer_stamp(row, family: str) -> None:
     assert row.schema_version == schema_for(family).schema_version()
     assert row.structure["schema_name"] == family
     assert row.structure["schema_version"] == row.schema_version
+    assert row.structure["derivation_version"] == DERIVATION_VERSION
 
 
 def test_extraction_row_carries_the_full_producer_stamp(tmp_path: Path, registry) -> None:

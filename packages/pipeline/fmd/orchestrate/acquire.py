@@ -144,6 +144,8 @@ class AcquisitionStage:
         retry_policy: RetryPolicy | None = None,
         prompt_versions: Sequence[str] | None = None,
         model: str | None = None,
+        derivation_version: str | None = None,
+        schema_versions: Sequence[str] | None = None,
     ) -> None:
         self.snapshots = snapshots
         self.documents = documents
@@ -162,11 +164,14 @@ class AcquisitionStage:
         #: flushed immediately so a long run's log says what happened instead
         #: of only "still running". None ⇒ silent (tests, batched inner loop).
         self.progress_sink = progress_sink
-        #: The extractor's resume key (prompt refs + model), when the caller
-        #: knows it: selection must be the extract queue, never narrower. A
-        #: caller without a router passes None and keeps the tool-version key.
+        #: The extractor's resume key (prompt refs + model + schema +
+        #: derivation), when the caller knows it: selection must be the
+        #: extract queue, never narrower. A caller without a router passes
+        #: None and keeps the tool-version key.
         self.prompt_versions = prompt_versions
         self.model = model
+        self.derivation_version = derivation_version
+        self.schema_versions = schema_versions
 
     # ------------------------------------------------------------------ selection
     def plan(
@@ -186,6 +191,8 @@ class AcquisitionStage:
                 limit if limit is not None else 500,
                 prompt_versions=self.prompt_versions,
                 model=self.model,
+                derivation_version=self.derivation_version,
+                schema_versions=self.schema_versions,
             )
         )
         items: list[AcquisitionItem] = []

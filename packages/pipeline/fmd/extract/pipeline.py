@@ -70,6 +70,7 @@ from fmd.extract.prompts import load_prompt, user_message
 from fmd.extract.schemas import FamilyDocument, UnknownFamily, schema_for
 from fmd.extract.tokens import TokenCounter
 from fmd.extract.validate import (
+    DERIVATION_VERSION,
     Bands,
     FieldOutcome,
     Rejection,
@@ -214,15 +215,77 @@ def focus_already_answered(structure: Mapping[str, Any] | None, focus: ExtractFo
 def resume_model_for(router: Any, policy: TierPolicy) -> str | None:
     """The one model every extracting tier resolves to, or ``None``.
 
-    The extraction resume key is ``(tool_version, prompt_version, model)``; the
-    model is only knowable before the parse when it does not depend on the
-    acquisition tier. T3 is excluded (human queue, never a model call).
+    The extraction resume key is ``(tool_version, prompt_version, model,
+    schema_version, derivation_version)``; the model is only knowable before
+    the parse when it does not depend on the acquisition tier. T3 is excluded
+    (human queue, never a model call).
     """
     profiles = getattr(getattr(router, "models", None), "profiles", None) or {}
     purposes = {policy.profile_for(tier) for tier in ("T0", "T1", "T2", "T2b")}
     models = {getattr(profiles.get(purpose), "model", None) for purpose in purposes}
     models.discard(None)
     return models.pop() if len(models) == 1 else None
+
+
+def _record_schema_version(record: Any) -> str | None:
+    """The schema digest a stored row carries: column first, structure mirror next."""
+    value = getattr(record, "schema_version", None)
+    if value is not None:
+        return str(value)
+    structure = getattr(record, "structure", None)
+    if isinstance(structure, Mapping):
+        mirrored = structure.get("schema_version")
+        return str(mirrored) if mirrored is not None else None
+    return None
+
+
+def _record_derivation_version(record: Any) -> str | None:
+    """The derivation stamp a stored row carries (``None`` on legacy rows)."""
+    structure = getattr(record, "structure", None)
+    if isinstance(structure, Mapping):
+        value = structure.get("derivation_version")
+        return str(value) if value is not None else None
+    return None
+
+
+def _schema_version_for_prompt(prompt_ref: str) -> str | None:
+    """Current schema digest for the family a prompt ref names, or ``None``.
+
+    A prompt ref is ``<family>@<version>``; an unparseable ref keeps the
+    schema term out of the comparison rather than guessing a family.
+    """
+    family = prompt_ref.split("@", 1)[0]
+    try:
+        return schema_for(family).schema_version()
+    except UnknownFamily:
+        return None
+
+
+def extraction_matches_resume_key(
+    record: Any,
+    *,
+    tool_version: str,
+    prompt_ref: str,
+    model: str | None,
+    schema_version: str | None,
+) -> bool:
+    """Does ``record`` match the full resume key?
+
+    ``(tool_version, prompt_version, model, schema_version,
+    derivation_version)``. ``model``/``schema_version`` compare only when
+    known (``None``); derivation always compares, so a legacy row with no
+    stamp is stale exactly once and a row stamped by older derivation code
+    never satisfies a newer derivation.
+    """
+    if getattr(record, "tool_version", None) != tool_version:
+        return False
+    if getattr(record, "prompt_version", None) != prompt_ref:
+        return False
+    if model is not None and getattr(record, "model", None) != model:
+        return False
+    if schema_version is not None and _record_schema_version(record) != schema_version:
+        return False
+    return _record_derivation_version(record) == DERIVATION_VERSION
 
 
 def target_for_document(document: Any, snapshot_id: int) -> tuple[ExtractTarget | None, str | None]:
@@ -657,6 +720,7 @@ class ExtractPipeline:
                         "family": target.family,
                         "schema_name": schema.FAMILY,
                         "schema_version": schema.schema_version(),
+                        "derivation_version": DERIVATION_VERSION,
                         "prompt_sha256": prompt.sha256,
                         "rejections": [item.as_dict() for item in validation.rejections],
                         "rewrites": [item.as_dict() for item in validation.rewrites],
@@ -1302,6 +1366,7 @@ class ExtractPipeline:
                         "family": target.family,
                         "schema_name": schema.FAMILY,
                         "schema_version": schema.schema_version(),
+                        "derivation_version": DERIVATION_VERSION,
                         "prompt_sha256": prompt.sha256,
                         "rejections": structure_rejections,
                         "rewrites": structure_rewrites,
@@ -1371,25 +1436,37 @@ class ExtractPipeline:
     # ------------------------------------------------------------------ internals
 
     def _already_extracted(
-        self, snapshot_id: int, prompt_ref: str, model: str | None = None
+        self,
+        snapshot_id: int,
+        prompt_ref: str,
+        model: str | None = None,
+        schema_version: str | None = None,
     ) -> bool:
         """Is this snapshot already extracted under the same resume key?
 
-        The key is ``(tool_version, prompt_version, model)``: the same triple
-        SQL selection filters on. ``model`` defaults to the model every
-        extracting tier resolves to (:meth:`resume_model`); when tiers route to
-        different models it is unknowable before the parse and only the first
-        two fields are compared.
+        The key is ``(tool_version, prompt_version, model, schema_version,
+        derivation_version)``: the same key SQL selection filters on.
+        ``model`` defaults to the model every extracting tier resolves to
+        (:meth:`resume_model`); when tiers route to different models it is
+        unknowable before the parse and that term is not compared.
+        ``schema_version`` defaults to the digest of the family the prompt
+        ref names. Derivation always compares: a legacy unstamped row is
+        stale exactly once.
         """
         if model is None:
             model = self.resume_model()
-        for existing in self.extractions.list_for_snapshot(snapshot_id):
-            if existing.tool_version != self.tool_version or existing.prompt_version != prompt_ref:
-                continue
-            if model is not None and existing.model != model:
-                continue
-            return True
-        return False
+        if schema_version is None:
+            schema_version = _schema_version_for_prompt(prompt_ref)
+        return any(
+            extraction_matches_resume_key(
+                existing,
+                tool_version=self.tool_version,
+                prompt_ref=prompt_ref,
+                model=model,
+                schema_version=schema_version,
+            )
+            for existing in self.extractions.list_for_snapshot(snapshot_id)
+        )
 
     def resume_model(self) -> str | None:
         """The one model every extracting tier uses, or ``None`` if it varies.
@@ -1415,21 +1492,30 @@ class ExtractPipeline:
         return self._reusable_extraction(target.snapshot_id, prompt.ref)
 
     def _reusable_extraction(
-        self, snapshot_id: int, prompt_ref: str, model: str | None = None
+        self,
+        snapshot_id: int,
+        prompt_ref: str,
+        model: str | None = None,
+        schema_version: str | None = None,
     ) -> ExtractionRecord | None:
-        """Latest extraction matching ``(tool_version, prompt_version, model)``.
+        """Latest extraction matching the full resume key.
 
         Same key as :meth:`_already_extracted`; the row is what a focused
         re-ask reuses instead of appending another copy of the document.
         """
         if model is None:
             model = self.resume_model()
+        if schema_version is None:
+            schema_version = _schema_version_for_prompt(prompt_ref)
         for existing in reversed(self.extractions.list_for_snapshot(snapshot_id)):
-            if existing.tool_version != self.tool_version or existing.prompt_version != prompt_ref:
-                continue
-            if model is not None and existing.model != model:
-                continue
-            return existing
+            if extraction_matches_resume_key(
+                existing,
+                tool_version=self.tool_version,
+                prompt_ref=prompt_ref,
+                model=model,
+                schema_version=schema_version,
+            ):
+                return existing
         return None
 
     def _known_claim_keys(self, extraction_id: int) -> tuple[set, set]:
@@ -1463,8 +1549,17 @@ class ExtractPipeline:
         change between runs cannot mistake one window for another. Windows the
         prior run recorded as ``failed`` are what a rerun retries.
         """
+        # Chunk resume at the full resume key: windows a stale derivation
+        # completed are re-derived, never replayed as current work.
+        schema_version = _schema_version_for_prompt(prompt_ref)
         for record in reversed(self.extractions.list_for_snapshot(snapshot_id)):
-            if record.tool_version != self.tool_version or record.prompt_version != prompt_ref:
+            if not extraction_matches_resume_key(
+                record,
+                tool_version=self.tool_version,
+                prompt_ref=prompt_ref,
+                model=None,
+                schema_version=schema_version,
+            ):
                 continue
             chunking = (record.structure or {}).get("chunking")
             if not isinstance(chunking, Mapping) or chunking.get("mode") != "chunked":

@@ -40,7 +40,8 @@ from fmd.extract.pipeline import (
     target_for_document,
 )
 from fmd.extract.prompts import current_prompt_refs
-from fmd.extract.validate import Rejection
+from fmd.extract.schemas import current_schema_versions
+from fmd.extract.validate import DERIVATION_VERSION, Rejection
 from fmd.gapfill.config import load_gapfill_config
 from fmd.orchestrate.ledger import RunSummary
 from fmd.orchestrate.retry import (
@@ -100,7 +101,13 @@ class ForcedExtractPipeline(ExtractPipeline):
     pipeline's own code, never duplicated here.
     """
 
-    def _already_extracted(self, snapshot_id: int, prompt_ref: str) -> bool:
+    def _already_extracted(
+        self,
+        snapshot_id: int,
+        prompt_ref: str,
+        model: str | None = None,
+        schema_version: str | None = None,
+    ) -> bool:
         return False
 
 
@@ -310,15 +317,18 @@ class Extractor:
             pending = list(selected)
         else:
             # Selection and the per-document skip share one resume key:
-            # (tool_version, prompt_version, model). A document extracted with
-            # a different prompt or model stays in the queue instead of being
-            # hidden by a tool_version-only SQL filter.
+            # (tool_version, prompt_version, model, schema_version,
+            # derivation_version). A document extracted with a different
+            # prompt, model, schema or derivation stays in the queue instead
+            # of being hidden by a tool_version-only SQL filter.
             resume = getattr(pipeline, "resume_model", None)
             pending = self.snapshots.list_extractable(
                 None if force else self.tool_version,
                 limit if limit is not None else 500,
                 prompt_versions=None if force else current_prompt_refs(),
                 model=None if force else (resume() if callable(resume) else None),
+                derivation_version=None if force else DERIVATION_VERSION,
+                schema_versions=None if force else current_schema_versions(),
             )
         verifier = self._get_verifier()
         if verifier is not None:

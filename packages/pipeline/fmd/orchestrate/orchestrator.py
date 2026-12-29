@@ -36,6 +36,8 @@ from fmd.db.repositories import (
     SnapshotsRepo,
 )
 from fmd.extract.prompts import current_prompt_refs
+from fmd.extract.schemas import current_schema_versions
+from fmd.extract.validate import DERIVATION_VERSION
 from fmd.fetch.ladder import FetchLadder
 from fmd.frontier.queue import Frontier
 from fmd.ingest.targeting import priority_band
@@ -1203,6 +1205,8 @@ class Orchestrator:
                 tool_version=self.tool_version,
                 prompt_versions=current_prompt_refs(),
                 model=self._extract_resume_model(),
+                derivation_version=DERIVATION_VERSION,
+                schema_versions=current_schema_versions(),
             )
             items = stage.plan(limit=limit)
             summary.bump("selected", len(items))
@@ -1477,6 +1481,8 @@ class Orchestrator:
             # the extract queue selects (its parse would then never be made).
             prompt_versions=current_prompt_refs(),
             model=self._extract_resume_model(),
+            derivation_version=DERIVATION_VERSION,
+            schema_versions=current_schema_versions(),
             device=device,
             t0=self.t0,
             t1=self.t1,

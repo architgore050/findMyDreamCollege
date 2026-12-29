@@ -58,6 +58,15 @@ def schema_for(family: str) -> type[FamilyDocument]:
         ) from exc
 
 
+def current_schema_versions() -> list[str]:
+    """Every family's current FieldSpec digest, for the resume key.
+
+    A spec change without a prompt bump changes a digest, so an extraction
+    stamped with the old digest is stale even at the same prompt version.
+    """
+    return sorted({model.schema_version() for model in FAMILIES.values()})
+
+
 def predicate_specs() -> dict[str, FieldSpec]:
     """Every predicate this package can emit, for config/console cross-checks."""
     specs: dict[str, FieldSpec] = {}
@@ -93,6 +102,7 @@ __all__ = [
     "SeatMatrix",
     "UnitKind",
     "UnknownFamily",
+    "current_schema_versions",
     "predicate_specs",
     "schema_for",
 ]

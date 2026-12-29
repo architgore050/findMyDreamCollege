@@ -122,6 +122,18 @@ logger = logging.getLogger(__name__)
 BANDS_YAML = Path(__file__).with_name("bands.yaml")
 REWRITE_CONFIDENCE_PENALTY = 0.95
 
+#: Version of the deterministic derivation in this module (span resolution,
+#: value/unit derivation, semantic guards). Bump it whenever that derivation
+#: changes semantics: it is stamped on every extraction row
+#: (``structure_json["derivation_version"]``) and is part of the resume key
+#: alongside tool/prompt/model/schema, so a derivation change re-extracts
+#: instead of silently reusing claims derived by the old code. Rows written
+#: before the stamp existed carry no value and are stale exactly once.
+#: "2" is the first bump: it invalidates every pre-stamp extraction (the
+#: whitespace-rung / currency-context fixes changed this module without
+#: touching the old resume key, so live docs stayed stuck on run-#1 output).
+DERIVATION_VERSION = "2"
+
 RejectionReason = Literal[
     "missing_quote",
     "ambiguous_span",
