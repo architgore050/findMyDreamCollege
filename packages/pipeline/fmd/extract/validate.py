@@ -191,7 +191,14 @@ REWRITE_CONFIDENCE_PENALTY = 0.95
 #: / ``sibling:`` sources, and the period sibling's printed span), so the
 #: verifier judges the derivation's evidence instead of span-local absence
 #: (doc301 claim 2610 shape).
-DERIVATION_VERSION = "11"
+#: "12": the counselling cross-guard's head prong fires regardless of the
+#: ``exam_name`` outcome (docs 564/638 emitted the counselling title AS
+#: ``exam_name``, bypassing the abstained gate; a counselling-schedule
+#: heading in the document head now rejects registration dates and
+#: ``exam.fee`` coded), and an admission demand-draft amount
+#: (``प्रवेश राशि`` / demand draft with admission context) quoted as
+#: ``exam.fee`` rejects coded (doc450 2622 shape).
+DERIVATION_VERSION = "12"
 
 RejectionReason = Literal[
     "missing_quote",
@@ -605,6 +612,16 @@ REGISTRATION_NEIGHBOURHOOD_CHARS = 200
 #: the span to the neighbourhood).
 _SCRUTINY_TOKEN = re.compile(r"(?i)\bscrutiny\b|स्कूटनी|स्क्यूटनी")
 _SCRUTINY_ENGLISH = re.compile(r"(?i)\bscrutiny\b")
+#: Admission demand-draft wording (derivation v12, doc450 2622 shape): an
+#: amount demanded as a draft for admission/constituent-college joining
+#: (``प्रवेश राशि``; ``रुपये 01 लाख का डिमांड ड्राफ्ट``) is an admission
+#: payment, never the exam fee. Hindi ``प्रवेश राशि`` alone rejects; the
+#: demand-draft token rejects only with admission/constituent context in
+#: the same neighbourhood, so a genuine exam fee merely payable by draft
+#: is untouched.
+_ADMISSION_AMOUNT_HI = re.compile(r"प्रवेश\s+राशि")
+_DEMAND_DRAFT_TOKEN = re.compile(r"(?i)\bdemand\s+draft\b|डिमांड\s+ड्राफ्ट")
+_ADMISSION_DD_CONTEXT = re.compile(r"(?i)\badmission\b|\bconstituent\b")
 #: Predicates a scrutiny window can never evidence: the registration
 #: window and the exam fee (2427: the 500 scrutiny fee as ``exam.fee``).
 _SCRUTINY_GUARD_PREDICATES = frozenset(
@@ -5754,6 +5771,38 @@ def _quote_guard(entry: _ResolvedField, text: str) -> tuple[str, str, dict[str, 
                 "whatever bare date or amount the quote fragments",
                 _guard_evidence(text, match.start, match.end, tokens),
             )
+        if spec.predicate == "exam.fee":
+            # Admission-DD guard (derivation v12, doc450 2622 shape): the
+            # amount fragment sits beside admission demand-draft wording
+            # (``प्रवेश राशि`` on its own, or a demand draft demanded for
+            # admission/constituent joining) — an admission payment, never
+            # the exam fee.
+            lo = max(0, match.start - REGISTRATION_NEIGHBOURHOOD_CHARS)
+            amount_match = _ADMISSION_AMOUNT_HI.search(neighbourhood)
+            dd_matches = list(_DEMAND_DRAFT_TOKEN.finditer(neighbourhood))
+            context_match = _ADMISSION_DD_CONTEXT.search(neighbourhood)
+            if amount_match is not None or (dd_matches and context_match is not None):
+                tokens = [
+                    (item.group(0), lo + item.start(), lo + item.end()) for item in dd_matches
+                ]
+                for item in _ADMISSION_AMOUNT_HI.finditer(neighbourhood):
+                    tokens.append((item.group(0), lo + item.start(), lo + item.end()))
+                if context_match is not None:
+                    tokens.append(
+                        (
+                            context_match.group(0),
+                            lo + context_match.start(),
+                            lo + context_match.end(),
+                        )
+                    )
+                return (
+                    "admission_dd_fee",
+                    "the quote's neighbourhood prints admission demand-draft "
+                    "wording (प्रवेश राशि / demand draft with admission or "
+                    "constituent context); an admission payment demanded by "
+                    "draft is not the exam fee",
+                    _guard_evidence(text, match.start, match.end, tokens),
+                )
     if spec.quote_requires:
         row = entry.resolution.row
         scope_text = " ".join(
@@ -6204,15 +6253,12 @@ def _cross_guards(
             )
 
     # Counselling-schedule windows are not exam registration (doc29
-    # shape): when this extraction abstained ``exam_name`` (no exam was
-    # named for the window) and counselling wording marks the window as
-    # a counselling schedule, the opens/closes dates abstain coded as a
-    # consistent UNKNOWN pair — never one date through and its twin
-    # rejected downstream. An exam-named extraction (``exam_name``
-    # resolved) passes its dates exactly as before, and a doc whose
-    # ``exam_name`` abstained for unrelated reasons but whose genuine
-    # registration window carries no counselling wording nearby (and no
-    # counselling-schedule heading in the head) still passes.
+    # shape): when counselling wording marks the window as a counselling
+    # schedule, the opens/closes dates (and the exam fee) abstain coded as
+    # a consistent UNKNOWN set — never one date through and its twin
+    # rejected downstream. A doc whose genuine registration window carries
+    # no counselling wording nearby and no counselling-schedule heading in
+    # the head still passes, whatever ``exam_name`` did.
     #
     # Two evidence prongs (derivation v8; the v7 AND-conjunct of
     # counselling+schedule inside ±200 never fired at doc29's real
@@ -6223,7 +6269,16 @@ def _cross_guards(
     # ``COUNSELLING_HEAD_CHARS`` chars) counts as schedule evidence for
     # the window, however many intervening rows separate heading and
     # date spans.
-    if exam_name_abstained and text:
+    #
+    # Derivation v12 (docs 564/638): the abstained-``exam_name``
+    # precondition was bypassed when the model emitted the counselling
+    # title itself AS ``exam_name`` ("…Counselling (3rd Round)…"), so the
+    # schedule dates reached the verifier. Prong (2) — the head heading —
+    # now fires regardless of the ``exam_name`` outcome: a counselling-
+    # schedule head is schedule evidence for the whole window. Prong (1)
+    # keeps its abstained gate (an exam genuinely named in a document that
+    # merely mentions counselling near a genuine window still passes).
+    if text:
         head = text[:COUNSELLING_HEAD_CHARS]
         head_counselling_schedule = (
             _COUNSELLING_WORD.search(head) is not None
@@ -6234,7 +6289,7 @@ def _cross_guards(
         # fee (``रुपये 01 लाख का डिमांड ड्राफ्ट``) is a counselling fee,
         # never the exam fee. The scrutiny prong already covered
         # ``exam.fee`` in ``_quote_guard``; this closes the counselling
-        # side on the same abstained-exam_name gate.
+        # side.
         for predicate in (*_REGISTRATION_DATE_PREDICATES, "exam.fee"):
             entry = by_predicate.get(predicate)
             if entry is None or entry.name in guards or entry.resolution.match is None:
@@ -6244,7 +6299,7 @@ def _cross_guards(
                 text, match.start, match.end, REGISTRATION_NEIGHBOURHOOD_CHARS
             )
             counselling_nearby = _COUNSELLING_WORD.search(neighbourhood)
-            if counselling_nearby:
+            if exam_name_abstained and counselling_nearby:
                 lo = max(0, match.start - REGISTRATION_NEIGHBOURHOOD_CHARS)
                 tokens = [
                     (item.group(0), lo + item.start(), lo + item.end())
@@ -6266,11 +6321,19 @@ def _cross_guards(
                     (item.group(0), item.start(), item.end())
                     for item in _SCHEDULE_HEAD_WORD.finditer(head)
                 )
-                guards[entry.name] = (
-                    "counselling_schedule_without_exam_name",
+                detail = (
                     "the extraction abstained exam_name and the document "
                     "head prints a counselling-schedule heading; a "
-                    "counselling schedule window is not exam registration (nor the exam fee)",
+                    "counselling schedule window is not exam registration (nor the exam fee)"
+                    if exam_name_abstained
+                    else "the document head prints a counselling-schedule "
+                    "heading; a counselling schedule window is not exam "
+                    "registration (nor the exam fee), whatever window name "
+                    "the extraction emitted"
+                )
+                guards[entry.name] = (
+                    "counselling_schedule_without_exam_name",
+                    detail,
                     _evidence_for(entry.name, tokens),
                 )
     return guards
