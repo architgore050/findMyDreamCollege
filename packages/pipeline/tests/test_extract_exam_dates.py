@@ -477,10 +477,12 @@ def test_derivation_version_is_9() -> None:
     as parsed ISO dates, never the prose sentence (2619 shape). v14
     suppresses every sibling ``exam.*`` claim coded ``non_exam_document``
     when ``exam_name`` abstained or was guard-rejected and the document
-    head prints non-examination notice wording (docs 658/732/156).
+    head prints non-examination notice wording (docs 658/732/156). v15
+    types single-year ``exam.cycle_year`` spans as int (``वर्ष-2025`` ->
+    2025; claim 2666), range forms staying the printed string.
     """
 
-    assert DERIVATION_VERSION == "14"
+    assert DERIVATION_VERSION == "15"
 
 
 # ------------------------------------------------- exam.state guard (ratified rule)
@@ -1376,7 +1378,7 @@ def test_non_exam_head_with_abstained_exam_name_suppresses_all_siblings() -> Non
     assert all(r.reason == "guard_violation" for r in result.rejections if r.guard)
     fee = next(r for r in result.rejections if r.predicate == "exam.fee")
     assert fee.guard_evidence is not None
-    assert "Guest" in fee.guard_evidence["tokens"]
+    assert any("guest" in token.casefold() for token in fee.guard_evidence["tokens"])
 
 
 def test_non_exam_head_with_guard_rejected_exam_name_suppresses_siblings() -> None:
@@ -1448,6 +1450,29 @@ def test_resolved_exam_name_is_not_suppressed_by_non_exam_head_wording() -> None
         "exam.registration_closes",
         "exam.fee",
     } <= predicates
+
+
+def test_faculty_of_institution_head_does_not_suppress_genuine_siblings() -> None:
+    """Precision control (scripted boundary shape): ``Faculty of …`` heading
+    a genuine exam notification is an institution name, not a faculty
+    notice — even when that title was quoted AS ``exam_name`` and rejected,
+    the genuine siblings pass."""
+    text = (
+        "Faculty of Paramedical Sciences\n"
+        "XYZ Entrance Test 2027\n"
+        "Online registration closes on 18.11.2026.\n"
+    )
+    document = _minimal_notification(
+        exam_name=field("Faculty of Paramedical Sciences"),
+        cycle_year=field("XYZ Entrance Test 2027"),
+        registration_closes=field("Online registration closes on 18.11.2026"),
+    )
+
+    result = validate(document, text)
+
+    assert not any(r.guard == "non_exam_document" for r in result.rejections)
+    predicates = {c.predicate for c in result.claims}
+    assert {"exam.cycle_year", "exam.registration_closes"} <= predicates
 
 
 def test_abstained_exam_name_without_non_exam_head_wording_keeps_siblings() -> None:
@@ -1633,10 +1658,10 @@ def test_cycle_year_batch_context_genuine_forms_pass() -> None:
     with session wording nearby, a range form, and a standalone title year
     with no batch wording all pass (value-neutral repeats are covered by
     ``test_cycle_year_repeated_standalone_year_resolves_value_neutral``)."""
-    for text, quote in (
-        ("2026 session batch list\n", "2026"),
-        ("Batch 2025-27\n", "2025-27"),
-        ("XYZ Entrance Test 2027\n", "2027"),
+    for text, quote, expected in (
+        ("2026 session batch list\n", "2026", 2026),
+        ("Batch 2025-27\n", "2025-27", "2025-27"),
+        ("XYZ Entrance Test 2027\n", "2027", 2027),
     ):
         document = _minimal_notification(cycle_year=field(quote))
 
@@ -1645,7 +1670,7 @@ def test_cycle_year_batch_context_genuine_forms_pass() -> None:
         assert not any(r.predicate == "exam.cycle_year" for r in result.rejections), text
         years = [c for c in result.claims if c.predicate == "exam.cycle_year"]
         assert len(years) == 1, text
-        assert years[0].value == quote, text
+        assert years[0].value == expected, text
 
 
 def test_cycle_year_spaced_slash_ranges_and_dates_are_not_weak() -> None:
@@ -1694,8 +1719,72 @@ def test_cycle_year_repeated_standalone_year_resolves_value_neutral() -> None:
     assert not any(r.predicate == "exam.cycle_year" for r in result.rejections)
     years = [c for c in result.claims if c.predicate == "exam.cycle_year"]
     assert len(years) == 1
-    assert years[0].value == "2027"
+    assert years[0].value == 2027  # v15: typed int, same year value
     assert years[0].qualifier["disambiguation"] == "value_neutral"
+
+
+# ------------------------------------------- cycle_year typed value (v15)
+#
+# 2666 shape: ``वर्ष-2025`` derived the raw printed phrase as the value
+# while sibling cycle claims carried the bare year. A single-year span
+# now derives the int year; ranges stay the printed string; the span
+# (provenance) is the full printed phrase either way.
+
+
+def test_cycle_year_hindi_single_year_derives_int() -> None:
+    import json
+
+    text = "XYZ Entrance Test\nवर्ष-2025\n"
+    document = _minimal_notification(cycle_year=field("वर्ष-2025"))
+
+    result = validate(document, text)
+
+    years = [c for c in result.claims if c.predicate == "exam.cycle_year"]
+    assert len(years) == 1
+    assert years[0].value == 2025
+    assert isinstance(years[0].value, int)
+    assert json.dumps(years[0].value) == "2025"  # JSON number, not a string
+    # Provenance unchanged: the span is still the full printed phrase.
+    assert years[0].quote == "वर्ष-2025"
+    assert text[years[0].char_start : years[0].char_end] == "वर्ष-2025"
+
+
+def test_cycle_year_bare_year_derives_int_unchanged_value() -> None:
+    text = "XYZ Entrance Test\nYear 2026\n"
+    document = _minimal_notification(cycle_year=field("2026"))
+
+    result = validate(document, text)
+
+    years = [c for c in result.claims if c.predicate == "exam.cycle_year"]
+    assert len(years) == 1
+    assert years[0].value == 2026
+    assert isinstance(years[0].value, int)
+
+
+def test_cycle_year_range_stays_printed_string() -> None:
+    for quote in ("2026-27", "2026/27"):
+        text = f"XYZ Entrance Test {quote}\n"
+        document = _minimal_notification(cycle_year=field(quote))
+
+        result = validate(document, text)
+
+        years = [c for c in result.claims if c.predicate == "exam.cycle_year"]
+        assert len(years) == 1, quote
+        assert years[0].value == quote
+        assert isinstance(years[0].value, str)
+
+
+def test_cycle_year_title_phrase_derives_int_with_full_span() -> None:
+    text = "MHT-CET (PCB) 2027\n"
+    document = _minimal_notification(cycle_year=field("MHT-CET (PCB) 2027"))
+
+    result = validate(document, text)
+
+    years = [c for c in result.claims if c.predicate == "exam.cycle_year"]
+    assert len(years) == 1
+    assert years[0].value == 2027
+    assert years[0].quote == "MHT-CET (PCB) 2027"
+    assert text[years[0].char_start : years[0].char_end] == "MHT-CET (PCB) 2027"
 
 
 # ------------------------------------------- guard evidence (trigger record)

@@ -210,7 +210,12 @@ REWRITE_CONFIDENCE_PENALTY = 0.95
 #: ``non_exam_document`` (2736/2738/2739/2745: guest-faculty and
 #: reappointment notices emitting cycle/registration claims for an exam
 #: that does not exist in the document).
-DERIVATION_VERSION = "14"
+#: "15": ``exam.cycle_year`` derives a typed value — a single-year span
+#: (bare ``2026``, Hindi ``वर्ष-2025``, an exam title's year) yields the
+#: int year (2666 shape: the raw ``वर्ष-2025`` string sat beside bare-year
+#: siblings); a range form (``2026-27``) stays the printed string. Spans
+#: are unchanged — only the derived value's type moves.
+DERIVATION_VERSION = "15"
 
 RejectionReason = Literal[
     "missing_quote",
@@ -663,15 +668,21 @@ _SCHEDULE_HEAD_WORD = re.compile(r"(?i)\b(?:schedule|allotment|table)\b")
 #: Non-examination head wording (derivation v14; docs 658/732/156 shapes):
 #: a guest-faculty / recruitment / reappointment notice's head zone. The
 #: same head region and the same ``exam_name``-failed precondition family
-#: as the counselling head prong; English tokens plus their Hindi print
-#: (अतिथि = guest, संकाय = faculty, भर्ती = recruitment, पुनर्नियुक्ति =
-#: reappointment). A genuine exam document whose ``exam_name`` resolved is
-#: never touched by this wording, and an abstained ``exam_name`` on a
-#: genuine exam document with none of this wording in its head is
-#: unaffected — the head shape, not the abstention alone, decides.
+#: as the counselling head prong. The tokens are notice *phrases*, not
+#: bare words: ``Faculty of Paramedical Sciences`` heading a genuine exam
+#: notification is an institution name, never this shape, while
+#: ``Guest Faculty Recruitment`` / ``faculty vacancy`` / reappointment
+#: wording is. Hindi print: अतिथि शिक्षक (guest teacher), शिक्षक भर्ती
+#: (teacher recruitment), पुनर्नियुक्ति (reappointment).
 _NON_EXAM_HEAD_WORDING = re.compile(
-    r"(?i)\b(?:recruitment|faculty|guest|re-?appoint\w*)\b"
-    r"|अतिथि|संकाय|भर्ती|पुनर्नियुक्ति|पुनः\s*नियुक्ति"
+    r"(?i)\bguest\s+(?:faculty|lecturer|lecturers|teacher|teachers|professor|professors|staff)\b"
+    r"|\brecruitment\b|\bre-?appoint\w*\b"
+    r"|\bfaculty\b[^.\n]{0,40}\b(?:recruitment|vacancy|vacancies|appointment|appointments|positions?|hiring)\b"
+    r"|\b(?:recruitment|vacancy|vacancies|appointment|appointments|positions?)\b[^.\n]{0,40}\bfaculty\b"
+    r"|अतिथि\s*(?:शिक्षक|संकाय|व्याख्याता|अध्यापक)"
+    r"|पुनर्नियुक्ति|पुनः\s*नियुक्ति"
+    r"|(?:शिक्षक|संकाय|अध्यापक)\s*भर्ती"
+    r"|भर्ती\s*(?:सूचना|विज्ञप्ति)[^\n]{0,40}(?:शिक्षक|संकाय|अध्यापक)"
 )
 _REGISTRATION_DATE_PREDICATES = (
     "exam.registration_opens",
@@ -848,6 +859,34 @@ def _cycle_year_weak_span(text: str, start: int, end: int) -> tuple[str, str, in
         ):
             return digits, "bare_year_no_cycle_wording", run.start(), run.end()
     return None
+
+
+_CYCLE_YEAR_TOKEN = re.compile(r"(?<!\d)(?:19|20)\d\d(?!\d)")
+_CYCLE_RANGE_TAIL = re.compile(r"\s*(?:-|/)\s*(?:\d{2}|\d{4})(?!\d)")
+
+
+def _cycle_year_typed_value(value: str) -> int | None:
+    """The int year a single-year cycle span states, or ``None``.
+
+    Derivation v15 (2666 shape): the value-neutral text derivation returned
+    the raw printed phrase (``वर्ष-2025``) while sibling cycle claims carry
+    the bare year — one predicate, two types. A span printing exactly one
+    distinct 4-digit year and no range tail (``2026-27`` / ``2026/27``)
+    derives that year as an int, whatever wording wraps it (``वर्ष-2025``,
+    ``XYZ Entrance Test 2027``, bare ``2026``); the claim span stays the
+    full printed phrase, so provenance is unchanged. A range form, several
+    distinct years, or no year keeps the printed string exactly as today.
+    Consumers already read the value through ``str(...)`` first
+    (``exam_windows._year_of``, filters ``_cycle_of``), so int aligns
+    without forking them.
+    """
+    years = {match.group(0) for match in _CYCLE_YEAR_TOKEN.finditer(value)}
+    if len(years) != 1:
+        return None
+    for match in _CYCLE_YEAR_TOKEN.finditer(value):
+        if _CYCLE_RANGE_TAIL.match(value[match.end() :]) is not None:
+            return None
+    return int(next(iter(years)))
 
 
 _PERIOD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -4645,6 +4684,12 @@ def _derive(
         return DerivedValue(
             None, reason="unparseable_value", detail="text span is empty after narrowing"
         )
+    if spec.predicate == "exam.cycle_year":
+        # Derivation v15: a single-year span derives the typed int year
+        # (span/provenance untouched); range forms keep the printed string.
+        typed_year = _cycle_year_typed_value(value)
+        if typed_year is not None:
+            return DerivedValue(typed_year)
     polarity = _parse_boolean(span_text) if spec.records_polarity else None
     return DerivedValue(value, polarity=polarity)
 
