@@ -122,7 +122,7 @@ def test_v3_schema_declares_the_window_fields() -> None:
         "requires_travel",
         "fee_amount",
     }
-    assert specs["sitting_dates"].unit_kind == "text"
+    assert specs["sitting_dates"].unit_kind == "date"
     assert specs["scope"].unit_kind == "text"
     assert specs["state"].unit_kind == "text"
     ExamNotification.validate_schema()
@@ -133,7 +133,7 @@ def test_new_predicates_are_registry_rows() -> None:
 
     assert specs["exam.scope"].unit_kind == "text"
     assert specs["exam.state"].unit_kind == "text"
-    assert specs["exam.sitting_dates"].unit_kind == "text"
+    assert specs["exam.sitting_dates"].unit_kind == "date"
 
 
 def test_old_prompt_payloads_still_validate_against_the_v3_schema() -> None:

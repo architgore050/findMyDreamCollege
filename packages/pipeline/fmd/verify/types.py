@@ -72,6 +72,17 @@ class ClaimView:
     #: The guard is the ratified decider for that predicate, so the verifier
     #: never flips such a claim through wrong_field repair.
     exam_state_guard_passed: bool = False
+    #: Money derivation evidence (verify@v7): where the claim's currency and
+    #: period came from when they are not printed in the quote span, plus the
+    #: borrowed token verbatim and its span. A ``document_single_token``
+    #: currency satisfies the printed-currency requirement exactly as a span
+    #: token would — span-local absence beside it is not rejection grounds.
+    currency_source: str | None = None
+    currency_token: str | None = None
+    currency_span: tuple[int, int] | None = None
+    period_source: str | None = None
+    period_token: str | None = None
+    period_span: tuple[int, int] | None = None
 
     @classmethod
     def from_claim(cls, claim: Any, *, key: str | None = None) -> ClaimView:
@@ -116,6 +127,14 @@ class ClaimView:
             ),
             scope_span=_span_of(qualifier, "scope_char_start", "scope_char_end"),
             exam_state_guard_passed=qualifier.get("exam_state_guard") == "passed",
+            currency_source=_text_or_none(qualifier.get("currency_source")),
+            currency_token=_text_or_none(qualifier.get("currency_token")),
+            currency_span=_span_of(
+                qualifier, "currency_token_char_start", "currency_token_char_end"
+            ),
+            period_source=_text_or_none(qualifier.get("period_source")),
+            period_token=_text_or_none(qualifier.get("period_token")),
+            period_span=_span_of(qualifier, "period_token_char_start", "period_token_char_end"),
         )
 
 

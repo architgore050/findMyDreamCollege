@@ -194,9 +194,11 @@ def test_exact_notification_resolves_spans_and_qualifiers() -> None:
     assert closes.qualifier["tz"] == "Asia/Kolkata"
 
     sittings = next(c for c in result.claims if c.predicate == "exam.sitting_dates")
-    assert "22 April 2027" in sittings.value
-    # The sitting-date claim is informational text, never a gated date value.
-    assert sittings.qualifier.get("precision") is None
+    # Derivation v13: parsed ISO dates, never the prose sentence.
+    assert sittings.value == ["2027-04-22", "2027-04-23"]
+    # Still informational: precision is recorded, but no gated instant/tz.
+    assert sittings.qualifier.get("precision") == "day"
+    assert sittings.qualifier.get("tz") is None
 
     opens = next(c for c in result.claims if c.predicate == "exam.registration_opens")
     assert opens.value == "2027-01-12"
@@ -267,7 +269,7 @@ def test_registration_close_is_not_taken_from_a_sitting_sentence() -> None:
     assert "exam.registration_closes" not in predicates
     assert "exam.sitting_dates" in predicates
     sitting = next(c for c in result.claims if c.predicate == "exam.sitting_dates")
-    assert "22 April 2027" in sitting.value
+    assert sitting.value == ["2027-04-22"]
 
 
 # ------------------------------------------------- interleaved table cells
@@ -370,7 +372,7 @@ def test_a_non_date_field_never_falls_back_to_a_date_token() -> None:
 
 RANGE_TEXT = (
     "State Entrance Cell\n"
-    "NEET UG counselling schedule 2026\n"
+    "NEET UG registration notification 2026\n"
     "Online registration window: 10.10.2026 to 18.10.2026 for eligible candidates.\n"
 )
 
@@ -401,8 +403,8 @@ def test_range_span_through_validate_document_closes_on_last_date() -> None:
         registration_closes=field("10.10.2026 to 18.10.2026"),
     )
     document.state = field("State Entrance Cell")
-    document.exam_name = field("NEET UG counselling schedule 2026")
-    document.cycle_year = field("NEET UG counselling schedule 2026")
+    document.exam_name = field("NEET UG registration notification 2026")
+    document.cycle_year = field("NEET UG registration notification 2026")
     document.scope = None
     document.sitting_dates = None
     document.requires_travel = None
@@ -467,9 +469,15 @@ def test_derivation_version_is_9() -> None:
     (``/ 2026/ 43115``, ``… /2026``). v10 closes composite-duration evasion
     (sub-span quote before a followed-by/& internship component derives
     from the sentence-extended span) and glued number words (``offour``).
+    v11 makes the exam.state guard require a canonical standalone state
+    token (doc351 composite ``राज.सरकार`` shape). v12 fires the counselling
+    head prong regardless of the exam_name outcome (docs 564/638) and
+    rejects admission demand-draft amounts as exam.fee (doc450 2622).
+    v13 allows OCR-spaced slashes in date tokens and derives sitting_dates
+    as parsed ISO dates, never the prose sentence (2619 shape).
     """
 
-    assert DERIVATION_VERSION == "10"
+    assert DERIVATION_VERSION == "13"
 
 
 # ------------------------------------------------- exam.state guard (ratified rule)
@@ -628,6 +636,68 @@ def test_result_declaration_rejects_sitting_dates_coded() -> None:
     assert rejections[0].guard == "quote_rejects:exam.sitting_dates"
 
 
+# ------------------------------------------- spaced slashes + sitting ISO (v13)
+#
+# OCR-spaced slashes ("30 / 09/2026") previously parsed as month 2026-09
+# (the unspaced tail matched a month pattern) or refused. Every date
+# predicate shares the parser, so opens/closes/valid_until/sitting all
+# take the spaced token exactly. Sitting values are the parsed ISO list,
+# never the prose sentence (2619 shape); dateless prose refuses coded.
+
+
+def test_spaced_slash_dates_parse_exact_for_every_date_predicate() -> None:
+    opens = derived("registration opens 30 / 09/2026", predicate="exam.registration_opens")
+    assert opens.value == "2026-09-30"
+    assert opens.date_text == "30 / 09/2026"
+    assert opens.reason is None
+
+    closes = derived("closes 30 / 09/2026", predicate="exam.registration_closes")
+    assert closes.value == "2026-09-30"
+    assert closes.reason is None
+
+    valid_until = derived("valid until 30 / 09/2026", predicate="accreditation.valid_until")
+    assert valid_until.value == "2026-09-30"
+    assert valid_until.reason is None
+
+    sitting = derived("conducted on 30 / 09/2026", predicate="exam.sitting_dates")
+    assert sitting.value == ["2026-09-30"]
+    assert sitting.reason is None
+
+
+def test_spaced_slash_window_opens_first_closes_last() -> None:
+    span = "window: 01 / 10/2026 to 30 / 10/2026"
+    assert derived(span, predicate="exam.registration_opens").value == "2026-10-01"
+    assert derived(span, predicate="exam.registration_closes").value == "2026-10-30"
+
+
+def test_sitting_prose_span_derives_iso_list_not_the_sentence() -> None:
+    """2619 shape: a full Hindi sentence containing the date derives the
+    parsed ISO date(s), not the sentence as the claim value."""
+    quote = "परीक्षा का आयोजन 22 अप्रैल 2027 को किया जाएगा"
+    text = f"सूचना\n{quote}।\n"
+    document = _minimal_notification(sitting_dates=field(quote))
+
+    result = validate(document, text)
+
+    sittings = [c for c in result.claims if c.predicate == "exam.sitting_dates"]
+    assert len(sittings) == 1
+    assert sittings[0].value == ["2027-04-22"]
+    assert sittings[0].qualifier["date_text"] == "22 अप्रैल 2027"
+
+
+def test_dateless_sitting_prose_refuses_coded() -> None:
+    quote = "परीक्षा का आयोजन शीघ्र किया जाएगा"
+    text = f"सूचना\n{quote}।\n"
+    document = _minimal_notification(sitting_dates=field(quote))
+
+    result = validate(document, text)
+
+    assert not any(c.predicate == "exam.sitting_dates" for c in result.claims)
+    rejections = [r for r in result.rejections if r.predicate == "exam.sitting_dates"]
+    assert len(rejections) == 1
+    assert rejections[0].reason == "unparseable_value"
+
+
 # ------------------------------------------------- exam.state tightened rule
 #
 # A specific derived value passes only on a token matching ITSELF (word or
@@ -681,6 +751,85 @@ def test_exam_state_abbreviation_in_context_matches_specific_value() -> None:
         exam_name=field("XYZ Entrance 2027"),
         cycle_year=field("2027"),
         state=ExtractedField(quote="uttar pradesh", context="U.P. Technical Board", confidence=0.9),
+    )
+
+    result = validate(document, text)
+
+    assert any(c.predicate == "exam.state" for c in result.claims)
+    assert not any(r.predicate == "exam.state" for r in result.rejections)
+
+
+# ------------------------------------------- canonical state token (v11)
+#
+# Doc351 shape: the derived value ``राज.सरकार`` was published because the
+# abbreviation fragment ``राज.`` inside the composite signature-block token
+# matched. The guard now requires a canonical standalone token (full
+# English/Hindi name or standard abbreviation from config/countries.yaml);
+# a non-canonical specific value abstains coded.
+
+
+def test_exam_state_composite_signature_token_rejects_coded() -> None:
+    """Doc351 shape: ``राज.सरकार`` in the signature block is not a state."""
+
+    text = "चिकित्सा एवं स्वास्थ्य सेवायें, राज.सरकार, जयपुर\nXYZ Entrance 2027\n"
+    document = _state_document(
+        exam_name=field("XYZ Entrance 2027"),
+        cycle_year=field("2027"),
+        state=field("राज.सरकार"),
+    )
+
+    result = validate(document, text)
+
+    assert not any(c.predicate == "exam.state" for c in result.claims)
+    rejections = [r for r in result.rejections if r.predicate == "exam.state"]
+    assert len(rejections) == 1
+    assert rejections[0].reason == "guard_violation"
+    assert rejections[0].guard == "exam_state_token_missing"
+
+
+def test_exam_state_hindi_full_name_passes() -> None:
+    text = "राजस्थान स्वास्थ्य विज्ञान विश्वविद्यालय, जयपुर\nXYZ Entrance 2027\n"
+    document = _state_document(
+        exam_name=field("XYZ Entrance 2027"),
+        cycle_year=field("2027"),
+        state=field("राजस्थान"),
+    )
+
+    result = validate(document, text)
+
+    assert any(c.predicate == "exam.state" for c in result.claims)
+    assert not any(r.predicate == "exam.state" for r in result.rejections)
+
+
+def test_exam_state_full_name_not_saved_by_composite_fragment() -> None:
+    """Token-boundary: ``राज`` inside ``राज.सरकार`` never matches राजस्थान —
+    a generic value whose only cited context is the composite rejects."""
+
+    text = "State Entrance Cell, राज.सरकार, जयपुर\nXYZ Entrance 2027\n"
+    document = _state_document(
+        exam_name=field("XYZ Entrance 2027"),
+        cycle_year=field("2027"),
+        state=ExtractedField(
+            quote="State Entrance Cell", context="राज.सरकार, जयपुर", confidence=0.9
+        ),
+    )
+
+    result = validate(document, text)
+
+    assert not any(c.predicate == "exam.state" for c in result.claims)
+    rejections = [r for r in result.rejections if r.predicate == "exam.state"]
+    assert len(rejections) == 1
+    assert rejections[0].guard == "exam_state_token_missing"
+
+
+def test_exam_state_standalone_uppercase_code_passes() -> None:
+    """Run-8 behaviour: a bare standard code token ("UP") certifies UP."""
+
+    text = "uttar pradesh entrance cell\nUP Technical Education Board\nXYZ Entrance 2027\n"
+    document = _state_document(
+        exam_name=field("XYZ Entrance 2027"),
+        cycle_year=field("2027"),
+        state=ExtractedField(quote="uttar pradesh", context="UP Technical Board", confidence=0.9),
     )
 
     result = validate(document, text)
@@ -835,6 +984,41 @@ def test_doc450_counselling_demand_draft_rejects_exam_fee_coded() -> None:
     assert rejections[0].guard == "counselling_schedule_without_exam_name"
 
 
+def test_admission_demand_draft_rejects_exam_fee_coded() -> None:
+    """Doc450 2622 shape (derivation v12): a lakh-scale admission demand
+    draft for a constituent college quoted as ``exam.fee`` rejects coded —
+    an admission payment is not the exam fee. No counselling wording and
+    no abstained exam_name: the DD prong fires on its own."""
+    text = "संविधानिक महाविद्यालय में प्रवेश हेतु प्रवेश राशि रुपये 01 लाख का डिमांड ड्राफ्ट जमा करें।\n"
+    document = _minimal_notification(
+        fee_amount=field("रुपये 01 लाख का डिमांड ड्राफ्ट"),
+    )
+
+    result = validate(document, text)
+
+    assert not any(c.predicate == "exam.fee" for c in result.claims)
+    rejections = [r for r in result.rejections if r.predicate == "exam.fee"]
+    assert len(rejections) == 1
+    assert rejections[0].reason == "guard_violation"
+    assert rejections[0].guard == "admission_dd_fee"
+
+
+def test_genuine_exam_fee_payable_by_draft_without_admission_context_passes() -> None:
+    """The DD prong needs admission context: a genuine application fee that
+    merely states it is payable by demand draft still passes."""
+    text = "XYZ Entrance Test 2027\nApplication fee: INR 500, payable by demand draft\n"
+    document = _minimal_notification(
+        exam_name=field("XYZ Entrance Test 2027"),
+        fee_amount=field("Application fee: INR 500, payable by demand draft"),
+    )
+
+    result = validate(document, text)
+
+    fees = [c for c in result.claims if c.predicate == "exam.fee"]
+    assert len(fees) == 1
+    assert fees[0].value == 500
+
+
 def test_genuine_exam_fee_without_counselling_nearby_passes() -> None:
     """The counselling fee prong is local and gated like the date prong: a
     genuine application fee with no counselling wording nearby passes even
@@ -918,9 +1102,12 @@ def test_doc29_counselling_window_with_abstained_exam_name_abstains_both_dates()
     assert all(r.reason == "guard_violation" for r in result.rejections)
 
 
-def test_exam_named_dates_pass_even_in_a_counselling_schedule_window() -> None:
-    """``exam_name`` resolved: the dates pass as today, counselling wording
-    in the neighbourhood notwithstanding."""
+def test_counselling_head_rejects_dates_even_when_exam_name_resolved() -> None:
+    """Derivation v12 (docs 564/638): the head prong fires regardless of the
+    ``exam_name`` outcome — a counselling-schedule heading in the document
+    head is schedule evidence for the whole window even when the model
+    emitted a (counselling-titled) exam name. The nearby-token prong keeps
+    its abstained gate; this shape fires on the head alone."""
     text = (
         "NEET UG 2026 counselling schedule\n"
         "Online registration window: 10.10.2026 to 18.10.2026 for eligible candidates.\n"
@@ -933,10 +1120,51 @@ def test_exam_named_dates_pass_even_in_a_counselling_schedule_window() -> None:
 
     result = validate(document, text)
 
-    assert not any(r.predicate.startswith("exam.registration") for r in result.rejections)
-    by_predicate = {c.predicate: c for c in result.claims}
-    assert by_predicate["exam.registration_opens"].value == "2026-10-10"
-    assert by_predicate["exam.registration_closes"].value == "2026-10-18"
+    assert not any(c.predicate.startswith("exam.registration") for c in result.claims)
+    guards = {
+        r.predicate: r.guard
+        for r in result.rejections
+        if r.predicate.startswith("exam.registration")
+    }
+    assert guards == {
+        "exam.registration_opens": "counselling_schedule_without_exam_name",
+        "exam.registration_closes": "counselling_schedule_without_exam_name",
+    }
+    assert all(r.reason == "guard_violation" for r in result.rejections)
+
+
+def test_counselling_title_as_exam_name_rejects_dates_and_fee_coded() -> None:
+    """Docs 564/638 shape: the model emits the counselling title AS
+    ``exam_name``; the head prong rejects the registration dates AND the
+    fee at extraction instead of letting them reach the verifier."""
+    text = (
+        "State Counselling (3rd Round) Schedule 2026\n"
+        "Registration-cum-counselling window: 10.10.2026 to 18.10.2026.\n"
+        "Counselling fee: INR 2000 per round\n"
+    )
+    document = _minimal_notification(
+        exam_name=field("State Counselling (3rd Round) Schedule 2026"),
+        registration_opens=field("Registration-cum-counselling window: 10.10.2026 to 18.10.2026"),
+        registration_closes=field("Registration-cum-counselling window: 10.10.2026 to 18.10.2026"),
+        fee_amount=field("Counselling fee: INR 2000 per round"),
+    )
+
+    result = validate(document, text)
+
+    predicates = {c.predicate for c in result.claims}
+    assert "exam.registration_opens" not in predicates
+    assert "exam.registration_closes" not in predicates
+    assert "exam.fee" not in predicates
+    guards = {
+        r.predicate: r.guard
+        for r in result.rejections
+        if r.predicate in ("exam.registration_opens", "exam.registration_closes", "exam.fee")
+    }
+    assert guards == {
+        "exam.registration_opens": "counselling_schedule_without_exam_name",
+        "exam.registration_closes": "counselling_schedule_without_exam_name",
+        "exam.fee": "counselling_schedule_without_exam_name",
+    }
 
 
 # ------------------------------------------- counselling guard at real distances (v8)
@@ -1059,9 +1287,10 @@ def test_genuine_registration_passes_when_exam_name_abstained_without_counsellin
     assert by_predicate["exam.registration_closes"].value == "2026-11-18"
 
 
-def test_exam_named_dates_pass_at_real_counselling_distances() -> None:
-    """Negative control at doc29 distances: ``exam_name`` resolved, so the
-    head counselling-schedule heading cannot block the dates."""
+def test_exam_named_dates_reject_at_real_counselling_distances() -> None:
+    """Doc29 distances under derivation v12: ``exam_name`` resolved does not
+    save the dates — the head counselling-schedule heading (312+ chars
+    away, intervening rows) rejects both coded via the head prong."""
     text, opens_quote, closes_quote = _doc29_real_distance_text()
     document = _minimal_notification(
         exam_name=field("NEET UG 2026"),
@@ -1071,10 +1300,16 @@ def test_exam_named_dates_pass_at_real_counselling_distances() -> None:
 
     result = validate(document, text)
 
-    assert not any(r.predicate.startswith("exam.registration") for r in result.rejections)
-    by_predicate = {c.predicate: c for c in result.claims}
-    assert by_predicate["exam.registration_opens"].value == "2026-10-10"
-    assert by_predicate["exam.registration_closes"].value == "2026-10-18"
+    assert not any(c.predicate.startswith("exam.registration") for c in result.claims)
+    guards = {
+        r.predicate: r.guard
+        for r in result.rejections
+        if r.predicate.startswith("exam.registration")
+    }
+    assert guards == {
+        "exam.registration_opens": "counselling_schedule_without_exam_name",
+        "exam.registration_closes": "counselling_schedule_without_exam_name",
+    }
 
 
 # ------------------------------------------- cycle_year weak-span guard

@@ -378,9 +378,20 @@ class _Draft:
         if self.observed_at is None or observed > self.observed_at:
             self.observed_at = observed
         if predicate == EXAM_SITTINGS:
-            text = str(_get(claim, "value") or "").strip()
-            if text and text not in self.sittings:
-                self.sittings.append(text)
+            # Derivation v13 claims carry the parsed ISO date list; claims
+            # derived before it carry the printed prose. Both shapes are
+            # append-only history, so both read here — a list extends, a
+            # legacy string appends verbatim.
+            value = _get(claim, "value")
+            if isinstance(value, (list, tuple)):
+                for item in value:
+                    text = str(item or "").strip()
+                    if text and text not in self.sittings:
+                        self.sittings.append(text)
+            else:
+                text = str(value or "").strip()
+                if text and text not in self.sittings:
+                    self.sittings.append(text)
             return
         if predicate not in (EXAM_OPENS, EXAM_CLOSES):
             return

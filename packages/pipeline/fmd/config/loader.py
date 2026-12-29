@@ -256,6 +256,19 @@ def _validate_cross_references(registry: Registry, errors: list[str]) -> None:
                 "admissions_calendar, fee_disclosure, col_basket, licensure_gate, "
                 "student_work_rights, outcome_data) or disable the country."
             )
+        seen_state_codes: set[str] = set()
+        for state in country.states:
+            if state.code in seen_state_codes:
+                errors.append(
+                    f"countries.yaml: country {code!r} declares state code "
+                    f"{state.code!r} twice; the state vocabulary is a single list."
+                )
+            seen_state_codes.add(state.code)
+            if not state.name.strip() or not state.hindi.strip():
+                errors.append(
+                    f"countries.yaml: state {state.code!r} of country {code!r} must "
+                    "declare both its English and Hindi full names."
+                )
 
     seen_source_ids: set[str] = set()
     denied = sources.denied_domains()
@@ -424,6 +437,16 @@ def _validate_cross_references(registry: Registry, errors: list[str]) -> None:
             errors.append(f"{where}: country {exam.country!r} is not declared in countries.yaml")
         if exam.scope not in {"national", "state", "institution"}:
             errors.append(f"{where}: scope must be national|state|institution, got {exam.scope!r}")
+        if exam.state is not None and exam.country in countries.countries:
+            declared = {entry.code for entry in countries.countries[exam.country].states}
+            codes = [exam.state] if isinstance(exam.state, str) else list(exam.state)
+            for state_code in codes:
+                if state_code not in declared:
+                    errors.append(
+                        f"{where}: state {state_code!r} is not in countries.yaml's "
+                        f"canonical state vocabulary for {exam.country!r}; add it there "
+                        "(the single list) instead of inventing a code here."
+                    )
 
     seen_categories: set[str] = set()
     for category in cost_rules.cost_categories:

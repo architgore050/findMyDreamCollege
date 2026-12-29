@@ -102,6 +102,7 @@ from bisect import bisect_right
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, time, timedelta, timezone
+from functools import cache
 from pathlib import Path
 from typing import Any, Literal
 
@@ -177,7 +178,31 @@ REWRITE_CONFIDENCE_PENALTY = 0.95
 #: A money span whose page/section scope prints no currency borrows the
 #: document's single distinct token when it has exactly one
 #: (``document_single_token``); multi-token documents still refuse.
-DERIVATION_VERSION = "10"
+#: "11": the ``exam.state`` guard requires a CANONICAL state token — a full
+#: state name (English or Hindi) or a standard abbreviation from the single
+#: vocabulary in ``config/countries.yaml``, matched as a standalone
+#: whitespace/punctuation-delimited token, never as a substring of a
+#: composite (doc351: the derived value ``राज.सरकार`` matched the
+#: abbreviation ``राज.`` inside the signature-block composite and was
+#: published; a non-canonical value now abstains coded, and an unrelated
+#: Titlecase token never saves a specific value). The same bump carries
+#: borrowed-money evidence onto the claim qualifier (the borrowed currency
+#: token's verbatim text + span for ``document`` / ``document_single_token``
+#: / ``sibling:`` sources, and the period sibling's printed span), so the
+#: verifier judges the derivation's evidence instead of span-local absence
+#: (doc301 claim 2610 shape).
+#: "12": the counselling cross-guard's head prong fires regardless of the
+#: ``exam_name`` outcome (docs 564/638 emitted the counselling title AS
+#: ``exam_name``, bypassing the abstained gate; a counselling-schedule
+#: heading in the document head now rejects registration dates and
+#: ``exam.fee`` coded), and an admission demand-draft amount
+#: (``प्रवेश राशि`` / demand draft with admission context) quoted as
+#: ``exam.fee`` rejects coded (doc450 2622 shape).
+#: "13": date tokens allow OCR spacing around slashes (``30 / 09/2026``
+#: parses as 2026-09-30 for every date predicate sharing the parser), and
+#: ``exam.sitting_dates`` derives the parsed ISO date list instead of the
+#: raw prose sentence (claim 2619 shape; dateless prose refuses coded).
+DERIVATION_VERSION = "13"
 
 RejectionReason = Literal[
     "missing_quote",
@@ -591,6 +616,16 @@ REGISTRATION_NEIGHBOURHOOD_CHARS = 200
 #: the span to the neighbourhood).
 _SCRUTINY_TOKEN = re.compile(r"(?i)\bscrutiny\b|स्कूटनी|स्क्यूटनी")
 _SCRUTINY_ENGLISH = re.compile(r"(?i)\bscrutiny\b")
+#: Admission demand-draft wording (derivation v12, doc450 2622 shape): an
+#: amount demanded as a draft for admission/constituent-college joining
+#: (``प्रवेश राशि``; ``रुपये 01 लाख का डिमांड ड्राफ्ट``) is an admission
+#: payment, never the exam fee. Hindi ``प्रवेश राशि`` alone rejects; the
+#: demand-draft token rejects only with admission/constituent context in
+#: the same neighbourhood, so a genuine exam fee merely payable by draft
+#: is untouched.
+_ADMISSION_AMOUNT_HI = re.compile(r"प्रवेश\s+राशि")
+_DEMAND_DRAFT_TOKEN = re.compile(r"(?i)\bdemand\s+draft\b|डिमांड\s+ड्राफ्ट")
+_ADMISSION_DD_CONTEXT = re.compile(r"(?i)\badmission\b|\bconstituent\b")
 #: Predicates a scrutiny window can never evidence: the registration
 #: window and the exam fee (2427: the 500 scrutiny fee as ``exam.fee``).
 _SCRUTINY_GUARD_PREDICATES = frozenset(
@@ -827,7 +862,10 @@ _DOCUMENT_PERIOD_WORDS = {
 
 _DATE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("%Y-%m-%d", re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")),
-    ("%d/%m/%Y", re.compile(r"\b(\d{1,2}/\d{1,2}/\d{4})\b")),
+    # OCR/print spacing around the slashes ("30 / 09/2026") is the same
+    # printed date (derivation v13); the token is normalised for strptime
+    # only, the verbatim printed form stays the claim's date_text.
+    ("%d/%m/%Y", re.compile(r"\b(\d{1,2}\s*/\s*\d{1,2}\s*/\s*\d{4})\b")),
     ("%d-%m-%Y", re.compile(r"\b(\d{1,2}-\d{1,2}-\d{4})\b")),
     ("%d.%m.%Y", re.compile(r"\b(\d{1,2}\.\d{1,2}\.\d{4})\b")),
     ("%d %B %Y", re.compile(r"\b(\d{1,2}\s+[A-Za-z]+\s+\d{4})\b")),
@@ -856,7 +894,42 @@ _MONTH_NUMBERS = {
     "dec": 12,
 }
 _MONTH_YEAR = re.compile(r"\b([A-Za-z]{3,9})\.?,?\s+(20\d{2})\b(?!\s*[–-]\s*\d)")
-_NUMERIC_MONTH_YEAR = re.compile(r"\b(1[0-2]|0?[1-9])/(20\d{2})\b")
+_NUMERIC_MONTH_YEAR = re.compile(r"\b(1[0-2]|0?[1-9])\s*/\s*(20\d{2})\b")
+
+#: Hindi month names as notifications print them ("22 अप्रैल 2027"): the
+#: shared date parser reads them for every date predicate (derivation v13,
+#: so a Hindi sitting/registration sentence derives its date instead of
+#: refusing or passing through as prose). Both ़/़ spellings included.
+_HINDI_MONTHS = {
+    "जनवरी": 1,
+    "फ़रवरी": 2,
+    "फरवरी": 2,
+    "मार्च": 3,
+    "अप्रैल": 4,
+    "मई": 5,
+    "जून": 6,
+    "जुलाई": 7,
+    "अगस्त": 8,
+    "सितम्बर": 9,
+    "सितंबर": 9,
+    "अक्टूबर": 10,
+    "नवम्बर": 11,
+    "नवंबर": 11,
+    "दिसम्बर": 12,
+    "दिसंबर": 12,
+}
+_HINDI_MONTH_ALT = "|".join(_HINDI_MONTHS)
+_HINDI_DATE = re.compile(rf"\b(\d{{1,2}})\s+({_HINDI_MONTH_ALT})\s+(\d{{4}})\b")
+_HINDI_MONTH_YEAR = re.compile(rf"\b({_HINDI_MONTH_ALT})\.?\s+(20\d{{2}})\b")
+
+
+def _hindi_date_iso(match: re.Match[str]) -> str | None:
+    try:
+        return date(
+            int(match.group(3)), _HINDI_MONTHS[match.group(2)], int(match.group(1))
+        ).isoformat()
+    except (KeyError, ValueError):
+        return None
 
 
 def _map_replace(
@@ -3392,6 +3465,15 @@ def _date_scan_text(text: str) -> str:
     return blanked.replace(",", " ")
 
 
+def _strptime_printed_date(token: str, fmt: str):
+    """``strptime`` over a printed token, slash-spacing normalised (v13)."""
+
+    text = _date_scan_text(token)
+    if "/" in fmt:
+        text = re.sub(r"\s*/\s*", "/", text)
+    return datetime.strptime(text, fmt)
+
+
 def _parse_date_token(text: str) -> tuple[str, str] | None:
     """Parse a full printed date; return ``(ISO date, printed token)``."""
 
@@ -3402,9 +3484,13 @@ def _parse_date_token(text: str) -> tuple[str, str] | None:
             continue
         token = text[match.start(1) : match.end(1)]
         try:
-            return datetime.strptime(_date_scan_text(token), fmt).date().isoformat(), token
+            return _strptime_printed_date(token, fmt).date().isoformat(), token
         except ValueError:
             continue
+    for match in _HINDI_DATE.finditer(scan):
+        iso = _hindi_date_iso(match)
+        if iso is not None:
+            return iso, text[match.start() : match.end()]
     return None
 
 
@@ -3423,10 +3509,18 @@ def _parse_all_date_tokens(text: str) -> list[tuple[str, str, int, int]]:
         for match in pattern.finditer(scan):
             token = text[match.start(1) : match.end(1)]
             try:
-                iso = datetime.strptime(_date_scan_text(token), fmt).date().isoformat()
+                iso = _strptime_printed_date(token, fmt).date().isoformat()
             except ValueError:
                 continue
             candidates.append((match.start(1), order, match.end(1), iso, token))
+    hindi_order = len(_DATE_PATTERNS)
+    for match in _HINDI_DATE.finditer(scan):
+        iso = _hindi_date_iso(match)
+        if iso is None:
+            continue
+        candidates.append(
+            (match.start(), hindi_order, match.end(), iso, text[match.start() : match.end()])
+        )
     candidates.sort(key=lambda item: (item[0], item[1]))
     tokens: list[tuple[str, str, int, int]] = []
     occupied_end = -1
@@ -3460,6 +3554,20 @@ def _parse_all_month_tokens(text: str) -> list[tuple[str, str, int, int]]:
                 match.group(0),
             )
         )
+    hindi_offset = offset + len(candidates)
+    for index, match in enumerate(_HINDI_MONTH_YEAR.finditer(text)):
+        month = _HINDI_MONTHS.get(match.group(1))
+        if month is None:
+            continue
+        candidates.append(
+            (
+                match.start(),
+                hindi_offset + index,
+                match.end(),
+                f"{match.group(2)}-{month:02d}",
+                match.group(0),
+            )
+        )
     candidates.sort(key=lambda item: (item[0], item[1]))
     tokens: list[tuple[str, str, int, int]] = []
     occupied_end = -1
@@ -3483,7 +3591,10 @@ _DATE_LAST_PREDICATES = frozenset({"exam.registration_closes", "exam_registratio
 #: sitting, "accreditation.valid_until" is one validity end). A multi-date
 #: span for one of these is refused coded, never silently first-picked.
 #: Unknown/new date predicates default to this single-date rule.
+#: ``exam.sitting_dates`` is the one plural exception (derivation v13): it
+#: takes EVERY date the span prints as an ISO list.
 _DATE_SINGLE_PREDICATES = frozenset({"exam.date", "accreditation.valid_until"})
+_SITTING_DATES_PREDICATES = frozenset({"exam.sitting_dates"})
 
 
 def _pick_date_token(
@@ -3569,8 +3680,31 @@ def _date_derived_value(span_text: str, clean: str, predicate: str | None = None
     "5:00 pm on 12/03/2027" deadline stays on the printed day). A month-only
     span keeps its month as ``YYYY-MM`` with ``precision: month`` — never a
     fabricated day. ``date_text`` always carries the printed token verbatim.
+
+    ``exam.sitting_dates`` (derivation v13) is plural: the value is the ISO
+    list of every date the span prints (deduplicated, print order), never
+    the raw prose sentence around them (claim 2619 shape); a span printing
+    no parseable date refuses coded like every other date predicate.
     """
 
+    if predicate in _SITTING_DATES_PREDICATES:
+        for text in (span_text, clean):
+            tokens = _parse_all_date_tokens(text)
+            if tokens:
+                values = list(dict.fromkeys(iso for iso, _token, _s, _e in tokens))
+                printed = ", ".join(token for _iso, token, _s, _e in tokens)
+                return DerivedValue(values, precision="day", date_text=printed)
+        for text in (span_text, clean):
+            tokens = _parse_all_month_tokens(text)
+            if tokens:
+                values = list(dict.fromkeys(value for value, _t, _s, _e in tokens))
+                printed = ", ".join(token for _v, token, _s, _e in tokens)
+                return DerivedValue(values, precision="month", date_text=printed)
+        return DerivedValue(
+            None,
+            reason="unparseable_value",
+            detail=f"span {span_text!r} is not a recognisable date",
+        )
     for text in (span_text, clean):
         tokens = _parse_all_date_tokens(text)
         if not tokens:
@@ -3664,6 +3798,19 @@ class DerivedValue:
     #: the ``LPA`` unit (which is INR by definition). Recorded on the qualifier
     #: whenever it is not printed in the span.
     currency_from: str | None = None
+    #: The borrowed currency token verbatim and its document span, when the
+    #: currency came from a token outside the claim span (``document`` /
+    #: ``document_single_token`` / ``sibling:…``): the verifier must see the
+    #: printed evidence the derivation borrowed, not judge span-local absence
+    #: (derivation v11, doc301 claim 2610 shape).
+    currency_token: str | None = None
+    currency_token_start: int | None = None
+    currency_token_end: int | None = None
+    #: The period sibling's printed span verbatim + offsets, when the period
+    #: came from the document-level sibling named by ``period_from``.
+    period_token: str | None = None
+    period_token_start: int | None = None
+    period_token_end: int | None = None
     #: Multiplier applied to the printed number (``lakh`` -> 100000). Recorded
     #: on the qualifier so a scaled value is never silently scaled.
     magnitude: int | None = None
@@ -3707,6 +3854,28 @@ def _currency_in(text: str | None) -> str | None:
     """The currency code a printed fragment names, after canonicalisation."""
     codes = _currencies_in(text)
     return codes[0] if codes else None
+
+
+def _currency_token_evidence(
+    text: str, code: str, scope: tuple[int, int] | None = None
+) -> tuple[str, int, int] | None:
+    """The first printed token naming ``code``: verbatim text + document span.
+
+    Canonicalisation maps ``₹``/``Rs.``/``rupees`` to the code; the mapping
+    carries the match back to the verbatim substring of ``text``. With
+    ``scope``, only a token fully inside it counts.
+    """
+
+    clean, mapping = canonicalise(text)
+    for match in _CURRENCY_CODE.finditer(clean):
+        if match.group(1) != code:
+            continue
+        start = mapping[match.start()][0]
+        end = mapping[match.end() - 1][1]
+        if scope is not None and not (scope[0] <= start and end <= scope[1]):
+            continue
+        return text[start:end], start, end
+    return None
 
 
 #: A salary caption that declares its money in lakhs per annum: "Median salary
@@ -3773,6 +3942,7 @@ def _money_derived(
     default_currency_from: str | None,
     cell_currency: str | None = None,
     row_text: str | None = None,
+    default_currency_token: tuple[str, int, int] | None = None,
 ) -> DerivedValue:
     """Parse a money span: currency, one unambiguous amount, magnitude, period."""
     currency_match = _CURRENCY_CODE.search(clean)
@@ -3795,6 +3965,17 @@ def _money_derived(
             default_currency=default_currency,
             default_currency_from=default_currency_from,
         )
+    # The borrowed token's evidence travels only when the default actually
+    # supplied the currency (a nearer header/caption/span declaration wins
+    # and carries its own evidence shape).
+    borrowed_token: tuple[str, int, int] | None = None
+    if (
+        currency is not None
+        and default_currency_token is not None
+        and default_currency_from is not None
+        and currency_from == default_currency_from
+    ):
+        borrowed_token = default_currency_token
     # LPA may be printed in the span itself, in the table's column header, or in
     # a page caption ("Median salary offered (LPA)"). All three are printed
     # declarations of INR lakhs per annum; none is a default.
@@ -3842,6 +4023,9 @@ def _money_derived(
             unit="INR",
             period="per_year",
             currency_from="lpa" if currency is None else currency_from,
+            currency_token=borrowed_token[0] if borrowed_token else None,
+            currency_token_start=borrowed_token[1] if borrowed_token else None,
+            currency_token_end=borrowed_token[2] if borrowed_token else None,
             magnitude=100_000,
             magnitude_text=lpa_text,
         )
@@ -3895,6 +4079,9 @@ def _money_derived(
         unit=currency,
         period=period,
         currency_from=currency_from,
+        currency_token=borrowed_token[0] if borrowed_token else None,
+        currency_token_start=borrowed_token[1] if borrowed_token else None,
+        currency_token_end=borrowed_token[2] if borrowed_token else None,
         magnitude=magnitude,
         magnitude_text=magnitude_text,
     )
@@ -4297,6 +4484,7 @@ def _derive(
     caption: _MoneyCaption | None = None,
     cell_currency: str | None = None,
     row_text: str | None = None,
+    default_currency_token: tuple[str, int, int] | None = None,
 ) -> DerivedValue:
     """Derive ``value``/``unit`` from the resolved span with a typed parser."""
     kind = spec.unit_kind
@@ -4312,6 +4500,7 @@ def _derive(
             default_currency_from=default_currency_from,
             cell_currency=cell_currency,
             row_text=row_text,
+            default_currency_token=default_currency_token,
         )
     if kind in {"count", "hours", "months", "years"}:
         if kind in {"months", "years"}:
@@ -4872,8 +5061,12 @@ def _scoped_document_currency(
     entry: _ResolvedField,
     page_bounds: Sequence[_PageBound],
     section_bounds: _SectionBounds,
-) -> tuple[str, str] | None:
+) -> tuple[str, str, tuple[str, int, int] | None] | None:
     """The one currency token printed in the money span's own scope.
+
+    Returns ``(code, source, token_evidence)``: the verbatim token and its
+    document span ride along so the claim's qualifier can carry the printed
+    evidence the derivation borrowed (derivation v11).
 
     The scope is the span's page when page geometry was supplied, else its
     section, else the whole text; exactly one token there lends its code
@@ -4904,7 +5097,7 @@ def _scoped_document_currency(
         scope = (0, len(text))
     codes = _currencies_in(text[scope[0] : scope[1]]) if scope is not None else []
     if len(codes) == 1:
-        return codes[0], "document"
+        return codes[0], "document", _currency_token_evidence(text, codes[0], scope)
     if len(codes) > 1:
         return None
     # The scope printed no token. With no geometry the scope was the whole
@@ -4913,7 +5106,11 @@ def _scoped_document_currency(
         return None
     document_codes = _currencies_in(text)
     if len(document_codes) == 1:
-        return document_codes[0], "document_single_token"
+        return (
+            document_codes[0],
+            "document_single_token",
+            _currency_token_evidence(text, document_codes[0]),
+        )
     return None
 
 
@@ -5218,6 +5415,7 @@ def validate_document(
     sibling_currency = _context_currency(resolved)
     default_currency = sibling_currency[0] if sibling_currency else None
     default_currency_from = sibling_currency[1] if sibling_currency else None
+    default_currency_token = sibling_currency[2] if sibling_currency else None
     caption_sections = _normalise_sections(sections) if sections else None
     for entry in resolved:
         if entry.rejection is not None or entry.resolution.match is None:
@@ -5227,7 +5425,9 @@ def validate_document(
             if entry.spec.unit_kind == "money"
             else None
         )
-        entry_default_currency, entry_currency_from = default_currency, default_currency_from
+        entry_default_currency = default_currency
+        entry_currency_from = default_currency_from
+        entry_currency_token = default_currency_token
         if entry_default_currency is None and entry.spec.unit_kind == "money":
             # Last resort, still printed evidence: the one currency token in
             # this span's own page/section scope (an annexure sentence away
@@ -5241,7 +5441,7 @@ def validate_document(
                 caption_sections or _SectionBounds((), ()),
             )
             if scoped is not None:
-                entry_default_currency, entry_currency_from = scoped
+                entry_default_currency, entry_currency_from, entry_currency_token = scoped
         span_text = _value_span_text(entry)
         if (
             entry.spec.unit_kind in {"months", "years"}
@@ -5273,6 +5473,7 @@ def validate_document(
             # says "rupees" once before a bare value cell still declares its
             # currency (borrowed only when the row names exactly one).
             row_text=entry.resolution.match.quote,
+            default_currency_token=entry_currency_token,
         )
         if entry.derived.reason is not None:
             entry.rejection = Rejection(
@@ -5389,14 +5590,28 @@ def _outcome(entry: _ResolvedField) -> FieldOutcome:
     )
 
 
-def _context_currency(resolved: list[_ResolvedField]) -> tuple[str, str] | None:
+def _quote_token_evidence(quote: str, code: str, quote_start: int) -> tuple[str, int, int] | None:
+    """The verbatim token naming ``code`` inside a resolved quote, offset."""
+
+    clean, mapping = canonicalise(quote)
+    for match in _CURRENCY_CODE.finditer(clean):
+        if match.group(1) == code:
+            start = quote_start + mapping[match.start()][0]
+            end = quote_start + mapping[match.end() - 1][1]
+            return quote[mapping[match.start()][0] : mapping[match.end() - 1][1]], start, end
+    return None
+
+
+def _context_currency(
+    resolved: list[_ResolvedField],
+) -> tuple[str, str, tuple[str, int, int] | None] | None:
     """The document-level currency context, canonicalised (``rupees`` -> INR).
 
-    Returns ``(code, source)`` where ``source`` is the recorded basis the
-    money claim carries: the ``fee.currency`` sibling when one resolved, else
-    the one money quote that prints a currency. Never inferred: zero tokens
-    or two competing currencies return ``None`` and bare amounts refuse (the
-    caller's per-span scoped token fallback is the last resort).
+    Returns ``(code, source, token_evidence)`` where ``source`` is the recorded
+    basis the money claim carries: the ``fee.currency`` sibling when one
+    resolved, else the one money quote that prints a currency. Never inferred:
+    zero tokens or two competing currencies return ``None`` and bare amounts
+    refuse (the caller's per-span scoped token fallback is the last resort).
     """
     for entry in resolved:
         if entry.spec.predicate != "fee.currency" or entry.resolution.match is None:
@@ -5404,16 +5619,24 @@ def _context_currency(resolved: list[_ResolvedField]) -> tuple[str, str] | None:
         clean, _ = canonicalise(entry.resolution.match.quote)
         match = _CURRENCY_CODE.search(clean)
         if match is not None:
-            return match.group(1), f"sibling:{entry.spec.predicate}"
-    money_codes: dict[str, str] = {}
+            evidence = _quote_token_evidence(
+                entry.resolution.match.quote, match.group(1), entry.resolution.match.start
+            )
+            return match.group(1), f"sibling:{entry.spec.predicate}", evidence
+    money_codes: dict[str, _ResolvedField] = {}
     for entry in resolved:
         if entry.spec.unit_kind != "money" or entry.resolution.match is None:
             continue
         for code in _currencies_in(entry.resolution.match.quote):
-            money_codes.setdefault(code, entry.spec.predicate)
+            money_codes.setdefault(code, entry)
     if len(money_codes) == 1:
-        code, predicate = next(iter(money_codes.items()))
-        return code, f"sibling:{predicate}"
+        code, entry = next(iter(money_codes.items()))
+        evidence = _quote_token_evidence(
+            entry.resolution.match.quote,
+            code,
+            entry.resolution.match.start,  # type: ignore[union-attr]
+        )
+        return code, f"sibling:{entry.spec.predicate}", evidence
     if len(money_codes) > 1:
         return None
     # No quote-derived context: the caller falls back to the currency token
@@ -5476,7 +5699,15 @@ def _apply_period_sources(resolved: list[_ResolvedField]) -> None:
         period = _sibling_period_value(str(sibling.derived.value))
         if period is None:
             continue
-        entry.derived = replace(entry.derived, period=period, period_from=sibling.spec.predicate)
+        sibling_match = sibling.resolution.match
+        entry.derived = replace(
+            entry.derived,
+            period=period,
+            period_from=sibling.spec.predicate,
+            period_token=sibling_match.quote if sibling_match is not None else None,
+            period_token_start=sibling_match.start if sibling_match is not None else None,
+            period_token_end=sibling_match.end if sibling_match is not None else None,
+        )
 
 
 def _context_values(resolved: list[_ResolvedField]) -> dict[str, JsonScalar]:
@@ -5643,6 +5874,38 @@ def _quote_guard(entry: _ResolvedField, text: str) -> tuple[str, str, dict[str, 
                 "whatever bare date or amount the quote fragments",
                 _guard_evidence(text, match.start, match.end, tokens),
             )
+        if spec.predicate == "exam.fee":
+            # Admission-DD guard (derivation v12, doc450 2622 shape): the
+            # amount fragment sits beside admission demand-draft wording
+            # (``प्रवेश राशि`` on its own, or a demand draft demanded for
+            # admission/constituent joining) — an admission payment, never
+            # the exam fee.
+            lo = max(0, match.start - REGISTRATION_NEIGHBOURHOOD_CHARS)
+            amount_match = _ADMISSION_AMOUNT_HI.search(neighbourhood)
+            dd_matches = list(_DEMAND_DRAFT_TOKEN.finditer(neighbourhood))
+            context_match = _ADMISSION_DD_CONTEXT.search(neighbourhood)
+            if amount_match is not None or (dd_matches and context_match is not None):
+                tokens = [
+                    (item.group(0), lo + item.start(), lo + item.end()) for item in dd_matches
+                ]
+                for item in _ADMISSION_AMOUNT_HI.finditer(neighbourhood):
+                    tokens.append((item.group(0), lo + item.start(), lo + item.end()))
+                if context_match is not None:
+                    tokens.append(
+                        (
+                            context_match.group(0),
+                            lo + context_match.start(),
+                            lo + context_match.end(),
+                        )
+                    )
+                return (
+                    "admission_dd_fee",
+                    "the quote's neighbourhood prints admission demand-draft "
+                    "wording (प्रवेश राशि / demand draft with admission or "
+                    "constituent context); an admission payment demanded by "
+                    "draft is not the exam fee",
+                    _guard_evidence(text, match.start, match.end, tokens),
+                )
     if spec.quote_requires:
         row = entry.resolution.row
         scope_text = " ".join(
@@ -5710,82 +5973,195 @@ _EXAM_STATE_GENERIC = frozenset(
         "for",
     }
 )
-_EXAM_STATE_TOKEN = re.compile(r"[A-Za-z][A-Za-z']*")
 
 
-def _exam_state_candidates(texts: list[str | None]) -> set[str]:
-    """State-name candidate tokens in ``texts`` (Titlecase, non-generic).
+#: Canonical state vocabulary (derivation v11): the single list declared in
+#: ``config/countries.yaml`` for every enabled country. The guard below reads
+#: it from the registry file — never a second list compiled into this module.
+@dataclass(frozen=True)
+class _CanonicalState:
+    code: str
+    name_en: tuple[str, ...]
+    name_hi: tuple[str, ...]
 
-    All-caps acronyms ("CET", "MHT") are never state names and never count;
-    a candidate must be a Titlecase word of length >= 3 whose lowercase
-    form is not generic institution vocabulary.
+
+@cache
+def _canonical_states_from(path: str) -> tuple[_CanonicalState, ...]:
+    source = Path(path)
+    try:
+        data = yaml.safe_load(source.read_text(encoding="utf-8")) or {}
+    except OSError as exc:
+        raise ValueError(f"{source}: cannot read the country registry: {exc}") from exc
+    states: list[_CanonicalState] = []
+    for country in (data.get("countries") or {}).values():
+        if not isinstance(country, dict) or not country.get("enabled"):
+            continue
+        for entry in country.get("states") or []:
+            if not isinstance(entry, dict):
+                raise ValueError(f"{source}: state entries must be mappings, got {entry!r}")
+            code = str(entry.get("code") or "").strip()
+            name = str(entry.get("name") or "").strip()
+            hindi = str(entry.get("hindi") or "").strip()
+            if not code or not name or not hindi:
+                raise ValueError(
+                    f"{source}: state entry {entry!r} must declare code, name and hindi"
+                )
+            states.append(
+                _CanonicalState(
+                    code=code,
+                    name_en=tuple(name.casefold().split()),
+                    name_hi=tuple(hindi.split()),
+                )
+            )
+    if not states:
+        raise ValueError(
+            f"{source}: no enabled country declares a `states` vocabulary; the "
+            "exam.state guard cannot run without the canonical list"
+        )
+    codes = [state.code for state in states]
+    if len(set(codes)) != len(codes):
+        raise ValueError(f"{source}: duplicate state codes in the canonical vocabulary")
+    return tuple(states)
+
+
+def _canonical_states() -> tuple[_CanonicalState, ...]:
+    from fmd.paths import resolve_config_dir
+
+    return _canonical_states_from(str(resolve_config_dir() / "countries.yaml"))
+
+
+#: Standalone-token boundaries for state matching (derivation v11): a token
+#: is a maximal run outside whitespace and the punctuation a printed
+#: notification separates words with. Dots stay inside a token so a dotted
+#: abbreviation ("U.P.") is one token, while a composite abbreviation glued
+#: to another word ("राज.सरकार") stays ONE token that equals no canonical
+#: form — substring/abbreviation-composite matching is the hole this closes.
+_STATE_TOKEN = re.compile(r"[^\s,;:()\[\]{}<>\"'/\\|]+")
+#: The standard printed abbreviation shapes: dotted initials ("U.P.",
+#: "U.P") or an all-caps short code ("UP").
+_STATE_ABBREV_TOKEN = re.compile(r"[A-Z](?:\.[A-Z])+\.?|[A-Z]{2,}")
+
+
+def _state_token_stream(text: str | None) -> list[str]:
+    if not text:
+        return []
+    return _STATE_TOKEN.findall(text)
+
+
+def _state_abbrev_code(token: str, codes: frozenset[str]) -> str | None:
+    """The canonical code a standalone abbreviation token names, or ``None``."""
+
+    if _STATE_ABBREV_TOKEN.fullmatch(token) is None:
+        return None
+    letters = token.replace(".", "")
+    return letters if letters in codes else None
+
+
+def _source_stream_has_state(
+    stream: list[str], state: _CanonicalState, codes: frozenset[str]
+) -> bool:
+    """True when ``stream`` prints ``state`` as standalone token(s).
+
+    English full names count only Titlecase (the ratified candidate rule:
+    all-caps acronyms and lowercase mentions never certify a state, so a
+    lowercase quote cannot save itself — the Lucknow shape); Hindi full
+    names and standard abbreviations match token-for-token.
+    """
+    if _state_abbrev_code_any(stream, state.code, codes):
+        return True
+    en = state.name_en
+    hi = state.name_hi
+    for start in range(len(stream)):
+        if start + len(en) <= len(stream) and all(
+            token[:1].isupper() and not token.isupper() and token.rstrip(".").casefold() == wanted
+            for token, wanted in zip(stream[start : start + len(en)], en, strict=True)
+        ):
+            return True
+        if start + len(hi) <= len(stream) and all(
+            token.rstrip(".") == wanted
+            for token, wanted in zip(stream[start : start + len(hi)], hi, strict=True)
+        ):
+            return True
+    return False
+
+
+def _state_abbrev_code_any(stream: list[str], code: str, codes: frozenset[str]) -> bool:
+    return any(_state_abbrev_code(token, codes) == code for token in stream)
+
+
+def _state_value_codes(text: str, states: tuple[_CanonicalState, ...]) -> set[str]:
+    """Canonical codes the derived VALUE itself names.
+
+    Case-insensitive on the value side (the value is the quote's own text):
+    a full English/Hindi name as the whole value or as standalone tokens
+    inside an institution name, or a standard abbreviation token.
     """
 
-    candidates: set[str] = set()
-    for text in texts:
-        if not text:
-            continue
-        for token in _EXAM_STATE_TOKEN.findall(text):
-            if len(token) < 3 or token.isupper() or not token[0].isupper():
-                continue
-            lowered = token.lower()
-            if lowered not in _EXAM_STATE_GENERIC:
-                candidates.add(lowered)
-    return candidates
-
-
-#: Abbreviation tokens a source may print for a state: dotted initials
-#: ("U.P.", "U.P") or an all-caps short code ("UP").
-_EXAM_STATE_ABBREV = re.compile(r"[A-Za-z](?:\.[A-Za-z])+\.?|[A-Z]{2,}")
-
-
-def _exam_state_abbrevs(texts: list[str | None]) -> set[str]:
-    """Abbreviation letters (lowercased, dots removed) printed in ``texts``."""
-
-    abbrevs: set[str] = set()
-    for text in texts:
-        if not text:
-            continue
-        for token in _EXAM_STATE_ABBREV.findall(text):
-            letters = re.sub(r"[^A-Za-z]", "", token).lower()
-            if len(letters) >= 2:
-                abbrevs.add(letters)
-    return abbrevs
+    codes = frozenset(state.code for state in states)
+    stream = _state_token_stream(text)
+    found: set[str] = set()
+    for token in stream:
+        code = _state_abbrev_code(token.rstrip("."), codes) or _state_abbrev_code(
+            token.upper().rstrip("."), codes
+        )
+        if code is not None and re.fullmatch(r"[A-Za-z.]+", token):
+            found.add(code)
+    folded = [token.rstrip(".").casefold() for token in stream]
+    stripped = [token.rstrip(".") for token in stream]
+    for state in states:
+        en, hi = state.name_en, state.name_hi
+        for sequence, haystack in ((en, folded), (hi, stripped)):
+            width = len(sequence)
+            if any(
+                tuple(haystack[start : start + width]) == sequence
+                for start in range(len(haystack) - width + 1)
+            ):
+                found.add(state.code)
+                break
+    return found
 
 
 def _exam_state_value_matches(value: Any, sources: list[str | None]) -> bool:
-    """True when a source token actually matches the derived state value.
+    """True when a canonical state token matching the derived value is printed.
 
-    Tightened rule: a SPECIFIC derived value (one carrying a non-generic word,
-    or an abbreviation such as "U.P.") may only pass on a candidate/abbrev in
-    ``sources`` that matches the value itself (normalised word equality, or
-    abbreviation-aware: the value's own letters/initials). An unrelated
-    Titlecase token in the context ("Lucknow" for a "Uttar Pradesh"/"U.P."
-    value) never saves it. A GENERIC derived value (a bare institution name
-    with no state word of its own) keeps the ratified legacy rule: any
-    state-name candidate in the quote/context/sibling head passes
-    (2371/2380 shapes), and none anywhere rejects (2344 shape).
+    Derivation v11 rule: the guard requires a CANONICAL state token (full
+    English/Hindi name or standard abbreviation from ``config/countries.yaml``)
+    matched as a standalone token in the quote/context/head sources.
+
+    - A value naming exactly one canonical state (itself, or an institution
+      name carrying that state's token) passes only when THAT state is printed
+      standalone in a source. An unrelated token ("Lucknow" for a "Uttar
+      Pradesh" value) never saves it.
+    - A value naming several canonical states, or a specific non-canonical
+      value (``राज.सरकार`` — an abbreviation fragment glued inside a composite
+      token, a city, an invented name), abstains coded.
+    - A GENERIC derived value (a bare institution name with no state word of
+      its own) keeps the ratified legacy shape, tightened to the canonical
+      vocabulary: any canonical state token printed standalone in the
+      quote/context/sibling head passes (2371/2380 shapes); none rejects
+      (2344 shape).
     """
 
     text = str(value or "")
-    tokens = _EXAM_STATE_TOKEN.findall(text)
-    words = [token.lower() for token in tokens if len(token) >= 2]
-    specific = {word for word in words if len(word) >= 3 and word not in _EXAM_STATE_GENERIC}
-    abbreviation_like = bool(tokens) and all(len(token) == 1 for token in tokens)
-    value_abbrevs = _exam_state_abbrevs([text]) if text else set()
-    if abbreviation_like:
-        value_abbrevs.add("".join(token.lower() for token in tokens))
-    if not specific and not value_abbrevs:
-        return bool(_exam_state_candidates(sources))
-    source_abbrevs = _exam_state_abbrevs(sources)
-    if _exam_state_candidates(sources) & specific:
-        return True
-    if value_abbrevs & source_abbrevs:
-        return True
-    if specific:
-        initials = "".join(word[0] for word in words)
-        return len(initials) >= 2 and initials in source_abbrevs
-    return False
+    states = _canonical_states()
+    codes = frozenset(state.code for state in states)
+    streams = [_state_token_stream(source) for source in sources]
+    value_codes = _state_value_codes(text, states)
+    if len(value_codes) > 1:
+        return False
+    if value_codes:
+        (code,) = tuple(value_codes)
+        state = next(item for item in states if item.code == code)
+        return any(_source_stream_has_state(stream, state, codes) for stream in streams)
+    tokens = _state_token_stream(text)
+    generic_words = {
+        token.rstrip(".").casefold() for token in tokens if any(char.isalpha() for char in token)
+    }
+    if generic_words - _EXAM_STATE_GENERIC:
+        return False
+    return any(
+        _source_stream_has_state(stream, state, codes) for stream in streams for state in states
+    )
 
 
 def _cross_guards(
@@ -5944,7 +6320,10 @@ def _cross_guards(
     # the any-candidate rule (2371/2380). No matching token anywhere in
     # those sources rejects coded; an institution name whose printed name
     # carries the state token ("Maharashtra State ... Cell") is valid
-    # evidence for that state.
+    # evidence for that state. Derivation v11 tightens "token" to a
+    # CANONICAL standalone token (config/countries.yaml vocabulary): a
+    # non-canonical specific value (doc351 ``राज.सरकार``) abstains coded
+    # even when its own fragment appears in the quote.
     state_entry = by_predicate.get("exam.state")
     if state_entry is not None:
         by_name = {entry.name: entry for entry in resolved}
@@ -5968,23 +6347,21 @@ def _cross_guards(
         if not _exam_state_value_matches(derived_value, sources):
             guards[state_entry.name] = (
                 "exam_state_token_missing",
-                "no state-name token matching the derived state value appears "
-                "in the quote, the extractor-cited context, or a sibling head "
-                "quote (exam_name/scope); a generic institution name states "
-                "no state",
+                "no canonical state token (full English/Hindi state name or "
+                "standard abbreviation, standalone) matching the derived state "
+                "value appears in the quote, the extractor-cited context, or a "
+                "sibling head quote (exam_name/scope); a generic institution "
+                "name states no state",
                 _evidence_for(state_entry.name, []),
             )
 
     # Counselling-schedule windows are not exam registration (doc29
-    # shape): when this extraction abstained ``exam_name`` (no exam was
-    # named for the window) and counselling wording marks the window as
-    # a counselling schedule, the opens/closes dates abstain coded as a
-    # consistent UNKNOWN pair — never one date through and its twin
-    # rejected downstream. An exam-named extraction (``exam_name``
-    # resolved) passes its dates exactly as before, and a doc whose
-    # ``exam_name`` abstained for unrelated reasons but whose genuine
-    # registration window carries no counselling wording nearby (and no
-    # counselling-schedule heading in the head) still passes.
+    # shape): when counselling wording marks the window as a counselling
+    # schedule, the opens/closes dates (and the exam fee) abstain coded as
+    # a consistent UNKNOWN set — never one date through and its twin
+    # rejected downstream. A doc whose genuine registration window carries
+    # no counselling wording nearby and no counselling-schedule heading in
+    # the head still passes, whatever ``exam_name`` did.
     #
     # Two evidence prongs (derivation v8; the v7 AND-conjunct of
     # counselling+schedule inside ±200 never fired at doc29's real
@@ -5995,7 +6372,16 @@ def _cross_guards(
     # ``COUNSELLING_HEAD_CHARS`` chars) counts as schedule evidence for
     # the window, however many intervening rows separate heading and
     # date spans.
-    if exam_name_abstained and text:
+    #
+    # Derivation v12 (docs 564/638): the abstained-``exam_name``
+    # precondition was bypassed when the model emitted the counselling
+    # title itself AS ``exam_name`` ("…Counselling (3rd Round)…"), so the
+    # schedule dates reached the verifier. Prong (2) — the head heading —
+    # now fires regardless of the ``exam_name`` outcome: a counselling-
+    # schedule head is schedule evidence for the whole window. Prong (1)
+    # keeps its abstained gate (an exam genuinely named in a document that
+    # merely mentions counselling near a genuine window still passes).
+    if text:
         head = text[:COUNSELLING_HEAD_CHARS]
         head_counselling_schedule = (
             _COUNSELLING_WORD.search(head) is not None
@@ -6006,7 +6392,7 @@ def _cross_guards(
         # fee (``रुपये 01 लाख का डिमांड ड्राफ्ट``) is a counselling fee,
         # never the exam fee. The scrutiny prong already covered
         # ``exam.fee`` in ``_quote_guard``; this closes the counselling
-        # side on the same abstained-exam_name gate.
+        # side.
         for predicate in (*_REGISTRATION_DATE_PREDICATES, "exam.fee"):
             entry = by_predicate.get(predicate)
             if entry is None or entry.name in guards or entry.resolution.match is None:
@@ -6016,7 +6402,7 @@ def _cross_guards(
                 text, match.start, match.end, REGISTRATION_NEIGHBOURHOOD_CHARS
             )
             counselling_nearby = _COUNSELLING_WORD.search(neighbourhood)
-            if counselling_nearby:
+            if exam_name_abstained and counselling_nearby:
                 lo = max(0, match.start - REGISTRATION_NEIGHBOURHOOD_CHARS)
                 tokens = [
                     (item.group(0), lo + item.start(), lo + item.end())
@@ -6038,11 +6424,19 @@ def _cross_guards(
                     (item.group(0), item.start(), item.end())
                     for item in _SCHEDULE_HEAD_WORD.finditer(head)
                 )
-                guards[entry.name] = (
-                    "counselling_schedule_without_exam_name",
+                detail = (
                     "the extraction abstained exam_name and the document "
                     "head prints a counselling-schedule heading; a "
-                    "counselling schedule window is not exam registration (nor the exam fee)",
+                    "counselling schedule window is not exam registration (nor the exam fee)"
+                    if exam_name_abstained
+                    else "the document head prints a counselling-schedule "
+                    "heading; a counselling schedule window is not exam "
+                    "registration (nor the exam fee), whatever window name "
+                    "the extraction emitted"
+                )
+                guards[entry.name] = (
+                    "counselling_schedule_without_exam_name",
+                    detail,
                     _evidence_for(entry.name, tokens),
                 )
     return guards
@@ -6218,8 +6612,16 @@ def _build_claim(  # noqa: PLR0913 - explicit gates are clearer than a bag of st
         qualifier["period"] = entry.derived.period
         if entry.derived.period_from is not None:
             qualifier["period_source"] = entry.derived.period_from
+            if entry.derived.period_token is not None:
+                qualifier["period_token"] = entry.derived.period_token
+                qualifier["period_token_char_start"] = entry.derived.period_token_start
+                qualifier["period_token_char_end"] = entry.derived.period_token_end
         if entry.derived.currency_from not in (None, "span"):
             qualifier["currency_source"] = entry.derived.currency_from
+            if entry.derived.currency_token is not None:
+                qualifier["currency_token"] = entry.derived.currency_token
+                qualifier["currency_token_char_start"] = entry.derived.currency_token_start
+                qualifier["currency_token_char_end"] = entry.derived.currency_token_end
         if entry.derived.magnitude is not None:
             qualifier["magnitude"] = entry.derived.magnitude
             if entry.derived.magnitude_text:

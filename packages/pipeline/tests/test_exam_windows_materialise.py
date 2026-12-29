@@ -374,6 +374,18 @@ def test_extractions_for_the_same_exam_and_cycle_merge() -> None:
     assert entry.source_claim_id == closes["id"]
 
 
+def test_sitting_dates_iso_list_values_extend_the_window() -> None:
+    """Derivation v13 claims carry the parsed ISO list; materialisation
+    extends the sitting tuple with each ISO date (legacy prose values in
+    the accumulate test below still read verbatim)."""
+    exams = FakeExams()
+    rows = notification(1, opens=None, closes=None, sit=["2027-04-22", "2027-04-23"])  # type: ignore[arg-type]
+
+    result = materialise_exam_windows(exams, rows, CATALOGUE)
+
+    assert result.entries[0].sitting_dates == ("2027-04-22", "2027-04-23")
+
+
 def test_sitting_dates_accumulate_and_a_rerun_is_unchanged() -> None:
     exams = FakeExams()
     first = notification(1, opens=None, closes=None, sit="22 April 2027", base=0)
