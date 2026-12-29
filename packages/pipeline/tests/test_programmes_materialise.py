@@ -22,6 +22,7 @@ from fmd.ingest.programmes import (
     AGGREGATE_SEATS_REFUSED,
     ATTRIBUTE_FIELDS,
     DOCUMENT_TITLE_REFUSED,
+    DUPLICATE_PROGRAMME_MERGED,
     ProgrammeMapping,
     field_for_predicate_map,
     programme_drafts,
@@ -454,6 +455,54 @@ def test_declared_synonyms_fold_an_existing_duplicate_row() -> None:
         "field_sources_inherited": 0,
         "rows_deleted": 1,
     }
+
+
+def test_nothing_to_fold_suppressed_when_no_stored_duplicate_exists() -> None:
+    """Fix 4 (phase 2): with no stored row for the folded pair, the pass
+    emits no ``nothing_to_fold`` audit line — a second pass is silent, and
+    the merged counter is unchanged (the echo was never counted)."""
+    repo = _programmes(
+        [
+            claim(1, 1, "seats.programme_name", "B.Sc. MLT"),
+            claim(2, 1, "curriculum.programme_name", "Bachelor of Medical Laboratory Sciences"),
+            claim(3, 1, "seats.intake", 40, unit="count"),
+        ]
+    )
+    result = materialise_programmes(repo, _entities(), ProgrammeMapping.from_params(None))
+
+    assert result.merged == 0
+    assert not any(item.get("merge") == "nothing_to_fold" for item in result.rejected)
+    assert not any(item.get("reason") == DUPLICATE_PROGRAMME_MERGED for item in result.rejected)
+
+
+def test_nothing_to_fold_kept_when_row_exists_but_fold_declined() -> None:
+    """When the stored row exists but the fold is declined (here the stored
+    row IS the recorded survivor), ``nothing_to_fold`` stays audited."""
+    from types import SimpleNamespace
+
+    from fmd.ingest.materialise import _fold_existing_duplicates
+
+    class StubProgrammes:
+        def get_by_key(self, institution_id, normalised_name):
+            return SimpleNamespace(id=5)
+
+    rejected = [
+        {
+            "reason": DUPLICATE_PROGRAMME_MERGED,
+            "entity_id": 1,
+            "normalised_name": "bsc mls",
+            "merged_into_normalised_name": "bsc mlt",
+        }
+    ]
+    merged = _fold_existing_duplicates(
+        StubProgrammes(),
+        rejected,
+        {(1, "bsc mlt"): 5},
+        lookup_available=True,
+        dry_run=False,
+    )
+    assert merged == 0
+    assert rejected[0]["merge"] == "nothing_to_fold"
 
 
 def test_synonym_fold_is_planned_only_in_a_dry_run() -> None:

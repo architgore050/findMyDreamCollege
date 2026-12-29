@@ -5050,7 +5050,15 @@ class ProgrammesRepo:
         return [_scope_decision(row) for row in rows]
 
     def scope_counts(self) -> dict[str, int]:
-        """Scoping totals for summaries: in/out of scope, tiers, queue size."""
+        """Scoping totals for summaries: in/out of scope, tiers, queue size.
+
+        ``review_queue`` counts LIVE programme rows awaiting review
+        (``programmes.needs_review``) — the rows a human must actually
+        settle. It deliberately does NOT count ``programme_scope_decisions``
+        rows flagged ``needs_review``: decision rows are a cache/audit of
+        past scoping answers (including superseded definition versions), so
+        counting them reported a stale queue depth that no row awaited.
+        """
         with self.db.connection() as conn:
             row = conn.execute(
                 """
@@ -5059,15 +5067,13 @@ class ProgrammesRepo:
                        count(*) FILTER (WHERE scope_tier = 'rule') AS tier_rule,
                        count(*) FILTER (WHERE scope_tier = 'semantic') AS tier_semantic,
                        count(*) FILTER (WHERE scope_tier = 'manual') AS tier_manual,
-                       (SELECT count(*) FROM programme_scope_decisions WHERE needs_review)
-                           AS review_queue
+                       count(*) FILTER (WHERE needs_review) AS review_queue
                 FROM programmes
                 """
             ).fetchone()
         counts = {key: int(value or 0) for key, value in dict(row).items()}
-        # Alias (decision-count): every consumer reads the same queue depth
-        # under the scope-prefixed name too; ``review_queue`` stays for
-        # existing readers.
+        # Alias: every consumer reads the same live queue depth under the
+        # scope-prefixed name too; ``review_queue`` stays for existing readers.
         counts["scope_review_queue"] = counts["review_queue"]
         return counts
 

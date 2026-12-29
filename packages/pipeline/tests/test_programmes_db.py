@@ -1214,6 +1214,58 @@ def test_0010_scope_columns_and_decision_store(pg_database) -> None:
     assert counts["scope_review_queue"] == counts["review_queue"]
 
 
+def test_scope_counts_review_queue_counts_live_programme_rows(pg_database) -> None:
+    """Fix 4 (phase 2): ``review_queue``/``scope_review_queue`` count LIVE
+    ``needs_review`` programme rows, not stale decision-cache rows."""
+    from fmd.db.repositories import ProgrammeScopeDecisionCreate
+
+    repo = ProgrammesRepo(pg_database)
+    suffix = _suffix()
+    before = repo.scope_counts()["review_queue"]
+
+    # A needs_review decision-cache row (e.g. a superseded definition
+    # version) must NOT move the queue: no programme row awaits review.
+    repo.scope_decision_put(
+        ProgrammeScopeDecisionCreate(
+            cache_key=f"stale-decision-{suffix}",
+            normalised_name=f"stale programme {suffix}",
+            institution_type="institution:IN",
+            decision="uncertain",
+            tier="semantic",
+            needs_review=True,
+            definition_version="mlt-definition-v1",
+            prompt_version="v1",
+            attempts=1,
+        )
+    )
+    assert repo.scope_counts()["review_queue"] == before
+
+    institution_id = _institution(pg_database, suffix)
+    repo.create(
+        ProgrammeCreate(
+            institution_id=institution_id,
+            name="Queued Programme",
+            credential_level="degree",
+            normalised_name=f"queued programme {suffix}",
+            needs_review=True,
+            review_reasons=["scope_uncertain"],
+        )
+    )
+    counts = repo.scope_counts()
+    assert counts["review_queue"] == before + 1
+    assert counts["scope_review_queue"] == counts["review_queue"]
+
+    repo.create(
+        ProgrammeCreate(
+            institution_id=institution_id,
+            name="Clear Programme",
+            credential_level="degree",
+            normalised_name=f"clear programme {suffix}",
+        )
+    )
+    assert repo.scope_counts()["review_queue"] == before + 1
+
+
 def test_scope_decision_attempts_and_manual_across_versions(pg_database) -> None:
     """0030: attempts are cross-version and monotonic; manual is found by name."""
     from fmd.db.repositories import ProgrammeScopeDecisionCreate

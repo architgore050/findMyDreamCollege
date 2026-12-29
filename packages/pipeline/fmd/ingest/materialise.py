@@ -885,10 +885,14 @@ def _fold_existing_duplicates(
     database and still blocks scoring as ``needs_review``. It is a derived view
     of the same claims, so it is folded into the survivor (``merge_into`` moves
     cost items and deletes the row; claims are untouched) and the audit entry
-    records what was deleted. A dry run reports the plan only.
+    records what was deleted. A dry run reports the plan only. When no stored
+    row exists for the pair, the audit entry is suppressed entirely (no
+    ``nothing_to_fold`` echo on every later pass); when a row exists but the
+    fold is declined, ``nothing_to_fold`` stays audited.
     """
     merge_into = getattr(programmes, "merge_into", None)
     merged = 0
+    suppressed: set[int] = set()
     for entry in rejected:
         if entry.get("reason") != DUPLICATE_PROGRAMME_MERGED:
             continue
@@ -898,7 +902,12 @@ def _fold_existing_duplicates(
             else None
         )
         if duplicate is None:
-            entry["merge"] = "nothing_to_fold"
+            # No stored row exists for this pair (already folded on an earlier
+            # pass, or never written): emit no audit line at all. A second
+            # pass must be silent, not a repeating ``nothing_to_fold`` echo.
+            # The entry is removed below; the merged counter is untouched
+            # (a suppressed entry was never counted as merged).
+            suppressed.add(id(entry))
             continue
         if skip_ids and int(duplicate.id) in skip_ids:
             # A document-title row is retired, never folded into a programme.
@@ -930,6 +939,8 @@ def _fold_existing_duplicates(
         merged += 1
         if folded_ids is not None:
             folded_ids.add(int(duplicate.id))
+    if suppressed:
+        rejected[:] = [entry for entry in rejected if id(entry) not in suppressed]
     return merged
 
 
