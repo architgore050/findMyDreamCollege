@@ -73,7 +73,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from fmd.llm import LLMError
-from fmd.score.predicates import PredicateRegistry, PredicateRegistryError
+from fmd.score.predicates import PredicateRegistry, PredicateRegistryError, value_matches_terms
 from fmd.verify.date_value import date_value_verdict
 from fmd.verify.duration import duration_verdict
 from fmd.verify.money_evidence import money_evidence_verdict
@@ -825,6 +825,17 @@ class Verifier:
         rule = self._rule_for(view.predicate)
         if rule is None:
             return None
+        # Canonical value vocabulary (verify-phase1 Fix 2): ``exam.scope``
+        # values must BE a registry scope term; an institution/exam-authority
+        # name quoted as the scope (claim 2117 shape) rejects coded whatever
+        # the model judged. A missing value carries no vocabulary to check —
+        # the model path judges absence, extraction never mints one.
+        if (
+            rule.value_terms
+            and view.value is not None
+            and not value_matches_terms(view.value, rule.value_terms)
+        ):
+            return f"scope_value_not_canonical:{rule.predicate}"
         quote = view.quote or ""
         for pattern in rule.reject_patterns:
             if re.search(pattern, quote):

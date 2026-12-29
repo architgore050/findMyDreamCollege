@@ -434,6 +434,13 @@ class PredicateRule(ConfigModel):
     #: eligible count). A count the source never calls eligible is not an
     #: eligible count, whatever the model says.
     scope_terms: list[str] = Field(default_factory=list)
+    #: Regexes the claim VALUE itself must fully match (one of them) after
+    #: normalisation (casefold, hyphen/underscore folded to a space,
+    #: whitespace collapsed): the predicate's canonical value vocabulary
+    #: (``exam.scope``: national/state/university-level/district…). A value
+    #: outside the vocabulary (an institution name quoted as a scope)
+    #: rejects coded on both the extract guard and the verifier guard.
+    value_terms: list[str] = Field(default_factory=list)
     #: Predicates that describe a neighbouring fact of the same document and
     #: are therefore easy to confuse with this one (an exam's name vs its
     #: scope/state/cycle). The verifier uses the group to tell "the quote is

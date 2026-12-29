@@ -348,7 +348,9 @@ profiles:
     # the payload.
     # v4 (verify-phase1 Fix 1): deterministic date-value rejection
     # (verified_by date_value_policy) + fee.total_first_year aggregate guard.
-    policy_version: v4
+    # v5 (verify-phase1 Fix 2): canonical value-vocabulary guard
+    # (scope_value_not_canonical) for predicates declaring value_terms.
+    policy_version: v5
     window_chars: 1200
     bundle_fields_per_call: 8
     # Verification is cheap local work: the cap bounds a runaway queue, it is

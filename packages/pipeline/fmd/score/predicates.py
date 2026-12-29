@@ -101,6 +101,22 @@ def period_present(claim: ClaimView) -> bool:
     return False
 
 
+def normalise_value_term(value: Any) -> str:
+    """The normalised shape a ``value_terms`` pattern fullmatches."""
+    text = str(value or "").casefold().replace("-", " ").replace("_", " ")
+    return " ".join(text.split())
+
+
+def value_matches_terms(value: Any, terms: tuple[str, ...]) -> bool:
+    """True when ``value`` fully matches one canonical ``value_terms`` pattern."""
+    if value is None:
+        return False
+    normalised = normalise_value_term(value)
+    if not normalised:
+        return False
+    return any(re.fullmatch(pattern, normalised) for pattern in terms)
+
+
 @dataclass(frozen=True)
 class PredicateRuleView:
     """Resolved, read-only view of one predicate row."""
@@ -125,6 +141,9 @@ class PredicateRuleView:
     #: Regexes of which at least one must appear in the quote or its row /
     #: column label: the field's own scope wording.
     scope_terms: tuple[str, ...] = ()
+    #: Regexes the claim VALUE itself must fully match (one of them) after
+    #: normalisation: the predicate's canonical value vocabulary.
+    value_terms: tuple[str, ...] = ()
     #: Declared neighbouring predicates a value of this field is easily
     #: confused with. Sorted; only predicates the registry knows.
     overlaps: tuple[str, ...] = ()
@@ -141,6 +160,7 @@ class PredicateRuleView:
             "aggregate": self.aggregate,
             "reject_patterns": list(self.reject_patterns),
             "scope_terms": list(self.scope_terms),
+            "value_terms": list(self.value_terms),
             "overlaps_with": list(self.overlaps),
             "scoring": None
             if self.kind is None
@@ -218,10 +238,12 @@ class PredicateRegistry:
                 )
             reject_patterns = tuple(str(p) for p in (spec.get("reject_patterns") or ()) if p)
             scope_terms = tuple(str(p) for p in (spec.get("scope_terms") or ()) if p)
+            value_terms = tuple(str(p) for p in (spec.get("value_terms") or ()) if p)
             overlaps = tuple(sorted({str(p) for p in (spec.get("overlaps_with") or ()) if p}))
             for kind, patterns in (
                 ("reject_pattern", reject_patterns),
                 ("scope_term", scope_terms),
+                ("value_term", value_terms),
             ):
                 for pattern in patterns:
                     try:
@@ -245,6 +267,7 @@ class PredicateRegistry:
                 aggregate=bool(spec.get("aggregate", False)),
                 reject_patterns=reject_patterns,
                 scope_terms=scope_terms,
+                value_terms=value_terms,
                 overlaps=overlaps,
             )
         aliases_raw = raw.get("aliases") or {}
@@ -291,6 +314,7 @@ class PredicateRegistry:
             aggregate=rule.aggregate,
             reject_patterns=rule.reject_patterns,
             scope_terms=rule.scope_terms,
+            value_terms=rule.value_terms,
             overlaps=rule.overlaps,
         )
 

@@ -32,7 +32,7 @@
 # unflagged derived vocabulary). A predicate not in `predicates` or `aliases`
 # is reported as unknown, never silently ignored.
 
-version: "2026-12-28.1"
+version: "2026-12-28.2"
 
 predicates:
   # ---------------------------------------------------------------- accreditation
@@ -443,6 +443,19 @@ predicates:
     overlaps_with: [exam.name]
   exam.scope:
     unit_kind: text
+    # Canonical scope vocabulary (verify-phase1 Fix 2): the VALUE must be one
+    # of these terms (normalised: casefolded, hyphen/underscore folded to
+    # space, whitespace collapsed; each pattern fullmatches the value). An
+    # institution/exam-authority NAME (claim 2117 shape: 28/28 live values)
+    # is not a scope and rejects coded on both passes.
+    value_terms:
+      - 'national(?: level)?'
+      - 'state(?: level)?'
+      - 'all india'
+      - 'university level'
+      - 'institution(?:al)?(?: level)?'
+      - 'district(?: level)?'
+      - 'central(?: level)?'
     description: >-
       The scope the notification prints for the exam (national, state or
       institution); evidence for window scoping, never inferred from the

@@ -215,7 +215,18 @@ REWRITE_CONFIDENCE_PENALTY = 0.95
 #: int year (2666 shape: the raw ``वर्ष-2025`` string sat beside bare-year
 #: siblings); a range form (``2026-27``) stays the printed string. Spans
 #: are unchanged — only the derived value's type moves.
-DERIVATION_VERSION = "15"
+#: "16": ``exam.state`` requires BINDING context beside the canonical
+#: token (verify-phase1 Fix 2): a state token inside an institution
+#: name/address alone (council-adjective-only shape, claim 2753) no
+#: longer certifies the state — the ±200 neighbourhood must also print
+#: state↔exam binding wording (state-level/state-common-entrance
+#: headers, conducted-by-the-state, `<State> entrance`, …), else the
+#: claim abstains coded ``exam_state_unbound``. ``exam.scope`` values
+#: must be canonical registry ``value_terms`` (national/state/…); an
+#: institution name as the scope (claim 2117 shape) abstains coded
+#: ``exam_scope_value_not_canonical``. Stale name-inference claims from
+#: derivation 15 retire on re-extract.
+DERIVATION_VERSION = "16"
 
 RejectionReason = Literal[
     "missing_quote",
@@ -5562,7 +5573,12 @@ def validate_document(
         outcome.field == "exam_name" and outcome.outcome == "abstained"
         for outcome in result.outcomes
     )
-    guards = _cross_guards(resolved, text=text, exam_name_abstained=exam_name_abstained)
+    guards = _cross_guards(
+        resolved,
+        text=text,
+        exam_name_abstained=exam_name_abstained,
+        predicate_rules=predicate_rules,
+    )
 
     context = _context_values(resolved)
     for entry in resolved:
@@ -6257,11 +6273,120 @@ def _exam_state_searched_for(value: Any) -> list[str]:
     return patterns
 
 
+#: Binding wording families for the ``exam.state`` guard (derivation v16):
+#: a canonical state token in an institution name/address alone is an
+#: adjective, not a scope binding (claim 2753: "… State Council …"
+#: letterhead minted a state claim the twins then judged oppositely).
+#: The ±200 neighbourhood of the state span must also tie the state to
+#: an exam: generic state-level/entrance phrasing, conducted-by wording,
+#: or a state token printed beside exam wording. The genuine header
+#: shapes (doc45/79/91 family: "<State> State Common Entrance Test
+#: Cell", "<State> Entrance Test", "U.P. Technical Education Board" over
+#: an entrance notice) all bind under these families; a bare council /
+#: institution header with no exam wording nearby does not.
+_EXAM_STATE_BINDING_GENERIC: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?i)\bstate[-\s]level\s+(?:examination|entrance|test|exam)\b"),
+    re.compile(r"(?i)\bstate\s+(?:common\s+)?entrance(?:\s+(?:test|examination|exam))?\b"),
+    re.compile(
+        r"(?i)\b(?:conducted|held|organised|organized|conducts)\s+by\s+"
+        r"(?:the\s+)?(?:state|government|govt\.?)\b"
+    ),
+    re.compile(r"(?i)\bexamination\s+authority\s+of\s+(?:the\s+)?state\b"),
+)
+_EXAM_STATE_WORD = re.compile(r"(?i)\b(?:entrance|examination|exam|test)\b|परीक्षा|प्रवेश")
+
+
+def _exam_state_binding_searched_for(value: Any) -> list[str]:
+    """The binding phrase families the guard searched (absence evidence)."""
+    states = _canonical_states()
+    value_codes = _state_value_codes(str(value or ""), states)
+    targets = (
+        [state for state in states if state.code in value_codes] if value_codes else list(states)
+    )
+    patterns: list[str] = [
+        "binding:state_level_examination",
+        "binding:state_common_entrance",
+        "binding:conducted_by_state",
+        "binding:examination_authority_of_state",
+    ]
+    for state in targets:
+        patterns.append(f"binding:{' '.join(state.name_en)}_entrance_or_examination")
+        patterns.append(f"binding:entrance_authority_of_{' '.join(state.name_en)}")
+        patterns.append(f"binding:conducted_by_{' '.join(state.name_en)}")
+    patterns.append("binding:exam_word_within_80_chars_of_state_token")
+    patterns.append("neighbourhood_chars:200")
+    return patterns
+
+
+def _exam_state_bound(
+    text: str | None,
+    match: Any,
+    sources: list[str | None],
+    value: Any,
+) -> bool:
+    """True when exam-binding wording ties the state token to an exam.
+
+    The neighbourhood is ±200 chars around the resolved state span in the
+    document text (the registration-guard convention); without text/span
+    the quote+context+sibling-head sources are searched instead. Generic
+    families fire on their own; state-specific families and the proximity
+    family are restricted to the canonical states the VALUE names (any
+    canonical state for a generic institution-name value, mirroring the
+    token rule beside this one).
+    """
+    if text and match is not None:
+        neighbourhood = _span_neighbourhood(text, match.start, match.end, 200)
+    else:
+        neighbourhood = " ".join(part for part in sources if part)
+    if not neighbourhood.strip():
+        return False
+    if any(pattern.search(neighbourhood) for pattern in _EXAM_STATE_BINDING_GENERIC):
+        return True
+    states = _canonical_states()
+    codes = frozenset(state.code for state in states)
+    value_codes = _state_value_codes(str(value or ""), states)
+    targets = (
+        [state for state in states if state.code in value_codes] if value_codes else list(states)
+    )
+    if not targets:
+        return False
+    alt_en = "|".join(r"\s+".join(re.escape(word) for word in state.name_en) for state in targets)
+    alt_hi = "|".join(" ".join(re.escape(word) for word in state.name_hi) for state in targets)
+    alt_code = "|".join(re.escape(state.code) for state in targets)
+    dynamic: tuple[str, ...] = (
+        rf"(?i)\b(?:{alt_en})\s+(?:state\s+)?(?:common\s+)?(?:entrance|examination|exam|test)\b",
+        rf"(?i)\b(?:{alt_en})\s+(?:entrance\s+)?(?:examination\s+)?authority\b",
+        rf"(?i)\b(?:entrance|examination)\s+(?:test\s+|exam\s+)?"
+        rf"(?:cell|authority|board|council|commission)?\s*of\s+(?:the\s+)?(?:{alt_en})\b",
+        rf"(?i)\b(?:conducted|held|organised|organized)\s+by\s+(?:the\s+)?(?:{alt_en})\b",
+        rf"\b(?:{alt_code})\b(?=[^\n]{{0,40}}?(?i:entrance|examination|test))",
+        rf"(?:{alt_hi})\s*(?:प्रवेश|परीक्षा)",
+        rf"(?:प्रवेश|परीक्षा)[^\n]{{0,40}}?(?:{alt_hi})",
+    )
+    if any(re.search(pattern, neighbourhood) for pattern in dynamic):
+        return True
+    # Proximity family: a canonical state token (the value's own states)
+    # printed within 80 chars of exam wording binds ("U.P. Technical
+    # Education Board" over an "XYZ Entrance 2027" notice).
+    hits = [(m.group(0), m.start(), m.end()) for m in _STATE_TOKEN.finditer(neighbourhood)]
+    stream = [hit[0] for hit in hits]
+    for index, (_token, start, end) in enumerate(hits):
+        window = stream[index : index + 4]
+        if not any(_source_stream_has_state(window, state, codes) for state in targets):
+            continue
+        lo = max(0, start - 80)
+        hi = min(len(neighbourhood), end + 80)
+        if _EXAM_STATE_WORD.search(neighbourhood[lo:hi]):
+            return True
+    return False
+
+
 def _cross_guards(
     resolved: list[_ResolvedField],
     *,
     text: str | None = None,
     exam_name_abstained: bool = False,
+    predicate_rules: Any | None = None,
 ) -> dict[str, tuple[str, str, dict[str, Any] | None]]:
     """Semantic guards that hold regardless of what the model said.
 
@@ -6454,6 +6579,69 @@ def _cross_guards(
                     state_entry.name,
                     [],
                     searched_for=_exam_state_searched_for(derived_value),
+                ),
+            )
+        elif not _exam_state_bound(
+            text,
+            state_entry.resolution.match,
+            sources,
+            derived_value,
+        ):
+            # Derivation v16 binding prong: the canonical token matched,
+            # but nothing in the ±200 neighbourhood ties that state to an
+            # exam (a council/institution adjective, an address) — the
+            # claim abstains coded instead of publishing a name-inferred
+            # state. Non-exam documents abstain here too: the verifier's
+            # exam_state_guard_passed override never stamps a claim this
+            # guard already refused.
+            guards[state_entry.name] = (
+                "exam_state_unbound",
+                "a canonical state token matching the derived state value "
+                "appears in the quote/context/head sources, but the ±200 "
+                "neighbourhood prints no wording binding that state to an "
+                "exam (state-level/state-entrance phrasing, conducted-by, "
+                "'<State> entrance', examination authority of the state); "
+                "a state token inside an institution name or address alone "
+                "states no exam scope",
+                _evidence_for(
+                    state_entry.name,
+                    [],
+                    searched_for=_exam_state_binding_searched_for(derived_value),
+                ),
+            )
+
+    # exam.scope (derivation v16): the derived VALUE must be a canonical
+    # registry scope term. An institution/exam-authority name quoted as
+    # the scope (claim 2117 shape) abstains coded. The vocabulary is
+    # registry data (``value_terms`` in config/predicates.yaml); without a
+    # predicate registry this guard cannot read it and does not fire
+    # (the verifier's identical guard backstops at verify time).
+    scope_entry = by_predicate.get("exam.scope")
+    if scope_entry is not None and scope_entry.name not in guards and predicate_rules is not None:
+        from fmd.score.predicates import PredicateRegistry, value_matches_terms
+
+        registry = (
+            predicate_rules
+            if hasattr(predicate_rules, "resolve")
+            else PredicateRegistry.from_config(predicate_rules)
+        )
+        scope_rule = registry.resolve("exam.scope")
+        scope_value = scope_entry.derived.value if scope_entry.derived is not None else None
+        if (
+            scope_rule is not None
+            and scope_rule.value_terms
+            and not value_matches_terms(scope_value, scope_rule.value_terms)
+        ):
+            guards[scope_entry.name] = (
+                "exam_scope_value_not_canonical",
+                f"the derived exam.scope value {scope_value!r} is not a "
+                "canonical scope term (national/state/university-level/"
+                "district/… per config/predicates.yaml value_terms); an "
+                "institution or authority name is not an exam scope",
+                _evidence_for(
+                    scope_entry.name,
+                    [],
+                    searched_for=list(scope_rule.value_terms),
                 ),
             )
 

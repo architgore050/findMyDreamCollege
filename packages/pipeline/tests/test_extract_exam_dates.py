@@ -479,10 +479,14 @@ def test_derivation_version_is_9() -> None:
     when ``exam_name`` abstained or was guard-rejected and the document
     head prints non-examination notice wording (docs 658/732/156). v15
     types single-year ``exam.cycle_year`` spans as int (``वर्ष-2025`` ->
-    2025; claim 2666), range forms staying the printed string.
+    2025; claim 2666), range forms staying the printed string. v16
+    requires exam-binding wording beside the exam.state token
+    (``exam_state_unbound``, claim 2753 council shape) and canonical
+    registry ``value_terms`` for exam.scope (claim 2117 institution-name
+    shape).
     """
 
-    assert DERIVATION_VERSION == "15"
+    assert DERIVATION_VERSION == "16"
 
 
 # ------------------------------------------------- exam.state guard (ratified rule)

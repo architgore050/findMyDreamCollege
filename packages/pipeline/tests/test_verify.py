@@ -1413,7 +1413,7 @@ def test_repair_notes_carry_the_repair_rationale_beside_the_coded_reason() -> No
 def test_verify_policy_loads_version_and_repair_bound_from_config(registry) -> None:
     policy = VerifyPolicy.load(registry.models)
     assert policy is not None
-    assert policy.policy_version == "v4"
+    assert policy.policy_version == "v5"
     assert policy.repair_attempts_per_claim == 1
 
 
@@ -1485,7 +1485,7 @@ def _exam_claim(predicate: str, value: Any, text: str, quote: str | None = None)
 def test_overlap_repair_is_not_a_blind_wrong_field_rejection(registry) -> None:
     """The repair's wrong_field is validated against the declared overlap."""
     text = "MHT CET (PCB) 2027 - State CET Cell, Maharashtra"
-    claim = _exam_claim("exam.scope", "Maharashtra", text, "State CET Cell, Maharashtra")
+    claim = _exam_claim("exam.scope", "State", text, "State CET Cell, Maharashtra")
     router = CorrectedRouter("wrong_field")
 
     run = Verifier(router, policy=_policy(), predicates=registry.predicates).verify_claims(
@@ -1508,7 +1508,7 @@ def test_overlap_group_members_are_stamped_in_verification_notes(registry) -> No
     """The persisted notes carry the full accepted group (extract phase-3)."""
     claims = RecordingClaims()
     text = "MHT CET (PCB) 2027 - State CET Cell, Maharashtra"
-    claim = _exam_claim("exam.scope", "Maharashtra", text, "State CET Cell, Maharashtra")
+    claim = _exam_claim("exam.scope", "State", text, "State CET Cell, Maharashtra")
     router = CorrectedRouter("wrong_field")
 
     Verifier(router, claims=claims, policy=_policy(), predicates=registry.predicates).verify_claims(
@@ -1549,7 +1549,7 @@ def test_repair_without_a_declared_overlap_keeps_the_plain_reason(registry) -> N
 
 def test_corrected_quote_is_recorded_only_when_it_resolves_in_the_window(registry) -> None:
     text = "MHT CET (PCB) 2027 - State CET Cell, Maharashtra"
-    claim = _exam_claim("exam.scope", "Maharashtra", text, "State CET Cell, Maharashtra")
+    claim = _exam_claim("exam.scope", "State", text, "State CET Cell, Maharashtra")
 
     paraphrased = CorrectedRouter(
         "wrong_field", corrected="the State CET Cell of Maharashtra", repair_verdict="supported"
