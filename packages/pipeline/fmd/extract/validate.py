@@ -132,7 +132,9 @@ REWRITE_CONFIDENCE_PENALTY = 0.95
 #: "2" is the first bump: it invalidates every pre-stamp extraction (the
 #: whitespace-rung / currency-context fixes changed this module without
 #: touching the old resume key, so live docs stayed stuck on run-#1 output).
-DERIVATION_VERSION = "2"
+#: "3": parenthetical duration restatements, half-year forms, glued
+#: digit-unit forms ("4Years") in the duration grammar below.
+DERIVATION_VERSION = "3"
 
 RejectionReason = Literal[
     "missing_quote",
@@ -437,13 +439,17 @@ _NON_MONEY_UNIT_AFTER = re.compile(
 #: prints a unit different from the field's kind is a mismatch, never a
 #: relabel ("1 year" is not "1 month"). Devanagari words are printed units
 #: (वर्ष = year, माह = month, सेमेस्टर = semester), not a guess.
+#: A duration unit may be glued to its digit ("4Years", "1year", "6mos"):
+#: conversion prints numbers against units with no space (doc900/898
+#: shapes). ``(?<![A-Za-z])`` lets a digit precede the unit while still
+#: refusing a unit buried inside a longer word ("xyears" is not "years").
 _DURATION_UNITS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("semesters", re.compile(r"\bsemesters?\b|सेमेस्टर", re.I)),
-    ("months", re.compile(r"\bmonths?\b|\bmos?\b|माह|महीना|महीने", re.I)),
-    ("years", re.compile(r"\byears?\b|\byrs?\b|वर्ष", re.I)),
-    ("weeks", re.compile(r"\bweeks?\b|\bwks?\b", re.I)),
-    ("days", re.compile(r"\bdays?\b", re.I)),
-    ("hours", re.compile(r"\bhours?\b|\bhrs?\b", re.I)),
+    ("semesters", re.compile(r"(?<![A-Za-z])semesters?\b|सेमेस्टर", re.I)),
+    ("months", re.compile(r"(?<![A-Za-z])months?\b|(?<![A-Za-z])mos?\b|माह|महीना|महीने", re.I)),
+    ("years", re.compile(r"(?<![A-Za-z])years?\b|(?<![A-Za-z])yrs?\b|वर्ष", re.I)),
+    ("weeks", re.compile(r"(?<![A-Za-z])weeks?\b|(?<![A-Za-z])wks?\b", re.I)),
+    ("days", re.compile(r"(?<![A-Za-z])days?\b", re.I)),
+    ("hours", re.compile(r"(?<![A-Za-z])hours?\b|(?<![A-Za-z])hrs?\b", re.I)),
 )
 #: Kinds whose span prints a duration unit that must agree with the field.
 _DURATION_KINDS = frozenset({"months", "years", "hours"})
@@ -3475,6 +3481,39 @@ _COMPOSITE_SUM = re.compile(
     rf"(?P<b>{_COMPOSITE_NUMBER})\s*(?P<bu>months?|mos?)\b",
     re.I,
 )
+#: "four years (Eight Semesters)": the parenthetical restates the same total
+#: in a second unit. The stated total is the value; the parenthetical is a
+#: restatement, never a second component to add or pick between. Either
+#: unit may be the printed total, but only a years/months total converts
+#: deterministically (a semesters total has no conversion in the table).
+_DURATION_UNIT_WORD = r"(?:years?|yrs?|months?|mos?|semesters?|weeks?|wks?|days?|hours?|hrs?)"
+_COMPOSITE_PARENTHETICAL = re.compile(
+    rf"(?P<a>{_COMPOSITE_NUMBER})\s*(?P<au>{_COMPOSITE_UNIT})\b[\s,]*"
+    rf"\(\s*(?P<b>{_COMPOSITE_NUMBER})\s*(?P<bu>{_DURATION_UNIT_WORD})\b\s*\)",
+    re.I,
+)
+#: "three and a half years" / "3 and a half years": X years plus half a year.
+_COMPOSITE_HALF_AND_A = re.compile(
+    rf"(?P<a>{_COMPOSITE_NUMBER})\s+and\s+(?:a\s+)?half\s+(?:a\s+)?(?:years?|yrs?)\b",
+    re.I,
+)
+#: "Three Years and Half Year" / "3 years and half a year": same total.
+_COMPOSITE_HALF_YEARS_AND = re.compile(
+    rf"(?P<a>{_COMPOSITE_NUMBER})\s*(?P<au>years?|yrs?)\b[\s,]*"
+    rf"(?:&|and)\s+(?:a\s+)?half\s+(?:a\s+)?(?:years?|yrs?)\b",
+    re.I,
+)
+#: "3.5 years": a printed decimal year count; converting is the recorded
+#: ``years*12`` arithmetic, and ``finish`` refuses a non-whole month total.
+_COMPOSITE_DECIMAL_YEARS = re.compile(
+    r"(?P<a>\d+\.\d+)\s*(?P<au>years?|yrs?)\b",
+    re.I,
+)
+#: "(a) half (a) year" alone: six months, no number word needed.
+_COMPOSITE_BARE_HALF = re.compile(
+    r"(?<![A-Za-z])(?:a\s+)?half\s+(?:a\s+)?(?:years?|yrs?)\b",
+    re.I,
+)
 
 
 def _composite_number(text: str) -> tuple[float | None, bool]:
@@ -3510,8 +3549,18 @@ def _composite_duration(spec: FieldSpec, clean: str, span_text: str) -> DerivedV
       is 36 months including the internship, or 42 in all) and a total
       picked either way would be a guess.
     - ``X years Y months`` — the components sum to the total.
+    - ``X years (Y semesters)`` — the parenthetical restates the total in a
+      second unit; X is the total and the parenthetical is ignored for
+      this field (a semesters field quoting the parenthetical alone still
+      parses it as its own count, on its own field).
+    - Half-year forms — ``three and a half years``, ``Three Years and
+      Half Year``, ``3.5 years``, bare ``half a year`` — are X*12+6 (or 6)
+      months. Digits and number words alike.
 
-    The claim keeps the full printed phrase as its quote; the basis chosen
+    The parenthetical and half-year shapes print a TOTAL with no named
+    internship component, so an internship field refuses them exactly as
+    it refuses the summed shape. The claim keeps the full printed phrase
+    as its quote; the basis chosen
     is recorded on the qualifier. Shapes outside this grammar return
     ``None`` and fall through to the single-value parsers (which refuse
     multi-unit spans rather than guess).
@@ -3616,6 +3665,87 @@ def _composite_duration(spec: FieldSpec, clean: str, span_text: str) -> DerivedV
                 "refusing to guess the programme duration (the internship "
                 "component itself still captures on its own field)"
             ),
+        )
+    parenthetical = _COMPOSITE_PARENTHETICAL.search(clean)
+    if parenthetical is not None:
+        total_months, total_words = _component_months(
+            parenthetical.group("a"), parenthetical.group("au")
+        )
+        if total_months is None:
+            return None
+        if is_internship:
+            return finish(
+                0,
+                basis="",
+                number_words=None,
+                refusal=(
+                    f"span {span_text!r} prints a stated total restated in a "
+                    "parenthetical with no internship component; refusing to "
+                    "invent one"
+                ),
+            )
+        return finish(
+            total_months,
+            basis=(
+                "composite_parenthetical: the stated total; the parenthetical "
+                "restatement in a second unit is ignored for this field"
+            ),
+            number_words=parenthetical.group("a") if total_words else None,
+        )
+    # Half-year total shapes: "N and a half years", "N years and half a
+    # year", "N.N years", bare "half a year" — all X*12+6 (or 6) months.
+    half_total: tuple[float, str | None] | None = None
+    half_and_a = _COMPOSITE_HALF_AND_A.search(clean)
+    half_years_and = _COMPOSITE_HALF_YEARS_AND.search(clean) if half_and_a is None else None
+    decimal_years = (
+        _COMPOSITE_DECIMAL_YEARS.search(clean)
+        if half_and_a is None and half_years_and is None
+        else None
+    )
+    if half_and_a is not None:
+        years_value, years_words = _composite_number(half_and_a.group("a"))
+        if years_value is None:
+            return None
+        half_total = (
+            years_value * 12 + 6,
+            half_and_a.group("a") if years_words else None,
+        )
+    elif half_years_and is not None:
+        years_months, years_words = _component_months(
+            half_years_and.group("a"), half_years_and.group("au")
+        )
+        if years_months is None:
+            return None
+        half_total = (
+            years_months + 6,
+            half_years_and.group("a") if years_words else None,
+        )
+    elif decimal_years is not None:
+        years_months, _decimal_words = _component_months(
+            decimal_years.group("a"), decimal_years.group("au")
+        )
+        if years_months is None:
+            return None
+        half_total = (years_months, None)
+    else:
+        bare_half = _COMPOSITE_BARE_HALF.search(clean)
+        if bare_half is not None:
+            half_total = (6.0, None)
+    if half_total is not None:
+        if is_internship:
+            return finish(
+                0,
+                basis="",
+                number_words=None,
+                refusal=(
+                    f"span {span_text!r} prints a total duration (half-year "
+                    "form) with no internship component; refusing to invent one"
+                ),
+            )
+        return finish(
+            half_total[0],
+            basis="composite_half_year: the stated years plus the printed half year",
+            number_words=half_total[1],
         )
     summed = _COMPOSITE_SUM.search(clean)
     if summed is not None:
