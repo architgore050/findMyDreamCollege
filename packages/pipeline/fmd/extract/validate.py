@@ -1209,6 +1209,10 @@ class SpanResolution:
     context_span: tuple[int, int] | None = None
     row: RowIdentity | None = None
     row_span: tuple[int, int] | None = None
+    #: The table header row's span (verify-phase1 Fix 3): stamped onto the
+    #: claim qualifier so the verifier's seed window can widen to cover
+    #: the header a row value belongs to, however interleaved the print.
+    header_span: tuple[int, int] | None = None
     column_uncertain: bool = False
     #: A supplied context matched nothing in the document; the ladder treated
     #: it as absent and continued (recorded on the claim qualifier).
@@ -1794,6 +1798,29 @@ def _value_cell_for(row: list[str], quote: str) -> str | None:
     )
 
 
+def _header_span_for(
+    text: str, tables: list[Any], table_index: int, row_index: int
+) -> tuple[int, int] | None:
+    """The header row's span in ``text`` for one table row, or ``None``.
+
+    The nearest header row above ``row_index`` (acquisition's marked
+    header rows), located through the same sequential cell walk as row
+    spans. Verify-phase1 Fix 3: the verifier widens its seed window to
+    this span so an interleaved table's label↔value association (the
+    2812/2836/1857/1909 false-reject shapes) is judged row-wise.
+    """
+    if not (0 <= table_index < len(tables)):
+        return None
+    headers = [row for row in _header_rows(tables[table_index]) if row < row_index]
+    if not headers:
+        return None
+    header_row = max(headers)
+    for table, index, start, end in _row_spans(text, tables):
+        if (table, index) == (table_index, header_row):
+            return (start, end)
+    return None
+
+
 def _identity_for_row(
     text: str,
     tables: list[Any],
@@ -1803,7 +1830,7 @@ def _identity_for_row(
     quote: str,
     match_span: tuple[int, int],
     search_from: int,
-) -> tuple[RowIdentity, tuple[int, int] | None, bool]:
+) -> tuple[RowIdentity, tuple[int, int] | None, bool, tuple[int, int] | None]:
     """Build the row identity (label, value cell, header) for one known row."""
     labels = [cell.strip() for cell in row if cell.strip() and not _is_numeric_cell(cell)]
     row_label = labels[-1] if labels else None
@@ -1822,12 +1849,12 @@ def _identity_for_row(
         column_header=header,
         value_cell=value_cell,
     )
-    return identity, row_span, uncertain
+    return identity, row_span, uncertain, _header_span_for(text, tables, table_index, row_index)
 
 
 def _row_identity(
     text: str, block: _TableBlock, quote: str, tables: list[Any], match_span: tuple[int, int]
-) -> tuple[RowIdentity | None, tuple[int, int] | None, bool]:
+) -> tuple[RowIdentity | None, tuple[int, int] | None, bool, tuple[int, int] | None]:
     """Which row of the block the matched span belongs to, plus its provenance."""
     quote_norm = _cell_norm(quote)
     candidates: list[int] = []
@@ -1836,9 +1863,9 @@ def _row_identity(
         if quote_norm and quote_norm in joined:
             candidates.append(row_index)
     if len(candidates) != 1:
-        return None, None, False
+        return None, None, False, None
     row_index = candidates[0]
-    identity, row_span, uncertain = _identity_for_row(
+    identity, row_span, uncertain, header_span = _identity_for_row(
         text,
         tables,
         block.table_index,
@@ -1848,12 +1875,12 @@ def _row_identity(
         match_span,
         block.start,
     )
-    return identity, row_span, uncertain
+    return identity, row_span, uncertain, header_span
 
 
 def locate_row(
     text: str, quote: str, tables: list[Any], match_span: tuple[int, int]
-) -> tuple[RowIdentity, tuple[int, int] | None, bool] | None:
+) -> tuple[RowIdentity, tuple[int, int] | None, bool, tuple[int, int] | None] | None:
     """Attach row provenance to an already-unique span, if exactly one row holds it.
 
     Used for numeric fields so the value is parsed from the row's numeric cell
@@ -2088,7 +2115,9 @@ def _resolve_in_block(
         return SpanResolution("ambiguous", detail=f"{detail}; {reason}")
     start, end, mode = inside[0]
     matched = text[start:end]
-    identity, row_span, uncertain = _row_identity(text, block, quote, tables, (start, end))
+    identity, row_span, uncertain, header_span = _row_identity(
+        text, block, quote, tables, (start, end)
+    )
     return SpanResolution(
         "resolved",
         SpanMatch(
@@ -2104,6 +2133,7 @@ def _resolve_in_block(
         context_span=(block.start, block.start + len(block.context_text)),
         row=identity,
         row_span=row_span,
+        header_span=header_span,
         column_uncertain=uncertain,
     )
 
@@ -2317,6 +2347,7 @@ def _tag(resolution: SpanResolution, rule: Disambiguation) -> SpanResolution:
         context_span=resolution.context_span,
         row=resolution.row,
         row_span=resolution.row_span,
+        header_span=resolution.header_span,
         column_uncertain=resolution.column_uncertain,
         context_unmatched=resolution.context_unmatched,
         tie_break=resolution.tie_break,
@@ -2738,7 +2769,7 @@ def _resolve_in_unique_row(
             detail=f"{len(row_hits)} occurrences of the quote fall in one table row",
         )
     hit = row_hits[0]
-    identity, row_span, uncertain = _identity_for_row(
+    identity, row_span, uncertain, header_span = _identity_for_row(
         text,
         tables,
         table_index,
@@ -2762,6 +2793,7 @@ def _resolve_in_unique_row(
         scope="row",
         row=identity,
         row_span=row_span,
+        header_span=header_span,
         column_uncertain=uncertain,
     )
 
@@ -2908,6 +2940,7 @@ def _compose_row_span(
         scope="row",
         row=identity,
         row_span=(row_start, row_end),
+        header_span=_header_span_for(text, tables, table_index, row_index),
         column_uncertain=uncertain,
     )
 
@@ -3088,6 +3121,7 @@ def _with_scope(
         context_span=resolution.context_span,
         row=resolution.row,
         row_span=resolution.row_span,
+        header_span=resolution.header_span,
         column_uncertain=resolution.column_uncertain,
         context_unmatched=resolution.context_unmatched,
         tie_break=resolution.tie_break,
@@ -5401,11 +5435,12 @@ def validate_document(
                 (resolution.match.start, resolution.match.end),
             )
             if located is not None:
-                identity, row_span, uncertain = located
+                identity, row_span, uncertain, header_span = located
                 resolution = replace(
                     resolution,
                     row=identity,
                     row_span=row_span,
+                    header_span=header_span,
                     column_uncertain=uncertain,
                 )
                 entry.resolution = resolution
@@ -6890,6 +6925,13 @@ def _build_claim(  # noqa: PLR0913 - explicit gates are clearer than a bag of st
         qualifier["row"] = entry.resolution.row.as_dict()
     if entry.resolution.row_span is not None:
         qualifier["row_char_start"], qualifier["row_char_end"] = entry.resolution.row_span
+    if entry.resolution.header_span is not None:
+        # Verify-phase1 Fix 3: the header row's span travels so the
+        # verifier's seed window can widen to cover label↔value
+        # association in interleaved tables.
+        qualifier["row_header_char_start"], qualifier["row_header_char_end"] = (
+            entry.resolution.header_span
+        )
     if entry.institution is not None:
         # Row-level institution attribution: a multi-college matrix prints many
         # institutions under one document entity, so the claim records the

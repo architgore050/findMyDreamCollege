@@ -61,6 +61,10 @@ class ClaimView:
     institution: str | None = None
     context_span: tuple[int, int] | None = None
     row_span: tuple[int, int] | None = None
+    #: The table header row's span (verify-phase1 Fix 3): widens the seed
+    #: window like the row span so interleaved label↔value association is
+    #: visible in the window, however far the print interleaves them.
+    header_span: tuple[int, int] | None = None
     institution_span: tuple[int, int] | None = None
     resolution_scope: str | None = None
     scope_page: int | None = None
@@ -118,6 +122,10 @@ class ClaimView:
             institution=_text_or_none(qualifier.get("institution")),
             context_span=context_span,
             row_span=row_span,
+            header_span=(
+                _span_of(qualifier, "row_header_char_start", "row_header_char_end")
+                or _span_of(qualifier, "header_char_start", "header_char_end")
+            ),
             institution_span=_span_of(qualifier, "institution_char_start", "institution_char_end"),
             resolution_scope=_text_or_none(qualifier.get("resolution_scope")),
             scope_page=(

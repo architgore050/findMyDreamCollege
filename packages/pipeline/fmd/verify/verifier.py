@@ -5,8 +5,9 @@ Contract:
 * it sees a **bounded source window** around the claim span (``window_chars``
   from config) plus the existing ``quote`` — never the claimed value; when the
   extraction resolved a table row, the window is widened to cover that row's
-  context anchor (never past ``window_chars``: a wider block falls back to the
-  quote-centred window and the context still travels in the payload);
+  context anchor, the row and its header row (never past ``window_chars``:
+  narrower widenings — quote+header, quote+row — are tried before the
+  quote-centred fallback, and the spans still travel in the payload);
 * row-scoped claims (verify@v2) additionally carry the row identifier the
   extractor used (``context``) with the resolved ``row_label`` /
   ``column_header``, plus the registry-declared ``expected`` value type, so the
@@ -188,30 +189,47 @@ def seed_span(view: ClaimView, *, chars: int) -> tuple[int, int]:
     """The span a claim's window is built around.
 
     Normally the claim span. When the claim carries row context, the span grows
-    to cover the context anchor and the row itself; when it was resolved by
-    page or section scope (W7 span-scope), the span grows to cover that scope
-    instance — never past ``chars``: a block wider than the configured window
-    falls back to the quote span (the scope still travels in the payload text,
-    only its position is lost).
+    to cover the context anchor, the row itself and the table header row
+    (verify-phase1 Fix 3: interleaved tables print a row's label and value
+    in fragments hundreds of chars apart — the header span is what lets
+    the window hold the association); when it was resolved by page or
+    section scope (W7 span-scope), the span grows to cover that scope
+    instance — never past ``chars``. When the full widening exceeds the
+    configured window, narrower widenings are tried in association order
+    (quote+header, then quote+row) before falling back to the quote span
+    alone (the narrower spans still travel in the payload).
     """
-    start, end = view.char_start, view.char_end
-    for span in (
-        view.institution_span,
-        view.context_span,
-        view.row_span,
-        view.scope_span,
-        view.currency_span,
-        view.period_span,
-    ):
-        if span is None:
-            continue
-        lo, hi = span
-        if hi <= lo:
-            continue
-        start, end = min(start, lo), max(end, hi)
-    if end - start > chars:
-        return view.char_start, view.char_end
-    return start, end
+    quote = (view.char_start, view.char_end)
+
+    def _covers(spans: tuple[tuple[int, int] | None, ...]) -> tuple[int, int]:
+        start, end = quote
+        for span in spans:
+            if span is None:
+                continue
+            lo, hi = span
+            if hi <= lo:
+                continue
+            start, end = min(start, lo), max(end, hi)
+        return start, end
+
+    widenings = (
+        (
+            view.institution_span,
+            view.context_span,
+            view.row_span,
+            view.header_span,
+            view.scope_span,
+            view.currency_span,
+            view.period_span,
+        ),
+        (view.header_span,),
+        (view.row_span,),
+    )
+    for spans in widenings:
+        start, end = _covers(spans)
+        if end - start <= chars:
+            return start, end
+    return quote
 
 
 def bundle_claims(
@@ -293,6 +311,16 @@ def field_payload(view: ClaimView) -> dict[str, Any]:
         payload["period_token"] = view.period_token
     if view.period_span is not None:
         payload["period_span"] = list(view.period_span)
+    # Row-geometry spans (verify-phase1 Fix 3): where the row, its header
+    # row and its context anchor print in the source, so the judgement can
+    # locate the association in the window instead of guessing from the
+    # quote fragment alone.
+    if view.row_span is not None:
+        payload["row_span"] = list(view.row_span)
+    if view.header_span is not None:
+        payload["header_span"] = list(view.header_span)
+    if view.context_span is not None:
+        payload["context_span"] = list(view.context_span)
     return payload
 
 
@@ -307,7 +335,9 @@ def bundle_message(bundle: Bundle) -> str:
         "context/row_label/column_header locate the row when present; "
         "currency_source/currency_token/currency_span/period_source/"
         "period_token/period_span carry money derivation evidence when "
-        "present):\n" + json.dumps(payload, ensure_ascii=False, indent=2)
+        "present; row_span/header_span/context_span locate the row and "
+        "its header row in the source when present):\n"
+        + json.dumps(payload, ensure_ascii=False, indent=2)
     )
 
 

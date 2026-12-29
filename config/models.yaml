@@ -336,7 +336,10 @@ profiles:
     # contradiction that false-rejected doc301 claim 2699 at >1200-char
     # evidence distance; evidence spans travel in the payload, and verified
     # borrowed evidence is decided deterministically before the model.
-    prompt_version: v8
+    # v9 (verify-phase1 Fix 3): interleaved tables judge row-wise — a
+    # date/value in the same table row as its label counts as bound,
+    # however far apart the column fragments print.
+    prompt_version: v9
     # Bump on ANY change to this verify policy surface (prompt versions,
     # window, bundle size, caps, repair bound): every verification record is
     # stamped with it, so outcomes stay reproducible against the policy that
@@ -350,7 +353,9 @@ profiles:
     # (verified_by date_value_policy) + fee.total_first_year aggregate guard.
     # v5 (verify-phase1 Fix 2): canonical value-vocabulary guard
     # (scope_value_not_canonical) for predicates declaring value_terms.
-    policy_version: v5
+    # v6 (verify-phase1 Fix 3): verify prompt v9 (interleaved-table row
+    # association) + header-span seed widening.
+    policy_version: v6
     window_chars: 1200
     bundle_fields_per_call: 8
     # Verification is cheap local work: the cap bounds a runaway queue, it is
