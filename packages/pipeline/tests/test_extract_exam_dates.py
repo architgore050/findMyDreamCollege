@@ -815,6 +815,41 @@ def test_doc146_scrutiny_fee_rejects_exam_fee_on_neighbourhood() -> None:
     assert rejections[0].guard == "scrutiny_window"
 
 
+def test_doc450_counselling_demand_draft_rejects_exam_fee_coded() -> None:
+    """Doc450 shape: the admission demand draft (``रुपये 01 लाख का डिमांड
+    ड्राफ्ट``) quoted as the exam fee, in a counselling notice with
+    ``exam_name`` abstained. The counselling cross-guard now covers
+    ``exam.fee`` (scrutiny already did, doc146 above), so it rejects coded
+    instead of publishing a counselling DD as the exam fee."""
+    text = "काउंसलिंग प्रवेश सूचना\nउक्त राशि रुपये 01 लाख का डिमांड ड्राफ्ट जमा करें।\n"
+    document = _minimal_notification(
+        fee_amount=field("रुपये 01 लाख का डिमांड ड्राफ्ट"),
+    )
+
+    result = validate(document, text)
+
+    assert not any(c.predicate == "exam.fee" for c in result.claims)
+    rejections = [r for r in result.rejections if r.predicate == "exam.fee"]
+    assert len(rejections) == 1
+    assert rejections[0].reason == "guard_violation"
+    assert rejections[0].guard == "counselling_schedule_without_exam_name"
+
+
+def test_genuine_exam_fee_without_counselling_nearby_passes() -> None:
+    """The counselling fee prong is local and gated like the date prong: a
+    genuine application fee with no counselling wording nearby passes even
+    when ``exam_name`` abstained."""
+    text = "प्रवेश सूचना\nआवेदन शुल्क: INR 500 प्रति वर्ष\n"
+    document = _minimal_notification(fee_amount=field("आवेदन शुल्क: INR 500 प्रति वर्ष"))
+
+    result = validate(document, text)
+
+    fees = [c for c in result.claims if c.predicate == "exam.fee"]
+    assert len(fees) == 1
+    assert fees[0].value == 500
+    assert fees[0].unit == "INR"
+
+
 def test_genuine_registration_window_without_scrutiny_nearby_passes() -> None:
     text = (
         "XYZ Entrance Test 2027 — registration notification\n"

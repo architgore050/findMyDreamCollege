@@ -171,7 +171,9 @@ REWRITE_CONFIDENCE_PENALTY = 0.95
 #: weak-span guard also walks path segments over combining marks (doc214
 #: Devanagari file-ref) and refuses bare years in batch-list contexts
 #: (``(2025 Batch)`` / ``Batch 2023`` row labels) with no cycle wording
-#: nearby.
+#: nearby. The counselling cross-guard also covers ``exam.fee`` (doc450
+#: demand-draft shape; scrutiny already did), and Devanagari magnitude
+#: words (लाख/करोड़) scale money amounts instead of parsing as bare units.
 DERIVATION_VERSION = "10"
 
 RejectionReason = Literal[
@@ -437,7 +439,9 @@ _CURRENCY_CODE = re.compile(r"\b(INR|USD|GBP|EUR|AUD|CAD|AED|SGD|JPY|CHF)\b")
 _GROUPING_COMMA = re.compile(r"(?<=\d),(?=\d)")
 _WHITESPACE = re.compile(r"\s+")
 _MAGNITUDE = re.compile(
-    r"\b(lakh|lakhs|lac|lacs|crore|crores|million|millions|billion|billions|thousand)\b", re.I
+    r"\b(lakh|lakhs|lac|lacs|crore|crores|million|millions|billion|billions|thousand)\b"
+    r"|लाखों|लाख|करोड़ों|करोड़",
+    re.I,
 )
 #: Multiplier each printed magnitude word stands for. Scaling is applied only
 #: when the span is unambiguous and the multiplier is recorded on the claim.
@@ -453,6 +457,12 @@ _MAGNITUDE_FACTORS = {
     "crores": 10_000_000,
     "billion": 1_000_000_000,
     "billions": 1_000_000_000,
+    # Devanagari print of the same magnitudes (doc450: "रुपये 01 लाख का
+    # डिमांड ड्राफ्ट" parsed as 1 INR before this entry existed).
+    "लाख": 100_000,
+    "लाखों": 100_000,
+    "करोड़": 10_000_000,
+    "करोड़ों": 10_000_000,
 }
 #: ``LPA`` is lakhs per annum: an INR magnitude, handled before period words
 #: (``PA`` inside ``LPA`` is not "per annum" on its own).
@@ -593,7 +603,7 @@ _SCRUTINY_GUARD_PREDICATES = frozenset(
 #: counselling token in the registration span's neighbourhood — or a
 #: counselling schedule/allotment heading in the document head (below) —
 #: marks the window as a counselling schedule, not an exam registration.
-_COUNSELLING_WORD = re.compile(r"(?i)\b(?:counselling|counseling)\b")
+_COUNSELLING_WORD = re.compile(r"(?i)\b(?:counselling|counseling)\b|काउंसलिंग|काउन्सलिंग")
 #: Document-head region for counselling-schedule evidence: doc29's heading
 #: ("Counseling and Allotment Schedule", chars 452–495) sat 312/330 and
 #: 594/612 chars before the opens/closes date spans (807/1089) with
@@ -5970,7 +5980,13 @@ def _cross_guards(
             _COUNSELLING_WORD.search(head) is not None
             and _SCHEDULE_HEAD_WORD.search(head) is not None
         )
-        for predicate in _REGISTRATION_DATE_PREDICATES:
+        # ``exam.fee`` joins the registration dates (derivation v10,
+        # doc450): a counselling demand-draft amount quoted as the exam
+        # fee (``रुपये 01 लाख का डिमांड ड्राफ्ट``) is a counselling fee,
+        # never the exam fee. The scrutiny prong already covered
+        # ``exam.fee`` in ``_quote_guard``; this closes the counselling
+        # side on the same abstained-exam_name gate.
+        for predicate in (*_REGISTRATION_DATE_PREDICATES, "exam.fee"):
             entry = by_predicate.get(predicate)
             if entry is None or entry.name in guards or entry.resolution.match is None:
                 continue
@@ -5989,7 +6005,7 @@ def _cross_guards(
                     "counselling_schedule_without_exam_name",
                     "the extraction abstained exam_name and the span's "
                     "neighbourhood prints counselling wording; a "
-                    "counselling schedule window is not exam registration",
+                    "counselling schedule window is not exam registration (nor the exam fee)",
                     _evidence_for(entry.name, tokens),
                 )
             elif head_counselling_schedule:
@@ -6005,7 +6021,7 @@ def _cross_guards(
                     "counselling_schedule_without_exam_name",
                     "the extraction abstained exam_name and the document "
                     "head prints a counselling-schedule heading; a "
-                    "counselling schedule window is not exam registration",
+                    "counselling schedule window is not exam registration (nor the exam fee)",
                     _evidence_for(entry.name, tokens),
                 )
     return guards

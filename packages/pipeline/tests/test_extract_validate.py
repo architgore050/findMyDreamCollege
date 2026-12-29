@@ -1260,6 +1260,48 @@ def test_number_words_with_a_magnitude_are_scaled_and_recorded() -> None:
     assert claim.qualifier["magnitude_text"] == "thousand"
 
 
+def test_devanagari_lakh_and_crore_magnitudes_scale_exactly() -> None:
+    """Doc450 latent defect: ``01 लाख`` parsed as 1 INR because the
+    magnitude vocabulary was English-only. लाख = 100000, करोड़ = 10000000,
+    recorded on the claim like the English words."""
+    text = "वेतन: रुपये 01 लाख प्रति वर्ष\n"
+    document = PlacementReport(median_salary=field("वेतन: रुपये 01 लाख प्रति वर्ष"))
+
+    result = validate_document(document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED)
+
+    assert result.rejections == []
+    claim = result.claims[0]
+    assert claim.value == 100000
+    assert claim.unit == "INR"
+    assert claim.qualifier["magnitude"] == 100000
+    assert claim.qualifier["magnitude_text"] == "लाख"
+
+    text = "Package: INR 2 करोड़ per annum\n"
+    document = PlacementReport(median_salary=field("Package: INR 2 करोड़ per annum"))
+
+    result = validate_document(document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED)
+
+    assert result.rejections == []
+    claim = result.claims[0]
+    assert claim.value == 20000000
+    assert claim.qualifier["magnitude"] == 10000000
+    assert claim.qualifier["magnitude_text"] == "करोड़"
+
+
+def test_lakh_without_a_currency_token_still_refuses_coded() -> None:
+    """A magnitude is not a currency: ``01 लाख`` with no currency token
+    anywhere refuses coded, never infers INR from the magnitude."""
+    text = "शुल्क: 01 लाख प्रति वर्ष\n"
+    document = FeeStructure(tuition_amount=field("शुल्क: 01 लाख प्रति वर्ष"))
+
+    result = validate_document(document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED)
+
+    assert result.claims == []
+    rejection = next(item for item in result.rejections if item.field == "tuition_amount")
+    assert rejection.reason == "unparseable_unit"
+    assert "no currency" in rejection.detail
+
+
 def test_a_currency_anchored_four_digit_year_is_a_fee_not_a_year() -> None:
     text = "Tuition fee: INR 2024 per year\n"
     document = FeeStructure(tuition_amount=field("Tuition fee: INR 2024 per year"))
