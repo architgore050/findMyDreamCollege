@@ -530,6 +530,9 @@ def test_committed_registry_mapping_has_the_postgraduate_rule() -> None:
     assert committed.synonym_group("dmlt") is None
     assert committed.similar_name_subject_threshold == mapping().similar_name_subject_threshold
     assert committed.stale_fold_min_ratio == mapping().stale_fold_min_ratio == 0.75
+    # The generic-token strip vocabulary is registry data in both places too.
+    assert committed.generic_subject_tokens == mapping().generic_subject_tokens
+    assert "medical" in committed.generic_subject_tokens
 
 
 def test_unknown_credential_is_flagged_not_defaulted_to_degree() -> None:
@@ -548,13 +551,14 @@ def test_similar_but_undeclared_names_stay_separate_and_flagged() -> None:
     """Not every similar pair is a synonym: only declared members merge.
 
     The singular/plural laboratory-science pair is now declared (and folds);
-    an undeclared honours variant of it stays separate and flagged — its
-    subject Jaccard is 2/3, above the 0.5 threshold.
+    an undeclared honours variant of the MLT credential stays separate and
+    flagged — its distinctive Jaccard is 1/2 ({mlt} vs {mlt, hon}), at the
+    0.5 floor.
     """
     drafts, _ = programme_drafts(
         [
-            claim(1, 7, "curriculum.programme_name", "Bachelor of Laboratory Science"),
-            claim(2, 7, "curriculum.programme_name", "Bachelor of Laboratory Science (Hons)"),
+            claim(1, 7, "curriculum.programme_name", "B.Sc. MLT"),
+            claim(2, 7, "curriculum.programme_name", "B.Sc. MLT (Hons)"),
         ],
         mapping(),
     )
@@ -642,8 +646,9 @@ def test_distinct_sibling_programmes_are_not_flagged_or_folded() -> None:
 
 
 def test_below_threshold_pair_is_audited_distinct_not_flagged() -> None:
-    """Medical Biochemistry vs Medical Microbiology share ``medical`` only
-    (Jaccard 1/3 < 0.5): cleared as distinct, with the audit entry recorded."""
+    """Medical Biochemistry vs Medical Microbiology share only generic field
+    words: distinctive Jaccard 0.0 < 0.5, cleared as distinct with the audit
+    entry recording the distinctive value that decided it."""
     drafts, rejected = programme_drafts(
         [
             claim(1, 7, "curriculum.programme_name", "B.Sc. Medical Biochemistry"),
@@ -655,7 +660,7 @@ def test_below_threshold_pair_is_audited_distinct_not_flagged() -> None:
     assert all(not draft.needs_review for draft in drafts)
     distinct = [entry for entry in rejected if entry.get("reason") == "distinct_programme_name"]
     assert len(distinct) == 1
-    assert distinct[0]["subject_jaccard"] == 0.3333
+    assert distinct[0]["distinctive_subject_jaccard"] == 0.0
     assert distinct[0]["similar_name_subject_threshold"] == 0.5
 
 
@@ -677,6 +682,92 @@ def test_names_are_similar_threshold_boundary() -> None:
     assert (
         names_are_similar("bachelor laboratory science", "bachelor laboratory sciences", m) is True
     )
+
+
+def test_distinctive_subject_threshold_boundary() -> None:
+    """Distinctive floor 0.5 (inclusive), derived from the drained13 pairs."""
+    m = mapping()
+    # Genuine variant at the floor: {mlt, course} vs {mlt} = 1/2 = 0.5.
+    assert names_are_similar("b sc mlt course", "bsc mlt", m) is True
+    # KUHS siblings: subject Jaccard was 0.5 on shared generic words, but the
+    # distinctive subjects share nothing: 0.0, below the floor.
+    assert (
+        names_are_similar(
+            "bachelor science medical biochemistry",
+            "bachelor science medical microbiology",
+            m,
+        )
+        is False
+    )
+    # MSc MLT specialisations: {mlt, biochemistry} vs {mlt, microbiology}
+    # = 1/3 distinctive, below the floor (subject Jaccard was 0.5 via the
+    # shared generic ``science``).
+    assert (
+        names_are_similar("master science mlt biochemistry", "master science mlt microbiology", m)
+        is False
+    )
+    # One distinctive-empty side (the generic MLT long form) against a named
+    # sibling: no shared distinctive subject, 0.0.
+    assert (
+        names_are_similar(
+            "bachelor science medical laboratory technology",
+            "bachelor science emergency medical technology b sc emt",
+            m,
+        )
+        is False
+    )
+
+
+def test_joined_equality_catches_tokenisation_twins() -> None:
+    """Joined-equal keys are similar even when token Jaccards see nothing:
+    a glued subject token (``medicalbiochemistry``) against its spaced print
+    shares no subject token, but the joined forms are identical."""
+    m = mapping()
+    assert names_are_similar("b sc medicalbiochemistry", "bsc medical biochemistry", m) is True
+    # The measured twins: ``b sc`` vs ``bsc`` tokenisation.
+    assert (
+        names_are_similar("b sc optometry degree course", "bsc optometry degree course", m) is True
+    )
+    assert names_are_similar("b sc medical biochemistry", "bsc medical biochemistry", m) is True
+
+
+def test_tokenisation_twins_fold_via_declared_synonym_group() -> None:
+    """The drained13 optometry twins are one programme: declared variants
+    fold to a single draft with the group recorded in the audit."""
+    drafts, rejected = programme_drafts(
+        [
+            claim(1, 7, "curriculum.programme_name", "B.Sc OPTOMETRY DEGREE COURSE"),
+            claim(2, 7, "seats.programme_name", "BSc optometry degree course"),
+            claim(3, 7, "seats.programme_name", "BSc OPTOMETRY"),
+            claim(4, 7, "seats.intake", 40, unit="count"),
+        ],
+        mapping(),
+    )
+    assert len(drafts) == 1
+    assert not any(
+        "possible_duplicate_programme_name" in reason for reason in drafts[0].review_reasons
+    )
+    merges = [entry for entry in rejected if entry.get("reason") == DUPLICATE_PROGRAMME_MERGED]
+    assert len(merges) == 2
+    assert all(entry["synonym_group"] == "bachelor_optometry" for entry in merges)
+
+
+def test_kuhs_siblings_clear_via_distinct_audit_not_fold() -> None:
+    """KUHS-shaped distinct subjects (long prints that scored 0.5 on generic
+    words) are adjudicated distinct: no flag, no fold, audit entry kept."""
+    drafts, rejected = programme_drafts(
+        [
+            claim(1, 7, "curriculum.programme_name", "Bachelor of Science in Medical Biochemistry"),
+            claim(2, 7, "curriculum.programme_name", "Bachelor of Science in Medical Microbiology"),
+        ],
+        mapping(),
+    )
+    assert len(drafts) == 2
+    assert all(not draft.needs_review for draft in drafts)
+    assert not any(entry.get("reason") == DUPLICATE_PROGRAMME_MERGED for entry in rejected)
+    distinct = [entry for entry in rejected if entry.get("reason") == "distinct_programme_name"]
+    assert len(distinct) == 1
+    assert distinct[0]["distinctive_subject_jaccard"] == 0.0
 
 
 def test_synonym_fold_keeps_a_members_attribute_and_its_claim() -> None:

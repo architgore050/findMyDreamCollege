@@ -125,10 +125,58 @@ def normalise_programme_label(name: str) -> str:
     return normalise_name(strip_row_numbering(name)).text
 
 
+#: Raw tokenisation for joined-form comparison: casefold, then split on any
+#: non-word run. Unlike ER normalisation this keeps stopwords (``of``, ``in``)
+#: as tokens — that is the point: a glued print (``Bachelorof``) and its
+#: spaced print (``Bachelor of``) join to the same form only when the
+#: stopword token is present on both sides of the comparison.
+_RAW_TOKEN = re.compile(r"[^\w]+")
+
+
+def raw_token_sequence(text: object) -> tuple[str, ...]:
+    """Casefolded word tokens of ``text``, punctuation/space as separators."""
+    return tuple(token for token in _RAW_TOKEN.split(str(text or "").casefold()) if token)
+
+
+def joined_form(tokens: Sequence[str]) -> str:
+    """Space/punctuation-insensitive joined form of a token sequence."""
+    return "".join(tokens)
+
+
+def joined_window_contains(haystack: Sequence[str], needle: Sequence[str]) -> bool:
+    """True when some contiguous window of ``haystack`` joins to ``needle``.
+
+    Tokenisation may differ inside the window (``bachelorof`` in the needle
+    against ``bachelor`` + ``of`` in the haystack): the *joined* forms must
+    be exactly equal, so this is an exact match after joining, never a
+    fuzzy or partial one.
+    """
+    if not needle:
+        return False
+    target = joined_form(needle)
+    if not target:
+        return False
+    joined = ""
+    for start in range(len(haystack)):
+        joined = haystack[start]
+        if joined == target:
+            return True
+        for end in range(start + 1, len(haystack)):
+            joined += haystack[end]
+            if joined == target:
+                return True
+            if len(joined) >= len(target):
+                break
+    return False
+
+
 __all__ = [
     "DOCUMENT_TITLE_TOKENS",
     "document_title_token",
+    "joined_form",
+    "joined_window_contains",
     "name_claim_id",
     "normalise_programme_label",
+    "raw_token_sequence",
     "strip_row_numbering",
 ]

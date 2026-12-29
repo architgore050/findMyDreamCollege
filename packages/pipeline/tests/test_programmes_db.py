@@ -878,9 +878,10 @@ def test_materialise_reconciles_a_stale_programme_row(pg_database) -> None:
     """A stored key the plan no longer produces is folded into its current row.
 
     The stale row is a rename leftover: the plan has the new key only. Its
-    claims are not deleted, its unique field source is inherited by the
-    survivor, its cost item is re-pointed (no orphan), and a second pass is a
-    no-op.
+    claims are not deleted, its attribute field source is NOT inherited by
+    the survivor (Fix 1: folds inherit identity only — the survivor stays
+    honestly without that attribute), its cost item is re-pointed (no
+    orphan), and a second pass is a no-op.
     """
     entities = EntitiesRepo(pg_database)
     suffix = _suffix()
@@ -939,7 +940,9 @@ def test_materialise_reconciles_a_stale_programme_row(pg_database) -> None:
     audit = next(item for item in result.reconciliations if item["programme_id"] == stale.id)
     assert audit["merge"] == "folded"
     assert audit["merged_into_normalised_name"] == "bsc mlt"
-    assert survivor.field_sources["curriculum.internship_months"] == str(rejected.id)
+    # Attribute sources never fold: the survivor does not cite the stale
+    # row's internship claim (the claim row itself survives, below).
+    assert "curriculum.internship_months" not in survivor.field_sources
     assert [item.id for item in CostItemsRepo(pg_database).list_for_programme(survivor.id)] == [
         cost.id
     ]

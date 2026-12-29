@@ -470,6 +470,66 @@ def test_named_programme_in_quote_attaches_to_the_matching_row() -> None:
     assert "programme_named=bsc mls" in (draft.basis or "")
 
 
+_GLUED_PROGRAMMES = [
+    SimpleNamespace(id=11, name="B.Sc. Nursing", normalised_name="b sc nursing"),
+    SimpleNamespace(
+        id=21,
+        name="Bachelorof Medical Laboratory Science",
+        normalised_name="bachelorof medical laboratory science",
+    ),
+    SimpleNamespace(id=13, name="MBBS", normalised_name="mbbs"),
+    SimpleNamespace(id=14, name="B.Sc. Microbiology", normalised_name="b sc microbiology"),
+]
+
+
+def test_glued_token_quote_attaches_to_the_matching_row() -> None:
+    """2250 shape: the source name print glues ``Bachelorof`` while the fee
+    quote prints ``Bachelor of`` — joined-token equality attaches (still the
+    unique candidate, still ``programme_named`` basis, never fuzzy)."""
+    claims = [
+        claim(
+            1,
+            "fee.tuition",
+            2000,
+            unit="INR",
+            period="per_year",
+            quote="Bachelor of Medical Laboratory Science + 2,000.00 per year",
+        )
+    ]
+    plan = plan_cost_items(claims, programmes_for=lambda _: _GLUED_PROGRAMMES)
+    assert len(plan.drafts) == 1
+    draft = plan.drafts[0]
+    assert draft.programme_id == 21
+    assert draft.source_claim_id == 1
+    assert "programme_named=bachelorof medical laboratory science" in (draft.basis or "")
+
+
+def test_glued_token_match_stays_ambiguous_with_two_joined_candidates() -> None:
+    """Two rows whose joined forms both match the quote refuse: joined
+    equality never picks between candidates (unique-candidate rule)."""
+    candidates = [
+        *_GLUED_PROGRAMMES,
+        SimpleNamespace(
+            id=22,
+            name="Bachelor of Medical Laboratory Science",
+            normalised_name="bsc mls",
+        ),
+    ]
+    claims = [
+        claim(
+            1,
+            "fee.tuition",
+            2000,
+            unit="INR",
+            period="per_year",
+            quote="Bachelor of Medical Laboratory Science + 2,000.00 per year",
+        )
+    ]
+    plan = plan_cost_items(claims, programmes_for=lambda _: candidates)
+    assert plan.drafts == ()
+    assert plan.skipped[0]["reason"] == "ambiguous_programme"
+
+
 def test_named_programme_in_row_label_attaches_to_the_matching_row() -> None:
     claims = [
         claim(

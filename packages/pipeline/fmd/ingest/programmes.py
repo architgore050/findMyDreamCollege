@@ -202,6 +202,9 @@ DEFAULT_PROGRAMME_MAPPING: dict[str, Any] = {
                 "b sc medical lab technology",
                 "medical lab technology",
                 "bachelor medical lab technology",
+                # "B.Sc MLT course" — the trailing page-furniture word the
+                # corpus prints after the same credential.
+                "b sc mlt course",
             ],
         },
         {
@@ -211,7 +214,71 @@ DEFAULT_PROGRAMME_MAPPING: dict[str, Any] = {
                 "bachelor laboratory sciences",
             ],
         },
+        # Genuine variant spellings of one programme at one institution,
+        # enumerated from the drained13 duplicate flags (phase-2 analysis):
+        # tokenisation twins (``b sc``/``bsc``) and long/short prints of the
+        # same credential. Distinct subjects (KUHS siblings, MSc
+        # specialisations) deliberately get NO group — the distinctive-
+        # subject threshold below adjudicates those as distinct.
+        {
+            "key": "bachelor_medical_biochemistry",
+            "members": [
+                "bachelor science medical biochemistry",
+                "b sc medical biochemistry",
+                "bsc medical biochemistry",
+                "bachelor science medical biochemistry b sc medical biochemistry",
+            ],
+        },
+        {
+            "key": "bachelor_medical_microbiology",
+            "members": [
+                "b sc medical microbiology",
+                "bachelor science medical microbiology",
+            ],
+        },
+        {
+            "key": "bachelor_optometry",
+            "members": [
+                "b sc optometry degree course",
+                "bsc optometry degree course",
+                "bachelor science optometry",
+                "bsc optometry",
+            ],
+        },
+        {
+            "key": "bachelor_emergency_medical_technology",
+            "members": [
+                "bachelor science emergency medical technology b sc emt",
+                "bsc emergency medical technology",
+            ],
+        },
+        {
+            "key": "bachelor_neuroscience_technology",
+            "members": [
+                "second year b sc neuroscience technology",
+                "b sc neuroscience technology",
+            ],
+        },
+        {
+            "key": "m_phil_psychiatric_social_work",
+            "members": [
+                "m phil psychiatric social work",
+                "m phil psychiatric social work part ii",
+            ],
+        },
+        {
+            "key": "master_medical_laboratory_technology_vocational",
+            "members": [
+                "m voc medical laboratory technology",
+                "master medical laboratory technology m voc mlt",
+            ],
+        },
     ],
+    # Field words shared by every sibling programme of an institution: they
+    # say which *family* a name belongs to, never which programme it is, so
+    # similarity is judged on the remaining distinctive subject tokens.
+    # ``lab`` is the corpus's printed abbreviation of ``laboratory``.
+    "generic_subject_tokens": ["medical", "laboratory", "lab", "science", "technology"],
     # Subject-token Jaccard floor for ``names_are_similar`` (see its
     # docstring for the derived values): genuine spelling variants score
     # 0.5-1.0, distinct sibling programmes at one institution score <= 0.33.
@@ -302,7 +369,10 @@ class ProgrammeMapping:
     aliases: Mapping[str, tuple[str, str]]  # normalised alias -> (key, label)
     #: (group key, member canonical keys): members name one programme.
     synonym_groups: tuple[tuple[str, tuple[str, ...]], ...] = ()
-    #: Subject-token Jaccard floor for ``names_are_similar`` (registry data).
+    #: Field words shared by every sibling programme (registry data): stripped
+    #: (with credential tokens) before subject similarity is judged.
+    generic_subject_tokens: tuple[str, ...] = ()
+    #: Distinctive-subject Jaccard floor for ``names_are_similar`` (registry data).
     similar_name_subject_threshold: float = 0.5
     #: SequenceMatcher ratio floor for stale-row folding (registry data).
     stale_fold_min_ratio: float = 0.75
@@ -368,6 +438,13 @@ class ProgrammeMapping:
                 )
             grouped.update(members)
             synonym_groups.append((group, members))
+        generic_tokens = tuple(
+            dict.fromkeys(
+                _text(token).casefold()
+                for token in (raw.get("generic_subject_tokens") or ())
+                if _text(token)
+            )
+        )
         threshold_raw = raw.get("similar_name_subject_threshold", 0.5)
         threshold = float(threshold_raw)  # a non-numeric registry value fails fast
         if not 0.0 <= threshold <= 1.0:
@@ -395,6 +472,7 @@ class ProgrammeMapping:
             recognition_values=recognition,
             aliases=aliases,
             synonym_groups=tuple(synonym_groups),
+            generic_subject_tokens=generic_tokens,
             similar_name_subject_threshold=threshold,
             stale_fold_min_ratio=fold_ratio,
         )
@@ -555,6 +633,57 @@ def _subject_jaccard(a: str, b: str, mapping: ProgrammeMapping) -> float:
     return len(left & right) / len(union) if union else 0.0
 
 
+def _generic_subject_tokens(mapping: ProgrammeMapping) -> frozenset[str]:
+    """Plural-folded generic field tokens (registry data, never forked)."""
+    return frozenset(_fold_plural(token) for token in mapping.generic_subject_tokens)
+
+
+def _distinctive_subject_tokens(key: str, mapping: ProgrammeMapping) -> frozenset[str]:
+    """Subject tokens that can distinguish one programme from its siblings.
+
+    Subject tokens minus the registry's generic field words (``medical``,
+    ``laboratory``, ``science``, ``technology`` …): those are shared by every
+    sibling at the institution, so counting them manufactures similarity
+    between distinct programmes (``medical biochemistry`` vs ``medical
+    microbiology`` shared ``medical``/``science`` and scored 0.5). Credential
+    tokens are already removed by :func:`_subject_tokens` from the same
+    ``credential_rules`` lists — one derivation, no fork. Identity
+    abbreviations (``mlt``) survive both strips.
+    """
+    generic = _generic_subject_tokens(mapping)
+    return frozenset(token for token in _subject_tokens(key, mapping) if token not in generic)
+
+
+def _distinctive_jaccard(a: str, b: str, mapping: ProgrammeMapping) -> float:
+    """Jaccard over distinctive subject tokens (see derived values below).
+
+    When both names are distinctive-empty (the generic long forms of the
+    same family, e.g. ``medical laboratory technology`` vs ``medical lab
+    technology``) there is no distinctive evidence either way, so the full
+    subject Jaccard decides. When exactly one side is distinctive-empty the
+    pair shares no distinctive subject: 0.0.
+    """
+    left, right = _distinctive_subject_tokens(a, mapping), _distinctive_subject_tokens(b, mapping)
+    if not left and not right:
+        return _subject_jaccard(a, b, mapping)
+    if not left or not right:
+        return 0.0
+    return len(left & right) / len(left | right)
+
+
+def _joined_equal(a: str, b: str) -> bool:
+    """Exact equality after joining plural-folded tokens (tokenisation twins).
+
+    ``b sc optometry …`` and ``bsc optometry …`` (and a glued subject token
+    against its spaced print) are the same name tokenised differently; the
+    joined forms are byte-identical, so the pair is exact-equal, not merely
+    similar.
+    """
+    left = "".join(_fold_plural(token) for token in a.split() if token)
+    right = "".join(_fold_plural(token) for token in b.split() if token)
+    return bool(left) and left == right
+
+
 def _credentials_compatible(a: str, b: str, mapping: ProgrammeMapping) -> bool:
     """False only when both credential levels are known and different."""
     level_a = credential_level_for(a, mapping)
@@ -568,29 +697,41 @@ def names_are_similar(a: str, b: str, mapping: ProgrammeMapping) -> bool:
 
     Credential level is a first-class gate: a bachelor's and a master's (or a
     B.Sc. and an M.Sc.) are different programmes however many words they
-    share. Within compatible credentials the ONLY evidence is subject-token
-    similarity: the Jaccard index of the two names' plural-folded subject
-    tokens must reach the registry threshold
-    (``similar_name_subject_threshold``, 0.5). The threshold is derived from
-    the corpus shapes it must separate — genuine spelling variants score
-    0.5 (``medical laboratory technology`` vs ``medical lab technology``:
-    2 of 4 subject tokens shared) to 1.0 (singular/plural pairs after the
-    fold), while distinct sibling programmes at one institution score at
-    most 0.33 (``medical biochemistry`` vs ``medical microbiology``: 1 of 3;
-    MLT long form vs Medical Biochemistry: 1 of 4 = 0.25). Below the
-    threshold the pair is distinct programmes sharing a word, not a
-    duplicate, and no flag is raised.
+    share. Within compatible credentials, two exact/variant signals decide:
+
+    * joined-token equality — the plural-folded joined forms are identical
+      (tokenisation twins: ``b sc optometry degree course`` vs ``bsc
+      optometry degree course``, joined Jaccard 1.0 by construction); and
+    * distinctive-subject similarity — the Jaccard index of the two names'
+      *distinctive* subject tokens (generic field words and credential
+      tokens stripped, see :func:`_distinctive_subject_tokens`) must reach
+      the registry threshold (``similar_name_subject_threshold``, 0.5).
+
+    The 0.5 floor is derived from the corpus shapes it must separate,
+    measured on the drained13 duplicate pairs. Genuine variants score
+    0.5–1.0 (``{mlt, course}`` vs ``{mlt}`` = 0.5; twins 1.0; the generic
+    long forms fall back to subject Jaccard, lab-abbreviation 2/4 = 0.5).
+    Distinct siblings score below: KUHS-style ``medical biochemistry`` vs
+    ``medical microbiology`` distinctive ``{biochemistry}`` vs
+    ``{microbiology}`` = 0.0 (subject Jaccard was 0.5 — the shared generic
+    words manufactured the flag); MSc MLT specialisations ``{mlt,
+    biochemistry}`` vs ``{mlt, microbiology}`` = 1/3; MLT vs Emergency
+    Medical Technology distinctive-empty vs ``{emergency, emt}`` = 0.0.
+    Below the threshold the pair is distinct programmes sharing generic
+    words, not a duplicate, and no flag is raised.
 
     Deliberately conservative: it never merges, it only raises ``needs_review``.
     Equal keys are handled before this is called, and declared synonyms have
-    already folded, so ``bsc mlt`` vs ``bsc mls`` (subject Jaccard 0) is not
+    already folded, so ``bsc mlt`` vs ``bsc mls`` (distinctive Jaccard 0) is not
     flagged here — the synonym adjudication handled it.
     """
     if not _tokens(a) or not _tokens(b):
         return False
     if not _credentials_compatible(a, b, mapping):
         return False
-    return _subject_jaccard(a, b, mapping) >= mapping.similar_name_subject_threshold
+    if _joined_equal(a, b):
+        return True
+    return _distinctive_jaccard(a, b, mapping) >= mapping.similar_name_subject_threshold
 
 
 def credential_level_for(name: str, mapping: ProgrammeMapping) -> str:
@@ -1391,8 +1532,13 @@ def _flag_similar_names(
                         "normalised_name": left.normalised_name,
                         "other_name": right.name,
                         "other_normalised_name": right.normalised_name,
-                        "subject_jaccard": round(
-                            _subject_jaccard(left.normalised_name, right.normalised_name, mapping),
+                        # The Jaccard that decided: distinctive-subject, after
+                        # generic/credential stripping (the old subject Jaccard
+                        # counted shared generic words and manufactured flags).
+                        "distinctive_subject_jaccard": round(
+                            _distinctive_jaccard(
+                                left.normalised_name, right.normalised_name, mapping
+                            ),
                             4,
                         ),
                         "similar_name_subject_threshold": (mapping.similar_name_subject_threshold),

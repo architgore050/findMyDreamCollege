@@ -47,6 +47,7 @@ from fmd.er.normalise import normalise_name
 from fmd.extract.validate import RejectionReason, printed_currency, printed_period
 from fmd.ingest.programmes import _fold_plural
 from fmd.orchestrate.ledger import counter_code
+from fmd.programmes.normalise import joined_form, joined_window_contains, raw_token_sequence
 
 #: Amount predicate -> ``cost_items.category``. The category vocabulary is the
 #: migration's CHECK list; a printed fee that fits none is ``misc``.
@@ -297,6 +298,26 @@ def _candidate_sequences(candidate: Any) -> set[tuple[str, ...]]:
     return sequences
 
 
+def _raw_folded_sequence(text: Any) -> tuple[str, ...]:
+    """Raw (stopword-keeping), plural-folded token sequence of one print.
+
+    Unlike the ER-normalised sequence this preserves the printed tokenisation
+    (and stopwords), so a glued print (``Bachelorof``) joins to the same form
+    as its spaced print (``Bachelor of``) under :func:`joined_form`.
+    """
+    return tuple(_fold_plural(token) for token in raw_token_sequence(str(text or "")))
+
+
+def _candidate_raw_sequences(candidate: Any) -> set[tuple[str, ...]]:
+    """Raw folded token sequences a programme row answers to (key and name)."""
+    sequences: set[tuple[str, ...]] = set()
+    for attr in ("normalised_name", "name"):
+        sequence = _raw_folded_sequence(_get(candidate, attr))
+        if sequence:
+            sequences.add(sequence)
+    return sequences
+
+
 def _named_programme_match(row: Any, candidates: Sequence[Any]) -> Any | None:
     """The one candidate a fee claim exactly names, or ``None``.
 
@@ -307,6 +328,15 @@ def _named_programme_match(row: Any, candidates: Sequence[Any]) -> Any | None:
     contiguous token run. A partial or fuzzy overlap (``Medical Laboratory``
     for ``Bachelor of Medical Laboratory Science``) is not a match. Only the
     amount claim's own text is read — never another row's quote.
+
+    The same exactness is also judged on raw joined forms: a glued print in
+    the source name (``Bachelorof Medical Laboratory Science``) and the
+    spaced print in the fee quote (``Bachelor of Medical Laboratory
+    Science``) differ only in tokenisation, so a named field must join-equal
+    the candidate and free text must contain a window that joins-equal it.
+    Joined equality is still exact — a fuzzy or partial overlap never joins
+    equal — and the unique-candidate rule below is unchanged: zero or two
+    joined matches refuse exactly like zero or two sequence matches.
     """
     qualifier = _get(row, "qualifier") or {}
     if not isinstance(qualifier, Mapping):
@@ -326,13 +356,29 @@ def _named_programme_match(row: Any, candidates: Sequence[Any]) -> Any | None:
     ]
     exact_sequences = [_folded_token_sequence(text) for text in exact_texts if str(text).strip()]
     free_sequences = [_folded_token_sequence(text) for text in free_texts if str(text).strip()]
+    exact_raw = [_raw_folded_sequence(text) for text in exact_texts if str(text).strip()]
+    free_raw = [_raw_folded_sequence(text) for text in free_texts if str(text).strip()]
     matched: list[Any] = []
     for candidate in candidates:
         sequences = _candidate_sequences(candidate)
-        if any(sequence in sequences for sequence in exact_sequences) or any(
-            _is_contiguous_subsequence(sequence, free)
-            for free in free_sequences
-            for sequence in sequences
+        raw_sequences = _candidate_raw_sequences(candidate)
+        if (
+            any(sequence in sequences for sequence in exact_sequences)
+            or any(
+                _is_contiguous_subsequence(sequence, free)
+                for free in free_sequences
+                for sequence in sequences
+            )
+            or any(
+                joined_form(sequence) == joined_form(exact)
+                for exact in exact_raw
+                for sequence in raw_sequences
+            )
+            or any(
+                joined_window_contains(free, sequence)
+                for free in free_raw
+                for sequence in raw_sequences
+            )
         ):
             matched.append(candidate)
     if len(matched) != 1:

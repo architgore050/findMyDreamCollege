@@ -403,12 +403,12 @@ def test_unconfirmed_similar_names_stay_separate_and_flagged() -> None:
     """Similar but undeclared: still two rows, both needs_review.
 
     (The singular/plural pair is now a declared synonym group; the honours
-    variant above the 0.5 subject threshold is the undeclared leftover.)
+    variant at the 0.5 distinctive floor is the undeclared leftover.)
     """
     repo = _programmes(
         [
-            claim(1, 1, "seats.programme_name", "Bachelor of Laboratory Science"),
-            claim(2, 1, "curriculum.programme_name", "Bachelor of Laboratory Science (Hons)"),
+            claim(1, 1, "seats.programme_name", "B.Sc. MLT"),
+            claim(2, 1, "curriculum.programme_name", "B.Sc. MLT (Hons)"),
         ]
     )
     result = materialise_programmes(repo, _entities(), ProgrammeMapping.from_params(None))
