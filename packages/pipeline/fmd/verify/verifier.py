@@ -576,6 +576,19 @@ class Verifier:
                 reason=guard,
                 corrected_quote=judgement.corrected_quote,
             )
+        # exam.state exemption (extract phase-3 #3): the deterministic
+        # extraction guard already ratified this claim — a repair verdict
+        # flipping it (2376 shape) reintroduces the inconsistency the guard
+        # exists to remove. The first-pass verdict stands, no repair runs,
+        # and the reason records the exemption.
+        if view.predicate == "exam.state" and view.exam_state_guard_passed:
+            return self._decision(
+                view,
+                status="rejected",
+                verdict=verdict,
+                reason=f"exam_state_guard_passed:{verdict}_repair_skipped",
+                corrected_quote=_resolved_corrected(judgement.corrected_quote, window),
+            )
         # Otherwise single-field repair attempts, against a narrower question
         # derived from the field's registry description and scope, bounded by
         # ``repair_attempts_per_claim``: the loop stops at the bound and a bad

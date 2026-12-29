@@ -5103,6 +5103,60 @@ def _exam_state_candidates(texts: list[str | None]) -> set[str]:
     return candidates
 
 
+#: Abbreviation tokens a source may print for a state: dotted initials
+#: ("U.P.", "U.P") or an all-caps short code ("UP").
+_EXAM_STATE_ABBREV = re.compile(r"[A-Za-z](?:\.[A-Za-z])+\.?|[A-Z]{2,}")
+
+
+def _exam_state_abbrevs(texts: list[str | None]) -> set[str]:
+    """Abbreviation letters (lowercased, dots removed) printed in ``texts``."""
+
+    abbrevs: set[str] = set()
+    for text in texts:
+        if not text:
+            continue
+        for token in _EXAM_STATE_ABBREV.findall(text):
+            letters = re.sub(r"[^A-Za-z]", "", token).lower()
+            if len(letters) >= 2:
+                abbrevs.add(letters)
+    return abbrevs
+
+
+def _exam_state_value_matches(value: Any, sources: list[str | None]) -> bool:
+    """True when a source token actually matches the derived state value.
+
+    Tightened rule: a SPECIFIC derived value (one carrying a non-generic word,
+    or an abbreviation such as "U.P.") may only pass on a candidate/abbrev in
+    ``sources`` that matches the value itself (normalised word equality, or
+    abbreviation-aware: the value's own letters/initials). An unrelated
+    Titlecase token in the context ("Lucknow" for a "Uttar Pradesh"/"U.P."
+    value) never saves it. A GENERIC derived value (a bare institution name
+    with no state word of its own) keeps the ratified legacy rule: any
+    state-name candidate in the quote/context/sibling head passes
+    (2371/2380 shapes), and none anywhere rejects (2344 shape).
+    """
+
+    text = str(value or "")
+    tokens = _EXAM_STATE_TOKEN.findall(text)
+    words = [token.lower() for token in tokens if len(token) >= 2]
+    specific = {word for word in words if len(word) >= 3 and word not in _EXAM_STATE_GENERIC}
+    abbreviation_like = bool(tokens) and all(len(token) == 1 for token in tokens)
+    value_abbrevs = _exam_state_abbrevs([text]) if text else set()
+    if abbreviation_like:
+        value_abbrevs.add("".join(token.lower() for token in tokens))
+    if not specific and not value_abbrevs:
+        return bool(_exam_state_candidates(sources))
+    source_abbrevs = _exam_state_abbrevs(sources)
+    if _exam_state_candidates(sources) & specific:
+        return True
+    if value_abbrevs & source_abbrevs:
+        return True
+    if specific:
+        initials = "".join(word[0] for word in words)
+        return len(initials) >= 2 and initials in source_abbrevs
+    return False
+
+
 def _cross_guards(resolved: list[_ResolvedField]) -> dict[str, tuple[str, str]]:
     """Semantic guards that hold regardless of what the model said."""
     guards: dict[str, tuple[str, str]] = {}
@@ -5218,19 +5272,21 @@ def _cross_guards(resolved: list[_ResolvedField]) -> dict[str, tuple[str, str]]:
                 "mention is not an accreditation body",
             )
 
-    # exam.state (ratified extract phase-3): the same institution-name/head
-    # inference was absent-rejected for one claim (2344, repair-rejected
-    # 2350) and supported for others (2355/2360) by the verifier, which
-    # adjudicates quote-vs-predicate with no deterministic rule. The one
-    # rule now: a state claim is valid iff a state-name candidate token
-    # (Titlecase, non-generic institution vocabulary — see
-    # ``_exam_state_candidates``) appears in the state's own quote, in the
-    # context the extractor cited for this field, or in a sibling head
-    # quote (exam_name / scope) of the same document. A bare generic
-    # institution name with no state token anywhere in those sources
-    # states no state and rejects coded; an institution name whose printed
-    # name carries the state token ("Maharashtra State ... Cell") is
-    # valid evidence for that state.
+    # exam.state (ratified extract phase-3, tightened extract phase-3 #3):
+    # the same institution-name/head inference was absent-rejected for one
+    # claim (2344, repair-rejected 2350) and supported for others
+    # (2355/2360) by the verifier, which adjudicates quote-vs-predicate with
+    # no deterministic rule. The one rule: a state claim is valid iff a
+    # state-name token matching the DERIVED VALUE (see
+    # ``_exam_state_value_matches``) appears in the state's own quote, in
+    # the context the extractor cited for this field, or in a sibling head
+    # quote (exam_name / scope) of the same document — a specific value
+    # needs its own token/abbreviation ("U.P." passes via "U.P.", never via
+    # an unrelated "Lucknow"), while a generic institution-name value keeps
+    # the any-candidate rule (2371/2380). No matching token anywhere in
+    # those sources rejects coded; an institution name whose printed name
+    # carries the state token ("Maharashtra State ... Cell") is valid
+    # evidence for that state.
     state_entry = by_predicate.get("exam.state")
     if state_entry is not None:
         by_name = {entry.name: entry for entry in resolved}
@@ -5250,12 +5306,14 @@ def _cross_guards(resolved: list[_ResolvedField]) -> dict[str, tuple[str, str]]:
         ]
         for sibling_name in ("exam_name", "scope"):
             sources.extend(_head_text(by_name.get(sibling_name)))
-        if not _exam_state_candidates(sources):
+        derived_value = state_entry.derived.value if state_entry.derived is not None else None
+        if not _exam_state_value_matches(derived_value, sources):
             guards[state_entry.name] = (
                 "exam_state_token_missing",
-                "no state-name token appears in the quote, the extractor-cited "
-                "context, or a sibling head quote (exam_name/scope); a generic "
-                "institution name states no state",
+                "no state-name token matching the derived state value appears "
+                "in the quote, the extractor-cited context, or a sibling head "
+                "quote (exam_name/scope); a generic institution name states "
+                "no state",
             )
     return guards
 
@@ -5317,6 +5375,12 @@ def _build_claim(  # noqa: PLR0913 - explicit gates are clearer than a bag of st
 
     qualifier: dict[str, Any] = dict(context)
     qualifier["disambiguation"] = entry.resolution.disambiguation
+    if spec.predicate == "exam.state":
+        # Reaching _build_claim means the deterministic exam.state guard
+        # passed (a guard-rejected entry never builds a claim). Stamp it:
+        # the guard is the ratified decider, so the verifier must not flip
+        # this claim through its wrong_field repair path.
+        qualifier["exam_state_guard"] = "passed"
     if entry.derived_from:
         # The model supplied no quote for this field; the span is a sibling's
         # verbatim text and the value is a deterministic parse of it.

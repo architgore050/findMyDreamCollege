@@ -29,15 +29,25 @@ _EXAM_NAME_REJECTS = (
     r"verification|document\s+verification)\s+(?:process|schedule|procedure)\b",
     r"(?i)\bprocess\s+(?:schedule|procedure)\b",
 )
-#: ``sitting_dates`` is when the exam is held, not reporting/verification.
+#: ``sitting_dates`` is when the exam is held, not reporting/verification
+#: and not a result declaration ("परीक्षा परिणाम … घोषित" — the result is
+#: declared, the exam is not thereby held on the result date).
 _SITTING_REJECTS = (
     r"(?i)\breporting\b",
     r"(?i)\bdocument\s+verification\b",
     r"(?i)\bverification\s+of\s+documents?\b",
     r"(?i)\bdocuments?\s+verification\b",
+    r"परीक्षा\s+परिणाम[^\n]{0,60}घोषित",
+    r"घोषित[^\n]{0,60}परीक्षा\s+परिणाम",
 )
-#: The registration window is not a scrutiny-fee (or fee-payment) window.
-_REGISTRATION_REJECTS = (r"(?i)\bscrutiny\b",)
+#: The registration window is not a scrutiny-fee (or fee-payment) window —
+#: English ``scrutiny`` or the Hindi scrutiny-fee window (स्कूटनी/स्क्यूटनी
+#: with शुल्क in the same span, either order; doc192/doc146 shapes).
+_REGISTRATION_REJECTS = (
+    r"(?i)\bscrutiny\b",
+    r"(?:स्कूटनी|स्क्यूटनी)[^\n]{0,60}शुल्क",
+    r"शुल्क[^\n]{0,60}(?:स्कूटनी|स्क्यूटनी)",
+)
 
 
 class ExamNotification(FamilyDocument):

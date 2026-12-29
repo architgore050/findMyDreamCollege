@@ -67,6 +67,11 @@ class ClaimView:
     scope_span: tuple[int, int] | None = None
     expected: str | None = None
     description: str | None = None
+    #: True only for an ``exam.state`` claim the deterministic extraction
+    #: guard passed (stamped ``exam_state_guard=passed`` on the qualifier).
+    #: The guard is the ratified decider for that predicate, so the verifier
+    #: never flips such a claim through wrong_field repair.
+    exam_state_guard_passed: bool = False
 
     @classmethod
     def from_claim(cls, claim: Any, *, key: str | None = None) -> ClaimView:
@@ -110,6 +115,7 @@ class ClaimView:
                 else None
             ),
             scope_span=_span_of(qualifier, "scope_char_start", "scope_char_end"),
+            exam_state_guard_passed=qualifier.get("exam_state_guard") == "passed",
         )
 
 

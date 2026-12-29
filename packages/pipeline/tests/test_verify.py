@@ -1072,6 +1072,50 @@ def test_repair_is_skipped_when_the_scope_guard_already_decides(registry) -> Non
     assert decision.reason == "scope_term_missing:placement.eligible_count"
 
 
+def test_guard_passed_exam_state_is_never_flipped_by_repair() -> None:
+    """2376 shape: the extraction guard ratified exam.state, the first-pass
+    verdict is wrong_field and a repair would flip it to supported. The
+    exemption skips repair entirely — the initial verdict stands and no
+    repair call is spent. The unstamped contrast claim repairs as before."""
+
+    def verdict(keys: list[str], repair: bool, call: int) -> dict[str, str]:
+        return dict.fromkeys(keys, "supported" if repair else "wrong_field")
+
+    # Guard-passed (stamped) claim: no flip, no repair call.
+    router = ScriptedRouter(verdict)
+    verifier = Verifier(router, policy=_policy())
+    text = "Maharashtra State Common Entrance Test Cell"
+    stamped = ClaimView(
+        "k1",
+        "exam.state",
+        text,
+        0,
+        len(text),
+        value="Maharashtra",
+        claim_id=1,
+        exam_state_guard_passed=True,
+    )
+    run = verifier.verify_claims([stamped], text=text)
+
+    assert len(router.calls) == 1
+    assert run.repairs == 0
+    decision = run.decisions[0]
+    assert decision.status == "rejected"
+    assert decision.verdict == "wrong_field"
+    assert decision.repair_attempted is False
+    assert decision.reason == "exam_state_guard_passed:wrong_field_repair_skipped"
+
+    # Contrast: without the stamp the same shape repairs and flips.
+    router = ScriptedRouter(verdict)
+    verifier = Verifier(router, policy=_policy())
+    unstamped = ClaimView("k1", "exam.state", text, 0, len(text), value="Maharashtra", claim_id=1)
+    run = verifier.verify_claims([unstamped], text=text)
+
+    assert run.repairs == 1
+    assert run.decisions[0].status == "supported"
+    assert run.decisions[0].reason == "supported_after_repair"
+
+
 def test_repair_that_fails_rejects_the_claim_with_a_reason() -> None:
     def verdict(keys: list[str], repair: bool, call: int) -> dict[str, str]:
         return dict.fromkeys(keys, "wrong_field")

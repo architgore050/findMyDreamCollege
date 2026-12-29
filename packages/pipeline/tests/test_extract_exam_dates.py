@@ -550,3 +550,126 @@ def test_exam_state_generic_name_with_no_token_rejects_coded() -> None:
     assert len(rejections) == 1
     assert rejections[0].reason == "guard_violation"
     assert rejections[0].guard == "exam_state_token_missing"
+
+
+# ------------------------------------------------- Hindi wrong-field guards
+#
+# doc192 shape (falsely supported) and doc146 shape (verifier-rejected):
+# the Hindi scrutiny-fee window must reject coded at extraction for BOTH
+# spellings, and a result-declaration span must never become sitting dates.
+
+
+def _minimal_notification(**overrides) -> ExamNotification:
+    values = {
+        "exam_name": None,
+        "cycle_year": None,
+        "scope": None,
+        "state": None,
+        "registration_opens": None,
+        "registration_closes": None,
+        "exam_date": None,
+        "sitting_dates": None,
+        "requires_travel": None,
+        "fee_amount": None,
+    }
+    values.update(overrides)
+    return ExamNotification(**values)
+
+
+def test_hindi_scrutiny_fee_window_rejects_registration_dates_coded() -> None:
+    for spelling in ("स्कूटनी", "स्क्यूटनी"):
+        quote = f"{spelling} शुल्क जमा करने की अंतिम तिथि 18.10.2026"
+        text = f"प्रवेश सूचना\n{quote} है।\n"
+        document = _minimal_notification(
+            registration_opens=field(quote),
+            registration_closes=field(quote),
+        )
+
+        result = validate(document, text)
+
+        assert not any(c.predicate.startswith("exam.registration") for c in result.claims), spelling
+        guards = {
+            r.predicate: r.guard
+            for r in result.rejections
+            if r.predicate.startswith("exam.registration")
+        }
+        assert guards == {
+            "exam.registration_opens": "quote_rejects:exam.registration_opens",
+            "exam.registration_closes": "quote_rejects:exam.registration_closes",
+        }, spelling
+        assert all(r.reason == "guard_violation" for r in result.rejections)
+
+
+def test_result_declaration_rejects_sitting_dates_coded() -> None:
+    quote = "परीक्षा परिणाम घोषित किया जाएगा 22 अप्रैल 2027"
+    text = f"सूचना\n{quote} को।\n"
+    document = _minimal_notification(sitting_dates=field(quote))
+
+    result = validate(document, text)
+
+    assert not any(c.predicate == "exam.sitting_dates" for c in result.claims)
+    rejections = [r for r in result.rejections if r.predicate == "exam.sitting_dates"]
+    assert len(rejections) == 1
+    assert rejections[0].reason == "guard_violation"
+    assert rejections[0].guard == "quote_rejects:exam.sitting_dates"
+
+
+# ------------------------------------------------- exam.state tightened rule
+#
+# A specific derived value passes only on a token matching ITSELF (word or
+# abbreviation-aware); an unrelated Titlecase token ("Lucknow") in the
+# context never saves it. Generic values keep the any-candidate rule above.
+
+
+def test_exam_state_abbreviation_passes_via_its_own_token() -> None:
+    text = "U.P. Technical Education Board\nXYZ Entrance 2027\n"
+    document = _state_document(
+        exam_name=field("XYZ Entrance 2027"),
+        cycle_year=field("2027"),
+        state=ExtractedField(quote="U.P.", context="u.p. technical board", confidence=0.9),
+    )
+
+    result = validate(document, text)
+
+    states = [c for c in result.claims if c.predicate == "exam.state"]
+    assert len(states) == 1
+    # Guard-passed claims are stamped for the verifier exemption.
+    assert states[0].qualifier["exam_state_guard"] == "passed"
+
+
+def test_exam_state_specific_value_not_saved_by_unrelated_token() -> None:
+    """U.P.-via-Lucknow shape: the only candidate in the cited context is an
+    unrelated city token; the derived value's own tokens appear nowhere as
+    Titlecase candidates, so the guard rejects coded."""
+    text = "uttar pradesh entrance cell, lucknow\nXYZ Entrance 2027\n"
+    document = _state_document(
+        exam_name=field("XYZ Entrance 2027"),
+        cycle_year=field("2027"),
+        state=ExtractedField(
+            quote="uttar pradesh", context="Lucknow Entrance Cell", confidence=0.9
+        ),
+    )
+
+    result = validate(document, text)
+
+    assert not any(c.predicate == "exam.state" for c in result.claims)
+    rejections = [r for r in result.rejections if r.predicate == "exam.state"]
+    assert len(rejections) == 1
+    assert rejections[0].reason == "guard_violation"
+    assert rejections[0].guard == "exam_state_token_missing"
+
+
+def test_exam_state_abbreviation_in_context_matches_specific_value() -> None:
+    """Abbreviation-aware: "Uttar Pradesh" passes on a cited "U.P." token
+    even though no Titlecase word candidate matches the value."""
+    text = "uttar pradesh entrance cell\nXYZ Entrance 2027\n"
+    document = _state_document(
+        exam_name=field("XYZ Entrance 2027"),
+        cycle_year=field("2027"),
+        state=ExtractedField(quote="uttar pradesh", context="U.P. Technical Board", confidence=0.9),
+    )
+
+    result = validate(document, text)
+
+    assert any(c.predicate == "exam.state" for c in result.claims)
+    assert not any(r.predicate == "exam.state" for r in result.rejections)
