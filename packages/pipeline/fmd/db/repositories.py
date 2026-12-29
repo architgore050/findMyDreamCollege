@@ -424,6 +424,10 @@ class ClaimEvidence(ClaimRecord):
     snapshot_id: int
     # Which fetch tier produced the snapshot (ladder diagnostic, review console).
     fetcher_tier: str | None = None
+    # The snapshot's document, when the evidence query joined it (the
+    # verifier-rejection window query does; older evidence queries leave
+    # it honestly unknown rather than guessing).
+    document_id: int | None = None
 
 
 class ClaimEvidencePage(RowModel):
@@ -3927,7 +3931,7 @@ class ClaimsRepo:
         with self.db.connection() as conn:
             rows = conn.execute(
                 "SELECT c.*, d.url, s.fetched_at, s.sha256, s.id AS snapshot_id, "
-                "s.fetcher_tier "
+                "s.document_id AS document_id, s.fetcher_tier "
                 "FROM claims c "
                 "JOIN extractions x ON x.id = c.extraction_id "
                 "JOIN snapshots s ON s.id = x.snapshot_id "
@@ -3944,6 +3948,7 @@ class ClaimsRepo:
                 fetched_at=row["fetched_at"],
                 sha256=row["sha256"],
                 snapshot_id=row["snapshot_id"],
+                document_id=row["document_id"],
                 fetcher_tier=row.get("fetcher_tier"),
             )
             for row in rows

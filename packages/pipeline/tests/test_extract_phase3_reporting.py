@@ -345,6 +345,68 @@ def test_verifier_rejected_claims_become_sha_stamped_incidents(tmp_path: Path, m
     assert stats["findings"]["verification_rejected"] is True
 
 
+def test_verifier_rejected_incident_carries_document_id_from_context_join(
+    tmp_path: Path,
+) -> None:
+    """The record itself carries no document_id (the DB join stamps it,
+    but a summary-derived record may omit it): the incident builder
+    resolves it from the snapshot/document context join instead of
+    writing null."""
+    summary = {
+        "stage": "extract",
+        "counts": {"extracted": 1, "verification_rejected": 1},
+        "outcomes": [
+            {
+                "snapshot_id": 61,
+                "document_id": 71,
+                "sha256": SHA,
+                "outcome": "extracted",
+                "claims": 1,
+                "verification_rejected": 1,
+            }
+        ],
+    }
+    _write_summary(tmp_path, summary)
+    events = [
+        {"event": "run.start", "run_id": "run-1", "ts": "2026-12-29T00:00:00+00:00"},
+        {"event": "run.end", "run_id": "run-1", "ts": "2026-12-29T01:00:00+00:00"},
+    ]
+    (tmp_path / "events.ndjson").write_text(
+        "".join(json.dumps(event) + "\n" for event in events), encoding="utf-8"
+    )
+
+    def fake_verifier_rejections(start, end):
+        return [
+            {
+                "claim_id": 903,
+                "predicate": "exam.registration_opens",
+                "value": "2026-10-10",
+                "quote": "10.10.2026",
+                "extraction_id": 55,
+                "snapshot_id": 61,
+                # No document_id on the record: the join must supply it.
+                "sha256": SHA,
+                "url": "https://example.invalid/exam.pdf",
+                "verified_by": "scripted",
+                "verified_at": "2026-12-29T00:30:00+00:00",
+                "verification_notes": {"verdict": "absent", "reason": "verifier_absent"},
+            }
+        ]
+
+    stats = compute_run_stats(
+        tmp_path,
+        run_id="run-1",
+        document_context={61: {"document_id": 71, "sha256": SHA}},
+        db_verifier_rejections=fake_verifier_rejections,
+    )
+
+    incidents = [i for i in stats["incidents"] if i["kind"] == "verifier_rejected"]
+    assert len(incidents) == 1
+    assert incidents[0]["claim_id"] == 903
+    assert incidents[0]["document_id"] == 71
+    assert incidents[0]["snapshot_id"] == 61
+
+
 def test_verifier_rejections_need_a_run_window(tmp_path: Path) -> None:
     """No event timestamps → no honest window → the lookup is never called
     and no verifier incident is fabricated from the whole claims table."""

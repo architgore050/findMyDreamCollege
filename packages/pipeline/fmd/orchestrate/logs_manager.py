@@ -2933,6 +2933,10 @@ def _db_document_context(
         context: dict[str, Any] = {}
         snapshot = snapshots.get(int(snapshot_id))
         if snapshot is not None:
+            # The snapshot's document id joins every record built from
+            # this lookup (verifier_rejected incidents included), so a
+            # record that carried no document_id still names its document.
+            context["document_id"] = snapshot.document_id
             if snapshot.content_type:
                 context["content_type"] = snapshot.content_type
             # The snapshot sha joins every QS/incident record built from
@@ -3015,7 +3019,9 @@ def _db_verifier_rejections(
                     "quote": row.quote,
                     "extraction_id": row.extraction_id,
                     "snapshot_id": row.snapshot_id,
-                    "document_id": None,
+                    # From the claims→snapshots→documents join, so the
+                    # verifier_rejected incident names its document.
+                    "document_id": row.document_id,
                     "sha256": row.sha256,
                     "snapshot_sha256": row.sha256,
                     "url": row.url,

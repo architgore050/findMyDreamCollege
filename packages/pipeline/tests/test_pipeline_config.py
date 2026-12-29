@@ -234,6 +234,17 @@ def test_render_argv_drops_server_when_stage_keep_server_false(pipeline_config):
     assert "--keep-server" not in render_argv(dropped, limit=5)
 
 
+def test_render_argv_chain_aware_keep_server_override(pipeline_config):
+    """The plan's chain-aware answer overrides the stage declaration:
+    False drops the token for a keep_server=true stage (extract-only
+    chain), True keeps it (an LLM stage follows)."""
+    extract = pipeline_config.stage("extract")
+    assert "--keep-server" not in render_argv(extract, limit=5, keep_server=False)
+    assert "--keep-server" in render_argv(extract, limit=5, keep_server=True)
+    # No override: the stage declaration decides (direct rendering).
+    assert "--keep-server" in render_argv(extract, limit=5)
+
+
 def test_server_control_block_is_parsed(pipeline_config):
     assert pipeline_config.server_control["script"] == "scripts/serve_local.sh"
     assert pipeline_config.server_control["stop_timeout_s"] == 60

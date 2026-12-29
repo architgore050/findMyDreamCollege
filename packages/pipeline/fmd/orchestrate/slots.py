@@ -308,7 +308,14 @@ class SlotServer:
         return record
 
     def restore(self, *, restart: bool = True) -> dict[str, Any] | None:
-        """Return to ``max_slots`` (skipped when the run is being interrupted)."""
+        """Return to ``max_slots`` when ``restart`` is true; do nothing when false.
+
+        The caller owns the decision: the batched runner restarts only a
+        KEPT server (``keep_server``) — a server that teardown stops
+        immediately after must not pay a full reload to return to
+        geometry nothing will use, interrupted or not. ``close`` still
+        restores the environment variable either way.
+        """
         if not restart:
             return None
         return self.ensure(int(self.policy.max_slots))

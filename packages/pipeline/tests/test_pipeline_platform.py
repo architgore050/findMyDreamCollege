@@ -1270,6 +1270,24 @@ def test_e2e_plan_keeps_server_for_llm_stages_and_stops_it_at_the_end(config_dir
     assert plan.server_script == "scripts/serve_local.sh"
 
 
+def test_extract_only_plan_drops_keep_server(config_dir: Path):
+    """Chain-aware keep-server: with no following server-managed (LLM)
+    stage in the plan, extract stops the server itself instead of paying
+    a run-end slot restore nothing will use. A following gapfill keeps
+    the token; a following db-only stage does not."""
+    only = _plan(config_dir, chain="extract", limit=5)
+    extract = next(s for s in only.stages if s.id == "extract")
+    assert "--keep-server" not in extract.argv
+
+    followed_db = _plan(config_dir, chain="extract,score", limit=5)
+    extract = next(s for s in followed_db.stages if s.id == "extract")
+    assert "--keep-server" not in extract.argv
+
+    followed_llm = _plan(config_dir, chain="extract,gapfill", limit=5)
+    extract = next(s for s in followed_llm.stages if s.id == "extract")
+    assert "--keep-server" in extract.argv
+
+
 def test_keep_after_chain_true_plan_does_not_stop_server(config_dir: Path):
     """An explicit keep_after_chain is the only way to leave the server up."""
     path = config_dir / "pipeline.yaml"

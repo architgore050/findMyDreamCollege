@@ -432,6 +432,7 @@ def render_argv(
     limit: int | None = None,
     run_dir: str | Path | None = None,
     repo_dir: str | Path | None = None,
+    keep_server: bool | None = None,
 ) -> list[str]:
     """Materialise a stage's argv template with runtime-only values.
 
@@ -441,7 +442,11 @@ def render_argv(
     A ``{limit}`` token with no applicable limit is dropped together with the
     immediately preceding ``--limit`` flag, so we never emit a dangling flag.
     A ``--keep-server`` token is dropped unless the stage's ``keep_server`` is
-    true, so a server-managed stage stops the server on exit by default.
+    true, so a server-managed stage stops the server on exit by default. The
+    plan may override that with ``keep_server`` (chain-aware): ``False``
+    drops the token even for a ``keep_server: true`` stage when no following
+    stage in the plan needs the server, so an extract-only chain stops the
+    server itself instead of paying a slot restore nothing will use.
     A limit for a stage that does not support it is an error, never silently
     ignored.
     """
@@ -455,9 +460,14 @@ def render_argv(
         "run_dir": str(run_dir) if run_dir is not None else None,
         "repo_dir": str(repo_dir) if repo_dir is not None else None,
     }
+    # The stage's own declaration decides unless the plan resolved the
+    # chain-aware answer (a following LLM stage, or keep_after_chain).
+    effective_keep_server = (
+        stage.keep_server if keep_server is None else (stage.keep_server and keep_server)
+    )
     rendered: list[str] = []
     for token in stage.argv_template:
-        if token == "--keep-server" and not stage.keep_server:
+        if token == "--keep-server" and not effective_keep_server:
             # keep_server=false (default): the stage must stop the server on
             # exit, so the token is dropped. keep_server=true keeps it.
             continue

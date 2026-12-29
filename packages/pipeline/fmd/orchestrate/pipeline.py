@@ -259,16 +259,33 @@ def build_plan(
         effective_limit = stage_limits.get(stage_id)
         if effective_limit is None and limit is not None and spec.supports_limit:
             effective_limit = limit
-        argv = render_argv(spec, limit=effective_limit, run_dir=resolved_log_dir, repo_dir=repo_dir)
-        if stage_id == "acquire" and "--restart-server" not in argv:
-            # The phased acquire window stops the text model server; it
-            # restarts it only when an LLM stage follows acquire in THIS
-            # plan (the plan is the only place that knows). A standalone
-            # acquire stage leaves the server stopped instead of paying a
-            # restart nothing will use.
-            following = ids[index:]
-            if any("llm" in config.stage(sid).categories for sid in following):
-                argv = [*argv, "--restart-server"]
+        following = ids[index:]
+        following_needs_server = any("llm" in config.stage(sid).categories for sid in following)
+        # Chain-aware --keep-server (the mirror of acquire's
+        # --restart-server below): the plan is the only place that knows
+        # whether an LLM stage follows this stage. A server-managed stage
+        # with nothing server-hungry after it (extract-only chain) drops
+        # the token and stops the server itself — paying the batched
+        # runner's run-end slot restore for geometry nothing will use is
+        # pure waste. ``keep_after_chain`` (operator debugging) still
+        # keeps it.
+        keep_server = following_needs_server or bool(
+            config.server_control.get("keep_after_chain", False)
+        )
+        argv = render_argv(
+            spec,
+            limit=effective_limit,
+            run_dir=resolved_log_dir,
+            repo_dir=repo_dir,
+            keep_server=keep_server,
+        )
+        # The phased acquire window stops the text model server; it
+        # restarts it only when an LLM stage follows acquire in THIS
+        # plan (the plan is the only place that knows). A standalone
+        # acquire stage leaves the server stopped instead of paying a
+        # restart nothing will use.
+        if stage_id == "acquire" and "--restart-server" not in argv and following_needs_server:
+            argv = [*argv, "--restart-server"]
         planned.append(
             PlannedStage(
                 index=index,

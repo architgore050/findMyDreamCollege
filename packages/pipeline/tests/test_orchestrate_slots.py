@@ -512,6 +512,19 @@ def test_alternating_sizes_do_not_ping_pong_the_slot_count(tmp_path) -> None:
     assert summary.metadata["slot_sizing"]["run_floor_slots"] == 2
 
 
+def test_restore_without_restart_never_touches_the_controller() -> None:
+    """A non-kept server is stopped by teardown right after: restore with
+    restart=False is a pure no-op (fake-controller spy sees nothing)."""
+    controller = RecordingController()
+    server = SlotServer(controller, POLICY, env={SLOTS_ENV: "2"})
+    assert server.ensure(1) is not None  # at the reduced geometry
+    controller.events.clear()
+
+    assert server.restore(restart=False) is None
+    assert controller.events == []
+    assert server.current_slots == 1
+
+
 def test_run_end_restores_a_kept_server(tmp_path) -> None:
     harness = BatchedHarness(tmp_path, _registry(), batch_pages=100)
     _doc, snapshot = harness.add_document("https://college.ac.in/a.pdf", "a", 1)
