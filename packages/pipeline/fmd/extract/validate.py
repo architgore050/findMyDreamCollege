@@ -390,8 +390,14 @@ _CURRENCY_TOKEN = re.compile(
     # consumes that single 0 when no digit follows it, so the amount that
     # follows parses as the amount; "रू0500" keeps its digits (0 followed
     # by a digit is not consumed) and a bare "रू0" still refuses coded
-    # downstream for lack of an amount.
-    r"|(?<![\u0900-\u097f])(?:रू|रु)\.?(?:0(?![\d\u0900-\u097f]))"
+    # downstream for lack of an amount. The 0-terminated alternative is
+    # EXEMPT from the preceding-Devanagari lookbehind: conversion glues
+    # the token to the previous word with no space ("शुल्करू0 500/-",
+    # doc192), and the trailing 0 is itself the boundary — only the exact
+    # token + 0 shape matches, so "रूप0"/"रुचि0" (a Devanagari letter
+    # between token and 0) still never match. The bare-token alternative
+    # below keeps its lookbehind.
+    r"|(?:रू|रु)\.?(?:0(?![\d\u0900-\u097f]))"
     r"|(?<![\u0900-\u097f])(?:रू|रु)\.?(?![\u0900-\u097f])",
     re.I,
 )
@@ -739,8 +745,16 @@ def _map_currency(text: str, mapping: list[tuple[int, int]]) -> tuple[str, list[
             out.append(text[index])
             out_map.append(mapping[index])
         code = _currency_code(match.group(0))
-        if match.end() < len(text) and text[match.end()].isdigit():
-            # ``₹85`` and ``INR850`` both canonicalise to ``INR 850``.
+        if match.start() > 0 and text[match.start() - 1].isalnum():
+            # A token glued to the previous word ("शुल्करू0 500") must not
+            # canonicalise to "शुल्कINR 500": the glued code has no word
+            # boundary and every downstream currency search misses it.
+            # The canonical form separates it, exactly as a spaced token
+            # would read.
+            code = " " + code
+        if match.end() < len(text) and (text[match.end()].isdigit() or text[match.end()].isalpha()):
+            # ``₹85`` and ``INR850`` both canonicalise to ``INR 850``; a
+            # letter glued after the token separates the same way.
             code = code + " "
         for char in code:
             out.append(char)

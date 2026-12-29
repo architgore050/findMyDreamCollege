@@ -1618,6 +1618,56 @@ def test_devanagari_glued_zero_is_currency_artifact_not_amount() -> None:
     assert [r.reason for r in result.rejections] == ["unparseable_value"]
 
 
+def test_devanagari_glued_zero_glued_to_previous_word_resolves_currency() -> None:
+    """Doc192 shape: conversion glues the token to the previous word with
+    no space (``शुल्करू0 500/-``). The 0-terminated alternative is exempt
+    from the preceding-Devanagari lookbehind (the trailing 0 is the
+    boundary), while the bare token keeps it: longer words stay excluded."""
+    from fmd.extract.validate import printed_currency
+
+    assert printed_currency("शुल्करू0 500/-") == "INR"
+    assert printed_currency("शुल्करु0 500/-") == "INR"
+    # Buried inside longer Devanagari words: still never a currency token
+    # (रूप = form, रुचि, and रूपया buried after a Devanagari letter).
+    assert printed_currency("रूप 500") is None
+    assert printed_currency("रुचि 500") is None
+    assert printed_currency("शुल्करूपया 500") is None
+    assert printed_currency("रूप0 500") is None
+
+    # Direct span: the amount parses in INR.
+    text = "शुल्करू0 500/- प्रति वर्ष\n"
+    document = FeeStructure(mandatory_fees=field("शुल्करू0 500/- प्रति वर्ष"))
+
+    result = validate_document(document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED)
+
+    assert result.rejections == []
+    claim = next(item for item in result.claims if item.predicate == "fee.mandatory")
+    assert claim.value == 500
+    assert claim.unit == "INR"
+    assert claim.qualifier["period"] == "per_year"
+
+    # Document-token path: the one glued token on its own line lends its
+    # currency to a bare amount in the same document scope.
+    text = "शुल्क विवरण शुल्करू0\nआवेदन शुल्क 500/- प्रति वर्ष\n"
+    document = FeeStructure(mandatory_fees=field("आवेदन शुल्क 500/- प्रति वर्ष"))
+
+    result = validate_document(document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED)
+
+    assert result.rejections == []
+    claim = next(item for item in result.claims if item.predicate == "fee.mandatory")
+    assert claim.value == 500
+    assert claim.unit == "INR"
+    assert claim.qualifier["currency_source"] == "document"
+
+    # Bare glued token alone: currency printed, no amount — coded refusal.
+    text = "शुल्करू0 प्रति वर्ष\n"
+    document = FeeStructure(mandatory_fees=field("शुल्करू0 प्रति वर्ष"))
+    result = validate_document(document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED)
+
+    assert result.claims == []
+    assert [r.reason for r in result.rejections] == ["unparseable_value"]
+
+
 # -------------------------------------------- normalisation never accepts a lie
 # The three unresolved spans in the scale-50 run were checked against their
 # documents: a Hindi quote that drops printed characters, an ellipsis-joined
