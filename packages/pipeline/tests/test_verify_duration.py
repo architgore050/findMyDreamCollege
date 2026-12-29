@@ -255,3 +255,41 @@ def test_derived_from_is_recorded_on_the_verification_notes(registry) -> None:
     assert verification.status == "supported"
     assert verification.notes["derived_from"] == "four years"
     assert verification.notes["reason"] == "duration_unit_conversion:curriculum.duration_months"
+
+
+def test_subspan_before_followed_by_internship_is_not_auto_supported(registry) -> None:
+    """Doc208 evasion at the policy (2521 shape): the claim quotes ``three
+    years`` = 36 from a sentence that continues ``followed by compulsory
+    6 months rotatory internship``. The quote states no total, so the
+    deterministic policy rejects instead of auto-supporting — with no
+    model call spent."""
+    text = "Programme: three years followed by compulsory 6 months rotatory internship\n"
+    router = RecordingRouter("supported")
+    verifier = _verifier(registry, router)
+    claim = _claim("curriculum.duration_months", "three years", 36, key="duration", text=text)
+
+    run = verifier.verify_claims([claim], text=text)
+
+    decision = run.decisions[0]
+    assert decision.status == "rejected"
+    assert decision.verdict == "contradicted"
+    assert decision.reason == "duration_composite_internship:curriculum.duration_months"
+    assert decision.verified_by == "duration_policy"
+    assert router.calls == []
+
+
+def test_including_form_subspan_still_auto_supports_the_stated_total(registry) -> None:
+    """The ``including`` form states its total contains the component, so
+    the guard does not fire: ``four years`` before ``including one year of
+    Internship`` still supports 48 deterministically."""
+    text = "Duration: four years including one year of Internship\n"
+    router = RecordingRouter("contradicted")
+    verifier = _verifier(registry, router)
+    claim = _claim("curriculum.duration_months", "four years", 48, key="duration", text=text)
+
+    run = verifier.verify_claims([claim], text=text)
+
+    decision = run.decisions[0]
+    assert decision.status == "supported"
+    assert decision.reason == "duration_unit_conversion:curriculum.duration_months"
+    assert router.calls == []

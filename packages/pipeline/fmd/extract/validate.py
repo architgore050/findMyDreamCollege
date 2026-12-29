@@ -159,7 +159,16 @@ REWRITE_CONFIDENCE_PENALTY = 0.95
 #: around the slash in ``/ 2026/ 43115`` (2472/2479 shapes) and before
 #: the year in ``… /2026`` (2488 shape) no longer evade the file-reference
 #: prongs; the academic-year/session ±200 rescue is unchanged.
-DERIVATION_VERSION = "9"
+#: "10": composite-duration evasion closes — a duration span immediately
+#: followed in its sentence by an internship component (``followed by …
+#: internship``, ``& Y … internship``, ``including … internship``) is
+#: routed through the composite grammar over the sentence-extended span
+#: instead of single-value parsing the sub-span (doc208: "three years"
+#: before "followed by compulsory 6 months rotatory internship" refuses
+#: coded exactly like the full ``&`` shape, internship still captures);
+#: and conversion-glued number words (``offour`` = "of" + "four", doc204)
+#: parse derivation-side with span offsets unchanged.
+DERIVATION_VERSION = "10"
 
 RejectionReason = Literal[
     "missing_quote",
@@ -3170,8 +3179,40 @@ def _money_amounts(
     return amounts
 
 
+#: Conversion glues a short function word to the number word it precedes
+#: (doc204: ``period \noffour years`` — "of" + "four" with no space, the
+#: parenthetical lost to a truncated quote). The consumed prefix is
+#: replaced by spaces — same length, so every offset into the original
+#: span stays valid — and only a token that IS prefix+number-word matches:
+#: a real word merely containing a number word ("weight", "intensity")
+#: never does, a Devanagari/letter prefix never does either.
+_GLUE_PREFIXES = ("from", "for", "the", "and", "are", "in", "to", "by", "of", "is", "an", "a")
+_GLUE_NUMBER_WORD = re.compile(
+    r"(?<![A-Za-z])(?:"
+    + "|".join(_GLUE_PREFIXES)
+    + r")(?P<word>"
+    + "|".join(sorted(_NUMBER_WORDS, key=len, reverse=True))
+    + r")(?![A-Za-z])",
+    re.I,
+)
+
+
+def _unglue_number_words(text: str) -> str:
+    """Blank glued function-word prefixes before a number word, in place.
+
+    ``offour`` becomes ``  four``: derivation-only, length-preserving, so
+    span offsets computed on the result are offsets into the original.
+    """
+
+    def _blank(match: re.Match[str]) -> str:
+        return " " * (match.start("word") - match.start()) + match.group("word")
+
+    return _GLUE_NUMBER_WORD.sub(_blank, text)
+
+
 def _number_words_value(text: str) -> int | None:
     """Value of the English number words in ``text`` (``thirty`` -> 30)."""
+    text = _unglue_number_words(text)
     total = 0
     current = 0
     found = False
@@ -3192,6 +3233,7 @@ def _word_number_groups(text: str) -> list[tuple[int, int, int]]:
     words; ``two to three`` is two groups, which the caller must treat as
     ambiguous rather than summing into 5.
     """
+    text = _unglue_number_words(text)
     groups: list[list[int]] = []
     for match in _NUMBER_WORD.finditer(text):
         if groups and re.fullmatch(r"[\s-]+", text[groups[-1][1] : match.start()]):
@@ -3855,6 +3897,18 @@ _COMPOSITE_AMP = re.compile(
     rf"(?P<b>{_COMPOSITE_NUMBER})\s*(?P<bu>{_COMPOSITE_UNIT})\b{_COMPOSITE_TAIL}",
     re.I,
 )
+#: "three years followed by compulsory 6 months rotatory internship"
+#: (doc208 evasion shape): two components joined by "followed by", the
+#: second labelled internship in its tail. Semantically the ``&`` shape:
+#: the printed phrase does not say whether the first component already
+#: includes the second, so a duration field refuses and an internship
+#: field takes the labelled component.
+_COMPOSITE_FOLLOWED_BY = re.compile(
+    rf"(?P<a>{_COMPOSITE_NUMBER})\s*(?P<au>{_COMPOSITE_UNIT})\b\s+followed\s+by\b"
+    rf"(?P<mid>[^.;]{{0,40}}?)(?P<b>{_COMPOSITE_NUMBER})\s*(?P<bu>{_COMPOSITE_UNIT})\b"
+    rf"(?P<tail>[^.;]{{0,40}})",
+    re.I,
+)
 #: "3 years 6 months" (optionally joined): the components sum to the total.
 _COMPOSITE_SUM = re.compile(
     rf"(?P<a>{_COMPOSITE_NUMBER})\s*(?P<au>years?|yrs?)\b[\s,]*(?:&|and)?\s*"
@@ -3928,6 +3982,9 @@ def _composite_duration(spec: FieldSpec, clean: str, span_text: str) -> DerivedV
       say whether X already includes Y (``3 years & 6 months internship``
       is 36 months including the internship, or 42 in all) and a total
       picked either way would be a guess.
+    - ``X followed by … Y … internship`` — the ``&`` semantics in words
+      (doc208): an internship field takes Y, a duration field REFUSES for
+      the same reason.
     - ``X years Y months`` — the components sum to the total.
     - ``X years (Y semesters)`` — the parenthetical restates the total in a
       second unit; X is the total and the parenthetical is ignored for
@@ -4020,6 +4077,33 @@ def _composite_duration(spec: FieldSpec, clean: str, span_text: str) -> DerivedV
                 else "composite_including: the stated total"
             ),
             number_words=including.group("a") if total_words else None,
+        )
+    followed_by = _COMPOSITE_FOLLOWED_BY.search(clean)
+    if followed_by is not None and re.search(
+        r"\binternship\b", followed_by.group("mid") + followed_by.group("tail"), re.I
+    ):
+        part_months, part_words = _component_months(followed_by.group("b"), followed_by.group("bu"))
+        if part_months is None:
+            return None
+        if is_internship:
+            return finish(
+                part_months,
+                basis=(
+                    "composite_followed_by_internship: the component the printed "
+                    "phrase itself labels internship"
+                ),
+                number_words=followed_by.group("b") if part_words else None,
+            )
+        return finish(
+            0,
+            basis="",
+            number_words=None,
+            refusal=(
+                f"span {span_text!r} prints a total and a 'followed by … internship' "
+                "component without saying whether the total already includes it; "
+                "refusing to guess the programme duration (the internship "
+                "component itself still captures on its own field)"
+            ),
         )
     amp = _COMPOSITE_AMP.search(clean)
     if amp is not None and re.search(r"\binternship\b", amp.group("tail"), re.I):
@@ -4356,6 +4440,40 @@ def _value_span_text(entry: _ResolvedField) -> str:
     if row is not None and row.value_cell and entry.spec.unit_kind in _NUMERIC_UNIT_KINDS:
         return row.value_cell
     return match.quote
+
+
+def _following_composite_end(text: str, end: int) -> int | None:
+    """Sentence end when a composite trigger immediately follows ``end``.
+
+    The doc208 evasion: the model quotes the sub-span ``three years`` from
+    ``three years followed by compulsory 6 months rotatory internship`` and
+    single-value parsing auto-supports 36, bypassing the pinned composite
+    semantics its own sentence states. When the text right after the span —
+    before the sentence ends at the next ``.``/``;`` — opens with a composite
+    trigger (``including <component>``, ``& <component> … internship``,
+    ``followed by <component> … internship``), the caller derives from the
+    sentence-extended span, so ``_composite_duration`` decides. An internship
+    phrase in a LATER sentence never fires: the extension stops at the
+    sentence terminator, and a trigger there is a new statement, not this
+    span's continuation.
+    """
+    terminator = re.search(r"[.;]", text[end:])
+    sentence_end = end + terminator.start() if terminator is not None else len(text)
+    rest = text[end:sentence_end]
+    if not rest.strip():
+        return None
+    component = rf"{_COMPOSITE_NUMBER}\s*(?:years?|yrs?|months?|mos?)\b"
+    if re.match(r"\s*including\s+", rest, re.I) and re.search(component, rest, re.I):
+        return sentence_end
+    if re.match(r"\s*(?:&|and)\s+", rest, re.I) and re.search(
+        rf"{component}[^.;]*\binternship\b", rest, re.I
+    ):
+        return sentence_end
+    if re.match(r"\s+followed\s+by\s+", rest, re.I) and re.search(
+        rf"{component}[^.;]*\binternship\b", rest, re.I
+    ):
+        return sentence_end
+    return None
 
 
 def _caption_money_for(
@@ -5058,9 +5176,22 @@ def validate_document(
             )
             if scoped is not None:
                 entry_default_currency, entry_currency_from = scoped
+        span_text = _value_span_text(entry)
+        if (
+            entry.spec.unit_kind in {"months", "years"}
+            and entry.resolution.match is not None
+            and span_text == entry.resolution.match.quote
+        ):
+            # Composite-evasion guard (derivation v10, doc208): a sub-span
+            # quote whose own sentence continues into an internship
+            # component derives from the sentence-extended span through the
+            # composite grammar, never from the sub-span alone.
+            extended_end = _following_composite_end(text, entry.resolution.match.end)
+            if extended_end is not None:
+                span_text = text[entry.resolution.match.start : extended_end]
         entry.derived = _derive(
             entry.spec,
-            _value_span_text(entry),
+            span_text,
             default_currency=entry_default_currency,
             default_currency_from=entry_currency_from,
             column_header=entry.resolution.row.column_header

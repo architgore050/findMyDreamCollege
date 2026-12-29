@@ -165,6 +165,88 @@ def test_ampersand_internship_captures_component_but_refuses_ambiguous_total() -
     assert "refusing to guess" in rejection.detail
 
 
+def test_followed_by_internship_subspan_quote_refuses_total_but_captures_internship() -> None:
+    """Doc208 evasion (derivation v10): the model quotes only ``three years``
+    from ``three years followed by compulsory 6 months rotatory internship``.
+    Single-value parsing that sub-span gives 36 and bypasses the pinned
+    semantics; the sentence-extended span must refuse coded exactly like the
+    ``&`` shape, while the internship component captures 6 on its own field.
+    """
+    phrase = "three years followed by compulsory 6 months rotatory internship"
+    text = f"Programme structure: {phrase}\n"
+    result = _curriculum(text, duration="three years", internship=phrase)
+
+    claims = _by_predicate(result)
+    assert claims["curriculum.internship_months"].value == 6  # type: ignore[attr-defined]
+    assert "curriculum.duration_months" not in claims
+    rejection = next(r for r in result.rejections if r.field == "duration_months")
+    assert rejection.reason == "unparseable_value"
+    assert "refusing to guess" in rejection.detail
+
+
+def test_followed_by_internship_component_quote_captures_six() -> None:
+    """The internship sub-span itself (its own quote) still captures 6."""
+    text = "Programme: three years followed by compulsory 6 months rotatory internship\n"
+    result = _curriculum(text, duration="three years", internship="6 months rotatory internship")
+
+    claims = _by_predicate(result)
+    assert claims["curriculum.internship_months"].value == 6  # type: ignore[attr-defined]
+    assert "curriculum.duration_months" not in claims
+
+
+def test_ampersand_internship_subspan_quote_refuses_total() -> None:
+    """Same evasion through the ``&`` trigger: sub-span ``3 years`` before
+    ``& 6 months internship`` refuses; the component quote captures 6."""
+    text = "Programme structure: 3 years & 6 months internship\n"
+    result = _curriculum(text, duration="3 years", internship="6 months internship")
+
+    claims = _by_predicate(result)
+    assert claims["curriculum.internship_months"].value == 6  # type: ignore[attr-defined]
+    assert "curriculum.duration_months" not in claims
+    rejection = next(r for r in result.rejections if r.field == "duration_months")
+    assert rejection.reason == "unparseable_value"
+
+
+def test_including_subspan_quote_still_gives_the_stated_total() -> None:
+    """Doc200 shape unchanged under the guard: ``four years`` before
+    ``including one year of Internship`` derives the stated total 48 (the
+    including form says the total contains the component), internship 12."""
+    phrase = "four years including one year of Internship"
+    text = f"B.Sc. MLT duration: {phrase}\n"
+    result = _curriculum(text, duration="four years", internship=phrase)
+
+    claims = _by_predicate(result)
+    assert claims["curriculum.duration_months"].value == 48  # type: ignore[attr-defined]
+    assert claims["curriculum.internship_months"].value == 12  # type: ignore[attr-defined]
+
+
+def test_internship_phrase_in_a_later_sentence_does_not_fire() -> None:
+    """Negative control: an internship phrase more than a sentence away is a
+    new statement, not this span's continuation — plain ``three years``
+    still derives 36."""
+    text = "Duration: three years.\nThe programme includes a 6 months internship training.\n"
+    result = _curriculum(text, duration="three years", internship=None)
+
+    duration = _by_predicate(result)["curriculum.duration_months"]  # type: ignore[index]
+    assert duration.value == 36  # type: ignore[attr-defined]
+
+
+def test_glued_number_word_offour_years_derives_48() -> None:
+    """Doc204 shape: conversion glues "of" to "four" (``offour years``) and
+    the model quote stops before the parenthetical; the glued word parses
+    derivation-side (offsets unchanged) to 48. Plain ``four years`` is
+    unchanged."""
+    text = "period \noffour years(Eight Semesters)fromthe\n"
+    result = _curriculum(text, duration="period \noffour years", internship=None)
+
+    duration = _by_predicate(result)["curriculum.duration_months"]  # type: ignore[index]
+    assert duration.value == 48  # type: ignore[attr-defined]
+
+    plain = _curriculum("Duration: four years\n", duration="four years", internship=None)
+    plain_duration = _by_predicate(plain)["curriculum.duration_months"]  # type: ignore[index]
+    assert plain_duration.value == 48  # type: ignore[attr-defined]
+
+
 def test_plain_years_months_sum_to_the_total() -> None:
     phrase = "3 years 6 months"
     text = f"Duration: {phrase}\n"

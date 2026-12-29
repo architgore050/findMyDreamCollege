@@ -464,10 +464,12 @@ def test_derivation_version_is_9() -> None:
     within ±200 alone suffices when ``exam_name`` abstained, and a
     counselling-schedule heading in the document head counts too. v9
     makes the cycle_year weak-span guard see OCR-spaced slashes
-    (``/ 2026/ 43115``, ``… /2026``).
+    (``/ 2026/ 43115``, ``… /2026``). v10 closes composite-duration evasion
+    (sub-span quote before a followed-by/& internship component derives
+    from the sentence-extended span) and glued number words (``offour``).
     """
 
-    assert DERIVATION_VERSION == "9"
+    assert DERIVATION_VERSION == "10"
 
 
 # ------------------------------------------------- exam.state guard (ratified rule)

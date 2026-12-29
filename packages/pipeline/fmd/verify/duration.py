@@ -185,15 +185,36 @@ def read_duration(quote: str) -> DurationReading | None:
     return DurationReading(months=int(round(total)), printed=printed)
 
 
-def duration_verdict(view: ClaimView, rule: PredicateRuleView | None) -> DurationVerdict | None:
+def duration_verdict(
+    view: ClaimView, rule: PredicateRuleView | None, *, text: str | None = None
+) -> DurationVerdict | None:
     """The deterministic policy for one claim, or ``None`` to leave it to the model.
 
     Only a ``months`` field whose quote prints a year expression is decided
     here. The claimed value is compared in this function and never travels to
     the model payload.
+
+    Composite-evasion guard (extract derivation v10, doc208): when the
+    document ``text`` is supplied and the claim's span is immediately
+    followed within its sentence by an internship component joined with
+    ``&``/``and`` or ``followed by`` (``three years followed by compulsory
+    6 months rotatory internship``), the sub-span quote states no total —
+    extraction refuses that shape coded, and the policy rejects here too
+    instead of auto-supporting the sub-span's conversion. The
+    ``including`` form states its total, so it never fires this guard.
+    Without ``text`` there is no sentence to look at and the guard cannot
+    fire.
     """
     if rule is None or rule.unit_kind != "months":
         return None
+    if text and _followed_by_internship_component(text, view):
+        reading = read_duration(view.quote or "")
+        return DurationVerdict(
+            status="rejected",
+            verdict="contradicted",
+            reason=f"duration_composite_internship:{rule.predicate}",
+            derived_from=reading.printed if reading is not None else None,
+        )
     reading = read_duration(view.quote or "")
     if reading is None:
         return None
@@ -353,6 +374,35 @@ def _ambiguous(text: str, components: list[_Component]) -> bool:
     if _IN_SPAN_APPROX.search(span):
         return True
     return bool(_IN_SPAN_RANGE.search(span))
+
+
+_COMPONENT_IN_TAIL = re.compile(
+    r"(?:\d+(?:\.\d+)?|[^\W\d_]+)\s*(?:years?|yrs?|months?|mos?)\b[^.;]*\binternship\b", re.I
+)
+
+
+def _followed_by_internship_component(text: str, view: ClaimView) -> bool:
+    """True when the span's own sentence continues into an internship part.
+
+    The sentence runs from the claim span's end to the next ``.``/``;`` in
+    the document; only a composite trigger opening that continuation
+    (``followed by …``, ``& …``, ``including …``) naming a number+unit
+    component labelled internship counts. A later sentence never fires.
+    """
+    end = view.char_end
+    if end <= 0 or end > len(text):
+        return False
+    terminator = re.search(r"[.;]", text[end:])
+    sentence_end = end + terminator.start() if terminator is not None else len(text)
+    rest = text[end:sentence_end]
+    # The ``including`` form is NOT an evasion: extraction's composite
+    # grammar states the total includes the component, so the sub-span's
+    # conversion (``four years`` -> 48) is the stated total and the policy
+    # may support it. Only the ambiguous joins (``&`` / ``followed by``)
+    # refuse, mirroring extraction exactly.
+    if re.match(r"\s*(?:&|and)\s+", rest, re.I) or re.match(r"\s+followed\s+by\s+", rest, re.I):
+        return _COMPONENT_IN_TAIL.search(rest) is not None
+    return False
 
 
 def _claimed_months(value: Any) -> float | None:
