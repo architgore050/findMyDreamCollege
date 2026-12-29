@@ -134,7 +134,8 @@ REWRITE_CONFIDENCE_PENALTY = 0.95
 #: touching the old resume key, so live docs stayed stuck on run-#1 output).
 #: "3": parenthetical duration restatements, half-year forms, glued
 #: digit-unit forms ("4Years") in the duration grammar below.
-DERIVATION_VERSION = "3"
+#: "4": the deterministic affiliated_university neighbourhood guard.
+DERIVATION_VERSION = "4"
 
 RejectionReason = Literal[
     "missing_quote",
@@ -488,6 +489,20 @@ _ISSUING_WORDING = re.compile(
     r"grant\w*|grade|valid\w*|certif\w*|status)\b|मान्यता|प्रत्यायन|श्रेणी",
     re.I,
 )
+
+#: Explicit affiliation wording, the only neighbourhood evidence that may
+#: support an ``affiliated_university`` claim: an ``affiliat*`` word
+#: ("affiliated to/by/with X University", "affiliation: X University",
+#: "X University affiliated college") or "under <Name> University" with a
+#: capitalised name. A bare university name — the offering institution's
+#: own name, a footer/header, a publisher imprint — contains neither and
+#: is never affiliation evidence (doc200/doc204 shapes).
+_AFFILIATION_WORDING = re.compile(r"\baffiliat\w*\b", re.I)
+_AFFILIATION_UNDER = re.compile(r"\bunder\s+(?:[A-Z][A-Za-z.'’&-]*\s+){1,5}University\b")
+#: Characters either side of a resolved affiliation span searched for the
+#: explicit wording above: a row/line neighbourhood, not the whole
+#: document (the same locality as ``CONTEXT_WINDOW_CHARS``).
+AFFILIATION_NEIGHBOURHOOD_CHARS = 200
 
 _PERIOD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     # Devanagari words are printed period words, not a guess: वर्ष = year,
@@ -4537,7 +4552,7 @@ def validate_document(
                 quote=resolution.match.quote if resolution.match else extracted.quote,
             )
         if entry.rejection is None:
-            guard = _quote_guard(entry)
+            guard = _quote_guard(entry, text)
             if guard is not None:
                 guard_name, detail = guard
                 entry.rejection = Rejection(
@@ -4819,7 +4834,7 @@ def _context_values(resolved: list[_ResolvedField]) -> dict[str, JsonScalar]:
     return values
 
 
-def _quote_guard(entry: _ResolvedField) -> tuple[str, str] | None:
+def _quote_guard(entry: _ResolvedField, text: str) -> tuple[str, str] | None:
     """Content guards the field spec declares, applied to the resolved quote.
 
     ``quote_rejects`` pins a measured wrong-field shape: the quote resolves, but
@@ -4829,6 +4844,12 @@ def _quote_guard(entry: _ResolvedField) -> tuple[str, str] | None:
     appear in the quote or in the row/column label that locates it (a count
     nobody calls eligible is not an eligible count, whatever its digits).
 
+    ``affiliated_university`` has a deterministic neighbourhood guard: the
+    proposal abstains (guard rejection, no claim) unless explicit
+    affiliation wording appears within ``AFFILIATION_NEIGHBOURHOOD_CHARS``
+    of the resolved span in ``text``. A bare name span — self-name,
+    footer/header, publisher imprint — never passes on span luck.
+
     Returns ``(guard_name, detail)`` for the rejection, or ``None``.
     """
     spec = entry.spec
@@ -4836,6 +4857,20 @@ def _quote_guard(entry: _ResolvedField) -> tuple[str, str] | None:
     if match is None:
         return None
     quote = match.quote
+    if spec.predicate.endswith("affiliated_university"):
+        lo = max(0, match.start - AFFILIATION_NEIGHBOURHOOD_CHARS)
+        hi = min(len(text), match.end + AFFILIATION_NEIGHBOURHOOD_CHARS)
+        neighbourhood = text[lo:hi]
+        if _AFFILIATION_WORDING.search(neighbourhood) is None and (
+            _AFFILIATION_UNDER.search(neighbourhood) is None
+        ):
+            return (
+                "affiliation_wording_missing",
+                "the quote's neighbourhood prints no explicit affiliation "
+                "wording (affiliat* / 'under <Name> University'); a bare "
+                "university name (self-name, footer/header or publisher "
+                "imprint) is not affiliation evidence",
+            )
     for pattern in spec.quote_rejects:
         if re.search(pattern, quote):
             return (

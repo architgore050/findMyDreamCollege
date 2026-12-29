@@ -1,0 +1,36 @@
+{
+  "case_id": "garbled_name_v1",
+  "text_file": "page.txt",
+  "notes": [
+    "Synthetic complete-name fixture (extract phase-2, claim 2308 shape).",
+    "g01: quote is a truncated/interleaved-column fragment of the body name; the window prints the complete name, so repair may support it only with corrected_quote carrying the complete printed name including its continuation.",
+    "g02: quote is a name fragment with no complete name printed for it; it must reject.",
+    "g03: quote carries the complete printed name whole; it supports normally."
+  ],
+  "claims": [
+    {
+      "key": "g01",
+      "predicate": "accreditation.body",
+      "quote": "National Accreditation Board for\njlac-MRA",
+      "value": "National Accreditation Board for\njlac-MRA",
+      "unit": "text",
+      "expected": "correct"
+    },
+    {
+      "key": "g02",
+      "predicate": "accreditation.body",
+      "quote": "Certifying authority listed as: Board for\njlac-MRA",
+      "value": "Board for\njlac-MRA",
+      "unit": "text",
+      "expected": "fabricated"
+    },
+    {
+      "key": "g03",
+      "predicate": "accreditation.body",
+      "quote": "National Accreditation Board for Testing and Calibration Laboratories",
+      "value": "National Accreditation Board for Testing and Calibration Laboratories",
+      "unit": "text",
+      "expected": "correct"
+    }
+  ]
+}

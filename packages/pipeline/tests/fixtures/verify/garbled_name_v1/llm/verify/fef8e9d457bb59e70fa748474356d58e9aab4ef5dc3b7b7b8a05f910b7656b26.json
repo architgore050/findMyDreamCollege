@@ -1,0 +1,23 @@
+{
+  "content": {
+    "judgements": [
+      {
+        "key": "g01",
+        "verdict": "contradicted",
+        "reason": "truncated/interleaved name fragment; quote does not carry the complete name"
+      },
+      {
+        "key": "g03",
+        "verdict": "supported",
+        "reason": "complete printed name"
+      },
+      {
+        "key": "g02",
+        "verdict": "absent",
+        "reason": "name fragment with no complete name printed"
+      }
+    ]
+  },
+  "tokens_in": 900,
+  "tokens_out": 120
+}

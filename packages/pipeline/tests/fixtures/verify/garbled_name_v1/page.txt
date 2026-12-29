@@ -1,0 +1,9 @@
+ACCREDITATION RECORD — laboratory recognition
+Record 1 (garbled two-column extract):
+National Accreditation Board for
+jlac-MRA
+Record 2 (complete printed name):
+The laboratory is accredited by the National Accreditation Board for Testing and Calibration Laboratories (NABL).
+Record 3 (fragment only, no completion printed):
+Certifying authority listed as: Board for
+jlac-MRA (column fragment)

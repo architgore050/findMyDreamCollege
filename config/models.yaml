@@ -320,7 +320,10 @@ profiles:
     # v4 (extract phase-1): affiliation claims require explicit affiliation
     # wording; self-name/footer/publisher-imprint/email-domain evidence is a
     # hard reject in both the first pass and repair (claims 2286/2268 shape).
-    prompt_version: v4
+    # v5 (extract phase-2): name-valued fields (accreditation.body and
+    # generally) must print the complete name; truncated/interleaved-column
+    # fragments reject, repairable only to the complete printed name.
+    prompt_version: v5
     # Bump on ANY change to this verify policy surface (prompt versions,
     # window, bundle size, caps, repair bound): every verification record is
     # stamped with it, so outcomes stay reproducible against the policy that

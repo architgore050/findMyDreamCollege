@@ -1,0 +1,14 @@
+{
+  "content": {
+    "judgements": [
+      {
+        "key": "g01",
+        "verdict": "supported",
+        "corrected_quote": "National Accreditation Board for Testing and Calibration Laboratories",
+        "reason": "complete printed name in window"
+      }
+    ]
+  },
+  "tokens_in": 900,
+  "tokens_out": 120
+}
