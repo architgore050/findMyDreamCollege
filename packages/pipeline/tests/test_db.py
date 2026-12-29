@@ -286,7 +286,8 @@ def test_supersede_previous_attempted_retires_stale_predecessors(pg_database) ->
     snapshot = snapshots.create(
         SnapshotCreate(
             document_id=document.id,
-            sha256=f"{suffix}attempted".ljust(64, "0")[:64],
+            # Hex-only: snapshots_sha256_check requires ^[0-9a-f]{64}$.
+            sha256=f"{suffix}".ljust(64, "0")[:64],
             bytes_path="objects/attempted",
             content_type="application/pdf",
         )
