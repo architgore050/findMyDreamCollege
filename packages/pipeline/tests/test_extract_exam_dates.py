@@ -11,7 +11,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from fmd.extract.schemas import ExamNotification, ExtractedField
-from fmd.extract.validate import _date_derived_value, validate_document
+from fmd.extract.validate import DERIVATION_VERSION, _date_derived_value, validate_document
 from fmd.filters.impl import _month_bounds
 
 OBSERVED = datetime(2026, 11, 16, 9, 30)
@@ -29,8 +29,8 @@ EXACT_TEXT = (
 )
 
 
-def derived(text: str):
-    return _date_derived_value(text, text)
+def derived(text: str, predicate: str | None = None):
+    return _date_derived_value(text, text, predicate=predicate)
 
 
 # ------------------------------------------------------------------ precision
@@ -358,3 +358,97 @@ def test_a_non_date_field_never_falls_back_to_a_date_token() -> None:
 
     assert [r.predicate for r in result.rejections] == ["exam.name"]
     assert result.rejections[0].reason == "unresolved_span"
+
+
+# ------------------------------------------------- predicate-aware derivation (v5)
+
+RANGE_TEXT = (
+    "State Entrance Cell\n"
+    "NEET UG counselling schedule 2026\n"
+    "Online registration window: 10.10.2026 to 18.10.2026 for eligible candidates.\n"
+)
+
+
+def test_range_span_opens_takes_first_and_closes_takes_last() -> None:
+    """Claim-2346 shape: one window span quoted for both predicates."""
+
+    opens = derived("10.10.2026 to 18.10.2026", predicate="exam.registration_opens")
+    closes = derived("10.10.2026 to 18.10.2026", predicate="exam.registration_closes")
+
+    assert opens.value == "2026-10-10"
+    assert opens.date_text == "10.10.2026"
+    assert closes.value == "2026-10-18"
+    assert closes.date_text == "18.10.2026"
+
+
+def test_registration_alias_predicates_are_window_aware_too() -> None:
+    opens = derived("10.10.2026 to 18.10.2026", predicate="exam_registration_opens")
+    closes = derived("10.10.2026 to 18.10.2026", predicate="exam_registration_closes")
+
+    assert opens.value == "2026-10-10"
+    assert closes.value == "2026-10-18"
+
+
+def test_range_span_through_validate_document_closes_on_last_date() -> None:
+    document = notification(
+        registration_opens=field("10.10.2026 to 18.10.2026"),
+        registration_closes=field("10.10.2026 to 18.10.2026"),
+    )
+    document.state = field("State Entrance Cell")
+    document.exam_name = field("NEET UG counselling schedule 2026")
+    document.cycle_year = field("NEET UG counselling schedule 2026")
+    document.scope = None
+    document.sitting_dates = None
+    document.requires_travel = None
+    document.fee_amount = None
+
+    result = validate(document, RANGE_TEXT)
+
+    by_predicate = {claim.predicate: claim for claim in result.claims}
+    assert by_predicate["exam.registration_opens"].value == "2026-10-10"
+    assert by_predicate["exam.registration_closes"].value == "2026-10-18"
+    assert by_predicate["exam.registration_closes"].qualifier["date_text"] == "18.10.2026"
+
+
+def test_single_date_is_unchanged_for_every_date_predicate() -> None:
+    for predicate in (
+        "exam.registration_opens",
+        "exam.registration_closes",
+        "exam.date",
+        "accreditation.valid_until",
+        "exam_registration_opens",
+        "exam_registration_closes",
+    ):
+        value = derived("valid up to 12 March 2027", predicate=predicate)
+        assert value.value == "2027-03-12", predicate
+        assert value.date_text == "12 March 2027", predicate
+        assert value.reason is None, predicate
+
+
+def test_multi_date_span_refuses_coded_for_single_date_predicates() -> None:
+    for predicate in ("exam.date", "accreditation.valid_until", None):
+        value = derived("10.10.2026 to 18.10.2026", predicate=predicate)
+
+        assert value.value is None, predicate
+        assert value.reason == "unparseable_value", predicate
+        assert "prints 2 full dates" in value.detail, predicate
+
+
+def test_multi_month_span_closes_takes_last_and_single_refuses() -> None:
+    closes = derived(
+        "open from January 2027 up to March 2027", predicate="exam.registration_closes"
+    )
+    opens = derived("open from January 2027 up to March 2027", predicate="exam.registration_opens")
+    single = derived("open from January 2027 up to March 2027", predicate="exam.date")
+
+    assert closes.value == "2027-03"
+    assert closes.date_text == "March 2027"
+    assert opens.value == "2027-01"
+    assert single.value is None
+    assert single.reason == "unparseable_value"
+
+
+def test_derivation_version_is_5() -> None:
+    """The stamp forces re-extraction of pre-v5 wrongly derived dates."""
+
+    assert DERIVATION_VERSION == "5"

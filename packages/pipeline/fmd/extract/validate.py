@@ -135,7 +135,11 @@ REWRITE_CONFIDENCE_PENALTY = 0.95
 #: "3": parenthetical duration restatements, half-year forms, glued
 #: digit-unit forms ("4Years") in the duration grammar below.
 #: "4": the deterministic affiliated_university neighbourhood guard.
-DERIVATION_VERSION = "4"
+#: "5": predicate-aware date derivation — registration_opens takes the
+#: first date in a span, registration_closes the last, and every other
+#: date predicate refuses coded a multi-date span instead of silently
+#: taking the first (claim 2346 derived the OPENS date for closes).
+DERIVATION_VERSION = "5"
 
 RejectionReason = Literal[
     "missing_quote",
@@ -3073,6 +3077,112 @@ def _parse_date_token(text: str) -> tuple[str, str] | None:
     return None
 
 
+def _parse_all_date_tokens(text: str) -> list[tuple[str, str, int, int]]:
+    """Every distinct full date printed in ``text``, in print order.
+
+    Returns ``(ISO date, printed token, start, end)`` per token. Candidates
+    from all patterns are collected, invalid calendar dates dropped, and
+    overlapping matches (``%d %B %Y`` and ``%d %b %Y`` both match
+    "12 March 2027") deduped by span, earliest pattern winning a tie.
+    """
+
+    scan = _date_scan_text(text)
+    candidates: list[tuple[int, int, int, str, str]] = []
+    for order, (fmt, pattern) in enumerate(_DATE_PATTERNS):
+        for match in pattern.finditer(scan):
+            token = text[match.start(1) : match.end(1)]
+            try:
+                iso = datetime.strptime(_date_scan_text(token), fmt).date().isoformat()
+            except ValueError:
+                continue
+            candidates.append((match.start(1), order, match.end(1), iso, token))
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    tokens: list[tuple[str, str, int, int]] = []
+    occupied_end = -1
+    for start, _order, end, iso, token in candidates:
+        if start < occupied_end:
+            continue
+        tokens.append((iso, token, start, end))
+        occupied_end = end
+    return tokens
+
+
+def _parse_all_month_tokens(text: str) -> list[tuple[str, str, int, int]]:
+    """Every month-precision token in ``text``, in print order (see above)."""
+
+    candidates: list[tuple[int, int, int, str, str]] = []
+    for order, match in enumerate(_MONTH_YEAR.finditer(text)):
+        month = _MONTH_NUMBERS.get(match.group(1)[:3].lower())
+        if month is None:
+            continue
+        candidates.append(
+            (match.start(), order, match.end(), f"{match.group(2)}-{month:02d}", match.group(0))
+        )
+    offset = len(candidates)
+    for index, match in enumerate(_NUMERIC_MONTH_YEAR.finditer(text)):
+        candidates.append(
+            (
+                match.start(),
+                offset + index,
+                match.end(),
+                f"{match.group(2)}-{int(match.group(1)):02d}",
+                match.group(0),
+            )
+        )
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    tokens: list[tuple[str, str, int, int]] = []
+    occupied_end = -1
+    for start, _order, end, value, token in candidates:
+        if start < occupied_end:
+            continue
+        tokens.append((value, token, start, end))
+        occupied_end = end
+    return tokens
+
+
+#: Date predicates whose value is the FIRST date a span prints: a span like
+#: "10.10.2026 to 18.10.2026" is a window, and its opening is its first date.
+_DATE_FIRST_PREDICATES = frozenset({"exam.registration_opens", "exam_registration_opens"})
+#: Date predicates whose value is the LAST date a span prints: the closing
+#: of the same window. Taking the first here published the OPENS date as the
+#: registration close (claim 2346) — the verifier adjudicates quote vs
+#: predicate and never sees the derived value, so nothing downstream caught it.
+_DATE_LAST_PREDICATES = frozenset({"exam.registration_closes", "exam_registration_closes"})
+#: Every other date predicate takes exactly one date ("exam.date" is one
+#: sitting, "accreditation.valid_until" is one validity end). A multi-date
+#: span for one of these is refused coded, never silently first-picked.
+#: Unknown/new date predicates default to this single-date rule.
+_DATE_SINGLE_PREDICATES = frozenset({"exam.date", "accreditation.valid_until"})
+
+
+def _pick_date_token(
+    tokens: list[tuple[str, str, int, int]],
+    predicate: str | None,
+    *,
+    span_text: str,
+    kind: str,
+) -> tuple[str, str] | DerivedValue:
+    """Choose the one token a predicate may take, refusing ambiguity coded."""
+
+    if predicate in _DATE_LAST_PREDICATES:
+        chosen = tokens[-1]
+        return chosen[0], chosen[1]
+    if predicate in _DATE_FIRST_PREDICATES:
+        chosen = tokens[0]
+        return chosen[0], chosen[1]
+    if len(tokens) == 1:
+        return tokens[0][0], tokens[0][1]
+    printed = ", ".join(token for _value, token, _start, _end in tokens)
+    return DerivedValue(
+        None,
+        reason="unparseable_value",
+        detail=(
+            f"span {span_text!r} prints {len(tokens)} {kind} dates ({printed}) but "
+            f"predicate {predicate!r} takes exactly one; refusing to pick one"
+        ),
+    )
+
+
 def _parse_month_precision(text: str) -> tuple[str, str] | None:
     """Parse a month-only printed date; return ``(YYYY-MM, printed token)``.
 
@@ -3113,8 +3223,15 @@ def _printed_time(text: str) -> tuple[str, int, int] | None:
     return None
 
 
-def _date_derived_value(span_text: str, clean: str) -> DerivedValue:
+def _date_derived_value(span_text: str, clean: str, predicate: str | None = None) -> DerivedValue:
     """The deterministic date parser: full date, or month precision, or reject.
+
+    Predicate-aware (derivation v5): ``registration_opens`` predicates take
+    the FIRST date in the span, ``registration_closes`` predicates the LAST,
+    and every other date predicate (``exam.date``,
+    ``accreditation.valid_until``, and any future date predicate) takes the
+    date only when the span prints exactly one — a multi-date span refuses
+    coded (``unparseable_value``) instead of silently picking one.
 
     A full date is ``precision: day`` and, when the span prints a time of day,
     the claim value is the equivalent UTC instant (IST has no DST, so a
@@ -3124,10 +3241,13 @@ def _date_derived_value(span_text: str, clean: str) -> DerivedValue:
     """
 
     for text in (span_text, clean):
-        parsed = _parse_date_token(text)
-        if parsed is None:
+        tokens = _parse_all_date_tokens(text)
+        if not tokens:
             continue
-        iso_date, date_token = parsed
+        picked = _pick_date_token(tokens, predicate, span_text=span_text, kind="full")
+        if isinstance(picked, DerivedValue):
+            return picked
+        iso_date, date_token = picked
         printed_time = _printed_time(text)
         if printed_time is not None:
             time_token, hour, minute = printed_time
@@ -3143,9 +3263,14 @@ def _date_derived_value(span_text: str, clean: str) -> DerivedValue:
             )
         return DerivedValue(iso_date, precision="day", date_text=date_token)
     for text in (span_text, clean):
-        month = _parse_month_precision(text)
-        if month is not None:
-            return DerivedValue(month[0], precision="month", date_text=month[1])
+        tokens = _parse_all_month_tokens(text)
+        if not tokens:
+            continue
+        picked = _pick_date_token(tokens, predicate, span_text=span_text, kind="month-precision")
+        if isinstance(picked, DerivedValue):
+            return picked
+        value, token = picked
+        return DerivedValue(value, precision="month", date_text=token)
     return DerivedValue(
         None,
         reason="unparseable_value",
@@ -3893,7 +4018,7 @@ def _derive(
             )
         return DerivedValue(_as_claim_value(number / 100), unit="ratio")
     if kind == "date":
-        return _date_derived_value(span_text, clean)
+        return _date_derived_value(span_text, clean, predicate=spec.predicate)
     if kind == "boolean":
         parsed_bool = _parse_boolean(span_text)
         if parsed_bool is None:
