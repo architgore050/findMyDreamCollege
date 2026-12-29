@@ -187,6 +187,11 @@ class VerificationDecision:
     #: decision. Empty only on records built outside a loaded policy (legacy
     #: test doubles); every decision the verifier itself mints is stamped.
     policy_version: str = ""
+    #: Structured borrowed-money derivation evidence for a deterministic
+    #: ``money_evidence_policy`` support (currency source/token/span +
+    #: period source/token/span): carried onto the verification notes so
+    #: the verdict is reconstructable without reopening the claim.
+    money_evidence: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -206,6 +211,7 @@ class VerificationDecision:
             "derived_from": self.derived_from,
             "belongs_to": self.belongs_to,
             "belongs_to_group": list(self.belongs_to_group),
+            "money_evidence": self.money_evidence,
         }
 
 

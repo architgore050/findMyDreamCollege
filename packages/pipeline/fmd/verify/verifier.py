@@ -35,6 +35,15 @@ Contract:
   extractor already converted ("four years" -> 48) is not rejected for not
   printing months, and a mismatch or an approximate expression is rejected
   instead of being accepted on the model's say-so (:mod:`fmd.verify.duration`);
+* a ``money`` claim carrying borrowed-currency derivation evidence
+  (``document_single_token`` / ``document`` / ``sibling:`` source with its
+  token + span, plus period evidence) is decided deterministically before
+  the model when the token slices exactly at its cited span in the source
+  text, the printed amount and the period parse (doc301 claim 2699 shape:
+  evidence >1200 chars from the quote fell out of the widened window and
+  the model false-rejected); every other money claim falls through to the
+  model unchanged (:mod:`fmd.verify.money_evidence`, verified_by
+  ``money_evidence_policy``);
 * a repair can never *move* a claim to another field: when it answers
   ``wrong_field`` for a predicate with declared ``overlaps_with`` siblings, the
   move is only recorded (and named in the rejection reason) if that sibling's
@@ -61,6 +70,7 @@ from typing import Any
 from fmd.llm import LLMError
 from fmd.score.predicates import PredicateRegistry, PredicateRegistryError
 from fmd.verify.duration import duration_verdict
+from fmd.verify.money_evidence import money_evidence_verdict
 from fmd.verify.policy import VerifyPolicy
 from fmd.verify.prompts import Prompt, load_prompt
 from fmd.verify.schemas import FieldJudgement, VerdictBundle
@@ -269,10 +279,14 @@ def field_payload(view: ClaimView) -> dict[str, Any]:
         payload["currency_source"] = view.currency_source
     if view.currency_token:
         payload["currency_token"] = view.currency_token
+    if view.currency_span is not None:
+        payload["currency_span"] = list(view.currency_span)
     if view.period_source:
         payload["period_source"] = view.period_source
     if view.period_token:
         payload["period_token"] = view.period_token
+    if view.period_span is not None:
+        payload["period_span"] = list(view.period_span)
     return payload
 
 
@@ -285,8 +299,9 @@ def bundle_message(bundle: Bundle) -> str:
         ">>>\n\n"
         "FIELDS TO JUDGE (JSON; the claimed value is intentionally withheld; "
         "context/row_label/column_header locate the row when present; "
-        "currency_source/currency_token/period_source/period_token carry money "
-        "derivation evidence when present):\n" + json.dumps(payload, ensure_ascii=False, indent=2)
+        "currency_source/currency_token/currency_span/period_source/"
+        "period_token/period_span carry money derivation evidence when "
+        "present):\n" + json.dumps(payload, ensure_ascii=False, indent=2)
     )
 
 
@@ -437,21 +452,43 @@ class Verifier:
         # Deterministic duration policy: an exact year/half-year quote for a
         # months field is converted and checked against the claim value here,
         # so it neither reaches the model (which cannot do the arithmetic) nor
-        # spends a call. Everything else goes to the model as before.
+        # spends a call. Deterministic money-evidence policy next: a money
+        # claim whose borrowed currency token slices exactly at its cited
+        # span, with a printed amount and a parsing period, supports here —
+        # never spending a call on evidence the window may not even carry.
+        # Everything else goes to the model as before.
         policy_decisions: dict[str, VerificationDecision] = {}
         pending: list[ClaimView] = []
         for view in views:
             verdict = duration_verdict(view, self._rule_for(view.predicate), text=text)
-            if verdict is None:
+            if verdict is not None:
+                policy_decisions[view.key] = self._decision(
+                    view,
+                    status=verdict.status,
+                    verdict=verdict.verdict,
+                    reason=verdict.reason,
+                    derived_from=verdict.derived_from,
+                    verified_by="duration_policy",
+                )
+                continue
+            money = money_evidence_verdict(view, self._rule_for(view.predicate), text=text)
+            if money is None:
                 pending.append(view)
                 continue
+            evidence = money.money_evidence
             policy_decisions[view.key] = self._decision(
                 view,
-                status=verdict.status,
-                verdict=verdict.verdict,
-                reason=verdict.reason,
-                derived_from=verdict.derived_from,
-                verified_by="duration_policy",
+                status=money.status,
+                verdict=money.verdict,  # type: ignore[arg-type]
+                reason=money.reason,
+                rationale=(
+                    f"currency_token {evidence['currency_token']!r} verified at "
+                    f"{evidence['currency_span']} via {evidence['currency_source']}; "
+                    f"period {evidence['period']!r} via "
+                    f"{evidence['period_source'] or 'span'}"
+                ),
+                verified_by="money_evidence_policy",
+                money_evidence=evidence,
             )
 
         bundles = bundle_claims(
@@ -852,6 +889,7 @@ class Verifier:
         belongs_to: str | None = None,
         belongs_to_group: tuple[str, ...] = (),
         verified_by: str | None = None,
+        money_evidence: dict[str, Any] | None = None,
     ) -> VerificationDecision:
         return VerificationDecision(
             key=view.key,
@@ -873,6 +911,7 @@ class Verifier:
             belongs_to=belongs_to,
             belongs_to_group=tuple(belongs_to_group),
             policy_version=self.policy.policy_version,
+            money_evidence=money_evidence,
         )
 
     def _persist(self, run: VerificationRun, *, persist: bool) -> None:
@@ -906,6 +945,7 @@ class Verifier:
                         # The full validated overlap group, never a bare
                         # belongs_to_overlap with a null target.
                         "belongs_to_group": list(decision.belongs_to_group),
+                        "money_evidence": decision.money_evidence,
                         "prompt_version": decision.prompt_version,
                         "policy_version": decision.policy_version or self.policy.policy_version,
                         "expected_type": decision.expected_type,

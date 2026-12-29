@@ -8,6 +8,7 @@ returns a judgement only.
 Layout:
 
 * :mod:`fmd.verify.policy`   — config-driven window, bundling and budget limits
+* :mod:`fmd.verify.money_evidence` — deterministic borrowed-money acceptance
 * :mod:`fmd.verify.verifier` — bundling, forced verdicts, selective repair
 * :mod:`fmd.verify.runner`   — the pending-claim queue (`fmd verify`)
 * :mod:`fmd.verify.metrics`  — verified_rate / fabrication_caught / correct_rejected
