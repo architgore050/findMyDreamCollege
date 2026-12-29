@@ -126,6 +126,15 @@ countries:
       - '\bm\s?phil\b'        # M.Phil. / MPhil
       - '\bph\s?d\b'          # Ph.D. / PhD / Ph D
       - '\bm\s?voc\b'         # M.Voc / MVoc (postgraduate; B.Voc must not match)
+      # Fellowships are post-graduate training appointments, not bachelor's
+      # programmes — and they must never reach the semantic tier, where
+      # sibling MLT claims from the same institution (fed as classifier
+      # evidence) once admitted a post-doctoral fellowship as
+      # ``semantic_equivalent``. Whole-token boundaries (same convention as
+      # ``\bm\s?voc\b``): a glued token merely containing the letters does
+      # not fire, and neither does the bare word "fellow".
+      - '\bfellowships?\b'    # fellowship / fellowships (whole token)
+      - '\bpost\s?doctoral\b' # postdoctoral / post doctoral (glued or spaced)
     # Canonicalisation applied before rule matching and before the semantic
     # cache key is computed (same normalisation as materialisation grouping).
     # Mirror of the committed `params.programme_mapping.name_aliases`

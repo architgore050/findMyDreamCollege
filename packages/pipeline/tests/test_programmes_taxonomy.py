@@ -125,6 +125,44 @@ def test_postgraduate_credentials_are_out_of_scope(name: str) -> None:
     assert verdict.reason.startswith("rule_exclude:")
 
 
+@pytest.mark.parametrize(
+    "name",
+    [
+        # The drained13 shape: a post-doctoral fellowship at an institution
+        # whose sibling claims are MLT — admitted semantic_equivalent before
+        # this exclude existed, because classifier evidence included those
+        # siblings. Tier 1 must decide it before any semantic tier sees it.
+        "POST DOCTORAL FELLOWSHIP IN REPRODUCTIVE MEDICINE",
+        "Postdoctoral Fellowship in Clinical Biochemistry",
+        "Post-Doctoral Fellowship in Medical Laboratory Technology",
+        "Fellowship Programme in Medical Laboratory Science",
+        "Fellowships in Laboratory Medicine",
+        "Postdoctoral Research in Medical Microbiology",
+    ],
+)
+def test_fellowships_are_out_of_scope_by_rule(name: str) -> None:
+    verdict = _taxonomy().apply(raw_name=name, country="IN")
+    assert verdict.decided
+    assert verdict.in_scope is False
+    assert verdict.reason.startswith("rule_exclude:")
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        # Whole-token boundaries: "fellowship" as a substring of a longer
+        # glued token does not fire (same convention as \bm\s?voc\b), and
+        # the bare word "fellow" is not a fellowship.
+        "B.Sc. Medical Laboratory Technology Fellowshipdale",
+        "Junior Fellow B.Sc. MLT",
+    ],
+)
+def test_fellowship_substring_traps_do_not_fire(name: str) -> None:
+    verdict = _taxonomy().apply(raw_name=name, country="IN")
+    assert not (verdict.decided and not verdict.in_scope)
+    assert "fellowship" not in (verdict.reason or "")
+
+
 def test_bvoc_is_not_caught_by_the_mvoc_exclude() -> None:
     """``\\bm\\s?voc\\b`` excludes the postgraduate M.Voc only, never B.Voc."""
     taxonomy = _taxonomy()

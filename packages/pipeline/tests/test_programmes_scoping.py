@@ -749,6 +749,33 @@ def test_scoper_rules_decide_mbbs_without_the_model(registry) -> None:
     assert decision.reason.startswith("rule_exclude:")
 
 
+def test_scoper_rules_exclude_a_fellowship_without_the_model(registry) -> None:
+    """A post-doctoral fellowship is Tier-1 excluded even when the evidence
+    bundle carries sibling MLT claims from the same institution (the shape
+    that once admitted it as ``semantic_equivalent``): the classifier is
+    never called, so sibling evidence cannot admit it."""
+    router = FakeRouter()
+    scoper = _scoper(registry, router=router)
+    inp = ScopeInput(
+        institution_id=1,
+        raw_name="POST DOCTORAL FELLOWSHIP IN REPRODUCTIVE MEDICINE",
+        normalised_name="post doctoral fellowship in reproductive medicine",
+        institution_kind="institution",
+        country="IN",
+        claims=(
+            'claim 7 [curriculum.programme_name] "B.Sc. Medical Laboratory '
+            'Technology" — "B.Sc. Medical Laboratory Technology"',
+        ),
+    )
+    [(got, decision)] = scoper.scope_all([inp])
+    assert got is inp
+    assert decision.tier == "rule"
+    assert not decision.in_scope
+    assert decision.needs_review is False
+    assert decision.reason.startswith("rule_exclude:")
+    assert router.calls == []  # Tier 1 decided it; no classifier call
+
+
 def test_scoper_rules_exclude_a_masters_mlt(registry) -> None:
     """A postgraduate MLT name is rule-excluded, not admitted as a bachelor's."""
     scoper = _scoper(registry, router=FakeRouter())
