@@ -14,7 +14,7 @@ from fmd.score.flags import detect
 
 FIXTURE = Path(__file__).parent / "fixtures" / "score" / "sample_claims.json"
 NOW = datetime(2026, 11, 16, 12, 0, tzinfo=UTC)
-GOLDEN_CLAIMS_HASH = "a8409111959bf140bbc571e82e1cb3ff75de3d43b87f203877ff070ff936bb6c"
+GOLDEN_CLAIMS_HASH = "1d38f54ba0a5a686b3deb53e5f36fae7a6637e9836f5c62028c528c0b1714f07"
 
 
 @pytest.fixture()

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -395,3 +396,109 @@ def test_flag_penalty_widens_the_component_interval(scoring: ScoringConfig) -> N
     )
     assert penalised_component.lo < clean_component.lo
     assert penalised_component.hi > clean_component.hi
+
+
+def _claim(predicate: str, value: object, **overrides: object) -> dict:
+    payload: dict = {
+        "predicate": predicate,
+        "value": value,
+        "verification_status": "supported",
+        "claim_id": 1,
+        "source_id": 1,
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_percent_scale_guard_does_not_inflate_percent_values(scoring: ScoringConfig) -> None:
+    """CR-27: 0.5 with unit '%' is 0.5%, never 50%."""
+
+    claim = _claim("salary_growth_3y", 0.5, unit="%")
+    context = ScoreContext(config=scoring, profile={})
+    score = compute_sub_scores(ClaimIndex.build([claim]), context, profile={})["outcomes"]
+    component = next(c for c in score.components if c.name == "salary_growth_3y")
+    assert component.score == pytest.approx(0.5)
+
+
+def test_percent_scale_guard_converts_fraction_units(scoring: ScoringConfig) -> None:
+    """CR-27: producer-shaped placement.rate (0.8, unit ratio) scores 80."""
+
+    claim = _claim("placement.rate", 0.8, unit="ratio", qualifier={"denominator": 100}, claim_id=3)
+    context = ScoreContext(config=scoring, profile={})
+    score = compute_sub_scores(ClaimIndex.build([claim]), context, profile={})["outcomes"]
+    component = next(c for c in score.components if c.name == "rate")
+    assert component.score == pytest.approx(80.0)
+    assert component.claim_id == 3
+
+
+def test_percentile_or_fraction_cutoff_yields_no_component(scoring: ScoringConfig) -> None:
+    """CR-27: a percentile/fraction cutoff is never subtracted from aggregate %."""
+
+    profile = {"marks": {"class12_aggregate_pct": 78}}
+    context = ScoreContext(config=scoring, profile=profile)
+    for unit, value in (("percentile", 70), ("ratio", 0.7)):
+        claim = _claim("cutoff_pct", value, unit=unit, qualifier={"sd": 5})
+        score = compute_sub_scores(ClaimIndex.build([claim]), context, profile=profile)[
+            "admission_realism"
+        ]
+        assert all(c.name != "cutoff_pct" for c in score.components), unit
+
+    # Same-scale aggregate-% eligibility still scores against the profile.
+    claim = _claim("eligibility_min_aggregate_pct", 55, unit="percent")
+    score = compute_sub_scores(ClaimIndex.build([claim]), context, profile=profile)[
+        "admission_realism"
+    ]
+    assert any(c.name == "eligibility_min_aggregate_pct" for c in score.components)
+
+
+def test_latest_claim_uses_numeric_id_order(scoring: ScoringConfig) -> None:
+    """CR-35: ids 2 and 10 at one instant — numeric 10 is the latest."""
+
+    claims = [
+        _claim(
+            "placement.rate",
+            0.2,
+            unit="ratio",
+            qualifier={"denominator": 100},
+            claim_id=2,
+            observed_at="2026-01-01T00:00:00Z",
+        ),
+        _claim(
+            "placement.rate",
+            0.8,
+            unit="ratio",
+            qualifier={"denominator": 100},
+            claim_id=10,
+            observed_at="2026-01-01T00:00:00Z",
+        ),
+    ]
+    context = ScoreContext(config=scoring, profile={})
+    score = compute_sub_scores(ClaimIndex.build(claims), context, profile={})["outcomes"]
+    component = next(c for c in score.components if c.name == "rate")
+    assert component.claim_id == 10
+    assert component.score == pytest.approx(80.0)
+
+
+def test_cost_bands_read_snapshot_affordability_gap(scoring: ScoringConfig, registry) -> None:
+    """CR-34: flag_above comes from snapshot.affordability_gap, not a missing attr."""
+
+    from fmd.score.sub_scores import affordability_roi
+
+    snapshot = SimpleNamespace(
+        bands={
+            "comfortable": {"max": 0.20},
+            "manageable": {"max": 0.30},
+            "stressed": {"max": 0.40},
+        },
+        dsr25=SimpleNamespace(value=0.22),
+        affordability_gap=SimpleNamespace(value=2.0, flag_above=2.5),
+    )
+    context = ScoreContext(config=scoring, cost_rules=registry.cost_rules, profile={})
+    score = affordability_roi(ClaimIndex.build([]), context, cost=snapshot)
+    gap = next(c for c in score.components if c.name == "affordability_gap")
+    # flag_above=2.5: value 2.0 sits 80% toward the bound -> score 20.
+    # The old getattr(cost, "affordability") defaulted the bound to 1.0 -> 0.
+    assert gap.score == pytest.approx(20.0)
+    # No actual claim behind a snapshot-only component: no invented confidence.
+    assert gap.lo == 0.0
+    assert gap.hi == 100.0
