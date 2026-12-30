@@ -31,6 +31,10 @@ bands:
   fee.other: {min: 0, max: 10000000}
   fee.mandatory: {min: 0, max: 10000000}
   fee.total_first_year: {min: 0, max: 200000000}
+  # CR-44 evidence class: VERIFY. Bounds follow the sibling seat bands
+  # (seats.total/admitted/quotas) and observed drained13 claims (11 claims,
+  # values 15-20). 5000 is a plausibility ceiling, not an expected range.
+  seats.intake: {min: 1, max: 5000}
   seats.total: {min: 1, max: 5000}
   seats.admitted: {min: 0, max: 5000}
   seats.government_quota: {min: 0, max: 5000}
