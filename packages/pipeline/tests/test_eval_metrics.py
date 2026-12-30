@@ -200,6 +200,19 @@ def test_provenance_coverage_requires_snapshot_metadata_when_asked() -> None:
     assert provenance_coverage([number], require_snapshot=True).coverage == 0.0
 
 
+def test_provenance_gate_is_non_vacuous_on_zero_measured_claims() -> None:
+    # ARCH-09 regression: zero measured claims is UNKNOWN + a failed gate,
+    # never a vacuous coverage 1.0 pass.
+    report = provenance_coverage([])
+    assert report.total == 0
+    assert report.vacuous is True
+    assert report.coverage is None
+    assert report.gate_failed(1.0) is True
+    assert report.gate_failed(0.0) is True
+    assert report.as_dict()["coverage"] is None
+    assert report.as_dict()["vacuous"] is True
+
+
 def test_rejection_correctness_hand_computed() -> None:
     rows = [
         GoldenRow(

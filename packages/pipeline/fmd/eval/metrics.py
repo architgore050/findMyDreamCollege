@@ -782,15 +782,20 @@ class ProvenanceReport:
     offsets: OffsetReport = field(default_factory=OffsetReport)
 
     @property
-    def coverage(self) -> float:
-        return 1.0 if self.total == 0 else self.resolved / self.total
+    def coverage(self) -> float | None:
+        # Zero measured claims is UNKNOWN (invariant 5), never a vacuous 1.0:
+        # an empty run has measured nothing, so it cannot claim full coverage.
+        return None if self.total == 0 else self.resolved / self.total
 
     @property
     def vacuous(self) -> bool:
         return self.total == 0
 
     def gate_failed(self, threshold: float = 1.0) -> bool:
-        return self.coverage < threshold
+        # Non-vacuous gate (ARCH-09): zero measured claims fails at any threshold.
+        if self.vacuous:
+            return True
+        return (self.coverage or 0.0) < threshold
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -816,8 +821,14 @@ def provenance_coverage(
 
     ``method="modelled"`` numbers are excluded and counted: they are labelled as
     modelled, so they are not pretending to be extracted evidence. A run with no
-    published numbers reports 1.0 and ``vacuous=true`` so an empty pipeline
-    cannot masquerade as a healthy one.
+    published numbers reports coverage ``None`` (UNKNOWN), ``vacuous=true``, and
+    a failed gate: an empty pipeline cannot masquerade as a healthy one.
+
+    With ``require_snapshot=True`` every measured number must also carry the
+    full snapshot chain (``url`` + ``fetched_at`` + ``snapshot_sha256``); that
+    is the real-corpus/published-scan posture. Fixture replay passes
+    ``require_snapshot=False`` explicitly because committed synthetic fixtures
+    carry no snapshot, but its span resolution is still gated non-vacuously.
     """
 
     report = ProvenanceReport(require_snapshot=require_snapshot)

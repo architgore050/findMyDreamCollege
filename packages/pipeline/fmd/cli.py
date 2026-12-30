@@ -457,6 +457,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="hard gate: minimum provenance coverage (default 1.0)",
     )
     eval_parser.add_argument(
+        "--require-snapshot",
+        action="store_true",
+        help=(
+            "hard gate: every measured published claim must also carry the "
+            "snapshot chain (source URL + fetched_at + sha256). Off by default "
+            "for committed-fixture replay, whose synthetic claims carry no "
+            "snapshot; the real-corpus published scan requires it"
+        ),
+    )
+    eval_parser.add_argument(
         "--verify-fixtures",
         default=None,
         help=(
@@ -1972,7 +1982,11 @@ def _cmd_eval_pipeline(args: argparse.Namespace) -> int:
     )
 
     try:
-        outcome = run_evaluation(args.golden, baseline_path=args.baseline)
+        outcome = run_evaluation(
+            args.golden,
+            baseline_path=args.baseline,
+            require_snapshot=bool(getattr(args, "require_snapshot", False)),
+        )
     except (EvalError, GoldenError) as exc:
         print(f"fmd eval: {exc}", file=sys.stderr)
         return 1

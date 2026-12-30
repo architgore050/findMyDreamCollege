@@ -5,7 +5,7 @@ from pathlib import Path
 
 from fmd.cli import main
 from fmd.eval.golden import DEFAULT_GOLDEN_DIR
-from fmd.eval.run import apply_gate, run_evaluation
+from fmd.eval.run import apply_gate, run_evaluation, scan_published_provenance
 
 
 def test_full_offline_eval_run_is_deterministic() -> None:
@@ -92,6 +92,72 @@ def test_gate_reports_failure_for_low_coverage() -> None:
     failures = apply_gate(report, 1.0)
     assert failures
     assert report["gates"]["provenance_coverage"]["passed"] is False
+
+
+def test_apply_gate_fails_on_vacuous_provenance() -> None:
+    # ARCH-09: zero measured claims fails even when a legacy report carries
+    # a vacuous coverage of 1.0.
+    for provenance in (
+        {"coverage": None, "total": 0, "vacuous": True},
+        {"coverage": 1.0, "total": 0, "vacuous": True},
+        {"coverage": 1.0, "total": 0},
+    ):
+        report = {"provenance": provenance}
+        failures = apply_gate(report, 1.0)
+        assert failures and "vacuous" in failures[0]
+        assert report["gates"]["provenance_coverage"]["passed"] is False
+
+
+_SCAN_TEXT = "Eligible students: 120. Students placed: 96."
+
+
+def _scan_claim(**overrides):  # type: ignore[no-untyped-def]
+    start = _SCAN_TEXT.index("Eligible students: 120")
+    claim = {
+        "predicate": "placement.eligible_count",
+        "value": 120,
+        "unit": "count",
+        "quote": "Eligible students: 120",
+        "char_start": start,
+        "char_end": start + len("Eligible students: 120"),
+        "method": "extracted",
+        "text": _SCAN_TEXT,
+        "url": "https://example.edu/placement.pdf",
+        "fetched_at": "2026-01-01T00:00:00Z",
+        "sha256": "a" * 64,
+    }
+    claim.update(overrides)
+    return claim
+
+
+def test_scan_published_provenance_requires_the_snapshot_chain() -> None:
+    complete = scan_published_provenance([_scan_claim()])
+    assert complete.total == 1 and complete.resolved == 1
+    assert complete.coverage == 1.0 and complete.gate_failed(1.0) is False
+
+    no_snapshot = _scan_claim(url=None, fetched_at=None, sha256=None)
+    missing = scan_published_provenance([no_snapshot])
+    assert missing.resolved == 0 and missing.gate_failed(1.0) is True
+    assert missing.unresolved[0]["reason"] == "missing_source_url"
+
+    broken_span = _scan_claim(char_start=0, char_end=4)
+    broken = scan_published_provenance([broken_span])
+    assert broken.resolved == 0 and broken.gate_failed(1.0) is True
+    assert broken.unresolved[0]["reason"] == "span_does_not_resolve"
+
+    empty = scan_published_provenance([])
+    assert empty.vacuous is True and empty.gate_failed(1.0) is True
+
+
+def test_run_evaluation_require_snapshot_fails_replayed_claims() -> None:
+    # Fixture replay claims carry no snapshot chain, so requiring one fails
+    # the gate honestly instead of passing silently (plumbing check).
+    outcome = run_evaluation(DEFAULT_GOLDEN_DIR, require_snapshot=True)
+    assert outcome.report["provenance"]["require_snapshot"] is True
+    assert outcome.report["gates"]["provenance_coverage"]["passed"] is False
+    assert outcome.report["ok"] is False
+    assert outcome.ok is False
+    assert outcome.failures
 
 
 def test_eval_without_golden_is_still_a_stub(capsys) -> None:

@@ -31,6 +31,7 @@ from fmd.eval.golden import REPO_ROOT, GoldenEntry, GoldenSet, GoldenValue, load
 from fmd.eval.metrics import (
     GoldenRow,
     Prediction,
+    ProvenanceReport,
     PublishedNumber,
     interval_coverage,
     provenance_coverage,
@@ -184,11 +185,42 @@ def _golden_traceability(golden: GoldenSet) -> dict[str, Any]:
     }
 
 
+def scan_published_provenance(
+    claims: Any,
+    *,
+    text: str | None = None,
+    require_snapshot: bool = True,
+) -> ProvenanceReport:
+    """Provenance scan over already-published claims (the real-corpus path).
+
+    Unlike fixture replay, published claims must resolve their span *and*,
+    with ``require_snapshot=True`` (the default here), carry the full snapshot
+    chain ``url + fetched_at + sha256`` (ARCH-09). The extraction ``text`` each
+    span must resolve against comes from the ``text`` argument or, per claim,
+    a ``text``/``extraction_text`` field on the claim itself; with no text a
+    span cannot resolve and the claim is unresolved — never assumed sound.
+    Zero measured claims is a failed gate (see
+    :meth:`ProvenanceReport.gate_failed`), not a vacuous pass.
+    """
+
+    numbers: list[PublishedNumber] = []
+    for claim in claims:
+        claim_text = text
+        if claim_text is None:
+            if isinstance(claim, Mapping):
+                claim_text = claim.get("text") or claim.get("extraction_text")
+            else:
+                claim_text = getattr(claim, "text", None) or getattr(claim, "extraction_text", None)
+        numbers.append(PublishedNumber.from_claim(claim, text=claim_text))
+    return provenance_coverage(numbers, require_snapshot=require_snapshot)
+
+
 def run_evaluation(
     golden_path: str | Path,
     *,
     root: str | Path | None = None,
     baseline_path: str | Path | None = None,
+    require_snapshot: bool = False,
 ) -> EvalOutcome:
     base = Path(root) if root is not None else REPO_ROOT
     golden = load_golden(golden_path, root=base)
@@ -241,7 +273,11 @@ def run_evaluation(
         published.extend(PublishedNumber.from_claim(claim, text=text) for claim in claims)
 
     extraction = summarise_fields(all_results, unverified_excluded=unverified_excluded)
-    provenance = provenance_coverage(published, require_snapshot=False)
+    # Fixture replay carries no snapshot by construction, so it does not
+    # require one by default; the published/real-corpus scan path
+    # (scan_published_provenance) requires the full chain. Either way the
+    # gate is non-vacuous: zero measured claims fails (ARCH-09).
+    provenance = provenance_coverage(published, require_snapshot=require_snapshot)
     rejection = rejection_correctness(rejection_rows, rejection_items)
     intervals = interval_coverage([])  # no interval predictions on committed fixtures
 
@@ -268,14 +304,19 @@ def run_evaluation(
                 "passed": not provenance.gate_failed(DEFAULT_FAIL_UNDER),
             }
         },
-        "ok": True,
+        # Computed below by apply_gate (single source of gate truth);
+        # placeholder so the key order/shape is stable if a reader races us.
+        "ok": False,
     }
+
+    failures = apply_gate(report, DEFAULT_FAIL_UNDER)
+    report["ok"] = not failures
 
     if baseline_path is not None:
         baseline = _load_report(Path(baseline_path))
         report["drift"] = compare_reports(baseline, report)
 
-    return EvalOutcome(report=report)
+    return EvalOutcome(report=report, failures=failures)
 
 
 def _unmeasured_rows(golden: GoldenSet, canaries: Mapping[str, Any]) -> int:
@@ -306,18 +347,36 @@ def _load_report(path: Path) -> dict[str, Any]:
 
 
 def apply_gate(report: Mapping[str, Any], fail_under: float = DEFAULT_FAIL_UNDER) -> list[str]:
-    """Return gate failure messages; empty means the run may pass."""
+    """Return gate failure messages; empty means the run may pass.
+
+    Non-vacuous (ARCH-09): a report with zero measured published claims —
+    coverage ``None``/UNKNOWN, ``vacuous=true``, or ``total=0`` even under a
+    legacy vacuous 1.0 — fails the gate at any threshold.
+    """
 
     provenance = report.get("provenance") or {}
-    coverage = float(provenance.get("coverage", 0.0))
+    raw_coverage = provenance.get("coverage")
+    coverage: float | None = (
+        float(raw_coverage)
+        if isinstance(raw_coverage, int | float) and not isinstance(raw_coverage, bool)
+        else None
+    )
+    total = provenance.get("total")
+    vacuous = bool(provenance.get("vacuous")) or total == 0 or coverage is None
+    passed = not vacuous and coverage is not None and coverage >= fail_under
     gates = report.setdefault("gates", {})
     gates["provenance_coverage"] = {
         "threshold": fail_under,
         "value": coverage,
-        "passed": coverage >= fail_under,
+        "passed": passed,
     }
     failures: list[str] = []
-    if coverage < fail_under:
+    if vacuous:
+        failures.append(
+            "provenance gate is vacuous: zero measured published claims "
+            "(coverage is UNKNOWN, not 1.0)"
+        )
+    elif coverage is not None and coverage < fail_under:
         failures.append(
             f"provenance coverage {coverage:.4f} is below --fail-under {fail_under:.4f}"
         )
@@ -402,5 +461,6 @@ __all__ = [
     "apply_gate",
     "render_summary",
     "run_evaluation",
+    "scan_published_provenance",
     "write_report",
 ]
