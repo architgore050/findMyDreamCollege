@@ -33,7 +33,9 @@ from fmd.eval.metrics import (
     Prediction,
     ProvenanceReport,
     PublishedNumber,
+    claim_interval_bounds,
     interval_coverage,
+    interval_observations_from_predictions,
     provenance_coverage,
     rejection_correctness,
     score_field,
@@ -104,6 +106,7 @@ def _prediction_from_claim(claim: Any) -> Prediction:
     identity = qualifier.get("row")
     if not isinstance(identity, Mapping):
         identity = {}
+    bounds = claim_interval_bounds(claim)
     return Prediction(
         field=claim.predicate,
         value=claim.value,
@@ -118,6 +121,8 @@ def _prediction_from_claim(claim: Any) -> Prediction:
         column_header=identity.get("column_header"),
         value_cell=identity.get("value_cell"),
         table_page=identity.get("table_page"),
+        interval_lo=None if bounds is None else bounds[0],
+        interval_hi=None if bounds is None else bounds[1],
     )
 
 
@@ -239,6 +244,7 @@ def run_evaluation(
     rejection_rows: list[GoldenRow] = []
     rejection_items: list[dict[str, Any]] = []
     all_unmatched: list[Any] = []
+    all_interval_observations: list[tuple[float, float, float]] = []
     measured_entries = 0
 
     for index, entry in enumerate(golden.entries, start=1):
@@ -270,6 +276,9 @@ def run_evaluation(
         # CR-71: claims with no matching golden row (and duplicates beyond
         # the first per scored field) are false positives in precision.
         all_unmatched.extend(unmatched_predictions(rows, prediction_list))
+        all_interval_observations.extend(
+            interval_observations_from_predictions(rows, prediction_list)
+        )
         rejection_items.extend(rejection.as_dict() for rejection in rejections)
         entry_metrics["claims_hash"] = claims_hash(claims)
         canaries[entry.id] = {
@@ -290,7 +299,10 @@ def run_evaluation(
     # gate is non-vacuous: zero measured claims fails (ARCH-09).
     provenance = provenance_coverage(published, require_snapshot=require_snapshot)
     rejection = rejection_correctness(rejection_rows, rejection_items)
-    intervals = interval_coverage([])  # no interval predictions on committed fixtures
+    # Computed from the claims' actual intervals (CR-71); when no replayed
+    # claim carries one this is explicitly not_measured (coverage None),
+    # never a silent pass and never a hardcoded empty result.
+    intervals = interval_coverage(all_interval_observations)
 
     report: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -440,9 +452,10 @@ def render_summary(report: Mapping[str, Any], *, report_path: Path | None = None
             total=provenance.get("total", 0),
             modelled=provenance.get("modelled_excluded", 0),
         ),
-        "  interval coverage: n={n} coverage={coverage}".format(
+        "  interval coverage: n={n} coverage={coverage} status={status}".format(
             n=(report.get("interval_coverage") or {}).get("n", 0),
             coverage=(report.get("interval_coverage") or {}).get("coverage"),
+            status=(report.get("interval_coverage") or {}).get("status", "not_measured"),
         ),
     ]
     gate = (report.get("gates") or {}).get("provenance_coverage") or {}

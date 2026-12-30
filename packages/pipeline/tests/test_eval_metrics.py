@@ -6,7 +6,9 @@ from fmd.eval.metrics import (
     GoldenRow,
     Prediction,
     PublishedNumber,
+    claim_interval_bounds,
     interval_coverage,
+    interval_observations_from_predictions,
     normalise_unit,
     provenance_coverage,
     rejection_correctness,
@@ -288,6 +290,51 @@ def test_interval_coverage_hand_computed() -> None:
     assert report.coverage == pytest.approx(0.5)
     assert report.nominal == pytest.approx(0.8)
     assert interval_coverage([]).coverage is None
+
+
+def test_interval_coverage_without_observations_is_explicitly_not_measured() -> None:
+    # CR-71: absent intervals are UNKNOWN (not_measured), never a silent pass.
+    empty = interval_coverage([])
+    assert empty.coverage is None
+    assert empty.status == "not_measured"
+    assert empty.as_dict()["measurable"] is False
+    assert empty.as_dict()["status"] == "not_measured"
+    measured = interval_coverage([(10, 5, 15)])
+    assert measured.status == "measured"
+    assert measured.coverage == pytest.approx(1.0)
+
+
+def test_interval_observations_come_from_actual_claim_intervals() -> None:
+    rows = [
+        GoldenRow(field="salary.median", value=420000, unit="INR", quote="x"),
+        GoldenRow(field="placement.eligible_count", value=120, unit="count", quote="y"),
+    ]
+    with_interval = Prediction(
+        field="salary.median",
+        value=400000,
+        unit="INR",
+        quote="x",
+        interval_lo=350000,
+        interval_hi=450000,
+    )
+    point_only = Prediction(field="placement.eligible_count", value=120, unit="count", quote="y")
+    observations = interval_observations_from_predictions(rows, [with_interval, point_only])
+    # Only the claim that actually carries an interval contributes.
+    assert observations == [(420000.0, 350000.0, 450000.0)]
+    report = interval_coverage(observations)
+    assert report.n == 1 and report.coverage == pytest.approx(1.0)
+
+
+def test_claim_interval_bounds_reads_qualifier_shapes() -> None:
+    assert claim_interval_bounds({"qualifier": {"interval": [1, 2]}}) == (1.0, 2.0)
+    assert claim_interval_bounds({"qualifier": {"interval_lo": 3, "interval_hi": 4}}) == (
+        3.0,
+        4.0,
+    )
+    assert claim_interval_bounds({"interval": {"low": 5, "high": 9}}) == (5.0, 9.0)
+    assert claim_interval_bounds({"qualifier": {"interval": [9, 1]}}) is None
+    assert claim_interval_bounds({"qualifier": {}}) is None
+    assert claim_interval_bounds(object()) is None
 
 
 # ------------------------------------------------------------------- row context

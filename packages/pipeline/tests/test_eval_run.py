@@ -149,6 +149,17 @@ def test_scan_published_provenance_requires_the_snapshot_chain() -> None:
     assert empty.vacuous is True and empty.gate_failed(1.0) is True
 
 
+def test_run_evaluation_interval_coverage_is_explicitly_not_measured_when_absent() -> None:
+    # CR-71: replayed claims carry no intervals, so coverage is UNKNOWN —
+    # explicitly not_measured, not a silent pass and not a hardcoded result.
+    outcome = run_evaluation(DEFAULT_GOLDEN_DIR)
+    intervals = outcome.report["interval_coverage"]
+    assert intervals["n"] == 0
+    assert intervals["coverage"] is None
+    assert intervals["measurable"] is False
+    assert intervals["status"] == "not_measured"
+
+
 def test_run_evaluation_require_snapshot_fails_replayed_claims() -> None:
     # Fixture replay claims carry no snapshot chain, so requiring one fails
     # the gate honestly instead of passing silently (plumbing check).

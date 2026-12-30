@@ -102,6 +102,8 @@ class Prediction:
     column_header: str | None = None
     value_cell: str | None = None
     table_page: int | None = None
+    interval_lo: float | None = None
+    interval_hi: float | None = None
 
 
 @dataclass(frozen=True)
@@ -313,6 +315,12 @@ class IntervalReport:
     def coverage(self) -> float | None:
         return None if self.n == 0 else self.inside / self.n
 
+    @property
+    def status(self) -> str:
+        # Explicit UNKNOWN when absent (invariant 5): no observations is
+        # "not_measured", never a silent pass at nominal coverage.
+        return "measured" if self.n > 0 else "not_measured"
+
     def as_dict(self) -> dict[str, Any]:
         return {
             "n": self.n,
@@ -320,6 +328,7 @@ class IntervalReport:
             "coverage": _round(self.coverage),
             "nominal": self.nominal,
             "measurable": self.n > 0,
+            "status": self.status,
         }
 
 
@@ -938,7 +947,11 @@ def interval_coverage(
     *,
     nominal: float = INTERVAL_NOMINAL,
 ) -> IntervalReport:
-    """Do intervals contain the golden value? ``observations = (truth, lo, hi)``."""
+    """Do intervals contain the golden value? ``observations = (truth, lo, hi)``.
+
+    With no observations the report is explicit UNKNOWN:
+    ``coverage=None``, ``measurable=False``, ``status="not_measured"``.
+    """
 
     report = IntervalReport(nominal=nominal)
     for truth, lo, hi in observations:
@@ -946,6 +959,81 @@ def interval_coverage(
         if float(lo) <= float(truth) <= float(hi):
             report.inside += 1
     return report
+
+
+_INTERVAL_LO_KEYS = ("lo", "low", "lower", "min", "interval_lo", "interval_low")
+_INTERVAL_HI_KEYS = ("hi", "high", "upper", "max", "interval_hi", "interval_high")
+
+
+def _bound_pair(lo: Any, hi: Any) -> tuple[float, float] | None:
+    if is_number(lo) and is_number(hi) and float(lo) <= float(hi):
+        return float(lo), float(hi)
+    return None
+
+
+def _interval_from_container(raw: Any) -> tuple[float, float] | None:
+    if isinstance(raw, Mapping):
+        lo = next((raw[key] for key in _INTERVAL_LO_KEYS if key in raw), None)
+        hi = next((raw[key] for key in _INTERVAL_HI_KEYS if key in raw), None)
+        return _bound_pair(lo, hi)
+    if isinstance(raw, Sequence) and not isinstance(raw, str | bytes) and len(raw) == 2:
+        return _bound_pair(raw[0], raw[1])
+    return None
+
+
+def claim_interval_bounds(source: Any) -> tuple[float, float] | None:
+    """Interval bounds actually carried by a claim/prediction, or ``None``.
+
+    Recognised carriers, in order: ``Prediction.interval_lo/hi``; a top-level
+    ``interval`` (pair or mapping) or ``interval_lo/hi`` on a mapping/object;
+    the same shapes inside a claim ``qualifier`` mapping. Anything absent or
+    malformed is ``None`` (not measured), never a fabricated interval.
+    """
+
+    if isinstance(source, Prediction):
+        return _bound_pair(source.interval_lo, source.interval_hi)
+
+    def _get(container: Any, key: str) -> Any:
+        if isinstance(container, Mapping):
+            return container.get(key)
+        return getattr(container, key, None)
+
+    for container in (source, _get(source, "qualifier") or {}):
+        if isinstance(container, Mapping) and "interval" in container:
+            bounds = _interval_from_container(container.get("interval"))
+            if bounds is not None:
+                return bounds
+        direct = _bound_pair(_get(container, "interval_lo"), _get(container, "interval_hi"))
+        if direct is not None:
+            return direct
+    return None
+
+
+def interval_observations_from_predictions(
+    rows: Sequence[GoldenRow], predictions: Sequence[Prediction]
+) -> list[tuple[float, float, float]]:
+    """``(truth, lo, hi)`` observations from the predictions' actual intervals.
+
+    Only scored (verified ``value``) rows with a numeric golden value and a
+    first prediction carrying a valid interval contribute. Point predictions
+    contribute nothing: their interval coverage stays not-measured rather
+    than being silently passed.
+    """
+
+    first_by_field: dict[str, Prediction] = {}
+    for prediction in predictions:
+        first_by_field.setdefault(prediction.field, prediction)
+    observations: list[tuple[float, float, float]] = []
+    for row in rows:
+        if row.status != "verified" or row.expectation != "value" or not is_number(row.value):
+            continue
+        prediction = first_by_field.get(row.field)
+        if prediction is None:
+            continue
+        bounds = claim_interval_bounds(prediction)
+        if bounds is not None:
+            observations.append((float(row.value), bounds[0], bounds[1]))
+    return observations
 
 
 __all__ = [
@@ -964,7 +1052,9 @@ __all__ = [
     "ProvenanceReport",
     "PublishedNumber",
     "RejectionMetrics",
+    "claim_interval_bounds",
     "interval_coverage",
+    "interval_observations_from_predictions",
     "is_number",
     "normalise_unit",
     "provenance_coverage",
