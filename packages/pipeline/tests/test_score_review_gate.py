@@ -46,6 +46,10 @@ class _Claims:
         self.seen.append(entity_id)
         return []
 
+    def list_publishable_for_entity(self, entity_id: int):
+        self.seen.append(entity_id)
+        return []
+
 
 class _Scores:
     db = object()

@@ -68,10 +68,39 @@ _PERCENT_UNITS = frozenset({"%", "percent", "pct", "percentage"})
 #: verdict is UNKNOWN, not support).
 SUPPORTED_VERIFICATION_STATUSES = frozenset({"supported"})
 
+#: Short-code reasons a claim is kept out of scoring. ``verification_*``
+#: codes are the verifier verdict; ``modelled_claim`` / ``superseded_claim`` /
+#: ``retired_claim`` are the publishable-boundary codes (ARCH-02/CR-32): a
+#: modelled number is an estimate, never a score input, and a superseded or
+#: retired claim is dead however it was verified.
+MODELLED_EXCLUSION_REASON = "modelled_claim"
+SUPERSEDED_EXCLUSION_REASON = "superseded_claim"
+RETIRED_EXCLUSION_REASON = "retired_claim"
 
-def verification_exclusion_reason(claim: ClaimView) -> str | None:
-    """Short-code reason a claim is kept out of scoring, or ``None`` to admit it."""
 
+def publishable_exclusion_reason(
+    claim: ClaimView, *, retired_ids: Iterable[str] = ()
+) -> str | None:
+    """Short-code reason a claim is not publishable evidence, or ``None``.
+
+    This is the single admission predicate for the score/filter boundary, and
+    it mirrors ``ClaimsRepo.list_publishable_for_entity`` exactly: a claim is
+    admitted only when it is live (``superseded_by`` and ``retired_at`` unset,
+    and not named by another claim's ``supersedes`` qualifier — the raw-path
+    convention ``filters._live_claims`` also honours), not modelled
+    (``method != 'modelled'``), and positively verified
+    (``verification_status == 'supported'``). Dead claims are reported first:
+    a superseded claim is dead however it was verified.
+    """
+
+    if claim.superseded_by is not None:
+        return SUPERSEDED_EXCLUSION_REASON
+    if claim.retired_at is not None:
+        return RETIRED_EXCLUSION_REASON
+    if claim.claim_id is not None and str(claim.claim_id) in set(retired_ids):
+        return SUPERSEDED_EXCLUSION_REASON
+    if (claim.method or "").strip().lower() == "modelled":
+        return MODELLED_EXCLUSION_REASON
     status = (claim.verification_status or "").strip().lower()
     if status in SUPPORTED_VERIFICATION_STATUSES:
         return None
@@ -80,6 +109,12 @@ def verification_exclusion_reason(claim: ClaimView) -> str | None:
     if status in ("", "unverified"):
         return "verification_unverified"
     return "verification_" + "".join(c if c.isalnum() or c == "_" else "_" for c in status)
+
+
+#: Backwards-compatible name for the publishable admission predicate above
+#: (``fmd.score`` imports it for its excluded-claims audit trail). One
+#: implementation, two names: the predicate is the publishable boundary.
+verification_exclusion_reason = publishable_exclusion_reason
 
 
 def _get(obj: Any, key: str, default: Any = None) -> Any:
@@ -179,6 +214,13 @@ class ClaimView:
     #: when the caller supplied no verdict channel, which the score index
     #: treats as unverified.
     verification_status: str | None = None
+    #: Append-only supersession pointer (migration 0035 liveness convention):
+    #: set when a newer claim replaced this one. A claim carrying it is dead
+    #: at every boundary, DB or raw (CR-32).
+    superseded_by: int | str | None = None
+    #: Retirement timestamp for a claim retired without a same-predicate
+    #: successor (migration 0035). Set only on dead claims.
+    retired_at: datetime | None = None
 
     @property
     def effective_confidence(self) -> float:
@@ -197,6 +239,8 @@ class ClaimView:
             "qualifier": canonical_value(dict(self.qualifier)),
             "method": self.method,
             "verification_status": self.verification_status,
+            "superseded_by": self.superseded_by,
+            "retired_at": self.retired_at.isoformat() if self.retired_at else None,
             "confidence": round(float(self.confidence), 6),
             "observed_at": self.observed_at.isoformat() if self.observed_at else None,
             "entity_id": self.entity_id,
@@ -249,6 +293,14 @@ def claim_view(raw: Any) -> ClaimView:
             if _get(raw, "verification_status", None) is not None
             else None
         ),
+        # DB rows carry the column; raw-path dicts may carry it in the
+        # qualifier instead (the convention filters._live_claims honours).
+        superseded_by=(
+            _get(raw, "superseded_by", None)
+            if _get(raw, "superseded_by", None) is not None
+            else (qualifier or {}).get("superseded_by")
+        ),
+        retired_at=_as_datetime(_get(raw, "retired_at", None)),
     )
 
 
@@ -258,27 +310,42 @@ def _sort_key(claim: ClaimView) -> tuple[str, str, str]:
 
 
 class ClaimIndex:
-    """Deterministic, read-only index over *supported* claims.
+    """Deterministic, read-only index over *publishable* claims.
 
-    The index is the score boundary: only claims whose verifier verdict is
-    in :data:`SUPPORTED_VERIFICATION_STATUSES` are admitted, whichever
+    The index is the score boundary: only claims passing
+    :func:`publishable_exclusion_reason` are admitted — live
+    (not superseded/retired, including by another claim's ``supersedes``
+    qualifier), non-modelled, and positively verified — whichever
     constructor path builds it. Excluded claims are retained (never silently
     dropped) on :attr:`excluded_claims` with a short-code reason per claim,
     so a run can count exactly what was kept out of scoring and why.
     Exclusion can only move an entity toward UNKNOWN, never toward 0 or 50.
     """
 
-    __slots__ = ("_claims", "_excluded")
+    __slots__ = ("_claims", "_excluded", "_excluded_reasons")
 
     def __init__(self, claims: Iterable[ClaimView] = ()) -> None:
+        views = list(claims)
+        # Raw-path supersession: a claim naming another via its ``supersedes``
+        # qualifier retires that claim (filters._live_claims semantics,
+        # now at the shared boundary instead of one filter).
+        retired_ids = {
+            str(claim.qualifier.get("supersedes"))
+            for claim in views
+            if claim.qualifier.get("supersedes") is not None
+        }
         admitted: list[ClaimView] = []
-        excluded: list[ClaimView] = []
-        for claim in claims:
-            (excluded if verification_exclusion_reason(claim) is not None else admitted).append(
-                claim
-            )
+        excluded: list[tuple[ClaimView, str]] = []
+        for claim in views:
+            reason = publishable_exclusion_reason(claim, retired_ids=retired_ids)
+            if reason is None:
+                admitted.append(claim)
+            else:
+                excluded.append((claim, reason))
         self._claims = tuple(sorted(admitted, key=_sort_key))
-        self._excluded = tuple(sorted(excluded, key=_sort_key))
+        excluded.sort(key=lambda pair: _sort_key(pair[0]))
+        self._excluded = tuple(claim for claim, _reason in excluded)
+        self._excluded_reasons = tuple(reason for _claim, reason in excluded)
 
     @property
     def excluded_claims(self) -> tuple[ClaimView, ...]:
@@ -290,9 +357,7 @@ class ClaimIndex:
         """Excluded-claim counts keyed by short reason code, sorted by code."""
 
         counts: dict[str, int] = {}
-        for claim in self._excluded:
-            reason = verification_exclusion_reason(claim)
-            assert reason is not None  # partitioned by the same predicate
+        for reason in self._excluded_reasons:
             counts[reason] = counts.get(reason, 0) + 1
         return dict(sorted(counts.items()))
 
@@ -354,10 +419,11 @@ def claims_hash(claims: Iterable[Any]) -> str:
 
     The hash covers identity-stable claim fields only (never ``computed_at``),
     so the same evidence always produces the same hash and a changed hash
-    always means changed evidence. ``verification_status`` is part of the
-    canonical form: a verifier flip (supported -> rejected or back) changes
-    the hash and therefore invalidates a cached score via the idempotency
-    path, independently of the index-level exclusion.
+    always means changed evidence. ``verification_status``, ``method`` and
+    the liveness fields (``superseded_by`` / ``retired_at``) are part of the
+    canonical form: a verifier flip, a modelling change, or a supersession
+    changes the hash and therefore invalidates a cached score via the
+    idempotency path, independently of the index-level exclusion.
     """
 
     views = [claim_view(raw).canonical() for raw in claims]

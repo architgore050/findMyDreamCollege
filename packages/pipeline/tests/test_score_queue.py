@@ -53,6 +53,16 @@ class _Claims:
         self.seen.append(entity_id)
         return list(self.by_entity.get(entity_id, []))
 
+    def list_publishable_for_entity(self, entity_id: int):
+        from fmd.score.evidence import claim_view, publishable_exclusion_reason
+
+        self.seen.append(entity_id)
+        return [
+            row
+            for row in self.by_entity.get(entity_id, [])
+            if publishable_exclusion_reason(claim_view(row)) is None
+        ]
+
 
 class _Scores:
     """In-memory scores keyed like the table: append-only, latest wins."""
@@ -75,6 +85,7 @@ class _Scores:
                 claims_hash=result.claims_hash,
                 scorer_version=result.scorer_version,
                 weights_version=result.weights_version,
+                result=result.as_dict(),
             )
         )
         self._next += 1

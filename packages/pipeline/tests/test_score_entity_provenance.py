@@ -56,6 +56,10 @@ def test_score_programmes_uses_institution_entity(registry) -> None:
             self.seen.append(entity_id)
             return []
 
+        def list_publishable_for_entity(self, entity_id: int):
+            self.seen.append(entity_id)
+            return []
+
     class _Scores:
         db = object()
 

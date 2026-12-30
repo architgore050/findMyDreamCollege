@@ -37,15 +37,27 @@ def context(scoring, registry, fixture) -> ScoreContext:
     )
 
 
-def test_all_seven_sub_scores_are_known_for_complete_evidence(
+def test_extracted_evidence_sub_scores_are_known_and_modelled_only_one_is_unknown(
     fixture: dict, context: ScoreContext
 ) -> None:
+    # The fixture's affordability inputs are modelled claims; under the
+    # publishable boundary (ARCH-02) they are not score inputs, so
+    # affordability_roi is UNKNOWN while every extracted-evidence
+    # sub-score is known. UNKNOWN is a value: full [0, 100] interval.
     index = ClaimIndex.build(fixture["claims"])
+    assert index.excluded_counts() == {"modelled_claim": 3}
     sub_scores = compute_sub_scores(index, context, profile=fixture["profile"])
     assert list(sub_scores) == list(SUB_SCORE_IDS)
     assert set(sub_scores) == set(context.config.weights)
 
+    affordability = sub_scores["affordability_roi"]
+    assert affordability.point is None
+    assert (affordability.lo, affordability.hi) == (0.0, 100.0)
+    assert affordability.n_claims == 0
+
     for name, score in sub_scores.items():
+        if name == "affordability_roi":
+            continue
         assert score.point is not None, name
         assert score.lo <= score.point <= score.hi, name
         assert score.n_claims >= context.config.min_claims_for_score

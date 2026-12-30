@@ -756,6 +756,16 @@ class MemoryClaims:
     def list_for_entity(self, entity_id: int, **_: Any) -> list[ClaimRecord]:
         return [row for row in self.rows if row.entity_id == entity_id]
 
+    def list_publishable_for_entity(self, entity_id: int, **_: Any) -> list[ClaimRecord]:
+        """Mirror ClaimsRepo.list_publishable_for_entity (supported/live/extracted)."""
+        from fmd.score.evidence import claim_view, publishable_exclusion_reason
+
+        return [
+            row
+            for row in self.rows
+            if row.entity_id == entity_id and publishable_exclusion_reason(claim_view(row)) is None
+        ]
+
     def list_for_extraction(self, extraction_id: int) -> list[ClaimRecord]:
         return [row for row in self.rows if row.extraction_id == extraction_id]
 

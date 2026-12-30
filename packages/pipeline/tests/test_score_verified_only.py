@@ -175,6 +175,11 @@ class _Claims:
     def list_for_entity(self, _entity_id: int):
         return list(self.rows)
 
+    def list_publishable_for_entity(self, _entity_id: int):
+        from fmd.score.evidence import claim_view, publishable_exclusion_reason
+
+        return [row for row in self.rows if publishable_exclusion_reason(claim_view(row)) is None]
+
 
 class _Scores:
     db = object()
@@ -195,6 +200,7 @@ class _Scores:
                 claims_hash=result.claims_hash,
                 scorer_version=result.scorer_version,
                 weights_version=result.weights_version,
+                result=result.as_dict(),
             )
         )
         self._next += 1
@@ -230,12 +236,16 @@ def test_verification_flip_rescores_through_the_queue(registry) -> None:
     assert second.written == 0
     assert second.skipped == 1
 
-    # supported -> rejected: the claims_hash changes, the entity is
-    # rescored, and the exclusion is counted with its reason code.
+    # supported -> rejected: the publishable set becomes empty, so the
+    # claims_hash changes and the entity is rescored. The exclusion itself
+    # now happens in the repository predicate (the fake mirrors it), so the
+    # index-level claims_excluded counter no longer sees the rejected row;
+    # direct score_programme callers still get the counted reason (pinned
+    # in test_rejected_and_unverified_claims_never_feed_a_sub_score).
     claims.rows = [_seats_claim("rejected")]
     third = _run()
     assert third.written == 1
-    assert third.claims_excluded == {"verification_rejected": 1}
+    assert third.claims_excluded == {}
     assert scores.rows[-1].claims_hash != scores.rows[0].claims_hash
 
     # rejected -> supported: rescored again, nothing excluded.

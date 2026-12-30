@@ -4156,6 +4156,45 @@ class ClaimsRepo:
             rows = conn.execute(sql, tuple(params)).fetchall()
         return [_claim(row) for row in rows]
 
+    def list_publishable_for_entity(
+        self,
+        entity_id: int,
+        predicate: str | None = None,
+        limit: int = 500,
+        offset: int = 0,
+    ) -> list[ClaimRecord]:
+        """The publishable claims for one entity: the score-input boundary.
+
+        This is the single repository accessor scoring loads through
+        (ARCH-02): only positively verified (``verification_status =
+        'supported'``), non-modelled (``method <> 'modelled'``), live claims
+        (``superseded_by IS NULL AND retired_at IS NULL``) are returned, so a
+        modelled estimate, a rejected claim, or a dead claim can never move
+        a score. It mirrors ``fmd.score.evidence.publishable_exclusion_reason``
+        for raw-path callers. ``list_for_entity`` stays the general/audit
+        read (it can include superseded rows on request); nothing that
+        produces a published number loads score inputs through it.
+        """
+        conditions = [
+            "entity_id = %s",
+            "verification_status = 'supported'",
+            "method <> 'modelled'",
+            "superseded_by IS NULL AND retired_at IS NULL",
+        ]
+        params: list[Any] = [entity_id]
+        if predicate is not None:
+            conditions.append("predicate = %s")
+            params.append(predicate)
+        params.extend([limit, offset])
+        sql = (
+            "SELECT * FROM claims WHERE "
+            + " AND ".join(conditions)
+            + " ORDER BY observed_at DESC NULLS LAST, id DESC LIMIT %s OFFSET %s"
+        )
+        with self.db.connection() as conn:
+            rows = conn.execute(sql, tuple(params)).fetchall()
+        return [_claim(row) for row in rows]
+
     def duplicate_entity_ids(self, predicate: str) -> list[int]:
         """Entities holding more than one current claim for ``predicate``.
 
@@ -5195,33 +5234,109 @@ class ScoresRepo:
     def __init__(self, database: Database) -> None:
         self.db = database
 
+    @staticmethod
+    def _insert_score_row(conn: Any, score: ScoreCreate, *, on_conflict: bool) -> Any:
+        conflict = " ON CONFLICT DO NOTHING" if on_conflict else ""
+        return conn.execute(
+            f"""
+            INSERT INTO scores
+                (entity_id, scorer_version, weights_version, claims_hash, computed_at,
+                 sub_scores_json, composite, composite_lo, composite_hi, evidence_tier,
+                 result_json)
+            VALUES (%s, %s, %s, %s, COALESCE(%s, now()), %s, %s, %s, %s, %s, %s)
+            {conflict}
+            RETURNING *
+            """,
+            (
+                score.entity_id,
+                score.scorer_version,
+                score.weights_version,
+                score.claims_hash,
+                score.computed_at,
+                _json(score.sub_scores),
+                score.composite,
+                score.composite_lo,
+                score.composite_hi,
+                score.evidence_tier,
+                _json(score.result),
+            ),
+        ).fetchone()
+
     def create(self, score: ScoreCreate) -> ScoreRecord:
         with self.db.connection() as conn:
-            row = conn.execute(
-                """
-                INSERT INTO scores
-                    (entity_id, scorer_version, weights_version, claims_hash, computed_at,
-                     sub_scores_json, composite, composite_lo, composite_hi, evidence_tier,
-                     result_json)
-                VALUES (%s, %s, %s, %s, COALESCE(%s, now()), %s, %s, %s, %s, %s, %s)
-                RETURNING *
-                """,
-                (
-                    score.entity_id,
-                    score.scorer_version,
-                    score.weights_version,
-                    score.claims_hash,
-                    score.computed_at,
-                    _json(score.sub_scores),
-                    score.composite,
-                    score.composite_lo,
-                    score.composite_hi,
-                    score.evidence_tier,
-                    _json(score.result),
-                ),
-            ).fetchone()
+            row = self._insert_score_row(conn, score, on_conflict=False)
         assert row is not None
         return _score(row)
+
+    def create_with_insight_set(
+        self,
+        score: ScoreCreate,
+        *,
+        insight_ids: list[Any] | None = None,
+        coverage: dict[str, Any] | None = None,
+    ) -> ScoreRecord:
+        """Insert a score and its insight set in ONE transaction (CR-59).
+
+        Scores are append-only and versioned, and migration 0036 backs the
+        identity ``(entity_id, claims_hash, scorer_version, weights_version,
+        predicate_registry_version, profile_hash)`` — the last two read from
+        ``result_json`` — with a unique index, plus a unique index on
+        ``insight_sets(scores_id)``. A persist of an identity that already
+        exists returns the existing row unchanged and writes nothing:
+        idempotency is enforced by the schema, not only by the caller's
+        skip check, so ``--force`` and concurrent reruns cannot duplicate.
+        Any failure (including the insight insert) rolls back the score row:
+        a score never exists without its insight set when one was supplied.
+        """
+        result = score.result or {}
+        predicate_version = result.get("predicate_registry_version")
+        profile_hash = result.get("profile_hash")
+        with self.db.connection() as conn:
+            row = self._insert_score_row(conn, score, on_conflict=True)
+            if row is None:
+                existing = conn.execute(
+                    """
+                    SELECT * FROM scores
+                    WHERE entity_id = %s AND claims_hash = %s
+                      AND scorer_version = %s AND weights_version = %s
+                      AND COALESCE(result_json->>'predicate_registry_version', '')
+                          = COALESCE(%s, '')
+                      AND COALESCE(result_json->>'profile_hash', '') = COALESCE(%s, '')
+                    ORDER BY id DESC LIMIT 1
+                    """,
+                    (
+                        score.entity_id,
+                        score.claims_hash,
+                        score.scorer_version,
+                        score.weights_version,
+                        predicate_version,
+                        profile_hash,
+                    ),
+                ).fetchone()
+                if existing is None:  # pragma: no cover - conflict without identity match
+                    raise DatabaseError(
+                        "score insert conflicted but no row matches its identity "
+                        f"(entity={score.entity_id}, claims_hash={score.claims_hash})"
+                    )
+                record = _score(existing)
+                return record
+            record = _score(row)
+            if insight_ids is not None:
+                conn.execute(
+                    """
+                    INSERT INTO insight_sets
+                        (entity_id, scores_id, insight_ids_json, coverage_json)
+                    VALUES (%s, %s, %s, %s)
+                    ON CONFLICT (scores_id) DO NOTHING
+                    """,
+                    (
+                        record.entity_id,
+                        record.id,
+                        _json(insight_ids),
+                        _json(coverage),
+                    ),
+                )
+        return record
 
     def invalidated_score_ids(self, entity_id: int) -> set[int]:
         """Score ids a merge/unmerge recorded as invalidated for ``entity_id``.
