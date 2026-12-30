@@ -405,8 +405,11 @@ def estimate(
 ) -> QuantileEstimate | None:
     """Pick the strongest estimator the published statistics support.
 
-    Returns ``None`` when no statistic is present (the caller must propagate
-    ``UNKNOWN``, never a zero).
+    Returns ``None`` when no statistic is present, or when the sample size
+    ``n`` is absent for an estimator that needs it (CR-33): an absent ``n``
+    is UNKNOWN, never a fabricated ``n=1`` point. The caller must propagate
+    ``UNKNOWN``, never a zero. The mean-only Cantelli bound needs no ``n``
+    because it refuses a point estimate by construction.
     """
 
     if not isinstance(stats, Mapping):
@@ -434,11 +437,15 @@ def estimate(
     mean = _number(stats, "mean", "average")
 
     if median is not None and q1 is not None and q3 is not None:
-        return from_median_iqr(median, q1, q3, max(n, 1), rules, sector=sector)
+        if n < 1:
+            return None
+        return from_median_iqr(median, q1, q3, n, rules, sector=sector)
     if median is not None and minimum is not None and maximum is not None and n > 0:
         return from_median_range(median, minimum, maximum, n, rules, sector=sector)
     if mean is not None and median is not None:
-        return from_mean_median(mean, median, max(n, 1), rules, sector=sector)
+        if n < 1:
+            return None
+        return from_mean_median(mean, median, n, rules, sector=sector)
     if mean is not None:
         return from_mean_only(mean, n)
     return None

@@ -113,6 +113,22 @@ def test_sigma_helpers() -> None:
         sigma_from_iqr(380_000, 250_000)
 
 
+def test_absent_n_is_unknown_never_a_fabricated_point(rules: QuantileRules) -> None:
+    """CR-33: no sample size means no point estimate, however strong the stats."""
+
+    assert estimate({"median": 300_000, "q1": 250_000, "q3": 380_000}, rules) is None
+    assert estimate({"median": 300_000, "q1": 250_000, "q3": 380_000, "n": 0}, rules) is None
+    assert estimate({"mean": 360_000, "median": 300_000}, rules) is None
+    assert (
+        estimate({"median": 300_000, "minimum": 180_000, "maximum": 600_000, "n": 0}, rules) is None
+    )
+    # Mean-only still refuses a point and returns only its bound.
+    bound = estimate({"mean": 300_000}, rules)
+    assert bound is not None
+    assert bound.q25 is None
+    assert bound.point_refused is True
+
+
 def test_estimator_dispatch_and_empty(rules: QuantileRules) -> None:
     assert estimate({}, rules) is None
     assert estimate({"mean": 300_000}, rules).method == "cantelli_markov_bound"
