@@ -38,6 +38,7 @@ from fmd.eval.metrics import (
     rejection_correctness,
     score_field,
     summarise_fields,
+    unmatched_predictions,
 )
 from fmd.extract.schemas import schema_for
 from fmd.extract.validate import Bands, validate_document
@@ -168,7 +169,11 @@ def _evaluate_entry(
         for row in rows
         if row.status == "verified" and row.expectation in {"value", "abstain"}
     ]
-    entry_metrics = summarise_fields(results, unverified_excluded=unverified).as_dict()
+    entry_metrics = summarise_fields(
+        results,
+        unverified_excluded=unverified,
+        unmatched=unmatched_predictions(rows, predictions),
+    ).as_dict()
     entry_metrics["claims"] = len(validation.claims)
     entry_metrics["rejections"] = len(validation.rejections)
     return validation.claims, text, entry_metrics, list(validation.rejections)
@@ -233,6 +238,7 @@ def run_evaluation(
     published: list[PublishedNumber] = []
     rejection_rows: list[GoldenRow] = []
     rejection_items: list[dict[str, Any]] = []
+    all_unmatched: list[Any] = []
     measured_entries = 0
 
     for index, entry in enumerate(golden.entries, start=1):
@@ -251,16 +257,19 @@ def run_evaluation(
             entry, base, bands=bands, entity_id=index
         )
         measured_entries += 1
-        predictions = {
-            prediction.field: prediction
-            for prediction in (_prediction_from_claim(claim) for claim in claims)
-        }
+        prediction_list = [_prediction_from_claim(claim) for claim in claims]
+        first_by_field: dict[str, Any] = {}
+        for prediction in prediction_list:
+            first_by_field.setdefault(prediction.field, prediction)
         entry_results = [
-            score_field(row, predictions.get(row.field), text)
+            score_field(row, first_by_field.get(row.field), text)
             for row in rows
             if row.status == "verified" and row.expectation in {"value", "abstain"}
         ]
         all_results.extend(entry_results)
+        # CR-71: claims with no matching golden row (and duplicates beyond
+        # the first per scored field) are false positives in precision.
+        all_unmatched.extend(unmatched_predictions(rows, prediction_list))
         rejection_items.extend(rejection.as_dict() for rejection in rejections)
         entry_metrics["claims_hash"] = claims_hash(claims)
         canaries[entry.id] = {
@@ -272,7 +281,9 @@ def run_evaluation(
         }
         published.extend(PublishedNumber.from_claim(claim, text=text) for claim in claims)
 
-    extraction = summarise_fields(all_results, unverified_excluded=unverified_excluded)
+    extraction = summarise_fields(
+        all_results, unverified_excluded=unverified_excluded, unmatched=all_unmatched
+    )
     # Fixture replay carries no snapshot by construction, so it does not
     # require one by default; the published/real-corpus scan path
     # (scan_published_provenance) requires the full chain. Either way the

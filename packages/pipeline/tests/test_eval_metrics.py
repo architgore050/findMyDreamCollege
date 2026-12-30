@@ -94,6 +94,48 @@ def test_span_precision_recall_f1_is_hand_computable() -> None:
     assert metrics.unverified_excluded == 0
 
 
+def test_extra_prediction_on_a_non_golden_field_counts_as_false_positive() -> None:
+    # CR-71 acceptance: injecting one hallucinated claim into a golden entry
+    # drops precision below 1.0.
+    predictions = [
+        _prediction("placement.eligible_count", 120, "count", "Eligible students: 120"),
+        _prediction("placement.placed_count", 96, "count", "Students placed: 96"),
+        _prediction("placement.rate", 0.8, "ratio", "Placement rate: 80%"),
+        _prediction("salary.median", 420000, "INR", "Median salary: INR 420000 per annum"),
+        _prediction("fee.tuition", 99999, "INR", "Median salary: INR 420000 per annum"),
+    ]
+    metrics = score_extraction(_rows()[:4], predictions, TEXT)
+
+    assert metrics.true_positives == 4
+    assert metrics.extra_predictions == 1
+    assert metrics.false_positives == 1
+    assert metrics.precision == pytest.approx(0.8)
+    assert metrics.per_field[-1].field == "fee.tuition"
+    assert "extra prediction" in metrics.per_field[-1].detail
+
+
+def test_duplicate_prediction_for_a_scored_field_counts_as_extra() -> None:
+    row = _rows()[0]
+    good = _prediction("placement.eligible_count", 120, "count", "Eligible students: 120")
+    metrics = score_extraction([row], [good, good], TEXT)
+
+    assert metrics.true_positives == 1
+    assert metrics.extra_predictions == 1
+    assert metrics.false_positives == 1
+    assert metrics.precision == pytest.approx(0.5)
+
+
+def test_prediction_for_an_unverified_field_is_unknown_not_extra() -> None:
+    rows = [GoldenRow(field="fee.tuition", value=None, status="unverified", expectation="value")]
+    prediction = _prediction("fee.tuition", 5000, "INR", "Eligible students: 120")
+    metrics = score_extraction(rows, [prediction], TEXT, unverified_excluded=1)
+
+    assert metrics.evaluated == 0
+    assert metrics.extra_predictions == 0
+    assert metrics.false_positives == 0
+    assert metrics.precision is None
+
+
 def test_exact_match_requires_the_quote_to_resolve_at_the_span() -> None:
     row = _rows()[0]
     broken = Prediction(

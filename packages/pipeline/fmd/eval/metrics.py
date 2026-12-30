@@ -193,6 +193,7 @@ class ExtractionMetrics:
     row_context_rows: int = 0
     row_attribution_checks: int = 0
     row_attribution_correct: int = 0
+    extra_predictions: int = 0
     per_field: list[FieldResult] = field(default_factory=list)
 
     @property
@@ -259,6 +260,7 @@ class ExtractionMetrics:
             "row_attribution_correct": self.row_attribution_correct,
             "row_attribution_accuracy": _round(self.row_attribution_accuracy),
             "wrong_attributions": self.wrong_attributions,
+            "extra_predictions": self.extra_predictions,
             "per_field": [result.as_dict() for result in self.per_field],
         }
 
@@ -356,12 +358,7 @@ def score_field(
     has_row_context = row.has_row_context
     attribution_ok = _attribution_ok(row, prediction, text)
     exact = bool(has_prediction and span_ok and value_ok and unit_ok and attribution_ok)
-    wrong_attribution = bool(
-        has_prediction
-        and has_row_context
-        and not attribution_ok
-        and value_ok
-    )
+    wrong_attribution = bool(has_prediction and has_row_context and not attribution_ok and value_ok)
     abstained = not has_prediction
     abstention_correct = abstained and row.expectation == "abstain"
     detail = ""
@@ -434,8 +431,43 @@ def _attribution_ok(row: GoldenRow, prediction: Prediction | None, text: str | N
     return True
 
 
+def unmatched_predictions(
+    rows: Sequence[GoldenRow], predictions: Sequence[Prediction]
+) -> list[Prediction]:
+    """Predictions with no scored golden row: hallucinated/extra claims (CR-71).
+
+    A prediction counts as extra when its field has no verified
+    ``value``/``abstain`` golden row, or when it duplicates an already-matched
+    scored field. A prediction for an *unverified* golden field is UNKNOWN
+    truth — neither a true nor a false positive — and is not counted here.
+    """
+
+    scored_fields = {
+        row.field
+        for row in rows
+        if row.status == "verified" and row.expectation in {"value", "abstain"}
+    }
+    unverified_fields = {row.field for row in rows if row.status != "verified"}
+    seen_scored: set[str] = set()
+    extra: list[Prediction] = []
+    for prediction in predictions:
+        if prediction.field in scored_fields:
+            if prediction.field in seen_scored:
+                extra.append(prediction)
+            else:
+                seen_scored.add(prediction.field)
+        elif prediction.field in unverified_fields:
+            continue
+        else:
+            extra.append(prediction)
+    return extra
+
+
 def summarise_fields(
-    results: Sequence[FieldResult], *, unverified_excluded: int = 0
+    results: Sequence[FieldResult],
+    *,
+    unverified_excluded: int = 0,
+    unmatched: Sequence[Prediction] = (),
 ) -> ExtractionMetrics:
     metrics = ExtractionMetrics(unverified_excluded=unverified_excluded)
     for result in results:
@@ -470,6 +502,23 @@ def summarise_fields(
             metrics.unit_checks += 1
             if result.unit_ok:
                 metrics.unit_correct += 1
+    # Extra predictions (CR-71): claims with no matching golden row are false
+    # positives in precision. They are not ``evaluated`` golden rows, so they
+    # are counted here, after the per-golden-row loop, with their own
+    # per-field entries.
+    for prediction in unmatched:
+        metrics.extra_predictions += 1
+        metrics.false_positives += 1
+        metrics.per_field.append(
+            FieldResult(
+                field=prediction.field,
+                predicted=prediction.value,
+                predicted_unit=prediction.unit,
+                expectation="value",
+                has_prediction=True,
+                detail="extra prediction with no matching golden row (false positive)",
+            )
+        )
     return metrics
 
 
@@ -480,17 +529,22 @@ def score_extraction(
     *,
     unverified_excluded: int = 0,
 ) -> ExtractionMetrics:
-    by_field = (
-        dict(predictions)
-        if isinstance(predictions, Mapping)
-        else {prediction.field: prediction for prediction in predictions}
+    prediction_list = (
+        list(predictions.values()) if isinstance(predictions, Mapping) else list(predictions)
     )
+    by_field: dict[str, Prediction] = {}
+    for prediction in prediction_list:
+        by_field.setdefault(prediction.field, prediction)
     results = [
         score_field(row, by_field.get(row.field), text)
         for row in rows
         if row.status == "verified" and row.expectation in {"value", "abstain"}
     ]
-    return summarise_fields(results, unverified_excluded=unverified_excluded)
+    return summarise_fields(
+        results,
+        unverified_excluded=unverified_excluded,
+        unmatched=unmatched_predictions(rows, prediction_list),
+    )
 
 
 def rejection_correctness(
@@ -918,5 +972,6 @@ __all__ = [
     "score_extraction",
     "score_field",
     "summarise_fields",
+    "unmatched_predictions",
     "values_equal",
 ]
