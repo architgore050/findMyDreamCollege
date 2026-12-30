@@ -41,9 +41,9 @@ def test_every_configured_flag_has_a_weight(weights: dict[str, float]) -> None:
 
 def test_internship_counted_as_placement(weights: dict[str, float]) -> None:
     flagged = claim(
-        "placement_rate",
+        "placement.rate",
         0.9,
-        unit="rate",
+        unit="ratio",
         qualifier={
             "denominator": 100,
             "outcome_type": "internship",
@@ -57,9 +57,9 @@ def test_internship_counted_as_placement(weights: dict[str, float]) -> None:
     assert found[0].claim_id == 1
 
     clean = claim(
-        "placement_rate",
+        "placement.rate",
         0.9,
-        unit="rate",
+        unit="ratio",
         qualifier={
             "denominator": 100,
             "outcome_type": "employment",
@@ -71,72 +71,99 @@ def test_internship_counted_as_placement(weights: dict[str, float]) -> None:
     assert [f.flag_id for f in detect([clean], weights)] == []
 
 
+def test_internship_counted_as_employment_boolean_claim(weights: dict[str, float]) -> None:
+    """CR-29: the dedicated producer claim is read directly, not via quotes."""
+
+    flagged = claim(
+        "placement.internship_counted_as_employment",
+        True,
+        unit="boolean",
+        claim_id=5,
+    )
+    found = detect([flagged], weights)
+    assert [f.flag_id for f in found] == ["internship_counted_as_placement"]
+    assert found[0].claim_id == 5
+
+    clean = claim(
+        "placement.internship_counted_as_employment",
+        False,
+        unit="boolean",
+        claim_id=6,
+    )
+    assert [f.flag_id for f in detect([clean], weights)] == []
+
+
 def test_missing_denominator(weights: dict[str, float]) -> None:
-    found = detect([claim("placement_rate", 0.9, unit="rate")], weights)
+    found = detect([claim("placement.rate", 0.9, unit="ratio")], weights)
     assert "missing_denominator" in {f.flag_id for f in found}
-    with_denominator = claim("placement_rate", 0.9, unit="rate", qualifier={"denominator": 80})
+    with_denominator = claim("placement.rate", 0.9, unit="ratio", qualifier={"denominator": 80})
     assert "missing_denominator" not in {f.flag_id for f in detect([with_denominator], weights)}
 
 
 def test_no_distribution_and_headline_package(weights: dict[str, float]) -> None:
-    salary = claim("median_salary", 400000, unit="INR", qualifier={"cohort_year": 2025})
+    salary = claim("salary.median", 400000, unit="INR", qualifier={"cohort_year": 2025})
     flags = {f.flag_id for f in detect([salary], weights)}
     assert "no_distribution" in flags
 
     spread = claim(
-        "median_salary",
+        "salary.median",
         400000,
         unit="INR",
         qualifier={"cohort_year": 2025, "q25": 300000, "q75": 500000},
     )
     assert "no_distribution" not in {f.flag_id for f in detect([spread], weights)}
 
-    headline = claim("highest_package", 1800000, unit="INR")
+    headline = claim("salary.highest_package", 1800000, unit="INR")
     assert "headline_is_highest_package" in {f.flag_id for f in detect([headline], weights)}
 
 
 def test_round_numbers_and_no_cohort_year(weights: dict[str, float]) -> None:
-    flags = {f.flag_id for f in detect([claim("median_salary", 500000, unit="INR")], weights)}
+    flags = {f.flag_id for f in detect([claim("salary.median", 500000, unit="INR")], weights)}
     assert "round_numbers" in flags
     assert "no_cohort_year" in flags
-    precise = claim("median_salary", 437650, unit="INR", qualifier={"cohort_year": 2025, "q25": 1})
+    precise = claim("salary.median", 437650, unit="INR", qualifier={"cohort_year": 2025, "q25": 1})
     remaining = {f.flag_id for f in detect([precise], weights)}
     assert "round_numbers" not in remaining
     assert "no_cohort_year" not in remaining
 
 
 def test_aggregated_across_degrees(weights: dict[str, float]) -> None:
-    bundled = claim("placement_rate", 0.8, unit="rate", qualifier={"denominator": 50})
+    bundled = claim("placement.rate", 0.8, unit="ratio", qualifier={"denominator": 50})
     assert "aggregated_across_degrees" in {f.flag_id for f in detect([bundled], weights)}
     separated = claim(
-        "placement_rate",
+        "placement.rate",
         0.8,
-        unit="rate",
+        unit="ratio",
         qualifier={"denominator": 50, "credential_level": "degree"},
     )
     assert "aggregated_across_degrees" not in {f.flag_id for f in detect([separated], weights)}
 
 
 def test_recruiters_without_counts(weights: dict[str, float]) -> None:
-    found = detect([claim("recruiters", ["Acme Labs", "Beta Diagnostics"])], weights)
+    found = detect(
+        [claim("placement.recruiters_count", ["Acme Labs", "Beta Diagnostics"])], weights
+    )
     assert "recruiters_without_counts" in {f.flag_id for f in found}
-    with_counts = claim("recruiters", ["Acme Labs"], qualifier={"count": 12})
+    with_counts = claim("placement.recruiters_count", ["Acme Labs"], qualifier={"count": 12})
     assert "recruiters_without_counts" not in {f.flag_id for f in detect([with_counts], weights)}
+    # Producer shape: the count itself is the claim value.
+    counted = claim("placement.recruiters_count", 12, unit="count")
+    assert "recruiters_without_counts" not in {f.flag_id for f in detect([counted], weights)}
 
 
 def test_offers_not_joinings(weights: dict[str, float]) -> None:
     offers = claim(
-        "employment_rate",
+        "placement.rate",
         0.8,
-        unit="rate",
+        unit="ratio",
         qualifier={"denominator": 100},
         quote="80 offer letters issued",
     )
     assert "offers_not_joinings" in {f.flag_id for f in detect([offers], weights)}
     joinings = claim(
-        "employment_rate",
+        "placement.rate",
         0.8,
-        unit="rate",
+        unit="ratio",
         qualifier={"denominator": 100, "outcome_type": "joining"},
         quote="80 candidates joined",
     )
@@ -145,10 +172,10 @@ def test_offers_not_joinings(weights: dict[str, float]) -> None:
 
 def test_yoy_jump_needs_peer_sigma(weights: dict[str, float]) -> None:
     previous = claim(
-        "median_salary", 300000, unit="INR", claim_id=1, observed_at=NOW - timedelta(days=400)
+        "salary.median", 300000, unit="INR", claim_id=1, observed_at=NOW - timedelta(days=400)
     )
     current = claim(
-        "median_salary",
+        "salary.median",
         600000,
         unit="INR",
         claim_id=2,
@@ -158,18 +185,18 @@ def test_yoy_jump_needs_peer_sigma(weights: dict[str, float]) -> None:
     flags = detect([previous, current], weights)
     assert "yoy_jump_gt_2sigma" in {f.flag_id for f in flags}
 
-    no_sigma = claim("median_salary", 600000, unit="INR", claim_id=3, observed_at=NOW)
+    no_sigma = claim("salary.median", 600000, unit="INR", claim_id=3, observed_at=NOW)
     assert "yoy_jump_gt_2sigma" not in {
         f.flag_id
-        for f in detect([claim("median_salary", 300000, unit="INR", claim_id=4), no_sigma], weights)
+        for f in detect([claim("salary.median", 300000, unit="INR", claim_id=4), no_sigma], weights)
     }
 
 
 def test_confidence_penalties_are_multiplicative(weights: dict[str, float]) -> None:
     flags = detect(
         [
-            claim("placement_rate", 0.9, unit="rate", claim_id=7),
-            claim("highest_package", 2000000, unit="INR", claim_id=7),
+            claim("placement.rate", 0.9, unit="ratio", claim_id=7),
+            claim("salary.highest_package", 2000000, unit="INR", claim_id=7),
         ],
         weights,
     )
@@ -200,7 +227,7 @@ def test_confidence_penalty_composition_has_a_floor(weights: dict[str, float]) -
             flag_id=f"flag_{index}",
             weight=0.5,
             claim_id=1,
-            predicate="placement_rate",
+            predicate="placement.rate",
             evidence="test",
             detail={},
         )
@@ -221,5 +248,5 @@ def test_penalty_weights_outside_unit_interval_are_rejected(registry) -> None:
 
 
 def test_unknown_flag_ids_are_not_silently_applied() -> None:
-    found = detect([claim("placement_rate", 0.9, unit="rate")], {"unknown_flag": 0.5})
+    found = detect([claim("placement.rate", 0.9, unit="ratio")], {"unknown_flag": 0.5})
     assert found == ()
