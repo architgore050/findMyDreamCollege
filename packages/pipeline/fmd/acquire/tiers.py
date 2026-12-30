@@ -740,7 +740,7 @@ def t1_extract(
         except ImportError as exc:
             raise TierUnavailable(
                 "T1 (Docling) is not installed. Install the extraction extra with "
-                "`uv sync --all-extras`, or the dispatcher will fall back to T0 text."
+                "`uv sync --all-extras`, or the dispatcher will park the document for review."
             ) from exc
         converter = _docling_converter(DocumentConverter, artifacts, device=device)
 
@@ -1653,7 +1653,7 @@ def run_tiers(
     t2b: Any = None,
     legacy_probe: Any = None,
 ) -> ExtractedDoc:
-    """Probe with T0, escalate only for a documented reason, fall back loudly."""
+    """Probe with T0, escalate only for a documented reason, park loudly on failure."""
     policy = policy or AcquirePolicy.load()
     base = apply_anomaly_guard((t0 or t0_extract)(data), policy)
     result = _escalate(data, base, policy=policy, t1=t1, t2=t2, t2b=t2b, legacy_probe=legacy_probe)
