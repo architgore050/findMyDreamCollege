@@ -204,6 +204,11 @@ _T2_SETTINGS_FIELDS = (
     "model_sha256",
     "lang_rec",
     "min_box_confidence",
+    # The Devanagari floor shapes OCR output exactly like the global floor
+    # (boxes it keeps/drops differ), so it must invalidate too (CR-46
+    # residual). Covered mechanically against RapidOCRSettings fields by
+    # test_t2_settings_fields_cover_every_rapidocr_setting.
+    "min_box_confidence_devanagari",
     "conjunct_risk_score_max",
     "normalise_digits",
     "max_seconds",

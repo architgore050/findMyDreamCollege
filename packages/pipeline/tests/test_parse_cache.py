@@ -454,6 +454,97 @@ def test_quarantined_pages_do_not_make_the_parse_uncacheable(tmp_path) -> None:
     assert replayed.needs_review is False
 
 
+def test_round_trip_preserves_page_loss_and_guard_metadata() -> None:
+    """Truncated/quarantined pages and image-only page loss survive the cache.
+
+    A parse carrying page-loss markers is replayed *with* its markers —
+    never as a clean complete parse.
+    """
+    policy = _policy()
+    trip = _truncated_trip()
+    doc = replace(
+        report_doc(),
+        image_only_pages=(2,),
+        anomalous_pages=(2,),
+        anomaly_reasons=(trip.reason,),
+        guard_trips=(trip,),
+    )
+
+    replayed = reconstruct_parse(serialize_parse(doc), policy)
+
+    assert replayed.image_only_pages == (2,)
+    assert replayed.anomalous_pages == (2,)
+    assert replayed.anomaly_reasons == (trip.reason,)
+    assert replayed.guard_trips == (trip,)
+    structure = replayed.to_structure()
+    assert structure["image_only_pages"] == [2]
+    assert structure["anomalous_pages"] == [2]
+    assert structure["pages"][1]["ocr_anomaly"] is True
+
+
+def test_t2_settings_fields_cover_every_rapidocr_setting() -> None:
+    """The T2 key covers every output-shaping RapidOCR setting, mechanically.
+
+    Only device-side fields (device, VRAM floor, models root) are excluded:
+    they change where OCR runs, never what it reads. A new setting added to
+    RapidOCRSettings without a key entry fails here instead of silently
+    aliasing cached parses across the change (CR-46).
+    """
+    from dataclasses import fields
+
+    from fmd.acquire.parse_cache import _T2_SETTINGS_FIELDS
+    from fmd.acquire.rapidocr_backend import RapidOCRSettings
+
+    device_side = {"device", "min_free_vram_gib", "models_root"}
+    assert {field.name for field in fields(RapidOCRSettings)} - device_side == set(
+        _T2_SETTINGS_FIELDS
+    )
+    assert "min_box_confidence_devanagari" in _T2_SETTINGS_FIELDS
+
+
+def test_devanagari_floor_change_invalidates_t2_key(tmp_path, tmp_path_factory) -> None:
+    """min_box_confidence_devanagari is in the T2 key: changing it reconverts."""
+    base_registry = load_registry(REPO_CONFIG, env={})
+    base_digest = parse_policy_digest(base_registry.acquire, tier="T2")
+    base_key = parse_key("ab" * 32, "T2", base_digest)
+
+    config_copy = tmp_path_factory.mktemp("config")
+    shutil.copytree(REPO_CONFIG, config_copy / "config")
+    acquire_yaml = config_copy / "config" / "acquire.yaml"
+    text = acquire_yaml.read_text(encoding="utf-8")
+    assert "min_box_confidence_devanagari: 0.7" in text
+    acquire_yaml.write_text(
+        text.replace("min_box_confidence_devanagari: 0.7", "min_box_confidence_devanagari: 0.5"),
+        encoding="utf-8",
+    )
+    changed_registry = load_registry(config_copy / "config", env={})
+    changed_digest = parse_policy_digest(changed_registry.acquire, tier="T2")
+
+    assert changed_digest != base_digest
+    assert parse_key("ab" * 32, "T2", changed_digest) != base_key
+    # The T1 key is untouched by an OCR-only knob.
+    assert parse_policy_digest(changed_registry.acquire, tier="T1") == parse_policy_digest(
+        base_registry.acquire, tier="T1"
+    )
+
+
+@pytest.mark.parametrize("tier,distribution", [("T0", "pdftext"), ("T1", "docling")])
+def test_tool_version_change_changes_tier_digest(monkeypatch, tier, distribution) -> None:
+    """T0/T1 keys pin the installed library version (verified at ca454f0)."""
+    import fmd.acquire.parse_cache as parse_cache_module
+
+    registry = load_registry(REPO_CONFIG, env={})
+    base_digest = parse_policy_digest(registry.acquire, tier=tier)
+    real = parse_cache_module._distribution_version
+    monkeypatch.setattr(
+        parse_cache_module,
+        "_distribution_version",
+        lambda dist: "9.9.9-test" if dist == distribution else real(dist),
+    )
+
+    assert parse_policy_digest(registry.acquire, tier=tier) != base_digest
+
+
 def test_unusable_document_is_not_cacheable() -> None:
     """An all-pages-bad park is a refusal: there is no complete parse to replay."""
     parked = replace(report_doc(), tier="T3", ocr_anomaly=True, needs_review=True)
