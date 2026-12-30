@@ -436,6 +436,35 @@ def _devanagari_evidence(text: str) -> tuple[int, float]:
     return devanagari, (devanagari / total if total else 0.0)
 
 
+def _page_char_counts(doc: ExtractedDoc) -> tuple[tuple[int, int], ...]:
+    """``(page_no, stripped chars)`` per known page, ascending.
+
+    The page universe is the document's page geometry / page map (every page
+    of the PDF, including pages with no blocks — that is exactly where an
+    image-only page hides). Block text is summed per page when blocks exist;
+    otherwise the canonical text is sliced by the page spans. A page outside
+    the universe cannot be judged and is not invented.
+    """
+    universe = {page.page_no for page in doc.pages} | {span.page for span in doc.page_map}
+    if doc.blocks:
+        counts: dict[int, int] = dict.fromkeys(universe, 0)
+        for block in doc.blocks:
+            counts[block.page_no] = counts.get(block.page_no, 0) + len(block.text.strip())
+        if not universe:
+            universe = set(counts)
+        return tuple(sorted((page_no, counts[page_no]) for page_no in universe))
+    spans = {span.page: span for span in doc.page_map}
+    return tuple(
+        (
+            page_no,
+            len(doc.text[spans[page_no].char_start : spans[page_no].char_end].strip())
+            if page_no in spans
+            else 0,
+        )
+        for page_no in sorted(universe)
+    )
+
+
 def probe(doc: ExtractedDoc, policy: AcquirePolicy | None = None) -> ScanProfile:
     policy = policy or AcquirePolicy.load()
     pages = max(len(doc.pages or doc.page_map), 1)
@@ -461,6 +490,9 @@ def probe(doc: ExtractedDoc, policy: AcquirePolicy | None = None) -> ScanProfile
         two_column=doc.two_column,
         table_confidence=doc.table_confidence,
         image_only=chars == 0,
+        image_only_pages=tuple(
+            page_no for page_no, count in _page_char_counts(doc) if count == 0
+        ),
     )
 
 
@@ -478,6 +510,16 @@ def plan_tiers(profile: ScanProfile, policy: AcquirePolicy | None = None) -> Tie
         return TierDecision("T2", tuple(reasons))
     if profile.image_only:
         reasons.append("image_only")
+        return TierDecision("T2", tuple(reasons))
+    if profile.image_only_pages and profile.char_count > 0:
+        # Mixed document: some pages carry a text layer, others have none
+        # (scanned/image pages — or genuinely blank pages, indistinguishable
+        # at probe time). The whole-document mean must not wave this through
+        # as T0/T1 and silently drop the unlayered pages: the OCR tier is
+        # the only tier that can read them, so it owns the document. If OCR
+        # is unavailable the dispatcher parks to T3 with the page-loss pages
+        # stamped, never a silent absence.
+        reasons.append("mixed_image_only_pages")
         return TierDecision("T2", tuple(reasons))
     if profile.tables_detected:
         reasons.append("tables_detected")
@@ -902,11 +944,23 @@ def _docling_converter(factory: Any, artifacts: Path | None, *, device: str) -> 
     from docling.document_converter import PdfFormatOption
 
     options = PdfPipelineOptions()
-    # HOTFIX (see prompts/cloud/FMD-CLOUD-014-acquisition-bounds.md): Docling's
-    # built-in OCR runs unbounded on CPU for image-only pages and can stall a run
-    # for hours. Default off; T2/T3 own OCR. Set FMD_DOCLING_OCR=1 to re-enable.
-    if os.environ.get("FMD_DOCLING_OCR", "0") not in {"1", "true", "yes"}:
-        options.do_ocr = False
+    # Docling OCR stays OFF — a justified, permanent setting, not a hotfix
+    # toggle (the FMD_DOCLING_OCR env opt-in is deleted): PdfPipelineOptions
+    # exposes do_ocr only converter-globally (this wrapper pins options at
+    # construction; page_range exists on convert() but cannot flip OCR per
+    # page), and enabling it globally OCRs every born-digital page with
+    # Docling's built-in OCR, which measured unbounded and stalled runs for
+    # hours (prompts/cloud/FMD-CLOUD-014-acquisition-bounds.md). Image pages
+    # are owned by T2 instead: probe() detects them per page
+    # (mixed_image_only_pages / image_only) and routes the document to the
+    # configured OCR tier, with page-loss stamped if OCR cannot run. T1
+    # therefore never silently drops a scanned page — it escalates.
+    # Residual measurement (GPU queue): whether a pinned Docling version
+    # offers a per-page OCR toggle (or a second OCR-enabled converter over
+    # sliced image pages is worth its table-structure gain over T2) —
+    # decide via scripts/ocr_validate.py --ground-truth, not by re-enabling
+    # the global switch.
+    options.do_ocr = False
     if artifacts is not None:
         options.artifacts_path = str(artifacts)
     # Never leave AcceleratorOptions unset: Docling's own default is `auto`,
@@ -1618,9 +1672,15 @@ def _escalate(
 ) -> ExtractedDoc:
     if base.ocr_anomaly:
         return base
-    decision = plan_tiers(probe(base, policy), policy)
+    base_profile = probe(base, policy)
+    decision = plan_tiers(base_profile, policy)
     if decision.tier == "T0":
         return base
+    # Producer-side page loss (image-only pages in the source probe), stamped
+    # onto whatever parse this dispatch produces so the loss is provenance,
+    # never a silent absence. A T1 result with its own empty pages replaces
+    # it below.
+    loss_pages: tuple[int, ...] = base_profile.image_only_pages
 
     t1_note: str | None = None
     result: ExtractedDoc | None = None
@@ -1656,14 +1716,27 @@ def _escalate(
             result = apply_anomaly_guard(result, policy)
             if result.ocr_anomaly or result.needs_review:
                 return result
-            escalated = plan_tiers(probe(result, policy), policy)
+            escalated_profile = probe(result, policy)
+            escalated = plan_tiers(escalated_profile, policy)
             escalated_reasons = set(escalated.reasons)
-            if escalated.tier == "T2" and escalated_reasons & {
-                "devanagari",
-                "legacy_font_indic",
-                "low_table_confidence",
-            }:
+            # Mixed-page escalation judges genuine T1 output only: a T2
+            # parse's empty pages are the OCR engine's own blank-page
+            # evidence, not Docling page loss.
+            mixed_t1 = "mixed_image_only_pages" in escalated_reasons and result.tier == "T1"
+            if escalated.tier == "T2" and (
+                escalated_reasons
+                & {
+                    "devanagari",
+                    "legacy_font_indic",
+                    "low_table_confidence",
+                }
+                or mixed_t1
+            ):
+                # Docling (do_ocr is off — see _docling_converter) returned
+                # no blocks for some pages: those pages are image-only and
+                # only the OCR tier can read them.
                 decision = TierDecision("T2", decision.reasons + escalated.reasons)
+                loss_pages = escalated_profile.image_only_pages
             elif result.is_empty:
                 # Docling read no usable text from a scan (or only a page-break
                 # whitespace layer): the document is image-only, so OCR is the
@@ -1672,6 +1745,7 @@ def _escalate(
                 decision = TierDecision(
                     "T2", decision.reasons + tuple(escalated.reasons or ("empty_t1_output",))
                 )
+                loss_pages = escalated_profile.image_only_pages
             else:
                 return result
 
@@ -1767,6 +1841,7 @@ def _escalate(
         )
     if t1_note:
         result = replace(result, notes=result.notes + (t1_note,))
+    result = _stamp_page_loss(result, loss_pages)
     result = apply_anomaly_guard(result, policy)
     if result.ocr_anomaly or result.needs_review:
         return result
@@ -2013,6 +2088,13 @@ def _record_legacy_font(
     )
 
 
+def _stamp_page_loss(doc: ExtractedDoc, image_only_pages: tuple[int, ...]) -> ExtractedDoc:
+    """Record producer-side page-loss pages on a parse (idempotent)."""
+    if not image_only_pages or doc.image_only_pages:
+        return doc
+    return replace(doc, image_only_pages=tuple(image_only_pages))
+
+
 def _scan_needs_ocr(base: ExtractedDoc, policy: AcquirePolicy) -> bool:
     """True when T0 has no text layer worth trusting (a scan, not a table doc).
 
@@ -2031,15 +2113,20 @@ def _fallback(base: ExtractedDoc, tier: str, exc: Exception, policy: AcquirePoli
             f"{tier} was selected but is unavailable ({exc}); T0 also produced no "
             "text, so this document cannot be extracted on this host."
         ) from exc
+    image_pages = probe(base, policy).image_only_pages
+    page_loss = (
+        f"; image-only pages with no text layer: {list(image_pages)}" if image_pages else ""
+    )
     if tier in OCR_TIERS and _scan_needs_ocr(base, policy):
         # A near-empty layer on a scan is page furniture, not evidence. Falling
         # back to it would hand a 26-character "document" to the text LLM.
         return replace(
-            base,
+            _stamp_page_loss(base, image_pages),
             tier="T3",
             fallback_from=tier,
             needs_review=True,
             review_reason=OCR_UNAVAILABLE_SPARSE_SCAN,
+            review_detail=f"{tier} unavailable: {exc}{page_loss}",
             notes=base.notes
             + (f"{tier} unavailable: {exc}", "sparse scan: T0 text is not evidence"),
         )
@@ -2049,9 +2136,9 @@ def _fallback(base: ExtractedDoc, tier: str, exc: Exception, policy: AcquirePoli
     # handing T0's text to extraction as if it were the tier's parse would
     # publish claims from a tier that never read the document properly.
     # Park the document for review with the stable reason instead.
-    detail = f"{tier} unavailable: {exc}"
+    detail = f"{tier} unavailable: {exc}{page_loss}"
     return replace(
-        base,
+        _stamp_page_loss(base, image_pages),
         tier="T3",
         fallback_from=tier,
         needs_review=True,

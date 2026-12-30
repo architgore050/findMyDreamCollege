@@ -72,6 +72,11 @@ class ScanProfile:
     #: Latin mojibake with Indic structure, no Devanagari codepoints. It is a
     #: routing signal, never a decode.
     legacy_indic: bool = False
+    #: Pages with no text layer at all (zero stripped characters) while the
+    #: document as a whole may still carry text elsewhere. Per-page image-only
+    #: detection: a mixed born-digital/scan PDF must never silently drop its
+    #: scanned pages behind a healthy whole-document mean.
+    image_only_pages: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -120,6 +125,12 @@ class ExtractedDoc:
     #: a flat JSON-serialisable dict for OCR tiers — every scanned page
     #: records what read it, so a mixed-engine corpus stays reproducible.
     engine_meta: dict[str, Any] | None = None
+    #: Pages that arrived with no text layer (suspected image-only pages),
+    #: stamped by the tier dispatcher from the producer-side probe. Carried
+    #: through the parse cache so a document that needed OCR for some pages
+    #: (or parked because OCR was unavailable) never replays as if every
+    #: page had a born-digital text layer. Empty for single-shape documents.
+    image_only_pages: tuple[int, ...] = ()
 
     @property
     def is_empty(self) -> bool:
@@ -202,6 +213,7 @@ class ExtractedDoc:
             "review_reason": self.review_reason,
             "review_detail": self.review_detail,
             "legacy_font_indic": self.legacy_font_indic,
+            "image_only_pages": list(self.image_only_pages),
             "two_column": self.two_column,
             "table_confidence": self.table_confidence,
             "engine_meta": self.engine_meta,
@@ -223,6 +235,7 @@ class ExtractedDoc:
             "table_confidence": self.table_confidence,
             "engine_meta": self.engine_meta,
             "legacy_font_indic": self.legacy_font_indic,
+            "image_only_pages": list(self.image_only_pages),
             "legacy_font_probe": self.legacy_font_probe,
         }
 

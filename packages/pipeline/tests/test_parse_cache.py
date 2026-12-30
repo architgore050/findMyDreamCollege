@@ -258,14 +258,17 @@ def test_incomplete_documents_are_never_cached(tmp_path) -> None:
     assert miss.info["stored"] is False
     assert repo.count() == 0
 
-    # A T0 fallback (T1 unavailable) is not a T1 parse and is never cached.
+    # T1 unavailable parks to T3 (never a flat-T0 substitution) and the
+    # review parse is likewise never cached.
     from fmd.acquire.errors import TierUnavailable
 
     def unavailable(data: bytes):
         raise TierUnavailable("docling missing")
 
     doc2, miss2 = _live(cache, digest, unavailable, policy)
-    assert doc2.tier == "T0"
+    assert doc2.tier == "T3"
+    assert doc2.needs_review is True
+    assert doc2.review_reason == "tier_unavailable"
     assert miss2.info["stored"] is False
     assert repo.count() == 0
 

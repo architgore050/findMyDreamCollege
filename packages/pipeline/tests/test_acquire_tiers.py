@@ -67,6 +67,41 @@ LONG_TEXT = (
 )
 
 
+def _multi_doc(pages_text: dict[int, str], *, tier: str = "T0") -> ExtractedDoc:
+    """A document whose page geometry covers every page, text-bearing or not."""
+    blocks = [
+        TextBlock(page_no=page_no, text=text, bbox=(10, 10, 500, 20))
+        for page_no, text in sorted(pages_text.items())
+        if text.strip()
+    ]
+    geoms = [
+        PageGeometry(
+            page_no=page_no,
+            width=600.0,
+            height=800.0,
+            bbox=(0.0, 0.0, 600.0, 800.0),
+            char_start=0,
+            char_end=0,
+        )
+        for page_no in sorted(pages_text)
+    ]
+    canonical = build_canonical(blocks, geoms)
+    return ExtractedDoc(
+        text=canonical.text,
+        page_map=[
+            PageSpan(page=page.page_no, char_start=page.char_start, char_end=page.char_end)
+            for page in canonical.pages
+        ],
+        tables=[],
+        tier=tier,
+        tool="stub",
+        canonical=canonical,
+        pages=canonical.pages,
+        blocks=tuple(blocks),
+        bbox_granularity=canonical.granularity,
+    )
+
+
 def test_clean_text_layer_routes_to_t0_only() -> None:
     calls: list[str] = []
     doc = _doc(LONG_TEXT)
@@ -121,6 +156,75 @@ def test_whitespace_only_text_layer_is_image_only() -> None:
     assert profile.char_count == 0
     assert profile.image_only is True
     assert plan_tiers(profile).tier == "T2"
+
+
+def test_mixed_document_profile_detects_the_image_only_page() -> None:
+    """Per-page detection: page 2 has no text layer, page 1 is born-digital."""
+    profile = probe(_multi_doc({1: LONG_TEXT, 2: ""}))
+
+    assert profile.image_only is False
+    assert profile.image_only_pages == (2,)
+    decision = plan_tiers(profile)
+    assert decision.tier == "T2"
+    assert "mixed_image_only_pages" in decision.reasons
+
+
+def test_mixed_document_routes_to_t2_and_stamps_page_loss() -> None:
+    """The scanned page is OCR-read (never silently absent) and stamped."""
+    calls: list[str] = []
+    result = run_tiers(
+        b"ignored",
+        policy=_policy(),
+        t0=lambda _: _multi_doc({1: LONG_TEXT * 2, 2: ""}),
+        t2=lambda _: calls.append("T2")
+        or _multi_doc({1: LONG_TEXT * 2, 2: "Scanned fee table tuition 50000"}, tier="T2"),
+    )
+
+    assert calls == ["T2"]
+    assert result.tier == "T2"
+    assert "50000" in result.text  # the image page's text, with provenance
+    assert result.image_only_pages == (2,)
+    assert result.to_structure()["image_only_pages"] == [2]
+
+
+def test_mixed_document_t2_unavailable_parks_with_page_loss_metadata() -> None:
+    """OCR unavailable on a mixed doc: T3 review naming the lost pages."""
+
+    def unavailable(_: bytes) -> ExtractedDoc:
+        raise TierUnavailable("models_missing")
+
+    result = run_tiers(
+        b"ignored",
+        policy=_policy(),
+        t0=lambda _: _multi_doc({1: LONG_TEXT * 2, 2: ""}),
+        t2=unavailable,
+    )
+
+    assert result.tier == "T3"
+    assert result.needs_review is True
+    assert result.review_reason == "tier_unavailable"
+    assert result.image_only_pages == (2,)
+    assert result.review_detail is not None and "image-only pages" in result.review_detail
+    assert result.as_review_item()["image_only_pages"] == [2]
+
+
+def test_t1_result_with_an_empty_page_escalates_to_t2() -> None:
+    """Docling (do_ocr off) returning no blocks for a page must escalate."""
+    calls: list[str] = []
+    table_text = LONG_TEXT + "\n50000 60 4\n45000 60 4\n40000 60 4"
+
+    result = run_tiers(
+        b"ignored",
+        policy=_policy(),
+        t0=lambda _: _doc(table_text),
+        t1=lambda _: calls.append("T1") or _multi_doc({1: table_text, 2: ""}, tier="T1"),
+        t2=lambda _: calls.append("T2")
+        or _multi_doc({1: table_text, 2: "Scanned page tuition 50000"}, tier="T2"),
+    )
+
+    assert calls == ["T1", "T2"]
+    assert result.tier == "T2"
+    assert result.image_only_pages == (2,)
 
 
 def test_empty_t1_result_escalates_to_t2_before_any_llm() -> None:

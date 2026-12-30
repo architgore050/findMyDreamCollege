@@ -80,7 +80,7 @@ logger = logging.getLogger(__name__)
 
 #: Bump to invalidate every stored parse (also mirrored in
 #: ``config/acquire.yaml:cache.schema_version``, which must agree).
-PARSE_SCHEMA_VERSION = 1
+PARSE_SCHEMA_VERSION = 2
 
 #: Tiers whose complete parses are cached. T2 covers the in-process OCR engine
 #: only (see the module docstring for why HTTP engines are excluded). T0 is
@@ -355,6 +355,9 @@ def serialize_parse(doc: ExtractedDoc) -> bytes:
         # dropped must survive the cache or the replay looks complete.
         "anomalous_pages": list(doc.anomalous_pages),
         "anomaly_reasons": list(doc.anomaly_reasons),
+        # Producer-side page loss (pages with no text layer): a mixed
+        # document's replay must not look like every page was born-digital.
+        "image_only_pages": list(doc.image_only_pages),
         "guard_trips": [trip.as_dict() for trip in doc.guard_trips],
         "pages": [
             {
@@ -445,6 +448,7 @@ def reconstruct_parse(payload: bytes | str | dict[str, Any], policy: Any) -> Ext
         # carry none and reconstruct clean (the fields default to empty).
         anomalous_pages=tuple(int(page) for page in data.get("anomalous_pages") or ()),
         anomaly_reasons=tuple(str(reason) for reason in data.get("anomaly_reasons") or ()),
+        image_only_pages=tuple(int(page) for page in data.get("image_only_pages") or ()),
         guard_trips=tuple(_guard_trip_from_payload(raw) for raw in data.get("guard_trips") or ()),
     )
 
