@@ -16,8 +16,14 @@
 # --ground-truth` computes CER/chrF++/pages-min per engine over the same scans;
 # the committed decision rule (runbook §3.8) — not this file — is what a
 # measured result changes. Table structure is NOT OCR's job (Docling keeps it).
-# Qwen3-VL stays fully wired: the Devanagari fallback (T2.devanagari_fallback)
-# and a selectable T2 backend. No engine is deleted by this patch.
+# Exactly ONE engine reads a document: backends.T2.backend (single reader,
+# fmd.acquire.tiers.t2_backend). There is no runtime engine switching — a
+# failed Indic self-check parks the document to T3 (indic_self_check_failed)
+# instead of re-running it through Qwen3-VL/T2b (invariant 12). Qwen3-VL and
+# PaddleOCR stay selectable as the configured backend; choosing one is an
+# operator config change (FMD_T2_BACKEND), justified only by the deferred
+# GPU sweep (`scripts/ocr_validate.py --ground-truth`, needs a GPU queue
+# slot — residual measurement, not run here).
 #
 # Rejected and not to be reintroduced: PyMuPDF (AGPL), Surya/Marker weights
 # (OpenRAIL-M, $5M revenue cap), MiniCPM-OCR/GLM-OCR for Hindi (no `hi` in the
@@ -101,13 +107,14 @@ tiers:
     - priyaanka
   # T1 table output below this share of unambiguous numeric cells escalates to T2.
   t1_table_confidence_min: 0.6
-  # T2 output with Devanagari must pass this ratio or T2b runs. The ratio is
+  # T2 output with Devanagari must pass this ratio or the document parks to
+  # T3 (indic_self_check_failed); no second engine runs automatically. The ratio is
   # Devanagari codepoints / (Devanagari + Latin letters) on Devanagari lines, so
   # a mixed Hindi/English header still passes; Latin mojibake scores near 0.
   t2_indic_self_check_min_ratio: 0.5
   # The self-check needs evidence. A transcript with fewer Devanagari
   # codepoints than this is not a Hindi page (one stray glyph read off a logo
-  # must not push an English scan into the fallback engine). This is the count
+  # must not park an English scan on the self-check). This is the count
   # floor for the self-check gate; routing has its own (devanagari_min_chars),
   # kept equal on purpose: both decide "is this really Devanagari?".
   t2_indic_self_check_min_chars: 5
@@ -298,8 +305,8 @@ backends:
     # recovered no verbatim multi-character box at any lower floor (CER moved
     # -0.29 points at best, chrF++ never improved; the recovered text is
     # fragmentary, e.g. '५५', '।ह १h ८h५'). KEEP the global floor; the
-    # under-produced pages are escalated by `devanagari_fallback`, not by a
-    # lower bar. Revisit only with a better Devanagari rec model.
+    # under-produced pages fail the Indic self-check and park to T3, not by a
+    # lower bar or a second engine. Revisit only with a better Devanagari rec model.
     min_box_confidence_devanagari: 0.7
     # Virama/conjunct sequences are error-prone (शक्ति→शक्ि, विश्व→विश्ष): a page
     # whose transcript contains conjunct clusters at low confidence (a dropped
@@ -308,11 +315,13 @@ backends:
     # Devanagari digits (०१२३) are untested in our corpus: normalise them to
     # ASCII when detected, log it, and record the count per page.
     normalise_devanagari_digits: true
-    # ---- Devanagari fallback (Qwen3-VL stays fully wired) ------------------
-    # After a failed Indic self-check, re-run the document through this engine:
-    #   qwen3vl — the vLLM endpoint behind endpoint_env (recorded per claim)
-    #   t2b     — the alternate-engine tier (legacy behaviour)
-    devanagari_fallback: qwen3vl
+    # ---- No Devanagari fallback engine (invariant 12) ----------------------
+    # Routing is deterministic by document shape: Devanagari-bearing pages
+    # route to T2 (tiers.devanagari_forces_t2) and backends.T2.backend above
+    # is the single configured reader (default rapidocr with the pinned
+    # Devanagari rec model). There is deliberately NO devanagari_fallback
+    # key: a failed Indic self-check parks to T3, it never re-runs the
+    # document through a second engine automatically.
     # ---- pinned models (no URL guessing; sha256 from the runner's manifest) -
     # Source of truth: ModelScope RapidAI/RapidOCR@v3.10.0. Ids are FILE NAMES
     # under `artifacts_root` (FMD_RAPIDOCR_MODELS); the det graph ships inside

@@ -325,12 +325,13 @@ def test_stray_glyphs_in_a_large_english_transcript_do_not_run_the_fallback() ->
     assert result.tier == "T2"
 
 
-def test_configured_qwen3vl_fallback_unavailable_records_the_reason(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """No endpoint is not a silent T3: the stable reason and why are recorded."""
-    monkeypatch.delenv("FMD_T2_URL", raising=False)
+def test_failed_indic_self_check_parks_to_t3_with_measured_ratio() -> None:
+    """A mojibake Hindi transcript parks; the reason and ratio are recorded.
 
+    No endpoint/engine question is involved any more: the configured engine
+    read the document, the self-check measured it, and the park is the
+    outcome (invariant 12 — no automatic second engine).
+    """
     result = run_tiers(
         b"ignored",
         policy=_policy(),
@@ -340,15 +341,16 @@ def test_configured_qwen3vl_fallback_unavailable_records_the_reason(
 
     assert result.tier == "T3"
     assert result.needs_review is True
-    assert result.review_reason == "indic_fallback_unavailable"
-    assert result.review_detail is not None and "FMD_T2_URL" in result.review_detail
+    assert result.review_reason == "indic_self_check_failed"
+    assert result.review_detail is not None and "Indic self-check" in result.review_detail
+    assert "rapidocr" in result.review_detail  # the single configured reader
     review = result.as_review_item()
-    assert review["reasons"] == ["indic_fallback_unavailable"]
-    assert "FMD_T2_URL" in review["review_detail"]
-    assert any("FMD_T2_URL" in note for note in review["notes"])
+    assert review["reasons"] == ["indic_self_check_failed"]
+    assert "Indic self-check" in (review["review_detail"] or "")
 
 
-def test_t2_escalates_to_t2b_when_indic_self_check_fails() -> None:
+def test_failed_indic_self_check_never_runs_a_second_engine() -> None:
+    """Invariant 12: self-check failure parks to T3; T2b is never auto-run."""
     seen: list[str] = []
     t2_doc = _doc("शुल्क Total fees 50000 payable per year on registration", tier="T2")
     t2b_doc = _doc("कुल शुल्क ₹५०,००० प्रति वर्ष", tier="T2b")
@@ -362,12 +364,18 @@ def test_t2_escalates_to_t2b_when_indic_self_check_fails() -> None:
         t2b=lambda _: seen.append("T2b") or t2b_doc,
     )
 
-    assert seen == ["T2", "T2b"]
-    assert result.tier == "T2b"
+    assert seen == ["T2"]  # the alternate engine was never invoked
+    assert result.tier == "T3"
+    assert result.needs_review is True
+    assert result.review_reason == "indic_self_check_failed"
 
 
-def test_t2b_unavailable_routes_to_human_review() -> None:
-    def unavailable(_: bytes) -> ExtractedDoc:
+def test_failed_self_check_never_invokes_t2b_even_if_available() -> None:
+    """The injected T2b callable exists only to prove it is not called."""
+    calls: list[str] = []
+
+    def t2b(_: bytes) -> ExtractedDoc:
+        calls.append("T2b")
         raise TierUnavailable("no endpoint")
 
     result = run_tiers(
@@ -375,14 +383,14 @@ def test_t2b_unavailable_routes_to_human_review() -> None:
         policy=_policy(),
         t0=lambda _: _doc(""),
         t2=lambda _: _doc("शुल्क Total fees 50000 payable per year", tier="T2"),
-        t2b=unavailable,
+        t2b=t2b,
     )
 
+    assert calls == []
     assert result.tier == "T3"
     assert result.needs_review is True
-    assert result.review_reason == "indic_fallback_unavailable"
-    assert "T2b unavailable" in result.notes[0]
-    assert result.review_detail is not None and "T2b unavailable" in result.review_detail
+    assert result.review_reason == "indic_self_check_failed"
+    assert result.review_detail is not None and "no automatic engine switch" in result.review_detail
 
 
 def test_ocr_repetition_loop_routes_to_t3_before_claims() -> None:
@@ -686,9 +694,10 @@ def test_t2_and_t2b_engines_come_from_the_registry() -> None:
     assert models["rec_keys"] == "ppocrv5_devanagari_dict.txt"
     assert models["lang_rec"] == "devanagari"
     assert models["sha256"]["rec"].startswith("d6f0a906")
-    # Qwen3-VL stays fully wired: the Devanagari fallback and an alternate
-    # backend, never the default, never removed.
-    assert policy.backend("T2").devanagari_fallback == "qwen3vl"
+    # Qwen3-VL stays fully wired as a selectable backend, never the default
+    # and never an automatic fallback: there is no devanagari_fallback key —
+    # backends.T2.backend is the single reader (invariant 12).
+    assert "devanagari_fallback" not in policy.backend("T2").model_dump()
     assert policy.backend("T2").service["backend"] == "qwen3vl"
     assert policy.backend("T2").service["served_name"] == "Qwen3-VL-8B-Instruct"
     assert policy.backend("T2").endpoint_env == "FMD_T2_URL"

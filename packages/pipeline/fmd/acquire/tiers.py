@@ -11,9 +11,11 @@ Order (all thresholds in ``config/acquire.yaml``):
    ``backends.T2.backend`` selects the engine: ``rapidocr`` (in-process PP-OCR
    via the RapidOCR runner, default on this host), ``qwen3vl`` (vLLM endpoint)
    or ``paddleocr`` (alternate engine).
-4. T2's Indic self-check fails → the configured Devanagari fallback
-   (``backends.T2.devanagari_fallback``: the Qwen3-VL endpoint, or the T2b
-   tier) — never a silent mojibake transcript.
+4. T2's Indic self-check fails → T3 human queue with the measured ratio —
+   never a silent mojibake transcript and never an automatic second-engine
+   run (invariant 12): ``backends.T2.backend`` is the single configured
+   reader for the document's shape; running another engine is an operator
+   config change, not a runtime switch.
 5. Repetition-loop / entropy / length anomaly **in OCR output** → T3 human
    queue, never claims. T0/T1 output is never refused on length: a born-digital
    table is evidence, and the page-median rule is a log diagnostic there.
@@ -94,9 +96,13 @@ OCR_UNAVAILABLE_SPARSE_SCAN = "ocr_unavailable_sparse_scan"
 #: T0 cannot answer a layout/table/OCR question, so its text is not a
 #: substitute parse. The detail carries the tier and the underlying error.
 TIER_UNAVAILABLE = "tier_unavailable"
-#: Stable review reason: the Indic self-check failed and the configured
-#: fallback engine could not run either. The detail carries the ratio and why.
-INDIC_FALLBACK_UNAVAILABLE = "indic_fallback_unavailable"
+#: Stable review reason: T2's Indic self-check failed on Devanagari-bearing
+#: output. Nothing re-runs the document through a second OCR engine
+#: automatically (invariant 12): the configured engine is the single reader
+#: for the document's shape, and a failed self-check parks the document for
+#: review with the measured ratio instead of guessing another engine would
+#: have read it better. The detail carries the ratio and the engine used.
+INDIC_SELF_CHECK_FAILED = "indic_self_check_failed"
 #: Stable review reason: the text layer is legacy-font Hindi (non-Unicode
 #: Indic) and no tier could decode it - the transcript is still mojibake, so
 #: it is never handed to the extraction LLM.
@@ -1173,9 +1179,11 @@ def t2b_extract(
 ) -> ExtractedDoc:
     """T2b: the alternate OCR engine (PaddleOCR-VL in this registry).
 
-    Retained and selectable, never deleted. When ``T2.backend`` is not
-    ``qwen3vl`` it is also the legacy self-check fallback target; the
-    configured ``T2.devanagari_fallback`` picks Qwen3-VL instead.
+    Retained and directly selectable by a caller, never deleted — but never
+    run automatically: routing never switches engines at runtime
+    (invariant 12). A T2 self-check failure parks to T3 instead of
+    re-running through T2b. ``run_tiers(t2b=...)`` accepts the callable for
+    API compatibility; the dispatcher does not call it.
     """
     policy = policy or AcquirePolicy.load()
     spec = policy.backend("T2b")
@@ -1769,31 +1777,32 @@ def _escalate(
         and devanagari_share >= policy.devanagari_min_share
     ):
         # The document is actually Devanagari-bearing. An English transcript
-        # with a couple of stray glyphs never reaches the fallback engine.
+        # with a couple of stray glyphs never reaches the self-check.
         ratio = indic_self_check(result.text, min_line_chars=policy.indic_self_check_min_line_chars)
         if ratio < policy.indic_self_check_min_ratio:
-            outcome = _devanagari_fallback(
-                data,
-                base=base,
-                t2b=t2b,
-                policy=policy,
-                ratio=ratio,
+            # No automatic second engine (invariant 12): the configured T2
+            # engine (backends.T2.backend, the single registry reader) is
+            # the pinned reader for this document's shape. A failed
+            # self-check means that engine's transcript is mojibake, so the
+            # document parks for review with the measured ratio — running
+            # Qwen3-VL/T2b "just in case" kept a second engine alive on a
+            # guess. Choosing a different configured engine is an operator
+            # config change (FMD_T2_BACKEND), measured via the deferred GPU
+            # sweep (scripts/ocr_validate.py --ground-truth), never a
+            # runtime switch.
+            detail = (
+                f"T2 Indic self-check {ratio:.3f} < {policy.indic_self_check_min_ratio:g} "
+                f"on Devanagari-bearing output from configured engine "
+                f"{t2_backend(policy)!r} ({result.tool}); parked for review, "
+                "no automatic engine switch (invariant 12)"
             )
-            if outcome.doc is None:
-                return replace(
-                    result,
-                    tier="T3",
-                    needs_review=True,
-                    review_reason=outcome.reason or INDIC_FALLBACK_UNAVAILABLE,
-                    review_detail=outcome.note,
-                    notes=result.notes + (outcome.note,),
-                )
-            fallback_doc = apply_anomaly_guard(outcome.doc, policy)
-            if fallback_doc.ocr_anomaly or fallback_doc.needs_review:
-                return fallback_doc
             return replace(
-                fallback_doc,
-                notes=fallback_doc.notes + (outcome.note,),
+                result,
+                tier="T3",
+                needs_review=True,
+                review_reason=INDIC_SELF_CHECK_FAILED,
+                review_detail=detail,
+                notes=result.notes + (detail,),
             )
     return result
 
@@ -2004,71 +2013,6 @@ def _record_legacy_font(
     )
 
 
-@dataclass(frozen=True)
-class _FallbackOutcome:
-    """The configured Devanagari fallback attempt and its audit trail."""
-
-    doc: ExtractedDoc | None
-    note: str
-    #: Stable code when ``doc`` is None: why the document is in T3.
-    reason: str | None = None
-
-
-def _devanagari_fallback(
-    data: bytes,
-    *,
-    base: ExtractedDoc,
-    t2b: Any,
-    policy: AcquirePolicy,
-    ratio: float,
-) -> _FallbackOutcome:
-    """Attempt the configured Devanagari fallback after a failed self-check.
-
-    ``backends.T2.devanagari_fallback`` selects the engine: ``qwen3vl`` (the
-    vLLM endpoint behind ``backends.T2.endpoint_env`` — Qwen3-VL stays fully
-    wired as the Devanagari fallback, never the default, never silent) or
-    ``t2b`` (the alternate engine tier, the legacy behaviour). An injected
-    ``t2b`` callable keeps its legacy precedence so tests and callers that
-    provide one get exactly what they passed.
-
-    When the configured engine is unavailable the outcome records *why* (the
-    stable reason plus the engine's message), so the T3 record never collapses
-    to a bare ``tier_escalation``.
-    """
-    spec = policy.backend("T2")
-    configured = str(getattr(spec, "devanagari_fallback", "") or "").strip().lower()
-    note_prefix = f"T2 Indic self-check {ratio:.3f} < {policy.indic_self_check_min_ratio:g}"
-    if t2b is None and configured == "qwen3vl" and t2_backend(policy) != "qwen3vl":
-        try:
-            fallback = _ocr_tier(
-                "T2",
-                data,
-                spec=spec,
-                backend=None,
-                endpoint=None,
-                timeout=120.0,
-                policy=policy,
-            )
-        except AcquisitionFailed:
-            raise
-        except TierUnavailable as exc:
-            return _FallbackOutcome(
-                None,
-                f"{note_prefix}; qwen3vl fallback unavailable: {exc}",
-                INDIC_FALLBACK_UNAVAILABLE,
-            )
-        return _FallbackOutcome(fallback, f"{note_prefix}; qwen3vl fallback engine recorded")
-    try:
-        fallback = (t2b or t2b_extract)(data)
-    except TierUnavailable as exc:
-        return _FallbackOutcome(
-            None,
-            f"{note_prefix}; T2b unavailable: {exc}",
-            INDIC_FALLBACK_UNAVAILABLE,
-        )
-    return _FallbackOutcome(fallback, f"{note_prefix}; T2b fallback run")
-
-
 def _scan_needs_ocr(base: ExtractedDoc, policy: AcquirePolicy) -> bool:
     """True when T0 has no text layer worth trusting (a scan, not a table doc).
 
@@ -2136,7 +2080,7 @@ def _version(distribution: str) -> str | None:
 
 __all__ = [
     "ARTIFACTS_UNAVAILABLE_OFFLINE",
-    "INDIC_FALLBACK_UNAVAILABLE",
+    "INDIC_SELF_CHECK_FAILED",
     "TIER_UNAVAILABLE",
     "LEGACY_FONT_UNDECODABLE",
     "T2_BACKENDS",
