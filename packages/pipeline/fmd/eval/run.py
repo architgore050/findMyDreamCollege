@@ -225,6 +225,45 @@ def scan_published_provenance(
     return provenance_coverage(numbers, require_snapshot=require_snapshot)
 
 
+def verification_gate_failures(verification: Mapping[str, Any]) -> list[str]:
+    """Gate failures for a ``--verify-fixtures`` result (CR-08).
+
+    The verification stream gates on its own result: zero evaluated claims
+    is vacuous, a rejected correct claim or a false accept fails, every
+    fabricated claim must be caught, nothing may be left unverified, and a
+    budget/error stop fails. Empty means the verification run passed.
+    """
+
+    failures: list[str] = []
+    total = int(verification.get("total") or 0)
+    if total == 0:
+        failures.append("verification fixtures are vacuous: zero claims evaluated")
+    correct_rejected = int(verification.get("correct_rejected") or 0)
+    if correct_rejected:
+        failures.append(
+            f"verification fixture rejected {correct_rejected} correct claim(s) (must be 0)"
+        )
+    false_accepts = int(verification.get("false_accepts") or 0)
+    if false_accepts:
+        failures.append(f"verification fixture false-accepted {false_accepts} fabrication(s)")
+    fabricated_total = int(verification.get("fabricated_total") or 0)
+    fabrication_caught = int(verification.get("fabrication_caught") or 0)
+    if fabricated_total and fabrication_caught < fabricated_total:
+        failures.append(
+            f"verification fixture caught {fabrication_caught}/{fabricated_total} "
+            "fabrications (all must be caught)"
+        )
+    unverified = int(verification.get("unverified") or 0)
+    if unverified:
+        failures.append(f"verification fixture left {unverified} claim(s) unverified")
+    if verification.get("budget_exhausted"):
+        failures.append("verification fixture exhausted its budget")
+    error = verification.get("error")
+    if error:
+        failures.append(f"verification fixture error: {error}")
+    return failures
+
+
 def run_evaluation(
     golden_path: str | Path,
     *,
@@ -486,5 +525,6 @@ __all__ = [
     "render_summary",
     "run_evaluation",
     "scan_published_provenance",
+    "verification_gate_failures",
     "write_report",
 ]

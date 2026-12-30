@@ -5,7 +5,12 @@ from pathlib import Path
 
 from fmd.cli import main
 from fmd.eval.golden import DEFAULT_GOLDEN_DIR
-from fmd.eval.run import apply_gate, run_evaluation, scan_published_provenance
+from fmd.eval.run import (
+    apply_gate,
+    run_evaluation,
+    scan_published_provenance,
+    verification_gate_failures,
+)
 
 
 def test_full_offline_eval_run_is_deterministic() -> None:
@@ -169,6 +174,78 @@ def test_run_evaluation_require_snapshot_fails_replayed_claims() -> None:
     assert outcome.report["ok"] is False
     assert outcome.ok is False
     assert outcome.failures
+
+
+def test_verification_gate_failures() -> None:
+    # CR-08: the verify-fixtures stream gates on its own result.
+    perfect = {
+        "total": 9,
+        "verified_rate": 1.0,
+        "fabrication_caught": 7,
+        "fabricated_total": 7,
+        "correct_rejected": 0,
+        "false_accepts": 0,
+        "unverified": 0,
+        "error": None,
+        "budget_exhausted": False,
+    }
+    assert verification_gate_failures(perfect) == []
+    assert verification_gate_failures({**perfect, "total": 0})
+    assert any(
+        "correct claim" in failure
+        for failure in verification_gate_failures({**perfect, "correct_rejected": 1})
+    )
+    assert any(
+        "caught 3/7" in failure
+        for failure in verification_gate_failures({**perfect, "fabrication_caught": 3})
+    )
+    assert any(
+        "false-accepted" in failure
+        for failure in verification_gate_failures({**perfect, "false_accepts": 1})
+    )
+    assert any(
+        "unverified" in failure
+        for failure in verification_gate_failures({**perfect, "unverified": 2})
+    )
+
+
+def test_verify_fixtures_failure_exits_nonzero_despite_provenance_pass(
+    monkeypatch, tmp_path: Path, capsys
+) -> None:
+    import fmd.verify.casefile as casefile_module
+
+    def fake_evaluate(directory, registry):  # type: ignore[no-untyped-def]
+        return {
+            "total": 9,
+            "verified_rate": 1.0,
+            "fabrication_caught": 7,
+            "fabricated_total": 7,
+            "correct_rejected": 1,
+            "false_accepts": 0,
+            "unverified": 0,
+            "error": None,
+            "budget_exhausted": False,
+        }
+
+    monkeypatch.setattr(casefile_module, "evaluate_fixture_dir", fake_evaluate)
+    report_path = tmp_path / "eval.json"
+    code = main(
+        [
+            "eval",
+            "--golden",
+            str(DEFAULT_GOLDEN_DIR),
+            "--verify-fixtures",
+            str(tmp_path),
+            "--report-out",
+            str(report_path),
+        ]
+    )
+    assert code == 1
+    assert "correct claim" in capsys.readouterr().err
+    payload = json.loads(report_path.read_text(encoding="utf-8"))
+    assert payload["ok"] is False
+    assert payload["gates"]["verification_fixtures"]["passed"] is False
+    assert payload["gates"]["provenance_coverage"]["passed"] is True
 
 
 def test_eval_without_golden_is_still_a_stub(capsys) -> None:

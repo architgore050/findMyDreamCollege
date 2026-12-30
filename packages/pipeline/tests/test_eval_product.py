@@ -13,7 +13,9 @@ import pytest
 
 from fmd.eval.product import (
     ShortlistError,
+    build_product_report,
     load_shortlist,
+    product_gate_passed,
     run_cv_stability,
     run_naac_proxy,
     run_nirf_proxy,
@@ -137,3 +139,39 @@ def test_shortlist_loader_rejects_rank_gaps(tmp_path: Path) -> None:
     )
     with pytest.raises(ShortlistError, match="1..N series"):
         load_shortlist(bad)
+
+
+def test_build_product_report_ok_is_computed_not_hardcoded() -> None:
+    # CR-71 regression: ok was hardcoded True even for empty/failing reports.
+    assert build_product_report("nirf-proxy", [])["ok"] is False
+    assert product_gate_passed("nirf-proxy", []) is False
+
+    clean = [{"profile_id": "p1", "audit": {"failures": []}}]
+    assert build_product_report("nirf-proxy", clean)["ok"] is True
+
+    audit_fail = [{"profile_id": "p1", "audit": {"failures": ["circularity guard"]}}]
+    assert build_product_report("verdict-live", audit_fail)["ok"] is False
+
+    reverify_fail = [{"profile_id": "p1", "reverify": {"failures": ["sha256 mismatch"]}}]
+    assert build_product_report("verdict-live", reverify_fail)["ok"] is False
+
+    # extra cannot override the computed gate.
+    assert build_product_report("nirf-proxy", [], extra={"ok": True})["ok"] is False
+
+    # prompt-effectiveness gates on its own fixed rule.
+    assert (
+        build_product_report(
+            "prompt-effectiveness",
+            [{"profile_id": "p1"}],
+            aggregate={"prompting_working": False},
+        )["ok"]
+        is False
+    )
+    assert (
+        build_product_report(
+            "prompt-effectiveness",
+            [{"profile_id": "p1"}],
+            aggregate={"prompting_working": True},
+        )["ok"]
+        is True
+    )

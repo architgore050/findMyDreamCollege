@@ -42,6 +42,7 @@ from fmd.eval.verdict_live import (
     run_verdict_live,
     score_audit_worksheet,
     verdict_live_aggregate,
+    verdict_live_failures,
 )
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "eval_verdict"
@@ -1165,7 +1166,11 @@ def test_cli_verdict_live_dry_run_and_limits_parse(mock_provider, capsys) -> Non
             "3",
         ]
     )
-    assert code == 0
+    # CR-71: truncated limits starve a scripted session into an audit
+    # failure, and the verdict-live gate now consumes that failure — the
+    # exit code is honestly non-zero (previously an unconditional 0).
+    # This test's subject is limit parsing/rendering, asserted below.
+    assert code == 1
     out = capsys.readouterr().out
     assert "max_turns 5" in out and "max_fetches 3" in out
 
@@ -1272,3 +1277,77 @@ def test_cli_audit_score_rejects_a_malformed_worksheet(tmp_path: Path, capsys) -
     bad.write_text('{"schema_version": 1, "stream": "verdict-live"}', encoding="utf-8")
     assert main(["eval", "--eval-kind", "verdict", "--audit-score", str(bad)]) == 1
     assert "not schema-valid" in capsys.readouterr().err
+
+
+def test_verdict_live_failures_collects_audit_and_reverify_failures() -> None:
+    # CR-71: harness failures in a verdict-live run are gate failures.
+    assert verdict_live_failures([])  # vacuous run fails
+    clean = [{"profile_id": "p1", "audit": {"failures": []}, "reverify": {"failures": []}}]
+    assert verdict_live_failures(clean) == []
+    failing = [
+        {
+            "profile_id": "p1",
+            "audit": {"failures": ["circularity guard: no external source"]},
+            "reverify": {"failures": ["sha256 mismatch"]},
+        }
+    ]
+    failures = verdict_live_failures(failing)
+    assert len(failures) == 2
+    assert "p1: audit:" in failures[0]
+    assert "p1: reverify:" in failures[1]
+
+
+def test_cli_verdict_live_exits_nonzero_on_harness_failure(
+    tmp_path: Path, capsys, mock_provider, monkeypatch
+) -> None:
+    # CR-71 regression: cli.py returned 0 unconditionally at the end of
+    # verdict-live, even when cases carried audit/reverify failures.
+    import fmd.eval.verdict_live as verdict_live_module
+
+    case = {
+        "profile_id": "canary-01-correct",
+        "verdict": "correct",
+        "rationale": "scripted",
+        "unknown_aspects": [],
+        "as_of": "2026-01-01",
+        "product_top3": [],
+        "reference_top3": [],
+        "top3_overlap": 0,
+        "audit": {
+            "failures": ["circularity guard: verdict cites no external source"],
+            "selected_programmes": [],
+            "evidence": [],
+        },
+        "reverify": {"failures": [], "n_evidence": 0},
+        "fetch_ledger": [],
+        "backend_run": {
+            "profile_id": "canary-01-correct",
+            "turns_used": 1,
+            "fetches_used": 0,
+            "searches_used": 0,
+            "maps_used": 0,
+            "citations": 0,
+            "schema_violations": 0,
+            "rejected_verdicts": 0,
+            "provider_errors": 0,
+            "stop_reason": "emitted_verdict",
+        },
+    }
+    monkeypatch.setattr(verdict_live_module, "run_verdict_live", lambda profiles, backend: [case])
+    report_path = tmp_path / "eval-verdict-live.json"
+    code = main(
+        [
+            "eval",
+            "--eval-kind",
+            "verdict",
+            "--stream",
+            "verdict-live",
+            "--report-out",
+            str(report_path),
+        ]
+    )
+    assert code == 1
+    assert "circularity guard" in capsys.readouterr().err
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["ok"] is False
+    assert report["failures"]

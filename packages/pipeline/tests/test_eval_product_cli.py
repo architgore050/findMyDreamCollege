@@ -86,6 +86,26 @@ def test_verdict_kind_rejects_unbuilt_slow_stream(capsys) -> None:
     assert "invalid choice" in capsys.readouterr().err
 
 
+def test_product_stream_gate_failure_exits_nonzero(monkeypatch, capsys) -> None:
+    # CR-71: the product CLI returned 0 unconditionally; a computed gate
+    # failure (report ok=False) must exit non-zero.
+    import fmd.eval.product as product_module
+
+    original = product_module.build_product_report
+
+    def failing_report(stream, cases, **kwargs):  # type: ignore[no-untyped-def]
+        report = original(stream, cases, **kwargs)
+        report["ok"] = False
+        return report
+
+    monkeypatch.setattr(product_module, "build_product_report", failing_report)
+    code = main([
+        "eval", "--eval-kind", "product", "--stream", "nirf-proxy", "--dry-run",
+    ])
+    assert code == 1
+    assert "gate failed" in capsys.readouterr().err
+
+
 def test_pipeline_golden_gate_still_passes(capsys) -> None:
     exit_code = main(["eval", "--golden", str(REPO_ROOT / "data" / "golden")])
     assert exit_code == 0
