@@ -88,6 +88,12 @@ ARTIFACTS_UNAVAILABLE_OFFLINE = "artifacts_unavailable_offline"
 #: Stable review reason: OCR could not run and the source is a scan, so the
 #: whitespace "text layer" is not evidence (never send it to the LLM).
 OCR_UNAVAILABLE_SPARSE_SCAN = "ocr_unavailable_sparse_scan"
+#: Stable review reason: the tier this document needed is unavailable (not
+#: installed, no endpoint, service down). The document is parked for review
+#: and is NEVER silently downgraded to the flat T0 text layer (invariant 12):
+#: T0 cannot answer a layout/table/OCR question, so its text is not a
+#: substitute parse. The detail carries the tier and the underlying error.
+TIER_UNAVAILABLE = "tier_unavailable"
 #: Stable review reason: the Indic self-check failed and the configured
 #: fallback engine could not run either. The detail carries the ratio and why.
 INDIC_FALLBACK_UNAVAILABLE = "indic_fallback_unavailable"
@@ -2093,11 +2099,21 @@ def _fallback(base: ExtractedDoc, tier: str, exc: Exception, policy: AcquirePoli
             notes=base.notes
             + (f"{tier} unavailable: {exc}", "sparse scan: T0 text is not evidence"),
         )
+    # Non-scan tier unavailability is an honest failure, never a flat T0
+    # substitution (invariant 12): the selected tier was needed because the
+    # T0 layer could not answer the question (layout, tables, OCR), so
+    # handing T0's text to extraction as if it were the tier's parse would
+    # publish claims from a tier that never read the document properly.
+    # Park the document for review with the stable reason instead.
+    detail = f"{tier} unavailable: {exc}"
     return replace(
         base,
-        tier="T0",
+        tier="T3",
         fallback_from=tier,
-        notes=base.notes + (f"{tier} unavailable: {exc}",),
+        needs_review=True,
+        review_reason=TIER_UNAVAILABLE,
+        review_detail=detail,
+        notes=base.notes + (detail,),
     )
 
 
@@ -2121,6 +2137,7 @@ def _version(distribution: str) -> str | None:
 __all__ = [
     "ARTIFACTS_UNAVAILABLE_OFFLINE",
     "INDIC_FALLBACK_UNAVAILABLE",
+    "TIER_UNAVAILABLE",
     "LEGACY_FONT_UNDECODABLE",
     "T2_BACKENDS",
     "AcquirePolicy",

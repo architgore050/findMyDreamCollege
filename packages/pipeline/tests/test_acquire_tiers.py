@@ -754,10 +754,16 @@ def test_ocr_service_http_error_is_tier_unavailable(
     assert str(status) in str(excinfo.value)
 
 
-def test_unavailable_vision_engine_degrades_loudly_not_silently(
+def test_unavailable_vision_engine_parks_to_t3_never_t0(
     monkeypatch: pytest.MonkeyPatch, qwen_t2_backend: None
 ) -> None:
-    """A page with usable T0 text falls back to T0 and carries the reason."""
+    """OCR unavailable on a Devanagari document: T3 review, never flat T0.
+
+    The T0 text layer cannot answer why OCR was selected (Devanagari), so
+    substituting it would publish claims from a tier that never read the
+    document properly (invariant 12). The failure is honest: stable
+    ``tier_unavailable`` reason, detail carrying the service error.
+    """
     import httpx
 
     from fmd.acquire import tiers as tiers_module
@@ -780,15 +786,48 @@ def test_unavailable_vision_engine_degrades_loudly_not_silently(
         t2=t2_extract,
     )
 
-    assert result.tier == "T0"
+    assert result.tier == "T3"
+    assert result.tier != "T0"
+    assert result.needs_review is True
+    assert result.review_reason == "tier_unavailable"
     assert result.fallback_from == "T2"
     # The service's /health carries the `vision_unavailable` label; the tier note
     # records that T2 could not run and why. `tiers._ocr_tier` formats an
     # httpx.HTTPStatusError, which omits the response body, so the label itself
     # lives on the service health probe (tests/test_ocr_service.py) -- the note
-    # must still make the degradation visible and must not invent text.
+    # and review detail must still make the failure visible.
     assert "T2 unavailable" in result.notes[0]
     assert "503" in result.notes[0]
+    assert result.review_detail is not None and "503" in result.review_detail
+
+
+def test_t1_unavailable_on_born_digital_doc_parks_to_t3_never_t0() -> None:
+    """T1 (Docling) missing on a table document: review, not flat T0 text."""
+
+    def unavailable(_: bytes) -> ExtractedDoc:
+        raise TierUnavailable("docling is not installed")
+
+    table_text = "\n".join(
+        [
+            "Programme              Seats   Year",
+            "BSc MLT                 60      2025",
+            "BSc MLT (lateral)       12      2025",
+            "MSc MLT                 10      2025",
+            LONG_TEXT,
+        ]
+    )
+    result = run_tiers(
+        b"ignored",
+        policy=_policy(),
+        t0=lambda _: _doc(table_text),
+        t1=unavailable,
+    )
+
+    assert result.tier == "T3"
+    assert result.needs_review is True
+    assert result.review_reason == "tier_unavailable"
+    assert result.fallback_from == "T1"
+    assert "docling is not installed" in (result.review_detail or "")
 
 
 def test_image_only_page_with_no_vision_engine_produces_no_claims(

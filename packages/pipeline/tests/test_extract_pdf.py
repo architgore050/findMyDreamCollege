@@ -145,7 +145,7 @@ def test_scanned_page_without_text_layer_dispatches_to_t2() -> None:
     assert select_tier(profile) == "T2"
 
 
-def test_t1_unavailable_falls_back_to_t0_text_with_an_explicit_note() -> None:
+def test_t1_unavailable_parks_to_t3_never_flat_t0() -> None:
     table_text = "\n".join(
         [
             "Programme              Seats   Year",
@@ -160,10 +160,13 @@ def test_t1_unavailable_falls_back_to_t0_text_with_an_explicit_note() -> None:
 
     doc = extract_pdf(b"ignored", t0=lambda _: _doc(table_text), t1=unavailable)
 
-    assert doc.tier == "T0"
+    # Invariant 12: an unavailable T1 is an honest T3 park, never a silent
+    # flat-T0 substitution (T0 text cannot answer the table/layout question).
+    assert doc.tier == "T3"
+    assert doc.needs_review is True
+    assert doc.review_reason == "tier_unavailable"
     assert doc.fallback_from == "T1"
     assert "docling is not installed" in doc.notes[0]
-    assert doc.text == table_text
 
 
 def test_unavailable_selected_tier_with_no_t0_text_fails_loudly() -> None:
