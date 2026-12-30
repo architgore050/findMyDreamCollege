@@ -53,7 +53,7 @@ from fmd.orchestrate.crawl import (
 from fmd.orchestrate.cuda_env import with_cuda_library_path
 from fmd.orchestrate.enumeration import InMemoryEnumerationStore
 from fmd.orchestrate.extract import DEFAULT_TOOL_VERSION, Extractor, build_extract_router
-from fmd.orchestrate.ingest import INSTITUTION_ADAPTER, InventoryStage
+from fmd.orchestrate.ingest import INSTITUTION_ADAPTER, InventoryStage, ProgrammeStage
 from fmd.orchestrate.ledger import JsonFileLedger, RunLedger, RunSummary, SqlLedger, utcnow
 from fmd.orchestrate.plan import PlanStage, programme_evidence_provider, seat_matrix_predicates
 from fmd.orchestrate.retry import is_terminal_http_status
@@ -1873,6 +1873,37 @@ class Orchestrator:
                 )
             return payload
 
+    # ---------------------------------------------------------------- programmes
+    def materialise_programmes(self, *, dry_run: bool = False) -> RunSummary:
+        """Verified claims -> ``programmes`` rows (canonical chain stage).
+
+        ``config/pipeline.yaml`` seals the order ``... verify, programmes,
+        score`` because score selects from ``programmes``: without this
+        stage a worker tick scores an empty table and reports green by
+        construction (ARCH-01). The worker runs it between extract and
+        score, exactly as the chain does. (Named ``materialise_*`` because
+        ``self.programmes`` is the repository attribute.)
+        """
+        summary = self._summary("programmes", dry_run=dry_run)
+        if self.entities is None or not callable(
+            getattr(self.programmes, "materialisation_claims", None)
+        ):
+            summary.bump("skipped")
+            summary.metadata["reason"] = (
+                "programmes requires a database or injected repositories "
+                "with materialisation_claims"
+            )
+            return self._record(summary, dry_run=dry_run)
+        stage = ProgrammeStage(
+            programmes=self.programmes,
+            entities=self.entities,
+            registry=self.registry,
+            sources=self._all_sources(),
+        )
+        stage.run(summary=summary)
+        summary.failed = bool(summary.failures)
+        return self._record(summary, dry_run=dry_run)
+
     # --------------------------------------------------------------------- score
     def score(
         self,
@@ -1958,6 +1989,16 @@ class Orchestrator:
                 extract_summary = self._worker_extract(limit=limit)
                 emit(extract_summary)
                 self._heartbeat(ticks, extract_summary)
+                if stop.is_set():
+                    break
+                # Canonical order (config/pipeline.yaml chains.e2e):
+                # programmes materialises from the tick's verified claims
+                # before score selects from programmes. Without it the
+                # worker scored an empty programmes table, green by
+                # construction (ARCH-01).
+                programmes_summary = self.materialise_programmes()
+                emit(programmes_summary)
+                self._heartbeat(ticks, programmes_summary)
                 if stop.is_set():
                     break
                 score_summary = self.score(limit=limit or 500)
