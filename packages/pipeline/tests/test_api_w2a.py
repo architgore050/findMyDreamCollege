@@ -659,6 +659,57 @@ def test_rankings_living_preference_selects_cost_scenario(pg_database) -> None:
         _clear_override()
 
 
+def test_materialised_cost_item_method_matches_source_claim_and_detail(
+    pg_database,
+) -> None:
+    """Materialisation writes the source claim's method, and detail serves it.
+
+    A derived fee claim must produce a cost row with method "derived"
+    (not NULL, not a hardcoded "extracted"), and GET programme detail must
+    return exactly the stored DB value.
+    """
+    from fmd.ingest.cost_items import materialise_cost_items_from_database
+
+    suffix = _suffix()
+    institution = _institution(pg_database, f"CostMethod Institute {suffix}")
+    programme = _programme(pg_database, institution.id, f"CostMethod MLT {suffix}")
+    text = "Tuition fee: INR 85000 per year"
+    extraction_id = _extraction(pg_database, text)
+    claim_id = _claim(
+        pg_database,
+        extraction_id,
+        institution.id,
+        predicate="fee.tuition",
+        value=85000,
+        status="supported",
+        method="derived",
+        unit="INR",
+        qualifier={"period": "per_year"},
+        text=text,
+    )
+    assert ClaimsRepo(pg_database).get(claim_id).method == "derived"
+
+    result = materialise_cost_items_from_database(pg_database)
+    assert result.written >= 1
+    rows = CostItemsRepo(pg_database).list_for_programme(programme.id)
+    assert len(rows) == 1
+    assert rows[0].method == "derived"
+    assert rows[0].source_claim_id == claim_id
+
+    _db_override(pg_database)
+    try:
+        detail = client.get(f"/api/programmes/{programme.id}")
+        assert detail.status_code == 200, detail.text
+        served = next(c for c in detail.json()["costs"] if c["id"] == rows[0].id)
+        assert served["method"] == rows[0].method == "derived"
+    finally:
+        _clear_override()
+
+    rerun = materialise_cost_items_from_database(pg_database)
+    assert rerun.written == 0
+    assert CostItemsRepo(pg_database).list_for_programme(programme.id)[0].method == "derived"
+
+
 def test_food_topup_round_trip_and_stored_method_confidence(pg_database, registry) -> None:
     suffix = _suffix()
     institution = _institution(pg_database, f"Food Institute {suffix}")

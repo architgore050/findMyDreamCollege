@@ -438,6 +438,21 @@ def _target_for_claim(
 # ------------------------------------------------------------------ plan + write
 
 
+def _claim_method(claim: Any) -> str | None:
+    """The source claim's own provenance method, verbatim (or None).
+
+    This is the mapping migration 0037's backfill used
+    (``cost_items.method = claims.method`` of the source claim) and the
+    API's scoring fallback mirrors (row method, else source claim's).
+    It is never hardcoded: a derived amount claim yields a derived cost
+    row, an extracted one an extracted row, a claim with no method a
+    NULL row the API honestly reports as unknown.
+    """
+    raw = _get(claim, "method")
+    text = str(raw).strip() if raw is not None else ""
+    return text or None
+
+
 @dataclass(frozen=True)
 class CostItemDraft:
     """One complete, sourced cost tuple for one programme (or institution)."""
@@ -453,6 +468,7 @@ class CostItemDraft:
     source_claim_id: int
     predicate: str
     entity_id: int | None = None
+    method: str | None = None
 
     def content(self) -> tuple[Any, ...]:
         """The row's content, without its id: the idempotency key."""
@@ -465,6 +481,7 @@ class CostItemDraft:
             self.currency,
             self.period,
             self.basis,
+            self.method,
         )
 
     def as_dict(self) -> dict[str, Any]:
@@ -478,6 +495,7 @@ class CostItemDraft:
             "period": self.period,
             "basis": self.basis,
             "confidence": self.confidence,
+            "method": self.method,
             "source_claim_id": self.source_claim_id,
             "predicate": self.predicate,
         }
@@ -494,6 +512,7 @@ class CostItemDraft:
             basis=self.basis,
             source_claim_id=self.source_claim_id,
             confidence=self.confidence,
+            method=self.method,
         )
 
 
@@ -691,6 +710,7 @@ def _draft_of(candidate: _Candidate) -> CostItemDraft:
         ),
         source_claim_id=int(_get(row, "id")),
         predicate=str(_get(row, "predicate")),
+        method=_claim_method(row),
     )
 
 
@@ -967,6 +987,7 @@ def _row_content(row: Any) -> tuple[Any, ...]:
         str(_get(row, "currency")),
         str(_get(row, "period")),
         _get(row, "basis"),
+        _claim_method(row),
     )
 
 

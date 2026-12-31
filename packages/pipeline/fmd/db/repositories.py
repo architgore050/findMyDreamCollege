@@ -5775,8 +5775,8 @@ class CostItemsRepo:
                     """
                     INSERT INTO cost_items
                         (programme_id, entity_id, category, label, amount, currency, period, basis,
-                         source_claim_id, confidence)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                         source_claim_id, confidence, method)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     """,
                     (
                         item.programme_id,
@@ -5789,6 +5789,7 @@ class CostItemsRepo:
                         item.basis,
                         item.source_claim_id,
                         item.confidence,
+                        item.method,
                     ),
                 )
         return len(items)

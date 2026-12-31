@@ -141,6 +141,37 @@ def test_academic_year_context_is_carried_when_the_amount_does_not_repeat_it() -
     assert "academic_year=2025-26" in (plan.drafts[0].basis or "")
 
 
+def test_draft_method_copies_source_claim_method() -> None:
+    """The cost row's method is its source claim's method, never hardcoded.
+
+    Mirrors migration 0037's backfill (``method = source claim's method``)
+    and the API fallback (row method, else source claim's): a derived
+    amount claim yields a derived cost row, an extracted one an extracted
+    row.
+    """
+    claims = [
+        claim(1, "fee.tuition", 85000, unit="INR", period="per_year", method="derived"),
+        claim(2, "fee.hostel", 30000, unit="INR", period="per_year", method="extracted"),
+    ]
+
+    plan = plan_cost_items(claims, programmes_for=_programmes)
+    by_claim = {draft.source_claim_id: draft for draft in plan.drafts}
+    assert by_claim[1].method == "derived"
+    assert by_claim[1].to_create().method == "derived"
+    assert by_claim[2].method == "extracted"
+    assert by_claim[2].to_create().method == "extracted"
+
+    costs = FakeCosts()
+    result = materialise_cost_items(costs, claims, programmes_for=_programmes)
+    assert result.written == 2
+    assert {row.source_claim_id: row.method for row in costs.rows} == {
+        1: "derived",
+        2: "extracted",
+    }
+    rerun = materialise_cost_items(costs, claims, programmes_for=_programmes)
+    assert (rerun.unchanged, rerun.written) == (2, 0)
+
+
 def test_complete_tuple_is_written_once_and_a_rerun_is_unchanged() -> None:
     costs = FakeCosts()
     claims = [claim(1, "fee.tuition", 85000, unit="INR", period="per_year")]

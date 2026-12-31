@@ -192,6 +192,9 @@ def test_complete_fee_tuple_materialises_and_partial_tuple_is_counted(pg_databas
         "per_year",
     )
     assert rows[0].source_claim_id == complete.id
+    # Method round-trips through replace_for_source: the materialised row
+    # carries its source claim's method (default "extracted" here), never NULL.
+    assert rows[0].method == "extracted"
     assert "academic_year=2024-25" in (rows[0].basis or "")
 
     rerun = materialise_cost_items_from_database(pg_database)
