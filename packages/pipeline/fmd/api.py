@@ -1620,6 +1620,13 @@ def _compare_impl(
                 "message": f"at most {COMPARE_MAX_IDS} programme ids can be compared",
             },
         )
+    # Distinct count, not raw length: POST [id, id] dedups to one programme
+    # and must 422 exactly like GET (a one-row "comparison" is not one).
+    if len(set(requested)) < 2:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "invalid_ids", "message": "at least two programme ids are required"},
+        )
     registry = _registry()
     if registry is None:
         raise HTTPException(

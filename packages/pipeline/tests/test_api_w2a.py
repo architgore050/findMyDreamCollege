@@ -487,6 +487,29 @@ def test_compare_ids_cap(pg_database) -> None:
         _clear_override()
 
 
+def test_compare_distinct_ids_required(pg_database) -> None:
+    """POST compare must reject <2 distinct ids, exactly like GET.
+
+    [id, id] dedups to one programme: that is a 422 invalid_ids, not a
+    200 with one row. A single id is likewise 422.
+    """
+    suffix = _suffix()
+    institution = _institution(pg_database, f"CompareDistinct Institute {suffix}")
+    programme = _programme(pg_database, institution.id, f"CompareDistinct MLT {suffix}")
+    _db_override(pg_database)
+    try:
+        dup = client.post(
+            "/api/compare", json={"ids": [programme.id, programme.id], "profile": {}}
+        )
+        assert dup.status_code == 422, dup.text
+        single = client.post("/api/compare", json={"ids": [programme.id], "profile": {}})
+        assert single.status_code == 422, single.text
+        get_dup = client.get("/api/compare", params={"ids": f"{programme.id},{programme.id}"})
+        assert get_dup.status_code == 422, get_dup.text
+    finally:
+        _clear_override()
+
+
 def test_rerun_weights_version_and_pagination(pg_database, monkeypatch) -> None:
     suffix = _suffix()
     institution = _institution(pg_database, f"Rerun Institute {suffix}")
