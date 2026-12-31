@@ -968,33 +968,24 @@ def interval_coverage(
     return report
 
 
-_INTERVAL_LO_KEYS = ("lo", "low", "lower", "min", "interval_lo", "interval_low")
-_INTERVAL_HI_KEYS = ("hi", "high", "upper", "max", "interval_hi", "interval_high")
-
-
 def _bound_pair(lo: Any, hi: Any) -> tuple[float, float] | None:
     if is_number(lo) and is_number(hi) and float(lo) <= float(hi):
         return float(lo), float(hi)
     return None
 
 
-def _interval_from_container(raw: Any) -> tuple[float, float] | None:
-    if isinstance(raw, Mapping):
-        lo = next((raw[key] for key in _INTERVAL_LO_KEYS if key in raw), None)
-        hi = next((raw[key] for key in _INTERVAL_HI_KEYS if key in raw), None)
-        return _bound_pair(lo, hi)
-    if isinstance(raw, Sequence) and not isinstance(raw, str | bytes) and len(raw) == 2:
-        return _bound_pair(raw[0], raw[1])
-    return None
-
-
 def claim_interval_bounds(source: Any) -> tuple[float, float] | None:
     """Interval bounds actually carried by a claim/prediction, or ``None``.
 
-    Recognised carriers, in order: ``Prediction.interval_lo/hi``; a top-level
-    ``interval`` (pair or mapping) or ``interval_lo/hi`` on a mapping/object;
-    the same shapes inside a claim ``qualifier`` mapping. Anything absent or
-    malformed is ``None`` (not measured), never a fabricated interval.
+    ONE canonical shape (no speculative aliases): a mapping under the
+    ``interval`` key holding ``QuantileEstimate.as_dict()`` bounds —
+    ``{"lo": ..., "hi": ..., ...}`` (``fmd.score.quantiles``) — found either
+    top-level on the claim or inside its ``qualifier`` mapping. ``Prediction``
+    keeps its own dataclass carrier (``interval_lo``/``interval_hi`` fields).
+    Key aliases (``low``/``high``/``min``/…), sequence pairs and bare
+    ``interval_lo`` mapping keys are *not* read: no producer emits them, so
+    guessing at them would invent intervals. Absent or malformed is ``None``
+    (not measured), never a fabricated interval.
     """
 
     if isinstance(source, Prediction):
@@ -1006,13 +997,11 @@ def claim_interval_bounds(source: Any) -> tuple[float, float] | None:
         return getattr(container, key, None)
 
     for container in (source, _get(source, "qualifier") or {}):
-        if isinstance(container, Mapping) and "interval" in container:
-            bounds = _interval_from_container(container.get("interval"))
+        raw = _get(container, "interval")
+        if isinstance(raw, Mapping):
+            bounds = _bound_pair(raw.get("lo"), raw.get("hi"))
             if bounds is not None:
                 return bounds
-        direct = _bound_pair(_get(container, "interval_lo"), _get(container, "interval_hi"))
-        if direct is not None:
-            return direct
     return None
 
 

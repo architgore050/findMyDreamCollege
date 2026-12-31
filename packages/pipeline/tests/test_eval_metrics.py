@@ -337,14 +337,17 @@ def test_interval_observations_come_from_actual_claim_intervals() -> None:
     assert report.n == 1 and report.coverage == pytest.approx(1.0)
 
 
-def test_claim_interval_bounds_reads_qualifier_shapes() -> None:
-    assert claim_interval_bounds({"qualifier": {"interval": [1, 2]}}) == (1.0, 2.0)
-    assert claim_interval_bounds({"qualifier": {"interval_lo": 3, "interval_hi": 4}}) == (
-        3.0,
-        4.0,
-    )
-    assert claim_interval_bounds({"interval": {"low": 5, "high": 9}}) == (5.0, 9.0)
-    assert claim_interval_bounds({"qualifier": {"interval": [9, 1]}}) is None
+def test_claim_interval_bounds_reads_only_the_canonical_shape() -> None:
+    # Canonical: QuantileEstimate.as_dict() {lo, hi, ...} under "interval",
+    # top-level or in qualifier. Speculative aliases are not read.
+    canonical = {"lo": 1, "hi": 2, "q25": 1.5, "n": 10, "method": "test"}
+    assert claim_interval_bounds({"qualifier": {"interval": canonical}}) == (1.0, 2.0)
+    assert claim_interval_bounds({"interval": {"lo": 3, "hi": 4}}) == (3.0, 4.0)
+    # Dropped aliases/shapes nobody produces:
+    assert claim_interval_bounds({"qualifier": {"interval": [1, 2]}}) is None
+    assert claim_interval_bounds({"qualifier": {"interval_lo": 3, "interval_hi": 4}}) is None
+    assert claim_interval_bounds({"interval": {"low": 5, "high": 9}}) is None
+    assert claim_interval_bounds({"qualifier": {"interval": {"lo": 9, "hi": 1}}}) is None
     assert claim_interval_bounds({"qualifier": {}}) is None
     assert claim_interval_bounds(object()) is None
 

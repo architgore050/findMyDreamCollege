@@ -180,6 +180,32 @@ def _scan_claim(**overrides):  # type: ignore[no-untyped-def]
     return claim
 
 
+def test_prediction_from_claim_reads_canonical_quantile_interval() -> None:
+    # Through _prediction_from_claim: a claim qualifier carrying the canonical
+    # QuantileEstimate.as_dict() shape {lo, hi} yields Prediction bounds.
+    from types import SimpleNamespace
+
+    from fmd.eval.run import _prediction_from_claim
+    from fmd.score.quantiles import QuantileEstimate
+
+    estimate = QuantileEstimate(q25=400000.0, lo=350000.0, hi=450000.0, n=10, method="test")
+    claim = SimpleNamespace(
+        predicate="placement.median_salary",
+        value=420000,
+        unit="INR",
+        quote="Median salary INR 420000",
+        char_start=0,
+        char_end=24,
+        method="extracted",
+        qualifier={"interval": estimate.as_dict()},
+    )
+
+    prediction = _prediction_from_claim(claim)
+
+    assert prediction.interval_lo == 350000.0
+    assert prediction.interval_hi == 450000.0
+
+
 def test_scan_published_provenance_requires_the_snapshot_chain() -> None:
     complete = scan_published_provenance([_scan_claim()])
     assert complete.total == 1 and complete.resolved == 1
