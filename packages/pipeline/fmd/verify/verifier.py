@@ -938,7 +938,16 @@ class Verifier:
             if not any(re.search(term, scope_text) for term in rule.scope_terms):
                 return f"scope_term_missing:{rule.predicate}"
         if rule.aggregate:
-            scope_text = " ".join(part for part in (quote, view.row_label, view.context) if part)
+            # CR-36: same resolved-text rule as extraction — the quote and
+            # the row's own cells (label/header), plus the context anchor
+            # only when it resolved in the source (``context_span``
+            # present). Unresolved model context never satisfies the guard.
+            resolved_context = view.context if view.context_span is not None else None
+            scope_text = " ".join(
+                part
+                for part in (quote, view.row_label, view.column_header, resolved_context)
+                if part
+            )
             if INSTITUTION_SCOPE.search(scope_text):
                 return f"aggregate_scope_institution_wide:{rule.predicate}"
             if not AGGREGATE_SCOPE.search(scope_text):

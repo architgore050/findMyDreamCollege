@@ -236,3 +236,115 @@ def test_validate_document_honours_an_explicit_fuzzy_threshold() -> None:
 def test_page_spans_helper_is_importable() -> None:
     # Anchor for later sections that build PageSpan fixtures.
     assert PageSpan(page=1, char_start=0, char_end=1).page == 1
+
+
+# ------------------------------------------- CR-36: guards trust resolved text
+
+
+def test_quote_requires_ignores_unresolved_model_context() -> None:
+    """The model-supplied ``context`` asserts "Eligible" wording that the
+    quote itself never prints. Guards trust only the resolved quote (and
+    resolved row cells), so the claim rejects coded."""
+    text = "Batch strength\nStudents: 120\n"
+    document = PlacementReport(eligible_count=_field("Students: 120", context="Eligible students"))
+
+    result = validate_document(document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED)
+
+    assert result.claims == []
+    rejection = next(item for item in result.rejections if item.field == "eligible_count")
+    assert rejection.reason == "guard_violation"
+    assert rejection.guard == "quote_requires:placement.eligible_count"
+
+
+def test_quote_requires_still_passes_on_the_quotes_own_wording() -> None:
+    """Control: wording printed in the quote itself satisfies the guard."""
+    text = "Eligible students: 120\n"
+    document = PlacementReport(eligible_count=_field("Eligible students: 120"))
+
+    result = validate_document(document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED)
+
+    assert [claim.value for claim in result.claims] == [120]
+
+
+def test_verifier_aggregate_guard_ignores_unresolved_context(registry) -> None:
+    """The aggregate scope word ("Total") appears only in model context with
+    no resolved span. The verifier guard must not let it satisfy the scope:
+    the claim rejects aggregate_scope_unstated whatever the model judged."""
+    from fmd.verify.policy import VerifyPolicy
+    from fmd.verify.types import ClaimView
+    from fmd.verify.verifier import Verifier
+
+    quote = "B.Sc. Medical Laboratory Technology seats: 195"
+    view = ClaimView(
+        "k1",
+        "seats.total",
+        quote,
+        0,
+        len(quote),
+        value=195,
+        context="Total intake for the programme",
+        row_label="B.Sc. Medical Laboratory Technology seats",
+    )
+    verifier = Verifier(
+        _SupportedRouter(),
+        policy=VerifyPolicy(
+            window_chars=1200, bundle_fields=8, max_claims_per_run=500, max_usd_per_run=0.0
+        ),
+        predicates=registry.predicates,
+    )
+
+    run = verifier.verify_claims([view], text=quote)
+
+    decision = run.decisions[0]
+    assert decision.status == "rejected"
+    assert decision.reason == "aggregate_scope_unstated:seats.total"
+
+
+def test_verifier_aggregate_guard_trusts_a_resolved_context_span(registry) -> None:
+    """Control: the same context, resolved in the source (context_span
+    present), is printed evidence and satisfies the guard."""
+    from fmd.verify.policy import VerifyPolicy
+    from fmd.verify.types import ClaimView
+    from fmd.verify.verifier import Verifier
+
+    quote = "B.Sc. Medical Laboratory Technology seats: 195"
+    view = ClaimView(
+        "k1",
+        "seats.total",
+        quote,
+        0,
+        len(quote),
+        value=195,
+        context="Total intake for the programme",
+        context_span=(0, len(quote)),
+        row_label="B.Sc. Medical Laboratory Technology seats",
+    )
+    verifier = Verifier(
+        _SupportedRouter(),
+        policy=VerifyPolicy(
+            window_chars=1200, bundle_fields=8, max_claims_per_run=500, max_usd_per_run=0.0
+        ),
+        predicates=registry.predicates,
+    )
+
+    run = verifier.verify_claims([view], text=quote)
+
+    assert run.decisions[0].status == "supported"
+
+
+class _SupportedRouter:
+    """Scripted verifier router: supported for every key it is shown."""
+
+    def call(self, purpose, schema, system, user, input_ref):  # noqa: ANN001 - fake shape
+        import re
+
+        from fmd.verify.schemas import VerdictBundle
+
+        keys = re.findall(r'"key":\s*"([^"]+)"', user)
+        return VerdictBundle.model_validate(
+            {
+                "judgements": [
+                    {"key": key, "verdict": "supported", "reason": "scripted"} for key in keys
+                ]
+            }
+        )

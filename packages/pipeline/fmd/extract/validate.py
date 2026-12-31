@@ -246,7 +246,10 @@ REWRITE_CONFIDENCE_PENALTY = 0.95
 #: documented >=0.95 fuzzy quote rung is restored alongside: a near-miss
 #: quote at ratio >= ``FUZZY_THRESHOLD`` publishes the matched DOCUMENT
 #: substring (mode ``fuzzy``), so every published span still resolves
-#: exactly in the source text. Stale rows re-extract under the new key.
+#: exactly in the source text. The ``quote_requires`` guard scope likewise
+#: drops the model's raw context (CR-36): only the resolved quote, resolved
+#: row cells and a span-resolved context anchor count as guard evidence.
+#: Stale rows re-extract under the new key.
 DERIVATION_VERSION = "18"
 
 RejectionReason = Literal[
@@ -6137,11 +6140,28 @@ def _quote_guard(entry: _ResolvedField, text: str) -> tuple[str, str, dict[str, 
                 )
     if spec.quote_requires:
         row = entry.resolution.row
+        # CR-36: the guard trusts only resolved text — the quote itself, the
+        # resolved row label/header cells, and the context anchor only when
+        # it resolved in the source: either the resolver stamped it
+        # (``context_span`` present) or the model's context verbatim occurs
+        # within the bounded neighbourhood of the span (the printed label
+        # beside a bare value). Wording the model asserts but the document
+        # never printed there cannot satisfy the guard.
+        resolved_context = (
+            entry.resolution.context_quote if entry.resolution.context_span is not None else None
+        )
+        if resolved_context is None:
+            raw_context = (entry.extracted.context or "").strip()
+            if raw_context:
+                lo = max(0, match.start - CONTEXT_WINDOW_CHARS)
+                hi = min(len(text), match.end + CONTEXT_WINDOW_CHARS)
+                if raw_context in text[lo:hi]:
+                    resolved_context = raw_context
         scope_text = " ".join(
             part
             for part in (
                 quote,
-                entry.extracted.context,
+                resolved_context,
                 row.row_label if row is not None else None,
                 row.column_header if row is not None else None,
             )
