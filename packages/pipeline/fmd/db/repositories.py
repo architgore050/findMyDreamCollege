@@ -537,12 +537,6 @@ _RECOGNITION_REVIEW_SQL = (
     "COALESCE(verification_notes->'recognition_reconcile'->>'decision', '') = 'needs_review'"
 )
 
-#: Plan reasons that are terminal extraction refusals: the text-level admission
-#: gates (:class:`fmd.plan.gates.AdmissionPolicy`) write them after reading the
-#: acquired text. The extract queue skips such documents (unless ``--force``) so
-#: a refused document is never re-acquired forever.
-_EXTRACT_REFUSAL_REASON_PREFIXES = ("not_mlt_relevant", "no_mlt_programme")
-
 
 class RetryStateRecord(RowModel):
     """One bounded retry ledger row (migrations 0015, 0025).
@@ -3565,11 +3559,14 @@ class SnapshotsRepo:
         derivation_version: str | None = None,
         schema_versions: Sequence[str] | None = None,
     ) -> list[SnapshotRecord]:
-        """Snapshots whose document is planned: family + entity in columns.
+        """Snapshots whose document is linked: family + entity in columns.
 
-        This is the extract queue after migration 0003. A document that is not
-        planned (no family, no entity, or ``needs_review``) is never selected, so
-        it cannot be silently extracted against the wrong entity. The resume
+        This is the single extractability predicate shared with the drain probe
+        (:meth:`fmd.orchestrate.pipeline.probe_pending_work`) and the planner's
+        ``linked`` state. Crawl-era rows with ``plan_state IS NULL`` but a
+        family + entity are treated as linked; ``needs_review``, ``abstained``
+        (including MLT/relevance refusals — answered, not dropped) and
+        ``planned`` are never extracted against an undecided entity. The resume
         key and ``prefer_unprocessed`` ordering are :meth:`list_without_extraction`'s.
 
         Retry semantics (migration 0015): a parked acquisition failure, an
@@ -3586,22 +3583,18 @@ class SnapshotsRepo:
             " JOIN documents d ON d.id = s.document_id"
             " WHERE d.role = 'evidence'"
             " AND d.extraction_family IS NOT NULL AND d.entity_id IS NOT NULL"
-            " AND (d.plan_state IS NULL OR d.plan_state <> 'needs_review')"
+            # One extractability predicate: only `linked` decisions are work.
+            # Crawl-era rows with NULL plan_state but a family+entity are
+            # treated as linked; `needs_review`, `abstained` (including MLT /
+            # relevance refusals, which are answers, not dropped rows) and
+            # `planned` are never extracted.
+            " AND (d.plan_state = 'linked' OR d.plan_state IS NULL)"
             # A byte-identical alias shares its canonical's family/entity but is
             # never extracted: the canonical document owns those bytes.
             " AND (d.plan_reason IS NULL OR d.plan_reason NOT LIKE %s)"
         )
         params: list[Any] = [f"{_DUPLICATE_REASON_PREFIX}%"]
         if tool_version is not None:
-            # Terminal admission refusals (relevance/programme gates on the
-            # acquired text): the document was answered "no", so it is not
-            # re-acquired every run. --force still re-reads it on request.
-            sql += " AND (d.plan_reason IS NULL OR ("
-            sql += " AND ".join(
-                "d.plan_reason NOT LIKE %s" for _ in _EXTRACT_REFUSAL_REASON_PREFIXES
-            )
-            sql += "))"
-            params.extend(f"{prefix}%" for prefix in _EXTRACT_REFUSAL_REASON_PREFIXES)
             sql += (
                 # Retry gates: a subject backing off, at its bound or settled
                 # is not work this cycle can do (and a settled row is never

@@ -629,7 +629,7 @@ def test_exhausted_plan_row_is_not_drain_work(db) -> None:
         db,
         extraction_family="accreditation",
         entity_id=_entity(db),
-        plan_state="planned",
+        plan_state="linked",
     )
     snapshot = _snapshot(db, document)
     assert _selected(db) == [snapshot]
