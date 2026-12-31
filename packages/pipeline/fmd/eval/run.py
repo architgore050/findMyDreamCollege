@@ -330,9 +330,7 @@ def render_published_scan(report: ProvenanceReport) -> str:
         f"  unresolved: {len(report.unresolved)}",
     ]
     for item in report.unresolved:
-        lines.append(
-            f"    - {item.get('predicate')}={item.get('value')!r}: {item.get('reason')}"
-        )
+        lines.append(f"    - {item.get('predicate')}={item.get('value')!r}: {item.get('reason')}")
     return "\n".join(lines)
 
 
@@ -536,9 +534,7 @@ def apply_gate(report: Mapping[str, Any], fail_under: float = DEFAULT_FAIL_UNDER
     )
     raw_total = provenance.get("total")
     total: int | None = (
-        raw_total
-        if isinstance(raw_total, int) and not isinstance(raw_total, bool)
-        else None
+        raw_total if isinstance(raw_total, int) and not isinstance(raw_total, bool) else None
     )
     # Missing/non-integer total is vacuous too: a legacy report carrying only
     # coverage==1.0 with no measured count measured nothing we can check.

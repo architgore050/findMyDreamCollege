@@ -258,8 +258,7 @@ def _load_candidates(args: argparse.Namespace) -> list[Candidate]:
 
     if not candidates:
         raise BakeoffError(
-            "no candidates: pass --candidate NAME=PROVIDER:MODEL "
-            "and/or --candidates-file"
+            "no candidates: pass --candidate NAME=PROVIDER:MODEL and/or --candidates-file"
         )
     names = [candidate.name for candidate in candidates]
     if len(set(names)) != len(names):
@@ -467,9 +466,7 @@ def _summarise(
     }
 
 
-def _cost(
-    sink: _CostSink, candidate: Candidate, pages: int
-) -> tuple[float | None, float | None]:
+def _cost(sink: _CostSink, candidate: Candidate, pages: int) -> tuple[float | None, float | None]:
     """Cost is measured only when caller-supplied prices *and* token usage exist."""
     if not candidate.priced:
         return None, None
@@ -591,9 +588,7 @@ def run_bakeoff(
             report.schema_valid += 1
 
             try:
-                claims = validate(
-                    payload, document.text, entity_id=index, bands=band_set
-                )
+                claims = validate(payload, document.text, entity_id=index, bands=band_set)
             except Exception as exc:
                 report.errors.append(f"{entry.id}: validator: {type(exc).__name__}: {exc}")
                 continue
@@ -745,9 +740,7 @@ def build_parser() -> argparse.ArgumentParser:
             "--candidate qwen3.5-9b=local:Qwen3.5-9B-AWQ --mock"
         ),
     )
-    parser.add_argument(
-        "--pdfs", required=True, type=Path, help="directory of PDF/text documents"
-    )
+    parser.add_argument("--pdfs", required=True, type=Path, help="directory of PDF/text documents")
     parser.add_argument(
         "--ground-truth",
         required=True,

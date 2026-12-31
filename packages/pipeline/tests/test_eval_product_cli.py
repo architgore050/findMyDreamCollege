@@ -36,7 +36,12 @@ def test_eval_unknown_stream_is_a_usage_error(capsys) -> None:
         ["eval", "--eval-kind", "product", "--stream", "expert-panel", "--dry-run"],
         ["eval", "--eval-kind", "verdict", "--stream", "verdict-fast", "--dry-run"],
         [
-            "eval", "--eval-kind", "verdict", "--stream", "verdict-fast", "--dry-run",
+            "eval",
+            "--eval-kind",
+            "verdict",
+            "--stream",
+            "verdict-fast",
+            "--dry-run",
             "--fixture-path",
             str(REPO_ROOT / "packages/pipeline/tests/fixtures/eval_verdict/profiles"),
         ],
@@ -50,10 +55,17 @@ def test_all_streams_parse_and_run_offline(argv: list[str], capsys) -> None:
 
 def test_nirf_proxy_writes_report(tmp_path: Path, capsys) -> None:
     report_path = tmp_path / "eval-nirf-proxy.json"
-    exit_code = main([
-        "eval", "--eval-kind", "product", "--stream", "nirf-proxy",
-        "--report-out", str(report_path),
-    ])
+    exit_code = main(
+        [
+            "eval",
+            "--eval-kind",
+            "product",
+            "--stream",
+            "nirf-proxy",
+            "--report-out",
+            str(report_path),
+        ]
+    )
     assert exit_code == 0
     report = json.loads(report_path.read_text(encoding="utf-8"))
     assert report["eval_kind"] == "product" and report["stream"] == "nirf-proxy"
@@ -66,10 +78,17 @@ def test_nirf_proxy_writes_report(tmp_path: Path, capsys) -> None:
 
 def test_verdict_fast_writes_report_with_audit_trail(tmp_path: Path, capsys) -> None:
     report_path = tmp_path / "eval-verdict-fast.json"
-    exit_code = main([
-        "eval", "--eval-kind", "verdict", "--stream", "verdict-fast",
-        "--report-out", str(report_path),
-    ])
+    exit_code = main(
+        [
+            "eval",
+            "--eval-kind",
+            "verdict",
+            "--stream",
+            "verdict-fast",
+            "--report-out",
+            str(report_path),
+        ]
+    )
     assert exit_code == 0
     report = json.loads(report_path.read_text(encoding="utf-8"))
     assert report["aggregate"]["n_profiles"] == 5
@@ -99,9 +118,16 @@ def test_product_stream_gate_failure_exits_nonzero(monkeypatch, capsys) -> None:
         return report
 
     monkeypatch.setattr(product_module, "build_product_report", failing_report)
-    code = main([
-        "eval", "--eval-kind", "product", "--stream", "nirf-proxy", "--dry-run",
-    ])
+    code = main(
+        [
+            "eval",
+            "--eval-kind",
+            "product",
+            "--stream",
+            "nirf-proxy",
+            "--dry-run",
+        ]
+    )
     assert code == 1
     assert "gate failed" in capsys.readouterr().err
 

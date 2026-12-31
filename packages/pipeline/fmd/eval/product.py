@@ -160,11 +160,7 @@ def run_proxy_stream(
     reference_positions = {key: position for position, key in enumerate(reference_order, start=1)}
     product_positions = {row.institution_key: row.rank for row in shortlist.rows}
 
-    covered_order = [
-        row.institution_key
-        for row in shortlist.rows
-        if row.institution_key in by_key
-    ]
+    covered_order = [row.institution_key for row in shortlist.rows if row.institution_key in by_key]
     unknown_keys = [key for key in shortlist.ordered_keys() if key not in by_key]
 
     overlaps: dict[str, int] = {}
@@ -193,7 +189,8 @@ def run_proxy_stream(
         "best_available": {
             # UNKNOWN product #1 is a None, not a miss: it cannot be scored.
             "hit": (
-                None if top_is_unknown
+                None
+                if top_is_unknown
                 else best_available_hit(shortlist.ordered_keys(), reference_order)
             ),
             "product_top_institution": product_top,
@@ -264,9 +261,8 @@ def run_prompt_effectiveness(
     product_top = product_top3[0] if product_top3 else None
     product_top_in_nirf = bool(nirf_by_key.get(product_top))
     product_top_in_naac = bool(naac_by_key.get(product_top))
-    product_top_unknown = (
-        product_top is None
-        or (product_top not in nirf_by_key and product_top not in naac_by_key)
+    product_top_unknown = product_top is None or (
+        product_top not in nirf_by_key and product_top not in naac_by_key
     )
 
     return {
@@ -304,18 +300,12 @@ def prompt_effectiveness_aggregate(cases: list[dict[str, Any]]) -> dict[str, Any
             "n_profiles_top_in_naac": 0,
         }
     n_ge2 = sum(
-        1
-        for case in cases
-        if max(case["overlap_nirf_top3"], case["overlap_naac_top3"]) >= 2
+        1 for case in cases if max(case["overlap_nirf_top3"], case["overlap_naac_top3"]) >= 2
     )
     return {
         "n_profiles": total,
-        "mean_overlap_nirf": round(
-            sum(case["overlap_nirf_top3"] for case in cases) / total, 6
-        ),
-        "mean_overlap_naac": round(
-            sum(case["overlap_naac_top3"] for case in cases) / total, 6
-        ),
+        "mean_overlap_nirf": round(sum(case["overlap_nirf_top3"] for case in cases) / total, 6),
+        "mean_overlap_naac": round(sum(case["overlap_naac_top3"] for case in cases) / total, 6),
         "n_profiles_overlap_ge2": n_ge2,
         "prompting_working": n_ge2 / total >= 0.8,
         "product_top_unknown_frac": round(
@@ -362,8 +352,12 @@ def run_self_drift(current: Shortlist, previous: Shortlist) -> dict[str, Any]:
                 else None
             )
             changes.append(
-                {"institution": key, "change": "added", "explained_by": explained,
-                 "claims_hash": curr.claims_hash}
+                {
+                    "institution": key,
+                    "change": "added",
+                    "explained_by": explained,
+                    "claims_hash": curr.claims_hash,
+                }
             )
             continue
         delta = prev.rank - curr.rank
@@ -376,27 +370,37 @@ def run_self_drift(current: Shortlist, previous: Shortlist) -> dict[str, Any]:
             else:
                 explained_by = None
             changes.append(
-                {"institution": key, "change": "rank_move", "from": prev.rank, "to": curr.rank,
-                 "magnitude": abs(delta), "explained_by": explained_by,
-                 "claims_hash_prev": prev.claims_hash, "claims_hash_curr": curr.claims_hash}
+                {
+                    "institution": key,
+                    "change": "rank_move",
+                    "from": prev.rank,
+                    "to": curr.rank,
+                    "magnitude": abs(delta),
+                    "explained_by": explained_by,
+                    "claims_hash_prev": prev.claims_hash,
+                    "claims_hash_curr": curr.claims_hash,
+                }
             )
     for key, prev in prev_rows.items():
         if key not in curr_rows:
             new_claims = prev.claims_hash and prev.claims_hash not in _hashes(current.rows)
             explained = "claims_diff" if new_claims else None
             changes.append(
-                {"institution": key, "change": "dropped", "explained_by": explained,
-                 "claims_hash": prev.claims_hash}
+                {
+                    "institution": key,
+                    "change": "dropped",
+                    "explained_by": explained,
+                    "claims_hash": prev.claims_hash,
+                }
             )
 
     explained_count = sum(1 for change in changes if change["explained_by"] is not None)
     return {
         "profile_id": current.profile_id,
-        "scorer_version": {
-            "previous": previous.scorer_version, "current": current.scorer_version
-        },
+        "scorer_version": {"previous": previous.scorer_version, "current": current.scorer_version},
         "weights_version": {
-            "previous": previous.weights_version, "current": current.weights_version
+            "previous": previous.weights_version,
+            "current": current.weights_version,
         },
         "captured_at": {"previous": previous.captured_at, "current": current.captured_at},
         "changes": changes,
@@ -406,14 +410,16 @@ def run_self_drift(current: Shortlist, previous: Shortlist) -> dict[str, Any]:
             "max_abs": max(rank_changes) if rank_changes else 0,
             "mean_abs": round(sum(rank_changes) / len(rank_changes), 6) if rank_changes else 0.0,
         },
-        "top10_churn": round(1.0 - top_n_jaccard(
-            [row.institution_key for row in previous.rows],
-            [row.institution_key for row in current.rows],
-            n=10,
-        ), 6),
-        "evidence_driven_fraction": (
-            round(explained_count / len(changes), 6) if changes else None
+        "top10_churn": round(
+            1.0
+            - top_n_jaccard(
+                [row.institution_key for row in previous.rows],
+                [row.institution_key for row in current.rows],
+                n=10,
+            ),
+            6,
         ),
+        "evidence_driven_fraction": (round(explained_count / len(changes), 6) if changes else None),
         "unexplained_count": len(changes) - explained_count,
     }
 
@@ -627,8 +633,10 @@ def build_product_report(
         "schema_version": SCHEMA_VERSION,
         "eval_kind": "product",
         "stream": stream,
-        "generated_at": _dt.datetime.now(_dt.UTC).replace(microsecond=0).isoformat(
-        ).replace("+00:00", "Z"),
+        "generated_at": _dt.datetime.now(_dt.UTC)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z"),
         "truth": truth_header or {},
         "cases": cases,
         "aggregate": merged_aggregate,

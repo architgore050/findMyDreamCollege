@@ -244,9 +244,7 @@ def test_scan_published_provenance_broken_span_fails() -> None:
 
 
 def test_scan_published_provenance_missing_snapshot_chain_fails() -> None:
-    report = scan_published_provenance(
-        [_join_row(url=None, fetched_at=None, snapshot_sha256=None)]
-    )
+    report = scan_published_provenance([_join_row(url=None, fetched_at=None, snapshot_sha256=None)])
     assert report.resolved == 0 and report.gate_failed(1.0) is True
     assert report.unresolved[0]["reason"] == "missing_source_url"
     assert published_scan_failures(report)
