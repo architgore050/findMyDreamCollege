@@ -62,6 +62,7 @@ from typing import Any
 
 from fmd.orchestrate.ledger import counter_code
 from fmd.orchestrate.pipeline_events import events_for_run, read_events
+from fmd.paths import resolve_snapshot_dir
 
 logger = logging.getLogger(__name__)
 
@@ -546,8 +547,12 @@ def _aggregate_not_cached(summaries: dict[str, dict[str, Any]]) -> dict[str, Any
                 by_tier[str(tier)] = by_tier.get(str(tier), 0) + 1
             total += 1
             records.append({"reason": reason, "tier": tier, "outcome": outcome})
+    # Tri-state (ARCH-24): no acquire/extract_batched summary means the
+    # stage never ran — count is UNKNOWN (None), never a fabricated 0.
+    observed = any(summaries.get(name) is not None for name in ("acquire", "extract_batched"))
     return {
-        "count": total,
+        "count": total if observed else None,
+        "observed": observed,
         "by_reason": dict(sorted(by_reason.items())),
         "by_tier": dict(sorted(by_tier.items())),
         "records": records,
@@ -623,8 +628,14 @@ def _aggregate_t3(summaries: dict[str, dict[str, Any]]) -> dict[str, Any]:
                 reasons = [str(not_cached.get("reason") or "needs_review")]
             add(stage_name, outcome, list(dict.fromkeys(reasons)))
 
+    # Tri-state (ARCH-24): no extract/extract_batched/acquire summary means
+    # no conversion stage was observed — UNKNOWN (None), never 0.
+    observed = any(
+        summaries.get(name) is not None for name in ("extract", "extract_batched", "acquire")
+    )
     return {
-        "count": total,
+        "count": total if observed else None,
+        "observed": observed,
         "by_reason": dict(sorted(by_reason.items())),
         "records": records,
     }
@@ -840,7 +851,9 @@ def _aggregate_flags(summaries: dict[str, dict[str, Any]]) -> dict[str, Any]:
             ordered[reason] = by_reason[reason]
 
     return {
-        "count": sum(by_reason.values()),
+        # Tri-state (ARCH-24): no extract summary observed -> UNKNOWN.
+        "count": sum(by_reason.values()) if stages else None,
+        "observed": bool(stages),
         "by_reason": ordered,
         "by_field": dict(sorted(by_field.items())),
         "unflagged": unflagged,
@@ -1069,7 +1082,9 @@ def _aggregate_rejections(
                     }
                 )
     return {
-        "count": sum(by_reason.values()),
+        # Tri-state (ARCH-24): no extract summary observed -> UNKNOWN.
+        "count": sum(by_reason.values()) if stages else None,
+        "observed": bool(stages),
         "by_reason": dict(sorted(by_reason.items())),
         "by_field": dict(sorted(by_field.items())),
         "stages": sorted(stages),
@@ -1159,9 +1174,12 @@ def _aggregate_page_quarantine(summaries: dict[str, dict[str, Any]]) -> dict[str
                     "by_guard": record.get("by_guard") or {},
                 }
             )
+    # Tri-state (ARCH-24): neither conversion stage observed -> UNKNOWN.
+    observed = any(summaries.get(name) is not None for name in ("acquire", "extract_batched"))
     return {
-        "documents": documents,
-        "pages": pages,
+        "documents": documents if observed else None,
+        "pages": pages if observed else None,
+        "observed": observed,
         "by_guard": dict(sorted(by_guard.items())),
         "share": {
             "mean": round(sum(shares) / len(shares), 4) if shares else None,
@@ -1222,23 +1240,104 @@ def _aggregate_pages(summaries: dict[str, dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _stage_failed_failure_records(
+    summaries: dict[str, dict[str, Any]], events: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Canonical ``stage.failed`` failure records not already in summaries.
+
+    A failed stage is carried twice — per-document ``failures[]`` in its
+    summary and one ``stage.failed`` event from the pipeline — and the
+    rollup used to count both (ARCH-24). The event merges into the summary
+    failures when they name the same failure: a present
+    ``recorded_reason`` is authoritative (it must equal / code-match a
+    summary reason), otherwise the event's (classified) reason codes to
+    the same counter code as one. An event
+    with no matching summary failure — a child killed by OOM/timeout
+    before writing failures, or a distinct stage-level failure — is its
+    own canonical record. Identical repeated events dedupe by
+    (stage, index, reason, recorded_reason, detail).
+    """
+    records: list[dict[str, Any]] = []
+    seen: set[tuple[Any, ...]] = set()
+    for event in events:
+        if event.get("event") != "stage.failed":
+            continue
+        stage = str(event.get("stage") or "")
+        reason = str(event.get("reason") or "child_nonzero")
+        recorded = event.get("recorded_reason")
+        summary_failures = [
+            failure
+            for failure in ((summaries.get(stage) or {}).get("failures") or [])
+            if isinstance(failure, dict)
+        ]
+        if recorded:
+            # Authoritative: a generic classified reason must not false-merge
+            # a distinct event into a summary failure it does not name.
+            merged = any(
+                str(failure.get("reason") or "") == str(recorded)
+                or counter_code(str(failure.get("reason") or "")) == counter_code(str(recorded))
+                for failure in summary_failures
+            )
+        else:
+            merged = any(
+                counter_code(str(failure.get("reason") or "")) == counter_code(reason)
+                for failure in summary_failures
+            )
+        if merged:
+            continue
+        key = (
+            stage,
+            event.get("index"),
+            reason,
+            str(recorded or ""),
+            str(event.get("detail") or ""),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        records.append(
+            {
+                "stage": stage,
+                "index": event.get("index"),
+                "reason": reason,
+                "recorded_reason": recorded,
+                "detail": event.get("detail"),
+                "signal": event.get("signal"),
+                "returncode": event.get("returncode"),
+            }
+        )
+    return records
+
+
 def _aggregate_failures(
     summaries: dict[str, dict[str, Any]], events: list[dict[str, Any]]
 ) -> dict[str, Any]:
     by_reason: dict[str, int] = {}
     total = 0
-    for summary in summaries.values():
+    seen_failures: set[tuple[Any, ...]] = set()
+    for stage_name, summary in summaries.items():
         for failure in summary.get("failures") or []:
             if not isinstance(failure, dict):
                 continue
+            # One canonical record per failure identity: the same document
+            # failing for the same reason written twice is one failure.
+            identity = (
+                stage_name,
+                failure.get("url"),
+                failure.get("snapshot_id"),
+                failure.get("document_id"),
+                failure.get("source_id"),
+                str(failure.get("reason") or ""),
+            )
+            if identity in seen_failures:
+                continue
+            seen_failures.add(identity)
             total += 1
             coded = counter_code(str(failure.get("reason") or "child_nonzero"))
             by_reason[coded] = by_reason.get(coded, 0) + 1
-    for event in events:
-        if event.get("event") != "stage.failed":
-            continue
+    for record in _stage_failed_failure_records(summaries, events):
         total += 1
-        coded = counter_code(str(event.get("reason") or "child_nonzero"))
+        coded = counter_code(record["reason"])
         by_reason[coded] = by_reason.get(coded, 0) + 1
     # Transfer-timeout parks are recorded crawl outcomes, not stage failures
     # (a retryable timeout never reaches ``summary.fail``), so the rollup
@@ -2161,13 +2260,20 @@ def _incident_id(run_id: str | None, kind: str, *parts: Any) -> str:
 
 
 def _snapshot_bytes_path(sha256: str | None) -> tuple[str | None, str | None]:
-    """Resolve a snapshot's bytes path from ``FMD_SNAPSHOT_DIR`` (offline-safe)."""
+    """Resolve a snapshot's bytes path via the shared store resolver.
+
+    ``resolve_snapshot_dir()`` is the one resolution the store itself uses
+    (``FMD_SNAPSHOT_DIR`` → walk-up ``snapshots/`` → ``~/fmd-snap2``), so an
+    incident resolves its bytes exactly when the store could — with no env
+    var required (ARCH-24).
+    """
     if not sha256:
         return None, "no_snapshot_sha256"
-    root = os.environ.get("FMD_SNAPSHOT_DIR")
-    if not root:
+    try:
+        root = resolve_snapshot_dir()
+    except Exception:  # resolution must never fail incident building
         return None, "snapshot_store_unavailable_offline"
-    candidate = Path(root).expanduser() / "objects" / sha256[:2] / sha256
+    candidate = root / "objects" / sha256[:2] / sha256
     if candidate.is_file():
         return str(candidate), None
     return None, "snapshot_bytes_not_found"
@@ -2185,6 +2291,7 @@ def _build_incidents(
     rejections: dict[str, Any] | None = None,
     document_context: Any = None,
     verifier_rejected: list[dict[str, Any]] | None = None,
+    events: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """One incident record per negative event, with a log slice + artifact refs."""
     incidents: list[dict[str, Any]] = []
@@ -2437,10 +2544,24 @@ def _build_incidents(
                 else None
             ),
         )
+    # Same identity tuple as _aggregate_failures: a duplicated summary
+    # failure is one failure and must yield exactly one incident.
+    seen_summary_failures: set[tuple[Any, ...]] = set()
     for summary_stage, summary in summaries.items():
         for failure in summary.get("failures") or []:
             if not isinstance(failure, dict):
                 continue
+            identity = (
+                summary_stage,
+                failure.get("url"),
+                failure.get("snapshot_id"),
+                failure.get("document_id"),
+                failure.get("source_id"),
+                str(failure.get("reason") or ""),
+            )
+            if identity in seen_summary_failures:
+                continue
+            seen_summary_failures.add(identity)
             add(
                 "adapter_failure" if summary_stage == "crawl" else "failed_doc",
                 stage=summary_stage,
@@ -2521,6 +2642,23 @@ def _build_incidents(
                 parts=[failure.get("source_id"), failure.get("domain"), failure.get("reason")],
                 extra={"failure": failure},
             )
+    # Stage-level failures carried only by a stage.failed event (OOM/timeout
+    # kills with no summary failure) get one incident each, deduped against
+    # the summary failures by the same canonical rule as the rollup — so
+    # the incident set reconciles with failures.count by reason.
+    for record in _stage_failed_failure_records(summaries, events or []):
+        add(
+            "stage_failure",
+            stage=str(record.get("stage") or "unknown"),
+            reason=str(record.get("reason") or "child_nonzero"),
+            parts=[
+                record.get("stage"),
+                record.get("index"),
+                record.get("reason"),
+                record.get("recorded_reason"),
+            ],
+            extra={"failure": record},
+        )
     # One incident per verifier-rejected claim (DB verification outcomes in
     # the run window), sha-stamped from the claims→snapshots join so the
     # exact bytes resolve offline; the verification notes (coded reason,
@@ -2703,9 +2841,11 @@ def compute_run_stats(
     ) = _rss_tree_peak(scoped_events)
     crawl_insights = _crawl_insights(summaries, scoped_events)
     verifier_rejected_records: list[dict[str, Any]] = []
+    verifier_observed = False
     if callable(db_verifier_rejections):
         window = _run_window(scoped_events)
         if window is not None:
+            verifier_observed = True
             resolved = db_verifier_rejections(window[0], window[1])
             if isinstance(resolved, list):
                 verifier_rejected_records = [item for item in resolved if isinstance(item, dict)]
@@ -2721,6 +2861,7 @@ def compute_run_stats(
         rejections,
         document_context=document_context,
         verifier_rejected=verifier_rejected_records,
+        events=scoped_events,
     )
     context_failures = _aggregate_context_failures(
         _per_document_records(
@@ -2730,15 +2871,31 @@ def compute_run_stats(
         )
     )
 
+    def _finding(observed: bool, count: Any) -> bool | None:
+        """Tri-state finding (ARCH-24): True/False only when measured.
+
+        An unobserved stage (or an UNKNOWN count) is ``None`` — never
+        ``False``, which would read as "measured clean" for a stage that
+        simply never ran.
+        """
+        if not observed or count is None:
+            return None
+        return bool(count) and count > 0
+
     findings = {
-        "not_cached": not_cached["count"] > 0,
-        "t3": t3["count"] > 0,
-        "page_quarantine": page_quarantine["documents"] > 0,
-        "unknown": bool(unknown.get("count")),
-        "abstain_flags": flags["count"] > 0,
-        "rejected_claims": rejections["count"] > 0,
-        "stage_rejected_claims": rejections["count"] > 0,
-        "verification_rejected": len(verifier_rejected_records) > 0,
+        "not_cached": _finding(bool(not_cached.get("observed")), not_cached.get("count")),
+        "t3": _finding(bool(t3.get("observed")), t3.get("count")),
+        "page_quarantine": _finding(
+            bool(page_quarantine.get("observed")), page_quarantine.get("documents")
+        ),
+        # unknown.count is itself None when extract was unobserved.
+        "unknown": _finding(True, unknown.get("count")),
+        "abstain_flags": _finding(bool(flags.get("observed")), flags.get("count")),
+        "rejected_claims": _finding(bool(rejections.get("observed")), rejections.get("count")),
+        "stage_rejected_claims": _finding(
+            bool(rejections.get("observed")), rejections.get("count")
+        ),
+        "verification_rejected": _finding(verifier_observed, len(verifier_rejected_records)),
         "failure": failures["count"] > 0,
     }
 
@@ -2900,6 +3057,19 @@ def _summary_items_out(stage: str, counts: dict[str, Any]) -> int | None:
     return None
 
 
+def _standalone_failure_reason(summary: dict[str, Any]) -> str:
+    """Recorded failure reason for a synthesised ``stage.failed`` event.
+
+    The summary's first recorded failure reason when present (so the
+    logs-manager dedupe can merge this event with that summary failure),
+    else the generic standalone marker.
+    """
+    for failure in summary.get("failures") or []:
+        if isinstance(failure, dict) and failure.get("reason"):
+            return str(failure["reason"])
+    return "standalone_stage_failed"
+
+
 def events_from_summary(
     summary: dict[str, Any], *, run_dir: str | Path | None = None
 ) -> list[dict[str, Any]]:
@@ -2913,8 +3083,10 @@ def events_from_summary(
     insights + logs-manager machinery works unchanged. No value is invented: a
     counter absent from the summary stays ``None`` (UNKNOWN).
 
-    ``stage.end``/``run.end`` use ``status=ok`` iff ``summary['ok']`` is truthy;
-    a failed standalone run is recorded as failed, never green.
+    A failed standalone run emits ``stage.failed`` (never a synthesised
+    green ``stage.end``): ``run.end`` is failed iff ``summary['ok']`` is
+    truthy-false, and the stage failure carries the summary's recorded
+    reason so insights/logs-manager count the same failure once (ARCH-24).
     """
     stage = str(summary.get("stage") or "acquire")
     run_id = summary.get("run_id")
@@ -2970,7 +3142,7 @@ def events_from_summary(
         {
             "run_id": run_id,
             "ts": finished_at,
-            "event": "stage.end",
+            "event": "stage.end" if ok else "stage.failed",
             "index": 1,
             "stage": stage,
             "counts": dict(counts),
@@ -2981,6 +3153,14 @@ def events_from_summary(
             "attempted_throughput_per_s": attempted_rate,
             "progress_events": 0,
             "returncode": 0 if ok else 1,
+            **(
+                {}
+                if ok
+                else {
+                    "reason": _standalone_failure_reason(summary),
+                    "detail": "standalone_stage_failed",
+                }
+            ),
         },
         {
             "run_id": run_id,

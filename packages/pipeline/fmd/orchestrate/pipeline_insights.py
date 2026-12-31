@@ -175,8 +175,20 @@ def _stage_records(events: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
             )
             if event.get("counts"):
                 record["counts"] = dict(event["counts"])
-            record["ok"] = kind == "stage.end"
-            record["reason"] = event.get("reason") if kind == "stage.failed" else None
+            # ok derives from the returncode, never from the event kind
+            # alone (ARCH-24): a legacy stage.end with returncode != 0 is a
+            # failed stage, stage.failed is failed whatever it carries, and
+            # a stage.end with no numeric returncode is UNKNOWN (None).
+            returncode = event.get("returncode")
+            if kind == "stage.failed":
+                record["ok"] = False
+            elif isinstance(returncode, (int, float)) and not isinstance(returncode, bool):
+                record["ok"] = returncode == 0
+            else:
+                record["ok"] = None
+            record["reason"] = (
+                event.get("reason") if kind == "stage.failed" or record["ok"] is False else None
+            )
             record["ended_at"] = event.get("ts")
 
     result: list[dict[str, Any]] = []

@@ -1071,7 +1071,10 @@ def _build_parser() -> argparse.ArgumentParser:
             "t3",
             "unknown",
         ],
-        help="exit non-zero only when this finding is present (repeatable)",
+        help=(
+            "exit non-zero when this finding is present or unmeasured "
+            "(absent/UNKNOWN); a measured False does not trigger (repeatable)"
+        ),
     )
 
     gates_parser = pipeline_sub.add_parser(
@@ -3941,7 +3944,9 @@ def _cmd_pipeline_insights(args: argparse.Namespace) -> int:
     # Top-level event findings plus the logs-manager quality findings.
     findings = dict(report["findings"])
     findings.update(report.get("quality", {}).get("findings") or {})
-    triggered = [name for name in args.fail_on if findings.get(name.replace("-", "_"))]
+    # Tri-state: only a measured False passes; True or absent/None
+    # (failure to measure) triggers.
+    triggered = [name for name in args.fail_on if findings.get(name.replace("-", "_")) is not False]
     if triggered:
         print("fail-on triggered: " + ", ".join(triggered), file=sys.stderr)
         return 1

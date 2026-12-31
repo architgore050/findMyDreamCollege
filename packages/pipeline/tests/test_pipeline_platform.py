@@ -2278,6 +2278,51 @@ def test_insights_cli_json_and_fail_on(config_dir: Path, capsys, monkeypatch):
     assert code == 0
 
 
+def test_insights_cli_fail_on_unmeasured_triggers_and_measured_false_does_not(
+    config_dir: Path, capsys, monkeypatch
+):
+    # Tri-state --fail-on (ARCH-24): a bare events-only run never measured
+    # `unknown` (quality finding is None) — that is a failure to measure, so
+    # --fail-on unknown must exit 1. A measured False (timeout) must exit 0.
+    monkeypatch.setattr("fmd.orchestrate.pipeline_config.resolve_config_dir", lambda _: config_dir)
+    code = main(
+        [
+            "--config-dir",
+            str(config_dir),
+            "pipeline",
+            "insights",
+            "--run",
+            str(FIXTURE_RUN),
+            "--json",
+            "--fail-on",
+            "unknown",
+        ]
+    )
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["quality"]["findings"]["unknown"] is None
+    assert code == 1
+    assert "fail-on triggered: unknown" in captured.err
+
+    code = main(
+        [
+            "--config-dir",
+            str(config_dir),
+            "pipeline",
+            "insights",
+            "--run",
+            str(FIXTURE_RUN),
+            "--json",
+            "--fail-on",
+            "timeout",
+        ]
+    )
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["findings"]["timeout"] is False
+    assert code == 0
+
+
 def test_resolve_run_dir_by_id_and_missing(tmp_path: Path, monkeypatch):
     root = tmp_path / "reports" / "pipeline-runs"
     target = root / "my-run"
