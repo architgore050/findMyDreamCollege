@@ -189,7 +189,9 @@ class FakePublishableClaimsRepo:
     def __init__(self, _database: object) -> None:
         pass
 
-    def list_publishable_for_entity(self, entity_id: int, **_kwargs: object) -> list[SimpleNamespace]:
+    def list_publishable_for_entity(
+        self, entity_id: int, **_kwargs: object
+    ) -> list[SimpleNamespace]:
         if entity_id != 11:
             return []
         return [

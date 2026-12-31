@@ -498,9 +498,7 @@ def test_compare_distinct_ids_required(pg_database) -> None:
     programme = _programme(pg_database, institution.id, f"CompareDistinct MLT {suffix}")
     _db_override(pg_database)
     try:
-        dup = client.post(
-            "/api/compare", json={"ids": [programme.id, programme.id], "profile": {}}
-        )
+        dup = client.post("/api/compare", json={"ids": [programme.id, programme.id], "profile": {}})
         assert dup.status_code == 422, dup.text
         single = client.post("/api/compare", json={"ids": [programme.id], "profile": {}})
         assert single.status_code == 422, single.text
@@ -578,9 +576,7 @@ def test_rerun_profile_change_rescores_not_skipped(pg_database, monkeypatch) -> 
     scores = ScoresRepo(pg_database)
     _db_override(pg_database)
     try:
-        first = client.post(
-            "/api/scoring/rerun", json={"profile": profile_a}, headers=headers
-        )
+        first = client.post("/api/scoring/rerun", json={"profile": profile_a}, headers=headers)
         assert first.status_code == 200, first.text
         assert first.json()["written"] >= 1
         latest_a = scores.latest_for_entity(institution.id)
@@ -588,9 +584,7 @@ def test_rerun_profile_change_rescores_not_skipped(pg_database, monkeypatch) -> 
         assert latest_a.result["profile_hash"] == _profile_hash(profile_a)
         assert latest_a.result["predicate_registry_version"]
 
-        second = client.post(
-            "/api/scoring/rerun", json={"profile": profile_b}, headers=headers
-        )
+        second = client.post("/api/scoring/rerun", json={"profile": profile_b}, headers=headers)
         assert second.status_code == 200, second.text
         # B is a different profile identity: it must be written, not skipped.
         assert second.json()["written"] >= 1, second.json()
@@ -599,13 +593,9 @@ def test_rerun_profile_change_rescores_not_skipped(pg_database, monkeypatch) -> 
         assert latest_b.result["profile_hash"] == _profile_hash(profile_b)
         assert latest_b.result["profile_hash"] != latest_a.result["profile_hash"]
 
-        ranked = client.post(
-            "/api/rankings", json={"profile": profile_b, "limit": 1000}
-        )
+        ranked = client.post("/api/rankings", json={"profile": profile_b, "limit": 1000})
         assert ranked.status_code == 200, ranked.text
-        row_b = next(
-            r for r in ranked.json()["items"] if r["programme"]["id"] == programme.id
-        )
+        row_b = next(r for r in ranked.json()["items"] if r["programme"]["id"] == programme.id)
         assert row_b["cost"]["living"] == "independent"
         # Persisted B score matches rankings under B, affordability included.
         assert latest_b.result["sub_scores"] == row_b["score"]["sub_scores"]
@@ -615,9 +605,7 @@ def test_rerun_profile_change_rescores_not_skipped(pg_database, monkeypatch) -> 
         )
 
         # Same identity again: now the skip is legitimate.
-        third = client.post(
-            "/api/scoring/rerun", json={"profile": profile_b}, headers=headers
-        )
+        third = client.post("/api/scoring/rerun", json={"profile": profile_b}, headers=headers)
         assert third.status_code == 200, third.text
         assert third.json()["written"] == 0
         assert third.json()["skipped"] >= 1
