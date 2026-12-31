@@ -82,6 +82,23 @@ def test_deadline_scales_with_content_length_and_clamps() -> None:
     assert fetch_policy_from_mapping({}).transfer_deadline_s(17000) == 49.0
 
 
+def test_frontier_lease_exceeds_max_transfer_by_margin() -> None:
+    # W2-C fixback: the claim lease must outlive the longest legitimate
+    # transfer (transfer.max_s) plus margin, or a live claim on a slow drip
+    # gets requeued under its owner. Derived in config/acquire.yaml as
+    # 1756 + 300 = 2056; the loader fallback derives the same way.
+    policy = fetch_policy_from_mapping({})
+    assert policy.transfer_max_s == 1756.0
+    assert policy.frontier_lease_s == policy.transfer_max_s + 300.0
+    assert policy.frontier_lease_s > policy.transfer_max_s
+    custom = fetch_policy_from_mapping({"transfer": {"max_s": 100}})
+    assert custom.frontier_lease_s == 400.0
+    # An explicit lease that cannot outlive one max-length transfer fails
+    # fast instead of silently requeueing live claims.
+    with pytest.raises(ValueError, match="frontier_lease_s"):
+        fetch_policy_from_mapping({"frontier_lease_s": 900})
+
+
 # --------------------------------------------------------------------------- httpx tier
 
 

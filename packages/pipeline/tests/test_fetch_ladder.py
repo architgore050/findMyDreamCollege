@@ -308,6 +308,15 @@ def test_ladder_reports_response_too_large_as_coded_failure() -> None:
     assert "response_too_large" in (result.error or "")
     assert "2000000" in (result.error or "")
     assert tiers[1].calls == 0
+    # W2-C fixback: oversize is deterministic and terminal, not retryable —
+    # response_too_large is deliberately absent from RETRYABLE_FAULT_KINDS,
+    # so the coded failure surfaces and the row expires/parks per frontier
+    # rules instead of being retried as if it might shrink.
+    from fmd.net.policy import RETRYABLE_FAULT_KINDS, error_fault_kind, failure_is_retryable
+
+    assert error_fault_kind(result.error) == "response_too_large"
+    assert "response_too_large" not in RETRYABLE_FAULT_KINDS
+    assert failure_is_retryable(status=0, error=result.error) is False
 
 
 def test_httpx_tier_aborts_stream_past_max_page_bytes(monkeypatch) -> None:

@@ -623,14 +623,21 @@ web_politeness:
     #     worst-case in-flight buffering stays ~1 GiB.
     #   Cost: a body over the bound aborts mid-stream with a coded
     #     response_too_large failure (bytes received + cap recorded), never
-    #     a silent truncation; the row stays retryable through the frontier.
+    #     a silent truncation. Oversize is deterministic, so the failure is
+    #     terminal: response_too_large is deliberately absent from
+    #     RETRYABLE_FAULT_KINDS (fmd/net/policy.py) — the coded failure
+    #     surfaces in the summary and the row expires/parks per frontier
+    #     rules instead of being retried as if it might shrink.
     max_page_bytes: ${FMD_MAX_PAGE_BYTES:-134217728}
     # Frontier claim lease: an in_progress row untouched this long is crash
-    # residue a later drain may requeue. 900 s is 15x the slowest single
-    # transfer deadline fraction a claim can legitimately span in one
-    # attempt at the registry's transfer.base_s (48 s) plus margin for a
-    # queued-behind-politeness claim; shorter would requeue live claims.
-    frontier_lease_s: ${FMD_FRONTIER_LEASE_S:-900}
+    # residue a later drain may requeue. Derivation: one claim can
+    # legitimately span a whole max-length transfer (transfer.max_s
+    # 1756 s below), so the lease must exceed that plus margin for the
+    # claim commit: 1756 + 300 = 2056 s. (The previous 900 s value, derived
+    # from transfer.base_s, requeued live claims on slow-drip transfers.)
+    # The loader enforces lease > transfer_max_s and derives this same
+    # 300 s margin when the key is absent (FRONTIER_LEASE_MARGIN_S).
+    frontier_lease_s: ${FMD_FRONTIER_LEASE_S:-2056}
     # Blocked (quarantined) frontier rows revive after this cooldown: 6 h
     # mirrors the politeness circuit-breaker quarantine
     # (FIVE_XX_QUARANTINE_HOURS in fmd/fetch/politeness.py).

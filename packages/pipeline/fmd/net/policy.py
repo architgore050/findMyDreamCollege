@@ -259,6 +259,14 @@ def host_bundle(bundles: Mapping[str, str], url: str) -> str | None:
     return best[1] if best else None
 
 
+#: Margin added to the maximum transfer deadline to derive the frontier
+#: claim lease: a claim can legitimately span one whole max-length transfer
+#: (``transfer_max_s``), so the lease must exceed it or a live claim on a
+#: slow drip is requeued under its owner. Lease = transfer_max_s + 300 s
+#: (config/acquire.yaml carries the same arithmetic: 1756 + 300 = 2056).
+FRONTIER_LEASE_MARGIN_S: float = 300.0
+
+
 @dataclass(frozen=True)
 class FetchPolicy:
     """All network numbers the fetch path uses, from the registry.
@@ -367,13 +375,22 @@ class FetchPolicy:
     #: How long a frontier ``in_progress`` claim may sit untouched before a
     #: later drain may requeue it (``web_politeness.fetch.frontier_lease_s``).
     #: A fresh claim is live work; only an expired lease is crash residue.
-    frontier_lease_s: float = 900.0
+    #: Default derives from the transfer deadline: 1756 + 300 = 2056 s, so a
+    #: claim spanning one max-length transfer is never stolen as stale.
+    frontier_lease_s: float = 2056.0
     #: Recheck cooldown stamped on a blocked (quarantined) frontier row
     #: (``web_politeness.fetch.blocked_recheck_s``): after it elapses the row
     #: revives to ``queued`` like a parked failed row.
     blocked_recheck_s: float = 21_600.0
 
     def __post_init__(self) -> None:
+        if self.frontier_lease_s <= self.transfer_max_s:
+            raise ValueError(
+                "frontier_lease_s must exceed transfer_max_s "
+                f"(lease {self.frontier_lease_s!r}s <= max transfer "
+                f"{self.transfer_max_s!r}s): a claim spanning one max-length "
+                "transfer would be requeued under its live owner"
+            )
         object.__setattr__(self, "host_timeouts", dict(self.host_timeouts or {}))
         object.__setattr__(self, "ca_bundles", dict(self.ca_bundles or {}))
         if self.robots_retry is None:
@@ -661,7 +678,11 @@ def fetch_policy_from_mapping(value: Any) -> FetchPolicy:
         max_page_bytes=_declared_int(
             raw.get("max_page_bytes"), 134_217_728, key="max_page_bytes", minimum=1
         ),
-        frontier_lease_s=_positive(raw.get("frontier_lease_s"), 900.0, key="frontier_lease_s"),
+        frontier_lease_s=_positive(
+            raw.get("frontier_lease_s"),
+            transfer_max_s + FRONTIER_LEASE_MARGIN_S,
+            key="frontier_lease_s",
+        ),
         blocked_recheck_s=_positive(
             raw.get("blocked_recheck_s"), 21_600.0, key="blocked_recheck_s"
         ),
