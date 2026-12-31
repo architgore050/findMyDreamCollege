@@ -419,9 +419,17 @@ def detect(
             if found is not None:
                 flags.append(found)
         if "yoy_jump_gt_2sigma" in flag_weights:
+            # Pool by canonical predicate plus declared registry aliases (same
+            # resolver as _canonical), so an alias-spelled previous claim
+            # (e.g. median_salary) still compares against a canonical current
+            # claim (salary.median) and vice versa.
+            canonical = _canonical(claim, predicates)
+            registry = predicates if predicates is not None else _default_predicates()
+            names = (canonical, *registry.aliases_for(canonical))
             previous_claims = [
                 other
-                for other in index.all(claim.predicate)
+                for name in names
+                for other in index.all(name)
                 if other is not claim
                 and other.observed_at is not None
                 and claim.observed_at is not None
@@ -437,7 +445,9 @@ def detect(
             if found is not None:
                 flags.append(found)
 
-    return tuple(sorted(flags, key=lambda f: (f.flag_id, str(f.claim_id), f.predicate)))
+    return tuple(
+        sorted(flags, key=lambda f: (f.flag_id, *_claim_id_order(f.claim_id), f.predicate))
+    )
 
 
 def confidence_penalties(

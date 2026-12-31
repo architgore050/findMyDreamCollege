@@ -192,6 +192,27 @@ def test_yoy_jump_needs_peer_sigma(weights: dict[str, float]) -> None:
     }
 
 
+def test_yoy_jump_pools_alias_previous_against_canonical_current(
+    weights: dict[str, float],
+) -> None:
+    """Fix-back: an alias-spelled previous claim (median_salary, alias of
+    salary.median) must pool against a canonical current claim."""
+
+    previous = claim(
+        "median_salary", 300000, unit="INR", claim_id=11, observed_at=NOW - timedelta(days=400)
+    )
+    current = claim(
+        "salary.median",
+        600000,
+        unit="INR",
+        claim_id=12,
+        observed_at=NOW,
+        qualifier={"peer_sigma": 50000},
+    )
+    flags = detect([previous, current], weights)
+    assert [f.claim_id for f in flags if f.flag_id == "yoy_jump_gt_2sigma"] == [12]
+
+
 def test_confidence_penalties_are_multiplicative(weights: dict[str, float]) -> None:
     flags = detect(
         [
