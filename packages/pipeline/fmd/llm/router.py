@@ -491,6 +491,15 @@ class ModelRouter:
         the coded error in ``raw_response``, zero tokens, zero cost —
         written only when a sink is configured, never raising into the
         caller's error path.
+
+        The row records the EFFECTIVE guided-JSON mode and degradation
+        exactly as the success/cache paths do (CR-41): the effective
+        profile is recomputed through ``_guided_profile`` for the profile's
+        provider, so a degrading profile audits ``guided_json=False`` with
+        ``guided_json_degraded_reason`` set — never the declared value
+        dressed up as the mode that ran. Only when the provider itself
+        cannot be resolved (no call was ever attempted) does the row fall
+        back to the declared profile with no degradation claimed.
         """
         if self.sink is None:
             return
@@ -498,6 +507,13 @@ class ModelRouter:
             profile = self._profile(purpose)
         except LLMError:
             return
+        try:
+            provider = self._get_provider(profile.provider)
+            effective_profile, _effective_system, degraded_reason = self._guided_profile(
+                provider, profile, schema, system
+            )
+        except LLMError:
+            effective_profile, degraded_reason = profile, None
         self.sink.record(
             LLMCallLog(
                 purpose=purpose,
@@ -508,12 +524,12 @@ class ModelRouter:
                 params={
                     "schema": schema.__name__,
                     "input_ref": input_ref,
-                    "temperature": profile.temperature,
-                    "guided_json": profile.guided_json,
+                    "temperature": effective_profile.temperature,
+                    "guided_json": effective_profile.guided_json,
                     "guided_json_declared": profile.guided_json,
-                    "guided_json_degraded": False,
-                    "guided_json_degraded_reason": None,
-                    "max_tokens": profile.max_tokens,
+                    "guided_json_degraded": degraded_reason is not None,
+                    "guided_json_degraded_reason": degraded_reason,
+                    "max_tokens": effective_profile.max_tokens,
                     "error": error,
                 },
                 raw_response=json.dumps({"error": error}),

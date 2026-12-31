@@ -2911,6 +2911,88 @@ def _standalone_number(text: str, hit: tuple[int, int]) -> bool:
     return not (start >= 2 and text[start - 1] in ".," and text[start - 2].isdigit())
 
 
+#: A canonical numeric token (see ``_cell_norm``): optional sign, optional
+#: currency code, digits with optional decimal part, optional ``%``.
+#: Grouping commas are already removed by canonicalisation, but the class
+#: keeps them so the definition reads on the printed form too.
+_NUMERIC_TOKEN_NORM = re.compile(
+    r"^[+-]?(?:(?:INR|USD|GBP|EUR|AUD|CAD|AED|SGD|JPY|CHF)\s*)?\d[\d,]*(?:\.\d+)?%?$"
+)
+
+
+def _numeric_occurrence_is_standalone(haystack: str, needle: str, start: int, end: int) -> bool:
+    """Whether one numeric occurrence is a whole token in ``haystack``.
+
+    Precise boundary definition (canonical text, occurrence ``[start, end)``):
+
+    * a neighbouring digit continues the number — ``20`` inside ``1200``,
+      ``2026`` inside ``12026`` — so either side being a digit rejects;
+    * a neighbouring ``.``/``,`` rejects only when it joins digits: on the
+      right when a digit follows it (``20`` in ``20.5``), on the left when a
+      digit precedes it (``5`` in ``20.5``). A trailing sentence ``.``/``,``
+      (space or end beyond it) is ordinary punctuation, a boundary;
+    * a ``+``/``-`` directly attached at a token start (string start, or
+      preceded by a non-alphanumeric, non-``.`` character) is the sign of
+      the printed token: an unsigned needle there is a *different* signed
+      token (``20`` in ``-20``/``+20`` rejects; needle ``-20`` in ``-20``
+      passes). A sign/hyphen preceded by an alphanumeric character is a
+      range or word separator (``27`` in ``2026-27``), a boundary.
+    """
+    if start > 0:
+        left = haystack[start - 1]
+        if left.isdigit():
+            return False
+        if left in ".," and start >= 2 and haystack[start - 2].isdigit():
+            return False
+        if left in "+-":
+            if needle[:1] in "+-":
+                return False
+            if start == 1 or not (haystack[start - 2].isalnum() or haystack[start - 2] == "."):
+                return False
+    if end < len(haystack):
+        right = haystack[end]
+        if right.isdigit():
+            return False
+        if right in ".," and end + 1 < len(haystack) and haystack[end + 1].isdigit():
+            return False
+    return True
+
+
+def _value_occurs_as_token(value_text: Any, span_text: str) -> bool:
+    """Whether ``value_text`` occurs in ``span_text`` as a whole token.
+
+    Both sides are canonicalised (``_cell_norm``: currency codes, grouping
+    commas between digits, whitespace), so a row cell printed as
+    ``INR 8,500.00`` matches the same printed token in the span, while
+    ``20`` inside ``batch 1200`` is not that token. An occurrence counts
+    only when it is not flanked into a larger token of the same class:
+
+    * numeric needle (``_NUMERIC_TOKEN_NORM``): ``_numeric_occurrence_is_standalone``;
+    * textual needle: neither neighbour may be alphanumeric.
+
+    An empty needle keeps the prior containment behaviour (``""`` occurs
+    in every span); callers invoke this only for a non-empty row cell.
+    """
+    needle = _cell_norm(value_text)
+    if not needle:
+        return True
+    haystack = _cell_norm(span_text)
+    numeric = _NUMERIC_TOKEN_NORM.match(needle) is not None
+    start = haystack.find(needle)
+    while start != -1:
+        end = start + len(needle)
+        if numeric:
+            if _numeric_occurrence_is_standalone(haystack, needle, start, end):
+                return True
+        elif not (
+            (start > 0 and haystack[start - 1].isalnum())
+            or (end < len(haystack) and haystack[end].isalnum())
+        ):
+            return True
+        start = haystack.find(needle, start + 1)
+    return False
+
+
 def _row_prints_quote(row_text: str, quote_norm: str, header_text: str = "") -> bool:
     """Whether every token of the quote appears in the row text, in order.
 
@@ -7033,23 +7115,25 @@ def _build_claim(  # noqa: PLR0913 - explicit gates are clearer than a bag of st
 
     # ARCH-10/CR-09 value-in-span: a row-scoped numeric value is parsed from
     # the row's value cell, which ``_value_cell_for`` may have picked by its
-    # last-numeric fallback. The published span must contain that cell —
-    # a number absent from its own quote is not evidence (invariant 3). The
-    # same containment validates the ``value_quote`` stamped below.
+    # last-numeric fallback. The published span must contain that cell AS A
+    # WHOLE TOKEN (``_value_occurs_as_token``) — a number absent from its own
+    # quote, or present only inside a longer token (``20`` inside ``1200``),
+    # is not evidence (invariant 3). The same containment validates the
+    # ``value_quote`` stamped below.
     value_span_text = _value_span_text(entry)
     if (
         spec.unit_kind in _NUMERIC_UNIT_KINDS
         and value_span_text != match.quote
-        and _cell_norm(value_span_text) not in _cell_norm(match.quote)
+        and not _value_occurs_as_token(value_span_text, match.quote)
     ):
         return Rejection(
             field=entry.name,
             predicate=spec.predicate,
             reason="value_cell_outside_span",
             detail=(
-                f"value cell {value_span_text!r} does not occur inside the "
-                f"published span {match.quote!r}; refusing to publish a value "
-                "absent from its own quote"
+                f"value cell {value_span_text!r} does not occur as a whole "
+                f"token inside the published span {match.quote!r}; refusing "
+                "to publish a value absent from its own quote"
             ),
             quote=entry.quote,
         )

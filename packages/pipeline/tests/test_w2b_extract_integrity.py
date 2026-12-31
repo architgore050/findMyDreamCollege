@@ -99,6 +99,123 @@ def test_row_value_cell_outside_the_published_span_is_rejected_coded() -> None:
     assert rejection.reason == "value_cell_outside_span"
 
 
+def test_value_cell_inside_a_longer_number_token_is_rejected_coded() -> None:
+    """Token boundary: the row's value cell is ``20``, but the published span
+    prints only the longer token ``1200`` ("Batch 1200 ..."). Raw substring
+    containment passes on the ``20`` inside ``1200`` and publishes 20 against
+    batch 1200; boundary-aware containment must reject coded instead."""
+    tables = [
+        _table(
+            [
+                HEADER,
+                [
+                    "1",
+                    "Institute 1 Medical College",
+                    "Batch 1200 B.Sc. Medical Laboratory Technology",
+                    "20",
+                ],
+            ]
+        )
+    ]
+    text = _linearise(tables)
+    document = SeatMatrix(
+        intake=_field(
+            "Batch 1200 B.Sc. Medical Laboratory Technology",
+            context="Institute 1 Medical College",
+        )
+    )
+
+    result = validate_document(
+        document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED, tables=tables
+    )
+
+    assert result.claims == []
+    rejection = next(item for item in result.rejections if item.field == "intake")
+    assert rejection.reason == "value_cell_outside_span"
+
+
+def test_value_cell_as_a_standalone_token_in_the_span_still_publishes() -> None:
+    """Control: ``20`` printed as its own token ("intake 20 seats") inside the
+    published span is boundary-valid and still publishes — the tightening
+    must not over-reject legitimately printed values."""
+    tables = [
+        _table(
+            [
+                HEADER,
+                [
+                    "1",
+                    "Institute 1 Medical College",
+                    "B.Sc. Medical Laboratory Technology intake 20 seats",
+                    "20",
+                ],
+            ]
+        )
+    ]
+    text = _linearise(tables)
+    document = SeatMatrix(
+        intake=_field(
+            "B.Sc. Medical Laboratory Technology intake 20 seats",
+            context="Institute 1 Medical College",
+        )
+    )
+
+    result = validate_document(
+        document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED, tables=tables
+    )
+
+    assert [claim.value for claim in result.claims] == [20]
+
+
+@pytest.mark.parametrize(
+    ("value", "span", "expected"),
+    [
+        # the reported shape: "20" inside the longer token "1200"
+        ("20", "batch 1200", False),
+        ("20", "intake 20 seats", True),
+        # dates: "2026" inside "12026" is not the year token
+        ("2026", "12026", False),
+        ("2026", "academic year 2026 intake", True),
+        # decimals: "20" is the integer part of the larger token "20.5"
+        ("20", "intake 20.5 seats", False),
+        ("20.5", "intake 20.5 seats", True),
+        ("20.5", "intake 120.5 seats", False),
+        ("5", "intake 20.5 seats", False),
+        # negatives: "-20" is a signed token; the unsigned "20" is not it
+        ("-20", "temperature -20 seats", True),
+        ("20", "temperature -20 seats", False),
+        ("20", "temperature -200 seats", False),
+        # hyphen ranges separate tokens: both ends are boundaries
+        ("2026", "session 2026-27 begins", True),
+        ("27", "session 2026-27 begins", True),
+        # printed grouping/currency forms canonicalise to the same token
+        ("1,200", "batch 1,200 students", True),
+        ("200", "batch 1,200 students", False),
+        ("8500.00", "INR 8,500.00 per year", True),
+        ("₹ 8,500.00", "Fee INR 8500.00 per year", True),
+        ("8500", "INR 18,500 per year", False),
+        # percent sign terminates the numeric token, it does not extend it
+        ("80", "students placed 80% today", True),
+        ("80%", "students placed 80% today", True),
+        # sentence punctuation is a boundary, not a decimal continuation
+        ("20", "seats: 20.", True),
+        ("20", "seats: 20, pending approval", True),
+        # textual needles: an alphanumeric neighbour extends the token
+        ("Science", "Laboratory Science seats", True),
+        ("Science", "LaboratoryScience seats", False),
+        ("Science", "Laboratory Sciences seats", False),
+        ("A+", "grade A+ overall", True),
+    ],
+)
+def test_value_containment_respects_token_boundaries(value: str, span: str, expected: bool) -> None:
+    """Boundary definition pinned in ``_value_occurs_as_token``: numeric
+    neighbours that are digits (or digit-joining ``.``/``,``, or a token-start
+    sign) extend the token; textual neighbours that are alphanumeric extend
+    it; punctuation and range hyphens are boundaries."""
+    from fmd.extract.validate import _value_occurs_as_token
+
+    assert _value_occurs_as_token(value, span) is expected
+
+
 def test_row_value_cell_inside_the_published_span_still_publishes() -> None:
     """Control: quoting label + value cell publishes, and ``value_quote``
     (the cell) is contained in the published quote."""
@@ -604,6 +721,134 @@ def test_guided_json_audit_records_effective_mode_and_degraded_reason() -> None:
     assert params["guided_json_declared"] is True
     assert params["guided_json_degraded"] is True
     assert params["guided_json_degraded_reason"] == "provider_unsupported_guided_json"
+
+
+def test_failed_call_audit_records_effective_guided_mode_not_declared() -> None:
+    """A forced provider failure on a profile whose guided JSON degrades:
+    the failed-call audit row (the verifier's bundle/repair hook) must show
+    the EFFECTIVE mode (False) plus the degradation reason — the same fields
+    the success path writes — never the declared True with degraded=False."""
+    from fmd.config.models import ProviderConfig
+    from fmd.db.repositories import LLMCallLog
+    from fmd.llm.providers import ProviderError
+    from fmd.llm.router import ModelRouter
+
+    class Answer(BaseModel):
+        value: int
+
+    class FailingDegradedProvider:
+        name = "local"
+        kind = "openai_compatible"
+        supports_guided_json = False
+        config = ProviderConfig(
+            kind="openai_compatible",
+            base_url="http://localhost:8010/v1",
+            supports_guided_json=False,
+        )
+
+        def complete(self, **kwargs: Any) -> Any:
+            raise ProviderError("connection_error", "simulated refusal")
+
+    class Sink:
+        def __init__(self) -> None:
+            self.calls: list[LLMCallLog] = []
+
+        def record(self, call: LLMCallLog) -> None:
+            self.calls.append(call)
+
+    models = _llm_models(
+        {
+            "local": {
+                "kind": "openai_compatible",
+                "base_url": "http://localhost:8010/v1",
+                "supports_guided_json": False,
+            }
+        },
+        {
+            "bulk_extract": {
+                "provider": "local",
+                "model": "m",
+                "guided_json": True,
+                "required": True,
+            }
+        },
+    )
+    sink = Sink()
+    router = ModelRouter(models, sink=sink, providers={"local": FailingDegradedProvider()})
+
+    with pytest.raises(ProviderError, match="simulated refusal"):
+        router.call("bulk_extract", Answer, "system", "user", "ref")
+    # The caller's failed-attempt hook (verifier bundle/repair path).
+    router.audit_failed_call(
+        "bulk_extract", Answer, "system", "user", "ref", error="connection_error: simulated refusal"
+    )
+
+    assert len(sink.calls) == 1
+    call = sink.calls[0]
+    params = call.params
+    assert params["guided_json"] is False  # EFFECTIVE mode, not the declared True
+    assert params["guided_json_declared"] is True
+    assert params["guided_json_degraded"] is True
+    assert params["guided_json_degraded_reason"] == "provider_unsupported_guided_json"
+    assert params["error"] == "connection_error: simulated refusal"
+    assert call.tokens_in == 0 and call.tokens_out == 0
+    assert call.cost_usd == 0.0
+    assert call.cache_hit is False
+
+
+def test_failed_call_audit_without_degradation_keeps_the_effective_mode() -> None:
+    """Control: a failing provider that DOES honour guided JSON audits the
+    effective mode as declared, with no degradation claimed."""
+    from fmd.config.models import ProviderConfig
+    from fmd.db.repositories import LLMCallLog
+    from fmd.llm.providers import ProviderError
+    from fmd.llm.router import ModelRouter
+
+    class Answer(BaseModel):
+        value: int
+
+    class FailingProvider:
+        name = "local"
+        kind = "openai_compatible"
+        supports_guided_json = True
+        config = ProviderConfig(kind="openai_compatible", base_url="http://localhost:8010/v1")
+
+        def complete(self, **kwargs: Any) -> Any:
+            raise ProviderError("connection_error", "simulated refusal")
+
+    class Sink:
+        def __init__(self) -> None:
+            self.calls: list[LLMCallLog] = []
+
+        def record(self, call: LLMCallLog) -> None:
+            self.calls.append(call)
+
+    models = _llm_models(
+        {"local": {"kind": "openai_compatible", "base_url": "http://localhost:8010/v1"}},
+        {
+            "bulk_extract": {
+                "provider": "local",
+                "model": "m",
+                "guided_json": True,
+                "required": True,
+            }
+        },
+    )
+    sink = Sink()
+    router = ModelRouter(models, sink=sink, providers={"local": FailingProvider()})
+
+    with pytest.raises(ProviderError, match="simulated refusal"):
+        router.call("bulk_extract", Answer, "system", "user", "ref")
+    router.audit_failed_call(
+        "bulk_extract", Answer, "system", "user", "ref", error="connection_error: simulated refusal"
+    )
+
+    assert len(sink.calls) == 1
+    params = sink.calls[0].params
+    assert params["guided_json"] is True
+    assert params["guided_json_declared"] is True
+    assert params["guided_json_degraded"] is False
+    assert params["guided_json_degraded_reason"] is None
 
 
 def test_gemini_probe_runs_without_type_error() -> None:
