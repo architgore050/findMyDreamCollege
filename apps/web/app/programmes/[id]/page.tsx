@@ -40,10 +40,29 @@ export default async function ProgrammePage({ params }: { params: Promise<{ id: 
     );
   }
 
-  const [detail, evidence] = await Promise.all([
-    apiProgramme(programmeId),
-    apiProgrammeEvidence(programmeId, { limit: 200 }),
-  ]);
+  const detail = await apiProgramme(programmeId);
+  // Evidence drill-down follows the server-reported total page by page
+  // (CR-75): no single request is asked for the whole evidence set, and no
+  // hard cap silently truncates it.
+  const evidencePages: Claim[] = [];
+  let evidenceTotal = 0;
+  let evidenceOk = false;
+  if (isOk(detail)) {
+    const pageSize = 200;
+    let offset = 0;
+    for (;;) {
+      const page = await apiProgrammeEvidence(programmeId, { limit: pageSize, offset });
+      if (!isOk(page)) break;
+      evidenceOk = true;
+      evidenceTotal = page.data.total;
+      evidencePages.push(...page.data.items);
+      offset += page.data.items.length;
+      if (page.data.items.length === 0 || offset >= page.data.total) break;
+    }
+  }
+  const evidence = evidenceOk
+    ? { items: evidencePages, total: evidenceTotal }
+    : { items: [] as Claim[], total: 0 };
 
   if (!isOk(detail)) {
     if (detail.state === "error" && detail.code === "not_found") {
@@ -62,7 +81,11 @@ export default async function ProgrammePage({ params }: { params: Promise<{ id: 
   }
 
   const data = detail.data;
-  const claims = mergeClaims(data, isOk(evidence) ? evidence.data.items : []);
+  const merged = mergeClaims(data, evidence.items);
+  for (const claim of data.modelled ?? []) {
+    if (!merged.some((existing) => existing.id === claim.id)) merged.push(claim);
+  }
+  const claims = merged;
   const institution = data.institution;
   const score = data.score;
   const subScores = score
@@ -72,7 +95,8 @@ export default async function ProgrammePage({ params }: { params: Promise<{ id: 
       })
     : [];
   const knownCount = data.claims.length;
-  const evidenceTotal = isOk(evidence) ? evidence.data.total : knownCount;
+  const evidenceDisplayTotal = evidenceOk ? evidenceTotal : knownCount;
+  const gamingFlags = score?.result?.gaming_flags ?? score?.gaming_flags;
 
   return (
     <div className="space-y-5">
@@ -114,7 +138,8 @@ export default async function ProgrammePage({ params }: { params: Promise<{ id: 
             recognition: {data.programme.recognition_status}
           </span>
           <span className="num text-stone-600">
-            {formatNumber(claims.length)} claims · {formatNumber(evidenceTotal)} in evidence index
+            {formatNumber(claims.length)} claims · {formatNumber(evidenceDisplayTotal)} in evidence
+            index
           </span>
         </div>
         <EnvelopeStamp meta={detail.meta} />
@@ -278,12 +303,40 @@ export default async function ProgrammePage({ params }: { params: Promise<{ id: 
             displayed verbatim when the API publishes them.
           </p>
         </div>
-        <EmptyPanel title="No red-flag records published" showSourcesLink={false}>
-          <p>
-            The API currently exposes no red-flag field on claims. Absence of flags means the check
-            has not run, not that the evidence is clean.
-          </p>
-        </EmptyPanel>
+        {gamingFlags === undefined ? (
+          <EmptyPanel title="Claim-integrity check not published" showSourcesLink={false}>
+            <p>
+              No gaming-flag result is stored on this programme&apos;s score row, so the check has
+              not run (or was not published) — that is not evidence the claims are clean.
+            </p>
+          </EmptyPanel>
+        ) : gamingFlags.length === 0 ? (
+          <EmptyPanel title="No flags raised" showSourcesLink={false}>
+            <p>The claim-integrity check ran on this score and raised no flags.</p>
+          </EmptyPanel>
+        ) : (
+          <ul className="panel divide-y divide-stone-200">
+            {gamingFlags.map((flag, index) => (
+              <li key={`${flag.flag_id}-${index}`} className="px-3 py-2 text-xs text-stone-800">
+                <span className="font-bold text-red-950">{flag.flag_id.replace(/_/g, " ")}</span>
+                {flag.predicate ? <span className="num"> · {flag.predicate}</span> : null}
+                {flag.claim_id !== null && flag.claim_id !== undefined ? (
+                  <span className="num"> · claim #{String(flag.claim_id)}</span>
+                ) : (
+                  <span> · no deciding claim published</span>
+                )}
+                {flag.evidence ? (
+                  <span className="block mt-0.5 text-stone-700">{flag.evidence}</span>
+                ) : null}
+                {flag.weight !== undefined ? (
+                  <span className="num block mt-0.5 text-[10px] text-stone-500">
+                    confidence penalty weight {flag.weight}
+                  </span>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        )}
       </section>
 
       <section className="space-y-2" aria-labelledby="evidence-title">
@@ -297,13 +350,17 @@ export default async function ProgrammePage({ params }: { params: Promise<{ id: 
               kept separate from measured ones.
             </p>
           </div>
-          {isOk(evidence) && evidence.data.total > evidence.data.items.length ? (
+          {evidenceTotal > evidence.items.length ? (
             <span className="num text-[11px] text-amber-950">
-              showing {evidence.data.items.length} of {evidence.data.total} claims
+              showing {evidence.items.length} of {evidenceTotal} claims
             </span>
           ) : null}
         </div>
-        {!isOk(evidence) ? <ApiFailurePanel result={evidence} /> : null}
+        {!evidenceOk ? (
+          <p className="text-[11px] text-amber-950">
+            The evidence index could not be read; showing the detail claims only.
+          </p>
+        ) : null}
         {claims.length === 0 ? (
           <EmptyPanel title="No claims resolve for this programme">
             <p>

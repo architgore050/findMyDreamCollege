@@ -2,9 +2,9 @@ import Link from "next/link";
 
 import { ApiFailurePanel, EmptyPanel } from "@/components/api-state";
 import { CompareForm } from "@/components/compare-form";
-import { CompareMatrix } from "@/components/compare-matrix";
+import { ComparePanel } from "@/components/compare-panel";
 import { ScoreBand } from "@/components/score-band";
-import { apiCompare, apiProgramme, isOk, type ApiResult } from "@/lib/api";
+import { apiProgramme, isOk, type ApiResult } from "@/lib/api";
 import type { ProgrammeDetail } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
@@ -31,10 +31,9 @@ export default async function ComparePage({
   const ids = parseIds(rawIds);
   const initialIds = ids.join(", ");
 
-  const [compare, details] = await Promise.all([
-    ids.length >= 2 ? apiCompare(ids) : Promise.resolve(null),
-    Promise.all(ids.map((id) => apiProgramme(id))),
-  ]);
+  // The Pareto comparison itself runs client-side with the stored profile
+  // (POST body); this server fetch only resolves display names/records.
+  const details = await Promise.all(ids.map((id) => apiProgramme(id)));
 
   const names: Record<number, string> = {};
   details.forEach((detail) => {
@@ -76,23 +75,19 @@ export default async function ComparePage({
         </EmptyPanel>
       ) : null}
 
-      {compare ? (
+      {ids.length >= 2 ? (
         <section className="space-y-2" aria-labelledby="pareto-title">
           <div>
             <h2 id="pareto-title" className="text-lg font-bold">
               Pareto matrix
             </h2>
             <p className="text-xs text-stone-600">
-              Dominance, differing claims and confidence are computed by the API. Pairs with an
-              UNKNOWN dimension are not comparable, and that is shown as a failure to rank, not as a
-              tie.
+              Dominance, differing claims and confidence are computed by the API against your stored
+              profile — the same scoring path as the shortlist. Pairs with an UNKNOWN dimension are
+              not comparable, and that is shown as a failure to rank, not as a tie.
             </p>
           </div>
-          {!isOk(compare) ? (
-            <ApiFailurePanel result={compare} />
-          ) : (
-            <CompareMatrix payload={compare.data} names={names} />
-          )}
+          <ComparePanel ids={ids} names={names} />
         </section>
       ) : null}
 

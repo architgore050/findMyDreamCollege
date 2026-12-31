@@ -7,6 +7,7 @@ import {
   apiReviewAliasAction,
   apiReviewAudit,
   apiReviewClaimAction,
+  apiReviewClaimContext,
   apiReviewDocumentAction,
   apiReviewQueue,
   isOk,
@@ -15,11 +16,20 @@ import {
 import type {
   ReviewAliasItem,
   ReviewAuditRecord,
+  ReviewClaimContext,
   ReviewClaimItem,
   ReviewDocumentItem,
   ReviewQueuePayload,
   ReviewQueueKind,
 } from "@/lib/types";
+
+export type ClaimActionBody = {
+  action: "accept" | "reject" | "correct";
+  corrected_quote?: string;
+  corrected_value?: unknown;
+  corrected_unit?: string;
+  note?: string;
+};
 
 /**
  * The review console (brief §18.7): the last human gate before evidence is
@@ -95,15 +105,19 @@ function AuditTrail({ records }: { records: ReviewAuditRecord[] }) {
 export function ClaimCard({
   item,
   busy,
+  context,
   onAction,
 }: {
   item: ReviewClaimItem;
   busy: boolean;
-  onAction: (id: number, body: { action: "accept" | "reject" | "correct"; corrected_quote?: string; note?: string }) => void;
+  context?: ReviewClaimContext | null;
+  onAction: (id: number, body: ClaimActionBody) => void;
 }) {
   const [mode, setMode] = useState<"reject" | "correct" | null>(null);
   const [note, setNote] = useState("");
   const [correctedQuote, setCorrectedQuote] = useState("");
+  const [correctedValue, setCorrectedValue] = useState("");
+  const [correctedUnit, setCorrectedUnit] = useState("");
   const qualifier = (item.qualifier ?? {}) as { page_no?: unknown; bbox?: unknown };
   const needsNoteWarning = mode === "reject" && item.verification_status === "supported";
 
@@ -118,8 +132,28 @@ export function ClaimCard({
       <blockquote className="mt-2 border-l-2 border-stone-400 bg-stone-50 px-2 py-1 text-sm text-stone-900">
         “{item.quote}”
       </blockquote>
+      {context ? (
+        <div className="mt-2" aria-label={`source context for claim ${item.id}`}>
+          <h4 className="text-[11px] font-bold uppercase tracking-wide text-stone-600">
+            Source context
+          </h4>
+          <p className="mt-1 whitespace-pre-wrap border border-stone-200 bg-white px-2 py-1 text-xs text-stone-800">
+            {context.before}
+            <mark className="bg-amber-200 px-0.5">{context.highlighted}</mark>
+            {context.after}
+          </p>
+          {!context.span_resolves ? (
+            <p className="mt-1 text-[11px] font-semibold text-red-950" role="note">
+              Warning: the stored span does not resolve to the quote in the extraction text.
+            </p>
+          ) : null}
+        </div>
+      ) : null}
       <dl className="mt-2 flex flex-wrap gap-x-4 gap-y-1">
-        <Field label="value">{String(item.value)}{item.unit ? ` ${item.unit}` : ""}</Field>
+        <Field label="value">
+          {String(item.value)}
+          {item.unit ? ` ${item.unit}` : ""}
+        </Field>
         <Field label="span">
           {item.char_start}–{item.char_end}
         </Field>
@@ -192,8 +226,9 @@ export function ClaimCard({
           />
           <button
             className="rounded border border-red-800 bg-red-50 px-2 py-1 text-xs font-bold text-red-950 disabled:opacity-50"
-            disabled={busy}
+            disabled={busy || (needsNoteWarning && note.trim() === "")}
             onClick={() => {
+              if (needsNoteWarning && note.trim() === "") return;
               onAction(item.id, { action: "reject", note: note || undefined });
               setMode(null);
               setNote("");
@@ -214,6 +249,26 @@ export function ClaimCard({
             rows={2}
             value={correctedQuote}
           />
+          <div className="flex flex-wrap gap-2">
+            <input
+              aria-label={`corrected value for claim ${item.id}`}
+              className="w-40 rounded border border-stone-400 px-2 py-1 text-xs"
+              onChange={(event) => setCorrectedValue(event.target.value)}
+              placeholder={`corrected value (was ${String(item.value)})`}
+              value={correctedValue}
+            />
+            <input
+              aria-label={`corrected unit for claim ${item.id}`}
+              className="w-32 rounded border border-stone-400 px-2 py-1 text-xs"
+              onChange={(event) => setCorrectedUnit(event.target.value)}
+              placeholder={`unit (was ${item.unit ?? "—"})`}
+              value={correctedUnit}
+            />
+          </div>
+          <p className="text-[11px] text-stone-600">
+            The corrected value must occur inside the corrected quote, or the API refuses it. Leave
+            the value blank to keep the current one.
+          </p>
           <textarea
             aria-label={`correction note for claim ${item.id}`}
             className="w-full rounded border border-stone-400 px-2 py-1 text-xs"
@@ -224,16 +279,29 @@ export function ClaimCard({
           />
           <button
             className="rounded border border-stone-700 bg-white px-2 py-1 text-xs font-bold text-stone-800 disabled:opacity-50"
-            disabled={busy}
+            disabled={busy || correctedQuote.trim() === "" || note.trim() === ""}
             onClick={() => {
+              if (correctedQuote.trim() === "" || note.trim() === "") return;
+              const numericValue = Number(correctedValue.trim());
               onAction(item.id, {
                 action: "correct",
                 corrected_quote: correctedQuote,
+                ...(correctedValue.trim() === ""
+                  ? {}
+                  : {
+                      corrected_value:
+                        correctedValue.trim() !== "" && Number.isFinite(numericValue)
+                          ? numericValue
+                          : correctedValue.trim(),
+                    }),
+                ...(correctedUnit.trim() === "" ? {} : { corrected_unit: correctedUnit.trim() }),
                 note: note || undefined,
               });
               setMode(null);
               setNote("");
               setCorrectedQuote("");
+              setCorrectedValue("");
+              setCorrectedUnit("");
             }}
             type="button"
           >
@@ -264,9 +332,7 @@ export function AliasCard({
       </div>
       <dl className="mt-2 flex flex-wrap gap-x-4 gap-y-1">
         <Field label="type">{item.alias_type}</Field>
-        <Field label="entity">
-          {item.entity_name ?? `#${item.entity_id}`}
-        </Field>
+        <Field label="entity">{item.entity_name ?? `#${item.entity_id}`}</Field>
         <Field label="confidence">{item.confidence ?? "—"}</Field>
       </dl>
       {item.quote ? (
@@ -309,7 +375,10 @@ export function DocumentCard({
 }: {
   item: ReviewDocumentItem;
   busy: boolean;
-  onAction: (id: number, body: { action: "link_entity" | "mark_not_applicable"; entity_id?: number; note?: string }) => void;
+  onAction: (
+    id: number,
+    body: { action: "link_entity" | "mark_not_applicable"; entity_id?: number; note?: string },
+  ) => void;
 }) {
   const [entityId, setEntityId] = useState("");
   const parsedEntityId = Number.parseInt(entityId, 10);
@@ -371,6 +440,7 @@ export function ReviewQueueView({
   busyId,
   actionError,
   auditsBySubject,
+  claimContexts,
   onPage,
   onClaimAction,
   onAliasAction,
@@ -381,10 +451,14 @@ export function ReviewQueueView({
   busyId: number | null;
   actionError: string | null;
   auditsBySubject: Record<number, ReviewAuditRecord[]>;
+  claimContexts?: Record<number, ReviewClaimContext>;
   onPage: (delta: 1 | -1) => void;
-  onClaimAction: (id: number, body: { action: "accept" | "reject" | "correct"; corrected_quote?: string; note?: string }) => void;
+  onClaimAction: (id: number, body: ClaimActionBody) => void;
   onAliasAction: (id: number, action: "confirm" | "reject") => void;
-  onDocumentAction: (id: number, body: { action: "link_entity" | "mark_not_applicable"; entity_id?: number; note?: string }) => void;
+  onDocumentAction: (
+    id: number,
+    body: { action: "link_entity" | "mark_not_applicable"; entity_id?: number; note?: string },
+  ) => void;
 }) {
   const hasPrev = payload.offset > 0;
   const hasNext = payload.offset + payload.items.length < payload.total;
@@ -395,13 +469,16 @@ export function ReviewQueueView({
           {KIND_LABEL[kind]} awaiting a decision
         </h2>
         <p className="num text-[11px] text-stone-600">
-          {payload.total} queued · showing {payload.offset}–
-          {payload.offset + payload.items.length} · order: {payload.ordering ?? "queue order"}
+          {payload.total} queued · showing {payload.offset}–{payload.offset + payload.items.length}{" "}
+          · order: {payload.ordering ?? "queue order"}
         </p>
       </div>
 
       {actionError ? (
-        <p className="border border-red-700 bg-red-50 px-3 py-2 text-xs font-semibold text-red-950" role="alert">
+        <p
+          className="border border-red-700 bg-red-50 px-3 py-2 text-xs font-semibold text-red-950"
+          role="alert"
+        >
           {actionError}
         </p>
       ) : null}
@@ -421,6 +498,7 @@ export function ReviewQueueView({
                 <div key={`claim-${item.id}`}>
                   <ClaimCard
                     busy={busyId === item.id}
+                    context={claimContexts?.[item.id] ?? null}
                     item={item as ReviewClaimItem}
                     onAction={onClaimAction}
                   />
@@ -485,6 +563,7 @@ export function ReviewConsole() {
   const [busyId, setBusyId] = useState<number | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [auditsBySubject, setAuditsBySubject] = useState<Record<number, ReviewAuditRecord[]>>({});
+  const [contextsById, setContextsById] = useState<Record<number, ReviewClaimContext>>({});
 
   const load = useCallback(
     async (nextKind: ReviewQueueKind, nextOffset: number, adminToken: string) => {
@@ -505,6 +584,20 @@ export function ReviewConsole() {
           }),
         );
         setAuditsBySubject(audits);
+        if (nextKind === "claim") {
+          const contexts: Record<number, ReviewClaimContext> = {};
+          await Promise.all(
+            value.data.items.map(async (item) => {
+              const context = await apiReviewClaimContext(item.id, {
+                headers: { "X-Admin-Token": adminToken },
+              });
+              if (isOk(context)) contexts[item.id] = context.data;
+            }),
+          );
+          setContextsById(contexts);
+        } else {
+          setContextsById({});
+        }
       }
     },
     [],
@@ -534,10 +627,7 @@ export function ReviewConsole() {
   );
 
   const handleClaimAction = useCallback(
-    async (
-      id: number,
-      body: { action: "accept" | "reject" | "correct"; corrected_quote?: string; note?: string },
-    ) => {
+    async (id: number, body: ClaimActionBody) => {
       setBusyId(id);
       setActionError(null);
       const value = await apiReviewClaimAction(id, body, {
@@ -558,9 +648,13 @@ export function ReviewConsole() {
     async (id: number, action: "confirm" | "reject") => {
       setBusyId(id);
       setActionError(null);
-      const value = await apiReviewAliasAction(id, { action }, {
-        headers: { "X-Admin-Token": token },
-      });
+      const value = await apiReviewAliasAction(
+        id,
+        { action },
+        {
+          headers: { "X-Admin-Token": token },
+        },
+      );
       setBusyId(null);
       if (!isOk(value)) {
         setActionError(value.message);
@@ -600,8 +694,8 @@ export function ReviewConsole() {
         <h2 className="text-sm font-bold">Admin token required</h2>
         <p className="mt-1 text-xs text-stone-700">
           Every review endpoint is gated by the API&apos;s admin token (no user accounts in v1).
-          Paste it once; it stays in this page&apos;s memory only — never stored, never logged —
-          and is sent as <code className="num">X-Admin-Token</code> to the API alone.
+          Paste it once; it stays in this page&apos;s memory only — never stored, never logged — and
+          is sent as <code className="num">X-Admin-Token</code> to the API alone.
         </p>
         <div className="mt-2 flex flex-wrap items-center gap-2">
           <input
@@ -666,6 +760,7 @@ export function ReviewConsole() {
           actionError={actionError}
           auditsBySubject={auditsBySubject}
           busyId={busyId}
+          claimContexts={contextsById}
           kind={kind}
           onAliasAction={(id, action) => void handleAliasAction(id, action)}
           onClaimAction={(id, body) => void handleClaimAction(id, body)}

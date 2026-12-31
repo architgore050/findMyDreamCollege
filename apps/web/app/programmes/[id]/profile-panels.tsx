@@ -285,7 +285,15 @@ export function ProgrammeProfilePanels({ programmeId }: { programmeId: number })
     let cancelled = false;
     setCost(null);
     setFilters(null);
-    void apiProgrammeCost(programmeId, profile, "hostel", {
+    // The selected scenario mirrors the profile's first usable living
+    // preference (the API maps the same way for rankings); both scenarios
+    // always come back in the payload.
+    const living =
+      profile.living_preference?.find(
+        (preference): preference is "hostel" | "independent" =>
+          preference === "hostel" || preference === "independent",
+      ) ?? "hostel";
+    void apiProgrammeCost(programmeId, profile, living, {
       signal: controller.signal,
     }).then((value) => {
       if (!cancelled) setCost(value);

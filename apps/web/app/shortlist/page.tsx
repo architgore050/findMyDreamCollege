@@ -11,10 +11,19 @@ export const metadata = {
   title: "Shortlist — findMyDreamCollege",
 };
 
-export default async function ShortlistPage() {
+export default async function ShortlistPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ offset?: string | string[] }>;
+}) {
   // Server-rendered inventory only. The profile never reaches this server: the
   // ranked shortlist is fetched by the client from the browser-stored profile.
-  const programmes = await apiProgrammes({ limit: 25 });
+  const { offset: rawOffset } = await searchParams;
+  const offsetText = Array.isArray(rawOffset) ? rawOffset[0] : rawOffset;
+  const parsedOffset = Number(offsetText ?? 0);
+  const offset = Number.isInteger(parsedOffset) && parsedOffset > 0 ? parsedOffset : 0;
+  const pageSize = 25;
+  const programmes = await apiProgrammes({ limit: pageSize, offset });
 
   return (
     <div className="space-y-5">
@@ -58,8 +67,8 @@ export default async function ShortlistPage() {
           ) : (
             <>
               <p className="num text-[11px] text-stone-600">
-                Showing {programmes.data.items.length} of {formatNumber(programmes.data.total)}{" "}
-                programmes
+                Showing {offset}–{offset + programmes.data.items.length} of{" "}
+                {formatNumber(programmes.data.total)} in-scope programmes
               </p>
               <div className="panel overflow-x-auto">
                 <table>
@@ -122,6 +131,24 @@ export default async function ShortlistPage() {
                   </tbody>
                 </table>
               </div>
+              <nav aria-label="Inventory pagination" className="flex flex-wrap gap-2">
+                {offset > 0 ? (
+                  <Link
+                    className="btn"
+                    href={`/shortlist?offset=${Math.max(0, offset - pageSize)}`}
+                  >
+                    ← Previous page
+                  </Link>
+                ) : null}
+                {offset + programmes.data.items.length < programmes.data.total ? (
+                  <Link
+                    className="btn"
+                    href={`/shortlist?offset=${offset + programmes.data.items.length}`}
+                  >
+                    Next page →
+                  </Link>
+                ) : null}
+              </nav>
               <p className="text-[11px] text-stone-600">
                 Internship months are part of the academic programme, never counted as work
                 experience (brief §4).

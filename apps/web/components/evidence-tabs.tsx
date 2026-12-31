@@ -79,11 +79,15 @@ export function EvidenceTabs({ claims }: { claims: Claim[] }) {
     (claim) => claim.method === "extracted" || claim.method === "derived",
   );
   const modelled = claims.filter((claim) => claim.method === "modelled");
+  // CR-79: user_provided claims are a valid method and must render — neither
+  // measured nor modelled. Every schema method appears in exactly one tab.
+  const userProvided = claims.filter((claim) => claim.method === "user_provided");
   const tabs = [
     { id: "measured", label: `Measured (${measured.length})`, claims: measured },
     { id: "modelled", label: `Modelled (${modelled.length})`, claims: modelled },
+    { id: "user_provided", label: `User-provided (${userProvided.length})`, claims: userProvided },
   ] as const;
-  const [active, setActive] = useState<"measured" | "modelled">("measured");
+  const [active, setActive] = useState<"measured" | "modelled" | "user_provided">("measured");
 
   function move(direction: number) {
     const index = tabs.findIndex((tab) => tab.id === active);
@@ -125,7 +129,7 @@ export function EvidenceTabs({ claims }: { claims: Claim[] }) {
                 setActive("measured");
               } else if (event.key === "End") {
                 event.preventDefault();
-                setActive("modelled");
+                setActive("user_provided");
               }
             }}
           >
@@ -146,7 +150,9 @@ export function EvidenceTabs({ claims }: { claims: Claim[] }) {
             <p className="px-3 py-4 text-xs text-stone-600">
               {tab.id === "measured"
                 ? "No extracted or derived claims exist for this programme yet. That is an evidence gap, not a zero."
-                : "No modelled claims were produced. Nothing has been imputed in its place."}
+                : tab.id === "modelled"
+                  ? "No modelled claims were produced. Nothing has been imputed in its place."
+                  : "No user-provided claims exist for this programme."}
             </p>
           ) : (
             <ClaimList claims={tab.claims} />

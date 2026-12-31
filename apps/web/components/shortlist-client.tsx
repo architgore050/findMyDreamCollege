@@ -16,23 +16,30 @@ import type { RankingsPayload } from "@/lib/types";
  * sent as a POST body; it is never placed in the URL. Ranking runs even for an
  * empty profile — the response is honest about which inputs were UNKNOWN.
  */
+const RANKINGS_PAGE_SIZE = 25;
+
 export function ShortlistClient() {
   const profile = useStoredProfile();
   const [result, setResult] = useState<ApiResult<RankingsPayload> | null>(null);
+  const [offset, setOffset] = useState(0);
 
   useEffect(() => {
     if (profile === null) return;
     const controller = new AbortController();
     let cancelled = false;
     setResult(null);
-    void apiRankings(profile, { signal: controller.signal }).then((value) => {
+    void apiRankings(
+      profile,
+      { signal: controller.signal },
+      { limit: RANKINGS_PAGE_SIZE, offset },
+    ).then((value) => {
       if (!cancelled) setResult(value);
     });
     return () => {
       cancelled = true;
       controller.abort();
     };
-  }, [profile]);
+  }, [profile, offset]);
 
   const unknownInputs = profile === null ? [] : unknownProfileInputs(profile);
 
@@ -92,6 +99,37 @@ export function ShortlistClient() {
         <>
           <EnvelopeStamp meta={result.meta} />
           <RankingsView payload={result.data} meta={result.meta} />
+          {(result.data.failures?.length ?? 0) > 0 ? (
+            <p
+              className="border border-amber-700 bg-amber-50 px-3 py-2 text-xs text-amber-950"
+              role="alert"
+            >
+              {result.data.failed_total ?? result.data.failures?.length} programme(s) could not be
+              scored and are listed as failures by the API, not silently dropped.
+            </p>
+          ) : null}
+          <nav aria-label="Rankings pagination" className="flex flex-wrap items-center gap-2">
+            <button
+              className="btn"
+              disabled={offset === 0}
+              onClick={() => setOffset((value) => Math.max(0, value - RANKINGS_PAGE_SIZE))}
+              type="button"
+            >
+              ← Previous page
+            </button>
+            <button
+              className="btn"
+              disabled={(result.data.remaining ?? 0) === 0}
+              onClick={() => setOffset((value) => value + RANKINGS_PAGE_SIZE)}
+              type="button"
+            >
+              Next page →
+            </button>
+            <span className="num text-[11px] text-stone-600">
+              {result.data.total} ranked in total
+              {(result.data.remaining ?? 0) > 0 ? ` · ${result.data.remaining} more` : ""}
+            </span>
+          </nav>
         </>
       ) : (
         <ApiFailurePanel result={result} />

@@ -559,7 +559,7 @@ export function ProfileForm() {
             ]}
             selected={draft.living_preference}
             onChange={(value) => patch("living_preference", value)}
-            hint="Cost scenarios are always shown side by side and never summed."
+            hint="The first preference you tick selects the ranking cost scenario (hostel or independent); both scenarios are always shown side by side and never summed. Leave unticked for the hostel default."
           />
           <div className="grid gap-3 sm:grid-cols-2">
             <MaybeSelect
@@ -572,7 +572,7 @@ export function ProfileForm() {
             <FieldFrame
               htmlFor="regions"
               label="Regions / states"
-              hint="Comma-separated. Leave blank to apply no region preference."
+              hint="Comma-separated. Not used yet: regions do not filter or reorder results today — the field is recorded so a future owner decision can wire it honestly."
             >
               <input
                 id="regions"
@@ -612,8 +612,9 @@ export function ProfileForm() {
           />
         </div>
         <p className="mt-2 text-[11px] text-stone-500">
-          Most Indian MLT admissions do not weigh these. They are recorded so the scoring engine can
-          say “not used” explicitly instead of pretending they matter.
+          Not used yet: these ratings do not change any filter or score today. Most Indian MLT
+          admissions do not weigh them; they are recorded so the engine can say “not used”
+          explicitly instead of pretending they matter.
         </p>
       </fieldset>
 
@@ -630,6 +631,10 @@ export function ProfileForm() {
           ]}
           onChange={(value) => patch("risk_appetite", value)}
         />
+        <p className="mt-2 text-[11px] text-stone-500">
+          Not used yet: risk appetite does not change any score, filter or band today. It is
+          recorded pending an owner decision on what it should govern.
+        </p>
       </fieldset>
 
       <div className="panel sticky bottom-0 z-10 border-stone-400 bg-stone-50/95 backdrop-blur">
