@@ -90,15 +90,24 @@ def contains_any(text: str, needles: tuple[str, ...]) -> bool:
     return any(needle in lowered for needle in needles)
 
 
-#: A value shape, as opposed to a mention: currency/amount/percent/date or a
-#: bare number token near the keyword. A heading that merely names the field
+#: A strong value shape, as opposed to a mention: currency/amount/percent/
+#: date/unit-qualified number/grade. A heading that merely names the field
 #: ("Fee Structure") carries no value and must not burn a re-extraction.
+#: A bare number is NOT strong on its own — table-of-contents page numbers
+#: ("Contents: 1. Fee Structure .... 12") are bare numbers near a keyword;
+#: :func:`has_field_shape` counts a bare number only when the keyword labels
+#: it on the same line (see ``_bare_number_after_keyword``).
 _VALUE_SHAPE = re.compile(
     r"(?:₹|\brs\.?\b|\binr\b|\$|€|£|%|\b\d{1,3}(?:,\d{3})+(?:\.\d+)?\b"
     r"|\b\d+(?:\.\d+)?\s*(?:lakhs?|crores?|millions?|billions?|years?|months?|weeks?|days?|hours?|seats?|students?|members?)\b"
-    r"|\b(?:19|20)\d\d\b|\b\d+\b|(?-i:[A-E][+\-]))",
+    r"|\b(?:19|20)\d\d\b|(?-i:[A-E][+\-]))",
     re.IGNORECASE,
 )
+
+#: A bare number token, and how far after a keyword it may sit (same line, no
+#: dot leaders between) to count as the keyword's labelled value.
+_BARE_NUMBER = re.compile(r"\b\d{1,3}(?:,\d{3})+(?:\.\d+)?\b|\b\d+(?:\.\d+)?\b")
+_BARE_NUMBER_GAP_CHARS = 40
 
 #: Characters either side of a keyword hit searched for a value shape.
 _SHAPE_WINDOW_CHARS = 180
@@ -111,7 +120,9 @@ def has_field_shape(text: str, field: str, predicate: str | None) -> bool:
     field word appeared anywhere in the held document (CR-67): a syllabus
     table of contents naming "fee structure" once, with no fee anywhere,
     short-circuited the search path. Now a keyword hit only counts when a
-    value-shaped token sits within ``_SHAPE_WINDOW_CHARS`` of it.
+    strong value-shaped token sits within ``_SHAPE_WINDOW_CHARS`` of it, or
+    a bare number the keyword labels on the same line (never a TOC page
+    number behind dot leaders).
     """
     keywords = field_keywords(field, predicate)
     if not keywords or not text:
@@ -127,8 +138,23 @@ def has_field_shape(text: str, field: str, predicate: str | None) -> bool:
             hi = min(len(text), index + len(keyword) + _SHAPE_WINDOW_CHARS)
             if _VALUE_SHAPE.search(text[lo:hi]):
                 return True
+            if _bare_number_after_keyword(text, index + len(keyword)):
+                return True
             start = index + len(keyword)
     return False
+
+
+def _bare_number_after_keyword(text: str, tail_start: int) -> bool:
+    """A bare number the keyword labels on the same line, e.g. ``Seats: 100``.
+
+    The number must follow within ``_BARE_NUMBER_GAP_CHARS`` on the same
+    line, with no dot leaders (``....``) in between — the TOC shape
+    ``Fee Structure .... 12`` is a page number, not a fee value.
+    """
+    tail = text[tail_start : tail_start + _BARE_NUMBER_GAP_CHARS]
+    line_tail = tail.splitlines()[0] if tail else ""
+    match = _BARE_NUMBER.search(line_tail)
+    return match is not None and ".." not in line_tail[: match.start()]
 
 
 __all__ = [

@@ -12,7 +12,7 @@ import pytest
 from fmd.fetch.types import FetchResult
 from fmd.gapfill.agent import GapFillAgent
 from fmd.gapfill.config import GapfillBudgets, GapfillConfig, GapfillPolicy
-from fmd.gapfill.targeting import anchor_query
+from fmd.gapfill.targeting import anchor_query, has_field_shape
 from fmd.gapfill.types import (
     AgentDecision,
     Gap,
@@ -944,3 +944,13 @@ def test_keyword_without_value_shape_takes_search_path_not_reextract() -> None:
     assert result.reextract is None
     assert result.status == "stopped"
     assert planner.states  # planner consulted (search path), budget unconsumed
+
+
+def test_has_field_shape_rejects_table_of_contents_page_numbers() -> None:
+    # W2-C fixback: a bare number near a keyword is not a value shape when it
+    # is a TOC page number separated by dot leaders.
+    assert has_field_shape("Contents: 1. Fee Structure .... 12", "fee_structure", None) is False
+    # A bare number the keyword directly labels on the same line is a value.
+    assert has_field_shape("Total Seats: 100", "total_seats", None) is True
+    # Currency shapes stay strong regardless of the bare-number rule.
+    assert has_field_shape("Fee: Rs 50,000", "fee", None) is True
