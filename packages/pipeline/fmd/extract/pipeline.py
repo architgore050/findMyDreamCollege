@@ -496,7 +496,7 @@ class ExtractPipeline:
         resume = (
             self._chunk_resume(snapshot.id, prompt.ref) if already or reused is not None else None
         )
-        if already and (resume is None or not resume.has_failures):
+        if already and (resume is None or not resume.resumable):
             logger.info(
                 "skipping snapshot %s (%s): already extracted at tool_version %s",
                 snapshot.id,
@@ -1581,11 +1581,21 @@ class ExtractPipeline:
                 for item in row.get("claims_key") or []:
                     if isinstance(item, Mapping):
                         keys.append(item)
+            # ARCH-13: a window-capped run fails no window yet leaves the
+            # tail unread (budget_exhausted / incomplete / uncovered ranges
+            # on the summary). That is unfinished work a rerun must resume,
+            # not a completed extraction to skip.
+            incomplete = bool(
+                chunking.get("incomplete")
+                or chunking.get("budget_exhausted")
+                or chunking.get("uncovered_ranges")
+            )
             return ChunkResume(
                 prior_extraction_id=record.id,
                 completed=completed,
                 known=known_claim_keys(keys),
-                has_failures=has_failures,
+                has_failures=has_failures or incomplete,
+                incomplete=incomplete,
             )
         return None
 

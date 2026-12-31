@@ -535,13 +535,23 @@ class ChunkResume:
     another. ``known`` holds the dedupe keys of every claim the prior run
     stored, so a retried window that re-quotes an overlap fact does not emit
     the claim a second time. ``has_failures`` is what makes a rerun a resume
-    instead of a skip: without a failed window there is nothing to retry.
+    instead of a skip: it is set when the prior run left work undone — a
+    failed window, or coverage the window cap never reached (ARCH-13:
+    ``budget_exhausted``/``incomplete`` summaries have no failed row, yet a
+    rerun must still read the missing tail instead of skipping forever).
+    ``incomplete`` records the coverage half of that specifically.
     """
 
     prior_extraction_id: int
     completed: Mapping[tuple[int, int], Mapping[str, Any]]
     known: tuple[set, set]
     has_failures: bool = False
+    incomplete: bool = False
+
+    @property
+    def resumable(self) -> bool:
+        """Whether a rerun must resume this prior run rather than skip it."""
+        return self.has_failures or self.incomplete
 
     def completed_row(self, window: TextWindow) -> Mapping[str, Any] | None:
         return self.completed.get((window.char_start, window.char_end))
