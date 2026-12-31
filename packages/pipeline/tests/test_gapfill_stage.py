@@ -54,11 +54,12 @@ class FakeRequests:
         queued_now: bool = True,
         status: str | None = None,
         failure_reason: str | None = None,
+        attempts: int = 0,
     ) -> None:
         self.created = []
         self.queued_now = queued_now
         self.status = status or ("pending" if queued_now else "consumed")
-        self.attempts = 0
+        self.attempts = attempts
         self.failure_reason = (
             failure_reason
             if failure_reason is not None
@@ -231,7 +232,8 @@ def test_exhausted_request_is_counted_as_failed_not_as_pending_work(tmp_path) ->
     gap = _gap()
     context = FakeGapContext([gap], held={gap.gap_id: frozenset({gap.url})})
     planner = ScriptedPlanner([AgentDecision(action="candidate", url=gap.url)])
-    requests = FakeRequests(queued_now=False, status="failed")
+    # attempts at the bound (max_attempts_per_field=2): terminally failed.
+    requests = FakeRequests(queued_now=False, status="failed", attempts=2)
     stage, _, _ = _stage(tmp_path, planner, context, requests=requests)
 
     summary = stage.run()
@@ -239,6 +241,7 @@ def test_exhausted_request_is_counted_as_failed_not_as_pending_work(tmp_path) ->
     assert summary.reextract_requests == 0
     assert summary.reextract_not_queued == 1
     assert summary.reextract_failed == 1
+    assert summary.reextract_retryable == 0
     # An exhausted request can never queue again: it is not effective work.
     assert summary.gaps_processed == 0
     outcome = summary.outcomes[0]
@@ -711,3 +714,23 @@ def test_planner_unavailability_is_recorded_and_the_server_is_stopped(tmp_path) 
     assert summary.failures[0]["code"] == "gapfill.unavailable"
     assert "connection refused" in summary.failures[0]["reason"]
     assert events == ["server.start", "llm", "server.stop"]
+
+
+def test_failed_under_bound_is_retryable_not_terminal(tmp_path) -> None:
+    """CR-67 agent level: a failed request with attempts left is counted
+    retryable, never as a terminal failure (PG settle is W2-B's seam)."""
+    gap = _gap()
+    context = FakeGapContext([gap], held={gap.gap_id: frozenset({gap.url})})
+    planner = ScriptedPlanner([AgentDecision(action="candidate", url=gap.url)])
+    requests = FakeRequests(queued_now=False, status="failed", attempts=1)
+    stage, _, _ = _stage(tmp_path, planner, context, requests=requests)
+
+    summary = stage.run()
+
+    assert summary.reextract_retryable == 1
+    assert summary.reextract_failed == 0
+    outcome = summary.outcomes[0]
+    assert outcome["request_status"] == "failed"
+    assert outcome["request_retryable"] is True
+    payload = json.loads((tmp_path / "gapfill" / "summary.json").read_text())
+    assert payload["counts"]["reextract_retryable"] == 1

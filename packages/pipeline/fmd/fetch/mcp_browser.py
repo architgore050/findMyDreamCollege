@@ -15,8 +15,9 @@ Tool contract (verified against the upstream README and the published
 * ``browser_evaluate(function="() => document.documentElement.outerHTML")``
   returns the page HTML in a ``### Result`` section. The result is JSON-encoded
   when the function returns a string, so the quoted form is decoded here. A
-  failed/empty evaluation falls back ONCE to ``browser_snapshot`` (accessibility
-  tree text) -- never to a fabricated page.
+  failed/empty evaluation is an honest tier failure (CR-48): the accessibility
+  snapshot is never substituted for the HTML body, because snapshot text
+  stored under a 2xx status would masquerade as page evidence it is not.
 * ``browser_navigate`` reports the landed page as ``### Page`` lines:
   ``- Page URL: <final-url>`` and, **only for non-2xx responses**,
   ``- HTTP status: <code> <reason>``. A successful 2xx navigation carries no
@@ -38,7 +39,8 @@ one lock: the server is stateful, so concurrent calls would race navigation.
 
 Config (env, no secrets): ``FMD_BROWSER_MCP_ENABLED`` (default ``1``),
 ``FMD_BROWSER_MCP_COMMAND`` (default ``npx``), ``FMD_BROWSER_MCP_ARGS``
-(default ``-y @playwright/mcp@latest``). ``PLAYWRIGHT_MCP_*`` variables and the
+(default ``-y @playwright/mcp@0.0.86``, pinned — never ``@latest``; a version
+bump is a deliberate code change, CR-55). ``PLAYWRIGHT_MCP_*`` variables and the
 display vars are passed through unchanged; ``STEALTHFOX_*`` /
 ``INVISIBLE_MCP_*`` are ignored. Node.js 20+ is required by upstream.
 """
@@ -69,7 +71,7 @@ TIER_MCP_BROWSER = "playwright_mcp"
 
 #: Defaults for the vanilla server over stdio. Env overrides win.
 _DEFAULT_COMMAND = "npx"
-_DEFAULT_ARGS = "-y @playwright/mcp@latest"
+_DEFAULT_ARGS = "-y @playwright/mcp@0.0.86"
 
 #: Env var names passed through to the spawned server, unchanged. The stealth
 #: prefixes are deliberately gone: this tier has no stealth behaviour.
@@ -91,7 +93,6 @@ _PAGE_URL_LINE = re.compile(r"^-\s+Page URL:\s*(\S+)\s*$", re.MULTILINE)
 #: ``browser_evaluate`` puts its answer in a ``### Result`` section; later
 #: sections (Playwright code, Page, Snapshot) are not page content.
 _RESULT_SECTION = re.compile(r"^###\s+Result\s*\n(.*?)(?=^###\s|\Z)", re.MULTILINE | re.DOTALL)
-_SNAPSHOT_SECTION = re.compile(r"^###\s+Snapshot\s*\n(.*?)(?=^###\s|\Z)", re.MULTILINE | re.DOTALL)
 
 #: ``browser_network_requests`` (upstream network.ts renderRequestLine) prints
 #: ``N. [METHOD] <url> => [<status>] <reason>`` in a ``### Result`` section.
@@ -358,8 +359,9 @@ class PlaywrightMCPFetcher:
 
     One server process per fetcher, one page, one navigation at a time (the
     lock). ``fetch`` walks the contract: ``browser_navigate`` starts the
-    browser lazily, then ``browser_evaluate`` reads the HTML (with a
-    ``browser_snapshot`` fallback). There is no ``browser_open``.
+    browser lazily, then ``browser_evaluate`` reads the HTML; a failed or
+    empty evaluation fails the tier honestly (never a snapshot stand-in).
+    There is no ``browser_open``.
     """
 
     name = TIER_MCP_BROWSER
@@ -488,21 +490,27 @@ class PlaywrightMCPFetcher:
         return status, final_url
 
     def _read_body(self) -> bytes:
-        """HTML via ``browser_evaluate``; accessibility text via snapshot."""
+        """The page HTML via ``browser_evaluate``, or an honest failure.
+
+        No snapshot substitution (CR-48): accessibility-tree text is not the
+        document body, and returning it under the page's real 2xx status
+        would store non-evidence as evidence. A failed or empty evaluation
+        raises :class:`BrowserNavigationError` so the ladder records a
+        status-0 failure for this tier instead.
+        """
         page = self._call("browser_evaluate", {"function": _HTML_EXPRESSION})
-        if not page.is_error:
-            html = _decode_result(_section(_RESULT_SECTION, page.text))
-            if html:
-                return html.encode("utf-8")
-            logger.warning("browser_evaluate returned no HTML; using browser_snapshot text")
-        else:
-            logger.warning(
-                "browser_evaluate failed; using browser_snapshot text: %s", page.text[:200]
+        if page.is_error:
+            raise BrowserNavigationError(
+                classify_browser_error(page.text),
+                f"browser_evaluate refused: {page.text[:200]}",
             )
-        snapshot = self._call("browser_snapshot", {})
-        self._raise_tool_error(snapshot, "browser_snapshot")
-        text = _section(_SNAPSHOT_SECTION, snapshot.text) or snapshot.text.strip()
-        return text.encode("utf-8")
+        html = _decode_result(_section(_RESULT_SECTION, page.text))
+        if not html:
+            raise BrowserNavigationError(
+                classify_browser_error("browser_evaluate returned no HTML"),
+                "browser_evaluate_no_html: no outerHTML result for the navigated page",
+            )
+        return html.encode("utf-8")
 
     # ------------------------------------------------------------------ TierFetcher
     def fetch(self, request: FetchRequest) -> FetchResult:

@@ -110,3 +110,38 @@ def test_table_without_numbers_reports_no_confidence() -> None:
     cells = [_cell(0, 0, "Programme", header=True), _cell(1, 0, "BSc MLT")]
     assert table_confidence(cells) is None
     assert associate_headers(cells).column_header_uncertain is False
+
+
+def test_large_table_association_is_linearish() -> None:
+    # CR-53: a 10k-cell table must not pay the old O(n^2) rescan. 200 rows x
+    # 50 cols with a flagged header row: every numeric cell resolves to its
+    # column header, fast enough that a quadratic scan cannot pass.
+    import time
+
+    cols = 50
+    rows = 200
+    cells = [_cell(0, c, f"Col {c}", header=True) for c in range(cols)]
+    for r in range(1, rows):
+        for c in range(cols):
+            cells.append(_cell(r, c, str(r * cols + c)))
+
+    started = time.perf_counter()
+    association = associate_headers(cells)
+    elapsed = time.perf_counter() - started
+
+    assert len(association.cells) == (rows - 1) * cols
+    assert all(link.header_text == f"Col {link.col}" for link in association.cells)
+    assert association.column_header_uncertain is False
+    assert elapsed < 2.0, f"association took {elapsed:.2f}s for 10k cells (quadratic?)"
+
+
+def test_outline_policy_bounds_heading_detection() -> None:
+    # CR-51: the registry OutlinePolicy is the single heading-threshold
+    # source for canonical sections — shrinking heading_max_chars refuses
+    # a heading the default policy accepts.
+    from fmd.acquire.canonical import OutlinePolicy, looks_like_heading
+
+    heading = "FEE STRUCTURE AND HOSTEL CHARGES NOTICE"  # 38 chars, all caps
+    assert looks_like_heading(heading)
+    strict = OutlinePolicy(heading_max_chars=20)
+    assert not looks_like_heading(heading, strict)

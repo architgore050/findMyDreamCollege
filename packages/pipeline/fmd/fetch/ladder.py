@@ -1,7 +1,9 @@
 """The fetch ladder: httpx -> curl_cffi -> MCP browser -> Firecrawl Local -> quarantine.
 
-Escalation happens **only** on a block signal (403/429/503 or a
-``cf-mitigated`` response header). A 404/410 is terminal and is returned from
+Escalation happens **only** on a block signal (403/503 or a
+``cf-mitigated`` response header). A 429 is a rate limit, answered with
+politeness backoff / ``Retry-After`` at the tier that received it, never with
+stealth escalation (CR-55). A 404/410 is terminal and is returned from
 the first tier. Every result carries the tier, elapsed time, final URL and the
 robots decision so the snapshot layer can record how a page was obtained.
 
@@ -46,6 +48,7 @@ from fmd.fetch.types import (
     BLOCK_STATUSES,
     FetchRequest,
     FetchResult,
+    ResponseTooLarge,
     TierFetcher,
     TierUnavailable,
     UnsupportedReplay,
@@ -180,8 +183,8 @@ class HttpxFetcher:
 
     Timeouts and retries come from :mod:`fmd.net.policy`; this tier never
     constructs a bare client. Status retries are disabled here on purpose: a
-    429/503 is a *block signal* the ladder escalates on, not something to
-    hammer with the same fingerprint.
+    403/503 is a *block signal* the ladder escalates on, not something to
+    hammer with the same fingerprint; a 429 is left to politeness backoff.
     """
 
     name = TIER_HTTPX
@@ -283,6 +286,11 @@ class HttpxFetcher:
                     transfer_started = time.monotonic()
                     for chunk in response.iter_bytes():
                         body.extend(chunk)
+                        if len(body) > policy.max_page_bytes:
+                            # Physical bound enforced mid-stream (CR-54): the
+                            # partial body is discarded and the coded failure
+                            # carries both numbers — never a silent truncation.
+                            raise ResponseTooLarge(len(body), policy.max_page_bytes)
                         now = time.monotonic()
                         elapsed_s = now - started
                         transfer_elapsed_s = now - transfer_started
@@ -427,12 +435,19 @@ class CurlCffiFetcher:
             raise
         if self.guard is not None:
             self.guard.record_success()
+        # The curl tier buffers via its sync API; the registry physical bound
+        # is still enforced on the received bytes with the same coded
+        # failure (CR-54) instead of an unbounded body flowing downstream.
+        cap = get_fetch_policy().max_page_bytes
+        content = response.content or b""
+        if len(content) > cap:
+            raise ResponseTooLarge(len(content), cap)
         return FetchResult(
             url=request.url,
             final_url=str(response.url),
             status=response.status_code,
             headers=_lower_headers(response.headers),
-            body=response.content,
+            body=content,
             fetcher_tier=self.name,
             method=method,
         )
@@ -484,7 +499,28 @@ class FetchLadder:
     ) -> None:
         self.fetchers = list(fetchers) if fetchers is not None else default_fetchers()
         self.clock = clock or SystemClock()
-        self.politeness = politeness or PolitenessManager(clock=self.clock)
+        # One politeness truth (CR-49): the manager, the robots cache and any
+        # frontier quarantine all read/write the SAME domain-state store, and
+        # the manager's default rate is the registry's default_rps (single
+        # reader: fmd.net.policy.FetchPolicy), never a hardcoded copy here.
+        # An injected manager keeps its own store (and rate); robots then
+        # shares that store unless a domain_state was passed explicitly.
+        resolved_store = domain_state
+        if politeness is not None:
+            self.politeness = politeness
+            if resolved_store is None:
+                resolved_store = politeness.store
+        else:
+            from fmd.frontier.state import InMemoryDomainStateStore
+
+            if resolved_store is None:
+                resolved_store = InMemoryDomainStateStore()
+            self.politeness = PolitenessManager(
+                resolved_store,
+                clock=self.clock,
+                default_rps=get_fetch_policy().default_rps,
+            )
+        domain_state = resolved_store
         self.sleeper = sleeper or time.sleep
         # One breaker for the whole ladder. A *global* outage requires failures
         # across several distinct registrable domains (registry:
@@ -502,7 +538,11 @@ class FetchLadder:
         # robots decisions are auditable in ``domain_politeness``. Without one
         # (tests, standalone fetches) it keeps an in-process store.
         self.robots = robots or RobotsCache(
-            clock=self.clock, fetchers=self.fetchers, store=domain_state
+            clock=self.clock,
+            fetchers=self.fetchers,
+            store=domain_state,
+            politeness=self.politeness,
+            sleeper=self.sleeper,
         )
         # Recorded on every scrape-failure log entry so `fmd failures` can
         # attribute losses to the pipeline stage that asked for the URL.
@@ -757,6 +797,24 @@ class FetchLadder:
                 # The link is gone. Do not turn it into one status-0 result per
                 # URL: abort the stage so the caller can stop with a reason.
                 raise
+            except ResponseTooLarge as exc:
+                # Physical size bound crossed mid-stream (CR-54): an honest,
+                # coded failure — the partial body is never stored. Not a
+                # block signal (no escalation) and not a host fault (no
+                # timeout backoff): the next tier would face the same body.
+                logger.warning("tier %s oversize for %s: %s", fetcher.name, url, exc)
+                result = FetchResult(
+                    url=url,
+                    final_url=url,
+                    status=0,
+                    fetcher_tier=fetcher.name,
+                    error=str(exc),
+                    method=method,
+                )
+                self.politeness.record_response(url, 0)
+                result.elapsed_ms = self._elapsed_ms(start)
+                result.robots = decision
+                return result
             except Exception as exc:  # transport failure: do not escalate
                 fault = getattr(exc, "fault", None) or classify_exception(exc)
                 logger.warning("tier %s failed for %s (%s): %s", fetcher.name, url, fault.kind, exc)

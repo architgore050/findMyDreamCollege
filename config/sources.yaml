@@ -966,11 +966,12 @@ sources:
     cadence_days: 1
     trust: low
     adapter: searxng
-    # Discovery-only backend: the crawl stage builds a crawl adapter for every
-    # enabled source and there is none for searxng, which fails the run
-    # (orchestrate/crawl.py summary.fail). The client is constructed directly
-    # by the discovery code (gapfill/build.py reads this entry by id and never
-    # checks `enabled`). Re-enable once the crawl stage filters discovery kinds.
+    # Discovery-only backend. The crawl stage now filters kind=discovery
+    # explicitly (orchestrate/crawl.py records skipped_discovery, CR-72), so
+    # enabling this entry no longer fails a crawl. It stays disabled because
+    # no standalone discovery stage consumes it yet; the client is constructed
+    # directly by gapfill (gapfill/build.py reads this entry by id and never
+    # checks `enabled`). Re-enable when a discovery stage calls it.
     enabled: false
     params:
       # `{placeholder}` values are supplied at runtime; leads only, never evidence.
@@ -991,9 +992,10 @@ sources:
     cadence_days: 30
     trust: low
     adapter: common_crawl
-    # Discovery-only backend with no crawl adapter (same reason as searxng).
-    # No code consumes this entry today; keep it as the declared Common Crawl
-    # vocabulary and re-enable when a discovery stage calls it.
+    # Discovery-only backend (same dispatch separation as searxng: the crawl
+    # stage skips kind=discovery explicitly, CR-72). No code consumes this
+    # entry today; keep it as the declared Common Crawl vocabulary and
+    # re-enable when a discovery stage calls it.
     enabled: false
     params:
       index_glob: https://data.commoncrawl.org/cc-index/table/cc-main/warc/crawl=*/subset=warc/*.parquet

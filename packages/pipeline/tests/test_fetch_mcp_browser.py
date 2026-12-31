@@ -166,7 +166,7 @@ def test_default_command_and_args_are_vanilla_playwright_mcp(
     monkeypatch.delenv("FMD_BROWSER_MCP_ARGS", raising=False)
     fetcher = PlaywrightMCPFetcher(session_factory=lambda: FakeSession([]))
     assert fetcher._command == "npx"
-    assert fetcher._args == ["-y", "@playwright/mcp@latest"]
+    assert fetcher._args == ["-y", "@playwright/mcp@0.0.86"]  # pinned, never @latest (CR-55)
     assert mcp_browser.TIER_MCP_BROWSER == "playwright_mcp"
     assert TIER_MCP_BROWSER == "playwright_mcp"
     assert fetcher.name == "playwright_mcp"
@@ -468,59 +468,57 @@ def test_evaluate_fixture_extracts_only_the_result_section() -> None:
     assert b"hello from evaluate" in result.body
 
 
-def test_evaluate_error_falls_back_once_to_snapshot() -> None:
+def test_evaluate_error_is_an_honest_failure_never_snapshot_text() -> None:
+    # CR-48: the accessibility snapshot is not the document body. An evaluate
+    # failure must fail the tier; snapshot text under a real 2xx status would
+    # be stored as page evidence it never was.
     url = "https://college.ac.in/page"
     session = FakeSession(
         [
-            navigate_ok(url, 404),
-            network_ok(url, 404),
+            navigate_ok(url, 200),
+            network_ok(url, 200),
             ToolAnswer(structured=None, text="### Error\nrefused", is_error=True),
-            snapshot_text("- generic [ref=e1]: accessibility text"),
         ]
     )
     fetcher = make_fetcher(session)
 
-    result = fetcher.fetch(FetchRequest(url=url))
+    with pytest.raises(Exception, match="browser_evaluate refused"):
+        fetcher.fetch(FetchRequest(url=url))
 
     assert [name for name, _ in session.calls] == [
         "browser_navigate",
         "browser_network_requests",
         "browser_evaluate",
-        "browser_snapshot",
     ]
-    assert result.body == b"- generic [ref=e1]: accessibility text"
 
 
-def test_evaluate_empty_result_falls_back_to_snapshot() -> None:
+def test_evaluate_empty_result_is_an_honest_failure() -> None:
     url = "https://college.ac.in/page"
     session = FakeSession(
         [
-            navigate_ok(url, 404),
-            network_ok(url, 404),
+            navigate_ok(url, 200),
+            network_ok(url, 200),
             ToolAnswer(structured=None, text="### Result\n\n### Page\n- Page URL: x"),
-            snapshot_text("- text: fallback"),
         ]
     )
     fetcher = make_fetcher(session)
 
-    result = fetcher.fetch(FetchRequest(url=url))
+    with pytest.raises(Exception, match="browser_evaluate_no_html"):
+        fetcher.fetch(FetchRequest(url=url))
 
-    assert result.body == b"- text: fallback"
 
-
-def test_snapshot_error_raises_browser_navigation_error() -> None:
+def test_evaluate_error_raises_browser_navigation_error() -> None:
     url = "https://college.ac.in/page"
     session = FakeSession(
         [
             navigate_ok(url, 404),
             network_ok(url, 404),
             ToolAnswer(structured=None, text="### Error\nrefused", is_error=True),
-            navigate_error("snapshot unavailable"),
         ]
     )
     fetcher = make_fetcher(session)
 
-    with pytest.raises(BrowserNavigationError, match="browser_snapshot refused"):
+    with pytest.raises(BrowserNavigationError, match="browser_evaluate refused"):
         fetcher.fetch(FetchRequest(url=url))
 
 

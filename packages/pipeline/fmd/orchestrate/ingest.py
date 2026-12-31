@@ -80,7 +80,6 @@ from fmd.recognition import (
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_INVENTORY_LIMIT = 50
 #: Registry source whose adapter consumes the discovered domains.
 INSTITUTION_ADAPTER = "institution_site"
 #: The institution-level recognition predicate this stage writes and reconciles.
@@ -106,10 +105,11 @@ INVENTORY_EXTRACTOR = "fmd.ingest.inventory"
 #: 1.2.0: college lists derive the college type from an explicit name token and
 #: the state from the source's per-domain metadata; field metrics per source.
 INVENTORY_EXTRACTOR_VERSION = "1.2.0"
-#: How many inventory rows one run may scan to find `limit` un-ingested ones.
-#: A re-run over already-ingested documents must not starve the rest of the
-#: queue behind the first `limit` rows.
-INVENTORY_SCAN_LIMIT = 5000
+#: Page size for inventory scans (not a cap, ARCH-21): a run scans the whole
+#: inventory queue in doubling pages so already-ingested rows cannot starve
+#: the rest behind a silent scan bound. An explicit ``--limit`` bounds how
+#: many documents are *ingested*, never how far the scan may need to look.
+INVENTORY_SCAN_PAGE = 500
 #: Extractor identity of the terminal dedupe-alias marker. The crawler dropped
 #: an alias as a duplicate, so it owns no snapshot: its bytes are the canonical
 #: document's and are ingested there. The marker records that the alias is
@@ -238,7 +238,7 @@ class InventoryStage:
             return None
         return source
 
-    def _inventory_documents(self, limit: int) -> list[Any]:
+    def _inventory_documents(self, limit: int | None) -> list[Any]:
         """Role=inventory documents, plus stale-roled structured payloads.
 
         Migrations 0003/0004 introduced ``documents.role`` after the first UGC
@@ -246,13 +246,45 @@ class InventoryStage:
         Re-planning it is out of this stage's control (the crawler skips URLs
         already in the frontier), but the bytes are authoritative: a source that
         declares ``params.inventory`` is an inventory payload whatever the row
-        says. The union stays deterministic (oldest first) and capped.
+        says. The union stays deterministic (oldest first). ``limit=None``
+        drains the whole queue in doubling pages (ARCH-21); an explicit
+        limit caps the union size.
         """
-        selected = list(self.documents.list_by_role("inventory", limit=limit))
+
+        def _drain(fetch: Any) -> list[Any]:
+            """All rows a ``fetch(limit)`` callable returns, paged by doubling.
+
+            ``fetch(want)`` returns the head ``want`` rows, so ``want`` must
+            grow monotonically (500, 1000, ... capped at an explicit limit):
+            shrinking it to ``limit - len(rows)`` refetches an already-seen
+            head, makes no progress and loops forever for limit > page.
+            """
+            rows: list[Any] = []
+            local_seen: set[Any] = set()
+            page = INVENTORY_SCAN_PAGE
+            while True:
+                if limit is not None and len(rows) >= limit:
+                    break
+                want = page if limit is None else min(page, limit)
+                if want <= 0:
+                    break
+                before = len(rows)
+                fetched = list(fetch(want))
+                for row in fetched:
+                    key = getattr(row, "id", None)
+                    if key is None or key not in local_seen:
+                        local_seen.add(key)
+                        rows.append(row)
+                if len(fetched) < want or len(rows) == before:
+                    break
+                page *= 2
+            return rows
+
+        selected = _drain(lambda want: self.documents.list_by_role("inventory", limit=want))
         seen = {getattr(document, "id", None) for document in selected}
         lister = getattr(self.documents, "list_by_domain", None)
         if lister is None:
-            return selected[:limit]
+            return selected if limit is None else selected[:limit]
         for source in self._all_sources():
             inventory = getattr(source, "kind", None) == "inventory"
             naac_directory = NaacDirectoryConfig.from_source(source)
@@ -276,7 +308,8 @@ class InventoryStage:
             if not domain:
                 continue
             source_id = str(getattr(source, "id", ""))
-            for document in lister(domain, limit):
+            domain_rows = _drain(lambda want, d=domain: lister(d, want))
+            for document in domain_rows:
                 if getattr(document, "source_id", None) != source_id:
                     continue
                 if getattr(document, "id", None) in seen:
@@ -290,7 +323,7 @@ class InventoryStage:
                 seen.add(getattr(document, "id", None))
                 selected.append(document)
         selected.sort(key=lambda document: getattr(document, "id", 0) or 0)
-        return selected[:limit]
+        return selected if limit is None else selected[:limit]
 
     def _all_sources(self) -> list[Any]:
         if self.sources:
@@ -310,7 +343,8 @@ class InventoryStage:
         own or a missing snapshot must not refill the budget and starve the rest
         of the queue. ``inventory_considered`` counts what the run visited (the
         real-work gate's offered count), ``inventory_documents`` what it
-        ingested. The scan itself is bounded by ``INVENTORY_SCAN_LIMIT``.
+        ingested. The scan drains the queue in doubling pages; ``limit``
+        bounds ingested documents only (ARCH-21).
         """
         if self.domains is None or self.entities is None:
             summary.bump("skipped")
@@ -319,13 +353,15 @@ class InventoryStage:
 
         self._backfill_entity_kinds(summary=summary)
 
-        budget = int(limit or DEFAULT_INVENTORY_LIMIT)
-        documents = self._inventory_documents(INVENTORY_SCAN_LIMIT)
+        # No silent default budget (ARCH-21): limit=None ingests the whole
+        # queue; an explicit --limit bounds ingested documents only.
+        budget = None if limit is None else int(limit)
+        documents = self._inventory_documents(None)
         summary.bump("inventory_documents_scanned", len(documents))
         processed = 0
         considered = 0
         for document in documents:
-            if processed >= budget:
+            if budget is not None and processed >= budget:
                 break
             considered += 1
             if self._ingest_document(document, summary=summary) == "ingested":
@@ -1785,4 +1821,4 @@ def _source_metrics(outcomes: list[dict[str, Any]]) -> dict[str, dict[str, Any]]
     return metrics
 
 
-__all__ = ["DEFAULT_INVENTORY_LIMIT", "INSTITUTION_ADAPTER", "InventoryStage", "ProgrammeStage"]
+__all__ = ["INSTITUTION_ADAPTER", "InventoryStage", "ProgrammeStage"]

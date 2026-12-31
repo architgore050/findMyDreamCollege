@@ -1516,8 +1516,9 @@ def test_chain_teardown_stops_server_and_records_event(config_dir: Path, tmp_pat
     assert manifest["server_teardown"]["status"] == "ok"
 
 
-def test_chain_teardown_failure_never_masks_run_result(config_dir: Path, tmp_path: Path):
-    """A failing stop script is recorded but the run stays ok (best-effort)."""
+def test_chain_teardown_failure_fails_the_run(config_dir: Path, tmp_path: Path):
+    """ARCH-22: a failing stop script is recorded AND fails the run — a
+    green verdict must never hide a server still holding the GPU."""
     _write_stop_script(tmp_path, exit_code=7)
     runner = FakeRunner(
         {
@@ -1534,10 +1535,67 @@ def test_chain_teardown_failure_never_masks_run_result(config_dir: Path, tmp_pat
     result = run_pipeline(
         _config(config_dir), plan, runner=runner, resource_probes=(lambda: None, lambda _: None)
     )
-    assert result.exit_code == 0 and result.status == "ok"
+    assert result.exit_code != 0 and result.status == "failed"
+    assert result.failure_reason is not None and "server_teardown_failed" in result.failure_reason
     events = read_events(result.log_dir)
     stops = [e for e in events if e["event"] == "server.stop"]
     assert stops and stops[0]["status"] == "error"
+    manifest = json.loads((result.log_dir / "manifest.json").read_text())
+    assert manifest["status"] == "failed" and manifest["exit_code"] != 0
+
+
+def test_chain_teardown_missing_stop_script_fails_the_run(config_dir: Path, tmp_path: Path):
+    """W2-C fixback: a server-managed chain whose stop script does not exist
+    must not record a benign ``skipped`` and go green with the server up."""
+    runner = FakeRunner(
+        {
+            "crawl": [("stdout", _summary("crawl", {"planned": 1}))],
+            "extract": [("stdout", _summary("extract", {"extracted": 1, "queued": 1}))],
+            "score": [
+                ("stdout", _summary("score", {"selected": 1, "programmes": 1, "written": 1}))
+            ],
+        }
+    )
+    plan = _plan_with_server_script(
+        config_dir, str(tmp_path / "missing-serve_local.sh"), log_dir=tmp_path / "run"
+    )
+    assert plan.stop_server is True
+    result = run_pipeline(
+        _config(config_dir), plan, runner=runner, resource_probes=(lambda: None, lambda _: None)
+    )
+    assert result.exit_code != 0 and result.status == "failed"
+    assert result.failure_reason is not None and "server_teardown_failed" in result.failure_reason
+    events = read_events(result.log_dir)
+    stops = [e for e in events if e["event"] == "server.stop"]
+    assert stops and stops[0]["status"] == "error"
+    assert stops[0]["reason"] == "script_missing"
+    manifest = json.loads((result.log_dir / "manifest.json").read_text())
+    assert manifest["status"] == "failed" and manifest["server_teardown"]["status"] == "error"
+
+
+def test_chain_teardown_unexecutable_stop_script_fails_the_run(config_dir: Path, tmp_path: Path):
+    """An existing but non-executable stop script is a teardown error too."""
+    script = tmp_path / "serve_local.sh"
+    script.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    script.chmod(0o644)
+    runner = FakeRunner(
+        {
+            "crawl": [("stdout", _summary("crawl", {"planned": 1}))],
+            "extract": [("stdout", _summary("extract", {"extracted": 1, "queued": 1}))],
+            "score": [
+                ("stdout", _summary("score", {"selected": 1, "programmes": 1, "written": 1}))
+            ],
+        }
+    )
+    plan = _plan_with_server_script(config_dir, str(script), log_dir=tmp_path / "run")
+    result = run_pipeline(
+        _config(config_dir), plan, runner=runner, resource_probes=(lambda: None, lambda _: None)
+    )
+    assert result.exit_code != 0 and result.status == "failed"
+    events = read_events(result.log_dir)
+    stops = [e for e in events if e["event"] == "server.stop"]
+    assert stops and stops[0]["status"] == "error"
+    assert stops[0]["reason"] == "script_not_executable"
 
 
 def test_chain_teardown_skipped_when_not_server_managed(config_dir: Path, tmp_path: Path):
@@ -1635,13 +1693,19 @@ def test_cli_drain_empty_mid_cycle_continues_and_aggregate_passes(
     """
     from fmd.orchestrate.pipeline import DrainProbe, PendingWork
 
+    # SequencedRunner advances one script per executed stage call, so the
+    # crawl+score chain needs four entries. Crawl is in the chain because a
+    # score-only chain advances no probed queue: stage-scoped pending would
+    # (correctly) never continue it on frontier work.
     runner = SequencedRunner(
         [
+            {"crawl": [("stdout", _summary("crawl", {"planned": 1, "attempted": 1}))]},
             {
                 "score": [
                     ("stdout", _summary("score", {"selected": 0, "programmes": 0, "written": 0}))
                 ]
             },
+            {"crawl": [("stdout", _summary("crawl", {"planned": 1, "attempted": 1}))]},
             {
                 "score": [
                     ("stdout", _summary("score", {"selected": 3, "programmes": 3, "written": 3}))
@@ -1669,13 +1733,15 @@ def test_cli_drain_empty_mid_cycle_continues_and_aggregate_passes(
             "pipeline",
             "run",
             "--chain",
-            "score",
+            "crawl,score",
             "--until-drained",
+            "--max-cycles",
+            "10",
             "--no-live",
         ]
     )
     assert code == 0
-    assert len(runner.calls) == 2  # the empty cycle did not abort the loop
+    assert len(runner.calls) == 4  # the empty cycle did not abort the loop
     assert "real_work gate failed" not in capsys.readouterr().err
 
 
@@ -1685,13 +1751,17 @@ def test_cli_drain_all_offered_cycles_without_work_fail_on_the_aggregate(
     """Cycles that were offered programmes and evaluated none still fail."""
     from fmd.orchestrate.pipeline import DrainProbe, PendingWork
 
+    # Per-call scripts for the crawl+score chain (crawl advances the frontier
+    # queue this drain watches; a score-only chain would not continue at all).
     runner = SequencedRunner(
         [
+            {"crawl": [("stdout", _summary("crawl", {"planned": 2, "attempted": 2}))]},
             {
                 "score": [
                     ("stdout", _summary("score", {"selected": 2, "programmes": 0, "written": 0}))
                 ]
             },
+            {"crawl": [("stdout", _summary("crawl", {"planned": 2, "attempted": 2}))]},
             {
                 "score": [
                     ("stdout", _summary("score", {"selected": 2, "programmes": 0, "written": 0}))
@@ -1719,7 +1789,7 @@ def test_cli_drain_all_offered_cycles_without_work_fail_on_the_aggregate(
             "pipeline",
             "run",
             "--chain",
-            "score",
+            "crawl,score",
             "--max-cycles",
             "2",
             "--no-live",
@@ -1751,12 +1821,69 @@ def test_should_continue_cycle_single_shot_never_continues():
     )
 
 
-def test_should_continue_cycle_drains_while_any_queue_has_work():
+_E2E_STAGE_IDS = [
+    "crawl",
+    "ingest",
+    "plan",
+    "acquire",
+    "extract",
+    "gapfill",
+    "verify",
+    "programmes",
+    "score",
+]
+
+
+def test_should_continue_cycle_scopes_pending_to_the_chain():
     from fmd.orchestrate.pipeline import PendingWork, should_continue_cycle
 
     ok = RunResult("r", Path("/tmp"), 0, "ok", None)
-    # Each queue alone is enough: the extract queue used to be the only one
-    # watched, so a cycle stopped with institution domains still waiting.
+    # Stage-scoped pending (fixback W2-C): an extract-only cycle consumes the
+    # extractable queue and gap-fill requests, but it cannot advance the
+    # frontier/institution/enumeration queues, so frontier pending must NOT
+    # keep an extract-only drain spinning forever.
+    for pending in (PendingWork(extractable=True), PendingWork(gapfill_requests=True)):
+        assert (
+            should_continue_cycle(
+                1, ok, drain=True, max_cycles=None, pending=pending, stage_ids=["extract"]
+            )
+            is True
+        )
+    for pending in (
+        PendingWork(frontier=True),
+        PendingWork(institution_domains=True),
+        PendingWork(enumeration=True),
+    ):
+        assert (
+            should_continue_cycle(
+                1, ok, drain=True, max_cycles=None, pending=pending, stage_ids=["extract"]
+            )
+            is False
+        )
+    # A crawl chain advances the crawl-side queues, not the extract queues.
+    for pending in (
+        PendingWork(frontier=True),
+        PendingWork(institution_domains=True),
+        PendingWork(enumeration=True),
+    ):
+        assert (
+            should_continue_cycle(
+                1, ok, drain=True, max_cycles=None, pending=pending, stage_ids=["crawl"]
+            )
+            is True
+        )
+    assert (
+        should_continue_cycle(
+            1,
+            ok,
+            drain=True,
+            max_cycles=None,
+            pending=PendingWork(extractable=True),
+            stage_ids=["crawl"],
+        )
+        is False
+    )
+    # The e2e chain contains both consumers, so every queue continues it.
     for pending in (
         PendingWork(extractable=True),
         PendingWork(frontier=True),
@@ -1764,8 +1891,60 @@ def test_should_continue_cycle_drains_while_any_queue_has_work():
         PendingWork(enumeration=True),
         PendingWork(gapfill_requests=True),
     ):
-        assert should_continue_cycle(1, ok, drain=True, max_cycles=None, pending=pending) is True
-    assert should_continue_cycle(1, ok, drain=True, max_cycles=None, pending=PendingWork()) is False
+        assert (
+            should_continue_cycle(
+                1, ok, drain=True, max_cycles=None, pending=pending, stage_ids=_E2E_STAGE_IDS
+            )
+            is True
+        )
+    assert (
+        should_continue_cycle(
+            1, ok, drain=True, max_cycles=None, pending=PendingWork(), stage_ids=_E2E_STAGE_IDS
+        )
+        is False
+    )
+
+
+def test_cli_extract_only_drain_does_not_spin_on_frontier_pending(
+    config_dir: Path, capsys, monkeypatch
+):
+    """Regression (W2-C fixback): an extract-only ``--until-drained`` loop with
+    frontier work pending used to cycle forever, because the continuation
+    probe counted queues an extract cycle cannot advance. Scoped pending
+    stops after one cycle; the frontier is simply out of this chain's scope.
+    """
+    from fmd.orchestrate.pipeline import DrainProbe, PendingWork
+
+    runner = FakeRunner(
+        {"extract": [("stdout", _summary("extract", {"extracted": 1, "queued": 1}))]}
+    )
+    _prepare_drain_cli(
+        monkeypatch,
+        config_dir,
+        runner,
+        iter(
+            [
+                DrainProbe(PendingWork(frontier=True), 0),
+                DrainProbe(PendingWork(frontier=True), 0),
+                DrainProbe(PendingWork(frontier=True), 0),
+            ]
+        ),
+        ["cycle-1", "cycle-2", "cycle-3"],
+    )
+    code = main(
+        [
+            "--config-dir",
+            str(config_dir),
+            "pipeline",
+            "run",
+            "--chain",
+            "extract",
+            "--until-drained",
+            "--no-live",
+        ]
+    )
+    assert code == 0
+    assert len(runner.calls) == 1
 
 
 def test_should_continue_cycle_stops_when_only_backoff_waits():
@@ -1785,9 +1964,20 @@ def test_should_continue_cycle_respects_max_cycles_and_failure():
     ok = RunResult("r", Path("/tmp"), 0, "ok", None)
     failed = RunResult("r", Path("/tmp"), 1, "failed", "boom")
     pending = PendingWork(frontier=True)
-    assert should_continue_cycle(2, ok, drain=True, max_cycles=2, pending=pending) is False
-    assert should_continue_cycle(1, ok, drain=True, max_cycles=2, pending=pending) is True
-    assert should_continue_cycle(1, failed, drain=True, max_cycles=None, pending=pending) is False
+    assert (
+        should_continue_cycle(2, ok, drain=True, max_cycles=2, pending=pending, stage_ids=["crawl"])
+        is False
+    )
+    assert (
+        should_continue_cycle(1, ok, drain=True, max_cycles=2, pending=pending, stage_ids=["crawl"])
+        is True
+    )
+    assert (
+        should_continue_cycle(
+            1, failed, drain=True, max_cycles=None, pending=pending, stage_ids=["crawl"]
+        )
+        is False
+    )
 
 
 def test_cli_until_drained_repeats_while_pending(config_dir: Path, capsys, monkeypatch):
@@ -1824,6 +2014,8 @@ def test_cli_until_drained_repeats_while_pending(config_dir: Path, capsys, monke
             "--chain",
             "e2e",
             "--until-drained",
+            "--max-cycles",
+            "10",
             "--no-live",
         ]
     )
@@ -1977,6 +2169,8 @@ def test_cli_drain_derives_the_crawl_budget_from_the_frontier(config_dir: Path, 
             "--chain",
             "crawl,score",
             "--until-drained",
+            "--max-cycles",
+            "10",
             "--limit",
             "5",
             "--no-live",
@@ -2012,6 +2206,8 @@ def test_cli_drain_explicit_stage_limit_overrides_the_derived_budget(config_dir:
             "--chain",
             "crawl",
             "--until-drained",
+            "--max-cycles",
+            "10",
             "--limit",
             "5",
             "--stage-limit",
@@ -2051,6 +2247,8 @@ def test_cli_drain_gate_accepts_the_budget_the_crawl_was_given(config_dir: Path,
             "--chain",
             "crawl",
             "--until-drained",
+            "--max-cycles",
+            "10",
             "--no-live",
         ]
     )
@@ -2920,3 +3118,53 @@ def test_insights_threshold_is_configurable():
     strict = analyse_run(FIXTURE_RUN, idle_threshold_s=500.0)
     assert strict["idle"]["gap_count"] == 0
     assert strict["findings"]["idle"] is False
+
+
+def test_dry_run_pipeline_performs_zero_writes(config_dir: Path, tmp_path: Path):
+    """ARCH-24: run_pipeline(dry_run=True) returns before any mkdir, manifest
+    or event — the log directory must not exist afterwards."""
+    plan = _plan(config_dir, chain="extract", limit=5, log_dir=tmp_path / "dry-run-dir")
+    dry_plan = replace(plan, dry_run=True)
+
+    result = run_pipeline(_config(config_dir), dry_plan)
+
+    assert result.status == "dry_run" and result.exit_code == 0
+    assert not (tmp_path / "dry-run-dir").exists()
+
+
+def test_classify_failure_structured_reason_outvotes_stderr_tail():
+    """CR-62: the child's recorded reason code is authoritative; a stderr
+    tail full of validation words must not outvote a structured VRAM code,
+    and vice versa."""
+    assert (
+        classify_failure(
+            ProcessResult(1), "unresolved_span schema validation", "cuda_unavailable_vram"
+        )
+        == "vram_oom"
+    )
+    assert (
+        classify_failure(ProcessResult(1), "CUDA out of memory", "provenance_span_unresolved")
+        == "validation"
+    )
+    # No structured reason (child died before its summary): tail fallback.
+    assert classify_failure(ProcessResult(1), "CUDA out of memory") == "vram_oom"
+
+
+def test_cli_until_drained_non_extract_chain_requires_max_cycles(config_dir: Path, capsys) -> None:
+    """CR-61: --until-drained on a multi-stage chain without --max-cycles is
+    refused (rc=2) instead of spinning unboundedly; the extract queue alone
+    drains finitely and stays exempt."""
+    code = main(
+        [
+            "--config-dir",
+            str(config_dir),
+            "pipeline",
+            "run",
+            "--chain",
+            "e2e",
+            "--until-drained",
+            "--no-live",
+        ]
+    )
+    assert code == 2
+    assert "--max-cycles" in capsys.readouterr().err

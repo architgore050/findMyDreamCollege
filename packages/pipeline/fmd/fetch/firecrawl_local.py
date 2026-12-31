@@ -256,6 +256,42 @@ class FirecrawlLocalClient:
                 return value
         return requested
 
+    #: Declared content-type prefixes Firecrawl *parses* into markdown instead
+    #: of returning the document bytes. A scrape of such a URL must refuse
+    #: (CR-47): markdown-ised PDF/Office content labelled as a snapshot body
+    #: is fetch-layer parsing masquerading as evidence bytes. The ladder's
+    #: earlier tiers return the raw document; acquisition parses it there.
+    _DOCUMENT_CONTENT_PREFIXES = (
+        "application/pdf",
+        "application/msword",
+        "application/vnd.ms-",
+        "application/vnd.openxmlformats-officedocument",
+        "application/vnd.oasis.opendocument",
+        "application/zip",
+        "application/x-zip-compressed",
+    )
+
+    @classmethod
+    def _refuse_document_content(
+        cls, metadata: dict[str, Any], url: str = "", *, has_html: bool = False
+    ) -> None:
+        """Raise when the target is a document Firecrawl would parse for us."""
+        declared = str(metadata.get("contentType") or "").strip().lower().split(";", 1)[0].strip()
+        from urllib.parse import urlsplit
+
+        path = urlsplit(url).path.lower()
+        # A .pdf URL that actually answered HTML (html present, declared
+        # non-document type) is a web page, not parsed-document content.
+        by_extension = not has_html and path.endswith(
+            (".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx")
+        )
+        if declared.startswith(cls._DOCUMENT_CONTENT_PREFIXES) or by_extension:
+            raise FirecrawlBadResponse(
+                f"firecrawl_refused_document_content: declared contentType {declared!r} "
+                "is a document Firecrawl parses into markdown; refusing to store "
+                "fetch-layer-parsed text as document bytes"
+            )
+
     @staticmethod
     def _body_and_type(data: dict[str, Any], metadata: dict[str, Any]) -> tuple[str, str]:
         """The body to hand downstream and the content-type that describes IT.
@@ -330,6 +366,13 @@ class FirecrawlLocalClient:
             )
         if status_raw is None:
             raise FirecrawlBadResponse("firecrawl_bad_response: scrape metadata has no statusCode")
+        # A PDF/Office target arrives only as Firecrawl-parsed markdown; the
+        # fetch layer must not launder it into snapshot bytes (CR-47).
+        self._refuse_document_content(
+            metadata,
+            final_url,
+            has_html=isinstance(data.get("html"), str) and bool(data.get("html")),
+        )
         body, content_type = self._body_and_type(data, metadata)
         return FetchResult(
             url=url,

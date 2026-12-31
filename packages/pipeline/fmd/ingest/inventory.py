@@ -337,7 +337,12 @@ def parse_inventory(text: str, *, field_map: InventoryFieldMap) -> list[dict[str
     elif isinstance(payload, Mapping):
         key = field_map.list_key
         if key is None:
-            key = next((k for k, v in payload.items() if isinstance(v, list)), None)
+            # No guessed row list (CR-52): an undeclared list_key in a mapping
+            # payload is reported loudly instead of silently taking the first
+            # list-valued key, which may be metadata rather than the rows.
+            raise InventoryPayloadError(
+                "payload is a mapping with no declared list_key; declare params.inventory.list_key"
+            )
         rows = payload.get(key) if key else None
         if rows is None:
             raise InventoryPayloadError(

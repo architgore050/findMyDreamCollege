@@ -611,6 +611,37 @@ web_politeness:
     # Canonicalise http:// seeds and robots origins to https:// (and lowercase
     # hosts, strip trailing dots/userinfo) before any fetch.
     canonicalise_https: true
+    # Physical response-size bound, enforced during streaming (decision
+    # record for a limit, per the "every limit must earn itself" rule):
+    #   Derivation: the transfer deadline already implies a size at the
+    #     slowest legitimate rate (transfer.max_s 1756 s x
+    #     transfer.min_bytes_per_s 17000 B/s ~= 29.8 MB), but a fast host can
+    #     legitimately deliver a large archive well inside that deadline, so
+    #     the bound is a memory bound, not a deadline restatement. 128 MiB
+    #     is >4x the deadline-implied size, and times crawl.max_in_flight
+    #     (8 concurrent bodies held in memory by the streaming tier) the
+    #     worst-case in-flight buffering stays ~1 GiB.
+    #   Cost: a body over the bound aborts mid-stream with a coded
+    #     response_too_large failure (bytes received + cap recorded), never
+    #     a silent truncation. Oversize is deterministic, so the failure is
+    #     terminal: response_too_large is deliberately absent from
+    #     RETRYABLE_FAULT_KINDS (fmd/net/policy.py) — the coded failure
+    #     surfaces in the summary and the row expires/parks per frontier
+    #     rules instead of being retried as if it might shrink.
+    max_page_bytes: ${FMD_MAX_PAGE_BYTES:-134217728}
+    # Frontier claim lease: an in_progress row untouched this long is crash
+    # residue a later drain may requeue. Derivation: one claim can
+    # legitimately span a whole max-length transfer (transfer.max_s
+    # 1756 s below), so the lease must exceed that plus margin for the
+    # claim commit: 1756 + 300 = 2056 s. (The previous 900 s value, derived
+    # from transfer.base_s, requeued live claims on slow-drip transfers.)
+    # The loader enforces lease > transfer_max_s and derives this same
+    # 300 s margin when the key is absent (FRONTIER_LEASE_MARGIN_S).
+    frontier_lease_s: ${FMD_FRONTIER_LEASE_S:-2056}
+    # Blocked (quarantined) frontier rows revive after this cooldown: 6 h
+    # mirrors the politeness circuit-breaker quarantine
+    # (FIVE_XX_QUARANTINE_HOURS in fmd/fetch/politeness.py).
+    blocked_recheck_s: ${FMD_BLOCKED_RECHECK_S:-21600}
     # Extra intermediate CA bundle, additive to system roots (verification
     # stays ON). Empty means system roots only. Env-overridable per deployment.
     ca_bundle: ${FMD_CA_BUNDLE:-}

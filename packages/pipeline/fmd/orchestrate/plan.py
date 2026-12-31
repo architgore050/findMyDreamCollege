@@ -362,9 +362,10 @@ class PlanStage:
         self.policy = policy
         self.text_sample_chars = int(text_sample_chars)
         self.sample_chars = _sample_chars(planner, text_sample_chars)
-        # The resume scan is wider than the per-run planning cap: deferred rows
-        # may sit behind already-extracted snapshots in id order.
-        self.scan_limit = 5000
+        # Resume-scan page size (not a cap — ARCH-21): ``pending(limit=None)``
+        # doubles reads until a short page, so deferred rows behind
+        # already-extracted snapshots are all reached.
+        self.scan_limit = 500
         # Tier dispatch and its caches: a Phase B read is the acquire path, so
         # an OCR'd page is cached exactly like an acquire-stage page and a
         # re-run replays it instead of paying for the OCR twice.
@@ -429,11 +430,31 @@ class PlanStage:
         )
 
     def pending(self, limit: int | None = None) -> list[tuple[Any, Any]]:
-        """Snapshots whose document still waits for text, in stable order."""
+        """Snapshots whose document still waits for text, in stable order.
+
+        ``limit=None`` drains the queue (page-doubling reads until a short
+        page; the page size is not a cap, ARCH-21); an explicit limit bounds
+        the read.
+        """
         fetch = getattr(self.snapshots, "list_without_extraction", None)
         if fetch is None:  # a minimal fake: no queue support, nothing to resume
             return []
-        rows = list(fetch(None, self.scan_limit))
+        if limit is not None:
+            rows = list(fetch(None, int(limit)))
+        else:
+            rows = []
+            seen_ids: set[Any] = set()
+            page = self.scan_limit
+            while True:
+                fetched = list(fetch(None, page))
+                for row in fetched:
+                    key = getattr(row, "id", None)
+                    if key is None or key not in seen_ids:
+                        seen_ids.add(key)
+                        rows.append(row)
+                if len(fetched) < page:
+                    break
+                page *= 2
         pending: list[tuple[Any, Any]] = []
         seen_documents: set[int] = set()
         for snapshot in rows:
@@ -1096,9 +1117,10 @@ class PlanningPass:
     plan-shaped and ``metadata['stage_detail']='planning_pass'``.
     """
 
-    #: Upper bound on the candidate scan when no explicit limit is given; a run
-    #: is resumable, so a bounded scan cannot strand documents permanently.
-    SCAN_LIMIT = 5000
+    #: Page size for candidate-scan reads when no explicit limit is given.
+    #: A page is not a cap (ARCH-21): ``limit=None`` drains the candidate
+    #: queue via doubling reads; an explicit ``--limit`` bounds the run.
+    SCAN_PAGE = 500
 
     #: Documents one run may scan while backfilling the entity hint. The gap
     #: set shrinks as hints are written; hosts that stay ambiguous are re-read
@@ -1145,11 +1167,27 @@ class PlanningPass:
         self._cache: dict[str, str] = {}
 
     # ------------------------------------------------------------------ candidates
-    def _candidate_ids(self, *, force: bool, retry_abstained: int, limit: int) -> list[Any]:
+    def _candidate_ids(self, *, force: bool, retry_abstained: int, limit: int | None) -> list[Any]:
+        """Plan candidates: explicit limit bounds, ``None`` drains the queue."""
         fetch = getattr(self.documents, "list_plan_candidates", None)
         if fetch is None:  # a minimal repo without queue support: nothing to plan
             return []
-        candidates = list(fetch(limit=limit, force=force, planner_version=self.version))
+        if limit is not None:
+            candidates = list(fetch(limit=int(limit), force=force, planner_version=self.version))
+        else:
+            candidates = []
+            seen_ids: set[Any] = set()
+            page = self.SCAN_PAGE
+            while True:
+                fetched = list(fetch(limit=page, force=force, planner_version=self.version))
+                for row in fetched:
+                    key = getattr(row, "id", None)
+                    if key is None or key not in seen_ids:
+                        seen_ids.add(key)
+                        candidates.append(row)
+                if len(fetched) < page:
+                    break
+                page *= 2
         if retry_abstained:
             # The retry set is bounded on its own: a run must not spend the
             # whole extraction budget re-reading documents that keep abstaining.
@@ -1507,7 +1545,8 @@ class PlanningPass:
         retry = int(retry_abstained or 0)
         if retry < 0:
             raise ValueError(f"retry_abstained must be non-negative, got {retry_abstained!r}")
-        scan = self.SCAN_LIMIT if limit is None else max(1, int(limit))
+        # limit=None drains the candidate queue (ARCH-21); explicit bounds it.
+        scan = None if limit is None else max(1, int(limit))
         metrics: dict[str, Any] = {
             "candidates": 0,
             "planned": 0,
@@ -1826,12 +1865,20 @@ class PlanningPass:
             # before settlement existed (or were only parked) are settled on
             # this pass. One bounded page, idempotent - a settled row no
             # longer matches, so the next pass returns 0.
-            metrics["exhausted_settled"] = settle_exhausted(
-                self.documents,
-                stages=("plan",),
-                planner_version=self.version,
-                limit=scan,
-            )
+            # Page until a short page (settle takes a page size, not a cap).
+            settled_total = 0
+            settle_page = scan if scan is not None else 500
+            while True:
+                settled_page = settle_exhausted(
+                    self.documents,
+                    stages=("plan",),
+                    planner_version=self.version,
+                    limit=settle_page,
+                )
+                settled_total += settled_page
+                if scan is not None or settled_page < settle_page:
+                    break
+            metrics["exhausted_settled"] = settled_total
             if metrics["exhausted_settled"]:
                 summary.bump("plan.exhausted_settled", metrics["exhausted_settled"])
         # Per-cycle outcome counts: what the pass moved out of the backlog and

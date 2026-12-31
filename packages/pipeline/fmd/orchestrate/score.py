@@ -125,7 +125,7 @@ def score_programmes(
     programmes: ProgrammesRepo | Any,
     claims: ClaimsRepo | Any,
     scores: ScoresRepo | Any,
-    limit: int = 500,
+    limit: int | None = None,
     dry_run: bool = False,
     force: bool = False,
     persist: Any = None,
@@ -142,15 +142,17 @@ def score_programmes(
 
     profile = profile or {}
     outcome = ScoreOutcome()
-    budget = max(1, limit)
-    page_size = max(1, limit)
+    # limit=None drains the programme queue (ARCH-21): the page size below
+    # is a fetch page, never a total cap. An explicit limit bounds selection.
+    budget = None if limit is None else max(1, int(limit))
+    page_size = 500 if limit is None else max(1, int(limit))
     after_id = 0
     # One evaluation per entity per call: every programme of an institution
     # shares its claims, so the second row must not repeat the work (and a
     # duplicate score row is never appended, even under ``--force``).
     handled: set[int] = set()
 
-    while budget > 0:
+    while budget is None or budget > 0:
         # Keyset page of the queue: in-scope, review-clear rows, unscored
         # entities first (a programme with a current score is cheap to skip,
         # but it must never be offered before one without any score).
@@ -282,7 +284,8 @@ def score_programmes(
                     f"tier={result.evidence_tier} claims={len(entity_claims)}"
                 )
                 handled.add(entity_id)
-                budget -= 1
+                if budget is not None:
+                    budget -= 1
                 continue
             persist_fn(database, result)
             handled.add(entity_id)
@@ -292,7 +295,8 @@ def score_programmes(
                 f"[scored] programme={programme.id} entity={entity_id} "
                 f"composite={rendered} tier={result.evidence_tier}"
             )
-            budget -= 1
+            if budget is not None:
+                budget -= 1
         if len(page) < page_size:
             break
 

@@ -246,8 +246,17 @@ def test_in_progress_row_from_a_crash_is_resumed_not_lost() -> None:
     frontier = make_frontier()
     url = "https://alpha.ac.in/resume.txt"
     _enqueue(frontier, [url])
-    # What a drain killed between claim and outcome leaves behind:
+    # What a drain killed between claim and outcome leaves behind. Lease
+    # semantics (ARCH-18): recovery requeues only claims untouched past the
+    # registry lease, so the crash residue is backdated beyond it — a fresh
+    # claim belongs to a live drain and must not be stolen.
     frontier.repo.set_state(url, "in_progress")
+    from datetime import timedelta
+
+    stale = frontier.repo.get(url).model_copy(  # type: ignore[union-attr]
+        update={"updated_at": frontier.clock.now() - timedelta(hours=1)}
+    )
+    frontier.repo._items[url] = stale  # InMemoryFrontierRepo test double
     fetcher = ProbeFetcher()
     crawler = _crawler(frontier, fetcher, concurrency=2)
     summary = _summary()

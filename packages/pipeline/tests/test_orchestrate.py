@@ -1509,6 +1509,18 @@ def _programme(institution_id: int = 1, programme_id: int | None = None) -> Prog
     )
 
 
+def test_score_default_limit_is_none_not_a_silent_cap() -> None:
+    # W2-C fixback: Orchestrator.score defaulted to limit=500 (and the worker
+    # passed ``limit or 500``), silently truncating scoring. No default limit:
+    # None drains the programme queue; an explicit limit bounds it.
+    import inspect
+
+    from fmd.orchestrate.orchestrator import Orchestrator
+
+    assert inspect.signature(Orchestrator.score).parameters["limit"].default is None
+    assert "limit or 500" not in inspect.getsource(Orchestrator.worker)
+
+
 def test_score_is_idempotent_and_never_persists_profile(tmp_path, registry) -> None:
     scores = MemoryScores()
 

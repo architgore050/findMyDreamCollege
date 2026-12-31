@@ -1322,3 +1322,44 @@ def test_college_list_reads_unclosed_option_tags() -> None:
         html, college_pattern=r"(?i)college", base_url="https://x.ac.in/"
     )
     assert [record.name for record in records] == ["Alpha College", "Beta College"]
+
+
+def test_mapping_payload_without_declared_list_key_is_reported_not_guessed() -> None:
+    # CR-52: an undeclared list_key must fail loudly — taking the first
+    # list-valued key could silently ingest a metadata list as rows.
+    import json
+
+    import pytest
+
+    from fmd.ingest.inventory import InventoryPayloadError, parse_inventory
+
+    undeclared = InventoryFieldMap.from_params({"country": "IN", "fields": {"name": "uni_name"}})
+    payload = json.dumps({"List": [{"uni_name": "Example University"}], "total": 1})
+    with pytest.raises(InventoryPayloadError, match="list_key"):
+        parse_inventory(payload, field_map=undeclared)
+
+
+def test_inventory_documents_explicit_limit_over_scan_page_drains_exactly() -> None:
+    # W2-C fixback: with an explicit limit above the 500-row scan page the
+    # drain used to refetch the head with want = limit - len(rows), adding
+    # nothing and looping forever. A 600 limit over 600 rows drains exactly.
+    from types import SimpleNamespace
+
+    rows = [SimpleNamespace(id=index) for index in range(1, 601)]
+
+    class HeadDocuments:
+        def list_by_role(self, role: str, *, limit: int = 100) -> list[Any]:
+            assert role == "inventory"
+            return rows[:limit]
+
+    stage = InventoryStage(
+        documents=HeadDocuments(),
+        snapshots=object(),
+        store=object(),
+        entities=object(),
+        aliases=object(),
+        domains=object(),
+        sources=[],
+    )
+    selected = stage._inventory_documents(600)
+    assert [document.id for document in selected] == [row.id for row in rows]

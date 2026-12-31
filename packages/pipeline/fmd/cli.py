@@ -691,7 +691,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "--dry-run", action="store_true", help="score and print a summary without writing"
     )
     score_parser.add_argument(
-        "--limit", type=int, default=500, help="maximum programmes to score (default 500)"
+        "--limit",
+        type=int,
+        default=None,
+        help="maximum programmes to score (default: all — no silent truncation)",
     )
     score_parser.add_argument(
         "--force", action="store_true", help="write even when the latest score is identical"
@@ -1490,7 +1493,7 @@ def _cmd_acquire(args: argparse.Namespace) -> int:
 
                 summary = RunSummary(
                     run_id=orchestrator.run_id_factory(),
-                    stage="extract_batched",
+                    stage="extract",
                     started_at=utcnow(),
                 )
                 orchestrator.resolve_phase_b(summary=summary, limit=args.limit)
@@ -2491,9 +2494,17 @@ def _verdict_live_discovery_providers() -> tuple[Any | None, Any | None]:
     map_provider = None
     try:
         from fmd.discover.searxng import SearxngClient
+        from fmd.gapfill.search import DEFAULT_COMPOSE_PORT, resolve_searxng_base_url
 
-        searxng_url = os.environ.get("SEARXNG_URL", "").strip() or (
-            f"http://127.0.0.1:{os.environ.get('SEARXNG_PORT', '8888')}"
+        # Single SearXNG resolver (gapfill.search): env -> registry -> compose
+        # localhost. Construction must not touch the network, so when no
+        # candidate resolves we still hand the client the compose default and
+        # let the search itself fail honestly as a provider error.
+        endpoint = resolve_searxng_base_url(None)
+        searxng_url = (
+            endpoint.base_url
+            if endpoint is not None
+            else (f"http://127.0.0.1:{os.environ.get('SEARXNG_PORT', '') or DEFAULT_COMPOSE_PORT}")
         )
         search_provider = SearxngClient(searxng_url)
     except Exception as exc:  # noqa: BLE001 - a broken provider is a journal note
@@ -3713,15 +3724,17 @@ def _cmd_programmes(args: argparse.Namespace) -> int:
     return 2
 
 
-def _drain_probe(database_url: str | None) -> DrainProbe:
+def _drain_probe(database_url: str | None, *, stage_ids: list[str] | None = None) -> DrainProbe:
     """Every queue the ``--until-drained`` loop still has to drain.
 
     The extract queue alone was not the whole chain: crawl frontier rows and
     institution domains are work too (the richest source). ``probe_drain``
     excludes rows parked in retry/backoff, so a loop waiting out a cooldown
     does not spin, and carries the due frontier count the crawl attempt budget
-    is derived from. Raises (never silently degrades) when no database is
-    reachable, matching the fail-fast invariant.
+    is derived from. ``stage_ids`` scopes pending to the queues the selected
+    chain can advance (the one definition shared with the loop's
+    continuation decision). Raises (never silently degrades) when no database
+    is reachable, matching the fail-fast invariant.
     """
     from fmd.orchestrate.pipeline import probe_drain
     from fmd.orchestrate.pipeline_config import PipelineConfigError
@@ -3733,7 +3746,7 @@ def _drain_probe(database_url: str | None) -> DrainProbe:
         )
     database = Database(url)
     try:
-        return probe_drain(database)
+        return probe_drain(database, stage_ids=stage_ids)
     finally:
         database.close()
 
@@ -3767,6 +3780,22 @@ def _cmd_pipeline_run(args: argparse.Namespace, cli_argv: list[str] | None) -> i
         print("fmd pipeline run: --max-cycles must be a positive integer", file=sys.stderr)
         return 2
     drain = bool(getattr(args, "until_drained", False)) or max_cycles is not None
+    # Resolved stage ids scope drain pending to queues this chain can advance
+    # (shared by the probe and the continuation decision below).
+    drain_stage_ids = config.chain({"stage": args.stage, "chain": args.chain}) if drain else []
+    if bool(getattr(args, "until_drained", False)) and max_cycles is None:
+        # CR-61: an unbounded drain of a multi-stage chain can spin forever
+        # on queues a cycle cannot advance (backoff/parked rows the probe
+        # excludes but discovery keeps feeding). Require an explicit cycle
+        # bound; an extract-only chain drains its finite queue and is exempt.
+        stage_ids = drain_stage_ids
+        if not set(stage_ids) <= {"extract"}:
+            print(
+                "fmd pipeline run: --until-drained requires --max-cycles "
+                f"for chain {list(stage_ids)} (pass --max-cycles=N)",
+                file=sys.stderr,
+            )
+            return 2
 
     def _build(limits: dict[str, int] | None = None) -> Any:
         return build_plan(
@@ -3798,7 +3827,11 @@ def _cmd_pipeline_run(args: argparse.Namespace, cli_argv: list[str] | None) -> i
     # budget from the due frontier backlog (drain_crawl_budget), so a cycle
     # consumes the queue instead of growing it while --limit starves the
     # drain. The probe after each cycle is reused by the next cycle's budget.
-    probe = _drain_probe(getattr(args, "database_url", None)) if drain else None
+    probe = (
+        _drain_probe(getattr(args, "database_url", None), stage_ids=drain_stage_ids)
+        if drain
+        else None
+    )
     # The planned per-stage limits this invocation ran under (largest budget
     # per stage across cycles): the aggregate real-work gate bounds each
     # cycle by the limits that run was actually planned with — for every
@@ -3849,10 +3882,15 @@ def _cmd_pipeline_run(args: argparse.Namespace, cli_argv: list[str] | None) -> i
             )
         exit_code = result.exit_code
         if drain:
-            probe = _drain_probe(getattr(args, "database_url", None))
+            probe = _drain_probe(getattr(args, "database_url", None), stage_ids=drain_stage_ids)
         pending = probe.pending if probe is not None else PendingWork()
         if not should_continue_cycle(
-            cycle, result, drain=drain, max_cycles=max_cycles, pending=pending
+            cycle,
+            result,
+            drain=drain,
+            max_cycles=max_cycles,
+            pending=pending,
+            stage_ids=drain_stage_ids if drain else None,
         ):
             # A cap stop is not a stage failure: the exit code stays the last
             # cycle's (0 when it succeeded). But a cap that left work behind is

@@ -14,9 +14,11 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from fmd.net.policy import Timeouts
 
-# Statuses that indicate an anti-bot / rate-limit block. These are the *only*
-# signals that may escalate to a stealth tier (brief §7).
-BLOCK_STATUSES: frozenset[int] = frozenset({403, 429, 503})
+# Statuses that indicate an anti-bot block. These are the *only* signals that
+# may escalate to a stealth tier (brief §7). 429 is deliberately absent: a
+# rate limit is answered with politeness backoff / Retry-After, never with a
+# stealth-tier escalation (CR-55).
+BLOCK_STATUSES: frozenset[int] = frozenset({403, 503})
 TERMINAL_STATUSES: frozenset[int] = frozenset({404, 410})
 
 
@@ -46,6 +48,22 @@ class TierUnavailable(RuntimeError):
 
 class FetchError(RuntimeError):
     """Transport-level failure returned by a tier."""
+
+
+class ResponseTooLarge(RuntimeError):
+    """A streaming body crossed the registry physical size bound (CR-54).
+
+    Carries the measured bytes received and the cap so the coded failure
+    report (``response_too_large``) is exact; the partial body is discarded,
+    never stored as a truncated page.
+    """
+
+    def __init__(self, bytes_received: int, cap: int) -> None:
+        self.bytes_received = int(bytes_received)
+        self.cap = int(cap)
+        super().__init__(
+            f"response_too_large: received {self.bytes_received} bytes (cap {self.cap})"
+        )
 
 
 class UnsupportedReplay(RuntimeError):

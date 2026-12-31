@@ -75,7 +75,20 @@ class FrontierRepo(Protocol):
     def revive_expired(self, at: datetime, limit: int | None = None) -> int:  # pragma: no cover
         ...
 
-    def requeue_in_progress(self) -> int:  # pragma: no cover
+    def revive_quarantined(self, at: datetime, limit: int | None = None) -> int:  # pragma: no cover
+        ...
+
+    def revive_cadence_due(
+        self,
+        at: datetime,
+        cadence_days_by_source: dict[str, float],
+        limit: int | None = None,
+    ) -> int:  # pragma: no cover
+        ...
+
+    def requeue_in_progress(
+        self, at: datetime | None = None, lease_s: float | None = None
+    ) -> int:  # pragma: no cover
         ...
 
     def expire(
@@ -108,6 +121,16 @@ class InMemoryFrontierRepo:
     """Deterministic stand-in for ``CrawlFrontierRepo`` in offline tests."""
 
     _items: dict[str, FrontierRecord] = field(default_factory=dict)
+    #: Completion stamps for cadence revival (W2-C fixback). Cadence age is
+    #: measured from when a row completed, not its discovery time; a
+    #: rediscovery upsert touches neither this map nor the clock. The
+    #: Postgres column/measure is W2-B parity (residual, see Frontier.complete).
+    _completed_at: dict[str, datetime] = field(default_factory=dict)
+
+    def stamp_completed_at(self, url: str, when: datetime) -> None:
+        """Record the completion time cadence revival is measured from."""
+        if url in self._items:
+            self._completed_at[url] = when if when.tzinfo is not None else when.replace(tzinfo=UTC)
 
     def enqueue(self, item: FrontierUpsert) -> FrontierRecord:
         existing = self._items.get(item.url)
@@ -131,7 +154,7 @@ class InMemoryFrontierRepo:
             # revived by the next discovery of the same URL.
             schedule = (
                 max(existing.next_allowed_at, next_allowed)
-                if existing.state in {"done", "failed"}
+                if existing.state in {"done", "failed", "quarantined"}
                 else min(existing.next_allowed_at, next_allowed)
             )
             record = existing.model_copy(
@@ -139,7 +162,9 @@ class InMemoryFrontierRepo:
                     "domain": item.domain,
                     "priority": item.priority,
                     "next_allowed_at": schedule,
-                    "state": existing.state if existing.state in {"done", "failed"} else item.state,
+                    "state": existing.state
+                    if existing.state in {"done", "failed", "quarantined"}
+                    else item.state,
                     "http_method": method,
                     "http_body": item.http_body
                     if item.http_body is not None
@@ -276,9 +301,86 @@ class InMemoryFrontierRepo:
             )
         return len(due)
 
-    def requeue_in_progress(self) -> int:
-        """Release claims a dead crawl left behind (crash recovery)."""
-        rows = [record for record in self._items.values() if record.state == "in_progress"]
+    def revive_quarantined(self, at: datetime, limit: int | None = None) -> int:
+        """Blocked rows whose quarantine recheck stamp has elapsed -> queued."""
+        due = sorted(
+            (
+                record
+                for record in self._items.values()
+                if record.state == "quarantined" and record.next_allowed_at <= at
+            ),
+            key=lambda record: (record.next_allowed_at, record.url),
+        )
+        if limit is not None:
+            due = due[:limit]
+        for record in due:
+            self._items[record.url] = record.model_copy(
+                update={"state": "queued", "updated_at": datetime.now(UTC)}
+            )
+        return len(due)
+
+    def revive_cadence_due(
+        self,
+        at: datetime,
+        cadence_days_by_source: dict[str, float],
+        limit: int | None = None,
+    ) -> int:
+        """``done`` rows older than their source's registry cadence -> queued.
+
+        Cadence is registry data (``sources.cadence_days``, seeded): a source
+        declared to be re-crawled every N days must actually be re-crawled,
+        not only when someone resets rows by hand (ARCH-18). Age is measured
+        from the completion stamp (:meth:`stamp_completed_at`), falling back
+        to ``next_allowed_at`` only for rows completed before stamping
+        existed. Expired (404) rows are excluded — :meth:`revive_expired`
+        owns those. Attempts reset so the revived row gets a fresh retry
+        budget for its new cycle.
+        """
+        due: list[FrontierRecord] = []
+        for record in self._items.values():
+            if record.state != "done" or record.expired_at is not None:
+                continue
+            cadence = cadence_days_by_source.get(str(record.source_id or ""))
+            if cadence is None:
+                continue
+            completed_at = self._completed_at.get(record.url, record.next_allowed_at)
+            if completed_at.tzinfo is None:
+                completed_at = completed_at.replace(tzinfo=UTC)
+            if completed_at <= at - timedelta(days=float(cadence)):
+                due.append(record)
+        due.sort(key=lambda record: (record.next_allowed_at, record.url))
+        if limit is not None:
+            due = due[:limit]
+        for record in due:
+            self._completed_at.pop(record.url, None)
+            self._items[record.url] = record.model_copy(
+                update={"state": "queued", "attempts": 0, "updated_at": datetime.now(UTC)}
+            )
+        return len(due)
+
+    def requeue_in_progress(self, at: datetime | None = None, lease_s: float | None = None) -> int:
+        """Release *stale* claims only (lease semantics, ARCH-18).
+
+        A claim stamps ``updated_at``; a row still inside its lease may be a
+        live concurrent drain's work and must not be requeued under it. Only
+        claims untouched for at least ``lease_s`` (registry
+        ``frontier_lease_s``, default when the caller passes neither) are
+        crash residue. Rows with no ``updated_at`` are treated as stale at
+        ``at`` only when no lease is in force from the caller — the queue
+        layer always supplies one via :meth:`Frontier.recover_in_progress`.
+        """
+        when = at or datetime.now(UTC)
+        lease = get_fetch_policy().frontier_lease_s if lease_s is None else float(lease_s)
+        cutoff = when - timedelta(seconds=lease)
+        rows = []
+        for record in self._items.values():
+            if record.state != "in_progress":
+                continue
+            updated = record.updated_at
+            if updated is not None and updated.tzinfo is None:
+                updated = updated.replace(tzinfo=UTC)
+            if updated is None or updated <= cutoff:
+                rows.append(record)
         for record in rows:
             self._items[record.url] = record.model_copy(
                 update={"state": "queued", "updated_at": datetime.now(UTC)}
@@ -459,15 +561,36 @@ class Frontier:
             return updated or record
         return None
 
-    def recover_in_progress(self) -> int:
-        """Requeue rows a dead drain left claimed (crash recovery).
+    def recover_in_progress(
+        self, at: datetime | None = None, *, lease_s: float | None = None
+    ) -> int:
+        """Requeue rows whose claim lease expired (crash recovery, ARCH-18).
 
-        A claim commits ``in_progress`` before its fetch for durability. Only
-        a process that is gone can own such a row (stages run one at a time),
-        so at the start of a drain every one of them is resumable work, never
-        live work.
+        A claim commits ``in_progress`` (stamping ``updated_at``) before its
+        fetch for durability. The old unconditional drain-start requeue was
+        safe only under a one-process assumption: it requeued *live* claims
+        too, so two drains could double-fetch. Now only claims untouched for
+        the registry lease (``frontier_lease_s``) are stale; a fresh claim
+        is left to its owner.
+
+        The Postgres repo gains the same lease predicate under W2-B; until
+        that lands this seam passes only the parameters the repo declares
+        (signature inspection, never a silent swallow).
         """
-        return self.repo.requeue_in_progress()
+        import inspect
+
+        when = at or self.clock.now()
+        lease = get_fetch_policy().frontier_lease_s if lease_s is None else float(lease_s)
+        candidates: dict[str, object] = {"at": when, "lease_s": lease}
+        try:
+            parameters = inspect.signature(self.repo.requeue_in_progress).parameters
+        except (TypeError, ValueError):  # pragma: no cover - exotic callables
+            parameters = {}
+        if any(param.kind is inspect.Parameter.VAR_KEYWORD for param in parameters.values()):
+            kwargs = candidates
+        else:
+            kwargs = {name: value for name, value in candidates.items() if name in parameters}
+        return self.repo.requeue_in_progress(**kwargs)  # type: ignore[arg-type]
 
     # ------------------------------------------------------------------ outcomes
     def complete(
@@ -490,7 +613,14 @@ class Frontier:
                 pages=pages,
             )
         attempts = record.attempts + 1
-        return self.repo.set_state(url, "done", tier_used=tier, attempts=attempts)
+        result = self.repo.set_state(url, "done", tier_used=tier, attempts=attempts)
+        # Stamp completion so cadence revival measures age from the fetch,
+        # not the (possibly much earlier) discovery time. Repos without the
+        # seam (Postgres until W2-B adds its column) keep the old measure.
+        stamper = getattr(self.repo, "stamp_completed_at", None)
+        if result is not None and callable(stamper):
+            stamper(url, self.clock.now())
+        return result
 
     def expire(
         self,
@@ -526,6 +656,13 @@ class Frontier:
             return None
         attempts = record.attempts + 1
         if blocked:
+            # Timestamped quarantine (ARCH-18): stamp the registry recheck
+            # cooldown so revive_due can wake the row instead of stranding
+            # it in `quarantined` forever.
+            self.repo.set_next_allowed_at(
+                url,
+                self.clock.now() + timedelta(seconds=get_fetch_policy().blocked_recheck_s),
+            )
             return self.repo.set_state(url, "quarantined", attempts=attempts)
         if attempts >= self.max_attempts:
             # Parked, not buried: stamp the recheck time exactly like the 404
@@ -555,17 +692,39 @@ class Frontier:
     def counts(self) -> dict[str, int]:
         return self.repo.count_by_state()
 
-    def revive_due(self, at: datetime | None = None, *, limit: int | None = None) -> int:
+    def revive_due(
+        self,
+        at: datetime | None = None,
+        *,
+        limit: int | None = None,
+        source_cadence_days: dict[str, float] | None = None,
+    ) -> int:
         """Return parked rows whose recheck cooldown has elapsed to the queue.
 
-        Two kinds of rows are parked the same way (a future ``next_allowed_at``)
-        and both are real work again once it passes: ``failed`` rows that
-        exhausted their attempts, and ``done`` rows expired by a 404/410. The
-        row keeps its history (attempts, tier) and ``limit`` caps how many wake
-        up this run (oldest recheck first) so retries cannot starve new work.
+        Four kinds of rows are parked the same way (a future
+        ``next_allowed_at``) and all are real work again once it passes:
+        ``failed`` rows that exhausted their attempts, ``done`` rows expired
+        by a 404/410, ``quarantined`` (blocked) rows stamped at quarantine
+        time, and — when the caller supplies registry cadences — ``done``
+        rows older than their source's cadence (ARCH-18 generic cadence;
+        the crawl layer reads cadences from the seeded sources and passes
+        them in, this layer owns the state machine). ``limit`` caps the
+        total waking this run (oldest recheck first per kind, failed and
+        expired first) so retries cannot starve new work.
         """
         when = at or self.clock.now()
-        failed = self.repo.revive_failed(when, limit)
-        remaining = None if limit is None else max(limit - failed, 0)
-        expired = self.repo.revive_expired(when, remaining)
-        return failed + expired
+        total = 0
+
+        def _remain() -> int | None:
+            return None if limit is None else max(limit - total, 0)
+
+        total += self.repo.revive_failed(when, _remain())
+        total += self.repo.revive_expired(when, _remain())
+        revive_quarantined = getattr(self.repo, "revive_quarantined", None)
+        if callable(revive_quarantined):
+            total += revive_quarantined(when, _remain())
+        if source_cadence_days:
+            revive_cadence = getattr(self.repo, "revive_cadence_due", None)
+            if callable(revive_cadence):
+                total += revive_cadence(when, source_cadence_days, _remain())
+        return total

@@ -25,11 +25,13 @@ recorded, so a run summary can say "N sources blocked by robots" separately from
 policy: it is remembered only for ``TRANSIENT_TTL`` inside this process and is
 re-fetched on the next run.
 
-robots.txt is fetched with the same truthful UA as every other request. On a
-block signal (403/429/503 or ``cf-mitigated``) it escalates through the *same*
-tier ladder as page fetches: a 403 from CloudFront is a UA/TLS/appearance block,
-not a robots ``Disallow``, so it deserves the ladder's second and third tiers
-before we abstain.
+robots.txt is fetched with the same truthful UA as every other request, and
+through the ladder's politeness manager when one is supplied (the robots
+request itself consumes rate budget, CR-54). On a block signal (403/503 or
+``cf-mitigated``) it escalates through the *same* tier ladder as page
+fetches: a 403 from CloudFront is a UA/TLS/appearance block, not a robots
+``Disallow``, so it deserves the ladder's second and third tiers before we
+abstain. A 429 never escalates: it is a rate limit, answered by backoff.
 
 Policies are parsed with ``protego`` and cached per host for 24 hours. The
 cache can be backed by the persisted ``domain_politeness`` row so a restart
@@ -40,6 +42,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -48,6 +51,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from fmd.fetch.politeness import (
     DEFAULT_CRAWL_DELAY_WHEN_NO_ROBOTS,
+    PolitenessManager,
     SystemClock,
     registrable_domain,
 )
@@ -118,6 +122,18 @@ def _robots_url(url: str, *, prefer_https: bool | None = None) -> str:
     return urlunsplit((parts.scheme, parts.netloc, "/robots.txt", "", ""))
 
 
+def _origin_key(url: str) -> str:
+    """Persisted-cache key: the canonical origin (scheme://host[:port]).
+
+    Keying the persisted row by registrable domain collapsed every
+    subdomain/origin of one domain onto a single robots policy (CR-54);
+    robots.txt is per-origin, so the persisted key is too. The registrable
+    domain remains the reporting key (blocked/unreachable domain lists).
+    """
+    parts = urlsplit(_robots_url(url))
+    return f"{parts.scheme}://{parts.netloc}".lower()
+
+
 def _parse(
     text: str,
     url: str,
@@ -167,6 +183,8 @@ class RobotsCache:
         store: DomainStateStore | None = None,
         conservative_delay: float = DEFAULT_CRAWL_DELAY_WHEN_NO_ROBOTS,
         timeouts: Timeouts | None = None,
+        politeness: PolitenessManager | None = None,
+        sleeper: Callable[[float], None] | None = None,
     ) -> None:
         # `fetch` is the single-shot seam used by tests and simple callers.
         # When it is absent, robots.txt goes through the tier ladder so a 403
@@ -182,6 +200,11 @@ class RobotsCache:
         self.transient_ttl = transient_ttl
         self.clock = clock or SystemClock()
         self.store = store or InMemoryDomainStateStore()
+        #: When supplied (the ladder wires its own manager), every robots.txt
+        #: fetch first consumes politeness budget for that origin (CR-54):
+        #: robots fetches are requests too and must respect crawl-delay/rps.
+        self.politeness = politeness
+        self._sleeper = sleeper or time.sleep
         self.conservative_delay = conservative_delay
         policy = get_fetch_policy()
         self.timeouts = timeouts or policy.robots_timeouts
@@ -214,7 +237,7 @@ class RobotsCache:
     def _fetch_robots(self, url: str) -> tuple[int, str]:
         """Fetch one robots.txt, escalating on the same block signals as pages.
 
-        A block (403/429/503/``cf-mitigated``) is a UA/appearance signal, not a
+        A block (403/503/``cf-mitigated``) is a UA/appearance signal, not a
         robots ``Disallow``, so it advances one rung. 401/403 that survive every
         available tier are returned as-is and the caller abstains. A *transport*
         fault (TLS/timeout) on an HTTP-like tier may try the next HTTP-like tier
@@ -265,14 +288,14 @@ class RobotsCache:
         return last
 
     # -------------------------------------------------------------------- cache
-    def _cached(self, host: str, domain: str) -> _CachedPolicy | None:
+    def _cached(self, host: str, origin_key: str) -> _CachedPolicy | None:
         policy = self._policies.get(host)
         if policy is not None:
             ttl = self.transient_ttl if policy.transient else self.ttl
             if self.clock.now() - policy.fetched_at < ttl:
                 return policy
             self._policies.pop(host, None)
-        state = self.store.load(domain)
+        state = self.store.load(origin_key)
         fetched_at = state.robots_fetched_at
         if fetched_at is not None and state.robots_json is not None:
             # A transient failure is never reused across runs.
@@ -296,8 +319,8 @@ class RobotsCache:
                 return policy
         return None
 
-    def _store(self, domain: str, policy: _CachedPolicy) -> None:
-        state = self.store.load(domain)
+    def _store(self, origin_key: str, policy: _CachedPolicy) -> None:
+        state = self.store.load(origin_key)
         state.robots_fetched_at = policy.fetched_at
         state.robots_json = {
             "text": policy.text,
@@ -310,9 +333,9 @@ class RobotsCache:
         state.sitemaps = policy.sitemaps
         self.store.save(state)
 
-    def _remember(self, host: str, domain: str, policy: _CachedPolicy) -> None:
+    def _remember(self, host: str, origin_key: str, policy: _CachedPolicy) -> None:
         self._policies[host] = policy
-        self._store(domain, policy)
+        self._store(origin_key, policy)
 
     # ------------------------------------------------------------------- public
     def crawl_delay(self, url: str) -> float | None:
@@ -351,7 +374,8 @@ class RobotsCache:
         parts = urlsplit(url)
         host = parts.netloc.lower()
         domain = registrable_domain(url)
-        policy = self._cached(host, domain)
+        origin_key = _origin_key(url)
+        policy = self._cached(host, origin_key)
         if policy is not None and policy.case == CASE_UNREACHABLE_DISALLOW:
             # In-process reuse of an abstention (the persisted copy is marked
             # transient and ignored by `_cached` on the next run).
@@ -366,6 +390,12 @@ class RobotsCache:
             return decision
         if policy is None:
             robots = _robots_url(url)
+            if self.politeness is not None:
+                # The robots fetch is a request to this origin: it consumes
+                # politeness budget (rate + crawl-delay) like any page fetch.
+                delay = self.politeness.note_request(robots)
+                if delay > 0:
+                    self._sleeper(delay)
             try:
                 status, text = self._fetch_robots(robots)
             except NetworkUnavailable:
@@ -378,6 +408,7 @@ class RobotsCache:
             if (
                 status == 0
                 or status in BLOCK_STATUSES
+                or status == 429
                 or status in ACCESS_CONTROLLED_STATUSES
                 or status >= 500
             ):
@@ -395,7 +426,7 @@ class RobotsCache:
                     reason=CASE_UNREACHABLE_DISALLOW,
                     transient=True,
                 )
-                self._remember(host, domain, policy)
+                self._remember(host, origin_key, policy)
                 decision = RobotsDecision(
                     url=url,
                     allowed=False,
@@ -418,7 +449,7 @@ class RobotsCache:
                     case=CASE_UNAVAILABLE_ALLOW,
                     reason=CASE_UNAVAILABLE_ALLOW,
                 )
-                self._remember(host, domain, policy)
+                self._remember(host, origin_key, policy)
                 decision = RobotsDecision(
                     url=url,
                     allowed=True,
@@ -442,7 +473,7 @@ class RobotsCache:
                 reason="allowed",
             )
             self._raw[host] = text
-            self._remember(host, domain, policy)
+            self._remember(host, origin_key, policy)
 
         # Re-parse per URL: protego policies are cheap and URL-specific.
         try:

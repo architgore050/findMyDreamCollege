@@ -1919,7 +1919,7 @@ class Orchestrator:
         profile: dict[str, Any] | None = None,
         dry_run: bool = False,
         *,
-        limit: int = 500,
+        limit: int | None = None,
         force: bool = False,
         persist: Any = None,
     ) -> RunSummary:
@@ -2010,7 +2010,7 @@ class Orchestrator:
                 self._heartbeat(ticks, programmes_summary)
                 if stop.is_set():
                     break
-                score_summary = self.score(limit=limit or 500)
+                score_summary = self.score(limit=limit)
                 emit(score_summary)
                 self._heartbeat(ticks, score_summary)
                 if max_ticks is None or ticks < max_ticks:

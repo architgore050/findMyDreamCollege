@@ -259,6 +259,14 @@ def host_bundle(bundles: Mapping[str, str], url: str) -> str | None:
     return best[1] if best else None
 
 
+#: Margin added to the maximum transfer deadline to derive the frontier
+#: claim lease: a claim can legitimately span one whole max-length transfer
+#: (``transfer_max_s``), so the lease must exceed it or a live claim on a
+#: slow drip is requeued under its owner. Lease = transfer_max_s + 300 s
+#: (config/acquire.yaml carries the same arithmetic: 1756 + 300 = 2056).
+FRONTIER_LEASE_MARGIN_S: float = 300.0
+
+
 @dataclass(frozen=True)
 class FetchPolicy:
     """All network numbers the fetch path uses, from the registry.
@@ -354,8 +362,35 @@ class FetchPolicy:
     outage_probe_urls: tuple[str, ...] = ()
     #: Wall-clock ceiling for the whole probe (all URLs share the budget).
     outage_probe_timeout_s: float = 5.0
+    #: Per-registrable-domain request rate when no robots crawl-delay or
+    #: per-domain override applies (``web_politeness.default_rps``). This is
+    #: the single reader of that registry value: the ladder constructs its
+    #: politeness manager with it instead of a hardcoded copy.
+    default_rps: float = 1.0
+    #: Physical response-size bound enforced *during* streaming
+    #: (``web_politeness.fetch.max_page_bytes``; derivation in
+    #: config/acquire.yaml). A body that crosses it aborts the transfer with
+    #: a coded ``response_too_large`` failure — never a silent truncation.
+    max_page_bytes: int = 134_217_728
+    #: How long a frontier ``in_progress`` claim may sit untouched before a
+    #: later drain may requeue it (``web_politeness.fetch.frontier_lease_s``).
+    #: A fresh claim is live work; only an expired lease is crash residue.
+    #: Default derives from the transfer deadline: 1756 + 300 = 2056 s, so a
+    #: claim spanning one max-length transfer is never stolen as stale.
+    frontier_lease_s: float = 2056.0
+    #: Recheck cooldown stamped on a blocked (quarantined) frontier row
+    #: (``web_politeness.fetch.blocked_recheck_s``): after it elapses the row
+    #: revives to ``queued`` like a parked failed row.
+    blocked_recheck_s: float = 21_600.0
 
     def __post_init__(self) -> None:
+        if self.frontier_lease_s <= self.transfer_max_s:
+            raise ValueError(
+                "frontier_lease_s must exceed transfer_max_s "
+                f"(lease {self.frontier_lease_s!r}s <= max transfer "
+                f"{self.transfer_max_s!r}s): a claim spanning one max-length "
+                "transfer would be requeued under its live owner"
+            )
         object.__setattr__(self, "host_timeouts", dict(self.host_timeouts or {}))
         object.__setattr__(self, "ca_bundles", dict(self.ca_bundles or {}))
         if self.robots_retry is None:
@@ -440,54 +475,104 @@ class FetchPolicy:
         return ca_context(self.bundle_for(url) or self.ca_bundle)
 
 
-def _positive(value: Any, default: float) -> float:
+def _positive(value: Any, default: float, *, key: str = "value") -> float:
+    """A registry number that must be positive when declared.
+
+    Absent (``None``) keeps the documented default; a declared but
+    unparsable, boolean or non-positive value is a registry error and
+    raises naming the key — never a silent code default (CR-50).
+    """
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        raise ValueError(f"invalid fetch policy {key}={value!r}: must be a positive number")
     try:
         parsed = float(value)
-    except (TypeError, ValueError):
-        return default
-    return parsed if parsed > 0 else default
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"invalid fetch policy {key}={value!r}: must be a positive number"
+        ) from exc
+    if parsed <= 0:
+        raise ValueError(f"invalid fetch policy {key}={value!r}: must be a positive number")
+    return parsed
 
 
-def _non_negative(value: Any, default: float) -> float:
+def _non_negative(value: Any, default: float, *, key: str = "value") -> float:
     """Like :func:`_positive`, but 0 is meaningful (immediate outage abort)."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        raise ValueError(f"invalid fetch policy {key}={value!r}: must be a non-negative number")
     try:
         parsed = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"invalid fetch policy {key}={value!r}: must be a non-negative number"
+        ) from exc
+    if parsed < 0:
+        raise ValueError(f"invalid fetch policy {key}={value!r}: must be a non-negative number")
+    return parsed
+
+
+def _declared_int(value: Any, default: int, *, key: str, minimum: int) -> int:
+    """A declared integer registry value; invalid declarations raise (CR-50)."""
+    if value is None:
         return default
-    return parsed if parsed >= 0 else default
+    if isinstance(value, bool):
+        raise ValueError(f"invalid fetch policy {key}={value!r}: must be an integer >= {minimum}")
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"invalid fetch policy {key}={value!r}: must be an integer >= {minimum}"
+        ) from exc
+    if str(value).strip() not in (str(parsed), f"+{parsed}") and not isinstance(value, int):
+        # Reject "2.5"-style declarations int() would truncate silently.
+        raise ValueError(f"invalid fetch policy {key}={value!r}: must be an integer >= {minimum}")
+    if parsed < minimum:
+        raise ValueError(f"invalid fetch policy {key}={value!r}: must be an integer >= {minimum}")
+    return parsed
 
 
-def _timeouts(value: Any, base: Timeouts) -> Timeouts:
-    if not isinstance(value, Mapping):
+def _timeouts(value: Any, base: Timeouts, *, key: str = "timeouts") -> Timeouts:
+    if value is None:
         return base
+    if not isinstance(value, Mapping):
+        raise ValueError(f"invalid fetch policy {key}={value!r}: must be a mapping")
     return replace(
         base,
-        connect=_positive(value.get("connect"), base.connect),
-        read=_positive(value.get("read"), base.read),
-        write=_positive(value.get("write"), base.write),
-        pool=_positive(value.get("pool"), base.pool),
+        connect=_positive(value.get("connect"), base.connect, key=f"{key}.connect"),
+        read=_positive(value.get("read"), base.read, key=f"{key}.read"),
+        write=_positive(value.get("write"), base.write, key=f"{key}.write"),
+        pool=_positive(value.get("pool"), base.pool, key=f"{key}.pool"),
     )
 
 
-def _policy_retry(value: Any) -> RetryPolicy:
-    if not isinstance(value, Mapping):
+def _policy_retry(value: Any, *, key: str = "retry") -> RetryPolicy:
+    if value is None:
         return replace(DEFAULT_RETRY, max_attempts=2)
-    try:
-        attempts = max(1, int(value.get("max_attempts", 2)))
-    except (TypeError, ValueError):
-        attempts = 2
+    if not isinstance(value, Mapping):
+        raise ValueError(f"invalid fetch policy {key}={value!r}: must be a mapping")
+    attempts = _declared_int(value.get("max_attempts"), 2, key=f"{key}.max_attempts", minimum=1)
     return RetryPolicy(
         max_attempts=attempts,
-        base_delay=_positive(value.get("base_delay_s"), 0.5),
-        max_delay=_positive(value.get("max_delay_s"), 30.0),
-        max_retry_after=_positive(value.get("max_retry_after_s"), 300.0),
+        base_delay=_positive(value.get("base_delay_s"), 0.5, key=f"{key}.base_delay_s"),
+        max_delay=_positive(value.get("max_delay_s"), 30.0, key=f"{key}.max_delay_s"),
+        max_retry_after=_positive(
+            value.get("max_retry_after_s"), 300.0, key=f"{key}.max_retry_after_s"
+        ),
     )
 
 
 def fetch_policy_from_mapping(value: Any) -> FetchPolicy:
     """Parse ``web_politeness.fetch`` from a plain mapping (offline-testable)."""
+    if value is not None and not isinstance(value, Mapping):
+        raise ValueError(f"invalid fetch policy web_politeness.fetch={value!r}: must be a mapping")
     raw: Mapping[str, Any] = value if isinstance(value, Mapping) else {}
-    tiers = raw.get("tiers") if isinstance(raw.get("tiers"), Mapping) else {}
+    tiers_raw = raw.get("tiers")
+    if tiers_raw is not None and not isinstance(tiers_raw, Mapping):
+        raise ValueError(f"invalid fetch policy tiers={tiers_raw!r}: must be a mapping")
+    tiers = tiers_raw or {}
     default = _timeouts(tiers.get("httpx"), DEFAULT_TIMEOUTS)
     robots = _timeouts(raw.get("robots"), Timeouts(connect=3.0, read=8.0, write=5.0, pool=3.0))
     hosts_raw = raw.get("hosts") if isinstance(raw.get("hosts"), Mapping) else {}
@@ -500,75 +585,107 @@ def fetch_policy_from_mapping(value: Any) -> FetchPolicy:
     }
     curl = tiers.get("curl_cffi")
     curl_read = curl.get("read") if isinstance(curl, Mapping) else raw.get("curl_timeout_s")
-    outage = raw.get("outage") if isinstance(raw.get("outage"), Mapping) else {}
-    try:
-        outage_threshold = max(1, int(outage.get("threshold", 3)))
-    except (TypeError, ValueError):
-        outage_threshold = 3
-    try:
-        outage_min_hosts = max(1, int(outage.get("min_hosts", 2)))
-    except (TypeError, ValueError):
-        outage_min_hosts = 2
+    outage_raw = raw.get("outage")
+    if outage_raw is not None and not isinstance(outage_raw, Mapping):
+        raise ValueError(f"invalid fetch policy outage={outage_raw!r}: must be a mapping")
+    outage = outage_raw or {}
+    outage_threshold = _declared_int(outage.get("threshold"), 3, key="outage.threshold", minimum=1)
+    outage_min_hosts = _declared_int(outage.get("min_hosts"), 2, key="outage.min_hosts", minimum=1)
     probe_urls = outage.get("probe_urls") or ()
     if isinstance(probe_urls, str):
         probe_urls = (probe_urls,)
-    try:
-        revive_max = max(0, int(raw.get("revive_max_per_run", 25)))
-    except (TypeError, ValueError):
-        revive_max = 25
-    try:
-        saturation = float(raw.get("saturation_threshold", 0.9))
-    except (TypeError, ValueError):
-        saturation = 0.9
-    crawl = raw.get("crawl") if isinstance(raw.get("crawl"), Mapping) else {}
-    try:
-        crawl_max_in_flight = max(1, int(crawl.get("max_in_flight", 8)))
-    except (TypeError, ValueError):
-        crawl_max_in_flight = 8
-    try:
-        crawl_submit_window_multiple = max(1, int(crawl.get("submit_window_multiple", 4)))
-    except (TypeError, ValueError):
-        crawl_submit_window_multiple = 4
-    try:
-        admission_max_queued = max(0, int(crawl.get("admission_max_queued", 1000)))
-    except (TypeError, ValueError):
-        admission_max_queued = 1000
-    transfer = raw.get("transfer") if isinstance(raw.get("transfer"), Mapping) else {}
-    transfer_base_s = _positive(transfer.get("base_s"), 48.0)
-    transfer_max_s = max(transfer_base_s, _positive(transfer.get("max_s"), 1756.0))
+    revive_max = _declared_int(
+        raw.get("revive_max_per_run"), 25, key="revive_max_per_run", minimum=0
+    )
+    saturation = _positive(raw.get("saturation_threshold"), 0.9, key="saturation_threshold")
+    if saturation > 1.0:
+        raise ValueError(f"invalid fetch policy saturation_threshold={saturation!r}: must be <= 1")
+    crawl_raw = raw.get("crawl")
+    if crawl_raw is not None and not isinstance(crawl_raw, Mapping):
+        raise ValueError(f"invalid fetch policy crawl={crawl_raw!r}: must be a mapping")
+    crawl = crawl_raw or {}
+    crawl_max_in_flight = _declared_int(
+        crawl.get("max_in_flight"), 8, key="crawl.max_in_flight", minimum=1
+    )
+    crawl_submit_window_multiple = _declared_int(
+        crawl.get("submit_window_multiple"), 4, key="crawl.submit_window_multiple", minimum=1
+    )
+    admission_max_queued = _declared_int(
+        crawl.get("admission_max_queued"), 1000, key="crawl.admission_max_queued", minimum=0
+    )
+    transfer_raw = raw.get("transfer")
+    if transfer_raw is not None and not isinstance(transfer_raw, Mapping):
+        raise ValueError(f"invalid fetch policy transfer={transfer_raw!r}: must be a mapping")
+    transfer = transfer_raw or {}
+    transfer_base_s = _positive(transfer.get("base_s"), 48.0, key="transfer.base_s")
+    transfer_max_s = max(
+        transfer_base_s, _positive(transfer.get("max_s"), 1756.0, key="transfer.max_s")
+    )
     return FetchPolicy(
         timeouts=default,
         robots_timeouts=robots,
-        curl_timeout=_positive(curl_read, 25.0),
+        curl_timeout=_positive(curl_read, 25.0, key="tiers.curl_cffi.read"),
         host_timeouts=hosts,
-        retry=_policy_retry(raw.get("retry")),
-        robots_retry=_policy_retry(raw.get("robots_retry") or raw.get("retry")),
+        retry=_policy_retry(raw.get("retry"), key="retry"),
+        robots_retry=_policy_retry(raw.get("robots_retry") or raw.get("retry"), key="robots_retry"),
         ca_bundle=str(raw.get("ca_bundle") or ""),
         ca_bundles=ca_bundles,
         robots_escalate_transport=bool(raw.get("robots_escalate_transport", True)),
         canonicalise_https=bool(raw.get("canonicalise_https", True)),
-        timeout_requeue_s=_positive(raw.get("timeout_requeue_s"), 1800.0),
+        timeout_requeue_s=_positive(raw.get("timeout_requeue_s"), 1800.0, key="timeout_requeue_s"),
         transfer_base_s=transfer_base_s,
-        transfer_min_bytes_per_s=_positive(transfer.get("min_bytes_per_s"), 17000.0),
+        transfer_min_bytes_per_s=_positive(
+            transfer.get("min_bytes_per_s"), 17000.0, key="transfer.min_bytes_per_s"
+        ),
         transfer_max_s=transfer_max_s,
-        transfer_projection_min_elapsed_s=_positive(transfer.get("projection_min_elapsed_s"), 5.0),
-        transfer_projection_min_bytes=int(_positive(transfer.get("projection_min_bytes"), 65536.0)),
-        not_found_recheck_s=_positive(raw.get("not_found_recheck_days"), 90) * 86400.0,
-        failed_recheck_s=_positive(raw.get("failed_recheck_days"), 7) * 86400.0,
-        max_frontier_backoff_s=_positive(raw.get("max_frontier_backoff_s"), 1800.0),
+        transfer_projection_min_elapsed_s=_positive(
+            transfer.get("projection_min_elapsed_s"), 5.0, key="transfer.projection_min_elapsed_s"
+        ),
+        transfer_projection_min_bytes=int(
+            _positive(
+                transfer.get("projection_min_bytes"), 65536.0, key="transfer.projection_min_bytes"
+            )
+        ),
+        not_found_recheck_s=_positive(
+            raw.get("not_found_recheck_days"), 90, key="not_found_recheck_days"
+        )
+        * 86400.0,
+        failed_recheck_s=_positive(raw.get("failed_recheck_days"), 7, key="failed_recheck_days")
+        * 86400.0,
+        max_frontier_backoff_s=_positive(
+            raw.get("max_frontier_backoff_s"), 1800.0, key="max_frontier_backoff_s"
+        ),
         revive_max_per_run=revive_max,
-        saturation_threshold=min(1.0, max(0.0, saturation)),
+        saturation_threshold=saturation,
         crawl_max_in_flight=crawl_max_in_flight,
         crawl_submit_window_multiple=crawl_submit_window_multiple,
         admission_max_queued=admission_max_queued,
         outage_threshold=outage_threshold,
         outage_min_hosts=outage_min_hosts,
-        outage_window_s=_positive(outage.get("window_s"), 120.0),
-        outage_budget_s=_non_negative(outage.get("budget_s"), 600.0),
-        outage_probe_interval_s=_positive(outage.get("probe_interval_s"), 30.0),
-        outage_probe_max_interval_s=_positive(outage.get("probe_max_interval_s"), 300.0),
+        outage_window_s=_positive(outage.get("window_s"), 120.0, key="outage.window_s"),
+        outage_budget_s=_non_negative(outage.get("budget_s"), 600.0, key="outage.budget_s"),
+        outage_probe_interval_s=_positive(
+            outage.get("probe_interval_s"), 30.0, key="outage.probe_interval_s"
+        ),
+        outage_probe_max_interval_s=_positive(
+            outage.get("probe_max_interval_s"), 300.0, key="outage.probe_max_interval_s"
+        ),
         outage_probe_urls=tuple(str(url).strip() for url in probe_urls if str(url).strip()),
-        outage_probe_timeout_s=_positive(outage.get("probe_timeout_s"), 5.0),
+        outage_probe_timeout_s=_positive(
+            outage.get("probe_timeout_s"), 5.0, key="outage.probe_timeout_s"
+        ),
+        default_rps=_positive(raw.get("default_rps"), 1.0, key="default_rps"),
+        max_page_bytes=_declared_int(
+            raw.get("max_page_bytes"), 134_217_728, key="max_page_bytes", minimum=1
+        ),
+        frontier_lease_s=_positive(
+            raw.get("frontier_lease_s"),
+            transfer_max_s + FRONTIER_LEASE_MARGIN_S,
+            key="frontier_lease_s",
+        ),
+        blocked_recheck_s=_positive(
+            raw.get("blocked_recheck_s"), 21_600.0, key="blocked_recheck_s"
+        ),
     )
 
 
@@ -589,6 +706,9 @@ def get_fetch_policy() -> FetchPolicy:
         # section); fold it in so one policy object carries every number.
         if isinstance(web.get("crawl"), Mapping):
             raw["crawl"] = web["crawl"]
+        # default_rps is also a sibling of `fetch`; one policy reader for it.
+        if web.get("default_rps") is not None:
+            raw["default_rps"] = web["default_rps"]
     return fetch_policy_from_mapping(raw)
 
 
