@@ -528,3 +528,71 @@ def test_done_row_revives_after_source_cadence() -> None:
     assert frontier.revive_due(at=day31, source_cadence_days={"periodic-src": 30}) == 1
     revived = frontier.repo.get(url)
     assert revived is not None and revived.state == "queued" and revived.attempts == 0
+
+
+def test_cadence_clock_starts_at_completion_not_enqueue() -> None:
+    # W2-C fixback: cadence age is measured from the completion stamp, not
+    # from the discovery/enqueue time stored in next_allowed_at. A row that
+    # sat queued for 10 days and completed at T revives at T+cadence, not
+    # at enqueue+cadence.
+    from fmd.db.repositories import FrontierUpsert
+
+    frontier = make_frontier()
+    start = frontier.clock.now()
+    url = "https://college.ac.in/late-complete"
+    frontier.repo.enqueue(
+        FrontierUpsert(
+            url=url,
+            domain="college.ac.in",
+            source_id="periodic-src",
+            state="queued",
+            next_allowed_at=start,
+        )
+    )
+    frontier.clock.advance(10 * 86400)  # completed 10 days after enqueue
+    completed_at = frontier.clock.now()
+    frontier.complete(url)
+    record = frontier.repo.get(url)
+    assert record is not None and record.state == "done"
+
+    just_before = completed_at + timedelta(days=30) - timedelta(seconds=1)
+    assert frontier.revive_due(at=just_before, source_cadence_days={"periodic-src": 30}) == 0
+    assert frontier.repo.get(url).state == "done"  # type: ignore[union-attr]
+
+    at_cadence = completed_at + timedelta(days=30)
+    assert frontier.revive_due(at=at_cadence, source_cadence_days={"periodic-src": 30}) == 1
+    revived = frontier.repo.get(url)
+    assert revived is not None and revived.state == "queued"
+
+
+def test_rediscovery_of_done_row_does_not_postpone_cadence_revival() -> None:
+    # W2-C fixback: re-enqueueing (rediscovering) a done row refreshes
+    # updated_at/next_allowed_at, but must not reset the cadence clock
+    # stamped at completion.
+    from fmd.db.repositories import FrontierUpsert
+
+    frontier = make_frontier()
+    start = frontier.clock.now()
+    url = "https://college.ac.in/rediscovered"
+    frontier.repo.enqueue(
+        FrontierUpsert(
+            url=url,
+            domain="college.ac.in",
+            source_id="periodic-src",
+            state="queued",
+            next_allowed_at=start,
+        )
+    )
+    frontier.complete(url)
+    completed_at = frontier.clock.now()
+
+    frontier.clock.advance(20 * 86400)
+    frontier.enqueue(url)  # rediscovery while done
+    record = frontier.repo.get(url)
+    assert record is not None and record.state == "done"
+
+    just_before = completed_at + timedelta(days=30) - timedelta(seconds=1)
+    assert frontier.revive_due(at=just_before, source_cadence_days={"periodic-src": 30}) == 0
+
+    at_cadence = completed_at + timedelta(days=30)
+    assert frontier.revive_due(at=at_cadence, source_cadence_days={"periodic-src": 30}) == 1

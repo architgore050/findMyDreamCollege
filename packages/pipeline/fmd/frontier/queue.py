@@ -121,6 +121,16 @@ class InMemoryFrontierRepo:
     """Deterministic stand-in for ``CrawlFrontierRepo`` in offline tests."""
 
     _items: dict[str, FrontierRecord] = field(default_factory=dict)
+    #: Completion stamps for cadence revival (W2-C fixback). Cadence age is
+    #: measured from when a row completed, not its discovery time; a
+    #: rediscovery upsert touches neither this map nor the clock. The
+    #: Postgres column/measure is W2-B parity (residual, see Frontier.complete).
+    _completed_at: dict[str, datetime] = field(default_factory=dict)
+
+    def stamp_completed_at(self, url: str, when: datetime) -> None:
+        """Record the completion time cadence revival is measured from."""
+        if url in self._items:
+            self._completed_at[url] = when if when.tzinfo is not None else when.replace(tzinfo=UTC)
 
     def enqueue(self, item: FrontierUpsert) -> FrontierRecord:
         existing = self._items.get(item.url)
@@ -319,9 +329,12 @@ class InMemoryFrontierRepo:
 
         Cadence is registry data (``sources.cadence_days``, seeded): a source
         declared to be re-crawled every N days must actually be re-crawled,
-        not only when someone resets rows by hand (ARCH-18). Expired (404)
-        rows are excluded — :meth:`revive_expired` owns those. Attempts reset
-        so the revived row gets a fresh retry budget for its new cycle.
+        not only when someone resets rows by hand (ARCH-18). Age is measured
+        from the completion stamp (:meth:`stamp_completed_at`), falling back
+        to ``next_allowed_at`` only for rows completed before stamping
+        existed. Expired (404) rows are excluded — :meth:`revive_expired`
+        owns those. Attempts reset so the revived row gets a fresh retry
+        budget for its new cycle.
         """
         due: list[FrontierRecord] = []
         for record in self._items.values():
@@ -330,12 +343,16 @@ class InMemoryFrontierRepo:
             cadence = cadence_days_by_source.get(str(record.source_id or ""))
             if cadence is None:
                 continue
-            if record.next_allowed_at <= at - timedelta(days=float(cadence)):
+            completed_at = self._completed_at.get(record.url, record.next_allowed_at)
+            if completed_at.tzinfo is None:
+                completed_at = completed_at.replace(tzinfo=UTC)
+            if completed_at <= at - timedelta(days=float(cadence)):
                 due.append(record)
         due.sort(key=lambda record: (record.next_allowed_at, record.url))
         if limit is not None:
             due = due[:limit]
         for record in due:
+            self._completed_at.pop(record.url, None)
             self._items[record.url] = record.model_copy(
                 update={"state": "queued", "attempts": 0, "updated_at": datetime.now(UTC)}
             )
@@ -596,7 +613,14 @@ class Frontier:
                 pages=pages,
             )
         attempts = record.attempts + 1
-        return self.repo.set_state(url, "done", tier_used=tier, attempts=attempts)
+        result = self.repo.set_state(url, "done", tier_used=tier, attempts=attempts)
+        # Stamp completion so cadence revival measures age from the fetch,
+        # not the (possibly much earlier) discovery time. Repos without the
+        # seam (Postgres until W2-B adds its column) keep the old measure.
+        stamper = getattr(self.repo, "stamp_completed_at", None)
+        if result is not None and callable(stamper):
+            stamper(url, self.clock.now())
+        return result
 
     def expire(
         self,
