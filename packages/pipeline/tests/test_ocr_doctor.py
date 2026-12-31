@@ -56,6 +56,12 @@ def _installed(name: str) -> bool:
     return True
 
 
+def _vram_sufficient() -> float:
+    # Above the default 2.0 GiB floor in `_spec`; injected so no test here
+    # reads live VRAM (nvidia-smi) or depends on host GPU occupancy.
+    return 8.0
+
+
 def _missing(*names: str):
     return lambda name: name not in names
 
@@ -72,6 +78,7 @@ def test_ocr_ok_when_runner_models_and_provider_are_present(tmp_path: Path) -> N
         _spec(root=str(tmp_path)),
         env=_env(tmp_path),
         providers=["CUDAExecutionProvider"],
+        vram_probe=_vram_sufficient,
         package_present=_installed,
     )
     assert row["line"] == (
@@ -172,6 +179,7 @@ def test_diagnose_ocr_does_not_import_the_runner(
         _spec(root=str(tmp_path)),
         env=_env(tmp_path),
         providers=["CUDAExecutionProvider"],
+        vram_probe=_vram_sufficient,
         package_present=_installed,
     )
     assert "rapidocr" not in sys.modules
@@ -197,7 +205,12 @@ def test_ocr_extra_is_declared_and_base_install_stays_light() -> None:
     assert "pypdfium2>=5,<6" in extras["extract"]
 
 
-def test_llm_doctor_table_prints_the_ocr_line(capsys: pytest.CaptureFixture[str]) -> None:
+def test_llm_doctor_table_prints_the_ocr_line(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # CLI smoke: real doctor glue, but VRAM is injected (the CLI calls
+    # diagnose_ocr without a probe) so it never reads live nvidia-smi here.
+    monkeypatch.setattr(ocr_doctor, "vram_free_gib", _vram_sufficient)
     main(["--config-dir", str(CONFIG_DIR), "llm", "doctor"])
     out = capsys.readouterr().out
     lines = [line for line in out.splitlines() if line.startswith("ocr  engine=rapidocr")]
