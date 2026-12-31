@@ -62,6 +62,7 @@ from typing import Any
 
 from fmd.orchestrate.ledger import counter_code
 from fmd.orchestrate.pipeline_events import events_for_run, read_events
+from fmd.paths import resolve_snapshot_dir
 
 logger = logging.getLogger(__name__)
 
@@ -2254,13 +2255,20 @@ def _incident_id(run_id: str | None, kind: str, *parts: Any) -> str:
 
 
 def _snapshot_bytes_path(sha256: str | None) -> tuple[str | None, str | None]:
-    """Resolve a snapshot's bytes path from ``FMD_SNAPSHOT_DIR`` (offline-safe)."""
+    """Resolve a snapshot's bytes path via the shared store resolver.
+
+    ``resolve_snapshot_dir()`` is the one resolution the store itself uses
+    (``FMD_SNAPSHOT_DIR`` → walk-up ``snapshots/`` → ``~/fmd-snap2``), so an
+    incident resolves its bytes exactly when the store could — with no env
+    var required (ARCH-24).
+    """
     if not sha256:
         return None, "no_snapshot_sha256"
-    root = os.environ.get("FMD_SNAPSHOT_DIR")
-    if not root:
+    try:
+        root = resolve_snapshot_dir()
+    except Exception:  # resolution must never fail incident building
         return None, "snapshot_store_unavailable_offline"
-    candidate = Path(root).expanduser() / "objects" / sha256[:2] / sha256
+    candidate = root / "objects" / sha256[:2] / sha256
     if candidate.is_file():
         return str(candidate), None
     return None, "snapshot_bytes_not_found"
