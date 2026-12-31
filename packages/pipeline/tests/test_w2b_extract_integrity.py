@@ -759,6 +759,108 @@ def test_prompt_overhead_measures_the_real_envelope_including_document_kind() ->
     assert with_kind > without_kind
 
 
+# ------------------------------------- ARCH-16/CR-45: materialisation conflicts
+
+
+def _prog_claim(claim_id, predicate, value, *, unit=None, confidence=0.9):  # noqa: ANN001
+    return {
+        "id": claim_id,
+        "entity_id": 1,
+        "predicate": predicate,
+        "value": value,
+        "unit": unit,
+        "confidence": confidence,
+        "method": "extracted",
+        "verification_status": "supported",
+        "document_role": "evidence",
+        "superseded_by": None,
+        "qualifier": None,
+        "extraction_id": None,
+    }
+
+
+def _prog_drafts(claims):
+    from fmd.ingest.programmes import ProgrammeMapping, programme_drafts
+
+    drafts, rejected = programme_drafts(claims, ProgrammeMapping.from_params({}))
+    assert rejected == []
+    assert len(drafts) == 1
+    return drafts[0]
+
+
+def _name_claim():
+    return _prog_claim(
+        10, "curriculum.programme_name", "Bachelor of Medical Laboratory Sciences(B.MLS)"
+    )
+
+
+def test_conflicting_seats_values_flag_needs_review_with_both_claim_ids() -> None:
+    """Two supported seats.intake values disagree: no silent confidence win —
+    the draft flags needs_review naming the predicate and BOTH claim ids,
+    while the deterministic display pick (higher confidence) remains."""
+    draft = _prog_drafts(
+        [
+            _name_claim(),
+            _prog_claim(13, "seats.intake", 60, unit="count", confidence=0.9),
+            _prog_claim(15, "seats.intake", 40, unit="count", confidence=0.8),
+        ]
+    )
+
+    assert draft.needs_review is True
+    assert "conflicting_claims:seats.intake:13:15" in draft.review_reasons
+    assert draft.seats == 60
+    assert draft.field_sources["seats.intake"] == "13"
+
+
+def test_conflicting_duration_values_flag_needs_review() -> None:
+    draft = _prog_drafts(
+        [
+            _name_claim(),
+            _prog_claim(11, "curriculum.duration_months", 48, unit="months", confidence=0.9),
+            _prog_claim(16, "curriculum.duration_months", 36, unit="months", confidence=0.95),
+        ]
+    )
+
+    assert draft.needs_review is True
+    assert "conflicting_claims:curriculum.duration_months:16:11" in draft.review_reasons
+    assert draft.duration_months == 36
+
+
+def test_conflicting_recognition_values_flag_needs_review() -> None:
+    draft = _prog_drafts(
+        [
+            _name_claim(),
+            _prog_claim(14, "accreditation.recognition_status", "recognised", confidence=0.9),
+            _prog_claim(17, "accreditation.recognition_status", "unrecognised", confidence=0.8),
+        ]
+    )
+
+    assert draft.needs_review is True
+    assert any(
+        reason.startswith("conflicting_claims:accreditation.recognition_status:")
+        and ":14:" in reason
+        and reason.endswith(":17")
+        for reason in draft.review_reasons
+    )
+    assert draft.recognition_status == "recognised"
+
+
+def test_agreeing_seats_values_do_not_flag_a_conflict() -> None:
+    """Control: two supported claims printing the SAME value are corroboration,
+    not a conflict."""
+    draft = _prog_drafts(
+        [
+            _name_claim(),
+            _prog_claim(13, "seats.intake", 60, unit="count", confidence=0.9),
+            _prog_claim(15, "seats.intake", 60, unit="count", confidence=0.8),
+        ]
+    )
+
+    assert not any(r.startswith("conflicting_claims:") for r in draft.review_reasons)
+    assert draft.needs_review is False
+    assert draft.seats == 60
+
+
 class _SupportedRouter:
     """Scripted verifier router: supported for every key it is shown."""
 
