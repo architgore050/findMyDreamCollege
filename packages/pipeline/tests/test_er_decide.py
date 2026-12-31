@@ -162,12 +162,17 @@ def test_no_router_leaves_pairs_for_manual_review() -> None:
     assert outcome.notes
 
 
-def test_unresolved_model_profile_degrades_instead_of_raising() -> None:
+def test_unresolved_model_profile_fails_instead_of_falling_back() -> None:
+    """Invariant 11/12: a forced primary failure fails the ER run with a reason."""
+
+    import pytest
+
+    from fmd.llm import LLMError
+
     config = ERConfig()
-    outcome = adjudicate(
-        [_pair("x", "Alpha", "Alfa")],
-        config=config,
-        router=_router(_models(Path("/nonexistent"), model=None)),
-    )
-    assert outcome.verdicts == {}
-    assert any("model unavailable" in note for note in outcome.notes)
+    with pytest.raises(LLMError, match="entity_adjudication.*unresolved|unresolved"):
+        adjudicate(
+            [_pair("x", "Alpha", "Alfa")],
+            config=config,
+            router=_router(_models(Path("/nonexistent"), model=None)),
+        )

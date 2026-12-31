@@ -135,9 +135,9 @@ class BandsConfig(ErConfigModel):
 
 
 class BlockingConfig(ErConfigModel):
-    # One backend is resolved from this name and then run; there is no fallback
-    # to another backend. ``auto`` resolves once (splink → duckdb → deterministic).
-    backend: Literal["auto", "deterministic", "duckdb", "splink"] = "auto"
+    # One pinned backend runs; ``auto`` and priority lists are forbidden
+    # (invariant 12). A named backend that is unavailable fails the run.
+    backend: Literal["deterministic", "duckdb"] = "deterministic"
     use_state_token: bool = True
     use_pincode_soundex: bool = True
     use_name_soundex: bool = True
@@ -201,7 +201,6 @@ class SimilarityConfig(ErConfigModel):
 class AdjudicationConfig(ErConfigModel):
     enabled: bool = True
     purpose: str = "entity_adjudication"
-    fallback_purposes: tuple[str, ...] = ("adjudicate",)
     bundle_size: int = 20
     cache: bool = True
     system_prompt: str = (

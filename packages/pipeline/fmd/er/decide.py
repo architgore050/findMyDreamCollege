@@ -208,30 +208,28 @@ def _call_router(
     config: AdjudicationConfig,
     router: object,
 ) -> tuple[AdjudicationResponse | None, str]:
-    """Call the router with the configured purpose, then its declared fallbacks."""
+    """Call the single configured purpose; an unresolved/failed profile is an error."""
     from fmd.llm import LLMError, ProfileUnresolved
 
     system, user = build_prompt(bundle, config)
     input_ref = ",".join(pair.pair_id for pair in bundle)
-    purposes = [config.purpose, *config.fallback_purposes]
-    for purpose in purposes:
-        try:
-            result = router.call(  # type: ignore[attr-defined]
-                purpose=purpose,
-                schema=AdjudicationResponse,
-                system=system,
-                user=user,
-                input_ref=input_ref,
-            )
-        except ProfileUnresolved:
-            continue
-        except LLMError as exc:
-            LOGGER.warning("ER adjudication: %s failed: %s", purpose, exc)
-            return None, purpose
-        if isinstance(result, AdjudicationResponse):
-            return result, purpose
-        return AdjudicationResponse.model_validate(result.model_dump()), purpose
-    return None, config.purpose
+    purpose = config.purpose
+    try:
+        result = router.call(  # type: ignore[attr-defined]
+            purpose=purpose,
+            schema=AdjudicationResponse,
+            system=system,
+            user=user,
+            input_ref=input_ref,
+        )
+    except ProfileUnresolved as exc:
+        raise LLMError(f"ER adjudication purpose {purpose!r} is unresolved: {exc}") from exc
+    except LLMError as exc:
+        LOGGER.warning("ER adjudication: %s failed: %s", purpose, exc)
+        return None, purpose
+    if isinstance(result, AdjudicationResponse):
+        return result, purpose
+    return AdjudicationResponse.model_validate(result.model_dump()), purpose
 
 
 __all__ = [
