@@ -10,9 +10,9 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal
 
@@ -22,6 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from fmd.db.connection import Database, DatabaseError
 from fmd.domains import best_entity_match, normalise_host, seed_variants
 from fmd.identifiers import compact_aishe_code
+from fmd.net.policy import get_fetch_policy
 
 #: SQL predicate matching the plan reasons the planner itself writes (bare
 #: codes from crawl, stamped codes from a planning pass, or no reason at all).
@@ -6617,7 +6618,8 @@ class CrawlFrontierRepo:
     def enqueue(self, item: FrontierUpsert) -> FrontierRecord:
         # Insert/dedupe only. ``LEAST`` keeps the earliest schedule for a URL
         # discovered twice; a retry must use ``set_next_allowed_at`` instead so
-        # backoff can move the URL later.
+        # backoff can move the URL later. ``completed_at`` is deliberately not
+        # written on conflict: a rediscovery must not reset the cadence clock.
         with self.db.connection() as conn:
             row = conn.execute(
                 """
@@ -6777,33 +6779,48 @@ class CrawlFrontierRepo:
             ).fetchall()
         return {str(row["source_id"]): int(row["n"]) for row in rows}
 
-    def has_pending(self, at: datetime) -> bool:
+    def has_pending(
+        self, at: datetime, *, source_cadence_days: Mapping[str, float] | None = None
+    ) -> bool:
         """Is there frontier work a drain cycle could do now?
 
         A ``queued`` row counts only once ``next_allowed_at`` has elapsed: a
         row waiting out retry/rate-limit backoff is not work this cycle can do,
         and counting it would busy-loop the ``--until-drained`` chain. The same
-        stamp decides the parked rows: ``failed`` rows and 404/410 expired
-        ``done`` rows count again when ``revive_due`` can wake them.
-        ``in_progress`` is a durable claim. It counts as pending because a
-        later cycle requeues it (crash recovery, :meth:`requeue_in_progress`):
-        a claim left by a killed crawl is exactly the work the drain loop must
-        still run, not a row to forget.
+        stamp decides the parked rows: ``failed`` and ``quarantined`` rows and
+        404/410 expired ``done`` rows count again when ``revive_due`` can wake
+        them. ``in_progress`` is a durable claim. It counts as pending because a
+        later cycle requeues it once its lease expires (crash recovery,
+        :meth:`requeue_in_progress`): a claim left by a killed crawl is exactly
+        the work the drain loop must still run, not a row to forget.
         """
-        with self.db.connection() as conn:
-            row = conn.execute(
-                """
+        sql = """
                 SELECT EXISTS (
                     SELECT 1 FROM crawl_frontier
                     WHERE (state = 'queued' AND next_allowed_at <= %s)
                        OR state = 'in_progress'
-                       OR (state = 'failed' AND next_allowed_at <= %s)
+                       OR (state IN ('failed', 'quarantined') AND next_allowed_at <= %s)
                        OR (state = 'done' AND expired_at IS NOT NULL
                            AND next_allowed_at <= %s)
-                ) AS pending
-                """,
-                (at, at, at),
-            ).fetchone()
+        """
+        args: list[Any] = [at, at, at]
+        if source_cadence_days:
+            pairs = [(str(k), float(v)) for k, v in source_cadence_days.items()]
+            if pairs:
+                values = ", ".join("(%s, %s)" for _ in pairs)
+                sql += f""" OR (state = 'done' AND expired_at IS NULL AND EXISTS (
+                        SELECT 1 FROM (VALUES {values}) AS c(source_id, cadence_days)
+                        WHERE c.source_id = COALESCE(crawl_frontier.source_id, '')
+                          AND COALESCE(crawl_frontier.completed_at,
+                                       crawl_frontier.next_allowed_at)
+                              <= %s - (c.cadence_days * interval '1 day')
+                    ))
+                """
+                args.extend(value for pair in pairs for value in pair)
+                args.append(at)
+        sql += "                ) AS pending"
+        with self.db.connection() as conn:
+            row = conn.execute(sql, tuple(args)).fetchone()
         return bool(row and row["pending"])
 
     def set_state(
@@ -6828,19 +6845,38 @@ class CrawlFrontierRepo:
             ).fetchone()
         return FrontierRecord.model_validate(row) if row else None
 
-    def requeue_in_progress(self) -> int:
-        """Release claims a dead crawl left behind (crash recovery).
+    def stamp_completed_at(self, url: str, when: datetime) -> None:
+        """Stamp the completion time cadence revival measures age from.
 
-        A claim is committed before its fetch, so a crash leaves it behind.
-        Stages run one process at a time; anything still ``in_progress`` when a
-        drain starts is therefore resumable work, never a live fetch.
+        Mirror of :meth:`fmd.frontier.queue.InMemoryFrontierRepo.stamp_completed_at`
+        called by :meth:`fmd.frontier.queue.Frontier.complete`. A rediscovery
+        upsert leaves this stamp alone; a cadence revival clears it.
         """
+        with self.db.connection() as conn:
+            conn.execute(
+                "UPDATE crawl_frontier SET completed_at = %s WHERE url = %s",
+                (when, url),
+            )
+
+    def requeue_in_progress(self, at: datetime | None = None, lease_s: float | None = None) -> int:
+        """Release *stale* claims only (lease semantics, ARCH-18).
+
+        A claim is committed before its fetch, so a crash leaves it behind, but
+        a live concurrent drain may hold a fresh claim. Only claims untouched
+        for at least the registry lease (``get_fetch_policy().frontier_lease_s``)
+        are resumable work; ``at``/``lease_s`` are test/time-travel overrides.
+        """
+        when = at or datetime.now(UTC)
+        lease = get_fetch_policy().frontier_lease_s if lease_s is None else float(lease_s)
+        cutoff = when - timedelta(seconds=lease)
         with self.db.connection() as conn:
             cursor = conn.execute(
                 """
                 UPDATE crawl_frontier SET state = 'queued', updated_at = now()
                 WHERE state = 'in_progress'
-                """
+                  AND (updated_at IS NULL OR updated_at <= %s)
+                """,
+                (cutoff,),
             )
             return int(cursor.rowcount or 0)
 
@@ -6933,6 +6969,89 @@ class CrawlFrontierRepo:
                     """,
                     (at, limit),
                 )
+            return int(cursor.rowcount or 0)
+
+    def revive_quarantined(self, at: datetime, limit: int | None = None) -> int:
+        """Requeue blocked rows whose timestamped quarantine cooldown elapsed.
+
+        ``Frontier.fail(blocked=True)`` stamps ``next_allowed_at`` at quarantine
+        time with the registry ``blocked_recheck_s``, so revival is driven by a
+        durable timestamp in Postgres exactly like the in-memory queue.
+        """
+        with self.db.connection() as conn:
+            if limit is None:
+                cursor = conn.execute(
+                    """
+                    UPDATE crawl_frontier SET state = 'queued', updated_at = now()
+                    WHERE state = 'quarantined' AND next_allowed_at <= %s
+                    """,
+                    (at,),
+                )
+            else:
+                cursor = conn.execute(
+                    """
+                    UPDATE crawl_frontier SET state = 'queued', updated_at = now()
+                    WHERE url IN (
+                        SELECT url FROM crawl_frontier
+                        WHERE state = 'quarantined' AND next_allowed_at <= %s
+                        ORDER BY next_allowed_at ASC, url ASC
+                        LIMIT %s
+                    )
+                    """,
+                    (at, limit),
+                )
+            return int(cursor.rowcount or 0)
+
+    def revive_cadence_due(
+        self,
+        at: datetime,
+        cadence_days_by_source: Mapping[str, float],
+        limit: int | None = None,
+    ) -> int:
+        """Requeue ``done`` rows older than their source's registry cadence.
+
+        The cadence selection is entirely in SQL: values from the caller's
+        source registry (``sources.cadence_days``) are joined to ``crawl_frontier``
+        and compared against ``COALESCE(completed_at, next_allowed_at)`` (the
+        legacy fallback for rows completed before completion stamping). Expired
+        404 rows are excluded (``revive_expired`` owns those), revival resets
+        the retry budget and clears the completion stamp so the next cycle
+        starts a fresh clock. ``limit`` caps waking (oldest stamp first).
+        """
+        pairs = [
+            (str(source_id), float(cadence))
+            for source_id, cadence in cadence_days_by_source.items()
+            if cadence is not None
+        ]
+        if not pairs:
+            return 0
+        values = ", ".join("(%s, %s)" for _ in pairs)
+        args: list[Any] = [value for pair in pairs for value in pair]
+        args.append(at)
+        limit_sql = ""
+        if limit is not None:
+            limit_sql = " LIMIT %s"
+            args.append(limit)
+        sql = f"""
+            WITH cadence(source_id, cadence_days) AS (VALUES {values}),
+            due AS (
+                SELECT cf.url
+                FROM crawl_frontier cf
+                JOIN cadence c ON c.source_id = COALESCE(cf.source_id, '')
+                WHERE cf.state = 'done'
+                  AND cf.expired_at IS NULL
+                  AND COALESCE(cf.completed_at, cf.next_allowed_at)
+                      <= %s - (c.cadence_days * interval '1 day')
+                ORDER BY cf.next_allowed_at ASC, cf.url ASC
+                {limit_sql}
+            )
+            UPDATE crawl_frontier cf
+            SET state = 'queued', attempts = 0, completed_at = NULL, updated_at = now()
+            FROM due
+            WHERE cf.url = due.url
+        """
+        with self.db.connection() as conn:
+            cursor = conn.execute(sql, tuple(args))
             return int(cursor.rowcount or 0)
 
     def count_by_state(self) -> dict[str, int]:
