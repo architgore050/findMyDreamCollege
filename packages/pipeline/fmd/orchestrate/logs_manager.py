@@ -1239,23 +1239,99 @@ def _aggregate_pages(summaries: dict[str, dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _stage_failed_failure_records(
+    summaries: dict[str, dict[str, Any]], events: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Canonical ``stage.failed`` failure records not already in summaries.
+
+    A failed stage is carried twice — per-document ``failures[]`` in its
+    summary and one ``stage.failed`` event from the pipeline — and the
+    rollup used to count both (ARCH-24). The event merges into the summary
+    failures when they name the same failure: the event's
+    ``recorded_reason`` equals a summary failure reason, or the event's
+    (classified) reason codes to the same counter code as one. An event
+    with no matching summary failure — a child killed by OOM/timeout
+    before writing failures, or a distinct stage-level failure — is its
+    own canonical record. Identical repeated events dedupe by
+    (stage, index, reason, recorded_reason, detail).
+    """
+    records: list[dict[str, Any]] = []
+    seen: set[tuple[Any, ...]] = set()
+    for event in events:
+        if event.get("event") != "stage.failed":
+            continue
+        stage = str(event.get("stage") or "")
+        reason = str(event.get("reason") or "child_nonzero")
+        recorded = event.get("recorded_reason")
+        summary_failures = [
+            failure
+            for failure in ((summaries.get(stage) or {}).get("failures") or [])
+            if isinstance(failure, dict)
+        ]
+        merged = any(
+            (recorded and str(failure.get("reason") or "") == str(recorded))
+            or counter_code(str(failure.get("reason") or "")) == counter_code(reason)
+            or (
+                recorded
+                and counter_code(str(failure.get("reason") or "")) == counter_code(str(recorded))
+            )
+            for failure in summary_failures
+        )
+        if merged:
+            continue
+        key = (
+            stage,
+            event.get("index"),
+            reason,
+            str(recorded or ""),
+            str(event.get("detail") or ""),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        records.append(
+            {
+                "stage": stage,
+                "index": event.get("index"),
+                "reason": reason,
+                "recorded_reason": recorded,
+                "detail": event.get("detail"),
+                "signal": event.get("signal"),
+                "returncode": event.get("returncode"),
+            }
+        )
+    return records
+
+
 def _aggregate_failures(
     summaries: dict[str, dict[str, Any]], events: list[dict[str, Any]]
 ) -> dict[str, Any]:
     by_reason: dict[str, int] = {}
     total = 0
-    for summary in summaries.values():
+    seen_failures: set[tuple[Any, ...]] = set()
+    for stage_name, summary in summaries.items():
         for failure in summary.get("failures") or []:
             if not isinstance(failure, dict):
                 continue
+            # One canonical record per failure identity: the same document
+            # failing for the same reason written twice is one failure.
+            identity = (
+                stage_name,
+                failure.get("url"),
+                failure.get("snapshot_id"),
+                failure.get("document_id"),
+                failure.get("source_id"),
+                str(failure.get("reason") or ""),
+            )
+            if identity in seen_failures:
+                continue
+            seen_failures.add(identity)
             total += 1
             coded = counter_code(str(failure.get("reason") or "child_nonzero"))
             by_reason[coded] = by_reason.get(coded, 0) + 1
-    for event in events:
-        if event.get("event") != "stage.failed":
-            continue
+    for record in _stage_failed_failure_records(summaries, events):
         total += 1
-        coded = counter_code(str(event.get("reason") or "child_nonzero"))
+        coded = counter_code(record["reason"])
         by_reason[coded] = by_reason.get(coded, 0) + 1
     # Transfer-timeout parks are recorded crawl outcomes, not stage failures
     # (a retryable timeout never reaches ``summary.fail``), so the rollup
@@ -2202,6 +2278,7 @@ def _build_incidents(
     rejections: dict[str, Any] | None = None,
     document_context: Any = None,
     verifier_rejected: list[dict[str, Any]] | None = None,
+    events: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """One incident record per negative event, with a log slice + artifact refs."""
     incidents: list[dict[str, Any]] = []
@@ -2538,6 +2615,23 @@ def _build_incidents(
                 parts=[failure.get("source_id"), failure.get("domain"), failure.get("reason")],
                 extra={"failure": failure},
             )
+    # Stage-level failures carried only by a stage.failed event (OOM/timeout
+    # kills with no summary failure) get one incident each, deduped against
+    # the summary failures by the same canonical rule as the rollup — so
+    # the incident set reconciles with failures.count by reason.
+    for record in _stage_failed_failure_records(summaries, events or []):
+        add(
+            "stage_failure",
+            stage=str(record.get("stage") or "unknown"),
+            reason=str(record.get("reason") or "child_nonzero"),
+            parts=[
+                record.get("stage"),
+                record.get("index"),
+                record.get("reason"),
+                record.get("recorded_reason"),
+            ],
+            extra={"failure": record},
+        )
     # One incident per verifier-rejected claim (DB verification outcomes in
     # the run window), sha-stamped from the claims→snapshots join so the
     # exact bytes resolve offline; the verification notes (coded reason,
@@ -2740,6 +2834,7 @@ def compute_run_stats(
         rejections,
         document_context=document_context,
         verifier_rejected=verifier_rejected_records,
+        events=scoped_events,
     )
     context_failures = _aggregate_context_failures(
         _per_document_records(
