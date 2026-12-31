@@ -32,11 +32,14 @@ boundaries — never truncate/split a document to fit (`config/acquire.yaml:259-
   block `{page_no,text,bbox,granularity,block_id,line,outline_label[,char_boxes,char_indexes]}`
   (`parse_cache.py:288-343`). Canonical text rebuilt deterministically (`build_canonical`,
   per-char anchors — this is what claim spans index into; `fmd/acquire/canonical.py:323-437`).
-- **Tiers** `TIER_ORDER=(T0,T1,T2,T2b,T3)` (`fmd/acquire/tiers.py:83`; policy `config/acquire.yaml:28-397`):
+- **Tiers** `TIER_ORDER=(T0,T1,T2,T3)` (`fmd/acquire/tiers.py:86`; policy `config/acquire.yaml:28-397`):
   T0 `pdftext/glyph` — text ≥200 chars/page, no tables/2-col (sole approved CPU tier);
   T1 `docling/span` — `tables_detected\|two_column\|sparse_text_layer`; T2 OCR
-  (`rapidocr` default | `qwen3vl` | `paddleocr`) — `devanagari\|legacy_font_indic\|image_only\|low_table_confidence<0.6`;
-  T2b `paddleocr-vl` (Indic fallback target); **T3 `human_queue` — never a model, never cached.**
+  (`rapidocr` default | `qwen3vl` | `paddleocr` — PaddleOCR-VL-1.8 behind the same
+  `/extract` service, selected by `backends.T2.backend`/`FMD_T2_BACKEND=paddleocr`;
+  no automatic Indic fallback: a failed self-check parks to T3) —
+  `devanagari\|legacy_font_indic\|image_only\|low_table_confidence<0.6`;
+  **T3 `human_queue` — never a model, never cached.**
   Table header links are computed, not guessed: numeric-cell→header, `table_confidence=None`
   when no numeric cells (never 1.0) (`fmd/acquire/tables.py:49-217`).
 - **Cache contract:** key = `sha256(snapshot_sha256, tier, policy_digest, schema_version[, T2 engine_fingerprint])`;
