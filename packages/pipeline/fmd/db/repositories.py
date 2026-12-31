@@ -10,7 +10,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -4811,6 +4811,85 @@ class ProgrammesRepo:
         created = bool(row.pop("inserted", False))
         return _programme(row), created
 
+    @staticmethod
+    def _materialisation_claim_from_sql(inventory_evidence_predicates: Sequence[str]) -> str:
+        """Shared FROM/WHERE for both the list and grouped streaming reads."""
+        return """
+                FROM claims c
+                JOIN extractions x ON x.id = c.extraction_id
+                JOIN snapshots s ON s.id = x.snapshot_id
+                JOIN documents d ON d.id = s.document_id
+                JOIN entities e ON e.id = c.entity_id
+                WHERE c.verification_status = 'supported'
+                  AND c.superseded_by IS NULL AND c.retired_at IS NULL
+                  AND c.method <> 'modelled'
+                  AND (
+                      d.role = 'evidence'
+                      OR (d.role = 'inventory' AND c.predicate = ANY(%s))
+                  )
+                  AND e.kind = 'institution'
+        """
+
+    _MATERIALISATION_CLAIM_COLUMNS = """
+                SELECT c.id, c.entity_id, c.predicate, c.value_json AS value, c.unit,
+                       c.qualifier_json AS qualifier, c.confidence, c.observed_at,
+                       c.method, c.extraction_id, c.superseded_by, c.quote,
+                       c.verification_status, d.role AS document_role,
+                       x.snapshot_id, s.document_id,
+                       d.extraction_family AS document_family,
+                       x.structure_json ->> 'family' AS extraction_family
+        """
+
+    def iter_materialisation_claims(
+        self,
+        *,
+        inventory_evidence_predicates: Sequence[str] = (),
+        batch_size: int = 500,
+    ) -> Iterator[tuple[int, list[dict[str, Any]]]]:
+        """Yield ``(entity_id, claims)`` groups in SQL entity order, bounded.
+
+        CR-66: no ``fetchall`` of the whole claims table into Python. The
+        database orders and keyset-pages by ``(entity_id, id)`` so each fetch
+        returns at most ``batch_size`` rows and Python holds one institution's
+        claims at a time. Grouping by entity matches the per-institution
+        folding in :mod:`fmd.ingest.materialise`.
+        """
+        if batch_size < 1:
+            raise ValueError(f"batch_size must be >= 1, got {batch_size!r}")
+        from_sql = self._materialisation_claim_from_sql(inventory_evidence_predicates)
+        params: list[Any] = [list(inventory_evidence_predicates)]
+        pending: list[dict[str, Any]] = []
+        pending_entity: int | None = None
+        last_entity = 0
+        last_id = 0
+        with self.db.connection() as conn:
+            while True:
+                rows = conn.execute(
+                    self._MATERIALISATION_CLAIM_COLUMNS
+                    + from_sql
+                    + """
+                      AND (c.entity_id, c.id) > (%s, %s)
+                      ORDER BY c.entity_id, c.id
+                      LIMIT %s
+                    """,
+                    (*params, last_entity, last_id, batch_size),
+                ).fetchall()
+                if not rows:
+                    break
+                for row in rows:
+                    claim = dict(row)
+                    entity_id = int(claim["entity_id"])
+                    if pending_entity is not None and entity_id != pending_entity:
+                        yield pending_entity, pending
+                        pending = []
+                    pending_entity = entity_id
+                    pending.append(claim)
+                    last_entity, last_id = entity_id, int(claim["id"])
+                if len(rows) < batch_size:
+                    break
+        if pending_entity is not None:
+            yield pending_entity, pending
+
     def materialisation_claims(
         self, *, inventory_evidence_predicates: Sequence[str] = ()
     ) -> list[dict[str, Any]]:
@@ -4834,29 +4913,9 @@ class ProgrammesRepo:
         """
         with self.db.connection() as conn:
             rows = conn.execute(
-                """
-                SELECT c.id, c.entity_id, c.predicate, c.value_json AS value, c.unit,
-                       c.qualifier_json AS qualifier, c.confidence, c.observed_at,
-                       c.method, c.extraction_id, c.superseded_by, c.quote,
-                       c.verification_status, d.role AS document_role,
-                       x.snapshot_id, s.document_id,
-                       d.extraction_family AS document_family,
-                       x.structure_json ->> 'family' AS extraction_family
-                FROM claims c
-                JOIN extractions x ON x.id = c.extraction_id
-                JOIN snapshots s ON s.id = x.snapshot_id
-                JOIN documents d ON d.id = s.document_id
-                JOIN entities e ON e.id = c.entity_id
-                WHERE c.verification_status = 'supported'
-                  AND c.superseded_by IS NULL AND c.retired_at IS NULL
-                  AND c.method <> 'modelled'
-                  AND (
-                      d.role = 'evidence'
-                      OR (d.role = 'inventory' AND c.predicate = ANY(%s))
-                  )
-                  AND e.kind = 'institution'
-                ORDER BY c.id
-                """,
+                self._MATERIALISATION_CLAIM_COLUMNS
+                + self._materialisation_claim_from_sql(inventory_evidence_predicates)
+                + " ORDER BY c.id",
                 (list(inventory_evidence_predicates),),
             ).fetchall()
         return [dict(row) for row in rows]
