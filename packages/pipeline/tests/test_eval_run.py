@@ -144,6 +144,24 @@ def test_gate_reports_failure_for_low_coverage() -> None:
     assert report["gates"]["provenance_coverage"]["passed"] is False
 
 
+def test_apply_gate_fails_when_total_is_missing() -> None:
+    # Legacy bypass: coverage=1.0 with no measured total measured nothing.
+    report = {"provenance": {"coverage": 1.0}}
+    failures = apply_gate(report, 1.0)
+    assert failures and "vacuous" in failures[0]
+    assert report["gates"]["provenance_coverage"]["passed"] is False
+
+
+def test_eval_outcome_ok_derives_from_report_and_failures() -> None:
+    from fmd.eval.run import EvalOutcome
+
+    assert EvalOutcome(report={"ok": True}).ok is True
+    assert EvalOutcome(report={"ok": False}).ok is False
+    # Failures omitted must never default to True against an ok-less report.
+    assert EvalOutcome(report={}).ok is False
+    assert EvalOutcome(report={"ok": True}, failures=["boom"]).ok is False
+
+
 def test_apply_gate_fails_on_vacuous_provenance() -> None:
     # ARCH-09: zero measured claims fails even when a legacy report carries
     # a vacuous coverage of 1.0.

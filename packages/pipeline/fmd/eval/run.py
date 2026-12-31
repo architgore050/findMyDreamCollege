@@ -63,7 +63,15 @@ class EvalOutcome:
 
     @property
     def ok(self) -> bool:
-        return not self.failures
+        """Pass only when the computed report says pass AND no failures are set.
+
+        Derived in this one place from both sources: an outcome built with
+        failures omitted (the default) must never default to True against a
+        report whose own ``ok`` is False or absent (legacy bypass).
+        """
+        if self.failures:
+            return False
+        return self.report.get("ok") is True
 
 
 def _versions() -> dict[str, Any]:
@@ -423,8 +431,15 @@ def apply_gate(report: Mapping[str, Any], fail_under: float = DEFAULT_FAIL_UNDER
         if isinstance(raw_coverage, int | float) and not isinstance(raw_coverage, bool)
         else None
     )
-    total = provenance.get("total")
-    vacuous = bool(provenance.get("vacuous")) or total == 0 or coverage is None
+    raw_total = provenance.get("total")
+    total: int | None = (
+        raw_total
+        if isinstance(raw_total, int) and not isinstance(raw_total, bool)
+        else None
+    )
+    # Missing/non-integer total is vacuous too: a legacy report carrying only
+    # coverage==1.0 with no measured count measured nothing we can check.
+    vacuous = bool(provenance.get("vacuous")) or total is None or total == 0 or coverage is None
     passed = not vacuous and coverage is not None and coverage >= fail_under
     gates = report.setdefault("gates", {})
     gates["provenance_coverage"] = {
