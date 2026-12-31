@@ -252,21 +252,30 @@ class InventoryStage:
         """
 
         def _drain(fetch: Any) -> list[Any]:
-            """All rows a ``fetch(limit)`` callable returns, paged by doubling."""
+            """All rows a ``fetch(limit)`` callable returns, paged by doubling.
+
+            ``fetch(want)`` returns the head ``want`` rows, so ``want`` must
+            grow monotonically (500, 1000, ... capped at an explicit limit):
+            shrinking it to ``limit - len(rows)`` refetches an already-seen
+            head, makes no progress and loops forever for limit > page.
+            """
             rows: list[Any] = []
             local_seen: set[Any] = set()
             page = INVENTORY_SCAN_PAGE
             while True:
-                want = page if limit is None else max(0, min(page, limit - len(rows)))
+                if limit is not None and len(rows) >= limit:
+                    break
+                want = page if limit is None else min(page, limit)
                 if want <= 0:
                     break
+                before = len(rows)
                 fetched = list(fetch(want))
                 for row in fetched:
                     key = getattr(row, "id", None)
                     if key is None or key not in local_seen:
                         local_seen.add(key)
                         rows.append(row)
-                if len(fetched) < want:
+                if len(fetched) < want or len(rows) == before:
                     break
                 page *= 2
             return rows

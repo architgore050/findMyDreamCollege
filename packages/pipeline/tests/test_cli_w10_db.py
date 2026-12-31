@@ -135,7 +135,7 @@ def test_cli_acquire_phase_b_child_writes_its_summary(
     ]
     assert main(argv) == 0
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
-    assert summary["stage"] == "extract_batched"
+    assert summary["stage"] == "extract"
     assert summary["ok"] is True
     assert summary["counts"].get("plan.deferred", 0) == 0
     assert capsys.readouterr().out == ""  # the summary file is the only output
