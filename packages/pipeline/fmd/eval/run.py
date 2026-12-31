@@ -203,34 +203,137 @@ def _golden_traceability(golden: GoldenSet) -> dict[str, Any]:
     }
 
 
-def scan_published_provenance(
-    claims: Any,
-    *,
-    text: str | None = None,
-    require_snapshot: bool = True,
-) -> ProvenanceReport:
-    """Provenance scan over already-published claims (the real-corpus path).
+#: The published-claims join (BLOCKER fix-back): live, verification-supported
+#: claims with their extraction text and snapshot chain. Column names are the
+#: real schema (``claims.value_json``/``qualifier_json`` per migration 0001,
+#: ``extractions.text``, ``snapshots.sha256``/``fetched_at``, ``documents.url``);
+#: ``verification_status`` (migration 0005) and ``retired_at`` (migration 0035)
+#: define the live+supported published set. The join lives here (eval), not in
+#: repositories.py, by explicit patch-review instruction this round.
+_PUBLISHED_CLAIMS_SQL = """
+SELECT
+    c.id AS claim_id,
+    c.predicate,
+    c.value_json,
+    c.unit,
+    c.qualifier_json,
+    c.quote,
+    c.char_start,
+    c.char_end,
+    c.method,
+    e.text AS extraction_text,
+    d.url AS url,
+    s.fetched_at,
+    s.sha256 AS snapshot_sha256
+FROM claims c
+JOIN extractions e ON e.id = c.extraction_id
+JOIN snapshots s ON s.id = e.snapshot_id
+JOIN documents d ON d.id = s.document_id
+WHERE c.superseded_by IS NULL
+  AND c.retired_at IS NULL
+  AND c.verification_status = 'supported'
+ORDER BY c.id
+"""
 
-    Unlike fixture replay, published claims must resolve their span *and*,
-    with ``require_snapshot=True`` (the default here), carry the full snapshot
-    chain ``url + fetched_at + sha256`` (ARCH-09). The extraction ``text`` each
-    span must resolve against comes from the ``text`` argument or, per claim,
-    a ``text``/``extraction_text`` field on the claim itself; with no text a
-    span cannot resolve and the claim is unresolved — never assumed sound.
-    Zero measured claims is a failed gate (see
+
+def fetch_published_claim_rows(database: Any) -> list[dict[str, Any]]:
+    """Fetch the published-claims join rows from ``database``.
+
+    ``database`` is a :class:`fmd.db.connection.Database` (checkout via its
+    ``connection()`` context) or a bare psycopg connection. Rows are dicts
+    keyed by the join's real column/alias names (see ``_PUBLISHED_CLAIMS_SQL``).
+    """
+
+    from contextlib import nullcontext
+
+    checkout = database.connection() if hasattr(database, "connection") else nullcontext(database)
+    with checkout as conn:
+        rows = conn.execute(_PUBLISHED_CLAIMS_SQL).fetchall()
+    return [dict(row) for row in rows]
+
+
+def _published_number_from_join_row(row: Mapping[str, Any]) -> PublishedNumber:
+    """Map one real join row to a PublishedNumber (the deterministic span check).
+
+    Real shapes only: ``value_json``/``qualifier_json`` (claims columns),
+    ``extraction_text`` (extractions.text), ``url`` (documents.url),
+    ``fetched_at``/``snapshot_sha256`` (snapshots). The claim-shaped dict fed
+    to :meth:`PublishedNumber.from_claim` is built *from* these columns —
+    no invented per-claim ``text``/``url``/``sha256`` fields are assumed.
+    """
+    qualifier = row.get("qualifier_json")
+    claim = {
+        "predicate": row.get("predicate") or "",
+        "value": row.get("value_json"),
+        "unit": row.get("unit"),
+        "quote": row.get("quote"),
+        "char_start": row.get("char_start"),
+        "char_end": row.get("char_end"),
+        "method": row.get("method") or "extracted",
+        "qualifier": qualifier if isinstance(qualifier, Mapping) else {},
+        "url": row.get("url"),
+        "fetched_at": row.get("fetched_at"),
+        "snapshot_sha256": row.get("snapshot_sha256"),
+    }
+    return PublishedNumber.from_claim(claim, text=row.get("extraction_text"))
+
+
+def scan_published_provenance(rows: Any) -> ProvenanceReport:
+    """Provenance scan over published claims (the real-corpus path).
+
+    ``rows`` are join rows as returned by :func:`fetch_published_claim_rows`
+    (real claims/extractions/snapshots/documents columns). Every measured
+    claim must resolve its span against its extraction text *and* carry the
+    full snapshot chain ``url + fetched_at + sha256`` (``require_snapshot``
+    is always on here, ARCH-09). Zero measured claims is a failed gate (see
     :meth:`ProvenanceReport.gate_failed`), not a vacuous pass.
     """
 
-    numbers: list[PublishedNumber] = []
-    for claim in claims:
-        claim_text = text
-        if claim_text is None:
-            if isinstance(claim, Mapping):
-                claim_text = claim.get("text") or claim.get("extraction_text")
-            else:
-                claim_text = getattr(claim, "text", None) or getattr(claim, "extraction_text", None)
-        numbers.append(PublishedNumber.from_claim(claim, text=claim_text))
-    return provenance_coverage(numbers, require_snapshot=require_snapshot)
+    numbers = [_published_number_from_join_row(row) for row in rows]
+    return provenance_coverage(numbers, require_snapshot=True)
+
+
+def published_scan_failures(
+    report: ProvenanceReport, fail_under: float = DEFAULT_FAIL_UNDER
+) -> list[str]:
+    """Gate failures for a published scan; empty means the scan passed.
+
+    Fails on a vacuous/zero-claim report, on coverage below ``fail_under``,
+    and on *any* unresolved (broken-span / missing-chain) claim regardless
+    of threshold: a published broken span is never a pass.
+    """
+
+    failures: list[str] = []
+    if report.vacuous:
+        failures.append(
+            "published provenance scan is vacuous: zero published claims "
+            "(coverage is UNKNOWN, not 1.0)"
+        )
+    if report.unresolved:
+        failures.append(
+            f"published provenance scan found {len(report.unresolved)} unresolved "
+            f"claim(s) (broken span or missing snapshot chain)"
+        )
+    if not report.vacuous and report.gate_failed(fail_under):
+        failures.append(
+            f"published provenance coverage {report.coverage} is below --fail-under {fail_under}"
+        )
+    return failures
+
+
+def render_published_scan(report: ProvenanceReport) -> str:
+    """One-screen count summary for ``fmd eval --published-scan``."""
+    lines = [
+        f"fmd eval --published-scan: provenance coverage: {report.coverage} "
+        f"({report.resolved}/{report.total}, modelled excluded {report.modelled_excluded}, "
+        f"non-numeric excluded {report.non_numeric_excluded})",
+        f"  unresolved: {len(report.unresolved)}",
+    ]
+    for item in report.unresolved:
+        lines.append(
+            f"    - {item.get('predicate')}={item.get('value')!r}: {item.get('reason')}"
+        )
+    return "\n".join(lines)
 
 
 def verification_gate_failures(verification: Mapping[str, Any]) -> list[str]:
@@ -537,6 +640,9 @@ __all__ = [
     "EvalError",
     "EvalOutcome",
     "apply_gate",
+    "fetch_published_claim_rows",
+    "published_scan_failures",
+    "render_published_scan",
     "render_summary",
     "run_evaluation",
     "scan_published_provenance",

@@ -467,6 +467,18 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     eval_parser.add_argument(
+        "--published-scan",
+        action="store_true",
+        help=(
+            "real-corpus provenance scan: query the database for live, "
+            "verification-supported claims joined to their extraction text "
+            "and snapshot chain (url + fetched_at + sha256), recompute span "
+            "resolution per claim, print counts, and exit non-zero on any "
+            "broken span or a vacuous (zero-claim) result. Uses DATABASE_URL "
+            "/ --database-url; does not need --golden"
+        ),
+    )
+    eval_parser.add_argument(
         "--verify-fixtures",
         default=None,
         help=(
@@ -1971,7 +1983,58 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     return _cmd_eval_pipeline(args)
 
 
+def _cmd_eval_published_scan(args: argparse.Namespace) -> int:
+    """``fmd eval --published-scan``: DB-backed published provenance gate.
+
+    Joins live supported claims -> extractions (text) -> snapshots
+    (url/fetched_at/sha256) in ``fmd.eval.run`` (not repositories.py, per
+    patch-review instruction), recomputes span resolution per claim, prints
+    counts, and exits 1 on any broken span or a vacuous result.
+    """
+    from fmd.db.connection import Database
+    from fmd.eval.run import (
+        fetch_published_claim_rows,
+        published_scan_failures,
+        render_published_scan,
+        scan_published_provenance,
+        write_report,
+    )
+
+    try:
+        database = Database(getattr(args, "database_url", None))
+    except Exception as exc:
+        print(f"fmd eval: published scan cannot connect to the database: {exc}", file=sys.stderr)
+        return 1
+    try:
+        rows = fetch_published_claim_rows(database)
+    except Exception as exc:
+        print(f"fmd eval: published scan query failed: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        database.close()
+
+    report = scan_published_provenance(rows)
+    failures = published_scan_failures(report, args.fail_under)
+    payload = {
+        "mode": "published-scan",
+        "provenance": report.as_dict(),
+        "ok": not failures,
+        "failures": failures,
+    }
+    report_path = None
+    if getattr(args, "report_out", None):
+        report_path = write_report(payload, args.report_out)
+    print(render_published_scan(report))
+    if report_path is not None:
+        print(f"  report: {report_path}")
+    for failure in failures:
+        print(f"fmd eval: FAIL {failure}", file=sys.stderr)
+    return 1 if failures else 0
+
+
 def _cmd_eval_pipeline(args: argparse.Namespace) -> int:
+    if getattr(args, "published_scan", False):
+        return _cmd_eval_published_scan(args)
     from fmd.eval import (
         EvalError,
         GoldenError,
@@ -3929,6 +3992,7 @@ def main(argv: list[str] | None = None) -> int:
         args.command == "eval"
         and getattr(args, "eval_kind", "pipeline") == "pipeline"
         and args.golden is None
+        and not getattr(args, "published_scan", False)
     ):
         # The legacy no-argument invocation is still a stub; a real run must name
         # its golden set so it can never silently evaluate an empty directory.

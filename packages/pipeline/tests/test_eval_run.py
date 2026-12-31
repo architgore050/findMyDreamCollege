@@ -7,6 +7,8 @@ from fmd.cli import main
 from fmd.eval.golden import DEFAULT_GOLDEN_DIR
 from fmd.eval.run import (
     apply_gate,
+    fetch_published_claim_rows,
+    published_scan_failures,
     run_evaluation,
     scan_published_provenance,
     verification_gate_failures,
@@ -179,23 +181,26 @@ def test_apply_gate_fails_on_vacuous_provenance() -> None:
 _SCAN_TEXT = "Eligible students: 120. Students placed: 96."
 
 
-def _scan_claim(**overrides):  # type: ignore[no-untyped-def]
+def _join_row(**overrides):  # type: ignore[no-untyped-def]
+    """One fabricated row with the REAL join columns (claims.value_json etc.)."""
     start = _SCAN_TEXT.index("Eligible students: 120")
-    claim = {
+    row = {
+        "claim_id": 1,
         "predicate": "placement.eligible_count",
-        "value": 120,
+        "value_json": 120,
         "unit": "count",
+        "qualifier_json": {},
         "quote": "Eligible students: 120",
         "char_start": start,
         "char_end": start + len("Eligible students: 120"),
         "method": "extracted",
-        "text": _SCAN_TEXT,
+        "extraction_text": _SCAN_TEXT,
         "url": "https://example.edu/placement.pdf",
         "fetched_at": "2026-01-01T00:00:00Z",
-        "sha256": "a" * 64,
+        "snapshot_sha256": "a" * 64,
     }
-    claim.update(overrides)
-    return claim
+    row.update(overrides)
+    return row
 
 
 def test_prediction_from_claim_reads_canonical_quantile_interval() -> None:
@@ -224,23 +229,178 @@ def test_prediction_from_claim_reads_canonical_quantile_interval() -> None:
     assert prediction.interval_hi == 450000.0
 
 
-def test_scan_published_provenance_requires_the_snapshot_chain() -> None:
-    complete = scan_published_provenance([_scan_claim()])
-    assert complete.total == 1 and complete.resolved == 1
-    assert complete.coverage == 1.0 and complete.gate_failed(1.0) is False
+def test_scan_published_provenance_clean_join_row_passes() -> None:
+    report = scan_published_provenance([_join_row()])
+    assert report.total == 1 and report.resolved == 1
+    assert report.coverage == 1.0 and report.gate_failed(1.0) is False
+    assert published_scan_failures(report) == []
 
-    no_snapshot = _scan_claim(url=None, fetched_at=None, sha256=None)
-    missing = scan_published_provenance([no_snapshot])
-    assert missing.resolved == 0 and missing.gate_failed(1.0) is True
-    assert missing.unresolved[0]["reason"] == "missing_source_url"
 
-    broken_span = _scan_claim(char_start=0, char_end=4)
-    broken = scan_published_provenance([broken_span])
-    assert broken.resolved == 0 and broken.gate_failed(1.0) is True
-    assert broken.unresolved[0]["reason"] == "span_does_not_resolve"
+def test_scan_published_provenance_broken_span_fails() -> None:
+    report = scan_published_provenance([_join_row(char_start=0, char_end=4)])
+    assert report.resolved == 0 and report.gate_failed(1.0) is True
+    assert report.unresolved[0]["reason"] == "span_does_not_resolve"
+    assert published_scan_failures(report)
 
-    empty = scan_published_provenance([])
-    assert empty.vacuous is True and empty.gate_failed(1.0) is True
+
+def test_scan_published_provenance_missing_snapshot_chain_fails() -> None:
+    report = scan_published_provenance(
+        [_join_row(url=None, fetched_at=None, snapshot_sha256=None)]
+    )
+    assert report.resolved == 0 and report.gate_failed(1.0) is True
+    assert report.unresolved[0]["reason"] == "missing_source_url"
+    assert published_scan_failures(report)
+
+
+def test_scan_published_provenance_empty_is_vacuous_fail() -> None:
+    report = scan_published_provenance([])
+    assert report.vacuous is True and report.gate_failed(1.0) is True
+    assert published_scan_failures(report)
+
+
+class _FakeCursor:
+    def __init__(self, rows) -> None:  # type: ignore[no-untyped-def]
+        self._rows = rows
+
+    def fetchall(self):  # type: ignore[no-untyped-def]
+        return list(self._rows)
+
+
+class _FakeConnection:
+    def __init__(self, rows) -> None:  # type: ignore[no-untyped-def]
+        self._rows = rows
+        self.sql = ""
+
+    def execute(self, sql: str) -> _FakeCursor:
+        self.sql = sql
+        return _FakeCursor(self._rows)
+
+
+def test_fetch_published_claim_rows_runs_the_real_join() -> None:
+    connection = _FakeConnection([_join_row()])
+
+    rows = fetch_published_claim_rows(connection)
+
+    assert rows == [_join_row()]
+    for fragment in (
+        "FROM claims c",
+        "JOIN extractions e ON e.id = c.extraction_id",
+        "JOIN snapshots s ON s.id = e.snapshot_id",
+        "JOIN documents d ON d.id = s.document_id",
+        "c.verification_status = 'supported'",
+        "c.superseded_by IS NULL",
+        "c.retired_at IS NULL",
+        "c.value_json",
+        "e.text AS extraction_text",
+        "s.sha256 AS snapshot_sha256",
+    ):
+        assert fragment in connection.sql
+
+
+def _install_fake_database(monkeypatch, rows) -> None:  # type: ignore[no-untyped-def]
+    """Stand in for fmd.db.connection.Database returning fabricated join rows."""
+    import contextlib
+
+    import fmd.db.connection as connection_module
+
+    class FakeDatabase:
+        def __init__(self, url=None) -> None:
+            self._connection = _FakeConnection(rows)
+
+        @contextlib.contextmanager
+        def connection(self):  # type: ignore[no-untyped-def]
+            yield self._connection
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(connection_module, "Database", FakeDatabase)
+
+
+def test_cli_published_scan_clean_exits_zero(monkeypatch, capsys) -> None:
+    _install_fake_database(monkeypatch, [_join_row()])
+    assert main(["eval", "--published-scan"]) == 0
+    out = capsys.readouterr().out
+    assert "1/1" in out
+
+
+def test_cli_published_scan_broken_span_exits_one(monkeypatch, capsys) -> None:
+    _install_fake_database(monkeypatch, [_join_row(char_start=0, char_end=4)])
+    assert main(["eval", "--published-scan"]) == 1
+    captured = capsys.readouterr()
+    assert "unresolved" in captured.out
+    assert "FAIL" in captured.err
+
+
+def test_cli_published_scan_empty_exits_one(monkeypatch) -> None:
+    _install_fake_database(monkeypatch, [])
+    assert main(["eval", "--published-scan"]) == 1
+
+
+def test_published_scan_against_real_database(pg_database) -> None:
+    """DB-backed: empty -> vacuous fail; clean row -> pass; broken -> fail."""
+    from psycopg.types.json import Jsonb
+
+    quote = "Eligible students: 120"
+    start = _SCAN_TEXT.index(quote)
+
+    def scan():  # type: ignore[no-untyped-def]
+        report = scan_published_provenance(fetch_published_claim_rows(pg_database))
+        return report, published_scan_failures(report)
+
+    with pg_database.connection() as conn:
+        for table in ("claims", "extractions", "snapshots", "documents", "entities"):
+            conn.execute(f"DELETE FROM {table}")
+
+    report, failures = scan()
+    assert report.vacuous is True and failures  # empty DB fails, never vacuous-pass
+
+    with pg_database.connection() as conn:
+        document_id = conn.execute(
+            "INSERT INTO documents (url, domain) VALUES (%s, %s) RETURNING id",
+            ("https://example.edu/placement.pdf", "example.edu"),
+        ).fetchone()["id"]
+        snapshot_id = conn.execute(
+            "INSERT INTO snapshots (document_id, sha256, bytes_path) VALUES (%s, %s, %s) "
+            "RETURNING id",
+            (document_id, "a" * 64, "snapshots/a.pdf"),
+        ).fetchone()["id"]
+        extraction_id = conn.execute(
+            "INSERT INTO extractions (snapshot_id, tool, text) VALUES (%s, %s, %s) RETURNING id",
+            (snapshot_id, "test-tool", _SCAN_TEXT),
+        ).fetchone()["id"]
+        entity_id = conn.execute(
+            "INSERT INTO entities (kind, canonical_name) VALUES (%s, %s) RETURNING id",
+            ("institution", "Example University"),
+        ).fetchone()["id"]
+        conn.execute(
+            "INSERT INTO claims (extraction_id, entity_id, predicate, value_json, unit, "
+            "qualifier_json, quote, char_start, char_end, method, verification_status) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            (
+                extraction_id,
+                entity_id,
+                "placement.eligible_count",
+                Jsonb(120),
+                "count",
+                Jsonb({}),
+                quote,
+                start,
+                start + len(quote),
+                "extracted",
+                "supported",
+            ),
+        )
+
+    report, failures = scan()
+    assert report.total == 1 and report.resolved == 1 and failures == []
+
+    with pg_database.connection() as conn:
+        conn.execute("UPDATE claims SET char_start = 0, char_end = 4")
+
+    report, failures = scan()
+    assert report.resolved == 0 and failures
+    assert report.unresolved[0]["reason"] == "span_does_not_resolve"
 
 
 def test_run_evaluation_interval_coverage_is_explicitly_not_measured_when_absent() -> None:
