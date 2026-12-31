@@ -1322,3 +1322,18 @@ def test_college_list_reads_unclosed_option_tags() -> None:
         html, college_pattern=r"(?i)college", base_url="https://x.ac.in/"
     )
     assert [record.name for record in records] == ["Alpha College", "Beta College"]
+
+
+def test_mapping_payload_without_declared_list_key_is_reported_not_guessed() -> None:
+    # CR-52: an undeclared list_key must fail loudly — taking the first
+    # list-valued key could silently ingest a metadata list as rows.
+    import json
+
+    import pytest
+
+    from fmd.ingest.inventory import InventoryPayloadError, parse_inventory
+
+    undeclared = InventoryFieldMap.from_params({"country": "IN", "fields": {"name": "uni_name"}})
+    payload = json.dumps({"List": [{"uni_name": "Example University"}], "total": 1})
+    with pytest.raises(InventoryPayloadError, match="list_key"):
+        parse_inventory(payload, field_map=undeclared)

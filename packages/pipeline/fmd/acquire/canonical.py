@@ -412,8 +412,11 @@ def build_canonical(
 
     granularity = _document_granularity(anchors)
     text = "".join(parts)
-    sections = sections_from_runs(text, block_runs(text, anchors))
-    policy = outline_policy or OutlinePolicy()
+    # One heading policy source (CR-51): the same OutlinePolicy (registry
+    # `outline:` in config/acquire.yaml) bounds BOTH the flat sections and
+    # the outline tree — the legacy hardcoded thresholds are gone.
+    policy = outline_policy or OutlinePolicy.from_acquire()
+    sections = sections_from_runs(text, block_runs(text, anchors), policy=policy)
     outline = build_outline(text, outline_runs, hints=outline_hints, policy=policy)
     if outline:
         extractor = (
@@ -453,16 +456,17 @@ def _document_granularity(anchors: Iterable[CharAnchor | None]) -> Granularity:
 
 # --------------------------------------------------------------------------- sections
 
-#: A heading is short. A longer line is a sentence, not a title.
-HEADING_MAX_CHARS = 120
-HEADING_MAX_WORDS = 14
-#: One all-caps word is a cell value ("TOTAL", "INR"), not a heading.
-HEADING_MIN_WORDS = 2
 _HEADING_LEAD = re.compile(r"^(annexure|appendix|schedule)\b", re.I)
 
 
-def looks_like_heading(text: str) -> bool:
+def looks_like_heading(text: str, policy: OutlinePolicy | None = None) -> bool:
     """Conservative test for a printed section heading on one block of text.
+
+    Bounds come from the registry ``OutlinePolicy`` (CR-51):
+    ``heading_max_chars`` / ``heading_max_words`` / ``all_caps_min_words``
+    are the same values the outline tree uses, so changing
+    ``outline.heading_max_chars`` in config moves section bounds too. No
+    legacy threshold copies survive in this module.
 
     Three signals, each verifiable on the printed line itself:
 
@@ -480,11 +484,12 @@ def looks_like_heading(text: str) -> bool:
     narrows uniqueness, and only when exactly one section holds exactly one
     occurrence of the quote.
     """
+    active = policy or OutlinePolicy()
     stripped = text.strip()
-    if not 3 <= len(stripped) <= HEADING_MAX_CHARS:
+    if not 3 <= len(stripped) <= active.heading_max_chars:
         return False
     words = stripped.split()
-    if len(words) > HEADING_MAX_WORDS:
+    if len(words) > active.heading_max_words:
         return False
     letters = [char for char in stripped if char.isalpha()]
     if len(letters) < 3:
@@ -493,12 +498,10 @@ def looks_like_heading(text: str) -> bool:
     if terminal == ":":
         body = stripped[:-1]
         body_letters = [char for char in body if char.isalpha()]
-        return bool(
-            len(body_letters) >= 3 and not any(char in body for char in ".!?")
-        )
+        return bool(len(body_letters) >= 3 and not any(char in body for char in ".!?"))
     if terminal in ".!?":
         return False
-    if len(words) >= HEADING_MIN_WORDS and all(char.isupper() for char in letters):
+    if len(words) >= active.all_caps_min_words and all(char.isupper() for char in letters):
         return True
     return bool(_HEADING_LEAD.match(stripped))
 
@@ -531,13 +534,17 @@ def block_runs(text: str, anchors: Sequence[CharAnchor | None]) -> list[tuple[in
 
 
 def sections_from_runs(
-    text: str, runs: Sequence[tuple[int, int, int]]
+    text: str, runs: Sequence[tuple[int, int, int]], policy: OutlinePolicy | None = None
 ) -> tuple[SectionGeometry, ...]:
-    """Pair each heading run with the text up to the next heading run."""
+    """Pair each heading run with the text up to the next heading run.
+
+    ``policy`` bounds heading detection (the registry ``OutlinePolicy``);
+    ``build_canonical`` passes the same policy the outline tree uses.
+    """
     heading_indexes = [
         index
         for index, (start, end, _page) in enumerate(runs)
-        if looks_like_heading(text[start:end])
+        if looks_like_heading(text[start:end], policy)
     ]
     sections: list[SectionGeometry] = []
     for position, index in enumerate(heading_indexes):
@@ -593,9 +600,6 @@ __all__ = [
     "CanonicalText",
     "CharAnchor",
     "Granularity",
-    "HEADING_MAX_CHARS",
-    "HEADING_MAX_WORDS",
-    "HEADING_MIN_WORDS",
     "OutlineNode",
     "OutlinePolicy",
     "PageGeometry",

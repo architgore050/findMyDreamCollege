@@ -110,45 +110,69 @@ def _is_header(cell: Any) -> bool:
     return bool(_value(cell, "column_header", False))
 
 
+def _header_index(
+    cells: Sequence[Any], bounds: Mapping[int, tuple[int, int, int, int]]
+) -> dict[int, list[tuple[int, int, Any]]]:
+    """Column -> flagged header cells covering it, indexed once (CR-53).
+
+    The old association rescanned every cell for every numeric cell
+    (O(n²) with repeated bounds recomputation). Indexing headers by the
+    columns they cover makes each lookup touch only that column's headers.
+    Entries are ``(start_row, end_row, cell)`` in input order.
+    """
+    by_col: dict[int, list[tuple[int, int, Any]]] = {}
+    for cell in cells:
+        if not _is_header(cell):
+            continue
+        start_row, start_col, end_row, end_col = bounds[id(cell)]
+        for col in range(start_col, end_col):
+            by_col.setdefault(col, []).append((start_row, end_row, cell))
+    return by_col
+
+
 def _header_candidates(
-    cell: Any, cells: Sequence[Any], grid: Mapping[tuple[int, int], Any]
-) -> tuple[list[Any], str | None]:
-    row, col, _, _ = _cell_bounds(cell)
-    header_row = None
+    cell: Any,
+    *,
+    bounds: Mapping[int, tuple[int, int, int, int]],
+    headers_by_col: Mapping[int, list[tuple[int, int, Any]]],
+    row0_by_col: Mapping[int, Any],
+) -> tuple[list[Any], int | None]:
+    """Nearest flagged headers above ``cell`` in its column (indexed lookup)."""
+    row, col, _, _ = bounds[id(cell)]
     candidates: list[Any] = []
-    for candidate in cells:
-        if candidate is cell or not _is_header(candidate):
-            continue
-        c_row, c_col, c_end_row, c_end_col = _cell_bounds(candidate)
-        if c_end_row > row:
-            continue  # not above the value
-        if not (c_col <= col < c_end_col):
-            continue
+    header_row: int | None = None
+    for start_row, end_row, candidate in headers_by_col.get(col, ()):
+        if candidate is cell or end_row > row:
+            continue  # self, or not above the value
         candidates.append(candidate)
-        header_row = c_row if header_row is None else max(header_row, c_row)
-    if not candidates:
+        header_row = start_row if header_row is None else max(header_row, start_row)
+    if not candidates and row > 0:
         # Fall back to the first row of the same column when no cell is flagged.
-        for (grid_row, grid_col), candidate in grid.items():
-            if grid_col != col or grid_row >= row:
-                continue
-            if grid_row == 0:
-                candidates.append(candidate)
-                header_row = 0
+        fallback = row0_by_col.get(col)
+        if fallback is not None and fallback is not cell:
+            candidates.append(fallback)
+            header_row = 0
     # Keep only the nearest header row.
     if candidates and header_row is not None:
-        nearest = [
-            candidate for candidate in candidates if _cell_bounds(candidate)[0] == header_row
-        ]
+        nearest = [candidate for candidate in candidates if bounds[id(candidate)][0] == header_row]
         if nearest:
             candidates = nearest
     return candidates, header_row
 
 
 def associate_headers(cells: Sequence[Any]) -> TableCellAssociation:
-    """Associate each numeric cell with its column header, flagging ambiguity."""
+    """Associate each numeric cell with its column header, flagging ambiguity.
+
+    Bounds are read once per cell and headers are indexed by column, so the
+    whole association is linear in cells plus per-column header counts —
+    never a full rescan per numeric cell (CR-53).
+    """
     if not cells:
         return TableCellAssociation(cells=(), column_header_uncertain=False)
+    bounds = {id(cell): _cell_bounds(cell) for cell in cells}
+    headers_by_col = _header_index(cells, bounds)
     grid = _grid(cells)
+    row0_by_col = {col_id: cell for (grid_row, col_id), cell in grid.items() if grid_row == 0}
     links: list[CellHeaderLink] = []
     uncertain = False
 
@@ -156,8 +180,10 @@ def associate_headers(cells: Sequence[Any]) -> TableCellAssociation:
         text = str(_value(cell, "text", "") or "").strip()
         if not is_numeric_cell(text):
             continue
-        row, col, end_row, end_col = _cell_bounds(cell)
-        candidates, header_row = _header_candidates(cell, cells, grid)
+        row, col, end_row, end_col = bounds[id(cell)]
+        candidates, header_row = _header_candidates(
+            cell, bounds=bounds, headers_by_col=headers_by_col, row0_by_col=row0_by_col
+        )
         headers = {
             _STRIP.sub(" ", str(_value(candidate, "text", "") or "")).strip()
             for candidate in candidates
@@ -181,8 +207,7 @@ def associate_headers(cells: Sequence[Any]) -> TableCellAssociation:
         else:
             header_text = next(iter(headers))
             spans_columns = any(
-                _cell_bounds(candidate)[3] - _cell_bounds(candidate)[1] > 1
-                for candidate in candidates
+                bounds[id(candidate)][3] - bounds[id(candidate)][1] > 1 for candidate in candidates
             )
             if spans_columns:
                 ambiguous = True
