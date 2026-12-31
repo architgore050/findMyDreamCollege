@@ -356,6 +356,14 @@ def test_detail_and_evidence_partition_modelled_rejected_unverified(pg_database)
         assert ebody["modelled_total"] == 1
     finally:
         _clear_override()
+    # Cleanup: these fee claims are global cost-materialisation input;
+    # leaving the rejected/modelled ones behind pollutes later tests'
+    # exact global skip counts in the shared session schema.
+    with pg_database.connection() as conn:
+        conn.execute(
+            "DELETE FROM claims WHERE id = ANY(%s)",
+            ([supported, modelled, rejected, unverified],),
+        )
 
 
 def test_programmes_listing_defaults_to_in_scope(pg_database) -> None:
