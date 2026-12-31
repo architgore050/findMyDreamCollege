@@ -63,6 +63,24 @@ class _Claims:
             if publishable_exclusion_reason(claim_view(row)) is None
         ]
 
+    def list_excluded_for_entity(self, entity_id: int):
+        from fmd.score.evidence import claim_view, publishable_exclusion_reason
+
+        summaries = []
+        for row in self.by_entity.get(entity_id, []):
+            view = claim_view(row)
+            reason = publishable_exclusion_reason(view)
+            if reason is not None:
+                summaries.append(
+                    {
+                        "claim_id": view.claim_id,
+                        "predicate": view.predicate,
+                        "verification_status": view.verification_status,
+                        "reason": reason,
+                    }
+                )
+        return summaries
+
 
 class _Scores:
     """In-memory scores keyed like the table: append-only, latest wins."""

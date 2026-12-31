@@ -83,14 +83,17 @@ def publishable_exclusion_reason(
 ) -> str | None:
     """Short-code reason a claim is not publishable evidence, or ``None``.
 
-    This is the single admission predicate for the score/filter boundary, and
-    it mirrors ``ClaimsRepo.list_publishable_for_entity`` exactly: a claim is
-    admitted only when it is live (``superseded_by`` and ``retired_at`` unset,
-    and not named by another claim's ``supersedes`` qualifier — the raw-path
-    convention ``filters._live_claims`` also honours), not modelled
-    (``method != 'modelled'``), and positively verified
-    (``verification_status == 'supported'``). Dead claims are reported first:
-    a superseded claim is dead however it was verified.
+    This is the single admission predicate for the score/filter boundary on
+    the raw path, and it matches the column-based SQL in
+    ``ClaimsRepo.list_publishable_for_entity`` (status/method/liveness
+    columns) with one raw-path addition: a claim is admitted only when it
+    is live (``superseded_by`` and ``retired_at`` unset, and not named by
+    another claim's ``supersedes`` qualifier — the convention
+    ``filters._live_claims`` also honours; the SQL accessor has no
+    qualifier equivalent because DB supersession is column-based, not
+    modelled (``method != 'modelled'``), and positively verified
+    (``verification_status == 'supported'``). Dead claims are reported
+    first: a superseded claim is dead however it was verified.
     """
 
     if claim.superseded_by is not None:
@@ -109,12 +112,6 @@ def publishable_exclusion_reason(
     if status in ("", "unverified"):
         return "verification_unverified"
     return "verification_" + "".join(c if c.isalnum() or c == "_" else "_" for c in status)
-
-
-#: Backwards-compatible name for the publishable admission predicate above
-#: (``fmd.score`` imports it for its excluded-claims audit trail). One
-#: implementation, two names: the predicate is the publishable boundary.
-verification_exclusion_reason = publishable_exclusion_reason
 
 
 def _get(obj: Any, key: str, default: Any = None) -> Any:
@@ -304,9 +301,30 @@ def claim_view(raw: Any) -> ClaimView:
     )
 
 
-def _sort_key(claim: ClaimView) -> tuple[str, str, str]:
+def claim_id_order(claim_id: Any) -> tuple[int, float, str]:
+    """Numeric order key for a claim id ("10" > "9", unlike lexicographic).
+
+    Numeric ids (ints and numeric strings) sort by value first; non-numeric
+    string ids sort after them lexically; ``None``/booleans last. This is
+    the one claim-id ordering for the score boundary (W1-B fixback
+    residual: ``ClaimIndex.latest`` picked claim "9" over "10" at equal
+    ``observed_at``).
+    """
+    if isinstance(claim_id, bool) or claim_id is None:
+        return (2, 0.0, "" if claim_id is None else str(claim_id))
+    if isinstance(claim_id, (int, float)):
+        return (0, float(claim_id), "")
+    if isinstance(claim_id, str):
+        try:
+            return (0, float(claim_id), "")
+        except ValueError:
+            return (1, 0.0, claim_id)
+    return (2, 0.0, str(claim_id))
+
+
+def _sort_key(claim: ClaimView) -> tuple[str, str, tuple[int, float, str]]:
     observed = claim.observed_at.isoformat() if claim.observed_at else ""
-    return (claim.predicate, observed, str(claim.claim_id))
+    return (claim.predicate, observed, claim_id_order(claim.claim_id))
 
 
 class ClaimIndex:
@@ -349,9 +367,22 @@ class ClaimIndex:
 
     @property
     def excluded_claims(self) -> tuple[ClaimView, ...]:
-        """Claims kept out of scoring, each with its exclusion reason code."""
+        """Claims kept out of scoring, aligned with :attr:`excluded_reasons`."""
 
         return self._excluded
+
+    @property
+    def excluded_reasons(self) -> tuple[str, ...]:
+        """Short-code exclusion reason per excluded claim, aligned by index.
+
+        Stored at partition time — the only place the ``supersedes``
+        qualifier retirement set is known — so audit trails must read
+        reasons from here, never recompute the predicate per claim
+        (patch-review M2: recomputing without the retired-id set recorded
+        ``None`` for qualifier-retired claims).
+        """
+
+        return self._excluded_reasons
 
     def excluded_counts(self) -> dict[str, int]:
         """Excluded-claim counts keyed by short reason code, sorted by code."""

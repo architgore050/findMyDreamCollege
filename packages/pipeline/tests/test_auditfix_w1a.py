@@ -120,6 +120,65 @@ def test_supported_modelled_claim_is_not_a_score_input() -> None:
     assert pair.sub_scores["admission_realism"].point is not None
 
 
+def test_latest_uses_numeric_not_lexicographic_claim_id_order() -> None:
+    # W1-B fixback residual: at equal observed_at, claim 10 must beat
+    # claim 9 — lexicographic ordering ("9" > "10") picked the older claim.
+    stamp = "2026-01-01T00:00:00+00:00"
+    nine = {**_seats(111), "id": 9, "claim_id": 9, "observed_at": stamp}
+    ten = {**_seats(222), "id": 10, "claim_id": "10", "observed_at": stamp}
+    for ordered in ([nine, ten], [ten, nine]):
+        index = ClaimIndex.build(ordered)
+        latest = index.latest("seats.intake")
+        assert latest is not None
+        assert latest.value == 222
+        assert str(latest.claim_id) == "10"
+        assert index.first("seats.intake").value == 111
+
+
+def test_score_programme_records_supersedes_retirement_reason() -> None:
+    # Patch-review M2: the audit-trail reason must be the index's stored
+    # reason (superseded_claim via the supersedes qualifier), never None
+    # from recomputing the predicate without the retired-id set.
+    claims = [
+        _seats(100),
+        {
+            **_seats(40),
+            "id": 502,
+            "claim_id": 502,
+            "qualifier": {"supersedes": 501},
+            "observed_at": "2026-01-02T00:00:00+00:00",
+        },
+    ]
+    result = score_programme(5, {"name": "x"}, {}, claims)
+    assert result.excluded_claims == (
+        {
+            "claim_id": 501,
+            "predicate": "seats.intake",
+            "verification_status": "supported",
+            "reason": "superseded_claim",
+        },
+    )
+    assert result.sub_scores["admission_realism"].point is not None
+
+
+def test_score_run_counts_repository_exclusions(registry) -> None:
+    # Patch-review M1: exclusion counting survives the publishable-only
+    # load — repository-side summaries flow into the run outcome counts
+    # and the persisted result's excluded_claims.
+    claims = _Claims()
+    claims.rows = [
+        _seats(40),
+        {**_seats(99, verification_status="rejected"), "id": 502, "claim_id": 502},
+        {**_seats(77, method="modelled"), "id": 503, "claim_id": 503},
+    ]
+    scores = _Scores()
+    outcome = _run_score(registry, claims, scores)
+    assert outcome.written == 1
+    assert outcome.claims_excluded == {"verification_rejected": 1, "modelled_claim": 1}
+    reasons = {item["reason"] for item in scores.rows[-1].result["excluded_claims"]}
+    assert reasons == {"verification_rejected", "modelled_claim"}
+
+
 # --------------------------------------------------------------------- CR-31
 
 
@@ -153,6 +212,24 @@ class _Claims:
         from fmd.score.evidence import claim_view, publishable_exclusion_reason
 
         return [row for row in self.rows if publishable_exclusion_reason(claim_view(row)) is None]
+
+    def list_excluded_for_entity(self, _entity_id: int):
+        from fmd.score.evidence import claim_view, publishable_exclusion_reason
+
+        summaries = []
+        for row in self.rows:
+            view = claim_view(row)
+            reason = publishable_exclusion_reason(view)
+            if reason is not None:
+                summaries.append(
+                    {
+                        "claim_id": view.claim_id,
+                        "predicate": view.predicate,
+                        "verification_status": view.verification_status,
+                        "reason": reason,
+                    }
+                )
+        return summaries
 
 
 class _Scores:
@@ -314,6 +391,20 @@ def test_publishable_accessor_returns_only_live_supported_extracted(
     rows = ClaimsRepo(pg_database).list_publishable_for_entity(entity_id)
     assert [row.id for row in rows] == [live.id]
 
+    # M1: the excluded-side accessor returns the SQL-side reason per claim,
+    # in the same priority order as the index predicate.
+    excluded = ClaimsRepo(pg_database).list_excluded_for_entity(entity_id)
+    by_id = {row["claim_id"]: row["reason"] for row in excluded}
+    assert by_id[superseded.id] == "superseded_claim"
+    assert by_id[retired.id] == "retired_claim"
+    assert set(by_id.values()) == {
+        "superseded_claim",
+        "retired_claim",
+        "modelled_claim",
+        "verification_rejected",
+    }
+    assert live.id not in by_id
+
 
 def _scored_result(entity_id: int):
     return score_programme(
@@ -339,6 +430,34 @@ def test_double_persist_same_identity_yields_one_row(pg_database, _entity_and_ch
         ).fetchone()["n"]
     assert scores == 1
     assert insights == 1
+
+
+def test_conflict_persist_supplies_missing_insight_set(pg_database, _entity_and_chain) -> None:
+    # Patch-review m2: when the identity already exists (written earlier
+    # without an insight set), a persist that carries insights must leave
+    # exactly one insight set on the existing row, not silently skip it.
+    from dataclasses import replace
+
+    entity_id, _extraction_id, _text_len = _entity_and_chain
+    result = _scored_result(entity_id)
+    first = persist_score(pg_database, replace(result, insights=None))
+    with pg_database.connection() as conn:
+        before = conn.execute(
+            "SELECT count(*) AS n FROM insight_sets WHERE scores_id = %s", (first.id,)
+        ).fetchone()["n"]
+    assert before == 0
+
+    second = persist_score(pg_database, result)
+    assert second.id == first.id
+    with pg_database.connection() as conn:
+        after = conn.execute(
+            "SELECT count(*) AS n FROM insight_sets WHERE scores_id = %s", (first.id,)
+        ).fetchone()["n"]
+        scores = conn.execute(
+            "SELECT count(*) AS n FROM scores WHERE entity_id = %s", (entity_id,)
+        ).fetchone()["n"]
+    assert after == 1
+    assert scores == 1
 
 
 def test_failing_insight_insert_rolls_back_the_score(pg_database, _entity_and_chain) -> None:

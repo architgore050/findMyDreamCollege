@@ -4163,17 +4163,20 @@ class ClaimsRepo:
         limit: int = 500,
         offset: int = 0,
     ) -> list[ClaimRecord]:
-        """The publishable claims for one entity: the score-input boundary.
+        """The publishable claims for one entity: the score-stage boundary.
 
-        This is the single repository accessor scoring loads through
-        (ARCH-02): only positively verified (``verification_status =
-        'supported'``), non-modelled (``method <> 'modelled'``), live claims
-        (``superseded_by IS NULL AND retired_at IS NULL``) are returned, so a
-        modelled estimate, a rejected claim, or a dead claim can never move
-        a score. It mirrors ``fmd.score.evidence.publishable_exclusion_reason``
-        for raw-path callers. ``list_for_entity`` stays the general/audit
-        read (it can include superseded rows on request); nothing that
-        produces a published number loads score inputs through it.
+        The score stage loads its inputs through this accessor (ARCH-02):
+        only positively verified (``verification_status = 'supported'``),
+        non-modelled (``method <> 'modelled'``), live claims
+        (``superseded_by IS NULL AND retired_at IS NULL``) are returned, so
+        a modelled estimate, a rejected claim, or a dead claim can never
+        move a score. It matches the column-based rule in
+        ``fmd.score.evidence.publishable_exclusion_reason`` (whose
+        ``supersedes``-qualifier retirement is raw-path only; DB
+        supersession is column-based). ``list_for_entity`` remains the
+        general/audit read and is still what the API/CLI load through
+        pending their Wave-2 migration — those paths are protected by the
+        ClaimIndex boundary, not by this accessor (patch-review m1).
         """
         conditions = [
             "entity_id = %s",
@@ -4194,6 +4197,54 @@ class ClaimsRepo:
         with self.db.connection() as conn:
             rows = conn.execute(sql, tuple(params)).fetchall()
         return [_claim(row) for row in rows]
+
+    def list_excluded_for_entity(
+        self,
+        entity_id: int,
+        limit: int = 500,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        """Exclusion summaries for one entity's non-publishable claims (M1).
+
+        The complement of :meth:`list_publishable_for_entity`: every claim
+        the publishable predicate keeps out, with the short-code reason
+        computed in SQL in the same priority order as
+        ``publishable_exclusion_reason`` (superseded → retired → modelled
+        → verification). Lightweight audit summaries only
+        (``claim_id``/``predicate``/``verification_status``/``reason``) —
+        values never leave the DB on this path. The score stage counts
+        these by reason and carries them into ``result.excluded_claims``,
+        restoring the exclusion observability the publishable-only load
+        removed, without loading inadmissible rows as score inputs.
+        Capped at ``limit`` like the publishable load (id order).
+        """
+        sql = """
+            SELECT
+                id AS claim_id,
+                predicate,
+                verification_status,
+                CASE
+                    WHEN superseded_by IS NOT NULL THEN 'superseded_claim'
+                    WHEN retired_at IS NOT NULL THEN 'retired_claim'
+                    WHEN lower(method) = 'modelled' THEN 'modelled_claim'
+                    WHEN verification_status = 'rejected' THEN 'verification_rejected'
+                    WHEN verification_status IS NULL
+                         OR verification_status = 'unverified'
+                        THEN 'verification_unverified'
+                    ELSE 'verification_' || regexp_replace(
+                        lower(verification_status), '[^a-z0-9_]', '_', 'g')
+                END AS reason
+            FROM claims
+            WHERE entity_id = %s
+              AND NOT (verification_status = 'supported'
+                       AND method <> 'modelled'
+                       AND superseded_by IS NULL AND retired_at IS NULL)
+            ORDER BY id
+            LIMIT %s OFFSET %s
+        """
+        with self.db.connection() as conn:
+            rows = conn.execute(sql, (entity_id, limit, offset)).fetchall()
+        return [dict(row) for row in rows]
 
     def duplicate_entity_ids(self, predicate: str) -> list[int]:
         """Entities holding more than one current claim for ``predicate``.
@@ -5282,7 +5333,8 @@ class ScoresRepo:
         predicate_registry_version, profile_hash)`` — the last two read from
         ``result_json`` — with a unique index, plus a unique index on
         ``insight_sets(scores_id)``. A persist of an identity that already
-        exists returns the existing row unchanged and writes nothing:
+        exists returns the existing row and — when the caller supplied an
+        insight set the row lacks — supplies it in the same transaction:
         idempotency is enforced by the schema, not only by the caller's
         skip check, so ``--force`` and concurrent reruns cannot duplicate.
         Any failure (including the insight insert) rolls back the score row:
@@ -5319,6 +5371,25 @@ class ScoresRepo:
                         f"(entity={score.entity_id}, claims_hash={score.claims_hash})"
                     )
                 record = _score(existing)
+                if insight_ids is not None:
+                    # Patch-review m2: the existing row may have been
+                    # written without an insight set; a persist carrying
+                    # insights supplies it (still one transaction, still
+                    # one row per scores_id via the unique index).
+                    conn.execute(
+                        """
+                        INSERT INTO insight_sets
+                            (entity_id, scores_id, insight_ids_json, coverage_json)
+                        VALUES (%s, %s, %s, %s)
+                        ON CONFLICT (scores_id) DO NOTHING
+                        """,
+                        (
+                            record.entity_id,
+                            record.id,
+                            _json(insight_ids),
+                            _json(coverage),
+                        ),
+                    )
                 return record
             record = _score(row)
             if insight_ids is not None:

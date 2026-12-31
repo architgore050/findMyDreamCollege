@@ -180,6 +180,24 @@ class _Claims:
 
         return [row for row in self.rows if publishable_exclusion_reason(claim_view(row)) is None]
 
+    def list_excluded_for_entity(self, _entity_id: int):
+        from fmd.score.evidence import claim_view, publishable_exclusion_reason
+
+        summaries = []
+        for row in self.rows:
+            view = claim_view(row)
+            reason = publishable_exclusion_reason(view)
+            if reason is not None:
+                summaries.append(
+                    {
+                        "claim_id": view.claim_id,
+                        "predicate": view.predicate,
+                        "verification_status": view.verification_status,
+                        "reason": reason,
+                    }
+                )
+        return summaries
+
 
 class _Scores:
     db = object()
@@ -237,15 +255,22 @@ def test_verification_flip_rescores_through_the_queue(registry) -> None:
     assert second.skipped == 1
 
     # supported -> rejected: the publishable set becomes empty, so the
-    # claims_hash changes and the entity is rescored. The exclusion itself
-    # now happens in the repository predicate (the fake mirrors it), so the
-    # index-level claims_excluded counter no longer sees the rejected row;
-    # direct score_programme callers still get the counted reason (pinned
-    # in test_rejected_and_unverified_claims_never_feed_a_sub_score).
+    # claims_hash changes and the entity is rescored. The repository-side
+    # exclusion summaries flow into both the run's claims_excluded counts
+    # and the persisted result's excluded_claims audit trail (patch-review
+    # M1: counting must survive the publishable-only load).
     claims.rows = [_seats_claim("rejected")]
     third = _run()
     assert third.written == 1
-    assert third.claims_excluded == {}
+    assert third.claims_excluded == {"verification_rejected": 1}
+    assert scores.rows[-1].result["excluded_claims"] == [
+        {
+            "claim_id": 501,
+            "predicate": "seats.intake",
+            "verification_status": "rejected",
+            "reason": "verification_rejected",
+        }
+    ]
     assert scores.rows[-1].claims_hash != scores.rows[0].claims_hash
 
     # rejected -> supported: rescored again, nothing excluded.

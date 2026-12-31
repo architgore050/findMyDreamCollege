@@ -87,14 +87,13 @@ class ScoreOutcome:
     #: Selected rows whose scoring raised. A recorded outcome of the selection
     #: (the detail is in `failures`), never a silent loss.
     failed: int = 0
-    #: Claims kept out of scoring at the index boundary, counted by
-    #: short-code reason (``verification_rejected``,
-    #: ``verification_unverified``, ``modelled_claim``,
-    #: ``superseded_claim``, ``retired_claim``). On the DB path the
-    #: repository publishable predicate already removes inadmissible rows
-    #: in SQL, so this counts only rows a repository handed over that the
-    #: index still had to refuse; exclusion only ever moves an entity
-    #: toward UNKNOWN, never toward a point estimate.
+    #: Claims kept out of scoring, counted by short-code reason
+    #: (``verification_rejected``, ``verification_unverified``,
+    #: ``modelled_claim``, ``superseded_claim``, ``retired_claim``). On
+    #: the DB path the counts come from the repository exclusion
+    #: summaries (patch-review M1) plus any rows the index itself refused;
+    #: exclusion only ever moves an entity toward UNKNOWN, never toward
+    #: a point estimate.
     claims_excluded: dict[str, int] = field(default_factory=dict)
     #: Entities a new score row was written for, in evaluation order: the
     #: stage log names what was newly scored even when every other row was an
@@ -197,10 +196,18 @@ def score_programmes(
                 continue
             try:
                 entity_claims = claims.list_publishable_for_entity(entity_id)
+                # Patch-review M1: exclusion observability survives the
+                # publishable-only load — repository-side exclusion
+                # summaries are counted by reason here and carried into
+                # the result's excluded_claims audit trail below.
+                repo_excluded = claims.list_excluded_for_entity(entity_id)
                 index = ClaimIndex.build(entity_claims)
                 current_hash = claims_hash(index)
                 for reason, count in index.excluded_counts().items():
                     outcome.claims_excluded[reason] = outcome.claims_excluded.get(reason, 0) + count
+                for row in repo_excluded:
+                    reason = str(row.get("reason") or "verification_unverified")
+                    outcome.claims_excluded[reason] = outcome.claims_excluded.get(reason, 0) + 1
             except Exception as exc:  # one bad programme must not abort the run
                 outcome.failed += 1
                 outcome.failures.append(
@@ -247,6 +254,7 @@ def score_programmes(
                     config=config,
                     cost_rules=registry.cost_rules,
                     filter_decisions=list(summary.decisions.values()),
+                    repo_excluded_claims=repo_excluded,
                 )
             except OutOfScopeProgramme as exc:
                 # The scorer's independent guard: never count this as a failure.
