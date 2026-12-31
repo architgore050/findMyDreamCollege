@@ -1516,8 +1516,9 @@ def test_chain_teardown_stops_server_and_records_event(config_dir: Path, tmp_pat
     assert manifest["server_teardown"]["status"] == "ok"
 
 
-def test_chain_teardown_failure_never_masks_run_result(config_dir: Path, tmp_path: Path):
-    """A failing stop script is recorded but the run stays ok (best-effort)."""
+def test_chain_teardown_failure_fails_the_run(config_dir: Path, tmp_path: Path):
+    """ARCH-22: a failing stop script is recorded AND fails the run — a
+    green verdict must never hide a server still holding the GPU."""
     _write_stop_script(tmp_path, exit_code=7)
     runner = FakeRunner(
         {
@@ -1534,10 +1535,13 @@ def test_chain_teardown_failure_never_masks_run_result(config_dir: Path, tmp_pat
     result = run_pipeline(
         _config(config_dir), plan, runner=runner, resource_probes=(lambda: None, lambda _: None)
     )
-    assert result.exit_code == 0 and result.status == "ok"
+    assert result.exit_code != 0 and result.status == "failed"
+    assert result.failure_reason is not None and "server_teardown_failed" in result.failure_reason
     events = read_events(result.log_dir)
     stops = [e for e in events if e["event"] == "server.stop"]
     assert stops and stops[0]["status"] == "error"
+    manifest = json.loads((result.log_dir / "manifest.json").read_text())
+    assert manifest["status"] == "failed" and manifest["exit_code"] != 0
 
 
 def test_chain_teardown_skipped_when_not_server_managed(config_dir: Path, tmp_path: Path):
@@ -1671,6 +1675,8 @@ def test_cli_drain_empty_mid_cycle_continues_and_aggregate_passes(
             "--chain",
             "score",
             "--until-drained",
+            "--max-cycles",
+            "10",
             "--no-live",
         ]
     )
@@ -1824,6 +1830,8 @@ def test_cli_until_drained_repeats_while_pending(config_dir: Path, capsys, monke
             "--chain",
             "e2e",
             "--until-drained",
+            "--max-cycles",
+            "10",
             "--no-live",
         ]
     )
@@ -1977,6 +1985,8 @@ def test_cli_drain_derives_the_crawl_budget_from_the_frontier(config_dir: Path, 
             "--chain",
             "crawl,score",
             "--until-drained",
+            "--max-cycles",
+            "10",
             "--limit",
             "5",
             "--no-live",
@@ -2012,6 +2022,8 @@ def test_cli_drain_explicit_stage_limit_overrides_the_derived_budget(config_dir:
             "--chain",
             "crawl",
             "--until-drained",
+            "--max-cycles",
+            "10",
             "--limit",
             "5",
             "--stage-limit",
@@ -2051,6 +2063,8 @@ def test_cli_drain_gate_accepts_the_budget_the_crawl_was_given(config_dir: Path,
             "--chain",
             "crawl",
             "--until-drained",
+            "--max-cycles",
+            "10",
             "--no-live",
         ]
     )
@@ -2920,3 +2934,53 @@ def test_insights_threshold_is_configurable():
     strict = analyse_run(FIXTURE_RUN, idle_threshold_s=500.0)
     assert strict["idle"]["gap_count"] == 0
     assert strict["findings"]["idle"] is False
+
+
+def test_dry_run_pipeline_performs_zero_writes(config_dir: Path, tmp_path: Path):
+    """ARCH-24: run_pipeline(dry_run=True) returns before any mkdir, manifest
+    or event — the log directory must not exist afterwards."""
+    plan = _plan(config_dir, chain="extract", limit=5, log_dir=tmp_path / "dry-run-dir")
+    dry_plan = replace(plan, dry_run=True)
+
+    result = run_pipeline(_config(config_dir), dry_plan)
+
+    assert result.status == "dry_run" and result.exit_code == 0
+    assert not (tmp_path / "dry-run-dir").exists()
+
+
+def test_classify_failure_structured_reason_outvotes_stderr_tail():
+    """CR-62: the child's recorded reason code is authoritative; a stderr
+    tail full of validation words must not outvote a structured VRAM code,
+    and vice versa."""
+    assert (
+        classify_failure(
+            ProcessResult(1), "unresolved_span schema validation", "cuda_unavailable_vram"
+        )
+        == "vram_oom"
+    )
+    assert (
+        classify_failure(ProcessResult(1), "CUDA out of memory", "provenance_span_unresolved")
+        == "validation"
+    )
+    # No structured reason (child died before its summary): tail fallback.
+    assert classify_failure(ProcessResult(1), "CUDA out of memory") == "vram_oom"
+
+
+def test_cli_until_drained_non_extract_chain_requires_max_cycles(config_dir: Path, capsys) -> None:
+    """CR-61: --until-drained on a multi-stage chain without --max-cycles is
+    refused (rc=2) instead of spinning unboundedly; the extract queue alone
+    drains finitely and stays exempt."""
+    code = main(
+        [
+            "--config-dir",
+            str(config_dir),
+            "pipeline",
+            "run",
+            "--chain",
+            "e2e",
+            "--until-drained",
+            "--no-live",
+        ]
+    )
+    assert code == 2
+    assert "--max-cycles" in capsys.readouterr().err

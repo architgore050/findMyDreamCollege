@@ -91,8 +91,12 @@ def test_stage_timeout_scales_with_the_queue_and_keeps_a_watchdog(pipeline_confi
     assert acquire.timeout_for(1) == acquire.timeout_s + acquire.timeout_per_item_s
     assert acquire.timeout_for(10) == (acquire.timeout_s + acquire.timeout_per_item_s * 10)
     assert acquire.timeout_for(10) > acquire.timeout_for(1)
-    # A queue so large the scale would explode is clamped by the watchdog...
-    assert acquire.timeout_for(10_000_000) == acquire.timeout_max_s
+    # CR-70: a bounded queue scales without the watchdog clamp — the ceiling
+    # must never silently truncate legitimately-bounded work.
+    assert (
+        acquire.timeout_for(10_000_000)
+        == acquire.timeout_s + acquire.timeout_per_item_s * 10_000_000
+    )
     # ...and an unbounded run has no size to scale from: the watchdog bounds it.
     assert acquire.timeout_for(None) == acquire.timeout_max_s
     # A stage that declares no scaling keeps its flat timeout.
@@ -382,3 +386,23 @@ def test_env_set_without_a_fallback_and_no_parent_value_fails_loudly(config_dir:
 def test_committed_registry_loads_without_editing():
     config = load_pipeline_config(REPO_ROOT / "config")
     assert set(config.chain("e2e-full")) >= {"crawl", "score", "golden"}
+
+
+def test_timeout_scales_with_queue_and_is_not_clamped_by_watchdog() -> None:
+    """CR-70: with an explicit limit the timeout is queue-scaled
+    (base + per_item*limit) and the fixed watchdog ceiling must not clamp
+    it; the ceiling applies only to limit=None runs."""
+    from fmd.orchestrate.pipeline_config import StageSpec
+
+    spec = StageSpec(
+        id="acquire",
+        argv_template=("acquire",),
+        supports_limit=True,
+        timeout_s=100.0,
+        categories=(),
+        timeout_per_item_s=1800.0,
+        timeout_max_s=86400.0,
+    )
+    assert spec.timeout_for(10) == 100.0 + 10 * 1800.0
+    assert spec.timeout_for(1000) == 100.0 + 1000 * 1800.0  # > 24h: not clamped
+    assert spec.timeout_for(None) == 86400.0  # unbounded queue: watchdog only

@@ -45,8 +45,11 @@ class StageSpec:
     #: refs for crawl, claims for verify), so a large queue is not killed
     #: mid-run by a timeout sized for a small one.
     timeout_per_item_s: float = 0.0
-    #: Hard watchdog for the scaled timeout: a true hang still dies. ``None``
-    #: means no ceiling (only the scaled value applies).
+    #: Watchdog ceiling for runs planned WITHOUT a limit (queue size
+    #: unknown at plan time). With an explicit limit the timeout is purely
+    #: queue-scaled and this ceiling does not clamp it (CR-70): the old
+    #: fixed 24h clamp killed legitimate >~46-item acquire runs at 1800s
+    #: per item while the queue still had honest work left.
     timeout_max_s: float | None = None
     #: Whether a server-managed stage (argv carries ``--keep-server``) leaves
     #: the model server running. ``False`` (default) drops the token so the
@@ -57,16 +60,22 @@ class StageSpec:
     def timeout_for(self, limit: int | None) -> float:
         """Effective timeout for a stage run bounded by ``limit`` items.
 
-        ``base + per_item * limit``, clamped to the watchdog. With no limit the
-        queue is unbounded, so the watchdog (when configured) is the only
-        honest bound; a stage that does not scale keeps its declared timeout.
+        Derivation (CR-70), stated next to the value: with an explicit
+        limit the bound is queue-scaled — ``timeout_s +
+        timeout_per_item_s * limit`` — and NEVER clamped by
+        ``timeout_max_s``: a queue of N items each legitimately costing
+        ``per_item`` seconds needs N×per_item wall time, so any fixed
+        ceiling is a silent truncation of bounded work (the stage summary
+        + real-work gates report what actually remains). With no limit
+        the queue size is unknown at plan time, so the watchdog ceiling
+        (when configured) is the only honest bound; a stage that does not
+        scale keeps its declared timeout.
         """
         if self.timeout_per_item_s <= 0:
             return self.timeout_s
         if limit is None:
             return self.timeout_max_s if self.timeout_max_s is not None else self.timeout_s
-        scaled = self.timeout_s + self.timeout_per_item_s * limit
-        return min(scaled, self.timeout_max_s) if self.timeout_max_s is not None else scaled
+        return self.timeout_s + self.timeout_per_item_s * limit
 
     def summary(self) -> str:
         """Short human-readable description used in plans and manifests."""

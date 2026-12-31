@@ -2330,3 +2330,38 @@ def test_cache_peek_failures_are_recorded(tmp_path, caplog) -> None:
     assert "parse-cache page count failed" in caplog.text
     assert "parse-cache text lookup failed" in caplog.text
     assert "cache down" in caplog.text
+
+
+def test_plan_batch_probes_are_bounded_independent_of_queue_size() -> None:
+    """CR-65: with a 10x queue of unknown-page documents, pages_for peeks
+    (the per-cycle probe/read budget) stop at the probe cap — reads per
+    cycle no longer scale with the queue."""
+    from fmd.orchestrate.batched import plan_batch
+
+    def item(snapshot_id: int) -> Any:
+        snapshot = type("S", (), {"id": snapshot_id, "sha256": f"{snapshot_id:064d}"})()
+        return type(
+            "W",
+            (),
+            {
+                "snapshot": snapshot,
+                "known_pages": None,
+                "url": None,
+                "cache_hit": False,
+            },
+        )()
+
+    calls: list[str] = []
+
+    def pages_for(sha: str) -> None:
+        calls.append(sha)
+        return None
+
+    queue = [item(i) for i in range(1000)]  # 10x a 100-page batch budget
+    planned, unknown = plan_batch(queue, batch_pages=100, pages_for=pages_for, probe_cap=10)
+
+    assert unknown == 10
+    assert len(planned) == 10
+    assert len(calls) <= 11  # one peek per planned unknown (+ at most the stopper)
+    # Dry and live share the rule: take_batch composes identically.
+    assert len(take_batch(queue, batch_pages=100, pages_for=lambda sha: None, probe_cap=10)) == 10

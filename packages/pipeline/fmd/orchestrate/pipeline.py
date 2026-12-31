@@ -117,7 +117,7 @@ class RunPlan:
     kill_grace_s: float
     #: Chain-level server teardown (set when a server-managed stage runs and
     #: server_control.keep_after_chain is false). ``server_script`` is the stop
-    #: script; teardown is best-effort and never masks the run result.
+    #: script; a teardown failure fails the run (ARCH-22).
     stop_server: bool
     server_script: str | None
     server_stop_timeout_s: float
@@ -560,17 +560,24 @@ def _recorded_failure_reason(stdout_path: Path, stderr_path: Path) -> str | None
 def classify_failure(result: ProcessResult, tail: str, recorded_reason: str | None = None) -> str:
     """Map a child failure onto the taxonomy consumed by insights.
 
-    ``recorded_reason`` is the child's own summary reason when one was
-    emitted; a VRAM cause there wins over the tail regexes (a tail that says
-    "unresolved_span" must never outvote ``cuda_unavailable_vram``). The tail
-    stays the secondary signal for children that die before writing a summary.
+    Structured-first (CR-62/ARCH-24): when the child's summary recorded a
+    reason code, classification reads ONLY that code — stderr text can never
+    outvote ``cuda_unavailable_vram`` with a stray "unresolved_span". The
+    tail regexes survive solely as the fallback for children that died
+    before writing any summary (spawn failure, hard kill).
     """
     if result.timed_out:
         return "timeout"
-    if recorded_reason and (
-        is_resource_short_reason(recorded_reason) or _OOM.search(recorded_reason)
-    ):
-        return "vram_oom"
+    if recorded_reason:
+        # A *specific* structured code outvotes the tail entirely. A generic
+        # recorded reason (the summary failed without naming a cause) falls
+        # through to the tail regexes below rather than masking them.
+        if is_resource_short_reason(recorded_reason) or _OOM.search(recorded_reason):
+            return "vram_oom"
+        if _VALIDATION.search(recorded_reason):
+            return "validation"
+        if _NETWORK.search(recorded_reason):
+            return "network"
     text = f"{tail} {result.signal or ''}"
     if _OOM.search(text):
         return "vram_oom"
@@ -648,7 +655,15 @@ class PendingWork:
         )
 
 
-def probe_pending_work(database: Any, *, tool_version: str | None = None) -> PendingWork:
+def probe_pending_work(
+    database: Any,
+    *,
+    tool_version: str | None = None,
+    prompt_versions: Any = None,
+    model: str | None = None,
+    derivation_version: str | None = None,
+    schema_versions: Any = None,
+) -> PendingWork:
     """Read the queues ``--until-drained`` watches from one database.
 
     ``extractable`` is the extract queue (``SnapshotsRepo.list_extractable``,
@@ -659,6 +674,15 @@ def probe_pending_work(database: Any, *, tool_version: str | None = None) -> Pen
     extract queue was the bug: a cycle stopped with hundreds of institution
     domains and frontier URLs still waiting, and a pending gap-fill request
     never shows up there at all.
+
+    The extractable probe uses the SAME resume-key predicate as the live
+    extract/batched selection (CR-61): with no explicit overrides it reads
+    the current prompt refs, derivation and schema versions from the same
+    helpers the batched runner uses, so a prompt/model bump cannot leave
+    the probe and the stage disagreeing about what remains. ``model`` is
+    the one resume component the probe cannot know without a router; it
+    stays ``None`` (superset — the drain may run one extra cycle whose
+    stage then reports empty, never the reverse).
 
     ``frontier`` is the crawl frontier's claimable rows: due queued rows or
     parked rows whose recheck stamp elapsed, exactly what a cycle could claim.
@@ -673,12 +697,30 @@ def probe_pending_work(database: Any, *, tool_version: str | None = None) -> Pen
         InstitutionDomainsRepo,
         SnapshotsRepo,
     )
+    from fmd.extract.prompts import current_prompt_refs
+    from fmd.extract.schemas import current_schema_versions
+    from fmd.extract.validate import DERIVATION_VERSION
     from fmd.orchestrate.extract import DEFAULT_TOOL_VERSION
 
     version = tool_version if tool_version is not None else DEFAULT_TOOL_VERSION
     at = datetime.now(UTC)
     return PendingWork(
-        extractable=bool(SnapshotsRepo(database).list_extractable(version, 1)),
+        extractable=bool(
+            SnapshotsRepo(database).list_extractable(
+                version,
+                1,
+                prompt_versions=prompt_versions
+                if prompt_versions is not None
+                else current_prompt_refs(),
+                model=model,
+                derivation_version=derivation_version
+                if derivation_version is not None
+                else DERIVATION_VERSION,
+                schema_versions=schema_versions
+                if schema_versions is not None
+                else current_schema_versions(),
+            )
+        ),
         frontier=CrawlFrontierRepo(database).has_pending(at),
         institution_domains=InstitutionDomainsRepo(database).has_pending(),
         enumeration=CrawlEnumerationRepo(database).has_incomplete(),
@@ -764,12 +806,14 @@ def should_continue_cycle(
 
 
 def _teardown_server(plan: RunPlan, events: EventLog) -> dict[str, Any]:
-    """Best-effort chain teardown: stop the local model server. Never raises.
+    """Chain teardown: stop the local model server. Never raises itself.
 
     Runs only when the plan asked for it (``stop_server``) and this is not a dry
     run. The outcome is always recorded as a ``server.stop`` event so an operator
-    can see whether the machine was left clean; a failure here never masks the
-    run result (invariant: cleanup is best-effort, the run verdict is not).
+    can see whether the machine was left clean. A teardown FAILURE fails the
+    run (ARCH-22): a green verdict with a model server still holding the GPU
+    is a lie the next stage inherits — the caller turns ``status="error"``
+    into a non-zero exit after recording it.
     """
     record: dict[str, Any] = {"script": plan.server_script, "status": "skipped", "reason": None}
     if plan.dry_run or not plan.stop_server:
@@ -800,7 +844,7 @@ def _teardown_server(plan: RunPlan, events: EventLog) -> dict[str, Any]:
                 else:
                     record["status"] = "error"
                     record["reason"] = (completed.stderr or completed.stdout or "").strip()[:500]
-    except Exception as exc:  # teardown must never mask the run result
+    except Exception as exc:  # recorded, then failed by the caller (ARCH-22)
         record["status"] = "error"
         record["reason"] = f"{type(exc).__name__}: {exc}"
     events.emit("server.stop", **record)
@@ -822,7 +866,13 @@ def run_pipeline(
     registry real-work gates on the aggregate of all cycles at the end of the
     drain loop, so one empty cycle cannot abort the loop before later cycles
     do their work.
+
+    A dry-run plan performs ZERO writes and zero teardown side effects
+    (ARCH-24): it returns before any mkdir, manifest, event or raw log —
+    the log directory does not even come into existence.
     """
+    if plan.dry_run:
+        return RunResult(plan.run_id, plan.log_dir, 0, "dry_run", None, [])
     plan.log_dir.mkdir(parents=True, exist_ok=True)
     # One raw dir per run: a drain repeats the chain in the same log dir, and
     # each cycle's stage logs must survive (and stay attributable to its run).
@@ -866,17 +916,6 @@ def run_pipeline(
     )
 
     try:
-        if plan.dry_run:
-            status = "dry_run"
-            events.emit(
-                "run.end",
-                status=status,
-                exit_code=0,
-                duration_s=0.0,
-                failure_reason=None,
-            )
-            return RunResult(plan.run_id, plan.log_dir, 0, status, None, [])
-
         actual_runner = runner or SubprocessRunner()
         interval = float(config.defaults["resource_interval_s"])
         previous_out: int | None = None
@@ -1189,6 +1228,15 @@ def run_pipeline(
         raise
     finally:
         teardown = _teardown_server(plan, events)
+        if teardown.get("status") == "error":
+            # ARCH-22: a failed server stop fails the run — a green verdict
+            # must never hide a model server left holding the GPU.
+            if exit_code == 0:
+                exit_code = 1
+            status = "failed"
+            failure_reason = (
+                f"server_teardown_failed: {teardown.get('reason') or 'stop script failed'}"
+            )
         # Compute + persist the logs-manager quality stats before run.end so the
         # run.end event stays the final record in events.ndjson (the quality
         # event, when emitted, precedes it).

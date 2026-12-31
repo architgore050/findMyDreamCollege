@@ -143,36 +143,66 @@ def _install_sigint(stop: threading.Event):
     return restore
 
 
+def plan_batch(
+    work: list[WorkItem],
+    *,
+    batch_pages: int,
+    pages_for: Any,
+    probe_cap: int | None = None,
+) -> tuple[list[tuple[WorkItem, int | None]], int]:
+    """One cycle's planned scope: ``(item, known_pages)`` pairs + unknown count.
+
+    The single sizing rule shared by dry-run planning, the live cycle and
+    prefetch (CR-65/CR-62): known-page documents charge their pages against
+    ``batch_pages`` exactly as before; *unknown-page* documents are bounded
+    by ``probe_cap`` per cycle — each unknown document may still be probed
+    (T0 window decision / store reads) and converted in full, but planning
+    never scans the whole queue just to learn that. Probe reads per cycle
+    are therefore independent of queue size beyond the cap. ``probe_cap``
+    defaults to ``batch_pages`` documents (one probe-slot per page of
+    budget). The caller reports the unplanned remainder.
+    """
+    cap = max(1, int(batch_pages)) if probe_cap is None else max(0, int(probe_cap))
+    planned: list[tuple[WorkItem, int | None]] = []
+    planned_pages = 0
+    unknown = 0
+    for item in work:
+        if planned_pages >= batch_pages:
+            break
+        known = item.known_pages
+        if known is None and pages_for is not None:
+            known = pages_for(item.snapshot.sha256)
+        if known is not None:
+            if planned_pages > 0 and planned_pages + int(known) > batch_pages:
+                break  # known-size document would cross: never started, deferred
+            planned.append((item, int(known)))
+            planned_pages += int(known)
+        else:
+            if unknown >= cap:
+                break  # probe budget for this cycle spent; remainder reported
+            unknown += 1
+            planned.append((item, None))
+    return planned, unknown
+
+
 def take_batch(
     work: list[WorkItem],
     *,
     batch_pages: int,
     pages_for: Any,
+    probe_cap: int | None = None,
 ) -> list[WorkItem]:
     """A planned page-batch, sized only at document boundaries (dry runs).
 
-    Same rule the live cycle applies, minus the pages only conversion can
-    learn: a document is taken while the total is below ``batch_pages``; a
-    document with a *known* page count (cached parse row) that would cross
-    the limit is deferred, whole; an uncached document is taken (its pages
-    are unknown until converted — in the live cycle it is converted in full
-    and, if it crosses, ends the batch). The first document of an empty
-    batch is always taken — that is how a 434-page document runs alone.
+    Same rule the live cycle applies (see :func:`plan_batch`): known pages
+    charge the budget, unknown-page documents are bounded by ``probe_cap``,
+    and the first document of an empty batch is always taken — that is how
+    a 434-page document runs alone.
     """
-    batch: list[WorkItem] = []
-    total = 0
-    for item in work:
-        if total >= batch_pages:
-            break
-        known = item.known_pages
-        if known is None and pages_for is not None:
-            known = pages_for(item.snapshot.sha256)
-        if known is not None and total > 0 and total + int(known) > batch_pages:
-            break  # known-size document would cross: never started, deferred
-        if known:
-            total += int(known)
-        batch.append(item)
-    return batch
+    planned, _unknown = plan_batch(
+        work, batch_pages=batch_pages, pages_for=pages_for, probe_cap=probe_cap
+    )
+    return [item for item, _known in planned]
 
 
 logger = logging.getLogger(__name__)
@@ -317,6 +347,7 @@ class BatchedRunner:
         run_dir: str | Path | None = None,
         prompt_size_of: Callable[[WorkItem], int | None] | None = None,
         server_pid_probe: Any | None = None,
+        probe_cap: int | None = None,
     ) -> None:
         self.orchestrator = orchestrator
         #: Double buffering (wave v1-w4): while one cycle's extraction phase
@@ -329,6 +360,10 @@ class BatchedRunner:
         self.prefetch_max_mib = max(int(prefetch_max_mib), 1)
         self._prefetch_buffer: PrefetchBuffer | None = None
         self.batch_pages = max(int(batch_pages), 1)
+        #: Per-cycle bound on unknown-page documents planned/probed (CR-65):
+        #: planning and window-decision store reads stay bounded by this cap
+        #: however large the queue is. Derived from batch_pages when unset.
+        self.probe_cap = max(1, int(batch_pages)) if probe_cap is None else max(0, int(probe_cap))
         self.device = device
         self.keep_server = bool(keep_server)
         self.poll_timeout_s = float(poll_timeout_s)
@@ -950,7 +985,7 @@ class BatchedRunner:
             self._fold_phase_b_pages(summary)
             return
         manager = self._phase_manager()
-        with manager.acquire_phase(device=self.device, stage="extract_batched") as window:
+        with manager.acquire_phase(device=self.device, stage="extract") as window:
             if window.device.startswith("cuda"):
                 if not self.child_base_argv:
                     # One way (invariant 12): an in-process CUDA context keeps
@@ -1055,7 +1090,7 @@ class BatchedRunner:
         self._corpus_counted = False
         summary = RunSummary(
             run_id=orchestrator.run_id_factory(),
-            stage="extract_batched",
+            stage="extract",
             started_at=utcnow(),
             dry_run=dry_run,
         )
@@ -1236,7 +1271,15 @@ class BatchedRunner:
         cycle_index = 0
         while remaining:
             cycle_index += 1
-            batch = take_batch(remaining, batch_pages=self.batch_pages, pages_for=None)
+            # Same sizing rule as the live cycle (CR-62/CR-65): measured
+            # cached pages via _pages_for and the same probe cap, so a dry
+            # plan's first cycle composes exactly like the live first cycle.
+            batch = take_batch(
+                remaining,
+                batch_pages=self.batch_pages,
+                pages_for=self._pages_for,
+                probe_cap=self.probe_cap,
+            )
             if not batch:
                 break
             remaining = remaining[len(batch) :]
@@ -1374,7 +1417,7 @@ class BatchedRunner:
                     window_skipped_reasons[reason] = window_skipped_reasons.get(reason, 0) + 1
                 if cycle_summary.metadata.get("abort"):
                     summary.fail(
-                        "extract_batched",
+                        "extract",
                         str(cycle_summary.metadata.get("abort_reason") or "cycle aborted"),
                         cycle=cycle_index,
                     )
@@ -1602,7 +1645,12 @@ class BatchedRunner:
         the next window will plausibly convert (a bounded guess; a miss only
         costs a live read later).
         """
-        candidates = take_batch(remaining, batch_pages=self.batch_pages, pages_for=self._pages_for)
+        candidates = take_batch(
+            remaining,
+            batch_pages=self.batch_pages,
+            pages_for=self._pages_for,
+            probe_cap=self.probe_cap,
+        )
         shas = [
             item.snapshot.sha256
             for item in candidates
@@ -1639,7 +1687,7 @@ class BatchedRunner:
         }
         summary.metadata.setdefault("batch_shrinks", []).append(record)
         metrics_emit(
-            "extract_batched",
+            "extract",
             "vram_shrink",
             status="ok",
             batch_pages_from=from_pages,
@@ -1716,7 +1764,7 @@ class BatchedRunner:
             )
         cycle = RunSummary(
             run_id=self.orchestrator.run_id_factory(),
-            stage="extract_batched",
+            stage="extract",
             started_at=utcnow(),
         )
         cycle.metadata["cycle"] = cycle_index
@@ -1748,21 +1796,26 @@ class BatchedRunner:
         # the parent; uncached ones are the conversion scope. The child enforces
         # the page budget itself (a document that crosses is finished in full),
         # so an uncached document is never split.
-        planned: list[tuple[WorkItem, int | None]] = []
-        to_convert: list[Any] = []
-        planned_pages = 0
-        for item in remaining:
-            if planned_pages >= budget:
-                break
-            known = self._pages_for(item.snapshot.sha256)
-            if known is not None:
-                if planned_pages > 0 and planned_pages + int(known) > budget:
-                    break
-                planned.append((item, int(known)))
-                planned_pages += int(known)
-            else:
-                planned.append((item, None))
-                to_convert.append(item.snapshot)
+        # Bounded planning (CR-65): one shared rule (plan_batch) — known
+        # pages charge the budget, unknown-page documents are capped at
+        # probe_cap for this cycle, so _pages_for peeks and window-decision
+        # probes never scale with the whole queue. The rest stays in
+        # `remaining` for later cycles and is reported, never lost.
+        planned, unknown_planned = plan_batch(
+            remaining,
+            batch_pages=budget,
+            pages_for=self._pages_for,
+            probe_cap=self.probe_cap,
+        )
+        to_convert = [item.snapshot for item, known in planned if known is None]
+        cycle.metadata["planning"] = {
+            "probe_cap": self.probe_cap,
+            "unknown_planned": unknown_planned,
+            "planned_documents": len(planned),
+            "remaining_documents": max(len(remaining) - len(planned), 0),
+        }
+        if len(remaining) > len(planned):
+            cycle.bump("deferred_by_probe_cap", len(remaining) - len(planned))
         open_window, window_reason = self._window_decision(to_convert)
         # Shrinking is only work reduction when the conversion scope holds
         # more than one document: a single document runs in full (never
@@ -1782,9 +1835,7 @@ class BatchedRunner:
             #      server and wait for /health. A T0-only batch runs on CPU and
             #      never stops/restarts the server (it is needed right after).
             if open_window:
-                phase = manager.acquire_phase(
-                    device=self.device, stage="extract_batched", stop_event=stop
-                )
+                phase = manager.acquire_phase(device=self.device, stage="extract", stop_event=stop)
             else:
                 phase = self._kept_server_phase(cycle, window_reason, stop_event=stop)
             with phase as window:
@@ -2132,7 +2183,7 @@ class BatchedRunner:
             device=device_label,
         )
         metrics_emit(
-            "extract_batched",
+            "extract",
             f"cycle:{cycle_index}",
             device=device_label,
             documents=len(acquired),
@@ -2320,6 +2371,7 @@ __all__ = [
     "ServerControlError",
     "ServerController",
     "WorkItem",
+    "plan_batch",
     "resolve_script",
     "take_batch",
 ]

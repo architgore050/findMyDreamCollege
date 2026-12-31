@@ -3778,6 +3778,19 @@ def _cmd_pipeline_run(args: argparse.Namespace, cli_argv: list[str] | None) -> i
         print("fmd pipeline run: --max-cycles must be a positive integer", file=sys.stderr)
         return 2
     drain = bool(getattr(args, "until_drained", False)) or max_cycles is not None
+    if bool(getattr(args, "until_drained", False)) and max_cycles is None:
+        # CR-61: an unbounded drain of a multi-stage chain can spin forever
+        # on queues a cycle cannot advance (backoff/parked rows the probe
+        # excludes but discovery keeps feeding). Require an explicit cycle
+        # bound; an extract-only chain drains its finite queue and is exempt.
+        stage_ids = config.chain({"stage": args.stage, "chain": args.chain})
+        if not set(stage_ids) <= {"extract"}:
+            print(
+                "fmd pipeline run: --until-drained requires --max-cycles "
+                f"for chain {list(stage_ids)} (pass --max-cycles=N)",
+                file=sys.stderr,
+            )
+            return 2
 
     def _build(limits: dict[str, int] | None = None) -> Any:
         return build_plan(
