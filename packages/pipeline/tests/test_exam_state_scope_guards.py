@@ -173,7 +173,7 @@ def test_state_header_bound_passes_and_stamps(registry) -> None:
     states = [c for c in result.claims if c.predicate == "exam.state"]
     assert len(states) == 1
     assert states[0].qualifier["exam_state_guard"] == "passed"
-    assert DERIVATION_VERSION == "17"
+    assert DERIVATION_VERSION == "18"
 
 
 def test_state_council_adjective_only_abstains_coded() -> None:

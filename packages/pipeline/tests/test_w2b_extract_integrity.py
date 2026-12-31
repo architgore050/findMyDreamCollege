@@ -1,0 +1,238 @@
+"""Wave-2B extract-integrity fixes (counter-C slice C): ARCH-10 value-in-span
+and the fuzzy quote gate, CR-36 guard scope, CR-37 prompt injection, CR-38
+dead T3 adjudication, CR-40 NAAC header scoping, CR-42 prompt overhead,
+ARCH-13 chunk resume, ARCH-16/CR-45 materialisation conflicts.
+
+Each section names the finding it pins. All tests are offline, CPU-only, and
+use fake/scripted routers — no network, no model, no GPU.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+from fmd.acquire.tables import associate_headers
+from fmd.acquire.types import PageSpan, Table
+from fmd.extract.schemas import ExtractedField, PlacementReport, SeatMatrix
+from fmd.extract.validate import resolve_quote, validate_document
+
+OBSERVED = datetime(2026, 12, 31, 9, 30, tzinfo=UTC)
+
+
+def _field(quote: str | None, *, context: str | None = None) -> ExtractedField:
+    return ExtractedField(quote=quote, confidence=0.9, context=context)
+
+
+# --------------------------------------------------------------------- helpers
+
+
+HEADER = ["S.N", "Name of the Institution", "Course", "Intake"]
+
+
+def _table(rows: list[list[str]], *, page: int | None = 1) -> Table:
+    cells = [
+        {
+            "text": text,
+            "start_row_offset_idx": row_index,
+            "start_col_offset_idx": col_index,
+            "column_header": row_index == 0,
+        }
+        for row_index, row in enumerate(rows)
+        for col_index, text in enumerate(row)
+        if text
+    ]
+    association = associate_headers(cells)
+    return Table(
+        rows=rows,
+        page=page,
+        cells=association.cells,
+        column_header_uncertain=association.column_header_uncertain,
+    )
+
+
+def _college_table() -> Table:
+    return _table(
+        [
+            HEADER,
+            ["1", "Institute 1 Medical College", "1. B.Sc. Medical Laboratory Technology", "20"],
+            ["", "", "2. B.Sc. Nutrition", "15"],
+        ]
+    )
+
+
+def _linearise(tables: list[Table]) -> str:
+    lines: list[str] = []
+    for table in tables:
+        for row in table.rows:
+            lines.extend(cell for cell in row if cell)
+    return "\n".join(lines) + "\n"
+
+
+def _cell_norm(value: str) -> str:
+    return " ".join(value.lower().split())
+
+
+# ------------------------------------------------- ARCH-10 / CR-09: value-in-span
+
+
+def test_row_value_cell_outside_the_published_span_is_rejected_coded() -> None:
+    """The model's quote names only the row label; the resolver's fallback
+    picks the row's last numeric cell (20) as the value. That number is not
+    inside the published span, so the claim must reject coded
+    ``value_cell_outside_span`` instead of publishing 20 against a label."""
+    tables = [_college_table()]
+    text = _linearise(tables)
+    document = SeatMatrix(
+        intake=_field("B.Sc. Medical Laboratory Technology", context="Institute 1 Medical College")
+    )
+
+    result = validate_document(
+        document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED, tables=tables
+    )
+
+    assert result.claims == []
+    rejection = next(item for item in result.rejections if item.field == "intake")
+    assert rejection.reason == "value_cell_outside_span"
+
+
+def test_row_value_cell_inside_the_published_span_still_publishes() -> None:
+    """Control: quoting label + value cell publishes, and ``value_quote``
+    (the cell) is contained in the published quote."""
+    tables = [_college_table()]
+    text = _linearise(tables)
+    document = SeatMatrix(
+        intake=_field(
+            "1. B.Sc. Medical Laboratory Technology\n20", context="Institute 1 Medical College"
+        )
+    )
+
+    result = validate_document(
+        document, text, extraction_id=1, entity_id=2, observed_at=OBSERVED, tables=tables
+    )
+
+    assert [claim.value for claim in result.claims] == [20]
+    claim = result.claims[0]
+    assert text[claim.char_start : claim.char_end] == claim.quote
+    value_quote = claim.qualifier["value_quote"]
+    assert _cell_norm(value_quote) in _cell_norm(claim.quote)
+
+
+def test_every_published_claim_is_value_in_span_over_fixture_documents() -> None:
+    """Property: for every claim any fixture document publishes, the span
+    resolves exactly in the text and, when a row value cell is recorded, the
+    cell occurs inside the published quote."""
+    tables = [_college_table()]
+    seat_text = _linearise(tables)
+    placement_text = (
+        "Placement Report 2024-25\n"
+        "Eligible students: 120\n"
+        "Students placed: 96\n"
+        "Placement rate: 80%\n"
+    )
+    cases = [
+        (
+            SeatMatrix(intake=_field("1. B.Sc. Medical Laboratory Technology\n20")),
+            seat_text,
+            tables,
+        ),
+        (
+            PlacementReport(
+                eligible_count=_field("Eligible students: 120"),
+                placed_count=_field("Students placed: 96"),
+                placement_rate=_field("Placement rate: 80%"),
+            ),
+            placement_text,
+            None,
+        ),
+    ]
+    for document, text, case_tables in cases:
+        result = validate_document(
+            document,
+            text,
+            extraction_id=1,
+            entity_id=2,
+            observed_at=OBSERVED,
+            tables=case_tables,
+        )
+        assert result.claims, "fixture should publish claims"
+        for claim in result.claims:
+            assert text[claim.char_start : claim.char_end] == claim.quote
+            row = (claim.qualifier or {}).get("row") or {}
+            value_cell = row.get("value_cell")
+            if value_cell:
+                assert _cell_norm(str(value_cell)) in _cell_norm(claim.quote)
+            value_quote = (claim.qualifier or {}).get("value_quote")
+            if value_quote:
+                assert _cell_norm(str(value_quote)) in _cell_norm(claim.quote)
+
+
+# ------------------------------------------------------- ARCH-10: fuzzy gate
+
+
+def test_fuzzy_quote_at_least_095_publishes_the_document_substring() -> None:
+    """A one-character near-miss (ratio >= 0.95) resolves to the document's
+    own substring — never the model's near-miss string — so the published
+    span still resolves exactly."""
+    text = "Eligible students: 120 as on 31 March 2026.\n"
+    quote = "Eligible students: 121 as on 31 March 2026"
+
+    resolution = resolve_quote(text, quote)
+
+    assert resolution.status == "resolved"
+    assert resolution.match is not None
+    assert resolution.match.mode == "fuzzy"
+    assert resolution.match.ratio >= 0.95
+    assert text[resolution.match.start : resolution.match.end] == resolution.match.quote
+    assert resolution.match.quote == "Eligible students: 120 as on 31 March 2026"
+
+
+def test_near_miss_below_the_fuzzy_threshold_stays_unresolved() -> None:
+    text = "Eligible students: 120 as on 31 March 2026.\n"
+    quote = "Eligible students: 999 as on 31 January 1900"
+
+    resolution = resolve_quote(text, quote)
+
+    assert resolution.status == "unresolved"
+    assert resolution.match is None
+
+
+def test_fuzzy_match_with_two_equal_windows_stays_ambiguous() -> None:
+    line = "Eligible students: 120 as on 31 March 2026.\n"
+    text = line + "Notes.\n" + line
+    quote = "Eligible students: 121 as on 31 March 2026"
+
+    resolution = resolve_quote(text, quote)
+
+    assert resolution.status == "ambiguous"
+    assert resolution.match is None
+
+
+def test_validate_document_honours_an_explicit_fuzzy_threshold() -> None:
+    text = "Eligible students: 120 as on 31 March 2026.\n"
+    document = PlacementReport(eligible_count=_field("Eligible students: 121 as on 31 March 2026"))
+
+    strict = validate_document(
+        document,
+        text,
+        extraction_id=1,
+        entity_id=2,
+        observed_at=OBSERVED,
+        fuzzy_threshold=0.99,
+    )
+    assert strict.claims == []
+
+    relaxed = validate_document(
+        document,
+        text,
+        extraction_id=1,
+        entity_id=2,
+        observed_at=OBSERVED,
+    )
+    # The value comes from the published (document) substring, not the
+    # model's near-miss digits.
+    assert [claim.value for claim in relaxed.claims] == [120]
+
+
+def test_page_spans_helper_is_importable() -> None:
+    # Anchor for later sections that build PageSpan fixtures.
+    assert PageSpan(page=1, char_start=0, char_end=1).page == 1

@@ -486,7 +486,7 @@ def test_derivation_version_is_9() -> None:
     shape).
     """
 
-    assert DERIVATION_VERSION == "17"
+    assert DERIVATION_VERSION == "18"
 
 
 # ------------------------------------------------- exam.state guard (ratified rule)
