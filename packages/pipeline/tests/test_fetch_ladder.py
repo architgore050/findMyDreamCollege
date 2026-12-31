@@ -264,7 +264,9 @@ def test_missing_robots_is_allowed_conservatively_and_cached() -> None:
     assert len(calls) == 1
 
 
-def test_ladder_keeps_retry_after_instead_of_default_quarantine() -> None:
+def test_ladder_429_is_politeness_backoff_not_tier_escalation() -> None:
+    # CR-55: 429 is a rate limit. The ladder must NOT escalate to stealth
+    # tiers; it records Retry-After politeness and returns the 429 itself.
     clock = FakeClock()
     politeness = PolitenessManager(clock=clock, jitter=0.0)
     tiers = [
@@ -275,8 +277,59 @@ def test_ladder_keeps_retry_after_instead_of_default_quarantine() -> None:
 
     result = ladder.fetch("https://college.ac.in/limited")
 
-    assert result.fetcher_tier == "quarantine"
+    assert result.status == 429
+    assert result.fetcher_tier == "httpx"
+    assert tiers[1].calls == 0
     assert politeness.delay_for("https://college.ac.in/other") == 120.0
+
+
+class OversizeTier:
+    name = "httpx"
+
+    def fetch(self, request: FetchRequest) -> FetchResult:
+        from fmd.fetch.types import ResponseTooLarge
+
+        raise ResponseTooLarge(2_000_000, 1_000_000)
+
+
+def test_ladder_reports_response_too_large_as_coded_failure() -> None:
+    # CR-54: a body over the physical bound is a coded status-0 failure with
+    # both numbers reported — never a silently truncated page, no escalation.
+    from fmd.fetch.types import ResponseTooLarge  # noqa: F401  (see OversizeTier)
+
+    clock = FakeClock()
+    tiers = [OversizeTier(), FakeTier("curl_cffi", [200])]
+    ladder = make_ladder(tiers, clock)
+
+    result = ladder.fetch("https://college.ac.in/huge.pdf")
+
+    assert result.status == 0
+    assert result.body == b""
+    assert "response_too_large" in (result.error or "")
+    assert "2000000" in (result.error or "")
+    assert tiers[1].calls == 0
+
+
+def test_httpx_tier_aborts_stream_past_max_page_bytes(monkeypatch) -> None:
+    import httpx
+    import pytest
+
+    from fmd.fetch.ladder import HttpxFetcher
+    from fmd.fetch.types import FetchRequest as _FR
+    from fmd.fetch.types import ResponseTooLarge
+    from fmd.net.policy import fetch_policy_from_mapping
+
+    policy = fetch_policy_from_mapping({"max_page_bytes": 1000})
+    monkeypatch.setattr("fmd.fetch.ladder.get_fetch_policy", lambda: policy)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"x" * 5000, headers={"content-type": "text/html"})
+
+    fetcher = HttpxFetcher(transport=httpx.MockTransport(handler))
+    with pytest.raises(ResponseTooLarge) as excinfo:
+        fetcher.fetch(_FR(url="https://college.ac.in/big"))
+    assert excinfo.value.cap == 1000
+    assert excinfo.value.bytes_received > 1000
 
 
 def test_crawl_delay_is_honoured() -> None:

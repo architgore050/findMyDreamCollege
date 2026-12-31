@@ -81,7 +81,8 @@ def test_404_is_unavailable_allow_with_conservative_delay_and_is_cached() -> Non
     assert first.crawl_delay == 2.0
     assert second.allowed
     assert len(calls) == 1, "the unavailable decision is cached with a TTL"
-    persisted = store.load("college.ac.in").robots_json
+    # Persisted per origin (scheme://host), not per registrable domain (CR-54).
+    persisted = store.load("https://college.ac.in").robots_json
     assert persisted is not None
     assert persisted["case"] == "unavailable_allow"
     assert persisted["reason"] == "unavailable_allow"
@@ -122,7 +123,7 @@ def test_403_after_escalation_abstains_with_reason_and_retries_next_run() -> Non
     assert first_run.summary()["blocked_by_robots"] == 0
     assert first_run.summary()["unreachable_disallow"] == 1
 
-    persisted = store.load("nirfindia.org").robots_json
+    persisted = store.load("https://www.nirfindia.org").robots_json
     assert persisted is not None
     assert persisted["case"] == "unreachable_disallow"
     assert persisted["reason"] == "unreachable_disallow"
@@ -163,6 +164,68 @@ def test_429_after_escalation_never_becomes_allow() -> None:
     assert not decision.allowed
     assert decision.reason == "unreachable_disallow"
     assert decision.status == 429
+
+
+def test_persisted_policies_are_per_origin_not_per_registrable_domain() -> None:
+    # CR-54: two origins under one registrable domain keep separate robots
+    # policies; the persisted row key is the origin, so a fresh cache over
+    # the same store reuses a.example's policy only for a.example.
+    clock = FakeClock()
+    store = InMemoryDomainStateStore()
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        if "a.college.ac.in" in str(request.url):
+            return httpx.Response(200, text="User-agent: *\nDisallow: /\n")
+        return httpx.Response(200, text="User-agent: *\nAllow: /\n")
+
+    first = robots([HttpxFetcher(transport=httpx.MockTransport(handler))], clock, store=store)
+    assert not first.decision("https://a.college.ac.in/x").allowed
+    assert first.decision("https://b.college.ac.in/x").allowed
+
+    calls.clear()
+    second = robots([HttpxFetcher(transport=httpx.MockTransport(handler))], clock, store=store)
+    assert not second.decision("https://a.college.ac.in/y").allowed  # persisted, no fetch
+    assert second.decision("https://b.college.ac.in/y").allowed  # persisted, no fetch
+    assert calls == []
+
+
+def test_robots_fetch_consumes_politeness_budget() -> None:
+    # CR-54: the robots.txt request itself goes through the politeness
+    # manager (rate bucket), sleeping the computed delay before fetching.
+    from fmd.fetch.politeness import PolitenessManager
+
+    class MonoClock(FakeClock):
+        def __init__(self) -> None:
+            super().__init__()
+            self._mono = 0.0
+
+        def monotonic(self) -> float:
+            return self._mono
+
+        def advance(self, seconds: float) -> None:
+            super().advance(seconds)
+            self._mono += seconds
+
+    clock = MonoClock()
+    politeness = PolitenessManager(
+        clock=clock, jitter=0.0, default_rps=1.0, store=InMemoryDomainStateStore()
+    )
+    slept: list[float] = []
+    cache = RobotsCache(
+        fetch=lambda url: (200, "User-agent: *\nAllow: /\n"),
+        user_agent=UA,
+        clock=clock,
+        politeness=politeness,
+        sleeper=slept.append,
+    )
+
+    assert cache.decision("https://a.college.ac.in/x").allowed
+    clock.advance(0.1)
+    assert cache.decision("https://b.college.ac.in/x").allowed
+    # Second robots fetch on the same registrable domain had to wait ~0.9s.
+    assert slept and slept[0] > 0.5
 
 
 def test_network_failure_abstains_instead_of_allowing() -> None:
