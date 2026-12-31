@@ -9,9 +9,14 @@ evidence string from the document's own text sample.
 
 from __future__ import annotations
 
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
+import psycopg
+import pytest
+
+from fmd.db import Database, run_migrations
 from fmd.plan.report import (
     SEMANTIC_BUCKETS,
     build_report,
@@ -28,6 +33,23 @@ from fmd.plan.semantic import (
     apply_admissions,
     validate_admissions,
 )
+
+
+@pytest.fixture
+def isolated_database(pg_url: str):
+    """Own migrated schema: plan_evidence_rows(limit=50) assumes a clean corpus."""
+    schema = "test_planreport_" + uuid.uuid4().hex[:10]
+    with psycopg.connect(pg_url, autocommit=True) as admin:
+        admin.execute(f'CREATE SCHEMA "{schema}"')
+    database = Database(pg_url, search_path=schema, min_size=1, max_size=3)
+    run_migrations(database)
+    try:
+        yield database
+    finally:
+        database.close()
+        with psycopg.connect(pg_url, autocommit=True) as admin:
+            admin.execute(f'DROP SCHEMA "{schema}" CASCADE')
+
 
 FIXTURES = Path(__file__).parent / "fixtures" / "plan"
 FEE_SAMPLE = (FIXTURES / "fee_structure.txt").read_text(encoding="utf-8")
@@ -219,10 +241,10 @@ def test_apply_admissions_persists_defer_for_text_with_evidence_signals() -> Non
 # ------------------------------------------------------------------ DB-gated
 
 
-def test_plan_evidence_rows_reads_seeded_documents(pg_database) -> None:
+def test_plan_evidence_rows_reads_seeded_documents(isolated_database) -> None:
     from fmd.db.repositories import DocumentsRepo, DocumentUpsert
 
-    documents = DocumentsRepo(pg_database)
+    documents = DocumentsRepo(isolated_database)
     upserted = documents.upsert(
         DocumentUpsert(url="https://db.ac.in/fee-structure.pdf", domain="db.ac.in")
     )
@@ -233,11 +255,11 @@ def test_plan_evidence_rows_reads_seeded_documents(pg_database) -> None:
     assert row["extraction_family"] is None
 
 
-def test_apply_admissions_persists_through_the_real_repo(pg_database) -> None:
+def test_apply_admissions_persists_through_the_real_repo(isolated_database) -> None:
     from fmd.db.repositories import DocumentsRepo, DocumentUpsert
     from fmd.plan.semantic import ValidatedAdmission
 
-    documents = DocumentsRepo(pg_database)
+    documents = DocumentsRepo(isolated_database)
     record = documents.upsert(
         DocumentUpsert(url="https://db2.ac.in/fee-structure.pdf", domain="db2.ac.in")
     )
