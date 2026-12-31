@@ -98,10 +98,10 @@ class _Origin:
 
 
 def _real_fetcher() -> PlaywrightMCPFetcher:
-    # Headless + isolated are explicit test overrides; the committed default
-    # command/args stay exactly npx / -y @playwright/mcp@latest.
+    # Headless + isolated are explicit test overrides; the pinned version
+    # mirrors the production default in fmd.fetch.mcp_browser (never @latest).
     return PlaywrightMCPFetcher(
-        args=["-y", "@playwright/mcp@latest", "--headless", "--isolated"],
+        args=["-y", "@playwright/mcp@0.0.86", "--headless", "--isolated"],
         call_timeout_s=300.0,
     )
 
