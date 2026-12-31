@@ -5,7 +5,7 @@ name: findmydreamcollege
 # Credentials here are local-development defaults, not secrets. Never commit .env.
 #
 # Models are never baked into an image and never live in a named volume. The
-# host directory ${MODEL_DIR:-/home/archit-gore/models} holds every weight set;
+# host directory ${MODEL_DIR:-${HOME}/models} holds every weight set;
 # containers that need weights mount it read-only at /models. Serving (vLLM for
 # text and vision, the OCR adapter) is a host process, so a container rebuild can
 # never trigger a re-download.
@@ -99,7 +99,7 @@ services:
     ports: ["${FMD_T2_PORT:-8110}:8110"]
     volumes:
       - ../config:/config:ro
-      - ${MODEL_DIR:-/home/archit-gore/models}:/models:ro
+      - ${MODEL_DIR:-${HOME}/models}:/models:ro
     healthcheck:
       test:
         [
@@ -151,9 +151,9 @@ services:
     ports: ["${FMD_OCR_PADDLE_PORT:-8111}:8110"]
     volumes:
       - ../config:/config:ro
-      - ${MODEL_DIR:-/home/archit-gore/models}:/models:ro
+      - ${MODEL_DIR:-${HOME}/models}:/models:ro
       # Paddle writes a cache on first start; only this subdirectory is writable.
-      - ${MODEL_DIR:-/home/archit-gore/models}/paddlex:/models/paddlex
+      - ${MODEL_DIR:-${HOME}/models}/paddlex:/models/paddlex
     # GPU for the local Paddle layout model. The VLM itself runs in vLLM on the
     # host. HOST PREREQUISITE (not installable from this repo): the NVIDIA
     # container toolkit, configured for Docker (`nvidia-container-toolkit`, then

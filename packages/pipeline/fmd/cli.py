@@ -165,10 +165,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     extract_parser.add_argument(
         "--device",
-        choices=["cpu", "cuda"],
+        choices=["cuda"],
         default=None,
-        help="Docling device for acquisition (default: acquire.yaml batch.device "
-        "for --batched, else FMD_DOCLING_DEVICE/config)",
+        help="Docling device for acquisition: CUDA only (invariant 11); "
+        "default: acquire.yaml batch.device or FMD_DOCLING_DEVICE",
     )
     extract_parser.add_argument(
         "--summary-json",
@@ -225,11 +225,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     acquire_parser.add_argument(
         "--device",
-        choices=["auto", "cpu", "cuda"],
+        choices=["cuda"],
         default=None,
-        help="Docling device for this run: cpu|cuda override FMD_DOCLING_DEVICE/"
-        "config; auto picks cuda when a GPU with enough free VRAM is visible, "
-        "else cpu (with the reason recorded)",
+        help="Docling device for this run: CUDA only (invariant 11); "
+        "overrides FMD_DOCLING_DEVICE/config",
     )
     acquire_phased = acquire_parser.add_mutually_exclusive_group()
     acquire_phased.add_argument(
@@ -716,9 +715,6 @@ def _build_parser() -> argparse.ArgumentParser:
     doctor_parser.add_argument(
         "--json", action="store_true", help="machine-readable output (default: table)"
     )
-    llm_ping = llm_sub.add_parser("ping", help="alias for `doctor` without --live")
-    llm_ping.add_argument("--json", action="store_true", help="machine-readable output")
-
     golden_parser = subparsers.add_parser(
         "golden",
         help="golden-set curation tool (WS-F): add rows from a source PDF, check, list",
@@ -834,14 +830,6 @@ def _build_parser() -> argparse.ArgumentParser:
         "--root", default=None, help="repo root fixture paths resolve against (default: cwd)"
     )
     golden_list.add_argument("--json", action="store_true", help="machine-readable output")
-
-    # Backwards-compatible top-level alias; prefer `fmd llm doctor`.
-    ping = subparsers.add_parser(
-        "llm-ping", help="alias for `fmd llm doctor` (never prints secrets)"
-    )
-    ping.add_argument(
-        "--json", action="store_true", help="machine-readable output (default: table)"
-    )
 
     # Scrape-failure log (append-only evidence): which institutions the scraper
     # lost out on, and why. Storage + taxonomy: docs/product-development-cycle/18.
@@ -2815,10 +2803,6 @@ def _cmd_llm_doctor(args: argparse.Namespace) -> int:
     return 0 if report["required_ok"] else 1
 
 
-def _cmd_llm_ping(args: argparse.Namespace) -> int:
-    return _cmd_llm_doctor(args)
-
-
 def _default_golden_dir() -> Path:
     from fmd.eval.golden import DEFAULT_GOLDEN_DIR
 
@@ -4084,15 +4068,13 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_eval_ablation(args)
         if args.command == "llm":
             command = getattr(args, "llm_command", None)
-            if command in {"doctor", "ping"}:
+            if command == "doctor":
                 return _cmd_llm_doctor(args)
-            parser.error("llm: choose `doctor` or `ping`")
+            parser.error("llm: choose `doctor`")
         if args.command == "golden":
             return _cmd_golden(args)
         if args.command == "programmes":
             return _cmd_programmes(args)
-        if args.command == "llm-ping":
-            return _cmd_llm_ping(args)
         if args.command == "pipeline":
             return _cmd_pipeline(args, cli_argv)
     except (ConfigError, DatabaseError, MigrationError, SeedError) as exc:
