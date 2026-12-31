@@ -1984,8 +1984,7 @@ class BatchedRunner:
                     {
                         str(row.get("tier"))
                         for row in cycle.outcomes
-                        if row.get("outcome") == "converted"
-                        and row.get("tier") in {"T1", "T2"}
+                        if row.get("outcome") == "converted" and row.get("tier") in {"T1", "T2"}
                     }
                 )
                 if escalated:

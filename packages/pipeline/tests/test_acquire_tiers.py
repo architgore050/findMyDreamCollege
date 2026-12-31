@@ -359,6 +359,56 @@ def test_native_downgrade_carries_page_loss(monkeypatch: pytest.MonkeyPatch) -> 
     assert result.image_only_pages == (2,)
 
 
+def test_early_base_ocr_anomaly_return_carries_probe_page_loss() -> None:
+    """Regression: the pre-probe ``base.ocr_anomaly`` return stamps base loss.
+
+    The early return fires before ``loss_pages`` exists, so it must stamp
+    ``probe(base).image_only_pages`` itself — page 2 has no text layer and
+    must not go silent just because T0 was refused.
+    """
+    calls: list[str] = []
+    base = replace(_multi_doc({1: LONG_TEXT * 2, 2: ""}), ocr_anomaly=True)
+
+    result = run_tiers(
+        b"ignored",
+        policy=_policy(),
+        t0=lambda _: base,
+        t1=lambda _: calls.append("T1") or _doc(LONG_TEXT, tier="T1"),
+        t2=lambda _: calls.append("T2") or _doc(LONG_TEXT, tier="T2"),
+    )
+
+    assert calls == []
+    assert result.ocr_anomaly is True
+    assert result.image_only_pages == (2,)
+
+
+def test_t1_needs_review_return_carries_union_probe_page_loss() -> None:
+    """Regression: the T1 anomaly/needs_review return unions T1 probe loss.
+
+    ``probe(result).image_only_pages == (2,)`` for the T1 parse (page 2 read
+    empty), so the stamped loss must be the union of the base loss and the
+    T1 probe loss, not the base loss alone.
+    """
+    calls: list[str] = []
+    table_text = LONG_TEXT + "\n50000 60 4\n45000 60 4\n40000 60 4"
+    t1_result = replace(
+        _multi_doc({1: table_text, 2: ""}, tier="T1"),
+        needs_review=True,
+    )
+
+    result = run_tiers(
+        b"ignored",
+        policy=_policy(),
+        t0=lambda _: _doc(table_text),
+        t1=lambda _: calls.append("T1") or t1_result,
+        t2=lambda _: calls.append("T2") or _doc(LONG_TEXT, tier="T2"),
+    )
+
+    assert calls == ["T1"]
+    assert result.needs_review is True
+    assert result.image_only_pages == (2,)
+
+
 def test_empty_t1_result_escalates_to_t2_before_any_llm() -> None:
     """Docling returning nothing on a scan must try OCR, not emit empty text."""
     calls: list[str] = []

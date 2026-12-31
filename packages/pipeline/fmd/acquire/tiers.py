@@ -1649,15 +1649,17 @@ def _escalate(
     legacy_probe: Any,
 ) -> ExtractedDoc:
     if base.ocr_anomaly:
-        return base
+        # Before ``loss_pages`` exists: stamp this probe's loss directly, so
+        # a refused T0 parse still records its image-only pages.
+        return _stamp_page_loss(base, probe(base, policy).image_only_pages)
     base_profile = probe(base, policy)
     decision = plan_tiers(base_profile, policy)
     if decision.tier == "T0":
-        return base
+        return _stamp_page_loss(base, base_profile.image_only_pages)
     # Producer-side page loss (image-only pages in the source probe), stamped
-    # onto whatever parse this dispatch produces so the loss is provenance,
-    # never a silent absence. A T1 result with its own empty pages replaces
-    # it below.
+    # onto every parse this dispatch returns so the loss is provenance,
+    # never a silent absence. A T1 result's own empty pages are unioned
+    # with it below, never substituted for it.
     loss_pages: tuple[int, ...] = base_profile.image_only_pages
 
     t1_note: str | None = None
@@ -1696,7 +1698,10 @@ def _escalate(
         if decision.tier != "T2":
             result = apply_anomaly_guard(result, policy)
             if result.ocr_anomaly or result.needs_review:
-                return _stamp_page_loss(result, loss_pages)
+                return _stamp_page_loss(
+                    result,
+                    _union_loss_pages(loss_pages, probe(result, policy).image_only_pages),
+                )
             escalated_profile = probe(result, policy)
             escalated = plan_tiers(escalated_profile, policy)
             escalated_reasons = set(escalated.reasons)

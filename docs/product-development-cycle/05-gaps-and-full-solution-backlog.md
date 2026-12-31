@@ -1252,5 +1252,7 @@ only), not source-side. Until measured, `image_only_pages` must be read as
 "pages with no usable text layer", which overstates loss on blank pages
 (D51.1, wasted OCR / false loss stamp) and understates it on
 furniture-only pages (D51.2, silent absence with no stamp). The stamp
-itself is now threaded onto every outcome (W1-D fix-back §1); what is
-missing is blank-vs-ink and furniture-vs-content evidence per page.
+itself is now threaded through the dispatcher's return paths — the early
+`base.ocr_anomaly` return and the T1 `ocr_anomaly`/`needs_review` return
+included, each stamping its own probe's loss (unioned where both apply);
+what is missing is blank-vs-ink and furniture-vs-content evidence per page.
