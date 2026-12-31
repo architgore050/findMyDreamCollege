@@ -7,7 +7,7 @@
 # Sub-scores return {point, lo, hi, n_claims, n_sources, evidence_tier}. UNKNOWN propagates as [0,100].
 
 weights_version: "2026-11-18.1"
-scorer_version: "0.4.0"
+scorer_version: "0.5.0"
 
 weights:
   outcomes: 30
