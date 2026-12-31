@@ -159,7 +159,11 @@ def test_hard_budget_stop(tmp_path: Path) -> None:
     assert "hard budget stop" in str(excinfo.value)
 
 
-def test_fallback_chain_uses_next_provider(tmp_path: Path) -> None:
+def test_primary_failure_surfaces_and_never_falls_back(tmp_path: Path) -> None:
+    # Invariant 11 (audit-fix W2-B): there is no fallback chain. A failing
+    # primary provider surfaces its own coded reason; the mock secondary is
+    # never consulted, and merely DECLARING fallbacks in config is refused
+    # at router construction (see test_w2b_extract_integrity).
     fixtures = tmp_path / "fixtures"
     system, user = "s", "u"
     _write_fixture(fixtures, system, user, {"value": 7})
@@ -178,6 +182,7 @@ def test_fallback_chain_uses_next_provider(tmp_path: Path) -> None:
                     "provider": "api",
                     "model": "remote-model",
                     "guided_json": True,
+                    "pricing": {"input_per_mtok": 1.0, "output_per_mtok": 1.0},
                 }
             },
             "budgets": {
@@ -186,15 +191,14 @@ def test_fallback_chain_uses_next_provider(tmp_path: Path) -> None:
                 "hard_stop": True,
                 "cache": False,
             },
-            "fallbacks": [
-                {"from": "api", "to": "mock", "on": ["connection_error"]},
-            ],
+            "fallbacks": [],
         }
     )
 
     class FailingProvider:
         name = "api"
         kind = "openai_compatible"
+        supports_guided_json = True
 
         def complete(self, **kwargs: Any):
             raise ProviderError("connection_error", "simulated network refusal")
@@ -203,13 +207,15 @@ def test_fallback_chain_uses_next_provider(tmp_path: Path) -> None:
 
     mock = MockProvider("mock", models.providers["mock"])
     router = ModelRouter(models, providers={"api": FailingProvider(), "mock": mock})
-    result = router.call("bulk_extract", Answer, system, user, "ref")
-    assert result.value == 7
+    with pytest.raises(ProviderError) as excinfo:
+        router.call("bulk_extract", Answer, system, user, "ref")
+    assert excinfo.value.reason == "connection_error"
 
 
 def test_verdict_live_schema_error_never_falls_back_to_api() -> None:
-    # The registry itself configures no fallbacks (invariant 11); this test
-    # supplies one so allow_fallback=false has something real to suppress.
+    # The registry itself configures no fallbacks (invariant 11) and the
+    # router refuses any declared fallbacks at construction, so there is
+    # nothing to suppress: the local schema error reaches the caller as-is.
     models = ModelsConfig.model_validate(
         {
             "providers": {
@@ -231,9 +237,7 @@ def test_verdict_live_schema_error_never_falls_back_to_api() -> None:
                 }
             },
             "budgets": {"daily_usd": 5, "per_run_usd": 2, "hard_stop": True, "cache": True},
-            "fallbacks": [
-                {"from": "local", "to": "api", "on": ["json_schema_violation"]},
-            ],
+            "fallbacks": [],
         }
     )
     assert models.profiles["verdict_live"].allow_fallback is False
@@ -379,6 +383,9 @@ def _diagnostic_models() -> ModelsConfig:
                     "model": None,
                     "model_env": "FMD_EXTRACT_MODEL",
                     "required": True,
+                    # Paid (key-requiring) provider: pricing must be declared
+                    # or the fail-closed CR-43 blocker keeps it unusable.
+                    "pricing": {"input_per_mtok": 1.0, "output_per_mtok": 1.0},
                 },
                 "hard_pdf": {
                     "provider": "api",

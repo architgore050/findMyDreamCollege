@@ -10,8 +10,10 @@ use fake/scripted routers — no network, no model, no GPU.
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Any
 
 import pytest
+from pydantic import BaseModel
 
 from fmd.acquire.tables import associate_headers
 from fmd.acquire.types import PageSpan, Table
@@ -507,6 +509,231 @@ def test_naac_validity_not_derived_from_a_distant_header() -> None:
     text = "100th Meeting of the Standing Committee (8th August 2020)\n" + filler + "Grade: A++\n"
 
     assert derived_accreditation_claims([_grade_claim(text)], text=text) == []
+
+
+# --------------------------------- CR-41/43 + item 10: router audit & fallback
+
+
+def _llm_models(providers: dict, profiles: dict, *, fallbacks: list | None = None):
+    from fmd.config.models import ModelsConfig
+
+    return ModelsConfig.model_validate(
+        {
+            "providers": providers,
+            "profiles": profiles,
+            "budgets": {
+                "daily_usd": 5,
+                "per_run_usd": 2,
+                "hard_stop": True,
+                "cache": False,
+            },
+            "fallbacks": fallbacks or [],
+        }
+    )
+
+
+def test_guided_json_audit_records_effective_mode_and_degraded_reason() -> None:
+    """A provider without guided-JSON support degrades the call; the audit
+    row must show the EFFECTIVE mode (False) plus declared/degraded flags,
+    never the profile's original True."""
+    from fmd.config.models import ProviderConfig
+    from fmd.db.repositories import LLMCallLog
+    from fmd.llm.providers import ProviderResult
+    from fmd.llm.router import ModelRouter
+
+    class Answer(BaseModel):
+        value: int
+
+    seen: dict[str, Any] = {}
+
+    class DegradedProvider:
+        name = "local"
+        kind = "openai_compatible"
+        supports_guided_json = False
+        config = ProviderConfig(
+            kind="openai_compatible",
+            base_url="http://localhost:8010/v1",
+            supports_guided_json=False,
+        )
+
+        def complete(self, **kwargs: Any) -> ProviderResult:
+            seen["profile_guided"] = kwargs["profile"].guided_json
+            seen["system"] = kwargs["system"]
+            return ProviderResult(
+                content={"value": 1},
+                raw='{"value": 1}',
+                model="m",
+                provider="local",
+                tokens_in=1,
+                tokens_out=1,
+            )
+
+    class Sink:
+        def __init__(self) -> None:
+            self.calls: list[LLMCallLog] = []
+
+        def record(self, call: LLMCallLog) -> None:
+            self.calls.append(call)
+
+    models = _llm_models(
+        {
+            "local": {
+                "kind": "openai_compatible",
+                "base_url": "http://localhost:8010/v1",
+                "supports_guided_json": False,
+            }
+        },
+        {
+            "bulk_extract": {
+                "provider": "local",
+                "model": "m",
+                "guided_json": True,
+                "required": True,
+            }
+        },
+    )
+    sink = Sink()
+    router = ModelRouter(models, sink=sink, providers={"local": DegradedProvider()})
+
+    result = router.call("bulk_extract", Answer, "system", "user", "ref")
+
+    assert result.value == 1
+    assert seen["profile_guided"] is False  # effective profile reaches the provider
+    params = sink.calls[0].params
+    assert params["guided_json"] is False  # EFFECTIVE mode, not the declared True
+    assert params["guided_json_declared"] is True
+    assert params["guided_json_degraded"] is True
+    assert params["guided_json_degraded_reason"] == "provider_unsupported_guided_json"
+
+
+def test_gemini_probe_runs_without_type_error() -> None:
+    import httpx
+
+    from fmd.config.models import ProviderConfig
+    from fmd.llm.providers import GeminiProvider
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={})
+
+    provider = GeminiProvider(
+        "gemini",
+        ProviderConfig(
+            kind="gemini",
+            base_url="https://gemini.test/v1beta",
+            api_key="k",
+        ),
+        transport=httpx.MockTransport(handler),
+    )
+
+    assert provider.probe() == (True, "ok")
+
+
+def test_nonempty_fallbacks_config_is_rejected_at_router_construction() -> None:
+    """Invariant 11: automatic provider fallbacks are a forbidden path, so a
+    models config declaring any is refused loudly instead of being honoured
+    (or silently ignored)."""
+    from fmd.llm.providers import LLMError
+    from fmd.llm.router import ModelRouter
+
+    models = _llm_models(
+        {
+            "api": {
+                "kind": "openai_compatible",
+                "base_url": "http://api.invalid/v1",
+                "api_key": "x",
+            },
+            "mock": {"kind": "replay", "fixtures_dir": "/tmp"},
+        },
+        {"bulk_extract": {"provider": "api", "model": "m", "required": True}},
+        fallbacks=[{"from": "api", "to": "mock", "on": ["connection_error"]}],
+    )
+
+    with pytest.raises(LLMError, match="fallbacks"):
+        ModelRouter(models)
+
+
+def test_primary_failure_fails_with_its_reason_and_never_touches_a_secondary() -> None:
+    from fmd.config.models import ProviderConfig
+    from fmd.llm.providers import ProviderError, ProviderResult
+    from fmd.llm.router import ModelRouter
+
+    class Answer(BaseModel):
+        value: int
+
+    calls: list[str] = []
+
+    class FailingProvider:
+        name = "api"
+        kind = "openai_compatible"
+        supports_guided_json = True
+        config = ProviderConfig(kind="openai_compatible", base_url="http://api.invalid/v1")
+
+        def complete(self, **kwargs: Any):
+            calls.append("api")
+            raise ProviderError("connection_error", "simulated refusal")
+
+    class SecondaryProvider:
+        name = "mock"
+        kind = "replay"
+        supports_guided_json = True
+
+        def complete(self, **kwargs: Any) -> ProviderResult:
+            calls.append("mock")
+            return ProviderResult(
+                content={"value": 7},
+                raw="{}",
+                model="m",
+                provider="mock",
+                tokens_in=0,
+                tokens_out=0,
+            )
+
+    models = _llm_models(
+        {
+            "api": {
+                "kind": "openai_compatible",
+                "base_url": "http://api.invalid/v1",
+                "api_key": "x",
+            },
+            "mock": {"kind": "replay", "fixtures_dir": "/tmp"},
+        },
+        {
+            "bulk_extract": {
+                "provider": "api",
+                "model": "m",
+                "guided_json": True,
+                "required": True,
+                "pricing": {"input_per_mtok": 1.0, "output_per_mtok": 1.0},
+            }
+        },
+    )
+    router = ModelRouter(models, providers={"api": FailingProvider(), "mock": SecondaryProvider()})
+
+    with pytest.raises(ProviderError, match="connection_error|simulated refusal"):
+        router.call("bulk_extract", Answer, "s", "u", "ref")
+    assert calls == ["api"]
+
+
+def test_paid_profile_without_pricing_is_blocked_fail_closed() -> None:
+    """CR-43: a profile routed to a key-requiring (paid) provider with no
+    pricing declared must not run with inert zero-cost accounting."""
+    from fmd.llm.doctor import profile_blockers
+
+    models = _llm_models(
+        {
+            "anthropic": {
+                "kind": "anthropic",
+                "base_url": "https://anthropic.test/v1",
+                "api_key": "secret",
+                "requires_api_key": True,
+            }
+        },
+        {"adjudicate": {"provider": "anthropic", "model": "claude-test", "required": True}},
+    )
+
+    _provider, blockers = profile_blockers(models, models.profiles["adjudicate"])
+
+    assert any("pricing" in blocker for blocker in blockers)
 
 
 class _SupportedRouter:
