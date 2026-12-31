@@ -20,6 +20,7 @@ import threading
 import time
 from typing import Any
 
+import pytest
 from test_crawl_durable_enumeration import StreamingAdapter
 from test_orchestrate import Harness, _ref
 from test_orchestrate_support import FakeFetcher, FakeSource, frontier_rows, response
@@ -273,8 +274,8 @@ def test_admission_bound_comes_from_the_registry() -> None:
         fetch_policy_from_mapping({"crawl": {"admission_max_queued": 7}}).admission_max_queued == 7
     )
     assert fetch_policy_from_mapping({}).admission_max_queued == 1000
-    assert (
-        fetch_policy_from_mapping({"crawl": {"admission_max_queued": "bad"}}).admission_max_queued
-        == 1000
-    )
+    # A declared-but-invalid registry value fails fast naming the key (CR-50);
+    # only an absent key keeps the documented default above.
+    with pytest.raises(ValueError, match="crawl.admission_max_queued"):
+        fetch_policy_from_mapping({"crawl": {"admission_max_queued": "bad"}})
     assert get_fetch_policy().admission_max_queued == 1000
