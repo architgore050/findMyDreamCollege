@@ -198,7 +198,10 @@ def test_cli_extract_batched_dry_run_prints_cycle_plan(
     ]
     assert main(argv) == 0
     summary = json.loads(capsys.readouterr().out)
-    assert summary["stage"] == "extract_batched"
+    # Phase-B child / batched extract summaries emit the canonical stage id
+    # "extract" (config/pipeline.yaml:215, BatchedRunner, logs_manager);
+    # "extract_batched" is no longer emitted as a stage id (W2-C fixback 7).
+    assert summary["stage"] == "extract"
     assert summary["dry_run"] is True
     assert summary["ok"] is True
     assert summary["metadata"]["batch_pages"] == 100

@@ -1470,9 +1470,17 @@ def test_robots_policy_persists_through_the_postgres_domain_store(pg_database) -
 
     assert ladder.robots.decision(f"https://{domain}/public").allowed is True
 
-    row = CrawlFrontierRepo(pg_database).get_politeness(domain)
+    # Persisted robots policies are keyed by canonical origin, not registrable
+    # domain (CR-54, fmd/fetch/robots.py:_origin_key); robots._cached/_store
+    # and DomainStateStore.load all use that origin key.
+    origin_key = f"https://{domain}"
+    row = CrawlFrontierRepo(pg_database).get_politeness(origin_key)
     assert row is not None and row.robots is not None
     assert row.robots["case"] == "policy"
+    # Bare registrable-domain row (rate-limit state) holds no per-origin
+    # robots policy — proves the origin keys are isolated (CR-54).
+    bare = CrawlFrontierRepo(pg_database).get_politeness(domain)
+    assert bare is None or bare.robots is None
 
 
 def test_set_plan_persists_the_planned_document_kind(pg_database) -> None:
