@@ -43,6 +43,8 @@ def test_not_cached_count_and_exact_reasons():
     assert reasons == {"engine_unpinned", "is_empty", "not_pdf"}
     engine = next(r for r in not_cached["records"] if r["reason"] == "engine_unpinned")
     assert engine["outcome"]["not_cached"]["store_refusal"] == "t2_engine_fingerprint_unavailable"
+    assert not_cached["observed"] is True
+    assert stats["findings"]["not_cached"] is True
 
 
 def test_t3_count_and_anomaly_reasons():
@@ -767,8 +769,10 @@ def test_missing_run_dir_raises():
         compute_run_stats("/nonexistent/run/dir")
 
 
-def test_unknown_is_none_when_no_outcomes(tmp_path: Path):
-    # A run with events but no raw summaries: UNKNOWN stays None, never 0.
+def test_unobserved_stages_are_unknown_not_zero(tmp_path: Path):
+    # A run with events but no raw summaries: every stage-bound aggregate
+    # stays UNKNOWN (None), never a fabricated 0, and its finding is
+    # tri-state None (unobserved), never False ("measured clean").
     (tmp_path / "events.ndjson").write_text(
         json.dumps(
             {
@@ -794,8 +798,56 @@ def test_unknown_is_none_when_no_outcomes(tmp_path: Path):
     )
     stats = compute_run_stats(tmp_path)
     assert stats["unknown"]["count"] is None
+    assert stats["not_cached"]["count"] is None
+    assert stats["not_cached"]["observed"] is False
+    assert stats["t3"]["count"] is None
+    assert stats["t3"]["observed"] is False
+    assert stats["pages"]["pages"] is None
+    assert stats["findings"]["unknown"] is None
+    assert stats["findings"]["not_cached"] is None
+    assert stats["findings"]["t3"] is None
+    assert stats["findings"]["page_quarantine"] is None
+    assert stats["findings"]["abstain_flags"] is None
+    assert stats["findings"]["rejected_claims"] is None
+    assert stats["findings"]["stage_rejected_claims"] is None
+
+
+def test_observed_stage_with_no_hits_is_a_measured_zero(tmp_path: Path):
+    # Contrast case: the acquire stage DID run (summary present) and simply
+    # recorded no not-cached/T3 documents — that is a measured 0 with a
+    # False finding, distinct from the unobserved UNKNOWN above.
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    summary = {
+        "stage": "acquire",
+        "counts": {"selected": 1, "parsed": 1, "pages": 3},
+        "outcomes": [
+            {
+                "snapshot_id": 1,
+                "document_id": 1,
+                "outcome": "converted",
+                "tier": "T1",
+                "stored": True,
+                "sha256": "aa" * 32,
+            }
+        ],
+        "failures": [],
+    }
+    (raw / "02-acquire.stdout.log").write_text(json.dumps(summary) + "\n", encoding="utf-8")
+
+    stats = compute_run_stats(tmp_path)
+
     assert stats["not_cached"]["count"] == 0
-    assert stats["findings"]["unknown"] is False
+    assert stats["not_cached"]["observed"] is True
+    assert stats["t3"]["count"] == 0
+    assert stats["t3"]["observed"] is True
+    assert stats["findings"]["not_cached"] is False
+    assert stats["findings"]["t3"] is False
+    assert stats["findings"]["page_quarantine"] is False
+    # Extract never ran, so its UNKNOWN aggregate is still unobserved.
+    assert stats["unknown"]["count"] is None
+    assert stats["findings"]["unknown"] is None
+    assert stats["findings"]["abstain_flags"] is None
 
 
 def test_rejected_claims_are_aggregated_and_persisted_as_incidents(tmp_path: Path):
