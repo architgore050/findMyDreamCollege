@@ -43,17 +43,21 @@ def registry():
 @pytest.fixture(scope="session")
 def pg_url() -> str:
     url = os.environ.get("DATABASE_URL")
+    require_db = os.environ.get("FMD_REQUIRE_DB") == "1"
     if not url:
-        pytest.skip(
+        message = (
             "DATABASE_URL is not set; DB repository tests skipped. "
-            "Run: docker compose -f infra/docker-compose.yml up -d db && "
+            "Run: make test (starts an ephemeral Postgres) or "
+            "docker compose -f infra/docker-compose.yml up -d db && "
             "export DATABASE_URL=postgresql://fmd:fmd@localhost:5433/fmd"
         )
+        pytest.fail(message) if require_db else pytest.skip(message)
     try:
         with psycopg.connect(url, connect_timeout=3) as conn:
             conn.execute("SELECT 1")
     except Exception as exc:
-        pytest.skip(f"DATABASE_URL is set but Postgres is unreachable: {exc}")
+        message = f"DATABASE_URL is set but Postgres is unreachable: {exc}"
+        pytest.fail(message) if require_db else pytest.skip(message)
     return url
 
 
