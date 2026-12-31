@@ -1248,9 +1248,10 @@ def _stage_failed_failure_records(
     A failed stage is carried twice — per-document ``failures[]`` in its
     summary and one ``stage.failed`` event from the pipeline — and the
     rollup used to count both (ARCH-24). The event merges into the summary
-    failures when they name the same failure: the event's
-    ``recorded_reason`` equals a summary failure reason, or the event's
-    (classified) reason codes to the same counter code as one. An event
+    failures when they name the same failure: a present
+    ``recorded_reason`` is authoritative (it must equal / code-match a
+    summary reason), otherwise the event's (classified) reason codes to
+    the same counter code as one. An event
     with no matching summary failure — a child killed by OOM/timeout
     before writing failures, or a distinct stage-level failure — is its
     own canonical record. Identical repeated events dedupe by
@@ -1269,15 +1270,19 @@ def _stage_failed_failure_records(
             for failure in ((summaries.get(stage) or {}).get("failures") or [])
             if isinstance(failure, dict)
         ]
-        merged = any(
-            (recorded and str(failure.get("reason") or "") == str(recorded))
-            or counter_code(str(failure.get("reason") or "")) == counter_code(reason)
-            or (
-                recorded
-                and counter_code(str(failure.get("reason") or "")) == counter_code(str(recorded))
+        if recorded:
+            # Authoritative: a generic classified reason must not false-merge
+            # a distinct event into a summary failure it does not name.
+            merged = any(
+                str(failure.get("reason") or "") == str(recorded)
+                or counter_code(str(failure.get("reason") or "")) == counter_code(str(recorded))
+                for failure in summary_failures
             )
-            for failure in summary_failures
-        )
+        else:
+            merged = any(
+                counter_code(str(failure.get("reason") or "")) == counter_code(reason)
+                for failure in summary_failures
+            )
         if merged:
             continue
         key = (
@@ -2539,10 +2544,24 @@ def _build_incidents(
                 else None
             ),
         )
+    # Same identity tuple as _aggregate_failures: a duplicated summary
+    # failure is one failure and must yield exactly one incident.
+    seen_summary_failures: set[tuple[Any, ...]] = set()
     for summary_stage, summary in summaries.items():
         for failure in summary.get("failures") or []:
             if not isinstance(failure, dict):
                 continue
+            identity = (
+                summary_stage,
+                failure.get("url"),
+                failure.get("snapshot_id"),
+                failure.get("document_id"),
+                failure.get("source_id"),
+                str(failure.get("reason") or ""),
+            )
+            if identity in seen_summary_failures:
+                continue
+            seen_summary_failures.add(identity)
             add(
                 "adapter_failure" if summary_stage == "crawl" else "failed_doc",
                 stage=summary_stage,

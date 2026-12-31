@@ -1575,6 +1575,49 @@ def test_insights_stage_end_with_nonzero_returncode_is_not_ok(tmp_path: Path):
     assert report["failures"]["count"] == 1
 
 
+def test_insights_stage_end_without_returncode_ok_is_unknown(tmp_path: Path):
+    # A stage.end with no recorded returncode proves nothing about success:
+    # ok stays UNKNOWN (None), never a fabricated True, and never a failure.
+    run_id = "legacy-unknown-run"
+    events = [
+        {
+            "event": "run.start",
+            "run_id": run_id,
+            "chain": ["acquire"],
+            "ts": "2026-12-29T00:00:00Z",
+        },
+        {
+            "event": "stage.start",
+            "run_id": run_id,
+            "stage": "acquire",
+            "index": 1,
+            "ts": "2026-12-29T00:00:01Z",
+        },
+        {
+            "event": "stage.end",
+            "run_id": run_id,
+            "stage": "acquire",
+            "index": 1,
+            "duration_s": 2.0,
+            "ts": "2026-12-29T00:00:03Z",
+        },
+        {
+            "event": "run.end",
+            "run_id": run_id,
+            "status": "ok",
+            "exit_code": 0,
+            "duration_s": 3.0,
+            "ts": "2026-12-29T00:00:03Z",
+        },
+    ]
+    (tmp_path / "events.ndjson").write_text(
+        "".join(json.dumps(event) + "\n" for event in events), encoding="utf-8"
+    )
+    report = analyse_run(tmp_path)
+    assert report["stages"][0]["ok"] is None
+    assert report["failures"]["count"] == 0
+
+
 def _failure_run_dir(tmp_path: Path, run_id: str, summary: dict, extra_events: list[dict]) -> Path:
     run_dir = tmp_path / "run"
     raw = run_dir / "raw" / run_id
@@ -1643,6 +1686,56 @@ def test_same_failure_in_summary_and_event_counts_once(tmp_path: Path):
     assert stats["failures"]["count"] == 1
     failed_doc = [i for i in stats["incidents"] if i["kind"] == "failed_doc"]
     assert len(failed_doc) == 1
+
+
+def test_duplicated_summary_failure_counts_once_and_yields_one_incident(tmp_path: Path):
+    # The rollup dedupes identical summary failures by identity, so the
+    # incident loop must too: count 1 but two incidents (same id) is a lie.
+    run_id = "dup-summary-failure-run"
+    failure = {
+        "stage": "acquire",
+        "reason": "docling_cuda_oom",
+        "url": "https://example.invalid/doc.pdf",
+        "snapshot_id": 7,
+        "document_id": 11,
+        "source_id": 3,
+    }
+    run_dir = _failure_run_dir(
+        tmp_path, run_id, _acquire_summary(run_id, [failure, dict(failure)]), []
+    )
+    stats = compute_run_stats(run_dir)
+    assert stats["failures"]["count"] == 1
+    failed_doc = [i for i in stats["incidents"] if i["kind"] == "failed_doc"]
+    assert len(failed_doc) == 1
+
+
+def test_recorded_reason_is_authoritative_over_generic_event_reason(tmp_path: Path):
+    # recorded_reason present but naming no summary failure: the generic
+    # event reason (child_nonzero) matching a summary failure must not
+    # false-merge the distinct stage.failed event away.
+    run_id = "recorded-mismatch-run"
+    failure = {"stage": "acquire", "reason": "child_nonzero", "snapshot_id": 7}
+    run_dir = _failure_run_dir(
+        tmp_path,
+        run_id,
+        _acquire_summary(run_id, [failure]),
+        [
+            {
+                "event": "stage.failed",
+                "run_id": run_id,
+                "stage": "acquire",
+                "index": 1,
+                "reason": "child_nonzero",
+                "recorded_reason": "docling_cuda_oom",
+                "returncode": 1,
+                "ts": "2026-12-29T00:00:03Z",
+            }
+        ],
+    )
+    stats = compute_run_stats(run_dir)
+    assert stats["failures"]["count"] == 2
+    assert len([i for i in stats["incidents"] if i["kind"] == "failed_doc"]) == 1
+    assert len([i for i in stats["incidents"] if i["kind"] == "stage_failure"]) == 1
 
 
 def test_event_only_timeout_failure_counts_and_yields_incident(tmp_path: Path):
