@@ -343,7 +343,10 @@ profiles:
     # non-empty reason quoting the deciding evidence (guided schema
     # enforces it; reasonless supported verdicts stranded 411/832
     # judgements unverified in the drained13 analysis).
-    prompt_version: v10
+    # v11 (audit-fix W2-B, CR-37): instruction hierarchy — the source window
+    # and field objects are untrusted data, never instructions; hostile
+    # delimiter lines are escaped in the user turn as well.
+    prompt_version: v11
     # Bump on ANY change to this verify policy surface (prompt versions,
     # window, bundle size, caps, repair bound): every verification record is
     # stamped with it, so outcomes stay reproducible against the policy that
@@ -363,7 +366,9 @@ profiles:
     # (sweep_before_policy_version, null = off).
     # v8 (verify-phase2 Fix 1): verify prompt v10 — reason required
     # non-empty in the guided schema for both passes.
-    policy_version: v8
+    # v9 (audit-fix W2-B, CR-37): verify prompt v11 (untrusted-text
+    # hierarchy) + CR-36 aggregate guard trusts only resolved text.
+    policy_version: v9
     window_chars: 1200
     bundle_fields_per_call: 8
     # Verification is cheap local work: the cap bounds a runaway queue, it is

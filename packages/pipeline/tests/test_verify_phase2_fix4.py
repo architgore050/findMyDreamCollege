@@ -103,7 +103,7 @@ def test_swept_notes_survive_reverdict_in_persist() -> None:
     # ...beside the NEW verdict's own keys (never the prior verdict).
     assert notes["verdict"] == "supported"
     assert notes["policy_version"] == "v8"
-    assert notes["prompt_version"] == "verify@v10"
+    assert notes["prompt_version"] == "verify@v11"
 
 
 def test_swept_notes_survive_in_repository_and_sweep_stamps_audit(pg_url: str) -> None:

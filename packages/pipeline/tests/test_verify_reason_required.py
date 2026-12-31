@@ -1,4 +1,4 @@
-"""Verify-phase2 Fix 1: the verifier reason is required (prompt v10, policy v8).
+"""Verify-phase2 Fix 1: the verifier reason is required (prompt v11, policy v9).
 
 Root cause (drained13 analysis): the guided schema left ``reason`` optional
 while the verifier persisted reasonless supported verdicts as unverified, so
@@ -127,10 +127,10 @@ def test_empty_reason_fake_still_lands_unverified_backstop() -> None:
     assert claims.writes[0][1].status == "unverified"  # type: ignore[attr-defined]
 
 
-def test_prompt_v10_reason_rule_pinned_in_both_passes() -> None:
+def test_prompt_v11_reason_rule_pinned_in_both_passes() -> None:
     for name in ("verify", "verify_repair"):
-        assert load_prompt(name).version == "v10"
-        text = " ".join(load_prompt(name, "v10").text.lower().split())
+        assert load_prompt(name).version == "v11"
+        text = " ".join(load_prompt(name, "v11").text.lower().split())
         assert "always return a short reason" in text, name
         assert "quoting the deciding evidence" in text, name
         assert "non-empty" in text, name
@@ -139,8 +139,8 @@ def test_prompt_v10_reason_rule_pinned_in_both_passes() -> None:
     assert load_prompt("verify_repair", "v9").version == "v9"
 
 
-def test_registry_policy_is_v8_with_prompt_v10(registry) -> None:
+def test_registry_policy_is_v9_with_prompt_v11(registry) -> None:
     policy = VerifyPolicy.load(registry.models)
     assert policy is not None
-    assert policy.policy_version == "v8"
-    assert policy.prompt_version == "v10"
+    assert policy.policy_version == "v9"
+    assert policy.prompt_version == "v11"

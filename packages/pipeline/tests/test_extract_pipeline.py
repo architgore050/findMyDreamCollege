@@ -338,7 +338,7 @@ def test_mock_pipeline_persists_validated_claims_from_recorded_fixture(
     extraction = extractions.rows[0]
     assert extraction.snapshot_id == 1
     assert extraction.tool == "fmd.extract"
-    assert extraction.prompt_version == "placement_report@v7"
+    assert extraction.prompt_version == "placement_report@v8"
     assert extraction.model == registry.models.profiles["bulk_extract"].model
     assert extraction.structure["tier"] == "T0"
     assert extraction.structure["family"] == "placement_report"
@@ -820,7 +820,7 @@ def test_scripted_v7_abstains_cycle_year_and_travel_on_reporting_presence(
 
     result = pipeline.run(ExtractTarget(snapshot_id=1, entity_id=7, family="exam_notification"))
 
-    assert extractions.rows[0].prompt_version == "exam_notification@v7"
+    assert extractions.rows[0].prompt_version == "exam_notification@v8"
     predicates = {claim.predicate for claim in claims.rows}
     assert "exam.cycle_year" not in predicates
     assert "exam.requires_travel" not in predicates
@@ -875,7 +875,7 @@ def test_scripted_v12_lab_accreditation_abstains_status_but_captures_body(
 
     pipeline.run(ExtractTarget(snapshot_id=1, entity_id=7, family="accreditation"))
 
-    assert extractions.rows[0].prompt_version == "accreditation@v12"
+    assert extractions.rows[0].prompt_version == "accreditation@v13"
     predicates = {claim.predicate for claim in claims.rows}
     assert "accreditation.institution_recognition_status" not in predicates
     assert "accreditation.recognition_status" not in predicates

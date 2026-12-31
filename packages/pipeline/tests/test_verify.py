@@ -458,14 +458,14 @@ def test_verify_prompt_family_is_complete_and_v8_is_latest(registry) -> None:
                 assert prompt.version in prompt.text, (
                     f"{name}/{version}.md must carry its version label in the body"
                 )
-        assert load_prompt(name).version == "v10"
+        assert load_prompt(name).version == "v11"
     assert load_prompt("verify", "v1").ref == "verify@v1"
     assert load_prompt("verify", "v2").ref == "verify@v2"
     assert load_prompt("verify", "v3").ref == "verify@v3"
     assert load_prompt("verify_repair", "v1").ref == "verify_repair@v1"
     assert load_prompt("verify_repair", "v2").ref == "verify_repair@v2"
     assert load_prompt("verify_repair", "v3").ref == "verify_repair@v3"
-    assert VerifyPolicy.load(registry.models).prompt_version == "v10"
+    assert VerifyPolicy.load(registry.models).prompt_version == "v11"
 
 
 # --------------------------------------------------------------------------- synthetic fixture
@@ -526,7 +526,7 @@ def test_affiliation_fixture_rejects_self_name_and_publisher_supports_wording(
     assert decisions["a02"].verdict == "absent"
     assert decisions["a03"].status == "supported"  # "affiliated to Manipal University"
     assert decisions["a03"].verdict == "supported"
-    assert all(d.prompt_version == "verify@v10" for d in run.decisions)
+    assert all(d.prompt_version == "verify@v11" for d in run.decisions)
 
     payload = metrics.as_dict()
     assert payload["fabrication_caught"] == 2
@@ -718,7 +718,7 @@ def test_registration_window_fixture_rejects_scrutiny_and_counselling_supports_g
     assert "counselling" in decisions["s04"].reason
     assert decisions["s05"].status == "supported"  # genuine RUHS CUET opens
     assert decisions["s06"].status == "supported"  # genuine RUHS CUET closes
-    assert all(d.prompt_version == "verify@v10" for d in run.decisions)
+    assert all(d.prompt_version == "verify@v11" for d in run.decisions)
 
     payload = metrics.as_dict()
     assert payload["fabrication_caught"] == 4
@@ -746,11 +746,11 @@ def test_garbled_name_fixture_rejects_fragment_and_repairs_to_complete_name(regi
     assert decisions["g01"].corrected_quote == (
         "National Accreditation Board for Testing and Calibration Laboratories"
     )
-    assert decisions["g01"].prompt_version == "verify_repair@v10"
+    assert decisions["g01"].prompt_version == "verify_repair@v11"
     assert decisions["g02"].status == "rejected"
     assert decisions["g02"].verdict == "absent"
     assert decisions["g03"].status == "supported"
-    assert decisions["g03"].prompt_version == "verify@v10"
+    assert decisions["g03"].prompt_version == "verify@v11"
 
     payload = metrics.as_dict()
     assert payload["fabrication_caught"] == 1
@@ -826,7 +826,7 @@ def test_row_context_fixture_supports_the_stanley_claim_and_rejects_the_counterf
     assert decisions["s01"].status == "supported"
     assert decisions["s01"].row_context is True
     assert decisions["s01"].expected_type == "count"
-    assert decisions["s01"].prompt_version == "verify@v10"
+    assert decisions["s01"].prompt_version == "verify@v11"
     # s01 is now seats.intake (W2 seat-semantics): the payload the model judged
     # described a per-programme field, so the row quote was correct.
     payload_by_key = {claim.view.key: claim.view.predicate for claim in case.claims}
@@ -899,7 +899,7 @@ def test_seat_semantics_fixture_supports_the_row_intake_and_rejects_the_row_as_t
     assert decisions["t01"].status == "supported"
     assert decisions["t01"].row_context is True
     assert decisions["t01"].expected_type == "count"
-    assert decisions["t01"].prompt_version == "verify@v10"
+    assert decisions["t01"].prompt_version == "verify@v11"
 
     # The same value labelled seats.total is rejected: wrong scope, not a
     # missing number. The guard already decides it, so no repair is spent.
@@ -1294,7 +1294,7 @@ def test_repair_decision_records_the_repair_prompt_not_the_main_prompt() -> None
     assert decision.status == "supported"
     assert decision.reason == "supported_after_repair"
     assert decision.repair_attempted is True
-    assert decision.prompt_version == "verify_repair@v10"
+    assert decision.prompt_version == "verify_repair@v11"
     assert decision.policy_version == "v-test"
     assert decision.as_dict()["policy_version"] == "v-test"
 
@@ -1311,7 +1311,7 @@ def test_repair_attempts_stop_at_the_configured_bound_and_reject() -> None:
     assert decision.verdict == "wrong_field"
     assert decision.reason == "verifier_wrong_field_after_repair"
     assert decision.repair_attempted is True
-    assert decision.prompt_version == "verify_repair@v10"
+    assert decision.prompt_version == "verify_repair@v11"
 
 
 def test_zero_repair_bound_rejects_on_the_first_bad_verdict_without_repair() -> None:
@@ -1326,7 +1326,7 @@ def test_zero_repair_bound_rejects_on_the_first_bad_verdict_without_repair() -> 
     assert decision.verdict == "contradicted"
     assert decision.reason == "verifier_contradicted_repair_attempts_exhausted"
     assert decision.repair_attempted is False
-    assert decision.prompt_version == "verify@v10"
+    assert decision.prompt_version == "verify@v11"
 
 
 def test_repair_bound_not_hit_behaves_as_before_and_second_repair_can_support() -> None:
@@ -1354,7 +1354,7 @@ def test_repair_bound_not_hit_behaves_as_before_and_second_repair_can_support() 
     assert run.repairs == 2
     assert run.decisions[0].status == "supported"
     assert run.decisions[0].reason == "supported_after_repair"
-    assert run.decisions[0].prompt_version == "verify_repair@v10"
+    assert run.decisions[0].prompt_version == "verify_repair@v11"
 
 
 def test_repair_verification_record_stamps_repair_prompt_and_policy_version() -> None:
@@ -1372,7 +1372,7 @@ def test_repair_verification_record_stamps_repair_prompt_and_policy_version() ->
 
     assert len(claims.writes) == 1
     notes = claims.writes[0][1].notes
-    assert notes["prompt_version"] == "verify_repair@v10"
+    assert notes["prompt_version"] == "verify_repair@v11"
     assert notes["policy_version"] == "v-test"
     assert notes["policy"]["repair_attempts_per_claim"] == 2
     assert notes["repair_attempted"] is True
@@ -1413,7 +1413,7 @@ def test_repair_notes_carry_the_repair_rationale_beside_the_coded_reason() -> No
 def test_verify_policy_loads_version_and_repair_bound_from_config(registry) -> None:
     policy = VerifyPolicy.load(registry.models)
     assert policy is not None
-    assert policy.policy_version == "v8"
+    assert policy.policy_version == "v9"
     assert policy.repair_attempts_per_claim == 1
 
 
@@ -1783,7 +1783,7 @@ def test_verification_persists_only_its_own_columns() -> None:
         assert claim_id in {1, 2}
         assert verification.status == "supported"
         assert verification.verified_by is None  # scripted router has no profile
-        assert verification.notes["prompt_version"] == "verify@v10"
+        assert verification.notes["prompt_version"] == "verify@v11"
         assert verification.notes["policy_version"] == "v1"
         assert verification.notes["verdict"] == "supported"
 
