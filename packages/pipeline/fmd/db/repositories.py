@@ -8,6 +8,7 @@ connection context.
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import json
 from collections.abc import Iterable, Iterator, Mapping, Sequence
@@ -487,37 +488,70 @@ class ReviewAuditRecord(ReviewAuditCreate):
 RetryStage = Literal["acquire", "extract", "plan"]
 RetrySubjectKind = Literal["document", "snapshot"]
 
-#: SQL predicate for a reason the planner itself may re-decide (mirrors
-#: :func:`fmd.plan.versioning.is_replannable_reason`). Literal ``%`` is doubled
-#: because psycopg formats the whole statement, not only the parameters.
-_PLANNER_SHAPED_REASON_SQL = (
-    "plan_reason IS NULL OR plan_reason LIKE '%%|plan_v%%' "
-    "OR plan_reason LIKE 'plan_v%%' "
-    "OR plan_reason IN ('family_undetected', 'family_undetected_text', "
-    "'family_undetected_no_text', 'not_programme_evidence', 'ambiguous_family', "
-    "'entity_undetected', 'entity_unresolved', 'entity_ambiguous', "
-    "'not_mlt_relevant', 'mlt_relevance_ambiguous', 'no_plausible_family') "
-    "OR plan_reason LIKE 'unsupported_family:%%' "
-    "OR plan_reason LIKE 'duplicate_of:%%'"
-)
+
+@functools.lru_cache(maxsize=1)
+def _plan_reason_constants() -> tuple[frozenset[str], str, str, str, str]:
+    """Load the single shared planner-reason definitions lazily.
+
+    ``fmd.plan.__init__`` imports the extract/acquire chain, which imports this
+    module, so a top-level import would be circular. Importing on first use
+    keeps :mod:`fmd.plan.versioning` and :mod:`fmd.plan.duplicates` the only
+    definitions of these codes/stamps.
+    """
+    from fmd.plan.duplicates import DUPLICATE_REASON_PREFIX
+    from fmd.plan.versioning import (
+        PLANNER_REASON_CODES,
+        STAMP_PREFIX,
+        STAMP_SEPARATOR,
+        UNSUPPORTED_FAMILY_PREFIX,
+    )
+
+    return (
+        PLANNER_REASON_CODES,
+        STAMP_PREFIX,
+        STAMP_SEPARATOR,
+        UNSUPPORTED_FAMILY_PREFIX,
+        DUPLICATE_REASON_PREFIX,
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _planner_shaped_reason_sql() -> str:
+    """SQL predicate for reasons ``fmd.plan.versioning.is_replannable_reason`` accepts.
+
+    Literal ``%`` is doubled because psycopg formats the whole statement, not
+    only the parameters.
+    """
+    codes, prefix, separator, unsupported, duplicate = _plan_reason_constants()
+    return (
+        f"plan_reason IS NULL OR plan_reason = '' "
+        f"OR plan_reason LIKE '%%{separator}{prefix}%%' "
+        f"OR plan_reason LIKE '{prefix}%%' "
+        "OR plan_reason IN (" + ", ".join("'" + code + "'" for code in sorted(codes)) + ") "
+        f"OR plan_reason LIKE '{unsupported}%%' "
+        f"OR plan_reason LIKE '{duplicate}%%'"
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _duplicate_reason_prefix() -> str:
+    return _plan_reason_constants()[4]
+
 
 #: From/where shared by the ``--retry-abstained`` queue and its terminal-held
 #: count: the documents a planner-shaped abstention describes, minus human
 #: decisions and dead URLs. Callers append the retry-state predicate and the
 #: ordering/limit, so the two queries can never disagree about the population.
-_PLAN_RETRY_SELECTION_SQL = (
-    "FROM documents d WHERE "
-    "d.plan_state IN ('abstained', 'needs_review') "
-    "AND (" + _PLANNER_SHAPED_REASON_SQL + ") "
-    "AND (d.http_status IS NULL OR d.http_status NOT IN (404, 410)) "
-    "AND NOT EXISTS (SELECT 1 FROM review_audit r "
-    "  WHERE r.kind = 'document' AND r.subject_id = d.id) "
-)
+def _plan_retry_selection_sql() -> str:
+    return (
+        "FROM documents d WHERE "
+        "d.plan_state IN ('abstained', 'needs_review') "
+        "AND (" + _planner_shaped_reason_sql() + ") "
+        "AND (d.http_status IS NULL OR d.http_status NOT IN (404, 410)) "
+        "AND NOT EXISTS (SELECT 1 FROM review_audit r "
+        "  WHERE r.kind = 'document' AND r.subject_id = d.id) "
+    )
 
-#: Prefix of ``documents.plan_reason`` on a byte-identical alias
-#: (:mod:`fmd.plan.duplicates`): ``duplicate_of:<canonical id>``, optionally
-#: followed by the planner stamp. Aliases are never extracted.
-_DUPLICATE_REASON_PREFIX = "duplicate_of:"
 
 #: Failure reasons that are terminal regardless of the remaining attempt
 #: budget: the stage's own retry/acquisition ledgers are exhausted, so no
@@ -2367,7 +2401,7 @@ class DocumentsRepo:
             role = row["role"] or "evidence"
             if role != "evidence":
                 reason = "not_applicable"
-            elif (row["plan_reason"] or "").startswith(_DUPLICATE_REASON_PREFIX):
+            elif (row["plan_reason"] or "").startswith(_duplicate_reason_prefix()):
                 reason = "duplicate"
             else:
                 family = row["extraction_family"]
@@ -2467,7 +2501,7 @@ class DocumentsRepo:
             with self.db.connection() as conn:
                 rows = conn.execute(
                     "SELECT d.* "
-                    + _PLAN_RETRY_SELECTION_SQL
+                    + _plan_retry_selection_sql()
                     + "AND NOT EXISTS (SELECT 1 FROM retry_state rs "
                     "  WHERE rs.subject_kind = 'document' AND rs.subject_id = d.id "
                     "  AND rs.stage = 'plan' "
@@ -2505,7 +2539,11 @@ class DocumentsRepo:
                 "SELECT * FROM documents WHERE plan_state IN "
                 "('linked', 'needs_review', 'abstained', 'not_applicable') "
                 "AND (http_status IS NULL OR http_status NOT IN (404, 410)) "
-                "AND (" + _PLANNER_SHAPED_REASON_SQL + ")" + stale_filter + " ORDER BY id LIMIT %s",
+                "AND ("
+                + _planner_shaped_reason_sql()
+                + ")"
+                + stale_filter
+                + " ORDER BY id LIMIT %s",
                 tuple(params),
             ).fetchall()
         return [_document(row) for row in rows]
@@ -2521,7 +2559,7 @@ class DocumentsRepo:
         with self.db.connection() as conn:
             row = conn.execute(
                 "SELECT count(*) AS n "
-                + _PLAN_RETRY_SELECTION_SQL
+                + _plan_retry_selection_sql()
                 + "AND EXISTS (SELECT 1 FROM retry_state rs "
                 "  WHERE rs.subject_kind = 'document' AND rs.subject_id = d.id "
                 "  AND rs.stage = 'plan' AND rs.terminal)"
@@ -3627,7 +3665,7 @@ class SnapshotsRepo:
             # never extracted: the canonical document owns those bytes.
             " AND (d.plan_reason IS NULL OR d.plan_reason NOT LIKE %s)"
         )
-        params: list[Any] = [f"{_DUPLICATE_REASON_PREFIX}%"]
+        params: list[Any] = [f"{_duplicate_reason_prefix()}%"]
         if tool_version is not None:
             sql += (
                 # Retry gates: a subject backing off, at its bound or settled
