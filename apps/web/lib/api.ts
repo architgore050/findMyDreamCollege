@@ -2,6 +2,7 @@ import { z } from "zod";
 
 import {
   aliasReviewActionRequestSchema,
+  compareRequestSchema,
   methodologyPayloadSchema,
   apiErrorSchema,
   apiMetaSchema,
@@ -22,6 +23,7 @@ import {
   rankingsPayloadSchema,
   rankingsRequestSchema,
   reviewActionResultSchema,
+  reviewClaimContextSchema,
   reviewAuditPayloadSchema,
   reviewQueuePayloadSchema,
   sourcesPayloadSchema,
@@ -118,7 +120,11 @@ interface TransportFailure {
   retryable: boolean;
 }
 
-function classifyFetchError(error: unknown, external: AbortSignal | undefined, timedOut: boolean): TransportFailure {
+function classifyFetchError(
+  error: unknown,
+  external: AbortSignal | undefined,
+  timedOut: boolean,
+): TransportFailure {
   if (timedOut) {
     return {
       code: "network_timeout",
@@ -277,11 +283,7 @@ async function request<T>(
         signal: controller.signal,
       });
 
-      if (
-        idempotent &&
-        attempt < maxAttempts &&
-        isRetryableStatus(attemptResponse.status)
-      ) {
+      if (idempotent && attempt < maxAttempts && isRetryableStatus(attemptResponse.status)) {
         const delay = retryAfterMs(attemptResponse.headers) ?? backoffMs(attempt);
         await attemptResponse.body?.cancel().catch(() => undefined);
         response = null;
@@ -307,8 +309,7 @@ async function request<T>(
   if (response === null) {
     return failure<T>(endpoint, 0, null, {
       code: transportFailure?.code ?? "network_error",
-      message:
-        transportFailure?.message ?? `Could not reach the API at ${apiBaseUrl()}.`,
+      message: transportFailure?.message ?? `Could not reach the API at ${apiBaseUrl()}.`,
     });
   }
 
@@ -478,22 +479,31 @@ export function apiProgrammeFilters(
  * WS-F (brief §11). The profile travels in the JSON body only: never in a URL,
  * never in a log line, never persisted by this client or the API.
  */
-export function apiRankings(profile: Profile, options?: RequestOptions) {
+export function apiRankings(
+  profile: Profile,
+  options?: RequestOptions,
+  page?: { limit?: number; offset?: number },
+) {
   return request("/api/rankings", rankingsPayloadSchema, {
     ...options,
     method: "POST",
-    body: { profile },
+    body: { profile, limit: page?.limit, offset: page?.offset },
     bodySchema: rankingsRequestSchema,
   });
 }
 
-/** WS-F (brief §11). Pareto matrix + differing claims + not_comparable pairs. */
-export function apiCompare(ids: number[], options?: RequestOptions) {
-  return request(
-    `/api/compare${queryString({ ids: ids.join(",") })}`,
-    comparePayloadSchema,
-    options,
-  );
+/**
+ * WS-F (brief §11). Pareto matrix + differing claims + not_comparable pairs.
+ * POSTs the profile so compare scores through the identical path as
+ * rankings (CR-18); the profile never travels in a URL.
+ */
+export function apiCompare(ids: number[], options?: RequestOptions, profile: Profile = {}) {
+  return request("/api/compare", comparePayloadSchema, {
+    ...options,
+    method: "POST",
+    body: { ids, profile },
+    bodySchema: compareRequestSchema,
+  });
 }
 
 /** WS-F (brief §12.5). Profile in the body so travel preference can cut exams. */
@@ -536,11 +546,7 @@ export function apiReviewQueue(
 }
 
 /** One queue item's decision trail, newest first. */
-export function apiReviewAudit(
-  kind: ReviewQueueKind,
-  subjectId: number,
-  options?: RequestOptions,
-) {
+export function apiReviewAudit(kind: ReviewQueueKind, subjectId: number, options?: RequestOptions) {
   return request(
     `/api/review/audit${queryString({ kind, subject_id: subjectId })}`,
     reviewAuditPayloadSchema,
@@ -552,9 +558,20 @@ export function apiReviewAudit(
  * Accept / reject / correct a claim. A correction carries `corrected_quote`
  * and inserts a superseding claim — the original is never mutated.
  */
+/** Source text around one claim's span, for the highlighted review view. */
+export function apiReviewClaimContext(claimId: number, options?: RequestOptions) {
+  return request(`/api/review/claims/${claimId}/context`, reviewClaimContextSchema, options);
+}
+
 export function apiReviewClaimAction(
   claimId: number,
-  body: { action: "accept" | "reject" | "correct"; corrected_quote?: string; note?: string },
+  body: {
+    action: "accept" | "reject" | "correct";
+    corrected_quote?: string;
+    corrected_value?: unknown;
+    corrected_unit?: string;
+    note?: string;
+  },
   options?: RequestOptions,
 ) {
   return request(`/api/review/claims/${claimId}`, reviewActionResultSchema, {

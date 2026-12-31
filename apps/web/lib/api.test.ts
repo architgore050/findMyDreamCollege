@@ -491,6 +491,11 @@ describe("GET endpoints", () => {
     if (result.state !== "ok") throw new Error("expected ok");
     expect(result.data.not_comparable_pairs).toEqual(["7|9"]);
     expect(result.data.comparisons["7|9"]?.verdict).toBe("not_comparable");
-    expect(fetchImpl.mock.calls[0]?.[0]).toBe("http://api.test/api/compare?ids=7%2C9");
+    // CR-18: compare POSTs ids + profile in the body (same path as rankings);
+    // the profile never travels in a URL.
+    const [url, init] = fetchImpl.mock.calls[0] ?? [];
+    expect(url).toBe("http://api.test/api/compare");
+    expect(init?.method).toBe("POST");
+    expect(JSON.parse(String(init?.body))).toEqual({ ids: [7, 9], profile: {} });
   });
 });

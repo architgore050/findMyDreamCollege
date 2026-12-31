@@ -12,16 +12,17 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
 import psycopg
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from fmd import __version__
 from fmd.config import ConfigError, Registry, get_registry
@@ -62,10 +63,14 @@ def _registry() -> Registry | None:
         return None
 
 
-def _meta(claims_hash: str | None = None, weights_version: str | None = None) -> dict[str, Any]:
+def _meta(
+    claims_hash: str | None = None,
+    weights_version: str | None = None,
+    scorer_version: str | None = None,
+) -> dict[str, Any]:
     registry = _registry()
     return {
-        "scorer_version": registry.scorer_version if registry else "unknown",
+        "scorer_version": scorer_version or (registry.scorer_version if registry else "unknown"),
         "weights_version": weights_version or (registry.weights_version if registry else "unknown"),
         "claims_hash": claims_hash or EMPTY_CLAIMS_HASH,
         "generated_at": datetime.now(UTC).isoformat(),
@@ -76,8 +81,9 @@ def _envelope(
     payload: dict[str, Any],
     claims_hash: str | None = None,
     weights_version: str | None = None,
+    scorer_version: str | None = None,
 ) -> dict[str, Any]:
-    return {**payload, **_meta(claims_hash, weights_version)}
+    return {**payload, **_meta(claims_hash, weights_version, scorer_version)}
 
 
 def _claims_hash(claims: list[Any]) -> str:
@@ -160,6 +166,149 @@ def _latest_score(database: Database, programme: Any) -> ScoreRecord | None:
     return ScoresRepo(database).latest_for_entity(programme.institution_id)
 
 
+# ---------------------------------------------------------------------------
+# Claim loading for user-facing reads (ARCH-02/ARCH-03).
+#
+# Scoring/filtering inputs come only through
+# ``ClaimsRepo.list_publishable_for_entity`` (supported, non-modelled, live),
+# paged until exhausted so an entity with >500 live claims is never silently
+# truncated. Every claim is then programme-attributed: a claim whose
+# qualifier names a programme (``programme_id``, or ``programme_name`` /
+# ``programme`` — the keys the materialiser writes, see
+# ``fmd.ingest.programmes._qualifier_programme_key``) belongs only to that
+# programme; a claim with no programme qualifier is institution evidence and
+# is shared. Two programmes at one institution with differently-qualified
+# claims therefore score differently instead of sharing one institution score.
+# ---------------------------------------------------------------------------
+
+_CLAIMS_PAGE_SIZE = 500
+
+
+def _normalise_programme_name(name: Any) -> str:
+    # Punctuation is removed outright (not turned into a separator) so
+    # "B.Sc. MLT", "BSc MLT" and "BScMLT" all normalise identically.
+    return "".join(re.findall(r"[0-9a-z]", str(name or "").lower()))
+
+
+def _claim_programme_scope(claim: Any) -> tuple[Any, str | None]:
+    qualifier = getattr(claim, "qualifier", None)
+    if not isinstance(qualifier, Mapping):
+        qualifier = claim.get("qualifier") if isinstance(claim, Mapping) else None
+    if not isinstance(qualifier, Mapping):
+        return None, None
+    programme_id = qualifier.get("programme_id")
+    programme_name = qualifier.get("programme_name") or qualifier.get("programme")
+    return programme_id, str(programme_name) if programme_name else None
+
+
+def _claim_matches_programme(claim: Any, programme: Any) -> bool:
+    """True when the claim is this programme's or unqualified institution evidence."""
+
+    programme_id, programme_name = _claim_programme_scope(claim)
+    if programme_id is not None:
+        try:
+            return int(programme_id) == int(programme.id)
+        except (AttributeError, TypeError, ValueError):
+            return str(programme_id) == str(getattr(programme, "id", ""))
+    if programme_name:
+        return _normalise_programme_name(programme_name) == _normalise_programme_name(
+            getattr(programme, "name", "")
+        )
+    return True
+
+
+def _all_publishable_claims(database: Database, entity_id: int) -> list[Any]:
+    """Every publishable claim for an entity, paged (no silent 500 cap)."""
+
+    repo = ClaimsRepo(database)
+    claims: list[Any] = []
+    offset = 0
+    while True:
+        page = repo.list_publishable_for_entity(entity_id, limit=_CLAIMS_PAGE_SIZE, offset=offset)
+        claims.extend(page)
+        if len(page) < _CLAIMS_PAGE_SIZE:
+            return claims
+        offset += len(page)
+
+
+def _all_live_claims(database: Database, entity_id: int) -> list[Any]:
+    """Every live claim for an entity, paged (detail partitioning input)."""
+
+    repo = ClaimsRepo(database)
+    claims: list[Any] = []
+    offset = 0
+    while True:
+        page = repo.list_for_entity(entity_id, limit=_CLAIMS_PAGE_SIZE, offset=offset)
+        claims.extend(page)
+        if len(page) < _CLAIMS_PAGE_SIZE:
+            return claims
+        offset += len(page)
+
+
+def _is_modelled_claim(claim: Any) -> bool:
+    return str(getattr(claim, "method", "") or "").strip().lower() == "modelled"
+
+
+def _is_rejected_claim(claim: Any) -> bool:
+    return str(getattr(claim, "verification_status", "") or "").strip().lower() == "rejected"
+
+
+def _partition_detail_claims(claims: Sequence[Any], programme: Any) -> tuple[list[Any], list[Any]]:
+    """Split live claims into (publishable evidence, modelled partition).
+
+    Publishable = programme-matched, supported, non-modelled (the
+    ``list_publishable_for_entity`` boundary). Modelled = programme-matched,
+    modelled, not rejected — shown separately, never as measured evidence.
+    Rejected and unverified non-modelled claims are excluded from user
+    evidence entirely (a careful reader must not have to partition by hand).
+    """
+
+    publishable: list[Any] = []
+    modelled: list[Any] = []
+    for claim in claims:
+        if not _claim_matches_programme(claim, programme):
+            continue
+        if _is_modelled_claim(claim):
+            if not _is_rejected_claim(claim):
+                modelled.append(claim)
+        elif str(getattr(claim, "verification_status", "") or "").strip().lower() == "supported":
+            publishable.append(claim)
+    return publishable, modelled
+
+
+def _programme_evidence_page(
+    database: Database,
+    programme: Any,
+    *,
+    predicate: str | None = None,
+    partition: str = "publishable",
+) -> list[Any]:
+    """All evidence-page rows for one programme partition, qualifier-filtered.
+
+    Pages through ``evidence_page`` (which joins the provenance columns and
+    applies the partition boundary in SQL), then applies programme-qualifier
+    attribution in Python. Callers paginate the returned list, so totals stay
+    programme-scoped and true.
+    """
+
+    repo = ClaimsRepo(database)
+    rows: list[Any] = []
+    offset = 0
+    while True:
+        page = repo.evidence_page(
+            entity_id=programme.institution_id,
+            predicate=predicate,
+            limit=_CLAIMS_PAGE_SIZE,
+            offset=offset,
+            partition=partition,
+        )
+        rows.extend(page.items)
+        if len(page.items) < _CLAIMS_PAGE_SIZE:
+            break
+        offset += len(page.items)
+    return [row for row in rows if _claim_matches_programme(row, programme)]
+
+
 # --------------------------------------------------------------------------- app
 
 app = FastAPI(
@@ -211,6 +360,8 @@ async def _validation_handler(request: Request, exc: RequestValidationError) -> 
 
 
 async def _database_error_handler(request: Request, exc: Exception) -> JSONResponse:
+    """Connection-class failures: the database is unavailable (503)."""
+
     return _error(
         503,
         "database_unavailable",
@@ -219,8 +370,30 @@ async def _database_error_handler(request: Request, exc: Exception) -> JSONRespo
     )
 
 
+async def _database_bug_handler(request: Request, exc: Exception) -> JSONResponse:
+    """Programming/SQL errors are bugs in this service, not an outage.
+
+    Mapping every ``psycopg.Error`` to 503 (CR-23) hid SQL defects behind a
+    "database unavailable" page. Connection failures still answer 503; the
+    rest are logged with a traceback and answered 500 so the defect is
+    visible and actionable instead of masked.
+    """
+
+    logger.exception("database programming error on %s %s", request.method, request.url.path)
+    return _error(
+        500,
+        "internal_error",
+        "internal database error (programming/SQL); see server logs",
+    )
+
+
+# Backwards-compatible alias for the 503 handler name.
+_database_unavailable_handler = _database_error_handler
+
 app.add_exception_handler(DatabaseError, _database_error_handler)
-app.add_exception_handler(psycopg.Error, _database_error_handler)
+app.add_exception_handler(psycopg.OperationalError, _database_error_handler)
+app.add_exception_handler(psycopg.InterfaceError, _database_error_handler)
+app.add_exception_handler(psycopg.Error, _database_bug_handler)
 
 
 def require_admin(
@@ -410,6 +583,9 @@ def list_programmes(
     state: str | None = Query(default=None),
     institution_id: int | None = Query(default=None),
     q: str | None = Query(default=None),
+    # The user-facing listing is in-scope only (ARCH-03): out-of-scope rows
+    # are an audit set, reachable explicitly with ?in_scope=false.
+    in_scope: bool = Query(default=True),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
 ) -> dict[str, Any]:
@@ -419,6 +595,7 @@ def list_programmes(
         state=state,
         institution_id=institution_id,
         query=q,
+        in_scope=in_scope,
         limit=limit,
         offset=offset,
     )
@@ -452,7 +629,11 @@ def get_programme(
     institution = EntitiesRepo(database).get(programme.institution_id)
     # §6 has no programme->entity link: programme-level claims are attached to the
     # awarding institution entity and disambiguated by claims.qualifier_json.
-    claims = ClaimsRepo(database).list_for_entity(programme.institution_id)
+    # The user-facing detail partitions them (ARCH-02): supported non-modelled
+    # live claims for this programme are the evidence; modelled claims ride in
+    # a separate `modelled` partition; rejected/unverified claims are excluded.
+    live_claims = _all_live_claims(database, programme.institution_id)
+    claims, modelled = _partition_detail_claims(live_claims, programme)
     by_predicate: dict[str, list[dict[str, Any]]] = {}
     for claim in claims:
         by_predicate.setdefault(claim.predicate, []).append(claim.model_dump(mode="json"))
@@ -465,10 +646,20 @@ def get_programme(
         "institution": institution.model_dump(mode="json") if institution else None,
         "claims": [claim.model_dump(mode="json") for claim in claims],
         "claims_by_predicate": by_predicate,
+        "modelled": [claim.model_dump(mode="json") for claim in modelled],
         "costs": [item.model_dump(mode="json") for item in costs],
         "exams": [exam.model_dump(mode="json") for exam in exams],
         "score": score.model_dump(mode="json") if score else None,
     }
+    # Envelope versions come from the stored score row when one is served, so
+    # the page never stamps today's registry over yesterday's numbers.
+    if score is not None:
+        return _envelope(
+            payload,
+            claims_hash=score.claims_hash,
+            weights_version=score.weights_version,
+            scorer_version=score.scorer_version,
+        )
     return _envelope(payload, claims_hash=_claims_hash(claims))
 
 
@@ -486,20 +677,28 @@ def programme_evidence(
             status_code=404,
             detail={"code": "not_found", "message": f"programme {programme_id} not found"},
         )
-    page = ClaimsRepo(database).evidence_page(
-        entity_id=programme.institution_id,
-        predicate=predicate,
-        limit=limit,
-        offset=offset,
+    # User evidence boundary (ARCH-02): publishable claims only, partitioned
+    # from modelled; rejected/unverified never appear. Programme-qualifier
+    # attribution is applied over the full publishable set, then paginated, so
+    # `total` is the true programme-scoped count (not the entity count).
+    filtered = _programme_evidence_page(
+        database, programme, predicate=predicate, partition="publishable"
     )
+    modelled_page = _programme_evidence_page(
+        database, programme, predicate=predicate, partition="modelled"
+    )
+    items = filtered[offset : offset + limit]
+    modelled_items = modelled_page[offset : offset + limit]
     return _envelope(
         {
-            "items": [item.model_dump(mode="json") for item in page.items],
-            "total": page.total,
+            "items": [item.model_dump(mode="json") for item in items],
+            "total": len(filtered),
             "limit": limit,
             "offset": offset,
+            "modelled": [item.model_dump(mode="json") for item in modelled_items],
+            "modelled_total": len(modelled_page),
         },
-        claims_hash=_claims_hash(page.items),
+        claims_hash=_claims_hash(items),
     )
 
 
@@ -510,26 +709,179 @@ def programme_evidence(
 # never written back to config.
 
 
+def _coerce_boolish(value: Any) -> bool | str | None:
+    """Parse a profile-supplied boolean; ``"false"``/``"no"`` mean False.
+
+    Profiles arrive from the web form as typed booleans, but older clients
+    and stored drafts carry strings. A string must never count as truthy by
+    accident (CR-22: ``"false"`` counted as collateral available). Returns
+    ``"unknown"`` for the explicit unknown spellings and ``None`` when the
+    value is absent or unparseable — callers treat ``None`` as not stated.
+    """
+
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in {"true", "yes", "1", "on"}:
+            return True
+        if text in {"false", "no", "0", "off"}:
+            return False
+        if text in {"unknown", "", "prefer_not_to_say", "none"}:
+            return "unknown"
+    return None
+
+
+class _StrictModel(BaseModel):
+    """Request payload model: unknown keys are rejected, never ignored."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+_UnknownOrNumber = float | Literal["unknown"]
+
+
+class MarksPayload(_StrictModel):
+    board: str | None = None
+    class12_aggregate_pct: _UnknownOrNumber | None = None
+    pcb_pct: _UnknownOrNumber | None = None
+
+
+class EnglishTestPayload(_StrictModel):
+    type: str | Literal["unknown"] | None = None
+    score: _UnknownOrNumber | None = None
+    status: Literal["taken", "planned", "not_taken", "unknown"] | None = None
+
+
+class EntranceExamPayload(_StrictModel):
+    exam: str
+    score: _UnknownOrNumber | None = None
+    status: Literal["taken", "planned", "not_taken", "unknown"] | None = None
+
+
+class BudgetPayload(_StrictModel):
+    currency: str | None = None
+    annual_ceiling: _UnknownOrNumber | None = None
+    total_ceiling: _UnknownOrNumber | None = None
+    annual_family_income: float | None = None
+
+
+class FinancingPayload(_StrictModel):
+    loan_required: bool | Literal["unknown"] | None = None
+    family_income_band: str | None = None
+    annual_family_income: float | None = None
+    collateral_available: bool | Literal["unknown"] | None = None
+
+    @field_validator("loan_required", "collateral_available", mode="before")
+    @classmethod
+    def _parse_bool_strings(cls, value: Any) -> Any:
+        parsed = _coerce_boolish(value)
+        # Unparseable strings stay as-is so pydantic rejects them (422)
+        # instead of the value silently becoming "not stated".
+        return parsed if parsed is not None else value
+
+
+class QualitativePayload(_StrictModel):
+    extracurriculars: int | Literal["unknown"] | None = None
+    leadership: int | Literal["unknown"] | None = None
+    clinical_exposure: int | Literal["unknown"] | None = None
+
+
+class ProfilePayload(_StrictModel):
+    """Typed profile (CR-22): unknown keys and wrong types are 422s.
+
+    Mirrors the web profile schema (``apps/web/lib/types.ts``) plus the
+    point-income fields the API has always accepted
+    (``financing.annual_family_income`` etc.). ``regions`` /
+    ``risk_appetite`` / ``qualitative`` are accepted and carried, but no
+    scoring/filter semantics consume them yet — the web form says so
+    honestly instead of inventing behaviour here.
+    """
+
+    nationality: str | Literal["unknown"] | None = None
+    target_intake_year: int | Literal["unknown"] | None = None
+    target_field: str | Literal["unknown"] | None = None
+    family_income_annual: float | None = None
+    credential_levels: (
+        list[
+            Literal["degree", "diploma", "lateral_entry", "certificate", "postgraduate", "unknown"]
+        ]
+        | None
+    ) = None
+    marks: MarksPayload | None = None
+    english_test: EnglishTestPayload | None = None
+    entrance_exams: list[EntranceExamPayload] | None = None
+    budget: BudgetPayload | None = None
+    financing: FinancingPayload | None = None
+    living_preference: list[Literal["hostel", "independent", "unknown"]] | None = None
+    travel_for_exams: Literal["yes", "no", "unknown"] | None = None
+    regions: list[str] | None = None
+    qualitative: QualitativePayload | None = None
+    risk_appetite: Literal["must_be_safe", "estimated_ok", "speculative_ok", "unknown"] | None = (
+        None
+    )
+
+
+def _profile_dict(profile: ProfilePayload | Mapping[str, Any] | None) -> dict[str, Any]:
+    """The plain dict the scoring/filter engines consume."""
+
+    if profile is None:
+        return {}
+    if isinstance(profile, BaseModel):
+        return profile.model_dump(exclude_unset=True)
+    return dict(profile)
+
+
+#: Physical ceiling on compare fan-out (CR-22): compare scoring is
+#: per-programme compute in one request; more than this belongs in rankings.
+COMPARE_MAX_IDS = 20
+
+
 class RankingsRequest(BaseModel):
-    profile: dict[str, Any]
+    profile: ProfilePayload
     weights: dict[str, float] | None = None
-    limit: int = Field(default=100, ge=1, le=500)
+    # No silent cap (ARCH-21/CR-14): `limit`/`offset` paginate the globally
+    # sorted ranked set and the response reports the true `total` plus
+    # `remaining`. The physical bound is response size — callers must page
+    # instead of asking for everything at once.
+    limit: int = Field(default=100, ge=1)
+    offset: int = Field(default=0, ge=0)
 
 
 class ProfileRequest(BaseModel):
-    profile: dict[str, Any]
-    limit: int = Field(default=200, ge=1, le=500)
+    profile: ProfilePayload
+    limit: int = Field(default=200, ge=1)
+    offset: int = Field(default=0, ge=0)
 
 
 class ProgrammeCostRequest(BaseModel):
     """Profile travels in the body only (never in a URL, never persisted)."""
 
-    profile: dict[str, Any]
+    profile: ProfilePayload
     living: Literal["hostel", "independent"] = "hostel"
 
 
 class ProgrammeFiltersRequest(BaseModel):
-    profile: dict[str, Any]
+    profile: ProfilePayload
+
+
+class CompareRequest(BaseModel):
+    """POST compare (CR-18): same profile/cost/scoring path as rankings."""
+
+    ids: list[int] = Field(min_length=2, max_length=COMPARE_MAX_IDS)
+    profile: ProfilePayload = Field(default_factory=ProfilePayload)
+
+
+class RerunRequest(BaseModel):
+    """Scoring rerun inputs (CR-20): profile, weights and paging are honoured."""
+
+    profile: ProfilePayload = Field(default_factory=ProfilePayload)
+    weights: dict[str, float] | None = None
+    weights_version: str | None = None
+    limit: int | None = Field(default=None, ge=1)
+    offset: int = Field(default=0, ge=0)
 
 
 class WeightOverrideError(ValueError):
@@ -669,16 +1021,14 @@ def _financing_context(
         )
 
     financing = _financing_dict(profile)
-    loan_required = financing.get("loan_required")
-    if isinstance(loan_required, str):
-        loan_required = loan_required.strip().lower() not in {"no", "false", "unknown", ""}
+    loan_required = _coerce_boolish(financing.get("loan_required"))
     if loan_required is False:
         loan = loan.model_copy(update={"principal": 0.0})
     else:
-        collateral = financing.get("collateral_available")
-        if isinstance(collateral, str):
-            collateral = collateral.strip().lower() not in {"unknown", "", "prefer_not_to_say"}
-        if collateral is None:
+        # String booleans parse correctly (CR-22): "false"/"no" are False,
+        # never counted as collateral available by mere non-emptiness.
+        collateral = _coerce_boolish(financing.get("collateral_available"))
+        if collateral is None or collateral == "unknown":
             reasons.append(
                 "collateral: the profile does not state collateral availability; "
                 "lender sanction eligibility is not modelled and no approval is implied"
@@ -713,20 +1063,40 @@ def _cost_snapshot(
     records = CostItemsRepo(database).list_for_programme(programme.id)
     if not records:
         return None
-    items = [
-        CostItem(
-            category=record.category,
-            label=record.label,
-            amount=float(record.amount),
-            currency=record.currency,
-            period=record.period,
-            method="extracted",
-            confidence=float(record.confidence if record.confidence is not None else 1.0),
-            basis=record.basis,
-            source_claim_id=record.source_claim_id,
+    # Method/confidence come from the stored row (CR-06), falling back to the
+    # source claim — never a hardcoded "extracted"/1.0. A row with neither
+    # reports method "unknown" and confidence 0.0 (the widest honest band),
+    # because inventing precision would fabricate certainty.
+    claims_by_id = {getattr(claim, "id", None): claim for claim in claims}
+    items = []
+    for record in records:
+        source_claim = claims_by_id.get(record.source_claim_id)
+        if source_claim is None and record.source_claim_id is not None:
+            source_claim = ClaimsRepo(database).get(int(record.source_claim_id))
+        method = (
+            getattr(record, "method", None)
+            or (getattr(source_claim, "method", None) if source_claim else None)
+            or "unknown"
         )
-        for record in records
-    ]
+        if record.confidence is not None:
+            confidence = float(record.confidence)
+        elif source_claim is not None and getattr(source_claim, "confidence", None) is not None:
+            confidence = float(source_claim.confidence)
+        else:
+            confidence = 0.0
+        items.append(
+            CostItem(
+                category=record.category,
+                label=record.label,
+                amount=float(record.amount),
+                currency=record.currency,
+                period=record.period,
+                method=method,
+                confidence=confidence,
+                basis=record.basis,
+                source_claim_id=record.source_claim_id,
+            )
+        )
     # Registry errors are not "unmodellable": they propagate (invariant 11).
     rules = CostRules.from_config(registry.cost_rules)
 
@@ -750,20 +1120,53 @@ def _cost_snapshot(
         return None
 
 
-def _score_row(
+def _living_for_profile(profile: Mapping[str, Any]) -> str:
+    """Rankings cost scenario from ``living_preference`` (CR-07).
+
+    The cost model has exactly two living scenarios (``hostel`` /
+    ``independent``, config/cost_rules.yaml); the first preference naming one
+    of them wins, and missing/``unknown``/unrecognised preferences fall back
+    to the ``hostel`` scenario — a modelled default, labelled as such by the
+    cost snapshot, never silently presented as the user's choice.
+    """
+
+    preferences = profile.get("living_preference")
+    if isinstance(preferences, str):
+        preferences = [preferences]
+    for preference in preferences or []:
+        if preference in {"hostel", "independent"}:
+            return str(preference)
+    return "hostel"
+
+
+def _score_result(
     database: Database,
     registry: Registry,
     config: ScoringConfig,
     programme: Any,
     claims: Sequence[Any],
     profile: Mapping[str, Any],
-) -> dict[str, Any]:
+) -> tuple[Any, Any, Any]:
+    """The one scoring path shared by rankings, compare and rerun (CR-18/20).
+
+    Publishable programme-scoped claims, the caller's profile, the living
+    scenario the profile maps to, and filter decisions all enter identically
+    — no endpoint scores through a diverging empty-profile shortcut.
+    """
+
     from fmd.filters import evaluate_all
     from fmd.score import score_programme
 
     view = _programme_view(programme, claims)
     summary = evaluate_all(view, profile)
-    cost = _cost_snapshot(database, registry, programme, claims, living="hostel", profile=profile)
+    cost = _cost_snapshot(
+        database,
+        registry,
+        programme,
+        claims,
+        living=_living_for_profile(profile),
+        profile=profile,
+    )
     result = score_programme(
         programme.institution_id,
         view,
@@ -774,6 +1177,18 @@ def _score_row(
         cost_rules=registry.cost_rules,
         filter_decisions=list(summary.decisions.values()),
     )
+    return result, cost, summary
+
+
+def _score_row(
+    database: Database,
+    registry: Registry,
+    config: ScoringConfig,
+    programme: Any,
+    claims: Sequence[Any],
+    profile: Mapping[str, Any],
+) -> dict[str, Any]:
+    result, cost, summary = _score_result(database, registry, config, programme, claims, profile)
     composite = result.composite.as_dict()
     return {
         "programme": _programme_json(programme),
@@ -794,6 +1209,8 @@ def _score_row(
 
 
 def _all_programmes(database: Database, limit: int) -> list[Any]:
+    """One bounded page of programmes (legacy helper; see _rankable_programmes)."""
+
     return ProgrammesRepo(database).list(ProgrammeFilter(limit=limit, offset=0))
 
 
@@ -808,8 +1225,41 @@ def _rankable(programmes: Sequence[Any]) -> list[Any]:
     return [programme for programme in programmes if is_scoreable(programme)]
 
 
+def _rankable_programmes(database: Database) -> list[Any]:
+    """Every rankable programme, paged (no silent first-page cap, ARCH-21)."""
+
+    repo = ProgrammesRepo(database)
+    programmes: list[Any] = []
+    offset = 0
+    while True:
+        page = repo.list(ProgrammeFilter(limit=_CLAIMS_PAGE_SIZE, offset=offset))
+        programmes.extend(page)
+        if len(page) < _CLAIMS_PAGE_SIZE:
+            break
+        offset += len(page)
+    return _rankable(programmes)
+
+
+def _is_database_error(exc: BaseException) -> bool:
+    """Connection/programming DB failures propagate; per-row faults isolate."""
+
+    return isinstance(exc, (DatabaseError, psycopg.Error))
+
+
+def _row_failure(programme: Any, exc: Exception) -> dict[str, Any]:
+    return {
+        "programme_id": getattr(programme, "id", None),
+        "programme_name": getattr(programme, "name", None),
+        "error_code": type(exc).__name__,
+        "error": str(exc)[:300],
+    }
+
+
 def _claims_for(database: Database, programme: Any) -> list[Any]:
-    return ClaimsRepo(database).list_for_entity(programme.institution_id)
+    """Publishable, programme-attributed claims for scoring/filtering/cost."""
+
+    publishable = _all_publishable_claims(database, programme.institution_id)
+    return [claim for claim in publishable if _claim_matches_programme(claim, programme)]
 
 
 def _sorted_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -843,18 +1293,40 @@ def rankings(
             detail={"code": "invalid_weights", "message": str(exc)},
         ) from exc
 
-    programmes = _rankable(_all_programmes(database, request.limit))
+    profile = _profile_dict(request.profile)
+    programmes = _rankable_programmes(database)
+    # True total from SQL (ARCH-21/CR-14), never len(rows) of a loaded page.
+    total = ProgrammesRepo(database).count_rankable()
     rows: list[dict[str, Any]] = []
+    failures: list[dict[str, Any]] = []
     all_claims: list[Any] = []
     for programme in programmes:
-        claims = _claims_for(database, programme)
+        try:
+            claims = _claims_for(database, programme)
+            row = _score_row(database, registry, config, programme, claims, profile)
+        except Exception as exc:
+            if _is_database_error(exc):
+                raise
+            # Per-row isolation (ARCH-03): one poisoned programme is a recorded
+            # failure entry, never a 500 for the whole ranking.
+            logger.warning("rankings: programme %s failed: %s", programme.id, exc)
+            failures.append(_row_failure(programme, exc))
+            continue
         all_claims.extend(claims)
-        rows.append(_score_row(database, registry, config, programme, claims, request.profile))
+        rows.append(row)
 
+    ordered = _sorted_rows(rows)
+    page_items = ordered[request.offset : request.offset + request.limit]
+    remaining = max(0, total - request.offset - len(page_items))
     return _envelope(
         {
-            "items": _sorted_rows(rows),
-            "total": len(rows),
+            "items": page_items,
+            "total": total,
+            "limit": request.limit,
+            "offset": request.offset,
+            "remaining": remaining,
+            "failures": failures,
+            "failed_total": len(failures),
             "weights": dict(config.weights),
             "profile_persisted": False,
         },
@@ -971,7 +1443,9 @@ def programme_cost(
     registry = _registry_or_500()
     claims = _claims_for(database, programme)
 
-    _loan, _income, financing_reasons = _financing_context(registry, claims, request.profile)
+    _loan, _income, financing_reasons = _financing_context(
+        registry, claims, _profile_dict(request.profile)
+    )
     reasons = _cost_unknown_reasons(claims, financing_reasons)
 
     snapshots: dict[str, Any] = {}
@@ -982,7 +1456,7 @@ def programme_cost(
             programme,
             claims,
             living=scenario,
-            profile=request.profile,
+            profile=_profile_dict(request.profile),
         )
         if snapshot is not None:
             snapshots[scenario] = snapshot
@@ -1102,7 +1576,9 @@ def programme_filters(
     registry = _registry_or_500()
     claims = _claims_for(database, programme)
     context = FilterContext.from_registry(registry)
-    summary = evaluate_all(_programme_view(programme, claims), request.profile, context=context)
+    summary = evaluate_all(
+        _programme_view(programme, claims), _profile_dict(request.profile), context=context
+    )
     decisions = [summary.decisions[filter_id].as_dict() for filter_id in summary.order]
     return _envelope(
         {
@@ -1120,22 +1596,33 @@ def programme_filters(
     )
 
 
-@app.get("/api/compare")
-def compare_programmes(
-    database: DatabaseDep,
-    ids: str = Query(..., description="comma-separated programme ids"),
+def _compare_impl(
+    database: Database,
+    requested: list[int],
+    profile: Mapping[str, Any],
 ) -> dict[str, Any]:
+    """Shared compare scoring (CR-18): identical path to rankings.
+
+    Each programme is scored through ``_score_result`` with the caller's
+    profile, publishable programme-scoped claims and its cost snapshot, so
+    compare sub-scores equal rankings sub-scores for the same profile.
+    Per-row scoring failures are isolated into ``failures``; unknown or
+    unrankable explicitly-requested ids remain whole-request errors.
+    """
+
     from fmd.score.aggregate import compare, pareto_matrix
 
-    try:
-        requested = [int(item) for item in ids.split(",") if item.strip()]
-    except ValueError as exc:
+    if len(requested) > COMPARE_MAX_IDS:
         raise HTTPException(
             status_code=422,
-            detail={"code": "invalid_ids", "message": "ids must be comma-separated integers"},
-        ) from exc
-    requested = list(dict.fromkeys(requested))
-    if len(requested) < 2:
+            detail={
+                "code": "invalid_ids",
+                "message": f"at most {COMPARE_MAX_IDS} programme ids can be compared",
+            },
+        )
+    # Distinct count, not raw length: POST [id, id] dedups to one programme
+    # and must 422 exactly like GET (a one-row "comparison" is not one).
+    if len(set(requested)) < 2:
         raise HTTPException(
             status_code=422,
             detail={"code": "invalid_ids", "message": "at least two programme ids are required"},
@@ -1149,8 +1636,8 @@ def compare_programmes(
     config, version = _resolved_scoring(registry, None)
     repo = ProgrammesRepo(database)
     rows: dict[str, dict[str, Any]] = {}
-    programmes: dict[str, Any] = {}
     all_claims: list[Any] = []
+    failures: list[dict[str, Any]] = []
     for programme_id in requested:
         programme = repo.get(programme_id)
         if programme is None:
@@ -1169,20 +1656,18 @@ def compare_programmes(
                     ),
                 },
             )
-        claims = _claims_for(database, programme)
+        try:
+            claims = _claims_for(database, programme)
+            result, _cost, _summary = _score_result(
+                database, registry, config, programme, claims, profile
+            )
+        except Exception as exc:
+            if _is_database_error(exc):
+                raise
+            logger.warning("compare: programme %s failed: %s", programme_id, exc)
+            failures.append(_row_failure(programme, exc))
+            continue
         all_claims.extend(claims)
-        view = _programme_view(programme, claims)
-        from fmd.score import score_programme
-
-        result = score_programme(
-            programme.institution_id,
-            view,
-            {},
-            claims,
-            config=config,
-            cost_rules=registry.cost_rules,
-        )
-        programmes[str(programme_id)] = programme
         rows[str(programme_id)] = {key: value.as_dict() for key, value in result.sub_scores.items()}
 
     matrix = pareto_matrix(rows)
@@ -1230,10 +1715,52 @@ def compare_programmes(
             "not_comparable_pairs": [
                 key for key, item in comparisons.items() if item["verdict"] == "not_comparable"
             ],
+            # Additive: the sub-scores behind the matrix, so parity with
+            # rankings is directly checkable by clients and tests.
+            "sub_scores": rows,
+            "failures": failures,
+            "failed_total": len(failures),
+            "profile_persisted": False,
         },
         claims_hash=_claims_hash(all_claims),
         weights_version=version,
     )
+
+
+@app.post("/api/compare")
+def compare_programmes_post(request: CompareRequest, database: DatabaseDep) -> dict[str, Any]:
+    """Compare with the caller's profile (CR-18) — the rankings scoring path."""
+
+    requested = list(dict.fromkeys(request.ids))
+    return _compare_impl(database, requested, _profile_dict(request.profile))
+
+
+@app.get("/api/compare")
+def compare_programmes(
+    database: DatabaseDep,
+    ids: str = Query(..., description="comma-separated programme ids"),
+) -> dict[str, Any]:
+    """Legacy compare without a profile body; POST /api/compare is preferred.
+
+    Kept for existing clients: it scores with an empty profile through the
+    same shared path, so it cannot diverge from rankings given `{}` — but
+    profiles must never travel in a URL, so new callers use POST.
+    """
+
+    try:
+        requested = [int(item) for item in ids.split(",") if item.strip()]
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "invalid_ids", "message": "ids must be comma-separated integers"},
+        ) from exc
+    requested = list(dict.fromkeys(requested))
+    if len(requested) < 2:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "invalid_ids", "message": "at least two programme ids are required"},
+        )
+    return _compare_impl(database, requested, {})
 
 
 def _exam_status(
@@ -1246,19 +1773,21 @@ def _exam_status(
     month_value: str | None = None,
     printed_value: Any | None = None,
 ) -> tuple[str, bool, str]:
-    """The /api/exams verdict for one stored window.
+    """The /api/exams verdict for one stored window (CR-19).
 
-    Mirrors the ``exam_registration_open`` filter's rules (the filter is
-    authoritative; this projection exists so the exams page can explain
-    itself): stale beyond TTL ⇒ unverified, a month-precision window is
-    unverified inside the printed month rather than given a fabricated day,
-    and a day-precision close never shifts the printed day (date-only closes
-    stay open through the whole IST day; printed times are IST). The stored
-    column is only a projection, so ``printed_value`` (the claim's own value)
-    is preferred for the day boundary when it is available.
+    One window evaluator, shared with the filters: the month/day precision
+    rules live only in ``fmd.filters.impl._window_outcome`` (used by the
+    authoritative ``exam_registration_open`` filter), and this projection
+    calls it instead of duplicating its logic. Stale beyond TTL ⇒
+    unverified is applied here first, exactly as the filter applies it
+    before delegating. The stored column is only a projection, so
+    ``printed_value`` (the claim's own value) is preferred for the day
+    boundary when it is available.
     """
 
-    from fmd.filters.impl import _close_instant, _month_bounds
+    from types import SimpleNamespace
+
+    from fmd.filters.impl import _window_outcome
 
     if closes is None and month_value is None:
         return "unverified", False, "no registration window extracted"
@@ -1271,42 +1800,16 @@ def _exam_status(
     age_days = (now - observed).total_seconds() / 86_400.0
     if age_days > ttl_days:
         return "unverified", True, f"window observed {age_days:.1f}d ago exceeds TTL {ttl_days}d"
-    if precision == "month":
-        bounds = _month_bounds(month_value if month_value is not None else closes)
-        if bounds is None:
-            return (
-                "unverified",
-                False,
-                f"month-precision window {month_value or closes!r} unparseable",
-            )
-        start, end = bounds
-        if now >= end:
-            return (
-                "closed",
-                False,
-                f"registration closed by end of {month_value or start.date().isoformat()[:7]} "
-                "(month precision)",
-            )
-        if now >= start:
-            return (
-                "unverified",
-                False,
-                "closes sometime in "
-                f"{month_value or start.date().isoformat()[:7]} (month precision); "
-                "no day is printed — verify with the authority",
-            )
-        return (
-            "open",
-            False,
-            f"registration closes sometime in {month_value or start.date().isoformat()[:7]}, "
-            "after now (month precision)",
-        )
-    close_at = _close_instant(printed_value if printed_value is not None else closes)
-    if close_at is None:
-        return "unverified", False, "closing date unparseable"
-    if now < close_at:
-        return "open", False, f"registration closes {close_at.date().isoformat()}"
-    return "closed", False, f"registration closed {close_at.date().isoformat()}"
+    value = month_value if precision == "month" else printed_value
+    if value is None:
+        value = closes
+    window_claim = SimpleNamespace(
+        value=value,
+        qualifier={"precision": precision or "day"},
+    )
+    _exam_id, result, _claim, reason, _stale = _window_outcome("exam", window_claim, now)
+    status = {"pass": "open", "fail": "closed", "unknown": "unverified"}[result]
+    return status, False, reason
 
 
 def _profile_target_cycle(profile: Mapping[str, Any]) -> int | None:
@@ -1328,18 +1831,32 @@ def _window_claim_for(
 
 
 def _programmes_by_required_exam(database: Database) -> dict[str, list[int]]:
-    """exam_id → programme ids whose extracted claims require that exam."""
+    """exam_id → programme ids whose extracted claims require that exam.
+
+    Pages every programme (no first-1000 cap) and applies the same
+    programme-qualifier attribution as scoring, so a claim qualified to a
+    sibling programme never links this programme to the exam. Claims load
+    through the publishable accessor (supported, non-modelled, live), so a
+    rejected or modelled ``exam_required`` claim can never link a programme.
+    """
 
     mapping: dict[str, set[int]] = {}
     repo = ProgrammesRepo(database)
-    claims_repo = ClaimsRepo(database)
-    for programme in repo.list(ProgrammeFilter(limit=1000, offset=0)):
-        for claim in claims_repo.list_for_entity(programme.institution_id):
-            if claim.predicate != "exam_required":
-                continue
-            exam_id = (claim.qualifier or {}).get("exam_id") or claim.value
-            if exam_id:
-                mapping.setdefault(str(exam_id), set()).add(programme.id)
+    offset = 0
+    while True:
+        programmes = repo.list(ProgrammeFilter(limit=_CLAIMS_PAGE_SIZE, offset=offset))
+        for programme in programmes:
+            for claim in _all_publishable_claims(database, programme.institution_id):
+                if getattr(claim, "predicate", None) != "exam_required":
+                    continue
+                if not _claim_matches_programme(claim, programme):
+                    continue
+                exam_id = (claim.qualifier or {}).get("exam_id") or claim.value
+                if exam_id:
+                    mapping.setdefault(str(exam_id), set()).add(programme.id)
+        if len(programmes) < _CLAIMS_PAGE_SIZE:
+            break
+        offset += len(programmes)
     return {exam_id: sorted(ids) for exam_id, ids in sorted(mapping.items())}
 
 
@@ -1382,22 +1899,22 @@ def _deadline_sort_instant(
 
 
 @app.post("/api/exams")
-def exam_windows(request: ProfileRequest) -> dict[str, Any]:
+def exam_windows(request: ProfileRequest, database: DatabaseDep) -> dict[str, Any]:
+    """Exam windows for a profile. A database outage is 503 (CR-19), never
+    an empty "no registration window extracted" list: absence of evidence
+    and absence of the database are different facts."""
+
     registry = _registry()
     if registry is None:
         raise HTTPException(
             status_code=500,
             detail={"code": "config_invalid", "message": "config registry failed to load"},
         )
-    try:
-        database: Database | None = get_database()
-    except DatabaseError:
-        database = None
 
     policy = registry.weights.filter_policy
     ttl = int(policy.stale_exam_window_ttl_days)
     now = datetime.now(UTC)
-    profile = request.profile
+    profile = _profile_dict(request.profile)
     travel_pref = str(profile.get("travel_for_exams", "")).strip().lower()
     forbids_travel = travel_pref in {"no", "false", "none", "not_allowed", "avoids"}
     target_cycle = _profile_target_cycle(profile)
@@ -1606,15 +2123,30 @@ def exclusions(
     config, version = _resolved_scoring(registry, None)
     from fmd.filters import evaluate_all
 
-    programmes = _all_programmes(database, request.limit)
+    # Gated to the rankable set (ARCH-03) and evaluated over all of it
+    # (ARCH-21): `limit`/`offset` paginate the excluded list only, while the
+    # histograms and totals cover every rankable programme (SQL count).
+    profile = _profile_dict(request.profile)
+    programmes = _rankable_programmes(database)
+    rankable_total = ProgrammesRepo(database).count_rankable()
     histogram: dict[str, int] = {}
     unknown_histogram: dict[str, int] = {}
     excluded: list[dict[str, Any]] = []
+    failures: list[dict[str, Any]] = []
     all_claims: list[Any] = []
+    evaluated = 0
     for programme in programmes:
-        claims = _claims_for(database, programme)
+        try:
+            claims = _claims_for(database, programme)
+            summary = evaluate_all(_programme_view(programme, claims), profile)
+        except Exception as exc:
+            if _is_database_error(exc):
+                raise
+            logger.warning("exclusions: programme %s failed: %s", programme.id, exc)
+            failures.append(_row_failure(programme, exc))
+            continue
+        evaluated += 1
         all_claims.extend(claims)
-        summary = evaluate_all(_programme_view(programme, claims), request.profile)
         for filter_id, decision in summary.decisions.items():
             if decision.result == "fail":
                 histogram[filter_id] = histogram.get(filter_id, 0) + 1
@@ -1633,13 +2165,20 @@ def exclusions(
                     ],
                 }
             )
+    page_excluded = excluded[request.offset : request.offset + request.limit]
     return _envelope(
         {
             "histogram": histogram,
             "unknown_histogram": unknown_histogram,
-            "excluded": excluded,
+            "excluded": page_excluded,
             "excluded_total": len(excluded),
-            "evaluated_total": len(programmes),
+            "evaluated_total": evaluated,
+            "rankable_total": rankable_total,
+            "limit": request.limit,
+            "offset": request.offset,
+            "remaining_excluded": max(0, len(excluded) - request.offset - len(page_excluded)),
+            "failures": failures,
+            "failed_total": len(failures),
             "profile_persisted": False,
         },
         claims_hash=_claims_hash(all_claims),
@@ -1706,6 +2245,11 @@ def require_review_admin(
 class ClaimReviewActionRequest(BaseModel):
     action: Literal["accept", "reject", "correct"]
     corrected_quote: str | None = None
+    # CR-16: a correction may carry the corrected value/unit. The span must
+    # contain the new value (validated in _correct_claim) — a corrected
+    # quote with the old value copied over is not a correction.
+    corrected_value: Any = None
+    corrected_unit: str | None = None
     note: str | None = None
 
 
@@ -1827,6 +2371,54 @@ def review_audit(
     )
 
 
+@app.get("/api/review/claims/{claim_id}/context")
+def review_claim_context(
+    claim_id: int,
+    _admin: Annotated[None, Depends(require_review_admin)],
+    database: DatabaseDep,
+) -> dict[str, Any]:
+    """Extraction text around a claim's span, for highlighted review (CR-76).
+
+    Returns the exact ``[char_start, char_end]`` slice plus a bounded window
+    of source context either side, so a reviewer can see the quote in situ
+    and reject a mis-anchored claim without leaving the console.
+    """
+
+    claim = ClaimsRepo(database).get(claim_id)
+    if claim is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "not_found", "message": f"claim {claim_id} not found"},
+        )
+    extraction = ExtractionsRepo(database).get(claim.extraction_id)
+    if extraction is None:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "code": "extraction_not_found",
+                "message": f"extraction {claim.extraction_id} for claim {claim_id} not found",
+            },
+        )
+    text = extraction.text or ""
+    start = max(0, min(int(claim.char_start or 0), len(text)))
+    end = max(start, min(int(claim.char_end or start), len(text)))
+    window = 1000
+    context_start = max(0, start - window)
+    payload = {
+        "claim_id": claim.id,
+        "extraction_id": extraction.id,
+        "char_start": start,
+        "char_end": end,
+        "quote": claim.quote,
+        "before": text[context_start:start],
+        "highlighted": text[start:end],
+        "after": text[end : end + window],
+        "context_start": context_start,
+        "span_resolves": text[start:end] == claim.quote,
+    }
+    return _envelope(payload, claims_hash=_claims_hash([claim]))
+
+
 def _already_done(
     claim: Any,
     *,
@@ -1946,6 +2538,30 @@ def review_claim_action(
     )
 
 
+def _value_appears_in_quote(value: Any, quote: str) -> bool:
+    """True when the corrected value literally occurs in the corrected quote.
+
+    Numbers match their plain, integral and thousands-grouped spellings
+    (``42000`` occurs in ``Rs 42,000``); booleans match case-insensitively;
+    everything else matches its string form. An empty/absent value never
+    counts as occurring.
+    """
+
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return str(value).lower() in quote.lower()
+    needles: list[str] = []
+    if isinstance(value, (int, float)):
+        needles.append(str(value))
+        if float(value).is_integer():
+            needles.append(str(int(value)))
+            needles.append(f"{int(value):,}")
+    else:
+        needles.append(str(value))
+    return any(needle and needle in quote for needle in needles)
+
+
 def _correct_claim(
     database: Database,
     claim: Any,
@@ -1974,6 +2590,23 @@ def _correct_claim(
             },
         )
 
+    # CR-16: the replacement carries the reviewer's corrected value/unit —
+    # copying the old value over a new quote would publish the old number
+    # with a new span. A supplied value must occur inside the corrected
+    # quote, or there is no honest span for it (invariant 3).
+    value_provided = "corrected_value" in request.model_fields_set
+    new_value = request.corrected_value if value_provided else claim.value
+    new_unit = request.corrected_unit if request.corrected_unit is not None else claim.unit
+    if value_provided and not _value_appears_in_quote(new_value, corrected):
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "corrected_value_not_in_quote",
+                "message": "corrected_value does not occur in corrected_quote; a "
+                "correction must stay resolvable to the same snapshot span",
+            },
+        )
+
     audit = ReviewAuditRepo(database).record(
         ReviewAuditCreate(
             kind="claim",
@@ -1983,6 +2616,8 @@ def _correct_claim(
             details={
                 "note": request.note,
                 "corrected_quote": corrected,
+                "corrected_value": new_value if value_provided else None,
+                "corrected_unit": new_unit,
                 "superseded_by_created": True,
             },
         )
@@ -1993,8 +2628,8 @@ def _correct_claim(
             extraction_id=claim.extraction_id,
             entity_id=claim.entity_id,
             predicate=claim.predicate,
-            value=claim.value,
-            unit=claim.unit,
+            value=new_value,
+            unit=new_unit,
             qualifier=claim.qualifier,
             quote=corrected,
             char_start=char_start,
@@ -2207,13 +2842,26 @@ def review_document_action(
     )
 
 
+_OPTIONAL_BODY: Any = Body(default=None)
+
+
 @app.post("/api/scoring/rerun")
 def scoring_rerun(
     # Admin gate resolves before the database dependency: an unauthorised call
     # must answer 401/503 without first probing (or waiting on) Postgres.
     _admin: Annotated[None, Depends(require_admin)],
     database: DatabaseDep,
+    request: RerunRequest | None = _OPTIONAL_BODY,
 ) -> dict[str, Any]:
+    """Rescore through the rankings path (CR-20/25 parity).
+
+    The caller's profile and weights are honoured exactly as in rankings;
+    a ``weights_version`` input must match the resolved version or the rerun
+    is refused (422) instead of silently rescoring under different weights.
+    Work pages over the whole rankable set — no silent first-500 cap — with
+    per-programme isolation: successes persist, failures are reported.
+    """
+
     registry = _registry()
     if registry is None:
         raise HTTPException(
@@ -2222,34 +2870,85 @@ def scoring_rerun(
         )
     from fmd.score.persist import persist_score
 
-    config, version = _resolved_scoring(registry, None)
-    programmes = _rankable(_all_programmes(database, 500))
+    body = request or RerunRequest()
+    try:
+        config, version = _resolved_scoring(registry, body.weights)
+    except WeightOverrideError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "invalid_weights", "message": str(exc)},
+        ) from exc
+    if body.weights_version is not None and body.weights_version != version:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "stale_weights_version",
+                "message": (
+                    f"weights_version {body.weights_version!r} does not match the "
+                    f"resolved version {version!r}; refusing to rescore under "
+                    "different weights than requested"
+                ),
+            },
+        )
+    profile = _profile_dict(body.profile)
+    programmes = _rankable_programmes(database)
+    total = ProgrammesRepo(database).count_rankable()
+    if body.limit is not None:
+        programmes_page = programmes[body.offset : body.offset + body.limit]
+    else:
+        programmes_page = programmes[body.offset :]
     written = 0
     skipped = 0
-    from fmd.score import score_programme
+    failures: list[dict[str, Any]] = []
 
-    for programme in programmes:
-        claims = _claims_for(database, programme)
-        scored = score_programme(
-            programme.institution_id,
-            _programme_view(programme, claims),
-            {},
-            claims,
-            config=config,
-            cost_rules=registry.cost_rules,
-        )
-        latest = _latest_score(database, programme)
-        if (
-            latest is not None
-            and latest.claims_hash == scored.claims_hash
-            and latest.scorer_version == scored.scorer_version
-            and latest.weights_version == scored.weights_version
-        ):
-            skipped += 1
-            continue
-        persist_score(database, scored)
-        written += 1
+    for programme in programmes_page:
+        try:
+            claims = _claims_for(database, programme)
+            scored, _cost, _summary = _score_result(
+                database, registry, config, programme, claims, profile
+            )
+            latest = _latest_score(database, programme)
+            # Full skip identity (mirror orchestrate/score.py): the
+            # predicate-registry version and profile hash live in
+            # result_json. A row without result_json has UNKNOWN identity
+            # here and never matches, so it rescores exactly once; a
+            # profile change (e.g. hostel -> independent) must rescore,
+            # never silently keep the old-profile score.
+            latest_result = getattr(latest, "result", None) or {}
+            if (
+                latest is not None
+                and latest.claims_hash == scored.claims_hash
+                and latest.scorer_version == scored.scorer_version
+                and latest.weights_version == scored.weights_version
+                and latest_result.get("predicate_registry_version")
+                == getattr(scored, "predicate_registry_version", None)
+                and latest_result.get("profile_hash") == getattr(scored, "profile_hash", None)
+            ):
+                skipped += 1
+                continue
+            persist_score(database, scored)
+            written += 1
+        except Exception as exc:
+            if _is_database_error(exc):
+                raise
+            logger.warning("rerun: programme %s failed: %s", programme.id, exc)
+            failures.append(_row_failure(programme, exc))
+
+    processed = len(programmes_page)
+    remaining = max(0, total - body.offset - processed)
     return _envelope(
-        {"written": written, "skipped": skipped, "total": len(programmes)},
+        {
+            "written": written,
+            "skipped": skipped,
+            "failed_total": len(failures),
+            "failures": failures,
+            "total": total,
+            "processed": processed,
+            "remaining": remaining,
+            "limit": body.limit,
+            "offset": body.offset,
+            "weights_version_applied": version,
+            "profile_persisted": False,
+        },
         weights_version=version,
     )

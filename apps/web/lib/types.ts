@@ -205,6 +205,8 @@ export const claimEvidencePageSchema = z.object({
   total: z.number(),
   limit: z.number(),
   offset: z.number(),
+  modelled: z.array(claimSchema).optional(),
+  modelled_total: z.number().optional(),
 });
 export type ClaimEvidencePage = z.infer<typeof claimEvidencePageSchema>;
 
@@ -330,6 +332,16 @@ export const scoreResultSchema = z.object({
 });
 export type ScoreResult = z.infer<typeof scoreResultSchema>;
 
+export const gamingFlagSchema = z.object({
+  flag_id: z.string(),
+  weight: z.number().optional(),
+  claim_id: z.union([z.number(), z.string()]).nullable().optional(),
+  predicate: z.string().optional(),
+  evidence: z.string().optional(),
+  detail: z.record(z.string(), z.unknown()).optional(),
+});
+export type GamingFlag = z.infer<typeof gamingFlagSchema>;
+
 export const scoreSchema = z.object({
   id: z.number(),
   entity_id: z.number(),
@@ -342,6 +354,14 @@ export const scoreSchema = z.object({
   composite_lo: z.number().nullable().optional(),
   composite_hi: z.number().nullable().optional(),
   computed_at: z.string().nullable().optional(),
+  gaming_flags: z.array(gamingFlagSchema).optional(),
+  result: z
+    .object({
+      gaming_flags: z.array(gamingFlagSchema).optional(),
+    })
+    .passthrough()
+    .nullable()
+    .optional(),
 });
 export type Score = z.infer<typeof scoreSchema>;
 
@@ -481,6 +501,7 @@ export const costCategorySchema = z.enum([
   "rent",
   "utilities",
   "food",
+  "food_topup",
   "transport",
   "equipment",
   "exam_fee",
@@ -495,7 +516,8 @@ const decimalLike = z.union([z.number(), z.string()]);
 
 export const costItemSchema = z.object({
   id: z.number(),
-  programme_id: z.number(),
+  programme_id: z.number().nullable().optional(),
+  entity_id: z.number().nullable().optional(),
   category: costCategorySchema,
   label: z.string(),
   amount: decimalLike,
@@ -504,6 +526,7 @@ export const costItemSchema = z.object({
   basis: z.string().nullable().optional(),
   source_claim_id: z.number().nullable().optional(),
   confidence: z.number().nullable().optional(),
+  method: z.string().nullable().optional(),
 });
 export type CostItem = z.infer<typeof costItemSchema>;
 
@@ -623,6 +646,7 @@ export const programmeDetailSchema = z.object({
   institution: entitySchema.nullable(),
   claims: z.array(claimSchema),
   claims_by_predicate: z.record(z.string(), z.array(claimSchema)).optional(),
+  modelled: z.array(claimSchema).optional(),
   costs: z.array(costItemSchema),
   exams: z.array(examSchema),
   score: scoreSchema.nullable(),
@@ -634,15 +658,23 @@ export type ProgrammeDetail = z.infer<typeof programmeDetailSchema>;
 /** Profile travels in the body; nothing else identifies the user. */
 export const profileRequestSchema = z.object({
   profile: profileSchema,
-  limit: z.number().int().min(1).max(500).optional(),
+  limit: z.number().int().min(1).optional(),
+  offset: z.number().int().min(0).optional(),
 });
 export type ProfileRequest = z.infer<typeof profileRequestSchema>;
 
 export const rankingsRequestSchema = z.object({
   profile: profileSchema,
-  limit: z.number().int().min(1).max(500).optional(),
+  limit: z.number().int().min(1).optional(),
+  offset: z.number().int().min(0).optional(),
 });
 export type RankingsRequest = z.infer<typeof rankingsRequestSchema>;
+
+export const compareRequestSchema = z.object({
+  ids: z.array(z.number().int().positive()).min(2).max(20),
+  profile: profileSchema,
+});
+export type CompareRequest = z.infer<typeof compareRequestSchema>;
 
 /**
  * Exact `POST /api/programmes/{id}/cost` body. `living` selects which scenario
@@ -674,9 +706,22 @@ export const rankingRowSchema = z.object({
 });
 export type RankingRow = z.infer<typeof rankingRowSchema>;
 
+export const rankingFailureSchema = z.object({
+  programme_id: z.number().nullable().optional(),
+  programme_name: z.string().nullable().optional(),
+  error_code: z.string().optional(),
+  error: z.string().optional(),
+});
+export type RankingFailure = z.infer<typeof rankingFailureSchema>;
+
 export const rankingsPayloadSchema = z.object({
   items: z.array(rankingRowSchema),
   total: z.number(),
+  limit: z.number().optional(),
+  offset: z.number().optional(),
+  remaining: z.number().optional(),
+  failures: z.array(rankingFailureSchema).optional(),
+  failed_total: z.number().optional(),
   weights: z.record(z.string(), z.number()),
   profile_persisted: z.boolean(),
 });
@@ -772,6 +817,12 @@ export const exclusionsPayloadSchema = z.object({
   excluded: z.array(excludedProgrammeSchema),
   excluded_total: z.number(),
   evaluated_total: z.number(),
+  rankable_total: z.number().optional(),
+  limit: z.number().optional(),
+  offset: z.number().optional(),
+  remaining_excluded: z.number().optional(),
+  failures: z.array(rankingFailureSchema).optional(),
+  failed_total: z.number().optional(),
   profile_persisted: z.boolean(),
 });
 export type ExclusionsPayload = z.infer<typeof exclusionsPayloadSchema>;
@@ -804,6 +855,10 @@ export const comparePayloadSchema = z.object({
   matrix: z.record(z.string(), paretoCellSchema),
   comparisons: z.record(z.string(), comparisonSchema),
   not_comparable_pairs: z.array(z.string()),
+  sub_scores: z.record(z.string(), z.record(z.string(), subScoreSchema)).optional(),
+  failures: z.array(rankingFailureSchema).optional(),
+  failed_total: z.number().optional(),
+  profile_persisted: z.boolean().optional(),
 });
 export type ComparePayload = z.infer<typeof comparePayloadSchema>;
 
@@ -885,8 +940,25 @@ export type ReviewQueuePayload = z.infer<typeof reviewQueuePayloadSchema>;
 export const claimReviewActionRequestSchema = z.object({
   action: z.enum(["accept", "reject", "correct"]),
   corrected_quote: z.string().optional(),
+  corrected_value: z.unknown().optional(),
+  corrected_unit: z.string().optional(),
   note: z.string().optional(),
 });
+
+/** Source context around a claim span, for the highlighted review view. */
+export const reviewClaimContextSchema = z.object({
+  claim_id: z.number(),
+  extraction_id: z.number(),
+  char_start: z.number(),
+  char_end: z.number(),
+  quote: z.string(),
+  before: z.string(),
+  highlighted: z.string(),
+  after: z.string(),
+  context_start: z.number(),
+  span_resolves: z.boolean(),
+});
+export type ReviewClaimContext = z.infer<typeof reviewClaimContextSchema>;
 export type ClaimReviewActionRequest = z.infer<typeof claimReviewActionRequestSchema>;
 
 export const aliasReviewActionRequestSchema = z.object({

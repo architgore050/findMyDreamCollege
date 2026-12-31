@@ -154,6 +154,7 @@ def test_0003_applies_over_0001_and_0002_and_is_idempotent(schema_database, tmp_
         "0034_score_result_json",
         "0035_claim_retirement",
         "0036_score_identity_unique",
+        "0037_cost_items_food_topup_method",
     ]
     assert run_migrations(schema_database) == []
     assert applied_migrations(schema_database) == {

@@ -1,12 +1,7 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
-import {
-  AliasCard,
-  ClaimCard,
-  DocumentCard,
-  ReviewQueueView,
-} from "@/app/review/review-console";
+import { AliasCard, ClaimCard, DocumentCard, ReviewQueueView } from "@/app/review/review-console";
 import type {
   ReviewAliasItem,
   ReviewAuditRecord,
@@ -113,16 +108,76 @@ describe("review console (offline render)", () => {
     render(<ClaimCard busy={false} item={claimFixture} onAction={onAction} />);
 
     fireEvent.click(screen.getByRole("button", { name: "Reject" }));
-    expect(
-      screen.getByText(/Rejecting a supported claim requires a note/),
-    ).toBeInTheDocument();
+    expect(screen.getByText(/Rejecting a supported claim requires a note/)).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Submit rejection" }));
-    expect(onAction).toHaveBeenCalledWith(5, { action: "reject", note: undefined });
+    // The component itself refuses: submit stays disabled and no action fires
+    // until a note is typed (CR-16 review-console honesty).
+    const submit = screen.getByRole("button", { name: "Submit rejection" });
+    expect(submit).toBeDisabled();
+    fireEvent.click(submit);
+    expect(onAction).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getByLabelText("note for claim 5"), {
+      target: { value: "quote is from last year's brochure" },
+    });
+    fireEvent.click(submit);
+    expect(onAction).toHaveBeenCalledWith(5, {
+      action: "reject",
+      note: "quote is from last year's brochure",
+    });
 
     fireEvent.click(screen.getByRole("button", { name: "Correct" }));
     expect(screen.getByLabelText("corrected quote for claim 5")).toBeInTheDocument();
     expect(screen.getByLabelText("correction note for claim 5")).toBeInTheDocument();
+    expect(screen.getByLabelText("corrected value for claim 5")).toBeInTheDocument();
+    expect(screen.getByLabelText("corrected unit for claim 5")).toBeInTheDocument();
+    // Correction submit is blocked without quote + note.
+    expect(screen.getByRole("button", { name: "Submit correction" })).toBeDisabled();
+    fireEvent.change(screen.getByLabelText("corrected quote for claim 5"), {
+      target: { value: "Annual fee for B.Sc MLT is Rs 45,000" },
+    });
+    fireEvent.change(screen.getByLabelText("corrected value for claim 5"), {
+      target: { value: "45000" },
+    });
+    fireEvent.change(screen.getByLabelText("corrected unit for claim 5"), {
+      target: { value: "INR" },
+    });
+    fireEvent.change(screen.getByLabelText("correction note for claim 5"), {
+      target: { value: "fee row updated" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Submit correction" }));
+    expect(onAction).toHaveBeenCalledWith(5, {
+      action: "correct",
+      corrected_quote: "Annual fee for B.Sc MLT is Rs 45,000",
+      corrected_value: 45000,
+      corrected_unit: "INR",
+      note: "fee row updated",
+    });
+  });
+
+  it("renders source context with the span highlighted", () => {
+    render(
+      <ClaimCard
+        busy={false}
+        context={{
+          claim_id: 5,
+          extraction_id: 9,
+          char_start: 210,
+          char_end: 246,
+          quote: claimFixture.quote,
+          before: "Before the fee table. ",
+          highlighted: claimFixture.quote,
+          after: " See annexure.",
+          context_start: 189,
+          span_resolves: true,
+        }}
+        item={claimFixture}
+        onAction={vi.fn()}
+      />,
+    );
+    expect(screen.getByText(/Before the fee table/)).toBeInTheDocument();
+    const mark = document.querySelector("mark");
+    expect(mark?.textContent).toBe(claimFixture.quote);
   });
 
   it("flags a manual alias as ER-authoritative and renders confirm/reject", () => {

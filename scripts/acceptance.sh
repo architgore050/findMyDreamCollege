@@ -509,7 +509,6 @@ cat >"$SYNTH_PROFILE_FILE" <<EOF
     "target_field": "mlt",
     "travel_for_exams": "no",
     "regions": ["$SENTINEL"],
-    "acceptance_marker": "$SENTINEL",
     "financing": {
       "loan_required": false,
       "collateral_available": false,

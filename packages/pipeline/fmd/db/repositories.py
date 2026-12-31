@@ -783,6 +783,7 @@ class CostItemCreate(RowModel):
         "rent",
         "utilities",
         "food",
+        "food_topup",
         "transport",
         "equipment",
         "exam_fee",
@@ -797,6 +798,10 @@ class CostItemCreate(RowModel):
     basis: str | None = None
     source_claim_id: int | None = None
     confidence: float | None = None
+    #: Provenance method the row was materialised with (migration 0037).
+    #: None on rows written before the column existed; readers report the
+    #: source claim's method or "unknown", never an invented "extracted".
+    method: str | None = None
 
     @model_validator(mode="after")
     def _one_scope(self) -> CostItemCreate:
@@ -4129,6 +4134,7 @@ class ClaimsRepo:
             fetched_at=row["fetched_at"],
             sha256=row["sha256"],
             snapshot_id=row["snapshot_id"],
+            fetcher_tier=row.get("fetcher_tier"),
         )
 
     def list_for_entity(
@@ -4269,9 +4275,27 @@ class ClaimsRepo:
         predicate: str | None = None,
         limit: int = 50,
         offset: int = 0,
+        *,
+        partition: str = "all",
     ) -> ClaimEvidencePage:
-        """Claims joined to the snapshot URL/timestamp/hash that proves them."""
+        """Claims joined to the snapshot URL/timestamp/hash that proves them.
+
+        ``partition`` (additive, default ``"all"`` keeps the historical
+        behaviour): ``"publishable"`` keeps only supported non-modelled live
+        claims — the user-evidence boundary; ``"modelled"`` keeps live
+        modelled claims that were not rejected, for the separate modelled
+        partition. Any other value is a programming error, never a filter
+        silently widened back to ``"all"``.
+        """
+        if partition not in {"all", "publishable", "modelled"}:
+            raise ValueError(f"unknown evidence partition: {partition!r}")
         conditions = ["c.entity_id = %s", "c.superseded_by IS NULL AND c.retired_at IS NULL"]
+        if partition == "publishable":
+            conditions.append("c.verification_status = 'supported'")
+            conditions.append("lower(c.method) <> 'modelled'")
+        elif partition == "modelled":
+            conditions.append("lower(c.method) = 'modelled'")
+            conditions.append("c.verification_status <> 'rejected'")
         params: list[Any] = [entity_id]
         if predicate is not None:
             conditions.append("c.predicate = %s")
@@ -4976,6 +5000,22 @@ class ProgrammesRepo:
             row = conn.execute(sql, tuple(params)).fetchone()
         return int(row["n"]) if row else 0
 
+    def count_rankable(self) -> int:
+        """SQL total of the rankable set (ARCH-21/CR-14 true totals).
+
+        Mirrors ``fmd.score.aggregate.is_scoreable``: ``in_scope`` absent
+        (NULL, pre-W9 rows) counts as in scope, and a row awaiting review
+        never ranks. The API reports this as the rankings/exclusions/rerun
+        total instead of the length of whichever page it happened to load.
+        """
+
+        with self.db.connection() as conn:
+            row = conn.execute(
+                "SELECT count(*) AS n FROM programmes p "
+                "WHERE COALESCE(p.in_scope, true) AND NOT COALESCE(p.needs_review, false)"
+            ).fetchone()
+        return int(row["n"]) if row else 0
+
     def facets(self, filters: ProgrammeFilter) -> dict[str, dict[str, int]]:
         """Counts for filter chips; WS-F adds hard-filter exclusion histograms."""
         where, params = _programme_where(filters)
@@ -5605,8 +5645,8 @@ class CostItemsRepo:
                 """
                 INSERT INTO cost_items
                     (programme_id, entity_id, category, label, amount, currency, period, basis,
-                     source_claim_id, confidence)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                     source_claim_id, confidence, method)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING *
                 """,
                 (
@@ -5620,6 +5660,7 @@ class CostItemsRepo:
                     item.basis,
                     item.source_claim_id,
                     item.confidence,
+                    item.method,
                 ),
             ).fetchone()
         assert row is not None
@@ -5734,8 +5775,8 @@ class CostItemsRepo:
                     """
                     INSERT INTO cost_items
                         (programme_id, entity_id, category, label, amount, currency, period, basis,
-                         source_claim_id, confidence)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                         source_claim_id, confidence, method)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     """,
                     (
                         item.programme_id,
@@ -5748,6 +5789,7 @@ class CostItemsRepo:
                         item.basis,
                         item.source_claim_id,
                         item.confidence,
+                        item.method,
                     ),
                 )
         return len(items)
