@@ -41,7 +41,6 @@ ExtractPipeline(
     tool="fmd.extract", tool_version="1.0.0",
     policy: TierPolicy | None = None, bands: Bands | None = None,
     observed_at: datetime | None = None, default_confidence: float = 0.5,
-    adjudicate: bool = False, adjudicator: VLMAdjudicator | None = None,
 )
 .run(ExtractTarget(snapshot_id, entity_id, family)) -> ExtractResult
 .run_batch(list[ExtractTarget]) -> list[ExtractResult]   # sorted, resumable
@@ -49,7 +48,7 @@ ExtractPipeline(
 `run_batch` orders targets by `(snapshot_id, family)` and `run` skips a snapshot
 already extracted at the same `tool_version` + `prompt_version`
 (`skipped=True`). `ExtractResult` carries `extraction_id`, `doc`, stored
-`claims`, `rejections`, `rewrites`, `adjudications`.
+`claims`, `rejections`, `rewrites`.
 `build_router(models=None, *, mock=False, fixtures_dir=None)` is the offline/CI
 factory: `mock=True` re-points every profile at the replay provider
 (`mock_models`); it raises `ExtractError` when no fixtures directory is configured.

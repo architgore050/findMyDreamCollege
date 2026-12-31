@@ -18,7 +18,7 @@ from fmd.acquire.tiers import (
     t2_extract,
 )
 from fmd.acquire.types import ExtractedDoc, PageGeometry, PageSpan, ScanProfile
-from fmd.extract.pdf import extract_document, extract_pdf, sample_for_adjudication
+from fmd.extract.pdf import extract_document, extract_pdf
 
 FIXTURES = Path(__file__).parent / "fixtures" / "extract"
 PDF = FIXTURES / "placement_report.pdf"
@@ -224,15 +224,6 @@ def test_t2_accepts_an_injected_backend() -> None:
     assert doc.tier == "T2"
     assert doc.text == "scanned text"
     assert doc.tables[0].rows == [["a", "b"]]
-
-
-def test_adjudication_sample_is_deterministic_and_bounded() -> None:
-    items = [f"claim-{index}" for index in range(10_000)]
-    first = sample_for_adjudication(items, rate=0.01)
-    second = sample_for_adjudication(items, rate=0.01)
-    assert first == second
-    assert 50 <= len(first) <= 150
-    assert sample_for_adjudication(items, rate=0.0) == []
 
 
 def test_t0_requires_the_extract_extra(monkeypatch: pytest.MonkeyPatch) -> None:

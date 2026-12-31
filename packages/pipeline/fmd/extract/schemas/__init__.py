@@ -7,7 +7,6 @@ a band entry — no changes to the pipeline or scoring code.
 from __future__ import annotations
 
 from fmd.extract.schemas.accreditation import Accreditation
-from fmd.extract.schemas.adjudication import AdjudicationVerdict
 from fmd.extract.schemas.base import (
     AbstainFlag,
     AbstainReason,
@@ -38,11 +37,8 @@ FAMILIES: dict[str, type[FamilyDocument]] = {
     )
 }
 
-for _family_model in [*FAMILIES.values(), AdjudicationVerdict]:
+for _family_model in FAMILIES.values():
     _family_model.validate_schema()
-
-# Not a document family: only the T3 adjudication pass uses it.
-ADJUDICATION = AdjudicationVerdict
 
 
 class UnknownFamily(KeyError):
@@ -83,12 +79,10 @@ def predicate_specs() -> dict[str, FieldSpec]:
 
 
 __all__ = [
-    "ADJUDICATION",
     "FAMILIES",
     "AbstainFlag",
     "AbstainReason",
     "Accreditation",
-    "AdjudicationVerdict",
     "CostOfLiving",
     "Curriculum",
     "ExamNotification",

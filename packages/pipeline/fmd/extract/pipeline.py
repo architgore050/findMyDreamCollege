@@ -65,7 +65,6 @@ from fmd.extract.pdf import (
     ExtractedDoc,
     TierPolicy,
     TierUnavailable,
-    VLMAdjudicator,
 )
 from fmd.extract.prompts import load_prompt, user_message
 from fmd.extract.schemas import FamilyDocument, UnknownFamily, schema_for
@@ -333,7 +332,6 @@ class ExtractResult:
     rejections: list[Rejection] = field(default_factory=list)
     rewrites: list[SpanRewrite] = field(default_factory=list)
     outcomes: list[FieldOutcome] = field(default_factory=list)
-    adjudications: list[dict[str, Any]] = field(default_factory=list)
     skipped: bool = False
     needs_review: bool = False
     review: dict[str, Any] | None = None
@@ -382,8 +380,6 @@ class ExtractPipeline:
         bands: Bands | None = None,
         observed_at: datetime | None = None,
         default_confidence: float = 0.5,
-        adjudicate: bool = False,
-        adjudicator: VLMAdjudicator | None = None,
         sections: SectionsRepo | Any | None = None,
         entities: Any | None = None,
         parse_cache: Any | None = None,
@@ -449,9 +445,6 @@ class ExtractPipeline:
         self.bands = bands or Bands.load()
         self.observed_at = observed_at
         self.default_confidence = default_confidence
-        self.adjudicator = adjudicator
-        if adjudicate and adjudicator is None:
-            self.adjudicator = VLMAdjudicator(router)
         #: Resolved token counter, cached across documents (loading the served
         #: GGUF vocabulary is a once-per-process cost, not a per-document one).
         self._token_counter: TokenCounter | None = None
@@ -689,7 +682,7 @@ class ExtractPipeline:
             section_source=section_source,
             predicate_rules=self.predicates,
         )
-        # Exact AISHE join before adjudication: a NAAC results record prints the
+        # Exact AISHE join first: a NAAC results record prints the
         # institution's AISHE code, and only that code may re-attribute the claims
         # to the entity it accredits (never a name similarity).
         aishe_join = self._resolve_aishe_join(validation.claims, snapshot=snapshot)
@@ -702,12 +695,10 @@ class ExtractPipeline:
         if known is not None:
             # A reused row already holds the claims of the previous pass: the
             # focused call re-quotes them, so drop what is stored before
-            # adjudication (never write a second copy of one fact).
+            # persisting (never write a second copy of one fact).
             claims, _dropped_known = filter_known_claims(
                 claims, known, similarity=config.dedupe_similarity
             )
-        adjudications = self._adjudicate(claims, doc.text)
-
         if reused is not None:
             extraction = reused
         else:
@@ -735,7 +726,6 @@ class ExtractPipeline:
                         "outcome_counts": validation.outcome_counts(),
                         "flags": validation.flags(),
                         "flags_by_reason": validation.flags_by_reason(),
-                        "adjudications": adjudications,
                         "aishe_join": aishe_join.as_structure(),
                         "identical_claims_deduped": identical_deduped,
                         "sections": _outline_structure(doc),
@@ -752,8 +742,7 @@ class ExtractPipeline:
             )
         stored: list[Any] = []
         for claim in to_store:
-            adjusted = _apply_adjudications(claim, adjudications)
-            adjusted = _attach_bbox_provenance(adjusted, doc)
+            adjusted = _attach_bbox_provenance(claim, doc)
             stored.append(
                 self.claims.create(adjusted.model_copy(update={"extraction_id": extraction.id}))
             )
@@ -769,7 +758,6 @@ class ExtractPipeline:
             rejections=validation.rejections,
             rewrites=validation.rewrites,
             outcomes=validation.outcomes,
-            adjudications=adjudications,
             acquire=acquire_info,
             superseded=superseded,
             superseded_without_successor=superseded_without_successor,
@@ -952,7 +940,6 @@ class ExtractPipeline:
         structure_rewrites: list[dict[str, Any]] = []
         structure_outcomes: list[dict[str, Any]] = []
         structure_flags: list[dict[str, Any]] = []
-        adjudications: list[dict[str, Any]] = []
         window_rows: list[dict[str, Any]] = []
         splits: list[dict[str, Any]] = []
         collected: list[ClaimCreate] = []
@@ -1099,13 +1086,8 @@ class ExtractPipeline:
                         window_pages=window_pages,
                         window_sections=window_sections,
                     )
-                    window_adjudications = self._adjudicate(validation.claims, window.text)
-                    adjudications.extend(
-                        {**item, "window": window.index} for item in window_adjudications
-                    )
                     for claim in validation.claims:
-                        adjusted = _apply_adjudications(claim, window_adjudications)
-                        window_claims.append(to_absolute_offsets(adjusted, window.char_start))
+                        window_claims.append(to_absolute_offsets(claim, window.char_start))
                     # Honest labels: validation ran against this window slice
                     # only, so a quote absent from the window reads
                     # ``unresolved_span`` there. When the same quote occurs
@@ -1387,7 +1369,6 @@ class ExtractPipeline:
                         "outcome_counts": _outcome_counts(structure_outcomes),
                         "flags": structure_flags,
                         "flags_by_reason": _flags_by_reason(structure_flags),
-                        "adjudications": adjudications,
                         "aishe_join": aishe_join.as_structure(),
                         "identical_claims_deduped": identical_deduped,
                         "chunking": chunk_summary,
@@ -1416,7 +1397,6 @@ class ExtractPipeline:
             rejections=rejections,
             rewrites=rewrites,
             outcomes=outcomes,
-            adjudications=adjudications,
             chunking=chunk_summary,
             acquire=acquire_info,
             superseded=superseded,
@@ -1697,24 +1677,6 @@ class ExtractPipeline:
         # fakes without it report zero honestly.
         without_successor = int(getattr(self.claims, "last_superseded_without_successor", 0) or 0)
         return superseded, without_successor
-
-    def _adjudicate(self, claims: list[ClaimCreate], text: str) -> list[dict[str, Any]]:
-        if self.adjudicator is None or not claims:
-            return []
-        items = [
-            {
-                "key": f"{claim.predicate}:{claim.char_start}:{claim.char_end}",
-                "field": claim.predicate,
-                "value": claim.value,
-                "quote": claim.quote,
-            }
-            for claim in claims
-        ]
-        decisions = self.adjudicator.adjudicate(items, text=text)
-        return [
-            {"field": item.get("field"), "verdict": verdict.model_dump()}
-            for item, verdict in decisions
-        ]
 
     def _persist_sections(self, snapshot: SnapshotRecord, doc: ExtractedDoc) -> None:
         """Persist the outline tree for the snapshot's document (W8).
@@ -2042,25 +2004,6 @@ def _attach_engine_provenance(claim: ClaimCreate, doc: ExtractedDoc) -> ClaimCre
             qualifier["devanagari_digits_normalized"] = row.get("devanagari_digits_normalized")
             break
     return claim.model_copy(update={"qualifier": qualifier})
-
-
-def _apply_adjudications(claim: ClaimCreate, adjudications: list[dict[str, Any]]) -> ClaimCreate:
-    key = f"{claim.predicate}:{claim.char_start}:{claim.char_end}"
-    for decision in adjudications:
-        verdict = decision.get("verdict") or {}
-        if decision.get("field") != claim.predicate:
-            continue
-        corrected_value = verdict.get("corrected_value") or {}
-        corrected_quote = (verdict.get("corrected_quote") or {}).get("value")
-        if corrected_value.get("value") is not None:
-            if corrected_quote and corrected_quote != claim.quote:
-                continue  # a new quote needs re-validation; never splice silently
-            return claim.model_copy(update={"value": corrected_value["value"]})
-        supported = verdict.get("supported") or {}
-        if supported.get("value") is False:
-            logger.warning("T3 adjudication rejected claim %s; halving confidence", key)
-            return claim.model_copy(update={"confidence": claim.confidence * 0.5})
-    return claim
 
 
 def _acquire_info(provenance: Any) -> dict[str, Any]:

@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+import pytest
+
 from fmd.acquire.tables import associate_headers
 from fmd.acquire.types import PageSpan, Table
 from fmd.extract.schemas import ExtractedField, PlacementReport, SeatMatrix
@@ -429,6 +431,31 @@ def test_hostile_document_text_cannot_fabricate_a_quote() -> None:
     real = PlacementReport(eligible_count=_field("Eligible students: 120"))
     result = validate_document(real, text, extraction_id=1, entity_id=2, observed_at=OBSERVED)
     assert [claim.value for claim in result.claims] == [120]
+
+
+# ------------------------------------------------ CR-38: dead T3 adjudication
+
+
+def test_t3_adjudication_path_is_deleted() -> None:
+    """No parameter, method, class or schema remains through which an
+    unvalidated ``corrected_value`` could reach a published claim."""
+    import inspect
+
+    from fmd.extract.pipeline import ExtractPipeline
+
+    params = inspect.signature(ExtractPipeline.__init__).parameters
+    assert "adjudicate" not in params
+    assert "adjudicator" not in params
+    assert not hasattr(ExtractPipeline, "_adjudicate")
+
+    with pytest.raises(ImportError):
+        from fmd.extract.pdf import VLMAdjudicator  # noqa: F401
+
+    with pytest.raises(ImportError):
+        from fmd.extract.schemas import ADJUDICATION  # noqa: F401
+
+    with pytest.raises(ImportError):
+        from fmd.extract import VLMAdjudicator  # noqa: F401
 
 
 class _SupportedRouter:
