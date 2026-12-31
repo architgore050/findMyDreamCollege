@@ -157,3 +157,56 @@ def test_ws_c3_adapters_are_registry_driven(registry) -> None:
     pay = registry.sources.by_id("seventh_cpc_pay_matrix")
     assert pay.params.document_url == pay.base_url
     assert pay.params.verified is True
+
+
+def test_discovery_sources_are_not_crawl_dispatchable() -> None:
+    # CR-72 dispatch separation: enabling a discovery source must not fail a
+    # crawl. The crawl stage filters by is_discovery_source; the crawl
+    # adapter builder refuses discovery backends with a typed reason.
+    from types import SimpleNamespace
+
+    from fmd.orchestrate.adapters import (
+        AdapterUnavailable,
+        build_crawl_adapter,
+        is_discovery_source,
+    )
+
+    searxng = SimpleNamespace(id="searxng", kind="discovery", adapter="searxng")
+    sitemap = SimpleNamespace(id="x", kind="discovery", adapter="sitemap")
+    crawl_src = SimpleNamespace(id="ugc", kind="regulator", adapter="ugc")
+    by_adapter = SimpleNamespace(id="cc", kind="other", adapter="common_crawl")
+
+    assert is_discovery_source(searxng)
+    assert is_discovery_source(sitemap)
+    assert is_discovery_source(by_adapter)
+    assert not is_discovery_source(crawl_src)
+
+    for source in (searxng, sitemap, by_adapter):
+        try:
+            build_crawl_adapter(source)
+        except AdapterUnavailable as exc:
+            assert "discovery" in str(exc)
+        else:  # pragma: no cover - a discovery backend must never build here
+            raise AssertionError(f"{source.id} built a crawl adapter")
+
+
+def test_persistable_snapshot_headers_drop_credentials_and_cookies() -> None:
+    # Security §5: cookie/auth headers are never persisted on a snapshot.
+    from fmd.orchestrate.crawl import persistable_headers
+
+    stored = persistable_headers(
+        {
+            "content-type": "text/html",
+            "ETag": '"abc"',
+            "Set-Cookie": "session=secret",
+            "Cookie": "a=b",
+            "Authorization": "Bearer token",
+            "Proxy-Authorization": "Basic x",
+            "Last-Modified": "Wed, 01 Jan 2026 00:00:00 GMT",
+        }
+    )
+    assert stored == {
+        "content-type": "text/html",
+        "etag": '"abc"',
+        "last-modified": "Wed, 01 Jan 2026 00:00:00 GMT",
+    }

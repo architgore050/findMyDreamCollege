@@ -18,8 +18,32 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+#: Adapter names that are discovery backends (leads), never crawl adapters.
+#: A registry source declaring one of these (or ``kind: discovery``) must be
+#: dispatched as discovery or skipped explicitly by the crawl stage — never
+#: fed to the crawl-adapter factory, where "no implementation" would fail
+#: the crawl of every real source sharing the run (CR-72).
+DISCOVERY_ADAPTERS: frozenset[str] = frozenset({"searxng", "common_crawl", "sitemap"})
+
+#: Registry kinds that name discovery backends rather than crawl sources.
+DISCOVERY_KINDS: frozenset[str] = frozenset({"discovery"})
+
+
+def is_discovery_source(source: Any) -> bool:
+    """True when ``source`` is a discovery backend, not a crawl source.
+
+    Dispatch rule (CR-72): kind ``discovery`` OR a discovery adapter name.
+    Enabling such a source in the registry must not fail a crawl run; the
+    crawl stage records it as skipped-discovery and moves on.
+    """
+    kind = str(getattr(source, "kind", "") or "").strip().lower()
+    if kind in DISCOVERY_KINDS:
+        return True
+    return str(getattr(source, "adapter", "") or "").strip().lower() in DISCOVERY_ADAPTERS
+
+
 # Implemented adapters. Keep alphabetical; discovery adapters (searxng,
-# common_crawl) are not crawl sources and deliberately absent.
+# common_crawl, sitemap) are not crawl sources and deliberately absent.
 ADAPTER_CLASSES: dict[str, tuple[str, str]] = {
     "aishe": ("fmd.adapters.aishe", "AisheAdapter"),
     "fee_regulator": ("fmd.adapters.fee_regulator", "FeeRegulatorAdapter"),
@@ -70,6 +94,38 @@ def _construct(
     if "denylisted_domains" in accepted and denylisted_domains is not None:
         kwargs["denylisted_domains"] = tuple(denylisted_domains)
     return cls(source, **kwargs)
+
+
+def build_crawl_adapter(
+    source: Any,
+    *,
+    ladder: Any = None,
+    denylisted_domains: Iterable[str] | None = None,
+    overrides: Mapping[str, Callable[[Any], Any]] | None = None,
+) -> Any:
+    """Build a *crawl* adapter, refusing discovery backends explicitly.
+
+    Separation of dispatch (CR-72): discovery sources are not crawl sources.
+    ``build_adapter`` stays the generic seamed constructor (tests and
+    discovery callers may target any adapter name); crawl dispatch goes
+    through here so an enabled discovery source raises the typed
+    :class:`AdapterUnavailable` its caller records as a skip — or, better,
+    is filtered by :func:`is_discovery_source` before this is ever called.
+    """
+    if overrides and (
+        getattr(source, "id", None) in overrides or getattr(source, "adapter", None) in overrides
+    ):
+        return build_adapter(
+            source, ladder=ladder, denylisted_domains=denylisted_domains, overrides=overrides
+        )
+    if is_discovery_source(source):
+        raise AdapterUnavailable(
+            str(getattr(source, "adapter", None)),
+            "discovery backend, not a crawl adapter (dispatch separation, CR-72)",
+        )
+    return build_adapter(
+        source, ladder=ladder, denylisted_domains=denylisted_domains, overrides=overrides
+    )
 
 
 def build_adapter(

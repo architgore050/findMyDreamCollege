@@ -22,7 +22,7 @@ import math
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -75,7 +75,7 @@ from fmd.net.policy import (
     failure_is_retryable,
     get_fetch_policy,
 )
-from fmd.orchestrate.adapters import call_fetch
+from fmd.orchestrate.adapters import call_fetch, is_discovery_source
 from fmd.orchestrate.enumeration import EnumerationStore
 from fmd.orchestrate.ledger import MAX_RETAINED_OUTCOMES, BoundedDetailList, RunSummary
 from fmd.orchestrate.plan import bump_entity_hint, bump_programme_gate
@@ -87,6 +87,37 @@ from fmd.plan.rules import DEFAULT_RULES, detect_family
 from fmd.settings import get_settings
 
 logger = logging.getLogger(__name__)
+
+#: Response headers persisted on a snapshot (security §5): validators and
+#: cache metadata only. Credentials and cookies are NEVER persisted —
+#: ``set-cookie``/``cookie``/``authorization``/``proxy-authorization`` (any
+#: casing) are dropped at store time, whatever a tier returned.
+PERSISTED_SNAPSHOT_HEADERS: frozenset[str] = frozenset(
+    {
+        "content-type",
+        "content-length",
+        "etag",
+        "last-modified",
+        "cache-control",
+        "expires",
+        "vary",
+        "date",
+        "content-disposition",
+        "cf-cache-status",
+    }
+)
+
+
+def persistable_headers(headers: Mapping[str, str] | None) -> dict[str, str]:
+    """The allowlisted subset of response headers safe to store on a snapshot."""
+    if not headers:
+        return {}
+    return {
+        str(key).lower(): str(value)
+        for key, value in dict(headers).items()
+        if str(key).lower() in PERSISTED_SNAPSHOT_HEADERS
+    }
+
 
 # A source that cannot answer this many times in one run is stopped, not retried
 # forever. A block/quarantine is handled per URL by the frontier as well.
@@ -508,6 +539,24 @@ class Crawler:
                 "planned": 0,
                 "enqueued": 0,
             }
+            if is_discovery_source(source):
+                # Dispatch separation (CR-72): a discovery backend (searxng /
+                # common_crawl / sitemap, kind=discovery) produces leads for a
+                # discovery stage, not crawl refs. Enabling it in the
+                # registry must not fail this crawl — record the skip with its
+                # reason and move on. (Sitemap/CommonCrawl discovery wiring
+                # into a discovery stage remains a recorded residual: no
+                # production caller exists yet, so the sources stay disabled.)
+                outcome["status"] = "skipped_discovery"
+                outcome["reason"] = "discovery backend, not a crawl source (CR-72)"
+                summary.sources.append(outcome)
+                summary.bump("discovery_skipped")
+                logger.info(
+                    "crawl dispatch: source %s is discovery-only (%s); skipped",
+                    source_id,
+                    getattr(source, "adapter", None),
+                )
+                continue
             try:
                 adapter = self.adapter_factory(source)
                 seeds = list(getattr(source, "seeds", None) or ())
@@ -1101,7 +1150,19 @@ class Crawler:
             if self.revive_max_per_run is not None
             else get_fetch_policy().revive_max_per_run
         )
-        revived = self.frontier.revive_due(limit=limit)
+        # Generic cadence (ARCH-18): the queue layer revives done rows older
+        # than their source's registry cadence. The reader seam is the
+        # crawler's own source registry (seeded cadence_days), the same
+        # values ingest honours for institution sites.
+        cadences: dict[str, float] = {}
+        for source_id, source in self.sources_by_id.items():
+            cadence = getattr(source, "cadence_days", None)
+            if cadence is not None:
+                try:
+                    cadences[str(source_id)] = float(cadence)
+                except (TypeError, ValueError):
+                    continue
+        revived = self.frontier.revive_due(limit=limit, source_cadence_days=cadences or None)
         if revived:
             summary.bump("revived", revived)
             logger.info("revived %d frontier row(s) after cooldown (cap %s)", revived, limit)
@@ -1151,9 +1212,10 @@ class Crawler:
         # path already revived before planning and passes revive=False.
         if revive:
             self.revive(summary=summary)
-        # A crash between claim and outcome leaves its row in_progress. Stages
-        # run one process at a time, so any such row at the start of a drain is
-        # dead work: put it back in the queue instead of losing it forever.
+        # A crash between claim and outcome leaves its row in_progress. Lease
+        # semantics (ARCH-18): only claims untouched past the registry lease
+        # are residue and requeued here; a fresh claim may belong to a live
+        # concurrent drain and is never stolen.
         recovered = self.frontier.recover_in_progress()
         if recovered:
             summary.bump("recovered_in_progress", recovered)
@@ -2086,7 +2148,7 @@ class Crawler:
                     fetched_at=utc(),
                     fetcher_tier=result.fetcher_tier,
                     content_type=content_type,
-                    headers=dict(result.headers),
+                    headers=persistable_headers(result.headers),
                     text_sha256=decision["text_sha256"],
                     dedupe_basis=decision["basis"],
                 )

@@ -457,3 +457,74 @@ def test_low_priority_urls_are_delayed_not_starved() -> None:
 
     assert claimed[:3] == high
     assert claimed[-1] == low
+
+
+def test_blocked_row_is_timestamped_and_revived_after_cooldown() -> None:
+    # ARCH-18: a blocked (quarantined) row used to strand forever. fail()
+    # stamps the registry blocked_recheck_s cooldown, and revive_due wakes
+    # the row once it elapses — counts move quarantined -> queued.
+    frontier = make_frontier()
+    url = "https://college.ac.in/blocked"
+    frontier.enqueue(url)
+    frontier.claim()
+
+    row = frontier.fail(url, blocked=True)
+    assert row is not None and row.state == "quarantined"
+    assert row.next_allowed_at > frontier.clock.now()
+
+    assert frontier.revive_due() == 0
+    assert frontier.counts().get("quarantined") == 1
+
+    frontier.clock.advance(3600 * 7)  # past the 6h blocked recheck
+    assert frontier.revive_due() == 1
+    revived = frontier.repo.get(url)
+    assert revived is not None and revived.state == "queued"
+
+
+def test_in_progress_requeue_honours_lease_fresh_claim_untouched() -> None:
+    # ARCH-18: drain-start recovery must not steal a live claim. Only a
+    # claim untouched past the lease is requeued.
+    repo = InMemoryFrontierRepo()
+    frontier = Frontier(repo, clock=FakeClock())
+    frontier.enqueue("https://college.ac.in/live")
+    claimed = frontier.claim()
+    assert claimed is not None and claimed.updated_at is not None
+
+    fresh_at = claimed.updated_at
+    assert repo.requeue_in_progress(at=fresh_at, lease_s=900) == 0
+    assert repo.get(claimed.url).state == "in_progress"  # type: ignore[union-attr]
+
+    stale_at = fresh_at + timedelta(seconds=901)
+    assert repo.requeue_in_progress(at=stale_at, lease_s=900) == 1
+    assert repo.get(claimed.url).state == "queued"  # type: ignore[union-attr]
+
+
+def test_done_row_revives_after_source_cadence() -> None:
+    # ARCH-18 generic cadence: a source declared cadence_days=30 re-crawls
+    # its done rows at day 31, not before, and not without the cadence map.
+    from fmd.db.repositories import FrontierUpsert
+
+    frontier = make_frontier()
+    start = frontier.clock.now()
+    url = "https://college.ac.in/periodic"
+    frontier.repo.enqueue(
+        FrontierUpsert(
+            url=url,
+            domain="college.ac.in",
+            source_id="periodic-src",
+            state="queued",
+            next_allowed_at=start,
+        )
+    )
+    frontier.complete(url)
+    record = frontier.repo.get(url)
+    assert record is not None and record.state == "done"
+
+    day29 = start + timedelta(days=29)
+    assert frontier.revive_due(at=day29, source_cadence_days={"periodic-src": 30}) == 0
+    assert frontier.repo.get(url).state == "done"  # type: ignore[union-attr]
+
+    day31 = start + timedelta(days=31)
+    assert frontier.revive_due(at=day31, source_cadence_days={"periodic-src": 30}) == 1
+    revived = frontier.repo.get(url)
+    assert revived is not None and revived.state == "queued" and revived.attempts == 0
