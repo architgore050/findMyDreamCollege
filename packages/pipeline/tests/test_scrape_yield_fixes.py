@@ -650,7 +650,8 @@ def test_fetch_ladder_persists_robots_decisions_when_a_domain_store_is_given() -
 
     assert ladder.robots.store is store
     assert ladder.robots.decision("https://college.ac.in/public").allowed is True
-    state = store.load("college.ac.in")
+    # Persisted per origin (CR-54), not per registrable domain.
+    state = store.load("https://college.ac.in")
     assert state.robots_json is not None
     assert state.robots_json["case"] == "policy"
 
