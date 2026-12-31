@@ -1835,17 +1835,18 @@ def _programmes_by_required_exam(database: Database) -> dict[str, list[int]]:
 
     Pages every programme (no first-1000 cap) and applies the same
     programme-qualifier attribution as scoring, so a claim qualified to a
-    sibling programme never links this programme to the exam.
+    sibling programme never links this programme to the exam. Claims load
+    through the publishable accessor (supported, non-modelled, live), so a
+    rejected or modelled ``exam_required`` claim can never link a programme.
     """
 
     mapping: dict[str, set[int]] = {}
     repo = ProgrammesRepo(database)
-    claims_repo = ClaimsRepo(database)
     offset = 0
     while True:
         programmes = repo.list(ProgrammeFilter(limit=_CLAIMS_PAGE_SIZE, offset=offset))
         for programme in programmes:
-            for claim in claims_repo.list_for_entity(programme.institution_id):
+            for claim in _all_publishable_claims(database, programme.institution_id):
                 if getattr(claim, "predicate", None) != "exam_required":
                     continue
                 if not _claim_matches_programme(claim, programme):

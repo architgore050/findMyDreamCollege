@@ -168,6 +168,12 @@ class FakeClaimsRepo:
             ),
         ]
 
+    def list_publishable_for_entity(
+        self, entity_id: int, **_kwargs: object
+    ) -> list[SimpleNamespace]:
+        # The fake's listed claims are its publishable set.
+        return self.list_for_entity(entity_id)
+
 
 class FakeProgrammesRepo:
     def __init__(self, _database: object) -> None:
@@ -175,6 +181,46 @@ class FakeProgrammesRepo:
 
     def list(self, _filters: ProgrammeFilter) -> list[SimpleNamespace]:
         return [SimpleNamespace(id=7, institution_id=11)]
+
+
+class FakePublishableClaimsRepo:
+    """Publishable load hides rejected/modelled claims; the audit load does not."""
+
+    def __init__(self, _database: object) -> None:
+        pass
+
+    def list_publishable_for_entity(self, entity_id: int, **_kwargs: object) -> list[SimpleNamespace]:
+        if entity_id != 11:
+            return []
+        return [
+            SimpleNamespace(
+                predicate="exam_required",
+                value="kcet",
+                qualifier={"exam_id": "kcet"},
+            )
+        ]
+
+    def list_for_entity(self, entity_id: int) -> list[SimpleNamespace]:
+        if entity_id != 11:
+            return []
+        return [
+            *self.list_publishable_for_entity(entity_id),
+            # A rejected exam_required claim: must never link the programme.
+            SimpleNamespace(
+                predicate="exam_required",
+                value="mht_cet_pcb",
+                qualifier={"exam_id": "mht_cet_pcb"},
+            ),
+        ]
+
+
+def test_programmes_by_required_exam_uses_publishable_claims(monkeypatch) -> None:
+    monkeypatch.setattr(api_module, "ClaimsRepo", FakePublishableClaimsRepo)
+    monkeypatch.setattr(api_module, "ProgrammesRepo", FakeProgrammesRepo)
+
+    mapping = api_module._programmes_by_required_exam(object())
+
+    assert mapping == {"kcet": [7]}
 
 
 @pytest.fixture()
