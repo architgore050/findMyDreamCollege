@@ -1,9 +1,15 @@
 from __future__ import annotations
 
 import json
+import uuid
 from pathlib import Path
+from typing import Any
+
+import psycopg
+import pytest
 
 from fmd.cli import main
+from fmd.db import Database, run_migrations
 from fmd.eval.golden import DEFAULT_GOLDEN_DIR
 from fmd.eval.run import (
     apply_gate,
@@ -335,7 +341,23 @@ def test_cli_published_scan_empty_exits_one(monkeypatch) -> None:
     assert main(["eval", "--published-scan"]) == 1
 
 
-def test_published_scan_against_real_database(pg_database) -> None:
+@pytest.fixture
+def isolated_database(pg_url: str):
+    """Own migrated schema so append-only test claims never pollute shared state."""
+    schema = "test_evalscan_" + uuid.uuid4().hex[:10]
+    with psycopg.connect(pg_url, autocommit=True) as admin:
+        admin.execute(f'CREATE SCHEMA "{schema}"')
+    database = Database(pg_url, search_path=schema, min_size=1, max_size=3)
+    run_migrations(database)
+    try:
+        yield database
+    finally:
+        database.close()
+        with psycopg.connect(pg_url, autocommit=True) as admin:
+            admin.execute(f'DROP SCHEMA "{schema}" CASCADE')
+
+
+def test_published_scan_against_real_database(isolated_database: Any) -> None:
     """DB-backed: empty -> vacuous fail; clean row -> pass; broken -> fail."""
     from psycopg.types.json import Jsonb
 
@@ -346,7 +368,7 @@ def test_published_scan_against_real_database(pg_database) -> None:
     def scan():  # type: ignore[no-untyped-def]
         rows = [
             row
-            for row in fetch_published_claim_rows(pg_database)
+            for row in fetch_published_claim_rows(isolated_database)
             if row["claim_id"] in own_claim_ids
         ]
         report = scan_published_provenance(rows)
@@ -357,7 +379,7 @@ def test_published_scan_against_real_database(pg_database) -> None:
     report, failures = scan()
     assert report.vacuous is True and failures  # empty DB fails, never vacuous-pass
 
-    with pg_database.connection() as conn:
+    with isolated_database.connection() as conn:
         document_id = conn.execute(
             "INSERT INTO documents (url, domain) VALUES (%s, %s) RETURNING id",
             ("https://example.edu/placement.pdf", "example.edu"),
@@ -399,7 +421,7 @@ def test_published_scan_against_real_database(pg_database) -> None:
     assert report.total == 1 and report.resolved == 1 and failures == []
 
     # A broken span must be a new claim (append-only), never an in-place UPDATE.
-    with pg_database.connection() as conn:
+    with isolated_database.connection() as conn:
         broken_id = conn.execute(
             "INSERT INTO claims (extraction_id, entity_id, predicate, value_json, unit, "
             "qualifier_json, quote, char_start, char_end, method, verification_status) "

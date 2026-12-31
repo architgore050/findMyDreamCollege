@@ -13,8 +13,10 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import psycopg
 import pytest
 
+from fmd.db import Database, run_migrations
 from fmd.db.repositories import CrawlFrontierRepo, FrontierUpsert
 from fmd.frontier.queue import (
     Frontier,
@@ -24,6 +26,22 @@ from fmd.frontier.queue import (
 )
 from fmd.frontier.state import InMemoryDomainStateStore, PostgresDomainStateStore
 from fmd.net.policy import get_fetch_policy
+
+
+@pytest.fixture
+def isolated_database(pg_url: str):
+    """Own migrated schema so frontier state cannot leak across tests."""
+    schema = "test_frontier_" + uuid.uuid4().hex[:10]
+    with psycopg.connect(pg_url, autocommit=True) as admin:
+        admin.execute(f'CREATE SCHEMA "{schema}"')
+    database = Database(pg_url, search_path=schema, min_size=1, max_size=3)
+    run_migrations(database)
+    try:
+        yield database
+    finally:
+        database.close()
+        with psycopg.connect(pg_url, autocommit=True) as admin:
+            admin.execute(f'DROP SCHEMA "{schema}" CASCADE')
 
 
 class FakeClock:
@@ -74,10 +92,10 @@ def _upsert(
 
 
 @pytest.mark.parametrize("store", ["memory", "pg"])
-def test_cadence_measured_from_completion_not_enqueue(pg_database: Any, store: str) -> None:
+def test_cadence_measured_from_completion_not_enqueue(isolated_database: Any, store: str) -> None:
     start = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
     clock = FakeClock(start)
-    frontier = _mem_frontier(clock) if store == "memory" else _pg_frontier(pg_database, clock)
+    frontier = _mem_frontier(clock) if store == "memory" else _pg_frontier(isolated_database, clock)
     url = "https://college.ac.in/late-complete"
     _upsert(frontier, url, source_id="periodic-src", at=start)
 
@@ -96,10 +114,10 @@ def test_cadence_measured_from_completion_not_enqueue(pg_database: Any, store: s
 
 
 @pytest.mark.parametrize("store", ["memory", "pg"])
-def test_rediscovery_does_not_reset_cadence_clock(pg_database: Any, store: str) -> None:
+def test_rediscovery_does_not_reset_cadence_clock(isolated_database: Any, store: str) -> None:
     start = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
     clock = FakeClock(start)
-    frontier = _mem_frontier(clock) if store == "memory" else _pg_frontier(pg_database, clock)
+    frontier = _mem_frontier(clock) if store == "memory" else _pg_frontier(isolated_database, clock)
     url = "https://college.ac.in/rediscovered"
     _upsert(frontier, url, source_id="periodic-src", at=start)
     frontier.complete(url)
@@ -124,11 +142,11 @@ def test_rediscovery_does_not_reset_cadence_clock(pg_database: Any, store: str) 
     )
 
 
-def test_pg_completion_stamp_column_and_generic_source_cadence(pg_database: Any) -> None:
+def test_pg_completion_stamp_column_and_generic_source_cadence(isolated_database: Any) -> None:
     """Generic cadence selection lives in SQL; cadence 3650 does not revive."""
     start = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
     clock = FakeClock(start)
-    frontier = _pg_frontier(pg_database, clock)
+    frontier = _pg_frontier(isolated_database, clock)
     fast = "https://college.ac.in/stamp-fast"
     slow = "https://college.ac.in/stamp-slow"
     _upsert(frontier, fast, source_id="stamp-cadence-30", at=start)
@@ -136,7 +154,7 @@ def test_pg_completion_stamp_column_and_generic_source_cadence(pg_database: Any)
     frontier.complete(fast)
     frontier.complete(slow)
 
-    with pg_database.connection() as conn:
+    with isolated_database.connection() as conn:
         stamps = {
             row["url"]: row["completed_at"]
             for row in conn.execute(
@@ -151,7 +169,7 @@ def test_pg_completion_stamp_column_and_generic_source_cadence(pg_database: Any)
     assert frontier.repo.revive_cadence_due(at_day31, cadences) == 1
     assert frontier.repo.get(fast).state == "queued"  # type: ignore[union-attr]
     assert frontier.repo.get(slow).state == "done"  # type: ignore[union-attr]
-    with pg_database.connection() as conn:
+    with isolated_database.connection() as conn:
         assert (
             conn.execute(
                 "SELECT completed_at FROM crawl_frontier WHERE url = %s", (fast,)
@@ -161,9 +179,9 @@ def test_pg_completion_stamp_column_and_generic_source_cadence(pg_database: Any)
 
 
 @pytest.mark.parametrize("store", ["memory", "pg"])
-def test_timestamped_quarantine_revival(pg_database: Any, store: str) -> None:
+def test_timestamped_quarantine_revival(isolated_database: Any, store: str) -> None:
     clock = FakeClock()
-    frontier = _mem_frontier(clock) if store == "memory" else _pg_frontier(pg_database, clock)
+    frontier = _mem_frontier(clock) if store == "memory" else _pg_frontier(isolated_database, clock)
     url = "https://college.ac.in/blocked"
     frontier.enqueue(url)
     frontier.claim()
@@ -177,9 +195,9 @@ def test_timestamped_quarantine_revival(pg_database: Any, store: str) -> None:
     assert frontier.repo.get(url).state == "queued"  # type: ignore[union-attr]
 
 
-def test_pg_requeue_in_progress_uses_derived_lease(pg_database: Any) -> None:
+def test_pg_requeue_in_progress_uses_derived_lease(isolated_database: Any) -> None:
     clock = FakeClock()
-    frontier = _pg_frontier(pg_database, clock)
+    frontier = _pg_frontier(isolated_database, clock)
     url = f"https://college.ac.in/lease-{uuid.uuid4().hex[:8]}"
     claimed = frontier.repo.enqueue(
         FrontierUpsert(url=url, domain="college.ac.in", state="in_progress")
@@ -201,11 +219,11 @@ def test_pg_requeue_in_progress_uses_derived_lease(pg_database: Any) -> None:
     assert frontier.repo.get(url).state == "queued"  # type: ignore[union-attr]
 
 
-def test_pg_cadence_revival_does_not_starve_other_domains(pg_database: Any) -> None:
+def test_pg_cadence_revival_does_not_starve_other_domains(isolated_database: Any) -> None:
     """A capped revival wakes oldest stamp first across domains, without starvation."""
     start = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
     clock = FakeClock(start)
-    frontier = _pg_frontier(pg_database, clock)
+    frontier = _pg_frontier(isolated_database, clock)
     source = "fairness-cadence-30"
     urls = [
         ("https://a.ac.in/fairness-one", 0),

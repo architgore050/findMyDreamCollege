@@ -5,6 +5,10 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
+import psycopg
+import pytest
+
+from fmd.db import Database, run_migrations
 from fmd.db.repositories import (
     DocumentsRepo,
     DocumentUpsert,
@@ -15,7 +19,23 @@ from fmd.db.repositories import (
 )
 
 
-def test_list_extractable_matches_every_plan_state(pg_database: Any) -> None:
+@pytest.fixture
+def isolated_database(pg_url: str):
+    """Own migrated schema; keeps shared-schema document counts stable."""
+    schema = "test_predicate_" + uuid.uuid4().hex[:10]
+    with psycopg.connect(pg_url, autocommit=True) as admin:
+        admin.execute(f'CREATE SCHEMA "{schema}"')
+    database = Database(pg_url, search_path=schema, min_size=1, max_size=3)
+    run_migrations(database)
+    try:
+        yield database
+    finally:
+        database.close()
+        with psycopg.connect(pg_url, autocommit=True) as admin:
+            admin.execute(f'DROP SCHEMA "{schema}" CASCADE')
+
+
+def test_list_extractable_matches_every_plan_state(isolated_database: Any) -> None:
     """Only `linked` (plus crawl-era NULL with family+entity) is extractable.
 
     Abstained MLT/relevance rows are answered, not dropped: they carry their
@@ -23,11 +43,11 @@ def test_list_extractable_matches_every_plan_state(pg_database: Any) -> None:
     ``tool_version=None`` (which previously disabled the reason-prefix patch).
     """
     suffix = uuid.uuid4().hex[:8]
-    entity = EntitiesRepo(pg_database).create(
+    entity = EntitiesRepo(isolated_database).create(
         EntityCreate(kind="institution", canonical_name=f"Predicate {suffix}", country="IN")
     )
-    documents = DocumentsRepo(pg_database)
-    snapshots = SnapshotsRepo(pg_database)
+    documents = DocumentsRepo(isolated_database)
+    snapshots = SnapshotsRepo(isolated_database)
     states: dict[str, tuple[str | None, str | None]] = {
         "linked": ("linked", None),
         "crawl_era_null": (None, None),
@@ -69,7 +89,7 @@ def test_list_extractable_matches_every_plan_state(pg_database: Any) -> None:
         assert selected == expected
 
     # Abstained rows keep their answer on the document (not deleted/dropped).
-    with pg_database.connection() as conn:
+    with isolated_database.connection() as conn:
         reasons = {
             row["plan_reason"]
             for row in conn.execute(

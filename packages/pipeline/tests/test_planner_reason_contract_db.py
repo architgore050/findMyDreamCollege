@@ -5,6 +5,10 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
+import psycopg
+import pytest
+
+from fmd.db import Database, run_migrations
 from fmd.db.repositories import (
     ClaimCreate,
     ClaimEvidence,
@@ -30,8 +34,24 @@ from fmd.plan.versioning import (
 )
 
 
+@pytest.fixture
+def isolated_database(pg_url: str):
+    """Own migrated schema; keeps shared-schema document counts stable."""
+    schema = "test_reason_" + uuid.uuid4().hex[:10]
+    with psycopg.connect(pg_url, autocommit=True) as admin:
+        admin.execute(f'CREATE SCHEMA "{schema}"')
+    database = Database(pg_url, search_path=schema, min_size=1, max_size=3)
+    run_migrations(database)
+    try:
+        yield database
+    finally:
+        database.close()
+        with psycopg.connect(pg_url, autocommit=True) as admin:
+            admin.execute(f'DROP SCHEMA "{schema}" CASCADE')
+
+
 def test_sql_planner_reason_predicate_matches_single_shared_definition(
-    pg_database: Any,
+    isolated_database: Any,
 ) -> None:
     """Every versioning code matches the SQL predicate and vice versa."""
     candidates = [None] + sorted(
@@ -51,7 +71,7 @@ def test_sql_planner_reason_predicate_matches_single_shared_definition(
         }
     )
     params = tuple(candidates)
-    with pg_database.connection() as conn:
+    with isolated_database.connection() as conn:
         rows = conn.execute(
             f"SELECT plan_reason FROM (VALUES {', '.join('(%s)' for _ in candidates)}) "
             f"AS r(plan_reason) WHERE {_planner_shaped_reason_sql()}",
@@ -63,12 +83,12 @@ def test_sql_planner_reason_predicate_matches_single_shared_definition(
     assert sql_matched  # non-vacuous contract
 
 
-def test_evidence_with_provenance_includes_fetcher_tier(pg_database: Any) -> None:
+def test_evidence_with_provenance_includes_fetcher_tier(isolated_database: Any) -> None:
     suffix = uuid.uuid4().hex[:8]
-    entity = EntitiesRepo(pg_database).create(
+    entity = EntitiesRepo(isolated_database).create(
         EntityCreate(kind="institution", canonical_name=f"Tier Institute {suffix}", country="IN")
     )
-    document = DocumentsRepo(pg_database).upsert(
+    document = DocumentsRepo(isolated_database).upsert(
         DocumentUpsert(
             url=f"https://tier-{suffix}.ac.in/fee.pdf",
             domain=f"tier-{suffix}.ac.in",
@@ -76,7 +96,7 @@ def test_evidence_with_provenance_includes_fetcher_tier(pg_database: Any) -> Non
             plan_state="linked",
         )
     )
-    snapshot = SnapshotsRepo(pg_database).create(
+    snapshot = SnapshotsRepo(isolated_database).create(
         SnapshotCreate(
             document_id=document.id,
             sha256=uuid.uuid4().hex * 2,
@@ -84,14 +104,14 @@ def test_evidence_with_provenance_includes_fetcher_tier(pg_database: Any) -> Non
             fetcher_tier="curl",
         )
     )
-    extraction = ExtractionsRepo(pg_database).create(
+    extraction = ExtractionsRepo(isolated_database).create(
         ExtractionCreate(
             snapshot_id=snapshot.id,
             tool="fmd.extract",
             text="Tuition fee INR 50000",
         )
     )
-    claim = ClaimsRepo(pg_database).create(
+    claim = ClaimsRepo(isolated_database).create(
         ClaimCreate(
             extraction_id=extraction.id,
             entity_id=entity.id,
@@ -102,7 +122,7 @@ def test_evidence_with_provenance_includes_fetcher_tier(pg_database: Any) -> Non
             char_end=22,
         )
     )
-    evidence = ClaimsRepo(pg_database).evidence_with_provenance(claim.id)
+    evidence = ClaimsRepo(isolated_database).evidence_with_provenance(claim.id)
     assert isinstance(evidence, ClaimEvidence)
     assert evidence.fetcher_tier == "curl"
     assert evidence.sha256 == snapshot.sha256
