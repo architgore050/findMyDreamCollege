@@ -2935,6 +2935,19 @@ def _summary_items_out(stage: str, counts: dict[str, Any]) -> int | None:
     return None
 
 
+def _standalone_failure_reason(summary: dict[str, Any]) -> str:
+    """Recorded failure reason for a synthesised ``stage.failed`` event.
+
+    The summary's first recorded failure reason when present (so the
+    logs-manager dedupe can merge this event with that summary failure),
+    else the generic standalone marker.
+    """
+    for failure in summary.get("failures") or []:
+        if isinstance(failure, dict) and failure.get("reason"):
+            return str(failure["reason"])
+    return "standalone_stage_failed"
+
+
 def events_from_summary(
     summary: dict[str, Any], *, run_dir: str | Path | None = None
 ) -> list[dict[str, Any]]:
@@ -2948,8 +2961,10 @@ def events_from_summary(
     insights + logs-manager machinery works unchanged. No value is invented: a
     counter absent from the summary stays ``None`` (UNKNOWN).
 
-    ``stage.end``/``run.end`` use ``status=ok`` iff ``summary['ok']`` is truthy;
-    a failed standalone run is recorded as failed, never green.
+    A failed standalone run emits ``stage.failed`` (never a synthesised
+    green ``stage.end``): ``run.end`` is failed iff ``summary['ok']`` is
+    truthy-false, and the stage failure carries the summary's recorded
+    reason so insights/logs-manager count the same failure once (ARCH-24).
     """
     stage = str(summary.get("stage") or "acquire")
     run_id = summary.get("run_id")
@@ -3005,7 +3020,7 @@ def events_from_summary(
         {
             "run_id": run_id,
             "ts": finished_at,
-            "event": "stage.end",
+            "event": "stage.end" if ok else "stage.failed",
             "index": 1,
             "stage": stage,
             "counts": dict(counts),
@@ -3016,6 +3031,14 @@ def events_from_summary(
             "attempted_throughput_per_s": attempted_rate,
             "progress_events": 0,
             "returncode": 0 if ok else 1,
+            **(
+                {}
+                if ok
+                else {
+                    "reason": _standalone_failure_reason(summary),
+                    "detail": "standalone_stage_failed",
+                }
+            ),
         },
         {
             "run_id": run_id,
