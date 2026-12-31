@@ -70,8 +70,7 @@ def _meta(
 ) -> dict[str, Any]:
     registry = _registry()
     return {
-        "scorer_version": scorer_version
-        or (registry.scorer_version if registry else "unknown"),
+        "scorer_version": scorer_version or (registry.scorer_version if registry else "unknown"),
         "weights_version": weights_version or (registry.weights_version if registry else "unknown"),
         "claims_hash": claims_hash or EMPTY_CLAIMS_HASH,
         "generated_at": datetime.now(UTC).isoformat(),
@@ -186,7 +185,9 @@ _CLAIMS_PAGE_SIZE = 500
 
 
 def _normalise_programme_name(name: Any) -> str:
-    return " ".join(re.findall(r"[0-9a-z]+", str(name or "").lower()))
+    # Punctuation is removed outright (not turned into a separator) so
+    # "B.Sc. MLT", "BSc MLT" and "BScMLT" all normalise identically.
+    return "".join(re.findall(r"[0-9a-z]", str(name or "").lower()))
 
 
 def _claim_programme_scope(claim: Any) -> tuple[Any, str | None]:
@@ -206,8 +207,8 @@ def _claim_matches_programme(claim: Any, programme: Any) -> bool:
     programme_id, programme_name = _claim_programme_scope(claim)
     if programme_id is not None:
         try:
-            return int(programme_id) == int(getattr(programme, "id"))
-        except (TypeError, ValueError):
+            return int(programme_id) == int(programme.id)
+        except (AttributeError, TypeError, ValueError):
             return str(programme_id) == str(getattr(programme, "id", ""))
     if programme_name:
         return _normalise_programme_name(programme_name) == _normalise_programme_name(
@@ -223,9 +224,7 @@ def _all_publishable_claims(database: Database, entity_id: int) -> list[Any]:
     claims: list[Any] = []
     offset = 0
     while True:
-        page = repo.list_publishable_for_entity(
-            entity_id, limit=_CLAIMS_PAGE_SIZE, offset=offset
-        )
+        page = repo.list_publishable_for_entity(entity_id, limit=_CLAIMS_PAGE_SIZE, offset=offset)
         claims.extend(page)
         if len(page) < _CLAIMS_PAGE_SIZE:
             return claims
@@ -254,9 +253,7 @@ def _is_rejected_claim(claim: Any) -> bool:
     return str(getattr(claim, "verification_status", "") or "").strip().lower() == "rejected"
 
 
-def _partition_detail_claims(
-    claims: Sequence[Any], programme: Any
-) -> tuple[list[Any], list[Any]]:
+def _partition_detail_claims(claims: Sequence[Any], programme: Any) -> tuple[list[Any], list[Any]]:
     """Split live claims into (publishable evidence, modelled partition).
 
     Publishable = programme-matched, supported, non-modelled (the
@@ -809,9 +806,7 @@ class ProfilePayload(_StrictModel):
     family_income_annual: float | None = None
     credential_levels: (
         list[
-            Literal[
-                "degree", "diploma", "lateral_entry", "certificate", "postgraduate", "unknown"
-            ]
+            Literal["degree", "diploma", "lateral_entry", "certificate", "postgraduate", "unknown"]
         ]
         | None
     ) = None
@@ -824,9 +819,9 @@ class ProfilePayload(_StrictModel):
     travel_for_exams: Literal["yes", "no", "unknown"] | None = None
     regions: list[str] | None = None
     qualitative: QualitativePayload | None = None
-    risk_appetite: (
-        Literal["must_be_safe", "estimated_ok", "speculative_ok", "unknown"] | None
-    ) = None
+    risk_appetite: Literal["must_be_safe", "estimated_ok", "speculative_ok", "unknown"] | None = (
+        None
+    )
 
 
 def _profile_dict(profile: ProfilePayload | Mapping[str, Any] | None) -> dict[str, Any]:
@@ -2173,9 +2168,7 @@ def exclusions(
             "rankable_total": rankable_total,
             "limit": request.limit,
             "offset": request.offset,
-            "remaining_excluded": max(
-                0, len(excluded) - request.offset - len(page_excluded)
-            ),
+            "remaining_excluded": max(0, len(excluded) - request.offset - len(page_excluded)),
             "failures": failures,
             "failed_total": len(failures),
             "profile_persisted": False,
@@ -2841,13 +2834,16 @@ def review_document_action(
     )
 
 
+_OPTIONAL_BODY: Any = Body(default=None)
+
+
 @app.post("/api/scoring/rerun")
 def scoring_rerun(
     # Admin gate resolves before the database dependency: an unauthorised call
     # must answer 401/503 without first probing (or waiting on) Postgres.
     _admin: Annotated[None, Depends(require_admin)],
     database: DatabaseDep,
-    request: RerunRequest | None = Body(default=None),
+    request: RerunRequest | None = _OPTIONAL_BODY,
 ) -> dict[str, Any]:
     """Rescore through the rankings path (CR-20/25 parity).
 

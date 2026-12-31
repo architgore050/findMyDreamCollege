@@ -762,3 +762,72 @@ def test_audit_endpoint_requires_the_token(admin_token) -> None:
         client.get("/api/review/audit", params={"kind": "claim", "subject_id": 1}).status_code
         == 403
     )
+
+
+# ---------------------------------------------------------------------------
+# CR-16 correction value/unit + CR-76 context (Wave-2A)
+# ---------------------------------------------------------------------------
+
+
+def test_correction_carries_new_value_and_unit(admin_token, seeded_claims, review_db) -> None:
+    claim_id = seeded_claims["low"]
+    response = client.post(
+        f"/api/review/claims/{claim_id}",
+        json={
+            "action": "correct",
+            "corrected_quote": "Total intake is 40 seats.",
+            "corrected_value": 40,
+            "corrected_unit": "seats",
+            "note": "the intake row, not the per-year sentence",
+        },
+        headers=HEADERS,
+    )
+    assert response.status_code == 200, response.text
+    replacement = response.json()["claim"]
+    assert replacement["value"] == 40
+    assert replacement["unit"] == "seats"
+    assert response.json()["superseded_claim"]["id"] == claim_id
+
+
+def test_correction_value_outside_span_is_refused(admin_token, seeded_claims, review_db) -> None:
+    claim_id = seeded_claims["low"]
+    response = client.post(
+        f"/api/review/claims/{claim_id}",
+        json={
+            "action": "correct",
+            "corrected_quote": "Total intake is 40 seats.",
+            "corrected_value": 999,
+            "note": "wrong value entirely",
+        },
+        headers=HEADERS,
+    )
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "corrected_value_not_in_quote"
+    # The original claim was not superseded by the refused correction.
+    assert ClaimsRepo(review_db).get(claim_id).superseded_by is None
+
+
+def test_claim_context_returns_highlighted_source_text(
+    admin_token, seeded_claims, review_db
+) -> None:
+    claim_id = seeded_claims["supported"]
+    response = client.get(f"/api/review/claims/{claim_id}/context", headers=HEADERS)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    claim = ClaimsRepo(review_db).get(claim_id)
+    assert claim is not None
+    assert body["claim_id"] == claim_id
+    assert body["char_start"] == claim.char_start
+    assert body["char_end"] == claim.char_end
+    assert body["highlighted"] == claim.quote
+    assert body["span_resolves"] is True
+    assert (body["before"] + body["highlighted"] + body["after"]) in TEXT or (
+        body["before"] + body["highlighted"] + body["after"] == TEXT
+    )
+
+
+def test_claim_context_requires_token_and_404s(admin_token, seeded_claims, review_db) -> None:
+    claim_id = seeded_claims["low"]
+    assert client.get(f"/api/review/claims/{claim_id}/context").status_code == 403
+    missing = client.get("/api/review/claims/999999/context", headers=HEADERS)
+    assert missing.status_code == 404
