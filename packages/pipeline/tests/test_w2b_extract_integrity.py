@@ -458,6 +458,57 @@ def test_t3_adjudication_path_is_deleted() -> None:
         from fmd.extract import VLMAdjudicator  # noqa: F401
 
 
+# ------------------------------------------- CR-40: NAAC header scoping
+
+
+def _grade_claim(text: str, quote: str = "Grade: A++"):
+    from fmd.db.repositories import ClaimCreate
+
+    start = text.index(quote)
+    return ClaimCreate(
+        extraction_id=7,
+        entity_id=11,
+        predicate="accreditation.naac_grade",
+        value="A++",
+        quote=quote,
+        char_start=start,
+        char_end=start + len(quote),
+        method="extracted",
+    )
+
+
+def test_naac_validity_derives_from_the_grades_own_section_header() -> None:
+    """Two Standing Committee headers: the grade sits under the second one.
+    The derivation must use that header (2025 + 5y), not the first header
+    printed anywhere in the document (2020)."""
+    from fmd.extract.derive import derived_accreditation_claims
+
+    filler = "Other institution results.\n" * 20
+    text = (
+        "100th Meeting of the Standing Committee (8th August 2020)\n"
+        + filler
+        + "258th Meeting of the Standing Committee (8th August 2025)\n"
+        + "Grade: A++\n"
+    )
+
+    derived = derived_accreditation_claims([_grade_claim(text)], text=text)
+
+    assert len(derived) == 1
+    assert derived[0].value == "2030-08-08"
+    assert derived[0].qualifier["derived_from_value"] == "2025-08-08"
+
+
+def test_naac_validity_not_derived_from_a_distant_header() -> None:
+    """A header more than the bounded window away is not this grade's header:
+    no derivation is emitted rather than a guessed one."""
+    from fmd.extract.derive import derived_accreditation_claims
+
+    filler = "Other institution results.\n" * 300
+    text = "100th Meeting of the Standing Committee (8th August 2020)\n" + filler + "Grade: A++\n"
+
+    assert derived_accreditation_claims([_grade_claim(text)], text=text) == []
+
+
 class _SupportedRouter:
     """Scripted verifier router: supported for every key it is shown."""
 
