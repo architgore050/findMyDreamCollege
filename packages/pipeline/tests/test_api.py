@@ -100,22 +100,18 @@ def test_engine_endpoints_require_a_database(monkeypatch) -> None:
         assert response.json().keys() >= ENVELOPE_KEYS
 
 
-def test_exams_is_a_post_and_degrades_without_db(monkeypatch) -> None:
+def test_exams_is_a_post_and_503s_without_db(monkeypatch) -> None:
+    # CR-19: a database outage must surface as 503 database_unavailable,
+    # never as an empty list of "no registration window extracted" rows —
+    # absence of the database is not absence of evidence.
     def boom() -> None:
         raise DatabaseError("cannot connect")
 
     monkeypatch.setattr(api_module, "get_database", boom)
     response = client.post("/api/exams", json={"profile": {"travel_for_exams": "no"}})
-    assert response.status_code == 200
-    body = response.json()
-    assert body.keys() >= ENVELOPE_KEYS
-    assert body["items"]
-    assert body["profile_persisted"] is False
-    for item in body["items"]:
-        assert {"status", "observed_at", "stale", "requires_travel", "deciding_claim_id"} <= (
-            item.keys()
-        )
-        assert item["status"] in {"open", "closed", "unverified"}
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "database_unavailable"
+    assert response.json().keys() >= ENVELOPE_KEYS
 
     # The old GET contract is gone; profiles live in the request body.
     assert client.get("/api/exams").status_code == 405
