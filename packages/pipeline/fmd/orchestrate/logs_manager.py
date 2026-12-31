@@ -10,7 +10,7 @@ queryable later instead of living only in an agent's head:
   QUALITY SIGNAL FAILURE to investigate, never a benign skip.
 * **T3 count** (human queue) + anomaly reasons.
 * **UNKNOWN count** (value is a first-class stat; never 0/50).
-* Per-tier counts (T0/T1/T2/T2b/T3), pages, failures, VRAM peak, pages/s.
+* Per-tier counts (T0/T1/T2/T3), pages, failures, VRAM peak, pages/s.
 * **Actionable insights** for phase 1 (crawl) too — stored here, not just the
   agent.
 * **Exact artifacts on EVERY negative incident** (failed doc, not-cached, T3,
@@ -99,8 +99,8 @@ ABSTAIN_REASONS = ("not_in_source", "not_visible", "not_requested", "extraction_
 #: human queue and never yields a cacheable parse.
 CACHED_TIERS = frozenset({"T0", "T1", "T2"})
 
-#: Tiers counted per run (T2b is the OCR fallback tier; T3 is the human queue).
-TIER_ORDER = ("T0", "T1", "T2", "T2b", "T3")
+#: Tiers counted per run (T3 is the human queue).
+TIER_ORDER = ("T0", "T1", "T2", "T3")
 
 #: Context-size buckets for the per-document failure metrics, in tokens:
 #: ``(label, lower_inclusive, upper_exclusive)``. Intervals are half-open, so
@@ -1081,7 +1081,7 @@ def _aggregate_rejections(
 
 
 def _aggregate_tiers(summaries: dict[str, dict[str, Any]]) -> dict[str, int]:
-    """Per-tier document counts (T0/T1/T2/T2b/T3) from acquire + extract outcomes."""
+    """Per-tier document counts (T0/T1/T2/T3) from acquire + extract outcomes."""
     tiers: dict[str, int] = {}
     seen: set[Any] = set()
     for stage in ("acquire", "extract", "extract_batched"):

@@ -222,7 +222,7 @@ def resume_model_for(router: Any, policy: TierPolicy) -> str | None:
     (human queue, never a model call).
     """
     profiles = getattr(getattr(router, "models", None), "profiles", None) or {}
-    purposes = {policy.profile_for(tier) for tier in ("T0", "T1", "T2", "T2b")}
+    purposes = {policy.profile_for(tier) for tier in ("T0", "T1", "T2")}
     models = {getattr(profiles.get(purpose), "model", None) for purpose in purposes}
     models.discard(None)
     return models.pop() if len(models) == 1 else None
@@ -392,7 +392,6 @@ class ExtractPipeline:
         t0: Any = None,
         t1: Any = None,
         t2: Any = None,
-        t2b: Any = None,
         allow_convert: bool = True,
         window_concurrency: int = 1,
         predicates: Any | None = None,
@@ -423,7 +422,6 @@ class ExtractPipeline:
         self.t0 = t0
         self.t1 = t1
         self.t2 = t2
-        self.t2b = t2b
         #: ``False`` for ``extract --from-cache`` / ``--no-acquire``: a missing
         #: cached parse is reported (``missing_parse_cache``), never converted.
         self.allow_convert = allow_convert
@@ -526,7 +524,6 @@ class ExtractPipeline:
             t0=self.t0,
             t1=self.t1,
             t2=self.t2,
-            t2b=self.t2b,
             allow_convert=self.allow_convert,
         )
         acquire_info = _acquire_info(provenance)
@@ -1491,7 +1488,7 @@ class ExtractPipeline:
     def resume_model(self) -> str | None:
         """The one model every extracting tier uses, or ``None`` if it varies.
 
-        Only the tiers that actually call the text model count (T0/T1/T2/T2b;
+        Only the tiers that actually call the text model count (T0/T1/T2;
         T3 is the human queue). With tier-dependent models the tier is unknown
         before the parse, so the model cannot be part of the resume key.
         """

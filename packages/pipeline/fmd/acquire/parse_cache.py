@@ -51,8 +51,12 @@ Guarantees:
 * writes are atomic: payload object first (temp → fsync → rename, same scheme
   as evidence bytes), lookup row second. An interrupted write is never read
   back;
-* an entry represents a **complete document only**. A failed conversion writes
-  nothing, so there is no partial parse to resume or to extract from;
+* an entry represents a **complete parse only**: a parse with pages
+  quarantined by the anomaly guard is flagged ``needs_review`` at conversion
+  time and is never stored, and a legacy (schema v2) payload carrying
+  quarantined pages reconstructs as ``needs_review`` too — a truncated
+  document never replays flag-clean. A failed conversion writes nothing, so
+  there is no partial parse to resume or to extract from;
 * the reconstruction path rebuilds exactly the object the extractor consumes
   (canonical text, anchors, page map, tables with cell associations, outline),
   so live-converted and cached parses produce identical extraction output.
@@ -80,7 +84,7 @@ logger = logging.getLogger(__name__)
 
 #: Bump to invalidate every stored parse (also mirrored in
 #: ``config/acquire.yaml:cache.schema_version``, which must agree).
-PARSE_SCHEMA_VERSION = 1
+PARSE_SCHEMA_VERSION = 2
 
 #: Tiers whose complete parses are cached. T2 covers the in-process OCR engine
 #: only (see the module docstring for why HTTP engines are excluded). T0 is
@@ -204,6 +208,11 @@ _T2_SETTINGS_FIELDS = (
     "model_sha256",
     "lang_rec",
     "min_box_confidence",
+    # The Devanagari floor shapes OCR output exactly like the global floor
+    # (boxes it keeps/drops differ), so it must invalidate too (CR-46
+    # residual). Covered mechanically against RapidOCRSettings fields by
+    # test_t2_settings_fields_cover_every_rapidocr_setting.
+    "min_box_confidence_devanagari",
     "conjunct_risk_score_max",
     "normalise_digits",
     "max_seconds",
@@ -351,10 +360,18 @@ def serialize_parse(doc: ExtractedDoc) -> bytes:
         "legacy_font_indic": doc.legacy_font_indic,
         "engine_meta": doc.engine_meta,
         # Pages a guard quarantined (e.g. ``page_truncated``) while the
-        # document was kept: the parse is usable, but the record of what was
-        # dropped must survive the cache or the replay looks complete.
+        # document was kept: the record of what was dropped must survive
+        # serialization, and the review flags round-trip with it so a replay
+        # is never cleaner than the live parse was.
+        "needs_review": doc.needs_review,
+        "ocr_anomaly": doc.ocr_anomaly,
+        "review_reason": doc.review_reason,
+        "review_detail": doc.review_detail,
         "anomalous_pages": list(doc.anomalous_pages),
         "anomaly_reasons": list(doc.anomaly_reasons),
+        # Producer-side page loss (pages with no text layer): a mixed
+        # document's replay must not look like every page was born-digital.
+        "image_only_pages": list(doc.image_only_pages),
         "guard_trips": [trip.as_dict() for trip in doc.guard_trips],
         "pages": [
             {
@@ -441,10 +458,17 @@ def reconstruct_parse(payload: bytes | str | dict[str, Any], policy: Any) -> Ext
         table_confidence=min(confidences) if confidences else None,
         legacy_font_indic=bool(data.get("legacy_font_indic")),
         engine_meta=data.get("engine_meta"),
-        # Optional in the payload: parses stored before page quarantine existed
-        # carry none and reconstruct clean (the fields default to empty).
+        # Review flags round-trip when present. Payloads stored before the
+        # flags were serialized (schema v2) carry none and default to False —
+        # EXCEPT quarantined pages: a legacy payload with anomalous pages was
+        # a truncated parse, so it reconstructs as needs_review, never clean.
+        needs_review=bool(data.get("needs_review")) or bool(data.get("anomalous_pages")),
+        ocr_anomaly=bool(data.get("ocr_anomaly")),
+        review_reason=data.get("review_reason"),
+        review_detail=data.get("review_detail"),
         anomalous_pages=tuple(int(page) for page in data.get("anomalous_pages") or ()),
         anomaly_reasons=tuple(str(reason) for reason in data.get("anomaly_reasons") or ()),
+        image_only_pages=tuple(int(page) for page in data.get("image_only_pages") or ()),
         guard_trips=tuple(_guard_trip_from_payload(raw) for raw in data.get("guard_trips") or ()),
     )
 
@@ -824,10 +848,10 @@ def cacheable(doc: ExtractedDoc) -> bool:
 
     True for a T0/T1/T2 parse that is not a fallback and is neither flagged for
     review nor empty. T3 (the human queue) is always ``needs_review`` and has no
-    parse to replay, so it stays uncached. A parse with quarantined pages is
-    cacheable: the document was kept and only those pages dropped, and the
-    quarantine record travels in the payload - the cache decision distinguishes
-    "document unusable" (refused) from "some pages quarantined" (usable).
+    parse to replay, so it stays uncached. A parse with quarantined
+    (``page_truncated``) pages is flagged ``needs_review`` by the guard at
+    conversion time, so it is refused here and never stored — a truncated
+    document must not replay as a clean complete parse.
     """
     return (
         doc.tier in CACHED_TIERS
@@ -850,7 +874,6 @@ def acquire_document(
     t0: Any = None,
     t1: Any = None,
     t2: Any = None,
-    t2b: Any = None,
     allow_convert: bool = True,
 ) -> tuple[ExtractedDoc | None, CacheHit | CacheMiss]:
     """The cached seam around :func:`fmd.extract.pdf.extract_document`.
@@ -881,9 +904,7 @@ def acquire_document(
             return None, CacheMiss(None, "missing_parse_cache", "no cache available")
 
         policy = policy or _default_policy()
-        doc = extract_document(
-            data, content_type=content_type, policy=policy, t0=t0, t1=t1, t2=t2, t2b=t2b
-        )
+        doc = extract_document(data, content_type=content_type, policy=policy, t0=t0, t1=t1, t2=t2)
         miss = CacheMiss(None, MISS_DISABLED, "no cache configured for this document")
         miss.info["pages"] = _page_count(doc)
         return doc, miss
@@ -916,9 +937,7 @@ def acquire_document(
         return None, CacheMiss(miss.key_digest, "missing_parse_cache", miss.reason)
 
     policy = policy or _default_policy()
-    doc = extract_document(
-        data, content_type=content_type, policy=policy, t0=t0, t1=t1, t2=t2, t2b=t2b
-    )
+    doc = extract_document(data, content_type=content_type, policy=policy, t0=t0, t1=t1, t2=t2)
     tier_cache = {"T0": t0_cache, "T1": cache, "T2": t2_cache}.get(str(doc.tier))
     if cacheable(doc) and tier_cache is not None:
         stored = tier_cache.store_parse(snapshot_sha256, doc, policy)

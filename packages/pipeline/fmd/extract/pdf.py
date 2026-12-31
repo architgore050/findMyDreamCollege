@@ -8,13 +8,15 @@ Tier summary (details and thresholds in ``config/acquire.yaml``):
 
 * T0 ``pdftext`` — born-digital text, per-glyph provenance.
 * T1 Docling — layout + tables, item and table-cell provenance.
-* T2 PaddleOCR-VL — OCR, block-level provenance.
-* T2b Qwen3-VL — Devanagari fallback when T2's Indic self-check fails.
+* T2 OCR through the single configured backend (``backends.T2.backend``:
+  rapidocr | qwen3vl | paddleocr) — block-level provenance. There is no
+  second OCR tier: a failed Indic self-check parks to T3 instead of
+  re-running through another engine (invariant 12).
 * T3 human queue — repetition loops, entropy collapse, low confidence.
 
 Heavy tiers are imported lazily inside :mod:`fmd.acquire.tiers`. When a tier's
 dependency or endpoint is missing the tier raises :class:`TierUnavailable`;
-dispatch falls back only when T0 already produced usable text.
+unavailability parks the document for review (never a flat-T0 substitution).
 """
 
 from __future__ import annotations
@@ -39,7 +41,6 @@ from fmd.acquire.tiers import (
     t0_extract,
     t1_extract,
     t2_extract,
-    t2b_extract,
 )
 from fmd.acquire.tiers import TierPolicy as TierPolicy
 from fmd.acquire.types import ExtractedDoc, PageSpan, ScanProfile, Table
@@ -66,7 +67,6 @@ __all__ = [
     "t0_extract",
     "t1_extract",
     "t2_extract",
-    "t2b_extract",
 ]
 
 
@@ -80,7 +80,6 @@ def extract_pdf(
     t0: Any = None,
     t1: Any = None,
     t2: Any = None,
-    t2b: Any = None,
 ) -> ExtractedDoc:
     """Probe with T0, then run the selected tier with explicit fallbacks."""
     return run_tiers(
@@ -89,7 +88,6 @@ def extract_pdf(
         t0=t0,
         t1=t1,
         t2=t2,
-        t2b=t2b,
     )
 
 
@@ -101,11 +99,10 @@ def extract_document(
     t0: Any = None,
     t1: Any = None,
     t2: Any = None,
-    t2b: Any = None,
 ) -> ExtractedDoc:
     """Entry point used by the pipeline: PDFs are tiered, everything else decoded."""
     if _is_pdf(data, content_type):
-        return extract_pdf(data, policy=policy, t0=t0, t1=t1, t2=t2, t2b=t2b)
+        return extract_pdf(data, policy=policy, t0=t0, t1=t1, t2=t2)
     if content_type and "html" in content_type.lower():
         return _html_doc(data)
     return _text_doc(data)

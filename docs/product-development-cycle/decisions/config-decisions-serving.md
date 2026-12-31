@@ -89,7 +89,6 @@ starts, and were missing:
 | `FMD_DOCLING_ARTIFACTS` | offline Docling model cache | `config/acquire.yaml:183` |
 | `FMD_T2_BACKEND` | OCR engine selection | `config/acquire.yaml:193` |
 | `FMD_T2_URL` | OCR service endpoint (qwen3vl fallback) | `config/acquire.yaml:200` |
-| `FMD_T2B_URL` | alternate OCR engine endpoint | `config/acquire.yaml:318` |
 | `FMD_OFFLINE` | forbids artifact downloads; stages must agree with the operator | `packages/pipeline/fmd/acquire/tiers.py:115-129` |
 | `HF_HUB_OFFLINE` | same switch, honoured as well | `tiers.py:115-129`; `fmd/llm/embeddings.py:341` |
 | `FMD_CA_BUNDLE` | additive CA bundle for TLS-verifying fetches (verification stays on) | `config/acquire.yaml:492` |
@@ -162,7 +161,7 @@ by `sanitize_names`/`sanitize_patterns`.
 | `T2.min_box_confidence_devanagari` | 0.7 | **KEEP** | Measured 2026-12-13 (runbook §3.8.1 sweep on doc 61's real text layer): Devanagari floors 0.6/0.5/0.4 recovered 6/29/71 boxes but **none** appears verbatim in the reference; CER moved −0.29 points at best and chrF++ never improved, so a lower floor adds garbage without recovering text. The systematic under-confidence of the rec model is handled by `devanagari_fallback`, not a lower bar. | `scripts/ocr_validate.py --min-box-confidence`; `config/acquire.yaml:239-246` |
 | `T2.conjunct_risk_score_max` | 0.85 | **KEEP** | A flag threshold, not a filter: a flagged page is recorded, not thrown away. | `rapidocr_backend.py:620-630` |
 | `T2.service.dpi` / `max_side_px` / `max_pages` | 200 / 2400 / 0 | **KEEP** | Same render geometry as the in-process path; `max_pages: 0` means every page is processed (compute is for processing), and a positive cap would be visible in the response. | `infra/ocr/server.py:90-140,257-290`; `config/acquire.yaml:300-306` |
-| `T2.service.timeout_s` / `T2b.service.timeout_s` | 120 / 300 | **KEEP** | This is the HTTP timeout of one page request to vLLM, not the document budget. One page on an 8B VLM is seconds; 120 s is generous for qwen3vl, 300 s covers Paddle layout + VLM. | `infra/ocr/server.py:519`; `config/acquire.yaml:306,331` |
+| `T2.service.timeout_s` | 120 | **KEEP** | This is the HTTP timeout of one page request to vLLM, not the document budget. One page on an 8B VLM is seconds; 120 s is generous for qwen3vl. (The former paddle-service 300 s row was deleted with the T2b tier; paddleocr is now selectable only as `backends.T2.backend`.) | `infra/ocr/server.py:519`; `config/acquire.yaml:306` |
 | `T1.oom_split_max_splits` | 12 | **KEEP** | On OOM the page range halves and retries; 12 splits resolve any range up to 4096 pages to a single page. Too low would fail a large document that a smaller batch could convert; too high only repeats work after 12 honest halvings. | `packages/pipeline/fmd/acquire/tiers.py:99,741-753` |
 | `cache.schema_version` | 1 | **KEEP** | Cross-checked against `PARSE_SCHEMA_VERSION`; it is a contract, not a tunable. | `config/acquire.yaml:380`; `packages/pipeline/fmd/config/loader.py:551-560` |
 

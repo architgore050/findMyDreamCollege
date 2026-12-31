@@ -800,15 +800,16 @@ class ResourcePhaseManager:
     def _configured_min_vram(registry: Any) -> float:
         """The strictest CUDA floor among the GPU backends, when configured.
 
-        Any tier may run inside a window (T1 Docling, T2 in-process RapidOCR,
-        T2b PaddleOCR), so the window must guarantee the largest floor, not
+        Any tier may run inside a window (T1 Docling, T2 in-process RapidOCR
+        or the paddleocr/qwen3vl HTTP backend), so the window must guarantee
+        the largest floor, not
         just T1's: a 1.0 GiB T1 floor let a window open at 1.2 GiB and the T2
         OCR preflight then failed at 0.48 GiB. Every declared value is
         validated; a bad one is a hard error, never silently skipped.
         """
         backends = getattr(getattr(registry, "acquire", None), "backends", None) or {}
         floors: list[float] = []
-        for tier in ("T1", "T2", "T2b"):
+        for tier in ("T1", "T2"):
             spec = backends.get(tier)
             raw = getattr(spec, "min_free_vram_gib", None)
             if raw is None:

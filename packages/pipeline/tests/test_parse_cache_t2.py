@@ -515,7 +515,7 @@ def test_engine_meta_mismatch_refuses_to_cache(tmp_path, monkeypatch, pinned_eng
 
 def test_incomplete_t2_documents_are_never_cached(tmp_path, pinned_engine):
     """``cacheable()`` refuses review-routed/empty parses before any store; a
-    direct store call also refuses a T0 fallback result. Nothing is written."""
+    direct store call also refuses a T3 park result. Nothing is written."""
     cache, store, repo = _t2_cache(tmp_path)
     digest = store.put(PDF_BYTES)
     policy = _policy()
@@ -537,11 +537,13 @@ def test_incomplete_t2_documents_are_never_cached(tmp_path, pinned_engine):
         raise TierUnavailable("rapidocr missing")
 
     doc2, miss2 = _live_t2(cache, digest, policy, unavailable, raw_t1=True)
-    assert doc2.tier == "T0"
+    # Tier unavailable parks to T3 now (never a flat-T0 substitution).
+    assert doc2.tier == "T3"
+    assert doc2.needs_review is True
     assert miss2.info.get("stored") is False
     assert repo.count() == 0
 
-    # The store gate itself (bypassing cacheable()): a T0 result is refused.
+    # The store gate itself (bypassing cacheable()): a T3 result is refused.
     refusal = cache.store_parse(digest, doc2, policy)
     assert refusal.reason == MISS_NOT_PDF
 

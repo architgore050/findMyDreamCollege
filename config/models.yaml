@@ -386,7 +386,7 @@ profiles:
     sweep_before_policy_version: null
     pricing: {input_per_mtok: 0.0, output_per_mtok: 0.0}
     cost_model: {input_tokens_per_call: 900, output_tokens_per_call: 120}
-  # NOTE: there is no `ocr_vlm` profile. OCR is an acquisition *stage* (T2/T2b
+  # NOTE: there is no `ocr_vlm` profile. OCR is an acquisition *stage* (T2
   # in config/acquire.yaml), served as a block-extraction HTTP service, not an
   # OpenAI-compatible chat endpoint. Retiring the profile keeps `fmd llm doctor`
   # honest: a vision model is not a router target and must never be scored as one.

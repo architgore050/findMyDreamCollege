@@ -1,4 +1,4 @@
-# OCR stage service (T2 / T2b). Contract: POST /extract -> {blocks:[...]}.
+# OCR stage service (T2). Contract: POST /extract -> {blocks:[...]}.
 #
 # One Dockerfile, two engines selected by build args:
 #

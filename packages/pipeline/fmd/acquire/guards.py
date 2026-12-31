@@ -7,7 +7,7 @@ decoder loop, not evidence.
 
 The guard is deliberately scoped:
 
-* **T2 / T2b (OCR/VLM) only.** PaddleOCR-VL and Qwen3-VL return block-level
+* **T2 (OCR/VLM) only.** The configured OCR backend returns block-level
   text with no independent baseline, so their output is checked here.
 * **T0 / T1 are never refused on length.** A born-digital text layer and a
   Docling layout are extracts of a real page; a long fee table is *evidence*,
@@ -55,7 +55,7 @@ from fmd.acquire.canonical import TextBlock
 logger = logging.getLogger(__name__)
 
 #: Tiers whose output is model-generated and therefore guarded.
-OCR_TIERS = frozenset({"T2", "T2b"})
+OCR_TIERS = frozenset({"T2"})
 
 
 @dataclass(frozen=True)

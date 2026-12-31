@@ -8,7 +8,8 @@ The acquisition layer is deliberately separate from LLM extraction:
   :mod:`fmd.extract.validate` against this text; bboxes are derived from the
   resolved offsets, never guessed.
 * :mod:`fmd.acquire.tiers` chooses and runs T0 (pdftext), T1 (Docling),
-  T2 (PaddleOCR-VL), T2b (Qwen3-VL Devanagari fallback) and T3 (human queue).
+  T2 (the configured OCR backend: rapidocr | qwen3vl | paddleocr) and T3
+  (human queue). There is no second OCR tier: a failed T2 engine parks.
 * :mod:`fmd.acquire.guards` flags repetition loops and entropy collapse so an
   OCR hallucination can never reach claim extraction.
 * :mod:`fmd.acquire.tables` records ``(row, col, header_text)`` for numeric
@@ -74,7 +75,6 @@ from fmd.acquire.tiers import (
     t0_extract,
     t1_extract,
     t2_extract,
-    t2b_extract,
 )
 from fmd.acquire.types import ExtractedDoc, PageSpan, ScanProfile, Table
 
@@ -131,5 +131,4 @@ __all__ = [
     "t0_extract",
     "t1_extract",
     "t2_extract",
-    "t2b_extract",
 ]

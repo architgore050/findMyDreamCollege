@@ -464,7 +464,7 @@ def _validate_cross_references(registry: Registry, errors: list[str]) -> None:
     acquire = registry.acquire
     if not acquire.version.strip():
         errors.append("acquire.yaml: version must be non-empty")
-    for tier in ("T0", "T1", "T2", "T2b", "T3"):
+    for tier in ("T0", "T1", "T2", "T3"):
         backend = acquire.backends.get(tier)
         if backend is None:
             errors.append(
@@ -480,7 +480,7 @@ def _validate_cross_references(registry: Registry, errors: list[str]) -> None:
                 "acquire.yaml: backends.T0.granularity must be 'glyph' — pdftext "
                 "per-character boxes are the only fine-grained T0 provenance."
             )
-        if tier in {"T2", "T2b", "T3"} and granularity == "glyph":
+        if tier in {"T2", "T3"} and granularity == "glyph":
             errors.append(
                 f"acquire.yaml: backends.{tier}.granularity cannot be 'glyph'; OCR/human "
                 "tiers only provide span or block boxes."

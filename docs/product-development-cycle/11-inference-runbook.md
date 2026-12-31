@@ -1065,7 +1065,7 @@ stays in the response body and in `/health`. Putting the label into the note nee
 a one-line change in `_ocr_tier` (read the JSON `detail` when `status >= 400`); it
 is an acquire-workstream change, not a service change.
 
-### 3.7 T2b: PaddleOCR-VL-1.8, the alternate engine on GPU
+### 3.7 T2 with the `paddleocr` backend: PaddleOCR-VL-1.8 on GPU
 
 PaddleOCR-VL-1.8 is selected by config, not by editing code. It has no CPU
 path (invariant 11): the VLM is served by vLLM and the Paddle layout pipeline
@@ -1075,23 +1075,28 @@ runs on CUDA.
 scripts/serve_ocr.sh paddle-vision-start   # vLLM serves PaddleOCR-VL-1.8 on :8118
 scripts/serve_ocr.sh paddle-start          # compose --profile ocr-paddle, port 8111
 curl -s localhost:8111/health              # engine: paddleocr, model: PaddleOCR-VL-1.8-0.9B
-export FMD_T2B_URL=http://localhost:8111   # the tier's env var (acquire.yaml)
+export FMD_T2_BACKEND=paddleocr            # backends.T2.backend selects the engine (acquire.yaml)
+export FMD_T2_URL=http://localhost:8111   # backends.T2.endpoint_env: the /extract service
 ```
 
 The host vLLM must support the `PaddleOCRVLForConditionalGeneration`
 architecture (verified in `~/.venvs/fmd-vllm`: vLLM 0.33.0, torch 2.14.0+cu130
 with sm_120 in its arch list; PaddleOCR documents vLLM 0.19.0 for 1.8).
-`config/acquire.yaml:backends.T2b.service` pins the served name
-(`PaddleOCR-VL-1.8-0.9B`), the weight directory (`PaddleOCR-VL-1.8`) and
-`device: cuda`; `infra/ocr/server.py` refuses anything but CUDA and passes
+There is no separate tier for this engine: `infra/ocr/server.py` reads
+`config/acquire.yaml:backends.T2.service` (its tier defaults to `T2`) and
+selects the engine with `FMD_OCR_BACKEND=paddleocr`; the compose `ocr-paddle`
+service sets `FMD_OCR_SERVED_NAME=PaddleOCR-VL-1.8-0.9B`,
+`FMD_OCR_DEVICE=cuda` and `FMD_OCR_VLLM_URL=http://host.docker.internal:8118/v1`.
+The server refuses anything but CUDA and passes
 `vl_rec_backend="vllm-server"` to `PaddleOCRVL`.
 
 Compose service `ocr-paddle` builds `infra/ocr/requirements.txt`
 (paddlepaddle-gpu 3.2.1 from Paddle's cu129 index, `paddleocr[doc-parser]`
 3.8.0) on a CUDA 12.9 base, reserves the GPU and runs with
-`FMD_OCR_DEVICE=cuda`. It is a second opinion for pages where Qwen3-VL fails
-the Indic self-check, not the bulk path. Selecting it for T2 instead is
-`FMD_OCR_BACKEND=paddleocr` on the `ocr` service. The file pins
+`FMD_OCR_DEVICE=cuda`. It runs as the T2 backend when selected
+(`FMD_T2_BACKEND=paddleocr` pipeline-side, `FMD_OCR_BACKEND=paddleocr`
+service-side); a failed Indic self-check parks to T3 — no engine is switched
+automatically (invariant 12). The file pins
 `PyYAML==6.0.2` because paddlex 3.8.0 requires exactly that version; a newer
 PyYAML makes the whole requirement set unsatisfiable and the image build fails.
 
@@ -1121,7 +1126,8 @@ with the same environment the compose service sets:
 
 ```bash
 cd infra/ocr
-FMD_OCR_TIER=T2b FMD_OCR_DEVICE=cuda FMD_OCR_VLLM_URL=http://localhost:8118/v1 \
+FMD_OCR_TIER=T2 FMD_OCR_BACKEND=paddleocr FMD_OCR_SERVED_NAME=PaddleOCR-VL-1.8-0.9B \
+  FMD_OCR_DEVICE=cuda FMD_OCR_VLLM_URL=http://localhost:8118/v1 \
   uvicorn server:app --host 127.0.0.1 --port 8111
 ```
 
@@ -1160,10 +1166,12 @@ DATABASE_URL=postgresql://fmd:fmd@localhost:5433/fmd \
 
 1. PP-OCRv5 within ~5 chrF++ of Qwen3-VL on Devanagari → keep PP-OCRv5
    everywhere (`T2.backend: rapidocr` stays).
-2. PP-OCRv5 loses by more → route conjunct-heavy / Devanagari pages to
-   Qwen3-VL (`FMD_T2_BACKEND=qwen3vl` per page via the fallback path or the
-   backend matrix), Latin stays on PP-OCRv5, per-page engine recorded in
-   `engine_meta.pages[].engine` and the claim qualifier.
+2. PP-OCRv5 loses by more → select Qwen3-VL as the configured T2 backend
+   for the whole run (`FMD_T2_BACKEND=qwen3vl`, an operator config change —
+   there is no per-page or automatic engine switch, invariant 12), per-page
+   engine recorded in `engine_meta.pages[].engine` and the claim qualifier.
+   A document whose Devanagari output fails the Indic self-check parks to
+   T3 for review instead of being re-run through a second engine.
 
 Either way the corpus stays reproducible: one engine per page, one transcript,
 engine + engine_version + model_ids on every scanned claim.
@@ -1229,8 +1237,9 @@ only and cannot decide the floor.
 
 **Decision (2026-12-13): KEEP 0.7.** No lower floor satisfies the rule
 (chrF++ must improve; it does not) and none recovers correct multi-character
-text. Under-produced pages are escalated by the existing `devanagari_fallback`
-(Qwen3-VL) or the PaddleOCR-VL engine, never by a silent lower bar.
+text. Under-produced pages fail the Indic self-check and park to T3 — never
+a silent lower bar and never an automatic second engine (invariant 12);
+selecting Qwen3-VL/PaddleOCR-VL is an operator `backends.T2.backend` change.
 `T2.min_box_confidence_devanagari: 0.7` stays; revisit only with a better
 Devanagari rec model.
 

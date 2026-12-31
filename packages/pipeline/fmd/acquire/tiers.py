@@ -11,9 +11,11 @@ Order (all thresholds in ``config/acquire.yaml``):
    ``backends.T2.backend`` selects the engine: ``rapidocr`` (in-process PP-OCR
    via the RapidOCR runner, default on this host), ``qwen3vl`` (vLLM endpoint)
    or ``paddleocr`` (alternate engine).
-4. T2's Indic self-check fails → the configured Devanagari fallback
-   (``backends.T2.devanagari_fallback``: the Qwen3-VL endpoint, or the T2b
-   tier) — never a silent mojibake transcript.
+4. T2's Indic self-check fails → T3 human queue with the measured ratio —
+   never a silent mojibake transcript and never an automatic second-engine
+   run (invariant 12): ``backends.T2.backend`` is the single configured
+   reader for the document's shape; running another engine is an operator
+   config change, not a runtime switch.
 5. Repetition-loop / entropy / length anomaly **in OCR output** → T3 human
    queue, never claims. T0/T1 output is never refused on length: a born-digital
    table is evidence, and the page-median rule is a log diagnostic there.
@@ -22,7 +24,7 @@ Order (all thresholds in ``config/acquire.yaml``):
    is recorded on the parse either way.
 
 Heavy dependencies are imported inside the tier functions. A base install
-imports this module and runs T0; T1/T2/T2b raise :class:`TierUnavailable` with
+imports this module and runs T0; T1/T2 raise :class:`TierUnavailable` with
 the exact fix. CI runs T0 plus injected fakes only.
 
 Budget aborts (the single per-document time budget, checked up front against
@@ -81,16 +83,26 @@ from fmd.acquire.types import (
 )
 
 TIERS_YAML = Path(__file__).resolve().parents[1] / "extract" / "tiers.yaml"
-TIER_ORDER = ("T0", "T1", "T2", "T2b", "T3")
+TIER_ORDER = ("T0", "T1", "T2", "T3")
 _DEVANAGARI = range(0x0900, 0x0980)
 #: Stable review reason (never prose): offline mode has no Docling artifacts.
 ARTIFACTS_UNAVAILABLE_OFFLINE = "artifacts_unavailable_offline"
 #: Stable review reason: OCR could not run and the source is a scan, so the
 #: whitespace "text layer" is not evidence (never send it to the LLM).
 OCR_UNAVAILABLE_SPARSE_SCAN = "ocr_unavailable_sparse_scan"
-#: Stable review reason: the Indic self-check failed and the configured
-#: fallback engine could not run either. The detail carries the ratio and why.
-INDIC_FALLBACK_UNAVAILABLE = "indic_fallback_unavailable"
+#: Stable review reason: the tier this document needed is unavailable (not
+#: installed, no endpoint, service down). The document is parked for review
+#: and is NEVER silently downgraded to the flat T0 text layer (invariant 12):
+#: T0 cannot answer a layout/table/OCR question, so its text is not a
+#: substitute parse. The detail carries the tier and the underlying error.
+TIER_UNAVAILABLE = "tier_unavailable"
+#: Stable review reason: T2's Indic self-check failed on Devanagari-bearing
+#: output. Nothing re-runs the document through a second OCR engine
+#: automatically (invariant 12): the configured engine is the single reader
+#: for the document's shape, and a failed self-check parks the document for
+#: review with the measured ratio instead of guessing another engine would
+#: have read it better. The detail carries the ratio and the engine used.
+INDIC_SELF_CHECK_FAILED = "indic_self_check_failed"
 #: Stable review reason: the text layer is legacy-font Hindi (non-Unicode
 #: Indic) and no tier could decode it - the transcript is still mojibake, so
 #: it is never handed to the extraction LLM.
@@ -424,6 +436,35 @@ def _devanagari_evidence(text: str) -> tuple[int, float]:
     return devanagari, (devanagari / total if total else 0.0)
 
 
+def _page_char_counts(doc: ExtractedDoc) -> tuple[tuple[int, int], ...]:
+    """``(page_no, stripped chars)`` per known page, ascending.
+
+    The page universe is the document's page geometry / page map (every page
+    of the PDF, including pages with no blocks — that is exactly where an
+    image-only page hides). Block text is summed per page when blocks exist;
+    otherwise the canonical text is sliced by the page spans. A page outside
+    the universe cannot be judged and is not invented.
+    """
+    universe = {page.page_no for page in doc.pages} | {span.page for span in doc.page_map}
+    if doc.blocks:
+        counts: dict[int, int] = dict.fromkeys(universe, 0)
+        for block in doc.blocks:
+            counts[block.page_no] = counts.get(block.page_no, 0) + len(block.text.strip())
+        if not universe:
+            universe = set(counts)
+        return tuple(sorted((page_no, counts[page_no]) for page_no in universe))
+    spans = {span.page: span for span in doc.page_map}
+    return tuple(
+        (
+            page_no,
+            len(doc.text[spans[page_no].char_start : spans[page_no].char_end].strip())
+            if page_no in spans
+            else 0,
+        )
+        for page_no in sorted(universe)
+    )
+
+
 def probe(doc: ExtractedDoc, policy: AcquirePolicy | None = None) -> ScanProfile:
     policy = policy or AcquirePolicy.load()
     pages = max(len(doc.pages or doc.page_map), 1)
@@ -449,6 +490,7 @@ def probe(doc: ExtractedDoc, policy: AcquirePolicy | None = None) -> ScanProfile
         two_column=doc.two_column,
         table_confidence=doc.table_confidence,
         image_only=chars == 0,
+        image_only_pages=tuple(page_no for page_no, count in _page_char_counts(doc) if count == 0),
     )
 
 
@@ -466,6 +508,16 @@ def plan_tiers(profile: ScanProfile, policy: AcquirePolicy | None = None) -> Tie
         return TierDecision("T2", tuple(reasons))
     if profile.image_only:
         reasons.append("image_only")
+        return TierDecision("T2", tuple(reasons))
+    if profile.image_only_pages and profile.char_count > 0:
+        # Mixed document: some pages carry a text layer, others have none
+        # (scanned/image pages — or genuinely blank pages, indistinguishable
+        # at probe time). The whole-document mean must not wave this through
+        # as T0/T1 and silently drop the unlayered pages: the OCR tier is
+        # the only tier that can read them, so it owns the document. If OCR
+        # is unavailable the dispatcher parks to T3 with the page-loss pages
+        # stamped, never a silent absence.
+        reasons.append("mixed_image_only_pages")
         return TierDecision("T2", tuple(reasons))
     if profile.tables_detected:
         reasons.append("tables_detected")
@@ -686,7 +738,7 @@ def t1_extract(
         except ImportError as exc:
             raise TierUnavailable(
                 "T1 (Docling) is not installed. Install the extraction extra with "
-                "`uv sync --all-extras`, or the dispatcher will fall back to T0 text."
+                "`uv sync --all-extras`, or the dispatcher will park the document for review."
             ) from exc
         converter = _docling_converter(DocumentConverter, artifacts, device=device)
 
@@ -890,11 +942,23 @@ def _docling_converter(factory: Any, artifacts: Path | None, *, device: str) -> 
     from docling.document_converter import PdfFormatOption
 
     options = PdfPipelineOptions()
-    # HOTFIX (see prompts/cloud/FMD-CLOUD-014-acquisition-bounds.md): Docling's
-    # built-in OCR runs unbounded on CPU for image-only pages and can stall a run
-    # for hours. Default off; T2/T3 own OCR. Set FMD_DOCLING_OCR=1 to re-enable.
-    if os.environ.get("FMD_DOCLING_OCR", "0") not in {"1", "true", "yes"}:
-        options.do_ocr = False
+    # Docling OCR stays OFF — a justified, permanent setting, not a hotfix
+    # toggle (the FMD_DOCLING_OCR env opt-in is deleted): PdfPipelineOptions
+    # exposes do_ocr only converter-globally (this wrapper pins options at
+    # construction; page_range exists on convert() but cannot flip OCR per
+    # page), and enabling it globally OCRs every born-digital page with
+    # Docling's built-in OCR, which measured unbounded and stalled runs for
+    # hours (prompts/cloud/FMD-CLOUD-014-acquisition-bounds.md). Image pages
+    # are owned by T2 instead: probe() detects them per page
+    # (mixed_image_only_pages / image_only) and routes the document to the
+    # configured OCR tier, with page-loss stamped if OCR cannot run. T1
+    # therefore never silently drops a scanned page — it escalates.
+    # Residual measurement (GPU queue): whether a pinned Docling version
+    # offers a per-page OCR toggle (or a second OCR-enabled converter over
+    # sliced image pages is worth its table-structure gain over T2) —
+    # decide via scripts/ocr_validate.py --ground-truth, not by re-enabling
+    # the global switch.
+    options.do_ocr = False
     if artifacts is not None:
         options.artifacts_path = str(artifacts)
     # Never leave AcceleratorOptions unset: Docling's own default is `auto`,
@@ -1089,7 +1153,7 @@ def _docling_rows(data: Any, cells: list[Any]) -> list[list[str]]:
     return rows
 
 
-# --------------------------------------------------------------------------- T2 / T2b
+# --------------------------------------------------------------------------- T2
 
 
 class OCRBackend(Protocol):
@@ -1151,33 +1215,6 @@ def t2_extract(
         data,
         spec=spec,
         backend=None,
-        endpoint=endpoint,
-        timeout=timeout,
-        policy=policy,
-    )
-
-
-def t2b_extract(
-    data: bytes,
-    *,
-    backend: OCRBackend | None = None,
-    endpoint: str | None = None,
-    policy: AcquirePolicy | None = None,
-    timeout: float = 120.0,
-) -> ExtractedDoc:
-    """T2b: the alternate OCR engine (PaddleOCR-VL in this registry).
-
-    Retained and selectable, never deleted. When ``T2.backend`` is not
-    ``qwen3vl`` it is also the legacy self-check fallback target; the
-    configured ``T2.devanagari_fallback`` picks Qwen3-VL instead.
-    """
-    policy = policy or AcquirePolicy.load()
-    spec = policy.backend("T2b")
-    return _ocr_tier(
-        "T2b",
-        data,
-        spec=spec,
-        backend=backend,
         endpoint=endpoint,
         timeout=timeout,
         policy=policy,
@@ -1434,16 +1471,18 @@ def indic_self_check(text: str, *, min_line_chars: int) -> float:
 def apply_anomaly_guard(doc: ExtractedDoc, policy: AcquirePolicy) -> ExtractedDoc:
     """Guard OCR/VLM output; born-digital T0/T1 output is never refused.
 
-    Only T2/T2b blocks are model-generated, so only they are checked for
+    Only T2 blocks are model-generated, so only they are checked for
     decoder loops, length explosions and truncation. A T0/T1 document that
     trips the length diagnostic logs a warning and continues to extraction:
     a long born-digital fee table is evidence, not an anomaly.
 
     A ``page_truncated`` trip is page-scoped: the affected pages are
     quarantined (their blocks are dropped, the rest of the document is kept and
-    recorded) however large a share of the document they are. Only a document
-    with no readable page left goes to T3. Block-level decoder loops still
-    refuse the document outright.
+    recorded) however large a share of the document they are, but the kept
+    parse is flagged ``needs_review`` so it is parked for a human and never
+    cached or replayed as a clean complete document. Only a document
+    with no readable page left goes to T3 with ``ocr_anomaly``. Block-level
+    decoder loops still refuse the document outright.
     """
     if doc.ocr_anomaly:
         return doc
@@ -1523,12 +1562,14 @@ def _quarantine_truncated_pages(
 ) -> ExtractedDoc | None:
     """Drop the tripped pages' blocks and keep the document, or ``None``.
 
-    A page-level truncation is a decode limit on that page, not a verdict on
-    the document: the remaining pages stay extractable and the share is only
-    recorded, never a cutoff (a document truncated on most pages still carries
-    evidence on the rest). ``None`` means the document is genuinely unusable -
-    not one page's worth of readable text survived - and the caller parks it in
-    T3 with the full record.
+    A page-level truncation is a decode limit on that page: the remaining
+    pages are kept and recorded, and the share is only recorded, never a
+    cutoff. The kept parse is flagged ``needs_review`` (invariant: a
+    truncated document must never replay flag-clean): the cache refuses
+    ``needs_review`` parses, so no later run can mistake the surviving pages
+    for a complete document. ``None`` means the document is genuinely
+    unusable - not one page's worth of readable text survived - and the
+    caller parks it in T3 with the full record.
     """
     flagged = sorted({trip.page_no for trip in report.page_trips if trip.page_no is not None})
     known_pages = {page.page_no for page in (doc.pages or doc.page_map)} | set(flagged)
@@ -1561,6 +1602,8 @@ def _quarantine_truncated_pages(
         anomaly_reasons=report.reasons,
         anomalous_pages=tuple(flagged),
         guard_trips=report.trips,
+        needs_review=True,
+        review_detail=note,
         notes=doc.notes + (note,),
     )
 
@@ -1582,14 +1625,18 @@ def run_tiers(
     t0: Any = None,
     t1: Any = None,
     t2: Any = None,
-    t2b: Any = None,
     legacy_probe: Any = None,
 ) -> ExtractedDoc:
-    """Probe with T0, escalate only for a documented reason, fall back loudly."""
+    """Probe with T0, escalate only for a documented reason, park loudly on failure."""
     policy = policy or AcquirePolicy.load()
     base = apply_anomaly_guard((t0 or t0_extract)(data), policy)
-    result = _escalate(data, base, policy=policy, t1=t1, t2=t2, t2b=t2b, legacy_probe=legacy_probe)
+    result = _escalate(data, base, policy=policy, t1=t1, t2=t2, legacy_probe=legacy_probe)
     return _record_legacy_font(result, base, policy)
+
+
+def _union_loss_pages(*groups: tuple[int, ...]) -> tuple[int, ...]:
+    """Sorted union of producer-side page-loss groups (deduplicated)."""
+    return tuple(sorted({page for group in groups for page in group}))
 
 
 def _escalate(
@@ -1599,14 +1646,21 @@ def _escalate(
     policy: AcquirePolicy,
     t1: Any,
     t2: Any,
-    t2b: Any,
     legacy_probe: Any,
 ) -> ExtractedDoc:
     if base.ocr_anomaly:
-        return base
-    decision = plan_tiers(probe(base, policy), policy)
+        # Before ``loss_pages`` exists: stamp this probe's loss directly, so
+        # a refused T0 parse still records its image-only pages.
+        return _stamp_page_loss(base, probe(base, policy).image_only_pages)
+    base_profile = probe(base, policy)
+    decision = plan_tiers(base_profile, policy)
     if decision.tier == "T0":
-        return base
+        return _stamp_page_loss(base, base_profile.image_only_pages)
+    # Producer-side page loss (image-only pages in the source probe), stamped
+    # onto every parse this dispatch returns so the loss is provenance,
+    # never a silent absence. A T1 result's own empty pages are unioned
+    # with it below, never substituted for it.
+    loss_pages: tuple[int, ...] = base_profile.image_only_pages
 
     t1_note: str | None = None
     result: ExtractedDoc | None = None
@@ -1623,33 +1677,52 @@ def _escalate(
             # before parking the document; a born-digital table/layout question
             # is not answered by T0's flat text, so that still goes to T3.
             if not _scan_needs_ocr(base, policy):
-                return replace(
-                    base,
-                    tier="T3",
-                    fallback_from="T1",
-                    needs_review=True,
-                    review_reason=ARTIFACTS_UNAVAILABLE_OFFLINE,
-                    notes=base.notes + (f"T1 unavailable offline: {exc}",),
+                return _stamp_page_loss(
+                    replace(
+                        base,
+                        tier="T3",
+                        fallback_from="T1",
+                        needs_review=True,
+                        review_reason=ARTIFACTS_UNAVAILABLE_OFFLINE,
+                        notes=base.notes + (f"T1 unavailable offline: {exc}",),
+                    ),
+                    loss_pages,
                 )
             decision = TierDecision("T2", decision.reasons + ("t1_artifacts_unavailable",))
             t1_note = f"T1 unavailable offline: {exc}"
         except TierUnavailable as exc:
             if not _scan_needs_ocr(base, policy):
-                return _fallback(base, "T1", exc, policy)
+                return _fallback(base, "T1", exc, policy, loss_pages=loss_pages)
             decision = TierDecision("T2", decision.reasons + ("t1_unavailable",))
             t1_note = f"T1 unavailable: {exc}"
         if decision.tier != "T2":
             result = apply_anomaly_guard(result, policy)
             if result.ocr_anomaly or result.needs_review:
-                return result
-            escalated = plan_tiers(probe(result, policy), policy)
+                return _stamp_page_loss(
+                    result,
+                    _union_loss_pages(loss_pages, probe(result, policy).image_only_pages),
+                )
+            escalated_profile = probe(result, policy)
+            escalated = plan_tiers(escalated_profile, policy)
             escalated_reasons = set(escalated.reasons)
-            if escalated.tier == "T2" and escalated_reasons & {
-                "devanagari",
-                "legacy_font_indic",
-                "low_table_confidence",
-            }:
+            # Mixed-page escalation judges genuine T1 output only: a T2
+            # parse's empty pages are the OCR engine's own blank-page
+            # evidence, not Docling page loss.
+            mixed_t1 = "mixed_image_only_pages" in escalated_reasons and result.tier == "T1"
+            if escalated.tier == "T2" and (
+                escalated_reasons
+                & {
+                    "devanagari",
+                    "legacy_font_indic",
+                    "low_table_confidence",
+                }
+                or mixed_t1
+            ):
+                # Docling (do_ocr is off — see _docling_converter) returned
+                # no blocks for some pages: those pages are image-only and
+                # only the OCR tier can read them.
                 decision = TierDecision("T2", decision.reasons + escalated.reasons)
+                loss_pages = _union_loss_pages(loss_pages, escalated_profile.image_only_pages)
             elif result.is_empty:
                 # Docling read no usable text from a scan (or only a page-break
                 # whitespace layer): the document is image-only, so OCR is the
@@ -1658,8 +1731,12 @@ def _escalate(
                 decision = TierDecision(
                     "T2", decision.reasons + tuple(escalated.reasons or ("empty_t1_output",))
                 )
+                loss_pages = _union_loss_pages(loss_pages, escalated_profile.image_only_pages)
             else:
-                return result
+                return _stamp_page_loss(
+                    result,
+                    _union_loss_pages(loss_pages, escalated_profile.image_only_pages),
+                )
 
     # Pre-OCR legacy-font probe: when the text layer looks legacy-font Indic,
     # a cheap font/encoding pass decides whether every readable glyph comes
@@ -1670,19 +1747,22 @@ def _escalate(
         data, probe_source, policy=policy, legacy_probe=legacy_probe
     )
     if probed is not None and probed.parks:
-        return replace(
-            base,
-            tier="T3",
-            needs_review=True,
-            review_reason=LEGACY_FONT_UNDECODABLE,
-            review_detail=probed.detail,
-            legacy_font_indic=True,
-            legacy_font_probe=probed.as_dict(),
-            notes=base.notes
-            + (
-                probe_note or "",
-                "legacy-font-only text layer: parked before conversion",
+        return _stamp_page_loss(
+            replace(
+                base,
+                tier="T3",
+                needs_review=True,
+                review_reason=LEGACY_FONT_UNDECODABLE,
+                review_detail=probed.detail,
+                legacy_font_indic=True,
+                legacy_font_probe=probed.as_dict(),
+                notes=base.notes
+                + (
+                    probe_note or "",
+                    "legacy-font-only text layer: parked before conversion",
+                ),
             ),
+            loss_pages,
         )
     # The probe did not park, but the text layer still carries the legacy
     # fingerprint: decode a few spread pages and apply the SAME post-OCR
@@ -1698,7 +1778,7 @@ def _escalate(
         probed=probed,
     )
     if sample_park is not None:
-        return sample_park
+        return _stamp_page_loss(sample_park, loss_pages)
 
     # Probe-veto downgrade (measured on docs 200/204): the text layer's
     # fonts are Unicode and the OCR sample decoded clean — the rendered
@@ -1717,18 +1797,21 @@ def _escalate(
             "sample": {**sample_info, "downgrade": downgrade},
             "downgrade": downgrade,
         }
-        return replace(
-            base,
-            tier="T0",
-            legacy_font_indic=True,
-            legacy_font_probe=probe_record,
-            notes=base.notes
-            + tuple(note for note in (probe_note, sample_note) if note)
-            + (
-                f"legacy_font_downgrade: {downgrade} "
-                "(Unicode text layer + clean decoded sample; native text accepted, "
-                "full OCR skipped)",
+        return _stamp_page_loss(
+            replace(
+                base,
+                tier="T0",
+                legacy_font_indic=True,
+                legacy_font_probe=probe_record,
+                notes=base.notes
+                + tuple(note for note in (probe_note, sample_note) if note)
+                + (
+                    f"legacy_font_downgrade: {downgrade} "
+                    "(Unicode text layer + clean decoded sample; native text accepted, "
+                    "full OCR skipped)",
+                ),
             ),
+            loss_pages,
         )
 
     try:
@@ -1739,7 +1822,7 @@ def _escalate(
         # stable reason and the run continues with the next document.
         raise
     except TierUnavailable as exc:
-        return _fallback(base, "T2", exc, policy)
+        return _fallback(base, "T2", exc, policy, loss_pages=loss_pages)
     probe_record: dict[str, Any] | None = None
     if probed is not None:
         probe_record = dict(probed.as_dict())
@@ -1753,6 +1836,7 @@ def _escalate(
         )
     if t1_note:
         result = replace(result, notes=result.notes + (t1_note,))
+    result = _stamp_page_loss(result, loss_pages)
     result = apply_anomaly_guard(result, policy)
     if result.ocr_anomaly or result.needs_review:
         return result
@@ -1763,31 +1847,32 @@ def _escalate(
         and devanagari_share >= policy.devanagari_min_share
     ):
         # The document is actually Devanagari-bearing. An English transcript
-        # with a couple of stray glyphs never reaches the fallback engine.
+        # with a couple of stray glyphs never reaches the self-check.
         ratio = indic_self_check(result.text, min_line_chars=policy.indic_self_check_min_line_chars)
         if ratio < policy.indic_self_check_min_ratio:
-            outcome = _devanagari_fallback(
-                data,
-                base=base,
-                t2b=t2b,
-                policy=policy,
-                ratio=ratio,
+            # No automatic second engine (invariant 12): the configured T2
+            # engine (backends.T2.backend, the single registry reader) is
+            # the pinned reader for this document's shape. A failed
+            # self-check means that engine's transcript is mojibake, so the
+            # document parks for review with the measured ratio — running a
+            # second engine "just in case" kept a second engine alive on a
+            # guess. Choosing a different configured engine is an operator
+            # config change (FMD_T2_BACKEND), measured via the deferred GPU
+            # sweep (scripts/ocr_validate.py --ground-truth), never a
+            # runtime switch.
+            detail = (
+                f"T2 Indic self-check {ratio:.3f} < {policy.indic_self_check_min_ratio:g} "
+                f"on Devanagari-bearing output from configured engine "
+                f"{t2_backend(policy)!r} ({result.tool}); parked for review, "
+                "no automatic engine switch (invariant 12)"
             )
-            if outcome.doc is None:
-                return replace(
-                    result,
-                    tier="T3",
-                    needs_review=True,
-                    review_reason=outcome.reason or INDIC_FALLBACK_UNAVAILABLE,
-                    review_detail=outcome.note,
-                    notes=result.notes + (outcome.note,),
-                )
-            fallback_doc = apply_anomaly_guard(outcome.doc, policy)
-            if fallback_doc.ocr_anomaly or fallback_doc.needs_review:
-                return fallback_doc
             return replace(
-                fallback_doc,
-                notes=fallback_doc.notes + (outcome.note,),
+                result,
+                tier="T3",
+                needs_review=True,
+                review_reason=INDIC_SELF_CHECK_FAILED,
+                review_detail=detail,
+                notes=result.notes + (detail,),
             )
     return result
 
@@ -1904,6 +1989,7 @@ def _legacy_sample_before_t2(
                 "parked before full conversion",
             ),
         )
+        parked = _stamp_page_loss(parked, base.image_only_pages)
         return parked, info, f"legacy_font_sample: undecodable ({evidence.summary()})"
     info["verdict"] = "decoded"
     return None, info, f"legacy_font_sample: pages {pages} decoded ({evidence.summary()})"
@@ -1998,69 +2084,12 @@ def _record_legacy_font(
     )
 
 
-@dataclass(frozen=True)
-class _FallbackOutcome:
-    """The configured Devanagari fallback attempt and its audit trail."""
-
-    doc: ExtractedDoc | None
-    note: str
-    #: Stable code when ``doc`` is None: why the document is in T3.
-    reason: str | None = None
-
-
-def _devanagari_fallback(
-    data: bytes,
-    *,
-    base: ExtractedDoc,
-    t2b: Any,
-    policy: AcquirePolicy,
-    ratio: float,
-) -> _FallbackOutcome:
-    """Attempt the configured Devanagari fallback after a failed self-check.
-
-    ``backends.T2.devanagari_fallback`` selects the engine: ``qwen3vl`` (the
-    vLLM endpoint behind ``backends.T2.endpoint_env`` — Qwen3-VL stays fully
-    wired as the Devanagari fallback, never the default, never silent) or
-    ``t2b`` (the alternate engine tier, the legacy behaviour). An injected
-    ``t2b`` callable keeps its legacy precedence so tests and callers that
-    provide one get exactly what they passed.
-
-    When the configured engine is unavailable the outcome records *why* (the
-    stable reason plus the engine's message), so the T3 record never collapses
-    to a bare ``tier_escalation``.
-    """
-    spec = policy.backend("T2")
-    configured = str(getattr(spec, "devanagari_fallback", "") or "").strip().lower()
-    note_prefix = f"T2 Indic self-check {ratio:.3f} < {policy.indic_self_check_min_ratio:g}"
-    if t2b is None and configured == "qwen3vl" and t2_backend(policy) != "qwen3vl":
-        try:
-            fallback = _ocr_tier(
-                "T2",
-                data,
-                spec=spec,
-                backend=None,
-                endpoint=None,
-                timeout=120.0,
-                policy=policy,
-            )
-        except AcquisitionFailed:
-            raise
-        except TierUnavailable as exc:
-            return _FallbackOutcome(
-                None,
-                f"{note_prefix}; qwen3vl fallback unavailable: {exc}",
-                INDIC_FALLBACK_UNAVAILABLE,
-            )
-        return _FallbackOutcome(fallback, f"{note_prefix}; qwen3vl fallback engine recorded")
-    try:
-        fallback = (t2b or t2b_extract)(data)
-    except TierUnavailable as exc:
-        return _FallbackOutcome(
-            None,
-            f"{note_prefix}; T2b unavailable: {exc}",
-            INDIC_FALLBACK_UNAVAILABLE,
-        )
-    return _FallbackOutcome(fallback, f"{note_prefix}; T2b fallback run")
+def _stamp_page_loss(doc: ExtractedDoc, image_only_pages: tuple[int, ...]) -> ExtractedDoc:
+    """Record producer-side page-loss pages on a parse (union, idempotent)."""
+    unioned = _union_loss_pages(doc.image_only_pages, tuple(image_only_pages))
+    if unioned == tuple(doc.image_only_pages):
+        return doc
+    return replace(doc, image_only_pages=unioned)
 
 
 def _scan_needs_ocr(base: ExtractedDoc, policy: AcquirePolicy) -> bool:
@@ -2075,29 +2104,56 @@ def _scan_needs_ocr(base: ExtractedDoc, policy: AcquirePolicy) -> bool:
     return profile.chars_per_page < policy.min_chars_per_page and not profile.tables_detected
 
 
-def _fallback(base: ExtractedDoc, tier: str, exc: Exception, policy: AcquirePolicy) -> ExtractedDoc:
+def _fallback(
+    base: ExtractedDoc,
+    tier: str,
+    exc: Exception,
+    policy: AcquirePolicy,
+    loss_pages: tuple[int, ...] | None = None,
+) -> ExtractedDoc:
     if base.is_empty:
         raise TierUnavailable(
             f"{tier} was selected but is unavailable ({exc}); T0 also produced no "
             "text, so this document cannot be extracted on this host."
         ) from exc
+    # Producer-side page loss threaded from the dispatcher (base probe unioned
+    # with any escalated tier's empty pages) replaces re-probing ``base`` here:
+    # a T1-empty-page escalation records pages the T0 probe never saw, and
+    # re-probing base would silently drop them from the parked parse.
+    image_pages = (
+        _union_loss_pages(base.image_only_pages, loss_pages)
+        if loss_pages is not None
+        else probe(base, policy).image_only_pages
+    )
+    page_loss = f"; image-only pages with no text layer: {list(image_pages)}" if image_pages else ""
     if tier in OCR_TIERS and _scan_needs_ocr(base, policy):
         # A near-empty layer on a scan is page furniture, not evidence. Falling
         # back to it would hand a 26-character "document" to the text LLM.
         return replace(
-            base,
+            _stamp_page_loss(base, image_pages),
             tier="T3",
             fallback_from=tier,
             needs_review=True,
             review_reason=OCR_UNAVAILABLE_SPARSE_SCAN,
+            review_detail=f"{tier} unavailable: {exc}{page_loss}",
             notes=base.notes
             + (f"{tier} unavailable: {exc}", "sparse scan: T0 text is not evidence"),
         )
+    # Non-scan tier unavailability is an honest failure, never a flat T0
+    # substitution (invariant 12): the selected tier was needed because the
+    # T0 layer could not answer the question (layout, tables, OCR), so
+    # handing T0's text to extraction as if it were the tier's parse would
+    # publish claims from a tier that never read the document properly.
+    # Park the document for review with the stable reason instead.
+    detail = f"{tier} unavailable: {exc}{page_loss}"
     return replace(
-        base,
-        tier="T0",
+        _stamp_page_loss(base, image_pages),
+        tier="T3",
         fallback_from=tier,
-        notes=base.notes + (f"{tier} unavailable: {exc}",),
+        needs_review=True,
+        review_reason=TIER_UNAVAILABLE,
+        review_detail=detail,
+        notes=base.notes + (detail,),
     )
 
 
@@ -2120,7 +2176,8 @@ def _version(distribution: str) -> str | None:
 
 __all__ = [
     "ARTIFACTS_UNAVAILABLE_OFFLINE",
-    "INDIC_FALLBACK_UNAVAILABLE",
+    "INDIC_SELF_CHECK_FAILED",
+    "TIER_UNAVAILABLE",
     "LEGACY_FONT_UNDECODABLE",
     "T2_BACKENDS",
     "AcquirePolicy",
@@ -2140,5 +2197,4 @@ __all__ = [
     "t1_extract",
     "t2_backend",
     "t2_extract",
-    "t2b_extract",
 ]

@@ -926,7 +926,7 @@ class BatchedRunner:
         :class:`PlanStage`; the batched route (``extract --batched`` and the
         worker's phased tick) did not, so a document persisted as ``planned`` /
         ``defer_for_text`` was stranded forever. Phase B buys its sample through
-        the real acquisition dispatcher (T0 → T1 → T2/T2b/T3, parse caches), so
+        the real acquisition dispatcher (T0 → T1 → T2/T3, parse caches), so
         a scanned document is OCR'd on the GPU inside a phase window instead of
         being refused by a T0-only read. No window is opened when nothing is
         pending: an empty deferral queue must not load the CUDA stack.
@@ -1984,8 +1984,7 @@ class BatchedRunner:
                     {
                         str(row.get("tier"))
                         for row in cycle.outcomes
-                        if row.get("outcome") == "converted"
-                        and row.get("tier") in {"T1", "T2", "T2b"}
+                        if row.get("outcome") == "converted" and row.get("tier") in {"T1", "T2"}
                     }
                 )
                 if escalated:
