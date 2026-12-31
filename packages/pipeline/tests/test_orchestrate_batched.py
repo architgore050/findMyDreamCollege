@@ -68,11 +68,30 @@ def _pdf(marker: str) -> bytes:
 
 
 def _doc_with_pages(pages: int):
-    """The report document with ``pages`` pages of page geometry."""
+    """The report document with ``pages`` pages of page geometry.
+
+    Every extra page carries a text block: these fixtures simulate
+    born-digital multi-page documents for batch sizing, and a page with
+    geometry but no text layer is (since W1-D 0f11112) a mixed
+    image-only document that probe()/plan_tiers() routes to T2 — which
+    parks the parse and breaks the cycle accounting under test.
+    Mixed/blank-page routing itself is covered in test_acquire_tiers.
+    """
     from test_w10_support import report_blocks, report_doc
 
     if pages <= 3:
         return report_doc()
+    from fmd.acquire.types import TextBlock
+
+    blocks = list(report_blocks()) + [
+        TextBlock(
+            page_no=p,
+            text=f"Continuation page {p} of the report.",
+            bbox=(40.0, 40.0, 400.0, 60.0),
+            granularity="span",
+        )
+        for p in range(4, pages + 1)
+    ]
     extra = tuple(
         PageGeometry(
             page_no=p,
@@ -84,12 +103,12 @@ def _doc_with_pages(pages: int):
         )
         for p in range(4, pages + 1)
     )
-    canonical = build_canonical(list(report_blocks()), tuple(report_doc().pages) + extra)
+    canonical = build_canonical(blocks, tuple(report_doc().pages) + extra)
     doc = report_doc()
-    return _replace_doc(doc, canonical, pages)
+    return _replace_doc(doc, canonical, pages, blocks=tuple(blocks))
 
 
-def _replace_doc(doc, canonical, pages: int):
+def _replace_doc(doc, canonical, pages: int, blocks=None):
     from fmd.acquire.types import ExtractedDoc, PageSpan
 
     return ExtractedDoc(
@@ -104,7 +123,7 @@ def _replace_doc(doc, canonical, pages: int):
         tool_version=doc.tool_version,
         canonical=canonical,
         pages=canonical.pages,
-        blocks=doc.blocks,
+        blocks=doc.blocks if blocks is None else blocks,
         bbox_granularity=doc.bbox_granularity,
         two_column=doc.two_column,
         table_confidence=doc.table_confidence,
