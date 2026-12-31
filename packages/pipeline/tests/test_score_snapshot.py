@@ -14,11 +14,12 @@ from fmd.score.flags import detect
 
 FIXTURE = Path(__file__).parent / "fixtures" / "score" / "sample_claims.json"
 NOW = datetime(2026, 11, 16, 12, 0, tzinfo=UTC)
-# Re-pinned for the publishable boundary (ARCH-02/CR-32): the three
-# modelled fixture claims no longer enter the index, and the canonical
-# form now carries superseded_by/retired_at. Reproducibility and order
-# independence are still pinned against this value below.
-GOLDEN_CLAIMS_HASH = "1c8838411656f7f2b511434c70f8c940d9337da3681b6c559dbae632b3bedfa5"
+# Re-pinned for Wave-1 combined behaviour: publishable boundary
+# (ARCH-02/CR-32, modelled fixture claims excluded, canonical form
+# carries superseded_by/retired_at) + canonical predicate fixtures
+# (W1-B). Value recomputed on the merged tree; reproducibility and
+# order independence still pinned against it below.
+GOLDEN_CLAIMS_HASH = "988c6cb4f248057e3f66ae6d58aebd35108a38b90c05c37ca35fe0109e8e372f"
 
 
 @pytest.fixture()
@@ -41,7 +42,11 @@ def test_score_is_reproducible_from_claims_hash_and_versions(data: dict) -> None
     second = score(copy.deepcopy(data))
 
     assert first.claims_hash == GOLDEN_CLAIMS_HASH == second.claims_hash
-    assert first.scorer_version == "0.4.0"
+    # 0.5.0: fix-back bump for the auditfix scoring-behaviour changes (no
+    # weight values changed, so weights_version stays 2026-11-18.1). The bump
+    # invalidates stale rows through the (claims_hash, scorer_version,
+    # weights_version) identity (see test_orchestrate.py version-bump test).
+    assert first.scorer_version == "0.5.0"
     assert first.weights_version == "2026-11-18.1"
     assert first.as_dict() == second.as_dict()
     assert first.composite.point is not None

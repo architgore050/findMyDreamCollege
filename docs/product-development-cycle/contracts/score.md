@@ -88,7 +88,7 @@ changes the hash and forces a rescore via the idempotency path. Materialisation
 (migration `0034`) persists the full `ScoreResult.as_dict()` payload written by
 `to_score_create()`; `sub_scores_json` keeps its existing seven-sub-score shape.
 
-**Present & persisted:** `scorer_version` (`"0.4.0"`), `weights_version` (`"2026-11-18.1"`),
+**Present & persisted:** `scorer_version` (`"0.5.0"`), `weights_version` (`"2026-11-18.1"`),
 `claims_hash` (sha256 over canonical claim fields incl. `claim_id` and
 `verification_status`), `computed_at` (`weights.yaml:9-10`; `repositories.py:693-703`); and,
 inside `result_json`, the full result: `predicate_registry_version`

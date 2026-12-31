@@ -48,6 +48,7 @@ def programme(**overrides) -> dict:
 
 PROFILE = {
     "credential_levels": ["degree"],
+    "age": 19,
     "marks": {"class12_aggregate_pct": 78, "pcb_pct": 76},
     "budget": {"currency": "INR", "total_ceiling": 900000},
     "target_intake_year": 2027,
@@ -64,18 +65,26 @@ def test_every_configured_filter_has_an_implementation(registry) -> None:
 def test_all_eight_filters_pass_on_a_complete_record(context: FilterContext) -> None:
     record = programme(
         claims=[
-            claim("exam_required", "mht_cet_pcb", qualifier={"exam_id": "mht_cet_pcb"}, id=1),
             claim(
-                "exam_registration_closes",
+                "exam.name",
+                "MHT CET (PCB)",
+                qualifier={"exam_id": "mht_cet_pcb"},
+                id=1,
+            ),
+            claim(
+                "exam.registration_closes",
                 "2026-12-15T23:59:00",
                 qualifier={"exam_id": "mht_cet_pcb"},
                 observed_at=NOW - timedelta(days=1),
                 id=2,
             ),
-            claim("intake_cycles", [2026, 2027], id=3),
+            # Registry contract (CR-28): intake_cycles is a count per year.
+            claim("intake_cycles", 2, unit="count", id=3),
             claim("eligibility_requires_subjects", ["PCB"], id=4),
             claim("eligibility_min_aggregate_pct", 55, unit="percent", id=5),
             claim("tcoa_lo", 500000, unit="INR", id=6),
+            claim("eligibility_min_pcb_pct", 50, unit="percent", id=7),
+            claim("eligibility_max_age", 25, unit="count", id=8),
         ]
     )
     summary = evaluate_all(record, {**PROFILE, "travel_for_exams": "yes"}, context=context)
@@ -127,27 +136,65 @@ def test_recognition_status_pass_fail_unknown(context: FilterContext) -> None:
     )
     assert conditional.result == "unknown"
 
-    incomplete = programme(
+    # Canonical producer-shaped claims (ARCH-05): the claim fallback resolves
+    # the programme predicate first, then the institution predicate.
+    canonical_fail = programme(
+        recognition_status=None,
+        claims=[claim("accreditation.recognition_status", "unrecognised", id=11)],
+    )
+    decision = evaluate("recognition_status", canonical_fail, PROFILE, context=context)
+    assert decision.result == "fail"
+    assert decision.claim_id == 11
+
+    institution_pass = programme(
         recognition_status=None,
         claims=[
             claim(
-                "recognition_status",
+                "accreditation.institution_recognition_status",
                 "recognised",
-                qualifier={"chain_resolved": False},
-                id=11,
+                id=12,
             )
         ],
     )
-    decision = evaluate("recognition_status", incomplete, PROFILE, context=context)
-    assert decision.result == "unknown"
-    assert decision.claim_id == 11
+    assert evaluate("recognition_status", institution_pass, PROFILE, context=context).result == (
+        "pass"
+    )
+
+    # The programme-scoped claim outranks institution evidence when both read.
+    both = programme(
+        recognition_status=None,
+        claims=[
+            claim(
+                "accreditation.institution_recognition_status",
+                "unrecognised",
+                id=13,
+            ),
+            claim("accreditation.recognition_status", "recognised", id=14),
+        ],
+    )
+    both_decision = evaluate("recognition_status", both, PROFILE, context=context)
+    assert both_decision.result == "pass"
+    assert both_decision.claim_id == 14
+
+    # A NAAC grade is quality evidence, never a recognition status.
+    grade_only = programme(
+        recognition_status=None,
+        claims=[claim("accreditation.recognition_status", "A++", id=15)],
+    )
+    grade_decision = evaluate("recognition_status", grade_only, PROFILE, context=context)
+    assert grade_decision.result == "unknown"
+    assert grade_decision.claim_id == 15
 
 
 def test_eligibility_pass_fail_unknown(context: FilterContext) -> None:
+    # CR-26: every registry eligibility criterion is required. A pass needs
+    # all of them evidenced and met; any unevidenced criterion is UNKNOWN.
     record = programme(
         claims=[
             claim("eligibility_min_aggregate_pct", 55, unit="percent", id=21),
             claim("eligibility_min_pcb_pct", 50, unit="percent", id=22),
+            claim("eligibility_max_age", 25, unit="count", id=23),
+            claim("eligibility_requires_subjects", ["PCB"], id=24),
         ]
     )
     assert evaluate("eligibility", record, PROFILE, context=context).result == "pass"
@@ -160,6 +207,12 @@ def test_eligibility_pass_fail_unknown(context: FilterContext) -> None:
     no_marks = {k: v for k, v in PROFILE.items() if k != "marks"}
     unknown = evaluate("eligibility", record, no_marks, context=context)
     assert unknown.result == "unknown"
+
+    # PCB-only evidence must never pass on a partial check (CR-26 probe).
+    pcb_only = programme(claims=[claim("eligibility_min_pcb_pct", 50, unit="percent", id=25)])
+    pcb_decision = evaluate("eligibility", pcb_only, PROFILE, context=context)
+    assert pcb_decision.result == "unknown"
+    assert "eligibility_min_aggregate_pct" in pcb_decision.reason
 
     no_thresholds = programme()
     assert evaluate("eligibility", no_thresholds, PROFILE, context=context).result == "unknown"
@@ -205,9 +258,13 @@ def test_exam_registration_open_pass_fail_and_stale(context: FilterContext) -> N
     def record(observed_at: datetime, closes: str = "2026-12-15T23:59:00") -> dict:
         return programme(
             claims=[
-                claim("exam_required", "mht_cet_pcb", qualifier={"exam_id": "mht_cet_pcb"}),
                 claim(
-                    "exam_registration_closes",
+                    "exam.name",
+                    "MHT CET (PCB)",
+                    qualifier={"exam_id": "mht_cet_pcb"},
+                ),
+                claim(
+                    "exam.registration_closes",
                     closes,
                     qualifier={"exam_id": "mht_cet_pcb"},
                     observed_at=observed_at,
@@ -239,7 +296,13 @@ def test_exam_registration_open_pass_fail_and_stale(context: FilterContext) -> N
     no_window = evaluate(
         "exam_registration_open",
         programme(
-            claims=[claim("exam_required", "mht_cet_pcb", qualifier={"exam_id": "mht_cet_pcb"})]
+            claims=[
+                claim(
+                    "exam.name",
+                    "MHT CET (PCB)",
+                    qualifier={"exam_id": "mht_cet_pcb"},
+                )
+            ]
         ),
         PROFILE,
         context=context,
@@ -249,16 +312,50 @@ def test_exam_registration_open_pass_fail_and_stale(context: FilterContext) -> N
 
 def test_exam_travel_pass_fail_unknown(context: FilterContext) -> None:
     merit = programme(
-        claims=[claim("exam_required", "merit_class12", qualifier={"exam_id": "merit_class12"})]
+        claims=[
+            claim(
+                "exam.name",
+                "Merit (Class 12)",
+                qualifier={"exam_id": "merit_class12"},
+            )
+        ]
     )
     assert evaluate("exam_travel", merit, PROFILE, context=context).result == "pass"
 
     travel = programme(
-        claims=[claim("exam_required", "mht_cet_pcb", qualifier={"exam_id": "mht_cet_pcb"})]
+        claims=[
+            claim(
+                "exam.name",
+                "MHT CET (PCB)",
+                qualifier={"exam_id": "mht_cet_pcb"},
+            )
+        ]
     )
     assert evaluate("exam_travel", travel, PROFILE, context=context).result == "fail"
     allows = {**PROFILE, "travel_for_exams": "yes"}
     assert evaluate("exam_travel", travel, allows, context=context).result == "pass"
+
+    # Canonical claim fallback for an exam outside the catalogue.
+    claim_travel = programme(
+        claims=[
+            claim(
+                "exam.name",
+                "Some Other Test",
+                qualifier={"exam_id": "other_test"},
+                id=71,
+            ),
+            claim(
+                "exam.requires_travel",
+                True,
+                unit="boolean",
+                qualifier={"exam_id": "other_test"},
+                id=72,
+            ),
+        ]
+    )
+    claim_decision = evaluate("exam_travel", claim_travel, PROFILE, context=context)
+    assert claim_decision.result == "fail"
+    assert claim_decision.claim_id == 72
 
     unknown = {k: v for k, v in PROFILE.items() if k != "travel_for_exams"}
     assert evaluate("exam_travel", travel, unknown, context=context).result == "unknown"
@@ -266,11 +363,21 @@ def test_exam_travel_pass_fail_unknown(context: FilterContext) -> None:
 
 
 def test_intake_year_available_pass_fail_unknown(context: FilterContext) -> None:
-    record = programme(claims=[claim("intake_cycles", [2026, 2027], id=51)])
-    assert evaluate("intake_year_available", record, PROFILE, context=context).result == "pass"
-    assert evaluate("intake_year_available", record, PROFILE, context=context).claim_id == 51
+    # CR-28: the registry contract is a count of intakes per year, not a year
+    # list. A positive count covers the target year; zero does not.
+    record = programme(claims=[claim("intake_cycles", 2, unit="count", id=51)])
+    decision = evaluate("intake_year_available", record, PROFILE, context=context)
+    assert decision.result == "pass"
+    assert decision.claim_id == 51
+    assert decision.detail["intake_cycles_per_year"] == 2
     later = {**PROFILE, "target_intake_year": 2030}
-    assert evaluate("intake_year_available", record, later, context=context).result == "fail"
+    assert evaluate("intake_year_available", record, later, context=context).result == "pass"
+
+    none_record = programme(claims=[claim("intake_cycles", 0, unit="count", id=52)])
+    assert evaluate("intake_year_available", none_record, PROFILE, context=context).result == (
+        "fail"
+    )
+
     no_target = {k: v for k, v in PROFILE.items() if k != "target_intake_year"}
     assert evaluate("intake_year_available", record, no_target, context=context).result == "unknown"
     assert (
@@ -313,7 +420,14 @@ def window_claims(*windows: dict) -> list[dict]:
     superseded_by, supersedes. ``exam_id`` is fixed to mht_cet_pcb.
     """
 
-    claims = [claim("exam_required", "mht_cet_pcb", qualifier={"exam_id": "mht_cet_pcb"}, id=40)]
+    claims = [
+        claim(
+            "exam.name",
+            "MHT CET (PCB)",
+            qualifier={"exam_id": "mht_cet_pcb"},
+            id=40,
+        )
+    ]
     for window in windows:
         qualifier = {"exam_id": "mht_cet_pcb"}
         if window.get("cycle_year") is not None:
@@ -326,7 +440,7 @@ def window_claims(*windows: dict) -> list[dict]:
             qualifier["supersedes"] = window["supersedes"]
         claims.append(
             claim(
-                "exam_registration_closes",
+                "exam.registration_closes",
                 window["value"],
                 qualifier=qualifier,
                 observed_at=window["observed_at"],
@@ -572,6 +686,20 @@ def test_a_sitting_date_never_gates_registration(context: FilterContext) -> None
     assert decision.result == "fail"
     assert decision.detail["exclusion_reason"] == "exam_registration_closed"
     assert decision.claim_id == 48
+
+
+def test_latest_window_uses_numeric_claim_id_not_lexicographic(context: FilterContext) -> None:
+    """CR-35: same observed_at, ids 2 and 10 — numeric 10 decides, not "2"."""
+
+    record = programme(
+        claims=window_claims(
+            {"value": "2027-03-15", "observed_at": NOW - timedelta(days=1), "id": 2},
+            {"value": "2026-11-01", "observed_at": NOW - timedelta(days=1), "id": 10},
+        )
+    )
+    decision = evaluate("exam_registration_open", record, PROFILE, context=context)
+    assert decision.result == "fail"
+    assert decision.claim_id == 10
 
 
 def test_stale_window_is_unknown_and_never_open(context: FilterContext) -> None:

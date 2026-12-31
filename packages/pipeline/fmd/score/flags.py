@@ -47,17 +47,71 @@ DETECTORS: tuple[str, ...] = (
     "no_cohort_year",
 )
 
+#: Canonical registry outcome predicates (CR-29). Legacy spellings such as
+#: ``placement_rate`` resolve here through the registry alias map, exactly as
+#: sub-scores resolve them; bare names with no registry row (``employment_rate``,
+#: ``mean_salary``) are not outcomes.
 OUTCOME_PREDICATES = (
-    "placement_rate",
-    "employment_rate",
+    "placement.rate",
     "internship_to_offer_conversion_12m",
     "registration_conversion_12m",
-    "median_salary",
+    "salary.median",
     "p25_first_year_salary",
-    "mean_salary",
-    "highest_package",
+    "salary.highest_package",
     "salary_growth_3y",
 )
+
+RECRUITERS_PREDICATE = "placement.recruiters_count"
+INTERNSHIP_COUNTED_PREDICATE = "placement.internship_counted_as_employment"
+
+#: Every canonical predicate a detector reads (producer-census contract).
+FLAGS_CONSUMED_PREDICATES: tuple[str, ...] = tuple(
+    sorted({*OUTCOME_PREDICATES, RECRUITERS_PREDICATE, INTERNSHIP_COUNTED_PREDICATE})
+)
+
+_SALARY_PREDICATES = frozenset({"salary.median", "salary.highest_package", "p25_first_year_salary"})
+
+_PREDICATES_CACHE: Any = None
+
+
+def _default_predicates() -> Any:
+    """The registry-backed predicate map (cached; loaded once per process)."""
+
+    global _PREDICATES_CACHE
+    if _PREDICATES_CACHE is None:
+        from fmd.config import get_registry
+        from fmd.score.predicates import PredicateRegistry
+
+        _PREDICATES_CACHE = PredicateRegistry.from_config(get_registry().predicates)
+    return _PREDICATES_CACHE
+
+
+def _canonical(claim: ClaimView, predicates: Any = None) -> str:
+    """Registry-canonical name for a claim predicate (aliases resolved)."""
+
+    registry = predicates if predicates is not None else _default_predicates()
+    resolved = registry.resolve(claim.predicate)
+    return resolved.predicate if resolved is not None else claim.predicate
+
+
+def _claim_id_order(claim_id: object) -> tuple[float, str]:
+    """Numeric claim-id order (CR-35): 2 < 10, never lexicographic."""
+
+    if isinstance(claim_id, bool) or claim_id is None:
+        numeric = float("-inf")
+    else:
+        try:
+            numeric = float(claim_id)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            numeric = float("-inf")
+    return (numeric, str(claim_id))
+
+
+def _claim_order(claim: ClaimView) -> tuple[str, float, str]:
+    observed = claim.observed_at.isoformat() if claim.observed_at else ""
+    numeric, textual = _claim_id_order(claim.claim_id)
+    return (observed, numeric, textual)
+
 
 INTERNSHIP_MARKERS = re.compile(r"\bintern(ship)?s?\b", re.IGNORECASE)
 OFFER_MARKERS = re.compile(r"\boffers?\b", re.IGNORECASE)
@@ -84,10 +138,21 @@ class GamingFlag:
         }
 
 
-def _is_outcome_claim(claim: ClaimView) -> bool:
-    return claim.predicate in OUTCOME_PREDICATES or claim.predicate.endswith(
-        ("_package", "_salary", "_rate", "_conversion_12m")
+def _is_outcome_claim(claim: ClaimView, predicates: Any = None) -> bool:
+    canonical = _canonical(claim, predicates)
+    return canonical in OUTCOME_PREDICATES or canonical.endswith(
+        ("_package", "_salary", "_rate", "_conversion_12m", ".rate")
     )
+
+
+def _is_rate_like(claim: ClaimView, predicates: Any = None) -> bool:
+    """Rate claims need a denominator: registry rule or legacy rate unit/suffix."""
+
+    if is_rate_claim(claim):
+        return True
+    registry = predicates if predicates is not None else _default_predicates()
+    rule = registry.resolve(claim.predicate)
+    return bool(rule is not None and rule.requires_denominator)
 
 
 def _flag(
@@ -107,8 +172,10 @@ def _flag(
     )
 
 
-def missing_denominator(claim: ClaimView, weight: float) -> GamingFlag | None:
-    if not is_rate_claim(claim) or denominator(claim) is not None:
+def missing_denominator(
+    claim: ClaimView, weight: float, *, predicates: Any = None
+) -> GamingFlag | None:
+    if not _is_rate_like(claim, predicates) or denominator(claim) is not None:
         return None
     return _flag(
         "missing_denominator",
@@ -119,14 +186,17 @@ def missing_denominator(claim: ClaimView, weight: float) -> GamingFlag | None:
     )
 
 
-def no_distribution(claim: ClaimView, weight: float) -> GamingFlag | None:
-    if not claim.predicate.endswith(("salary", "package", "ctc")):
+def no_distribution(
+    claim: ClaimView, weight: float, *, predicates: Any = None
+) -> GamingFlag | None:
+    canonical = _canonical(claim, predicates)
+    if canonical not in _SALARY_PREDICATES and not canonical.endswith(("salary", "package", "ctc")):
         return None
     qualifier = claim.qualifier
     has_spread = any(
         qualifier.get(key) is not None for key in ("q25", "q1", "q75", "q3", "iqr", "range")
     )
-    if has_spread or claim.predicate.startswith("p25_"):
+    if has_spread or canonical.startswith("p25_"):
         return None
     return _flag(
         "no_distribution",
@@ -136,10 +206,13 @@ def no_distribution(claim: ClaimView, weight: float) -> GamingFlag | None:
     )
 
 
-def headline_is_highest_package(claim: ClaimView, weight: float) -> GamingFlag | None:
+def headline_is_highest_package(
+    claim: ClaimView, weight: float, *, predicates: Any = None
+) -> GamingFlag | None:
+    canonical = _canonical(claim, predicates)
     qualifier = claim.qualifier
-    if claim.predicate not in {"highest_package", "max_salary", "highest_ctc"} and not (
-        qualifier.get("headline") and claim.predicate.endswith(("package", "salary", "ctc"))
+    if canonical != "salary.highest_package" and not (
+        qualifier.get("headline") and canonical.endswith(("package", "salary", "ctc"))
     ):
         return None
     return _flag(
@@ -150,7 +223,7 @@ def headline_is_highest_package(claim: ClaimView, weight: float) -> GamingFlag |
     )
 
 
-def round_numbers(claim: ClaimView, weight: float) -> GamingFlag | None:
+def round_numbers(claim: ClaimView, weight: float, *, predicates: Any = None) -> GamingFlag | None:
     value = claim.number
     if value is None or value < 10_000:
         return None
@@ -193,9 +266,11 @@ def yoy_jump_gt_2sigma(
     )
 
 
-def aggregated_across_degrees(claim: ClaimView, weight: float) -> GamingFlag | None:
+def aggregated_across_degrees(
+    claim: ClaimView, weight: float, *, predicates: Any = None
+) -> GamingFlag | None:
     qualifier = claim.qualifier
-    if not _is_outcome_claim(claim):
+    if not _is_outcome_claim(claim, predicates):
         return None
     if qualifier.get("credential_level") is None or qualifier.get("aggregated_across_degrees"):
         return _flag(
@@ -208,10 +283,14 @@ def aggregated_across_degrees(claim: ClaimView, weight: float) -> GamingFlag | N
     return None
 
 
-def recruiters_without_counts(claim: ClaimView, weight: float) -> GamingFlag | None:
-    if claim.predicate not in {"recruiters", "recruiter_list", "companies_visited"}:
+def recruiters_without_counts(
+    claim: ClaimView, weight: float, *, predicates: Any = None
+) -> GamingFlag | None:
+    if _canonical(claim, predicates) != RECRUITERS_PREDICATE:
         return None
     if claim.qualifier.get("count") is not None or claim.qualifier.get("n") is not None:
+        return None
+    if claim.number is not None:
         return None
     if isinstance(claim.value, (list, tuple)) and not claim.value:
         return None
@@ -223,8 +302,10 @@ def recruiters_without_counts(claim: ClaimView, weight: float) -> GamingFlag | N
     )
 
 
-def offers_not_joinings(claim: ClaimView, weight: float) -> GamingFlag | None:
-    if claim.predicate not in {"placement_rate", "employment_rate", "offers", "offer_count"}:
+def offers_not_joinings(
+    claim: ClaimView, weight: float, *, predicates: Any = None
+) -> GamingFlag | None:
+    if _canonical(claim, predicates) != "placement.rate":
         return None
     outcome = str(claim.qualifier.get("outcome_type", "")).lower()
     if outcome == "joining":
@@ -243,14 +324,32 @@ def offers_not_joinings(claim: ClaimView, weight: float) -> GamingFlag | None:
     )
 
 
-def internship_counted_as_placement(claim: ClaimView, weight: float) -> GamingFlag | None:
+def internship_counted_as_placement(
+    claim: ClaimView, weight: float, *, predicates: Any = None
+) -> GamingFlag | None:
+    canonical = _canonical(claim, predicates)
+    if canonical == INTERNSHIP_COUNTED_PREDICATE:
+        # CR-29: read the dedicated producer boolean directly.
+        value = claim.value
+        counted = value is True or (
+            isinstance(value, str) and value.strip().lower() in {"true", "yes"}
+        )
+        if not counted:
+            return None
+        return _flag(
+            "internship_counted_as_placement",
+            weight,
+            claim,
+            "internship counted as employment/placement (NCAHP: internship is part of the degree)",
+            outcome_type="internship",
+        )
     outcome = str(claim.qualifier.get("outcome_type", "")).lower()
     evidence = claim.quote or str(claim.value)
-    if claim.predicate.startswith("internship_to_offer"):
+    if canonical.startswith("internship_to_offer"):
         # internship-to-offer conversion legitimately mentions interns
         return None
     if outcome == "internship" or (
-        _is_outcome_claim(claim) and INTERNSHIP_MARKERS.search(evidence)
+        _is_outcome_claim(claim, predicates) and INTERNSHIP_MARKERS.search(evidence)
     ):
         return _flag(
             "internship_counted_as_placement",
@@ -262,8 +361,8 @@ def internship_counted_as_placement(claim: ClaimView, weight: float) -> GamingFl
     return None
 
 
-def no_cohort_year(claim: ClaimView, weight: float) -> GamingFlag | None:
-    if not _is_outcome_claim(claim):
+def no_cohort_year(claim: ClaimView, weight: float, *, predicates: Any = None) -> GamingFlag | None:
+    if not _is_outcome_claim(claim, predicates):
         return None
     qualifier = claim.qualifier
     if qualifier.get("cohort_year") is not None or qualifier.get("year") is not None:
@@ -300,8 +399,13 @@ def detect(
     flag_weights: Mapping[str, float],
     *,
     peer_sigma: float | None = None,
+    predicates: Any = None,
 ) -> tuple[GamingFlag, ...]:
-    """Run every configured detector over every claim."""
+    """Run every configured detector over every claim.
+
+    Predicates resolve through the registry (canonical names plus declared
+    aliases, CR-29); ``predicates`` may supply a synthetic registry in tests.
+    """
 
     index = ClaimIndex.build(claims)
     flags: list[GamingFlag] = []
@@ -311,19 +415,27 @@ def detect(
             weight = flag_weights.get(flag_id)
             if weight is None:
                 continue
-            found = detector(claim, float(weight))
+            found = detector(claim, float(weight), predicates=predicates)
             if found is not None:
                 flags.append(found)
         if "yoy_jump_gt_2sigma" in flag_weights:
+            # Pool by canonical predicate plus declared registry aliases (same
+            # resolver as _canonical), so an alias-spelled previous claim
+            # (e.g. median_salary) still compares against a canonical current
+            # claim (salary.median) and vice versa.
+            canonical = _canonical(claim, predicates)
+            registry = predicates if predicates is not None else _default_predicates()
+            names = (canonical, *registry.aliases_for(canonical))
             previous_claims = [
                 other
-                for other in index.all(claim.predicate)
+                for name in names
+                for other in index.all(name)
                 if other is not claim
                 and other.observed_at is not None
                 and claim.observed_at is not None
                 and other.observed_at < claim.observed_at
             ]
-            previous = previous_claims[-1] if previous_claims else None
+            previous = max(previous_claims, key=_claim_order) if previous_claims else None
             found = yoy_jump_gt_2sigma(
                 claim,
                 float(flag_weights["yoy_jump_gt_2sigma"]),
@@ -333,7 +445,9 @@ def detect(
             if found is not None:
                 flags.append(found)
 
-    return tuple(sorted(flags, key=lambda f: (f.flag_id, str(f.claim_id), f.predicate)))
+    return tuple(
+        sorted(flags, key=lambda f: (f.flag_id, *_claim_id_order(f.claim_id), f.predicate))
+    )
 
 
 def confidence_penalties(
@@ -353,6 +467,5 @@ def confidence_penalties(
         remaining = by_claim.get(key, 1.0) * (1.0 - min(1.0, max(0.0, flag.weight)))
         by_claim[key] = remaining
     return {
-        key: min(1.0, max(0.0, 1.0 - max(floor, remaining)))
-        for key, remaining in by_claim.items()
+        key: min(1.0, max(0.0, 1.0 - max(floor, remaining))) for key, remaining in by_claim.items()
     }

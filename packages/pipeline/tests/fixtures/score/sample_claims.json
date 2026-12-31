@@ -436,8 +436,8 @@
     },
     {
       "id": 26,
-      "predicate": "exam_required",
-      "value": "mht_cet_pcb",
+      "predicate": "exam.name",
+      "value": "MHT CET (PCB)",
       "unit": null,
       "quote": "MHT CET required",
       "char_start": 0,
@@ -454,7 +454,7 @@
     },
     {
       "id": 27,
-      "predicate": "exam_registration_closes",
+      "predicate": "exam.registration_closes",
       "value": "2026-12-15T23:59:00",
       "unit": null,
       "quote": "closes 15 December",
@@ -472,7 +472,7 @@
     },
     {
       "id": 28,
-      "predicate": "exam_registration_opens",
+      "predicate": "exam.registration_opens",
       "value": "2026-10-01T00:00:00",
       "unit": null,
       "quote": "opens 1 October",
@@ -491,11 +491,8 @@
     {
       "id": 29,
       "predicate": "intake_cycles",
-      "value": [
-        2026,
-        2027
-      ],
-      "unit": null,
+      "value": 2,
+      "unit": "count",
       "quote": "2026 and 2027 intakes",
       "char_start": 0,
       "char_end": 5,

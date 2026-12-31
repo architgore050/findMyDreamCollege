@@ -30,7 +30,6 @@ from fmd.score.evidence import (
     ClaimIndex,
     ClaimView,
     denominator,
-    is_percent_claim,
     is_rate_claim,
     numeric,
 )
@@ -279,13 +278,25 @@ def _specs_for(registry: PredicateRegistry, component: str) -> tuple[ComponentSp
     return tuple(specs)
 
 
-def _claim_order(claim: ClaimView) -> tuple[str, str]:
-    """Recency order: observed date, then claim id (the latest-claim order)."""
+def _claim_id_order(claim_id: object) -> tuple[float, str]:
+    """Numeric claim-id order (CR-35): ids 2 and 10 sort as 2 < 10, not "10" < "2"."""
 
-    return (
-        claim.observed_at.isoformat() if claim.observed_at else "",
-        str(claim.claim_id),
-    )
+    if isinstance(claim_id, bool) or claim_id is None:
+        numeric = float("-inf")
+    else:
+        try:
+            numeric = float(claim_id)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            numeric = float("-inf")
+    return (numeric, str(claim_id))
+
+
+def _claim_order(claim: ClaimView) -> tuple[str, float, str]:
+    """Recency order: observed date, then numeric claim id (latest-claim order)."""
+
+    observed = claim.observed_at.isoformat() if claim.observed_at else ""
+    numeric, textual = _claim_id_order(claim.claim_id)
+    return (observed, numeric, textual)
 
 
 def _latest_for_rule(
@@ -377,14 +388,56 @@ def _profile_get(profile: Any, path: str, default: Any = None) -> Any:
     return default if node is None else node
 
 
-def _percent_value(claim: ClaimView, factor: float = 1.0) -> float | None:
+#: Unit spellings that declare a fraction scale (0.8 means 80%).
+_FRACTION_UNITS = frozenset({"rate", "ratio", "fraction", "unitless"})
+
+
+def _is_fraction_scaled(claim: ClaimView, unit_kind: str | None = None) -> bool:
+    """True when the claim's *declared* scale is a fraction, never by magnitude.
+
+    CR-27: conversion is decided by the declared unit (or a registry
+    ``ratio`` unit kind when no unit is declared), never by ``value <= 1`` —
+    a 0.5% growth claim must stay 0.5, not become 50.
+    """
+
+    unit = (claim.unit or "").strip().lower()
+    if unit in _FRACTION_UNITS:
+        return True
+    if unit:
+        return False
+    value = claim.number
+    return unit_kind == "ratio" and value is not None and value <= 1.0
+
+
+def _percent_value(
+    claim: ClaimView, factor: float = 1.0, *, unit_kind: str | None = None
+) -> float | None:
     value = claim.number
     if value is None:
         return None
-    unit = (claim.unit or "").strip().lower()
-    if unit in {"rate", "ratio", "fraction"} or (value <= 1.0 and is_percent_claim(claim)):
+    if _is_fraction_scaled(claim, unit_kind):
         value *= 100.0
     return clamp(value * factor)
+
+
+def _cutoff_scale_mismatch(claim: ClaimView) -> bool:
+    """True when a cutoff claim is not on the profile's aggregate-% scale (CR-27).
+
+    Percentile/marks scales and fraction scales cannot be subtracted from a
+    class-12 aggregate percentage: the margin component is refused instead
+    of scoring a meaningless difference.
+    """
+
+    unit = (claim.unit or "").strip().lower()
+    if unit in _FRACTION_UNITS:
+        return True
+    if unit in {"percentile", "percentile_rank", "pctl", "rank", "marks", "mark"}:
+        return True
+    for key in ("scale", "cutoff_scale", "value_scale"):
+        declared = str(claim.qualifier.get(key) or "").strip().lower()
+        if "percentile" in declared or "mark" in declared:
+            return True
+    return False
 
 
 def _presence_value(claim: ClaimView) -> float | None:
@@ -440,8 +493,8 @@ def _component_score(
 
     raw = claim.number
     if spec.kind == "percent":
-        score = _percent_value(claim, spec.factor)
-        method = "unit_percent" if is_percent_claim(claim) else "unit_rate"
+        score = _percent_value(claim, spec.factor, unit_kind=spec.unit_kind)
+        method = "unit_rate" if _is_fraction_scaled(claim, spec.unit_kind) else "unit_percent"
     elif spec.kind == "presence":
         score = _presence_value(claim)
         method = "presence"
@@ -474,7 +527,7 @@ def _component_score(
         score = None if raw is None else _decay_value(raw, spec.scale)
         method = f"modelled_decay:scale={spec.scale:g}"
     elif spec.kind == "cutoff_margin" or spec.kind == "eligibility_margin":
-        if raw is None:
+        if raw is None or _cutoff_scale_mismatch(claim):
             return None
         marks = numeric(_profile_get(profile, "marks.class12_aggregate_pct"))
         if marks is None:
@@ -719,18 +772,28 @@ def _band_score(value: float, bands: Mapping[str, Any]) -> float | None:
 
 
 def _cost_bands(context: ScoreContext, cost: Any) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
-    """DSR25 bands and affordability threshold from a snapshot or the registry."""
+    """DSR25 bands and affordability threshold from a snapshot or the registry.
+
+    CR-34: the threshold lives on ``affordability_gap.flag_above`` of the
+    snapshot — there is no ``affordability`` attribute to read.
+    """
 
     bands = getattr(cost, "dsr_bands", None) or getattr(cost, "bands", None)
-    flag = getattr(cost, "affordability", None)
+    gap = getattr(cost, "affordability_gap", None)
+    flag_above = (
+        gap.get("flag_above") if isinstance(gap, Mapping) else getattr(gap, "flag_above", None)
+    )
+    flag: dict[str, Any] = {}
+    if flag_above is not None:
+        flag = {"flag_above": float(flag_above)}
     if bands:
-        return bands, flag or {}
+        return bands, flag
     if context.cost_rules is not None:
         from fmd.cost import CostRules
 
         rules = CostRules.from_config(context.cost_rules)
         return rules.dsr_bands, {"flag_above": rules.affordability_flag_above}
-    return {}, flag or {}
+    return {}, flag
 
 
 def affordability_roi(
@@ -745,8 +808,19 @@ def affordability_roi(
     components: list[ComponentScore] = []
     used: list[ClaimView] = []
 
-    dsr_claim = index.latest("dsr25")
-    gap_claim = index.latest("affordability_gap")
+    # CR-34: component names/labels come from the registry rules; claim
+    # lookup resolves canonical names plus declared aliases. Fail fast when
+    # the registry is absent (consistent with _registry()), never fall back
+    # to bare index.latest() which bypasses alias + numeric-id ordering.
+    registry = _registry(context)
+    dsr_rule = registry.resolve("dsr25")
+    gap_rule = registry.resolve("affordability_gap")
+    if dsr_rule is None or gap_rule is None:
+        raise ValueError(
+            "predicate registry has no dsr25/affordability_gap rule; load config/predicates.yaml"
+        )
+    dsr_claim = _latest_for_rule(registry, index, dsr_rule)
+    gap_claim = _latest_for_rule(registry, index, gap_rule)
     dsr_bands, gap_spec = _cost_bands(context, cost)
 
     dsr_value = None
@@ -759,11 +833,13 @@ def affordability_roi(
         if band_score is None:
             raise ValueError("DSR25 bands are not configured; cannot score affordability")
         score = band_score
-        confidence = dsr_claim.effective_confidence if dsr_claim is not None else 0.75
+        # CR-34: confidence comes from the actual claim; a snapshot-only
+        # value with no claim behind it claims no invented confidence.
+        confidence = dsr_claim.effective_confidence if dsr_claim is not None else 0.0
         components.append(
             ComponentScore(
-                name="dsr25",
-                label="DSR25 (first-year EMI / P25 salary)",
+                name=dsr_rule.predicate.rsplit(".", 1)[-1],
+                label=dsr_rule.label,
                 value=dsr_value,
                 score=score,
                 lo=clamp(score - (1 - confidence) * score),
@@ -787,11 +863,11 @@ def affordability_roi(
         if gap_score is None:
             raise ValueError("affordability_gap.flag_above is not configured")
         score = gap_score
-        confidence = gap_claim.effective_confidence if gap_claim is not None else 0.75
+        confidence = gap_claim.effective_confidence if gap_claim is not None else 0.0
         components.append(
             ComponentScore(
-                name="affordability_gap",
-                label="Family out-of-pocket / annual income",
+                name=gap_rule.predicate.rsplit(".", 1)[-1],
+                label=gap_rule.label,
                 value=gap_value,
                 score=score,
                 lo=clamp(score - (1 - confidence) * score),

@@ -17,26 +17,123 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, time, timedelta, timezone
 from typing import Any, Literal
 
-from fmd.score.evidence import (
-    CREDENTIAL_LEVEL,
-    ELIGIBILITY_MAX_AGE,
-    ELIGIBILITY_MIN_AGGREGATE_PCT,
-    ELIGIBILITY_MIN_PCB_PCT,
-    ELIGIBILITY_REQUIRES_SUBJECTS,
-    EXAM_REGISTRATION_CLOSES,
-    EXAM_REQUIRED,
-    EXAM_REQUIRES_TRAVEL,
-    INTAKE_CYCLES,
-    LANGUAGE_MIN_SCORE,
-    LANGUAGE_TEST_REQUIRED,
-    MEDIUM_OF_INSTRUCTION,
-    RECOGNITION_STATUS,
-    TCOA_LO,
-    ClaimIndex,
-    ClaimView,
-    claim_view,
-    numeric,
+from fmd.score.evidence import ClaimIndex, ClaimView, claim_view, numeric
+
+# ---------------------------------------------------------------------------
+# Canonical registry predicates consumed by the hard filters (ARCH-04/CR-04).
+#
+# Filters resolve canonical names plus declared registry aliases — the same
+# approach sub-scores use — never bare legacy spellings by exact match.
+# ``FILTER_PREDICATES`` is the consumer side of the producer census
+# (tests/test_predicate_census.py); every name here must be classified there.
+# ---------------------------------------------------------------------------
+
+CREDENTIAL_LEVEL_PREDICATE = "credential_level"
+RECOGNITION_PREDICATES = (
+    "accreditation.recognition_status",
+    "accreditation.institution_recognition_status",
 )
+#: Required eligibility criteria, in decision order: the registry
+#: ``eligibility_*`` family (aggregate first, so an unevidenced aggregate is
+#: the named reason). Any further registry ``eligibility_*`` predicate is
+#: required too — see :func:`_required_eligibility_predicates`.
+ELIGIBILITY_PREDICATES = (
+    "eligibility_min_aggregate_pct",
+    "eligibility_min_pcb_pct",
+    "eligibility_max_age",
+    "eligibility_requires_subjects",
+)
+LANGUAGE_TEST_REQUIRED_PREDICATE = "language_test_required"
+LANGUAGE_MIN_SCORE_PREDICATE = "language_min_score"
+MEDIUM_OF_INSTRUCTION_PREDICATE = "medium_of_instruction"
+EXAM_NAME_PREDICATE = "exam.name"
+EXAM_REGISTRATION_CLOSES_PREDICATE = "exam.registration_closes"
+EXAM_REQUIRES_TRAVEL_PREDICATE = "exam.requires_travel"
+INTAKE_CYCLES_PREDICATE = "intake_cycles"
+TCOA_LO_PREDICATE = "tcoa_lo"
+
+FILTER_PREDICATES: tuple[str, ...] = (
+    CREDENTIAL_LEVEL_PREDICATE,
+    *RECOGNITION_PREDICATES,
+    *ELIGIBILITY_PREDICATES,
+    LANGUAGE_TEST_REQUIRED_PREDICATE,
+    LANGUAGE_MIN_SCORE_PREDICATE,
+    MEDIUM_OF_INSTRUCTION_PREDICATE,
+    EXAM_NAME_PREDICATE,
+    EXAM_REGISTRATION_CLOSES_PREDICATE,
+    EXAM_REQUIRES_TRAVEL_PREDICATE,
+    INTAKE_CYCLES_PREDICATE,
+    TCOA_LO_PREDICATE,
+)
+
+_PREDICATES_CACHE: Any = None
+
+
+def _default_predicates() -> Any:
+    """The registry predicate map from committed config (cached)."""
+
+    global _PREDICATES_CACHE
+    if _PREDICATES_CACHE is None:
+        from fmd.config import get_registry
+        from fmd.score.predicates import PredicateRegistry
+
+        _PREDICATES_CACHE = PredicateRegistry.from_config(get_registry().predicates)
+    return _PREDICATES_CACHE
+
+
+def _predicates_for(context: FilterContext | None) -> Any:
+    if context is not None and context.predicates is not None:
+        return context.predicates
+    return _default_predicates()
+
+
+def _names_for(registry: Any, canonical: str) -> tuple[str, ...]:
+    """Canonical predicate plus its declared registry aliases."""
+
+    return (canonical, *registry.aliases_for(canonical))
+
+
+def _claims_for(index: ClaimIndex, registry: Any, canonical: str) -> tuple[ClaimView, ...]:
+    return tuple(claim for name in _names_for(registry, canonical) for claim in index.all(name))
+
+
+def _claim_id_order(claim_id: object) -> tuple[float, str]:
+    """Numeric claim-id order (CR-35): 2 < 10, never lexicographic."""
+
+    if isinstance(claim_id, bool) or claim_id is None:
+        numeric_id = float("-inf")
+    else:
+        try:
+            numeric_id = float(claim_id)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            numeric_id = float("-inf")
+    return (numeric_id, str(claim_id))
+
+
+def _claim_order(claim: ClaimView) -> tuple[str, float, str]:
+    observed = claim.observed_at.isoformat() if claim.observed_at else ""
+    numeric_id, textual = _claim_id_order(claim.claim_id)
+    return (observed, numeric_id, textual)
+
+
+def _latest_for(
+    index: ClaimIndex,
+    registry: Any,
+    canonical: str,
+    *,
+    exam_id: str | None = None,
+) -> ClaimView | None:
+    """Latest claim for a canonical predicate, honouring numeric-id order."""
+
+    candidates = _claims_for(index, registry, canonical)
+    if exam_id is not None:
+        candidates = tuple(
+            claim for claim in candidates if str(claim.qualifier.get("exam_id", "")) == str(exam_id)
+        )
+    if not candidates:
+        return None
+    return max(candidates, key=_claim_order)
+
 
 FilterResult = Literal["pass", "fail", "unknown"]
 
@@ -71,13 +168,22 @@ class FilterContext:
     currency: str | None = None
     exams: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     now: datetime | None = None
+    # Deferred owner decision (ARCH-05): loaded from config, deliberately not
+    # enforced by any filter yet — do not flip silently.
     unknown_blocks_ranking: bool = False
+    #: Registry predicate map for canonical-name resolution; ``None`` lazily
+    #: loads the committed registry (see :func:`_predicates_for`).
+    predicates: Any = None
 
     @classmethod
     def from_registry(cls, registry: Any, *, now: datetime | None = None) -> FilterContext:
+        from fmd.score.predicates import PredicateRegistry
+
         policy = registry.weights.filter_policy
         exams = {
             exam.id: {
+                "name": exam.name,
+                "names": [exam.name, *(exam.aliases or [])],
                 "requires_travel": bool(exam.requires_travel),
                 "requires_exam": bool(exam.requires_exam),
                 "remote_options": bool(exam.remote_options),
@@ -91,6 +197,7 @@ class FilterContext:
             exams=exams,
             now=now,
             unknown_blocks_ranking=bool(policy.unknown_blocks_ranking),
+            predicates=PredicateRegistry.from_config(registry.predicates),
         )
 
     def clock(self) -> datetime:
@@ -178,7 +285,9 @@ def credential_level(
     claim = None
     level = _get(programme, "credential_level", None)
     if level is None:
-        claim = _claims(programme).latest(CREDENTIAL_LEVEL)
+        claim = _latest_for(
+            _claims(programme), _predicates_for(context), CREDENTIAL_LEVEL_PREDICATE
+        )
         level = claim.value if claim is not None else None
     if level is None:
         return _decide("credential_level", "unknown", "credential level not established", claim)
@@ -212,21 +321,43 @@ def recognition_status(
     claim = None
     status = _get(programme, "recognition_status", None)
     if status is None or _norm(status) == "unknown":
-        claim = _claims(programme).latest(RECOGNITION_STATUS)
-        status = claim.value if claim is not None else status
+        # ARCH-05: canonical claim fallback — programme predicate first, then
+        # the institution predicate, aliases resolved, readable wording parsed
+        # exactly as scoring parses it. A NAAC grade is not a status.
+        from fmd.recognition import (
+            choose_recognition_claim,
+            parse_recognition_value,
+            recognition_rank,
+        )
+
+        registry = _predicates_for(context)
+        index = _claims(programme)
+        pools = tuple(
+            (_claims_for(index, registry, canonical), _names_for(registry, canonical))
+            for canonical in RECOGNITION_PREDICATES
+        )
+        best, fallback = choose_recognition_claim(
+            pools,
+            predicate_of=lambda item: item.predicate,
+            order=_claim_order,
+            rank=lambda item: recognition_rank(item.value),
+        )
+        claim = best if best is not None else fallback
+        if best is not None:
+            parsed = parse_recognition_value(best.value)
+            status = parsed.value
+            if parsed.transform != "recognition_status":
+                return _decide(
+                    "recognition_status",
+                    "unknown",
+                    "recognition claim is a NAAC grade, not a recognition status",
+                    claim,
+                )
     if status is None or _norm(status) == "unknown":
         return _decide(
             "recognition_status",
             "unknown",
             "recognition chain not resolvable from current evidence",
-            claim,
-        )
-    chain = claim.qualifier.get("chain_resolved") if claim is not None else None
-    if chain is False:
-        return _decide(
-            "recognition_status",
-            "unknown",
-            "NCAHP/state-council/university recognition chain is incomplete",
             claim,
         )
     if _norm(status) == "recognised":
@@ -244,72 +375,106 @@ def recognition_status(
 # --------------------------------------------------------------------------- 3
 
 
+def _required_eligibility_predicates(registry: Any) -> tuple[str, ...]:
+    """Required eligibility criteria enumerated from the registry (CR-26).
+
+    The ``eligibility_*`` registry family, aggregate first so the deciding
+    UNKNOWN names it. Every criterion is required: unevidenced means UNKNOWN,
+    never a pass on the evidenced subset.
+    """
+
+    family = sorted(
+        predicate for predicate in registry.all_predicates() if predicate.startswith("eligibility_")
+    )
+    ordered = [name for name in ELIGIBILITY_PREDICATES if name in family]
+    ordered.extend(name for name in family if name not in ordered)
+    return tuple(ordered)
+
+
 def eligibility(
     programme: Any, profile: Any, *, context: FilterContext | None = None
 ) -> FilterDecision:
     index = _claims(programme)
+    registry = _predicates_for(context)
     checks: list[tuple[str, FilterResult, ClaimView | None, str]] = []
 
-    min_aggregate = index.latest(ELIGIBILITY_MIN_AGGREGATE_PCT)
     aggregate = numeric(_profile(profile, "marks.class12_aggregate_pct"))
-    if min_aggregate is not None:
-        required = min_aggregate.number
-        if required is None:
-            checks.append(("aggregate", "unknown", min_aggregate, "threshold unparseable"))
-        elif aggregate is None:
-            checks.append(("aggregate", "unknown", min_aggregate, "profile marks not supplied"))
-        else:
-            verdict: FilterResult = "pass" if aggregate >= required else "fail"
+    pcb = numeric(_profile(profile, "marks.pcb_pct"))
+    age = numeric(_profile(profile, "age"))
+
+    for predicate in _required_eligibility_predicates(registry):
+        claim = _latest_for(index, registry, predicate)
+        if claim is None:
             checks.append(
                 (
-                    "aggregate",
-                    verdict,
-                    min_aggregate,
-                    f"aggregate {aggregate:g} vs minimum {required:g}",
+                    predicate,
+                    "unknown",
+                    None,
+                    f"required eligibility criterion {predicate} not evidenced",
+                )
+            )
+            continue
+        if predicate == "eligibility_min_aggregate_pct":
+            required = claim.number
+            if required is None:
+                checks.append(("aggregate", "unknown", claim, "threshold unparseable"))
+            elif aggregate is None:
+                checks.append(("aggregate", "unknown", claim, "profile marks not supplied"))
+            else:
+                verdict: FilterResult = "pass" if aggregate >= required else "fail"
+                checks.append(
+                    (
+                        "aggregate",
+                        verdict,
+                        claim,
+                        f"aggregate {aggregate:g} vs minimum {required:g}",
+                    )
+                )
+        elif predicate == "eligibility_min_pcb_pct":
+            required = claim.number
+            if required is None:
+                checks.append(("pcb", "unknown", claim, "threshold unparseable"))
+            elif pcb is None:
+                checks.append(("pcb", "unknown", claim, "profile PCB marks not supplied"))
+            else:
+                verdict = "pass" if pcb >= required else "fail"
+                checks.append(("pcb", verdict, claim, f"PCB {pcb:g} vs minimum {required:g}"))
+        elif predicate == "eligibility_max_age":
+            limit = claim.number
+            if limit is None:
+                checks.append(("age", "unknown", claim, "age limit unparseable"))
+            elif age is None:
+                checks.append(("age", "unknown", claim, "profile age not supplied"))
+            else:
+                verdict = "pass" if age <= limit else "fail"
+                checks.append(("age", verdict, claim, f"age {age:g} vs maximum {limit:g}"))
+        elif predicate == "eligibility_requires_subjects":
+            required_subjects = {_norm(item) for item in _as_list(claim.value)}
+            if "pcb" not in required_subjects:
+                checks.append(
+                    (
+                        "subjects",
+                        "pass",
+                        claim,
+                        "subject requirement evidenced; no PCB demand in the wording",
+                    )
+                )
+            elif pcb is None:
+                checks.append(
+                    ("subjects", "unknown", claim, "PCB subject requirement, marks absent")
+                )
+            else:
+                checks.append(("subjects", "pass", claim, "10+2 PCB requirement met"))
+        else:
+            checks.append(
+                (
+                    predicate,
+                    "unknown",
+                    claim,
+                    f"eligibility criterion {predicate} evidenced but not checkable",
                 )
             )
 
-    min_pcb = index.latest(ELIGIBILITY_MIN_PCB_PCT)
-    pcb = numeric(_profile(profile, "marks.pcb_pct"))
-    if min_pcb is not None:
-        required = min_pcb.number
-        if required is None:
-            checks.append(("pcb", "unknown", min_pcb, "threshold unparseable"))
-        elif pcb is None:
-            checks.append(("pcb", "unknown", min_pcb, "profile PCB marks not supplied"))
-        else:
-            verdict = "pass" if pcb >= required else "fail"
-            checks.append(("pcb", verdict, min_pcb, f"PCB {pcb:g} vs minimum {required:g}"))
-
-    max_age = index.latest(ELIGIBILITY_MAX_AGE)
-    age = numeric(_profile(profile, "age"))
-    if max_age is not None:
-        limit = max_age.number
-        if limit is None:
-            checks.append(("age", "unknown", max_age, "age limit unparseable"))
-        elif age is None:
-            checks.append(("age", "unknown", max_age, "profile age not supplied"))
-        else:
-            verdict = "pass" if age <= limit else "fail"
-            checks.append(("age", verdict, max_age, f"age {age:g} vs maximum {limit:g}"))
-
-    subjects = index.latest(ELIGIBILITY_REQUIRES_SUBJECTS)
-    if subjects is not None:
-        required_subjects = {_norm(item) for item in _as_list(subjects.value)}
-        if "pcb" in required_subjects:
-            if pcb is None:
-                checks.append(
-                    ("subjects", "unknown", subjects, "PCB subject requirement, marks absent")
-                )
-            else:
-                checks.append(("subjects", "pass", subjects, "10+2 PCB requirement met"))
-
-    if not checks:
-        return _decide(
-            "eligibility",
-            "unknown",
-            "no eligibility thresholds extracted and no profile comparison possible",
-        )
     if any(verdict == "fail" for _, verdict, _, _ in checks):
         failed = next(item for item in checks if item[1] == "fail")
         return _decide("eligibility", "fail", failed[3], failed[2], checks=_checks(checks))
@@ -347,8 +512,9 @@ def language(
     programme: Any, profile: Any, *, context: FilterContext | None = None
 ) -> FilterDecision:
     index = _claims(programme)
-    required = index.latest(LANGUAGE_TEST_REQUIRED)
-    medium_claim = index.latest(MEDIUM_OF_INSTRUCTION)
+    registry = _predicates_for(context)
+    required = _latest_for(index, registry, LANGUAGE_TEST_REQUIRED_PREDICATE)
+    medium_claim = _latest_for(index, registry, MEDIUM_OF_INSTRUCTION_PREDICATE)
     medium = _get(programme, "medium", None)
     if medium is None and medium_claim is not None:
         medium = medium_claim.value
@@ -374,7 +540,7 @@ def language(
     if required_norm in {"none", "false", "no", "not_required"} or required.value is False:
         return _decide("language", "pass", "programme states no language test", required)
 
-    minimum = index.latest(LANGUAGE_MIN_SCORE)
+    minimum = _latest_for(index, registry, LANGUAGE_MIN_SCORE_PREDICATE)
     min_score = minimum.number if minimum is not None else None
     test = _profile(profile, "english_test", None) or {}
     declared_type = _norm(_get(test, "type", "") or required.qualifier.get("test", ""))
@@ -422,12 +588,36 @@ def language(
 # --------------------------------------------------------------------------- 5
 
 
-def _required_exams(programme: Any) -> tuple[ClaimView, ...]:
-    index = _claims(programme)
-    claims = index.all(EXAM_REQUIRED)
-    if claims:
-        return claims
-    return ()
+def _required_exams(programme: Any, context: FilterContext | None) -> tuple[ClaimView, ...]:
+    """Entrance-exam requirements from canonical ``exam.name`` claims."""
+
+    return _claims_for(_claims(programme), _predicates_for(context), EXAM_NAME_PREDICATE)
+
+
+def _exam_name_key(value: Any) -> str:
+    """Normalised printed exam name for catalogue matching."""
+
+    text = re.sub(r"[^0-9a-z]+", " ", str(value or "").casefold())
+    return " ".join(text.split())
+
+
+def _exam_id_for(requirement: ClaimView, ctx: FilterContext) -> str:
+    """Catalogue id for one requirement claim.
+
+    Order: an explicit ``exam_id`` qualifier, then a catalogue match on the
+    printed ``exam.name`` value (name or alias), then the raw value.
+    """
+
+    qualifier_id = requirement.qualifier.get("exam_id")
+    if qualifier_id:
+        return str(qualifier_id)
+    wanted = _exam_name_key(requirement.value)
+    if wanted:
+        for exam_id, spec in ctx.exams.items():
+            names = [spec.get("name", ""), *(spec.get("names") or [])]
+            if any(_exam_name_key(name) == wanted for name in names if name):
+                return str(exam_id)
+    return str(requirement.value)
 
 
 def exam_registration_open(
@@ -435,7 +625,7 @@ def exam_registration_open(
 ) -> FilterDecision:
     ctx = context or default_context()
     index = _claims(programme)
-    requirements = _required_exams(programme)
+    requirements = _required_exams(programme, ctx)
     if not requirements:
         return _decide(
             "exam_registration_open",
@@ -453,8 +643,10 @@ def exam_registration_open(
     target_cycle = _target_cycle(profile)
     outcomes: list[tuple[str, FilterResult, ClaimView | None, str, bool]] = []
     for requirement in requirements:
-        exam_id = str(requirement.qualifier.get("exam_id") or requirement.value)
-        closes, cycle_note = _deciding_window(live, exam_id, target_cycle)
+        exam_id = _exam_id_for(requirement, ctx)
+        closes, cycle_note = _deciding_window(
+            live, _predicates_for(ctx), requirement, exam_id, target_cycle
+        )
         if closes is None:
             outcomes.append(
                 (
@@ -555,7 +747,11 @@ def _cycle_of(claim: ClaimView) -> int | None:
 
 
 def _deciding_window(
-    live: ClaimIndex, exam_id: str, target_cycle: int | None
+    live: ClaimIndex,
+    registry: Any,
+    requirement: ClaimView,
+    exam_id: str,
+    target_cycle: int | None,
 ) -> tuple[ClaimView | None, str | None]:
     """Pick the window that decides this exam, honouring cycle separation.
 
@@ -564,13 +760,24 @@ def _deciding_window(
     is decided by that cycle only — a 2026 window says nothing about 2027
     admission. With no target year the latest observed tagged window decides
     and its cycle is reported in the decision detail.
+
+    A window belongs to the requirement by ``exam_id`` qualifier, or — for
+    producer-shaped claims from one exam notification, which carry no
+    qualifier — by sharing the requirement claim's source (extraction).
     """
 
-    windows = [
-        claim
-        for claim in live.all(EXAM_REGISTRATION_CLOSES)
-        if str(claim.qualifier.get("exam_id", "")) == exam_id
-    ]
+    windows = []
+    for claim in _claims_for(live, registry, EXAM_REGISTRATION_CLOSES_PREDICATE):
+        qualifier_id = str(claim.qualifier.get("exam_id", ""))
+        if qualifier_id:
+            if qualifier_id == exam_id:
+                windows.append(claim)
+        elif (
+            requirement.source_id is not None
+            and claim.source_id is not None
+            and str(claim.source_id) == str(requirement.source_id)
+        ):
+            windows.append(claim)
     if not windows:
         return None, None
     tagged = [claim for claim in windows if _cycle_of(claim) is not None]
@@ -594,13 +801,7 @@ def _deciding_window(
 def _latest(claims: Sequence[ClaimView]) -> ClaimView:
     """The most recently observed claim (superseded rows never reach here)."""
 
-    return max(
-        claims,
-        key=lambda claim: (
-            claim.observed_at.isoformat() if claim.observed_at is not None else "",
-            str(claim.claim_id),
-        ),
-    )
+    return max(claims, key=_claim_order)
 
 
 def _window_outcome(
@@ -790,7 +991,7 @@ def exam_travel(
 ) -> FilterDecision:
     ctx = context or default_context()
     index = _claims(programme)
-    requirements = _required_exams(programme)
+    requirements = _required_exams(programme, ctx)
     preference = _profile(profile, "travel_for_exams", None)
 
     if not requirements:
@@ -805,9 +1006,11 @@ def exam_travel(
     forbids_travel = _norm(preference) in {"no", "false", "none", "not_allowed", "avoids"}
     outcomes: list[tuple[str, FilterResult, ClaimView | None, str, bool]] = []
     for requirement in requirements:
-        exam_id = str(requirement.qualifier.get("exam_id") or requirement.value)
+        exam_id = _exam_id_for(requirement, ctx)
         catalogue = ctx.exams.get(exam_id) or {}
-        travel_claim = index.latest(EXAM_REQUIRES_TRAVEL, exam_id=exam_id)
+        travel_claim = _latest_for(
+            index, _predicates_for(ctx), EXAM_REQUIRES_TRAVEL_PREDICATE, exam_id=exam_id
+        )
         if catalogue:
             requires_travel = bool(catalogue.get("requires_travel", False))
             remote = bool(catalogue.get("remote_options", False))
@@ -863,49 +1066,61 @@ def exam_travel(
 # --------------------------------------------------------------------------- 7
 
 
+def _intake_count(value: Any) -> int | None:
+    """A registry intake count: a non-negative integer, never a year list."""
+
+    if isinstance(value, (bool, list, tuple, set, Mapping)):
+        return None
+    number = numeric(value)
+    if number is None or number < 0 or number != int(number):
+        return None
+    return int(number)
+
+
 def intake_year_available(
     programme: Any, profile: Any, *, context: FilterContext | None = None
 ) -> FilterDecision:
+    """CR-28 count semantics: the registry defines ``intake_cycles`` as the
+    number of admission intakes per year. A positive count covers the target
+    intake year; zero does not. (Which specific years have intakes would be a
+    different predicate — the registry is the contract.)
+    """
+
     target = _profile(profile, "target_intake_year", None)
     if target is None:
         return _decide(
             "intake_year_available", "unknown", "profile does not state a target intake year"
         )
-    claim = _claims(programme).latest(INTAKE_CYCLES)
-    if claim is not None:
-        cycles = _as_list(claim.value)
-    else:
-        cycles = _as_list(_get(programme, "intake_cycles", None))
-    if not cycles:
+    claim = _latest_for(_claims(programme), _predicates_for(context), INTAKE_CYCLES_PREDICATE)
+    count = _intake_count(claim.value) if claim is not None else None
+    if count is None:
+        count = _intake_count(_get(programme, "intake_cycles", None))
+    if count is None:
         return _decide(
             "intake_year_available",
             "unknown",
-            "no intake cycles extracted for this programme",
+            "no intake count per year extracted for this programme"
+            if claim is None
+            else "intake count per year unparseable",
             claim,
         )
-    try:
-        years = {int(str(item)[:4]) for item in cycles if str(item)[:4].isdigit()}
-    except (TypeError, ValueError):
-        years = set()
-    if not years:
-        return _decide("intake_year_available", "unknown", "intake cycles unparseable", claim)
     try:
         wanted = int(target)
     except (TypeError, ValueError):
         return _decide("intake_year_available", "unknown", "target intake year unparseable", claim)
-    detail = {"cycles": sorted(years), "target": wanted}
-    if wanted in years:
+    detail = {"intake_cycles_per_year": count, "target": wanted}
+    if count >= 1:
         return _decide(
             "intake_year_available",
             "pass",
-            f"intake {wanted} is offered",
+            f"programme runs {count} intake(s) per year; target intake {wanted} is covered",
             claim,
             **detail,
         )
     return _decide(
         "intake_year_available",
         "fail",
-        f"intake {wanted} is not in the extracted cycles {sorted(years)}",
+        f"programme states no intakes per year; target intake {wanted} is not offered",
         claim,
         **detail,
     )
@@ -950,7 +1165,7 @@ def budget_ceiling(
         )
 
     index = _claims(programme)
-    claim = index.latest(TCOA_LO)
+    claim = _latest_for(index, _predicates_for(ctx), TCOA_LO_PREDICATE)
     tcoa_lo = claim.number if claim is not None else None
     if tcoa_lo is None:
         tcoa_lo = numeric(_get(programme, "tcoa_lo", None))
