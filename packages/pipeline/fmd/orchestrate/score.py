@@ -18,13 +18,24 @@ where it left off on the next call (or next process) without carrying a cursor.
 
 Identity is entity-keyed, not programme-keyed: ``scores.entity_id`` references
 ``entities(id)`` and the evidence is loaded per institution entity, so several
-programmes of one institution share one score. One row per
-``(entity_id, claims_hash, scorer_version, weights_version)`` is written per
-run; a second programme of the same entity is skipped even under ``--force``.
-Across runs the latest non-stale row for the entity is reused when its
-``claims_hash`` and versions match. The table carries no unique constraint (the
-existing rows already contain duplicates written by forced reruns, so adding
-one would require deleting audit rows); the writer enforces the identity.
+programmes of one institution share one score. One row per score identity is
+written per run; a second programme of the same entity is skipped even under
+``--force``. Across runs the latest non-stale row for the entity is reused
+only when its full identity matches: ``claims_hash``, scorer/weights
+versions, the predicate-registry version and the profile hash carried in
+``result_json`` (CR-31) — a predicates.yaml-only bump or a different profile
+rescores instead of silently reusing a stale score, and a pre-0034 row with
+``result_json`` NULL rescores once because its identity is UNKNOWN.
+Migration 0036 backs the same identity with a unique index and
+``persist_score`` writes score+insight in one transaction, so the writer
+and the schema enforce one row per identity (CR-59).
+
+Evidence is loaded only through ``ClaimsRepo.list_publishable_for_entity``
+(ARCH-02): supported, non-modelled, live claims. The score boundary no
+longer loads rejected/unverified/modelled/superseded rows to discover they
+are inadmissible — the repository predicate and the ClaimIndex predicate
+(:func:`fmd.score.evidence.publishable_exclusion_reason`) are the same rule
+on the DB and raw paths.
 """
 
 from __future__ import annotations
@@ -40,6 +51,7 @@ from fmd.db.repositories import (
 )
 from fmd.filters import evaluate_all
 from fmd.score import OutOfScopeProgramme, score_programme
+from fmd.score import _profile_hash as _score_profile_hash
 from fmd.score.config import ScoringConfig
 from fmd.score.evidence import ClaimIndex, claims_hash
 from fmd.score.persist import persist_score
@@ -75,11 +87,13 @@ class ScoreOutcome:
     #: Selected rows whose scoring raised. A recorded outcome of the selection
     #: (the detail is in `failures`), never a silent loss.
     failed: int = 0
-    #: Claims kept out of scoring at the verified-only boundary, counted by
-    #: short-code reason (``verification_rejected``,
-    #: ``verification_unverified``). Counted for every entity whose claims
-    #: were examined this run; exclusion only ever moves an entity toward
-    #: UNKNOWN, never toward a point estimate.
+    #: Claims kept out of scoring, counted by short-code reason
+    #: (``verification_rejected``, ``verification_unverified``,
+    #: ``modelled_claim``, ``superseded_claim``, ``retired_claim``). On
+    #: the DB path the counts come from the repository exclusion
+    #: summaries (patch-review M1) plus any rows the index itself refused;
+    #: exclusion only ever moves an entity toward UNKNOWN, never toward
+    #: a point estimate.
     claims_excluded: dict[str, int] = field(default_factory=dict)
     #: Entities a new score row was written for, in evaluation order: the
     #: stage log names what was newly scored even when every other row was an
@@ -181,11 +195,19 @@ def score_programmes(
                 outcome.skipped += 1
                 continue
             try:
-                entity_claims = claims.list_for_entity(entity_id)
+                entity_claims = claims.list_publishable_for_entity(entity_id)
+                # Patch-review M1: exclusion observability survives the
+                # publishable-only load — repository-side exclusion
+                # summaries are counted by reason here and carried into
+                # the result's excluded_claims audit trail below.
+                repo_excluded = claims.list_excluded_for_entity(entity_id)
                 index = ClaimIndex.build(entity_claims)
                 current_hash = claims_hash(index)
                 for reason, count in index.excluded_counts().items():
                     outcome.claims_excluded[reason] = outcome.claims_excluded.get(reason, 0) + count
+                for row in repo_excluded:
+                    reason = str(row.get("reason") or "verification_unverified")
+                    outcome.claims_excluded[reason] = outcome.claims_excluded.get(reason, 0) + 1
             except Exception as exc:  # one bad programme must not abort the run
                 outcome.failed += 1
                 outcome.failures.append(
@@ -197,12 +219,22 @@ def score_programmes(
                 )
                 continue
             latest = scores.latest_for_entity(entity_id)
+            # Full skip identity (CR-31): predicate-registry version and
+            # profile hash live in result_json, not in flat columns. A row
+            # without result_json (pre-0034) has UNKNOWN identity here and
+            # never matches, so it rescores exactly once.
+            latest_result = getattr(latest, "result", None) or {}
+            current_predicate_version = (
+                config.predicates.version if config.predicates is not None else None
+            )
             if (
                 not force
                 and latest is not None
                 and latest.claims_hash == current_hash
                 and latest.scorer_version == config.scorer_version
                 and latest.weights_version == config.weights_version
+                and latest_result.get("predicate_registry_version") == current_predicate_version
+                and latest_result.get("profile_hash") == _score_profile_hash(profile)
             ):
                 # Up to date: skipped before the scorer runs, and it does not
                 # consume the budget, so the queue keeps walking to the tail.
@@ -222,6 +254,7 @@ def score_programmes(
                     config=config,
                     cost_rules=registry.cost_rules,
                     filter_decisions=list(summary.decisions.values()),
+                    repo_excluded_claims=repo_excluded,
                 )
             except OutOfScopeProgramme as exc:
                 # The scorer's independent guard: never count this as a failure.

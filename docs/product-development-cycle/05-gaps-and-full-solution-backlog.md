@@ -1236,3 +1236,32 @@ The bare `medium_of_instruction` filter-layer predicate remains for
 legacy claim fixtures; the canonical extraction predicate is
 `curriculum.medium`, reaching filters via the materialised
 `programmes.medium` column.
+
+## 41. Score identity uniqueness and exclusion counting (2026-12-31, audit-fix W1-A patch review)
+
+Two recorded decisions from the W1-A patch review:
+
+1. **Migration 0036 dedupe is a deliberate, bounded exception to
+   append-only scores.** Scores are append-only/versioned (invariant 8);
+   0036 deletes all but the latest row per score identity
+   `(entity_id, claims_hash, scorer_version, weights_version,
+   predicate_registry_version, profile_hash)` (the last two coalesced
+   from `result_json`, so pre-0034 NULL rows dedupe against each other)
+   before adding the unique index. Justification: the deleted rows are
+   exact re-persists of one identity (forced/concurrent reruns — the
+   scratch DB held groups of 15 and 22 identical rows), indistinguishable
+   to every reader (`latest_for_entity` already resolved the newest),
+   not distinct evidence. Their insight sets follow via
+   `ON DELETE CASCADE`. No other score history is removed, and new
+   identities (predicate-registry or profile changes) still append.
+2. **`claims_excluded` semantics on the DB path.** The score stage loads
+   only publishable claims (`list_publishable_for_entity`: supported,
+   non-modelled, live), so index-level exclusion counts alone read `{}`
+   and hid verifier rejections from run summaries. Exclusion counting is
+   restored SQL-side: `list_excluded_for_entity` returns reason-coded
+   summaries in `publishable_exclusion_reason` priority order; the stage
+   counts them into `outcome.claims_excluded` (`claim_excluded.*` bumps)
+   and carries them into `result.excluded_claims` via
+   `repo_excluded_claims`, so the persisted audit trail matches the raw
+   path. The API/CLI still load via `list_for_entity` (Wave 2) and rely
+   on the ClaimIndex boundary meanwhile.

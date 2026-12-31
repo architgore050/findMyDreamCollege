@@ -29,7 +29,6 @@ from fmd.score.evidence import (
     ClaimIndex,
     canonical_value,
     claims_hash,
-    verification_exclusion_reason,
 )
 from fmd.score.flags import GamingFlag, confidence_penalties, detect
 from fmd.score.insights import (
@@ -174,6 +173,7 @@ def score_programme(
     filter_decisions: Sequence[Any] = (),
     insight_candidates: Sequence[Insight] = (),
     now: datetime | None = None,
+    repo_excluded_claims: Sequence[Mapping[str, Any]] = (),
 ) -> ScoreResult:
     """Score one programme from its claims.
 
@@ -184,6 +184,12 @@ def score_programme(
 
     ``cost`` is an optional :class:`fmd.cost.CostSnapshot`; when supplied it
     feeds ``affordability_roi`` without recomputation.
+
+    ``repo_excluded_claims`` carries repository-side exclusion summaries
+    (``claim_id``/``predicate``/``verification_status``/``reason``) for
+    claims the publishable SQL load already kept out — merged into the
+    result's ``excluded_claims`` audit trail so counting survives the
+    boundary (patch-review M1). They feed no sub-score.
     """
 
     if config is None:
@@ -288,15 +294,19 @@ def score_programme(
         unknown_predicates=unknown_predicates,
         alias_predicates=alias_predicates,
         predicate_registry_version=predicate_registry.version,
+        # Reasons come from the index's stored partition reasons, aligned
+        # with excluded_claims — recomputing the predicate here would lose
+        # the supersedes-qualifier retirement set and record None (M2).
         excluded_claims=tuple(
             {
                 "claim_id": claim.claim_id,
                 "predicate": claim.predicate,
                 "verification_status": claim.verification_status,
-                "reason": verification_exclusion_reason(claim),
+                "reason": reason,
             }
-            for claim in index.excluded_claims
-        ),
+            for claim, reason in zip(index.excluded_claims, index.excluded_reasons, strict=True)
+        )
+        + tuple(dict(item) for item in repo_excluded_claims),
         profile_hash=_profile_hash(profile),
     )
 

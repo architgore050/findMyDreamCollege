@@ -1609,15 +1609,57 @@ def test_worker_one_tick_then_shutdown(tmp_path, registry) -> None:
         limit=5, idle_seconds=0.0, max_ticks=1, sleep=lambda _seconds: None
     )
 
-    assert [summary.stage for summary in summaries] == ["crawl", "ingest", "extract", "score"]
+    # Canonical chain order (config/pipeline.yaml): programmes materialises
+    # between extract and score — score selects from programmes, so a tick
+    # without it scores an empty table (ARCH-01).
+    assert [summary.stage for summary in summaries] == [
+        "crawl",
+        "ingest",
+        "extract",
+        "programmes",
+        "score",
+    ]
     ingest = summaries[1]
     assert ingest.counts.get("skipped") == 1
     assert ingest.metadata["reason"].startswith("ingest requires")
+    programmes = summaries[3]
+    assert programmes.counts.get("skipped") == 1
+    assert programmes.metadata["reason"].startswith("programmes requires")
+    # Patch-review m3: in the worker the programmes stage is required —
+    # a miswired tick fails that stage instead of reporting a clean skip.
+    assert programmes.failed is True
     heartbeat = json.loads(harness.ledger.heartbeat_path.read_text())
     assert heartbeat["state"] == "stopped"
     assert heartbeat["tick"] == 1
     assert heartbeat["process_id"] > 0
-    assert len(list(harness.ledger.runs_dir.glob("*.json"))) == 4
+    assert len(list(harness.ledger.runs_dir.glob("*.json"))) == 5
+
+
+def test_programmes_stage_materialises_rows_through_the_orchestrator(tmp_path, registry) -> None:
+    """ARCH-01: Orchestrator.materialise_programmes() runs ProgrammeStage.
+
+    The worker calls this between extract and score; here it is pinned
+    directly: verified claims in, programme rows out, counts on the summary.
+    """
+    from test_programmes_stage import FakeEntities, FakeProgrammes, _claim
+
+    harness = Harness(tmp_path, registry)
+    fake_programmes = FakeProgrammes(
+        [
+            _claim(1, 1, "curriculum.programme_name", "B.Sc. MLT"),
+            _claim(2, 1, "seats.intake", 40, "count"),
+        ]
+    )
+    harness.orchestrator.programmes = fake_programmes
+    harness.orchestrator.entities = FakeEntities(
+        {1: {"kind": "institution", "canonical_name": "One University"}}
+    )
+
+    summary = harness.orchestrator.materialise_programmes()
+
+    assert summary.stage == "programmes"
+    assert summary.counts["programmes"] == 1
+    assert len(fake_programmes.rows) == 1
 
 
 def test_crawl_stops_honestly_when_network_budget_is_exhausted(tmp_path, registry) -> None:

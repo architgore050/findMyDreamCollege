@@ -56,6 +56,14 @@ def test_score_programmes_uses_institution_entity(registry) -> None:
             self.seen.append(entity_id)
             return []
 
+        def list_publishable_for_entity(self, entity_id: int):
+            self.seen.append(entity_id)
+            return []
+
+        def list_excluded_for_entity(self, entity_id: int):
+            self.seen.append(entity_id)
+            return []
+
     class _Scores:
         db = object()
 
@@ -80,7 +88,8 @@ def test_score_programmes_uses_institution_entity(registry) -> None:
     assert outcome.failures == []
     assert outcome.written == 1
     assert [result.entity_id for result in saved] == [41]
-    assert claims.seen == [41]
+    # Publishable + excluded loads, both keyed by the institution entity.
+    assert claims.seen == [41, 41]
     assert scores.seen == [41]
 
 

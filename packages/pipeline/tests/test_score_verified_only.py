@@ -175,6 +175,29 @@ class _Claims:
     def list_for_entity(self, _entity_id: int):
         return list(self.rows)
 
+    def list_publishable_for_entity(self, _entity_id: int):
+        from fmd.score.evidence import claim_view, publishable_exclusion_reason
+
+        return [row for row in self.rows if publishable_exclusion_reason(claim_view(row)) is None]
+
+    def list_excluded_for_entity(self, _entity_id: int):
+        from fmd.score.evidence import claim_view, publishable_exclusion_reason
+
+        summaries = []
+        for row in self.rows:
+            view = claim_view(row)
+            reason = publishable_exclusion_reason(view)
+            if reason is not None:
+                summaries.append(
+                    {
+                        "claim_id": view.claim_id,
+                        "predicate": view.predicate,
+                        "verification_status": view.verification_status,
+                        "reason": reason,
+                    }
+                )
+        return summaries
+
 
 class _Scores:
     db = object()
@@ -195,6 +218,7 @@ class _Scores:
                 claims_hash=result.claims_hash,
                 scorer_version=result.scorer_version,
                 weights_version=result.weights_version,
+                result=result.as_dict(),
             )
         )
         self._next += 1
@@ -230,12 +254,23 @@ def test_verification_flip_rescores_through_the_queue(registry) -> None:
     assert second.written == 0
     assert second.skipped == 1
 
-    # supported -> rejected: the claims_hash changes, the entity is
-    # rescored, and the exclusion is counted with its reason code.
+    # supported -> rejected: the publishable set becomes empty, so the
+    # claims_hash changes and the entity is rescored. The repository-side
+    # exclusion summaries flow into both the run's claims_excluded counts
+    # and the persisted result's excluded_claims audit trail (patch-review
+    # M1: counting must survive the publishable-only load).
     claims.rows = [_seats_claim("rejected")]
     third = _run()
     assert third.written == 1
     assert third.claims_excluded == {"verification_rejected": 1}
+    assert scores.rows[-1].result["excluded_claims"] == [
+        {
+            "claim_id": 501,
+            "predicate": "seats.intake",
+            "verification_status": "rejected",
+            "reason": "verification_rejected",
+        }
+    ]
     assert scores.rows[-1].claims_hash != scores.rows[0].claims_hash
 
     # rejected -> supported: rescored again, nothing excluded.

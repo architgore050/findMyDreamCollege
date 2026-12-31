@@ -14,7 +14,11 @@ from fmd.score.flags import detect
 
 FIXTURE = Path(__file__).parent / "fixtures" / "score" / "sample_claims.json"
 NOW = datetime(2026, 11, 16, 12, 0, tzinfo=UTC)
-GOLDEN_CLAIMS_HASH = "a8409111959bf140bbc571e82e1cb3ff75de3d43b87f203877ff070ff936bb6c"
+# Re-pinned for the publishable boundary (ARCH-02/CR-32): the three
+# modelled fixture claims no longer enter the index, and the canonical
+# form now carries superseded_by/retired_at. Reproducibility and order
+# independence are still pinned against this value below.
+GOLDEN_CLAIMS_HASH = "1c8838411656f7f2b511434c70f8c940d9337da3681b6c559dbae632b3bedfa5"
 
 
 @pytest.fixture()
@@ -43,8 +47,13 @@ def test_score_is_reproducible_from_claims_hash_and_versions(data: dict) -> None
     assert first.composite.point is not None
     assert first.evidence_tier in {"well_evidenced", "partial", "thin", "insufficient"}
 
-    # every published number is inside its own interval
+    # every published number is inside its own interval; an unpublished
+    # (UNKNOWN) sub-score carries the full [0, 100] interval instead
+    # (affordability_roi here: its fixture inputs are modelled claims).
     for sub_score in first.sub_scores.values():
+        if sub_score.point is None:
+            assert (sub_score.lo, sub_score.hi) == (0.0, 100.0)
+            continue
         assert sub_score.lo <= sub_score.point <= sub_score.hi
     assert first.composite.lo <= first.composite.point <= first.composite.hi
 
