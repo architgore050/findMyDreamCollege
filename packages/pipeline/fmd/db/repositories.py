@@ -19,6 +19,7 @@ from typing import Any, Literal
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from fmd.acquire.errors import ACQUISITION_FAILED_PREFIX
 from fmd.db.connection import Database, DatabaseError
 from fmd.domains import best_entity_match, normalise_host, seed_variants
 from fmd.identifiers import compact_aishe_code
@@ -517,6 +518,16 @@ _PLAN_RETRY_SELECTION_SQL = (
 #: (:mod:`fmd.plan.duplicates`): ``duplicate_of:<canonical id>``, optionally
 #: followed by the planner stamp. Aliases are never extracted.
 _DUPLICATE_REASON_PREFIX = "duplicate_of:"
+
+#: Failure reasons that are terminal regardless of the remaining attempt
+#: budget: the stage's own retry/acquisition ledgers are exhausted, so no
+#: later re-extraction can succeed. Transient failures (an exception, a missing
+#: target) remain retryable while ``attempts < max_attempts``.
+_TERMINAL_GAPFILL_FAILURE_PREFIXES = (
+    "field_exhausted",
+    "extract_retry_exhausted:",
+    ACQUISITION_FAILED_PREFIX,
+)
 
 #: A pending human-adjudication request written by the recognition reconciler
 #: into ``claims.verification_notes``. Such a claim queues for review even when
@@ -6132,13 +6143,38 @@ class GapfillRepo:
         self.db = database
 
     def list_latest_extractions(self, limit: int) -> list[dict[str, Any]]:
-        """The newest extraction of every snapshot, newest first, bounded.
+        """The newest extraction of the next ``limit`` snapshots, newest first.
 
-        One row per snapshot with the document/entity context the gap collector
-        needs; the outcomes themselves stay in ``structure_json`` so no schema
-        change is needed to read them.
+        CR-67: the bound is a *keyset window over snapshots applied in SQL
+        before* ``DISTINCT ON``, with the cursor persisted in
+        ``gapfill_scan_cursor``. Previously ``DISTINCT ON`` scanned every
+        extraction in the corpus and ``LIMIT`` truncated the result, so once
+        the corpus exceeded ``max_extractions_scanned`` the oldest snapshots'
+        gaps were never collected. Each cycle advances to the next window and
+        wraps at the end of the table, so every snapshot is visited within
+        ``ceil(snapshots / limit)`` cycles at bounded scan cost.
         """
+        if limit < 1:
+            raise ValueError(f"limit must be >= 1, got {limit!r}")
         with self.db.connection() as conn:
+            cursor_row = conn.execute(
+                "SELECT last_snapshot_id FROM gapfill_scan_cursor WHERE id = 1"
+            ).fetchone()
+            cursor = int(cursor_row["last_snapshot_id"]) if cursor_row else 0
+            window_ids = [
+                int(row["id"])
+                for row in conn.execute(
+                    "SELECT id FROM snapshots WHERE id > %s ORDER BY id LIMIT %s",
+                    (cursor, limit),
+                ).fetchall()
+            ]
+            next_cursor = max(window_ids) if len(window_ids) == limit else 0
+            conn.execute(
+                "UPDATE gapfill_scan_cursor SET last_snapshot_id = %s WHERE id = 1",
+                (next_cursor,),
+            )
+            if not window_ids:
+                return []
             rows = conn.execute(
                 """
                 SELECT * FROM (
@@ -6163,12 +6199,12 @@ class GapfillRepo:
                     JOIN snapshots s ON s.id = e.snapshot_id
                     JOIN documents d ON d.id = s.document_id
                     LEFT JOIN entities ent ON ent.id = d.entity_id
+                    WHERE e.snapshot_id = ANY(%s)
                     ORDER BY e.snapshot_id, e.id DESC
                 ) latest
                 ORDER BY extraction_id DESC
-                LIMIT %s
                 """,
-                (limit,),
+                (window_ids,),
             ).fetchall()
         return [dict(row) for row in rows]
 
@@ -6227,6 +6263,18 @@ class GapfillRequestsRepo:
         """
         if max_attempts < 1:
             raise ValueError(f"max_attempts must be >= 1, got {max_attempts!r}")
+        # One atomic version-keyed upsert under a row lock: a transient failure
+        # can be re-queued while attempts < max_attempts, a pending row stays
+        # untouched, and an exhausted/terminal row is never resurrected.
+        retryable = (
+            "gapfill_requests.attempts < %s AND NOT ("
+            + " OR ".join(
+                "COALESCE(gapfill_requests.failure_reason, '') LIKE %s"
+                for _ in _TERMINAL_GAPFILL_FAILURE_PREFIXES
+            )
+            + ")"
+        )
+        patterns = tuple(f"{prefix}%" for prefix in _TERMINAL_GAPFILL_FAILURE_PREFIXES)
         values = (
             request.gap_id,
             request.extraction_id,
@@ -6239,40 +6287,75 @@ class GapfillRequestsRepo:
             request.hint,
         )
         with self.db.connection() as conn:
+            previous = conn.execute(
+                "SELECT status, attempts, failure_reason FROM gapfill_requests "
+                "WHERE snapshot_id = %s AND field = %s FOR UPDATE",
+                (request.snapshot_id, request.field),
+            ).fetchone()
             row = conn.execute(
-                """
-                UPDATE gapfill_requests
-                SET gap_id = %s, extraction_id = %s, document_id = %s, entity_id = %s,
-                    family = %s, field = %s, predicate = %s, question = %s, hint = %s,
-                    status = 'pending', attempts = attempts + 1,
-                    consumed_by_extraction_id = NULL, consumed_at = NULL,
-                    failure_reason = NULL
-                WHERE snapshot_id = %s AND field = %s
-                  AND status IN ('consumed', 'failed')
-                  AND attempts < %s
+                f"""
+                INSERT INTO gapfill_requests
+                    (gap_id, snapshot_id, extraction_id, document_id, entity_id,
+                     family, field, predicate, question, hint, attempts, status)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1, 'pending')
+                ON CONFLICT (snapshot_id, field) DO UPDATE SET
+                    gap_id = CASE WHEN gapfill_requests.status = 'pending'
+                                  THEN gapfill_requests.gap_id ELSE EXCLUDED.gap_id END,
+                    extraction_id = CASE WHEN gapfill_requests.status = 'pending'
+                                  THEN gapfill_requests.extraction_id
+                                  ELSE EXCLUDED.extraction_id END,
+                    document_id = CASE WHEN gapfill_requests.status = 'pending'
+                                  THEN gapfill_requests.document_id
+                                  ELSE EXCLUDED.document_id END,
+                    entity_id = CASE WHEN gapfill_requests.status = 'pending'
+                                  THEN gapfill_requests.entity_id ELSE EXCLUDED.entity_id END,
+                    family = CASE WHEN gapfill_requests.status = 'pending'
+                                  THEN gapfill_requests.family ELSE EXCLUDED.family END,
+                    predicate = CASE WHEN gapfill_requests.status = 'pending'
+                                  THEN gapfill_requests.predicate ELSE EXCLUDED.predicate END,
+                    question = CASE WHEN gapfill_requests.status = 'pending'
+                                  THEN gapfill_requests.question ELSE EXCLUDED.question END,
+                    hint = CASE WHEN gapfill_requests.status = 'pending'
+                                  THEN gapfill_requests.hint ELSE EXCLUDED.hint END,
+                    status = CASE WHEN gapfill_requests.status = 'pending' THEN 'pending'
+                                  WHEN {retryable} THEN 'pending'
+                                  ELSE gapfill_requests.status END,
+                    attempts = CASE WHEN gapfill_requests.status = 'pending'
+                                    THEN gapfill_requests.attempts
+                                    WHEN {retryable}
+                                    THEN gapfill_requests.attempts + 1
+                                    ELSE gapfill_requests.attempts END,
+                    consumed_by_extraction_id = CASE
+                        WHEN gapfill_requests.status = 'pending'
+                            THEN gapfill_requests.consumed_by_extraction_id
+                        WHEN {retryable} THEN NULL
+                        ELSE gapfill_requests.consumed_by_extraction_id END,
+                    consumed_at = CASE
+                        WHEN gapfill_requests.status = 'pending' THEN gapfill_requests.consumed_at
+                        WHEN {retryable} THEN NULL
+                        ELSE gapfill_requests.consumed_at END,
+                    failure_reason = CASE
+                        WHEN gapfill_requests.status = 'pending'
+                            THEN gapfill_requests.failure_reason
+                        WHEN {retryable} THEN NULL
+                        ELSE gapfill_requests.failure_reason END
                 RETURNING *
                 """,
-                (*values, request.snapshot_id, request.field, max_attempts),
+                (
+                    request.gap_id,
+                    request.snapshot_id,
+                    *values[1:],
+                    *(value for _ in range(5) for value in (max_attempts, *patterns)),
+                ),
             ).fetchone()
-            queued_now = row is not None
-            if row is None:
-                row = conn.execute(
-                    """
-                    INSERT INTO gapfill_requests
-                        (gap_id, snapshot_id, extraction_id, document_id, entity_id,
-                         family, field, predicate, question, hint, attempts)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1)
-                    ON CONFLICT (snapshot_id, field) DO NOTHING
-                    RETURNING *
-                    """,
-                    (request.gap_id, request.snapshot_id, *values[1:]),
-                ).fetchone()
-                queued_now = row is not None
-            if row is None:
-                row = conn.execute(
-                    "SELECT * FROM gapfill_requests WHERE snapshot_id = %s AND field = %s",
-                    (request.snapshot_id, request.field),
-                ).fetchone()
+            terminal_prior = previous is not None and str(
+                previous["failure_reason"] or ""
+            ).startswith(_TERMINAL_GAPFILL_FAILURE_PREFIXES)
+            queued_now = previous is None or (
+                previous["status"] in ("consumed", "failed")
+                and int(previous["attempts"]) < max_attempts
+                and not terminal_prior
+            )
             if (
                 row is not None
                 and row["status"] == "consumed"
@@ -6393,25 +6476,31 @@ class GapfillRequestsRepo:
         return {(int(row["snapshot_id"]), str(row["field"])) for row in rows}
 
     def failed_pairs(self, *, max_attempts: int) -> set[tuple[int, str]]:
-        """``(snapshot_id, field)`` pairs whose request is terminal.
+        """``(snapshot_id, field)`` pairs whose request is *terminal*.
 
-        A failed row is terminal for gap-fill: re-planning the same gap can
-        never queue new work, it only burns the run's gap budget. A ``consumed``
-        row at the attempt bound is terminal too - :meth:`consume` settles it
-        ``failed``, and this clause covers the race where gap-fill reads the row
-        before that settle lands. The gap context excludes these pairs from
-        collection.
+        A transient ``failed`` row below the attempt bound is retryable through
+        :meth:`create`, so it must stay visible to gap-fill collection; only a
+        row at its attempt bound or carrying a terminal exhaustion reason
+        (``field_exhausted``, ``extract_retry_exhausted:*``,
+        ``acquisition_failed:*``) is excluded. A ``consumed`` row at the bound
+        is terminal too - :meth:`consume` settles it ``failed``, and this clause
+        covers the race where gap-fill reads the row before that settle lands.
         """
         if max_attempts < 1:
             raise ValueError(f"max_attempts must be >= 1, got {max_attempts!r}")
+        terminal_reasons = " OR ".join(
+            "failure_reason LIKE %s" for _ in _TERMINAL_GAPFILL_FAILURE_PREFIXES
+        )
+        patterns = tuple(f"{prefix}%" for prefix in _TERMINAL_GAPFILL_FAILURE_PREFIXES)
         with self.db.connection() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT snapshot_id, field FROM gapfill_requests
-                WHERE status = 'failed'
+                WHERE (status = 'failed'
+                       AND (attempts >= %s OR {terminal_reasons}))
                    OR (status = 'consumed' AND attempts >= %s)
                 """,
-                (max_attempts,),
+                (max_attempts, *patterns, max_attempts),
             ).fetchall()
         return {(int(row["snapshot_id"]), str(row["field"])) for row in rows}
 
