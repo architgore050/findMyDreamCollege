@@ -391,9 +391,6 @@ def _profile_get(profile: Any, path: str, default: Any = None) -> Any:
 #: Unit spellings that declare a fraction scale (0.8 means 80%).
 _FRACTION_UNITS = frozenset({"rate", "ratio", "fraction", "unitless"})
 
-#: Unit spellings that declare an already-percent scale (0.5 means 0.5%).
-_PERCENT_UNITS = frozenset({"%", "percent", "pct", "percentage"})
-
 
 def _is_fraction_scaled(claim: ClaimView, unit_kind: str | None = None) -> bool:
     """True when the claim's *declared* scale is a fraction, never by magnitude.
@@ -811,21 +808,19 @@ def affordability_roi(
     components: list[ComponentScore] = []
     used: list[ClaimView] = []
 
-    # CR-34: component names/labels come from the registry rules where
-    # available; claim lookup resolves canonical names plus declared aliases.
-    registry = context.config.predicates
-    dsr_rule = registry.resolve("dsr25") if registry is not None else None
-    gap_rule = registry.resolve("affordability_gap") if registry is not None else None
-    dsr_claim = (
-        _latest_for_rule(registry, index, dsr_rule)
-        if registry is not None and dsr_rule is not None
-        else index.latest("dsr25")
-    )
-    gap_claim = (
-        _latest_for_rule(registry, index, gap_rule)
-        if registry is not None and gap_rule is not None
-        else index.latest("affordability_gap")
-    )
+    # CR-34: component names/labels come from the registry rules; claim
+    # lookup resolves canonical names plus declared aliases. Fail fast when
+    # the registry is absent (consistent with _registry()), never fall back
+    # to bare index.latest() which bypasses alias + numeric-id ordering.
+    registry = _registry(context)
+    dsr_rule = registry.resolve("dsr25")
+    gap_rule = registry.resolve("affordability_gap")
+    if dsr_rule is None or gap_rule is None:
+        raise ValueError(
+            "predicate registry has no dsr25/affordability_gap rule; load config/predicates.yaml"
+        )
+    dsr_claim = _latest_for_rule(registry, index, dsr_rule)
+    gap_claim = _latest_for_rule(registry, index, gap_rule)
     dsr_bands, gap_spec = _cost_bands(context, cost)
 
     dsr_value = None
@@ -843,8 +838,8 @@ def affordability_roi(
         confidence = dsr_claim.effective_confidence if dsr_claim is not None else 0.0
         components.append(
             ComponentScore(
-                name=dsr_rule.predicate.rsplit(".", 1)[-1] if dsr_rule else "dsr25",
-                label=dsr_rule.label if dsr_rule else "DSR25 (first-year EMI / P25 salary)",
+                name=dsr_rule.predicate.rsplit(".", 1)[-1],
+                label=dsr_rule.label,
                 value=dsr_value,
                 score=score,
                 lo=clamp(score - (1 - confidence) * score),
@@ -871,8 +866,8 @@ def affordability_roi(
         confidence = gap_claim.effective_confidence if gap_claim is not None else 0.0
         components.append(
             ComponentScore(
-                name=gap_rule.predicate.rsplit(".", 1)[-1] if gap_rule else "affordability_gap",
-                label=(gap_rule.label if gap_rule else "Family out-of-pocket / annual income"),
+                name=gap_rule.predicate.rsplit(".", 1)[-1],
+                label=gap_rule.label,
                 value=gap_value,
                 score=score,
                 lo=clamp(score - (1 - confidence) * score),
