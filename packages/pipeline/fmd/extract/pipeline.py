@@ -590,6 +590,7 @@ class ExtractPipeline:
             prompt.text,
             counter,
             document_sections=_document_sections_metadata(doc),
+            document_kind=target.document_kind,
             focus=focus.metadata() if focus is not None else None,
         )
         if prompt_overhead is not None:
@@ -1842,6 +1843,7 @@ def _prompt_overhead_tokens(
     counter: TokenCounter | None,
     *,
     document_sections: str | None = None,
+    document_kind: str | None = None,
     focus: str | None = None,
 ) -> int | None:
     """Tokens one call spends before its window body, or ``None`` if unmeasured.
@@ -1855,7 +1857,12 @@ def _prompt_overhead_tokens(
     """
     if counter is None or counter.source != "measured":
         return None
-    envelope = user_message("", document_sections=document_sections, focus=focus)
+    # CR-42: measure the identical envelope shape the real call sends,
+    # document_kind metadata included — omitting it under-reserved the
+    # planning headroom by the kind block on every chunked document.
+    envelope = user_message(
+        "", document_sections=document_sections, document_kind=document_kind, focus=focus
+    )
     return counter.count(prompt_text) + counter.count(envelope)
 
 

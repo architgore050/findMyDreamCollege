@@ -736,6 +736,29 @@ def test_paid_profile_without_pricing_is_blocked_fail_closed() -> None:
     assert any("pricing" in blocker for blocker in blockers)
 
 
+# ------------------------------------------- CR-42: prompt-overhead envelope
+
+
+def test_prompt_overhead_measures_the_real_envelope_including_document_kind() -> None:
+    """The planning reserve must price the identical prompt shape the real
+    call sends — including the DOCUMENT KIND metadata block."""
+    from fmd.extract.pipeline import _prompt_overhead_tokens
+    from fmd.extract.prompts import user_message
+
+    class CountingCounter:
+        source = "measured"
+
+        def count(self, text: str) -> int:
+            return len(text)
+
+    counter = CountingCounter()
+    without_kind = _prompt_overhead_tokens("SYS", counter)
+    with_kind = _prompt_overhead_tokens("SYS", counter, document_kind="naac_grade_sheet")
+
+    assert with_kind == len("SYS") + len(user_message("", document_kind="naac_grade_sheet"))
+    assert with_kind > without_kind
+
+
 class _SupportedRouter:
     """Scripted verifier router: supported for every key it is shown."""
 
