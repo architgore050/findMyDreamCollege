@@ -2900,11 +2900,21 @@ def scoring_rerun(
                 database, registry, config, programme, claims, profile
             )
             latest = _latest_score(database, programme)
+            # Full skip identity (mirror orchestrate/score.py): the
+            # predicate-registry version and profile hash live in
+            # result_json. A row without result_json has UNKNOWN identity
+            # here and never matches, so it rescores exactly once; a
+            # profile change (e.g. hostel -> independent) must rescore,
+            # never silently keep the old-profile score.
+            latest_result = getattr(latest, "result", None) or {}
             if (
                 latest is not None
                 and latest.claims_hash == scored.claims_hash
                 and latest.scorer_version == scored.scorer_version
                 and latest.weights_version == scored.weights_version
+                and latest_result.get("predicate_registry_version")
+                == getattr(scored, "predicate_registry_version", None)
+                and latest_result.get("profile_hash") == getattr(scored, "profile_hash", None)
             ):
                 skipped += 1
                 continue

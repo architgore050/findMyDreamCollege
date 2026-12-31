@@ -36,6 +36,7 @@ from fmd.db.repositories import (
     ExtractionsRepo,
     ProgrammeCreate,
     ProgrammesRepo,
+    ScoresRepo,
     SnapshotCreate,
     SnapshotsRepo,
 )
@@ -518,6 +519,85 @@ def test_rerun_weights_version_and_pagination(pg_database, monkeypatch) -> None:
         assert limited.status_code == 200
         assert limited.json()["processed"] == 1
         assert limited.json()["total"] == body["total"]
+    finally:
+        _clear_override()
+
+
+def test_rerun_profile_change_rescores_not_skipped(pg_database, monkeypatch) -> None:
+    """Rerun skip identity includes profile_hash + predicate version.
+
+    Regression (reviewer probe): rerun with profile A, then profile B
+    (hostel -> independent). B must rescore and persist — never silently
+    skip and keep the A-profile score — and the persisted affordability
+    sub-scores must match rankings computed under B.
+    """
+    from fmd.score import _profile_hash
+
+    suffix = _suffix()
+    institution = _institution(pg_database, f"RerunProfile Institute {suffix}")
+    programme = _programme(pg_database, institution.id, f"RerunProfile MLT {suffix}")
+    costs = CostItemsRepo(pg_database)
+    for category, amount in (("tuition", 100000), ("hostel", 60000), ("mess", 40000)):
+        costs.create(
+            CostItemCreate(
+                programme_id=programme.id,
+                category=category,
+                label=category,
+                amount=amount,
+                currency="INR",
+                period="per_year",
+            )
+        )
+    monkeypatch.setenv("FMD_ADMIN_TOKEN", "test-token")
+    headers = {"X-Admin-Token": "test-token"}
+    profile_a = {"living_preference": ["hostel"]}
+    profile_b = {"living_preference": ["independent"]}
+    scores = ScoresRepo(pg_database)
+    _db_override(pg_database)
+    try:
+        first = client.post(
+            "/api/scoring/rerun", json={"profile": profile_a}, headers=headers
+        )
+        assert first.status_code == 200, first.text
+        assert first.json()["written"] >= 1
+        latest_a = scores.latest_for_entity(institution.id)
+        assert latest_a is not None and latest_a.result is not None
+        assert latest_a.result["profile_hash"] == _profile_hash(profile_a)
+        assert latest_a.result["predicate_registry_version"]
+
+        second = client.post(
+            "/api/scoring/rerun", json={"profile": profile_b}, headers=headers
+        )
+        assert second.status_code == 200, second.text
+        # B is a different profile identity: it must be written, not skipped.
+        assert second.json()["written"] >= 1, second.json()
+        latest_b = scores.latest_for_entity(institution.id)
+        assert latest_b is not None and latest_b.result is not None
+        assert latest_b.result["profile_hash"] == _profile_hash(profile_b)
+        assert latest_b.result["profile_hash"] != latest_a.result["profile_hash"]
+
+        ranked = client.post(
+            "/api/rankings", json={"profile": profile_b, "limit": 1000}
+        )
+        assert ranked.status_code == 200, ranked.text
+        row_b = next(
+            r for r in ranked.json()["items"] if r["programme"]["id"] == programme.id
+        )
+        assert row_b["cost"]["living"] == "independent"
+        # Persisted B score matches rankings under B, affordability included.
+        assert latest_b.result["sub_scores"] == row_b["score"]["sub_scores"]
+        assert (
+            latest_b.result["sub_scores"]["affordability_roi"]
+            == row_b["score"]["sub_scores"]["affordability_roi"]
+        )
+
+        # Same identity again: now the skip is legitimate.
+        third = client.post(
+            "/api/scoring/rerun", json={"profile": profile_b}, headers=headers
+        )
+        assert third.status_code == 200, third.text
+        assert third.json()["written"] == 0
+        assert third.json()["skipped"] >= 1
     finally:
         _clear_override()
 
