@@ -7,6 +7,19 @@ filters, the gaming flags or the sub-scores must be classified — a new
 consumer predicate that appears undeclared fails this test, as does a stale
 declaration whose producer has landed.
 
+Two directions, both enforced:
+
+* declared tuples -> census: ``FILTER_PREDICATES`` /
+  ``FLAGS_CONSUMED_PREDICATES`` (plus registry component predicates) must be
+  classified and registry-known;
+* source -> declared tuples: an AST scan of ``fmd/filters/impl.py`` and
+  ``fmd/score/flags.py`` collects predicate literals/constants actually fed
+  to consumer helpers (``_latest_for``/``_claims_for``/``index.all``/
+  comparisons against canonical names, ...); every scanned literal must be
+  in the declared tuple for its file and must classify. An undeclared
+  literal introduced in source therefore fails here even if nobody adds it
+  to the declared tuple.
+
 Counts frozen from the counter-B census at ca454f0: 104 registry predicates,
 61 with a FieldSpec producer, 43 without (8 of those have a derived producer,
 35 are declared unimplemented). No extract producer is added by this wave.
@@ -14,8 +27,12 @@ Counts frozen from the counter-B census at ca454f0: 104 registry predicates,
 
 from __future__ import annotations
 
+import ast
 from datetime import UTC, datetime
+from pathlib import Path
 
+import fmd.filters.impl
+import fmd.score.flags
 from fmd.extract.schemas import predicate_specs
 from fmd.filters.impl import FILTER_PREDICATES
 from fmd.score.flags import FLAGS_CONSUMED_PREDICATES
@@ -169,6 +186,123 @@ def test_every_consumed_predicate_is_classified(registry) -> None:
         if predicate.startswith("eligibility_")
     }
     assert family <= set(FILTER_PREDICATES)
+
+
+# ---------------------------------------------------------------------------
+# Source -> declared-tuples direction: AST scan of the consumer modules.
+# ---------------------------------------------------------------------------
+
+#: Consumer helpers and the 0-based positional index of the predicate
+#: argument fed to them. ``all``/``latest``/``resolve`` are ClaimIndex /
+#: PredicateRegistry methods.
+_CONSUMER_HELPER_ARGS: dict[str, tuple[int, ...]] = {
+    "_latest_for": (2,),  # (index, registry, canonical, ...)
+    "_claims_for": (2,),  # (index, registry, canonical)
+    "_names_for": (1,),  # (registry, canonical)
+    "all": (0,),
+    "latest": (0,),
+    "resolve": (0,),
+}
+
+
+def _string_values(node: ast.AST, constants: dict[str, tuple[str, ...]]) -> tuple[str, ...]:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return (node.value,)
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        return tuple(v for elt in node.elts for v in _string_values(elt, constants))
+    if isinstance(node, ast.Starred):
+        return _string_values(node.value, constants)
+    if isinstance(node, ast.Name):
+        return constants.get(node.id, ())
+    if isinstance(node, ast.Call):
+        return tuple(v for arg in node.args for v in _string_values(arg, constants))
+    return ()
+
+
+def _module_string_constants(tree: ast.Module) -> dict[str, tuple[str, ...]]:
+    constants: dict[str, tuple[str, ...]] = {}
+    for node in tree.body:
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+        ):
+            values = _string_values(node.value, constants)
+            if values:
+                constants[node.targets[0].id] = values
+    return constants
+
+
+def _arg_strings(node: ast.AST, constants: dict[str, tuple[str, ...]]) -> set[str]:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return {node.value}
+    if isinstance(node, ast.Name):
+        return set(constants.get(node.id, ()))
+    return set()
+
+
+def _scanned_predicates(module: object) -> set[str]:
+    """Predicate literals/constants fed to consumer helpers in ``module``'s source."""
+
+    source = Path(module.__file__).read_text(encoding="utf-8")  # type: ignore[attr-defined]
+    tree = ast.parse(source)
+    constants = _module_string_constants(tree)
+    found = {value for name, values in constants.items() if "PREDICATE" in name for value in values}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            func = node.func
+            func_name = (
+                func.id
+                if isinstance(func, ast.Name)
+                else func.attr
+                if isinstance(func, ast.Attribute)
+                else None
+            )
+            for position in _CONSUMER_HELPER_ARGS.get(func_name or "", ()):
+                if position < len(node.args):
+                    found.update(_arg_strings(node.args[position], constants))
+        elif isinstance(node, ast.Compare):
+            operands = [node.left, *node.comparators]
+            names = {operand.id for operand in operands if isinstance(operand, ast.Name)}
+            if names & {"canonical", "predicate"}:
+                found.update(
+                    operand.value
+                    for operand in operands
+                    if isinstance(operand, ast.Constant) and isinstance(operand.value, str)
+                )
+    return found
+
+
+def test_consumer_source_literals_are_declared(registry) -> None:
+    """Source-scan direction: literals fed to consumer helpers in
+    ``filters/impl.py`` / ``score/flags.py`` must be declared in that file's
+    declared tuple and classified in the census."""
+
+    pred_registry = _registry(registry)
+    produced = set(predicate_specs())
+    classified = produced | set(DERIVED_PRODUCERS) | set(DECLARED_UNIMPLEMENTED)
+
+    filter_literals = _scanned_predicates(fmd.filters.impl)
+    flag_literals = _scanned_predicates(fmd.score.flags)
+
+    undeclared_filters = filter_literals - set(FILTER_PREDICATES)
+    assert not undeclared_filters, (
+        "predicate literals/constants fed to filter consumer helpers but "
+        f"missing from FILTER_PREDICATES: {sorted(undeclared_filters)} — "
+        "declare them in fmd/filters/impl.py FILTER_PREDICATES"
+    )
+    undeclared_flags = flag_literals - set(FLAGS_CONSUMED_PREDICATES)
+    assert not undeclared_flags, (
+        "predicate literals/constants fed to flag consumer helpers but "
+        f"missing from FLAGS_CONSUMED_PREDICATES: {sorted(undeclared_flags)} — "
+        "declare them via OUTCOME_PREDICATES / *_PREDICATE in fmd/score/flags.py"
+    )
+    for literal in filter_literals | flag_literals:
+        canonical = pred_registry.canonical_for(literal)
+        assert canonical is not None, f"scanned literal {literal!r} is not a registry predicate"
+        assert canonical in classified, (
+            f"scanned literal {literal!r} (canonical {canonical!r}) has no census classification"
+        )
 
 
 def test_seats_intake_plausibility_band_rejects_out_of_band() -> None:
