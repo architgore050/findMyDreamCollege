@@ -66,6 +66,43 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_TOOL_VERSION = "1.0.0"
 
+#: Page size for queue-drain reads. A page is not a cap: with no explicit
+#: limit the queue is read in full (ARCH-21) — this only bounds one fetch.
+EXTRACTABLE_PAGE_SIZE = 500
+
+
+def fetch_extractable(
+    snapshots: Any,
+    tool_version: Any,
+    *,
+    limit: int | None = None,
+    **kwargs: Any,
+) -> list[Any]:
+    """The extract queue: explicit ``limit`` bounds it, ``None`` drains it.
+
+    One shared selection for acquire / extract / batched so the three stages
+    can never disagree about the queue (and no silent Python-default 500
+    truncates a run — CR-70/ARCH-21). With ``limit=None`` the repo query is
+    re-read with a doubling page until a short page proves the queue ended;
+    rows are deduped by snapshot id in case the queue moved between reads.
+    """
+    if limit is not None:
+        return list(snapshots.list_extractable(tool_version, int(limit), **kwargs))
+    page = EXTRACTABLE_PAGE_SIZE
+    seen: set[Any] = set()
+    rows: list[Any] = []
+    while True:
+        fetched = list(snapshots.list_extractable(tool_version, page, **kwargs))
+        for row in fetched:
+            key = getattr(row, "id", None)
+            if key is None or key not in seen:
+                seen.add(key)
+                rows.append(row)
+        if len(fetched) < page:
+            return rows
+        page *= 2
+
+
 #: Plan reason written when a snapshot's chunk windows exhausted their retries.
 EXTRACT_RETRY_EXHAUSTED_PREFIX = "extract_retry_exhausted:"
 
@@ -327,9 +364,11 @@ class Extractor:
             # prompt, model, schema or derivation stays in the queue instead
             # of being hidden by a tool_version-only SQL filter.
             resume = getattr(pipeline, "resume_model", None)
-            pending = self.snapshots.list_extractable(
+            # No silent 500 (ARCH-21): limit=None drains the queue.
+            pending = fetch_extractable(
+                self.snapshots,
                 None if force else self.tool_version,
-                limit if limit is not None else 500,
+                limit=limit,
                 prompt_versions=None if force else current_prompt_refs(),
                 model=None if force else (resume() if callable(resume) else None),
                 derivation_version=None if force else DERIVATION_VERSION,

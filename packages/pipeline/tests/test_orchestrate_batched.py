@@ -779,13 +779,15 @@ def test_conversion_failure_records_and_batch_continues_next_run_retries(tmp_pat
     summary = harness.runner.run(limit=5)
 
     assert summary.counts["cycles"] == 1
-    assert summary.counts["abstained"] == 1
+    # CR-13: the generic conversion failure is ledgered + counted failed.
+    assert summary.counts["failed"] == 1
+    assert summary.counts.get("abstained", 0) == 0
     assert summary.counts["converted"] == 1
     assert summary.counts["extracted"] == 1  # the fine document still extracted
     assert harness.parse_repo.count() == 1  # nothing cached for the failure
     assert harness.controller.stopped is True
-    outcomes = [row for row in summary.outcomes if row.get("outcome") in {"abstained", "extracted"}]
-    assert {row["outcome"] for row in outcomes} == {"abstained", "extracted"}
+    outcomes = [row for row in summary.outcomes if row.get("outcome") in {"failed", "extracted"}]
+    assert {row["outcome"] for row in outcomes} == {"failed", "extracted"}
 
     # Second run: the failed document is retried from scratch and succeeds.
     harness.runner.t1 = harness.t1

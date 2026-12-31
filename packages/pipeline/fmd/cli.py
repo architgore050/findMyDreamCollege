@@ -691,7 +691,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "--dry-run", action="store_true", help="score and print a summary without writing"
     )
     score_parser.add_argument(
-        "--limit", type=int, default=500, help="maximum programmes to score (default 500)"
+        "--limit",
+        type=int,
+        default=None,
+        help="maximum programmes to score (default: all — no silent truncation)",
     )
     score_parser.add_argument(
         "--force", action="store_true", help="write even when the latest score is identical"

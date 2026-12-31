@@ -68,7 +68,12 @@ from fmd.extract.validate import DERIVATION_VERSION
 from fmd.gapfill.config import load_gapfill_config
 from fmd.obs.metrics import emit as metrics_emit
 from fmd.orchestrate.acquire import AcquisitionStage
-from fmd.orchestrate.extract import DEFAULT_TOOL_VERSION, Extractor, defer_missing_parse
+from fmd.orchestrate.extract import (
+    DEFAULT_TOOL_VERSION,
+    Extractor,
+    defer_missing_parse,
+    fetch_extractable,
+)
 from fmd.orchestrate.gpu_phases import (  # noqa: F401 — re-exported (tests import from here)
     SCRIPTED,
     InsufficientVramError,
@@ -1141,16 +1146,19 @@ class BatchedRunner:
         return self._finish(summary, dry_run=False)
 
     # ------------------------------------------------------------ queue selection
-    def _pending_snapshots(self, limit: int) -> list[Any]:
+    def _pending_snapshots(self, limit: int | None) -> list[Any]:
         """The extract queue, exactly as ``_resolve_queue`` selects it.
 
         ``--force`` widens the queue (no resume-key filter); the same arguments
         feed the drain decision after Phase B and the work plan itself, so the
         two can never disagree about whether extraction has something to do.
+        ``limit=None`` drains the queue (no silent 500, ARCH-21) via the one
+        shared ``fetch_extractable`` selection.
         """
-        return self.orchestrator.snapshots.list_extractable(
+        return fetch_extractable(
+            self.orchestrator.snapshots,
             None if self.force else self.tool_version,
-            limit,
+            limit=limit,
             prompt_versions=None if self.force else current_prompt_refs(),
             model=None if self.force else self._resume_model(),
             prefer_unprocessed=self.force,
@@ -1166,7 +1174,7 @@ class BatchedRunner:
         # skips via _already_extracted). Never-extracted snapshots come first,
         # so --force cannot re-mine the same oldest ids forever while fresh
         # documents wait behind them.
-        pending = self._pending_snapshots(limit if limit is not None else 500)
+        pending = self._pending_snapshots(limit)
         # The queue at cycle start: the real-work gate waives its minimum when
         # nothing was queued (a drained stage), and still fails a non-empty
         # queue that extracted nothing.

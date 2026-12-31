@@ -45,7 +45,7 @@ from fmd.acquire.parse_cache import (
 from fmd.acquire.tiers import AcquirePolicy
 from fmd.extract.pipeline import target_for_document
 from fmd.obs.metrics import emit as metrics_emit
-from fmd.orchestrate.extract import DEFAULT_TOOL_VERSION
+from fmd.orchestrate.extract import DEFAULT_TOOL_VERSION, fetch_extractable
 from fmd.orchestrate.ledger import RunSummary, counter_code
 from fmd.orchestrate.retry import (
     RetryPolicy,
@@ -183,12 +183,15 @@ class AcquisitionStage:
         only where the cache already knows them; uncached pages stay ``None``
         (the honest state — they become known exactly when conversion does).
         """
+        # No silent 500 (ARCH-21): limit=None drains the whole queue;
+        # an explicit limit still bounds the run.
         pending = (
             list(selected)
             if selected is not None
-            else self.snapshots.list_extractable(
+            else fetch_extractable(
+                self.snapshots,
                 self.tool_version,
-                limit if limit is not None else 500,
+                limit=limit,
                 prompt_versions=self.prompt_versions,
                 model=self.model,
                 derivation_version=self.derivation_version,
@@ -281,11 +284,16 @@ class AcquisitionStage:
             # bound was settled keep the extract queue shut forever. One
             # bounded page per pass, idempotent (a settled row no longer
             # matches).
-            settled = settle_exhausted(
-                self.documents,
-                stages=("acquire",),
-                limit=limit if limit is not None else 500,
-            )
+            # settle_exhausted takes a page size, not a total cap: with no
+            # explicit limit, page until a short page proves the backlog
+            # settled (never a silent one-page truncation, ARCH-21).
+            settled = 0
+            page_size = limit if limit is not None else 500
+            while True:
+                page = settle_exhausted(self.documents, stages=("acquire",), limit=page_size)
+                settled += page
+                if limit is not None or page < page_size:
+                    break
             if settled:
                 summary.bump("exhausted_settled", settled)
         items = self.plan(limit=limit, selected=selected)
@@ -565,11 +573,9 @@ class AcquisitionStage:
                 }
             )
             return None
-        except Exception as exc:  # store trouble is recorded, never a crash
-            summary.bump("abstained")
-            summary.outcomes.append(
-                {**item.as_dict(), "outcome": "abstained", "reason": type(exc).__name__}
-            )
+        except Exception as exc:  # store trouble: ledgered like any failure, never a crash
+            reason = guard_conversion_error(exc)
+            self._record_generic_failure(item, summary, reason=reason, detail=str(exc))
             return None
         document = self.documents.get(item.document_id)
         started = time.perf_counter()
@@ -645,23 +651,17 @@ class AcquisitionStage:
         except Exception as exc:
             # Any other conversion failure writes nothing and continues with
             # the next document; the reason is recorded, never guessed away.
+            # CR-13/ARCH-19: a generic failure enters the same bounded retry
+            # ledger as AcquisitionFailed (park at the bound) instead of an
+            # abstention that re-selects the poison document every run.
             reason = guard_conversion_error(exc)
-            summary.bump("abstained")
-            metrics_emit(
-                "acquire",
-                "convert",
-                device=_current_device(),
-                documents=1,
-                duration_ms=int((time.perf_counter() - started) * 1000),
-                status=f"abstained:{reason}",
-            )
-            summary.outcomes.append(
-                {
-                    **item.as_dict(),
-                    "outcome": "abstained",
-                    "reason": reason,
-                    "detail": str(exc)[:500],
-                }
+            self._record_generic_failure(
+                item,
+                summary,
+                reason=reason,
+                detail=str(exc)[:500],
+                started=started,
+                document=document,
             )
             return None
         info = provenance.as_dict()
@@ -862,6 +862,41 @@ class AcquisitionStage:
         if document is None:
             return None, "missing_document"
         return target_for_document(document, snapshot.id)
+
+    def _record_generic_failure(
+        self,
+        item: AcquisitionItem,
+        summary: RunSummary,
+        *,
+        reason: str,
+        detail: str,
+        started: float | None = None,
+        document: Any = None,
+    ) -> None:
+        """Ledger one generic (non-``AcquisitionFailed``) conversion failure.
+
+        Same bounded retry + park-at-bound path as the typed failure
+        (``_mark_needs_review`` -> ``record_and_maybe_park``), counted as
+        ``failed`` so the run reconciliation
+        (selected = parsed+refused+needs_review+failed+deferred+abstained)
+        keeps exactly one outcome per document. A poison document therefore
+        parks after the policy bound instead of abstaining forever (CR-13).
+        """
+        if document is None:
+            document = self.documents.get(item.document_id)
+        self._mark_needs_review(document, reason)
+        summary.bump("failed")
+        metrics_emit(
+            "acquire",
+            "convert",
+            device=_current_device(),
+            documents=1,
+            duration_ms=int((time.perf_counter() - started) * 1000) if started else 0,
+            status=f"failed:{reason}",
+        )
+        summary.outcomes.append(
+            {**item.as_dict(), "outcome": "failed", "reason": reason, "detail": detail}
+        )
 
     def _mark_needs_review(self, document: Any, reason: str) -> None:
         """Record a retryable acquisition failure; park only at the last attempt.

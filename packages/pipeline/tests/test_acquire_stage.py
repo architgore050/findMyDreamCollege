@@ -417,11 +417,14 @@ def test_conversion_failure_records_reason_and_run_continues(tmp_path) -> None:
     stage.run(summary=summary, limit=5)
 
     assert t1.calls == 2  # the second document still converted
-    assert summary.counts["abstained"] == 1
+    # CR-13: a generic conversion failure is ledgered + counted failed (it
+    # parks at the retry bound), never a bare abstention with no retry row.
+    assert summary.counts["failed"] == 1
+    assert summary.counts["abstained"] == 0
     assert summary.counts["converted"] == 1
     assert summary.failed is False  # the run continued and produced a parse
     outcomes = {row["url"]: row["outcome"] for row in summary.outcomes}
-    assert outcomes["https://college.ac.in/broken.pdf"] == "abstained"
+    assert outcomes["https://college.ac.in/broken.pdf"] == "failed"
     assert outcomes["https://college.ac.in/fine.pdf"] == "converted"
     assert harness.parse_repo.count() == 1  # nothing cached for the failure
 
@@ -884,3 +887,37 @@ def test_prefetch_failure_is_recorded(caplog) -> None:
         assert AcquisitionStage._prefetched(broken, "abcdef1234567890") is None
     assert "prefetch read failed for snapshot abcdef123456" in caplog.text
     assert "store exploded" in caplog.text
+
+
+def test_generic_store_failure_enters_retry_ledger_and_parks_at_bound(tmp_path) -> None:
+    """Poison document (CR-13/ARCH-19): a generic conversion-path failure —
+    here the snapshot store read explodes with a plain OSError — must enter
+    the bounded acquire retry ledger and park at the bound, counted
+    ``failed``. The old path recorded a bare abstention: no retry row, so
+    the poison document was re-selected forever.
+    """
+    registry = _registry()
+    harness = _harness(tmp_path, registry, RaisingRouter())
+    harness.add_pdf_document("https://college.ac.in/poison.pdf")
+    document = harness.documents.get_by_url("https://college.ac.in/poison.pdf")
+    assert document is not None
+
+    def exploding_get(sha256: str) -> bytes:
+        raise OSError("disk on fire")
+
+    harness.store.get = exploding_get  # type: ignore[method-assign]
+    policy = RetryPolicy(max_attempts=2, backoff_s=0, max_backoff_s=0)
+    stage = _stage(harness, registry, retry_policy=policy)
+
+    first = _summary()
+    stage.run(summary=first, limit=5)
+    assert first.counts.get("failed") == 1
+    assert first.counts.get("abstained", 0) == 0
+    assert first.outcomes[0]["outcome"] == "failed"
+    retry = harness.documents.get_retry(document.id, stage="acquire")
+    assert retry is not None and retry.attempts == 1
+
+    second = _summary()
+    stage.run(summary=second, limit=5)
+    parked = harness.documents.get_by_url("https://college.ac.in/poison.pdf")
+    assert parked is not None and parked.plan_state == "needs_review"
