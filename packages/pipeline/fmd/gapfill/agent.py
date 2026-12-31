@@ -21,7 +21,7 @@ from fmd.extract.schemas import UnknownFamily, schema_for
 from fmd.fetch.politeness import registrable_domain
 from fmd.fetch.types import FetchResult
 from fmd.gapfill.config import GapfillConfig
-from fmd.gapfill.targeting import anchor_query, contains_any, field_keywords
+from fmd.gapfill.targeting import anchor_query, has_field_shape
 from fmd.gapfill.text import text_from_fetch_result
 from fmd.gapfill.types import (
     AgentDecision,
@@ -387,8 +387,9 @@ class GapFillAgent:
 
         The held document is the one the gap came from, so its family must be
         able to carry the field (the family schema declares the predicate) and
-        the field's own words must appear in its text. Both are deterministic
-        checks on data we already have; no model call, no web step.
+        the field must appear in its text with a value shape near the keyword
+        (``has_field_shape``). Both are deterministic checks on data we
+        already have; no model call, no web step.
         """
         gap = state.gap
         if self.config.budgets.max_reextract_requests_per_gap <= 0:
@@ -402,8 +403,10 @@ class GapFillAgent:
             return None
         if not _family_can_carry(gap):
             return None
-        keywords = field_keywords(gap.field, gap.predicate)
-        if not keywords or not contains_any(state.context_text, keywords):
+        # Positive field-shape only (CR-67): a bare keyword mention with no
+        # value near it must take the search path, never consume the
+        # re-extraction budget.
+        if not has_field_shape(state.context_text, gap.field, gap.predicate):
             return None
         record = StepRecord(
             step=1,

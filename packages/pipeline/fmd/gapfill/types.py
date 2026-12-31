@@ -379,6 +379,10 @@ class GapResult:
     #: Why a request was settled failed (``field_exhausted``,
     #: ``missing_parse_cache``, ...) so the summary counts failures by reason.
     request_failure_reason: str | None = None
+    #: The sink settled the request ``failed`` but attempts remain under the
+    #: bound: the gap is retryable next cycle, not terminal (CR-67 agent
+    #: level; the PG ``ON CONFLICT``/attempt accounting is the W2-B seam).
+    request_retryable: bool = False
     frontier_refs: list[str] = field(default_factory=list)
     #: Wall time the agent spent on this gap (the time budget's audit trail).
     seconds_used: float = 0.0

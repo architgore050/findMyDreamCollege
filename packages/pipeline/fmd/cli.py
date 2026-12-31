@@ -2491,9 +2491,17 @@ def _verdict_live_discovery_providers() -> tuple[Any | None, Any | None]:
     map_provider = None
     try:
         from fmd.discover.searxng import SearxngClient
+        from fmd.gapfill.search import DEFAULT_COMPOSE_PORT, resolve_searxng_base_url
 
-        searxng_url = os.environ.get("SEARXNG_URL", "").strip() or (
-            f"http://127.0.0.1:{os.environ.get('SEARXNG_PORT', '8888')}"
+        # Single SearXNG resolver (gapfill.search): env -> registry -> compose
+        # localhost. Construction must not touch the network, so when no
+        # candidate resolves we still hand the client the compose default and
+        # let the search itself fail honestly as a provider error.
+        endpoint = resolve_searxng_base_url(None)
+        searxng_url = (
+            endpoint.base_url
+            if endpoint is not None
+            else (f"http://127.0.0.1:{os.environ.get('SEARXNG_PORT', '') or DEFAULT_COMPOSE_PORT}")
         )
         search_provider = SearxngClient(searxng_url)
     except Exception as exc:  # noqa: BLE001 - a broken provider is a journal note

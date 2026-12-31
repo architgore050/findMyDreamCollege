@@ -87,6 +87,10 @@ class GapfillSummary:
     #: ``field_exhausted`` after ``max_attempts_per_field``). A failed request
     #: is an outcome, not pending work, and is counted so it is visible.
     reextract_failed: int = 0
+    #: Failed-this-run requests whose attempts remain under the bound: the
+    #: gap is retryable next cycle (CR-67 agent level), counted separately
+    #: from terminal failures so a transient failure never reads as spent.
+    reextract_retryable: int = 0
     #: Failed requests by the sink's own failure reason (``field_exhausted``,
     #: ``missing_parse_cache``, ...): a bare total cannot say why a field is
     #: terminal.
@@ -135,6 +139,7 @@ class GapfillSummary:
                 "reextract_requests": self.reextract_requests,
                 "reextract_not_queued": self.reextract_not_queued,
                 "reextract_failed": self.reextract_failed,
+                "reextract_retryable": self.reextract_retryable,
                 "empty_searches": self.empty_searches,
                 "frontier_appended": self.frontier_appended,
                 "stalled_cooled": self.stalled_cooled,
@@ -275,7 +280,10 @@ class GapfillStage:
                 else:
                     summary.reextract_not_queued += 1
                     if result.request_status == "failed":
-                        summary.reextract_failed += 1
+                        if result.request_retryable:
+                            summary.reextract_retryable += 1
+                        else:
+                            summary.reextract_failed += 1
                         reason = result.request_failure_reason or "failed"
                         summary.reextract_failures_by_reason[reason] = (
                             summary.reextract_failures_by_reason.get(reason, 0) + 1
@@ -352,6 +360,11 @@ class GapfillStage:
             result.request_failure_reason = (
                 str(failure_reason) if failure_reason is not None else None
             )
+            # Retryable at the agent level (CR-67): a failed row under the
+            # attempt bound is next cycle's work, not a terminal outcome.
+            # Terminal stays exactly attempts >= bound (the sink's own
+            # settle), so this derives from the record the sink returned.
+            result.request_retryable = bool(record.status == "failed" and self._under_bound(record))
         if result.frontier_urls:
             if self.frontier is None:
                 raise GapfillStageError("a candidate URL needs a frontier sink")
@@ -359,6 +372,10 @@ class GapfillStage:
                 result.frontier_refs.append(
                     self.frontier.enqueue(url, priority=self.config.policy.frontier_priority)
                 )
+
+    def _under_bound(self, record: ReextractionRecord) -> bool:
+        """Attempts remain under this stage's per-field bound."""
+        return int(record.attempts) < int(self.config.budgets.max_attempts_per_field)
 
     @staticmethod
     def _outcome(result: GapResult) -> dict[str, Any]:
@@ -375,6 +392,7 @@ class GapfillStage:
             "request_status": result.request_status,
             "request_attempts": result.request_attempts,
             "request_failure_reason": result.request_failure_reason,
+            "request_retryable": bool(result.request_retryable),
             "cooldown_due": bool(getattr(result.gap, "cooldown_due", False)),
             "frontier_refs": list(result.frontier_refs),
         }

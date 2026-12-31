@@ -155,7 +155,7 @@ def test_gap_in_held_document_emits_reextract_request() -> None:
     planner = ScriptedPlanner([])
     result = _agent(planner).run(
         _gap(),
-        context_text="... certificate ... the NAAC grade is printed ...",
+        context_text="... certificate ... the NAAC grade is A+ ... ",
         context_hint="section 'Certificate', page 2",
         held_urls=frozenset({held}),
     )
@@ -791,7 +791,7 @@ def test_terminal_reason_is_refused_by_the_held_document_precheck() -> None:
     planner = ScriptedPlanner([AgentDecision(action="stop", reason="done")])
     result = _agent(planner, config=_terminal_config()).run(
         gap,
-        context_text="... the NAAC grade is printed ...",
+        context_text="... the NAAC grade is A+ ...",
         held_urls=frozenset({gap.url}),
     )
 
@@ -823,7 +823,7 @@ def test_non_terminal_reason_still_reextracts_from_the_held_document() -> None:
     planner = ScriptedPlanner([])
     result = _agent(planner, config=_terminal_config()).run(
         gap,
-        context_text="... the NAAC grade is printed ...",
+        context_text="... the NAAC grade is A+ ...",
         held_urls=frozenset({gap.url}),
     )
 
@@ -928,3 +928,19 @@ def test_an_ambiguous_amount_gap_requests_a_focused_reextraction() -> None:
     assert result.reextract.predicate == "fee.tuition"
     # The deterministic pre-check never spends a planner step.
     assert planner.states == []
+
+
+def test_keyword_without_value_shape_takes_search_path_not_reextract() -> None:
+    # CR-67: a bare keyword mention (heading/TOC) with no value near it must
+    # not consume the re-extraction budget; the planner/search path runs.
+    planner = ScriptedPlanner([AgentDecision(action="stop", reason="done")])
+    gap = _gap()
+    result = _agent(planner).run(
+        gap,
+        context_text="Fee Structure NAAC grade Accreditation chapter list",
+        held_urls=frozenset({gap.url}),
+    )
+
+    assert result.reextract is None
+    assert result.status == "stopped"
+    assert planner.states  # planner consulted (search path), budget unconsumed

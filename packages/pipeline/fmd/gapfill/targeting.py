@@ -90,10 +90,52 @@ def contains_any(text: str, needles: tuple[str, ...]) -> bool:
     return any(needle in lowered for needle in needles)
 
 
+#: A value shape, as opposed to a mention: currency/amount/percent/date or a
+#: bare number token near the keyword. A heading that merely names the field
+#: ("Fee Structure") carries no value and must not burn a re-extraction.
+_VALUE_SHAPE = re.compile(
+    r"(?:₹|\brs\.?\b|\binr\b|\$|€|£|%|\b\d{1,3}(?:,\d{3})+(?:\.\d+)?\b"
+    r"|\b\d+(?:\.\d+)?\s*(?:lakhs?|crores?|millions?|billions?|years?|months?|weeks?|days?|hours?|seats?|students?|members?)\b"
+    r"|\b(?:19|20)\d\d\b|\b\d+\b|(?-i:[A-E][+\-]))",
+    re.IGNORECASE,
+)
+
+#: Characters either side of a keyword hit searched for a value shape.
+_SHAPE_WINDOW_CHARS = 180
+
+
+def has_field_shape(text: str, field: str, predicate: str | None) -> bool:
+    """Positive field-shape match: a distinctive keyword *with a value near it*.
+
+    The old any-token precheck consumed a re-extraction request whenever one
+    field word appeared anywhere in the held document (CR-67): a syllabus
+    table of contents naming "fee structure" once, with no fee anywhere,
+    short-circuited the search path. Now a keyword hit only counts when a
+    value-shaped token sits within ``_SHAPE_WINDOW_CHARS`` of it.
+    """
+    keywords = field_keywords(field, predicate)
+    if not keywords or not text:
+        return False
+    lowered = text.lower()
+    for keyword in keywords:
+        start = 0
+        while True:
+            index = lowered.find(keyword, start)
+            if index < 0:
+                break
+            lo = max(0, index - _SHAPE_WINDOW_CHARS)
+            hi = min(len(text), index + len(keyword) + _SHAPE_WINDOW_CHARS)
+            if _VALUE_SHAPE.search(text[lo:hi]):
+                return True
+            start = index + len(keyword)
+    return False
+
+
 __all__ = [
     "KEYWORD_STOPWORDS",
     "anchor_query",
     "contains_any",
     "field_keywords",
+    "has_field_shape",
     "programme_anchor",
 ]
