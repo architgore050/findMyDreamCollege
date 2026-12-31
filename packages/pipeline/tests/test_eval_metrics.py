@@ -6,7 +6,9 @@ from fmd.eval.metrics import (
     GoldenRow,
     Prediction,
     PublishedNumber,
+    claim_interval_bounds,
     interval_coverage,
+    interval_observations_from_predictions,
     normalise_unit,
     provenance_coverage,
     rejection_correctness,
@@ -92,6 +94,60 @@ def test_span_precision_recall_f1_is_hand_computable() -> None:
     assert metrics.abstention_rate == pytest.approx(0.2)
     assert metrics.abstention_correctness == pytest.approx(1.0)
     assert metrics.unverified_excluded == 0
+
+
+def test_extra_prediction_on_a_non_golden_field_counts_as_false_positive() -> None:
+    # CR-71 acceptance: injecting one hallucinated claim into a golden entry
+    # drops precision below 1.0.
+    predictions = [
+        _prediction("placement.eligible_count", 120, "count", "Eligible students: 120"),
+        _prediction("placement.placed_count", 96, "count", "Students placed: 96"),
+        _prediction("placement.rate", 0.8, "ratio", "Placement rate: 80%"),
+        _prediction("salary.median", 420000, "INR", "Median salary: INR 420000 per annum"),
+        _prediction("fee.tuition", 99999, "INR", "Median salary: INR 420000 per annum"),
+    ]
+    metrics = score_extraction(_rows()[:4], predictions, TEXT)
+
+    assert metrics.true_positives == 4
+    assert metrics.extra_predictions == 1
+    assert metrics.false_positives == 1
+    assert metrics.precision == pytest.approx(0.8)
+    assert metrics.per_field[-1].field == "fee.tuition"
+    assert "extra prediction" in metrics.per_field[-1].detail
+
+
+def test_duplicate_prediction_for_a_scored_field_counts_as_extra() -> None:
+    row = _rows()[0]
+    good = _prediction("placement.eligible_count", 120, "count", "Eligible students: 120")
+    metrics = score_extraction([row], [good, good], TEXT)
+
+    assert metrics.true_positives == 1
+    assert metrics.extra_predictions == 1
+    assert metrics.false_positives == 1
+    assert metrics.precision == pytest.approx(0.5)
+
+
+def test_prediction_for_an_unverified_field_is_unknown_not_extra() -> None:
+    rows = [GoldenRow(field="fee.tuition", value=None, status="unverified", expectation="value")]
+    prediction = _prediction("fee.tuition", 5000, "INR", "Eligible students: 120")
+    metrics = score_extraction(rows, [prediction], TEXT, unverified_excluded=1)
+
+    assert metrics.evaluated == 0
+    assert metrics.extra_predictions == 0
+    assert metrics.false_positives == 0
+    assert metrics.precision is None
+
+
+def test_duplicate_predictions_for_unverified_field_are_false_positives() -> None:
+    # UNKNOWN truth excuses the first prediction per unverified field;
+    # subsequent duplicates are false positives (mirror of scored seen logic).
+    rows = [GoldenRow(field="fee.tuition", value=None, status="unverified", expectation="value")]
+    first = _prediction("fee.tuition", 5000, "INR", "Eligible students: 120")
+    duplicate = _prediction("fee.tuition", 6000, "INR", "Students placed: 96")
+    metrics = score_extraction(rows, [first, duplicate], TEXT, unverified_excluded=1)
+
+    assert metrics.extra_predictions == 1
+    assert metrics.false_positives == 1
 
 
 def test_exact_match_requires_the_quote_to_resolve_at_the_span() -> None:
@@ -200,6 +256,19 @@ def test_provenance_coverage_requires_snapshot_metadata_when_asked() -> None:
     assert provenance_coverage([number], require_snapshot=True).coverage == 0.0
 
 
+def test_provenance_gate_is_non_vacuous_on_zero_measured_claims() -> None:
+    # ARCH-09 regression: zero measured claims is UNKNOWN + a failed gate,
+    # never a vacuous coverage 1.0 pass.
+    report = provenance_coverage([])
+    assert report.total == 0
+    assert report.vacuous is True
+    assert report.coverage is None
+    assert report.gate_failed(1.0) is True
+    assert report.gate_failed(0.0) is True
+    assert report.as_dict()["coverage"] is None
+    assert report.as_dict()["vacuous"] is True
+
+
 def test_rejection_correctness_hand_computed() -> None:
     rows = [
         GoldenRow(
@@ -233,6 +302,54 @@ def test_interval_coverage_hand_computed() -> None:
     assert report.coverage == pytest.approx(0.5)
     assert report.nominal == pytest.approx(0.8)
     assert interval_coverage([]).coverage is None
+
+
+def test_interval_coverage_without_observations_is_explicitly_not_measured() -> None:
+    # CR-71: absent intervals are UNKNOWN (not_measured), never a silent pass.
+    empty = interval_coverage([])
+    assert empty.coverage is None
+    assert empty.status == "not_measured"
+    assert empty.as_dict()["measurable"] is False
+    assert empty.as_dict()["status"] == "not_measured"
+    measured = interval_coverage([(10, 5, 15)])
+    assert measured.status == "measured"
+    assert measured.coverage == pytest.approx(1.0)
+
+
+def test_interval_observations_come_from_actual_claim_intervals() -> None:
+    rows = [
+        GoldenRow(field="salary.median", value=420000, unit="INR", quote="x"),
+        GoldenRow(field="placement.eligible_count", value=120, unit="count", quote="y"),
+    ]
+    with_interval = Prediction(
+        field="salary.median",
+        value=400000,
+        unit="INR",
+        quote="x",
+        interval_lo=350000,
+        interval_hi=450000,
+    )
+    point_only = Prediction(field="placement.eligible_count", value=120, unit="count", quote="y")
+    observations = interval_observations_from_predictions(rows, [with_interval, point_only])
+    # Only the claim that actually carries an interval contributes.
+    assert observations == [(420000.0, 350000.0, 450000.0)]
+    report = interval_coverage(observations)
+    assert report.n == 1 and report.coverage == pytest.approx(1.0)
+
+
+def test_claim_interval_bounds_reads_only_the_canonical_shape() -> None:
+    # Canonical: QuantileEstimate.as_dict() {lo, hi, ...} under "interval",
+    # top-level or in qualifier. Speculative aliases are not read.
+    canonical = {"lo": 1, "hi": 2, "q25": 1.5, "n": 10, "method": "test"}
+    assert claim_interval_bounds({"qualifier": {"interval": canonical}}) == (1.0, 2.0)
+    assert claim_interval_bounds({"interval": {"lo": 3, "hi": 4}}) == (3.0, 4.0)
+    # Dropped aliases/shapes nobody produces:
+    assert claim_interval_bounds({"qualifier": {"interval": [1, 2]}}) is None
+    assert claim_interval_bounds({"qualifier": {"interval_lo": 3, "interval_hi": 4}}) is None
+    assert claim_interval_bounds({"interval": {"low": 5, "high": 9}}) is None
+    assert claim_interval_bounds({"qualifier": {"interval": {"lo": 9, "hi": 1}}}) is None
+    assert claim_interval_bounds({"qualifier": {}}) is None
+    assert claim_interval_bounds(object()) is None
 
 
 # ------------------------------------------------------------------- row context

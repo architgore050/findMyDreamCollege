@@ -563,16 +563,66 @@ def default_report_path(reports_dir: str | Path, stream: str, timestamp: str | N
     return directory / f"eval-{stream}-{stamp}.json"
 
 
+def _case_gate_failures(case: dict[str, Any]) -> list[str]:
+    """Harness failure markers carried by one case (audit / re-verification)."""
+
+    failures: list[str] = []
+    for section in ("audit", "reverify"):
+        block = case.get(section)
+        if isinstance(block, dict):
+            for failure in block.get("failures") or []:
+                failures.append(f"{case.get('profile_id', '?')}: {section}: {failure}")
+    nested = case.get("cases")
+    if isinstance(nested, list):
+        for child in nested:
+            if isinstance(child, dict):
+                failures.extend(_case_gate_failures(child))
+    return failures
+
+
+def product_gate_passed(
+    stream: str,
+    cases: list[dict[str, Any]],
+    aggregate: dict[str, Any] | None = None,
+) -> bool:
+    """Computed gate for a product/verdict report (CR-71) — never hardcoded.
+
+    Fails on zero cases (vacuous), on any case carrying audit or
+    re-verification failures, on a non-zero ``audit_failures`` /
+    ``reverify_failures`` aggregate, and — for prompt-effectiveness — when
+    the fixed doc-08 rule (``prompting_working``) does not hold.
+    """
+
+    if not cases:
+        return False
+    if any(_case_gate_failures(case) for case in cases):
+        return False
+    if aggregate:
+        if aggregate.get("audit_failures") or aggregate.get("reverify_failures"):
+            return False
+        if stream == "prompt-effectiveness" and aggregate.get("prompting_working") is not True:
+            return False
+    return True
+
+
 def build_product_report(
     stream: str,
     cases: list[dict[str, Any]],
     *,
     truth_header: dict[str, Any] | None = None,
     extra: dict[str, Any] | None = None,
+    aggregate: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Assemble the report skeleton; every metric inside ``cases`` is harness-computed."""
+    """Assemble the report skeleton; every metric inside ``cases`` is harness-computed.
 
-    aggregate: dict[str, Any] = {"n_cases": len(cases)}
+    ``ok`` is computed by :func:`product_gate_passed`; ``extra`` cannot
+    override it.
+    """
+
+    merged_aggregate: dict[str, Any] = {"n_cases": len(cases)}
+    if aggregate:
+        merged_aggregate.update(aggregate)
+    extra_clean = {key: value for key, value in (extra or {}).items() if key != "ok"}
     return {
         "schema_version": SCHEMA_VERSION,
         "eval_kind": "product",
@@ -581,9 +631,9 @@ def build_product_report(
         ).replace("+00:00", "Z"),
         "truth": truth_header or {},
         "cases": cases,
-        "aggregate": aggregate,
-        "ok": True,
-        **(extra or {}),
+        "aggregate": merged_aggregate,
+        "ok": product_gate_passed(stream, cases, merged_aggregate),
+        **extra_clean,
     }
 
 
@@ -714,6 +764,7 @@ __all__ = [
     "default_report_path",
     "load_shortlist",
     "load_truth_for_stream",
+    "product_gate_passed",
     "prompt_effectiveness_aggregate",
     "render_product_summary",
     "run_cv_stability",

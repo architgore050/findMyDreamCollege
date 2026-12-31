@@ -31,12 +31,16 @@ from fmd.eval.golden import REPO_ROOT, GoldenEntry, GoldenSet, GoldenValue, load
 from fmd.eval.metrics import (
     GoldenRow,
     Prediction,
+    ProvenanceReport,
     PublishedNumber,
+    claim_interval_bounds,
     interval_coverage,
+    interval_observations_from_predictions,
     provenance_coverage,
     rejection_correctness,
     score_field,
     summarise_fields,
+    unmatched_predictions,
 )
 from fmd.extract.schemas import schema_for
 from fmd.extract.validate import Bands, validate_document
@@ -59,7 +63,15 @@ class EvalOutcome:
 
     @property
     def ok(self) -> bool:
-        return not self.failures
+        """Pass only when the computed report says pass AND no failures are set.
+
+        Derived in this one place from both sources: an outcome built with
+        failures omitted (the default) must never default to True against a
+        report whose own ``ok`` is False or absent (legacy bypass).
+        """
+        if self.failures:
+            return False
+        return self.report.get("ok") is True
 
 
 def _versions() -> dict[str, Any]:
@@ -102,6 +114,7 @@ def _prediction_from_claim(claim: Any) -> Prediction:
     identity = qualifier.get("row")
     if not isinstance(identity, Mapping):
         identity = {}
+    bounds = claim_interval_bounds(claim)
     return Prediction(
         field=claim.predicate,
         value=claim.value,
@@ -116,6 +129,8 @@ def _prediction_from_claim(claim: Any) -> Prediction:
         column_header=identity.get("column_header"),
         value_cell=identity.get("value_cell"),
         table_page=identity.get("table_page"),
+        interval_lo=None if bounds is None else bounds[0],
+        interval_hi=None if bounds is None else bounds[1],
     )
 
 
@@ -167,7 +182,11 @@ def _evaluate_entry(
         for row in rows
         if row.status == "verified" and row.expectation in {"value", "abstain"}
     ]
-    entry_metrics = summarise_fields(results, unverified_excluded=unverified).as_dict()
+    entry_metrics = summarise_fields(
+        results,
+        unverified_excluded=unverified,
+        unmatched=unmatched_predictions(rows, predictions),
+    ).as_dict()
     entry_metrics["claims"] = len(validation.claims)
     entry_metrics["rejections"] = len(validation.rejections)
     return validation.claims, text, entry_metrics, list(validation.rejections)
@@ -184,11 +203,184 @@ def _golden_traceability(golden: GoldenSet) -> dict[str, Any]:
     }
 
 
+#: The published-claims join (BLOCKER fix-back): live, verification-supported
+#: claims with their extraction text and snapshot chain. Column names are the
+#: real schema (``claims.value_json``/``qualifier_json`` per migration 0001,
+#: ``extractions.text``, ``snapshots.sha256``/``fetched_at``, ``documents.url``);
+#: ``verification_status`` (migration 0005) and ``retired_at`` (migration 0035)
+#: define the live+supported published set. The join lives here (eval), not in
+#: repositories.py, by explicit patch-review instruction this round.
+_PUBLISHED_CLAIMS_SQL = """
+SELECT
+    c.id AS claim_id,
+    c.predicate,
+    c.value_json,
+    c.unit,
+    c.qualifier_json,
+    c.quote,
+    c.char_start,
+    c.char_end,
+    c.method,
+    e.text AS extraction_text,
+    d.url AS url,
+    s.fetched_at,
+    s.sha256 AS snapshot_sha256
+FROM claims c
+JOIN extractions e ON e.id = c.extraction_id
+JOIN snapshots s ON s.id = e.snapshot_id
+JOIN documents d ON d.id = s.document_id
+WHERE c.superseded_by IS NULL
+  AND c.retired_at IS NULL
+  AND c.verification_status = 'supported'
+ORDER BY c.id
+"""
+
+
+def fetch_published_claim_rows(database: Any) -> list[dict[str, Any]]:
+    """Fetch the published-claims join rows from ``database``.
+
+    ``database`` is a :class:`fmd.db.connection.Database` (checkout via its
+    ``connection()`` context) or a bare psycopg connection. Rows are dicts
+    keyed by the join's real column/alias names (see ``_PUBLISHED_CLAIMS_SQL``).
+    """
+
+    from contextlib import nullcontext
+
+    checkout = database.connection() if hasattr(database, "connection") else nullcontext(database)
+    with checkout as conn:
+        rows = conn.execute(_PUBLISHED_CLAIMS_SQL).fetchall()
+    return [dict(row) for row in rows]
+
+
+def _published_number_from_join_row(row: Mapping[str, Any]) -> PublishedNumber:
+    """Map one real join row to a PublishedNumber (the deterministic span check).
+
+    Real shapes only: ``value_json``/``qualifier_json`` (claims columns),
+    ``extraction_text`` (extractions.text), ``url`` (documents.url),
+    ``fetched_at``/``snapshot_sha256`` (snapshots). The claim-shaped dict fed
+    to :meth:`PublishedNumber.from_claim` is built *from* these columns —
+    no invented per-claim ``text``/``url``/``sha256`` fields are assumed.
+    """
+    qualifier = row.get("qualifier_json")
+    claim = {
+        "predicate": row.get("predicate") or "",
+        "value": row.get("value_json"),
+        "unit": row.get("unit"),
+        "quote": row.get("quote"),
+        "char_start": row.get("char_start"),
+        "char_end": row.get("char_end"),
+        "method": row.get("method") or "extracted",
+        "qualifier": qualifier if isinstance(qualifier, Mapping) else {},
+        "url": row.get("url"),
+        "fetched_at": row.get("fetched_at"),
+        "snapshot_sha256": row.get("snapshot_sha256"),
+    }
+    return PublishedNumber.from_claim(claim, text=row.get("extraction_text"))
+
+
+def scan_published_provenance(rows: Any) -> ProvenanceReport:
+    """Provenance scan over published claims (the real-corpus path).
+
+    ``rows`` are join rows as returned by :func:`fetch_published_claim_rows`
+    (real claims/extractions/snapshots/documents columns). Every measured
+    claim must resolve its span against its extraction text *and* carry the
+    full snapshot chain ``url + fetched_at + sha256`` (``require_snapshot``
+    is always on here, ARCH-09). Zero measured claims is a failed gate (see
+    :meth:`ProvenanceReport.gate_failed`), not a vacuous pass.
+    """
+
+    numbers = [_published_number_from_join_row(row) for row in rows]
+    return provenance_coverage(numbers, require_snapshot=True)
+
+
+def published_scan_failures(
+    report: ProvenanceReport, fail_under: float = DEFAULT_FAIL_UNDER
+) -> list[str]:
+    """Gate failures for a published scan; empty means the scan passed.
+
+    Fails on a vacuous/zero-claim report, on coverage below ``fail_under``,
+    and on *any* unresolved (broken-span / missing-chain) claim regardless
+    of threshold: a published broken span is never a pass.
+    """
+
+    failures: list[str] = []
+    if report.vacuous:
+        failures.append(
+            "published provenance scan is vacuous: zero published claims "
+            "(coverage is UNKNOWN, not 1.0)"
+        )
+    if report.unresolved:
+        failures.append(
+            f"published provenance scan found {len(report.unresolved)} unresolved "
+            f"claim(s) (broken span or missing snapshot chain)"
+        )
+    if not report.vacuous and report.gate_failed(fail_under):
+        failures.append(
+            f"published provenance coverage {report.coverage} is below --fail-under {fail_under}"
+        )
+    return failures
+
+
+def render_published_scan(report: ProvenanceReport) -> str:
+    """One-screen count summary for ``fmd eval --published-scan``."""
+    lines = [
+        f"fmd eval --published-scan: provenance coverage: {report.coverage} "
+        f"({report.resolved}/{report.total}, modelled excluded {report.modelled_excluded}, "
+        f"non-numeric excluded {report.non_numeric_excluded})",
+        f"  unresolved: {len(report.unresolved)}",
+    ]
+    for item in report.unresolved:
+        lines.append(
+            f"    - {item.get('predicate')}={item.get('value')!r}: {item.get('reason')}"
+        )
+    return "\n".join(lines)
+
+
+def verification_gate_failures(verification: Mapping[str, Any]) -> list[str]:
+    """Gate failures for a ``--verify-fixtures`` result (CR-08).
+
+    The verification stream gates on its own result: zero evaluated claims
+    is vacuous, a rejected correct claim or a false accept fails, every
+    fabricated claim must be caught, nothing may be left unverified, and a
+    budget/error stop fails. Empty means the verification run passed.
+    """
+
+    failures: list[str] = []
+    total = int(verification.get("total") or 0)
+    if total == 0:
+        failures.append("verification fixtures are vacuous: zero claims evaluated")
+    correct_rejected = int(verification.get("correct_rejected") or 0)
+    if correct_rejected:
+        failures.append(
+            f"verification fixture rejected {correct_rejected} correct claim(s) (must be 0)"
+        )
+    false_accepts = int(verification.get("false_accepts") or 0)
+    if false_accepts:
+        failures.append(f"verification fixture false-accepted {false_accepts} fabrication(s)")
+    fabricated_total = int(verification.get("fabricated_total") or 0)
+    fabrication_caught = int(verification.get("fabrication_caught") or 0)
+    if fabricated_total and fabrication_caught < fabricated_total:
+        failures.append(
+            f"verification fixture caught {fabrication_caught}/{fabricated_total} "
+            "fabrications (all must be caught)"
+        )
+    unverified = int(verification.get("unverified") or 0)
+    if unverified:
+        failures.append(f"verification fixture left {unverified} claim(s) unverified")
+    if verification.get("budget_exhausted"):
+        failures.append("verification fixture exhausted its budget")
+    error = verification.get("error")
+    if error:
+        failures.append(f"verification fixture error: {error}")
+    return failures
+
+
 def run_evaluation(
     golden_path: str | Path,
     *,
     root: str | Path | None = None,
     baseline_path: str | Path | None = None,
+    require_snapshot: bool = False,
 ) -> EvalOutcome:
     base = Path(root) if root is not None else REPO_ROOT
     golden = load_golden(golden_path, root=base)
@@ -201,6 +393,8 @@ def run_evaluation(
     published: list[PublishedNumber] = []
     rejection_rows: list[GoldenRow] = []
     rejection_items: list[dict[str, Any]] = []
+    all_unmatched: list[Any] = []
+    all_interval_observations: list[tuple[float, float, float]] = []
     measured_entries = 0
 
     for index, entry in enumerate(golden.entries, start=1):
@@ -219,16 +413,22 @@ def run_evaluation(
             entry, base, bands=bands, entity_id=index
         )
         measured_entries += 1
-        predictions = {
-            prediction.field: prediction
-            for prediction in (_prediction_from_claim(claim) for claim in claims)
-        }
+        prediction_list = [_prediction_from_claim(claim) for claim in claims]
+        first_by_field: dict[str, Any] = {}
+        for prediction in prediction_list:
+            first_by_field.setdefault(prediction.field, prediction)
         entry_results = [
-            score_field(row, predictions.get(row.field), text)
+            score_field(row, first_by_field.get(row.field), text)
             for row in rows
             if row.status == "verified" and row.expectation in {"value", "abstain"}
         ]
         all_results.extend(entry_results)
+        # CR-71: claims with no matching golden row (and duplicates beyond
+        # the first per scored field) are false positives in precision.
+        all_unmatched.extend(unmatched_predictions(rows, prediction_list))
+        all_interval_observations.extend(
+            interval_observations_from_predictions(rows, prediction_list)
+        )
         rejection_items.extend(rejection.as_dict() for rejection in rejections)
         entry_metrics["claims_hash"] = claims_hash(claims)
         canaries[entry.id] = {
@@ -240,10 +440,19 @@ def run_evaluation(
         }
         published.extend(PublishedNumber.from_claim(claim, text=text) for claim in claims)
 
-    extraction = summarise_fields(all_results, unverified_excluded=unverified_excluded)
-    provenance = provenance_coverage(published, require_snapshot=False)
+    extraction = summarise_fields(
+        all_results, unverified_excluded=unverified_excluded, unmatched=all_unmatched
+    )
+    # Fixture replay carries no snapshot by construction, so it does not
+    # require one by default; the published/real-corpus scan path
+    # (scan_published_provenance) requires the full chain. Either way the
+    # gate is non-vacuous: zero measured claims fails (ARCH-09).
+    provenance = provenance_coverage(published, require_snapshot=require_snapshot)
     rejection = rejection_correctness(rejection_rows, rejection_items)
-    intervals = interval_coverage([])  # no interval predictions on committed fixtures
+    # Computed from the claims' actual intervals (CR-71); when no replayed
+    # claim carries one this is explicitly not_measured (coverage None),
+    # never a silent pass and never a hardcoded empty result.
+    intervals = interval_coverage(all_interval_observations)
 
     report: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -268,14 +477,19 @@ def run_evaluation(
                 "passed": not provenance.gate_failed(DEFAULT_FAIL_UNDER),
             }
         },
-        "ok": True,
+        # Computed below by apply_gate (single source of gate truth);
+        # placeholder so the key order/shape is stable if a reader races us.
+        "ok": False,
     }
+
+    failures = apply_gate(report, DEFAULT_FAIL_UNDER)
+    report["ok"] = not failures
 
     if baseline_path is not None:
         baseline = _load_report(Path(baseline_path))
         report["drift"] = compare_reports(baseline, report)
 
-    return EvalOutcome(report=report)
+    return EvalOutcome(report=report, failures=failures)
 
 
 def _unmeasured_rows(golden: GoldenSet, canaries: Mapping[str, Any]) -> int:
@@ -306,18 +520,43 @@ def _load_report(path: Path) -> dict[str, Any]:
 
 
 def apply_gate(report: Mapping[str, Any], fail_under: float = DEFAULT_FAIL_UNDER) -> list[str]:
-    """Return gate failure messages; empty means the run may pass."""
+    """Return gate failure messages; empty means the run may pass.
+
+    Non-vacuous (ARCH-09): a report with zero measured published claims —
+    coverage ``None``/UNKNOWN, ``vacuous=true``, or ``total=0`` even under a
+    legacy vacuous 1.0 — fails the gate at any threshold.
+    """
 
     provenance = report.get("provenance") or {}
-    coverage = float(provenance.get("coverage", 0.0))
+    raw_coverage = provenance.get("coverage")
+    coverage: float | None = (
+        float(raw_coverage)
+        if isinstance(raw_coverage, int | float) and not isinstance(raw_coverage, bool)
+        else None
+    )
+    raw_total = provenance.get("total")
+    total: int | None = (
+        raw_total
+        if isinstance(raw_total, int) and not isinstance(raw_total, bool)
+        else None
+    )
+    # Missing/non-integer total is vacuous too: a legacy report carrying only
+    # coverage==1.0 with no measured count measured nothing we can check.
+    vacuous = bool(provenance.get("vacuous")) or total is None or total == 0 or coverage is None
+    passed = not vacuous and coverage is not None and coverage >= fail_under
     gates = report.setdefault("gates", {})
     gates["provenance_coverage"] = {
         "threshold": fail_under,
         "value": coverage,
-        "passed": coverage >= fail_under,
+        "passed": passed,
     }
     failures: list[str] = []
-    if coverage < fail_under:
+    if vacuous:
+        failures.append(
+            "provenance gate is vacuous: zero measured published claims "
+            "(coverage is UNKNOWN, not 1.0)"
+        )
+    elif coverage is not None and coverage < fail_under:
         failures.append(
             f"provenance coverage {coverage:.4f} is below --fail-under {fail_under:.4f}"
         )
@@ -370,9 +609,10 @@ def render_summary(report: Mapping[str, Any], *, report_path: Path | None = None
             total=provenance.get("total", 0),
             modelled=provenance.get("modelled_excluded", 0),
         ),
-        "  interval coverage: n={n} coverage={coverage}".format(
+        "  interval coverage: n={n} coverage={coverage} status={status}".format(
             n=(report.get("interval_coverage") or {}).get("n", 0),
             coverage=(report.get("interval_coverage") or {}).get("coverage"),
+            status=(report.get("interval_coverage") or {}).get("status", "not_measured"),
         ),
     ]
     gate = (report.get("gates") or {}).get("provenance_coverage") or {}
@@ -400,7 +640,12 @@ __all__ = [
     "EvalError",
     "EvalOutcome",
     "apply_gate",
+    "fetch_published_claim_rows",
+    "published_scan_failures",
+    "render_published_scan",
     "render_summary",
     "run_evaluation",
+    "scan_published_provenance",
+    "verification_gate_failures",
     "write_report",
 ]

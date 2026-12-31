@@ -40,8 +40,12 @@ from fmd.eval.run import (
     EvalError,
     EvalOutcome,
     apply_gate,
+    fetch_published_claim_rows,
+    published_scan_failures,
+    render_published_scan,
     render_summary,
     run_evaluation,
+    scan_published_provenance,
     write_report,
 )
 
@@ -65,6 +69,10 @@ __all__ = [
     "RowContext",
     "Disambiguation",
     "apply_gate",
+    "fetch_published_claim_rows",
+    "published_scan_failures",
+    "render_published_scan",
+    "scan_published_provenance",
     "compare_reports",
     "diff_reports",
     "ks_two_sample",

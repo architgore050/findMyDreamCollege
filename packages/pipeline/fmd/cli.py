@@ -457,12 +457,34 @@ def _build_parser() -> argparse.ArgumentParser:
         help="hard gate: minimum provenance coverage (default 1.0)",
     )
     eval_parser.add_argument(
+        "--require-snapshot",
+        action="store_true",
+        help=(
+            "hard gate: every measured published claim must also carry the "
+            "snapshot chain (source URL + fetched_at + sha256). Off by default "
+            "for committed-fixture replay, whose synthetic claims carry no "
+            "snapshot; the real-corpus published scan requires it"
+        ),
+    )
+    eval_parser.add_argument(
+        "--published-scan",
+        action="store_true",
+        help=(
+            "real-corpus provenance scan: query the database for live, "
+            "verification-supported claims joined to their extraction text "
+            "and snapshot chain (url + fetched_at + sha256), recompute span "
+            "resolution per claim, print counts, and exit non-zero on any "
+            "broken span or a vacuous (zero-claim) result. Uses DATABASE_URL "
+            "/ --database-url; does not need --golden"
+        ),
+    )
+    eval_parser.add_argument(
         "--verify-fixtures",
         default=None,
         help=(
             "optional committed verification case directory; adds verified_rate, "
-            "fabrication_caught and correct_rejected to the report (does not "
-            "change the provenance gate)"
+            "fabrication_caught and correct_rejected to the report and gates "
+            "the exit code on its own result"
         ),
     )
     eval_parser.add_argument(
@@ -1961,7 +1983,58 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     return _cmd_eval_pipeline(args)
 
 
+def _cmd_eval_published_scan(args: argparse.Namespace) -> int:
+    """``fmd eval --published-scan``: DB-backed published provenance gate.
+
+    Joins live supported claims -> extractions (text) -> snapshots
+    (url/fetched_at/sha256) in ``fmd.eval.run`` (not repositories.py, per
+    patch-review instruction), recomputes span resolution per claim, prints
+    counts, and exits 1 on any broken span or a vacuous result.
+    """
+    from fmd.db.connection import Database
+    from fmd.eval.run import (
+        fetch_published_claim_rows,
+        published_scan_failures,
+        render_published_scan,
+        scan_published_provenance,
+        write_report,
+    )
+
+    try:
+        database = Database(getattr(args, "database_url", None))
+    except Exception as exc:
+        print(f"fmd eval: published scan cannot connect to the database: {exc}", file=sys.stderr)
+        return 1
+    try:
+        rows = fetch_published_claim_rows(database)
+    except Exception as exc:
+        print(f"fmd eval: published scan query failed: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        database.close()
+
+    report = scan_published_provenance(rows)
+    failures = published_scan_failures(report, args.fail_under)
+    payload = {
+        "mode": "published-scan",
+        "provenance": report.as_dict(),
+        "ok": not failures,
+        "failures": failures,
+    }
+    report_path = None
+    if getattr(args, "report_out", None):
+        report_path = write_report(payload, args.report_out)
+    print(render_published_scan(report))
+    if report_path is not None:
+        print(f"  report: {report_path}")
+    for failure in failures:
+        print(f"fmd eval: FAIL {failure}", file=sys.stderr)
+    return 1 if failures else 0
+
+
 def _cmd_eval_pipeline(args: argparse.Namespace) -> int:
+    if getattr(args, "published_scan", False):
+        return _cmd_eval_published_scan(args)
     from fmd.eval import (
         EvalError,
         GoldenError,
@@ -1970,9 +2043,14 @@ def _cmd_eval_pipeline(args: argparse.Namespace) -> int:
         run_evaluation,
         write_report,
     )
+    from fmd.eval.run import verification_gate_failures
 
     try:
-        outcome = run_evaluation(args.golden, baseline_path=args.baseline)
+        outcome = run_evaluation(
+            args.golden,
+            baseline_path=args.baseline,
+            require_snapshot=bool(getattr(args, "require_snapshot", False)),
+        )
     except (EvalError, GoldenError) as exc:
         print(f"fmd eval: {exc}", file=sys.stderr)
         return 1
@@ -1990,6 +2068,16 @@ def _cmd_eval_pipeline(args: argparse.Namespace) -> int:
             return 1
         report["verification"] = verification
     failures = apply_gate(report, args.fail_under)
+    if verification is not None:
+        # The verify-fixtures stream gates on its own result (CR-08): a
+        # verification failure exits non-zero even when provenance passes.
+        verification_failures = verification_gate_failures(verification)
+        gates = report.setdefault("gates", {})
+        gates["verification_fixtures"] = {
+            "passed": not verification_failures,
+            "failures": verification_failures,
+        }
+        failures = [*failures, *verification_failures]
     report["ok"] = not failures
     report_path = None
     if args.report_out:
@@ -2196,8 +2284,11 @@ def _cmd_eval_product(args: argparse.Namespace) -> int:
             nirf_truth = load_truth_for_stream("nirf-proxy", truth_dir, root=repo_root)
             naac_truth = load_truth_for_stream("naac-proxy", truth_dir, root=repo_root)
             cases = [run_prompt_effectiveness(shortlist, nirf_truth, naac_truth)]
-            report = build_product_report("prompt-effectiveness", cases)
-            report["aggregate"].update(prompt_effectiveness_aggregate(cases))
+            report = build_product_report(
+                "prompt-effectiveness",
+                cases,
+                aggregate=prompt_effectiveness_aggregate(cases),
+            )
             report["proxy_label"] = None
         elif stream == "expert-panel":
             return _cmd_eval_expert_panel(args)
@@ -2214,6 +2305,9 @@ def _cmd_eval_product(args: argparse.Namespace) -> int:
     print(render_product_summary(report))
     if report_path is not None:
         print(f"  report: {report_path}")
+    if not report.get("ok"):
+        print(f"fmd eval: FAIL {stream} stream gate failed", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -2270,6 +2364,9 @@ def _cmd_eval_expert_panel(args: argparse.Namespace) -> int:
     print(render_panel_summary(case))
     if report_path is not None:
         print(f"  report: {report_path}")
+    if not report.get("ok"):
+        print("fmd eval: FAIL expert-panel stream gate failed", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -2313,15 +2410,17 @@ def _cmd_eval_verdict(args: argparse.Namespace) -> int:
     except VerdictError as exc:
         print(f"fmd eval: {exc}", file=sys.stderr)
         return 1
-    report = build_product_report("verdict-fast", cases)
+    report = build_product_report("verdict-fast", cases, aggregate=verdict_aggregate(cases))
     report["proxy_label"] = None
-    report["aggregate"].update(verdict_aggregate(cases))
     report_path = _eval_report_target(args, "verdict-fast")
     if report_path is not None:
         write_product_report(report, report_path)
     print(render_verdict_summary(report))
     if report_path is not None:
         print(f"  report: {report_path}")
+    if not report.get("ok"):
+        print("fmd eval: FAIL verdict-fast audit gate failed", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -2431,6 +2530,7 @@ def _cmd_eval_verdict_live(args: argparse.Namespace) -> int:
         render_verdict_live_summary,
         run_verdict_live,
         verdict_live_aggregate,
+        verdict_live_failures,
     )
     from fmd.llm.doctor import profile_blockers, profile_remediation
     from fmd.llm.providers import LLMError
@@ -2551,9 +2651,14 @@ def _cmd_eval_verdict_live(args: argparse.Namespace) -> int:
                 with contextlib.suppress(Exception):
                     closer()
 
-    report = build_product_report("verdict-live", cases)
+    aggregate = verdict_live_aggregate(cases)
+    failures = verdict_live_failures(cases)
+    report = build_product_report("verdict-live", cases, aggregate=aggregate)
     report["proxy_label"] = None
-    report["aggregate"].update(verdict_live_aggregate(cases))
+    # The run's own harness failures gate the exit code (CR-71): audit or
+    # re-verification failures must never exit 0.
+    report["failures"] = failures
+    report["ok"] = bool(report.get("ok")) and not failures
     report["backend"] = {
         "mode": mode,
         "provider": provider_name,
@@ -2610,6 +2715,11 @@ def _cmd_eval_verdict_live(args: argparse.Namespace) -> int:
         print(f"  report: {report_path}")
     if worksheet_preview is not None:
         print(worksheet_preview)
+    for failure in failures:
+        print(f"fmd eval: FAIL {failure}", file=sys.stderr)
+    if not report.get("ok"):
+        print("fmd eval: FAIL verdict-live gate failed", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -3882,6 +3992,7 @@ def main(argv: list[str] | None = None) -> int:
         args.command == "eval"
         and getattr(args, "eval_kind", "pipeline") == "pipeline"
         and args.golden is None
+        and not getattr(args, "published_scan", False)
     ):
         # The legacy no-argument invocation is still a stub; a real run must name
         # its golden set so it can never silently evaluate an empty directory.

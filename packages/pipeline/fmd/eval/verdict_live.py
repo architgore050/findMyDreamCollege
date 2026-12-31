@@ -1027,6 +1027,28 @@ def verdict_live_aggregate(cases: list[dict[str, Any]]) -> dict[str, Any]:
     return aggregate
 
 
+def verdict_live_failures(cases: list[dict[str, Any]]) -> list[str]:
+    """Gate failures for a verdict-live run (CR-71): the run's own harness verdict.
+
+    Every per-case audit failure and sha256 re-verification failure is a
+    gate failure, and zero cases is vacuous (UNKNOWN, never a pass). The
+    CLI consumes this list for its exit code; a FAIL here must never exit 0.
+    """
+
+    if not cases:
+        return ["verdict-live: no cases measured (vacuous run)"]
+    failures: list[str] = []
+    for case in cases:
+        profile_id = case.get("profile_id", "?")
+        audit = case.get("audit") or {}
+        for failure in audit.get("failures") or []:
+            failures.append(f"{profile_id}: audit: {failure}")
+        reverify = case.get("reverify") or {}
+        for failure in reverify.get("failures") or []:
+            failures.append(f"{profile_id}: reverify: {failure}")
+    return failures
+
+
 # --------------------------------------------------------------------------- audit tooling
 
 
@@ -1331,4 +1353,5 @@ __all__ = [
     "run_verdict_live",
     "score_audit_worksheet",
     "verdict_live_aggregate",
+    "verdict_live_failures",
 ]

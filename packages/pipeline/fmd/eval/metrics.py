@@ -102,6 +102,8 @@ class Prediction:
     column_header: str | None = None
     value_cell: str | None = None
     table_page: int | None = None
+    interval_lo: float | None = None
+    interval_hi: float | None = None
 
 
 @dataclass(frozen=True)
@@ -193,6 +195,7 @@ class ExtractionMetrics:
     row_context_rows: int = 0
     row_attribution_checks: int = 0
     row_attribution_correct: int = 0
+    extra_predictions: int = 0
     per_field: list[FieldResult] = field(default_factory=list)
 
     @property
@@ -259,6 +262,7 @@ class ExtractionMetrics:
             "row_attribution_correct": self.row_attribution_correct,
             "row_attribution_accuracy": _round(self.row_attribution_accuracy),
             "wrong_attributions": self.wrong_attributions,
+            "extra_predictions": self.extra_predictions,
             "per_field": [result.as_dict() for result in self.per_field],
         }
 
@@ -311,6 +315,12 @@ class IntervalReport:
     def coverage(self) -> float | None:
         return None if self.n == 0 else self.inside / self.n
 
+    @property
+    def status(self) -> str:
+        # Explicit UNKNOWN when absent (invariant 5): no observations is
+        # "not_measured", never a silent pass at nominal coverage.
+        return "measured" if self.n > 0 else "not_measured"
+
     def as_dict(self) -> dict[str, Any]:
         return {
             "n": self.n,
@@ -318,6 +328,7 @@ class IntervalReport:
             "coverage": _round(self.coverage),
             "nominal": self.nominal,
             "measurable": self.n > 0,
+            "status": self.status,
         }
 
 
@@ -356,12 +367,7 @@ def score_field(
     has_row_context = row.has_row_context
     attribution_ok = _attribution_ok(row, prediction, text)
     exact = bool(has_prediction and span_ok and value_ok and unit_ok and attribution_ok)
-    wrong_attribution = bool(
-        has_prediction
-        and has_row_context
-        and not attribution_ok
-        and value_ok
-    )
+    wrong_attribution = bool(has_prediction and has_row_context and not attribution_ok and value_ok)
     abstained = not has_prediction
     abstention_correct = abstained and row.expectation == "abstain"
     detail = ""
@@ -434,8 +440,50 @@ def _attribution_ok(row: GoldenRow, prediction: Prediction | None, text: str | N
     return True
 
 
+def unmatched_predictions(
+    rows: Sequence[GoldenRow], predictions: Sequence[Prediction]
+) -> list[Prediction]:
+    """Predictions with no scored golden row: hallucinated/extra claims (CR-71).
+
+    A prediction counts as extra when its field has no verified
+    ``value``/``abstain`` golden row, or when it duplicates an already-matched
+    scored field. For an *unverified* golden field the truth is UNKNOWN, so
+    the first prediction for it is excluded (neither a true nor a false
+    positive) — but duplicates beyond the first are still false positives:
+    UNKNOWN truth excuses one claim about the field, not a pile of them.
+    The seen logic mirrors the scored-field branch exactly.
+    """
+
+    scored_fields = {
+        row.field
+        for row in rows
+        if row.status == "verified" and row.expectation in {"value", "abstain"}
+    }
+    unverified_fields = {row.field for row in rows if row.status != "verified"}
+    seen_scored: set[str] = set()
+    seen_unverified: set[str] = set()
+    extra: list[Prediction] = []
+    for prediction in predictions:
+        if prediction.field in scored_fields:
+            if prediction.field in seen_scored:
+                extra.append(prediction)
+            else:
+                seen_scored.add(prediction.field)
+        elif prediction.field in unverified_fields:
+            if prediction.field in seen_unverified:
+                extra.append(prediction)
+            else:
+                seen_unverified.add(prediction.field)
+        else:
+            extra.append(prediction)
+    return extra
+
+
 def summarise_fields(
-    results: Sequence[FieldResult], *, unverified_excluded: int = 0
+    results: Sequence[FieldResult],
+    *,
+    unverified_excluded: int = 0,
+    unmatched: Sequence[Prediction] = (),
 ) -> ExtractionMetrics:
     metrics = ExtractionMetrics(unverified_excluded=unverified_excluded)
     for result in results:
@@ -470,6 +518,23 @@ def summarise_fields(
             metrics.unit_checks += 1
             if result.unit_ok:
                 metrics.unit_correct += 1
+    # Extra predictions (CR-71): claims with no matching golden row are false
+    # positives in precision. They are not ``evaluated`` golden rows, so they
+    # are counted here, after the per-golden-row loop, with their own
+    # per-field entries.
+    for prediction in unmatched:
+        metrics.extra_predictions += 1
+        metrics.false_positives += 1
+        metrics.per_field.append(
+            FieldResult(
+                field=prediction.field,
+                predicted=prediction.value,
+                predicted_unit=prediction.unit,
+                expectation="value",
+                has_prediction=True,
+                detail="extra prediction with no matching golden row (false positive)",
+            )
+        )
     return metrics
 
 
@@ -480,17 +545,22 @@ def score_extraction(
     *,
     unverified_excluded: int = 0,
 ) -> ExtractionMetrics:
-    by_field = (
-        dict(predictions)
-        if isinstance(predictions, Mapping)
-        else {prediction.field: prediction for prediction in predictions}
+    prediction_list = (
+        list(predictions.values()) if isinstance(predictions, Mapping) else list(predictions)
     )
+    by_field: dict[str, Prediction] = {}
+    for prediction in prediction_list:
+        by_field.setdefault(prediction.field, prediction)
     results = [
         score_field(row, by_field.get(row.field), text)
         for row in rows
         if row.status == "verified" and row.expectation in {"value", "abstain"}
     ]
-    return summarise_fields(results, unverified_excluded=unverified_excluded)
+    return summarise_fields(
+        results,
+        unverified_excluded=unverified_excluded,
+        unmatched=unmatched_predictions(rows, prediction_list),
+    )
 
 
 def rejection_correctness(
@@ -646,8 +716,14 @@ class BBoxReport:
         """Gate only documents acquired through the configured tiers.
 
         OCR pages report coverage but are not gated: a block box cannot be finer
-        than a block, so demanding 1.0 there would be a false promise.
+        than a block, so demanding 1.0 there would be a false promise. But a
+        report with zero published numbers at all is vacuous and fails: an
+        empty run has measured nothing, so it cannot pass (same non-vacuous
+        rule as ProvenanceReport). T2-only reports (total > 0, no gated
+        numbers) stay not-applicable and pass.
         """
+        if self.total == 0:
+            return True
         if not self.gate_applicable:
             return False
         return (self.gated_coverage or 0.0) < threshold
@@ -782,15 +858,20 @@ class ProvenanceReport:
     offsets: OffsetReport = field(default_factory=OffsetReport)
 
     @property
-    def coverage(self) -> float:
-        return 1.0 if self.total == 0 else self.resolved / self.total
+    def coverage(self) -> float | None:
+        # Zero measured claims is UNKNOWN (invariant 5), never a vacuous 1.0:
+        # an empty run has measured nothing, so it cannot claim full coverage.
+        return None if self.total == 0 else self.resolved / self.total
 
     @property
     def vacuous(self) -> bool:
         return self.total == 0
 
     def gate_failed(self, threshold: float = 1.0) -> bool:
-        return self.coverage < threshold
+        # Non-vacuous gate (ARCH-09): zero measured claims fails at any threshold.
+        if self.vacuous:
+            return True
+        return (self.coverage or 0.0) < threshold
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -816,8 +897,14 @@ def provenance_coverage(
 
     ``method="modelled"`` numbers are excluded and counted: they are labelled as
     modelled, so they are not pretending to be extracted evidence. A run with no
-    published numbers reports 1.0 and ``vacuous=true`` so an empty pipeline
-    cannot masquerade as a healthy one.
+    published numbers reports coverage ``None`` (UNKNOWN), ``vacuous=true``, and
+    a failed gate: an empty pipeline cannot masquerade as a healthy one.
+
+    With ``require_snapshot=True`` every measured number must also carry the
+    full snapshot chain (``url`` + ``fetched_at`` + ``snapshot_sha256``); that
+    is the real-corpus/published-scan posture. Fixture replay passes
+    ``require_snapshot=False`` explicitly because committed synthetic fixtures
+    carry no snapshot, but its span resolution is still gated non-vacuously.
     """
 
     report = ProvenanceReport(require_snapshot=require_snapshot)
@@ -873,7 +960,11 @@ def interval_coverage(
     *,
     nominal: float = INTERVAL_NOMINAL,
 ) -> IntervalReport:
-    """Do intervals contain the golden value? ``observations = (truth, lo, hi)``."""
+    """Do intervals contain the golden value? ``observations = (truth, lo, hi)``.
+
+    With no observations the report is explicit UNKNOWN:
+    ``coverage=None``, ``measurable=False``, ``status="not_measured"``.
+    """
 
     report = IntervalReport(nominal=nominal)
     for truth, lo, hi in observations:
@@ -881,6 +972,70 @@ def interval_coverage(
         if float(lo) <= float(truth) <= float(hi):
             report.inside += 1
     return report
+
+
+def _bound_pair(lo: Any, hi: Any) -> tuple[float, float] | None:
+    if is_number(lo) and is_number(hi) and float(lo) <= float(hi):
+        return float(lo), float(hi)
+    return None
+
+
+def claim_interval_bounds(source: Any) -> tuple[float, float] | None:
+    """Interval bounds actually carried by a claim/prediction, or ``None``.
+
+    ONE canonical shape (no speculative aliases): a mapping under the
+    ``interval`` key holding ``QuantileEstimate.as_dict()`` bounds —
+    ``{"lo": ..., "hi": ..., ...}`` (``fmd.score.quantiles``) — found either
+    top-level on the claim or inside its ``qualifier`` mapping. ``Prediction``
+    keeps its own dataclass carrier (``interval_lo``/``interval_hi`` fields).
+    Key aliases (``low``/``high``/``min``/…), sequence pairs and bare
+    ``interval_lo`` mapping keys are *not* read: no producer emits them, so
+    guessing at them would invent intervals. Absent or malformed is ``None``
+    (not measured), never a fabricated interval.
+    """
+
+    if isinstance(source, Prediction):
+        return _bound_pair(source.interval_lo, source.interval_hi)
+
+    def _get(container: Any, key: str) -> Any:
+        if isinstance(container, Mapping):
+            return container.get(key)
+        return getattr(container, key, None)
+
+    for container in (source, _get(source, "qualifier") or {}):
+        raw = _get(container, "interval")
+        if isinstance(raw, Mapping):
+            bounds = _bound_pair(raw.get("lo"), raw.get("hi"))
+            if bounds is not None:
+                return bounds
+    return None
+
+
+def interval_observations_from_predictions(
+    rows: Sequence[GoldenRow], predictions: Sequence[Prediction]
+) -> list[tuple[float, float, float]]:
+    """``(truth, lo, hi)`` observations from the predictions' actual intervals.
+
+    Only scored (verified ``value``) rows with a numeric golden value and a
+    first prediction carrying a valid interval contribute. Point predictions
+    contribute nothing: their interval coverage stays not-measured rather
+    than being silently passed.
+    """
+
+    first_by_field: dict[str, Prediction] = {}
+    for prediction in predictions:
+        first_by_field.setdefault(prediction.field, prediction)
+    observations: list[tuple[float, float, float]] = []
+    for row in rows:
+        if row.status != "verified" or row.expectation != "value" or not is_number(row.value):
+            continue
+        prediction = first_by_field.get(row.field)
+        if prediction is None:
+            continue
+        bounds = claim_interval_bounds(prediction)
+        if bounds is not None:
+            observations.append((float(row.value), bounds[0], bounds[1]))
+    return observations
 
 
 __all__ = [
@@ -899,7 +1054,9 @@ __all__ = [
     "ProvenanceReport",
     "PublishedNumber",
     "RejectionMetrics",
+    "claim_interval_bounds",
     "interval_coverage",
+    "interval_observations_from_predictions",
     "is_number",
     "normalise_unit",
     "provenance_coverage",
@@ -907,5 +1064,6 @@ __all__ = [
     "score_extraction",
     "score_field",
     "summarise_fields",
+    "unmatched_predictions",
     "values_equal",
 ]

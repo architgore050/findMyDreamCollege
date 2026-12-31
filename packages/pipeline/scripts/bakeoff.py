@@ -59,6 +59,7 @@ from fmd.eval.metrics import (
     Prediction,
     score_field,
     summarise_fields,
+    unmatched_predictions,
 )
 from fmd.extract.pdf import TierPolicy, extract_document
 from fmd.extract.prompts import load_prompt, user_message
@@ -419,9 +420,15 @@ def _summarise(
     sink: _CostSink,
     latencies: Sequence[float],
     gates: Gates,
+    unmatched: Sequence[Prediction] = (),
 ) -> None:
+    # Unmatched predictions (no golden row / duplicates, CR-71) enter
+    # precision as false positives via summarise_fields' unmatched path —
+    # never dict-collapsed away before scoring.
     report.metrics = summarise_fields(
-        exact_results, unverified_excluded=report.unverified_excluded
+        exact_results,
+        unverified_excluded=report.unverified_excluded,
+        unmatched=unmatched,
     )
     predictions = sum(1 for result in all_results if result.has_prediction)
     report.predictions = predictions
@@ -546,6 +553,7 @@ def run_bakeoff(
         latencies: list[float] = []
         exact_results: list[FieldResult] = []
         all_results: list[FieldResult] = []
+        all_unmatched: list[Prediction] = []
 
         for index, entry in enumerate(golden.entries, start=1):
             document = documents.get(entry.id)
@@ -590,8 +598,15 @@ def run_bakeoff(
                 report.errors.append(f"{entry.id}: validator: {type(exc).__name__}: {exc}")
                 continue
 
-            predictions = {prediction.field: prediction for prediction in map(_prediction, claims)}
+            # Keep every prediction (no dict collapse): duplicates and
+            # no-golden-row claims are false positives via
+            # unmatched_predictions, exactly as in the eval runner.
+            prediction_list = [_prediction(claim) for claim in claims]
+            predictions: dict[str, Prediction] = {}
+            for prediction in prediction_list:
+                predictions.setdefault(prediction.field, prediction)
             rows = _rows(entry)
+            all_unmatched.extend(unmatched_predictions(rows, prediction_list))
             for row in rows:
                 if row.status != "verified":
                     continue
@@ -609,6 +624,7 @@ def run_bakeoff(
             sink=sink,
             latencies=latencies,
             gates=active_gates,
+            unmatched=all_unmatched,
         )
         reports.append(report)
     return reports
