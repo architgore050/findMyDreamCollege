@@ -1838,9 +1838,9 @@ def _programmes_by_required_exam(database: Database) -> dict[str, list[int]]:
     while True:
         programmes = repo.list(ProgrammeFilter(limit=_CLAIMS_PAGE_SIZE, offset=offset))
         for programme in programmes:
-            for claim in claims_repo.list_for_entity(
-                programme.institution_id, predicate="exam_required"
-            ):
+            for claim in claims_repo.list_for_entity(programme.institution_id):
+                if getattr(claim, "predicate", None) != "exam_required":
+                    continue
                 if not _claim_matches_programme(claim, programme):
                     continue
                 exam_id = (claim.qualifier or {}).get("exam_id") or claim.value

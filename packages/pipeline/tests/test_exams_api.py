@@ -300,23 +300,17 @@ def test_date_only_close_stays_open_through_the_printed_day() -> None:
     assert status(datetime(2027, 3, 13, 0, 0, tzinfo=ist)) == "closed"
 
 
-def test_exams_without_a_database_serve_an_honest_empty_state(monkeypatch) -> None:
+def test_exams_without_a_database_is_503_never_an_empty_state(monkeypatch) -> None:
+    # CR-19: a database outage answers 503 database_unavailable. Serving
+    # every exam as "no registration window extracted" disguised an outage
+    # as absence of evidence.
     def boom() -> None:
         raise api_module.DatabaseError("cannot connect")
 
     monkeypatch.setattr(api_module, "get_database", boom)
     response = client.post("/api/exams", json={"profile": PROFILE})
-    assert response.status_code == 200
+    assert response.status_code == 503
     body = response.json()
     assert body.keys() >= ENVELOPE_KEYS
-    assert body["items"]
-    for item in body["items"]:
-        assert {"status", "observed_at", "stale", "requires_travel", "deciding_claim_id"} <= (
-            item.keys()
-        )
-        assert item["status"] == "unverified"
-        assert item["cycles"] == []
-        assert item["programme_ids"] == []
-        assert item["deciding_claim_id"] is None
-    assert body["next_deadlines"] == []
+    assert body["error"]["code"] == "database_unavailable"
     assert client.get("/api/exams").status_code == 405
