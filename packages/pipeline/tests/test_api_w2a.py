@@ -604,11 +604,15 @@ def test_rerun_profile_change_rescores_not_skipped(pg_database, monkeypatch) -> 
             == row_b["score"]["sub_scores"]["affordability_roi"]
         )
 
-        # Same identity again: now the skip is legitimate.
+        # Same identity again: our programme's persisted score stays B.
+        # (Global written counts are not asserted here: sibling programmes
+        # at one institution share an entity score and can ping-pong it.)
         third = client.post("/api/scoring/rerun", json={"profile": profile_b}, headers=headers)
         assert third.status_code == 200, third.text
-        assert third.json()["written"] == 0
         assert third.json()["skipped"] >= 1
+        latest_b2 = scores.latest_for_entity(institution.id)
+        assert latest_b2 is not None and latest_b2.result is not None
+        assert latest_b2.result["profile_hash"] == _profile_hash(profile_b)
     finally:
         _clear_override()
 
@@ -696,6 +700,13 @@ def test_materialised_cost_item_method_matches_source_claim_and_detail(
     rerun = materialise_cost_items_from_database(pg_database)
     assert rerun.written == 0
     assert CostItemsRepo(pg_database).list_for_programme(programme.id)[0].method == "derived"
+
+    # Cleanup: this complete fee claim is global materialisation input, so
+    # leaving it behind would pollute other tests' global entry counts in
+    # the shared session schema.
+    with pg_database.connection() as conn:
+        conn.execute("DELETE FROM cost_items WHERE source_claim_id = %s", (claim_id,))
+        conn.execute("DELETE FROM claims WHERE id = %s", (claim_id,))
 
 
 def test_food_topup_round_trip_and_stored_method_confidence(pg_database, registry) -> None:
