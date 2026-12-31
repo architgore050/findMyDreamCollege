@@ -9,6 +9,7 @@ fairness. Each test fails on the pre-0038 repository.
 
 from __future__ import annotations
 
+import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -179,20 +180,24 @@ def test_timestamped_quarantine_revival(pg_database: Any, store: str) -> None:
 def test_pg_requeue_in_progress_uses_derived_lease(pg_database: Any) -> None:
     clock = FakeClock()
     frontier = _pg_frontier(pg_database, clock)
-    url = "https://college.ac.in/claimed"
-    frontier.enqueue(url)
-    claimed = frontier.claim()
-    assert claimed is not None and claimed.updated_at is not None
+    url = f"https://college.ac.in/lease-{uuid.uuid4().hex[:8]}"
+    claimed = frontier.repo.enqueue(
+        FrontierUpsert(url=url, domain="college.ac.in", state="in_progress")
+    )
+    assert claimed.updated_at is not None
 
     lease = get_fetch_policy().frontier_lease_s
     assert lease == 2056.0
     fresh_at = claimed.updated_at
     # The caller passes no lease: the repository must derive it from config.
-    assert frontier.repo.requeue_in_progress(at=fresh_at) == 0
+    # Other tests may leave stale claims in the shared schema, so assert on
+    # our own row rather than the global rowcount.
+    frontier.repo.requeue_in_progress(at=fresh_at)
     assert frontier.repo.get(url).state == "in_progress"  # type: ignore[union-attr]
 
-    assert frontier.repo.requeue_in_progress(at=fresh_at + timedelta(seconds=lease - 1)) == 0
-    assert frontier.repo.requeue_in_progress(at=fresh_at + timedelta(seconds=lease)) == 1
+    frontier.repo.requeue_in_progress(at=fresh_at + timedelta(seconds=lease - 1))
+    assert frontier.repo.get(url).state == "in_progress"  # type: ignore[union-attr]
+    frontier.repo.requeue_in_progress(at=fresh_at + timedelta(seconds=lease))
     assert frontier.repo.get(url).state == "queued"  # type: ignore[union-attr]
 
 

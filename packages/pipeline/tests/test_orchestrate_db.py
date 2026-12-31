@@ -350,6 +350,13 @@ def test_in_progress_claim_is_resumed_by_the_next_drain(fresh_database, tmp_path
     url = "https://fixture.ac.in/office/resume.txt"
     frontier.enqueue_ref(DocumentRef(url=url, source_id="fixture_source"))
     frontier.repo.set_state(url, "in_progress")
+    # Lease semantics (ARCH-18): a fresh claim belongs to its live owner; a
+    # crash residue is older than the derived frontier_lease_s (2056s).
+    with fresh_database.connection() as conn:
+        conn.execute(
+            "UPDATE crawl_frontier SET updated_at = now() - interval '3000 seconds' WHERE url = %s",
+            (url,),
+        )
     # The drain loop must see this row as pending work, not as a dead marker.
     assert frontier.repo.has_pending(datetime.now(UTC)) is True
 

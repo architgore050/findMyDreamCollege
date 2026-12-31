@@ -1542,7 +1542,7 @@ class EntitiesRepo:
                 raise ValueError(
                     f"target entity {into_entity_id} is itself merged; merge into the survivor"
                 )
-            evidence = self._reparent_evidence(conn, entity_id, into_entity_id)
+            evidence = self._reparent_evidence(conn, entity_id, into_entity_id, operation="merge")
             invalidated = self._invalidate_scores(conn, entity_id, into_entity_id)
             row = conn.execute(
                 """
@@ -1591,7 +1591,38 @@ class EntitiesRepo:
     def _ids(rows: list[Any]) -> list[int]:
         return [int(row["id"]) for row in rows]
 
-    def _reparent_evidence(self, conn: Any, source: int, target: int) -> dict[str, Any]:
+    @staticmethod
+    def _record_attribution_events(
+        conn: Any,
+        claim_ids: Sequence[int],
+        old_entity_id: int,
+        new_entity_id: int,
+        operation: Literal["merge", "unmerge"],
+    ) -> None:
+        """Append old/new attribution for every claim before its entity moves.
+
+        The claims append-only trigger (migration 0038) refuses an entity_id
+        change without a matching event in the same transaction, so no claim
+        can be silently re-attributed.
+        """
+        if not claim_ids:
+            return
+        conn.execute(
+            "INSERT INTO entity_attribution_events "
+            "    (claim_id, old_entity_id, new_entity_id, operation) "
+            "SELECT id, %s, %s, %s FROM claims "
+            "WHERE id = ANY(%s) AND entity_id = %s ORDER BY id",
+            (old_entity_id, new_entity_id, operation, list(claim_ids), old_entity_id),
+        )
+
+    def _reparent_evidence(
+        self,
+        conn: Any,
+        source: int,
+        target: int,
+        *,
+        operation: Literal["merge", "unmerge"] = "merge",
+    ) -> dict[str, Any]:
         """Move every entity-owned row from ``source`` to ``target``.
 
         Returns the exact id sets that moved. Dependent rows that follow by FK
@@ -1610,6 +1641,7 @@ class EntitiesRepo:
             ).fetchall()
         )
         if claim_ids:
+            self._record_attribution_events(conn, claim_ids, source, target, operation)
             conn.execute("UPDATE claims SET entity_id = %s WHERE entity_id = %s", (target, source))
 
         # An alias already present on the target would violate the
@@ -1840,6 +1872,8 @@ class EntitiesRepo:
             for key in ("claims", "aliases"):
                 ids = [int(value) for value in moved.get(key) or []]
                 if ids:
+                    if key == "claims":
+                        self._record_attribution_events(conn, ids, previous, entity_id, "unmerge")
                     table = "claims" if key == "claims" else "entity_aliases"
                     column = "entity_id"
                     cursor = conn.execute(
@@ -3943,6 +3977,20 @@ class ClaimsRepo:
             raise ValueError(f"claim {claim_id} does not exist")
         return _claim(row)
 
+    def verification_history(self, claim_id: int) -> list[dict[str, Any]]:
+        """Every verification verdict change for a claim, oldest first.
+
+        Written by the migration 0038 trigger in the same transaction as the
+        UPDATE, so every write path (single verdict, batch, stale-verification
+        sweep) leaves an append-only audit record.
+        """
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM claim_verifications WHERE claim_id = %s ORDER BY id",
+                (claim_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def record_verifications(
         self, items: Iterable[tuple[int, ClaimVerification]]
     ) -> list[ClaimRecord]:
@@ -4333,7 +4381,12 @@ class ClaimsRepo:
         return ClaimEvidencePage(items=items, total=int(total_row["n"]) if total_row else 0)
 
     def supersede(self, old_claim_id: int, new_claim_id: int) -> ClaimRecord:
-        """Point the old row at its replacement. This is the only claim UPDATE."""
+        """Point the old row at its replacement (append-only retirement marker).
+
+        Migration 0038 enforces immutability of claim content/identity; only
+        verification columns, ``superseded_by`` and ``retired_at`` may change,
+        and ``entity_id`` may move only with an attribution event.
+        """
         if old_claim_id == new_claim_id:
             raise ValueError("a claim cannot supersede itself")
         with self.db.connection() as conn:

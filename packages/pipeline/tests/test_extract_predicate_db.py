@@ -61,7 +61,11 @@ def test_list_extractable_matches_every_plan_state(pg_database: Any) -> None:
 
     expected = {created["linked"], created["crawl_era_null"]}
     for tool_version in ("1.0.0", None):
-        selected = {row.document_id for row in snapshots.list_extractable(tool_version, limit=50)}
+        selected = {
+            row.document_id
+            for row in snapshots.list_extractable(tool_version, limit=500)
+            if row.document_id in set(created.values())
+        }
         assert selected == expected
 
     # Abstained rows keep their answer on the document (not deleted/dropped).

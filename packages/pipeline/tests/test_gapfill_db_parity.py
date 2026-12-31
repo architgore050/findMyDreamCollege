@@ -110,6 +110,13 @@ def test_scan_is_entropy_bounded_and_reaches_oldest_snapshot(pg_database: Any) -
     seeded = [_seed_one(pg_database, tag=f"{tag}-{i}") for i in range(5)]
     oldest = seeded[0]["snapshot"]
     repo = GapfillRepo(pg_database)
+    # The cursor is a singleton shared by all tests in this schema; start it
+    # just before our contiguous window so the bounded cycles cover our rows.
+    with pg_database.connection() as conn:
+        conn.execute(
+            "UPDATE gapfill_scan_cursor SET last_snapshot_id = %s WHERE id = 1",
+            (oldest - 1,),
+        )
     seen: set[int] = set()
     for _cycle in range(3):
         rows = repo.list_latest_extractions(2)
@@ -125,8 +132,13 @@ def test_scan_is_entropy_bounded_and_reaches_oldest_snapshot(pg_database: Any) -
 
     context = DbGapContext(repo)
     config = GapfillConfig(version="1", budgets=GapfillBudgets(max_extractions_scanned=2))
+    with pg_database.connection() as conn:
+        conn.execute(
+            "UPDATE gapfill_scan_cursor SET last_snapshot_id = %s WHERE id = 1",
+            (oldest - 1,),
+        )
     gaps: set[tuple[int, str]] = set()
-    for _ in range(4):
+    for _ in range(3):
         for gap in context.list_gaps(100, config):
             if gap.snapshot_id in {seed["snapshot"] for seed in seeded}:
                 gaps.add((gap.snapshot_id, gap.field))
