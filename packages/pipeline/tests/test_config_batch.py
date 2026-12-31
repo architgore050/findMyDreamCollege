@@ -72,7 +72,7 @@ def test_batch_device_must_be_known(config_dir: Path) -> None:
 
     message = _load_error(config_dir)
     assert "batch.device 'gpu' is outside the known set" in message
-    assert "cpu, auto, cuda" in message
+    assert "cpu/auto are rejected by invariant 11" in message
 
 
 def test_batch_poll_timeout_must_be_positive(config_dir: Path) -> None:

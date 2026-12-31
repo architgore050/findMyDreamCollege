@@ -233,14 +233,13 @@ def test_verdict_live_schema_error_never_falls_back_to_api() -> None:
                 "verdict_live": {
                     "provider": "local",
                     "model": "local-model",
-                    "allow_fallback": False,
                 }
             },
             "budgets": {"daily_usd": 5, "per_run_usd": 2, "hard_stop": True, "cache": True},
             "fallbacks": [],
         }
     )
-    assert models.profiles["verdict_live"].allow_fallback is False
+    assert "allow_fallback" not in models.profiles["verdict_live"].model_dump()
     original = ProviderError("json_schema_violation", "local: invalid verdict action")
 
     class SchemaFailingProvider:
@@ -339,7 +338,6 @@ def test_every_profile_provider_and_model_are_env_switchable() -> None:
     assert models.profiles["bulk_extract"].model == "claude-test"
     assert models.profiles["hard_pdf"].provider == "gemini"
     assert models.profiles["hard_pdf"].model == "gemini-test"
-    assert models.profiles["adjudicate"].model == "gpt-test"
     assert models.profiles["entity_adjudication"].model == "entity-test"
     assert models.profiles["nlp_rubric"].model == "nlp-test"
     assert models.profiles["verify"].model == "verify-test"
@@ -352,7 +350,6 @@ def test_every_profile_provider_and_model_are_env_switchable() -> None:
     assert set(models.profiles) == {
         "bulk_extract",
         "hard_pdf",
-        "adjudicate",
         "entity_adjudication",
         "nlp_rubric",
         "verify",

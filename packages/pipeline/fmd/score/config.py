@@ -1,8 +1,10 @@
 """Typed, immutable view of the scoring registry.
 
-Scoring and cost code never read YAML directly: they receive this object (or a
-plain mapping with the same shape), so a test can supply the committed config
-or a synthetic one and prove behaviour is registry-driven.
+Scoring and cost code never read YAML directly: they receive this object built
+from the validated :class:`fmd.config.models.WeightsConfig`, so a test can
+supply the committed registry or a synthetic typed config and prove behaviour
+is registry-driven. There is exactly one raw loader — ``load_registry`` — and
+no ``extras`` passthrough.
 """
 
 from __future__ import annotations
@@ -11,20 +13,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from fmd.config.models import WeightsConfig
 from fmd.score.predicates import PredicateRegistry, PredicateRegistryError
 from fmd.score.quantiles import QuantileRules
-
-
-def _plain(value: Any) -> Any:
-    """Best-effort conversion of pydantic config models to plain data."""
-
-    if isinstance(value, Mapping):
-        return {str(k): _plain(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_plain(v) for v in value]
-    if hasattr(value, "model_dump"):
-        return _plain(value.model_dump())
-    return value
 
 
 @dataclass(frozen=True)
@@ -53,108 +44,67 @@ class ScoringConfig:
     salary: QuantileRules
     insights: InsightRules
     predicates: PredicateRegistry | None = None
-    peer_group_keys: tuple[str, ...] = ()
-    peer_group_min_size: int = 0
-    peer_group_fallback: str = "country_prior"
     filter_policy: Mapping[str, Any] = field(default_factory=dict)
-    extras: Mapping[str, Any] = field(default_factory=dict)
 
     @classmethod
-    def from_config(cls, weights: Any, predicates: Any | None = None) -> ScoringConfig:
-        """Build from ``WeightsConfig`` (typed) or its YAML mapping.
+    def from_config(
+        cls, weights: WeightsConfig, predicates: Any | None = None
+    ) -> ScoringConfig:
+        """Build from the typed ``WeightsConfig`` (no second YAML/mapping parse).
 
         ``predicates`` is the ninth registry file. When omitted it is read from
         the same registry (``WeightsConfig`` carries no predicate map); a
         caller that supplies synthetic weights must pass it explicitly.
         """
 
-        raw = _plain(weights)
-        if not isinstance(raw, Mapping):
-            raise TypeError("weights config must be a mapping or pydantic model")
-
-        salary_raw = raw.get("salary") or {}
-        insight_raw = raw.get("insights") or {}
-        peer = raw.get("peer_groups") or {}
-        tiers = raw.get("evidence_tiers") or {}
+        if not isinstance(weights, WeightsConfig):
+            raise TypeError(
+                "ScoringConfig.from_config requires a typed WeightsConfig; "
+                "load config/*.yaml through fmd.config.load_registry"
+            )
 
         registry: PredicateRegistry | None = None
-        candidate = predicates if predicates is not None else raw.get("predicates")
-        if candidate is not None:
-            registry = PredicateRegistry.from_config(candidate)
-        else:
+        candidate = predicates
+        if candidate is None:
             try:
                 from fmd.config import get_registry
 
-                registry = PredicateRegistry.from_config(get_registry().predicates)
+                candidate = get_registry().predicates
             except (PredicateRegistryError, RuntimeError, ValueError):
                 # Validation reports the missing registry; scoring stays
                 # unavailable rather than guessing bare predicate names.
-                registry = None
+                candidate = None
+        if candidate is not None:
+            registry = PredicateRegistry.from_config(candidate)
 
         return cls(
-            weights={str(k): float(v) for k, v in (raw.get("weights") or {}).items()},
-            weights_version=str(raw.get("weights_version", "unversioned")),
-            scorer_version=str(raw.get("scorer_version", "0.0.0")),
-            min_claims_for_score=int(raw.get("min_claims_for_score", 1)),
-            min_claims_for_confidence=int(raw.get("min_claims_for_confidence", 1)),
-            min_components_for_composite=int(raw.get("min_components_for_composite", 2)),
-            single_claim_interval_half_width=float(
-                raw.get("single_claim_interval_half_width", 25.0)
-            ),
-            transforms=dict(raw.get("transforms") or {}),
+            weights=dict(weights.weights),
+            weights_version=weights.weights_version,
+            scorer_version=weights.scorer_version,
+            min_claims_for_score=weights.min_claims_for_score,
+            min_claims_for_confidence=weights.min_claims_for_confidence,
+            min_components_for_composite=weights.min_components_for_composite,
+            single_claim_interval_half_width=weights.single_claim_interval_half_width,
+            transforms=dict(weights.transforms),
             evidence_tiers={
-                str(name): {
-                    "min_sources": int(spec.get("min_sources", 0)),
-                    "min_claims": int(spec.get("min_claims", 0)),
-                    "max_modelled_share": float(spec.get("max_modelled_share", 1.0)),
+                name: {
+                    "min_sources": tier.min_sources,
+                    "min_claims": tier.min_claims,
+                    "max_modelled_share": tier.max_modelled_share,
                 }
-                for name, spec in tiers.items()
+                for name, tier in weights.evidence_tiers.items()
             },
-            confidence_penalty_weights={
-                str(k): float(v) for k, v in (raw.get("confidence_penalties") or {}).items()
-            },
-            salary=QuantileRules.from_config(salary_raw),
+            confidence_penalty_weights=dict(weights.confidence_penalties),
+            salary=QuantileRules.from_config(weights.salary),
             insights=InsightRules(
-                method=str(insight_raw.get("method", "greedy_max_coverage")),
-                max_insights=int(insight_raw.get("max_insights", 5)),
-                require_predicate_diversity=bool(
-                    insight_raw.get("require_predicate_diversity", True)
-                ),
-                always_include=tuple(
-                    str(x)
-                    for x in (
-                        insight_raw.get("always_include")
-                        or ("filter_failures", "gaming_flags", "recognition_status")
-                    )
-                ),
-                min_marginal_gain=float(insight_raw.get("min_marginal_gain", 0.0)),
+                method=weights.insights.method,
+                max_insights=weights.insights.max_insights,
+                require_predicate_diversity=weights.insights.require_predicate_diversity,
+                always_include=tuple(weights.insights.always_include),
+                min_marginal_gain=weights.insights.min_marginal_gain,
             ),
             predicates=registry,
-            peer_group_keys=tuple(str(k) for k in (peer.get("keys") or ())),
-            peer_group_min_size=int(peer.get("min_group_size", 0)),
-            peer_group_fallback=str(peer.get("fallback", "country_prior")),
-            filter_policy=dict(raw.get("filter_policy") or {}),
-            extras={
-                key: value
-                for key, value in raw.items()
-                if key
-                not in {
-                    "weights",
-                    "weights_version",
-                    "scorer_version",
-                    "min_claims_for_score",
-                    "min_claims_for_confidence",
-                    "min_components_for_composite",
-                    "single_claim_interval_half_width",
-                    "transforms",
-                    "evidence_tiers",
-                    "confidence_penalties",
-                    "salary",
-                    "insights",
-                    "peer_groups",
-                    "filter_policy",
-                }
-            },
+            filter_policy=weights.filter_policy.model_dump(),
         )
 
     def validate(self) -> list[str]:

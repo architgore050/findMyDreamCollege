@@ -412,12 +412,6 @@ def _validate_cross_references(registry: Registry, errors: list[str]) -> None:
             "models.yaml. Add a profile or change the purpose; a silent untuned fallback "
             "would hide the misconfiguration."
         )
-    for fallback_purpose in er.adjudication.fallback_purposes:
-        if fallback_purpose not in models.profiles:
-            errors.append(
-                f"er.yaml: adjudication fallback purpose {fallback_purpose!r} has no "
-                "profile in models.yaml"
-            )
     if er.priors.method not in {"not_calibrated"} and (not er.priors.m or not er.priors.u):
         errors.append(
             "er.yaml: priors.method claims calibration but priors.m/priors.u are empty. "
@@ -486,18 +480,18 @@ def _validate_cross_references(registry: Registry, errors: list[str]) -> None:
                 "tiers only provide span or block boxes."
             )
         if tier == "T2":
-            backend_name = str(getattr(backend, "backend", "") or "").strip().lower()
+            backend_name = str(backend.backend or "").strip().lower()
             if backend_name not in {"rapidocr", "qwen3vl", "paddleocr"}:
                 errors.append(
                     f"acquire.yaml: backends.T2.backend {backend_name!r} is not one of "
                     "rapidocr, qwen3vl, paddleocr (the selection matrix is closed; "
                     "Qwen3-VL stays wired and selectable, never the default)."
                 )
-            models = getattr(backend, "models", None)
+            models = backend.models
             if backend_name == "rapidocr" and (
-                not isinstance(models, dict)
-                or not str(models.get("rec", "") or "").strip()
-                or not str(models.get("rec_keys", "") or "").strip()
+                models is None
+                or not str(models.rec or "").strip()
+                or not str(models.rec_keys or "").strip()
             ):
                 errors.append(
                     "acquire.yaml: backends.T2.models must pin rec and rec_keys model ids "
@@ -564,10 +558,10 @@ def _validate_cross_references(registry: Registry, errors: list[str]) -> None:
                 f"acquire.yaml: batch.pages must be > 0 (zero/negative page limits are "
                 f"rejected), got {batch.pages}"
             )
-        if batch.device not in ("cpu", "auto", "cuda"):
+        if batch.device != "cuda":
             errors.append(
                 f"acquire.yaml: batch.device {batch.device!r} is outside the known set "
-                "(cpu, auto, cuda)"
+                "(cuda); cpu/auto are rejected by invariant 11"
             )
         if batch.poll_timeout_s <= 0:
             errors.append(

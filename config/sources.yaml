@@ -919,7 +919,6 @@ sources:
     # Re-enable when the adapter exists and the host answers.
     enabled: false
     abstain: true
-    expect_blocked: true
     notes: >-
       Observed 40 s TCP timeout twice (connection never established), not a 403
       or CAPTCHA. Attempt once per run, then abstain; needs a human reachability
@@ -936,7 +935,6 @@ sources:
     # Same missing adapter and unreachable host as vidya_lakshmi.
     enabled: false
     abstain: true
-    expect_blocked: true
     notes: >-
       Same host/timeout as Vidya Lakshmi. Eligibility for BSc MLT as a
       "professional course" is lender-dependent; mark conditional when obtained.
@@ -952,7 +950,6 @@ sources:
     # Same missing adapter as vidya_lakshmi; the host is WAF-blocked.
     enabled: false
     abstain: true
-    expect_blocked: true
     notes: >-
       F5 WAF "Request Rejected" on every path (302 -> /Page_50x.aspx, 246 B).
       Classify `waf_blocked`, abstain; never escalate to a browser to defeat it.
