@@ -1389,3 +1389,62 @@ stage (source text vs pipeline derivation).
     `needs_review`. The deterministic pick still decides the displayed
     value and `field_sources` — flagged, never silent. Agreeing duplicates
     stay clean.
+
+---
+
+## W2b-2 reconciliation and owner-decision deferrals (2026-12-31)
+
+### Config strictness, ER invariants, migrations (CR-57/58, ARCH-20/26)
+
+- **CR-57:** `fmd/config/models.py:ConfigModel` is now `extra="forbid"` with
+  every honoured registry key declared (including nested `DiscoveryParams`,
+  `AcquireBackend`, `OutlineConfig`, `WebPolitenessConfig`, `ChunkingConfig`,
+  `PlanPhaseBConfig`, `ProfileConfig`). Nested models implement `Mapping` so
+  existing `.get()`/`isinstance(..., Mapping)` readers keep working without
+  silent config loss. `ScoringConfig.from_config` now accepts only a typed
+  `WeightsConfig` (one raw loader: `load_registry`); `confidence_penalties`,
+  salary priors/widening and verify-policy knobs are typed fields with
+  behaviour tests. Dead keys removed: `salary.preferred_statistic`,
+  `target_quantile`, `assume_lognormal_when`, `weights.col.*`,
+  `weights.peer_groups`, `filter_policy.budget_uses`, `exams.yaml
+  window_semantics`, `sources.yaml expect_blocked`, `models.yaml
+  thinking/quantization/require_quoted_evidence/allow_fallback`, and the
+  `adjudicate` fallback profile. `tiers.adjudication_sample_rate` is a W2-B
+  residual that still requires editing forbidden `fmd/acquire/tiers.py:292,313`
+  to delete; it remains declared and typed pending that owner.
+- **ARCH-20 (ER):** `config/er.yaml:blocking.backend` is pinned to
+  `deterministic`; `auto`, `AUTO_BACKEND_PRIORITY` and the dishonest
+  `block_splink` (DuckDB pairs relabelled `splink`) are deleted.
+  `AdjudicationConfig.fallback_purposes` and the ER fallback-purpose loop are
+  deleted: a forced primary failure fails the run with a reason (invariant
+  11/12). Embeddings remain CUDA-only (`SentenceTransformersEmbeddings`
+  refuses non-CUDA devices).
+- **CR-58 (migration collision reconciliation):** Both `0017_aishe_join_index`
+  and `0017_frontier_document_role` were applied to live databases under their
+  full stems and recorded in `schema_migrations` by stem. Renaming either would
+  make preflight report a modified/unknown migration on those databases, which
+  is forbidden (forward-only). Therefore discovery/preflight
+  (`fmd/db/migrations.py`) now rejects any *new* duplicate numeric prefix
+  (keyed on the number, not full stem) and grandfathered exactly that
+  historical pair via `LEGACY_NUMERIC_COLLISIONS`. `0019_snapshot_sha_index.sql`
+  re-declares `snapshots_sha256_idx` from `0001_init.sql` with
+  `IF NOT EXISTS`, so no second index is created and no forward migration is
+  needed (dropping the index would break exact-bytes dedupe); applied
+  migrations were not edited. A future cleanup must coordinate a DB-side stem
+  reconciliation, not rename an applied file.
+
+### Decision required from product owner (do NOT invert silently)
+
+1. **`filter_policy.unknown_blocks_ranking` (`config/weights.yaml`)**: loaded
+   into `WeightsConfig`/`FilterContext` but not enforced by any filter;
+   exclusion is fail-only. Whether UNKNOWN recognition (and other UNKNOWN
+   hard-filter outcomes) should block ranking or render as a "verify" label is
+   a product-owner ruling. Config behaviour is left unchanged pending that
+   ruling (ARCH-05 / CR-05).
+2. **Income band-vs-point contract (ARCH-07 / CR-07)**: the web collects only
+   `financing.family_income_band`, while the API/ranking path requires a point
+   `annual_family_income` and refuses band→point with UNKNOWN affordability;
+   `scripts/acceptance.sh` posts a point the web cannot produce. The owner
+   must choose among accepting an optional point field, modelling the band as
+   an interval, or formally accepting UNKNOWN affordability for web users.
+   No band→point guess is invented here.
