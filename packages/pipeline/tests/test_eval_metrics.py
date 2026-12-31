@@ -138,6 +138,18 @@ def test_prediction_for_an_unverified_field_is_unknown_not_extra() -> None:
     assert metrics.precision is None
 
 
+def test_duplicate_predictions_for_unverified_field_are_false_positives() -> None:
+    # UNKNOWN truth excuses the first prediction per unverified field;
+    # subsequent duplicates are false positives (mirror of scored seen logic).
+    rows = [GoldenRow(field="fee.tuition", value=None, status="unverified", expectation="value")]
+    first = _prediction("fee.tuition", 5000, "INR", "Eligible students: 120")
+    duplicate = _prediction("fee.tuition", 6000, "INR", "Students placed: 96")
+    metrics = score_extraction(rows, [first, duplicate], TEXT, unverified_excluded=1)
+
+    assert metrics.extra_predictions == 1
+    assert metrics.false_positives == 1
+
+
 def test_exact_match_requires_the_quote_to_resolve_at_the_span() -> None:
     row = _rows()[0]
     broken = Prediction(

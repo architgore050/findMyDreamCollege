@@ -447,8 +447,11 @@ def unmatched_predictions(
 
     A prediction counts as extra when its field has no verified
     ``value``/``abstain`` golden row, or when it duplicates an already-matched
-    scored field. A prediction for an *unverified* golden field is UNKNOWN
-    truth — neither a true nor a false positive — and is not counted here.
+    scored field. For an *unverified* golden field the truth is UNKNOWN, so
+    the first prediction for it is excluded (neither a true nor a false
+    positive) — but duplicates beyond the first are still false positives:
+    UNKNOWN truth excuses one claim about the field, not a pile of them.
+    The seen logic mirrors the scored-field branch exactly.
     """
 
     scored_fields = {
@@ -458,6 +461,7 @@ def unmatched_predictions(
     }
     unverified_fields = {row.field for row in rows if row.status != "verified"}
     seen_scored: set[str] = set()
+    seen_unverified: set[str] = set()
     extra: list[Prediction] = []
     for prediction in predictions:
         if prediction.field in scored_fields:
@@ -466,7 +470,10 @@ def unmatched_predictions(
             else:
                 seen_scored.add(prediction.field)
         elif prediction.field in unverified_fields:
-            continue
+            if prediction.field in seen_unverified:
+                extra.append(prediction)
+            else:
+                seen_unverified.add(prediction.field)
         else:
             extra.append(prediction)
     return extra
