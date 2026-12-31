@@ -147,10 +147,13 @@ def test_published_number_reads_bbox_from_claim_qualifier() -> None:
     assert number.bbox_granularity == "glyph"
 
 
-def test_empty_bbox_report_is_vacuous_not_failing() -> None:
+def test_empty_bbox_report_is_vacuous_and_failing() -> None:
+    # Zero published numbers measured nothing: coverage UNKNOWN and the gate
+    # fails (non-vacuous rule). A T2-only report (total > 0, gated_total == 0)
+    # stays not-applicable and passes — see the OCR-tier test above.
     report = BBoxReport()
     assert report.coverage is None
-    assert report.gate_failed() is False
+    assert report.gate_failed() is True
 
 
 def test_pipeline_attaches_bboxes_without_collapsing_a_multi_span_quote() -> None:

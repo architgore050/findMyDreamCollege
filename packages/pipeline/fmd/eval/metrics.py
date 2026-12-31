@@ -716,8 +716,14 @@ class BBoxReport:
         """Gate only documents acquired through the configured tiers.
 
         OCR pages report coverage but are not gated: a block box cannot be finer
-        than a block, so demanding 1.0 there would be a false promise.
+        than a block, so demanding 1.0 there would be a false promise. But a
+        report with zero published numbers at all is vacuous and fails: an
+        empty run has measured nothing, so it cannot pass (same non-vacuous
+        rule as ProvenanceReport). T2-only reports (total > 0, no gated
+        numbers) stay not-applicable and pass.
         """
+        if self.total == 0:
+            return True
         if not self.gate_applicable:
             return False
         return (self.gated_coverage or 0.0) < threshold
