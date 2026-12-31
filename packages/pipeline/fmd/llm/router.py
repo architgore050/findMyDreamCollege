@@ -5,7 +5,9 @@
 * every actual call is audited through an :class:`LLMCallSink` (the DB repo);
 * responses are cached by ``(purpose, prompt_sha256, input_sha256, model)``;
 * a hard budget stop raises instead of silently overspending;
-* fallbacks follow ``config/models.yaml:fallbacks`` and are reason-aware.
+* no automatic fallbacks (invariant 11): a failed primary call surfaces
+  its own reason to the caller, and a models config declaring any
+  ``fallbacks`` entries is rejected at construction.
 
 Tests use the ``mock`` replay provider only. Nothing here makes a network call
 unless the configured provider is ``openai_compatible``.
@@ -99,6 +101,13 @@ class ModelRouter:
     ) -> None:
         if models is None:
             models = (registry or get_registry()).models
+        if models.fallbacks:
+            raise LLMError(
+                "config/models.yaml declares fallbacks, an automatic-fallback "
+                "path forbidden by invariant 11. Delete the fallbacks entries: "
+                "a failed primary call must surface its own reason instead of "
+                "silently substituting another provider/model."
+            )
         self.models = models
         self.sink = sink
         self.budgets = models.budgets
@@ -108,7 +117,12 @@ class ModelRouter:
         self._lock = threading.Lock()
         self._run_cost = 0.0
         self._daily_cost = daily_spent_usd
-        self._cache: dict[tuple[str, str, str, str], ProviderResult] = {}
+        # Cached results carry the EFFECTIVE profile + degraded reason they
+        # were produced under, so a cache-hit audit records the same
+        # effective guided-JSON state as the live call did (CR-41).
+        self._cache: dict[
+            tuple[str, str, str, str], tuple[ProviderResult, ProfileConfig, str | None]
+        ] = {}
         self._provider_instances: dict[str, Provider] = dict(providers or {})
         # One breaker per router (i.e. per run). When the local server vanishes
         # mid-batch, remaining items fail immediately instead of each waiting
@@ -177,14 +191,17 @@ class ModelRouter:
         p_hash = prompt_hash(system, user)
         i_hash = input_hash(input_ref)
         cache_key = (purpose, p_hash, i_hash, profile.model or "")
-        cached = self._cache.get(cache_key) if self.budgets.cache else None
-        if cached is not None:
+        cached_entry = self._cache.get(cache_key) if self.budgets.cache else None
+        if cached_entry is not None:
+            cached, effective_profile, degraded_reason = cached_entry
             self._audit(
                 purpose=purpose,
                 prompt_sha256=p_hash,
                 model=cached.model,
                 provider=cached.provider,
-                profile=profile,
+                profile=effective_profile,
+                guided_json_declared=profile.guided_json,
+                guided_json_degraded_reason=degraded_reason,
                 schema=schema,
                 input_ref=input_ref,
                 result=cached,
@@ -208,76 +225,64 @@ class ModelRouter:
             return self._validate(schema, cached.content, purpose)
 
         provider_name = profile.provider
-        tried: set[str] = set()
-        last_error: LLMError | None = None
         self._check_outage()
-
-        while provider_name and provider_name not in tried:
-            tried.add(provider_name)
-            try:
-                if self._budget_exhausted():
-                    raise BudgetExhausted(self._budget_message(provider_name))
-                provider = self._get_provider(provider_name)
-                effective_profile, effective_system = self._guided_profile(
-                    provider, profile, schema, system
-                )
-                started = time.perf_counter()
-                result = provider.complete(
-                    model=profile.model,
-                    system=effective_system,
-                    user=user,
-                    schema=schema,
-                    profile=effective_profile,
-                    prompt_sha256=p_hash,
-                    purpose=purpose,
-                )
-                latency_ms = int((time.perf_counter() - started) * 1000)
-                validated = self._validate(schema, result.content, purpose)
-                self._network_failures = 0
-                _emit_llm_metric(
-                    purpose,
-                    model=result.model,
-                    provider=provider_name,
-                    latency_ms=latency_ms,
-                    tokens_in=result.tokens_in,
-                    tokens_out=result.tokens_out,
-                    input_ref=input_ref,
-                )
-                cost = _pricing_cost(profile.pricing, result.tokens_in, result.tokens_out)
-                with self._lock:
-                    self._run_cost += cost
-                    self._daily_cost += cost
-                    self._cache[cache_key] = result
-                self._audit(
-                    purpose=purpose,
-                    prompt_sha256=p_hash,
-                    model=result.model,
-                    provider=provider_name,
-                    profile=profile,
-                    schema=schema,
-                    input_ref=input_ref,
-                    result=result,
-                    latency_ms=latency_ms,
-                    cost=cost,
-                    cache_hit=False,
-                )
-                return validated
-            except NetworkOutage:
-                raise
-            except (ProviderError, BudgetExhausted, FixtureMissing) as exc:
-                last_error = exc
-                reason = _reason(exc)
-                self._record_provider_failure(reason, exc)
-                fallback = (
-                    self._fallback_for(provider_name, reason) if profile.allow_fallback else None
-                )
-                if fallback is None:
-                    raise
-                provider_name = fallback
-
-        if last_error is not None:
-            raise last_error
-        raise LLMError(f"no provider could satisfy profile {purpose!r}")
+        # One provider, one attempt (invariant 11): a primary failure
+        # surfaces its own coded reason; there is no fallback substitution.
+        try:
+            if self._budget_exhausted():
+                raise BudgetExhausted(self._budget_message(provider_name))
+            provider = self._get_provider(provider_name)
+            effective_profile, effective_system, degraded_reason = self._guided_profile(
+                provider, profile, schema, system
+            )
+            started = time.perf_counter()
+            result = provider.complete(
+                model=profile.model,
+                system=effective_system,
+                user=user,
+                schema=schema,
+                profile=effective_profile,
+                prompt_sha256=p_hash,
+                purpose=purpose,
+            )
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            validated = self._validate(schema, result.content, purpose)
+            self._network_failures = 0
+            _emit_llm_metric(
+                purpose,
+                model=result.model,
+                provider=provider_name,
+                latency_ms=latency_ms,
+                tokens_in=result.tokens_in,
+                tokens_out=result.tokens_out,
+                input_ref=input_ref,
+            )
+            cost = _pricing_cost(profile.pricing, result.tokens_in, result.tokens_out)
+            with self._lock:
+                self._run_cost += cost
+                self._daily_cost += cost
+                self._cache[cache_key] = (result, effective_profile, degraded_reason)
+            self._audit(
+                purpose=purpose,
+                prompt_sha256=p_hash,
+                model=result.model,
+                provider=provider_name,
+                profile=effective_profile,
+                guided_json_declared=profile.guided_json,
+                guided_json_degraded_reason=degraded_reason,
+                schema=schema,
+                input_ref=input_ref,
+                result=result,
+                latency_ms=latency_ms,
+                cost=cost,
+                cache_hit=False,
+            )
+            return validated
+        except NetworkOutage:
+            raise
+        except (ProviderError, BudgetExhausted, FixtureMissing) as exc:
+            self._record_provider_failure(_reason(exc), exc)
+            raise
 
     def ping(self) -> list[dict[str, Any]]:
         """Report profile resolution without printing secrets.
@@ -360,30 +365,30 @@ class ModelRouter:
         profile: ProfileConfig,
         schema: type[BaseModel],
         system: str,
-    ) -> tuple[ProfileConfig, str]:
+    ) -> tuple[ProfileConfig, str, str | None]:
         """Degrade guided JSON to JSON-instruct + validation when unsupported.
 
-        Replay providers keep the original prompt so fixture hashes stay stable.
+        Returns ``(effective_profile, system, degraded_reason)``. The reason
+        is set only when the profile DECLARED guided JSON but the provider
+        cannot honour it — that is the degradation CR-41 requires the audit
+        trail to record (effective mode + reason, never the declared value
+        alone). Replay providers keep the original prompt so fixture hashes
+        stay stable.
         """
         if provider.kind == "replay":
-            return profile, system
+            return profile, system, None
         supports = bool(getattr(provider, "supports_guided_json", True)) and bool(
             getattr(getattr(provider, "config", None), "supports_guided_json", True)
         )
         if profile.guided_json and supports:
-            return profile, system
+            return profile, system, None
         effective = profile.model_copy(update={"guided_json": False})
-        return effective, system + "\n\n" + json_instruction(schema)
+        degraded_reason = "provider_unsupported_guided_json" if profile.guided_json else None
+        return effective, system + "\n\n" + json_instruction(schema), degraded_reason
 
     def doctor(self, *, live: bool = False, transport: Any | None = None) -> dict[str, Any]:
         """Per-profile diagnostics; secrets are never included."""
         return doctor_report(self.models, live=live, transport=transport)
-
-    def _fallback_for(self, provider_name: str, reason: str) -> str | None:
-        for rule in self.models.fallbacks:
-            if rule.from_provider == provider_name and reason in rule.on:
-                return rule.to_provider
-        return None
 
     def _budget_exhausted(self) -> bool:
         if not self.budgets.hard_stop:
@@ -423,6 +428,8 @@ class ModelRouter:
         model: str,
         provider: str,
         profile: ProfileConfig,
+        guided_json_declared: bool,
+        guided_json_degraded_reason: str | None,
         schema: type,
         input_ref: str,
         result: ProviderResult,
@@ -430,6 +437,13 @@ class ModelRouter:
         cost: float,
         cache_hit: bool,
     ) -> None:
+        """Audit one call under its EFFECTIVE profile (CR-41).
+
+        ``profile`` is the effective profile the provider actually ran with,
+        so ``guided_json`` records the effective mode; the declared value
+        and the degradation reason travel beside it so a silent downgrade
+        is visible in every row.
+        """
         if self.sink is None:
             return
         self.sink.record(
@@ -444,6 +458,9 @@ class ModelRouter:
                     "input_ref": input_ref,
                     "temperature": profile.temperature,
                     "guided_json": profile.guided_json,
+                    "guided_json_declared": guided_json_declared,
+                    "guided_json_degraded": guided_json_degraded_reason is not None,
+                    "guided_json_degraded_reason": guided_json_degraded_reason,
                     "max_tokens": profile.max_tokens,
                 },
                 raw_response=result.raw,
@@ -474,6 +491,15 @@ class ModelRouter:
         the coded error in ``raw_response``, zero tokens, zero cost —
         written only when a sink is configured, never raising into the
         caller's error path.
+
+        The row records the EFFECTIVE guided-JSON mode and degradation
+        exactly as the success/cache paths do (CR-41): the effective
+        profile is recomputed through ``_guided_profile`` for the profile's
+        provider, so a degrading profile audits ``guided_json=False`` with
+        ``guided_json_degraded_reason`` set — never the declared value
+        dressed up as the mode that ran. Only when the provider itself
+        cannot be resolved (no call was ever attempted) does the row fall
+        back to the declared profile with no degradation claimed.
         """
         if self.sink is None:
             return
@@ -481,6 +507,13 @@ class ModelRouter:
             profile = self._profile(purpose)
         except LLMError:
             return
+        try:
+            provider = self._get_provider(profile.provider)
+            effective_profile, _effective_system, degraded_reason = self._guided_profile(
+                provider, profile, schema, system
+            )
+        except LLMError:
+            effective_profile, degraded_reason = profile, None
         self.sink.record(
             LLMCallLog(
                 purpose=purpose,
@@ -491,9 +524,12 @@ class ModelRouter:
                 params={
                     "schema": schema.__name__,
                     "input_ref": input_ref,
-                    "temperature": profile.temperature,
-                    "guided_json": profile.guided_json,
-                    "max_tokens": profile.max_tokens,
+                    "temperature": effective_profile.temperature,
+                    "guided_json": effective_profile.guided_json,
+                    "guided_json_declared": profile.guided_json,
+                    "guided_json_degraded": degraded_reason is not None,
+                    "guided_json_degraded_reason": degraded_reason,
+                    "max_tokens": effective_profile.max_tokens,
                     "error": error,
                 },
                 raw_response=json.dumps({"error": error}),

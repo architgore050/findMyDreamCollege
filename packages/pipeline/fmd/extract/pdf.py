@@ -21,7 +21,6 @@ unavailability parks the document for review (never a flat-T0 substitution).
 
 from __future__ import annotations
 
-import hashlib
 import html
 from html.parser import HTMLParser
 from typing import Any
@@ -55,14 +54,12 @@ __all__ = [
     "TierDecision",
     "TierPolicy",
     "TierUnavailable",
-    "VLMAdjudicator",
     "apply_anomaly_guard",
     "extract_document",
     "extract_pdf",
     "indic_self_check",
     "plan_tiers",
     "probe",
-    "sample_for_adjudication",
     "select_tier",
     "t0_extract",
     "t1_extract",
@@ -171,71 +168,3 @@ def _html_doc(data: bytes) -> ExtractedDoc:
     parser.feed(data.decode("utf-8", errors="replace"))
     text = html.unescape("\n".join(part.strip() for part in parser.parts if part.strip()))
     return _single_block_doc(text, tool="html-text")
-
-
-# --------------------------------------------------------------------------- T3 audit
-
-
-def _item_key(item: Any) -> str:
-    if isinstance(item, str):
-        return item
-    if isinstance(item, dict):
-        return str(item.get("key") or item.get("field") or item)
-    if isinstance(item, tuple | list):
-        return "\x1f".join(str(part) for part in item)
-    return repr(item)
-
-
-def sample_for_adjudication(
-    items: list[Any], *, rate: float | None = None, policy: TierPolicy | None = None
-) -> list[Any]:
-    """Deterministic 1% sample keyed by sha256 — reruns select the same items."""
-    policy = policy or TierPolicy.load()
-    threshold = (rate if rate is not None else policy.adjudication_sample_rate) * 10_000
-    if threshold <= 0:
-        return []
-    selected: list[Any] = []
-    for item in items:
-        digest = hashlib.sha256(_item_key(item).encode("utf-8")).hexdigest()
-        if int(digest[:8], 16) % 10_000 < threshold:
-            selected.append(item)
-    return selected
-
-
-class VLMAdjudicator:
-    """T3 field adjudication through the router's ``ocr_vlm`` profile."""
-
-    def __init__(
-        self,
-        router: Any,
-        *,
-        purpose: str = "ocr_vlm",
-        prompt_version: str | None = None,
-    ) -> None:
-        from fmd.extract.prompts import load_prompt
-
-        self.router = router
-        self.purpose = purpose
-        self.prompt = load_prompt("adjudicate", prompt_version)
-
-    def select(self, items: list[Any], *, rate: float | None = None) -> list[Any]:
-        return sample_for_adjudication(items, rate=rate)
-
-    def adjudicate(
-        self, items: list[Any], *, text: str, rate: float | None = None
-    ) -> list[tuple[Any, Any]]:
-        from fmd.extract.prompts import user_message
-        from fmd.extract.schemas import ADJUDICATION
-
-        decisions: list[tuple[Any, Any]] = []
-        for item in self.select(items, rate=rate):
-            user = user_message(text) + "\n\nFIELD UNDER REVIEW:\n" + f"{_item_key(item)}"
-            verdict = self.router.call(
-                self.purpose,
-                ADJUDICATION,
-                self.prompt.text,
-                user,
-                f"adjudicate:{self.prompt.ref}:{_item_key(item)}",
-            )
-            decisions.append((item, verdict))
-        return decisions

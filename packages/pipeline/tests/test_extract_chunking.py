@@ -749,8 +749,22 @@ def test_dedupe_similarity_never_relaxes_span_publication() -> None:
 
     # A near-duplicate quote that is not verbatim in the source is still
     # rejected/abstained by validation; dedupe similarity cannot publish it.
-    wrong = validate_document(
+    # (Audit-fix W2-B restored the brief's >=0.95 fuzzy rung: a near-miss at
+    # or above threshold publishes the DOCUMENT substring — here 120, never
+    # the model's 121 — while a farther near-miss still rejects below.)
+    near = validate_document(
         PlacementReport(eligible_count=ExtractedField(quote="Eligible students: 121")),
+        text,
+        extraction_id=0,
+        entity_id=1,
+        observed_at=observed,
+    )
+    assert [item.value for item in near.claims] == [120]
+    assert near.claims[0].quote == "Eligible students: 120"
+    assert text[near.claims[0].char_start : near.claims[0].char_end] == near.claims[0].quote
+
+    wrong = validate_document(
+        PlacementReport(eligible_count=ExtractedField(quote="Eligible students: 999")),
         text,
         extraction_id=0,
         entity_id=1,

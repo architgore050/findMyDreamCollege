@@ -338,7 +338,7 @@ def test_mock_pipeline_persists_validated_claims_from_recorded_fixture(
     extraction = extractions.rows[0]
     assert extraction.snapshot_id == 1
     assert extraction.tool == "fmd.extract"
-    assert extraction.prompt_version == "placement_report@v7"
+    assert extraction.prompt_version == "placement_report@v8"
     assert extraction.model == registry.models.profiles["bulk_extract"].model
     assert extraction.structure["tier"] == "T0"
     assert extraction.structure["family"] == "placement_report"
@@ -820,7 +820,7 @@ def test_scripted_v7_abstains_cycle_year_and_travel_on_reporting_presence(
 
     result = pipeline.run(ExtractTarget(snapshot_id=1, entity_id=7, family="exam_notification"))
 
-    assert extractions.rows[0].prompt_version == "exam_notification@v7"
+    assert extractions.rows[0].prompt_version == "exam_notification@v8"
     predicates = {claim.predicate for claim in claims.rows}
     assert "exam.cycle_year" not in predicates
     assert "exam.requires_travel" not in predicates
@@ -875,7 +875,7 @@ def test_scripted_v12_lab_accreditation_abstains_status_but_captures_body(
 
     pipeline.run(ExtractTarget(snapshot_id=1, entity_id=7, family="accreditation"))
 
-    assert extractions.rows[0].prompt_version == "accreditation@v12"
+    assert extractions.rows[0].prompt_version == "accreditation@v13"
     predicates = {claim.predicate for claim in claims.rows}
     assert "accreditation.institution_recognition_status" not in predicates
     assert "accreditation.recognition_status" not in predicates
@@ -1652,6 +1652,59 @@ def test_window_cap_stops_the_run_and_reports_the_budget(tmp_path, registry) -> 
     assert len(extractions.rows) == 1
     # the two covered windows reach only pages 1-10: no evidence markers there
     assert len(claims.rows) == 0
+
+
+def test_window_cap_rerun_resumes_and_reads_only_the_missing_tail(tmp_path, registry) -> None:
+    """ARCH-13 (audit-fix W2-B): a budget-exhausted (window-capped) prior run
+    has NO failed windows, yet it is unfinished. A rerun with a higher cap
+    must resume — replaying the completed windows, calling only the tail —
+    instead of skipping the snapshot as 'already extracted' forever."""
+    text = _report_text(60)
+    capped_router = ChunkedScriptedRouter(
+        _chunk_models(registry, max_windows_per_document=2), payload_for=_marker_payload
+    )
+    pipeline, snapshots, extractions, claims, store = _chunk_pipeline(tmp_path, text, capped_router)
+    target = ExtractTarget(snapshot_id=1, entity_id=42, family="placement_report")
+
+    first = pipeline.run(target)
+    assert first.chunking["budget_exhausted"] is True
+    assert first.chunking["failed_windows"] == []
+    assert len(capped_router.calls) == 2
+
+    # Planned window count at the raised cap (same arithmetic as the
+    # all-failing test above).
+    full_models = _chunk_models(registry)
+    config = ChunkingConfig.from_models(full_models)
+    counter = config.token_counter()
+    planned = plan_windows(
+        text,
+        window_chars=config.window_chars_for(text, counter),
+        overlap_chars=config.overlap_chars_for(config.window_chars_for(text, counter)),
+        max_windows=config.max_windows_per_document,
+        min_window_chars=config.min_window_chars,
+        token_budget=config.usable_tokens,
+        token_counter=counter,
+    ).window_count
+    assert planned > 2
+
+    resumed_router = ChunkedScriptedRouter(full_models, payload_for=_marker_payload)
+    resumed_pipeline = ExtractPipeline(
+        resumed_router, snapshots=snapshots, extractions=extractions, claims=claims, store=store
+    )
+    second = resumed_pipeline.run(target)
+
+    assert second.skipped is False
+    assert second.chunking["resumed"] is True
+    # Only the windows past the cap are called; the capped run's two windows
+    # replay as completed_prior_run.
+    assert [index for index, _ in resumed_router.calls] == list(range(3, planned + 1))
+    statuses = {row["index"]: row["status"] for row in second.chunking["windows"]}
+    assert statuses[1] == "completed_prior_run"
+    assert statuses[2] == "completed_prior_run"
+    assert all(status == "ok" for index, status in statuses.items() if index > 2)
+    assert second.chunking["budget_exhausted"] is False
+    assert second.chunking["incomplete"] is False
+    assert second.chunking["uncovered_ranges"] == []
 
 
 def test_over_budget_document_without_chunking_fails_as_context_exceeded(

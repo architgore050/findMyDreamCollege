@@ -237,7 +237,20 @@ REWRITE_CONFIDENCE_PENALTY = 0.95
 #: coded ``exam_state_unbound`` instead of passing on proximity.
 #: NB: the phase2 dispatch named this bump 15->16; derivation 16 already
 #: shipped in verify-phase1 Fix 2, so the tightening bump is 16->17.
-DERIVATION_VERSION = "17"
+#: "18": value-in-span containment (ARCH-10/CR-09, audit-fix W2-B) — a
+#: row-scoped numeric claim whose value cell does not occur inside its
+#: published span [char_start, char_end] now rejects coded
+#: ``value_cell_outside_span`` instead of publishing a number absent from its
+#: own quote (the ``_value_cell_for`` last-numeric fallback shape);
+#: ``value_quote`` is validated against the same containment rule. The
+#: documented >=0.95 fuzzy quote rung is restored alongside: a near-miss
+#: quote at ratio >= ``FUZZY_THRESHOLD`` publishes the matched DOCUMENT
+#: substring (mode ``fuzzy``), so every published span still resolves
+#: exactly in the source text. The ``quote_requires`` guard scope likewise
+#: drops the model's raw context (CR-36): only the resolved quote, resolved
+#: row cells and a span-resolved context anchor count as guard evidence.
+#: Stale rows re-extract under the new key.
+DERIVATION_VERSION = "18"
 
 RejectionReason = Literal[
     "missing_quote",
@@ -252,6 +265,7 @@ RejectionReason = Literal[
     "out_of_band",
     "guard_violation",
     "institution_ambiguous",
+    "value_cell_outside_span",
 ]
 
 OutcomeKind = Literal["resolved", "ambiguous", "unresolved", "rejected", "abstained"]
@@ -265,6 +279,7 @@ Disambiguation = Literal[
     "unique_section",
     "unique_window",
     "value_neutral",
+    "fuzzy",
     "none",
 ]
 #: How much of the document the resolver had to look at to make the quote
@@ -1169,7 +1184,7 @@ class SpanMatch:
     start: int
     end: int
     quote: str
-    mode: Literal["exact", "normalised", "repaired"]
+    mode: Literal["exact", "normalised", "repaired", "fuzzy"]
     ratio: float
 
     @property
@@ -1234,7 +1249,7 @@ class SpanResolution:
 
     @property
     def repaired(self) -> bool:
-        return self.match is not None and self.match.mode == "repaired"
+        return self.match is not None and self.match.mode in {"repaired", "fuzzy"}
 
 
 #: Same-line or +/- this many characters: the fallback block for a quote whose
@@ -1262,6 +1277,75 @@ def _ratio(left: str, right: str) -> float:
     import difflib
 
     return difflib.SequenceMatcher(None, left, right, autojunk=False).ratio()
+
+
+#: Similarity floor for the fuzzy quote rung (brief §9 / doc 10): a quote that
+#: occurs neither exactly nor canonically may still resolve to the document's
+#: own near-identical substring. The published span is always that matched
+#: substring — never the model's near-miss string — so spans stay exact.
+FUZZY_THRESHOLD = 0.95
+
+
+def _match_fuzzy(text: str, quote: str, threshold: float) -> SpanResolution:
+    """Resolve ``quote`` to its unique near-identical document substring.
+
+    Deterministic and bounded: the longest-match anchor fixes the start
+    neighbourhood, widths vary only within the edit budget the threshold
+    allows, and a truncated-prefix window (which scores deceptively high by
+    matching only the quote's beginning) never counts. Two starts tying at
+    the best ratio — or the winning window occurring more than once — stay
+    ``ambiguous``; nothing at or above ``threshold`` stays ``unresolved``.
+    """
+    import difflib
+
+    if not quote or len(quote) > len(text):
+        return SpanResolution("unresolved", detail="quote does not occur in the text")
+    matcher = difflib.SequenceMatcher(None, quote, text, autojunk=False)
+    longest = matcher.find_longest_match(0, len(quote), 0, len(text))
+    if longest.size == 0:
+        return SpanResolution("unresolved", detail="quote does not occur in the text")
+    anchor = max(0, longest.b - longest.a)
+    max_delta = max(1, int(len(quote) * (1.0 - threshold)) + 1)
+    best_by_start: dict[int, tuple[float, str]] = {}
+    for start in range(anchor - 2, anchor + 3):
+        if start < 0:
+            continue
+        for width_delta in range(-max_delta, max_delta + 1):
+            width = len(quote) + width_delta
+            if width <= 0 or start + width > len(text):
+                continue
+            window = text[start : start + width]
+            if width < len(quote) and quote.startswith(window):
+                continue  # a truncated prefix is not a match
+            ratio = _ratio(quote, window)
+            if start not in best_by_start or ratio > best_by_start[start][0]:
+                best_by_start[start] = (ratio, window)
+    if not best_by_start:
+        return SpanResolution("unresolved", detail="quote does not occur in the text")
+    best_ratio = max(ratio for ratio, _window in best_by_start.values())
+    if best_ratio < threshold:
+        return SpanResolution(
+            "unresolved",
+            detail=(
+                f"quote does not occur in the text and its best fuzzy ratio "
+                f"{best_ratio:.2f} is below {threshold:.2f}"
+            ),
+        )
+    winners = [start for start, (ratio, _w) in best_by_start.items() if ratio == best_ratio]
+    if len(winners) != 1:
+        return SpanResolution(
+            "ambiguous", detail="quote fuzzily matches more than one window in the text"
+        )
+    start = winners[0]
+    window = best_by_start[start][1]
+    if len(_occurrences(text, window)) != 1:
+        return SpanResolution(
+            "ambiguous", detail="quote fuzzily matches a window that occurs more than once"
+        )
+    return SpanResolution(
+        "resolved",
+        SpanMatch(start, start + len(window), window, "fuzzy", best_ratio),
+    )
 
 
 def _unique(haystack: str, needle: str) -> tuple[int, int] | Literal["ambiguous"] | None:
@@ -2827,6 +2911,88 @@ def _standalone_number(text: str, hit: tuple[int, int]) -> bool:
     return not (start >= 2 and text[start - 1] in ".," and text[start - 2].isdigit())
 
 
+#: A canonical numeric token (see ``_cell_norm``): optional sign, optional
+#: currency code, digits with optional decimal part, optional ``%``.
+#: Grouping commas are already removed by canonicalisation, but the class
+#: keeps them so the definition reads on the printed form too.
+_NUMERIC_TOKEN_NORM = re.compile(
+    r"^[+-]?(?:(?:INR|USD|GBP|EUR|AUD|CAD|AED|SGD|JPY|CHF)\s*)?\d[\d,]*(?:\.\d+)?%?$"
+)
+
+
+def _numeric_occurrence_is_standalone(haystack: str, needle: str, start: int, end: int) -> bool:
+    """Whether one numeric occurrence is a whole token in ``haystack``.
+
+    Precise boundary definition (canonical text, occurrence ``[start, end)``):
+
+    * a neighbouring digit continues the number — ``20`` inside ``1200``,
+      ``2026`` inside ``12026`` — so either side being a digit rejects;
+    * a neighbouring ``.``/``,`` rejects only when it joins digits: on the
+      right when a digit follows it (``20`` in ``20.5``), on the left when a
+      digit precedes it (``5`` in ``20.5``). A trailing sentence ``.``/``,``
+      (space or end beyond it) is ordinary punctuation, a boundary;
+    * a ``+``/``-`` directly attached at a token start (string start, or
+      preceded by a non-alphanumeric, non-``.`` character) is the sign of
+      the printed token: an unsigned needle there is a *different* signed
+      token (``20`` in ``-20``/``+20`` rejects; needle ``-20`` in ``-20``
+      passes). A sign/hyphen preceded by an alphanumeric character is a
+      range or word separator (``27`` in ``2026-27``), a boundary.
+    """
+    if start > 0:
+        left = haystack[start - 1]
+        if left.isdigit():
+            return False
+        if left in ".," and start >= 2 and haystack[start - 2].isdigit():
+            return False
+        if left in "+-":
+            if needle[:1] in "+-":
+                return False
+            if start == 1 or not (haystack[start - 2].isalnum() or haystack[start - 2] == "."):
+                return False
+    if end < len(haystack):
+        right = haystack[end]
+        if right.isdigit():
+            return False
+        if right in ".," and end + 1 < len(haystack) and haystack[end + 1].isdigit():
+            return False
+    return True
+
+
+def _value_occurs_as_token(value_text: Any, span_text: str) -> bool:
+    """Whether ``value_text`` occurs in ``span_text`` as a whole token.
+
+    Both sides are canonicalised (``_cell_norm``: currency codes, grouping
+    commas between digits, whitespace), so a row cell printed as
+    ``INR 8,500.00`` matches the same printed token in the span, while
+    ``20`` inside ``batch 1200`` is not that token. An occurrence counts
+    only when it is not flanked into a larger token of the same class:
+
+    * numeric needle (``_NUMERIC_TOKEN_NORM``): ``_numeric_occurrence_is_standalone``;
+    * textual needle: neither neighbour may be alphanumeric.
+
+    An empty needle keeps the prior containment behaviour (``""`` occurs
+    in every span); callers invoke this only for a non-empty row cell.
+    """
+    needle = _cell_norm(value_text)
+    if not needle:
+        return True
+    haystack = _cell_norm(span_text)
+    numeric = _NUMERIC_TOKEN_NORM.match(needle) is not None
+    start = haystack.find(needle)
+    while start != -1:
+        end = start + len(needle)
+        if numeric:
+            if _numeric_occurrence_is_standalone(haystack, needle, start, end):
+                return True
+        elif not (
+            (start > 0 and haystack[start - 1].isalnum())
+            or (end < len(haystack) and haystack[end].isalnum())
+        ):
+            return True
+        start = haystack.find(needle, start + 1)
+    return False
+
+
 def _row_prints_quote(row_text: str, quote_norm: str, header_text: str = "") -> bool:
     """Whether every token of the quote appears in the row text, in order.
 
@@ -3161,11 +3327,14 @@ def resolve_quote(
     value_kind: str | None = None,
     window_pages: Sequence[Any] | None = None,
     window_sections: Sequence[Any] | None = None,
+    fuzzy_threshold: float | None = FUZZY_THRESHOLD,
 ) -> SpanResolution:
     """Resolve a quote to a unique document span, deterministically.
 
     Precedence (the W7 scope ladder): an exact unique quote (``scope=document``);
-    a canonical unique quote; the optional ``context`` (table block first,
+    a canonical unique quote; a fuzzy unique quote at ``fuzzy_threshold``
+    similarity (publishing the matched document substring, never the
+    model's near-miss string); the optional ``context`` (table block first,
     bounded window second — ``scope=row``, table rows win over any page-level
     match); then, only when no context was supplied, page scope
     (``unique_page``, the page number is recorded) and section scope
@@ -3190,6 +3359,11 @@ def resolve_quote(
     ``window_pages``/``window_sections`` are the originating chunk window's
     page/section bounds (same coordinates as ``text``): the first scoped
     disambiguation for a generic quote, ahead of the full-text page search.
+
+    ``fuzzy_threshold`` (default ``FUZZY_THRESHOLD`` = 0.95, brief §9) gates
+    the fuzzy rung; ``None`` disables it. A fuzzy resolution publishes the
+    matched document substring with mode ``fuzzy``, so its span resolves
+    exactly in ``text``.
     """
     raw = (quote or "").strip()
     if not raw:
@@ -3215,6 +3389,15 @@ def resolve_quote(
             window_pages=window_pages,
             window_sections=window_sections,
         )
+    if resolution.status == "unresolved" and fuzzy_threshold is not None:
+        fuzzy = _match_fuzzy(text, raw, fuzzy_threshold)
+        if fuzzy.status == "resolved":
+            return _finish(fuzzy, "fuzzy", "document", page_bounds)
+        if fuzzy.status == "ambiguous":
+            # Two near-identical windows: the quote cannot be attributed to
+            # one of them, exactly like an exact multi-occurrence quote.
+            return fuzzy
+        resolution = replace(resolution, detail=f"{resolution.detail}; {fuzzy.detail}")
     if resolution.status == "unresolved" and tables and _NUMBER.search(_cell_norm(raw)):
         # A label+value quote the table prints in separate cells never matches
         # contiguously. Compose it from one row (the context's block when the
@@ -5277,15 +5460,17 @@ def validate_document(
     the bounds (``outline`` | ``heuristic``) and is recorded beside the
     section-scope qualifier so a degraded run stays visible.
 
-    ``fuzzy_threshold`` is accepted for API stability but no longer used: the new
-    contract never searches fuzzy windows, because a near-match is not a span.
+    ``fuzzy_threshold`` gates the fuzzy quote rung (brief §9): ``None`` means
+    the default ``FUZZY_THRESHOLD`` (0.95). A fuzzy match publishes the
+    matched document substring, never the model's near-miss string, so the
+    published span still resolves exactly in ``text``.
 
     ``predicate_rules`` is the predicate registry (``config/predicates.yaml``
     resolved). It is consulted only to re-route a resolved quote that the
     registry marks as another predicate's scope; without it no re-attribution
     happens and the quote stays with the field the model chose.
     """
-    del fuzzy_threshold
+    fuzzy_threshold = FUZZY_THRESHOLD if fuzzy_threshold is None else fuzzy_threshold
     bands = bands or Bands.load()
     result = ValidationResult()
     page_bounds = _normalise_pages(pages)
@@ -5354,6 +5539,7 @@ def validate_document(
             value_kind=spec.unit_kind,
             window_pages=window_pages,
             window_sections=window_sections,
+            fuzzy_threshold=fuzzy_threshold,
         )
         confidence = (
             extracted.confidence if extracted.confidence is not None else default_confidence
@@ -6036,11 +6222,28 @@ def _quote_guard(entry: _ResolvedField, text: str) -> tuple[str, str, dict[str, 
                 )
     if spec.quote_requires:
         row = entry.resolution.row
+        # CR-36: the guard trusts only resolved text — the quote itself, the
+        # resolved row label/header cells, and the context anchor only when
+        # it resolved in the source: either the resolver stamped it
+        # (``context_span`` present) or the model's context verbatim occurs
+        # within the bounded neighbourhood of the span (the printed label
+        # beside a bare value). Wording the model asserts but the document
+        # never printed there cannot satisfy the guard.
+        resolved_context = (
+            entry.resolution.context_quote if entry.resolution.context_span is not None else None
+        )
+        if resolved_context is None:
+            raw_context = (entry.extracted.context or "").strip()
+            if raw_context:
+                lo = max(0, match.start - CONTEXT_WINDOW_CHARS)
+                hi = min(len(text), match.end + CONTEXT_WINDOW_CHARS)
+                if raw_context in text[lo:hi]:
+                    resolved_context = raw_context
         scope_text = " ".join(
             part
             for part in (
                 quote,
-                entry.extracted.context,
+                resolved_context,
                 row.row_label if row is not None else None,
                 row.column_header if row is not None else None,
             )
@@ -6907,6 +7110,31 @@ def _build_claim(  # noqa: PLR0913 - explicit gates are clearer than a bag of st
             predicate=spec.predicate,
             reason="unparseable_unit",
             detail=f"currency {unit!r} is not in the configured currency vocabulary",
+            quote=entry.quote,
+        )
+
+    # ARCH-10/CR-09 value-in-span: a row-scoped numeric value is parsed from
+    # the row's value cell, which ``_value_cell_for`` may have picked by its
+    # last-numeric fallback. The published span must contain that cell AS A
+    # WHOLE TOKEN (``_value_occurs_as_token``) — a number absent from its own
+    # quote, or present only inside a longer token (``20`` inside ``1200``),
+    # is not evidence (invariant 3). The same containment validates the
+    # ``value_quote`` stamped below.
+    value_span_text = _value_span_text(entry)
+    if (
+        spec.unit_kind in _NUMERIC_UNIT_KINDS
+        and value_span_text != match.quote
+        and not _value_occurs_as_token(value_span_text, match.quote)
+    ):
+        return Rejection(
+            field=entry.name,
+            predicate=spec.predicate,
+            reason="value_cell_outside_span",
+            detail=(
+                f"value cell {value_span_text!r} does not occur as a whole "
+                f"token inside the published span {match.quote!r}; refusing "
+                "to publish a value absent from its own quote"
+            ),
             quote=entry.quote,
         )
 

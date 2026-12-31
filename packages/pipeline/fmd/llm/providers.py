@@ -569,7 +569,6 @@ class GeminiProvider:
             url=self.config.base_url.rstrip("/") + "/models",
             headers=self._headers(),
             name=self.name,
-            timeout=self.timeout,
             transport=self.transport,
         )
 

@@ -1284,3 +1284,108 @@ itself is now threaded through the dispatcher's return paths — the early
 `base.ocr_anomaly` return and the T1 `ocr_anomaly`/`needs_review` return
 included, each stamping its own probe's loss (unioned where both apply);
 what is missing is blank-vs-ink and furniture-vs-content evidence per page.
+
+## 43. Extract integrity: value-in-span, guard scope, prompt injection, dead adjudication, router honesty, resume, conflicts (2026-12-31, audit-fix W2-B)
+
+Branch `v1/auditfix-w2-b` (from `1d21c2a`), counter-C slice C items.
+Root-cause rule applied throughout: a rising rejection count is a question,
+never a success — each guard below traces the bad data to its producing
+stage (source text vs pipeline derivation).
+
+1. **ARCH-10/CR-09 value-in-span.** A row-scoped numeric claim parses its
+   value from the row's value cell, which `_value_cell_for` could pick by
+   last-numeric fallback while the published span stayed the model's quote
+   — a number absent from its own quote (invariant 3). `_build_claim` now
+   rejects coded `value_cell_outside_span` unless the cell occurs inside
+   `[char_start,char_end]` (normalised containment), and `value_quote` is
+   written only under the same rule. A label-only quote over a row whose
+   number sits in the next cell is the fixture shape. **Fuzzy decision:
+   RESTORED.** The documented ≥0.95 rung (brief §9, doc 10) is back as a
+   deterministic unique-window match that publishes the matched DOCUMENT
+   substring (mode `fuzzy`), never the model's near-miss string — so
+   published spans still resolve exactly while docs and code agree again.
+   Derivation version 17 → 18 (also carries the CR-36 guard-scope change).
+2. **CR-36 guard scope.** `quote_requires` (extract) and the verifier
+   aggregate guard trusted raw model context. Both now trust only resolved
+   text: the resolved quote, resolved row label/header cells, and the
+   context anchor only when span-resolved (extract additionally accepts a
+   context verbatim beside the span within `CONTEXT_WINDOW_CHARS`, the
+   printed-label-next-to-bare-value shape). Fixtures assert
+   eligible/total wording carried only by unresolved context rejects coded
+   in both guards.
+3. **CR-37 prompt injection.** `<<<`/`>>>` in document text are escaped in
+   every model-visible envelope (extract `user_message`, verifier
+   bundle/repair, gapfill `render_state` slices) and each envelope plus
+   system prompt states the hierarchy: delimited text is untrusted data,
+   never instructions. Prompt files bumped copy-forward with old versions
+   kept (extract families +1, verify/verify_repair v11, gapfill v3, verify
+   policy v9); recorded replay fixtures re-keyed 1:1 to the new prompt
+   hashes (contents unchanged, old files kept). Red-team tests pin:
+   hostile delimiter lines cannot break any envelope, a capturing fake
+   planner keeps its decision shape, and injected fake quotes still reject
+   unresolved at the span gate.
+4. **CR-38 dead T3 adjudication — DELETED, gap deferred.** Removed
+   `_apply_adjudications` (predicate-wide apply of an LLM
+   `corrected_value` with no span check), `_adjudicate`, the
+   `adjudicate`/`adjudicator` pipeline parameters, `VLMAdjudicator`
+   (whose default purpose `ocr_vlm` is a retired profile that never
+   resolves), `sample_for_adjudication`, the `AdjudicationVerdict` schema
+   and the adjudicate prompt. Evidence it was dead: no production caller
+   passed `adjudicate=True`; 544/545 stored extractions carried an empty
+   adjudications list. **Deferred measurement (not silent):** whether a
+   VLM audit pass over sampled extractions would catch errors the current
+   gates miss is now unmeasured by construction — reintroducing it
+   requires a live profile, per-claim keys (`predicate:char_start:char_end`)
+   and any correction re-validated through span resolution; never the
+   deleted predicate-wide channel. Residual readerless config:
+   `tiers.adjudication_sample_rate` in `config/acquire.yaml` (+ loader
+   validation) lost its only reader in `fmd/extract` with this deletion;
+   removal belongs to the acquire/config owner.
+5. **CR-40 NAAC header scoping.** `derived_accreditation_claims` paired a
+   grade with the first Standing Committee header anywhere in the
+   document. It now picks the nearest preceding header within
+   `NAAC_HEADER_MAX_DISTANCE_CHARS` (4000) of the grade span (following
+   header only when none precedes; beyond the bound, no derivation), and
+   records the gap on the qualifier.
+6. **CR-41 router audit honesty.** Guided-JSON degradation was invisible:
+   audits recorded the declared profile. `_guided_profile` now returns the
+   degraded reason; audit rows record the EFFECTIVE `guided_json` plus
+   `guided_json_declared`/`guided_json_degraded`/`_reason` (cache hits
+   replay the stored effective state). `GeminiProvider.probe` no longer
+   passes a `timeout` kwarg `_probe_get` never accepted (TypeError on any
+   live Gemini probe).
+7. **Item 10 fallback machinery deleted; CR-43 paid pricing fail-closed.**
+   The router's fallback loop, `_fallback_for` and the `allow_fallback`
+   read are gone: one provider, one attempt, primary failures surface
+   their coded reason (invariant 11). A models config declaring any
+   `fallbacks` entries is refused at router construction rather than
+   honoured or silently ignored (`config/models.yaml:fallbacks` is already
+   `[]`; the `allow_fallback` ProfileConfig field and its two yaml lines
+   are now readerless — removing the field belongs to the config owner).
+   **Paid-profile choice: fail-closed, profiles kept.** `adjudicate` has a
+   production caller (ER adjudication fallback purpose) and `hard_pdf` is
+   the T3 tier profile, so deletion was wrong; instead `profile_blockers`
+   now blocks any key-requiring (paid) provider whose profile declares no
+   `pricing`, so budget accounting can never be inert-zero on a paid call.
+   Supersede-by-retirement of stale chunk rows (repositories half of
+   ARCH-13) remains W2b.
+8. **CR-42 prompt overhead.** `_prompt_overhead_tokens` measured the user
+   envelope WITHOUT `document_kind` while both real call sites send it;
+   the measured overhead now includes the kind block (identical prompt
+   shape), fixing the under-reserved planning headroom.
+9. **ARCH-13 (partial) chunk resume.** A window-capped
+   (`budget_exhausted`) prior run fails no window, so `has_failures` was
+   false and every rerun skipped the snapshot forever with the tail
+   unread. `_chunk_resume` now reads `incomplete`/`budget_exhausted`/
+   `uncovered_ranges` from the prior summary: `ChunkResume.incomplete` +
+   `resumable` (with `has_failures` covering an unfinished prior for the
+   orchestrate retry-budget check). Test: cap-2-of-N, then resume at a
+   raised cap calls only the missing tail and completes coverage.
+10. **ARCH-16/CR-45 materialisation conflicts.** `_draft_for_name`
+    resolved differing supported seats/duration/internship/recognition
+    values silently by `(confidence, id)`. The chosen pool per attribute
+    is now compared: ≥2 distinct usable values appends
+    `conflicting_claims:<predicate>:<winner id>:<rival id>` and
+    `needs_review`. The deterministic pick still decides the displayed
+    value and `field_sources` — flagged, never silent. Agreeing duplicates
+    stay clean.

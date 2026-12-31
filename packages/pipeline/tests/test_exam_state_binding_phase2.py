@@ -79,8 +79,8 @@ def _validate(document: ExamNotification, text: str):
     return validate_document(document, text, extraction_id=3, entity_id=9, observed_at=OBSERVED)
 
 
-def test_derivation_version_is_17() -> None:
-    assert DERIVATION_VERSION == "17"
+def test_derivation_version_is_18() -> None:
+    assert DERIVATION_VERSION == "18"
 
 
 def test_claim_1399_shape_abstains_coded_at_extraction() -> None:

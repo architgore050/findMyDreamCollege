@@ -46,7 +46,7 @@ def test_v3_prompt_exists_and_older_versions_are_kept() -> None:
     # exam-sitting requires_travel.
     assert load_prompt("exam_notification", "v5").ref == "exam_notification@v5"
     assert load_prompt("exam_notification", "v6").ref == "exam_notification@v6"
-    assert load_prompt("exam_notification").ref == "exam_notification@v7"
+    assert load_prompt("exam_notification").ref == "exam_notification@v8"
 
 
 def test_v6_prompt_states_the_hard_field_boundaries() -> None:

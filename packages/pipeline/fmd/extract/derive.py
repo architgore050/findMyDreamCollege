@@ -39,6 +39,41 @@ _GRADE_PREDICATES = frozenset(
     {"accreditation.naac_grade", "accreditation.institution_recognition_status"}
 )
 
+#: CR-40: how far (in characters) a Standing Committee header may sit from
+#: the grade claim's span and still be that grade's own section header. A
+#: results PDF prints its meeting header above the grades it decides; the
+#: first header anywhere in the document belongs to whichever section came
+#: first, not necessarily to this grade.
+NAAC_HEADER_MAX_DISTANCE_CHARS = 4000
+
+
+def _header_for_grade(text: str, grade: ClaimCreate) -> tuple[re.Match[str], int] | None:
+    """The Standing Committee header scoped to ``grade``'s own span (CR-40).
+
+    The nearest preceding header wins (a section header precedes the grades
+    it decides); a following header is used only when none precedes. The
+    gap between the header and the grade span must stay within
+    ``NAAC_HEADER_MAX_DISTANCE_CHARS`` — beyond that the header is another
+    section's business and no validity date is derived.
+    """
+    start = int(grade.char_start or 0)
+    end = int(grade.char_end or start)
+    best: tuple[tuple[int, int, int], re.Match[str], int] | None = None
+    for match in SC_MEETING_DATE.finditer(text or ""):
+        if match.start() < end and match.end() > start:
+            gap = 0
+        elif match.end() <= end:
+            gap = end - match.end()
+        else:
+            gap = match.start() - end
+        side = 0 if match.end() <= end else 1
+        key = (side, gap, -match.start())
+        if best is None or key < best[0]:
+            best = (key, match, gap)
+    if best is None or best[2] > NAAC_HEADER_MAX_DISTANCE_CHARS:
+        return None
+    return best[1], best[2]
+
 
 def _iso_date(value: object) -> date | None:
     text = str(value or "").strip()
@@ -75,9 +110,10 @@ def derived_accreditation_claims(claims: list[ClaimCreate], *, text: str) -> lis
         return []
     if any(claim.predicate == "accreditation.valid_until" for claim in claims):
         return []
-    match = SC_MEETING_DATE.search(text or "")
-    if match is None:
+    scoped = _header_for_grade(text or "", grade)
+    if scoped is None:
         return []
+    match, header_gap = scoped
     start = _printed_date(match.group(2))
     if start is None:
         return []
@@ -98,6 +134,7 @@ def derived_accreditation_claims(claims: list[ClaimCreate], *, text: str) -> lis
                     "derived_from_value": start.isoformat(),
                     "derived_from_quote": match.group(0),
                     "validity_years": NAAC_VALIDITY_YEARS,
+                    "standing_committee_header_distance_chars": header_gap,
                     "derivation": "naac_standing_committee_date_plus_5y",
                 },
             }
@@ -105,4 +142,9 @@ def derived_accreditation_claims(claims: list[ClaimCreate], *, text: str) -> lis
     ]
 
 
-__all__ = ["NAAC_VALIDITY_YEARS", "SC_MEETING_DATE", "derived_accreditation_claims"]
+__all__ = [
+    "NAAC_HEADER_MAX_DISTANCE_CHARS",
+    "NAAC_VALIDITY_YEARS",
+    "SC_MEETING_DATE",
+    "derived_accreditation_claims",
+]

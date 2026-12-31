@@ -1172,6 +1172,37 @@ def _best_claim(
     return chosen if chosen is not None else _latest(entity_level, predicates)
 
 
+def _conflict_reason(
+    chosen: Any | None,
+    pool: Sequence[Any],
+    *,
+    value_of: Any,
+) -> str | None:
+    """``conflicting_claims:<predicate>:<winner id>:<rival id>`` (ARCH-16/CR-45).
+
+    ``pool`` is the usable claim pool the deterministic pick drew from and
+    ``value_of`` extracts the normalised comparable value (``None`` when a
+    claim is not usable for this attribute). A rival is any pool claim
+    whose value differs from the chosen claim's; the strongest rival by the
+    same ``(confidence, id)`` ordering is named. Returns ``None`` when the
+    pool agrees.
+    """
+    if chosen is None:
+        return None
+    chosen_value = value_of(chosen)
+    if chosen_value is None:
+        return None
+    rivals = [
+        claim for claim in pool if (value := value_of(claim)) is not None and value != chosen_value
+    ]
+    if not rivals:
+        return None
+    rival = max(rivals, key=_sort_key)
+    return (
+        f"conflicting_claims:{_get(chosen, 'predicate')}:{_get(chosen, 'id')}:{_get(rival, 'id')}"
+    )
+
+
 def _extraction_programme_keys(
     entity_claims: Sequence[Any], mapping: ProgrammeMapping
 ) -> dict[Any, set[str]]:
@@ -1318,6 +1349,73 @@ def _draft_for_name(
                     _get(recognition_claim, "value"),
                 )
             ] = str(_get(recognition_claim, "id"))
+
+    # ARCH-16/CR-45: distinct supported values for one attribute are a
+    # conflict, never a silent confidence win. The deterministic pick above
+    # still decides what displays (and what ``field_sources`` cites), but
+    # the draft flags ``needs_review`` with both claim ids so the
+    # disagreement reaches a human instead of vanishing into ``max``.
+    def _pool(predicates: Iterable[str], value_of: Any) -> list[Any]:
+        qualified_usable = [
+            claim
+            for claim in qualified_claims
+            if _get(claim, "predicate") in predicates and value_of(claim) is not None
+        ]
+        if qualified_usable:
+            return qualified_usable
+        return [
+            claim
+            for claim in entity_level_claims
+            if _get(claim, "predicate") in predicates and value_of(claim) is not None
+        ]
+
+    def _duration_value(claim: Any) -> int | None:
+        value = as_int(_get(claim, "value"))
+        if value is None or value <= 0 or _unit(claim) not in {"month", "months", ""}:
+            return None
+        return value
+
+    def _internship_value(claim: Any) -> float | None:
+        value = as_float(_get(claim, "value"))
+        if value is None or value < 0 or _unit(claim) not in {"month", "months"}:
+            return None
+        return value
+
+    def _seats_value(claim: Any) -> int | None:
+        value = as_int(_get(claim, "value"))
+        if value is None or _unit(claim) not in {"count", "seats", ""}:
+            return None
+        return value
+
+    for chosen_claim, predicates, value_of in (
+        (duration, mapping.duration_month_predicates, _duration_value),
+        (internship, mapping.internship_month_predicates, _internship_value),
+        (seats_claim, mapping.seats_predicates, _seats_value),
+    ):
+        conflict = _conflict_reason(chosen_claim, _pool(predicates, value_of), value_of=value_of)
+        if conflict is not None:
+            reasons.append(conflict)
+
+    def _recognition_value(claim: Any) -> str | None:
+        status = _normalise_recognition(claim, mapping)
+        return status if status != "unknown" else None
+
+    for pool_claims, predicates in (
+        (qualified_claims, mapping.recognition_predicates),
+        (entity_level_claims, mapping.recognition_predicates),
+        (entity_level_claims, mapping.institution_recognition_predicates),
+    ):
+        readable = [
+            claim
+            for claim in pool_claims
+            if _get(claim, "predicate") in predicates and _recognition_value(claim) is not None
+        ]
+        if not readable:
+            continue
+        conflict = _conflict_reason(recognition_claim, readable, value_of=_recognition_value)
+        if conflict is not None:
+            reasons.append(conflict)
+        break
 
     return ProgrammeDraft(
         institution_id=entity_id,

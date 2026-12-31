@@ -70,13 +70,13 @@ def test_every_family_keeps_v1_v2_and_tabular_families_add_their_next_version() 
     # every remaining family once more: the same reviewed contract replaces the
     # contradictory "readable-but-unusable is not_visible" sentence.
     latest = {
-        "accreditation": "v12",
-        "cost_of_living": "v4",
-        "curriculum": "v9",
-        "exam_notification": "v7",
-        "fee_structure": "v8",
-        "placement_report": "v7",
-        "seat_matrix": "v9",
+        "accreditation": "v13",
+        "cost_of_living": "v5",
+        "curriculum": "v10",
+        "exam_notification": "v8",
+        "fee_structure": "v9",
+        "placement_report": "v8",
+        "seat_matrix": "v10",
     }
     for family in FAMILIES:
         versions = prompt_versions(family)
@@ -498,7 +498,7 @@ def test_prompts_are_files_not_inline_strings() -> None:
     prompt = load_prompt("placement_report")
     assert prompt.path.parent.name == "placement_report"
     assert prompt.path.parent.parent == PROMPTS_DIR
-    assert prompt.sha256 == load_prompt("placement_report", "v7").sha256
+    assert prompt.sha256 == load_prompt("placement_report", "v8").sha256
 
 
 def test_unknown_prompt_version_fails_with_available_versions() -> None:

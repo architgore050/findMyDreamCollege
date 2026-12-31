@@ -52,9 +52,7 @@ def profile_blockers(
         return provider, blockers
 
     if not provider.base_url:
-        example = (
-            f" (for example {provider.base_url_example})" if provider.base_url_example else ""
-        )
+        example = f" (for example {provider.base_url_example})" if provider.base_url_example else ""
         blockers.append(
             f"{_env_label(provider.base_url_env)} is empty: set it to your provider "
             f"base URL{example}"
@@ -63,6 +61,17 @@ def profile_blockers(
     if provider.requires_api_key and not provider.api_key:
         blockers.append(
             f"{_env_label(provider.api_key_env)} is empty: set it to your provider token"
+        )
+
+    # CR-43 fail-closed: a key-requiring (paid) provider with no declared
+    # pricing would run with inert zero-cost accounting the budget stop can
+    # never see. Pricing must be declared on the profile (explicit zeros
+    # assert a free tier deliberately); absent pricing blocks the call.
+    if provider.requires_api_key and profile.pricing is None:
+        blockers.append(
+            f"provider {profile.provider!r} requires an API key (paid) but the "
+            "profile declares no pricing: set pricing on the profile in "
+            "config/models.yaml so the budget accounting is real"
         )
     return provider, blockers
 
@@ -152,11 +161,7 @@ def doctor_report(
         for name, profile in sorted(models.profiles.items())
     ]
     required_ok = all(row["usable"] for row in profiles if row["required"])
-    remediation = [
-        f"{row['profile']}: {line}"
-        for row in profiles
-        for line in row["remediation"]
-    ]
+    remediation = [f"{row['profile']}: {line}" for row in profiles for line in row["remediation"]]
     return {
         "profiles": profiles,
         "required_ok": required_ok,
