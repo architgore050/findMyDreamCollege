@@ -250,4 +250,6 @@ def test_tier_policy_thresholds_come_from_the_registry() -> None:
     # OCR tiers return text: claim extraction is a text task on the local
     # model, never the optional hosted vision profile (`hard_pdf`).
     assert policy.profile_for("T2") == "bulk_extract"
-    assert policy.profile_for("T2b") == "bulk_extract"
+    # No T2b tier/profile survives: profile_for defaults unknown tiers, so
+    # assert the deleted tier resolves only via that default, never a profile.
+    assert "T2b" not in policy.profiles

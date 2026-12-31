@@ -1160,10 +1160,12 @@ DATABASE_URL=postgresql://fmd:fmd@localhost:5433/fmd \
 
 1. PP-OCRv5 within ~5 chrF++ of Qwen3-VL on Devanagari → keep PP-OCRv5
    everywhere (`T2.backend: rapidocr` stays).
-2. PP-OCRv5 loses by more → route conjunct-heavy / Devanagari pages to
-   Qwen3-VL (`FMD_T2_BACKEND=qwen3vl` per page via the fallback path or the
-   backend matrix), Latin stays on PP-OCRv5, per-page engine recorded in
-   `engine_meta.pages[].engine` and the claim qualifier.
+2. PP-OCRv5 loses by more → select Qwen3-VL as the configured T2 backend
+   for the whole run (`FMD_T2_BACKEND=qwen3vl`, an operator config change —
+   there is no per-page or automatic engine switch, invariant 12), per-page
+   engine recorded in `engine_meta.pages[].engine` and the claim qualifier.
+   A document whose Devanagari output fails the Indic self-check parks to
+   T3 for review instead of being re-run through a second engine.
 
 Either way the corpus stays reproducible: one engine per page, one transcript,
 engine + engine_version + model_ids on every scanned claim.
@@ -1229,8 +1231,9 @@ only and cannot decide the floor.
 
 **Decision (2026-12-13): KEEP 0.7.** No lower floor satisfies the rule
 (chrF++ must improve; it does not) and none recovers correct multi-character
-text. Under-produced pages are escalated by the existing `devanagari_fallback`
-(Qwen3-VL) or the PaddleOCR-VL engine, never by a silent lower bar.
+text. Under-produced pages fail the Indic self-check and park to T3 — never
+a silent lower bar and never an automatic second engine (invariant 12);
+selecting Qwen3-VL/PaddleOCR-VL is an operator `backends.T2.backend` change.
 `T2.min_box_confidence_devanagari: 0.7` stays; revisit only with a better
 Devanagari rec model.
 

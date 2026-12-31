@@ -1236,3 +1236,21 @@ The bare `medium_of_instruction` filter-layer predicate remains for
 legacy claim fixtures; the canonical extraction predicate is
 `curriculum.medium`, reaching filters via the materialised
 `programmes.medium` column.
+
+## 41. Blank pages and image-only pages are conflated; page-number-only pages slip the per-page probe (2026-12-31)
+
+Recorded during the W1-D fix-back review, deliberately not fixed this round
+(no per-page raster evidence is available to the T0 probe).
+
+| ID | Cause | Counterexample | Measurement needed |
+|---|---|---|---|
+| D51.1 | Per-page image-only detection (`probe()`, `fmd/acquire/tiers.py`) counts a page image-only when its text layer carries zero stripped characters. It cannot distinguish a genuinely blank page (section divider, blank verso, trailing blank) from a scanned content page with no text layer: both are stamped `image_only_pages`, the document routes to T2, and OCR spends a conversion on a blank page (or, when OCR is unavailable, the blank page is reported as lost content) | A born-digital report with a blank page 2 between text pages 1–3: page 2 is stamped producer-side page loss and forces the T2 route for the whole document, although nothing was lost | Over the stored snapshot corpus: for pages the probe calls image-only, measure raster ink coverage (pdfium render, no model) and split blank vs ink-bearing. Only ink-bearing pages are genuine page loss; blank pages should be excluded from `image_only_pages` and from the mixed-route trigger |
+| D51.2 | The mirror image: a scanned content page whose T0 text layer carries only page furniture (e.g. `Page 7 of 14` / a running footer) has non-zero stripped characters, so the per-page probe counts it text-bearing. The whole-document chars/page floor can still pass on the other pages, so a mixed document is accepted at T0/T1 with that scanned page silently absent — the page-number-only counterexample the chars/page mean was meant to catch at document level but per-page detection misses | A 10-page mixed PDF: 9 born-digital pages plus one scanned fees page whose only text layer is its page number. `probe()` reports no image-only page (every page has some characters), `plan_tiers` accepts T0, and the fees page never reaches OCR or any stamp | Same corpus measurement with a furniture-aware per-page floor: count stripped characters that are not page numbers/footers (registry furniture labels already exist for Docling) per page, and measure how many corpus pages fall below a content floor while carrying raster ink. A per-page content floor (not just zero chars) is the fix candidate, calibrated on that measurement — never guessed |
+
+Both rows are pipeline-side (the probe's evidence is text-layer characters
+only), not source-side. Until measured, `image_only_pages` must be read as
+"pages with no usable text layer", which overstates loss on blank pages
+(D51.1, wasted OCR / false loss stamp) and understates it on
+furniture-only pages (D51.2, silent absence with no stamp). The stamp
+itself is now threaded onto every outcome (W1-D fix-back §1); what is
+missing is blank-vs-ink and furniture-vs-content evidence per page.

@@ -23,7 +23,7 @@ Both stages share the same rules:
 * **No model call, no T0-only refusal.** The standalone pass reads the stored
   snapshot's born-digital text layer (T0) only and routes a textless document to
   ``awaiting_text``; it never abstains on it. Phase B goes through the real
-  acquisition dispatcher (T0 → T1 → T2/T2b/T3 as configured, GPU) so a scanned
+  acquisition dispatcher (T0 → T1 → T2/T3 as configured, GPU) so a scanned
   document is OCR'd instead of being refused for having no text layer.
 * **Convert only a plausible target.** Before Phase B pays for a conversion it
   asks the planner whether a cheap signal already names a target family
@@ -319,7 +319,7 @@ class PlanStage:
     """Resolve Phase A deferrals with the real acquisition path.
 
     The sample is bought through the same tier dispatcher (and parse caches) as
-    ``fmd acquire``: a scanned document is OCR'd (T0 → T1 → T2/T2b, GPU) instead
+    ``fmd acquire``: a scanned document is OCR'd (T0 → T1 → T2, GPU) instead
     of being refused for lacking a born-digital text layer. ``acquire`` stays an
     injectable seam for tests; the default is :meth:`_acquire_document`.
 
@@ -351,7 +351,6 @@ class PlanStage:
         t0: Any = None,
         t1: Any = None,
         t2: Any = None,
-        t2b: Any = None,
         allow_convert: bool = True,
         retry_policy: RetryPolicy | None = None,
     ) -> None:
@@ -375,7 +374,6 @@ class PlanStage:
         self.t0 = t0
         self.t1 = t1
         self.t2 = t2
-        self.t2b = t2b
         # ``--from-cache`` / ``--no-acquire``: a miss is recorded, never
         # converted. Conversion is the default; there is no silent downgrade.
         self.allow_convert = bool(allow_convert)
@@ -418,7 +416,6 @@ class PlanStage:
             t0=self.t0,
             t1=self.t1,
             t2=self.t2,
-            t2b=self.t2b,
             allow_convert=self.allow_convert,
         )
         return doc

@@ -7,7 +7,9 @@ import pytest
 
 from fmd.acquire.canonical import PageGeometry, TextBlock, build_canonical
 from fmd.acquire.errors import TierUnavailable
+from fmd.acquire.legacy_font_probe import LEGACY_FONT_ONLY, UNICODE_TEXT_LAYER, LegacyFontProbe
 from fmd.acquire.tiers import (
+    T2_BACKENDS,
     AcquirePolicy,
     indic_self_check,
     plan_tiers,
@@ -16,7 +18,6 @@ from fmd.acquire.tiers import (
     t0_extract,
     t1_extract,
     t2_extract,
-    t2b_extract,
 )
 from fmd.acquire.types import ExtractedDoc, PageSpan, ScanProfile, Table
 
@@ -176,8 +177,10 @@ def test_mixed_document_routes_to_t2_and_stamps_page_loss() -> None:
         b"ignored",
         policy=_policy(),
         t0=lambda _: _multi_doc({1: LONG_TEXT * 2, 2: ""}),
-        t2=lambda _: calls.append("T2")
-        or _multi_doc({1: LONG_TEXT * 2, 2: "Scanned fee table tuition 50000"}, tier="T2"),
+        t2=lambda _: (
+            calls.append("T2")
+            or _multi_doc({1: LONG_TEXT * 2, 2: "Scanned fee table tuition 50000"}, tier="T2")
+        ),
     )
 
     assert calls == ["T2"]
@@ -218,12 +221,141 @@ def test_t1_result_with_an_empty_page_escalates_to_t2() -> None:
         policy=_policy(),
         t0=lambda _: _doc(table_text),
         t1=lambda _: calls.append("T1") or _multi_doc({1: table_text, 2: ""}, tier="T1"),
-        t2=lambda _: calls.append("T2")
-        or _multi_doc({1: table_text, 2: "Scanned page tuition 50000"}, tier="T2"),
+        t2=lambda _: (
+            calls.append("T2")
+            or _multi_doc({1: table_text, 2: "Scanned page tuition 50000"}, tier="T2")
+        ),
     )
 
     assert calls == ["T1", "T2"]
     assert result.tier == "T2"
+    assert result.image_only_pages == (2,)
+
+
+def test_t1_empty_page_then_t2_unavailable_keeps_page_loss() -> None:
+    """Regression: T1-empty-page escalates, T2 raises -> parked WITH (2,).
+
+    The page loss is producer-side (the T1 escalated profile), not on the
+    T0 base the fallback parks from: ``_fallback`` must receive the unioned
+    loss threaded from the dispatcher, never re-probe the base alone.
+    """
+    table_text = LONG_TEXT + "\n50000 60 4\n45000 60 4\n40000 60 4"
+
+    def unavailable(_: bytes) -> ExtractedDoc:
+        raise TierUnavailable("models_missing")
+
+    result = run_tiers(
+        b"ignored",
+        policy=_policy(),
+        t0=lambda _: _doc(table_text),
+        t1=lambda _: _multi_doc({1: table_text, 2: ""}, tier="T1"),
+        t2=unavailable,
+    )
+
+    assert result.tier == "T3"
+    assert result.needs_review is True
+    assert result.review_reason == "tier_unavailable"
+    assert result.image_only_pages == (2,)
+    assert result.review_detail is not None and "[2]" in result.review_detail
+
+
+def _legacy_probe(
+    verdict: str, *, pages: int = 5, sample_pages: tuple[int, ...] = ()
+) -> LegacyFontProbe:
+    return LegacyFontProbe(
+        verdict=verdict,
+        pages=pages,
+        text_chars=1000,
+        devanagari_chars=0,
+        legacy_score=20,
+        legacy_char_share=0.9,
+        fonts=(),
+        detail="test probe fixture",
+        sample_pages=sample_pages,
+    )
+
+
+def test_legacy_probe_park_carries_page_loss() -> None:
+    """Regression: the pre-OCR probe park is stamped with producer page loss."""
+    calls: list[str] = []
+    probed = _legacy_probe(LEGACY_FONT_ONLY, pages=2)
+
+    result = run_tiers(
+        b"ignored",
+        policy=_policy(),
+        t0=lambda _: _multi_doc({1: LEGACY_HINDI * 3, 2: ""}),
+        t2=lambda _: calls.append("T2") or _doc(LONG_TEXT, tier="T2"),
+        legacy_probe=lambda _data, policy=None: probed,
+    )
+
+    assert calls == []
+    assert result.tier == "T3"
+    assert result.review_reason == "legacy_font_undecodable"
+    assert result.image_only_pages == (2,)
+
+
+def test_legacy_sample_park_carries_page_loss(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression: the sample-decode park is stamped with producer page loss."""
+    monkeypatch.setattr("fmd.acquire.tiers.slice_pdf_pages", lambda _data, _pages: b"sample-bytes")
+    calls: list[bytes] = []
+    probed = _legacy_probe(UNICODE_TEXT_LAYER, pages=5, sample_pages=(1, 3, 5))
+
+    def t2(data: bytes) -> ExtractedDoc:
+        calls.append(data)
+        return _doc(LEGACY_HINDI * 3, tier="T2")
+
+    result = run_tiers(
+        b"ignored",
+        policy=_policy(),
+        t0=lambda _: _multi_doc(
+            {
+                1: LEGACY_HINDI * 2,
+                2: "",
+                3: LEGACY_HINDI * 2,
+                4: LEGACY_HINDI * 2,
+                5: LEGACY_HINDI * 2,
+            }
+        ),
+        t2=t2,
+        legacy_probe=lambda _data, policy=None: probed,
+    )
+
+    assert len(calls) == 1, "only the sample may be converted, never the document"
+    assert result.tier == "T3"
+    assert result.review_reason == "legacy_font_undecodable"
+    assert result.image_only_pages == (2,)
+
+
+def test_native_downgrade_carries_page_loss(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression: the probe-veto T0 downgrade is stamped, never page-clean."""
+    monkeypatch.setattr("fmd.acquire.tiers.slice_pdf_pages", lambda _data, _pages: b"sample-bytes")
+    calls: list[bytes] = []
+    probed = _legacy_probe(UNICODE_TEXT_LAYER, pages=5, sample_pages=(1, 3, 5))
+
+    def t2(data: bytes) -> ExtractedDoc:
+        calls.append(data)
+        return _doc(LONG_TEXT, tier="T2")
+
+    result = run_tiers(
+        b"ignored",
+        policy=_policy(),
+        t0=lambda _: _multi_doc(
+            {
+                1: LEGACY_HINDI * 2,
+                2: "",
+                3: LEGACY_HINDI * 2,
+                4: LEGACY_HINDI * 2,
+                5: LEGACY_HINDI * 2,
+            }
+        ),
+        t2=t2,
+        legacy_probe=lambda _data, policy=None: probed,
+    )
+
+    assert len(calls) == 1, "the sample ran; the full OCR must be skipped"
+    assert result.tier == "T0"
+    assert result.legacy_font_probe is not None
+    assert result.legacy_font_probe.get("downgrade") == "unicode_clean_sample"
     assert result.image_only_pages == (2,)
 
 
@@ -409,7 +541,6 @@ def test_one_stray_devanagari_glyph_does_not_trigger_the_fallback() -> None:
         policy=_policy(),
         t0=lambda _: _doc(""),
         t2=lambda _: _doc("Annual report total income 50000 expenditure 42000 क", tier="T2"),
-        t2b=lambda _: calls.append("T2b") or _doc("", tier="T2b"),
     )
     assert calls == []
     assert result.tier == "T2"
@@ -423,7 +554,6 @@ def test_stray_glyphs_in_a_large_english_transcript_do_not_run_the_fallback() ->
         policy=_policy(),
         t0=lambda _: _doc(""),
         t2=lambda _: _doc(LONG_TEXT * 8 + " " + "क" * 10, tier="T2"),
-        t2b=lambda _: calls.append("T2b") or _doc("", tier="T2b"),
     )
     assert calls == []
     assert result.tier == "T2"
@@ -454,10 +584,9 @@ def test_failed_indic_self_check_parks_to_t3_with_measured_ratio() -> None:
 
 
 def test_failed_indic_self_check_never_runs_a_second_engine() -> None:
-    """Invariant 12: self-check failure parks to T3; T2b is never auto-run."""
+    """Invariant 12: self-check failure parks to T3; no second engine runs."""
     seen: list[str] = []
     t2_doc = _doc("शुल्क Total fees 50000 payable per year on registration", tier="T2")
-    t2b_doc = _doc("कुल शुल्क ₹५०,००० प्रति वर्ष", tier="T2b")
 
     result = run_tiers(
         b"ignored",
@@ -465,36 +594,12 @@ def test_failed_indic_self_check_never_runs_a_second_engine() -> None:
         t0=lambda _: _doc(""),
         t1=lambda _: _doc("", tier="T1"),
         t2=lambda _: seen.append("T2") or t2_doc,
-        t2b=lambda _: seen.append("T2b") or t2b_doc,
     )
 
     assert seen == ["T2"]  # the alternate engine was never invoked
     assert result.tier == "T3"
     assert result.needs_review is True
     assert result.review_reason == "indic_self_check_failed"
-
-
-def test_failed_self_check_never_invokes_t2b_even_if_available() -> None:
-    """The injected T2b callable exists only to prove it is not called."""
-    calls: list[str] = []
-
-    def t2b(_: bytes) -> ExtractedDoc:
-        calls.append("T2b")
-        raise TierUnavailable("no endpoint")
-
-    result = run_tiers(
-        b"ignored",
-        policy=_policy(),
-        t0=lambda _: _doc(""),
-        t2=lambda _: _doc("शुल्क Total fees 50000 payable per year", tier="T2"),
-        t2b=t2b,
-    )
-
-    assert calls == []
-    assert result.tier == "T3"
-    assert result.needs_review is True
-    assert result.review_reason == "indic_self_check_failed"
-    assert result.review_detail is not None and "no automatic engine switch" in result.review_detail
 
 
 def test_ocr_repetition_loop_routes_to_t3_before_claims() -> None:
@@ -654,16 +759,6 @@ def test_t2_rapidocr_without_models_names_the_prefetch(
     assert "scripts/ocr_validate.py --prefetch" in str(excinfo.value)
 
 
-def test_t2b_without_endpoint_is_an_explicit_tier_unavailable(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("FMD_T2B_URL", raising=False)
-    with pytest.raises(TierUnavailable) as excinfo:
-        t2b_extract(b"%PDF-1.4")
-    assert "FMD_T2B_URL" in str(excinfo.value)
-    assert _policy().backend("T2b").model in str(excinfo.value)
-
-
 # --------------------------------------------------------------------------- OCR contract
 
 
@@ -784,8 +879,8 @@ def test_t1_docling_document_provides_table_cells_and_uncertainty() -> None:
 # --------------------------------------------------------------------------- service failures
 
 
-def test_t2_and_t2b_engines_come_from_the_registry() -> None:
-    """T2 selects its engine from the matrix; T2b is the retained alternate."""
+def test_t2_engine_comes_from_the_registry() -> None:
+    """T2 selects its single engine from the matrix; paddleocr survives only there."""
     policy = _policy()
 
     # Default on this host: in-process PP-OCR via the RapidOCR runner, with the
@@ -805,12 +900,11 @@ def test_t2_and_t2b_engines_come_from_the_registry() -> None:
     assert policy.backend("T2").service["backend"] == "qwen3vl"
     assert policy.backend("T2").service["served_name"] == "Qwen3-VL-8B-Instruct"
     assert policy.backend("T2").endpoint_env == "FMD_T2_URL"
-    assert policy.backend("T2b").tool == "paddleocr-vl"
-    assert policy.backend("T2b").model == "PaddleOCR-VL-1.8"
-    assert policy.backend("T2b").endpoint_env == "FMD_T2B_URL"
-    assert policy.backend("T2b").service["backend"] == "paddleocr"
-    assert policy.backend("T2b").service["served_name"] == "PaddleOCR-VL-1.8-0.9B"
-    assert policy.backend("T2b").service["device"] == "cuda"
+    # paddleocr survives solely as a T2.backend value: there is no T2b tier,
+    # backend block, or endpoint env any more (invariant 12).
+    assert "paddleocr" in T2_BACKENDS
+    with pytest.raises(TierUnavailable):
+        policy.backend("T2b")
 
 
 def _policy_with_t2_backend(name: str) -> AcquirePolicy:

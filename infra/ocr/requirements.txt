@@ -1,4 +1,4 @@
-# OCR service dependencies — PaddleOCR-VL-1.8 backend (T2b).
+# OCR service dependencies — PaddleOCR-VL-1.8 backend (backends.T2.backend=paddleocr).
 #
 # PyPI's paddlepaddle-gpu stops at 2.6.2 (the old sm_90 pin). Paddle's cu129
 # index carries the SM120-capable 3.2.1 build that PaddleOCR 3.8 documents for

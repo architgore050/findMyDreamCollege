@@ -783,8 +783,14 @@ def test_not_cached_reason_tier_uncached_without_a_t0_cache(tmp_path) -> None:
     assert summary.metadata["converter_devices"] == {"cpu": 1}
 
 
-def test_quarantined_pages_are_recorded_and_the_parse_is_cached(tmp_path) -> None:
-    """A document with some pages quarantined is usable: store it, count it."""
+def test_quarantined_pages_are_recorded_and_the_parse_is_not_cached(tmp_path) -> None:
+    """Quarantined parse: needs_review at conversion, counted, never cached.
+
+    Conscious reversal of the former pinning test (W1-D option i): the guard
+    flags a page-truncated parse ``needs_review``, so the stage parks it and
+    the cache refuses it — a truncated document never replays flag-clean.
+    The quarantine record still counts on every (re)conversion.
+    """
     from fmd.acquire.guards import GuardTrip
 
     registry = _registry()
@@ -805,21 +811,24 @@ def test_quarantined_pages_are_recorded_and_the_parse_is_cached(tmp_path) -> Non
             anomalous_pages=(2,),
             anomaly_reasons=(trip.reason,),
             guard_trips=(trip,),
+            needs_review=True,
         )
 
-    stage = _stage(harness, registry, t1=CountingT1(doc_factory=quarantined_doc))
+    t1 = CountingT1(doc_factory=quarantined_doc)
+    stage = _stage(harness, registry, t1=t1)
 
     summary = _summary()
     stage.run(summary=summary, limit=5)
 
-    # The parse is stored (the good pages are evidence), never skipped as a T3.
-    assert summary.counts["cache_stores"] == 1
-    assert summary.counts.get("cache_store_skipped", 0) == 0
+    assert summary.counts.get("cache_stores", 0) == 0
+    assert summary.counts["cache_store_skipped"] == 1
     assert summary.counts["documents_with_quarantined_pages"] == 1
     assert summary.counts["pages_quarantined"] == 1
     assert summary.counts["quarantined_guard:page_truncated"] == 1
+    assert summary.counts["needs_review"] == 1
     outcome = summary.outcomes[-1]
-    assert outcome["stored"] is True
+    assert outcome["outcome"] == "needs_review"
+    assert outcome["stored"] is False
     assert outcome["quarantine"] == {
         "pages": [2],
         "count": 1,
@@ -827,14 +836,41 @@ def test_quarantined_pages_are_recorded_and_the_parse_is_cached(tmp_path) -> Non
         "share": 0.3333,
         "by_guard": {"page_truncated": 1},
     }
-    assert harness.parse_repo.count() == 1
+    assert harness.parse_repo.count() == 0
 
-    # The next run replays the cached parse: the quarantine record survives.
+    # Nothing was cached and the document is parked for review: a later run
+    # neither reconverts nor replays it as a clean complete document.
+    replay = _summary()
+    stage.run(summary=replay, limit=5)
+    assert t1.calls == 1
+    assert replay.counts.get("cache_hits", 0) == 0
+    assert harness.parse_repo.count() == 0
+
+
+def test_image_only_pages_are_counted_and_carried_on_the_outcome(tmp_path) -> None:
+    """Producer-side page loss surfaces in counts + outcome, live and replayed."""
+    registry = _registry()
+    harness = _harness(tmp_path, registry, RaisingRouter())
+    harness.add_pdf_document("https://college.ac.in/report.pdf")
+
+    def lossy_doc():
+        return replace(report_doc(), image_only_pages=(2,))
+
+    stage = _stage(harness, registry, t1=CountingT1(doc_factory=lossy_doc))
+
+    summary = _summary()
+    stage.run(summary=summary, limit=5)
+
+    assert summary.counts["documents_with_image_only_pages"] == 1
+    assert summary.counts["image_only_pages"] == 1
+    assert summary.outcomes[-1]["image_only_pages"] == [2]
+
+    # The stamp round-trips through the parse cache: a replay counts it too.
     replay = _summary()
     stage.run(summary=replay, limit=5)
     assert replay.counts["cache_hits"] == 1
-    assert replay.counts["pages_quarantined"] == 1
-    assert replay.outcomes[-1]["quarantine"]["pages"] == [2]
+    assert replay.counts["documents_with_image_only_pages"] == 1
+    assert replay.outcomes[-1]["image_only_pages"] == [2]
 
 
 def test_prefetch_failure_is_recorded(caplog) -> None:

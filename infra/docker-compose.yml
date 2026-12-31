@@ -114,10 +114,10 @@ services:
       start_period: 30s
     restart: unless-stopped
 
-  # T2b: PaddleOCR-VL-1.8, the alternate engine. The VLM is served by vLLM on
-  # the host (port 8118) and the local Paddle pipeline runs layout detection on
-  # the GPU: there is no CPU path (invariant 11). Port 8111, FMD_T2B_URL.
-  # Enable only when you actually need the second opinion.
+  # PaddleOCR-VL-1.8 served as the T2 backend (backends.T2.backend=paddleocr;
+  # point FMD_T2_URL at this adapter). The VLM is served by vLLM on the host
+  # (port 8118) and the local Paddle pipeline runs layout detection on the GPU:
+  # there is no CPU path (invariant 11). Port 8111.
   ocr-paddle:
     profiles: ["ocr-paddle"]
     build:
@@ -133,7 +133,9 @@ services:
     networks: [fmd-net]
     environment:
       FMD_OCR_CONFIG: /config/acquire.yaml
-      FMD_OCR_TIER: T2b
+      FMD_OCR_TIER: T2
+      FMD_OCR_BACKEND: paddleocr
+      FMD_OCR_SERVED_NAME: PaddleOCR-VL-1.8-0.9B
       FMD_OCR_DEVICE: ${FMD_OCR_DEVICE:-cuda}
       # vLLM serving the PaddleOCR-VL-1.8 VLM on the host. The container only
       # calls it; the GPU work stays in vLLM (and in the local layout model).
@@ -146,7 +148,7 @@ services:
       FMD_MODEL_DIR: /models
       PADDLE_PDX_CACHE_HOME: /models/paddlex
     extra_hosts: ["host.docker.internal:host-gateway"]
-    ports: ["${FMD_T2B_PORT:-8111}:8110"]
+    ports: ["${FMD_OCR_PADDLE_PORT:-8111}:8110"]
     volumes:
       - ../config:/config:ro
       - ${MODEL_DIR:-/home/archit-gore/models}:/models:ro
@@ -206,11 +208,10 @@ services:
       FMD_SNAPSHOT_DIR: /data/snapshots
       # Opt-in: `make seed` is the explicit path; set to 1 for auto-seed on boot.
       FMD_AUTO_SEED: ${FMD_AUTO_SEED:-0}
-      # OCR tier endpoints (T2 Qwen3-VL service, T2b PaddleOCR-VL shim). Empty
-      # T2B means "not deployed": the tier raises TierUnavailable and the document
-      # goes to the human queue instead of producing claims from a guess.
+      # OCR tier endpoint (the T2 service). When it is not deployed the tier
+      # raises TierUnavailable and the document goes to the human queue
+      # instead of producing claims from a guess.
       FMD_T2_URL: ${FMD_T2_URL_COMPOSE:-http://ocr:8110}
-      FMD_T2B_URL: ${FMD_T2B_URL:-}
       # One name for the host text model. The Linux default works because of
       # extra_hosts below; on the host itself use http://localhost:8010/v1.
       FMD_LOCAL_LLM_URL: ${FMD_LOCAL_LLM_URL:-http://host.docker.internal:8010/v1}
@@ -280,7 +281,6 @@ services:
       FMD_SNAPSHOT_DIR: /data/snapshots
       FMD_AUTO_SEED: "0"
       FMD_T2_URL: ${FMD_T2_URL_COMPOSE:-http://ocr:8110}
-      FMD_T2B_URL: ${FMD_T2B_URL:-}
       FMD_LOCAL_LLM_URL: ${FMD_LOCAL_LLM_URL:-http://host.docker.internal:8010/v1}
     extra_hosts: ["host.docker.internal:host-gateway"]
     dns: ["${FMD_DNS_1:-1.1.1.1}", "${FMD_DNS_2:-8.8.8.8}"]

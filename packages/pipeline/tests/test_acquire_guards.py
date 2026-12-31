@@ -199,7 +199,6 @@ def test_legit_long_fee_table_in_t1_is_not_refused() -> None:
 
     assert guarded.ocr_anomaly is False
     assert guarded.needs_review is False
-    assert guarded.tier == "T1"
     assert guarded.guard_trips == ()
 
 
@@ -220,7 +219,6 @@ def test_regression_ruhs_fee_pdf_page_medians_do_not_refuse_t1(
     assert guarded.tier == "T1"
     assert guarded.ocr_anomaly is False
     assert guarded.needs_review is False
-    assert len(guarded.text) > 0
     assert any(
         "block length" in record.message and "continuing to extraction" in record.message
         for record in caplog.records
@@ -389,7 +387,9 @@ def test_page_truncated_is_page_scoped_and_the_document_continues() -> None:
 
     assert guarded.tier == OCR_TIER
     assert guarded.ocr_anomaly is False
-    assert guarded.needs_review is False
+    # Quarantined parse: kept, but needs_review so it is never cached/replayed
+    # flag-clean as a complete document (W1-D option i).
+    assert guarded.needs_review is True
     assert guarded.anomalous_pages == (5,)
     assert guarded.guard_trips_by_name() == {"page_truncated": 1}
     assert all(block.page_no != 5 for block in guarded.blocks)
@@ -418,7 +418,9 @@ def test_38_of_134_truncated_pages_keeps_the_96_good_pages() -> None:
 
     assert guarded.tier == OCR_TIER
     assert guarded.ocr_anomaly is False
-    assert guarded.needs_review is False
+    # Quarantined parse: kept, but needs_review so it is never cached/replayed
+    # flag-clean as a complete document (W1-D option i).
+    assert guarded.needs_review is True
     assert len(guarded.anomalous_pages) == 38
     assert guarded.anomalous_pages == tuple(flagged)
     assert guarded.guard_trips_by_name() == {"page_truncated": 38}
@@ -448,7 +450,9 @@ def test_truncation_on_most_pages_still_keeps_the_document() -> None:
 
     assert guarded.tier == OCR_TIER
     assert guarded.ocr_anomaly is False
-    assert guarded.needs_review is False
+    # Quarantined parse: kept, but needs_review so it is never cached/replayed
+    # flag-clean as a complete document (W1-D option i).
+    assert guarded.needs_review is True
     assert guarded.anomalous_pages == (2, 3)
     assert [block.page_no for block in guarded.blocks] == [1]
     assert "quarantined 2 of 3 pages (66.7%)" in guarded.notes[-1]

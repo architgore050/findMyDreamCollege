@@ -429,8 +429,32 @@ def _truncated_trip(page_no: int = 2) -> GuardTrip:
     )
 
 
-def test_quarantined_pages_do_not_make_the_parse_uncacheable(tmp_path) -> None:
-    """Some pages dropped is not an unusable document: store it, keep the record."""
+def test_quarantined_parse_is_needs_review_and_never_cached(tmp_path) -> None:
+    """Conscious reversal of the former pinning test (option i): a parse with
+    quarantined (page_truncated) pages carries needs_review at conversion
+    time, so ``cacheable`` and ``store_parse`` both refuse it — a truncated
+    document never replays flag-clean."""
+    policy = _policy()
+    trip = _truncated_trip()
+    doc = replace(
+        report_doc(),
+        anomalous_pages=(2,),
+        anomaly_reasons=(trip.reason,),
+        guard_trips=(trip,),
+        needs_review=True,
+    )
+    assert cacheable(doc) is False
+
+    cache, _store, repo = _cache(tmp_path)
+    stored = cache.store_parse("ab" * 32, doc, policy)
+
+    assert not isinstance(stored, CacheHit)
+    assert repo.count() == 0
+
+
+def test_legacy_payload_with_quarantined_pages_replays_needs_review() -> None:
+    """A pre-fix schema-v2 payload (no serialized review flags) carrying
+    quarantined pages reconstructs as needs_review, never flag-clean."""
     policy = _policy()
     trip = _truncated_trip()
     doc = replace(
@@ -439,19 +463,16 @@ def test_quarantined_pages_do_not_make_the_parse_uncacheable(tmp_path) -> None:
         anomaly_reasons=(trip.reason,),
         guard_trips=(trip,),
     )
-    assert cacheable(doc) is True
+    payload = json.loads(serialize_parse(doc))
+    for key in ("needs_review", "ocr_anomaly", "review_reason", "review_detail"):
+        payload.pop(key, None)
 
-    cache, store, repo = _cache(tmp_path)
-    stored = cache.store_parse("ab" * 32, doc, policy)
+    replayed = reconstruct_parse(payload, policy)
 
-    assert isinstance(stored, CacheHit)
-    assert repo.count() == 1
-    replayed = reconstruct_parse(store.get(stored.object_sha256), policy)
     assert replayed.anomalous_pages == (2,)
-    assert replayed.guard_trips == (trip,)
-    assert replayed.anomaly_reasons == (trip.reason,)
-    assert replayed.ocr_anomaly is False
-    assert replayed.needs_review is False
+    assert replayed.needs_review is True
+    assert replayed.is_refused is True
+    assert cacheable(replayed) is False
 
 
 def test_round_trip_preserves_page_loss_and_guard_metadata() -> None:
@@ -476,6 +497,8 @@ def test_round_trip_preserves_page_loss_and_guard_metadata() -> None:
     assert replayed.anomalous_pages == (2,)
     assert replayed.anomaly_reasons == (trip.reason,)
     assert replayed.guard_trips == (trip,)
+    # Quarantined pages derive needs_review on replay: never flag-clean.
+    assert replayed.needs_review is True
     structure = replayed.to_structure()
     assert structure["image_only_pages"] == [2]
     assert structure["anomalous_pages"] == [2]

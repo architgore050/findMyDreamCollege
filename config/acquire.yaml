@@ -5,7 +5,6 @@
 #   T0  pdftext           born-digital text layer, per-glyph boxes
 #   T1  Docling           layout + tables on clean scans, item/table-cell boxes
 #   T2  OCR               backend matrix: rapidocr (default) | qwen3vl | paddleocr
-#   T2b PaddleOCR-VL      alternate OCR engine (GPU: vLLM VLM + Paddle layout)
 #   T3  human queue       anomalies, low confidence; never an automated model
 #
 # T2 backend matrix (W7, 2026-11-19). RapidOCR is the RUNNER, not the model: an
@@ -19,8 +18,8 @@
 # Exactly ONE engine reads a document: backends.T2.backend (single reader,
 # fmd.acquire.tiers.t2_backend). There is no runtime engine switching — a
 # failed Indic self-check parks the document to T3 (indic_self_check_failed)
-# instead of re-running it through Qwen3-VL/T2b (invariant 12). Qwen3-VL and
-# PaddleOCR stay selectable as the configured backend; choosing one is an
+# instead of re-running it through a second engine (invariant 12). Qwen3-VL and
+# PaddleOCR stay selectable as the configured backend (backends.T2.backend); choosing one is an
 # operator config change (FMD_T2_BACKEND), justified only by the deferred
 # GPU sweep (`scripts/ocr_validate.py --ground-truth`, needs a GPU queue
 # slot — residual measurement, not run here).
@@ -151,7 +150,7 @@ outline:
   # Safety cap on tree size for pathological documents.
   max_nodes: 1000
 
-# Repetition / entropy guard. Scoped to OCR output (T2, T2b) only: a decoder
+# Repetition / entropy guard. Scoped to OCR output (T2) only: a decoder
 # loop is a model failure. T0 (pdftext) and T1 (Docling) read a real text layer,
 # so a long block there is evidence, not an anomaly — those tiers are never
 # routed to T3 on length. The page-median rule below is a log diagnostic only.
@@ -375,31 +374,6 @@ backends:
       max_pages: 0
       max_side_px: 2400
       timeout_s: 120
-  T2b:
-    tool: paddleocr-vl
-    model: PaddleOCR-VL-1.8
-    granularity: block
-    # Same /extract contract, different engine. The VLM is PaddleOCR-VL-1.8
-    # served by vLLM on the host (OpenAI-compatible, port 8118); the PaddleOCR
-    # pipeline in this service runs layout detection + post-processing on the
-    # GPU. There is NO CPU path (invariant 11): a host without CUDA is a named
-    # failure, never a slow success.
-    # FMD_T2B_URL=http://localhost:8111 (host) — no service starts by default;
-    # enable it with `docker compose --profile ocr-paddle up -d ocr-paddle`.
-    endpoint_env: FMD_T2B_URL
-    service:
-      backend: paddleocr
-      # Must match the vLLM server's --served-model-name.
-      served_name: PaddleOCR-VL-1.8-0.9B
-      # Directory name under $FMD_MODEL_DIR, never a Hub id at serve time.
-      hub_id: PaddleOCR-VL-1.8
-      vllm_url: http://host.docker.internal:8118/v1
-      device: cuda
-      dpi: 200
-      # 0 = every page; a positive cap is reported in the response and logged.
-      max_pages: 0
-      max_side_px: 2400
-      timeout_s: 300
   T3:
     tool: human_queue
     model: human
@@ -409,7 +383,7 @@ bbox:
   # Tolerance when checking a span box against its page box (PDF points).
   page_epsilon: 1.0
   # Documents acquired through these tiers must have bbox coverage 1.0.
-  # OCR pages (T2/T2b) are reportable but not gated: block boxes cannot be
+  # OCR pages (T2) are reportable but not gated: block boxes cannot be
   # finer than a block, so a 1.0 gate there would be a false promise.
   gate_tiers:
     - T0

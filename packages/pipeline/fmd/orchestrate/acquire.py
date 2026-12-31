@@ -482,6 +482,7 @@ class AcquisitionStage:
                     summary.bump("cache_hits")
                     device = converter_device(cache.tier, self.device)
                     quarantine = self._record_quarantine(summary, doc)
+                    page_loss = self._record_image_only_pages(summary, doc)
                     metrics_emit(
                         "acquire",
                         "cache_hit",
@@ -503,6 +504,8 @@ class AcquisitionStage:
                     }
                     if quarantine is not None:
                         hit_outcome["quarantine"] = quarantine
+                    if page_loss is not None:
+                        hit_outcome["image_only_pages"] = page_loss["pages"]
                     summary.outcomes.append(hit_outcome)
                     # A cached parse settles a prior acquisition failure too.
                     clear_failure(self.documents, subject_id=int(item.document_id), stage="acquire")
@@ -670,6 +673,10 @@ class AcquisitionStage:
         # loss is visible in the summary and the run's quality stats, and
         # carried on the outcome for the logs manager.
         quarantine = self._record_quarantine(summary, doc)
+        # Producer-side page loss (image-only pages stamped by the tier
+        # dispatcher): counted so a mixed document's missing pages are visible
+        # in the summary, and carried on the outcome below.
+        page_loss = self._record_image_only_pages(summary, doc)
         # Pre-OCR legacy-font probe metrics: every verdict is counted, and a
         # document parked before conversion reports the pages the conversion
         # would have burned (the probe's whole purpose).
@@ -774,6 +781,8 @@ class AcquisitionStage:
                 outcome["not_cached"] = not_cached
             if quarantine is not None:
                 outcome["quarantine"] = quarantine
+            if page_loss is not None:
+                outcome["image_only_pages"] = page_loss["pages"]
             summary.outcomes.append(outcome)
             return {
                 "pages": pages,
@@ -806,6 +815,8 @@ class AcquisitionStage:
             outcome["not_cached"] = not_cached
         if quarantine is not None:
             outcome["quarantine"] = quarantine
+        if page_loss is not None:
+            outcome["image_only_pages"] = page_loss["pages"]
         summary.outcomes.append(outcome)
         return {
             "pages": pages,
@@ -813,6 +824,22 @@ class AcquisitionStage:
             "device": device,
             "verified_cache_hit": info.get("mode") == "cache",
         }
+
+    @staticmethod
+    def _record_image_only_pages(summary: RunSummary, doc: Any) -> dict[str, Any] | None:
+        """Count producer-side page loss for one document; return its record.
+
+        Runs for live conversions and cache hits alike (the stamp round-trips
+        through the parse cache), mirroring ``_record_quarantine``: a mixed
+        document's image-only pages are visible in the run summary and on the
+        outcome, never a silent absence.
+        """
+        pages = tuple(int(page) for page in (getattr(doc, "image_only_pages", ()) or ()))
+        if not pages:
+            return None
+        summary.bump("documents_with_image_only_pages")
+        summary.bump("image_only_pages", len(pages))
+        return {"pages": list(pages), "count": len(pages)}
 
     @staticmethod
     def _record_quarantine(summary: RunSummary, doc: Any) -> dict[str, Any] | None:

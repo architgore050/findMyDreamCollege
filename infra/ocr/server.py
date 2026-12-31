@@ -1,4 +1,4 @@
-"""OCR stage service (T2 / T2b): page image or PDF -> ordered text blocks.
+"""OCR stage service (T2): page image or PDF -> ordered text blocks.
 
 ``fmd.acquire.tiers`` posts ``{"pdf_base64": ...}`` (or ``{"image_base64": ...}``)
 to ``$FMD_T2_URL/extract`` and expects exactly
@@ -15,7 +15,8 @@ Every page of a PDF is processed. ``max_pages`` is an explicit operator cap
 logs it. A truncated document is never presented as a complete one.
 
 Two engines, one contract, chosen by ``config/acquire.yaml`` -> ``backends.T2.service``
-(or ``T2b`` when ``FMD_OCR_TIER=T2b``):
+(the tier is always T2; paddleocr is selected with ``FMD_OCR_BACKEND=paddleocr``
+plus served-name/vLLM env overrides):
 
 ``qwen3vl``
     Qwen3-VL-8B-Instruct served by vLLM's OpenAI-compatible endpoint. This is the
@@ -32,7 +33,7 @@ Two engines, one contract, chosen by ``config/acquire.yaml`` -> ``backends.T2.se
     (``vl_rec_backend="vllm-server"``) and the local PaddleOCR pipeline runs
     layout detection on CUDA. There is no CPU path: a request without a CUDA
     device is refused (invariant 11). Selected with
-    ``FMD_OCR_BACKEND=paddleocr`` or ``FMD_OCR_TIER=T2b``.
+    ``FMD_OCR_BACKEND=paddleocr`` (on tier T2).
 
 Honesty rules (the reason this file is careful):
 
@@ -171,7 +172,7 @@ class Settings:
         if self.backend == "paddleocr" and not self.device:
             # The local Paddle layout pipeline is model compute: it needs CUDA.
             raise BackendUnavailable(
-                "device_unset: set FMD_OCR_DEVICE or backends.T2b.service.device to cuda"
+                "device_unset: set FMD_OCR_DEVICE or backends.T2.service.device to cuda"
             )
 
 

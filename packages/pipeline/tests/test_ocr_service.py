@@ -433,11 +433,20 @@ def test_service_defaults_are_read_from_the_registry() -> None:
     assert primary.hub_id == "Qwen3-VL-8B-Instruct-FP8"
     assert primary.max_pages == 0, "no page cap by default: every page is processed"
 
-    alternate = server.Settings.load(env={"FMD_OCR_TIER": "T2b"}, config_path=CONFIG_PATH)
+    # paddleocr survives solely as the configured T2 backend: tier T2 with
+    # env overrides (there is no T2b tier/service block in the registry).
+    alternate = server.Settings.load(
+        env={
+            "FMD_OCR_BACKEND": "paddleocr",
+            "FMD_OCR_SERVED_NAME": "PaddleOCR-VL-1.8-0.9B",
+            "FMD_OCR_DEVICE": "cuda",
+            "FMD_OCR_VLLM_URL": "http://host.docker.internal:8118/v1",
+        },
+        config_path=CONFIG_PATH,
+    )
     assert alternate.backend == "paddleocr"
     assert alternate.served_name == "PaddleOCR-VL-1.8-0.9B"
     assert alternate.device == "cuda", "PaddleOCR-VL is GPU-only (invariant 11)"
-    assert alternate.hub_id == "PaddleOCR-VL-1.8"
     assert ":8118" in alternate.vllm_url
     assert alternate.max_pages == 0
 
