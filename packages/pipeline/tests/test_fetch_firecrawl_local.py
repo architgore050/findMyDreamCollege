@@ -136,27 +136,29 @@ def test_scrape_without_metadata_url_keeps_the_sourceurl_fallback() -> None:
 # ------------------------------------------------------------------- content-type
 
 
-def test_scrape_pdf_fixture_returns_markdown_as_text_markdown() -> None:
+def test_scrape_pdf_fixture_is_refused_never_markdown_as_evidence() -> None:
     """Real 0.1.1 shape (finding #6): local PDF parsing arrives as markdown
-    while metadata.contentType still says application/pdf."""
+    while metadata.contentType still says application/pdf. CR-47: the fetch
+    layer must refuse it — Firecrawl-parsed text is never document bytes."""
     client = fixture_client("scrape_pdf.json")
 
-    result = client.scrape("https://college.ac.in/prospectus.pdf")
-
-    assert result.status == 200
-    assert result.ok
-    assert result.headers["content-type"] == "text/markdown"
-    assert result.body.startswith(b"# Prospectus 2026-27")
+    with pytest.raises(FirecrawlBadResponse, match="firecrawl_refused_document_content"):
+        client.scrape("https://college.ac.in/prospectus.pdf")
     client.close()
 
+    # Through the ladder fetcher the refusal is a coded status-0 failure.
+    fetcher = FirecrawlLocalFetcher(fixture_client("scrape_pdf.json"))
+    result = fetcher.fetch(FetchRequest(url="https://college.ac.in/prospectus.pdf"))
+    assert result.status == 0
+    assert "firecrawl_refused_document_content" in (result.error or "")
+    assert result.body == b""
 
-def test_scrape_docx_fixture_returns_markdown_as_text_markdown() -> None:
+
+def test_scrape_docx_fixture_is_refused_never_markdown_as_evidence() -> None:
     client = fixture_client("scrape_docx.json")
 
-    result = client.scrape("https://college.ac.in/admission-policy.docx")
-
-    assert result.status == 200
-    assert result.headers["content-type"] == "text/markdown"
+    with pytest.raises(FirecrawlBadResponse, match="firecrawl_refused_document_content"):
+        client.scrape("https://college.ac.in/admission-policy.docx")
     client.close()
 
 
@@ -171,13 +173,13 @@ def test_content_type_always_describes_the_bytes_actually_returned() -> None:
     result = make_client(html_handler).scrape("https://college.ac.in/fees")
     assert result.headers["content-type"] == "text/html; charset=utf-8"
 
-    # A declaration that lies about the bytes (application/pdf on an HTML
-    # body) is ignored: the derived type wins.
+    # A declared document content type is refused outright (CR-47), even if
+    # an html field rides along: Firecrawl-parsed documents are not bytes.
     def mismatch_handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json=scrape_payload(metadata={"contentType": "application/pdf"}))
 
-    result = make_client(mismatch_handler).scrape("https://college.ac.in/fees")
-    assert result.headers["content-type"] == "text/html"
+    with pytest.raises(FirecrawlBadResponse, match="firecrawl_refused_document_content"):
+        make_client(mismatch_handler).scrape("https://college.ac.in/fees")
 
     # Markdown fallback (empty html) is text/markdown, never the declared html.
     def md_handler(request: httpx.Request) -> httpx.Response:
