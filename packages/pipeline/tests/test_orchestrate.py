@@ -1625,6 +1625,9 @@ def test_worker_one_tick_then_shutdown(tmp_path, registry) -> None:
     programmes = summaries[3]
     assert programmes.counts.get("skipped") == 1
     assert programmes.metadata["reason"].startswith("programmes requires")
+    # Patch-review m3: in the worker the programmes stage is required —
+    # a miswired tick fails that stage instead of reporting a clean skip.
+    assert programmes.failed is True
     heartbeat = json.loads(harness.ledger.heartbeat_path.read_text())
     assert heartbeat["state"] == "stopped"
     assert heartbeat["tick"] == 1

@@ -1874,7 +1874,9 @@ class Orchestrator:
             return payload
 
     # ---------------------------------------------------------------- programmes
-    def materialise_programmes(self, *, dry_run: bool = False) -> RunSummary:
+    def materialise_programmes(
+        self, *, dry_run: bool = False, required: bool = False
+    ) -> RunSummary:
         """Verified claims -> ``programmes`` rows (canonical chain stage).
 
         ``config/pipeline.yaml`` seals the order ``... verify, programmes,
@@ -1883,6 +1885,12 @@ class Orchestrator:
         construction (ARCH-01). The worker runs it between extract and
         score, exactly as the chain does. (Named ``materialise_*`` because
         ``self.programmes`` is the repository attribute.)
+
+        ``required=True`` (the worker's call): a miswired stage — no
+        entities repo or no ``materialisation_claims`` — fails the stage
+        summary instead of reporting a clean skip, so a worker tick can
+        never again look green while materialising nothing (patch-review
+        m3). Direct callers default to the honest-skip summary.
         """
         summary = self._summary("programmes", dry_run=dry_run)
         if self.entities is None or not callable(
@@ -1893,6 +1901,7 @@ class Orchestrator:
                 "programmes requires a database or injected repositories "
                 "with materialisation_claims"
             )
+            summary.failed = required
             return self._record(summary, dry_run=dry_run)
         stage = ProgrammeStage(
             programmes=self.programmes,
@@ -1996,7 +2005,7 @@ class Orchestrator:
                 # before score selects from programmes. Without it the
                 # worker scored an empty programmes table, green by
                 # construction (ARCH-01).
-                programmes_summary = self.materialise_programmes()
+                programmes_summary = self.materialise_programmes(required=True)
                 emit(programmes_summary)
                 self._heartbeat(ticks, programmes_summary)
                 if stop.is_set():
