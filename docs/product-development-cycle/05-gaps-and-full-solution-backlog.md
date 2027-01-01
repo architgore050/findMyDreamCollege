@@ -1484,3 +1484,31 @@ stage (source text vs pipeline derivation).
   `list_extractable`; and `config/acquire.yaml admission.bound=1000`
   defers 905–969 institution-site frontier refs per cycle (752 still queued,
   1,206 domains unresolved). Both need separate evidence-backed fixes.
+
+## CR-49 politeness rps: requirement test + shared-store bucket (2027-01-02)
+
+- **Root cause of the audit gap:** `config/acquire.yaml:522`
+  `web_politeness.default_rps` → `net/policy.py:677,709-711` →
+  `fetch/ladder.py:521` was wired, but no test varied the registry value and
+  observed request spacing; a regression to hardcoded 1 rps would be invisible.
+- **Test (`packages/pipeline/tests/test_politeness_rps.py`):** loads the real
+  registry via `load_registry(env={"FMD_DEFAULT_RPS": ...})`, runs the real
+  `FetchLadder` on a fake clock + recording tier, and asserts observed gaps:
+  `rps=1` → `[1.0, 1.1]s`, `rps=4` → `[0.25, 0.35]s` for all requests including
+  `/robots.txt`, plus a direct rps=1 vs rps=4 A/B and a two-origin robots/page
+  budget test. Fails on old code where either the policy or the ladder ignores
+  `default_rps` (3 / 5 failing tests respectively).
+- **Shared-store half closed:** `PolitenessManager._bucket` now derives a fresh
+  token bucket from `state.last_request_at`, so a second manager over the same
+  `DomainStateStore` cannot hand out a free token. Politeness semantics are
+  unchanged (`UNKNOWN` is not a rate; `Crawl-delay` and `Retry-After` still win).
+- **Documented residual (NOT closed here — needs a DB migration + repository
+  change, out of scope of a test/politeness-only fix):** `domain_politeness`
+  (`db/migrations/0001_init.sql:261-268`), `DomainPolitenessRecord` and
+  `PostgresDomainStateStore` do not persist `last_request_at`, so token buckets
+  and `_host_backoff` remain per-process across *separate* OS processes.
+  `cli.py:2624` `FetchLadder()` in `fmd eval verdict-live` also uses its own
+  in-memory store (standalone evaluation, not the crawl/gapfill paths, which
+  already share `PostgresDomainStateStore`). Closing this requires a new
+  migration adding `last_request_at timestamptz`, repository/store round-trip,
+  and a cross-process DB parity test; no politeness semantics change.
