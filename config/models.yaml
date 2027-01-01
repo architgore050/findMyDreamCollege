@@ -52,7 +52,7 @@ providers:
     # `hard_pdf` (the only profile that defaults to this provider) reads it
     # directly: set FMD_API_MODEL once instead of a per-profile model var.
     # Profiles switched to `api` by env still carry their own model var
-    # (FMD_ADJUDICATE_MODEL, FMD_NLP_MODEL); set those or point them here.
+    # (FMD_NLP_MODEL); set those or point them here.
     model: ${FMD_API_MODEL:-}
     model_env: FMD_API_MODEL
   anthropic:

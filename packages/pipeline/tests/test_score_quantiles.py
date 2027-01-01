@@ -140,3 +140,24 @@ def test_estimator_dispatch_and_empty(rules: QuantileRules) -> None:
         estimate({"median": 300_000, "q1": 250_000, "q3": 380_000, "n": 40}, rules).method
         == "median_iqr_direct"
     )
+
+
+def test_from_config_accepts_strict_model_and_mapping() -> None:
+    from fmd.config.models import SalaryRules
+
+    strict = SalaryRules(
+        min_n_for_empirical_quantile=7,
+        unknown_sigma_prior_by_sector={"unknown": 0.7, "it": 0.4},
+        widen_interval_when_n_lt=20,
+    )
+    mapped = {
+        "min_n_for_empirical_quantile": 7,
+        "unknown_sigma_prior_by_sector": {"unknown": 0.7, "it": 0.4},
+        "widen_interval_when_n_lt": 20,
+    }
+    for source in (strict, mapped):
+        built = QuantileRules.from_config(source)  # type: ignore[arg-type]
+        assert built.min_n_for_empirical_quantile == 7
+        assert built.sigma_prior_by_sector == {"unknown": 0.7, "it": 0.4}
+        assert built.fallback_sigma == pytest.approx(0.7)
+        assert built.widen_interval_when_n_lt == 20

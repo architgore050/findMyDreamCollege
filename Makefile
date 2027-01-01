@@ -86,10 +86,11 @@ dev: ## local dev (uvicorn + next dev, no docker for the apps)
 	cd apps/web && pnpm dev
 
 # Offline test environment (CR-83): never sync against the network in `make test`.
-# `uv sync --offline --frozen` uses only the local cache, and `--no-sync` stops
-# `uv run` from re-resolving on every invocation.
+# Unconditional `uv sync --offline --frozen --all-extras` uses only the local
+# cache and guarantees every extra dependency is present (no silent skip);
+# `--no-sync` stops `uv run` from re-resolving on every invocation.
 UV_TEST = cd packages/pipeline && \
-	if [ ! -x .venv/bin/pytest ]; then uv sync --offline --frozen --quiet; fi && \
+	uv sync --offline --frozen --all-extras --quiet && \
 	uv run --no-sync
 
 # Unit suite only (DB tests skip cleanly when DATABASE_URL is unset).

@@ -29,7 +29,7 @@ uv run fmd migrate
 uv run fmd seed
 
 # 3. Model profile sanity (presence only; no secrets printed)
-uv run fmd llm-ping --json
+uv run fmd llm doctor --json
 
 # 4. Crawl  -> snapshots            [STUB: CLI exits 2, WS-B]
 uv run fmd crawl
@@ -52,7 +52,7 @@ uv run fmd eval
 
 | Stage | Status |
 |---|---|
-| `migrate`, `seed`, `llm-ping` | real |
+| `migrate`, `seed`, `llm doctor` | real |
 | `score` (+ `--dry-run`, `--force`, `--limit`, `--profile`) | real; writes `scores` + `insight_sets` |
 | source adapters (UGC/NAAC/NABH/state counselling) | parsing real; fetching only through the fetch layer, not the CLI |
 | `crawl` / `worker` | **stub** — exits 2 (`WS-B`) |

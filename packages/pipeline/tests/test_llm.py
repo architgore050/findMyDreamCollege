@@ -322,8 +322,6 @@ def test_every_profile_provider_and_model_are_env_switchable() -> None:
         # `hard_pdf` reads the shared FMD_API_MODEL: FMD_HARD_PDF_MODEL was
         # removed on 2026-11-16 (docs/.../10-...md §8).
         "FMD_API_MODEL": "gemini-test",
-        "FMD_ADJUDICATE_PROVIDER": "api",
-        "FMD_ADJUDICATE_MODEL": "gpt-test",
         "FMD_ENTITY_ADJUDICATE_MODEL": "entity-test",
         "FMD_NLP_MODEL": "nlp-test",
         "FMD_VERIFY_MODEL": "verify-test",
