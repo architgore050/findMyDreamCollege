@@ -87,10 +87,18 @@ Crawl does **not** read `retry_state` (migration `0015`): its retry ledger is
 | **Scalability** | Throughput is measured against the corrected derivation, width is bounded and visible | Steady-state bar (requirements.md, corrected 2026-12-29): drain-only efficiency ≥0.8×W/E[T] from fetch completions over ≥200 attempts (this corpus at W=8, E[T]=162 s: ≥0.040 URL/s — the retired fixed 0.25 URL/s was derived from drained13ad's 32 s/URL corpus and would need W≥41 here); batch makespan ≤1.2×max(Σdur/W, max_task); fetched MB/s reported alongside any URL/s figure with E[T] and mix stated. `metadata.drain.concurrency{max_in_flight,distinct_domains,peak_submitted,peak_running,submit_window,submit_window_multiple}`; `stage.end.throughput_per_s` is **attempted-based** for crawl (`attempted/duration`, plus explicit `attempted_throughput_per_s`; planned-based figure retired — `items_out` still reports the count_key); httpx transfers carry a registry total-transfer deadline (`base + content_length/min_rate`, clamped; a transfer-phase rate projection past the deadline aborts early; expiry → `transfer_timeout` → existing timeout path, surfaced in quality-stats `crawl_insights` fetch-completions + transfer-timeout parks); insights `throughput_per_s`, `duration_ms`; quality-stats `rss_peak_mib_by_stage` (GPU n/a: `categories:[network,frontier]`) | summary metadata; `events.ndjson` (`stage.end.throughput_per_s`); quality-stats; `data/scrape-failures/completions-YYYYMM.jsonl` (every fetch: `{ts,url,domain,tier,elapsed_ms,bytes,status,kind}`) |
 | **Logging** | Real per-ref progress, failures attributable | cumulative `{counts,event:planned\|drained,source:crawl_ref}` lines (`crawl.py:381-399`); counts `fetched,stored,deduped,not_modified,rejected,failed,fetch_failed.<kind>,abstained,blocked_by_robots,unreachable_disallow,parked_timeout,timeout_deferred,network_unavailable`; detail bounded `MAX_RETAINED_OUTCOMES=1000` with `metadata.detail_bounded{kept,dropped,total,by_kind}` — counters stay exact (`ledger.py:59-64,218-236`) | `events.ndjson`, `logs/quality-stats.json`, `incidents/*.json`, `data/scrape-failures/failures-YYYYMM.jsonl` (`FetchFailure{ts,url,final_url,status,error,kind,tier,robots_reason,method,elapsed_ms,institution,stage}`, `fmd/fetch/failure_log.py:54-95`) |
 
-Effective-work definition: `effective = fetched+stored+deduped+not_modified+rejected`
-(`ledger.py:31-41`). Real-work gate: `attempted ≥ 0` (`min_count: 0` — a drained frontier
-is legal), judged on `ok` flag (`config/pipeline.yaml:316-328`). Note the known split:
-pipeline `count_key: planned` vs insights fallback sum above (`pipeline_insights.py:26-28`).
+Effective-work definition: `effective = stored + not_modified`
+(`fmd/orchestrate/ledger.py:38`, `CRAWL_EFFECTIVE_COUNT_KEYS`, imported by every
+consumer). A unit of effective work is a distinct page that preserves usable
+evidence: `stored` writes a new snapshot, `not_modified` is a conditional
+revalidation keeping an existing snapshot valid. `fetched` is the same page as
+`stored`/`deduped` and must not double-count it; `deduped` adds no new evidence;
+`rejected` (404/410), failures, abstentions, deferrals and queue bookkeeping are
+not work, so a 404-only or dedupe-only crawl reports `effective=0` and the
+zero-work warning. Real-work gate: `attempted ≥ 0` (`min_count: 0` — a drained
+frontier is legal), judged on `ok` flag (`config/pipeline.yaml:316-328`). Note the
+known split: pipeline `count_key: planned` vs insights fallback sum above
+(`pipeline_insights.py:22`).
 
 ## 4. Producer stamp
 

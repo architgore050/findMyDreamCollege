@@ -364,11 +364,12 @@ def check_stage_record(
     notes: list[str] = []
     if stage_id == CRAWL_STAGE:
         # A drained frontier is a normal outcome: every ref was already
-        # done or no URL was due. Zero effective work is an honest warning
-        # in the detail, never a gate failure; a failed crawl is still
-        # caught by the `ok` check below.
+        # done, no URL was due, or the outcomes preserved no usable evidence
+        # (404/410 rejected, deduped, abstained). Zero effective work is an
+        # honest warning in the detail, never a gate failure; a failed crawl
+        # is still caught by the `ok` check below.
         if effective == 0:
-            notes.append("zero effective work (already_done/no_due only) - warning")
+            notes.append("zero effective work (no stored/not_modified pages) - warning")
     elif gate.real_min_count > 0 and offered != 0 and work is not None and work == 0:
         # Non-crawl stages record no crawl counters, so `effective` is always
         # 0 for them; judge zero work on the stage's own work measure. A

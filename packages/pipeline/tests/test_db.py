@@ -750,6 +750,13 @@ def test_frontier_repo_backoff_and_domain_accounting(pg_database) -> None:
             repo.set_state(fetched, "done")
         repo.update_yield(domain, fetched, pages=1, valuable_pages=0.25)
     assert repo.yield_for_domain(domain) == (4, 1.0)
+    # One frontier row = one budgeted page: a multi-page or out-of-range
+    # contribution fails fast instead of silently summing fractions or clamping.
+    with pytest.raises(ValueError, match="one budgeted page"):
+        repo.update_yield(domain, url, pages=4, valuable_pages=1.0)
+    with pytest.raises(ValueError, match="one budgeted page"):
+        repo.update_yield(domain, url, pages=1, valuable_pages=2.0)
+    assert repo.yield_for_domain(domain) == (4, 1.0)
 
     until = datetime.now(UTC) + timedelta(hours=6)
     assert repo.is_quarantined(domain) is False
