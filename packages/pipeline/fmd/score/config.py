@@ -47,9 +47,7 @@ class ScoringConfig:
     filter_policy: Mapping[str, Any] = field(default_factory=dict)
 
     @classmethod
-    def from_config(
-        cls, weights: WeightsConfig, predicates: Any | None = None
-    ) -> ScoringConfig:
+    def from_config(cls, weights: WeightsConfig, predicates: Any | None = None) -> ScoringConfig:
         """Build from the typed ``WeightsConfig`` (no second YAML/mapping parse).
 
         ``predicates`` is the ninth registry file. When omitted it is read from

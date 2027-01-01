@@ -51,9 +51,7 @@ def resolve_backend(backend: str) -> str:
     """Validate a pinned backend name; no auto-resolution or priority list."""
 
     if backend not in {"deterministic", "duckdb"}:
-        raise CapabilityUnavailable(
-            backend, "pin blocking.backend to 'deterministic' or 'duckdb'"
-        )
+        raise CapabilityUnavailable(backend, "pin blocking.backend to 'deterministic' or 'duckdb'")
     return backend
 
 
