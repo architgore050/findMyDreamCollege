@@ -195,6 +195,7 @@ def test_0004_adds_roles_and_the_institution_domain_queue(schema_database, tmp_p
         "0035_claim_retirement",
         "0036_score_identity_unique",
         "0037_cost_items_food_topup_method",
+        "0038_frontier_parity_and_append_only",
     ]
     assert run_migrations(schema_database) == []
 

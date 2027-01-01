@@ -8,20 +8,23 @@ connection context.
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import json
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal
 
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from fmd.acquire.errors import ACQUISITION_FAILED_PREFIX
 from fmd.db.connection import Database, DatabaseError
 from fmd.domains import best_entity_match, normalise_host, seed_variants
 from fmd.identifiers import compact_aishe_code
+from fmd.net.policy import get_fetch_policy
 
 #: SQL predicate matching the plan reasons the planner itself writes (bare
 #: codes from crawl, stamped codes from a planning pass, or no reason at all).
@@ -485,37 +488,80 @@ class ReviewAuditRecord(ReviewAuditCreate):
 RetryStage = Literal["acquire", "extract", "plan"]
 RetrySubjectKind = Literal["document", "snapshot"]
 
-#: SQL predicate for a reason the planner itself may re-decide (mirrors
-#: :func:`fmd.plan.versioning.is_replannable_reason`). Literal ``%`` is doubled
-#: because psycopg formats the whole statement, not only the parameters.
-_PLANNER_SHAPED_REASON_SQL = (
-    "plan_reason IS NULL OR plan_reason LIKE '%%|plan_v%%' "
-    "OR plan_reason LIKE 'plan_v%%' "
-    "OR plan_reason IN ('family_undetected', 'family_undetected_text', "
-    "'family_undetected_no_text', 'not_programme_evidence', 'ambiguous_family', "
-    "'entity_undetected', 'entity_unresolved', 'entity_ambiguous', "
-    "'not_mlt_relevant', 'mlt_relevance_ambiguous', 'no_plausible_family') "
-    "OR plan_reason LIKE 'unsupported_family:%%' "
-    "OR plan_reason LIKE 'duplicate_of:%%'"
-)
+
+@functools.lru_cache(maxsize=1)
+def _plan_reason_constants() -> tuple[frozenset[str], str, str, str, str]:
+    """Load the single shared planner-reason definitions lazily.
+
+    ``fmd.plan.__init__`` imports the extract/acquire chain, which imports this
+    module, so a top-level import would be circular. Importing on first use
+    keeps :mod:`fmd.plan.versioning` and :mod:`fmd.plan.duplicates` the only
+    definitions of these codes/stamps.
+    """
+    from fmd.plan.duplicates import DUPLICATE_REASON_PREFIX
+    from fmd.plan.versioning import (
+        PLANNER_REASON_CODES,
+        STAMP_PREFIX,
+        STAMP_SEPARATOR,
+        UNSUPPORTED_FAMILY_PREFIX,
+    )
+
+    return (
+        PLANNER_REASON_CODES,
+        STAMP_PREFIX,
+        STAMP_SEPARATOR,
+        UNSUPPORTED_FAMILY_PREFIX,
+        DUPLICATE_REASON_PREFIX,
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _planner_shaped_reason_sql() -> str:
+    """SQL predicate for reasons ``fmd.plan.versioning.is_replannable_reason`` accepts.
+
+    Literal ``%`` is doubled because psycopg formats the whole statement, not
+    only the parameters.
+    """
+    codes, prefix, separator, unsupported, duplicate = _plan_reason_constants()
+    return (
+        f"plan_reason IS NULL OR plan_reason = '' "
+        f"OR plan_reason LIKE '%%{separator}{prefix}%%' "
+        f"OR plan_reason LIKE '{prefix}%%' "
+        "OR plan_reason IN (" + ", ".join("'" + code + "'" for code in sorted(codes)) + ") "
+        f"OR plan_reason LIKE '{unsupported}%%' "
+        f"OR plan_reason LIKE '{duplicate}%%'"
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _duplicate_reason_prefix() -> str:
+    return _plan_reason_constants()[4]
+
 
 #: From/where shared by the ``--retry-abstained`` queue and its terminal-held
 #: count: the documents a planner-shaped abstention describes, minus human
 #: decisions and dead URLs. Callers append the retry-state predicate and the
 #: ordering/limit, so the two queries can never disagree about the population.
-_PLAN_RETRY_SELECTION_SQL = (
-    "FROM documents d WHERE "
-    "d.plan_state IN ('abstained', 'needs_review') "
-    "AND (" + _PLANNER_SHAPED_REASON_SQL + ") "
-    "AND (d.http_status IS NULL OR d.http_status NOT IN (404, 410)) "
-    "AND NOT EXISTS (SELECT 1 FROM review_audit r "
-    "  WHERE r.kind = 'document' AND r.subject_id = d.id) "
-)
+def _plan_retry_selection_sql() -> str:
+    return (
+        "FROM documents d WHERE "
+        "d.plan_state IN ('abstained', 'needs_review') "
+        "AND (" + _planner_shaped_reason_sql() + ") "
+        "AND (d.http_status IS NULL OR d.http_status NOT IN (404, 410)) "
+        "AND NOT EXISTS (SELECT 1 FROM review_audit r "
+        "  WHERE r.kind = 'document' AND r.subject_id = d.id) "
+    )
 
-#: Prefix of ``documents.plan_reason`` on a byte-identical alias
-#: (:mod:`fmd.plan.duplicates`): ``duplicate_of:<canonical id>``, optionally
-#: followed by the planner stamp. Aliases are never extracted.
-_DUPLICATE_REASON_PREFIX = "duplicate_of:"
+
+#: Failure reasons that are terminal regardless of the remaining attempt
+#: budget: the stage's own retry/acquisition ledgers are exhausted, so no
+#: later re-extraction can succeed. Transient failures (an exception, a missing
+#: target) remain retryable while ``attempts < max_attempts``.
+_TERMINAL_GAPFILL_FAILURE_PREFIXES = (
+    "field_exhausted",
+    "extract_retry_exhausted:",
+    ACQUISITION_FAILED_PREFIX,
+)
 
 #: A pending human-adjudication request written by the recognition reconciler
 #: into ``claims.verification_notes``. Such a claim queues for review even when
@@ -524,12 +570,6 @@ _DUPLICATE_REASON_PREFIX = "duplicate_of:"
 _RECOGNITION_REVIEW_SQL = (
     "COALESCE(verification_notes->'recognition_reconcile'->>'decision', '') = 'needs_review'"
 )
-
-#: Plan reasons that are terminal extraction refusals: the text-level admission
-#: gates (:class:`fmd.plan.gates.AdmissionPolicy`) write them after reading the
-#: acquired text. The extract queue skips such documents (unless ``--force``) so
-#: a refused document is never re-acquired forever.
-_EXTRACT_REFUSAL_REASON_PREFIXES = ("not_mlt_relevant", "no_mlt_programme")
 
 
 class RetryStateRecord(RowModel):
@@ -1536,7 +1576,7 @@ class EntitiesRepo:
                 raise ValueError(
                     f"target entity {into_entity_id} is itself merged; merge into the survivor"
                 )
-            evidence = self._reparent_evidence(conn, entity_id, into_entity_id)
+            evidence = self._reparent_evidence(conn, entity_id, into_entity_id, operation="merge")
             invalidated = self._invalidate_scores(conn, entity_id, into_entity_id)
             row = conn.execute(
                 """
@@ -1585,7 +1625,38 @@ class EntitiesRepo:
     def _ids(rows: list[Any]) -> list[int]:
         return [int(row["id"]) for row in rows]
 
-    def _reparent_evidence(self, conn: Any, source: int, target: int) -> dict[str, Any]:
+    @staticmethod
+    def _record_attribution_events(
+        conn: Any,
+        claim_ids: Sequence[int],
+        old_entity_id: int,
+        new_entity_id: int,
+        operation: Literal["merge", "unmerge"],
+    ) -> None:
+        """Append old/new attribution for every claim before its entity moves.
+
+        The claims append-only trigger (migration 0038) refuses an entity_id
+        change without a matching event in the same transaction, so no claim
+        can be silently re-attributed.
+        """
+        if not claim_ids:
+            return
+        conn.execute(
+            "INSERT INTO entity_attribution_events "
+            "    (claim_id, old_entity_id, new_entity_id, operation) "
+            "SELECT id, %s, %s, %s FROM claims "
+            "WHERE id = ANY(%s) AND entity_id = %s ORDER BY id",
+            (old_entity_id, new_entity_id, operation, list(claim_ids), old_entity_id),
+        )
+
+    def _reparent_evidence(
+        self,
+        conn: Any,
+        source: int,
+        target: int,
+        *,
+        operation: Literal["merge", "unmerge"] = "merge",
+    ) -> dict[str, Any]:
         """Move every entity-owned row from ``source`` to ``target``.
 
         Returns the exact id sets that moved. Dependent rows that follow by FK
@@ -1604,6 +1675,7 @@ class EntitiesRepo:
             ).fetchall()
         )
         if claim_ids:
+            self._record_attribution_events(conn, claim_ids, source, target, operation)
             conn.execute("UPDATE claims SET entity_id = %s WHERE entity_id = %s", (target, source))
 
         # An alias already present on the target would violate the
@@ -1834,6 +1906,8 @@ class EntitiesRepo:
             for key in ("claims", "aliases"):
                 ids = [int(value) for value in moved.get(key) or []]
                 if ids:
+                    if key == "claims":
+                        self._record_attribution_events(conn, ids, previous, entity_id, "unmerge")
                     table = "claims" if key == "claims" else "entity_aliases"
                     column = "entity_id"
                     cursor = conn.execute(
@@ -2327,7 +2401,7 @@ class DocumentsRepo:
             role = row["role"] or "evidence"
             if role != "evidence":
                 reason = "not_applicable"
-            elif (row["plan_reason"] or "").startswith(_DUPLICATE_REASON_PREFIX):
+            elif (row["plan_reason"] or "").startswith(_duplicate_reason_prefix()):
                 reason = "duplicate"
             else:
                 family = row["extraction_family"]
@@ -2427,7 +2501,7 @@ class DocumentsRepo:
             with self.db.connection() as conn:
                 rows = conn.execute(
                     "SELECT d.* "
-                    + _PLAN_RETRY_SELECTION_SQL
+                    + _plan_retry_selection_sql()
                     + "AND NOT EXISTS (SELECT 1 FROM retry_state rs "
                     "  WHERE rs.subject_kind = 'document' AND rs.subject_id = d.id "
                     "  AND rs.stage = 'plan' "
@@ -2465,7 +2539,11 @@ class DocumentsRepo:
                 "SELECT * FROM documents WHERE plan_state IN "
                 "('linked', 'needs_review', 'abstained', 'not_applicable') "
                 "AND (http_status IS NULL OR http_status NOT IN (404, 410)) "
-                "AND (" + _PLANNER_SHAPED_REASON_SQL + ")" + stale_filter + " ORDER BY id LIMIT %s",
+                "AND ("
+                + _planner_shaped_reason_sql()
+                + ")"
+                + stale_filter
+                + " ORDER BY id LIMIT %s",
                 tuple(params),
             ).fetchall()
         return [_document(row) for row in rows]
@@ -2481,7 +2559,7 @@ class DocumentsRepo:
         with self.db.connection() as conn:
             row = conn.execute(
                 "SELECT count(*) AS n "
-                + _PLAN_RETRY_SELECTION_SQL
+                + _plan_retry_selection_sql()
                 + "AND EXISTS (SELECT 1 FROM retry_state rs "
                 "  WHERE rs.subject_kind = 'document' AND rs.subject_id = d.id "
                 "  AND rs.stage = 'plan' AND rs.terminal)"
@@ -3553,11 +3631,14 @@ class SnapshotsRepo:
         derivation_version: str | None = None,
         schema_versions: Sequence[str] | None = None,
     ) -> list[SnapshotRecord]:
-        """Snapshots whose document is planned: family + entity in columns.
+        """Snapshots whose document is linked: family + entity in columns.
 
-        This is the extract queue after migration 0003. A document that is not
-        planned (no family, no entity, or ``needs_review``) is never selected, so
-        it cannot be silently extracted against the wrong entity. The resume
+        This is the single extractability predicate shared with the drain probe
+        (:meth:`fmd.orchestrate.pipeline.probe_pending_work`) and the planner's
+        ``linked`` state. Crawl-era rows with ``plan_state IS NULL`` but a
+        family + entity are treated as linked; ``needs_review``, ``abstained``
+        (including MLT/relevance refusals — answered, not dropped) and
+        ``planned`` are never extracted against an undecided entity. The resume
         key and ``prefer_unprocessed`` ordering are :meth:`list_without_extraction`'s.
 
         Retry semantics (migration 0015): a parked acquisition failure, an
@@ -3574,22 +3655,18 @@ class SnapshotsRepo:
             " JOIN documents d ON d.id = s.document_id"
             " WHERE d.role = 'evidence'"
             " AND d.extraction_family IS NOT NULL AND d.entity_id IS NOT NULL"
-            " AND (d.plan_state IS NULL OR d.plan_state <> 'needs_review')"
+            # One extractability predicate: only `linked` decisions are work.
+            # Crawl-era rows with NULL plan_state but a family+entity are
+            # treated as linked; `needs_review`, `abstained` (including MLT /
+            # relevance refusals, which are answers, not dropped rows) and
+            # `planned` are never extracted.
+            " AND (d.plan_state = 'linked' OR d.plan_state IS NULL)"
             # A byte-identical alias shares its canonical's family/entity but is
             # never extracted: the canonical document owns those bytes.
             " AND (d.plan_reason IS NULL OR d.plan_reason NOT LIKE %s)"
         )
-        params: list[Any] = [f"{_DUPLICATE_REASON_PREFIX}%"]
+        params: list[Any] = [f"{_duplicate_reason_prefix()}%"]
         if tool_version is not None:
-            # Terminal admission refusals (relevance/programme gates on the
-            # acquired text): the document was answered "no", so it is not
-            # re-acquired every run. --force still re-reads it on request.
-            sql += " AND (d.plan_reason IS NULL OR ("
-            sql += " AND ".join(
-                "d.plan_reason NOT LIKE %s" for _ in _EXTRACT_REFUSAL_REASON_PREFIXES
-            )
-            sql += "))"
-            params.extend(f"{prefix}%" for prefix in _EXTRACT_REFUSAL_REASON_PREFIXES)
             sql += (
                 # Retry gates: a subject backing off, at its bound or settled
                 # is not work this cycle can do (and a settled row is never
@@ -3937,6 +4014,20 @@ class ClaimsRepo:
         if row is None:
             raise ValueError(f"claim {claim_id} does not exist")
         return _claim(row)
+
+    def verification_history(self, claim_id: int) -> list[dict[str, Any]]:
+        """Every verification verdict change for a claim, oldest first.
+
+        Written by the migration 0038 trigger in the same transaction as the
+        UPDATE, so every write path (single verdict, batch, stale-verification
+        sweep) leaves an append-only audit record.
+        """
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM claim_verifications WHERE claim_id = %s ORDER BY id",
+                (claim_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def record_verifications(
         self, items: Iterable[tuple[int, ClaimVerification]]
@@ -4328,7 +4419,12 @@ class ClaimsRepo:
         return ClaimEvidencePage(items=items, total=int(total_row["n"]) if total_row else 0)
 
     def supersede(self, old_claim_id: int, new_claim_id: int) -> ClaimRecord:
-        """Point the old row at its replacement. This is the only claim UPDATE."""
+        """Point the old row at its replacement (append-only retirement marker).
+
+        Migration 0038 enforces immutability of claim content/identity; only
+        verification columns, ``superseded_by`` and ``retired_at`` may change,
+        and ``entity_id`` may move only with an attribution event.
+        """
         if old_claim_id == new_claim_id:
             raise ValueError("a claim cannot supersede itself")
         with self.db.connection() as conn:
@@ -4753,6 +4849,85 @@ class ProgrammesRepo:
         created = bool(row.pop("inserted", False))
         return _programme(row), created
 
+    @staticmethod
+    def _materialisation_claim_from_sql(inventory_evidence_predicates: Sequence[str]) -> str:
+        """Shared FROM/WHERE for both the list and grouped streaming reads."""
+        return """
+                FROM claims c
+                JOIN extractions x ON x.id = c.extraction_id
+                JOIN snapshots s ON s.id = x.snapshot_id
+                JOIN documents d ON d.id = s.document_id
+                JOIN entities e ON e.id = c.entity_id
+                WHERE c.verification_status = 'supported'
+                  AND c.superseded_by IS NULL AND c.retired_at IS NULL
+                  AND c.method <> 'modelled'
+                  AND (
+                      d.role = 'evidence'
+                      OR (d.role = 'inventory' AND c.predicate = ANY(%s))
+                  )
+                  AND e.kind = 'institution'
+        """
+
+    _MATERIALISATION_CLAIM_COLUMNS = """
+                SELECT c.id, c.entity_id, c.predicate, c.value_json AS value, c.unit,
+                       c.qualifier_json AS qualifier, c.confidence, c.observed_at,
+                       c.method, c.extraction_id, c.superseded_by, c.quote,
+                       c.verification_status, d.role AS document_role,
+                       x.snapshot_id, s.document_id,
+                       d.extraction_family AS document_family,
+                       x.structure_json ->> 'family' AS extraction_family
+        """
+
+    def iter_materialisation_claims(
+        self,
+        *,
+        inventory_evidence_predicates: Sequence[str] = (),
+        batch_size: int = 500,
+    ) -> Iterator[tuple[int, list[dict[str, Any]]]]:
+        """Yield ``(entity_id, claims)`` groups in SQL entity order, bounded.
+
+        CR-66: no ``fetchall`` of the whole claims table into Python. The
+        database orders and keyset-pages by ``(entity_id, id)`` so each fetch
+        returns at most ``batch_size`` rows and Python holds one institution's
+        claims at a time. Grouping by entity matches the per-institution
+        folding in :mod:`fmd.ingest.materialise`.
+        """
+        if batch_size < 1:
+            raise ValueError(f"batch_size must be >= 1, got {batch_size!r}")
+        from_sql = self._materialisation_claim_from_sql(inventory_evidence_predicates)
+        params: list[Any] = [list(inventory_evidence_predicates)]
+        pending: list[dict[str, Any]] = []
+        pending_entity: int | None = None
+        last_entity = 0
+        last_id = 0
+        with self.db.connection() as conn:
+            while True:
+                rows = conn.execute(
+                    self._MATERIALISATION_CLAIM_COLUMNS
+                    + from_sql
+                    + """
+                      AND (c.entity_id, c.id) > (%s, %s)
+                      ORDER BY c.entity_id, c.id
+                      LIMIT %s
+                    """,
+                    (*params, last_entity, last_id, batch_size),
+                ).fetchall()
+                if not rows:
+                    break
+                for row in rows:
+                    claim = dict(row)
+                    entity_id = int(claim["entity_id"])
+                    if pending_entity is not None and entity_id != pending_entity:
+                        yield pending_entity, pending
+                        pending = []
+                    pending_entity = entity_id
+                    pending.append(claim)
+                    last_entity, last_id = entity_id, int(claim["id"])
+                if len(rows) < batch_size:
+                    break
+        if pending_entity is not None:
+            yield pending_entity, pending
+
     def materialisation_claims(
         self, *, inventory_evidence_predicates: Sequence[str] = ()
     ) -> list[dict[str, Any]]:
@@ -4776,29 +4951,9 @@ class ProgrammesRepo:
         """
         with self.db.connection() as conn:
             rows = conn.execute(
-                """
-                SELECT c.id, c.entity_id, c.predicate, c.value_json AS value, c.unit,
-                       c.qualifier_json AS qualifier, c.confidence, c.observed_at,
-                       c.method, c.extraction_id, c.superseded_by, c.quote,
-                       c.verification_status, d.role AS document_role,
-                       x.snapshot_id, s.document_id,
-                       d.extraction_family AS document_family,
-                       x.structure_json ->> 'family' AS extraction_family
-                FROM claims c
-                JOIN extractions x ON x.id = c.extraction_id
-                JOIN snapshots s ON s.id = x.snapshot_id
-                JOIN documents d ON d.id = s.document_id
-                JOIN entities e ON e.id = c.entity_id
-                WHERE c.verification_status = 'supported'
-                  AND c.superseded_by IS NULL AND c.retired_at IS NULL
-                  AND c.method <> 'modelled'
-                  AND (
-                      d.role = 'evidence'
-                      OR (d.role = 'inventory' AND c.predicate = ANY(%s))
-                  )
-                  AND e.kind = 'institution'
-                ORDER BY c.id
-                """,
+                self._MATERIALISATION_CLAIM_COLUMNS
+                + self._materialisation_claim_from_sql(inventory_evidence_predicates)
+                + " ORDER BY c.id",
                 (list(inventory_evidence_predicates),),
             ).fetchall()
         return [dict(row) for row in rows]
@@ -6131,13 +6286,38 @@ class GapfillRepo:
         self.db = database
 
     def list_latest_extractions(self, limit: int) -> list[dict[str, Any]]:
-        """The newest extraction of every snapshot, newest first, bounded.
+        """The newest extraction of the next ``limit`` snapshots, newest first.
 
-        One row per snapshot with the document/entity context the gap collector
-        needs; the outcomes themselves stay in ``structure_json`` so no schema
-        change is needed to read them.
+        CR-67: the bound is a *keyset window over snapshots applied in SQL
+        before* ``DISTINCT ON``, with the cursor persisted in
+        ``gapfill_scan_cursor``. Previously ``DISTINCT ON`` scanned every
+        extraction in the corpus and ``LIMIT`` truncated the result, so once
+        the corpus exceeded ``max_extractions_scanned`` the oldest snapshots'
+        gaps were never collected. Each cycle advances to the next window and
+        wraps at the end of the table, so every snapshot is visited within
+        ``ceil(snapshots / limit)`` cycles at bounded scan cost.
         """
+        if limit < 1:
+            raise ValueError(f"limit must be >= 1, got {limit!r}")
         with self.db.connection() as conn:
+            cursor_row = conn.execute(
+                "SELECT last_snapshot_id FROM gapfill_scan_cursor WHERE id = 1"
+            ).fetchone()
+            cursor = int(cursor_row["last_snapshot_id"]) if cursor_row else 0
+            window_ids = [
+                int(row["id"])
+                for row in conn.execute(
+                    "SELECT id FROM snapshots WHERE id > %s ORDER BY id LIMIT %s",
+                    (cursor, limit),
+                ).fetchall()
+            ]
+            next_cursor = max(window_ids) if len(window_ids) == limit else 0
+            conn.execute(
+                "UPDATE gapfill_scan_cursor SET last_snapshot_id = %s WHERE id = 1",
+                (next_cursor,),
+            )
+            if not window_ids:
+                return []
             rows = conn.execute(
                 """
                 SELECT * FROM (
@@ -6162,12 +6342,12 @@ class GapfillRepo:
                     JOIN snapshots s ON s.id = e.snapshot_id
                     JOIN documents d ON d.id = s.document_id
                     LEFT JOIN entities ent ON ent.id = d.entity_id
+                    WHERE e.snapshot_id = ANY(%s)
                     ORDER BY e.snapshot_id, e.id DESC
                 ) latest
                 ORDER BY extraction_id DESC
-                LIMIT %s
                 """,
-                (limit,),
+                (window_ids,),
             ).fetchall()
         return [dict(row) for row in rows]
 
@@ -6226,6 +6406,18 @@ class GapfillRequestsRepo:
         """
         if max_attempts < 1:
             raise ValueError(f"max_attempts must be >= 1, got {max_attempts!r}")
+        # One atomic version-keyed upsert under a row lock: a transient failure
+        # can be re-queued while attempts < max_attempts, a pending row stays
+        # untouched, and an exhausted/terminal row is never resurrected.
+        retryable = (
+            "gapfill_requests.attempts < %s AND NOT ("
+            + " OR ".join(
+                "COALESCE(gapfill_requests.failure_reason, '') LIKE %s"
+                for _ in _TERMINAL_GAPFILL_FAILURE_PREFIXES
+            )
+            + ")"
+        )
+        patterns = tuple(f"{prefix}%" for prefix in _TERMINAL_GAPFILL_FAILURE_PREFIXES)
         values = (
             request.gap_id,
             request.extraction_id,
@@ -6238,40 +6430,75 @@ class GapfillRequestsRepo:
             request.hint,
         )
         with self.db.connection() as conn:
+            previous = conn.execute(
+                "SELECT status, attempts, failure_reason FROM gapfill_requests "
+                "WHERE snapshot_id = %s AND field = %s FOR UPDATE",
+                (request.snapshot_id, request.field),
+            ).fetchone()
             row = conn.execute(
-                """
-                UPDATE gapfill_requests
-                SET gap_id = %s, extraction_id = %s, document_id = %s, entity_id = %s,
-                    family = %s, field = %s, predicate = %s, question = %s, hint = %s,
-                    status = 'pending', attempts = attempts + 1,
-                    consumed_by_extraction_id = NULL, consumed_at = NULL,
-                    failure_reason = NULL
-                WHERE snapshot_id = %s AND field = %s
-                  AND status IN ('consumed', 'failed')
-                  AND attempts < %s
+                f"""
+                INSERT INTO gapfill_requests
+                    (gap_id, snapshot_id, extraction_id, document_id, entity_id,
+                     family, field, predicate, question, hint, attempts, status)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1, 'pending')
+                ON CONFLICT (snapshot_id, field) DO UPDATE SET
+                    gap_id = CASE WHEN gapfill_requests.status = 'pending'
+                                  THEN gapfill_requests.gap_id ELSE EXCLUDED.gap_id END,
+                    extraction_id = CASE WHEN gapfill_requests.status = 'pending'
+                                  THEN gapfill_requests.extraction_id
+                                  ELSE EXCLUDED.extraction_id END,
+                    document_id = CASE WHEN gapfill_requests.status = 'pending'
+                                  THEN gapfill_requests.document_id
+                                  ELSE EXCLUDED.document_id END,
+                    entity_id = CASE WHEN gapfill_requests.status = 'pending'
+                                  THEN gapfill_requests.entity_id ELSE EXCLUDED.entity_id END,
+                    family = CASE WHEN gapfill_requests.status = 'pending'
+                                  THEN gapfill_requests.family ELSE EXCLUDED.family END,
+                    predicate = CASE WHEN gapfill_requests.status = 'pending'
+                                  THEN gapfill_requests.predicate ELSE EXCLUDED.predicate END,
+                    question = CASE WHEN gapfill_requests.status = 'pending'
+                                  THEN gapfill_requests.question ELSE EXCLUDED.question END,
+                    hint = CASE WHEN gapfill_requests.status = 'pending'
+                                  THEN gapfill_requests.hint ELSE EXCLUDED.hint END,
+                    status = CASE WHEN gapfill_requests.status = 'pending' THEN 'pending'
+                                  WHEN {retryable} THEN 'pending'
+                                  ELSE gapfill_requests.status END,
+                    attempts = CASE WHEN gapfill_requests.status = 'pending'
+                                    THEN gapfill_requests.attempts
+                                    WHEN {retryable}
+                                    THEN gapfill_requests.attempts + 1
+                                    ELSE gapfill_requests.attempts END,
+                    consumed_by_extraction_id = CASE
+                        WHEN gapfill_requests.status = 'pending'
+                            THEN gapfill_requests.consumed_by_extraction_id
+                        WHEN {retryable} THEN NULL
+                        ELSE gapfill_requests.consumed_by_extraction_id END,
+                    consumed_at = CASE
+                        WHEN gapfill_requests.status = 'pending' THEN gapfill_requests.consumed_at
+                        WHEN {retryable} THEN NULL
+                        ELSE gapfill_requests.consumed_at END,
+                    failure_reason = CASE
+                        WHEN gapfill_requests.status = 'pending'
+                            THEN gapfill_requests.failure_reason
+                        WHEN {retryable} THEN NULL
+                        ELSE gapfill_requests.failure_reason END
                 RETURNING *
                 """,
-                (*values, request.snapshot_id, request.field, max_attempts),
+                (
+                    request.gap_id,
+                    request.snapshot_id,
+                    *values[1:],
+                    *(value for _ in range(5) for value in (max_attempts, *patterns)),
+                ),
             ).fetchone()
-            queued_now = row is not None
-            if row is None:
-                row = conn.execute(
-                    """
-                    INSERT INTO gapfill_requests
-                        (gap_id, snapshot_id, extraction_id, document_id, entity_id,
-                         family, field, predicate, question, hint, attempts)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1)
-                    ON CONFLICT (snapshot_id, field) DO NOTHING
-                    RETURNING *
-                    """,
-                    (request.gap_id, request.snapshot_id, *values[1:]),
-                ).fetchone()
-                queued_now = row is not None
-            if row is None:
-                row = conn.execute(
-                    "SELECT * FROM gapfill_requests WHERE snapshot_id = %s AND field = %s",
-                    (request.snapshot_id, request.field),
-                ).fetchone()
+            terminal_prior = previous is not None and str(
+                previous["failure_reason"] or ""
+            ).startswith(_TERMINAL_GAPFILL_FAILURE_PREFIXES)
+            queued_now = previous is None or (
+                previous["status"] in ("consumed", "failed")
+                and int(previous["attempts"]) < max_attempts
+                and not terminal_prior
+            )
             if (
                 row is not None
                 and row["status"] == "consumed"
@@ -6392,25 +6619,31 @@ class GapfillRequestsRepo:
         return {(int(row["snapshot_id"]), str(row["field"])) for row in rows}
 
     def failed_pairs(self, *, max_attempts: int) -> set[tuple[int, str]]:
-        """``(snapshot_id, field)`` pairs whose request is terminal.
+        """``(snapshot_id, field)`` pairs whose request is *terminal*.
 
-        A failed row is terminal for gap-fill: re-planning the same gap can
-        never queue new work, it only burns the run's gap budget. A ``consumed``
-        row at the attempt bound is terminal too - :meth:`consume` settles it
-        ``failed``, and this clause covers the race where gap-fill reads the row
-        before that settle lands. The gap context excludes these pairs from
-        collection.
+        A transient ``failed`` row below the attempt bound is retryable through
+        :meth:`create`, so it must stay visible to gap-fill collection; only a
+        row at its attempt bound or carrying a terminal exhaustion reason
+        (``field_exhausted``, ``extract_retry_exhausted:*``,
+        ``acquisition_failed:*``) is excluded. A ``consumed`` row at the bound
+        is terminal too - :meth:`consume` settles it ``failed``, and this clause
+        covers the race where gap-fill reads the row before that settle lands.
         """
         if max_attempts < 1:
             raise ValueError(f"max_attempts must be >= 1, got {max_attempts!r}")
+        terminal_reasons = " OR ".join(
+            "failure_reason LIKE %s" for _ in _TERMINAL_GAPFILL_FAILURE_PREFIXES
+        )
+        patterns = tuple(f"{prefix}%" for prefix in _TERMINAL_GAPFILL_FAILURE_PREFIXES)
         with self.db.connection() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT snapshot_id, field FROM gapfill_requests
-                WHERE status = 'failed'
+                WHERE (status = 'failed'
+                       AND (attempts >= %s OR {terminal_reasons}))
                    OR (status = 'consumed' AND attempts >= %s)
                 """,
-                (max_attempts,),
+                (max_attempts, *patterns, max_attempts),
             ).fetchall()
         return {(int(row["snapshot_id"]), str(row["field"])) for row in rows}
 
@@ -6617,7 +6850,8 @@ class CrawlFrontierRepo:
     def enqueue(self, item: FrontierUpsert) -> FrontierRecord:
         # Insert/dedupe only. ``LEAST`` keeps the earliest schedule for a URL
         # discovered twice; a retry must use ``set_next_allowed_at`` instead so
-        # backoff can move the URL later.
+        # backoff can move the URL later. ``completed_at`` is deliberately not
+        # written on conflict: a rediscovery must not reset the cadence clock.
         with self.db.connection() as conn:
             row = conn.execute(
                 """
@@ -6777,33 +7011,48 @@ class CrawlFrontierRepo:
             ).fetchall()
         return {str(row["source_id"]): int(row["n"]) for row in rows}
 
-    def has_pending(self, at: datetime) -> bool:
+    def has_pending(
+        self, at: datetime, *, source_cadence_days: Mapping[str, float] | None = None
+    ) -> bool:
         """Is there frontier work a drain cycle could do now?
 
         A ``queued`` row counts only once ``next_allowed_at`` has elapsed: a
         row waiting out retry/rate-limit backoff is not work this cycle can do,
         and counting it would busy-loop the ``--until-drained`` chain. The same
-        stamp decides the parked rows: ``failed`` rows and 404/410 expired
-        ``done`` rows count again when ``revive_due`` can wake them.
-        ``in_progress`` is a durable claim. It counts as pending because a
-        later cycle requeues it (crash recovery, :meth:`requeue_in_progress`):
-        a claim left by a killed crawl is exactly the work the drain loop must
-        still run, not a row to forget.
+        stamp decides the parked rows: ``failed`` and ``quarantined`` rows and
+        404/410 expired ``done`` rows count again when ``revive_due`` can wake
+        them. ``in_progress`` is a durable claim. It counts as pending because a
+        later cycle requeues it once its lease expires (crash recovery,
+        :meth:`requeue_in_progress`): a claim left by a killed crawl is exactly
+        the work the drain loop must still run, not a row to forget.
         """
-        with self.db.connection() as conn:
-            row = conn.execute(
-                """
+        sql = """
                 SELECT EXISTS (
                     SELECT 1 FROM crawl_frontier
                     WHERE (state = 'queued' AND next_allowed_at <= %s)
                        OR state = 'in_progress'
-                       OR (state = 'failed' AND next_allowed_at <= %s)
+                       OR (state IN ('failed', 'quarantined') AND next_allowed_at <= %s)
                        OR (state = 'done' AND expired_at IS NOT NULL
                            AND next_allowed_at <= %s)
-                ) AS pending
-                """,
-                (at, at, at),
-            ).fetchone()
+        """
+        args: list[Any] = [at, at, at]
+        if source_cadence_days:
+            pairs = [(str(k), float(v)) for k, v in source_cadence_days.items()]
+            if pairs:
+                values = ", ".join("(%s, %s)" for _ in pairs)
+                sql += f""" OR (state = 'done' AND expired_at IS NULL AND EXISTS (
+                        SELECT 1 FROM (VALUES {values}) AS c(source_id, cadence_days)
+                        WHERE c.source_id = COALESCE(crawl_frontier.source_id, '')
+                          AND COALESCE(crawl_frontier.completed_at,
+                                       crawl_frontier.next_allowed_at)
+                              <= %s - (c.cadence_days * interval '1 day')
+                    ))
+                """
+                args.extend(value for pair in pairs for value in pair)
+                args.append(at)
+        sql += "                ) AS pending"
+        with self.db.connection() as conn:
+            row = conn.execute(sql, tuple(args)).fetchone()
         return bool(row and row["pending"])
 
     def set_state(
@@ -6828,19 +7077,38 @@ class CrawlFrontierRepo:
             ).fetchone()
         return FrontierRecord.model_validate(row) if row else None
 
-    def requeue_in_progress(self) -> int:
-        """Release claims a dead crawl left behind (crash recovery).
+    def stamp_completed_at(self, url: str, when: datetime) -> None:
+        """Stamp the completion time cadence revival measures age from.
 
-        A claim is committed before its fetch, so a crash leaves it behind.
-        Stages run one process at a time; anything still ``in_progress`` when a
-        drain starts is therefore resumable work, never a live fetch.
+        Mirror of :meth:`fmd.frontier.queue.InMemoryFrontierRepo.stamp_completed_at`
+        called by :meth:`fmd.frontier.queue.Frontier.complete`. A rediscovery
+        upsert leaves this stamp alone; a cadence revival clears it.
         """
+        with self.db.connection() as conn:
+            conn.execute(
+                "UPDATE crawl_frontier SET completed_at = %s WHERE url = %s",
+                (when, url),
+            )
+
+    def requeue_in_progress(self, at: datetime | None = None, lease_s: float | None = None) -> int:
+        """Release *stale* claims only (lease semantics, ARCH-18).
+
+        A claim is committed before its fetch, so a crash leaves it behind, but
+        a live concurrent drain may hold a fresh claim. Only claims untouched
+        for at least the registry lease (``get_fetch_policy().frontier_lease_s``)
+        are resumable work; ``at``/``lease_s`` are test/time-travel overrides.
+        """
+        when = at or datetime.now(UTC)
+        lease = get_fetch_policy().frontier_lease_s if lease_s is None else float(lease_s)
+        cutoff = when - timedelta(seconds=lease)
         with self.db.connection() as conn:
             cursor = conn.execute(
                 """
                 UPDATE crawl_frontier SET state = 'queued', updated_at = now()
                 WHERE state = 'in_progress'
-                """
+                  AND (updated_at IS NULL OR updated_at <= %s)
+                """,
+                (cutoff,),
             )
             return int(cursor.rowcount or 0)
 
@@ -6933,6 +7201,89 @@ class CrawlFrontierRepo:
                     """,
                     (at, limit),
                 )
+            return int(cursor.rowcount or 0)
+
+    def revive_quarantined(self, at: datetime, limit: int | None = None) -> int:
+        """Requeue blocked rows whose timestamped quarantine cooldown elapsed.
+
+        ``Frontier.fail(blocked=True)`` stamps ``next_allowed_at`` at quarantine
+        time with the registry ``blocked_recheck_s``, so revival is driven by a
+        durable timestamp in Postgres exactly like the in-memory queue.
+        """
+        with self.db.connection() as conn:
+            if limit is None:
+                cursor = conn.execute(
+                    """
+                    UPDATE crawl_frontier SET state = 'queued', updated_at = now()
+                    WHERE state = 'quarantined' AND next_allowed_at <= %s
+                    """,
+                    (at,),
+                )
+            else:
+                cursor = conn.execute(
+                    """
+                    UPDATE crawl_frontier SET state = 'queued', updated_at = now()
+                    WHERE url IN (
+                        SELECT url FROM crawl_frontier
+                        WHERE state = 'quarantined' AND next_allowed_at <= %s
+                        ORDER BY next_allowed_at ASC, url ASC
+                        LIMIT %s
+                    )
+                    """,
+                    (at, limit),
+                )
+            return int(cursor.rowcount or 0)
+
+    def revive_cadence_due(
+        self,
+        at: datetime,
+        cadence_days_by_source: Mapping[str, float],
+        limit: int | None = None,
+    ) -> int:
+        """Requeue ``done`` rows older than their source's registry cadence.
+
+        The cadence selection is entirely in SQL: values from the caller's
+        source registry (``sources.cadence_days``) are joined to ``crawl_frontier``
+        and compared against ``COALESCE(completed_at, next_allowed_at)`` (the
+        legacy fallback for rows completed before completion stamping). Expired
+        404 rows are excluded (``revive_expired`` owns those), revival resets
+        the retry budget and clears the completion stamp so the next cycle
+        starts a fresh clock. ``limit`` caps waking (oldest stamp first).
+        """
+        pairs = [
+            (str(source_id), float(cadence))
+            for source_id, cadence in cadence_days_by_source.items()
+            if cadence is not None
+        ]
+        if not pairs:
+            return 0
+        values = ", ".join("(%s, %s)" for _ in pairs)
+        args: list[Any] = [value for pair in pairs for value in pair]
+        args.append(at)
+        limit_sql = ""
+        if limit is not None:
+            limit_sql = " LIMIT %s"
+            args.append(limit)
+        sql = f"""
+            WITH cadence(source_id, cadence_days) AS (VALUES {values}),
+            due AS (
+                SELECT cf.url
+                FROM crawl_frontier cf
+                JOIN cadence c ON c.source_id = COALESCE(cf.source_id, '')
+                WHERE cf.state = 'done'
+                  AND cf.expired_at IS NULL
+                  AND COALESCE(cf.completed_at, cf.next_allowed_at)
+                      <= %s - (c.cadence_days * interval '1 day')
+                ORDER BY cf.next_allowed_at ASC, cf.url ASC
+                {limit_sql}
+            )
+            UPDATE crawl_frontier cf
+            SET state = 'queued', attempts = 0, completed_at = NULL, updated_at = now()
+            FROM due
+            WHERE cf.url = due.url
+        """
+        with self.db.connection() as conn:
+            cursor = conn.execute(sql, tuple(args))
             return int(cursor.rowcount or 0)
 
     def count_by_state(self) -> dict[str, int]:

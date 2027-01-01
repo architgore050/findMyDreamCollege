@@ -66,6 +66,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -681,20 +682,51 @@ def materialise_programmes(
     that would otherwise be left untouched.
     """
     mapping = mapping or ProgrammeMapping.from_params(None)
+    stream = getattr(programmes, "iter_materialisation_claims", None)
     fetch = getattr(programmes, "materialisation_claims", None)
-    claims: list[Any] = (
-        list(fetch(inventory_evidence_predicates=mapping.institution_recognition_predicates) or [])
-        if callable(fetch)
-        else []
-    )
     field_for_predicate = field_for_predicate_map(mapping)
+    resolve_institution = _resolve_institution_fn(entities)
 
-    drafts, rejected = programme_drafts(
-        claims,
-        mapping,
-        resolve_institution=_resolve_institution_fn(entities),
-        scoper=scoper,
-    )
+    if callable(stream):
+        # CR-66: SQL-side grouped reads hold one institution's claims at a
+        # time; only name claims (the gap-fill anchors) are retained after
+        # drafting, instead of every claim in the corpus.
+        drafts: list[ProgrammeDraft] = []
+        rejected: list[dict[str, Any]] = []
+        claims_count = 0
+        anchor_claims: dict[int, Any] = {}
+        for _entity_id, entity_claims in stream(
+            inventory_evidence_predicates=mapping.institution_recognition_predicates
+        ):
+            claims_count += len(entity_claims)
+            group_drafts, group_rejected = programme_drafts(
+                entity_claims,
+                mapping,
+                resolve_institution=resolve_institution,
+                scoper=scoper,
+            )
+            drafts.extend(group_drafts)
+            rejected.extend(group_rejected)
+            for claim in entity_claims:
+                if _get(claim, "predicate") in mapping.name_predicates:
+                    anchor_claims[int(_get(claim, "id", 0) or 0)] = claim
+        claims: list[Any] = list(anchor_claims.values())
+    else:
+        claims = (
+            list(
+                fetch(inventory_evidence_predicates=mapping.institution_recognition_predicates)
+                or []
+            )
+            if callable(fetch)
+            else []
+        )
+        claims_count = len(claims)
+        drafts, rejected = programme_drafts(
+            claims,
+            mapping,
+            resolve_institution=resolve_institution,
+            scoper=scoper,
+        )
     aggregates_refused = tuple(
         AggregateRefusal(
             claim_id=str(entry.get("claim_id", "")),
@@ -841,7 +873,7 @@ def materialise_programmes(
         )
 
     return MaterialiseResult(
-        claims=len(claims),
+        claims=claims_count,
         entries=tuple(entries),
         created=created,
         updated=updated,
@@ -1034,18 +1066,78 @@ def _canonical_entry(stale_name: str, entries: Sequence[ProgrammePlanEntry]) -> 
     return entry
 
 
+class _NameCandidateIndex:
+    """Exact upper-bound index for SequenceMatcher ratio over normalised names.
+
+    ``SequenceMatcher.ratio()`` is ``2*M/(len(a)+len(b))`` where ``M`` is the
+    number of matched characters. ``M`` can never exceed the character
+    multiset intersection of the two strings, so ``2*intersection/(len(a)+len(b))``
+    is a sound upper bound. Indexing entry character counts lets us order
+    candidates by that bound without a pairwise scan over every programme.
+    """
+
+    def __init__(self, entries: Sequence[ProgrammePlanEntry]) -> None:
+        self.entries = list(entries)
+        self.names = [item.normalised_name for item in self.entries]
+        self.lengths = [len(name) for name in self.names]
+        self.by_char: dict[str, list[tuple[int, int]]] = defaultdict(list)
+        for idx, name in enumerate(self.names):
+            for char, count in Counter(name).items():
+                self.by_char[char].append((idx, count))
+
+    def ordered_candidates(self, stale_name: str) -> list[tuple[float, int]]:
+        """Candidate indices with exact upper bounds, highest bound first."""
+        counts = Counter(stale_name)
+        total = len(stale_name)
+        bounds: dict[int, int] = {}
+        for char, count_a in counts.items():
+            for idx, count_b in self.by_char.get(char, ()):
+                bounds[idx] = bounds.get(idx, 0) + min(count_a, count_b)
+        return sorted(
+            ((2.0 * bound / (total + self.lengths[idx]), idx) for idx, bound in bounds.items()),
+            key=lambda pair: (-pair[0], self.names[pair[1]]),
+        )
+
+
 def _canonical_entry_with_ratio(
-    stale_name: str, entries: Sequence[ProgrammePlanEntry]
+    stale_name: str,
+    entries: Sequence[ProgrammePlanEntry],
+    *,
+    candidate_index: _NameCandidateIndex | None = None,
 ) -> tuple[ProgrammePlanEntry, float]:
-    """The most similar current row and its SequenceMatcher ratio."""
-    entry = min(
-        entries,
-        key=lambda item: (
-            -SequenceMatcher(None, stale_name, item.normalised_name).ratio(),
-            item.normalised_name,
-        ),
-    )
-    return entry, SequenceMatcher(None, stale_name, entry.normalised_name).ratio()
+    """The most similar current row and its SequenceMatcher ratio (exact).
+
+    For large institutions an upper-bound index prunes candidates whose
+    character multiset cannot beat the best ratio found so far, so the number
+    of SequenceMatcher calls is bounded by genuine name similarity rather
+    than quadratic in the institution's programme count. Results are identical
+    to the unpruned minimum by ``(-ratio, normalised_name)``.
+    """
+    if len(entries) <= 16 or candidate_index is None:
+        entry = min(
+            entries,
+            key=lambda item: (
+                -SequenceMatcher(None, stale_name, item.normalised_name).ratio(),
+                item.normalised_name,
+            ),
+        )
+        return entry, SequenceMatcher(None, stale_name, entry.normalised_name).ratio()
+    best_entry: ProgrammePlanEntry | None = None
+    best_ratio = -1.0
+    for upper_bound, idx in candidate_index.ordered_candidates(stale_name):
+        if best_entry is not None and upper_bound < best_ratio:
+            break
+        entry = candidate_index.entries[idx]
+        ratio = SequenceMatcher(None, stale_name, entry.normalised_name).ratio()
+        if best_entry is None or (-ratio, entry.normalised_name) < (
+            -best_ratio,
+            best_entry.normalised_name,
+        ):
+            best_entry, best_ratio = entry, ratio
+    if best_entry is None:
+        best_entry = min(entries, key=lambda item: item.normalised_name)
+        best_ratio = 0.0
+    return best_entry, best_ratio
 
 
 def _park_stale_row(
@@ -1161,6 +1253,7 @@ def _reconcile_stale_rows(
     merged = 0
     parked = 0
     audit: list[dict[str, Any]] = []
+    indexes: dict[int, _NameCandidateIndex] = {}
     for institution_id in sorted(set(current) | set(stored_by_institution)):
         peers = current.get(institution_id, [])
         current_keys = {entry.normalised_name for entry in peers}
@@ -1185,7 +1278,11 @@ def _reconcile_stale_rows(
                 parked += count
                 audit.append(entry)
                 continue
-            survivor, fold_ratio = _canonical_entry_with_ratio(stale_name, peers)
+            if institution_id not in indexes and len(peers) > 16:
+                indexes[institution_id] = _NameCandidateIndex(peers)
+            survivor, fold_ratio = _canonical_entry_with_ratio(
+                stale_name, peers, candidate_index=indexes.get(institution_id)
+            )
             if fold_ratio < fold_floor:
                 existing_reasons = [
                     str(item) for item in (getattr(row, "review_reasons", None) or [])

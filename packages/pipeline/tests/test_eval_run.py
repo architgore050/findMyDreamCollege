@@ -1,9 +1,15 @@
 from __future__ import annotations
 
 import json
+import uuid
 from pathlib import Path
+from typing import Any
+
+import psycopg
+import pytest
 
 from fmd.cli import main
+from fmd.db import Database, run_migrations
 from fmd.eval.golden import DEFAULT_GOLDEN_DIR
 from fmd.eval.run import (
     apply_gate,
@@ -335,25 +341,45 @@ def test_cli_published_scan_empty_exits_one(monkeypatch) -> None:
     assert main(["eval", "--published-scan"]) == 1
 
 
-def test_published_scan_against_real_database(pg_database) -> None:
+@pytest.fixture
+def isolated_database(pg_url: str):
+    """Own migrated schema so append-only test claims never pollute shared state."""
+    schema = "test_evalscan_" + uuid.uuid4().hex[:10]
+    with psycopg.connect(pg_url, autocommit=True) as admin:
+        admin.execute(f'CREATE SCHEMA "{schema}"')
+    database = Database(pg_url, search_path=schema, min_size=1, max_size=3)
+    run_migrations(database)
+    try:
+        yield database
+    finally:
+        database.close()
+        with psycopg.connect(pg_url, autocommit=True) as admin:
+            admin.execute(f'DROP SCHEMA "{schema}" CASCADE')
+
+
+def test_published_scan_against_real_database(isolated_database: Any) -> None:
     """DB-backed: empty -> vacuous fail; clean row -> pass; broken -> fail."""
     from psycopg.types.json import Jsonb
 
     quote = "Eligible students: 120"
     start = _SCAN_TEXT.index(quote)
+    own_claim_ids: set[int] = set()
 
     def scan():  # type: ignore[no-untyped-def]
-        report = scan_published_provenance(fetch_published_claim_rows(pg_database))
+        rows = [
+            row
+            for row in fetch_published_claim_rows(isolated_database)
+            if row["claim_id"] in own_claim_ids
+        ]
+        report = scan_published_provenance(rows)
         return report, published_scan_failures(report)
 
-    with pg_database.connection() as conn:
-        for table in ("claims", "extractions", "snapshots", "documents", "entities"):
-            conn.execute(f"DELETE FROM {table}")
-
+    # Claims are append-only (0038): no table DELETEs. Scope the scan to this
+    # test's own claim ids in the shared session schema.
     report, failures = scan()
     assert report.vacuous is True and failures  # empty DB fails, never vacuous-pass
 
-    with pg_database.connection() as conn:
+    with isolated_database.connection() as conn:
         document_id = conn.execute(
             "INSERT INTO documents (url, domain) VALUES (%s, %s) RETURNING id",
             ("https://example.edu/placement.pdf", "example.edu"),
@@ -371,10 +397,10 @@ def test_published_scan_against_real_database(pg_database) -> None:
             "INSERT INTO entities (kind, canonical_name) VALUES (%s, %s) RETURNING id",
             ("institution", "Example University"),
         ).fetchone()["id"]
-        conn.execute(
+        clean_id = conn.execute(
             "INSERT INTO claims (extraction_id, entity_id, predicate, value_json, unit, "
             "qualifier_json, quote, char_start, char_end, method, verification_status) "
-            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
             (
                 extraction_id,
                 entity_id,
@@ -388,17 +414,36 @@ def test_published_scan_against_real_database(pg_database) -> None:
                 "extracted",
                 "supported",
             ),
-        )
+        ).fetchone()["id"]
+        own_claim_ids.add(clean_id)
 
     report, failures = scan()
     assert report.total == 1 and report.resolved == 1 and failures == []
 
-    with pg_database.connection() as conn:
-        conn.execute("UPDATE claims SET char_start = 0, char_end = 4")
+    # A broken span must be a new claim (append-only), never an in-place UPDATE.
+    with isolated_database.connection() as conn:
+        broken_id = conn.execute(
+            "INSERT INTO claims (extraction_id, entity_id, predicate, value_json, unit, "
+            "qualifier_json, quote, char_start, char_end, method, verification_status) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, 0, 4, %s, %s) RETURNING id",
+            (
+                extraction_id,
+                entity_id,
+                "placement.eligible_count",
+                Jsonb(120),
+                "count",
+                Jsonb({}),
+                quote,
+                "extracted",
+                "supported",
+            ),
+        ).fetchone()["id"]
+        own_claim_ids.add(broken_id)
 
     report, failures = scan()
-    assert report.resolved == 0 and failures
-    assert report.unresolved[0]["reason"] == "span_does_not_resolve"
+    assert report.total == 2 and report.resolved == 1 and failures
+    assert [u["reason"] for u in report.unresolved] == ["span_does_not_resolve"]
+    assert report.unresolved[0]["quote"] == quote
 
 
 def test_run_evaluation_interval_coverage_is_explicitly_not_measured_when_absent() -> None:

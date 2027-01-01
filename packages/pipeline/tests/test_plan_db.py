@@ -155,6 +155,7 @@ def test_0003_applies_over_0001_and_0002_and_is_idempotent(schema_database, tmp_
         "0035_claim_retirement",
         "0036_score_identity_unique",
         "0037_cost_items_food_topup_method",
+        "0038_frontier_parity_and_append_only",
     ]
     assert run_migrations(schema_database) == []
     assert applied_migrations(schema_database) == {
@@ -711,9 +712,10 @@ def test_extract_queue_skips_terminal_refusals_unless_forced(db) -> None:
     pending = snapshots.list_extractable("1.0.0", limit=10)
     assert [row.document_id for row in pending] == [linked.id]
 
-    # --force drops the resume key and the refusal filter, never the role guard.
+    # --force drops only the resume key: abstained rows are answers (labelled,
+    # never dropped and never re-extracted), and the role guard still holds.
     forced = snapshots.list_extractable(None, limit=10)
-    assert {row.document_id for row in forced} == {refused.id, stamped.id, linked.id}
+    assert {row.document_id for row in forced} == {linked.id}
 
 
 def test_byte_identical_documents_share_one_plan_and_one_extraction(db) -> None:

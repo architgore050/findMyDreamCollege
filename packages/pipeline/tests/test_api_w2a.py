@@ -22,6 +22,7 @@ from pydantic import ValidationError
 
 import fmd.api as api_module
 from fmd.api import ProfilePayload, app
+from fmd.db import Database, run_migrations
 from fmd.db.repositories import (
     ClaimCreate,
     ClaimsRepo,
@@ -42,6 +43,22 @@ from fmd.db.repositories import (
 )
 
 client = TestClient(app)
+
+
+@pytest.fixture
+def isolated_database(pg_url: str):
+    """Own migrated schema for tests that mint claims (claims are append-only)."""
+    schema = "test_apiw2a_" + uuid.uuid4().hex[:10]
+    with psycopg.connect(pg_url, autocommit=True) as admin:
+        admin.execute(f'CREATE SCHEMA "{schema}"')
+    database = Database(pg_url, search_path=schema, min_size=1, max_size=3)
+    run_migrations(database)
+    try:
+        yield database
+    finally:
+        database.close()
+        with psycopg.connect(pg_url, autocommit=True) as admin:
+            admin.execute(f'DROP SCHEMA "{schema}" CASCADE')
 
 
 def _suffix() -> str:
@@ -294,14 +311,17 @@ def test_profile_validation_rejects_unknown_keys_at_api() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_detail_and_evidence_partition_modelled_rejected_unverified(pg_database) -> None:
+def test_detail_and_evidence_partition_modelled_rejected_unverified(
+    isolated_database,
+) -> None:
+    """Own schema: claims are append-only (0038), so no cleanup deletes needed."""
     suffix = _suffix()
-    institution = _institution(pg_database, f"Partition Institute {suffix}")
-    programme = _programme(pg_database, institution.id, f"BSc MLT {suffix}")
+    institution = _institution(isolated_database, f"Partition Institute {suffix}")
+    programme = _programme(isolated_database, institution.id, f"BSc MLT {suffix}")
     text = "tuition fee 100 hostel fee modelled text"
-    extraction_id = _extraction(pg_database, text)
+    extraction_id = _extraction(isolated_database, text)
     supported = _claim(
-        pg_database,
+        isolated_database,
         extraction_id,
         institution.id,
         predicate="fee.tuition",
@@ -310,7 +330,7 @@ def test_detail_and_evidence_partition_modelled_rejected_unverified(pg_database)
         text=text,
     )
     modelled = _claim(
-        pg_database,
+        isolated_database,
         extraction_id,
         institution.id,
         predicate="fee.tuition",
@@ -320,7 +340,7 @@ def test_detail_and_evidence_partition_modelled_rejected_unverified(pg_database)
         text=text,
     )
     rejected = _claim(
-        pg_database,
+        isolated_database,
         extraction_id,
         institution.id,
         predicate="fee.hostel",
@@ -329,7 +349,7 @@ def test_detail_and_evidence_partition_modelled_rejected_unverified(pg_database)
         text=text,
     )
     unverified = _claim(
-        pg_database,
+        isolated_database,
         extraction_id,
         institution.id,
         predicate="fee.hostel",
@@ -337,7 +357,7 @@ def test_detail_and_evidence_partition_modelled_rejected_unverified(pg_database)
         status="unverified",
         text=text,
     )
-    _db_override(pg_database)
+    _db_override(isolated_database)
     try:
         detail = client.get(f"/api/programmes/{programme.id}")
         assert detail.status_code == 200
@@ -356,14 +376,6 @@ def test_detail_and_evidence_partition_modelled_rejected_unverified(pg_database)
         assert ebody["modelled_total"] == 1
     finally:
         _clear_override()
-    # Cleanup: these fee claims are global cost-materialisation input;
-    # leaving the rejected/modelled ones behind pollutes later tests'
-    # exact global skip counts in the shared session schema.
-    with pg_database.connection() as conn:
-        conn.execute(
-            "DELETE FROM claims WHERE id = ANY(%s)",
-            ([supported, modelled, rejected, unverified],),
-        )
 
 
 def test_programmes_listing_defaults_to_in_scope(pg_database) -> None:
@@ -660,23 +672,24 @@ def test_rankings_living_preference_selects_cost_scenario(pg_database) -> None:
 
 
 def test_materialised_cost_item_method_matches_source_claim_and_detail(
-    pg_database,
+    isolated_database,
 ) -> None:
     """Materialisation writes the source claim's method, and detail serves it.
 
     A derived fee claim must produce a cost row with method "derived"
     (not NULL, not a hardcoded "extracted"), and GET programme detail must
-    return exactly the stored DB value.
+    return exactly the stored DB value. Own schema because claims are
+    append-only (0038) and cannot be deleted for cleanup.
     """
     from fmd.ingest.cost_items import materialise_cost_items_from_database
 
     suffix = _suffix()
-    institution = _institution(pg_database, f"CostMethod Institute {suffix}")
-    programme = _programme(pg_database, institution.id, f"CostMethod MLT {suffix}")
+    institution = _institution(isolated_database, f"CostMethod Institute {suffix}")
+    programme = _programme(isolated_database, institution.id, f"CostMethod MLT {suffix}")
     text = "Tuition fee: INR 85000 per year"
-    extraction_id = _extraction(pg_database, text)
+    extraction_id = _extraction(isolated_database, text)
     claim_id = _claim(
-        pg_database,
+        isolated_database,
         extraction_id,
         institution.id,
         predicate="fee.tuition",
@@ -687,16 +700,16 @@ def test_materialised_cost_item_method_matches_source_claim_and_detail(
         qualifier={"period": "per_year"},
         text=text,
     )
-    assert ClaimsRepo(pg_database).get(claim_id).method == "derived"
+    assert ClaimsRepo(isolated_database).get(claim_id).method == "derived"
 
-    result = materialise_cost_items_from_database(pg_database)
+    result = materialise_cost_items_from_database(isolated_database)
     assert result.written >= 1
-    rows = CostItemsRepo(pg_database).list_for_programme(programme.id)
+    rows = CostItemsRepo(isolated_database).list_for_programme(programme.id)
     assert len(rows) == 1
     assert rows[0].method == "derived"
     assert rows[0].source_claim_id == claim_id
 
-    _db_override(pg_database)
+    _db_override(isolated_database)
     try:
         detail = client.get(f"/api/programmes/{programme.id}")
         assert detail.status_code == 200, detail.text
@@ -705,16 +718,9 @@ def test_materialised_cost_item_method_matches_source_claim_and_detail(
     finally:
         _clear_override()
 
-    rerun = materialise_cost_items_from_database(pg_database)
+    rerun = materialise_cost_items_from_database(isolated_database)
     assert rerun.written == 0
-    assert CostItemsRepo(pg_database).list_for_programme(programme.id)[0].method == "derived"
-
-    # Cleanup: this complete fee claim is global materialisation input, so
-    # leaving it behind would pollute other tests' global entry counts in
-    # the shared session schema.
-    with pg_database.connection() as conn:
-        conn.execute("DELETE FROM cost_items WHERE source_claim_id = %s", (claim_id,))
-        conn.execute("DELETE FROM claims WHERE id = %s", (claim_id,))
+    assert CostItemsRepo(isolated_database).list_for_programme(programme.id)[0].method == "derived"
 
 
 def test_food_topup_round_trip_and_stored_method_confidence(pg_database, registry) -> None:
