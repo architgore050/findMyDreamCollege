@@ -100,10 +100,33 @@ def test_llm_doctor_exits_non_zero_when_required_profile_is_unusable(capsys, mon
     assert "FMD_EXTRACT_MODEL is empty" in out
 
 
-def test_llm_ping_remains_a_doctor_alias(capsys) -> None:
-    assert main(["--config-dir", str(CONFIG_DIR), "llm-ping", "--json"]) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["profiles"]
+def test_dead_llm_ping_aliases_are_removed() -> None:
+    """CR-24: `fmd llm-ping` and `fmd llm ping` are dead aliases."""
+
+    for argv in (
+        ["--config-dir", str(CONFIG_DIR), "llm-ping", "--json"],
+        ["--config-dir", str(CONFIG_DIR), "llm", "ping", "--json"],
+    ):
+        with pytest.raises(SystemExit) as excinfo:
+            main(argv)
+        assert excinfo.value.code == 2
+
+
+def test_device_choices_pin_cuda_only() -> None:
+    """CR-24/73: help and choices never promise cpu/auto where code rejects."""
+
+    from fmd.cli import _build_parser
+
+    parser = _build_parser()
+    for command in ("acquire", "extract"):
+        action = next(
+            action
+            for action in parser._subparsers._group_actions[0].choices[command]._actions
+            if action.option_strings == ["--device"]
+        )
+        assert action.choices == ["cuda"]
+        assert "cpu" not in (action.help or "")
+        assert "auto" not in (action.help or "")
 
 
 def test_eval_with_verify_fixtures_surfaces_verification_metrics(capsys) -> None:

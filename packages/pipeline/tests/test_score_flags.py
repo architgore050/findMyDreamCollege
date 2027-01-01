@@ -262,10 +262,23 @@ def test_confidence_penalty_composition_has_a_floor(weights: dict[str, float]) -
 def test_penalty_weights_outside_unit_interval_are_rejected(registry) -> None:
     from fmd.score.config import ScoringConfig
 
-    raw = registry.weights.model_dump()
-    raw["confidence_penalties"]["missing_denominator"] = 1.0
-    config = ScoringConfig.from_config(raw)
+    weights = registry.weights.model_copy(
+        update={
+            "confidence_penalties": {
+                **registry.weights.confidence_penalties,
+                "missing_denominator": 1.0,
+            }
+        }
+    )
+    config = ScoringConfig.from_config(weights)
     assert any("0 <= w < 1" in problem for problem in config.validate())
+
+
+def test_scoring_config_requires_typed_weights() -> None:
+    from fmd.score.config import ScoringConfig
+
+    with pytest.raises(TypeError, match="typed WeightsConfig"):
+        ScoringConfig.from_config({"weights": {"outcomes": 100}})
 
 
 def test_unknown_flag_ids_are_not_silently_applied() -> None:

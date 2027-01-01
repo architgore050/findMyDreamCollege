@@ -13,10 +13,8 @@ from fmd.er.blocking import (
     block,
     block_deterministic,
     block_duckdb,
-    block_splink,
     duckdb_available,
     resolve_backend,
-    splink_available,
 )
 from fmd.er.config import (
     DEFAULT_LEXICON,
@@ -98,7 +96,6 @@ __all__ = [
     "block",
     "block_deterministic",
     "block_duckdb",
-    "block_splink",
     "blocking_key",
     "duckdb_available",
     "mine_aliases",
@@ -110,6 +107,5 @@ __all__ = [
     "score_pair",
     "score_pairs",
     "soundex",
-    "splink_available",
     "to_alias_creates",
 ]

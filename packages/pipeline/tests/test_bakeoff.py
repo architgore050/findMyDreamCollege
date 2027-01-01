@@ -287,9 +287,10 @@ def test_models_config_defaults_and_every_profile_is_env_overridable() -> None:
     assert defaults.profiles["bulk_extract"].provider == "local"
     assert defaults.profiles["bulk_extract"].model == "gemma-4-26b-a4b-gguf"
     assert defaults.profiles["bulk_extract"].context_tokens == 65536
-    assert defaults.profiles["bulk_extract"].quantization == "int4"
-    assert defaults.profiles["bulk_extract"].thinking is False
     assert defaults.profiles["bulk_extract"].guided_json is True
+    # Dead metadata keys (`quantization`, `thinking`) are forbidden in strict config.
+    assert "quantization" not in defaults.profiles["bulk_extract"].model_dump()
+    assert "thinking" not in defaults.profiles["bulk_extract"].model_dump()
     # OCR has no router profile: the `ocr_vlm` profile was retired 2026-11-16 and
     # OCR now lives in config/acquire.yaml (the T2 backend matrix, an HTTP stage).
     assert "ocr_vlm" not in defaults.profiles
@@ -299,7 +300,6 @@ def test_models_config_defaults_and_every_profile_is_env_overridable() -> None:
     assert set(defaults.profiles) == {
         "bulk_extract",
         "hard_pdf",
-        "adjudicate",
         "entity_adjudication",
         "nlp_rubric",
         "verify",
@@ -313,8 +313,6 @@ def test_models_config_defaults_and_every_profile_is_env_overridable() -> None:
     assert defaults.profiles["hard_pdf"].provider == "api"
     assert defaults.profiles["hard_pdf"].model is None
     assert defaults.profiles["hard_pdf"].model_env == "FMD_API_MODEL"
-    assert defaults.profiles["adjudicate"].provider == "gemini"
-    assert defaults.profiles["adjudicate"].model == "gemini-2.5-flash"
     assert defaults.profiles["nlp_rubric"].model == "gemini-2.5-flash"
     assert defaults.profiles["embed"].model == "BAAI/bge-m3"
 
@@ -327,16 +325,12 @@ def test_models_config_defaults_and_every_profile_is_env_overridable() -> None:
     env = {
         "FMD_EXTRACT_PROVIDER": "api",
         "FMD_EXTRACT_MODEL": "custom-bulk",
-        "FMD_ADJUDICATE_PROVIDER": "anthropic",
-        "FMD_ADJUDICATE_MODEL": "custom-adjudicate",
         "FMD_NLP_PROVIDER": "api",
         "FMD_NLP_MODEL": "custom-nlp",
     }
     overridden = ModelsConfig.model_validate(interpolate_env(raw, env))
     assert overridden.profiles["bulk_extract"].provider == "api"
     assert overridden.profiles["bulk_extract"].model == "custom-bulk"
-    assert overridden.profiles["adjudicate"].provider == "anthropic"
-    assert overridden.profiles["adjudicate"].model == "custom-adjudicate"
     assert overridden.profiles["nlp_rubric"].model == "custom-nlp"
     assert set(overridden.profiles) == set(defaults.profiles)
 

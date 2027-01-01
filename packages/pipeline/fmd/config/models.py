@@ -1,13 +1,15 @@
 """Typed models for ``config/*.yaml``.
 
-These models are deliberately permissive about fields the brief does not fix
-(``extra="allow"``) but strict about the fields the pipeline and API depend on.
-Cross-file checks live in :mod:`fmd.config.loader`.
+Every key declared in the registry must be a declared field on its model
+(``extra="forbid"``): a typo or a dead key fails registry load instead of
+silently landing in ``model_extra``. Cross-file checks live in
+:mod:`fmd.config.loader`.
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator, Mapping
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -15,8 +17,30 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from fmd.er.config import ERConfig as ErConfig  # noqa: F401  (re-exported typed model)
 
 
-class ConfigModel(BaseModel):
-    model_config = ConfigDict(extra="allow", populate_by_name=True)
+class ConfigModel(BaseModel, Mapping[str, Any]):
+    """Strict typed config block that also satisfies ``Mapping`` readers.
+
+    Several consumers read registry blocks through ``.get()`` or ``isinstance(
+    ..., Mapping)`` (``fmd.net.policy``, ``fmd.extract.chunking``,
+    ``fmd.plan.gates``, ``fmd.acquire.rapidocr_backend``). Implementing Mapping
+    lets every nested block stay strictly typed without changing those readers
+    or silently dropping config values when a pydantic model fails a Mapping
+    check.
+    """
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    def __getitem__(self, key: str) -> Any:
+        try:
+            return getattr(self, key)
+        except AttributeError as exc:
+            raise KeyError(key) from exc
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.model_dump())
+
+    def __len__(self) -> int:
+        return len(self.model_dump())
 
 
 # --------------------------------------------------------------------------- countries
@@ -117,6 +141,70 @@ class DiscoveryParams(ConfigModel):
     request_method: str | None = None
     states: list[str] = Field(default_factory=list)
     max_pages: int | None = None
+
+    # Adapter-specific parameters (invariant 7: declared registry data, read by
+    # fmd/adapters/*.py; no undeclared keys are permitted).
+    document_role: dict[str, Any] | None = None
+    structured_url_patterns: list[str] = Field(default_factory=list)
+    inventory: dict[str, Any] | None = None
+    evidence_url_patterns: list[str] = Field(default_factory=list)
+    notification_href_pattern: str | None = None
+    rules_href_pattern: str | None = None
+    notification_date_pattern: str | None = None
+    require_ncahp_host: bool = False
+    ncahp_host_suffix: str | None = None
+    statutory_host_suffixes: list[str] = Field(default_factory=list)
+    state_token_strip: list[str] = Field(default_factory=list)
+    council_sites: list[Any] = Field(default_factory=list)
+    college_pattern: str | None = None
+    college_list: dict[str, Any] | None = None
+    document_text_pattern: str | None = None
+    js_shell_markers: list[str] = Field(default_factory=list)
+    js_shell_min_anchors: int | None = None
+    navigate_pattern: str | None = None
+    per_domain: dict[str, Any] | None = None
+    extraction_family: str | None = None
+    primary_anchor_pattern: str | None = None
+    exclude_anchor_pattern: str | None = None
+    sc_number_pattern: str | None = None
+    max_documents: int | None = None
+    backfill: bool = False
+    naac_directory: dict[str, Any] | None = None
+    year_pattern: str | None = None
+    category_pattern: str | None = None
+    pdf_category_pattern: str | None = None
+    state_filter_supported: bool = False
+    dedupe: dict[str, Any] | None = None
+    order_href_pattern: str | None = None
+    order_text_pattern: str | None = None
+    assume_scanned: bool = False
+    scan_hint_pattern: str | None = None
+    form_markers: list[str] = Field(default_factory=list)
+    portals: list[Any] = Field(default_factory=list)
+    document_url: str | None = None
+    domains: list[str] = Field(default_factory=list)
+    max_depth: int | None = None
+    max_pages_per_domain: int | None = None
+    pages_per_cycle: int | None = None
+    max_page_attempts: int | None = None
+    max_domain_attempts: int | None = None
+    domain_retry_cooldown_hours: int | None = None
+    recrawl_after_days: int | None = None
+    caps_version: str | None = None
+    yield_check_after: int | None = None
+    min_yield_percent: int | None = None
+    document_extensions: list[str] = Field(default_factory=list)
+    page_extensions: list[str] = Field(default_factory=list)
+    document_filename_patterns: list[str] = Field(default_factory=list)
+    anchor_patterns: list[str] = Field(default_factory=list)
+    navigate_patterns: list[str] = Field(default_factory=list)
+    skip_patterns: list[str] = Field(default_factory=list)
+    deprioritise_patterns: list[str] = Field(default_factory=list)
+    link_weights: dict[str, Any] = Field(default_factory=dict)
+    evidence_types: dict[str, Any] = Field(default_factory=dict)
+    evidence_type_weights: dict[str, float] = Field(default_factory=dict)
+    targeting: dict[str, Any] | None = None
+    programme_mapping: dict[str, Any] | None = None
 
     # AISHE is disabled until a human confirms the static asset path.
     verified: bool = False
@@ -298,12 +386,6 @@ class SourcesConfig(ConfigModel):
 # --------------------------------------------------------------------------- weights
 
 
-class PeerGroups(ConfigModel):
-    keys: list[str]
-    min_group_size: int = 0
-    fallback: str = "country_prior"
-
-
 class EvidenceTier(ConfigModel):
     min_sources: int
     min_claims: int
@@ -311,15 +393,15 @@ class EvidenceTier(ConfigModel):
 
 
 class FilterPolicy(ConfigModel):
+    #: Owner decision pending (docs/05-gaps): currently loaded but not enforced.
     unknown_blocks_ranking: bool = False
     stale_exam_window_ttl_days: int = 3
-    budget_uses: str = "tcoa_lo"
 
 
 class SalaryRules(ConfigModel):
-    preferred_statistic: str = "median"
-    target_quantile: float = 0.25
     min_n_for_empirical_quantile: int = 10
+    unknown_sigma_prior_by_sector: dict[str, float] = Field(default_factory=dict)
+    widen_interval_when_n_lt: int = 30
 
 
 class InsightsRules(ConfigModel):
@@ -338,14 +420,13 @@ class WeightsConfig(ConfigModel):
     min_claims_for_confidence: int = 1
     min_components_for_composite: int = 2
     single_claim_interval_half_width: float = 25.0
-    peer_groups: PeerGroups
     evidence_tiers: dict[str, EvidenceTier]
     transforms: dict[str, Any] = Field(default_factory=dict)
     filters: list[str]
     filter_policy: FilterPolicy
-    gaming_flags: dict[str, float] = Field(default_factory=dict)
+    #: Multiplicative per-flag confidence penalties (0 <= w < 1).
+    confidence_penalties: dict[str, float] = Field(default_factory=dict)
     salary: SalaryRules = Field(default_factory=SalaryRules)
-    col: dict[str, Any] = Field(default_factory=dict)
     insights: InsightsRules = Field(default_factory=InsightsRules)
 
 
@@ -610,6 +691,8 @@ class ProviderConfig(ConfigModel):
     kind: Literal["openai_compatible", "anthropic", "gemini", "replay"]
     base_url: str | None = None
     api_key: str | None = None
+    model: str | None = None
+    model_env: str | None = None
     fixtures_dir: str | None = None
     #: Concurrent in-flight requests this provider's endpoint accepts. The
     #: local llama-server exposes ``FMD_PARALLEL_SLOTS`` slots (-np), so the
@@ -653,11 +736,26 @@ class ProfileConfig(ConfigModel):
     model_example: str | None = None
     required: bool = True
     degrade_reason: str | None = None
-    # Registry-driven escape hatch for profiles that must never silently change
-    # provider (for example the free/local-only verdict_live eval). When false,
-    # the router re-raises the original provider error instead of consulting the
-    # global fallback table.
-    allow_fallback: bool = True
+
+    # Served-context ceiling and embedder tuning (declared so a typo fails load;
+    # consumed by fmd.extract.chunking and fmd.llm.embeddings).
+    context_tokens: int | None = None
+    dim: int | None = None
+    batch_size: int | None = None
+    device: str | None = None
+
+    # Verify-policy knobs (consumed by fmd.verify.policy.VerifyPolicy).
+    prompt_name: str | None = None
+    prompt_version: str | None = None
+    policy_version: str | None = None
+    window_chars: int | None = None
+    bundle_fields_per_call: int | None = None
+    max_claims_per_run: int | None = None
+    max_usd_per_run: float | None = None
+    repair_attempts_per_claim: int | None = None
+    sweep_before_policy_version: str | None = None
+    progress_every_claims: int | None = None
+    cost_model: dict[str, Any] | None = None
 
     @property
     def resolved(self) -> bool:
@@ -717,6 +815,37 @@ class ExtractConcurrencyConfig(ConfigModel):
     slots: ExtractSlotsConfig = Field(default_factory=ExtractSlotsConfig)
 
 
+class ChunkingWindowConfig(ConfigModel):
+    strategy: str = "structural"
+    max_window_chars: int | None = None
+
+
+class ChunkingDedupeConfig(ConfigModel):
+    similarity: float = 0.95
+
+
+class ChunkingConfig(ConfigModel):
+    """Window sizing and dedupe for long documents (models.yaml ``chunking``)."""
+
+    enabled: bool = True
+    chars_per_token: float = 2.0
+    tokenizer: str = "auto"
+    tokenizer_model: str | None = None
+    tokenizer_lib: str | None = None
+    prompt_headroom_tokens: int = 4096
+    output_tokens: int | None = None
+    overlap_tokens: int = 1024
+    min_window_chars: int = 2000
+    max_windows_per_document: int = 24
+    window: ChunkingWindowConfig = Field(default_factory=ChunkingWindowConfig)
+    dedupe: ChunkingDedupeConfig = Field(default_factory=ChunkingDedupeConfig)
+    max_window_splits: int = 2
+    context_tokens: int | None = None
+    max_window_chars: int | None = None
+    window_strategy: str | None = None
+    dedupe_similarity: float | None = None
+
+
 class ModelsConfig(ConfigModel):
     providers: dict[str, ProviderConfig]
     profiles: dict[str, ProfileConfig]
@@ -725,6 +854,7 @@ class ModelsConfig(ConfigModel):
     fallbacks: list[FallbackRule] = Field(default_factory=list)
     #: Extraction pool sizes. Absent => serial (1), the pre-concurrency path.
     extract: ExtractConcurrencyConfig | None = None
+    chunking: ChunkingConfig | None = None
 
 
 # --------------------------------------------------------------------------- acquisition
@@ -767,6 +897,8 @@ class AcquireTierThresholds(ConfigModel):
     t2_indic_self_check_min_ratio: float
     t2_indic_self_check_min_chars: int
     t2_indic_self_check_min_line_chars: int
+    #: W2-B residual: read into AcquirePolicy but no production consumer yet;
+    #: removal requires editing fmd/acquire/tiers.py (outside this slice).
     adjudication_sample_rate: float
 
 
@@ -778,10 +910,36 @@ class AcquireAnomalyThresholds(ConfigModel):
     min_block_chars: int
     min_page_chars: int
     repeated_block_min_occurrences: int
+    ocr_block_chars_cap: int
+    ocr_page_chars_cap: int
+    ocr_repeated_substring_ratio: float
     ocr_truncated_page_min_chars: int
     ocr_truncated_page_min_pages: int
     ocr_truncated_page_min_drop_ratio: float
     ocr_truncated_tail_min_pages: int
+
+
+class T2ModelsConfig(ConfigModel):
+    det: str | None = None
+    rec: str | None = None
+    rec_keys: str | None = None
+    lang_rec: str | None = None
+    source: str | None = None
+    sha256: dict[str, str] = Field(default_factory=dict)
+    artifacts_root: str | None = None
+
+
+class T2ServiceConfig(ConfigModel):
+    backend: str | None = None
+    hub_id: str | None = None
+    served_name: str | None = None
+    vllm_url: str | None = None
+    json_mode: bool = False
+    bbox_space: str | None = None
+    dpi: int | None = None
+    max_pages: int | None = None
+    max_side_px: int | None = None
+    timeout_s: float | None = None
 
 
 class AcquireBackend(ConfigModel):
@@ -789,6 +947,34 @@ class AcquireBackend(ConfigModel):
     model: str
     granularity: AcquireGranularity
     endpoint_env: str | None = None
+    backend: str | None = None
+    device: str | None = None
+    min_free_vram_gib: float | None = None
+    oom_split_max_splits: int | None = None
+    artifacts_path: str | None = None
+    max_seconds: float | None = None
+    seconds_per_page: float | None = None
+    dpi: int | None = None
+    max_side_px: int | None = None
+    min_box_confidence: float | None = None
+    min_box_confidence_devanagari: float | None = None
+    conjunct_risk_score_max: float | None = None
+    normalise_devanagari_digits: bool = False
+    models: T2ModelsConfig | None = None
+    service: T2ServiceConfig | None = None
+
+
+class OutlineConfig(ConfigModel):
+    heading_max_chars: int
+    heading_max_words: int
+    all_caps_min_words: int
+    numbered_max_words: int
+    numbered_min_sequence: int
+    devanagari_min_ratio: float
+    devanagari_min_words: int
+    docling_labels: list[str]
+    furniture_labels: list[str]
+    max_nodes: int
 
 
 class AcquireBBoxPolicy(ConfigModel):
@@ -812,11 +998,10 @@ class AcquireBatchConfig(ConfigModel):
     #: 0.166–0.9 s/page vs CPU 1.0–3.8 s/page, ~20–25 s per server restart);
     #: 100 leaves margin.
     pages: int = 100
-    #: Docling device for the acquisition phase (cpu|auto|cuda). The batched
-    #: runner stops the model server first, so cuda is the measured default;
-    #: `auto` resolves against the GPU memory probe and raises when it cannot
-    #: prove enough VRAM is free (never a CPU fallback).
-    device: str = "cuda"
+    #: Docling device for the acquisition phase. CUDA only (invariant 11):
+    #: `cpu` and `auto` are refused by fmd.acquire.tiers.docling_device, so the
+    #: registry pins `cuda` and rejects any other value at load time.
+    device: Literal["cuda"] = "cuda"
     #: Server-control script (start|stop|status|probe contract). Unset means no
     #: controller is configured; a GPU phase then fails hard (invariant 11).
     #: A configured script that is missing on the host is also a hard error.
@@ -855,15 +1040,24 @@ class AcquireBatchConfig(ConfigModel):
     prefetch_max_mib: int = 512
     #: Automatic phase control for ``fmd acquire`` (FMD-CLOUD-030): acquisition
     #: runs inside an automatic stop-convert-restart GPU window (still zero LLM
-    #: calls); without a server controller it fails hard (invariant 11) - an
-    #: explicit ``--device cpu`` is the only CPU path. Disable for a strictly
-    #: no-server-touching acquire run.
+    #: calls); without a server controller it fails hard (invariant 11).
+    #: Disable for a strictly no-server-touching acquire run.
     phased_acquire: bool = True
     #: Automatic phased route for the worker's extract stage: when the batch
     #: config and a server controller exist, the worker drives the batched
     #: stop→acquire→start→extract cycles instead of the fused CPU loop — no
     #: manual server stop/start. ``FMD_PHASED_EXTRACT=off`` overrides per shell.
     phased_extract: bool = True
+
+    @field_validator("device", mode="before")
+    @classmethod
+    def _cuda_only(cls, value: Any) -> str:
+        if value != "cuda":
+            raise ValueError(
+                f"batch.device {value!r} is outside the known set (cuda); "
+                "cpu/auto are rejected by invariant 11"
+            )
+        return value
 
 
 class AcquireCacheConfig(ConfigModel):
@@ -879,16 +1073,90 @@ class AcquireCacheConfig(ConfigModel):
     schema_version: int = 1
 
 
+class TimeoutSpec(ConfigModel):
+    connect: float | None = None
+    read: float | None = None
+    write: float | None = None
+    pool: float | None = None
+
+
+class RetrySpec(ConfigModel):
+    max_attempts: int
+    base_delay_s: float
+    max_delay_s: float
+    max_retry_after_s: float
+
+
+class TransferSpec(ConfigModel):
+    base_s: float
+    min_bytes_per_s: float
+    max_s: float
+    projection_min_elapsed_s: float
+    projection_min_bytes: int
+
+
+class OutageSpec(ConfigModel):
+    threshold: int
+    min_hosts: int
+    window_s: float
+    budget_s: float
+    probe_interval_s: float
+    probe_max_interval_s: float
+    probe_urls: list[str]
+    probe_timeout_s: float
+
+
+class WebFetchPolicyConfig(ConfigModel):
+    tiers: dict[str, TimeoutSpec]
+    robots: TimeoutSpec
+    robots_escalate_transport: bool
+    canonicalise_https: bool
+    max_page_bytes: int
+    frontier_lease_s: float
+    blocked_recheck_s: float
+    ca_bundle: str
+    ca_bundles: dict[str, str]
+    retry: RetrySpec
+    robots_retry: RetrySpec | None = None
+    transfer: TransferSpec
+    timeout_requeue_s: float
+    not_found_recheck_days: float
+    failed_recheck_days: float
+    max_frontier_backoff_s: float
+    revive_max_per_run: int | None = None
+    saturation_threshold: float
+    outage: OutageSpec
+    hosts: dict[str, TimeoutSpec] = Field(default_factory=dict)
+
+
+class WebCrawlPolicyConfig(ConfigModel):
+    max_in_flight: int
+    submit_window_multiple: int
+    admission_max_queued: int
+
+
+class WebPolitenessConfig(ConfigModel):
+    browser_tier: str
+    robots_enforced_before_tiers: bool
+    block_evasion: bool
+    note: str | None = None
+    default_rps: float
+    crawl: WebCrawlPolicyConfig
+    fetch: WebFetchPolicyConfig
+
+
 class AcquireConfig(ConfigModel):
     """Typed view of ``config/acquire.yaml`` (brief §9 text layer)."""
 
     version: str
     tiers: AcquireTierThresholds
+    outline: OutlineConfig
     anomaly: AcquireAnomalyThresholds
     backends: dict[str, AcquireBackend]
     bbox: AcquireBBoxPolicy
     batch: AcquireBatchConfig | None = None
     cache: AcquireCacheConfig | None = None
+    web_politeness: WebPolitenessConfig
 
 
 # --------------------------------------------------------------------------- planning
@@ -902,6 +1170,28 @@ class PlanPhaseAConfig(ConfigModel):
     acquire_floor: float
 
 
+class NavigationPolicyConfig(ConfigModel):
+    min_lines: int
+    max_label_words: int
+    max_label_chars: int
+    min_label_ratio: float
+    max_prose_ratio: float
+    max_data_ratio: float
+
+
+class RelevancePolicyConfig(ConfigModel):
+    enabled: bool
+    min_hits: int
+    programme_tokens: list[str]
+    subject_tokens: list[str]
+    institution_families: list[str]
+    institution_tokens: list[str]
+
+
+class ProgrammeEvidencePolicyConfig(ConfigModel):
+    enabled: bool
+
+
 class PlanPhaseBConfig(ConfigModel):
     """Post-acquisition text sampling and acceptance thresholds."""
 
@@ -909,6 +1199,12 @@ class PlanPhaseBConfig(ConfigModel):
     max_headings: int
     min_score: float
     margin: float
+    min_independent_signals: int | None = None
+    recurring_min: int | None = None
+    table_min_rows: int | None = None
+    navigation: NavigationPolicyConfig | None = None
+    relevance: RelevancePolicyConfig | None = None
+    programme_evidence: ProgrammeEvidencePolicyConfig | None = None
 
 
 class PlanConfig(ConfigModel):

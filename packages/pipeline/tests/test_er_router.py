@@ -107,6 +107,6 @@ def test_registry_configures_entity_adjudication(registry) -> None:
     assert "entity_adjudication" in registry.models.profiles
     assert registry.models.profiles["entity_adjudication"].provider == "local"
     assert registry.er.adjudication.purpose == "entity_adjudication"
-    # `adjudicate` stays configured as the fallback purpose.
-    assert "adjudicate" in registry.models.profiles
-    assert "adjudicate" in registry.er.adjudication.fallback_purposes
+    # Invariant 12: no fallback purposes or fallback profile.
+    assert "adjudicate" not in registry.models.profiles
+    assert not hasattr(registry.er.adjudication, "fallback_purposes")

@@ -23,6 +23,8 @@ from dataclasses import dataclass, field
 from statistics import NormalDist
 from typing import Any
 
+from fmd.config.models import SalaryRules
+
 # z for the two-sided 80% interval the eval harness scores (§19).
 DEFAULT_CONFIDENCE = 0.80
 
@@ -38,30 +40,25 @@ class QuantileRules:
     widen_interval_when_n_lt: int = 30
 
     @classmethod
-    def from_config(cls, salary: Any, *, confidence: float = DEFAULT_CONFIDENCE) -> QuantileRules:
-        """Build rules from ``WeightsConfig.salary`` (or a plain mapping).
-
-        ``unknown_sigma_prior_by_sector`` is an extra field on the typed config
-        model, so it is read from either the attribute or ``model_extra``.
-        """
-
-        def read(name: str, default: Any = None) -> Any:
-            if isinstance(salary, Mapping):
-                return salary.get(name, default)
-            direct = getattr(salary, name, None)
-            if direct is not None:
-                return direct
-            extra = getattr(salary, "model_extra", None) or {}
-            return extra.get(name, default)
-
-        priors = dict(read("unknown_sigma_prior_by_sector", {}) or {})
+    def from_config(
+        cls, salary: SalaryRules | Mapping[str, Any], *, confidence: float = DEFAULT_CONFIDENCE
+    ) -> QuantileRules:
+        """Build rules from ``WeightsConfig.salary`` (strict model or plain mapping)."""
+        if isinstance(salary, Mapping):
+            priors = dict(salary.get("unknown_sigma_prior_by_sector", {}) or {})
+            min_n = int(salary.get("min_n_for_empirical_quantile", 10))
+            widen_lt = int(salary.get("widen_interval_when_n_lt", 30))
+        else:
+            priors = dict(salary.unknown_sigma_prior_by_sector)
+            min_n = int(salary.min_n_for_empirical_quantile)
+            widen_lt = int(salary.widen_interval_when_n_lt)
         fallback = float(priors.get("unknown", 0.55))
         return cls(
-            min_n_for_empirical_quantile=int(read("min_n_for_empirical_quantile", 10)),
+            min_n_for_empirical_quantile=min_n,
             sigma_prior_by_sector=priors,
             fallback_sigma=fallback,
             confidence=confidence,
-            widen_interval_when_n_lt=int(read("widen_interval_when_n_lt", 30)),
+            widen_interval_when_n_lt=widen_lt,
         )
 
     def widen_factor(self, n: int) -> float:

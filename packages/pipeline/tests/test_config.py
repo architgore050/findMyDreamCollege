@@ -33,7 +33,6 @@ def test_valid_registry_loads(registry) -> None:
     assert set(registry.models.profiles) == {
         "bulk_extract",
         "hard_pdf",
-        "adjudicate",
         "entity_adjudication",
         "nlp_rubric",
         "verify",
@@ -50,11 +49,38 @@ def test_valid_registry_loads(registry) -> None:
     assert registry.scorer_version and registry.weights_version
 
 
-def test_profile_fallback_is_registry_driven(registry) -> None:
-    # Existing profiles retain the historical fallback behaviour by default;
-    # verdict_live explicitly opts out to protect invariant 10 and schema retries.
-    assert registry.models.profiles["bulk_extract"].allow_fallback is True
-    assert registry.models.profiles["verdict_live"].allow_fallback is False
+def test_no_dead_profile_fallback_field(registry) -> None:
+    # Invariant 11: there is no per-profile fallback switch. A profile that
+    # declares one is a strict-config error, not an ignored extra.
+    from fmd.config.models import ProfileConfig
+
+    assert "allow_fallback" not in ProfileConfig.model_fields
+    assert not hasattr(registry.models.profiles["bulk_extract"], "allow_fallback")
+
+
+@pytest.mark.parametrize(
+    ("filename", "mutate"),
+    [
+        ("weights.yaml", lambda d: d.__setitem__("typo_top", 1)),
+        ("weights.yaml", lambda d: d["salary"].__setitem__("typo_salary", 1)),
+        ("models.yaml", lambda d: d["profiles"]["bulk_extract"].__setitem__("typo_profile", 1)),
+        ("models.yaml", lambda d: d["providers"]["local"].__setitem__("typo_provider", 1)),
+        ("sources.yaml", lambda d: d["sources"][0]["params"].__setitem__("typo_param", 1)),
+        ("exams.yaml", lambda d: d.__setitem__("typo_exams", 1)),
+        ("acquire.yaml", lambda d: d["tiers"].__setitem__("typo_tiers", 1)),
+        ("acquire.yaml", lambda d: d["web_politeness"]["fetch"].__setitem__("typo_fetch", 1)),
+        ("plan.yaml", lambda d: d["phase_b"].__setitem__("typo_phase_b", 1)),
+    ],
+)
+def test_unknown_config_key_fails_startup(config_dir: Path, filename: str, mutate) -> None:
+    path = config_dir / filename
+    payload = _read(path)
+    mutate(payload)
+    _write(path, payload)
+    with pytest.raises(ConfigError) as excinfo:
+        load_registry(config_dir, env={})
+    assert "Extra inputs are not permitted" in str(excinfo.value)
+    assert "typo_" in str(excinfo.value)
 
 
 def test_weights_must_sum_to_100(config_dir: Path) -> None:
@@ -307,3 +333,71 @@ def test_unresolved_api_profile_is_reported_not_crashing(registry) -> None:
     profile = registry.models.profiles["hard_pdf"]
     assert profile.model is None
     assert registry.models.providers["api"].base_url is None
+
+
+def test_honoured_registry_keys_change_behaviour(config_dir: Path) -> None:
+    """Every newly typed key has a real consumer: changing it changes output."""
+
+    from datetime import UTC, datetime, timedelta
+
+    from fmd.filters import evaluate
+    from fmd.filters.impl import FilterContext
+    from fmd.score.config import ScoringConfig
+    from fmd.score.quantiles import QuantileRules
+    from fmd.verify.policy import VerifyPolicy
+
+    base = load_registry(config_dir, env={})
+    assert VerifyPolicy.load(base.models).repair_attempts_per_claim == 1
+
+    weights_path = config_dir / "weights.yaml"
+    payload = _read(weights_path)
+    payload["filter_policy"]["stale_exam_window_ttl_days"] = 10
+    payload["confidence_penalties"]["round_numbers"] = 0.33
+    payload["salary"]["widen_interval_when_n_lt"] = 12
+    _write(weights_path, payload)
+
+    models_path = config_dir / "models.yaml"
+    models = _read(models_path)
+    models["profiles"]["verify"]["repair_attempts_per_claim"] = 2
+    _write(models_path, models)
+
+    changed = load_registry(config_dir, env={})
+    scoring = ScoringConfig.from_config(changed.weights, changed.predicates)
+    assert scoring.confidence_penalty_weights["round_numbers"] == 0.33
+    assert QuantileRules.from_config(base.weights.salary).widen_factor(6) == pytest.approx(5.0**0.5)
+    assert QuantileRules.from_config(changed.weights.salary).widen_factor(6) == pytest.approx(
+        2.0**0.5
+    )
+    assert VerifyPolicy.load(changed.models).repair_attempts_per_claim == 2
+
+    # TTL change flips a 5-day-old registration window from stale/unknown to pass.
+    now = datetime(2026, 12, 5, 12, 0, tzinfo=UTC)
+    claims = [
+        {
+            "predicate": "exam.name",
+            "value": "MHT CET (PCB)",
+            "qualifier": {"exam_id": "mht_cet_pcb"},
+            "method": "extracted",
+            "confidence": 1.0,
+            "verification_status": "supported",
+        },
+        {
+            "predicate": "exam.registration_closes",
+            "value": "2026-12-15T23:59:00",
+            "qualifier": {"exam_id": "mht_cet_pcb"},
+            "observed_at": now - timedelta(days=5),
+            "method": "extracted",
+            "confidence": 1.0,
+            "verification_status": "supported",
+        },
+    ]
+    program = {"institution_country": "IN", "claims": claims}
+    profile = {"target_intake_year": 2027}
+    fresh_ctx = FilterContext.from_registry(base, now=now)
+    relaxed_ctx = FilterContext.from_registry(changed, now=now)
+    assert (
+        evaluate("exam_registration_open", program, profile, context=fresh_ctx).result == "unknown"
+    )
+    assert (
+        evaluate("exam_registration_open", program, profile, context=relaxed_ctx).result == "pass"
+    )

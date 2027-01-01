@@ -22,7 +22,13 @@ import pytest
 
 from fmd.cli import main
 from fmd.db import Database, discover_migrations, run_migrations
-from fmd.db.migrations import Migration, MigrationStatus, compare_migrations
+from fmd.db.migrations import (
+    LEGACY_NUMERIC_COLLISIONS,
+    Migration,
+    MigrationError,
+    MigrationStatus,
+    compare_migrations,
+)
 from fmd.db.preflight import (
     MODE_ENV,
     MigrationDriftError,
@@ -52,6 +58,41 @@ def test_compare_migrations_ok_when_sets_match() -> None:
     status = compare_migrations([_migration("0001_init")], {"0001_init": "a" * 64})
     assert status.ok
     assert status.discovered == ("0001_init",)
+
+
+def test_duplicate_numeric_prefix_is_rejected_by_discovery_and_preflight(
+    tmp_path: Path,
+) -> None:
+    """CR-58: collision detection keys on the number, not the full stem."""
+
+    (tmp_path / "0099_first.sql").write_text("SELECT 1;\n", encoding="utf-8")
+    (tmp_path / "0099_second.sql").write_text("SELECT 1;\n", encoding="utf-8")
+    with pytest.raises(MigrationError, match="duplicate migration number '0099'"):
+        discover_migrations(tmp_path)
+    with pytest.raises(MigrationError, match="duplicate migration number '0099'"):
+        compare_migrations(
+            [_migration("0099_first"), _migration("0099_second")],
+            {"0099_first": "a" * 64},
+        )
+
+
+def test_legacy_0017_collision_is_grandfathered_and_0019_is_a_noop() -> None:
+    """The two applied 0017 files stay; renaming one would break preflight."""
+
+    assert frozenset({("0017_aishe_join_index", "0017_frontier_document_role")}) == (
+        LEGACY_NUMERIC_COLLISIONS
+    )
+    migrations = discover_migrations(REPO_ROOT / "db" / "migrations")
+    assert [m.version for m in migrations if m.version.startswith("0017_")] == [
+        "0017_aishe_join_index",
+        "0017_frontier_document_role",
+    ]
+    index_0001 = (REPO_ROOT / "db" / "migrations" / "0001_init.sql").read_text(encoding="utf-8")
+    index_0019 = (REPO_ROOT / "db" / "migrations" / "0019_snapshot_sha_index.sql").read_text(
+        encoding="utf-8"
+    )
+    assert "CREATE INDEX IF NOT EXISTS snapshots_sha256_idx" in index_0001
+    assert "CREATE INDEX IF NOT EXISTS snapshots_sha256_idx" in index_0019
 
 
 def test_describe_names_the_fix_for_each_drift() -> None:

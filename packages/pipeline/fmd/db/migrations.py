@@ -8,6 +8,7 @@ editing an applied migration is a hard error (AGENTS.md, schema changes).
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +22,46 @@ _MIGRATION_LOCK_KEY = 0x464D4400
 
 class MigrationError(DatabaseError):
     pass
+
+
+# Historical collision (CR-58): both 0017_* files were applied under their full
+# stems and are recorded in schema_migrations by stem. Renaming either one would
+# break preflight on every existing database (modified/unknown migration), so the
+# collision is documented in docs/product-development-cycle/05-gaps-... and
+# grandfathered here. Any NEW duplicate numeric prefix is a hard error.
+LEGACY_NUMERIC_COLLISIONS: frozenset[tuple[str, ...]] = frozenset(
+    {("0017_aishe_join_index", "0017_frontier_document_role")}
+)
+
+_NUMBER_PREFIX = re.compile(r"^(\d+)")
+
+
+def numeric_prefix(version: str) -> str:
+    """The migration number a stem starts with (e.g. ``0017``)."""
+
+    match = _NUMBER_PREFIX.match(version)
+    if match is None:
+        raise MigrationError(f"migration {version!r} must start with a number")
+    return match.group(1)
+
+
+def check_duplicate_numbers(migrations: Iterable[Migration]) -> None:
+    """Reject any reused numeric prefix (except the documented legacy pair).
+
+    Migrations are ordered and keyed by their number; two files sharing a number
+    make the applied order ambiguous even when their full stems differ.
+    """
+
+    by_number: dict[str, list[str]] = {}
+    for migration in migrations:
+        by_number.setdefault(numeric_prefix(migration.version), []).append(migration.version)
+    for number, versions in sorted(by_number.items()):
+        if len(versions) > 1 and tuple(sorted(versions)) not in LEGACY_NUMERIC_COLLISIONS:
+            raise MigrationError(
+                f"duplicate migration number {number!r} in "
+                f"{', '.join(sorted(versions))}; migrations must have unique numeric "
+                "prefixes (add one new forward migration, never reuse a number)"
+            )
 
 
 @dataclass(frozen=True)
@@ -41,15 +82,11 @@ def discover_migrations(migrations_dir: str | Path | None = None) -> list[Migrat
     if not files:
         raise MigrationError(f"no *.sql migrations found in {directory}")
     migrations: list[Migration] = []
-    seen: set[str] = set()
     for path in files:
         if not path.name[:1].isdigit():
             raise MigrationError(
                 f"migration {path.name!r} must start with a number (e.g. 0002_add_x.sql)"
             )
-        if path.stem in seen:
-            raise MigrationError(f"duplicate migration version {path.stem!r}")
-        seen.add(path.stem)
         migrations.append(
             Migration(
                 version=path.stem,
@@ -57,6 +94,7 @@ def discover_migrations(migrations_dir: str | Path | None = None) -> list[Migrat
                 checksum=hashlib.sha256(path.read_bytes()).hexdigest(),
             )
         )
+    check_duplicate_numbers(migrations)
     return migrations
 
 
@@ -111,6 +149,8 @@ def compare_migrations(
     discovered: Iterable[Migration], applied: Mapping[str, str]
 ) -> MigrationStatus:
     """Pure drift comparison; never touches the database or the filesystem."""
+    discovered = list(discovered)
+    check_duplicate_numbers(discovered)
     on_disk = {migration.version: migration.checksum for migration in discovered}
     return MigrationStatus(
         discovered=tuple(sorted(on_disk)),

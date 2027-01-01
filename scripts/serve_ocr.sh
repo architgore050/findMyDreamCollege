@@ -33,7 +33,7 @@
 # .service). No model path is hardcoded here.
 #
 # Environment (all optional):
-#   FMD_MODEL_DIR       host weight root              (default /home/archit-gore/models)
+#   FMD_MODEL_DIR       host weight root              (default ${HOME}/models)
 #   FMD_VLLM_OCR_MODEL  override the local dir to serve
 #   FMD_OCR_SERVED_NAME override the served name (must match the config)
 #   FMD_OCR_VLLM_PORT   vLLM port                     (default 8001)
@@ -67,7 +67,7 @@ config_value() {
     | sed -n "s/^ *$key: *//p" | head -1
 }
 
-MODEL_DIR="${FMD_MODEL_DIR:-/home/archit-gore/models}"
+MODEL_DIR="${FMD_MODEL_DIR:-${HOME}/models}"
 GPU_UTIL="${FMD_VLLM_GPU_MEM_UTIL:-0.85}"
 MAX_LEN="${FMD_OCR_MAX_MODEL_LEN:-8192}"
 

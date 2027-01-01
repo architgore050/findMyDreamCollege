@@ -1,10 +1,10 @@
 """Stage 2 — candidate blocking (brief §10).
 
-Exactly one backend is resolved from ``BlockingConfig.backend`` and then run;
-there is no fallback to another backend. ``auto`` resolves once, deterministically,
-to the best installed backend (splink → duckdb → deterministic). An explicitly
-configured splink/duckdb that is missing raises :class:`CapabilityUnavailable`
-naming the dependency and the install command.
+Exactly one pinned backend from ``BlockingConfig.backend`` runs
+(``deterministic`` or ``duckdb``); there is no ``auto`` resolution, priority
+table or fallback to another backend (invariant 12). A named backend that is
+missing raises :class:`CapabilityUnavailable` naming the dependency and the
+install command.
 
 Deterministic keys are ``(state, first token)`` and ``(pincode, soundex)`` plus
 weak token/soundex keys for recall. A mention that matches no candidate keeps an
@@ -24,10 +24,7 @@ from fmd.er.types import BlockingResult, EntityCandidate, Mention
 
 LOGGER = logging.getLogger(__name__)
 
-CAPABILITY_MODULES = {"splink": "splink", "duckdb": "duckdb"}
-
-# Best first. ``auto`` resolves to the first available name, once.
-AUTO_BACKEND_PRIORITY = ("splink", "duckdb", "deterministic")
+CAPABILITY_MODULES = {"duckdb": "duckdb"}
 
 
 class CapabilityUnavailable(RuntimeError):
@@ -46,27 +43,18 @@ def capability_available(name: str) -> bool:
     return importlib.util.find_spec(module) is not None
 
 
-def splink_available() -> bool:
-    return capability_available("splink")
-
-
 def duckdb_available() -> bool:
     return capability_available("duckdb")
 
 
 def resolve_backend(backend: str) -> str:
-    """Resolve a configured backend name to the single backend to run.
+    """Validate a pinned backend name; no auto-resolution or priority list."""
 
-    Explicit names pass through unchanged (availability is checked by the
-    backend itself, which fails with the install command). ``auto`` picks the
-    best installed backend once; it never retries another backend at runtime.
-    """
-    if backend != "auto":
-        return backend
-    for name in AUTO_BACKEND_PRIORITY[:-1]:
-        if capability_available(name):
-            return name
-    return AUTO_BACKEND_PRIORITY[-1]
+    if backend not in {"deterministic", "duckdb"}:
+        raise CapabilityUnavailable(
+            backend, "pin blocking.backend to 'deterministic' or 'duckdb'"
+        )
+    return backend
 
 
 def _name_keys(
@@ -237,30 +225,6 @@ def block_duckdb(
     )
 
 
-def block_splink(
-    mentions: Sequence[Mention],
-    candidates: Sequence[EntityCandidate],
-    *,
-    config: BlockingConfig | None = None,
-    lexicon: Lexicon | None = None,
-) -> BlockingResult:
-    """splink-backed blocking (capability-gated).
-
-    TODO(WS-E): splink settings (m/u priors, clerical matching) are not yet wired.
-    Availability is checked, then the DuckDB pair generator that splink itself
-    uses supplies candidate pairs; comparison/scoring stays in ``similarity``.
-    """
-    if not splink_available():
-        raise CapabilityUnavailable("splink", "install the `er` extra: uv sync --extra er")
-    result = block_duckdb(mentions, candidates, config=config, lexicon=lexicon)
-    return result.model_copy(
-        update={
-            "backend": "splink",
-            "reason": "splink available; DuckDB exact-key pairs (m/u model not yet wired)",
-        }
-    )
-
-
 def _with_seeded_entities(
     result: BlockingResult,
     mentions: Sequence[Mention],
@@ -311,9 +275,7 @@ def block(
     lex = lexicon or Lexicon.default()
     backend = resolve_backend(cfg.backend)
     log.debug("ER blocking backend: %s", backend)
-    if backend == "splink":
-        result = block_splink(mentions, candidates, config=cfg, lexicon=lex)
-    elif backend == "duckdb":
+    if backend == "duckdb":
         result = block_duckdb(mentions, candidates, config=cfg, lexicon=lex)
     else:
         result = block_deterministic(mentions, candidates, config=cfg, lexicon=lex)
@@ -321,14 +283,11 @@ def block(
 
 
 __all__ = [
-    "AUTO_BACKEND_PRIORITY",
     "CapabilityUnavailable",
     "block",
     "block_deterministic",
     "block_duckdb",
-    "block_splink",
     "capability_available",
     "duckdb_available",
     "resolve_backend",
-    "splink_available",
 ]

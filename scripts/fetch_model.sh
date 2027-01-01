@@ -8,11 +8,11 @@
 #
 # Examples:
 #   scripts/fetch_model.sh QuantTrio/Qwen3.5-9B-AWQ
-#   scripts/fetch_model.sh repair /home/archit-gore/models/Qwen3.5-9B-AWQ
+#   scripts/fetch_model.sh repair ${HOME}/models/Qwen3.5-9B-AWQ
 #   scripts/fetch_model.sh speed QuantTrio/Qwen3.5-9B-AWQ
 #
 # Why this exists: weights are host data under MODEL_DIR (default
-# /home/archit-gore/models), mounted read-only into containers. Image builds and
+# ${HOME}/models), mounted read-only into containers. Image builds and
 # docker volumes never hold weights, so rebuilding or pruning cannot force a
 # re-download. This script is the only place a download is allowed, and it is
 # run by a human on the host, never from a Dockerfile.
@@ -40,7 +40,7 @@
 #
 # Environment:
 #   FMD_MODEL_DIR            host weight root (default $MODEL_DIR, else
-#                            /home/archit-gore/models)
+#                            ${HOME}/models)
 #   MODEL_DIR                fallback for the same value (see .env.example)
 #   FMD_MODEL_REVISION       revision/branch (default main)
 #   HF_ENDPOINT              mirror, e.g. https://hf-mirror.com (default
@@ -86,7 +86,7 @@ EXIT_DISK=3
 EXIT_META=4
 EXIT_USAGE=64
 
-MODEL_DIR="${FMD_MODEL_DIR:-${MODEL_DIR:-/home/archit-gore/models}}"
+MODEL_DIR="${FMD_MODEL_DIR:-${MODEL_DIR:-${HOME}/models}}"
 ENDPOINT="${HF_ENDPOINT:-https://huggingface.co}"
 ENDPOINT="${ENDPOINT%/}"
 REVISION="${FMD_MODEL_REVISION:-main}"

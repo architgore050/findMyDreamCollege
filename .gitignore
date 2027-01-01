@@ -42,6 +42,10 @@ data/compute-metrics/*
 !data/compute-metrics/README.md
 
 snapshots/
+# Generated local artifacts (never commit; intentional reports are force-added)
+packages/pipeline/.playwright-mcp/
+reports/pipeline-runs/
+reports/*.json
 *.parquet
 *.warc
 *.warc.gz

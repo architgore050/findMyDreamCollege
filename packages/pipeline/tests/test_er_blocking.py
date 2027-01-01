@@ -21,7 +21,7 @@ from fmd.er.config import BlockingConfig
 from fmd.er.types import BlockingResult, EntityCandidate, Mention
 
 
-def _cfg(backend: Literal["auto", "deterministic", "duckdb", "splink"]) -> BlockingConfig:
+def _cfg(backend: Literal["deterministic", "duckdb"]) -> BlockingConfig:
     return BlockingConfig(backend=backend)
 
 
@@ -51,89 +51,46 @@ def test_pincode_and_soundex_key_path() -> None:
     assert any(key.startswith("pincode_soundex:800001") for key in result.keys["0"])
 
 
-@pytest.mark.parametrize("backend", ["splink", "duckdb"])
-def test_configured_backend_unavailable_fails_with_install_hint(
-    monkeypatch: pytest.MonkeyPatch, backend: Literal["splink", "duckdb"]
+@pytest.mark.parametrize("backend", ["auto", "splink", "gpu"])
+def test_auto_and_unpinned_backends_are_rejected(backend: str) -> None:
+    """ARCH-20: no auto-resolution, priority table or splink relabelling."""
+
+    with pytest.raises(ValidationError):
+        BlockingConfig(backend=backend)  # type: ignore[arg-type]
+    with pytest.raises(CapabilityUnavailable):
+        resolve_backend(backend)
+    assert not hasattr(blocking_module, "AUTO_BACKEND_PRIORITY")
+    assert not hasattr(blocking_module, "block_splink")
+    assert not hasattr(blocking_module, "splink_available")
+
+
+def test_forced_primary_failure_fails_the_run_with_reason(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(blocking_module, f"{backend}_available", lambda: False)
+    monkeypatch.setattr(blocking_module, "duckdb_available", lambda: False)
+    calls: list[str] = []
+
+    def must_not_run(*args: object, **kwargs: object) -> BlockingResult:
+        calls.append("another backend ran")
+        raise AssertionError("a forced primary failure must never switch backend")
+
+    monkeypatch.setattr(blocking_module, "block_deterministic", must_not_run)
     with pytest.raises(CapabilityUnavailable) as excinfo:
         block(
             [Mention(text="Delhi University", state="Delhi")],
             candidates(),
-            config=_cfg(backend),
+            config=_cfg("duckdb"),
             lexicon=lexicon(),
         )
     message = str(excinfo.value)
-    assert backend in message
+    assert "duckdb" in message
     assert "uv sync --extra er" in message
-
-
-@pytest.mark.parametrize(
-    ("available", "expected"),
-    [
-        ({"splink", "duckdb"}, "splink"),
-        ({"duckdb"}, "duckdb"),
-        (set(), "deterministic"),
-    ],
-)
-def test_auto_resolves_to_exactly_one_backend(
-    monkeypatch: pytest.MonkeyPatch, available: set[str], expected: str
-) -> None:
-    monkeypatch.setattr(blocking_module, "capability_available", lambda name: name in available)
-    assert resolve_backend("auto") == expected
-
-
-@pytest.mark.parametrize("backend", ["deterministic", "duckdb", "splink"])
-def test_named_backend_is_not_reinterpreted(backend: str) -> None:
-    assert resolve_backend(backend) == backend
-
-
-def test_auto_never_switches_backend_after_it_is_chosen(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(blocking_module, "capability_available", lambda name: name == "splink")
-    calls: list[str] = []
-
-    def unavailable(*args: object, **kwargs: object) -> BlockingResult:
-        raise CapabilityUnavailable("splink", "install the `er` extra: uv sync --extra er")
-
-    def must_not_run(*args: object, **kwargs: object) -> BlockingResult:
-        calls.append("another backend ran")
-        raise AssertionError("auto must not try another backend")
-
-    monkeypatch.setattr(blocking_module, "block_splink", unavailable)
-    monkeypatch.setattr(blocking_module, "block_duckdb", must_not_run)
-    monkeypatch.setattr(blocking_module, "block_deterministic", must_not_run)
-    with pytest.raises(CapabilityUnavailable):
-        block(
-            [Mention(text="Delhi University", state="Delhi")],
-            candidates(),
-            config=_cfg("auto"),
-            lexicon=lexicon(),
-        )
     assert calls == []
 
 
-def test_auto_dispatches_to_the_single_resolved_backend(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(blocking_module, "capability_available", lambda name: name == "duckdb")
-    calls: list[str] = []
-
-    def fake_duckdb(*args: object, **kwargs: object) -> BlockingResult:
-        calls.append("duckdb")
-        return BlockingResult(backend="duckdb", pairs={"0": []})
-
-    def must_not_run(*args: object, **kwargs: object) -> BlockingResult:
-        calls.append("another backend ran")
-        raise AssertionError("only the resolved backend may run")
-
-    monkeypatch.setattr(blocking_module, "block_duckdb", fake_duckdb)
-    monkeypatch.setattr(blocking_module, "block_splink", must_not_run)
-    monkeypatch.setattr(blocking_module, "block_deterministic", must_not_run)
-    result = block([Mention(text="Delhi University")], candidates(), config=_cfg("auto"))
-    assert calls == ["duckdb"]
-    assert result.backend == "duckdb"
+@pytest.mark.parametrize("backend", ["deterministic", "duckdb"])
+def test_named_backend_is_not_reinterpreted(backend: str) -> None:
+    assert resolve_backend(backend) == backend
 
 
 def test_duckdb_backend_matches_deterministic_pairs_when_installed() -> None:

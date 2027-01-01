@@ -18,12 +18,12 @@ bands:
   accept_at_or_above: high
   reject_at_or_below: low
 
-# Blocking. Exactly one backend is resolved from `backend` and then run; there
-# is no fallback to another backend. `auto` resolves once to the best installed
-# backend (splink → duckdb → deterministic). Naming splink/duckdb without the
-# `er` extra fails with the install command instead of degrading.
+# Blocking. Exactly one pinned backend runs (`deterministic` or `duckdb`);
+# there is no `auto` resolution and no fallback to another backend. Naming
+# `duckdb` without the `er` extra fails with the install command instead of
+# degrading (invariant 12).
 blocking:
-  backend: auto
+  backend: deterministic
 
 # Ambiguous pairs per model call; bundles are cached by pair hash.
 bundling:

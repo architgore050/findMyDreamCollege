@@ -34,14 +34,6 @@ min_claims_for_confidence: 5
 # (confidence 1.0) is not sample representativeness.
 single_claim_interval_half_width: 25
 
-peer_groups:
-  # Shrinkage target keys. v1 ships no numeric priors: until a caller supplies
-  # one, `prior_adjusted` equals `measured` and `shrinkage_inactive: true` is
-  # surfaced. Do not invent priors here.
-  keys: [ownership, state, affiliation_type]
-  min_group_size: 8
-  fallback: country_prior
-
 evidence_tiers:
   well_evidenced: {min_sources: 3, min_claims: 8, max_modelled_share: 0.25}
   partial:        {min_sources: 2, min_claims: 3, max_modelled_share: 0.60}
@@ -80,9 +72,10 @@ filters:
   - budget_ceiling
 
 filter_policy:
-  unknown_blocks_ranking: false      # UNKNOWN shows as "verify", not excluded
+  # Owner decision pending (docs/05-gaps): whether UNKNOWN blocks ranking.
+  # Currently loaded but not enforced; exclusion is fail-only.
+  unknown_blocks_ranking: false
   stale_exam_window_ttl_days: 3      # past TTL => registration_open becomes UNKNOWN
-  budget_uses: tcoa_lo               # fail only when tcoa_lo > ceiling
 
 # Red flags reduce claim confidence and are displayed verbatim in the UI.
 # Each value is a per-flag confidence MULTIPLIER penalty applied to the claim:
@@ -103,9 +96,6 @@ confidence_penalties:
 
 # Salary handling. Never emit a point estimate from a mean alone.
 salary:
-  preferred_statistic: median
-  target_quantile: 0.25
-  assume_lognormal_when: [mean_and_median, median_and_range]
   min_n_for_empirical_quantile: 10
   unknown_sigma_prior_by_sector:
     government: 0.35
@@ -115,14 +105,6 @@ salary:
   # Small samples WIDEN the interval: multiply the log-space half-width by
   # sqrt(widen_interval_when_n_lt / n) when n is below this threshold.
   widen_interval_when_n_lt: 30
-
-# Cost-of-living frame. PPP for cross-country, city basket within-country. Never both.
-col:
-  within_country: city_basket
-  cross_country: ppp
-  numbeo_usage: ratio_only
-  numbeo_min_sample_note: true
-  numbeo_band_pct: 20
 
 insights:
   method: greedy_max_coverage

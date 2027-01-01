@@ -453,7 +453,9 @@ def health() -> dict[str, Any]:
             "sources_enabled": len(registry.enabled_sources()),
         }
     else:
-        payload["config_error"] = "config registry failed to load; run `fmd llm-ping` or check logs"
+        payload["config_error"] = (
+            "config registry failed to load; run `fmd llm doctor` or check logs"
+        )
     return _envelope(payload)
 
 

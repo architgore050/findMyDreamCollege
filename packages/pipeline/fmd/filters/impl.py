@@ -164,7 +164,6 @@ class FilterContext:
     """Registry-derived constants plus the evaluation clock."""
 
     stale_exam_window_ttl_days: int = 3
-    budget_uses: str = "tcoa_lo"
     currency: str | None = None
     exams: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     now: datetime | None = None
@@ -192,7 +191,6 @@ class FilterContext:
         }
         return cls(
             stale_exam_window_ttl_days=int(policy.stale_exam_window_ttl_days),
-            budget_uses=str(policy.budget_uses),
             currency=str(registry.cost_rules.currency.base),
             exams=exams,
             now=now,

@@ -64,6 +64,21 @@ gpu_line() {
     --format=csv,noheader,nounits 2>/dev/null | head -1
 }
 
+# AGENTS.md long-run protocol: report free VRAM at END as well as in HEARTBEAT.
+end_gpu_line() {
+  command -v nvidia-smi >/dev/null 2>&1 || return 0
+  local csv="" used="" total="" free=""
+  csv=$(nvidia-smi --query-gpu=memory.used,memory.total \
+    --format=csv,noheader,nounits 2>/dev/null | head -1) || return 0
+  [ -n "$csv" ] || return 0
+  IFS=',' read -r used total <<<"$csv"
+  used=${used// /}
+  total=${total// /}
+  [[ "$used" =~ ^[0-9]+$ && "$total" =~ ^[0-9]+$ ]] || return 0
+  free=$((total - used))
+  echo "  END GPU free_mib=$free mem_used_mib=$used mem_total_mib=$total"
+}
+
 while kill -0 "$CHILD_PID" 2>/dev/null; do
   sleep "$HEARTBEAT_S"
   if kill -0 "$CHILD_PID" 2>/dev/null; then
@@ -81,6 +96,7 @@ wait "$CHILD_PID"
 RC=$?
 {
   echo "[$(now)] END rc=$RC $CMD_DISPLAY"
+  end_gpu_line
 } >>"$LOG"
 printf 'DONE rc=%s\n' "$RC" >"$STATUS"
 echo "END rc=$RC"

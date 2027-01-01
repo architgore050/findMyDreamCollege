@@ -973,10 +973,16 @@ def test_paid_profile_without_pricing_is_blocked_fail_closed() -> None:
                 "requires_api_key": True,
             }
         },
-        {"adjudicate": {"provider": "anthropic", "model": "claude-test", "required": True}},
+        {
+            "entity_adjudication": {
+                "provider": "anthropic",
+                "model": "claude-test",
+                "required": True,
+            }
+        },
     )
 
-    _provider, blockers = profile_blockers(models, models.profiles["adjudicate"])
+    _provider, blockers = profile_blockers(models, models.profiles["entity_adjudication"])
 
     assert any("pricing" in blocker for blocker in blockers)
 

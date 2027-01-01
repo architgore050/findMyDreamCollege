@@ -120,7 +120,7 @@ tiers:
   # ...and neither is a line with fewer Devanagari codepoints than this: one
   # glyph on a long English line is a misread, not evidence of mojibake.
   t2_indic_self_check_min_line_chars: 2
-  # Deterministic 1% field audit (sha256-keyed, never random).
+  # W2-B residual (readerless in production; removal requires tiers.py change).
   adjudication_sample_rate: 0.01
 
 # Document section outline (W8 section-structure). The heading tree is built
@@ -239,9 +239,9 @@ backends:
     # ---- engine selection matrix -------------------------------------------
     # rapidocr  — in-process PP-OCR det+rec over the RapidOCR runner
     #             (onnxruntime). Default on this host. No HTTP service.
-    # qwen3vl   — Qwen3-VL-8B behind the /extract service (FMD_T2_URL). The
-    #             Devanagari fallback and an explicit alternate backend;
-    #             never the default, never removed, never silently used.
+    # qwen3vl   — Qwen3-VL-8B behind the /extract service (FMD_T2_URL). An
+    #             explicit alternate backend selected by config only; never
+    #             the default, never switched to automatically.
     # paddleocr — PaddleOCR-VL behind the same /extract contract (start the
     #             service with FMD_OCR_BACKEND=paddleocr; GPU only, no CPU path).
     backend: ${FMD_T2_BACKEND:-rapidocr}
@@ -351,7 +351,7 @@ backends:
       # serves exactly this pair. Served name must match --served-model-name.
       #
       # hub_id is a DIRECTORY NAME under the host weight root
-      # ($FMD_MODEL_DIR, default /home/archit-gore/models), never a Hub id: the
+      # ($FMD_MODEL_DIR, default ${HOME}/models), never a Hub id: the
       # weights are host data mounted read-only, and serving must not download.
       # Prefetch once with `scripts/fetch_model.sh Qwen/Qwen3-VL-8B-Instruct-FP8`.
       # Override the path itself with FMD_VLLM_OCR_MODEL (absolute or a name).

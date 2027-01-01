@@ -122,7 +122,7 @@ class BlockingResult(ErModel):
     candidates.
     """
 
-    backend: Literal["deterministic", "duckdb", "splink"]
+    backend: Literal["deterministic", "duckdb"]
     pairs: dict[str, list[int]]
     keys: dict[str, list[str]] = Field(default_factory=dict)
     reason: str | None = None

@@ -8,7 +8,7 @@
 #   scripts/batch_extract.sh                        # acquire.yaml batch defaults
 #   scripts/batch_extract.sh --batch-pages 100      # pages per cycle
 #   scripts/batch_extract.sh --limit 20             # cap the queue
-#   scripts/batch_extract.sh --device cpu           # override the CUDA default
+#   scripts/batch_extract.sh --device cuda          # pin the CUDA device explicitly
 #   scripts/batch_extract.sh --dry-run              # plan only, writes nothing
 #   scripts/batch_extract.sh --keep-server          # don't stop the server at the end
 #   scripts/batch_extract.sh --from-cache           # extract only cached parses

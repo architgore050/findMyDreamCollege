@@ -85,9 +85,40 @@ dev: ## local dev (uvicorn + next dev, no docker for the apps)
 	cd packages/pipeline && uv run uvicorn fmd.api:app --reload --port 8000 & \
 	cd apps/web && pnpm dev
 
-test: ## unit + integration, mock provider, no network
-	cd packages/pipeline && uv sync --all-extras --quiet && uv run pytest -q
-	cd apps/web && pnpm test
+# Offline test environment (CR-83): never sync against the network in `make test`.
+# Unconditional `uv sync --offline --frozen --all-extras` uses only the local
+# cache and guarantees every extra dependency is present (no silent skip);
+# `--no-sync` stops `uv run` from re-resolving on every invocation.
+UV_TEST = cd packages/pipeline && \
+	uv sync --offline --frozen --all-extras --quiet && \
+	uv run --no-sync
+
+# Unit suite only (DB tests skip cleanly when DATABASE_URL is unset).
+test-unit: ## offline unit tests without Postgres
+	$(UV_TEST) pytest -q
+
+# Default suite: offline unit + DB tests against a real Postgres. No silent
+# DB skips (`FMD_REQUIRE_DB=1` makes conftest fail loud). When DATABASE_URL is
+# not provided, an ephemeral pgvector container is started on a random
+# localhost port and removed on every exit path.
+test: ## offline unit + DB tests (ephemeral Postgres when DATABASE_URL unset)
+	@set -euo pipefail; \
+	if [ -z "$${DATABASE_URL:-}" ]; then \
+	  PORT=$$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'); \
+	  NAME="fmd-test-pg-$$$$"; \
+	  trap 'docker rm -f "$$NAME" >/dev/null 2>&1 || true' EXIT; \
+	  docker run -d --name "$$NAME" \
+	    -e POSTGRES_USER=fmd -e POSTGRES_PASSWORD=fmd -e POSTGRES_DB=fmd \
+	    -p "127.0.0.1:$$PORT:5432" pgvector/pgvector:pg17 >/dev/null; \
+	  for _ in $$(seq 1 60); do \
+	    if pg_isready -h 127.0.0.1 -p "$$PORT" -U fmd -d fmd >/dev/null 2>&1; then break; fi; \
+	    sleep 0.5; \
+	  done; \
+	  export DATABASE_URL="postgresql://fmd:fmd@127.0.0.1:$$PORT/fmd"; \
+	fi; \
+	export FMD_REQUIRE_DB=1; \
+	$(UV_TEST) pytest -q; \
+	cd apps/web && pnpm install --offline --frozen-lockfile --silent && pnpm test
 
 lint: ## ruff + eslint
 	cd packages/pipeline && uv sync --all-extras --quiet && uv run ruff check . && uv run ruff format --check .
@@ -97,4 +128,4 @@ fmt: ## auto-format
 	cd packages/pipeline && uv sync --all-extras --quiet && uv run ruff format . && uv run ruff check --fix .
 	cd apps/web && pnpm format
 
-.PHONY: help build up down reset discovery migrate migrate-check sync sync-check seed crawl extract score pipeline worker eval dev test lint fmt
+.PHONY: help build up down reset discovery migrate migrate-check sync sync-check seed crawl extract score pipeline worker eval dev test test-unit lint fmt
