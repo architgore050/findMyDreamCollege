@@ -81,15 +81,62 @@ def test_extract_bookkeeping_is_not_work() -> None:
     assert summary.zero_effective_work is True
 
 
-def test_crawl_keeps_its_fetch_outcome_definition() -> None:
-    """Recrawl (already_done/no_due only) stays a measured zero for crawl."""
+def test_crawl_effective_counts_each_distinct_page_that_preserves_evidence_once() -> None:
+    """A stored or revalidated page counts once; fetch/dedupe/reject never count.
+
+    ``fetched`` is the same page as ``stored``/``deduped``: summing both
+    double-counts one page (v11: attempted=30 fetched=29 stored=28 reported
+    effective=58). Only ``stored`` (new snapshot) and ``not_modified``
+    (conditional revalidation of an existing snapshot) preserve usable
+    evidence; a duplicate adds none.
+    """
     recrawl = _summary("crawl", {"planned": 1, "enqueued": 1, "already_done": 1, "no_due": 1})
     assert recrawl.effective == 0
     assert recrawl.zero_effective_work is True
 
-    fetch = _summary("crawl", {"fetched": 1, "stored": 1, "deduped": 1})
-    assert fetch.effective == 3
-    assert fetch.zero_effective_work is False
+    one_page = _summary("crawl", {"attempted": 1, "fetched": 1, "stored": 1})
+    assert one_page.effective == 1
+    assert one_page.zero_effective_work is False
+    assert json.loads(one_page.as_json())["effective"] == 1
+
+    # The e2e-small-v11 shape: 30 attempts, 29 fetched, 28 stored, 1 deduped.
+    e2e = _summary(
+        "crawl",
+        {"attempted": 30, "fetched": 29, "stored": 28, "deduped": 1, "rejected": 0},
+    )
+    assert e2e.effective == 28 <= e2e.counts["stored"]
+
+
+def test_crawl_404_only_reports_zero_effective_work() -> None:
+    """404/410 rejections are terminal outcomes with no usable evidence."""
+    terminal = _summary("crawl", {"attempted": 1, "fetched": 0, "stored": 0, "rejected": 1})
+
+    assert terminal.effective == 0
+    assert terminal.zero_effective_work is True
+    assert json.loads(terminal.as_json())["effective"] == 0
+
+
+def test_crawl_dedupe_and_bookkeeping_are_not_effective_work() -> None:
+    """Duplicates, abstentions, failures and planning never make a run green."""
+    dedupe_only = _summary(
+        "crawl",
+        {
+            "planned": 2,
+            "enqueued": 2,
+            "attempted": 2,
+            "fetched": 2,
+            "deduped": 2,
+            "abstained": 1,
+            "failed": 1,
+            "deferred_by_cap": 5,
+        },
+    )
+    assert dedupe_only.effective == 0
+    assert dedupe_only.zero_effective_work is True
+
+    revalidated = _summary("crawl", {"attempted": 4, "fetched": 3, "not_modified": 3, "deduped": 1})
+    assert revalidated.effective == 3
+    assert revalidated.zero_effective_work is False
 
 
 def test_planning_pass_counts_extractable_decisions_not_fetches() -> None:

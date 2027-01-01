@@ -29,9 +29,13 @@ from typing import Any, Protocol
 
 from fmd.db.repositories import PipelineRunCreate, PipelineRunsRepo
 
-#: Crawl's real fetch outcomes. Anything else it records (planning, queue
-#: bookkeeping, warnings) is not effective work and must never make a run green.
-CRAWL_EFFECTIVE_COUNT_KEYS = ("fetched", "stored", "deduped", "not_modified", "rejected")
+#: Crawl's effective work: distinct pages that preserve usable evidence.
+#: ``stored`` is a new snapshot; ``not_modified`` is a conditional
+#: revalidation that keeps an existing snapshot valid. ``fetched`` is the same
+#: page as ``stored``/``deduped`` and must never be added to it (one page is
+#: one unit), ``deduped`` adds no new evidence, and ``rejected`` (404/410),
+#: failures, abstentions, deferrals and queue bookkeeping are not work.
+CRAWL_EFFECTIVE_COUNT_KEYS = ("stored", "not_modified")
 
 #: Maximum length of a stage counter key. Longer keys are repaired by
 #: :func:`counter_code` (trailing segments dropped) at the ledger boundary.

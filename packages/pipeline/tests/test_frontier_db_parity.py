@@ -253,3 +253,48 @@ def test_pg_cadence_revival_does_not_starve_other_domains(isolated_database: Any
 
     assert frontier.revive_due(at=at, limit=2, source_cadence_days={source: 30}) == 1
     assert frontier.repo.get(urls[2][0]).state == "queued"  # type: ignore[union-attr]
+
+
+@pytest.mark.parametrize("store", ["memory", "pg"])
+def test_domain_yield_is_page_weighted_on_the_fetched_row(
+    isolated_database: Any, store: str
+) -> None:
+    """PG and in-memory agree on page-weighted yield with out-of-order fetches.
+
+    Completing older rows after newer ones existed used to stamp yield on the
+    domain's latest row instead of the fetched URL, and ``yield_for_domain``
+    summed per-row fractions and counted expired 404 rows as fetched pages.
+    """
+    start = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
+    clock = FakeClock(start)
+    frontier = _mem_frontier(clock) if store == "memory" else _pg_frontier(isolated_database, clock)
+    domain = "college.ac.in"
+    urls = [f"https://{domain}/page-{index}.pdf" for index in range(4)]
+    for url in urls:
+        _upsert(frontier, url, source_id="src", at=start)
+        assert frontier.claim() is not None
+
+    # Out-of-order completion: the last fetched row is not the last completed.
+    # Only two of the four budgeted pages yield usable evidence.
+    for url, valuable in zip(reversed(urls), (0.0, 1.0, 0.0, 1.0), strict=True):
+        frontier.complete(url, valuable_pages=valuable, pages=1, tier="httpx")
+
+    # A 304 revalidation (pages=0) and a terminal 404 are done frontier rows,
+    # but neither is a budgeted page.
+    cached = f"https://{domain}/cached.pdf"
+    _upsert(frontier, cached, source_id="src", at=start)
+    assert frontier.claim() is not None
+    frontier.complete(cached, valuable_pages=0, pages=0, tier="httpx")
+
+    dead = f"https://{domain}/missing.pdf"
+    _upsert(frontier, dead, source_id="src", at=start)
+    assert frontier.claim() is not None
+    frontier.expire(dead, tier="httpx")
+
+    assert frontier.stats.domain_yield(domain) == (4, 2.0)
+    assert frontier.yield_score(domain) == 0.5
+    assert frontier.should_stop(domain) is False
+
+    frontier.stop_after_pages = 4
+    frontier.stop_yield = 0.6
+    assert frontier.should_stop(domain) is True

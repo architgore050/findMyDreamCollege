@@ -464,6 +464,53 @@ def test_recrawl_already_done_is_reported_as_zero_effective_work(tmp_path, regis
     assert frontier_rows(harness.frontier)[0].state == "done"
 
 
+def test_crawl_terminal_404_only_reports_zero_effective_work(tmp_path, registry) -> None:
+    """A 404-only crawl has zero effective work and an honest zero-work warning."""
+    url = "https://college.ac.in/missing.pdf"
+    source = FakeSource(id="fixture")
+    harness = Harness(
+        tmp_path,
+        registry,
+        sources=[source],
+        adapters={source.id: FakeAdapter([_ref(url, family="placement_report", entity_id=1)])},
+        fetcher=FakeFetcher({url: response(url, status=404)}),
+    )
+
+    summary = harness.orchestrator.crawl(limit=5)
+
+    assert summary.counts["attempted"] == 1
+    assert summary.counts["rejected"] == 1
+    assert summary.counts.get("stored", 0) == 0
+    assert summary.effective == 0 and summary.zero_effective_work is True
+    assert any(w["reason"] == "zero_work" for w in summary.metadata["warnings"])
+    assert frontier_rows(harness.frontier)[0].state == "done"
+    assert frontier_rows(harness.frontier)[0].expired_at is not None
+
+
+def test_crawl_one_stored_page_reports_effective_one(tmp_path, registry) -> None:
+    """One stored page is one unit of effective work, never two."""
+    url = "https://college.ac.in/placement.txt"
+    source = FakeSource(id="fixture")
+    harness = Harness(
+        tmp_path,
+        registry,
+        sources=[source],
+        adapters={source.id: FakeAdapter([_ref(url, family="placement_report", entity_id=1)])},
+        fetcher=FakeFetcher(
+            {url: response(url, body="text", headers={"content-type": "text/plain"})}
+        ),
+    )
+    lines: list[str] = []
+
+    summary = harness.orchestrator.crawl(limit=5, progress_sink=lines.append)
+
+    assert summary.counts["fetched"] == 1 and summary.counts["stored"] == 1
+    assert summary.effective == 1 and summary.zero_effective_work is False
+    progress = [json.loads(line) for line in lines]
+    assert progress[0]["counts"]["effective"] == 0  # measured zero before fetch
+    assert progress[-1]["counts"]["effective"] == 1  # one stored page
+
+
 def test_crawl_304_bumps_last_seen_without_snapshot(tmp_path, registry) -> None:
     url = "https://college.ac.in/placement.txt"
     source = FakeSource(id="fixture")
@@ -493,6 +540,7 @@ def test_crawl_304_bumps_last_seen_without_snapshot(tmp_path, registry) -> None:
 
     assert summary.counts["not_modified"] == 1
     assert summary.counts.get("stored", 0) == 0
+    assert summary.effective == 1  # a valid cached snapshot is preserved
     assert len(harness.snapshots.rows) == 1
     assert harness.fetcher.requests[0].etag == '"v1"'
     assert harness.documents.rows[url].last_seen > old
@@ -1006,9 +1054,8 @@ def test_crawl_emits_cumulative_progress_for_planned_and_drained_refs(tmp_path, 
     last = parsed[-1]["counts"]
     assert last["planned"] == 2 and last["enqueued"] == 2
     assert last["fetched"] == 2 and last["stored"] == 2
-    # Effective follows the existing ledger definition (fetched + stored +
-    # deduped + not_modified + rejected), so it is a real derived integer.
-    assert last["effective"] == 4 == summary.effective
+    # Effective counts each distinct stored page once, not fetched + stored.
+    assert last["effective"] == 2 == summary.effective
     assert max(len(parse_progress_line(line).raw) for line in lines) <= 240
     assert summary.counts["stored"] == 2  # the final summary is authoritative
 
