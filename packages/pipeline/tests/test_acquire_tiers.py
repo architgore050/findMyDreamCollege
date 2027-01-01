@@ -1252,10 +1252,13 @@ class _RangeOomConverter:
 
 def _policy_with_t1_splits(value: int) -> AcquirePolicy:
     from fmd.config import get_registry
+    from fmd.config.models import AcquireBackend
 
     acquire = get_registry().acquire.model_copy(deep=True)
-    spec = acquire.backends["T1"].model_copy(deep=True)
-    spec.__pydantic_extra__["oom_split_max_splits"] = value
+    # Strict ConfigModel (extra="forbid"): override the declared typed field
+    # through validation, never through __pydantic_extra__ (always None).
+    spec = AcquireBackend(**{**acquire.backends["T1"].model_dump(), "oom_split_max_splits": value})
+    assert spec.oom_split_max_splits == value
     acquire.backends["T1"] = spec
     return AcquirePolicy.load(acquire=acquire)
 

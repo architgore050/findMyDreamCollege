@@ -280,8 +280,12 @@ def test_devanagari_floor_comes_from_the_registry() -> None:
         ).min_box_confidence_devanagari
         == 0.7
     )
-    lowered = spec.model_copy(deep=True)
-    lowered.__pydantic_extra__["min_box_confidence_devanagari"] = 0.5
+    from fmd.config.models import AcquireBackend
+
+    # Strict ConfigModel (extra="forbid"): override the declared typed field
+    # through validation, never through __pydantic_extra__ (always None).
+    lowered = AcquireBackend(**{**spec.model_dump(), "min_box_confidence_devanagari": 0.5})
+    assert lowered.min_box_confidence_devanagari == 0.5
     assert (
         RapidOCRSettings.from_spec(
             lowered, env={"FMD_OCR_DEVICE": "cuda"}
