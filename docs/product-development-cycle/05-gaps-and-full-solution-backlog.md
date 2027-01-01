@@ -1496,8 +1496,10 @@ stage (source text vs pipeline derivation).
   `FetchLadder` on a fake clock + recording tier, and asserts observed gaps:
   `rps=1` → `[1.0, 1.1]s`, `rps=4` → `[0.25, 0.35]s` for all requests including
   `/robots.txt`, plus a direct rps=1 vs rps=4 A/B and a two-origin robots/page
-  budget test. Fails on old code where either the policy or the ladder ignores
-  `default_rps` (3 / 5 failing tests respectively).
+  budget test. Fail-on-old probes: hardcoding `default_rps=1.0` in
+  `fetch/ladder.py:521` → 3 failing tests; ignoring `FMD_DEFAULT_RPS` in
+  `net/policy.py:677` → 5 failing tests; reverting `politeness.py` →
+  1 failing test (the shared-store test).
 - **Shared-store half closed:** `PolitenessManager._bucket` now derives a fresh
   token bucket from `state.last_request_at`, so a second manager over the same
   `DomainStateStore` cannot hand out a free token. Politeness semantics are
