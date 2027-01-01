@@ -571,6 +571,15 @@ _RECOGNITION_REVIEW_SQL = (
     "COALESCE(verification_notes->'recognition_reconcile'->>'decision', '') = 'needs_review'"
 )
 
+#: The one definition of "still pending verification", shared by the queue
+#: selector and its remaining-count so a run cannot report a different backlog
+#: from the one it drained.
+_PENDING_VERIFICATION_WHERE = (
+    "WHERE verification_status = 'unverified' "
+    "AND superseded_by IS NULL AND retired_at IS NULL "
+    f"AND NOT ({_RECOGNITION_REVIEW_SQL})"
+)
+
 
 class RetryStateRecord(RowModel):
     """One bounded retry ledger row (migrations 0015, 0025).
@@ -4100,22 +4109,34 @@ class ClaimsRepo:
             for row in rows
         ]
 
-    def list_unverified(self, limit: int = 500) -> list[ClaimRecord]:
+    def list_unverified(self, limit: int | None = None) -> list[ClaimRecord]:
         """Pending verification queue, oldest first (deterministic).
+
+        ``limit=None`` drains the whole queue; callers may pass the verify
+        policy's ``max_claims_per_run`` to bound intake. There is no hardcoded
+        truncation here (a 500-claim default silently left larger backlogs
+        unverified while the policy cap was 10,000).
 
         A claim the recognition reconciler asked a human to adjudicate is not
         pending verification: re-verifying it cannot resolve the contradiction
         between claims and would overwrite the review request every cycle.
         """
+        sql = f"SELECT * FROM claims {_PENDING_VERIFICATION_WHERE} ORDER BY id"
+        params: tuple[Any, ...] = ()
+        if limit is not None:
+            sql += " LIMIT %s"
+            params = (limit,)
         with self.db.connection() as conn:
-            rows = conn.execute(
-                "SELECT * FROM claims WHERE verification_status = 'unverified' "
-                "AND superseded_by IS NULL AND retired_at IS NULL "
-                f"AND NOT ({_RECOGNITION_REVIEW_SQL}) "
-                "ORDER BY id LIMIT %s",
-                (limit,),
-            ).fetchall()
+            rows = conn.execute(sql, params).fetchall()
         return [_claim(row) for row in rows]
+
+    def count_unverified(self) -> int:
+        """Count claims still pending verification (same predicate as the queue)."""
+        with self.db.connection() as conn:
+            row = conn.execute(
+                f"SELECT count(*) AS n FROM claims {_PENDING_VERIFICATION_WHERE}",
+            ).fetchone()
+        return int(row["n"])
 
     def reset_stale_verifications(self, before_version: str) -> int:
         """Sweep live verdicts older than ``before_version`` back to unverified.
