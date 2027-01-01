@@ -358,6 +358,64 @@ def test_add_dry_run_writes_nothing(tmp_path: Path) -> None:
     assert not (tmp_path / "golden").exists()
 
 
+# --------------------------------------------------------------- entry-id safety
+
+
+@pytest.mark.parametrize(
+    "entry_id",
+    [
+        "../../outside",
+        "../outside",
+        "a/../../outside",
+        "sub/dir",
+        "..\\outside",
+        "with.dot",
+        "Upper-Case",
+        "-leading",
+        "trailing-",
+        "double--dash",
+        "",
+    ],
+)
+def test_add_refuses_traversal_entry_id_before_writing_any_file(
+    tmp_path: Path, entry_id: str
+) -> None:
+    with pytest.raises(CuratorError, match="--entry-id"):
+        add_row(tmp_path, page_of(), entry_id=entry_id, pick=1)
+    # Nothing written inside golden_dir or outside it (old code wrote ../../outside.yaml
+    # and ../../outside_page01.txt into the repo root).
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_add_refuses_absolute_entry_id_and_writes_nothing(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target = outside / "escape.yaml"
+    with pytest.raises(CuratorError, match="--entry-id"):
+        add_row(tmp_path, page_of(), entry_id=str(target), pick=1)
+    assert not target.exists()
+    assert not (outside / "escape_page01.txt").exists()
+
+
+@pytest.mark.parametrize("subdir", ["programmes", "fixtures"])
+def test_add_refuses_symlinked_subdir_escape(tmp_path: Path, subdir: str) -> None:
+    golden = tmp_path / "golden"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    golden.mkdir()
+    (golden / subdir).symlink_to(outside, target_is_directory=True)
+    with pytest.raises(CuratorError, match="escapes --golden-dir"):
+        add_row(tmp_path, page_of(), golden_dir=golden, root=tmp_path, entry_id="safe-id", pick=1)
+    assert list(outside.iterdir()) == []
+
+
+def test_add_accepts_a_canonical_entry_id(tmp_path: Path) -> None:
+    outcome = add_row(tmp_path, page_of(), entry_id="custom-entry-2024", pick=1)
+    assert outcome.status == "verified"
+    assert outcome.entry_id == "custom-entry-2024"
+    assert (tmp_path / "golden" / "programmes" / "custom-entry-2024.yaml").exists()
+
+
 def test_add_rejects_table_claim_without_row_identity(tmp_path: Path) -> None:
     with pytest.raises(CuratorError, match="--row-label and --column-header"):
         add_row(tmp_path, page_of(), context="College A Institute", pick=2)
