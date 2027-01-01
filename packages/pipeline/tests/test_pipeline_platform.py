@@ -36,7 +36,12 @@ from fmd.orchestrate.pipeline_config import (
     load_pipeline_config,
 )
 from fmd.orchestrate.pipeline_events import read_events
-from fmd.orchestrate.pipeline_gates import check_stage_record, run_gates
+from fmd.orchestrate.pipeline_gates import (
+    aggregate_stage_records,
+    check_cross_stage_requirements,
+    check_stage_record,
+    run_gates,
+)
 from fmd.orchestrate.pipeline_insights import (
     PipelineInsightsError,
     analyse_run,
@@ -1085,6 +1090,151 @@ def test_aggregate_real_work_gate_passes_the_drained13z_chain(config_dir: Path):
         "score",
     ]
     assert real_work_gate_failures(config, stages, cycles) == []
+
+
+def test_aggregate_gate_fails_empty_shortlist_despite_materialised_programmes(config_dir: Path):
+    """e2e-small-final: programmes created=7 but score selected=0/written=0.
+
+    The score gate's offered_key=selected=0 waives min_count as a drained
+    table, so on its own the chain reports status=ok with nothing to recommend.
+    The registry cross_stage requirement must fail the aggregate gate with an
+    explicit empty-shortlist reason, without forcing tentative scores on
+    out-of-scope programmes.
+    """
+    config = _config(config_dir)
+    spec = config.gates["score"].real_cross_stage
+    assert spec is not None
+    assert (spec.depends_on, spec.outcome_key, spec.min_outcome) == ("programmes", "written", 1)
+
+    cycles = [
+        [
+            _stage_record(
+                "programmes", {"claims": 1313, "created": 7, "written": 7, "programmes": 7}
+            ),
+            _stage_record(
+                "score",
+                {
+                    "selected": 0,
+                    "programmes": 0,
+                    "written": 0,
+                    "out_of_scope": 0,
+                    "needs_review": 0,
+                    "failed": 0,
+                },
+            ),
+        ]
+    ]
+    failures = real_work_gate_failures(config, ["programmes", "score"], cycles)
+    assert [failure.stage for failure in failures] == ["score"]
+    assert failures[0].check == "cross_stage"
+    assert "empty shortlist despite programmes.materialised>0" in failures[0].detail
+    assert "created=7" in failures[0].detail
+    assert "score.written=0 < min_outcome=1" in failures[0].detail
+    assert "stage 'score': empty shortlist" in format_real_work_failures(failures)
+
+
+def test_aggregate_gate_passes_materialised_programmes_with_written_shortlist(config_dir: Path):
+    """Materialised programmes with a non-empty shortlist stay green."""
+    config = _config(config_dir)
+    cycles = [
+        [
+            _stage_record(
+                "programmes", {"claims": 1313, "created": 7, "written": 7, "programmes": 7}
+            ),
+            _stage_record(
+                "score",
+                {
+                    "selected": 7,
+                    "programmes": 7,
+                    "written": 7,
+                    "out_of_scope": 0,
+                    "needs_review": 0,
+                    "failed": 0,
+                },
+            ),
+        ]
+    ]
+    assert real_work_gate_failures(config, ["programmes", "score"], cycles) == []
+
+
+def test_aggregate_gate_fails_when_every_materialised_programme_was_scoped_out(config_dir: Path):
+    """Documented W9 exclusions are honest, but an empty shortlist is not green."""
+    config = _config(config_dir)
+    cycles = [
+        [
+            _stage_record(
+                "programmes", {"claims": 1313, "created": 7, "written": 7, "programmes": 7}
+            ),
+            _stage_record(
+                "score",
+                {
+                    "selected": 7,
+                    "programmes": 0,
+                    "written": 0,
+                    "out_of_scope": 7,
+                    "needs_review": 0,
+                    "failed": 0,
+                },
+            ),
+        ]
+    ]
+    failures = real_work_gate_failures(config, ["programmes", "score"], cycles)
+    assert [failure.stage for failure in failures] == ["score"]
+    assert "empty shortlist despite programmes.materialised>0" in failures[0].detail
+
+
+def test_aggregate_gate_keeps_drain_honesty_when_programmes_materialised_nothing(config_dir: Path):
+    """created=0 / written=0 leaves the drained/no-op semantics unchanged.
+
+    With no materialised programmes the cross-stage check does not fire and
+    score's own drained rule still passes; a real-work run that was offered
+    claims yet materialised nothing still fails programmes' min_count=1.
+    """
+    config = _config(config_dir)
+    drained = [
+        [
+            _stage_record("programmes", {"claims": 0, "created": 0, "written": 0, "programmes": 0}),
+            _stage_record("score", {"selected": 0, "programmes": 0, "written": 0}),
+        ]
+    ]
+    records = aggregate_stage_records(drained)
+    assert check_cross_stage_requirements(config, ["programmes", "score"], records) == []
+    score_result = check_stage_record(config, "score", records["score"])
+    assert score_result.ok and "nothing offered (selected=0)" in score_result.detail
+    assert real_work_gate_failures(config, ["score"], [[drained[0][1]]]) == []
+
+    offered_claims = [
+        [
+            _stage_record("programmes", {"claims": 3, "created": 0, "written": 0, "programmes": 0}),
+            _stage_record("score", {"selected": 0, "programmes": 0, "written": 0}),
+        ]
+    ]
+    failures = real_work_gate_failures(config, ["programmes", "score"], offered_claims)
+    assert [failure.stage for failure in failures] == ["programmes"]
+    assert "programmes=0 < min_count=1" in failures[0].detail
+
+
+def test_cross_stage_gate_keeps_unknown_counts_unknown(config_dir: Path):
+    """UNKNOWN on either side of the cross-stage check fails, never read as 0."""
+    config = _config(config_dir)
+    unknown_upstream = [
+        [
+            _stage_record("programmes", {"created": None, "written": 0}),
+            _stage_record("score", {"selected": 0, "programmes": 0, "written": 0}),
+        ]
+    ]
+    failures = real_work_gate_failures(config, ["programmes", "score"], unknown_upstream)
+    assert any("programmes.created=UNKNOWN (materialised)" in f.detail for f in failures)
+
+    unknown_outcome = [
+        [
+            _stage_record("programmes", {"claims": 3, "created": 7, "written": 7, "programmes": 7}),
+            _stage_record("score", {"selected": 7, "programmes": 0, "written": None}),
+        ]
+    ]
+    failures = real_work_gate_failures(config, ["programmes", "score"], unknown_outcome)
+    cross_stage = [f for f in failures if f.check == "cross_stage"]
+    assert len(cross_stage) == 1 and "score.written=UNKNOWN (cross_stage)" in cross_stage[0].detail
 
 
 def test_aggregate_real_work_gate_fails_when_offered_work_did_nothing(config_dir: Path):

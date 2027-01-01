@@ -6,7 +6,9 @@ Three checks, all registry-driven and all offline in their default form:
 * ``pytest`` — run only the configured offline node ids;
 * ``real-work`` — assert a bounded count in a recorded run's ``events.ndjson``
   via :func:`analyse_run`; a crawl with zero effective work (drained frontier)
-  is reported as a warning, never a failure.
+  is reported as a warning, never a failure. Registry ``cross_stage``
+  requirements additionally fail a chain whose upstream materialised work
+  produced no downstream outcome.
 
 This module never starts a pipeline stage, a model server or a GPU job. A real
 run is always an operator action; this runner only verifies what was recorded.
@@ -395,6 +397,56 @@ def check_stage_record(
     return GateResult(stage_id, "real_work", ok, detail)
 
 
+def check_cross_stage_requirements(
+    config: PipelineConfig,
+    stages: Sequence[str],
+    records: Mapping[str, Mapping[str, Any]],
+) -> list[GateResult]:
+    """Failing cross-stage outcome checks declared in the registry.
+
+    A stage may declare ``real_work.cross_stage``: when its upstream
+    ``depends_on`` stage aggregated a positive ``materialised_keys`` count,
+    this stage must record at least ``min_outcome`` in ``outcome_key``. This
+    catches a green chain whose materialised work produced no published output
+    (e.g. programmes materialised but score's shortlist is empty), without
+    weakening the drained/no-op honesty for genuinely empty corpora. UNKNOWN
+    counts on either side fail rather than being read as zero. An absent
+    upstream record means the gate selection did not include it, so the check
+    does not fire; the stage's own record is checked by :func:`check_stage_record`.
+    """
+    failures: list[GateResult] = []
+    for stage_id in stages:
+        gate = config.gates.get(stage_id)
+        spec = gate.real_cross_stage if gate is not None else None
+        if spec is None:
+            continue
+        upstream = records.get(spec.depends_on)
+        record = records.get(stage_id)
+        if upstream is None or record is None:
+            continue
+        upstream_counts = upstream.get("counts") or {}
+        outcome_counts = record.get("counts") or {}
+        materialised, unknown_upstream = _counter_total(upstream_counts, spec.materialised_keys)
+        breakdown = _counter_breakdown(upstream_counts, spec.materialised_keys)
+        problems = [f"{spec.depends_on}.{key}=UNKNOWN (materialised)" for key in unknown_upstream]
+        triggered = bool(unknown_upstream) or bool(materialised and materialised > 0)
+        if triggered:
+            raw_outcome = outcome_counts.get(spec.outcome_key)
+            if isinstance(raw_outcome, (int, float)) and not isinstance(raw_outcome, bool):
+                outcome = int(raw_outcome)
+                if outcome < spec.min_outcome:
+                    problems.append(
+                        f"empty {spec.outcome_label} despite {spec.depends_on}.materialised>0 "
+                        f"({breakdown}); {stage_id}.{spec.outcome_key}={outcome} < "
+                        f"min_outcome={spec.min_outcome}"
+                    )
+            else:
+                problems.append(f"{stage_id}.{spec.outcome_key}=UNKNOWN (cross_stage)")
+        if problems:
+            failures.append(GateResult(stage_id, "cross_stage", False, "; ".join(problems)))
+    return failures
+
+
 def check_real_work_records(
     config: PipelineConfig,
     stages: Sequence[str],
@@ -407,13 +459,16 @@ def check_real_work_records(
     ``limits`` overrides the registry per-run upper bound for the named stages
     (the planned per-stage limit, or a drain's derived crawl budget), never
     the minimum or the done-keys rule. Stages absent from ``limits`` fall
-    back to the registry bound.
+    back to the registry bound. Cross-stage requirements declared in the
+    registry are judged on the same folded records.
     """
     effective = limits or {}
-    return [
+    results = [
         check_stage_record(config, stage_id, records.get(stage_id), limit=effective.get(stage_id))
         for stage_id in stages
     ]
+    results.extend(check_cross_stage_requirements(config, stages, records))
+    return results
 
 
 def check_real_work(
@@ -466,6 +521,7 @@ __all__ = [
     "GateReport",
     "GateResult",
     "aggregate_stage_records",
+    "check_cross_stage_requirements",
     "check_dry_run",
     "check_pytest",
     "check_real_work",

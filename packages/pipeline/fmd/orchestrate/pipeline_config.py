@@ -87,6 +87,24 @@ class StageSpec:
 
 
 @dataclass(frozen=True)
+class CrossStageSpec:
+    """Declarative cross-stage outcome requirement for an aggregate gate.
+
+    When ``depends_on``'s aggregated counts have any positive
+    ``materialised_keys`` counter, this stage must record at least
+    ``min_outcome`` in ``outcome_key``. A recorded UNKNOWN in either side fails
+    instead of being read as zero; an absent upstream stage means the gate
+    selection did not include it, so the requirement does not fire.
+    """
+
+    depends_on: str
+    materialised_keys: tuple[str, ...]
+    outcome_key: str
+    min_outcome: int
+    outcome_label: str = "outcome"
+
+
+@dataclass(frozen=True)
 class GateSpec:
     """Per-stage gate matrix: dry-run plan, offline pytest ids, bounded work."""
 
@@ -108,6 +126,9 @@ class GateSpec:
     #: must be accounted for by their sum and ``min_count`` applies to that sum:
     #: a documented park or refusal is an outcome, a silent loss is not.
     real_done_keys: tuple[str, ...] = ()
+    #: Optional cross-stage outcome requirement evaluated on the aggregate
+    #: records (see :class:`CrossStageSpec`).
+    real_cross_stage: CrossStageSpec | None = None
 
 
 @dataclass(frozen=True)
@@ -175,6 +196,12 @@ def _positive_number(value: Any, label: str) -> float:
     if number <= 0:
         raise PipelineConfigError(f"{label} must be positive")
     return number
+
+
+def _positive_int(value: Any, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise PipelineConfigError(f"{label} must be a positive integer")
+    return value
 
 
 def _optional_positive_int(value: Any, label: str) -> int | None:
@@ -389,6 +416,49 @@ def load_pipeline_config(config_dir: str | Path | None = None) -> PipelineConfig
             )
         if done_keys and offered_key is None:
             raise PipelineConfigError(f"gates.{stage_id}.real_work.done_keys needs an offered_key")
+        cross = real.get("cross_stage")
+        cross_spec: CrossStageSpec | None = None
+        if cross is not None:
+            cross = _require_mapping(cross, f"gates.{stage_id}.real_work.cross_stage")
+            depends_on = cross.get("depends_on")
+            if not isinstance(depends_on, str) or depends_on not in stages:
+                raise PipelineConfigError(
+                    f"gates.{stage_id}.real_work.cross_stage.depends_on must name a known stage"
+                )
+            if depends_on == stage_id:
+                raise PipelineConfigError(
+                    f"gates.{stage_id}.real_work.cross_stage.depends_on must name another stage"
+                )
+            materialised_keys = cross.get("materialised_keys")
+            if (
+                not isinstance(materialised_keys, (list, tuple))
+                or not materialised_keys
+                or not all(isinstance(key, str) and key for key in materialised_keys)
+            ):
+                raise PipelineConfigError(
+                    f"gates.{stage_id}.real_work.cross_stage.materialised_keys "
+                    "must be a non-empty list of count-key strings"
+                )
+            outcome_key = cross.get("outcome_key")
+            if not isinstance(outcome_key, str) or not outcome_key:
+                raise PipelineConfigError(
+                    f"gates.{stage_id}.real_work.cross_stage.outcome_key must be a count-key string"
+                )
+            outcome_label = cross.get("outcome_label", "outcome")
+            if not isinstance(outcome_label, str) or not outcome_label:
+                raise PipelineConfigError(
+                    f"gates.{stage_id}.real_work.cross_stage.outcome_label must be a string"
+                )
+            cross_spec = CrossStageSpec(
+                depends_on=depends_on,
+                materialised_keys=tuple(materialised_keys),
+                outcome_key=outcome_key,
+                min_outcome=_positive_int(
+                    cross.get("min_outcome", 1),
+                    f"gates.{stage_id}.real_work.cross_stage.min_outcome",
+                ),
+                outcome_label=outcome_label,
+            )
         gates[str(stage_id)] = GateSpec(
             stage_id=str(stage_id),
             dry_run_limit=dry_limit,
@@ -402,6 +472,7 @@ def load_pipeline_config(config_dir: str | Path | None = None) -> PipelineConfig
             ),
             real_offered_key=offered_key,
             real_done_keys=tuple(done_keys),
+            real_cross_stage=cross_spec,
         )
     missing_gates = sorted(set(stages) - set(gates))
     if missing_gates:
