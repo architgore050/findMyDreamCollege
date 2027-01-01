@@ -1381,7 +1381,8 @@ sources:
           - level: certificate
             terms: [certificate]
           - level: diploma
-            terms: [diploma, dmlt]
+            # "d m l t" is the ER-normalised form of the punctuated "D.M.L.T".
+            terms: [diploma, dmlt, "d m l t"]
           - level: lateral_entry
             terms: [lateral entry, lateral]
           - level: degree
@@ -1417,6 +1418,7 @@ sources:
             label: Diploma in Medical Laboratory Technology
             aliases:
               - DMLT
+              - D.M.L.T
               - Diploma in Medical Laboratory Technology
               - Diploma in Medical Laboratory Technician
         # Canonical-name groups: members are the SAME programme at one

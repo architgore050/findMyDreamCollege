@@ -165,6 +165,8 @@ countries:
         label: Diploma in Medical Laboratory Technology
         aliases:
           - DMLT
+          # Punctuated cover print (ER-normalised to "d m l t", not "dmlt").
+          - D.M.L.T
           - Diploma in Medical Laboratory Technology
           - Diploma in Medical Laboratory Technician
 

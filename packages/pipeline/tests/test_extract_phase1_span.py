@@ -145,7 +145,7 @@ def test_occurrence_count_counts_full_text_repeats() -> None:
 
 def test_generic_quote_context_rule_shipped_and_old_prompts_kept() -> None:
     for name, latest, previous in (
-        ("curriculum", "v10", "v9"),
+        ("curriculum", "v11", "v10"),
         ("accreditation", "v13", "v12"),
     ):
         prompt = load_prompt(name)
