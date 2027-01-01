@@ -436,8 +436,22 @@ gates:
     # selected row (evaluated, excluded by scope, held for review, or failed
     # with a recorded reason), so a documented exclusion is not a silent loss.
     real_work:
-      {count_key: programmes, min_count: 1, limit: 140, offered_key: selected,
-       done_keys: [programmes, out_of_scope, needs_review, failed]}
+      count_key: programmes
+      min_count: 1
+      limit: 140
+      offered_key: selected
+      done_keys: [programmes, out_of_scope, needs_review, failed]
+      # Cross-stage shortlist outcome check (gate honesty): when programmes
+      # materialised rows, a drained score stage with selected=0/written=0 is
+      # an empty shortlist, not a green chain. W9 scoping may honestly exclude
+      # every programme; the invocation must then FAIL with that reason rather
+      # than report status=ok with nothing to recommend. With
+      # programmes.created/written=0 the drain/no-op honesty rules stay
+      # unchanged (and programmes' own min_count=1 still fails a real-work run
+      # that materialised nothing).
+      cross_stage:
+        {depends_on: programmes, materialised_keys: [created, written],
+         outcome_key: written, min_outcome: 1, outcome_label: shortlist}
   coverage:
     dry_run: {limit: 5}
     pytest:
