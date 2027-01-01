@@ -1448,3 +1448,39 @@ stage (source text vs pipeline derivation).
    must choose among accepting an optional point field, modelling the band as
    an interval, or formally accepting UNKNOWN affordability for web users.
    No band→point guess is invented here.
+
+---
+
+## Shared acquire/extract queue family priority (2027-01-01)
+
+- **Root cause (measured):** `e2e-small-fresh/analysis2.md`, DB
+  `fmd_e2e_verify2027` (2 cycles x crawl200, `--limit 10` per stage):
+  `_queue_order` (`fmd/db/repositories.py`) ordered the single shared
+  extractability queue purely `ORDER BY s.id` (with `prefer_unprocessed`
+  first). The 27 oldest linked snapshots (21 `exam_notification`, 5
+  `accreditation`, 1 `placement_report`) consumed all 20 acquire + 20 extract
+  slots; 69 linked `curriculum`, 2 `seat_matrix` and 7 later
+  `exam_notification` snapshots (`s.id 176..505`) were never acquired →
+  0 `curriculum.programme_name` claims → 1,249 `no_programme_name_claim`
+  rejections → `programmes=0` → real_work gate FAILED. Snapshot 186
+  (`pravara.com/pdf/dmlt_syllabus2.pdf`) is byte-identical to a
+  `curriculum.programme_name` producer in healthy DB `fmd_e2e_drained13`;
+  prospectuses 197/202 print MLT programme names.
+- **Fix (registry-driven, no SQL constant):** `config/plan.yaml →
+  extraction_queue_family_priority` (typed required field on
+  `PlanConfig`), read by `_queue_order` and bound as SQL parameters in a
+  `CASE` over `COALESCE((SELECT d.extraction_family FROM documents d WHERE
+  d.id = s.document_id), '')`: `curriculum, seat_matrix, fee_structure,
+  accreditation, placement_report, exam_notification`, all other families
+  (incl. NULL) last, `s.id` tiebreak, `prefer_unprocessed` still first.
+  `plan.yaml version` stays `"6"`: queue ordering does not change planning
+  decisions or settlement fingerprints. Both `list_extractable` and
+  `list_without_extraction` share this single order (acquire, batched acquire,
+  extract).
+- **Residuals (medium-scale, NOT in this patch):**
+  `config/sources.yaml` `state_health_universities.document_role.page =
+  inventory` marks 104/105 TNMGRMU course/curriculum HTML pages
+  `role=inventory` / `plan_state=not_applicable`, keeping them out of
+  `list_extractable`; and `config/acquire.yaml admission.bound=1000`
+  defers 905–969 institution-site frontier refs per cycle (752 still queued,
+  1,206 domains unresolved). Both need separate evidence-backed fixes.

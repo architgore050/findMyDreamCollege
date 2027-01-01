@@ -3480,11 +3480,31 @@ def _resume_key_clause(
     return f"({clause} OR {partial})", params + inner_params
 
 
-def _queue_order(prefer_unprocessed: bool) -> str:
-    """Stable queue order; ``prefer_unprocessed`` puts never-extracted first."""
-    if not prefer_unprocessed:
-        return " ORDER BY s.id"
-    return " ORDER BY (EXISTS (SELECT 1 FROM extractions x2 WHERE x2.snapshot_id = s.id)), s.id"
+def _queue_order(prefer_unprocessed: bool) -> tuple[str, list[Any]]:
+    """Stable queue order shared by every acquire/extract selection.
+
+    Priority comes from ``config/plan.yaml ->
+    extraction_queue_family_priority`` (invariant 7): programme-yielding
+    families are mined before institution-level ones so a bounded `--limit`
+    cannot starve the only producer of `programme_name` claims. Families not
+    listed (including NULL) sort last; ``s.id`` breaks ties deterministically,
+    and ``prefer_unprocessed`` still puts never-extracted snapshots first.
+    Family values are bound as query parameters, never interpolated SQL.
+    """
+    from fmd.config import get_registry
+
+    priority = list(get_registry().plan.extraction_queue_family_priority)
+    family = (
+        "COALESCE((SELECT d.extraction_family FROM documents d WHERE d.id = s.document_id), '')"
+    )
+    whens = " ".join(f"WHEN %s THEN {rank}" for rank, _ in enumerate(priority))
+    family_rank = f"(CASE {family} {whens} ELSE {len(priority)} END)"
+    prefix = (
+        "(EXISTS (SELECT 1 FROM extractions x2 WHERE x2.snapshot_id = s.id)), "
+        if prefer_unprocessed
+        else ""
+    )
+    return f" ORDER BY {prefix}{family_rank}, s.id", priority
 
 
 class SnapshotsRepo:
@@ -3598,7 +3618,8 @@ class SnapshotsRepo:
 
         ``prefer_unprocessed`` puts snapshots with at least one extraction
         behind never-extracted ones: ``--force`` then mines fresh documents
-        first instead of re-running the same oldest ids forever.
+        first instead of re-running the same oldest ids forever. Both queues
+        share :func:`_queue_order`'s registry family priority, then ``s.id``.
         """
         sql = "SELECT * FROM snapshots s"
         params: list[Any] = []
@@ -3613,7 +3634,9 @@ class SnapshotsRepo:
         if clause:
             sql += " WHERE " + clause
             params.extend(clause_params)
-        sql += _queue_order(prefer_unprocessed)
+        order_sql, order_params = _queue_order(prefer_unprocessed)
+        sql += order_sql
+        params.extend(order_params)
         sql += " LIMIT %s"
         params.append(limit)
         with self.db.connection() as conn:
@@ -3639,7 +3662,8 @@ class SnapshotsRepo:
         family + entity are treated as linked; ``needs_review``, ``abstained``
         (including MLT/relevance refusals — answered, not dropped) and
         ``planned`` are never extracted against an undecided entity. The resume
-        key and ``prefer_unprocessed`` ordering are :meth:`list_without_extraction`'s.
+        key, ``prefer_unprocessed`` and registry family-priority ordering are
+        :meth:`list_without_extraction`'s.
 
         Retry semantics (migration 0015): a parked acquisition failure, an
         unsettled plan or an incomplete chunked extraction is retried when its
@@ -3704,7 +3728,9 @@ class SnapshotsRepo:
         if clause:
             sql += " AND " + clause
             params.extend(clause_params)
-        sql += _queue_order(prefer_unprocessed)
+        order_sql, order_params = _queue_order(prefer_unprocessed)
+        sql += order_sql
+        params.extend(order_params)
         sql += " LIMIT %s"
         params.append(limit)
         with self.db.connection() as conn:

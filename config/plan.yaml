@@ -32,6 +32,34 @@
 
 version: "6"
 
+# Shared acquire/extract queue priority by `documents.extraction_family`, read
+# by `fmd.db.repositories._queue_order` (invariant 7: registry data, no SQL
+# CASE constant). Families listed here are mined in this order; every other
+# family (including NULL) sorts last. Within a family rank, `s.id` breaks ties,
+# and `prefer_unprocessed` still puts never-extracted snapshots first.
+#
+# Measured justification (e2e-small-fresh/analysis2.md, DB fmd_e2e_verify2027,
+# 2 cycles x crawl200, --limit 10 per stage): under pure `ORDER BY s.id`, the
+# 27 oldest linked snapshots (21 exam_notification, 5 accreditation, 1
+# placement_report) took all 20 acquire + 20 extract slots, while 69 linked
+# curriculum + 2 seat_matrix + 7 later exam_notification snapshots (s.id
+# 176..505) were never acquired. Result: 0 curriculum/seat_matrix/fee_structure
+# extractions, 0 curriculum.programme_name claims, 1249
+# no_programme_name_claim rejections -> programmes=0 -> real_work gate FAILED.
+# Snapshot 186 (pravara.com/pdf/dmlt_syllabus2.pdf) is byte-identical to a
+# curriculum.programme_name producer in healthy DB fmd_e2e_drained13, and
+# prospectuses 197/202 print MLT programme names; all sit in the first 10
+# curriculum snapshots. Programme-yielding families therefore go first, then
+# fee/seat evidence, then institution-level families whose claims cannot
+# materialise a programme on their own.
+extraction_queue_family_priority:
+  - curriculum
+  - seat_matrix
+  - fee_structure
+  - accreditation
+  - placement_report
+  - exam_notification
+
 phase_a:
   # Minimum winning score for a family to be accepted from URL/anchor alone.
   # 0.50 is the smallest two-signal score (text 0.30 + recurring 0.20) and sits

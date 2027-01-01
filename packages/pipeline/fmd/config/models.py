@@ -1207,12 +1207,33 @@ class PlanPhaseBConfig(ConfigModel):
     programme_evidence: ProgrammeEvidencePolicyConfig | None = None
 
 
+_FAMILY_NAME = re.compile(r"^[a-z][a-z0-9_]*$")
+
+
 class PlanConfig(ConfigModel):
     """Typed view of ``config/plan.yaml`` (two-phase planning)."""
 
     version: str
     phase_a: PlanPhaseAConfig
     phase_b: PlanPhaseBConfig
+    # Ordered acquire/extract queue priority by documents.extraction_family.
+    # Required (no hidden code default, invariant 11); validated family
+    # identifiers are bound as SQL parameters by _queue_order.
+    extraction_queue_family_priority: list[str]
+
+    @field_validator("extraction_queue_family_priority")
+    @classmethod
+    def _validate_family_priority(cls, value: list[str]) -> list[str]:
+        if not value:
+            raise ValueError("extraction_queue_family_priority must not be empty")
+        seen: set[str] = set()
+        for family in value:
+            if not _FAMILY_NAME.fullmatch(family):
+                raise ValueError(f"invalid extraction family {family!r}")
+            if family in seen:
+                raise ValueError(f"duplicate extraction family {family!r}")
+            seen.add(family)
+        return value
 
 
 # --------------------------------------------------------------------------- exams
