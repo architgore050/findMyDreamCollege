@@ -77,7 +77,12 @@ from fmd.net.policy import (
 )
 from fmd.orchestrate.adapters import call_fetch, is_discovery_source
 from fmd.orchestrate.enumeration import EnumerationStore
-from fmd.orchestrate.ledger import MAX_RETAINED_OUTCOMES, BoundedDetailList, RunSummary
+from fmd.orchestrate.ledger import (
+    CRAWL_EFFECTIVE_COUNT_KEYS,
+    MAX_RETAINED_OUTCOMES,
+    BoundedDetailList,
+    RunSummary,
+)
 from fmd.orchestrate.plan import bump_entity_hint, bump_programme_gate
 from fmd.plan import persist_plan
 from fmd.plan.duplicates import duplicate_reason
@@ -458,8 +463,13 @@ class Crawler:
 
     @staticmethod
     def _init_defined_counters(summary: RunSummary) -> None:
-        """Seed defined crawl counters at zero so absence never reads UNKNOWN."""
-        for key in CRAWL_DEFINED_COUNTERS:
+        """Seed defined crawl counters at zero so absence never reads UNKNOWN.
+
+        The effective-work keys are seeded too: progress lines derive
+        ``effective`` from ``summary.counts`` and must report a measured 0
+        before the first page is stored, never an UNKNOWN ``null``.
+        """
+        for key in (*CRAWL_DEFINED_COUNTERS, *CRAWL_EFFECTIVE_COUNT_KEYS):
             summary.counts.setdefault(key, 0)
 
     def _emit_progress(self, summary: RunSummary, *, event: str) -> None:

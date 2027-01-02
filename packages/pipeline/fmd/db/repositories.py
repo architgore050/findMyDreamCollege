@@ -7319,35 +7319,50 @@ class CrawlFrontierRepo:
             ).fetchall()
         return {row["state"]: int(row["n"]) for row in rows}
 
-    def update_yield(self, domain: str, pages: int, yield_score: float) -> None:
-        """Record the yield of the page just fetched for ``domain``.
+    def update_yield(self, domain: str, url: str, pages: int, valuable_pages: float) -> None:
+        """Record the valuable-page contribution of the FETCHED row ``url``.
 
-        The schema keeps yield per frontier row; the most recently touched row
-        is the page that produced it. ``pages`` is the denominator the ratio was
-        computed from and is ignored when it is zero.
+        One frontier row is one budgeted page (``Frontier.complete`` skips
+        stats when ``pages == 0`` and passes ``pages == 1`` otherwise), so
+        ``yield_score`` on the fetched row holds its valuable-page weight
+        (0..1). Targeting ``url`` rather than the domain's latest row keeps
+        out-of-order completions accurate; only rows that cost budget receive
+        a non-NULL ``yield_score`` and enter :meth:`yield_for_domain`.
         """
         if pages <= 0:
             return
+        if pages != 1 or not 0.0 <= valuable_pages <= 1.0:
+            # No silent clamping or fraction-summing: the frontier schema has
+            # one yield column per fetched URL, so a multi-page fetch cannot be
+            # represented without losing the page weight.
+            raise ValueError(
+                f"frontier yield requires one budgeted page and 0<=valuable_pages<=1 "
+                f"per row; got pages={pages}, valuable_pages={valuable_pages}"
+            )
         with self.db.connection() as conn:
             conn.execute(
                 """
                 UPDATE crawl_frontier SET yield_score = %s
-                WHERE url = (
-                    SELECT url FROM crawl_frontier WHERE domain = %s
-                    ORDER BY updated_at DESC, url DESC LIMIT 1
-                )
+                WHERE url = %s AND domain = %s
                 """,
-                (max(0.0, min(1.0, yield_score)), domain),
+                (float(valuable_pages), url, domain),
             )
 
     def yield_for_domain(self, domain: str) -> tuple[int, float]:
-        """``(pages_fetched, summed_yield)`` for the whole crawl of a domain."""
+        """``(budgeted_pages_fetched, valuable_pages)`` for a domain's crawl.
+
+        The page-weighted sum over fetched rows, matching
+        ``InMemoryCrawlStats``: every row with a yield stamp is one budgeted
+        page and its ``yield_score`` is that page's valuable contribution.
+        Unfetched, expired (404/410) and non-budgeted rows have no stamp and
+        contribute neither pages nor value.
+        """
         with self.db.connection() as conn:
             row = conn.execute(
                 """
                 SELECT count(*) AS n, COALESCE(sum(yield_score), 0.0) AS valuable
                 FROM crawl_frontier
-                WHERE domain = %s AND state = 'done'
+                WHERE domain = %s AND yield_score IS NOT NULL
                 """,
                 (domain,),
             ).fetchone()

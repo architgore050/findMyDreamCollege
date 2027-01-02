@@ -437,7 +437,7 @@ class PostgresCrawlStats:
     ) -> None:
         if pages <= 0:
             return
-        self.repo.update_yield(domain, pages, valuable / pages)
+        self.repo.update_yield(domain, url, pages, valuable)
 
     def domain_yield(self, domain: str) -> tuple[int, float]:
         return self.repo.yield_for_domain(domain)

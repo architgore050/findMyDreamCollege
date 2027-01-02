@@ -19,13 +19,11 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from fmd.orchestrate.ledger import CRAWL_EFFECTIVE_COUNT_KEYS as EFFECTIVE_COUNT_KEYS
 from fmd.orchestrate.pipeline_events import events_for_run, read_events
 
 IDLE_UTIL_THRESHOLD_PCT = 5.0
 BOTTLENECK_SHARE = 0.5
-#: Crawl's effective-work keys (``RunSummary.effective`` for the crawl stage):
-#: queue bookkeeping is not work.
-EFFECTIVE_COUNT_KEYS = ("fetched", "stored", "deduped", "not_modified", "rejected")
 #: The crawl stage has a real double-fetch case (every ref already done or no
 #: URL due still yields ``planned > 0``), so its "did real work" signal stays
 #: the effective-outcome count. Every other stage is judged on its own

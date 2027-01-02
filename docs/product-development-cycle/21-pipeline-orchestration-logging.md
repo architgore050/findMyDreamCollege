@@ -190,10 +190,13 @@ the crawl emits one cumulative `{"counts":...,"source":"crawl_ref"}` line per
 planned and per drained ref (including the derived `effective` count). The
 final summary line always takes precedence over streamed ref lines. A value
 that never appeared is `null` (UNKNOWN), never zero. `RunSummary.effective` is
-stage-aware: `crawl` sums its fetch outcomes (`fetched`, `stored`, `deduped`,
-`not_modified`, `rejected`), every other stage sums its own work counter
-(`extracted`, `verified`, `programmes`, …), and a stage with no definition is
-UNKNOWN (`null`), never a fabricated 0; `zero_effective_work` is true only when
+stage-aware: `crawl` sums only the distinct pages that preserve usable evidence
+(`stored` for a new snapshot, `not_modified` for a conditional revalidation;
+`fetched`, `deduped`, `rejected` (404/410), failures and bookkeeping are not
+work — `fmd/orchestrate/ledger.py:38`), every other stage sums its own work
+counter (`extracted`, `verified`, `programmes`, …), and a stage with no
+definition is UNKNOWN (`null`), never a fabricated 0; `zero_effective_work` is
+true only when
 that stage's counters prove it produced nothing. Failure taxonomy:
 `child_nonzero`, `timeout`, `vram_oom`, `validation`, `network`. `network` is
 reserved for a genuine multi-host outage: the crawl's outage breaker only raises

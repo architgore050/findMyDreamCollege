@@ -60,6 +60,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from fmd.orchestrate.ledger import CRAWL_EFFECTIVE_COUNT_KEYS as _EFFECTIVE_COUNT_KEYS
 from fmd.orchestrate.ledger import counter_code
 from fmd.orchestrate.pipeline_events import events_for_run, read_events
 from fmd.paths import resolve_snapshot_dir
@@ -3036,9 +3037,6 @@ _STAGE_COUNT_KEY: dict[str, str] = {
     "plan": "planned",
     "ingest": "inserted",
 }
-
-#: ``RunSummary.effective`` keys — a crawl's real-work signal.
-_EFFECTIVE_COUNT_KEYS = ("fetched", "stored", "deduped", "not_modified", "rejected")
 
 
 def _summary_items_out(stage: str, counts: dict[str, Any]) -> int | None:
