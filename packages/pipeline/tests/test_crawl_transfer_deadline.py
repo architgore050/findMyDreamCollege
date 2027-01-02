@@ -473,3 +473,10 @@ def test_progress_emitted_at_fetch_completion(monkeypatch) -> None:
     assert completed[0]["counts"] == {"fetch_completed": 1}
     assert completed[0]["status"] == 500
     assert completed[0]["bytes"] == 3
+    # ISO completion ts on the line: standalone run.log yields exact E[T] and
+    # makespan without joining an external completions log.
+    ts = completed[0].get("ts")
+    assert isinstance(ts, str)
+    parsed = datetime.fromisoformat(ts)
+    assert parsed.tzinfo is not None
+    assert abs((datetime.now(UTC) - parsed).total_seconds()) < 60

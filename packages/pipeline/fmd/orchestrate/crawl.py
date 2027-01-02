@@ -132,8 +132,13 @@ SIMHASH_MAX_DISTANCE = DEFAULT_SIMHASH_THRESHOLD
 PAGINATION_REPEAT = "pagination_repeat"
 #: Defined crawl counters emitted as an explicit zero when nothing bumped
 #: them: an absent key reads UNKNOWN (``null``), never a measured zero, so
-#: a run with no over-cap admissions and no timeout parks must say so.
-CRAWL_DEFINED_COUNTERS: tuple[str, ...] = ("admission_over_cap", "parked_timeout")
+#: a run with no over-cap admissions, timeout parks or domain quarantines
+#: must say so.
+CRAWL_DEFINED_COUNTERS: tuple[str, ...] = (
+    "admission_over_cap",
+    "parked_timeout",
+    "quarantined",
+)
 #: Frontier rows one drain page holds per worker. A page is claimed before the
 #: next one is listed (the durable claim is the cursor), so this only trades SQL
 #: round trips against the memory of rows waiting for their domain's turn. Four
@@ -1077,6 +1082,11 @@ class Crawler:
         if ratio < threshold:
             return
         summary.metadata["saturated"] = True
+        # Keep the ``saturation`` dict shape stable for existing consumers;
+        # the scope is an explicit separate key so a plan-candidate warning
+        # is never read as "the drain did no work" (batch2 saturated its
+        # candidate pool yet fetched 282 effective pages).
+        summary.metadata["saturation_scope"] = "plan_candidates"
         summary.metadata["saturation"] = {
             "ratio": round(ratio, 3),
             "threshold": threshold,
@@ -1085,8 +1095,9 @@ class Crawler:
             "planned": planned,
         }
         logger.warning(
-            "crawl saturated: %d of %d seen refs were already terminal (%.0f%% >= %.0f%%); "
-            "--limit bought little or no fresh work",
+            "crawl plan saturation: %d of %d seen candidate refs were already terminal "
+            "(%.0f%% >= %.0f%%); --limit bought little or no fresh planning work "
+            "(drain may still perform fresh fetches)",
             terminal,
             seen,
             ratio * 100.0,
@@ -1887,6 +1898,10 @@ class Crawler:
             nbytes = len(result.body or b"")
         payload = {
             "counts": {"fetch_completed": completed},
+            # ISO completion timestamp on the line itself: standalone run.log
+            # then supports exact throughput/E[T]/makespan derivation without
+            # joining an external completions log by (url, bytes).
+            "ts": datetime.now(UTC).isoformat(),
             "event": "fetch_completed",
             "source": "crawl_ref",
             "stage": "crawl",

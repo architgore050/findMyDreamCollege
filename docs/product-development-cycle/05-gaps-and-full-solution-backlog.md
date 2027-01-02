@@ -1514,3 +1514,72 @@ stage (source text vs pipeline derivation).
   already share `PostgresDomainStateStore`). Closing this requires a new
   migration adding `last_request_at timestamptz`, repository/store round-trip,
   and a cross-process DB parity test; no politeness semantics change.
+
+## DECISION REQUIRED — crawl throughput/makespan bar derivation under per-domain politeness (2027-01-02)
+
+**Owner ruling required; no unilateral relaxation of the ratified bar.**
+`docs/product-development-cycle/requirements.md:40-47` is ratified by the user and
+was deliberately NOT edited here. Instrument fixes from the same audit are recorded
+separately below.
+
+**Measured evidence** (`~/fmd-runs/medium-crawl/analysis.md`,
+`~/fmd-runs/medium-crawl/counter-audit.md`; two 300-attempt standalone
+`fmd crawl --limit 300` batches on `3599a5a`, 300/300 exact `(url, bytes)` +
+monotone-`ts` matches against `data/scrape-failures/completions-202701.jsonl`):
+
+| Quantity | Batch 1 | Batch 2 |
+|---|---|---|
+| `E[T]` (mean fetch duration) | **24.3366 s** | **27.3277 s** |
+| `Σdur` | 7300.967 s | 8198.311 s |
+| Wall / 300-completion span | 6457.585 / 6377.091 s | 7206.692 / 7140.777 s |
+| Configured `W` (`max_in_flight`) | 8 | 8 |
+| Observed `W_eff` (`peak_running` = distinct due domains; 1 in-flight fetch/domain) | **4** | **3** |
+| `www.pravara.com` serialized critical path (`max_d ΣT_d`) | **6246.5 s** (85.6% of task-seconds, 83.6% of bytes) | **7044.8 s** (85.9% of task-seconds, 95.6% of bytes) |
+| `W=8` bars: `0.8·W/E[T]`; `1.2·max(Σdur/W, max_task)` | 0.2630 URL/s; 1095.15 s | 0.2342 URL/s; 1229.75 s |
+| Actual wall URL/s; wall / makespan bar | 0.04646; **5.90× over bar** | 0.04163; **5.86× over bar** |
+| Same bars at observed `W_eff` (`0.1315` / `0.0878` URL/s); wall / makespan bar | 2.95× over bar | 2.20× over bar |
+
+**Why the ratified derivation is physically unachievable on this corpus mix**
+(counter-audit CONFIRMED): with 1 fetch per registrable domain and only 3–4 due
+domains, `W=8` is unreachable by construction (`W_eff = 4/3`). More importantly,
+`max_task` in `1.2·max(Σdur/W, max_task)` bounds only a single fetch (~877 s),
+not a domain's serialized queue: `pravara.com` alone accounts for 97.9% / 98.7%
+of the completion span. Its critical path `6246.5 / 7044.8 s` exceeds the
+makespan bar by `5.70× / 5.73×`. Even if admission diversity raised `W_eff` to 8
+and all other domains ran at `η → 1`, wall `≥ max_d ΣT_d` gives URL/s
+`≤ 0.0480 / 0.0426` (`0.182×` of the efficiency bar) and wall `≥ 5.70× / 5.73×`
+the makespan bar. Domain-diverse admission alone therefore cannot satisfy the
+bar without a source-mix change (terminal-parking or excluding the 69–114 MB
+`pims-ar-*` / `mbbs_ug_syllabus2.pdf` family) **or** a ruling on the derivation.
+
+**Proposed corrected derivation (for owner decision, NOT applied):**
+- Effective width in the efficiency bar:
+  `W_eff = min(W, distinct_due_domains)`, bar `≥ 0.8 × W_eff / E[T]`.
+- Makespan bar includes the per-domain serialized critical path:
+  `≤ 1.2 × max(Σdur / W_eff, max_d Σ_{t∈d} T_t, max_task)`.
+
+**Alternatives for the ruling:** (a) adopt the corrected derivation above as the
+revised bar; (b) keep `W=8` / `requirements.md:40-47` unchanged and treat this
+corpus mix as a source-quality failure requiring the `pravara.com` heavy-tail
+family to be removed or parked before any medium run can pass; (c) both. Requires
+owner ruling; no unilateral relaxation, and no change to `requirements.md` here.
+
+### Instrument gaps closed in this patch + honest residual
+
+Closed: (1) ISO `ts` on `fetch_completed` lines in `fmd/orchestrate/crawl.py` —
+standalone `run.log` now supports exact `E[T]`/`Σdur`/makespan without the
+external completions-log join; (2) `rss_mib` on every 30 s HEARTBEAT in
+`scripts/run_logged.sh` (from `/proc/<pid>/status VmRSS`, `ps rss` fallback,
+`UNKNOWN` never 0); (4) plan-candidate saturation wording and explicit
+`metadata.saturation_scope = "plan_candidates"` (no behaviour change);
+(5) `quarantined` added to `CRAWL_DEFINED_COUNTERS` so an unexercised quarantine
+reads an explicit measured 0 rather than UNKNOWN.
+
+**Residual (NOT closed — no CLI surface invented here):** standalone `fmd crawl`
+still writes no `summary.json` / `events.ndjson` / `logs/quality-stats.json` to
+its run log dir, so `fmd pipeline insights` is NOT APPLICABLE to standalone crawl
+runs. Unlike `fmd acquire`/`fmd extract`/`fmd gapfill`, the `crawl` parser has
+no `--run-dir` or `--summary-json` argument, and `scripts/run_logged.sh` passes
+only the log path (no run-dir handshake); pipeline-managed crawl stages get
+`events.ndjson` from the parent logs manager. Closing this requires an owner
+choice of CLI flag or env handshake plus `capture_standalone_run` wiring.

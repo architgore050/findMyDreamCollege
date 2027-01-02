@@ -31,6 +31,26 @@ mkdir -p "$(dirname "$LOG")"
 STATUS="${LOG}.status"
 now() { date -u +%FT%TZ; }
 
+# Resident set of the child in MiB, for the 30s HEARTBEAT (long-run protocol).
+# /proc is preferred (exact VmRSS); ps rss (KiB) is the portable fallback.
+# If neither yields a number, report UNKNOWN - never a fabricated 0.
+PROC_ROOT=${RUN_LOGGED_PROC_ROOT:-/proc}
+rss_mib() {
+  local pid=$1 kb=""
+  if [ -r "$PROC_ROOT/$pid/status" ]; then
+    kb=$(awk '/^VmRSS:/ {print $2; exit}' "$PROC_ROOT/$pid/status" 2>/dev/null)
+  fi
+  if [[ ! "$kb" =~ ^[0-9]+$ ]]; then
+    kb=$(ps -o rss= -p "$pid" 2>/dev/null | head -1)
+    kb=${kb//[[:space:]]/}
+  fi
+  if [[ "$kb" =~ ^[0-9]+$ ]]; then
+    echo $((kb / 1024))
+  else
+    echo UNKNOWN
+  fi
+}
+
 {
   echo "[$(now)] START $CMD_DISPLAY"
   echo "[$(now)] WRAPPER_PID=$$"
@@ -83,8 +103,8 @@ while kill -0 "$CHILD_PID" 2>/dev/null; do
   sleep "$HEARTBEAT_S"
   if kill -0 "$CHILD_PID" 2>/dev/null; then
     {
-      echo "[$(now)] HEARTBEAT"
-      ps -o pid,ppid,etime,%cpu,%mem,stat,cmd -p "$CHILD_PID" | sed 's/^/  /'
+      echo "[$(now)] HEARTBEAT rss_mib=$(rss_mib "$CHILD_PID")"
+      ps -o pid,ppid,etime,%cpu,%mem,rss,stat,cmd -p "$CHILD_PID" | sed 's/^/  /'
       if gpu=$(gpu_line) && [ -n "$gpu" ]; then
         echo "  GPU util%,mem_used_mib,mem_total_mib,power_w: $gpu"
       fi
