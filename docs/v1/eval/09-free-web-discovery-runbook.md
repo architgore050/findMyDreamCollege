@@ -151,7 +151,7 @@ run is fewer guessed-URL 404s (leads replace guesses) and fewer
 | `SEARCH FAILED (SearxngUnavailable)` | upstream engines rate-limited; retry later or add engines in `infra/searxng/settings.yml` |
 | `MAP FAILED (… cloud_handoff_forbidden)` | server started without `FIRECRAWL_CLOUD=off`; restart via the script |
 | `FETCH FAILED … mcp_browser_no_http_status` | neither navigate nor the network ledger published a document status; honest status-0, never a fabricated 200 — use another tier for that page |
-| `FETCH FAILED … playwright_mcp` / `TierUnavailable` | `npx`/Node.js 20+ or the `mcp` SDK missing; check `FMD_BROWSER_MCP_COMMAND` / `FMD_BROWSER_MCP_ARGS` and `uv sync --all-extras` |
+| `FETCH FAILED … playwright_mcp` / `TierUnavailable` | `npx`/Node.js 20+ or the `mcp` SDK missing; check `FMD_BROWSER_MCP_COMMAND` and `uv sync --all-extras` (args are fixed in `fmd/fetch/mcp_browser.py`) |
 | `FETCH FAILED … target_blocked` | likely WAF/IP block (more likely without stealth); lower `FMD_DEFAULT_RPS` or drop the domain — never evade; the ladder escalates or quarantines |
 | `MAP FAILED (target_blocked)` | the site blocked the mapping request; retry later or map a narrower domain |
 
