@@ -49,6 +49,9 @@ def _harness(tmp_path, registry, *, source, adapter, urls, bound: int, fetcher: 
         ),
     )
     harness.orchestrator.crawl_admission_max_queued = bound
+    # Round-robin admission contracts; production defaults to depth-first
+    # exhaustion (owner ruling 2027-01-02).
+    harness.orchestrator.crawl_domain_exhaustion = False
     return harness
 
 
@@ -298,7 +301,9 @@ def test_per_domain_reservation_keeps_distinct_domains_inside_the_bound(tmp_path
         adapters={source.id: ListAdapter()},
         fetcher=fetcher,
     )
-    # No bound override: the registry's 1000 / 8 = 125 reservation is under test.
+    # No bound override: the registry's 1000 / 8 = 125 reservation is under
+    # test in round-robin mode (the exhaustion mode has W_eff=1, so no share).
+    harness.orchestrator.crawl_domain_exhaustion = False
     summary = harness.orchestrator.crawl(limit=100)
 
     rows = _queued(harness)

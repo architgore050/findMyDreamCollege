@@ -345,6 +345,9 @@ def test_queue_source_claims_the_first_rotating_attempt(tmp_path, registry) -> N
         ),
     )
     harness.orchestrator.institution_domains = domains
+    # Source rotation is the round-robin mode contract; production defaults to
+    # depth-first single-domain exhaustion (owner ruling 2027-01-02).
+    harness.orchestrator.crawl_domain_exhaustion = False
 
     summary = harness.orchestrator.crawl(limit=2)
 
