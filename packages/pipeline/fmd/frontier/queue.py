@@ -16,7 +16,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
 from fmd.adapters.links import url_priority
-from fmd.db.repositories import CrawlFrontierRepo, FrontierRecord, FrontierUpsert
+from fmd.db.repositories import CrawlFrontierRepo, DomainCensus, FrontierRecord, FrontierUpsert
 from fmd.fetch.politeness import SystemClock, registrable_domain
 from fmd.frontier.state import (
     DomainStateStore,
@@ -49,10 +49,20 @@ class FrontierRepo(Protocol):
         min_share: int = 1,
         exclude_domains: Iterable[str] | None = None,
         exclude_source_ids: Iterable[str] | None = None,
+        domain: str | None = None,
     ) -> list[FrontierRecord]:  # pragma: no cover
         ...
 
     def count_due_by_source(self, at: datetime) -> dict[str, int]:  # pragma: no cover
+        ...
+
+    def due_domain_census(
+        self,
+        at: datetime,
+        *,
+        exclude_domains: Iterable[str] | None = None,
+        exclude_source_ids: Iterable[str] | None = None,
+    ) -> list[DomainCensus]:  # pragma: no cover
         ...
 
     def count_queued_by_domain(self) -> dict[str, int]:  # pragma: no cover
@@ -205,6 +215,7 @@ class InMemoryFrontierRepo:
         min_share: int = 1,
         exclude_domains: Iterable[str] | None = None,
         exclude_source_ids: Iterable[str] | None = None,
+        domain: str | None = None,
     ) -> list[FrontierRecord]:
         """Due rows in per-source rotation (the SQL window's mirror).
 
@@ -214,6 +225,7 @@ class InMemoryFrontierRepo:
         ``exclude_domains``/``exclude_source_ids`` drop rows a drain already
         has in flight, has quarantined or has stopped, so a listed page never
         carries work the caller cannot dispatch (mirror of the SQL filter).
+        ``domain`` narrows the listing to one registrable domain.
         """
         wanted = {str(value) for value in (source_ids or ()) if value}
         excluded_domains = {str(value) for value in (exclude_domains or ()) if value}
@@ -223,6 +235,7 @@ class InMemoryFrontierRepo:
             for record in self._items.values()
             if record.state == "queued"
             and record.next_allowed_at <= at
+            and (domain is None or str(record.domain or "") == domain)
             and (not wanted or str(record.source_id or "") in wanted)
             and str(record.domain or "") not in excluded_domains
             and str(record.source_id or "") not in excluded_sources
@@ -249,6 +262,38 @@ class InMemoryFrontierRepo:
                 key = str(record.source_id or "")
                 counts[key] = counts.get(key, 0) + 1
         return counts
+
+    def due_domain_census(
+        self,
+        at: datetime,
+        *,
+        exclude_domains: Iterable[str] | None = None,
+        exclude_source_ids: Iterable[str] | None = None,
+    ) -> list[DomainCensus]:
+        """Due work per registrable domain (mirror of the SQL census)."""
+        excluded_domains = {str(value) for value in (exclude_domains or ()) if value}
+        excluded_sources = {str(value) for value in (exclude_source_ids or ()) if value}
+        by_domain: dict[str, list[FrontierRecord]] = {}
+        for record in self._items.values():
+            if (
+                record.state == "queued"
+                and record.next_allowed_at <= at
+                and str(record.domain or "") not in excluded_domains
+                and str(record.source_id or "") not in excluded_sources
+            ):
+                by_domain.setdefault(str(record.domain or ""), []).append(record)
+        census = [
+            DomainCensus(
+                domain=domain,
+                due=len(rows),
+                max_priority=max(int(row.priority or 0) for row in rows),
+                sum_priority=sum(int(row.priority or 0) for row in rows),
+                source_ids=tuple(sorted({str(row.source_id or "") for row in rows})),
+            )
+            for domain, rows in by_domain.items()
+        ]
+        census.sort(key=lambda item: item.domain)
+        return census
 
     def count_queued_by_domain(self) -> dict[str, int]:
         """Queued rows per registrable domain (mirror of the SQL admission census)."""

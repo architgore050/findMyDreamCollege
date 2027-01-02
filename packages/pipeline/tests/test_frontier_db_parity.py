@@ -17,7 +17,7 @@ import psycopg
 import pytest
 
 from fmd.db import Database, run_migrations
-from fmd.db.repositories import CrawlFrontierRepo, FrontierUpsert
+from fmd.db.repositories import CrawlFrontierRepo, DomainCensus, FrontierUpsert
 from fmd.frontier.queue import (
     Frontier,
     InMemoryCrawlStats,
@@ -344,3 +344,89 @@ def test_domain_census_and_parked_cooldown_parity(isolated_database: Any, store:
         bulk[3],
         *fast,
     }
+
+
+@pytest.mark.parametrize("store", ["memory", "pg"])
+def test_due_domain_census_and_single_domain_listing_parity(
+    isolated_database: Any, store: str
+) -> None:
+    """Domain-census signals and single-domain listing match on PG/memory.
+
+    These are the two frontier inputs to depth-first domain selection: the
+    census orders due domains by evidence richness/source priority, and
+    ``list_due(..., domain=...)`` drains one active domain without touching the
+    others. Exclusions and future-due rows are filtered identically.
+    """
+    start = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
+    clock = FakeClock(start)
+    frontier = _mem_frontier(clock) if store == "memory" else _pg_frontier(isolated_database, clock)
+    rows = [
+        ("https://alpha.ac.in/a1.txt", "alpha.ac.in", "src_a", 20, start),
+        ("https://alpha.ac.in/a2.txt", "alpha.ac.in", "src_a", 0, start),
+        ("https://alpha.ac.in/a3.txt", "alpha.ac.in", "src_b", 0, start),
+        ("https://beta.ac.in/b1.txt", "beta.ac.in", "src_b", 20, start),
+        ("https://beta.ac.in/b2.txt", "beta.ac.in", "src_b", 20, start + timedelta(seconds=60)),
+        ("https://gamma.ac.in/g1.txt", "gamma.ac.in", "src_a", 0, start),
+    ]
+    for url, domain, source_id, priority, due_at in rows:
+        frontier.repo.enqueue(
+            FrontierUpsert(
+                url=url,
+                domain=domain,
+                source_id=source_id,
+                priority=priority,
+                state="queued",
+                next_allowed_at=due_at,
+            )
+        )
+    census = frontier.repo.due_domain_census(start)
+    assert census == [
+        DomainCensus(
+            domain="alpha.ac.in",
+            due=3,
+            max_priority=20,
+            sum_priority=20,
+            source_ids=("src_a", "src_b"),
+        ),
+        DomainCensus(
+            domain="beta.ac.in",
+            due=1,
+            max_priority=20,
+            sum_priority=20,
+            source_ids=("src_b",),
+        ),
+        DomainCensus(
+            domain="gamma.ac.in",
+            due=1,
+            max_priority=0,
+            sum_priority=0,
+            source_ids=("src_a",),
+        ),
+    ]
+    assert frontier.repo.due_domain_census(start, exclude_domains={"alpha.ac.in"}) == census[1:]
+    assert frontier.repo.due_domain_census(start, exclude_source_ids={"src_b"}) == [
+        census[0].__class__(
+            domain="alpha.ac.in",
+            due=2,
+            max_priority=20,
+            sum_priority=20,
+            source_ids=("src_a",),
+        ),
+        census[2],
+    ]
+    assert [row.url for row in frontier.repo.list_due(start, 10, domain="alpha.ac.in")] == [
+        "https://alpha.ac.in/a1.txt",
+        "https://alpha.ac.in/a3.txt",
+        "https://alpha.ac.in/a2.txt",
+    ]
+    assert [
+        row.url
+        for row in frontier.repo.list_due(start + timedelta(seconds=60), 10, domain="beta.ac.in")
+    ] == [
+        "https://beta.ac.in/b1.txt",
+        "https://beta.ac.in/b2.txt",
+    ]
+    assert (
+        frontier.repo.list_due(start, 10, domain="alpha.ac.in", exclude_domains={"alpha.ac.in"})
+        == []
+    )
