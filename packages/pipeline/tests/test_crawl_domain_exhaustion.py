@@ -560,7 +560,11 @@ def test_dead_domain_failure_budget_parks_only_that_domain(tmp_path) -> None:
     exhausted = summary.metadata["domain_exhaustion"]
     assert exhausted["exhausted_domains"] == ["dead.ac.in", "healthy.ac.in"]
     assert exhausted["per_domain"]["dead.ac.in"]["status"] == "stopped"
+    # Transport failures bump `failed` (not `abstained`/`rejected`), so the
+    # per-domain completion must count those five connect timeouts honestly.
+    assert exhausted["per_domain"]["dead.ac.in"]["failed"] == budget
     assert exhausted["per_domain"]["healthy.ac.in"]["status"] == "exhausted"
+    assert exhausted["per_domain"]["healthy.ac.in"]["failed"] == 0
 
 
 @pytest.mark.parametrize("store", ["memory", "pg"])

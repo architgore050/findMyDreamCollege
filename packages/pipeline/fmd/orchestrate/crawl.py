@@ -1665,9 +1665,15 @@ class Crawler:
                     ) + (
                         summary.counts.get("not_modified", 0) - counts_before.get("not_modified", 0)
                     )
+                    # The three failure outcomes of one attempt are mutually
+                    # exclusive in _apply_outcome / _abstain_attempt: terminal
+                    # `rejected`, policy/transport-exception `abstained`, and
+                    # `failed` (transport/HTTP error, bumped at frontier.fail).
                     comp["failed"] += (
-                        summary.counts.get("abstained", 0) - counts_before.get("abstained", 0)
-                    ) + (summary.counts.get("rejected", 0) - counts_before.get("rejected", 0))
+                        (summary.counts.get("failed", 0) - counts_before.get("failed", 0))
+                        + (summary.counts.get("abstained", 0) - counts_before.get("abstained", 0))
+                        + (summary.counts.get("rejected", 0) - counts_before.get("rejected", 0))
+                    )
                     comp["cooldown"] += summary.counts.get(
                         "domain_slow_transfer_cooldown", 0
                     ) - counts_before.get("domain_slow_transfer_cooldown", 0)
