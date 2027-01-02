@@ -555,6 +555,8 @@ def test_saturated_scale_run_is_recorded_as_a_warning_not_a_failure() -> None:
     assert summary.counts["already_done"] == 9
     assert summary.counts["planned"] == 1
     assert summary.metadata["saturated"] is True
+    # Plan-candidate saturation is explicit and NOT a claim that drain did no work.
+    assert summary.metadata["saturation_scope"] == "plan_candidates"
     assert summary.metadata["saturation"] == {
         "ratio": 0.9,
         "threshold": 0.9,

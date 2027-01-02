@@ -10,6 +10,7 @@ never a crash).
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -40,7 +41,12 @@ def test_run_logged_heartbeat_and_status_contract(tmp_path: Path) -> None:
 
     text = log.read_text()
     assert "] START " in text and "] END rc=0 " in text
-    assert "] HEARTBEAT" in text  # at least one heartbeat fired for sleep 2
+    # Every heartbeat reports a real positive rss_mib (never UNKNOWN or 0 on
+    # a /proc host), plus the raw ps rss column as evidence.
+    rss_values = [int(m) for m in re.findall(r"\] HEARTBEAT rss_mib=(\d+)$", text, re.M)]
+    assert rss_values, "no HEARTBEAT rss_mib line; got:\n" + text
+    assert all(value > 0 for value in rss_values)
+    assert "RSS" in text  # the ps table carries raw KiB rss
     assert "PID" in text and "CMD" in text  # the ps table is still there
 
 
@@ -115,3 +121,44 @@ def test_run_logged_status_file_reflects_failure(tmp_path: Path) -> None:
     assert result.returncode == 1
     assert "DONE rc=1" in Path(f"{log}.status").read_text()
     assert "] END rc=1 " in log.read_text()
+
+
+def test_run_logged_heartbeat_rss_unknown_when_no_proc_or_ps_rss(tmp_path: Path) -> None:
+    """Portable degrade: with no /proc and no ps rss, rss_mib is UNKNOWN, not 0."""
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for tool in ("bash", "date", "mkdir", "sleep", "sed", "head", "awk"):
+        found = shutil.which(tool)
+        assert found is not None
+        (bin_dir / tool).symlink_to(found)
+    fake_ps = bin_dir / "ps"
+    fake_ps.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$*" == *"-o rss="* ]]; then exit 0; fi\n'
+        'echo "  PID  PPID ELAPSED %CPU %MEM STAT CMD"\n'
+        'echo "  123     1  00:00:01  0.0  0.0 S    sleep 2"\n',
+        encoding="utf-8",
+    )
+    fake_ps.chmod(0o755)
+    empty_proc = tmp_path / "no-proc"
+    empty_proc.mkdir()
+    log = tmp_path / "run.log"
+    env = dict(
+        os.environ,
+        RUN_LOGGED_HEARTBEAT_S="1",
+        RUN_LOGGED_PROC_ROOT=str(empty_proc),
+        PATH=str(bin_dir),
+    )
+    result = subprocess.run(
+        ["bash", str(SCRIPT), str(log), "sleep", "2"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    text = log.read_text()
+    assert "] HEARTBEAT rss_mib=UNKNOWN" in text
+    assert "rss_mib=0" not in text
