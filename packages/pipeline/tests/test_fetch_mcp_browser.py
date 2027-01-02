@@ -194,9 +194,7 @@ def test_no_command_override_is_accepted() -> None:
     """One canonical executable: an arbitrary command override could strip
     --headless, so the constructor does not accept one at all."""
     with pytest.raises(TypeError):
-        PlaywrightMCPFetcher(
-            command="/opt/evil/npx", session_factory=lambda: FakeSession([])
-        )
+        PlaywrightMCPFetcher(command="/opt/evil/npx", session_factory=lambda: FakeSession([]))
 
 
 def test_spawned_session_always_gets_headless_args(
@@ -615,7 +613,10 @@ def test_missing_command_raises_tier_unavailable(monkeypatch: pytest.MonkeyPatch
 
     class _MissingCommandSession:
         def __init__(self, *, command: str, args: list[str], call_timeout_s: float) -> None:
-            raise FileNotFoundError(command)
+            self._command = command
+
+        def start(self) -> None:
+            raise FileNotFoundError(self._command)
 
     monkeypatch.setattr(mcp_browser, "RealMcpSession", _MissingCommandSession)
     fetcher = PlaywrightMCPFetcher(call_timeout_s=5)

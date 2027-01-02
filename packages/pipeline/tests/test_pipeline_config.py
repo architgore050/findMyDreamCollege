@@ -330,10 +330,13 @@ def test_env_sanitization_keeps_operational_names_only(pipeline_config):
         "FMD_API_LLM_URL",
         "FMD_API_MODEL",
         "STEALTHFOX_PROXY",
-        "FMD_BROWSER_MCP_COMMAND",
     ):
         assert secret_name not in child
         assert secret_name in summary["removed_from_child"]
+    # No browser-MCP executable override may reach a stage: the canonical
+    # always-headless launch is hardcoded in fmd.fetch.mcp_browser.
+    assert "FMD_BROWSER_MCP_COMMAND" not in child
+    assert "FMD_BROWSER_MCP_COMMAND" not in pipeline_config.env["allowlist"]
     assert "RANDOM_UNALLOWED" not in child
     # The policy summary contains names only — never a value.
     assert not any(value in str(summary) for value in ("sk-secret", "postgresql://", "AKIA"))
