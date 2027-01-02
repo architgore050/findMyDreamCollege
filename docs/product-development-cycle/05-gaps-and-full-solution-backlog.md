@@ -503,6 +503,8 @@ frontier rotates one source per turn when claiming (`list_due`, `min_share` =
 max-min fair allocation computed online over due rows: a source that runs out
 releases its turns to the others, so a bulk source cannot monopolise attempts
 by enqueuing first. Refs are written as they are pulled instead of at the end.
+(Superseded 2027-01-02 by depth-first domain exhaustion with a total domain
+cap; see "RATIFIED DECISION — depth-first exhaustive-domain crawl bar" below.)
 
 Residual risk: a cursor that is left incomplete for a domain no longer in the
 queue (manual DB surgery, a disabled source) keeps `--until-drained` cycling
@@ -1515,14 +1517,48 @@ stage (source text vs pipeline derivation).
   migration adding `last_request_at timestamptz`, repository/store round-trip,
   and a cross-process DB parity test; no politeness semantics change.
 
-## DECISION REQUIRED — crawl throughput/makespan bar derivation under per-domain politeness (2027-01-02)
+## RATIFIED DECISION — depth-first exhaustive-domain crawl bar replaces URL/s gates (2027-01-02)
 
-**Owner ruling required; no unilateral relaxation of the ratified bar.**
-`docs/product-development-cycle/requirements.md:40-47` is ratified by the user and
-was deliberately NOT edited here. Instrument fixes from the same audit are recorded
-separately below.
+**Status: ratified by owner ruling (2027-01-02); no open decision.** The owner
+ruling: *"on 1 rps per domain is a stupid bar on its own. we should have caught
+this way before. try to set a QA bar that may explore less domains but actually
+capture all the info there is to capture on a single college, this way we can
+actually test if the later stages in the pipeline are able to extract all
+relevant info or not. They can't if we don't give them all relevant info of a
+website. try to explore one domain completely and exhaustively before moving on
+to the next domain and the bar should have a total number of domains cap on
+measuring what a medium scale run means. redefine what scale means in the
+phase-improvement skill."* Implemented in
+`docs/product-development-cycle/requirements.md` §crawl,
+`docs/product-development-cycle/contracts/crawl.md` §§2–3, and
+`.opencode/skills/phase-improvement-loop.md` ("Scale ladder (ratified
+2027-01-02)"). Instrument fixes from the same audit are recorded separately below.
 
-**Measured evidence** (`~/fmd-runs/medium-crawl/analysis.md`,
+**Decision (depth-first exhaustive-domain bar):**
+- For every admitted domain (up to `web_politeness.crawl.max_domains_per_run`,
+  env `FMD_CRAWL_MAX_DOMAINS`), 100% of its due relevant URLs are
+  attempted/stored/accounted before moving to the next domain, with explicit
+  coded reasons for every failure, robots refusal, or cooldown/deferral
+  (`web_politeness.crawl.domain_exhaustion`).
+- Scale is measured in **exhausted domains + a total domain cap**:
+  **small ≤3, medium ≤10, large ≤30** exhausted domains. Derived from the
+  observed corpus (~33 docs/domain mean and 308/543/623-row heavy domains):
+  10 domains × ~50–150 relevant URLs ≈ 500–1500 documents, ~10–20× small,
+  while keeping the domain set small enough for 100% exhaustive accounting.
+- **1 rps/domain is politeness (invariant 9), not a throughput target.**
+  robots.txt, `Crawl-delay`, per-registrable-domain rps and truthful UA are
+  constraints on exhaustive capture, never a bar to optimise against.
+- **URL/s, `E[T]`, fetched MB/s and `max_d ΣT_d` are retired as pass/fail
+  gates** and retained as diagnostics. The physical floor under 1 rps/domain
+  (2244/1860 s vs bars 751/1280 s) confirms the former `0.8×W/E[T]` /
+  `1.2×max(Σdur/W, max_task)` derivation was unachievable on this corpus mix;
+  it is retired, not relaxed.
+- Exhaustive per-domain capture is the new QA objective: it gives
+  extract/verify/score ALL relevant information of a single college, so
+  downstream extraction completeness can actually be tested. Two consecutive
+  clean medium runs are still required before a phase is done.
+
+**Measured evidence that motivated the ruling** (`~/fmd-runs/medium-crawl/analysis.md`,
 `~/fmd-runs/medium-crawl/counter-audit.md`; two 300-attempt standalone
 `fmd crawl --limit 300` batches on `3599a5a`, 300/300 exact `(url, bytes)` +
 monotone-`ts` matches against `data/scrape-failures/completions-202701.jsonl`):
@@ -1539,30 +1575,21 @@ monotone-`ts` matches against `data/scrape-failures/completions-202701.jsonl`):
 | Actual wall URL/s; wall / makespan bar | 0.04646; **5.90× over bar** | 0.04163; **5.86× over bar** |
 | Same bars at observed `W_eff` (`0.1315` / `0.0878` URL/s); wall / makespan bar | 2.95× over bar | 2.20× over bar |
 
-**Why the ratified derivation is physically unachievable on this corpus mix**
-(counter-audit CONFIRMED): with 1 fetch per registrable domain and only 3–4 due
-domains, `W=8` is unreachable by construction (`W_eff = 4/3`). More importantly,
-`max_task` in `1.2·max(Σdur/W, max_task)` bounds only a single fetch (~877 s),
-not a domain's serialized queue: `pravara.com` alone accounts for 97.9% / 98.7%
-of the completion span. Its critical path `6246.5 / 7044.8 s` exceeds the
-makespan bar by `5.70× / 5.73×`. Even if admission diversity raised `W_eff` to 8
-and all other domains ran at `η → 1`, wall `≥ max_d ΣT_d` gives URL/s
+**Why the URL/s and makespan gates were retired** (counter-audit CONFIRMED):
+with 1 fetch per registrable domain and only 3–4 due domains, `W=8` is
+unreachable by construction (`W_eff = 4/3`). More importantly, `max_task` in
+`1.2·max(Σdur/W, max_task)` bounds only a single fetch (~877 s), not a domain's
+serialized queue: `www.pravara.com` alone accounts for 97.9% / 98.7% of the
+completion span. Its critical path `6246.5 / 7044.8 s` exceeds the makespan bar
+by `5.70× / 5.73×`. Even if admission diversity raised `W_eff` to 8 and all
+other domains ran at `η → 1`, wall `≥ max_d ΣT_d` gives URL/s
 `≤ 0.0480 / 0.0426` (`0.182×` of the efficiency bar) and wall `≥ 5.70× / 5.73×`
-the makespan bar. Domain-diverse admission alone therefore cannot satisfy the
-bar without a source-mix change (terminal-parking or excluding the 69–114 MB
-`pims-ar-*` / `mbbs_ug_syllabus2.pdf` family) **or** a ruling on the derivation.
-
-**Proposed corrected derivation (for owner decision, NOT applied):**
-- Effective width in the efficiency bar:
-  `W_eff = min(W, distinct_due_domains)`, bar `≥ 0.8 × W_eff / E[T]`.
-- Makespan bar includes the per-domain serialized critical path:
-  `≤ 1.2 × max(Σdur / W_eff, max_d Σ_{t∈d} T_t, max_task)`.
-
-**Alternatives for the ruling:** (a) adopt the corrected derivation above as the
-revised bar; (b) keep `W=8` / `requirements.md:40-47` unchanged and treat this
-corpus mix as a source-quality failure requiring the `pravara.com` heavy-tail
-family to be removed or parked before any medium run can pass; (c) both. Requires
-owner ruling; no unilateral relaxation, and no change to `requirements.md` here.
+the makespan bar. These numbers are the justification for keeping `E[T]`,
+`W_eff`, `max_d ΣT_d` (`max_d Σ_{t∈d} T_t`) and fetched MB/s as **diagnostics**:
+they expose the critical-path and heavy-tail fetch behaviour that made the
+throughput/makespan gates meaningless, without turning politeness or host tails
+into a pass/fail target. Depth-first exhaustive domain capture with the
+small ≤3 / medium ≤10 / large ≤30 domain cap replaces them.
 
 ### Instrument gaps closed in this patch + honest residual
 

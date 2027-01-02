@@ -1,7 +1,7 @@
 # Requirements — what "good enough" means per stage
 
-Status: **ratified** (2026-12-29, decisions at the end). Governing
-process: the original phase-by-phase loop (see
+Status: **ratified** (2026-12-29; scale bar ratified 2027-01-02, decisions at
+the end). Governing process: the original phase-by-phase loop (see
 `.opencode/skills/phase-improvement-loop.md`). The sped-up process remains
 provisional and is not the quality bar. Per-stage promises live in
 `contracts/`; this doc sets the acceptance bars those promises must meet.
@@ -35,27 +35,49 @@ A stage is good enough when the next stage can trust it as sole supplier:
   violations; dedupe basis auditable on 100% of stored docs.
 - 0 domains stuck without a terminal/cooldown reason; zero-ref domains
   explained.
-- Throughput (corrected derivation, 2026-12-29): a fixed URL/s bar is
-  meaningless without the transfer-time distribution, because steady-state
-  drain rate is bounded by concurrency over mean transfer time, `W/E[T]`,
-  whatever the code does. The old "≥0.25 URL/s" came from drained13ad
-  (249 fetched in 7835 s ≈ 32 s/URL serial per domain; ×8 domains = 0.25/s).
-  This corpus is a different mix: mean transfer 162 s (median elapsed
-  10.4 s, ok rates median ~23 KB/s, 24 MB drips at 11-27 KB/s), so
-  0.25 URL/s would need W ≥ 41 (0.25 × 162) — a politeness/width change,
-  not an efficiency fix. The bars are therefore: (i) drain-only
-  steady-state efficiency ≥0.8×W/E[T] measured from fetch completions
-  over ≥200 attempts (this corpus at W=8: ≥0.040 URL/s); (ii) batch
-  makespan ≤1.2×max(Σdur/W, max_task) over the same completions;
-  (iii) fetched MB/s reported alongside any URL/s figure, with E[T] and
-  the corpus mix stated. Memory bounded by in-flight width, not backlog
-  size.
-- Measurement QN: `metadata.drain{budget,attempted,done_*}` plus fetched
-  MB/s and E[T] from fetch completions (see throughput derivation above),
-  `metadata.admission{bound,queued_at_start,deferred_by_cap}`,
-  `metadata.frontier{*}`, `drain.concurrency{peak_running}`,
-  `scrape-failures` log. QL: manual sample of 20 fetched docs (right
-  institution, bytes match URL kind, robots decision sane).
+- **Depth-first exhaustive-domain bar (ratified 2027-01-02; replaces the
+  2026-12-29 throughput/makespan derivation):**
+  (i) for every admitted domain (up to
+  `web_politeness.crawl.max_domains_per_run`, env `FMD_CRAWL_MAX_DOMAINS`),
+  100% of its due relevant URLs are attempted/stored/accounted before moving
+  on to the next domain, with an explicit coded reason for every failure,
+  robots refusal, or cooldown/deferral;
+  (ii) total distinct domains exhausted is capped by scale rung — **small ≤3,
+  medium ≤10, large ≤30** — so medium means a bounded set of completely
+  captured colleges, not a URL/s threshold or a batch multiplier. Derived from
+  the observed corpus (~33 docs/domain mean, heavy domains of 308/543/623
+  queued rows): 10 exhausted domains × ~50–150 relevant URLs ≈ 500–1500
+  documents, ~10–20× small. Config keys:
+  `web_politeness.crawl.domain_exhaustion` and
+  `web_politeness.crawl.max_domains_per_run`.
+  (iii) 0 robots/politeness violations, dedupe basis auditable on 100% of
+  stored docs, `effective = stored + not_modified`, and the queued frontier
+  non-growing within the admitted domain set.
+  (iv) `URL/s`, `E[T]`, fetched MB/s, and `max_d ΣT_d` (slowest domain's
+  serialized critical path) are **diagnostics**, reported alongside the
+  exhaustion ledger, never pass/fail gates. Memory bounded by in-flight width,
+  not backlog size. Politeness (robots.txt, `Crawl-delay`,
+  per-registrable-domain rps; invariant 9) is a constraint on exhaustive
+  capture, not a throughput target. Exhaustive per-domain capture is the QA
+  objective: it gives extract/verify/score ALL relevant information of a
+  college so downstream completeness can be tested.
+  Historical note: the retired 2026-12-29 bar
+  (`≥0.8×W/E[T]` URL/s and `≤1.2×max(Σdur/W, max_task)` makespan) proved
+  physically unachievable under 1 rps/domain (measured physical floor
+  2244/1860 s vs bars 751/1280 s): W=8 was unreachable with only 3–4 due
+  domains and one domain's serialized queue dominated the span. It is retired,
+  not relaxed.
+- Measurement QN: `metadata.domain_exhaustion_config{enabled,max_domains_per_run}`
+  and `metadata.domain_exhaustion{enabled,active_domain,domains_exhausted,
+  domains_remaining,domain_cap,active_domain_deferred_by_cap,exhausted_domains,
+  domains_remaining_by_domain,per_domain}` where `per_domain[domain]` carries
+  `{due,attempted,stored,failed,cooldown,deferred_by_cap,status}` — compare
+  `domains_exhausted` / `domain_cap` against the rung cap;
+  `metadata.drain{budget,attempted,done_*,concurrency{peak_running}}`,
+  `metadata.admission{bound,queued_at_start,deferred_by_cap,deferred_streams}`,
+  `metadata.frontier{*}`, `scrape-failures` log; diagnostics `URL/s`, `E[T]`,
+  fetched MB/s, `max_d ΣT_d` from fetch completions. QL: manual sample of 20
+  fetched docs (right institution, bytes match URL kind, robots decision sane).
 
 ### ingest (contributes: identity universe)
 - 100% of inventory docs scanned → ingested / dedupe-alias /
@@ -191,3 +213,16 @@ never new correctness.
    in-scope programmes, remainder explicit thin UNKNOWN.
 4. Cadence: **quantitative rollup every medium run; qualitative sampled
    audit at milestones** (with deep analysis). See `testing.md`.
+
+## Ratified decision (2027-01-02) — crawl scale bar
+
+5. Scale is **exhausted domains + a total domain cap**, not URL/s or a batch
+   multiplier: small ≤3, medium ≤10, large ≤30 exhausted domains, each captured
+   exhaustively depth-first before the next is admitted
+   (`web_politeness.crawl.domain_exhaustion`,
+   `web_politeness.crawl.max_domains_per_run` / `FMD_CRAWL_MAX_DOMAINS`).
+   Politeness (1 rps/domain, robots, `Crawl-delay`) is a constraint, not a
+   throughput target; URL/s, `E[T]`, fetched MB/s and `max_d ΣT_d` are
+   diagnostics. Two consecutive clean medium runs remain required for phase
+   done. See §crawl and the scale ladder in
+   `.opencode/skills/phase-improvement-loop.md`.
