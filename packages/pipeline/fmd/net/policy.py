@@ -351,6 +351,16 @@ class FetchPolicy:
     #: (1000/8 = 125). Reserves W distinct-domain slots inside the total bound
     #: so one domain cannot starve W_eff. Decision record in config/acquire.yaml.
     admission_per_domain_cap: int = 125
+    #: Depth-first single-domain exhaustion
+    #: (``web_politeness.crawl.domain_exhaustion``): attempt all due refs of one
+    #: registrable domain before opening the next distinct domain. Politeness
+    #: (1 rps/domain, 1 in-flight/domain, robots/Crawl-delay) is unchanged.
+    domain_exhaustion: bool = True
+    #: Total distinct domains exhausted per crawl run
+    #: (``web_politeness.crawl.max_domains_per_run``; small=3, medium=10,
+    #: large=30, derived from ~33 corpus documents/domain). Once reached, the
+    #: drain stops admitting new domains and reports the remaining census.
+    max_domains_per_run: int = 10
     #: Outage breaker. A *global* "the network is down" state must require
     #: failures across at least ``outage_min_hosts`` distinct registrable
     #: domains within ``outage_window_s`` seconds, not one slow/unreachable
@@ -548,6 +558,17 @@ def _declared_int(value: Any, default: int, *, key: str, minimum: int) -> int:
     return parsed
 
 
+def _declared_bool(value: Any, default: bool, *, key: str) -> bool:
+    """A declared boolean registry value; invalid declarations raise (CR-50)."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.strip().lower() in {"true", "false"}:
+        return value.strip().lower() == "true"
+    raise ValueError(f"invalid fetch policy {key}={value!r}: must be a boolean")
+
+
 def _timeouts(value: Any, base: Timeouts, *, key: str = "timeouts") -> Timeouts:
     if value is None:
         return base
@@ -633,6 +654,12 @@ def fetch_policy_from_mapping(value: Any) -> FetchPolicy:
         key="crawl.admission_per_domain_cap",
         minimum=1,
     )
+    domain_exhaustion = _declared_bool(
+        crawl.get("domain_exhaustion"), True, key="crawl.domain_exhaustion"
+    )
+    max_domains_per_run = _declared_int(
+        crawl.get("max_domains_per_run"), 10, key="crawl.max_domains_per_run", minimum=1
+    )
     transfer_raw = raw.get("transfer")
     if transfer_raw is not None and not isinstance(transfer_raw, Mapping):
         raise ValueError(f"invalid fetch policy transfer={transfer_raw!r}: must be a mapping")
@@ -684,6 +711,8 @@ def fetch_policy_from_mapping(value: Any) -> FetchPolicy:
         crawl_submit_window_multiple=crawl_submit_window_multiple,
         admission_max_queued=admission_max_queued,
         admission_per_domain_cap=admission_per_domain_cap,
+        domain_exhaustion=domain_exhaustion,
+        max_domains_per_run=max_domains_per_run,
         outage_threshold=outage_threshold,
         outage_min_hosts=outage_min_hosts,
         outage_window_s=_positive(outage.get("window_s"), 120.0, key="outage.window_s"),

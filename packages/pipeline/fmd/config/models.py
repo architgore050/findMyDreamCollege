@@ -1135,6 +1135,8 @@ class WebCrawlPolicyConfig(ConfigModel):
     submit_window_multiple: int
     admission_max_queued: int
     admission_per_domain_cap: int
+    domain_exhaustion: bool
+    max_domains_per_run: int
 
 
 class WebPolitenessConfig(ConfigModel):

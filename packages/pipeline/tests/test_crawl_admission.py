@@ -344,3 +344,26 @@ def test_admission_bound_comes_from_the_registry() -> None:
     with pytest.raises(ValueError, match="crawl.admission_per_domain_cap"):
         fetch_policy_from_mapping({"crawl": {"admission_per_domain_cap": 0}})
     assert get_fetch_policy().admission_per_domain_cap == 125
+    # Depth-first exhaustion and the total-domain cap (owner ruling 2027-01-02).
+    assert fetch_policy_from_mapping({}).domain_exhaustion is True
+    assert fetch_policy_from_mapping({}).max_domains_per_run == 10
+    assert get_fetch_policy().domain_exhaustion is True
+    assert get_fetch_policy().max_domains_per_run == 10
+    assert (
+        fetch_policy_from_mapping(
+            {"crawl": {"domain_exhaustion": "false", "max_domains_per_run": "3"}}
+        ).domain_exhaustion
+        is False
+    )
+    assert (
+        fetch_policy_from_mapping(
+            {"crawl": {"domain_exhaustion": "false", "max_domains_per_run": "3"}}
+        ).max_domains_per_run
+        == 3
+    )
+    for bad in ("sometimes", 1, "1"):
+        with pytest.raises(ValueError, match="crawl.domain_exhaustion"):
+            fetch_policy_from_mapping({"crawl": {"domain_exhaustion": bad}})
+    for bad in (0, -1, "bad", "2.5"):
+        with pytest.raises(ValueError, match="crawl.max_domains_per_run"):
+            fetch_policy_from_mapping({"crawl": {"max_domains_per_run": bad}})
