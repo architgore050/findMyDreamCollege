@@ -49,6 +49,9 @@ def _harness(tmp_path, registry, *, source, adapter, urls, bound: int, fetcher: 
         ),
     )
     harness.orchestrator.crawl_admission_max_queued = bound
+    # Round-robin admission contracts; production defaults to depth-first
+    # exhaustion (owner ruling 2027-01-02).
+    harness.orchestrator.crawl_domain_exhaustion = False
     return harness
 
 
@@ -298,7 +301,9 @@ def test_per_domain_reservation_keeps_distinct_domains_inside_the_bound(tmp_path
         adapters={source.id: ListAdapter()},
         fetcher=fetcher,
     )
-    # No bound override: the registry's 1000 / 8 = 125 reservation is under test.
+    # No bound override: the registry's 1000 / 8 = 125 reservation is under
+    # test in round-robin mode (the exhaustion mode has W_eff=1, so no share).
+    harness.orchestrator.crawl_domain_exhaustion = False
     summary = harness.orchestrator.crawl(limit=100)
 
     rows = _queued(harness)
@@ -344,3 +349,26 @@ def test_admission_bound_comes_from_the_registry() -> None:
     with pytest.raises(ValueError, match="crawl.admission_per_domain_cap"):
         fetch_policy_from_mapping({"crawl": {"admission_per_domain_cap": 0}})
     assert get_fetch_policy().admission_per_domain_cap == 125
+    # Depth-first exhaustion and the total-domain cap (owner ruling 2027-01-02).
+    assert fetch_policy_from_mapping({}).domain_exhaustion is True
+    assert fetch_policy_from_mapping({}).max_domains_per_run == 10
+    assert get_fetch_policy().domain_exhaustion is True
+    assert get_fetch_policy().max_domains_per_run == 10
+    assert (
+        fetch_policy_from_mapping(
+            {"crawl": {"domain_exhaustion": "false", "max_domains_per_run": "3"}}
+        ).domain_exhaustion
+        is False
+    )
+    assert (
+        fetch_policy_from_mapping(
+            {"crawl": {"domain_exhaustion": "false", "max_domains_per_run": "3"}}
+        ).max_domains_per_run
+        == 3
+    )
+    for bad in ("sometimes", 1, "1"):
+        with pytest.raises(ValueError, match="crawl.domain_exhaustion"):
+            fetch_policy_from_mapping({"crawl": {"domain_exhaustion": bad}})
+    for bad in (0, -1, "bad", "2.5"):
+        with pytest.raises(ValueError, match="crawl.max_domains_per_run"):
+            fetch_policy_from_mapping({"crawl": {"max_domains_per_run": bad}})

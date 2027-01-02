@@ -69,6 +69,7 @@ def test_no_dead_profile_fallback_field(registry) -> None:
         ("exams.yaml", lambda d: d.__setitem__("typo_exams", 1)),
         ("acquire.yaml", lambda d: d["tiers"].__setitem__("typo_tiers", 1)),
         ("acquire.yaml", lambda d: d["web_politeness"]["fetch"].__setitem__("typo_fetch", 1)),
+        ("acquire.yaml", lambda d: d["web_politeness"]["crawl"].__setitem__("typo_crawl", 1)),
         ("plan.yaml", lambda d: d["phase_b"].__setitem__("typo_phase_b", 1)),
     ],
 )
@@ -81,6 +82,24 @@ def test_unknown_config_key_fails_startup(config_dir: Path, filename: str, mutat
         load_registry(config_dir, env={})
     assert "Extra inputs are not permitted" in str(excinfo.value)
     assert "typo_" in str(excinfo.value)
+
+
+def test_domain_exhaustion_registry_env_overrides(config_dir: Path, monkeypatch) -> None:
+    """The two exhaustion keys are typed strict registry data, env-overridable."""
+    monkeypatch.setenv("FMD_CRAWL_DOMAIN_EXHAUSTION", "false")
+    monkeypatch.setenv("FMD_CRAWL_MAX_DOMAINS", "3")
+    import os
+
+    registry = load_registry(config_dir, env=os.environ)
+    crawl = registry.acquire.web_politeness.crawl
+    assert crawl.domain_exhaustion is False
+    assert crawl.max_domains_per_run == 3
+
+    monkeypatch.setenv("FMD_CRAWL_DOMAIN_EXHAUSTION", "true")
+    monkeypatch.setenv("FMD_CRAWL_MAX_DOMAINS", "30")
+    registry = load_registry(config_dir, env=os.environ)
+    assert registry.acquire.web_politeness.crawl.domain_exhaustion is True
+    assert registry.acquire.web_politeness.crawl.max_domains_per_run == 30
 
 
 def test_weights_must_sum_to_100(config_dir: Path) -> None:

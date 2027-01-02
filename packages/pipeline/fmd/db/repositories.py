@@ -1031,6 +1031,24 @@ class FrontierRecord(FrontierUpsert):
     updated_at: datetime | None = None
 
 
+@dataclass(frozen=True)
+class DomainCensus:
+    """One registrable domain's due frontier work (domain-selection input).
+
+    ``due`` is the count of ``queued`` rows with ``next_allowed_at <= at``,
+    ``max_priority``/``sum_priority`` are the evidence-richness signals over
+    those rows, and ``source_ids`` are the distinct sources that own them (for
+    deterministic source-priority ranking). Shared by the Postgres and
+    in-memory frontier repos so domain census and selection have parity.
+    """
+
+    domain: str
+    due: int
+    max_priority: int
+    sum_priority: int
+    source_ids: tuple[str, ...] = ()
+
+
 class CrawlEnumerationUpsert(RowModel):
     """One resumable enumeration cursor (migration 0023).
 
@@ -7022,6 +7040,7 @@ class CrawlFrontierRepo:
         min_share: int = 1,
         exclude_domains: Iterable[str] | None = None,
         exclude_source_ids: Iterable[str] | None = None,
+        domain: str | None = None,
     ) -> list[FrontierRecord]:
         """Due rows in per-source rotation, then priority within a source.
 
@@ -7037,7 +7056,8 @@ class CrawlFrontierRepo:
         rows it already has in flight (one fetch per domain), domains it
         quarantined or yield-stopped, and sources it stopped are filtered in
         the database. A page therefore holds only dispatchable rows and the
-        caller never needs to buffer the backlog to skip them.
+        caller never needs to buffer the backlog to skip them. ``domain``
+        narrows the listing to one registrable domain (depth-first exhaustion).
         """
         wanted = [str(value) for value in (source_ids or ()) if value]
         excluded_domains = [str(value) for value in (exclude_domains or ()) if value]
@@ -7055,6 +7075,9 @@ class CrawlFrontierRepo:
             """
         filters = ""
         args: list[Any] = [at]
+        if domain is not None:
+            filters += " AND COALESCE(cf.domain, '') = %s"
+            args.append(str(domain))
         if wanted:
             filters += " AND cf.source_id = ANY(%s)"
             args.append(wanted)
@@ -7088,6 +7111,52 @@ class CrawlFrontierRepo:
                 (at,),
             ).fetchall()
         return {str(row["source_id"]): int(row["n"]) for row in rows}
+
+    def due_domain_census(
+        self,
+        at: datetime,
+        *,
+        exclude_domains: Iterable[str] | None = None,
+        exclude_source_ids: Iterable[str] | None = None,
+    ) -> list[DomainCensus]:
+        """Due frontier work grouped by registrable domain (exhaustion input).
+
+        One row per domain with due queued refs, carrying the evidence signals
+        used to order domain selection. Mirrored exactly by
+        ``InMemoryFrontierRepo.due_domain_census``.
+        """
+        sql = """
+            SELECT COALESCE(domain, '') AS domain,
+                   count(*) AS due,
+                   max(priority) AS max_priority,
+                   sum(priority) AS sum_priority,
+                   array_agg(DISTINCT COALESCE(source_id, '') ORDER BY COALESCE(source_id, ''))
+                       AS source_ids
+            FROM crawl_frontier
+            WHERE state = 'queued' AND next_allowed_at <= %s
+        """
+        args: list[Any] = [at]
+        excluded_domains = [str(value) for value in (exclude_domains or ()) if value]
+        excluded_sources = [str(value) for value in (exclude_source_ids or ()) if value]
+        if excluded_domains:
+            sql += " AND COALESCE(domain, '') <> ALL(%s)"
+            args.append(excluded_domains)
+        if excluded_sources:
+            sql += " AND COALESCE(source_id, '') <> ALL(%s)"
+            args.append(excluded_sources)
+        sql += " GROUP BY 1 ORDER BY 1"
+        with self.db.connection() as conn:
+            rows = conn.execute(sql, tuple(args)).fetchall()
+        return [
+            DomainCensus(
+                domain=str(row["domain"]),
+                due=int(row["due"]),
+                max_priority=int(row["max_priority"] or 0),
+                sum_priority=int(row["sum_priority"] or 0),
+                source_ids=tuple(str(value) for value in row["source_ids"] or ()),
+            )
+            for row in rows
+        ]
 
     def has_pending(
         self, at: datetime, *, source_cadence_days: Mapping[str, float] | None = None

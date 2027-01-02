@@ -615,6 +615,52 @@ web_politeness:
     #     makes the reservation inert. Not computed per-cycle because a moving
     #     quota would make admission depend on transient discovery order.
     admission_per_domain_cap: ${FMD_CRAWL_ADMISSION_PER_DOMAIN_CAP:-125}
+    # Depth-first single-domain exhaustion (owner ruling 2027-01-02):
+    #   Problem: medium-crawl reverify batches 3/4 (analysis.md) admitted 8-10
+    #     distinct domains round-robin with 125 rows/domain (ceil(1000/8)),
+    #     reaching W_eff=8/8 and 2x throughput, but exhausted NO domain: every
+    #     college's relevant pages were withheld across 8-10 partially crawled
+    #     hosts, so downstream stages could never be tested for completeness on
+    #     a single college. 1 rps/domain is politeness (invariant 9), not a
+    #     throughput bar; the retired 0.383 URL/s / 751 s bar is physically
+    #     impossible at 1 rps/domain (floor 2244 s).
+    #   Requirement: attempt ALL due refs of one registrable domain before
+    #     opening the next distinct domain; capture one college completely so
+    #     downstream stages can be tested for completeness. Politeness stays
+    #     1 rps/domain, 1 in-flight/domain, robots/Crawl-delay honoured; the
+    #     total admission bound 1000 and high-priority over-cap semantics stay.
+    #   Value: true -> the drain selects one active domain at a time by
+    #     deterministic evidence priority; false restores round-robin claim
+    #     rotation. The per-domain admission reservation
+    #     (admission_per_domain_cap) applies ONLY in round-robin mode: under
+    #     exhaustion W_eff=1, so ceil(1000/1)=1000 and the active domain may
+    #     exhaust all its due refs beyond 125 inside the 1000 depth bound.
+    #   Cost: concurrency drops to 1 in-flight page (politeness already caps a
+    #     domain at 1 rps, so no polite throughput is lost); wall time for
+    #     10 domains is the sum of their domain spans instead of the max, which
+    #     is the deliberate price of exhausting a single college.
+    domain_exhaustion: ${FMD_CRAWL_DOMAIN_EXHAUSTION:-true}
+    # Total distinct domains a single crawl run may exhaust (owner ruling
+    # 2027-01-02: the medium-run bar is a DOMAIN CAP, not a URL/s bar).
+    #   Evidence class: measurement in this repo. Corpus measurement
+    #     (reverify/analysis.md): 1676 snapshots across ~50 registrable domains,
+    #     mean ~33 documents/domain (heavy domains nabh.co 623, abvmuup.edu.in
+    #     345, www.pravara.com 308 queued rows). A medium run of 10 exhausted
+    #     domains therefore yields ~330 pages at the corpus mean and up to
+    #     ~1000+ on heavy college/regulator hosts, enough to test downstream
+    #     stages for completeness on whole colleges while bounding run length.
+    #   Value: 10 distinct domains (small=3 / medium=10 / large=30). Once 10
+    #     domains have been exhausted (all due refs accounted: attempted,
+    #     parked on slow-transfer cooldown, quarantined or yield-stopped), the
+    #     drain stops admitting new domains and reports domains_exhausted,
+    #     domains_remaining and domain_cap honestly; frontier rows of the
+    #     remaining domains stay queued for later runs, never dropped.
+    #   Sensitivity: 0.5x (5 domains) ~165 corpus-mean pages, too thin for a
+    #     medium run; 2x (20) ~660 pages and ~2x wall; 10x (100) covers the
+    #     whole ~50-domain corpus in one unbounded run. Not computed per cycle
+    #     because a moving cap would make run scale depend on transient queue
+    #     state (same reasoning as admission_max_queued).
+    max_domains_per_run: ${FMD_CRAWL_MAX_DOMAINS:-10}
 
   # Fetch timeouts, retry budgets and frontier backoff (scrape-yield fixes,
   # 2026-11-30). All numbers live here; Python holds no second copy. Only waits

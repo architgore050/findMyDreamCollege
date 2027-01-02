@@ -254,6 +254,8 @@ class Orchestrator:
         retry_policy: Any | None = None,
         enumeration: Any | None = None,
         crawl_admission_max_queued: int | None = None,
+        crawl_domain_exhaustion: bool | None = None,
+        crawl_max_domains_per_run: int | None = None,
     ) -> None:
         self.registry = registry
         self.database = database
@@ -268,6 +270,10 @@ class Orchestrator:
         #: Frontier admission bound override (None ⇒ registry
         #: ``web_politeness.crawl.admission_max_queued``); test seam.
         self.crawl_admission_max_queued = crawl_admission_max_queued
+        #: Depth-first domain exhaustion / total-domain cap overrides (None ⇒
+        #: registry ``web_politeness.crawl``); test seams.
+        self.crawl_domain_exhaustion = crawl_domain_exhaustion
+        self.crawl_max_domains_per_run = crawl_max_domains_per_run
         self._parse_cache_instance = parse_cache
         self._t2_parse_cache_instance = t2_parse_cache
         self._t0_parse_cache_instance = t0_parse_cache
@@ -543,6 +549,8 @@ class Orchestrator:
             progress_sink=progress_sink,
             enumeration=None if dry_run else self.enumeration,
             admission_max_queued=self.crawl_admission_max_queued,
+            domain_exhaustion=self.crawl_domain_exhaustion,
+            max_domains_per_run=self.crawl_max_domains_per_run,
         )
         network_abort: NetworkUnavailable | None = None
         try:

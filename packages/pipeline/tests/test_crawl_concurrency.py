@@ -80,6 +80,9 @@ def _crawler(
         snapshots=MemorySnapshots(MemoryExtractions(), documents),
         adapter_factory=lambda _source: None,
         crawl_concurrency=concurrency,
+        # These contracts pin round-robin cross-domain width; the production
+        # default is depth-first single-domain exhaustion (2027-01-02 ruling).
+        domain_exhaustion=False,
     )
 
 
@@ -493,6 +496,7 @@ def test_later_fetches_keep_completing_during_a_head_of_line_drip(tmp_path) -> N
         snapshots=MemorySnapshots(MemoryExtractions(), documents),
         adapter_factory=lambda _source: None,
         crawl_concurrency=2,
+        domain_exhaustion=False,  # cross-domain head-of-line contract
         progress_sink=progress.append,
     )
     summary = _summary()

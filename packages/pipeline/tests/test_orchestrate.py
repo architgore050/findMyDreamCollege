@@ -1832,6 +1832,9 @@ def test_crawl_defers_dead_hosts_when_the_probe_proves_the_network_is_up(
         adapters={source.id: FakeAdapter([_ref(url, source_id=source.id) for url in urls])},
         fetcher=ladder,
     )
+    # Two dead hosts must be observed inside one 5-attempt budget: that is the
+    # round-robin outage-probe contract, not depth-first exhaustion.
+    harness.orchestrator.crawl_domain_exhaustion = False
 
     summary = harness.orchestrator.crawl(limit=5)
 
@@ -1955,6 +1958,7 @@ def test_drain_reserves_a_share_for_the_institution_source(tmp_path, registry) -
         documents=MemoryDocuments(),
         snapshots=MemorySnapshots(),
         adapter_factory=lambda source: None,
+        domain_exhaustion=False,  # reserved-share rotation contract
     )
     summary = RunSummary(run_id="t", stage="crawl", started_at=datetime.now(UTC))
 

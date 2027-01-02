@@ -41,6 +41,7 @@ from fmd.db.repositories import (
     DocumentRecord,
     DocumentsRepo,
     DocumentUpsert,
+    DomainCensus,
     FrontierUpsert,
     SnapshotCreate,
     SnapshotRecord,
@@ -139,6 +140,7 @@ CRAWL_DEFINED_COUNTERS: tuple[str, ...] = (
     "parked_timeout",
     "quarantined",
     "domain_slow_transfer_cooldown",
+    "domain_exhaustion",
 )
 #: Frontier rows one drain page holds per worker. A page is claimed before the
 #: next one is listed (the durable claim is the cursor), so this only trades SQL
@@ -393,6 +395,8 @@ class Crawler:
         crawl_concurrency: int | None = None,
         admission_max_queued: int | None = None,
         submit_window_multiple: int | None = None,
+        domain_exhaustion: bool | None = None,
+        max_domains_per_run: int | None = None,
     ) -> None:
         self.frontier = frontier
         self.fetcher = fetcher
@@ -421,6 +425,12 @@ class Crawler:
         # ordered-application buffer holds this many fetches per worker.
         # Bodies are disk-backed, so the retained cost is metadata only.
         self.submit_window_multiple = submit_window_multiple
+        # None ⇒ registry web_politeness.crawl.{domain_exhaustion,
+        # max_domains_per_run}. Depth-first exhaustion is the owner-ruled
+        # default; both are test seams, never second copies of the constants.
+        self.domain_exhaustion = domain_exhaustion
+        self.max_domains_per_run = max_domains_per_run
+        self._admission_deferred_by_domain: dict[str, int] = {}
         # Frontier admission bound (registry
         # ``web_politeness.crawl.admission_max_queued``; decision record in
         # config/acquire.yaml). None ⇒ the registry value, resolved per plan.
@@ -450,8 +460,13 @@ class Crawler:
         self._fingerprints: list[tuple[int, str, int, str]] = []
         self._identities: dict[str, set[str]] = {}
         self._identity_owner: dict[str, tuple[str, int, str]] = {}
-        self._source_failures: dict[str, int] = {}
+        self._source_failures: dict[Any, int] = {}
         self._stopped_sources: set[str] = set()
+        # Under depth-first exhaustion a dead domain must not consume the whole
+        # source's failure budget (which would withhold every other college on
+        # that source): the budget is keyed by (source, domain) and parks only
+        # the failing domain's queue, moving to the next domain visibly.
+        self._stopped_domains: set[str] = set()
         # Per-drain transport failures of outage kinds (DNS/connect/…), reset by
         # drain: all attempts failing this way is a network-unavailable warning.
         self._cycle_transport_failures: dict[str, int] = {}
@@ -545,6 +560,7 @@ class Crawler:
             {} if dry_run else self.frontier.repo.count_queued_by_domain()
         )
         self._admission_deferred_reasons = {}
+        self._admission_deferred_by_domain = {}
         self._deferred_streams = []
         if not dry_run:
             summary.metadata["admission"] = {
@@ -554,6 +570,10 @@ class Crawler:
                 "deferred_streams": [],
             }
             summary.metadata["admission_per_domain_cap"] = self._per_domain_admission_cap()
+            summary.metadata["domain_exhaustion_config"] = {
+                "enabled": self._domain_exhaustion(),
+                "max_domains_per_run": self._max_domains_per_run(),
+            }
         hints = entity_hints or {}
         # One live stream per source. Nothing is materialised: refs are pulled
         # from each adapter and enqueued as they arrive, so a timeout or kill
@@ -673,6 +693,9 @@ class Crawler:
             )
             summary.metadata["admission_deferred_reasons"] = dict(
                 sorted(self._admission_deferred_reasons.items())
+            )
+            summary.metadata["admission_deferred_by_domain"] = dict(
+                sorted(self._admission_deferred_by_domain.items())
             )
 
         for stream in streams:
@@ -899,11 +922,18 @@ class Crawler:
         """Reserved queued rows per registrable domain (registry-driven).
 
         ``web_politeness.crawl.admission_per_domain_cap`` is 125 at the ratified
-        bound 1000 / W=8. Clamped to the active total bound so a small bound is
-        unchanged; 0 total bound means unbounded (no per-domain cap either).
+        bound 1000 / W=8 for round-robin mode. Clamped to the active total
+        bound so a small bound is unchanged; 0 total bound means unbounded.
+
+        Under depth-first exhaustion the active domain is the ONLY domain the
+        drain works, so effective width W_eff=1 and the W-derived reservation
+        ceil(1000/1)=1000 is inert: applying 125 would withhold that domain's
+        refs beyond 125 (the defect being fixed). Only the total 1000 depth
+        bound applies, so the active domain can exhaust all its due refs; 0
+        signals "no per-domain share" here.
         """
         bound = self._admission_bound
-        if bound is None:
+        if bound is None or self._domain_exhaustion():
             return 0
         return min(int(get_fetch_policy().admission_per_domain_cap), bound)
 
@@ -974,11 +1004,14 @@ class Crawler:
         reason: str | None = None
         if self._admission_depth >= bound:
             reason = "queue_depth_bound"
-        elif self._admission_domain_counts.get(domain, 0) >= per_domain:
+        elif per_domain > 0 and self._admission_domain_counts.get(domain, 0) >= per_domain:
             reason = "domain_admission_quota"
         if reason is None:
             return None
         summary.bump("deferred_by_cap")
+        self._admission_deferred_by_domain[domain] = (
+            self._admission_deferred_by_domain.get(domain, 0) + 1
+        )
         self._admission_deferred_reasons[reason] = (
             self._admission_deferred_reasons.get(reason, 0) + 1
         )
@@ -1259,23 +1292,29 @@ class Crawler:
         reserved_source_ids: Iterable[str] = (),
         min_share: int = 1,
     ) -> None:
-        """Attempt up to ``limit`` frontier rows, fairly across sources.
+        """Attempt up to ``limit`` frontier rows.
 
         ``--limit`` bounds attempts only: discovery already persisted every
-        offered ref, so the frontier backlog survives the process. Claim order
-        rotates one source at a time (``list_due(..., min_share=...)``), which
-        is the max-min fair allocation online: a source that runs out releases
-        its turns instead of the batch being consumed by whichever source
-        enqueued first.
+        offered ref, so the frontier backlog survives the process.
+
+        Selection follows ``web_politeness.crawl.domain_exhaustion`` (registry,
+        owner ruling 2027-01-02): when enabled, ONE active domain is chosen at
+        a time in deterministic evidence/source-priority order and ALL of its
+        due refs are attempted (or accounted via slow-transfer cooldown,
+        quarantine or yield-stop) before opening the next distinct domain.
+        Once ``web_politeness.crawl.max_domains_per_run`` distinct domains are
+        exhausted, no new domain is admitted and the remaining due census is
+        reported honestly. When disabled, claim order rotates one source at a
+        time (``list_due(..., min_share=...)``), max-min fair online.
 
         The unit of parallelism is the registrable DOMAIN, because politeness
         is: robots rules, the token bucket and Crawl-delay all key on it. At
-        most one fetch per domain is in flight; distinct domains run in
-        parallel on a bounded pool (``crawl_concurrency``, registry
-        ``web_politeness.crawl.max_in_flight``). A row is claimed
-        (``in_progress``, committed) before its fetch starts, and outcomes are
-        applied on this thread in submission order, so frontier state and the
-        summary counts do not depend on which host answers first.
+        most one fetch per domain is in flight; under exhaustion that makes
+        the active width 1 (one college completely, 1 rps/domain), while
+        round-robin mode fills ``crawl_concurrency`` distinct domains. A row
+        is claimed (``in_progress``, committed) before its fetch starts, and
+        outcomes are applied on this thread in submission order, so frontier
+        state and the summary counts do not depend on which host answers first.
 
         Memory is bounded by the fetch width, not the backlog: the frontier is
         listed one fixed page at a time and every listed row is claimed before
@@ -1283,9 +1322,7 @@ class Crawler:
         exceeds one page, and workers put bodies in the snapshot store so the
         ordered-application buffer holds metadata + sha256 only - a submit
         window of ``submit_window_multiple`` fetches per worker (registry),
-        never a body per fetch. A drain of tens of thousands of due rows
-        therefore runs in the memory of a drain of a few hundred, and a
-        dripping head no longer idles the pool behind one width of work.
+        never a body per fetch.
         """
         self._init_defined_counters(summary)
         # Failed rows are parked with a recheck stamp, not buried: wake the ones
@@ -1332,6 +1369,42 @@ class Crawler:
         self._cycle_transport_failures = {}
         self._slow_transfer_aborts = {}
         self._parked_domains = set()
+        self._stopped_domains = set()
+        self._source_failures = {}
+        exhaustion = self._domain_exhaustion()
+        domain_cap = self._max_domains_per_run()
+        exhausted_domains: list[str] = []
+        cooldown_domains: set[str] = set()
+        domain_completion: dict[str, dict[str, Any]] = {}
+        # Domains given up on this cycle (exhausted, quarantine, yield stop,
+        # slow-transfer cooldown): excluded from every later page and census.
+        excluded_domains: set[str] = set(self._stopped_domains)
+        active_domain: str | None = None
+        active_domain_deferred_by_cap = 0
+
+        def _choose_active_domain() -> DomainCensus | None:
+            """Next due domain by deterministic evidence/source priority.
+
+            Skips (and visibly accounts) quarantined and yield-stopped domains
+            so the drain cannot spin on rows it refuses; the total-domain cap
+            stops admission once that many distinct domains are exhausted.
+            """
+            if len(exhausted_domains) >= domain_cap:
+                return None
+            for census in self.select_due_domains(
+                exclude_domains=excluded_domains, exclude_source_ids=self._stopped_sources
+            ):
+                domain = census.domain
+                if self.frontier._quarantined(domain):
+                    summary.bump("quarantined")
+                    excluded_domains.add(domain)
+                    continue
+                if self.frontier.should_stop(domain):
+                    summary.bump("yield_stopped")
+                    excluded_domains.add(domain)
+                    continue
+                return census
+            return None
 
         workers = self._crawl_concurrency()
         # The ordered-application buffer is a multiple of the width: bodies
@@ -1352,9 +1425,6 @@ class Crawler:
         pending_urls: set[str] = set()
         attempts: deque[_Attempt] = deque()
         busy_domains: set[str] = set()
-        # Domains given up on this cycle (quarantine / yield stop): excluded
-        # from every later page so the drain cannot spin on rows it refuses.
-        excluded_domains: set[str] = set()
         # Exclusion set that already produced an empty page. Exclusions only
         # grow between two claims, and a query over a superset cannot find rows
         # the smaller one missed, so re-listing while the set is unchanged is
@@ -1365,14 +1435,99 @@ class Crawler:
         empty_at: frozenset[str] | None = None
         listed_any = False
         abort: NetworkUnavailable | None = None
+
+        def _finish_active_domain() -> bool:
+            """Retire the active domain once all of its due refs are accounted.
+
+            "Accounted" means attempted, parked on slow-transfer cooldown,
+            quarantined, yield-stopped or deferred by the admission depth
+            bound (never silently dropped). Moving on requires no in-flight
+            fetch and no buffered or due row for this domain.
+            """
+            nonlocal active_domain, active_domain_deferred_by_cap
+            if not exhaustion or active_domain is None:
+                return False
+            if abort is not None or (limit is not None and processed >= limit):
+                return False
+            remaining = self.frontier.repo.due_domain_census(
+                utc(),
+                exclude_domains={*excluded_domains, *busy_domains},
+                exclude_source_ids=self._stopped_sources,
+            )
+            has_active = any(census.domain == active_domain for census in remaining)
+            has_pending = any(item.domain == active_domain for item in pending)
+            if has_active or has_pending or active_domain in busy_domains:
+                return False
+            comp = domain_completion[active_domain]
+            comp["status"] = (
+                "stopped"
+                if active_domain in self._stopped_domains
+                else "cooldown"
+                if active_domain in cooldown_domains
+                else "quarantined"
+                if self.frontier._quarantined(active_domain)
+                else "exhausted"
+            )
+            comp["deferred_by_cap"] = active_domain_deferred_by_cap
+            exhausted_domains.append(active_domain)
+            excluded_domains.add(active_domain)
+            summary.bump("domain_exhaustion")
+            logger.info(
+                "domain exhausted (%d/%d): domain=%s due=%d attempted=%d stored=%d "
+                "failed=%d cooldown=%d deferred_by_cap=%d",
+                len(exhausted_domains),
+                domain_cap,
+                active_domain,
+                comp["due"],
+                comp["attempted"],
+                comp["stored"],
+                comp["failed"],
+                comp["cooldown"],
+                comp["deferred_by_cap"],
+            )
+            active_domain = None
+            active_domain_deferred_by_cap = 0
+            pending.clear()
+            pending_urls.clear()
+            return True
+
         executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="fmd-crawl")
         try:
             while True:
+                if exhaustion and active_domain is None:
+                    if abort is not None or (limit is not None and processed >= limit):
+                        break
+                    census = _choose_active_domain()
+                    if census is None:
+                        if processed == 0 and not listed_any:
+                            summary.bump("no_due")
+                            listed_any = True
+                        break
+                    active_domain = census.domain
+                    active_domain_deferred_by_cap = self._admission_deferred_by_domain.get(
+                        active_domain, 0
+                    )
+                    domain_completion[active_domain] = {
+                        "due": census.due,
+                        "attempted": 0,
+                        "stored": 0,
+                        "failed": 0,
+                        "cooldown": 0,
+                        "deferred_by_cap": active_domain_deferred_by_cap,
+                        "status": "active",
+                    }
+                    empty_at = None
+                    pending.clear()
+                    pending_urls.clear()
                 while (
                     abort is None
                     and len(attempts) < backlog
                     and (limit is None or processed + len(attempts) < limit)
                 ):
+                    if exhaustion and active_domain in busy_domains:
+                        # One active domain, one in-flight fetch per domain:
+                        # politeness forbids submitting a second row now.
+                        break
                     if excluded_domains:
                         # Rows buffered before a domain was parked (slow-transfer
                         # cooldown, quarantine, yield stop) must not be claimed;
@@ -1405,6 +1560,7 @@ class Crawler:
                             reserve_target=reserve_target,
                             min_share=min_share,
                             room=page - len(pending),
+                            domain=active_domain if exhaustion else None,
                         )
                         if not fresh:
                             empty_at = exclusions
@@ -1462,6 +1618,8 @@ class Crawler:
                     if source_id in reserved and reserved_done < reserve_target:
                         reserved_done += 1
                 if not attempts:
+                    if _finish_active_domain():
+                        continue
                     if processed == 0 and not listed_any:
                         summary.bump("no_due")
                     break
@@ -1469,6 +1627,7 @@ class Crawler:
                 # dedupe memory and frontier state must not depend on timing.
                 attempt = attempts.popleft()
                 busy_domains.discard(attempt.record.domain)
+                counts_before = dict(summary.counts)
                 try:
                     completed = attempt.future.result()
                 except NetworkUnavailable as exc:
@@ -1489,14 +1648,41 @@ class Crawler:
                     )
                 if self._parked_domains - excluded_domains:
                     # Slow-transfer convergence parked this domain's queue;
-                    # exclude it from every later page in this drain.
-                    excluded_domains.update(self._parked_domains)
+                    # exclude it from every later page and census in this drain.
+                    newly_parked = self._parked_domains - excluded_domains
+                    excluded_domains.update(newly_parked)
+                    cooldown_domains.update(newly_parked)
                     self._parked_domains.clear()
+                if self._stopped_domains - excluded_domains:
+                    # A domain that exhausted its failure budget is parked for
+                    # this drain; other domains of the same source still drain.
+                    excluded_domains.update(self._stopped_domains)
+                if exhaustion and active_domain is not None:
+                    comp = domain_completion[active_domain]
+                    comp["attempted"] += 1
+                    comp["stored"] += (
+                        summary.counts.get("stored", 0) - counts_before.get("stored", 0)
+                    ) + (
+                        summary.counts.get("not_modified", 0) - counts_before.get("not_modified", 0)
+                    )
+                    # The three failure outcomes of one attempt are mutually
+                    # exclusive in _apply_outcome / _abstain_attempt: terminal
+                    # `rejected`, policy/transport-exception `abstained`, and
+                    # `failed` (transport/HTTP error, bumped at frontier.fail).
+                    comp["failed"] += (
+                        (summary.counts.get("failed", 0) - counts_before.get("failed", 0))
+                        + (summary.counts.get("abstained", 0) - counts_before.get("abstained", 0))
+                        + (summary.counts.get("rejected", 0) - counts_before.get("rejected", 0))
+                    )
+                    comp["cooldown"] += summary.counts.get(
+                        "domain_slow_transfer_cooldown", 0
+                    ) - counts_before.get("domain_slow_transfer_cooldown", 0)
                 processed += 1
                 attempted_by_source[attempt.source_id] = (
                     attempted_by_source.get(attempt.source_id, 0) + 1
                 )
                 self._emit_progress(summary, event="drained")
+                _finish_active_domain()
         finally:
             executor.shutdown(wait=True)
         if abort is not None:
@@ -1536,6 +1722,30 @@ class Crawler:
                 "submit_window_multiple": submit_multiple,
             },
         }
+        remaining_census = self.select_due_domains(
+            exclude_domains=excluded_domains, exclude_source_ids=self._stopped_sources
+        )
+        if exhaustion and active_domain is not None:
+            # The active domain was stopped by --limit (or an abort) with due
+            # refs still queued: report them honestly, never as exhausted.
+            active_domain_deferred_by_cap += next(
+                (census.due for census in remaining_census if census.domain == active_domain), 0
+            )
+            if active_domain in domain_completion:
+                domain_completion[active_domain]["deferred_by_cap"] = active_domain_deferred_by_cap
+        summary.metadata["domain_exhaustion"] = {
+            "enabled": exhaustion,
+            "active_domain": active_domain,
+            "domains_exhausted": len(exhausted_domains),
+            "domains_remaining": len(remaining_census),
+            "domain_cap": domain_cap if exhaustion else None,
+            "active_domain_deferred_by_cap": active_domain_deferred_by_cap,
+            "exhausted_domains": list(exhausted_domains),
+            "domains_remaining_by_domain": {
+                census.domain: census.due for census in remaining_census
+            },
+            "per_domain": dict(domain_completion),
+        }
         self._record_network_verdict(summary, attempted=processed)
         for outcome in summary.sources:
             source_id = str(outcome.get("source_id", ""))
@@ -1552,6 +1762,60 @@ class Crawler:
                 claimed["neutral"],
                 claimed["low"],
             )
+
+    def _domain_exhaustion(self) -> bool:
+        """Depth-first single-domain exhaustion (registry-driven)."""
+        if self.domain_exhaustion is not None:
+            return bool(self.domain_exhaustion)
+        return bool(get_fetch_policy().domain_exhaustion)
+
+    def _max_domains_per_run(self) -> int:
+        """Total distinct domains one run may exhaust (registry-driven cap)."""
+        if self.max_domains_per_run is not None:
+            return max(1, int(self.max_domains_per_run))
+        return max(1, int(get_fetch_policy().max_domains_per_run))
+
+    def _domain_order_key(
+        self, census: DomainCensus, source_rank: Mapping[str, int]
+    ) -> tuple[int, int, int, int, str]:
+        """Deterministic domain order: evidence priority, source priority, richness.
+
+        ``max_priority`` is the highest registry URL-priority band on any due
+        ref of the domain (admission/fee/mlt/... first); ``source_rank`` is the
+        registry order of the best-ranked source with due work on the domain;
+        ``sum_priority`` and ``due`` break ties by total evidence richness; the
+        domain name makes the order total. No wall-clock or DB row order leaks
+        into selection.
+        """
+        unknown_rank = len(source_rank)
+        rank = min(
+            (source_rank.get(s, unknown_rank) for s in census.source_ids), default=unknown_rank
+        )
+        return (-census.max_priority, rank, -census.sum_priority, -census.due, census.domain)
+
+    def select_due_domains(
+        self,
+        *,
+        at: datetime | None = None,
+        exclude_domains: Iterable[str] = (),
+        exclude_source_ids: Iterable[str] = (),
+    ) -> list[DomainCensus]:
+        """Due domains in deterministic evidence/source-priority order.
+
+        The one domain-selection input for the depth-first drain: census from
+        the frontier repo, ranked by :meth:`_domain_order_key`. Postgres and
+        in-memory repos return identical census rows, so selection has parity.
+        """
+        source_rank = {
+            str(getattr(source, "id", "")): rank
+            for rank, source in enumerate(self.sources_by_id.values())
+        }
+        census = self.frontier.repo.due_domain_census(
+            at or utc(),
+            exclude_domains=exclude_domains,
+            exclude_source_ids=exclude_source_ids,
+        )
+        return sorted(census, key=lambda item: self._domain_order_key(item, source_rank))
 
     def _crawl_concurrency(self) -> int:
         """Fetch width across distinct domains (registry-driven cap)."""
@@ -1589,6 +1853,7 @@ class Crawler:
         reserve_target: int,
         min_share: int,
         room: int,
+        domain: str | None = None,
     ) -> list[Any]:
         """List the next bounded page of dispatchable frontier rows.
 
@@ -1600,7 +1865,9 @@ class Crawler:
         page size is fixed instead of growing with the number of known rows.
 
         The reserved-share query runs first (a flooded frontier must not bury
-        the institution source) and the general query fills the rest.
+        the institution source) and the general query fills the rest. ``domain``
+        restricts the page to the one active domain under depth-first
+        exhaustion.
         """
         if room <= 0:
             return []
@@ -1615,6 +1882,7 @@ class Crawler:
                     min_share=min_share,
                     exclude_domains=domains,
                     exclude_source_ids=self._stopped_sources,
+                    domain=domain,
                 )
             )
         remaining = room - len(batch)
@@ -1626,6 +1894,7 @@ class Crawler:
                     min_share=min_share,
                     exclude_domains=domains,
                     exclude_source_ids=self._stopped_sources,
+                    domain=domain,
                 )
             )
         fresh: list[Any] = []
@@ -1869,6 +2138,7 @@ class Crawler:
                 summary.bump("timeout_deferred")
         summary.bump("failed")
         summary.bump(f"fetch_failed.{kind or f'http_{result.status}'}")
+        self._note_source_failure(source_id, domain)
         entry = {
             "url": record.url,
             "outcome": "failed",
@@ -1876,7 +2146,6 @@ class Crawler:
             "retry_state": state,
         }
         summary.outcomes.append(entry)
-        self._note_source_failure(source_id)
         if retryable:
             # The row kept its retry_state/backoff: this is a recorded
             # outcome, not a stage failure. A flaky link must not abort an
@@ -2194,19 +2463,35 @@ class Crawler:
                 outcome[key] = outcome.get(key, 0) + 1
                 return
 
-    def _note_source_failure(self, source_id: str) -> None:
-        if not source_id:
+    def _failure_key(self, source_id: str, domain: str = "") -> Any:
+        """Failure budget key: (source, domain) under exhaustion, source otherwise."""
+        if self._domain_exhaustion():
+            return (str(source_id), str(domain)) if domain else ""
+        return str(source_id)
+
+    def _note_source_failure(self, source_id: str, domain: str = "") -> None:
+        key = self._failure_key(source_id, domain)
+        if not key:
             return
-        count = self._source_failures.get(source_id, 0) + 1
-        self._source_failures[source_id] = count
+        count = self._source_failures.get(key, 0) + 1
+        self._source_failures[key] = count
         if count >= self.max_source_failures:
-            self._stopped_sources.add(source_id)
-            logger.warning(
-                "source %s stopped after %d failures (budget %d)",
-                source_id,
-                count,
-                self.max_source_failures,
-            )
+            if self._domain_exhaustion() and domain:
+                self._stopped_domains.add(domain)
+                logger.warning(
+                    "domain %s stopped after %d failures (budget %d); moving to next domain",
+                    domain,
+                    count,
+                    self.max_source_failures,
+                )
+            else:
+                self._stopped_sources.add(source_id)
+                logger.warning(
+                    "source %s stopped after %d failures (budget %d)",
+                    source_id,
+                    count,
+                    self.max_source_failures,
+                )
 
     # ------------------------------------------------------------------ outcomes
     def _handle_not_modified(
@@ -2359,8 +2644,10 @@ class Crawler:
                 text_sample=self._plan_text_sample(result, payload_kind=decision["payload_kind"]),
                 summary=summary,
             )
-        if source_id:
-            self._source_failures[source_id] = 0
+        domain = str(getattr(record, "domain", None) or domain_for(record.url))
+        key = self._failure_key(source_id, domain)
+        if key:
+            self._source_failures[key] = 0
 
     def _mark_exact_alias(
         self, document: DocumentRecord, canonical_id: int | None, *, summary: RunSummary

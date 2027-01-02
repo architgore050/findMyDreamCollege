@@ -403,6 +403,7 @@ def test_distinct_domains_fetch_concurrently_on_the_database_frontier(
         snapshots=SnapshotsRepo(fresh_database),
         adapter_factory=lambda _source: None,
         crawl_concurrency=2,
+        domain_exhaustion=False,  # cross-domain concurrency contract
     )
     summary = RunSummary(run_id="db-parallel", stage="crawl", started_at=datetime.now(UTC))
 
