@@ -588,6 +588,33 @@ web_politeness:
     #     is counted as `deferred_by_cap` in the crawl summary - never a
     #     silent drop. 0 disables the bound (operator override only).
     admission_max_queued: ${FMD_CRAWL_ADMISSION_MAX_QUEUED:-1000}
+    # Per-registrable-domain admission reservation inside that bound (decision
+    # record for a limit, per the "every limit must earn itself" rule):
+    #   Problem: medium-crawl batch1/2 measured a total-only depth cap
+    #     (deferred_by_cap=832/752). At batch start the 1335/1043 queued rows
+    #     lived on only 4/3 distinct registrable domains (nabh.co 623/543,
+    #     abvmuup.edu.in 345/265, www.pravara.com 308/235, amruhp.ac.in 59/0),
+    #     so with 1 in-flight fetch/domain peak_running was 4/3 against W=8
+    #     and 203 queued + 1000 pending distinct institution domains plus 5
+    #     counselling hosts could not be admitted. 0.179x of the ratified
+    #     efficiency bar, 5.90x/5.86x over the makespan bar.
+    #   Value: 125 queued rows/domain = ceil(1000 / 8), i.e. the total
+    #     admission bound divided by crawl.max_in_flight (W=8). Eight domains
+    #     can each hold a full reservation inside the 1000-depth bound, so one
+    #     domain can never consume all 1000 slots. Clamped to the active bound
+    #     (min(125, bound)), so a small bound is unchanged; high-priority refs
+    #     still cross the bound as before and already-queued rows are never
+    #     dropped.
+    #   Cost: neutral/low refs beyond one domain's share stay behind the
+    #     durable enumeration cursor, counted in `deferred_by_cap` with reason
+    #     `domain_admission_quota` in `metadata.admission.deferred_by_reasons`;
+    #     they are re-offered in later cycles as the drain lowers the depth.
+    #   Sensitivity: 0.5x (62) throttles legitimate multi-page domains before
+    #     they fill a W-wide cycle; 2x (250) lets only 4 domains fill 1000
+    #     slots and reproduces the observed W_eff=4 starvation; 10x (1250)
+    #     makes the reservation inert. Not computed per-cycle because a moving
+    #     quota would make admission depend on transient discovery order.
+    admission_per_domain_cap: ${FMD_CRAWL_ADMISSION_PER_DOMAIN_CAP:-125}
 
   # Fetch timeouts, retry budgets and frontier backoff (scrape-yield fixes,
   # 2026-11-30). All numbers live here; Python holds no second copy. Only waits

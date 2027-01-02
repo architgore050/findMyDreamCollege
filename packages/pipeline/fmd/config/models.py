@@ -1133,6 +1133,7 @@ class WebCrawlPolicyConfig(ConfigModel):
     max_in_flight: int
     submit_window_multiple: int
     admission_max_queued: int
+    admission_per_domain_cap: int
 
 
 class WebPolitenessConfig(ConfigModel):

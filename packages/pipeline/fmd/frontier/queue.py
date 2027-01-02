@@ -55,6 +55,12 @@ class FrontierRepo(Protocol):
     def count_due_by_source(self, at: datetime) -> dict[str, int]:  # pragma: no cover
         ...
 
+    def count_queued_by_domain(self) -> dict[str, int]:  # pragma: no cover
+        ...
+
+    def park_domain_queued(self, domain: str, until: datetime) -> int:  # pragma: no cover
+        ...
+
     def set_next_allowed_at(
         self, url: str, when: datetime
     ) -> FrontierRecord | None:  # pragma: no cover
@@ -243,6 +249,30 @@ class InMemoryFrontierRepo:
                 key = str(record.source_id or "")
                 counts[key] = counts.get(key, 0) + 1
         return counts
+
+    def count_queued_by_domain(self) -> dict[str, int]:
+        """Queued rows per registrable domain (mirror of the SQL admission census)."""
+        counts: dict[str, int] = {}
+        for record in self._items.values():
+            if record.state == "queued":
+                key = str(record.domain or "")
+                counts[key] = counts.get(key, 0) + 1
+        return counts
+
+    def park_domain_queued(self, domain: str, until: datetime) -> int:
+        """Stamp every earlier-due queued row of a domain with a cooldown."""
+        parked = 0
+        for url, record in self._items.items():
+            if (
+                record.state == "queued"
+                and str(record.domain or "") == domain
+                and record.next_allowed_at < until
+            ):
+                self._items[url] = record.model_copy(
+                    update={"next_allowed_at": until, "updated_at": datetime.now(UTC)}
+                )
+                parked += 1
+        return parked
 
     def set_state(
         self,
@@ -688,6 +718,19 @@ class Frontier:
         # conflict clause keeps the earlier of two discovery times).
         self.repo.set_next_allowed_at(url, retry_at)
         return self.repo.set_state(url, "queued", attempts=attempts)
+
+    def count_queued_by_domain(self) -> dict[str, int]:
+        """Queued frontier depth per registrable domain, for admission."""
+        return self.repo.count_queued_by_domain()
+
+    def park_domain_queued(self, domain: str, until: datetime) -> int:
+        """Park a domain's earlier-due queued refs until ``until``.
+
+        Used only by transport-failure convergence (``domain_slow_transfer_cooldown``):
+        rows stay ``queued`` with a future ``next_allowed_at`` and become due
+        again once the cooldown elapses, so no document is dropped.
+        """
+        return self.repo.park_domain_queued(domain, until)
 
     def counts(self) -> dict[str, int]:
         return self.repo.count_by_state()
