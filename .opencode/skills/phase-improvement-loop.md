@@ -262,6 +262,41 @@ Read-only: the analyst never edits code. A fix goes to a separate fix subagent
 that commits and pushes. The analyst does not accept the logs manager's numbers
 uncritically; recompute from durable state when they disagree.
 
+## Scale ladder (ratified 2027-01-02)
+
+Scale is defined by **exhausted domains + a total domain cap**, never by URL/s,
+fetch efficiency, makespan, or a batch multiplier. The QA objective is
+**depth-first, exhaustive domain capture**: work one admitted college domain
+completely before moving to the next, so `extract`/`verify`/`score` receive ALL
+relevant information about a single college. Only then can downstream
+completeness and extraction recall be honestly tested. Sampling a few pages
+from many domains cannot answer "can this pipeline extract everything there is
+to capture on one college?".
+
+| Rung | Total distinct domains exhausted (cap) | Typical volume |
+|---|---|---|
+| small | ≤3 | ~150 relevant documents |
+| medium | ≤10 | ~500–1500 relevant documents (10 domains × ~50–150 relevant URLs) |
+| large | ≤30 | ~1500–4500 relevant documents |
+
+Basis from the observed corpus: ~33 docs/domain mean with heavy domains of
+308 / 543 / 623 queued rows, so 10 exhausted domains exercise ~10–20× the
+small rung's documents while keeping the domain set bounded enough for 100%
+exhaustive accounting. Config keys introduced by the pipeline branch:
+`web_politeness.crawl.domain_exhaustion` and
+`web_politeness.crawl.max_domains_per_run` (env `FMD_CRAWL_MAX_DOMAINS`).
+
+Politeness (invariant 9: robots.txt, `Crawl-delay`, per-registrable-domain rps,
+truthful UA) is a **constraint**, not a throughput bar. 1 rps/domain paces
+exhaustive capture; it is not a target to beat. `URL/s`, `E[T]`, fetched MB/s,
+and `max_d ΣT_d` (the slowest domain's serialized critical path) remain
+**diagnostics** reported for every run so tails and critical paths stay visible —
+they are never pass/fail gates. A domain counts as exhausted when 100% of its
+due relevant URLs are attempted, stored, or accounted with an explicit coded
+reason (failure, robots refusal, cooldown/deferral) before the next domain is
+admitted. Two consecutive clean medium runs are still required before a phase
+is done.
+
 ## Phase exit criteria and the medium-scale promotion gate
 
 Do not call a phase clean or move to the next scale until all of these hold:
@@ -278,10 +313,14 @@ Do not call a phase clean or move to the next scale until all of these hold:
   dispositioned, totals are true, and no untested limit is hiding work.
 
 **Before promoting to medium scale**, in addition to the above:
-- Run the phase at ~10× the small batch AND across at least two batch
-  boundaries on fresh work; report effective work and cache-hit/no-op share by
-  stratum. Measure wall, memory, VRAM and pages/s, and attach the numbers to the
-  limits they justify.
+- Run the phase at the **medium rung of the scale ladder**: fresh work on
+  ≤10 exhausted domains (capped by `web_politeness.crawl.max_domains_per_run` /
+  `FMD_CRAWL_MAX_DOMAINS`), each captured exhaustively depth-first before the
+  next domain is admitted — ~10–20× the small rung's documents, not a URL/s bar
+  or a batch multiplier. Report effective work and cache-hit/no-op share by
+  stratum, plus per-domain exhaustion accounting. Report wall, memory, VRAM,
+  `URL/s`, `E[T]`, fetched MB/s and `max_d ΣT_d` as diagnostics attached to the
+  limits they justify, never as pass/fail gates.
 - Exercise resume/invalidation: a prompt/model/version bump and a mid-run kill;
   prove partial work is resumable and stale claims/scores retire.
 - Fault-inject: engine/tier failure, model server stop/failure, DB error, bad or
