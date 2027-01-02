@@ -91,7 +91,6 @@ env:
     - FMD_RAPIDOCR_MODELS
     - FMD_COMPUTE_METRICS
     - FMD_MIGRATION_PREFLIGHT
-    - PLAYWRIGHT_MCP_HEADLESS
     - SEARXNG_URL
     # Deployment paths/endpoints/modes a stage (or the model server it starts)
     # reads. Forwarded by NAME only; values never reach an event or manifest.
@@ -111,7 +110,6 @@ env:
     - FMD_CA_BUNDLE
     - FMD_BROWSER_MCP_ENABLED
     - FMD_BROWSER_MCP_COMMAND
-    - FMD_BROWSER_MCP_ARGS
     - FMD_USER_AGENT
   set:
     PYTHONUNBUFFERED: "1"

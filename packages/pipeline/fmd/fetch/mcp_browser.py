@@ -37,11 +37,15 @@ tier is called, no auth/CAPTCHA/WAF bypass is attempted, and without stealth
 403/WAF blocks are *more* likely, not fewer. All MCP calls are serialized with
 one lock: the server is stateful, so concurrent calls would race navigation.
 
-Config (env, no secrets): ``FMD_BROWSER_MCP_ENABLED`` (default ``1``),
-``FMD_BROWSER_MCP_COMMAND`` (default ``npx``), ``FMD_BROWSER_MCP_ARGS``
-(default ``-y @playwright/mcp@0.0.86``, pinned — never ``@latest``; a version
-bump is a deliberate code change, CR-55). ``PLAYWRIGHT_MCP_*`` variables and the
-display vars are passed through unchanged; ``STEALTHFOX_*`` /
+Config (env, no secrets): ``FMD_BROWSER_MCP_ENABLED`` (default ``1``) and
+``FMD_BROWSER_MCP_COMMAND`` (default ``npx``). The stdio launch args are fixed
+in :data:`_DEFAULT_ARGS` — pinned ``@playwright/mcp@0.0.86`` (never
+``@latest``; a version bump is a deliberate code change, CR-55) with
+``--headless --isolated`` unconditionally, because upstream 0.0.86 is **headed
+by default** and opens a visible browser window on any host with a display.
+There is no args env override and no headless env/config knob: upstream's CLI
+flags win over ``PLAYWRIGHT_MCP_HEADLESS`` and config files, so the single
+canonical launch path always enforces headless. ``STEALTHFOX_*`` /
 ``INVISIBLE_MCP_*`` are ignored. Node.js 20+ is required by upstream.
 """
 
@@ -69,22 +73,20 @@ logger = logging.getLogger(__name__)
 #: Ladder tier name (recorded on every snapshot and failure entry).
 TIER_MCP_BROWSER = "playwright_mcp"
 
-#: Defaults for the vanilla server over stdio. Env overrides win.
+#: Canonical stdio launch args: pinned version, always headless and isolated.
+#: Verified against @playwright/mcp@0.0.86's cli.js/README: ``--headless`` is
+#: a boolean CLI flag (headed by default) whose config precedence beats both
+#: ``PLAYWRIGHT_MCP_HEADLESS`` and upstream config files.
 _DEFAULT_COMMAND = "npx"
-_DEFAULT_ARGS = "-y @playwright/mcp@0.0.86"
+_DEFAULT_ARGS = ("-y", "@playwright/mcp@0.0.86", "--headless", "--isolated")
 
 #: Env var names passed through to the spawned server, unchanged. The stealth
 #: prefixes are deliberately gone: this tier has no stealth behaviour.
 _PASSTHROUGH_ENV_PREFIXES = ("PLAYWRIGHT_MCP_",)
 
-#: Display/session env vars a headed browser needs; passed when set.
-_DISPLAY_ENV_VARS = (
-    "DISPLAY",
-    "XAUTHORITY",
-    "WAYLAND_DISPLAY",
-    "XDG_RUNTIME_DIR",
-    "DBUS_SESSION_BUS_ADDRESS",
-)
+#: Upstream headless knob is never forwarded: headless is fixed by
+#: :data:`_DEFAULT_ARGS`, so there is no second on/off switch for it.
+_BLOCKED_PASSTHROUGH_ENV = frozenset({"PLAYWRIGHT_MCP_HEADLESS"})
 
 #: ``browser_navigate`` response lines (upstream response.ts renderTabMarkdown).
 _STATUS_LINE = re.compile(r"^-\s+HTTP status:\s*(\d{3})(?:\s+.*)?$", re.MULTILINE)
@@ -141,11 +143,11 @@ def _passthrough_env() -> dict[str, str]:
         logger.debug("MCP default environment unavailable: %s", exc)
         env.update({"HOME": os.environ.get("HOME", ""), "PATH": os.environ.get("PATH", "")})
     for key, value in os.environ.items():
-        if key.startswith(_PASSTHROUGH_ENV_PREFIXES) and value != "":
-            env[key] = value
-    for key in _DISPLAY_ENV_VARS:
-        value = os.environ.get(key)
-        if value:
+        if (
+            key.startswith(_PASSTHROUGH_ENV_PREFIXES)
+            and key not in _BLOCKED_PASSTHROUGH_ENV
+            and value != ""
+        ):
             env[key] = value
     return env
 
@@ -370,7 +372,6 @@ class PlaywrightMCPFetcher:
         self,
         *,
         command: str | None = None,
-        args: list[str] | None = None,
         enabled: bool | None = None,
         session_factory: Any | None = None,
         call_timeout_s: float = 60.0,
@@ -381,11 +382,7 @@ class PlaywrightMCPFetcher:
         self._command = (
             command or os.environ.get("FMD_BROWSER_MCP_COMMAND", _DEFAULT_COMMAND).strip()
         ) or _DEFAULT_COMMAND
-        if args is not None:
-            self._args = [str(part) for part in args]
-        else:
-            raw_args = os.environ.get("FMD_BROWSER_MCP_ARGS", _DEFAULT_ARGS)
-            self._args = [part for part in str(raw_args).split() if part]
+        self._args = list(_DEFAULT_ARGS)
         self._session_factory = session_factory
         self._call_timeout_s = call_timeout_s
         self.policy = policy or BrowserPolicy.from_env()
@@ -403,18 +400,18 @@ class PlaywrightMCPFetcher:
         if self._session is not None:
             return self._session
         if self._session_factory is not None:
-            self._session = self._session_factory()
-            return self._session
-        session = RealMcpSession(
-            command=self._command, args=self._args, call_timeout_s=self._call_timeout_s
-        )
+            session = self._session_factory()
+        else:
+            session = RealMcpSession(
+                command=self._command, args=self._args, call_timeout_s=self._call_timeout_s
+            )
         try:
             session.start()
         except (FileNotFoundError, PermissionError) as exc:
             raise TierUnavailable(
                 f"browser MCP command not found: {self._command!r} "
                 f"({' '.join(self._args)}). Install Node.js 20+ / set "
-                "FMD_BROWSER_MCP_COMMAND and FMD_BROWSER_MCP_ARGS."
+                "FMD_BROWSER_MCP_COMMAND."
             ) from exc
         self._session = session
         return session

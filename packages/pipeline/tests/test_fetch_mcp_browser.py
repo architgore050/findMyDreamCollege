@@ -600,9 +600,7 @@ def test_disabled_tier_raises_tier_unavailable(monkeypatch: pytest.MonkeyPatch) 
 
 
 def test_missing_command_raises_tier_unavailable() -> None:
-    fetcher = PlaywrightMCPFetcher(
-        command="/nonexistent/fmd-mcp-command", args=[], call_timeout_s=5
-    )
+    fetcher = PlaywrightMCPFetcher(command="/nonexistent/fmd-mcp-command", call_timeout_s=5)
 
     with pytest.raises(TierUnavailable, match="command not found|failed to initialize"):
         fetcher.fetch(FetchRequest(url="https://college.ac.in/page"))
