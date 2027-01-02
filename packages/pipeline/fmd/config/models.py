@@ -1120,6 +1120,7 @@ class WebFetchPolicyConfig(ConfigModel):
     robots_retry: RetrySpec | None = None
     transfer: TransferSpec
     timeout_requeue_s: float
+    slow_transfer_domain_aborts: int
     not_found_recheck_days: float
     failed_recheck_days: float
     max_frontier_backoff_s: float

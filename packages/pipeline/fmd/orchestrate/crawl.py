@@ -25,7 +25,7 @@ from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any
 
@@ -133,7 +133,11 @@ PAGINATION_REPEAT = "pagination_repeat"
 #: Defined crawl counters emitted as an explicit zero when nothing bumped
 #: them: an absent key reads UNKNOWN (``null``), never a measured zero, so
 #: a run with no over-cap admissions and no timeout parks must say so.
-CRAWL_DEFINED_COUNTERS: tuple[str, ...] = ("admission_over_cap", "parked_timeout")
+CRAWL_DEFINED_COUNTERS: tuple[str, ...] = (
+    "admission_over_cap",
+    "parked_timeout",
+    "domain_slow_transfer_cooldown",
+)
 #: Frontier rows one drain page holds per worker. A page is claimed before the
 #: next one is listed (the durable claim is the cursor), so this only trades SQL
 #: round trips against the memory of rows waiting for their domain's turn. Four
@@ -449,6 +453,13 @@ class Crawler:
         # Per-drain transport failures of outage kinds (DNS/connect/…), reset by
         # drain: all attempts failing this way is a network-unavailable warning.
         self._cycle_transport_failures: dict[str, int] = {}
+        # Consecutive `transfer_timeout` aborts per domain in one drain, reset
+        # by any success or other outcome. At the registry threshold the rest
+        # of that domain's queued refs are parked for a timestamped cooldown.
+        self._slow_transfer_aborts: dict[str, int] = {}
+        #: Domains parked for slow-transfer cooldown during this drain: added
+        # to the drain's exclusion cursor so no further row is claimed for them.
+        self._parked_domains: set[str] = set()
         # Consecutive successful pages per source, for pagination diagnostics.
         self._last_ok_sha: dict[str, str] = {}
         self._last_ok_url: dict[str, str] = {}
@@ -1305,6 +1316,8 @@ class Crawler:
         with self._fetch_completed_lock:
             self._fetch_completed_count = 0
         self._cycle_transport_failures = {}
+        self._slow_transfer_aborts = {}
+        self._parked_domains = set()
 
         workers = self._crawl_concurrency()
         # The ordered-application buffer is a multiple of the width: bodies
@@ -1346,6 +1359,19 @@ class Crawler:
                     and len(attempts) < backlog
                     and (limit is None or processed + len(attempts) < limit)
                 ):
+                    if excluded_domains:
+                        # Rows buffered before a domain was parked (slow-transfer
+                        # cooldown, quarantine, yield stop) must not be claimed;
+                        # drop them from the pending deque AND its URL set so
+                        # they can be re-listed once the domain is eligible.
+                        kept: deque[Any] = deque()
+                        while pending:
+                            item = pending.popleft()
+                            if item.domain in excluded_domains:
+                                pending_urls.discard(item.url)
+                            else:
+                                kept.append(item)
+                        pending = kept
                     record = self._take_dispatchable(pending, busy_domains)
                     if record is None:
                         if len(pending) >= page:
@@ -1447,6 +1473,11 @@ class Crawler:
                         source_id=attempt.source_id,
                         body_sha256=completed.sha256,
                     )
+                if self._parked_domains - excluded_domains:
+                    # Slow-transfer convergence parked this domain's queue;
+                    # exclude it from every later page in this drain.
+                    excluded_domains.update(self._parked_domains)
+                    self._parked_domains.clear()
                 processed += 1
                 attempted_by_source[attempt.source_id] = (
                     attempted_by_source.get(attempt.source_id, 0) + 1
@@ -1717,6 +1748,10 @@ class Crawler:
         source_id: str,
         body_sha256: str | None = None,
     ) -> None:
+        domain = str(getattr(record, "domain", None) or domain_for(record.url))
+        if result.not_modified or result.ok:
+            # A real answer proves the host is not stuck on slow transfers.
+            self._slow_transfer_aborts.pop(domain, None)
         if result.not_modified:
             self._handle_not_modified(record, result, summary=summary)
             return
@@ -1798,6 +1833,9 @@ class Crawler:
         # A timed-out ref gets a registry-sized cooldown so a single long run
         # cannot re-queue it every 60 s and spend ~40 s on each retry.
         kind = error_fault_kind(result.error)
+        self._consider_slow_transfer_park(
+            record, domain=domain, kind=kind, summary=summary, source_id=source_id
+        )
         is_timeout = kind in TIMEOUT_FAULT_KINDS
         retryable = failure_is_retryable(status=result.status, error=result.error)
         retry_after = get_fetch_policy().timeout_requeue_s if is_timeout else None
@@ -1835,6 +1873,67 @@ class Crawler:
                 )
             return
         summary.fail("crawl.fetch", reason, url=record.url, source_id=source_id or None)
+
+    def _consider_slow_transfer_park(
+        self,
+        record: Any,
+        *,
+        domain: str,
+        kind: str | None,
+        summary: RunSummary,
+        source_id: str,
+    ) -> None:
+        """Converge on one source-side slow drip in one drain, visibly.
+
+        ``transfer_timeout`` is the coded rate-projection / hard-deadline abort
+        issued when a host cannot sustain the bytes its own content-length
+        needs inside the registry transfer deadline. Replaying the same giant
+        PDFs every cycle without resolving them leaves one domain occupying
+        ~98% of the completion span and pins the critical path at 1 rps/domain.
+        After ``slow_transfer_domain_aborts`` consecutive aborts on one domain,
+        that domain's remaining earlier-due queued refs are stamped
+        ``next_allowed_at = now + timeout_requeue_s`` with the explicit reason
+        ``domain_slow_transfer_cooldown``; they remain ``queued`` and become
+        due again when the cooldown elapses (never dropped or excluded to save
+        compute). Any non-timeout outcome resets the streak so a transient
+        slow file cannot park a healthy domain.
+        """
+        threshold = get_fetch_policy().slow_transfer_domain_aborts
+        if kind != "transfer_timeout":
+            self._slow_transfer_aborts.pop(domain, None)
+            return
+        count = self._slow_transfer_aborts.get(domain, 0) + 1
+        self._slow_transfer_aborts[domain] = count
+        if count < threshold:
+            return
+        cooldown_s = get_fetch_policy().timeout_requeue_s
+        until = self.frontier.clock.now() + timedelta(seconds=cooldown_s)
+        parked = self.frontier.park_domain_queued(domain, until)
+        reason = "domain_slow_transfer_cooldown"
+        summary.bump(reason, parked)
+        entry = {
+            "domain": domain,
+            "reason": reason,
+            "aborts": count,
+            "parked_refs": parked,
+            "cooldown_s": cooldown_s,
+            "until": until.isoformat(),
+            "source_id": source_id or None,
+        }
+        parks = summary.metadata.setdefault("slow_transfer_cooldown", [])
+        parks.append(entry)
+        summary.outcomes.append({"url": record.url, "outcome": reason, **entry})
+        self._parked_domains.add(domain)
+        self._slow_transfer_aborts.pop(domain, None)
+        logger.warning(
+            "slow-transfer convergence: parked %d queued ref(s) for %s until %s "
+            "after %d consecutive transfer_timeout aborts (reason=%s)",
+            parked,
+            domain,
+            until.isoformat(),
+            count,
+            reason,
+        )
 
     def _record_apply_duration(
         self,

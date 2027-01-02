@@ -737,6 +737,37 @@ web_politeness:
     # A timed-out ref is scheduled this far out so a long run cannot re-queue
     # it repeatedly within the same run. It remains eligible on the next run.
     timeout_requeue_s: 1800
+    # Per-domain slow-transfer convergence (decision record for a limit):
+    #   Problem: medium-crawl batch1/2 cut 14 rate-projection `transfer_timeout`
+    #     attempts (5/9) across 600 drain attempts, ALL on www.pravara.com.
+    #     Its 69-114 MB `pims-ar-*` / `mbbs_ug_syllabus2.pdf` PDFs drip at
+    #     22.9-57.0 KB/s (< ~59 KB/s needed to finish inside the 1756 s
+    #     deadline), so the same 3 URLs recur every cycle at 5.5-25.2 s per
+    #     abort with no terminal resolution. That domain owned 85.6%/85.9% of
+    #     Σdur and a serialized critical path 97.9%/98.7% of wall (5.90x /
+    #     5.86x over the ratified makespan bar); domain diversity alone cannot
+    #     shorten a single domain's critical path.
+    #   Value: 3 consecutive `transfer_timeout` aborts on one registrable
+    #     domain within one drain park that domain's remaining earlier-due
+    #     queued refs for `timeout_requeue_s` (1800 s) with the explicit reason
+    #     `domain_slow_transfer_cooldown`, surfaced in crawl summary counts
+    #     and `metadata.slow_transfer_cooldown`. 3 is the observed abort count
+    #     per 300-attempt batch (5/9 across 2 batches, ~21% of the 14 total)
+    #     and equals the fetch retry budget's max_attempts=3: a host that
+    #     fails three consecutive slow transfers has had its full retry
+    #     sequence before its queue is parked. Only `transfer_timeout` counts
+    #     (rate-projection / hard-deadline aborts, a measured source-side drip);
+    #     any success or other outcome resets the streak, so a transient slow
+    #     file never parks a healthy domain.
+    #   Cost: parked refs stay `queued` with a future `next_allowed_at` and
+    #     become due again after 1800 s - no document is dropped or excluded
+    #     to save compute; other domains keep draining throughout the run.
+    #   Sensitivity: 0.5x (2) parks a domain on a transient pair of slow
+    #     files; 2x (6) spends ~2x the abort seconds while still failing;
+    #     10x (30) leaves the ~98% critical path intact. Not computed from
+    #     bytes/rates because the projection deadline already encodes the
+    #     physical rate and this bound only stops repeating that verdict.
+    slow_transfer_domain_aborts: ${FMD_SLOW_TRANSFER_DOMAIN_ABORTS:-3}
     # A 404/410 row is terminal; this cooldown is the stamped re-check time.
     not_found_recheck_days: 90
     # A row that exhausted its attempts is parked for this cooldown, then due

@@ -291,6 +291,13 @@ class FetchPolicy:
     robots_escalate_transport: bool = True
     canonicalise_https: bool = True
     timeout_requeue_s: float = 1800.0
+    #: Consecutive `transfer_timeout` aborts on one registrable domain within
+    #: one drain before its remaining queued refs are parked for
+    #: ``timeout_requeue_s`` with reason ``domain_slow_transfer_cooldown``
+    #: (``web_politeness.fetch.slow_transfer_domain_aborts``). Derived from the
+    #: 14 observed projection aborts / 600 medium-crawl attempts, all on one
+    #: host. Decision record in config/acquire.yaml.
+    slow_transfer_domain_aborts: int = 3
     #: Total-transfer deadline for the streaming httpx tier
     #: (``web_politeness.fetch.transfer``): deadline_s =
     #: ``min(max_s, base_s + content_length / min_bytes_per_s)``; an unknown
@@ -646,6 +653,9 @@ def fetch_policy_from_mapping(value: Any) -> FetchPolicy:
         robots_escalate_transport=bool(raw.get("robots_escalate_transport", True)),
         canonicalise_https=bool(raw.get("canonicalise_https", True)),
         timeout_requeue_s=_positive(raw.get("timeout_requeue_s"), 1800.0, key="timeout_requeue_s"),
+        slow_transfer_domain_aborts=_declared_int(
+            raw.get("slow_transfer_domain_aborts"), 3, key="slow_transfer_domain_aborts", minimum=1
+        ),
         transfer_base_s=transfer_base_s,
         transfer_min_bytes_per_s=_positive(
             transfer.get("min_bytes_per_s"), 17000.0, key="transfer.min_bytes_per_s"

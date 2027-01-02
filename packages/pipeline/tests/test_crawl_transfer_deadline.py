@@ -24,6 +24,7 @@ from test_orchestrate_support import (
     MemoryDocuments,
     MemoryExtractions,
     MemorySnapshots,
+    frontier_rows,
     make_frontier,
     response,
 )
@@ -80,6 +81,14 @@ def test_deadline_scales_with_content_length_and_clamps() -> None:
     assert policy.transfer_deadline_s(894_471_274) == 1756.0
     # Registry defaults mirror config/acquire.yaml derivations.
     assert fetch_policy_from_mapping({}).transfer_deadline_s(17000) == 49.0
+    # Slow-transfer convergence threshold is registry-driven and fail-fast.
+    assert fetch_policy_from_mapping({}).slow_transfer_domain_aborts == 3
+    assert (
+        fetch_policy_from_mapping({"slow_transfer_domain_aborts": 5}).slow_transfer_domain_aborts
+        == 5
+    )
+    with pytest.raises(ValueError, match="slow_transfer_domain_aborts"):
+        fetch_policy_from_mapping({"slow_transfer_domain_aborts": 0})
 
 
 def test_frontier_lease_exceeds_max_transfer_by_margin() -> None:
@@ -473,3 +482,82 @@ def test_progress_emitted_at_fetch_completion(monkeypatch) -> None:
     assert completed[0]["counts"] == {"fetch_completed": 1}
     assert completed[0]["status"] == 500
     assert completed[0]["bytes"] == 3
+
+
+def test_repeated_slow_transfer_aborts_park_only_the_slow_domain(
+    tmp_path, registry, monkeypatch
+) -> None:
+    """P0-1: source-side slow drip converges visibly; other domains still drain.
+
+    Injects the medium-crawl shape: 10 `transfer_timeout` rate-projection aborts
+    on one host (14 such aborts were measured across 600 attempts, all on
+    www.pravara.com, owning 85.6%/85.9% of task-seconds) plus 6 healthy refs on
+    another domain. Fails on the old code (no parking, all 10 slow URLs
+    re-offered every cycle) and passes once the third consecutive abort stamps
+    that domain's remaining queued refs with `domain_slow_transfer_cooldown`.
+    """
+    from test_orchestrate import Harness
+    from test_orchestrate_support import FakeAdapter, FakeSource
+
+    from fmd.discover.base import DocumentRef
+    from fmd.fetch.types import FetchResult
+    from fmd.net.policy import get_fetch_policy
+
+    slow_urls = [f"https://www.pravara-slow.in/pdf/pims-ar-{index}.pdf" for index in range(10)]
+    fast_urls = [f"https://fast.ac.in/files/{index}.txt" for index in range(6)]
+    urls = [*slow_urls, *fast_urls]
+    responses = {}
+    for url in slow_urls:
+        responses[url] = FetchResult(
+            url=url,
+            final_url=url,
+            status=0,
+            fetcher_tier="httpx",
+            error="transfer_timeout: bytes=70000 elapsed_s=7.127 projected_s=3110.613",
+        )
+    for url in fast_urls:
+        responses[url] = response(url, body=b"fast page", headers={"content-type": "text/plain"})
+
+    source = FakeSource(id="fixture")
+    harness = Harness(
+        tmp_path,
+        registry,
+        sources=[source],
+        adapters={source.id: FakeAdapter([DocumentRef(url=u, source_id="fixture") for u in urls])},
+        fetcher=FakeFetcher(responses),
+    )
+    # One clock for enqueue, timeout backoff and cooldown stamps (the harness
+    # uses FakeClock, production uses UTC).
+    monkeypatch.setattr("fmd.orchestrate.crawl.utc", harness.clock.now)
+    summary = harness.orchestrator.crawl(limit=20)
+
+    threshold = get_fetch_policy().slow_transfer_domain_aborts
+    cooldown_s = get_fetch_policy().timeout_requeue_s
+    parks = summary.metadata["slow_transfer_cooldown"]
+    assert len(parks) == 1
+    assert parks[0]["domain"] == "pravara-slow.in"
+    assert parks[0]["reason"] == "domain_slow_transfer_cooldown"
+    assert parks[0]["aborts"] == threshold
+    assert parks[0]["cooldown_s"] == cooldown_s
+    assert parks[0]["parked_refs"] > 0
+    assert summary.counts["domain_slow_transfer_cooldown"] == parks[0]["parked_refs"]
+    assert any(
+        outcome.get("outcome") == "domain_slow_transfer_cooldown" for outcome in summary.outcomes
+    )
+    # Only `threshold` slow attempts were spent before parking; the other
+    # domain drained completely and none of its refs were parked.
+    assert summary.counts["fetch_failed.transfer_timeout"] == threshold
+    rows = {row.url: row for row in frontier_rows(harness.frontier)}
+    assert all(rows[url].state == "done" for url in fast_urls)
+    assert all(row.domain != "fast.ac.in" or row.state == "done" for row in rows.values())
+    # Every remaining slow row carries the future cooldown stamp (revivable,
+    # never dropped); advancing past it makes them due again.
+    now = harness.clock.now()
+    parked_slow = [row for row in rows.values() if row.domain == "pravara-slow.in"]
+    assert parked_slow
+    assert all(row.state == "queued" and row.next_allowed_at > now for row in parked_slow)
+    harness.clock.advance(cooldown_s + 1)
+    due_after = harness.frontier.repo.list_due(harness.clock.now(), len(urls))
+    assert {row.url for row in due_after if row.domain == "pravara-slow.in"} == {
+        row.url for row in parked_slow
+    }
