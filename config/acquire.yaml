@@ -588,6 +588,33 @@ web_politeness:
     #     is counted as `deferred_by_cap` in the crawl summary - never a
     #     silent drop. 0 disables the bound (operator override only).
     admission_max_queued: ${FMD_CRAWL_ADMISSION_MAX_QUEUED:-1000}
+    # Per-registrable-domain admission reservation inside that bound (decision
+    # record for a limit, per the "every limit must earn itself" rule):
+    #   Problem: medium-crawl batch1/2 measured a total-only depth cap
+    #     (deferred_by_cap=832/752). At batch start the 1335/1043 queued rows
+    #     lived on only 4/3 distinct registrable domains (nabh.co 623/543,
+    #     abvmuup.edu.in 345/265, www.pravara.com 308/235, amruhp.ac.in 59/0),
+    #     so with 1 in-flight fetch/domain peak_running was 4/3 against W=8
+    #     and 203 queued + 1000 pending distinct institution domains plus 5
+    #     counselling hosts could not be admitted. 0.179x of the ratified
+    #     efficiency bar, 5.90x/5.86x over the makespan bar.
+    #   Value: 125 queued rows/domain = ceil(1000 / 8), i.e. the total
+    #     admission bound divided by crawl.max_in_flight (W=8). Eight domains
+    #     can each hold a full reservation inside the 1000-depth bound, so one
+    #     domain can never consume all 1000 slots. Clamped to the active bound
+    #     (min(125, bound)), so a small bound is unchanged; high-priority refs
+    #     still cross the bound as before and already-queued rows are never
+    #     dropped.
+    #   Cost: neutral/low refs beyond one domain's share stay behind the
+    #     durable enumeration cursor, counted in `deferred_by_cap` with reason
+    #     `domain_admission_quota` in `metadata.admission_deferred_reasons`;
+    #     they are re-offered in later cycles as the drain lowers the depth.
+    #   Sensitivity: 0.5x (62) throttles legitimate multi-page domains before
+    #     they fill a W-wide cycle; 2x (250) lets only 4 domains fill 1000
+    #     slots and reproduces the observed W_eff=4 starvation; 10x (1250)
+    #     makes the reservation inert. Not computed per-cycle because a moving
+    #     quota would make admission depend on transient discovery order.
+    admission_per_domain_cap: ${FMD_CRAWL_ADMISSION_PER_DOMAIN_CAP:-125}
 
   # Fetch timeouts, retry budgets and frontier backoff (scrape-yield fixes,
   # 2026-11-30). All numbers live here; Python holds no second copy. Only waits
@@ -710,6 +737,38 @@ web_politeness:
     # A timed-out ref is scheduled this far out so a long run cannot re-queue
     # it repeatedly within the same run. It remains eligible on the next run.
     timeout_requeue_s: 1800
+    # Per-domain slow-transfer convergence (decision record for a limit):
+    #   Problem: medium-crawl batch1/2 cut 14 rate-projection `transfer_timeout`
+    #     attempts (5/9) across 600 drain attempts, ALL on www.pravara.com.
+    #     Its 69-114 MB `pims-ar-*` / `mbbs_ug_syllabus2.pdf` PDFs drip at
+    #     22.9-57.0 KB/s (< ~59 KB/s needed to finish inside the 1756 s
+    #     deadline), so the same 3 URLs recur every cycle at 5.5-25.2 s per
+    #     abort with no terminal resolution. That domain owned 85.6%/85.9% of
+    #     Σdur and a serialized critical path 97.9%/98.7% of the completion
+    #     span (96.7%/97.7% of wall; 5.90x / 5.86x over the ratified makespan
+    #     bar); domain diversity alone cannot shorten a single domain's
+    #     critical path.
+    #   Value: 3 consecutive `transfer_timeout` aborts on one registrable
+    #     domain within one drain park that domain's remaining earlier-due
+    #     queued refs for `timeout_requeue_s` (1800 s) with the explicit reason
+    #     `domain_slow_transfer_cooldown`, surfaced in crawl summary counts
+    #     and `metadata.slow_transfer_cooldown`. 3 is the observed abort count
+    #     per 300-attempt batch (5/9 across 2 batches, ~21% of the 14 total)
+    #     and equals the fetch retry budget's max_attempts=3: a host that
+    #     fails three consecutive slow transfers has had its full retry
+    #     sequence before its queue is parked. Only `transfer_timeout` counts
+    #     (rate-projection / hard-deadline aborts, a measured source-side drip);
+    #     any success or other outcome resets the streak, so a transient slow
+    #     file never parks a healthy domain.
+    #   Cost: parked refs stay `queued` with a future `next_allowed_at` and
+    #     become due again after 1800 s - no document is dropped or excluded
+    #     to save compute; other domains keep draining throughout the run.
+    #   Sensitivity: 0.5x (2) parks a domain on a transient pair of slow
+    #     files; 2x (6) spends ~2x the abort seconds while still failing;
+    #     10x (30) leaves the ~98%-of-span critical path intact. Not computed from
+    #     bytes/rates because the projection deadline already encodes the
+    #     physical rate and this bound only stops repeating that verdict.
+    slow_transfer_domain_aborts: ${FMD_SLOW_TRANSFER_DOMAIN_ABORTS:-3}
     # A 404/410 row is terminal; this cooldown is the stamped re-check time.
     not_found_recheck_days: 90
     # A row that exhausted its attempts is parked for this cooldown, then due

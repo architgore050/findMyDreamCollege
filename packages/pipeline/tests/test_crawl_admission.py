@@ -269,6 +269,60 @@ def test_crash_resume_still_works_under_the_bound(tmp_path, registry) -> None:
     assert all(row.state == "done" for row in rows)
 
 
+def test_per_domain_reservation_keeps_distinct_domains_inside_the_bound(tmp_path, registry) -> None:
+    """P0-2: 1000 bulk-domain refs must not consume all 1000 admission slots.
+
+    Reproduces the medium-crawl shape (batch1: 623 nabh.co / 345 abvmuup.edu.in
+    / 308 pravara.com / 59 amruhp.ac.in queued, peak_running=4 vs W=8, 203
+    queued + 1000 pending distinct institution domains behind the cursor).
+    Fails on depth-only admission (1 distinct domain admitted) and passes with
+    the W-derived per-domain reservation: >=8 distinct domains, no same-domain
+    fetch overlap, queued <= bound, and honest deferral/over-cap counters.
+    """
+    bulk = [f"https://bulk.example.in/files/{index}.txt" for index in range(1000)]
+    others = [
+        f"https://d{index}.ac.in/files/{page}.txt" for index in range(10) for page in range(100)
+    ]
+    urls = [*bulk, *others]
+    source = FakeSource(id="fixture")
+
+    class ListAdapter:
+        def fetch(self):
+            return [DocumentRef(url=url, source_id="fixture") for url in urls]
+
+    fetcher = SlowCountingFetcher()
+    harness = Harness(
+        tmp_path,
+        registry,
+        sources=[source],
+        adapters={source.id: ListAdapter()},
+        fetcher=fetcher,
+    )
+    # No bound override: the registry's 1000 / 8 = 125 reservation is under test.
+    summary = harness.orchestrator.crawl(limit=100)
+
+    rows = _queued(harness)
+    assert len(rows) <= get_fetch_policy().admission_max_queued
+    distinct = {row.domain for row in rows}
+    assert len(distinct) >= 8
+    cap = get_fetch_policy().admission_per_domain_cap
+    counts_by_domain = {domain: sum(row.domain == domain for row in rows) for domain in distinct}
+    assert max(counts_by_domain.values()) <= cap
+    # Admission was honest: bulk refs beyond the reservation and any depth
+    # overflow are counted, not silently dropped; no high-priority over-cap.
+    assert summary.counts["admission_over_cap"] == 0
+    assert summary.counts["deferred_by_cap"] > 0
+    reasons = summary.metadata["admission_deferred_reasons"]
+    assert reasons.get("domain_admission_quota", 0) > 0
+    assert sum(reasons.values()) == summary.counts["deferred_by_cap"]
+    assert summary.metadata["admission"]["deferred_by_cap"] == summary.counts["deferred_by_cap"]
+    # The drain uses the distinct-domain width politely: overlap across domains
+    # is allowed, overlap within one domain is never.
+    assert summary.metadata["drain"]["concurrency"]["distinct_domains"] >= 8
+    assert all(running == 1 for running in fetcher.max_running.values())
+    assert fetcher.max_total <= get_fetch_policy().crawl_max_in_flight
+
+
 def test_admission_bound_comes_from_the_registry() -> None:
     assert (
         fetch_policy_from_mapping({"crawl": {"admission_max_queued": 7}}).admission_max_queued == 7
@@ -279,3 +333,14 @@ def test_admission_bound_comes_from_the_registry() -> None:
     with pytest.raises(ValueError, match="crawl.admission_max_queued"):
         fetch_policy_from_mapping({"crawl": {"admission_max_queued": "bad"}})
     assert get_fetch_policy().admission_max_queued == 1000
+    # W-derived reservation: ceil(1000 / 8) = 125, overridable and fail-fast.
+    assert fetch_policy_from_mapping({}).admission_per_domain_cap == 125
+    assert (
+        fetch_policy_from_mapping(
+            {"crawl": {"admission_per_domain_cap": 40}}
+        ).admission_per_domain_cap
+        == 40
+    )
+    with pytest.raises(ValueError, match="crawl.admission_per_domain_cap"):
+        fetch_policy_from_mapping({"crawl": {"admission_per_domain_cap": 0}})
+    assert get_fetch_policy().admission_per_domain_cap == 125

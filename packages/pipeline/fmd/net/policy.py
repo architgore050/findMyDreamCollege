@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import errno
 import logging
+import math
 import random
 import re
 import socket
@@ -290,6 +291,13 @@ class FetchPolicy:
     robots_escalate_transport: bool = True
     canonicalise_https: bool = True
     timeout_requeue_s: float = 1800.0
+    #: Consecutive `transfer_timeout` aborts on one registrable domain within
+    #: one drain before its remaining queued refs are parked for
+    #: ``timeout_requeue_s`` with reason ``domain_slow_transfer_cooldown``
+    #: (``web_politeness.fetch.slow_transfer_domain_aborts``). Derived from the
+    #: 14 observed projection aborts / 600 medium-crawl attempts, all on one
+    #: host. Decision record in config/acquire.yaml.
+    slow_transfer_domain_aborts: int = 3
     #: Total-transfer deadline for the streaming httpx tier
     #: (``web_politeness.fetch.transfer``): deadline_s =
     #: ``min(max_s, base_s + content_length / min_bytes_per_s)``; an unknown
@@ -337,6 +345,12 @@ class FetchPolicy:
     #: are deferred in their enumeration cursors (high-priority refs still
     #: admitted). Decision record in config/acquire.yaml. 0 = unbounded.
     admission_max_queued: int = 1000
+    #: Per-registrable-domain share of the admission bound
+    #: (``web_politeness.crawl.admission_per_domain_cap``), derived from
+    #: ceil(admission_max_queued / crawl_max_in_flight) at the registry values
+    #: (1000/8 = 125). Reserves W distinct-domain slots inside the total bound
+    #: so one domain cannot starve W_eff. Decision record in config/acquire.yaml.
+    admission_per_domain_cap: int = 125
     #: Outage breaker. A *global* "the network is down" state must require
     #: failures across at least ``outage_min_hosts`` distinct registrable
     #: domains within ``outage_window_s`` seconds, not one slow/unreachable
@@ -613,6 +627,12 @@ def fetch_policy_from_mapping(value: Any) -> FetchPolicy:
     admission_max_queued = _declared_int(
         crawl.get("admission_max_queued"), 1000, key="crawl.admission_max_queued", minimum=0
     )
+    admission_per_domain_cap = _declared_int(
+        crawl.get("admission_per_domain_cap"),
+        math.ceil(admission_max_queued / crawl_max_in_flight) if admission_max_queued else 0,
+        key="crawl.admission_per_domain_cap",
+        minimum=1,
+    )
     transfer_raw = raw.get("transfer")
     if transfer_raw is not None and not isinstance(transfer_raw, Mapping):
         raise ValueError(f"invalid fetch policy transfer={transfer_raw!r}: must be a mapping")
@@ -633,6 +653,9 @@ def fetch_policy_from_mapping(value: Any) -> FetchPolicy:
         robots_escalate_transport=bool(raw.get("robots_escalate_transport", True)),
         canonicalise_https=bool(raw.get("canonicalise_https", True)),
         timeout_requeue_s=_positive(raw.get("timeout_requeue_s"), 1800.0, key="timeout_requeue_s"),
+        slow_transfer_domain_aborts=_declared_int(
+            raw.get("slow_transfer_domain_aborts"), 3, key="slow_transfer_domain_aborts", minimum=1
+        ),
         transfer_base_s=transfer_base_s,
         transfer_min_bytes_per_s=_positive(
             transfer.get("min_bytes_per_s"), 17000.0, key="transfer.min_bytes_per_s"
@@ -660,6 +683,7 @@ def fetch_policy_from_mapping(value: Any) -> FetchPolicy:
         crawl_max_in_flight=crawl_max_in_flight,
         crawl_submit_window_multiple=crawl_submit_window_multiple,
         admission_max_queued=admission_max_queued,
+        admission_per_domain_cap=admission_per_domain_cap,
         outage_threshold=outage_threshold,
         outage_min_hosts=outage_min_hosts,
         outage_window_s=_positive(outage.get("window_s"), 120.0, key="outage.window_s"),

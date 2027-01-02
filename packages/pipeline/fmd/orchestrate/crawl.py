@@ -25,7 +25,7 @@ from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any
 
@@ -132,12 +132,13 @@ SIMHASH_MAX_DISTANCE = DEFAULT_SIMHASH_THRESHOLD
 PAGINATION_REPEAT = "pagination_repeat"
 #: Defined crawl counters emitted as an explicit zero when nothing bumped
 #: them: an absent key reads UNKNOWN (``null``), never a measured zero, so
-#: a run with no over-cap admissions, timeout parks or domain quarantines
-#: must say so.
+#: a run with no over-cap admissions, timeout parks, domain quarantines or
+#: slow-transfer cooldown parks must say so.
 CRAWL_DEFINED_COUNTERS: tuple[str, ...] = (
     "admission_over_cap",
     "parked_timeout",
     "quarantined",
+    "domain_slow_transfer_cooldown",
 )
 #: Frontier rows one drain page holds per worker. A page is claimed before the
 #: next one is listed (the durable claim is the cursor), so this only trades SQL
@@ -430,6 +431,8 @@ class Crawler:
         self._admission_queued_at_start = 0
         self._admission_over_bound = False
         self._admitted_urls: set[str] = set()
+        self._admission_domain_counts: dict[str, int] = {}
+        self._admission_deferred_reasons: dict[str, int] = {}
         self._deferred_streams: list[str] = []
         # (source_id, canonical seed) -> latest walk state of this cycle.
         self.cycle_attempts: dict[tuple[str, str], dict[str, Any]] = {}
@@ -452,6 +455,13 @@ class Crawler:
         # Per-drain transport failures of outage kinds (DNS/connect/…), reset by
         # drain: all attempts failing this way is a network-unavailable warning.
         self._cycle_transport_failures: dict[str, int] = {}
+        # Consecutive `transfer_timeout` aborts per domain in one drain, reset
+        # by any success or other outcome. At the registry threshold the rest
+        # of that domain's queued refs are parked for a timestamped cooldown.
+        self._slow_transfer_aborts: dict[str, int] = {}
+        #: Domains parked for slow-transfer cooldown during this drain: added
+        # to the drain's exclusion cursor so no further row is claimed for them.
+        self._parked_domains: set[str] = set()
         # Consecutive successful pages per source, for pagination diagnostics.
         self._last_ok_sha: dict[str, str] = {}
         self._last_ok_url: dict[str, str] = {}
@@ -531,6 +541,10 @@ class Crawler:
         self._admission_queued_at_start = self._admission_depth
         self._admission_over_bound = False
         self._admitted_urls = set()
+        self._admission_domain_counts = (
+            {} if dry_run else self.frontier.repo.count_queued_by_domain()
+        )
+        self._admission_deferred_reasons = {}
         self._deferred_streams = []
         if not dry_run:
             summary.metadata["admission"] = {
@@ -539,6 +553,7 @@ class Crawler:
                 "deferred_by_cap": 0,
                 "deferred_streams": [],
             }
+            summary.metadata["admission_per_domain_cap"] = self._per_domain_admission_cap()
         hints = entity_hints or {}
         # One live stream per source. Nothing is materialised: refs are pulled
         # from each adapter and enqueued as they arrive, so a timeout or kill
@@ -656,6 +671,9 @@ class Crawler:
                     "deferred_streams": list(self._deferred_streams),
                 }
             )
+            summary.metadata["admission_deferred_reasons"] = dict(
+                sorted(self._admission_deferred_reasons.items())
+            )
 
         for stream in streams:
             if not dry_run:
@@ -724,18 +742,24 @@ class Crawler:
         ``--limit`` bounds what the drain may attempt (claim/fetch); the
         registry admission bound (``web_politeness.crawl.admission_max_queued``,
         decision record in config/acquire.yaml) bounds how deep discovery may
-        grow the queued frontier in one cycle. Unbounded discovery against a
-        bounded drain grew the queue every cycle (drained13ad: 2354-2605
-        enqueued/cycle vs 50 attempted; a later run enqueued 12,794 while
-        fetching 249, ~25k queued vs ~5k done), so past the bound refs are
-        deferred by priority instead of enqueued: high-priority refs (adapter
-        priority + registry URL priority > 0) are still admitted over the
-        bound, neutral/low refs are not. Deferral is never a silent drop -
-        every refused ref is counted as ``deferred_by_cap`` (summary count,
-        per-source outcome and ``metadata.admission``) - and the ref stays
-        behind its durable enumeration cursor (or, for a non-resumable
-        adapter, is re-offered by its next fetch) to be admitted in a later
-        cycle once the drain has lowered the depth. Source fairness at claim
+        grow the queued frontier in one cycle, and
+        ``web_politeness.crawl.admission_per_domain_cap`` (125 = ceil(1000/8))
+        reserves a per-registrable-domain share inside that bound so one bulk
+        source cannot starve the W-wide distinct-domain drain. Unbounded
+        discovery against a bounded drain grew the queue every cycle
+        (drained13ad: 2354-2605 enqueued/cycle vs 50 attempted; a later run
+        enqueued 12,794 while fetching 249, ~25k queued vs ~5k done), so past
+        the bound refs are deferred by priority instead of enqueued:
+        high-priority refs (adapter priority + registry URL priority > 0) are
+        still admitted over the bound, neutral/low refs are not unless both
+        their domain's reservation and the total bound have room. Deferral is
+        never a silent drop - every refused ref is counted as
+        ``deferred_by_cap`` (summary count, per-source outcome and
+        ``metadata.admission``) with its reason in
+        ``metadata.admission_deferred_reasons`` - and the ref stays behind its
+        durable enumeration cursor (or, for a non-resumable adapter, is
+        re-offered by its next fetch) to be admitted in a later cycle once the
+        drain has lowered the depth. Source fairness at claim
         time is unchanged: ``FrontierRepo.list_due`` rotates one source per
         round, so a bulk source cannot monopolise attempts just because it
         enqueued first.
@@ -848,6 +872,8 @@ class Crawler:
         if state == "queued" and url not in self._admitted_urls:
             self._admitted_urls.add(url)
             self._admission_depth += 1
+            domain = str(getattr(record, "domain", None) or domain_for(url))
+            self._admission_domain_counts[domain] = self._admission_domain_counts.get(domain, 0) + 1
         stream.outcome["planned"] += 1
         summary.bump("planned")
         # MLT/evidence-shaped discovery is the leading indicator: a ref in the
@@ -869,41 +895,51 @@ class Crawler:
         bound = int(raw)
         return bound if bound > 0 else None
 
+    def _per_domain_admission_cap(self) -> int:
+        """Reserved queued rows per registrable domain (registry-driven).
+
+        ``web_politeness.crawl.admission_per_domain_cap`` is 125 at the ratified
+        bound 1000 / W=8. Clamped to the active total bound so a small bound is
+        unchanged; 0 total bound means unbounded (no per-domain cap either).
+        """
+        bound = self._admission_bound
+        if bound is None:
+            return 0
+        return min(int(get_fetch_policy().admission_per_domain_cap), bound)
+
     def _queued_depth(self) -> int:
         return int(self.frontier.repo.count_by_state().get("queued", 0))
 
     def _admission_verdict(
         self, stream: _SourceStream, ref: Any, *, summary: RunSummary
     ) -> str | None:
-        """Refuse (by priority) a ref that would grow the queue past the bound.
+        """Enforce the total depth bound AND the per-domain admission reservation.
 
-        The running depth is a local counter seeded from one ``count_by_state``
-        at plan start and incremented per newly admitted queued URL, so the
-        common under-bound path costs no extra query. Only at/over the bound
-        is the depth re-counted authoritatively (a re-offered pre-existing
-        queued row can inflate the counter; the recount corrects it before
-        anything is refused). High-priority refs - combined adapter + registry
-        URL priority above zero, the same total the frontier upsert stamps -
-        are admitted over the bound; only a NEW admission (no frontier row
-        yet) is counted as ``admission_over_cap``, because a re-offered
-        terminal or already-queued row adds no queued work and counting it
-        would inflate the over-cap figure with refs that never entered the
-        queue. A ref whose row is already terminal is admitted too (the
-        enqueue records it already_done/already_failed). Anything else is
-        deferred and counted ``deferred_by_cap``.
+        Both use one canonical rule over the in-memory and Postgres frontier
+        repos (``count_queued_by_domain``): a neutral/low ref is admitted only
+        while total queued depth < ``admission_max_queued`` AND its registrable
+        domain has fewer than ``admission_per_domain_cap`` queued rows. The
+        running depth/domain counts seed from one census at plan start and
+        increment per newly admitted queued URL, so the common path costs no
+        extra query; at the depth bound the census is refreshed authoritatively
+        (re-offered pre-existing queued rows can inflate the local counter).
+        Without the per-domain share, one bulk source filled all 1000 slots and
+        left only 3-4 distinct domains in flight against W=8 (medium-crawl
+        batch1/2: peak_running 4/3).
+
+        High-priority refs - combined adapter + registry URL priority above
+        zero, the same total the frontier upsert stamps - are admitted over the
+        bound; only a NEW admission (no frontier row yet) is counted as
+        ``admission_over_cap``, because a re-offered terminal or already-queued
+        row adds no queued work. A ref whose row is already terminal is
+        admitted too. Every deferral is counted ``deferred_by_cap`` and tagged
+        with its reason in ``metadata.admission_deferred_reasons``; the ref
+        stays behind its durable enumeration cursor (or is re-offered by a
+        non-resumable adapter), never silently dropped.
         """
         bound = self._admission_bound
-        if bound is None or self._admission_depth < bound:
+        if bound is None:
             return None
-        if not self._admission_over_bound:
-            # Depth only grows during a plan (the drain runs after it), so one
-            # authoritative recount that confirms the bound holds for the rest
-            # of the plan - later refs in skip mode need no further recount.
-            self._admission_depth = self._queued_depth()
-            self._admitted_urls.clear()
-            if self._admission_depth < bound:
-                return None
-            self._admission_over_bound = True
         url = str(getattr(ref, "url", "") or "")
         # Enqueue stores the canonical form; look the row up under it too.
         existing = self.frontier.repo.get(canonical_url(url, prefer_https=False)) or (
@@ -926,16 +962,40 @@ class Crawler:
                 bound,
             )
             return None
+        domain = domain_for(url)
+        per_domain = self._per_domain_admission_cap()
+        if self._admission_depth >= bound and not self._admission_over_bound:
+            # Depth only grows during a plan (the drain runs after it), so one
+            # authoritative recount confirms the bound for the rest of the plan.
+            self._admission_depth = self._queued_depth()
+            self._admission_domain_counts = self.frontier.repo.count_queued_by_domain()
+            self._admitted_urls.clear()
+            self._admission_over_bound = True
+        reason: str | None = None
+        if self._admission_depth >= bound:
+            reason = "queue_depth_bound"
+        elif self._admission_domain_counts.get(domain, 0) >= per_domain:
+            reason = "domain_admission_quota"
+        if reason is None:
+            return None
         summary.bump("deferred_by_cap")
+        self._admission_deferred_reasons[reason] = (
+            self._admission_deferred_reasons.get(reason, 0) + 1
+        )
         stream.outcome["deferred_by_cap"] = int(stream.outcome.get("deferred_by_cap", 0)) + 1
         first = stream.source_id not in self._deferred_streams
         if first:
             self._deferred_streams.append(stream.source_id)
             logger.warning(
-                "frontier admission bound reached (queued=%d bound=%d): deferring "
-                "neutral/low refs for %s to a later cycle (counted deferred_by_cap)",
+                "frontier admission bound reached (queued=%d bound=%d domain=%s "
+                "domain_queued=%d domain_cap=%d reason=%s): deferring neutral/low "
+                "refs for %s to a later cycle (counted deferred_by_cap)",
                 self._admission_depth,
                 bound,
+                domain,
+                self._admission_domain_counts.get(domain, 0),
+                per_domain,
+                reason,
                 stream.source_id,
             )
         return "stop" if stream.resumable else "skip"
@@ -1270,6 +1330,8 @@ class Crawler:
         with self._fetch_completed_lock:
             self._fetch_completed_count = 0
         self._cycle_transport_failures = {}
+        self._slow_transfer_aborts = {}
+        self._parked_domains = set()
 
         workers = self._crawl_concurrency()
         # The ordered-application buffer is a multiple of the width: bodies
@@ -1311,6 +1373,19 @@ class Crawler:
                     and len(attempts) < backlog
                     and (limit is None or processed + len(attempts) < limit)
                 ):
+                    if excluded_domains:
+                        # Rows buffered before a domain was parked (slow-transfer
+                        # cooldown, quarantine, yield stop) must not be claimed;
+                        # drop them from the pending deque AND its URL set so
+                        # they can be re-listed once the domain is eligible.
+                        kept: deque[Any] = deque()
+                        while pending:
+                            item = pending.popleft()
+                            if item.domain in excluded_domains:
+                                pending_urls.discard(item.url)
+                            else:
+                                kept.append(item)
+                        pending = kept
                     record = self._take_dispatchable(pending, busy_domains)
                     if record is None:
                         if len(pending) >= page:
@@ -1412,6 +1487,11 @@ class Crawler:
                         source_id=attempt.source_id,
                         body_sha256=completed.sha256,
                     )
+                if self._parked_domains - excluded_domains:
+                    # Slow-transfer convergence parked this domain's queue;
+                    # exclude it from every later page in this drain.
+                    excluded_domains.update(self._parked_domains)
+                    self._parked_domains.clear()
                 processed += 1
                 attempted_by_source[attempt.source_id] = (
                     attempted_by_source.get(attempt.source_id, 0) + 1
@@ -1682,6 +1762,10 @@ class Crawler:
         source_id: str,
         body_sha256: str | None = None,
     ) -> None:
+        domain = str(getattr(record, "domain", None) or domain_for(record.url))
+        if result.not_modified or result.ok:
+            # A real answer proves the host is not stuck on slow transfers.
+            self._slow_transfer_aborts.pop(domain, None)
         if result.not_modified:
             self._handle_not_modified(record, result, summary=summary)
             return
@@ -1763,6 +1847,9 @@ class Crawler:
         # A timed-out ref gets a registry-sized cooldown so a single long run
         # cannot re-queue it every 60 s and spend ~40 s on each retry.
         kind = error_fault_kind(result.error)
+        self._consider_slow_transfer_park(
+            record, domain=domain, kind=kind, summary=summary, source_id=source_id
+        )
         is_timeout = kind in TIMEOUT_FAULT_KINDS
         retryable = failure_is_retryable(status=result.status, error=result.error)
         retry_after = get_fetch_policy().timeout_requeue_s if is_timeout else None
@@ -1800,6 +1887,67 @@ class Crawler:
                 )
             return
         summary.fail("crawl.fetch", reason, url=record.url, source_id=source_id or None)
+
+    def _consider_slow_transfer_park(
+        self,
+        record: Any,
+        *,
+        domain: str,
+        kind: str | None,
+        summary: RunSummary,
+        source_id: str,
+    ) -> None:
+        """Converge on one source-side slow drip in one drain, visibly.
+
+        ``transfer_timeout`` is the coded rate-projection / hard-deadline abort
+        issued when a host cannot sustain the bytes its own content-length
+        needs inside the registry transfer deadline. Replaying the same giant
+        PDFs every cycle without resolving them leaves one domain occupying
+        ~98% of the completion span and pins the critical path at 1 rps/domain.
+        After ``slow_transfer_domain_aborts`` consecutive aborts on one domain,
+        that domain's remaining earlier-due queued refs are stamped
+        ``next_allowed_at = now + timeout_requeue_s`` with the explicit reason
+        ``domain_slow_transfer_cooldown``; they remain ``queued`` and become
+        due again when the cooldown elapses (never dropped or excluded to save
+        compute). Any non-timeout outcome resets the streak so a transient
+        slow file cannot park a healthy domain.
+        """
+        threshold = get_fetch_policy().slow_transfer_domain_aborts
+        if kind != "transfer_timeout":
+            self._slow_transfer_aborts.pop(domain, None)
+            return
+        count = self._slow_transfer_aborts.get(domain, 0) + 1
+        self._slow_transfer_aborts[domain] = count
+        if count < threshold:
+            return
+        cooldown_s = get_fetch_policy().timeout_requeue_s
+        until = self.frontier.clock.now() + timedelta(seconds=cooldown_s)
+        parked = self.frontier.park_domain_queued(domain, until)
+        reason = "domain_slow_transfer_cooldown"
+        summary.bump(reason, parked)
+        entry = {
+            "domain": domain,
+            "reason": reason,
+            "aborts": count,
+            "parked_refs": parked,
+            "cooldown_s": cooldown_s,
+            "until": until.isoformat(),
+            "source_id": source_id or None,
+        }
+        parks = summary.metadata.setdefault("slow_transfer_cooldown", [])
+        parks.append(entry)
+        summary.outcomes.append({"url": record.url, "outcome": reason, **entry})
+        self._parked_domains.add(domain)
+        self._slow_transfer_aborts.pop(domain, None)
+        logger.warning(
+            "slow-transfer convergence: parked %d queued ref(s) for %s until %s "
+            "after %d consecutive transfer_timeout aborts (reason=%s)",
+            parked,
+            domain,
+            until.isoformat(),
+            count,
+            reason,
+        )
 
     def _record_apply_duration(
         self,

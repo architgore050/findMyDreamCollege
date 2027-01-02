@@ -298,3 +298,49 @@ def test_domain_yield_is_page_weighted_on_the_fetched_row(
     frontier.stop_after_pages = 4
     frontier.stop_yield = 0.6
     assert frontier.should_stop(domain) is True
+
+
+@pytest.mark.parametrize("store", ["memory", "pg"])
+def test_domain_census_and_parked_cooldown_parity(isolated_database: Any, store: str) -> None:
+    """Admission census and slow-transfer parking behave identically on PG/memory.
+
+    ``count_queued_by_domain`` is the one canonical admission input shared by
+    both repos; ``park_domain_queued`` stamps only earlier-due queued rows so a
+    slow domain's queued refs become due again after its cooldown (never dropped)
+    and a later backoff stamp is never shortened.
+    """
+    start = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
+    clock = FakeClock(start)
+    frontier = _mem_frontier(clock) if store == "memory" else _pg_frontier(isolated_database, clock)
+    bulk = [f"https://bulk.example.in/f-{index}.pdf" for index in range(4)]
+    fast = [f"https://fast.ac.in/f-{index}.txt" for index in range(2)]
+    for url in bulk + fast:
+        frontier.repo.enqueue(
+            FrontierUpsert(
+                url=url,
+                domain="example.in" if url in bulk else "fast.ac.in",
+                source_id="src",
+                state="queued",
+                next_allowed_at=start,
+            )
+        )
+    assert frontier.count_queued_by_domain() == {"example.in": 4, "fast.ac.in": 2}
+    frontier.repo.set_state(bulk[0], "done")
+
+    until = start + timedelta(seconds=1800)
+    # One row already carries a later backoff: parking must never shorten it.
+    frontier.repo.set_next_allowed_at(bulk[3], until + timedelta(seconds=600))
+    assert frontier.park_domain_queued("example.in", until) == 2
+    assert frontier.count_queued_by_domain() == {"example.in": 3, "fast.ac.in": 2}
+    assert frontier.repo.get(bulk[1]).next_allowed_at == until  # type: ignore[union-attr]
+    assert frontier.repo.get(bulk[2]).next_allowed_at == until  # type: ignore[union-attr]
+    assert frontier.repo.get(bulk[3]).next_allowed_at == until + timedelta(  # type: ignore[union-attr]
+        seconds=600
+    )
+    assert {row.url for row in frontier.repo.list_due(start, 10)} == set(fast)
+    assert {row.url for row in frontier.repo.list_due(until + timedelta(seconds=601), 10)} == {
+        bulk[1],
+        bulk[2],
+        bulk[3],
+        *fast,
+    }

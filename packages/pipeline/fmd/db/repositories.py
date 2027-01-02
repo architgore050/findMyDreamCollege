@@ -6965,6 +6965,37 @@ class CrawlFrontierRepo:
             ).fetchone()
         return FrontierRecord.model_validate(row) if row else None
 
+    def count_queued_by_domain(self) -> dict[str, int]:
+        """Queued frontier depth per registrable domain (admission census)."""
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT domain, count(*) AS n
+                FROM crawl_frontier
+                WHERE state = 'queued'
+                GROUP BY domain
+                """
+            ).fetchall()
+        return {str(row["domain"] or ""): int(row["n"]) for row in rows}
+
+    def park_domain_queued(self, domain: str, until: datetime) -> int:
+        """Stamp a domain's earlier-due queued rows with a timestamped cooldown.
+
+        Rows stay ``queued`` (revivable when ``next_allowed_at`` passes), never
+        deleted or excluded to save compute. Only rows due before ``until`` are
+        moved, so a later cooldown/backoff already on a row is never shortened.
+        """
+        with self.db.connection() as conn:
+            cur = conn.execute(
+                """
+                UPDATE crawl_frontier
+                SET next_allowed_at = %s, updated_at = now()
+                WHERE domain = %s AND state = 'queued' AND next_allowed_at < %s
+                """,
+                (until, domain, until),
+            )
+            return int(cur.rowcount or 0)
+
     def bump_attempts(self, url: str, by: int = 1) -> FrontierRecord | None:
         with self.db.connection() as conn:
             row = conn.execute(
