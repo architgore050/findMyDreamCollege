@@ -39,8 +39,9 @@ enforced in code, and `allow_fallback: false` for `verdict_live`.
     unconditional (upstream is headed by default; no env/config override). It
     is **not stealth**: expect *more* 403/WAF blocks, and never evade one.
     Other `PLAYWRIGHT_MCP_*` variables (e.g. `USER_AGENT`) are passed through;
-    `PLAYWRIGHT_MCP_HEADLESS`, display vars, `STEALTHFOX_*` and
-    `INVISIBLE_MCP_*` are ignored. Vanilla navigate text omits
+    `PLAYWRIGHT_MCP_HEADLESS`, `PLAYWRIGHT_MCP_CDP_ENDPOINT`,
+    `PLAYWRIGHT_MCP_EXTENSION`, `PLAYWRIGHT_MCP_CONFIG`, display vars,
+    `STEALTHFOX_*` and `INVISIBLE_MCP_*` are ignored. Vanilla navigate text omits
     the status for 2xx; the tier reads the real document status from
     `browser_network_requests({"static": true})`. Only an empty/failed ledger
     yields an honest status-0 (`mcp_browser_no_http_status`); a real 404/5xx
@@ -151,7 +152,7 @@ run is fewer guessed-URL 404s (leads replace guesses) and fewer
 | `SEARCH FAILED (SearxngUnavailable)` | upstream engines rate-limited; retry later or add engines in `infra/searxng/settings.yml` |
 | `MAP FAILED (… cloud_handoff_forbidden)` | server started without `FIRECRAWL_CLOUD=off`; restart via the script |
 | `FETCH FAILED … mcp_browser_no_http_status` | neither navigate nor the network ledger published a document status; honest status-0, never a fabricated 200 — use another tier for that page |
-| `FETCH FAILED … playwright_mcp` / `TierUnavailable` | `npx`/Node.js 20+ or the `mcp` SDK missing; check `FMD_BROWSER_MCP_COMMAND` and `uv sync --all-extras` (args are fixed in `fmd/fetch/mcp_browser.py`) |
+| `FETCH FAILED … playwright_mcp` / `TierUnavailable` | `npx`/Node.js 20+ or the `mcp` SDK missing; check `uv sync --all-extras` (command and args are fixed in `fmd/fetch/mcp_browser.py`) |
 | `FETCH FAILED … target_blocked` | likely WAF/IP block (more likely without stealth); lower `FMD_DEFAULT_RPS` or drop the domain — never evade; the ladder escalates or quarantines |
 | `MAP FAILED (target_blocked)` | the site blocked the mapping request; retry later or map a narrower domain |
 

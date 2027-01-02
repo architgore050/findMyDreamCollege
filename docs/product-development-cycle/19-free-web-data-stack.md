@@ -52,10 +52,13 @@ before the tier is called, and no auth/CAPTCHA/WAF bypass is attempted.
   `playwright-core@1.66.0-alpha-2026-11-18`). Canonical stdio launch, exact:
   `npx -y @playwright/mcp@0.0.86 --headless --isolated` (Node.js 20+
   required). Upstream 0.0.86 is **headed by default** and opens a visible
-  browser window on any host with a display; `--headless` is unconditional in
-  `fmd/fetch/mcp_browser.py` (`_DEFAULT_ARGS`) and upstream CLI precedence
-  beats `PLAYWRIGHT_MCP_HEADLESS` / config files, so headless cannot be turned
-  off by an env or config knob.
+  browser window on any host with a display; the command is hardcoded to `npx`
+  and `--headless` is unconditional in `fmd/fetch/mcp_browser.py` (`_COMMAND`,
+  `_DEFAULT_ARGS`). There is no command or args env override, no allowlisted
+  executable alternative, and `PLAYWRIGHT_MCP_HEADLESS`,
+  `PLAYWRIGHT_MCP_CDP_ENDPOINT`, `PLAYWRIGHT_MCP_EXTENSION`,
+  `PLAYWRIGHT_MCP_CONFIG` and display vars are never forwarded, so headless
+  cannot be turned off by an env or config knob.
 - Tool contract, old → new:
   `browser_open` → **none** (the first `browser_navigate` starts the browser);
   `browser_navigate(url, wait_until)` → `browser_navigate(url)` (no
@@ -86,14 +89,14 @@ before the tier is called, and no auth/CAPTCHA/WAF bypass is attempted.
 - The server is stateful: one lock serializes every call; the session is lazy
   and `FetchLadder.close()` terminates it. A missing command/SDK is a
   `TierUnavailable` and the ladder escalates past the tier.
-- Config: `FMD_BROWSER_MCP_ENABLED` (default 1) and `FMD_BROWSER_MCP_COMMAND`
-  (default `npx`). The pinned, always-headless args live only in
-  `fmd/fetch/mcp_browser.py`; there is no args override and no
-  `PLAYWRIGHT_MCP_HEADLESS` forwarding. Other `PLAYWRIGHT_MCP_*` vars (e.g.
-  `USER_AGENT`) are passed through, display vars are not, and there is no Xvfb
-  preflight. `STEALTHFOX_*` / `INVISIBLE_MCP_*` are ignored and removed from
-  `.env.example`. Install: `uv sync --extra crawl` (brings the `mcp` SDK) plus
-  Node.js 20+; `npx` downloads the server on first use.
+- Config: only `FMD_BROWSER_MCP_ENABLED` (default 1). The hardcoded `npx`
+  command and pinned, always-headless args live only in
+  `fmd/fetch/mcp_browser.py`; there is no command or args override and no
+  headless/CDP/extension/config forwarding. Other `PLAYWRIGHT_MCP_*` vars
+  (e.g. `USER_AGENT`) are passed through, display vars are not, and there is no
+  Xvfb preflight. `STEALTHFOX_*` / `INVISIBLE_MCP_*` are ignored and removed
+  from `.env.example`. Install: `uv sync --extra crawl` (brings the `mcp` SDK)
+  plus Node.js 20+; `npx` downloads the server on first use.
 - Politeness response to a block is registry-driven (`config/acquire.yaml`
   `web_politeness`): keep `FMD_DEFAULT_RPS` low or drop the domain — never
   evade.
