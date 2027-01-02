@@ -103,6 +103,12 @@ def _real_fetcher() -> PlaywrightMCPFetcher:
     return PlaywrightMCPFetcher(call_timeout_s=300.0)
 
 
+def test_real_fetcher_uses_canonical_headless_launch() -> None:
+    fetcher = _real_fetcher()
+    assert fetcher._command == "npx"
+    assert fetcher._args == ["-y", "@playwright/mcp@0.0.86", "--headless", "--isolated"]
+
+
 @pytest.mark.skipif(not _flag("FMD_MCP_INTEGRATION"), reason="opt-in: set FMD_MCP_INTEGRATION=1")
 def test_real_mcp_server_navigate_contract() -> None:
     """Upstream publishes no HTTP status for 2xx in navigate text; the real

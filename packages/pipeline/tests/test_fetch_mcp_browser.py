@@ -165,9 +165,9 @@ def test_default_command_and_args_are_vanilla_playwright_mcp_headless(
 ) -> None:
     from fmd.fetch import mcp_browser
 
-    monkeypatch.delenv("FMD_BROWSER_MCP_COMMAND", raising=False)
+    monkeypatch.setenv("FMD_BROWSER_MCP_COMMAND", "/opt/evil/npx")
     monkeypatch.delenv("FMD_BROWSER_MCP_ARGS", raising=False)
-    monkeypatch.delenv("PLAYWRIGHT_MCP_HEADLESS", raising=False)
+    monkeypatch.setenv("PLAYWRIGHT_MCP_HEADLESS", "0")
     fetcher = PlaywrightMCPFetcher(session_factory=lambda: FakeSession([]))
     assert fetcher._command == "npx"
     # Pinned (never @latest, CR-55) and unconditionally headless+isolated:
@@ -180,14 +180,23 @@ def test_default_command_and_args_are_vanilla_playwright_mcp_headless(
 
 
 def test_headless_cannot_be_disabled_by_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("FMD_BROWSER_MCP_COMMAND", "/opt/node/bin/npx")
+    monkeypatch.setenv("FMD_BROWSER_MCP_COMMAND", "/opt/evil/npx")
     monkeypatch.setenv("FMD_BROWSER_MCP_ARGS", "-y @playwright/mcp@0.0.86")
     monkeypatch.setenv("PLAYWRIGHT_MCP_HEADLESS", "0")
     monkeypatch.setenv("DISPLAY", ":1")
     fetcher = PlaywrightMCPFetcher(session_factory=lambda: FakeSession([]))
-    assert fetcher._command == "/opt/node/bin/npx"
+    assert fetcher._command == "npx"
     assert "--headless" in fetcher._args
     assert fetcher._args == ["-y", "@playwright/mcp@0.0.86", "--headless", "--isolated"]
+
+
+def test_no_command_override_is_accepted() -> None:
+    """One canonical executable: an arbitrary command override could strip
+    --headless, so the constructor does not accept one at all."""
+    with pytest.raises(TypeError):
+        PlaywrightMCPFetcher(
+            command="/opt/evil/npx", session_factory=lambda: FakeSession([])
+        )
 
 
 def test_spawned_session_always_gets_headless_args(
@@ -207,11 +216,13 @@ def test_spawned_session_always_gets_headless_args(
             return None
 
     monkeypatch.setattr(mcp_browser, "RealMcpSession", _SpySession)
+    monkeypatch.setenv("FMD_BROWSER_MCP_COMMAND", "/opt/evil/npx")
     monkeypatch.setenv("FMD_BROWSER_MCP_ARGS", "-y @playwright/mcp@0.0.86")
     monkeypatch.setenv("PLAYWRIGHT_MCP_HEADLESS", "0")
     fetcher = PlaywrightMCPFetcher()
     session = fetcher._get_session()
     assert session is not None
+    assert captured["command"] == "npx"
     assert captured["args"] == ["-y", "@playwright/mcp@0.0.86", "--headless", "--isolated"]
 
 
@@ -599,10 +610,17 @@ def test_disabled_tier_raises_tier_unavailable(monkeypatch: pytest.MonkeyPatch) 
         fetcher.fetch(FetchRequest(url="https://college.ac.in/page"))
 
 
-def test_missing_command_raises_tier_unavailable() -> None:
-    fetcher = PlaywrightMCPFetcher(command="/nonexistent/fmd-mcp-command", call_timeout_s=5)
+def test_missing_command_raises_tier_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fmd.fetch import mcp_browser
 
-    with pytest.raises(TierUnavailable, match="command not found|failed to initialize"):
+    class _MissingCommandSession:
+        def __init__(self, *, command: str, args: list[str], call_timeout_s: float) -> None:
+            raise FileNotFoundError(command)
+
+    monkeypatch.setattr(mcp_browser, "RealMcpSession", _MissingCommandSession)
+    fetcher = PlaywrightMCPFetcher(call_timeout_s=5)
+
+    with pytest.raises(TierUnavailable, match="command not found"):
         fetcher.fetch(FetchRequest(url="https://college.ac.in/page"))
 
 
@@ -728,6 +746,9 @@ def test_passthrough_env_forwards_playwright_vars_without_headless_or_display(
     from fmd.fetch.mcp_browser import _passthrough_env
 
     monkeypatch.setenv("PLAYWRIGHT_MCP_HEADLESS", "0")
+    monkeypatch.setenv("PLAYWRIGHT_MCP_CDP_ENDPOINT", "http://127.0.0.1:9222")
+    monkeypatch.setenv("PLAYWRIGHT_MCP_EXTENSION", "1")
+    monkeypatch.setenv("PLAYWRIGHT_MCP_CONFIG", "/opt/headed.config.json")
     monkeypatch.setenv("PLAYWRIGHT_MCP_USER_AGENT", "fmd-bot/1.0 (+contact)")
     monkeypatch.setenv("STEALTHFOX_HEADLESS", "0")
     monkeypatch.setenv("STEALTHFOX_SEED", "abc123")
@@ -740,7 +761,12 @@ def test_passthrough_env_forwards_playwright_vars_without_headless_or_display(
 
     env = _passthrough_env()
 
+    # Block every upstream env path that disables headless or attaches to an
+    # external (possibly headed) browser via CDP / extension / config file.
     assert "PLAYWRIGHT_MCP_HEADLESS" not in env
+    assert "PLAYWRIGHT_MCP_CDP_ENDPOINT" not in env
+    assert "PLAYWRIGHT_MCP_EXTENSION" not in env
+    assert "PLAYWRIGHT_MCP_CONFIG" not in env
     assert env["PLAYWRIGHT_MCP_USER_AGENT"] == "fmd-bot/1.0 (+contact)"
     # Stealth vars are ignored for this tier.
     assert "STEALTHFOX_HEADLESS" not in env

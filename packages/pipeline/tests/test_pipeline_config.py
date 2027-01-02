@@ -302,6 +302,7 @@ def test_env_sanitization_keeps_operational_names_only(pipeline_config):
         "FMD_GEMINI_KEY": "secret",
         "STEALTHFOX_PROXY": "http://proxy.invalid",
         "STEALTHFOX_PROFILE_DIR": "/tmp/profile",
+        "FMD_BROWSER_MCP_COMMAND": "/opt/evil/npx",
         "RANDOM_UNALLOWED": "drop-me",
     }
     child, summary = build_child_env(parent, pipeline_config)
@@ -329,6 +330,7 @@ def test_env_sanitization_keeps_operational_names_only(pipeline_config):
         "FMD_API_LLM_URL",
         "FMD_API_MODEL",
         "STEALTHFOX_PROXY",
+        "FMD_BROWSER_MCP_COMMAND",
     ):
         assert secret_name not in child
         assert secret_name in summary["removed_from_child"]
