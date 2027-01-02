@@ -148,7 +148,18 @@ class PolitenessManager:
         bucket = self._buckets.get(domain)
         rate = state.rps or self.default_rps
         if bucket is None or bucket.rate != rate:
-            bucket = TokenBucket(rate=rate)
+            # CR-49: derive a new bucket from the stored `last_request_at` so a
+            # second manager over a shared store (or a later process once the
+            # store persists that timestamp) keeps the same spacing instead of
+            # handing out a fresh token. Naive timestamps are read as UTC.
+            last = state.last_request_at
+            if last is not None and last.tzinfo is None:
+                last = last.replace(tzinfo=UTC)
+            bucket = TokenBucket(
+                rate=rate,
+                tokens=0.0 if last is not None else 1.0,
+                updated_at=last,
+            )
             self._buckets[domain] = bucket
         return bucket
 
