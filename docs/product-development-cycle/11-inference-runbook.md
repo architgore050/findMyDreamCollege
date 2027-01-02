@@ -1903,7 +1903,8 @@ requires a fresh review of the previous run's `deduped`/`failed`/`abstained`
 counts.
 
 The third ladder tier is vanilla `@playwright/mcp` (`playwright_mcp`, stdio;
-defaults `npx` / `-y @playwright/mcp@latest`) since FMD-CLOUD-031 — see doc 19
+canonical launch `npx -y @playwright/mcp@0.0.86 --headless --isolated`, always
+headless) since FMD-CLOUD-031 — see doc 19
 for the exact tool contract. It has **no stealth behaviour**: a vanilla browser
 sees *more* 403/WAF blocks, not fewer, and cannot fix an IP block. Robots.txt is
 still enforced by our ladder before this tier runs, and no auth/CAPTCHA/WAF

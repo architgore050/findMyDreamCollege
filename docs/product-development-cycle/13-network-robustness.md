@@ -231,7 +231,10 @@ It must be bounded by the same rules.
 | max concurrent pages | **1** | one link, one headless browser |
 | browser process cleanup | close context, then kill on timeout | same zombie rule |
 
-If a human adds `npx @playwright/mcp`, pass at minimum
+The pipeline's own browser MCP launcher (`fmd/fetch/mcp_browser.py`) always
+spawns `npx -y @playwright/mcp@0.0.86 --headless --isolated`; upstream 0.0.86
+is headed by default, so `--headless` is never optional. If a human adds
+`npx @playwright/mcp` outside the pipeline, pass at minimum
 `--headless --isolated --block-service-workers` (or the current equivalent) and
 keep one page. MCP servers live outside this repo, so these are not testable
 here and are deliberately not represented as active.

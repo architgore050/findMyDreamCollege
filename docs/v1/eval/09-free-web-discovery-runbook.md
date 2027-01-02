@@ -34,11 +34,13 @@ enforced in code, and `allow_fallback: false` for `verdict_live`.
     text arrives as `data.markdown`); `/v2/parse` answers 501 `CLOUD_ONLY`
     with the cloud off — do not use it.
   - MCP browser tier: `uv sync --all-extras` plus Node.js 20+; the vanilla
-    server is started by `npx -y @playwright/mcp@latest` on first
-    `browser_navigate` (there is no `browser_open`). It is **not stealth**:
-    expect *more* 403/WAF blocks, and never evade one. `PLAYWRIGHT_MCP_*`
-    variables (e.g. `HEADLESS=1`) and the display vars are passed through;
-    `STEALTHFOX_*` / `INVISIBLE_MCP_*` are ignored. Vanilla navigate text omits
+    server is started by `npx -y @playwright/mcp@0.0.86 --headless --isolated`
+    on first `browser_navigate` (there is no `browser_open`). `--headless` is
+    unconditional (upstream is headed by default; no env/config override). It
+    is **not stealth**: expect *more* 403/WAF blocks, and never evade one.
+    Other `PLAYWRIGHT_MCP_*` variables (e.g. `USER_AGENT`) are passed through;
+    `PLAYWRIGHT_MCP_HEADLESS`, display vars, `STEALTHFOX_*` and
+    `INVISIBLE_MCP_*` are ignored. Vanilla navigate text omits
     the status for 2xx; the tier reads the real document status from
     `browser_network_requests({"static": true})`. Only an empty/failed ledger
     yields an honest status-0 (`mcp_browser_no_http_status`); a real 404/5xx

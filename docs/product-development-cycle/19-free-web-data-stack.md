@@ -49,9 +49,13 @@ before the tier is called, and no auth/CAPTCHA/WAF bypass is attempted.
 
 - Server: <https://github.com/microsoft/playwright-mcp> (npm
   `@playwright/mcp`; latest published at research time **0.0.86**, backed by
-  `playwright-core@1.66.0-alpha-2026-11-18`). Default command, exact:
-  `FMD_BROWSER_MCP_COMMAND=npx`,
-  `FMD_BROWSER_MCP_ARGS=-y @playwright/mcp@latest` (Node.js 20+ required).
+  `playwright-core@1.66.0-alpha-2026-11-18`). Canonical stdio launch, exact:
+  `npx -y @playwright/mcp@0.0.86 --headless --isolated` (Node.js 20+
+  required). Upstream 0.0.86 is **headed by default** and opens a visible
+  browser window on any host with a display; `--headless` is unconditional in
+  `fmd/fetch/mcp_browser.py` (`_DEFAULT_ARGS`) and upstream CLI precedence
+  beats `PLAYWRIGHT_MCP_HEADLESS` / config files, so headless cannot be turned
+  off by an env or config knob.
 - Tool contract, old → new:
   `browser_open` → **none** (the first `browser_navigate` starts the browser);
   `browser_navigate(url, wait_until)` → `browser_navigate(url)` (no
@@ -82,11 +86,13 @@ before the tier is called, and no auth/CAPTCHA/WAF bypass is attempted.
 - The server is stateful: one lock serializes every call; the session is lazy
   and `FetchLadder.close()` terminates it. A missing command/SDK is a
   `TierUnavailable` and the ladder escalates past the tier.
-- Config: `FMD_BROWSER_MCP_ENABLED` (default 1), the two command/args vars
-  above, and `PLAYWRIGHT_MCP_*` passthrough (e.g. `HEADLESS=1`, `USER_AGENT`).
-  `STEALTHFOX_*` / `INVISIBLE_MCP_*` are ignored and removed from
-  `.env.example`. Display vars are forwarded when set; there is no Xvfb
-  preflight. Install: `uv sync --extra crawl` (brings the `mcp` SDK) plus
+- Config: `FMD_BROWSER_MCP_ENABLED` (default 1) and `FMD_BROWSER_MCP_COMMAND`
+  (default `npx`). The pinned, always-headless args live only in
+  `fmd/fetch/mcp_browser.py`; there is no args override and no
+  `PLAYWRIGHT_MCP_HEADLESS` forwarding. Other `PLAYWRIGHT_MCP_*` vars (e.g.
+  `USER_AGENT`) are passed through, display vars are not, and there is no Xvfb
+  preflight. `STEALTHFOX_*` / `INVISIBLE_MCP_*` are ignored and removed from
+  `.env.example`. Install: `uv sync --extra crawl` (brings the `mcp` SDK) plus
   Node.js 20+; `npx` downloads the server on first use.
 - Politeness response to a block is registry-driven (`config/acquire.yaml`
   `web_politeness`): keep `FMD_DEFAULT_RPS` low or drop the domain — never

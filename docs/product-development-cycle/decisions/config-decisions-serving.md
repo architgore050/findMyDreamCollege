@@ -92,10 +92,13 @@ starts, and were missing:
 | `FMD_OFFLINE` | forbids artifact downloads; stages must agree with the operator | `packages/pipeline/fmd/acquire/tiers.py:115-129` |
 | `HF_HUB_OFFLINE` | same switch, honoured as well | `tiers.py:115-129`; `fmd/llm/embeddings.py:341` |
 | `FMD_CA_BUNDLE` | additive CA bundle for TLS-verifying fetches (verification stays on) | `config/acquire.yaml:492` |
-| `FMD_BROWSER_MCP_ENABLED` | browser tier on/off | `packages/pipeline/fmd/fetch/mcp_browser.py:397` |
-| `FMD_BROWSER_MCP_COMMAND` | browser MCP command | `mcp_browser.py:379` |
-| `FMD_BROWSER_MCP_ARGS` | browser MCP args | `mcp_browser.py:384` |
+| `FMD_BROWSER_MCP_ENABLED` | browser tier on/off | `packages/pipeline/fmd/fetch/mcp_browser.py` |
+| `FMD_BROWSER_MCP_COMMAND` | browser MCP command | `mcp_browser.py` |
 | `FMD_USER_AGENT` | explicit truthful UA override | `packages/pipeline/fmd/settings.py:32`; `crawl.py:269` |
+
+`FMD_BROWSER_MCP_ARGS` and `PLAYWRIGHT_MCP_HEADLESS` are deliberately **not**
+forwarded: the pinned, always-headless args (`-y @playwright/mcp@0.0.86
+--headless --isolated`) are fixed in `mcp_browser.py:_DEFAULT_ARGS`.
 
 Deliberately **not** forwarded (documented, not forgotten): `FMD_DOCLING_DEVICE` /
 `FMD_OCR_DEVICE` (the phase window pins the device it resolved; an operator value
